@@ -9,7 +9,6 @@
 #include <QVector>
 
 class QCheckBox;
-class QComboBox;
 class QLabel;
 class QLineEdit;
 class QPlainTextEdit;
@@ -20,7 +19,7 @@ class YouTubePlaylistFetcher;
 
 // Import dialog for the playlist view: paste a tracklist (or load an
 // m3u/m3u8/csv/txt file), preview how each line resolves against the library,
-// then commit. Matching runs on a PlaylistImportWorker thread; the preview
+// then commit. File reads, parsing and matching run on worker threads; the preview
 // shows the matched/multi/pending breakdown before anything is written, so a
 // bad import can be cancelled without touching the playlist.
 class PlaylistImportDialog final : public QDialog {
@@ -43,17 +42,28 @@ public:
     // row empty (Pending) instead of leaving it MultiMatch.
     static const QString &noMatchMarker();
 
+public slots:
+    void done(int result) override;
+
 private slots:
     void loadFile();
+    void loadPath(const QString &path);
     void fetchUrl();
     void runMatch();
-    void onProgress(int done, int total);
-    void onMatched(PlaylistImportMatch result);
-    void onFinished();
-    void onError(const QString &message);
+    void onProgress(quint64 generation, int done, int total);
+    void onMatched(quint64 generation, PlaylistImportMatch result);
+    void onFinished(quint64 generation);
+    void onError(quint64 generation, const QString &message);
 
 private:
     void ensureWorker();
+    void ensureParser();
+    void ensureFetcher();
+    void cancelRequest();
+    void clearPreview();
+    void parseInput();
+    void startMatching();
+    bool isCurrent(quint64 generation) const;
     void appendPreviewRow(int index, const PlaylistImportMatch &match);
     void updateSummary();
 
@@ -70,9 +80,20 @@ private:
 
     QThread *m_workerThread = nullptr;
     PlaylistImportWorker *m_worker = nullptr;
+    QThread *m_parseThread = nullptr;
+    PlaylistParseWorker *m_parser = nullptr;
+    PlaylistImportCancellation m_cancelled;
+    PlaylistImportParseResult m_cachedParse;
+    quint64 m_generation = 0;
+    quint64 m_inputRevision = 0;
+    quint64 m_cachedRevision = 0;
+    quint64 m_fetchGeneration = 0;
+    bool m_cacheValid = false;
+    bool m_settingInput = false;
+    bool m_requestedExactOnly = false;
+    bool m_closed = false;
 
     QVector<PlaylistImportMatch> m_results;
     PlaylistImport::ImportHeader m_header;
-    QHash<int, QComboBox *> m_resolvers;  // preview row → candidate picker (owned by the table)
     bool m_matching = false;
 };

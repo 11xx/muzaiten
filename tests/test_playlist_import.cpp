@@ -262,6 +262,38 @@ private slots:
         QCOMPARE(entries.size(), 1);
     }
 
+    void parse_cancelled_data()
+    {
+        QTest::addColumn<QString>("text");
+        QTest::newRow("text") << QStringLiteral("Artist - Song\nAnother Song\n");
+        QTest::newRow("m3u") << QStringLiteral("#EXTM3U\n#EXTINF:123,Artist - Song\nsong.flac\n");
+        QTest::newRow("csv") << QStringLiteral("title,artist\nSong,Artist\n");
+        QTest::newRow("jsonl") << QStringLiteral("{\"playlist\":{\"name\":\"Mix\"}}\n{\"title\":\"Song\"}\n");
+    }
+
+    void parse_cancelled()
+    {
+        QFETCH(QString, text);
+        std::atomic_bool cancelled{true};
+        ImportHeader header{true, QStringLiteral("Old"), {}};
+        QVERIFY(parse(text, Format::Auto, &header, &cancelled).isEmpty());
+        QVERIFY(!header.present);
+        cancelled.store(false);
+        QVERIFY(!parse(text, Format::Auto, &header, &cancelled).isEmpty());
+    }
+
+    void parse_csvFallbackAndBlankFirstLine()
+    {
+        const QString text = QStringLiteral("unusable,header\nArtist - Song\n");
+        const auto entries = parse(text, Format::Csv);
+        QCOMPARE(entries.size(), 2);
+        QCOMPARE(entries.last().title, QStringLiteral("Song"));
+        const auto blankFirst = parse(QStringLiteral("\ntitle,artist\nSong,Artist\n"));
+        QCOMPARE(blankFirst.size(), 2);
+        QCOMPARE(blankFirst.first().title, QStringLiteral("title,artist"));
+        QVERIFY(parse(QString(), Format::Csv).isEmpty());
+    }
+
     void stripTitleNoise_packaging()
     {
         QCOMPARE(stripTitleNoise(QStringLiteral("Karma Police (Official Video) [Remastered 2017]")),

@@ -31,6 +31,20 @@ Add to an existing playlist or create a new one from:
   paid middleman; the row is greyed out with an explanation when `yt-dlp`
   is missing).
 
+In the import dialog, **Load file…** reads the file in the background and shows
+its text for editing. Parsing also runs in the background; **Match against
+library** reuses the parsed entries while the text is unchanged. After an edit,
+Match parses the current editor text with automatic format detection. Starting
+another load, fetch or Match, editing the text, or closing the dialog discards
+outdated work. Edits clear the preview until you match again. Nothing is added
+until you press **Add**.
+
+Each dialog import accepts files up to 4 MiB, text up to 4,194,304 UTF-16 code units,
+25,000 text lines (including comments and blank lines), and 10,000 entries.
+Split larger imports into smaller files. An oversized file leaves the existing
+editor text intact; oversized edited text remains available to trim before
+matching again.
+
 Each line is resolved against the library by the same sound/shape matcher
 used by search ([search.md](search.md)), so `Artist - Title` lines match
 regardless of script or accents. A line is tried in tiers, most precise
@@ -41,13 +55,14 @@ as "&", "and", "feat." and "the" are ignored, so `Usher feat. Lil Jon &
 Ludacris - Yeah!` still finds a track tagged `Usher`, and `Simon and
 Garfunkel` finds `Simon & Garfunkel`); and finally every word as loose
 free text. A title-only hit is never admitted on the title alone: the
-credited artist has to agree. Matches **stream into the preview live**
-as they resolve. An **Exact only** toggle keeps just the path and
-exact-phrase tiers, so nothing is guessed. Rows that resolve to several
+credited artist has to agree. The preview reserves a row for each entry, then
+fills the rows as their matches resolve. An **Exact only** toggle keeps just
+the path and exact-phrase tiers, so nothing is guessed. Rows that resolve to several
 candidates (or to a
 low-confidence best guess) are flagged for a quick triage pick — leave
 as-is, choose one of the close candidates, or clear the match — before
-committing. The original import text is preserved verbatim, so a row can
+committing. Double-click the **Resolved to** cell, or select it and press **F2**,
+to open its candidate picker. The original import text is preserved verbatim, so a row can
 be re-matched later without losing where it came from.
 
 For scripted conversion outside the app, the installed `muzaiten-import`

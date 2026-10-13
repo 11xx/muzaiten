@@ -17,7 +17,7 @@ PlaylistImportWorker::~PlaylistImportWorker()
     delete m_db;
 }
 
-bool PlaylistImportWorker::ensureIndex()
+bool PlaylistImportWorker::ensureIndex(quint64 generation)
 {
     if (m_indexBuilt) {
         return true;
@@ -30,7 +30,7 @@ bool PlaylistImportWorker::ensureIndex()
             const QString err = m_db->lastError();
             delete m_db;
             m_db = nullptr;
-            emit error(err);
+            emit error(generation, err);
             return false;
         }
     }
@@ -39,20 +39,25 @@ bool PlaylistImportWorker::ensureIndex()
     return true;
 }
 
-void PlaylistImportWorker::matchEntries(QVector<PlaylistImport::ImportEntry> entries, bool exactOnly)
+void PlaylistImportWorker::matchEntries(quint64 generation,
+                                       QVector<PlaylistImport::ImportEntry> entries, bool exactOnly,
+                                       const PlaylistImportCancellation &cancelled)
 {
-    if (!ensureIndex()) {
+    if (cancelled->load(std::memory_order_relaxed) || !ensureIndex(generation)) {
         return;
     }
     const int total = static_cast<int>(entries.size());
     int done = 0;
     for (const PlaylistImport::ImportEntry &entry : entries) {
-        if (QThread::currentThread()->isInterruptionRequested()) break;
+        if (cancelled->load(std::memory_order_relaxed)
+            || QThread::currentThread()->isInterruptionRequested()) {
+            return;
+        }
         PlaylistImportMatch match;
         match.entry = entry;
         match.outcome = PlaylistMatcher::match(m_index, entry, exactOnly);
-        emit matched(match);          // stream for live preview
-        emit progress(++done, total);
+        emit matched(generation, match);
+        emit progress(generation, ++done, total);
     }
-    emit finished();
+    emit finished(generation);
 }

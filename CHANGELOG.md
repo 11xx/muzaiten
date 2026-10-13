@@ -22,6 +22,21 @@
   and OpenCC license copies. Unihan attribution retains its exact 18.0.0 archive
   copyright notice. Package labels include Unicode-3.0, OGDL-Taiwan-1.0 and
   Apache-2.0 for the generated and partial rare tables actually included.
+### Changed
+
+- Playlist import reads files and parses editor text in the background, reuses
+  unchanged parsed entries for matching, and discards outdated results after
+  edits, another request or dialog closure.
+- Dialog imports accept up to 4 MiB per file, 25,000 text lines and 10,000
+  entries, with a clear split-file message for larger input. Edited text has a
+  4,194,304-code-unit limit (UTF-16); a failed load preserves the current editor text.
+- The playlist import preview lists every line when matching starts and fills
+  rows in place, and it sizes its status column once per match. Matching no
+  longer re-lays out the whole preview for each resolved line, which stalled
+  the window on large playlists.
+- Candidate pickers open when the **Resolved to** cell is edited, so large
+  ambiguous imports render without creating a widget for every row. Selected
+  paths, clearing a match and leaving it as-is retain their import semantics.
 
 ### Developer tooling
 

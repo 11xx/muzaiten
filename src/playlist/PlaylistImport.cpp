@@ -7,6 +7,7 @@
 #include <QJsonValue>
 #include <QRegularExpression>
 #include <QTextStream>
+#include <QStringTokenizer>
 
 #include <cmath>
 
@@ -79,12 +80,14 @@ QStringList splitCsvLine(const QString &line)
     return fields;
 }
 
-QVector<ImportEntry> parsePlainText(const QString &text)
+QVector<ImportEntry> parsePlainText(const QString &text, const std::atomic_bool *cancelled)
 {
     QVector<ImportEntry> entries;
-    const QStringList lines = text.split(QLatin1Char('\n'));
-    for (const QString &raw : lines) {
-        const QString line = raw.trimmed();
+    for (const QStringView raw : QStringTokenizer{text, QLatin1Char('\n')}) {
+        if (cancelled != nullptr && cancelled->load(std::memory_order_relaxed)) {
+            return {};
+        }
+        const QString line = raw.trimmed().toString();
         if (line.isEmpty() || line.startsWith(QLatin1Char('#'))) {
             continue;
         }
@@ -93,7 +96,7 @@ QVector<ImportEntry> parsePlainText(const QString &text)
     return entries;
 }
 
-QVector<ImportEntry> parseM3u(const QString &text)
+QVector<ImportEntry> parseM3u(const QString &text, const std::atomic_bool *cancelled)
 {
     QVector<ImportEntry> entries;
     ImportEntry pending;     // filled by #EXTINF, consumed by the next path line
@@ -102,9 +105,11 @@ QVector<ImportEntry> parseM3u(const QString &text)
     static const QRegularExpression extinf(
         QStringLiteral("^#EXTINF:\\s*(-?\\d+)[^,]*,(.*)$"));
 
-    const QStringList lines = text.split(QLatin1Char('\n'));
-    for (const QString &raw : lines) {
-        const QString line = raw.trimmed();
+    for (const QStringView raw : QStringTokenizer{text, QLatin1Char('\n')}) {
+        if (cancelled != nullptr && cancelled->load(std::memory_order_relaxed)) {
+            return {};
+        }
+        const QString line = raw.trimmed().toString();
         if (line.isEmpty()) {
             continue;
         }
@@ -134,16 +139,12 @@ QVector<ImportEntry> parseM3u(const QString &text)
     return entries;
 }
 
-QVector<ImportEntry> parseCsv(const QString &text)
+QVector<ImportEntry> parseCsv(const QString &text, const std::atomic_bool *cancelled)
 {
     QVector<ImportEntry> entries;
-    const QStringList lines = text.split(QLatin1Char('\n'));
-    if (lines.isEmpty()) {
-        return entries;
-    }
 
     // Map header names → column indices (case-insensitive, csv export aliases).
-    const QStringList header = splitCsvLine(lines.first().trimmed());
+    const QStringList header = splitCsvLine(text.section(QLatin1Char('\n'), 0, 0).trimmed());
     int titleCol = -1, artistCol = -1, albumCol = -1, durationCol = -1, pathCol = -1;
     for (int i = 0; i < header.size(); ++i) {
         const QString name = header.at(i).trimmed().toLower();
@@ -169,8 +170,16 @@ QVector<ImportEntry> parseCsv(const QString &text)
     const auto fieldAt = [](const QStringList &fields, int idx) {
         return (idx >= 0 && idx < fields.size()) ? fields.at(idx).trimmed() : QString();
     };
-    for (int i = 1; i < lines.size(); ++i) {
-        const QString line = lines.at(i).trimmed();
+    bool firstLine = true;
+    for (const QStringView raw : QStringTokenizer{text, QLatin1Char('\n')}) {
+        if (cancelled != nullptr && cancelled->load(std::memory_order_relaxed)) {
+            return {};
+        }
+        if (firstLine) {
+            firstLine = false;
+            continue;
+        }
+        const QString line = raw.trimmed().toString();
         if (line.isEmpty()) {
             continue;
         }
@@ -241,12 +250,16 @@ qint64 jsonAddedAt(const QJsonValue &value)
 // JSONL (docs/playlist-import-jsonl.md): one JSON object per line. Blank lines and
 // '#'-comment lines are ignored; a malformed line is skipped (never aborts). The
 // first content line may be a {"playlist":{…}} header (reported via outHeader).
-QVector<ImportEntry> parseJsonl(const QString &text, ImportHeader *outHeader)
+QVector<ImportEntry> parseJsonl(const QString &text, ImportHeader *outHeader,
+                                const std::atomic_bool *cancelled)
 {
     QVector<ImportEntry> entries;
     bool headerEligible = true;  // only the first content line may be the header
-    for (const QString &raw : text.split(QLatin1Char('\n'))) {
-        const QString line = raw.trimmed();
+    for (const QStringView raw : QStringTokenizer{text, QLatin1Char('\n')}) {
+        if (cancelled != nullptr && cancelled->load(std::memory_order_relaxed)) {
+            return {};
+        }
+        const QString line = raw.trimmed().toString();
         if (line.isEmpty() || line.startsWith(QLatin1Char('#'))) {
             continue;
         }
@@ -287,6 +300,8 @@ QVector<ImportEntry> parseJsonl(const QString &text, ImportHeader *outHeader)
     return entries;
 }
 
+} // namespace
+
 Format detectFormat(const QString &text)
 {
     const QString head = text.left(4096).trimmed();
@@ -313,8 +328,6 @@ Format detectFormat(const QString &text)
     return Format::PlainText;
 }
 
-} // namespace
-
 ImportEntry parseLine(const QString &line)
 {
     ImportEntry entry;
@@ -335,7 +348,8 @@ ImportEntry parseLine(const QString &line)
     return entry;
 }
 
-QVector<ImportEntry> parse(const QString &text, Format format, ImportHeader *outHeader)
+QVector<ImportEntry> parse(const QString &text, Format format, ImportHeader *outHeader,
+                           const std::atomic_bool *cancelled)
 {
     if (outHeader != nullptr) {
         *outHeader = ImportHeader{};
@@ -345,19 +359,19 @@ QVector<ImportEntry> parse(const QString &text, Format format, ImportHeader *out
     }
     switch (format) {
     case Format::M3U:
-        return parseM3u(text);
+        return parseM3u(text, cancelled);
     case Format::Jsonl:
-        return parseJsonl(text, outHeader);
+        return parseJsonl(text, outHeader, cancelled);
     case Format::Csv: {
-        QVector<ImportEntry> entries = parseCsv(text);
+        QVector<ImportEntry> entries = parseCsv(text, cancelled);
         // A "csv" without a usable header degrades to plain text.
-        return entries.isEmpty() ? parsePlainText(text) : entries;
+        return entries.isEmpty() ? parsePlainText(text, cancelled) : entries;
     }
     case Format::PlainText:
     case Format::Auto:
         break;
     }
-    return parsePlainText(text);
+    return parsePlainText(text, cancelled);
 }
 
 QVector<ImportEntry> parseFile(const QString &filePath, QString *errorOut, ImportHeader *outHeader)

@@ -19,6 +19,8 @@
 #include <QStringList>
 #include <QVector>
 
+#include <atomic>
+
 namespace PlaylistImport {
 
 struct ImportEntry {
@@ -47,8 +49,12 @@ enum class Format { Auto, PlainText, M3U, Csv, Jsonl };
 // first content line starting with "{" → JSONL; a first line that looks like a csv
 // header with title/artist columns → Csv; otherwise plain text. When `outHeader`
 // is non-null and a JSONL playlist header is present, it is reported there.
+// A set cancellation flag stops parsing between lines and returns no entries.
 QVector<ImportEntry> parse(const QString &text, Format format = Format::Auto,
-                           ImportHeader *outHeader = nullptr);
+                           ImportHeader *outHeader = nullptr,
+                           const std::atomic_bool *cancelled = nullptr);
+
+Format detectFormat(const QString &text);
 
 // Reads the file (utf-8) and parses it, picking the format from the extension
 // (.m3u/.m3u8/.csv/.jsonl/.ndjson) before falling back to content detection.

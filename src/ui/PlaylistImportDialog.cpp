@@ -6,7 +6,6 @@
 #include <QColor>
 #include <QComboBox>
 #include <QDialogButtonBox>
-#include <QFile>
 #include <QFileDialog>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -14,11 +13,57 @@
 #include <QLineEdit>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QStyledItemDelegate>
 #include <QTableWidget>
+#include <QTextDocument>
 #include <QThread>
 #include <QVBoxLayout>
 
 namespace {
+
+constexpr int candidatesRole = Qt::UserRole;
+constexpr int resolutionRole = Qt::UserRole + 1;
+constexpr int keepLabelRole = Qt::UserRole + 2;
+
+class CandidateDelegate final : public QStyledItemDelegate {
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+
+    QWidget *createEditor(QWidget *parent, const QStyleOptionViewItem &,
+                          const QModelIndex &index) const override
+    {
+        const QStringList candidates = index.data(candidatesRole).toStringList();
+        if (candidates.isEmpty()) {
+            return nullptr;
+        }
+        auto *combo = new QComboBox(parent);
+        combo->addItem(index.data(keepLabelRole).toString(), QString());
+        for (const QString &path : candidates) {
+            combo->addItem(path, path);
+        }
+        combo->addItem(QStringLiteral("(no match / clear)"), PlaylistImportDialog::noMatchMarker());
+        auto *delegate = const_cast<CandidateDelegate *>(this);
+        connect(combo, &QComboBox::activated, this, [delegate, combo]() {
+            emit delegate->commitData(combo);
+            emit delegate->closeEditor(combo);
+        });
+        return combo;
+    }
+
+    void setEditorData(QWidget *editor, const QModelIndex &index) const override
+    {
+        auto *combo = static_cast<QComboBox *>(editor);
+        combo->setCurrentIndex(combo->findData(index.data(resolutionRole).toString()));
+    }
+
+    void setModelData(QWidget *editor, QAbstractItemModel *model,
+                      const QModelIndex &index) const override
+    {
+        auto *combo = static_cast<QComboBox *>(editor);
+        model->setData(index, combo->currentData(), resolutionRole);
+        model->setData(index, combo->currentText(), Qt::EditRole);
+    }
+};
 
 QString decisionLabel(PlaylistMatcher::Decision decision)
 {
@@ -105,7 +150,10 @@ PlaylistImportDialog::PlaylistImportDialog(const QString &dbPath, const QString 
     m_preview->horizontalHeader()->setStretchLastSection(true);
     m_preview->verticalHeader()->setVisible(false);
     m_preview->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_preview->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_preview->setEditTriggers(QAbstractItemView::SelectedClicked
+                              | QAbstractItemView::DoubleClicked
+                              | QAbstractItemView::EditKeyPressed);
+    m_preview->setItemDelegateForColumn(3, new CandidateDelegate(m_preview));
     layout->addWidget(m_preview, 3);
 
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
@@ -116,26 +164,127 @@ PlaylistImportDialog::PlaylistImportDialog(const QString &dbPath, const QString 
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     layout->addWidget(buttons);
 
-    // Edits invalidate a finished match until re-run.
     connect(m_input, &QPlainTextEdit::textChanged, this, [this]() {
-        if (!m_results.isEmpty()) {
-            m_results.clear();
-            m_preview->setRowCount(0);
-            m_addButton->setEnabled(false);
-            m_status->setText(QStringLiteral("Edited; match again."));
+        ++m_inputRevision;
+        m_cacheValid = false;
+        m_cachedParse = {};
+        if (m_settingInput) {
+            return;
         }
+        cancelRequest();
+        clearPreview();
+        m_status->setText(QStringLiteral("Edited; match again."));
     });
 }
 
 PlaylistImportDialog::~PlaylistImportDialog()
 {
-    if (m_workerThread != nullptr) {
-        m_workerThread->quit();
-        m_workerThread->requestInterruption();
-        m_workerThread->wait();
-        m_workerThread = nullptr;
-        m_worker = nullptr;  // deleteLater on thread finish
+    cancelRequest();
+    for (QThread *thread : {m_parseThread, m_workerThread}) {
+        if (thread != nullptr) {
+            thread->requestInterruption();
+            thread->quit();
+        }
     }
+}
+
+void PlaylistImportDialog::done(int result)
+{
+    m_closed = true;
+    cancelRequest();
+    QDialog::done(result);
+}
+
+bool PlaylistImportDialog::isCurrent(quint64 generation) const
+{
+    return !m_closed && generation == m_generation;
+}
+
+void PlaylistImportDialog::cancelRequest()
+{
+    if (m_cancelled != nullptr) {
+        m_cancelled->store(true, std::memory_order_relaxed);
+    }
+    ++m_generation;
+    m_cancelled = std::make_shared<std::atomic_bool>(false);
+    m_matching = false;
+    m_matchButton->setEnabled(true);
+}
+
+void PlaylistImportDialog::clearPreview()
+{
+    m_results.clear();
+    m_preview->setRowCount(0);
+    m_header = {};
+    m_addButton->setEnabled(false);
+}
+
+void PlaylistImportDialog::ensureParser()
+{
+    if (m_parser != nullptr) {
+        return;
+    }
+    qRegisterMetaType<PlaylistImportParseResult>();
+    m_parseThread = new QThread;
+    m_parser = new PlaylistParseWorker;
+    m_parser->moveToThread(m_parseThread);
+    connect(m_parseThread, &QThread::finished, m_parser, &QObject::deleteLater);
+    connect(m_parseThread, &QThread::finished, m_parseThread, &QObject::deleteLater);
+    connect(m_parser, &PlaylistParseWorker::fileRead, this,
+            [this](quint64 generation, const QString &text,
+                   PlaylistImportParseResult result, const QString &error) {
+                if (!isCurrent(generation)) {
+                    return;
+                }
+                if (!error.isEmpty()) {
+                    m_status->setText(QStringLiteral("Load failed: %1").arg(error));
+                    return;
+                }
+                if (result.entries.isEmpty()) {
+                    m_status->setText(QStringLiteral("No entries found in the file."));
+                    return;
+                }
+                m_settingInput = true;
+                m_input->setPlainText(text);
+                m_settingInput = false;
+                m_cachedParse = std::move(result);
+                m_cachedRevision = m_inputRevision;
+                m_cacheValid = true;
+                m_status->setText(QStringLiteral("%1 entries loaded; press Match.")
+                                      .arg(m_cachedParse.entries.size()));
+            }, Qt::QueuedConnection);
+    connect(m_parser, &PlaylistParseWorker::parsed, this,
+            [this](quint64 generation, PlaylistImportParseResult result) {
+                if (!isCurrent(generation)) {
+                    return;
+                }
+                if (!result.error.isEmpty()) {
+                    m_status->setText(result.error);
+                    return;
+                }
+                m_cachedParse = std::move(result);
+                m_cachedRevision = m_inputRevision;
+                m_cacheValid = true;
+                startMatching();
+            }, Qt::QueuedConnection);
+    m_parseThread->start();
+}
+
+void PlaylistImportDialog::parseInput()
+{
+    const auto *document = m_input->document();
+    if (document->characterCount() - 1 > PlaylistParseWorker::maximumCharacters
+        || document->blockCount() > PlaylistParseWorker::maximumLines) {
+        m_status->setText(PlaylistParseWorker::limitError());
+        return;
+    }
+    ensureParser();
+    m_status->setText(QStringLiteral("Parsing playlist…"));
+    const QString text = m_input->toPlainText();
+    QMetaObject::invokeMethod(m_parser,
+        [parser = m_parser, generation = m_generation, text, cancelled = m_cancelled]() {
+            parser->parseText(generation, text, cancelled);
+        }, Qt::QueuedConnection);
 }
 
 void PlaylistImportDialog::ensureWorker()
@@ -145,7 +294,7 @@ void PlaylistImportDialog::ensureWorker()
     }
     qRegisterMetaType<QVector<PlaylistImport::ImportEntry>>();
     qRegisterMetaType<PlaylistImportMatch>();
-    m_workerThread = new QThread(this);
+    m_workerThread = new QThread;
     m_worker = new PlaylistImportWorker(m_dbPath);
     m_worker->moveToThread(m_workerThread);
     connect(m_worker, &PlaylistImportWorker::progress, this, &PlaylistImportDialog::onProgress,
@@ -157,6 +306,7 @@ void PlaylistImportDialog::ensureWorker()
     connect(m_worker, &PlaylistImportWorker::error, this, &PlaylistImportDialog::onError,
             Qt::QueuedConnection);
     connect(m_workerThread, &QThread::finished, m_worker, &QObject::deleteLater);
+    connect(m_workerThread, &QThread::finished, m_workerThread, &QObject::deleteLater);
     m_workerThread->start();
 }
 
@@ -168,37 +318,34 @@ void PlaylistImportDialog::loadFile()
     if (path.isEmpty()) {
         return;
     }
-    QString error;
-    const auto entries = PlaylistImport::parseFile(path, &error);
-    if (entries.isEmpty()) {
-        m_status->setText(error.isEmpty() ? QStringLiteral("No entries found in the file.")
-                                          : QStringLiteral("Load failed: %1").arg(error));
-        return;
-    }
-    // Re-render the file as text in the input box so the user can prune lines
-    // before matching; m3u/csv structure is preserved by keeping the raw file.
-    QFile file(path);
-    if (file.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        m_input->setPlainText(QString::fromUtf8(file.readAll()));
-    }
-    m_status->setText(QStringLiteral("%1 entries loaded; press Match.").arg(entries.size()));
+    loadPath(path);
 }
 
-void PlaylistImportDialog::fetchUrl()
+void PlaylistImportDialog::loadPath(const QString &path)
 {
-    const QString url = m_urlBox->text().trimmed();
-    if (url.isEmpty() || !YouTubePlaylistFetcher::toolAvailable()) {
+    if (m_closed || path.isEmpty()) {
         return;
     }
-    if (!YouTubePlaylistFetcher::looksLikePlaylistUrl(url)) {
-        m_status->setText(QStringLiteral("Not a YouTube playlist URL (needs a list= parameter)."));
-        return;
-    }
+    cancelRequest();
+    clearPreview();
+    ensureParser();
+    m_status->setText(QStringLiteral("Loading playlist…"));
+    QMetaObject::invokeMethod(m_parser,
+        [parser = m_parser, generation = m_generation, path, cancelled = m_cancelled]() {
+            parser->readFile(generation, path, cancelled);
+        }, Qt::QueuedConnection);
+}
+
+void PlaylistImportDialog::ensureFetcher()
+{
     if (m_fetcher == nullptr) {
         m_fetcher = new YouTubePlaylistFetcher(this);
         connect(m_fetcher, &YouTubePlaylistFetcher::finished, this,
                 [this](const QVector<PlaylistImport::ImportEntry> &entries, const QString &title) {
                     m_fetchButton->setEnabled(true);
+                    if (!isCurrent(m_fetchGeneration)) {
+                        return;
+                    }
                     // Render as EXTINF lines: durations survive the normal m3u
                     // parse and the user can prune lines before matching.
                     QString text = QStringLiteral("#EXTM3U\n");
@@ -216,16 +363,36 @@ void PlaylistImportDialog::fetchUrl()
                                           .arg(entries.size()).arg(title));
                 });
         connect(m_fetcher, &YouTubePlaylistFetcher::progress, this, [this](int count) {
-            m_status->setText(QStringLiteral("Fetching playlist… %1 tracks (yt-dlp)").arg(count));
+            if (isCurrent(m_fetchGeneration)) {
+                m_status->setText(QStringLiteral("Fetching playlist… %1 tracks (yt-dlp)").arg(count));
+            }
         });
         connect(m_fetcher, &YouTubePlaylistFetcher::error, this, [this](const QString &message) {
             m_fetchButton->setEnabled(true);
-            m_status->setText(QStringLiteral("Fetch failed: %1").arg(message));
+            if (isCurrent(m_fetchGeneration)) {
+                m_status->setText(QStringLiteral("Fetch failed: %1").arg(message));
+            }
         });
     }
+}
+
+void PlaylistImportDialog::fetchUrl()
+{
+    const QString url = m_urlBox->text().trimmed();
+    if (m_closed || url.isEmpty() || !YouTubePlaylistFetcher::toolAvailable()) {
+        return;
+    }
+    if (!YouTubePlaylistFetcher::looksLikePlaylistUrl(url)) {
+        m_status->setText(QStringLiteral("Not a YouTube playlist URL (needs a list= parameter)."));
+        return;
+    }
+    ensureFetcher();
     if (m_fetcher->isFetching()) {
         return;
     }
+    cancelRequest();
+    clearPreview();
+    m_fetchGeneration = m_generation;
     m_fetchButton->setEnabled(false);
     m_status->setText(QStringLiteral("Fetching playlist… (yt-dlp)"));
     m_fetcher->fetch(url);
@@ -233,53 +400,80 @@ void PlaylistImportDialog::fetchUrl()
 
 void PlaylistImportDialog::runMatch()
 {
-    if (m_matching) {
+    if (m_closed) {
         return;
     }
-    const auto entries = PlaylistImport::parse(m_input->toPlainText(),
-                                               PlaylistImport::Format::Auto, &m_header);
-    if (entries.isEmpty()) {
+    cancelRequest();
+    clearPreview();
+    m_requestedExactOnly = m_exactMatch->isChecked();
+    if (m_cacheValid && m_cachedRevision == m_inputRevision) {
+        startMatching();
+    } else {
+        parseInput();
+    }
+}
+
+void PlaylistImportDialog::startMatching()
+{
+    if (m_cachedParse.entries.isEmpty()) {
         m_status->setText(QStringLiteral("Nothing to match."));
         return;
     }
+    m_header = m_cachedParse.header;
+    // One row per entry, filled in result order. Rows are sized up front because
+    // each insert re-lays out every candidate picker already in the table.
+    m_preview->setRowCount(static_cast<int>(m_cachedParse.entries.size()));
     ensureWorker();
     m_matching = true;
     m_matchButton->setEnabled(false);
-    m_addButton->setEnabled(false);
-    // Reset the preview; rows stream in live via onMatched().
-    m_results.clear();
-    m_resolvers.clear();
-    m_preview->setRowCount(0);
     m_status->setText(QStringLiteral("Building index…"));
-    QMetaObject::invokeMethod(m_worker, "matchEntries", Qt::QueuedConnection,
-                              Q_ARG(QVector<PlaylistImport::ImportEntry>, entries),
-                              Q_ARG(bool, m_exactMatch->isChecked()));
+    QMetaObject::invokeMethod(m_worker,
+        [worker = m_worker, generation = m_generation, entries = m_cachedParse.entries,
+         exactOnly = m_requestedExactOnly, cancelled = m_cancelled]() {
+            worker->matchEntries(generation, entries, exactOnly, cancelled);
+        }, Qt::QueuedConnection);
 }
 
-void PlaylistImportDialog::onProgress(int done, int total)
+void PlaylistImportDialog::onProgress(quint64 generation, int done, int total)
 {
-    m_status->setText(QStringLiteral("Matching… %1 / %2").arg(done).arg(total));
+    if (isCurrent(generation) && m_matching) {
+        m_status->setText(QStringLiteral("Matching… %1 / %2").arg(done).arg(total));
+    }
 }
 
-void PlaylistImportDialog::onMatched(PlaylistImportMatch result)
+void PlaylistImportDialog::onMatched(quint64 generation, PlaylistImportMatch result)
 {
+    if (!isCurrent(generation) || !m_matching) {
+        return;
+    }
     const int index = static_cast<int>(m_results.size());
     m_results.append(std::move(result));
     appendPreviewRow(index, m_results.last());
 }
 
-void PlaylistImportDialog::onFinished()
+void PlaylistImportDialog::onFinished(quint64 generation)
 {
+    if (!isCurrent(generation) || !m_matching) {
+        return;
+    }
     m_matching = false;
     m_matchButton->setEnabled(true);
     updateSummary();
     m_addButton->setEnabled(!m_results.isEmpty());
+    // Content sizing measures every row, so it runs once the preview is complete.
+    // Running it per streamed row makes the preview cost quadratic in the match count.
+    m_preview->resizeColumnToContents(0);
 }
 
-void PlaylistImportDialog::onError(const QString &message)
+void PlaylistImportDialog::onError(quint64 generation, const QString &message)
 {
+    if (!isCurrent(generation) || !m_matching) {
+        return;
+    }
     m_matching = false;
     m_matchButton->setEnabled(true);
+    // Placeholder rows for entries that never resolved are dropped.
+    m_preview->setRowCount(static_cast<int>(m_results.size()));
     m_status->setText(QStringLiteral("Import error: %1").arg(message));
 }
 
@@ -292,10 +486,11 @@ const QString &PlaylistImportDialog::noMatchMarker()
 QHash<int, QString> PlaylistImportDialog::resolvedPaths() const
 {
     QHash<int, QString> out;
-    for (auto it = m_resolvers.cbegin(); it != m_resolvers.cend(); ++it) {
-        const QString path = it.value()->currentData().toString();
+    for (int row = 0; row < m_preview->rowCount(); ++row) {
+        const auto *item = m_preview->item(row, 3);
+        const QString path = item == nullptr ? QString() : item->data(resolutionRole).toString();
         if (!path.isEmpty()) {
-            out.insert(it.key(), path);
+            out.insert(row, path);
         }
     }
     return out;
@@ -304,8 +499,7 @@ QHash<int, QString> PlaylistImportDialog::resolvedPaths() const
 void PlaylistImportDialog::appendPreviewRow(int index, const PlaylistImportMatch &match)
 {
     {
-        const int row = m_preview->rowCount();
-        m_preview->insertRow(row);
+        const int row = index;
 
         auto *statusItem = readOnlyItem(decisionLabel(match.outcome.decision));
         QString resolved;
@@ -335,23 +529,17 @@ void PlaylistImportDialog::appendPreviewRow(int index, const PlaylistImportMatch
         m_preview->setItem(row, 1, readOnlyItem(title));
         m_preview->setItem(row, 2, readOnlyItem(artist));
 
-        // Rows with candidates (MultiMatch / Approximate) get a triage picker:
-        // leave as-is, or resolve to one of the close candidates before committing.
         if (!match.outcome.candidatePaths.isEmpty()) {
-            auto *combo = new QComboBox(m_preview);
-            combo->addItem(QStringLiteral("(keep %1)").arg(decisionLabel(match.outcome.decision)),
-                           QString());
-            for (const QString &candidate : match.outcome.candidatePaths) {
-                combo->addItem(candidate, candidate);
-            }
-            combo->addItem(QStringLiteral("(no match / clear)"), noMatchMarker());
-            m_preview->setCellWidget(row, 3, combo);
-            m_resolvers.insert(index, combo);
+            const QString keepLabel = QStringLiteral("(keep %1)").arg(decisionLabel(match.outcome.decision));
+            auto *item = new QTableWidgetItem(keepLabel);
+            item->setData(candidatesRole, match.outcome.candidatePaths);
+            item->setData(keepLabelRole, keepLabel);
+            item->setToolTip(QStringLiteral("Double-click or press F2 to choose a candidate."));
+            m_preview->setItem(row, 3, item);
         } else {
             m_preview->setItem(row, 3, readOnlyItem(resolved));
         }
     }
-    m_preview->resizeColumnToContents(0);
 }
 
 void PlaylistImportDialog::updateSummary()
@@ -369,6 +557,6 @@ void PlaylistImportDialog::updateSummary()
         ? QStringLiteral("playlist \"%1\" · ").arg(m_header.name)
         : QString();
     m_status->setText(QStringLiteral("%1%2 matched · %3 approx · %4 multi · %5 pending. Pick a "
-                                     "candidate to resolve a row; Add inserts all.")
+                                     "candidate by double-clicking its cell; Add inserts all.")
                           .arg(headerNote).arg(matched).arg(approx).arg(multi).arg(pending));
 }

@@ -229,6 +229,7 @@ set(MUZAITEN_SOURCES
     src/ui/MusicExplorerView.cpp
     src/playlist/PlaylistImport.cpp
     src/playlist/PlaylistImportWorker.cpp
+    src/playlist/PlaylistParseWorker.cpp
     src/playlist/PlaylistDropImportWorker.cpp
     src/playlist/PlaylistMatchIndex.cpp
     src/playlist/PlaylistMatcher.cpp
@@ -337,6 +338,7 @@ set(MUZAITEN_HEADERS
     src/scanner/TagRatingWriter.h
     src/playlist/PlaylistImport.h
     src/playlist/PlaylistImportWorker.h
+    src/playlist/PlaylistParseWorker.h
     src/playlist/PlaylistMatcher.h
     src/playlist/import/YouTubeImport.h
     src/scrobble/BackfillParse.h
@@ -521,6 +523,7 @@ set(MUZAITEN_PLAYLIST_SOURCES
     src/playlist/PlaylistDropImportWorker.cpp
     src/playlist/PlaylistImport.cpp
     src/playlist/PlaylistImportWorker.cpp
+    src/playlist/PlaylistParseWorker.cpp
     src/playlist/PlaylistMatchIndex.cpp
     src/playlist/PlaylistMatcher.cpp
     src/playlist/import/YouTubeImport.cpp
@@ -803,6 +806,7 @@ target_link_libraries(muzaiten_playlist PUBLIC
     muzaiten_db
     Qt6::Core
     Qt6::Network
+    PRIVATE Qt6::Gui
 )
 
 add_library(muzaiten_player STATIC ${MUZAITEN_PLAYER_SOURCES})

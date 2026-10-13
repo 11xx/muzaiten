@@ -566,6 +566,16 @@ target_link_libraries(test_playlist_import PRIVATE muzaiten_playlist Qt6::Core Q
 target_compile_features(test_playlist_import PRIVATE cxx_std_26)
 add_test(NAME test_playlist_import COMMAND test_playlist_import)
 
+add_executable(test_playlist_import_dialog
+    test_playlist_import_dialog.cpp
+    ../src/ui/PlaylistImportDialog.cpp
+)
+target_include_directories(test_playlist_import_dialog PRIVATE ../src)
+target_link_libraries(test_playlist_import_dialog PRIVATE muzaiten_playlist Qt6::Widgets Qt6::Test)
+target_compile_features(test_playlist_import_dialog PRIVATE cxx_std_26)
+add_test(NAME test_playlist_import_dialog COMMAND test_playlist_import_dialog)
+set_tests_properties(test_playlist_import_dialog PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_test(NAME test_features_pack
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_features_pack.py $<TARGET_FILE:muzaiten-features>

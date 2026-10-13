@@ -7,6 +7,7 @@
 
 #include "playlist/PlaylistImport.h"
 #include "playlist/PlaylistMatcher.h"
+#include "playlist/PlaylistParseWorker.h"
 #include "search/SearchIndex.h"
 
 #include <QMetaType>
@@ -30,17 +31,18 @@ public:
 
 public slots:
     // Builds the index on first use (kept for the worker's lifetime), then
-    // matches every entry. Emits progress(done, total) then finished(results).
-    void matchEntries(QVector<PlaylistImport::ImportEntry> entries, bool exactOnly);
+    // matches every entry. Signals carry the request generation for stale-result rejection.
+    void matchEntries(quint64 generation, QVector<PlaylistImport::ImportEntry> entries,
+                      bool exactOnly, const PlaylistImportCancellation &cancelled);
 
 signals:
-    void progress(int done, int total);
-    void matched(PlaylistImportMatch result);  // streamed per entry, for live preview
-    void finished();                            // all entries matched
-    void error(QString message);
+    void progress(quint64 generation, int done, int total);
+    void matched(quint64 generation, PlaylistImportMatch result);
+    void finished(quint64 generation);
+    void error(quint64 generation, QString message);
 
 private:
-    bool ensureIndex();
+    bool ensureIndex(quint64 generation);
 
     QString m_dbPath;
     Search::SearchIndex m_index;
