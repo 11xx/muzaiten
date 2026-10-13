@@ -38,6 +38,13 @@
   checkout, tests no longer compile in Qt Test's absolute directories, and the
   embedded Last.fm credentials reach the code through a generated header, so
   only the two files that use them depend on their values.
+### Artwork
+
+- Limit persistent artwork to 128 MiB of PNG data and 4,096 covers with LRU
+  eviction. Reclaim unused SQLite pages on the artwork worker, migrate legacy
+  cache files, and cap main-file allocation at 192 MiB after reclamation.
+  Evicted covers regenerate on demand; oversized covers and cache write
+  failures still return source artwork. WAL writes pause under reader pressure.
 
 ## [2026.10.11]
 

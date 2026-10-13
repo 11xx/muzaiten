@@ -64,6 +64,11 @@ QString inspectStore(const Store &store)
                 while (query.next()) tables.insert(query.value(0).toString());
                 query.finish();
                 if (!store.versionTable.isEmpty()) SqlUtil::validateSchemaVersion(db, store.versionTable, store.versionKey, store.version, &error);
+                if (store.name == QStringLiteral("artwork") && error.isEmpty()) {
+                    if (!query.exec(QStringLiteral("PRAGMA user_version")) || !query.next()) error = query.lastError().text();
+                    else if (query.value(0).toInt() > 1) error = QStringLiteral("Unsupported artwork cache schema version: %1").arg(query.value(0).toInt());
+                    query.finish();
+                }
                 const QMap<QString, QPair<QString, QString>> probes{
                     {QStringLiteral("library"), {QStringLiteral("tracks"), QStringLiteral("path, title, artist_name")}},
                     {QStringLiteral("playlists"), {QStringLiteral("playlists"), QStringLiteral("id, name")}},

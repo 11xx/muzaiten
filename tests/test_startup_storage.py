@@ -81,6 +81,23 @@ class StartupStorageTest(unittest.TestCase):
             self.assertTrue(report["ok"])
             self.assertFalse(list(root.rglob("*.sqlite")))
 
+    def test_newer_artwork_schema_is_optional_and_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "cache/artwork.sqlite"
+            path.parent.mkdir(parents=True)
+            with sqlite3.connect(path) as db:
+                db.execute("CREATE TABLE artwork_blobs(cache_key TEXT, data BLOB)")
+                db.execute("PRAGMA user_version=9")
+            original = path.read_bytes()
+            result, report = self.run_app(root, check=True)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(report["code"], "degraded")
+            issue = next(i for i in report["issues"] if i["store"] == "artwork")
+            self.assertFalse(issue["required"])
+            self.assertIn("Unsupported artwork cache schema version", issue["error"])
+            self.assertEqual(path.read_bytes(), original)
+
     def test_optional_cache_failure_still_captures(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

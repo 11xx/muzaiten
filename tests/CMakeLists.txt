@@ -27,6 +27,16 @@ target_link_libraries(test_index_cache PRIVATE muzaiten_search muzaiten_db Qt6::
 target_compile_features(test_index_cache PRIVATE cxx_std_26)
 add_test(NAME test_index_cache COMMAND test_index_cache)
 
+add_executable(test_artwork_cache
+    test_artwork_cache.cpp
+    ../src/scanner/ArtworkCache.cpp
+    ../src/scanner/ArtworkCache.h
+)
+target_include_directories(test_artwork_cache PRIVATE ../src)
+target_link_libraries(test_artwork_cache PRIVATE Qt6::Core Qt6::Gui Qt6::Sql Qt6::Test PkgConfig::TAGLIB)
+target_compile_features(test_artwork_cache PRIVATE cxx_std_26)
+add_test(NAME test_artwork_cache COMMAND test_artwork_cache)
+
 add_executable(test_search_worker test_search_worker.cpp)
 target_include_directories(test_search_worker PRIVATE ../src)
 target_link_libraries(test_search_worker PRIVATE muzaiten_db muzaiten_search Qt6::Core Qt6::Test)

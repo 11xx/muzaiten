@@ -19,6 +19,30 @@ home directory is not browsable, while preserving the other window settings.
 Stop after conditions are process-local. They are never persisted and are not
 restored after restart.
 
+## Artwork cache
+
+`artwork.sqlite` retains up to 128 MiB of rendered PNG data and 4,096 covers.
+Successful reads refresh retention priority; the least recently used entries
+are evicted first, including superseded source revisions and older resolutions.
+Each request still uses its exact source revision and requested size. Evicted
+covers regenerate from source when requested. A PNG larger than the payload
+budget is displayed without being cached. Images already delivered to the UI
+keep their pixels independently of disk retention.
+
+Legacy entries are adopted with cold retention priority. The artwork worker
+prunes them and converts a database without auto-vacuum through one rebuild;
+this can delay artwork availability on the first start with a large cache.
+Subsequent reclamation runs in batches of up to 256 pages on that worker.
+Main-file allocation is capped at 192 MiB after reclamation. WAL and temporary
+migration files are additional storage: an external SQLite reader can defer
+checkpointing and truncation. Disk writes pause while the WAL is at least
+64 MiB, and checkpointing retries after readers release their snapshots.
+
+A failed cache write rolls back admission and eviction together, disables
+persistence for that run and reports an optional-storage warning. Source art
+continues to load. A cache schema newer than this application supports is
+bypassed without migration.
+
 ## Queue state
 
 The saved queue is restored once at process startup, before IPC and desktop
