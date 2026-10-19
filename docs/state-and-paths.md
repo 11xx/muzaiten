@@ -21,7 +21,7 @@ restored after restart.
 
 ## Artwork cache
 
-`artwork.sqlite` retains up to 128 MiB of rendered PNG data and 4,096 covers.
+`artwork.sqlite` retains up to 512 MiB of rendered PNG data and 32,768 covers.
 Successful reads refresh retention priority; the least recently used entries
 are evicted first, including superseded source revisions and older resolutions.
 Each request still uses its exact source revision and requested size. Evicted
@@ -34,12 +34,11 @@ prunes them and converts a database without auto-vacuum through one rebuild;
 this can delay artwork availability on the first start with a large cache.
 Evicted covers are freed without being overwritten on disk, so eviction does
 not rewrite their payload. Subsequent reclamation runs in batches of up to 256
-pages on that worker.
-Main-file allocation is capped at 192 MiB after reclamation. WAL and temporary
-migration files are additional storage: an external SQLite reader can defer
-checkpointing and truncation. Disk writes, reclamation included, pause while
-the WAL is at least 64 MiB, and checkpointing retries after readers release
-their snapshots.
+pages on that worker. Main-file allocation is capped at 768 MiB after
+reclamation. WAL and temporary migration files are additional storage: an
+external SQLite reader can defer checkpointing and truncation. Disk writes,
+reclamation included, pause while the WAL is at least 64 MiB, and
+checkpointing retries after readers release their snapshots.
 
 A failed cache write rolls back admission and eviction together, disables
 persistence for that run and reports an optional-storage warning. Source art

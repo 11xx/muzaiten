@@ -15,9 +15,9 @@ class QThread;
 // PNG covers, file caps main-file allocation, and disk writes pause while the
 // WAL holds at least wal bytes.
 struct ArtworkRetentionLimits {
-    qint64 payloadBytes = 128 * 1024 * 1024;
-    qint64 rows = 4096;
-    qint64 fileBytes = 192 * 1024 * 1024;
+    qint64 payloadBytes = 512 * 1024 * 1024;
+    qint64 rows = 32768;
+    qint64 fileBytes = 768 * 1024 * 1024;
     qint64 walBytes = 64 * 1024 * 1024;
 };
 

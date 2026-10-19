@@ -94,23 +94,33 @@ QImage request(ArtworkCache &cache, const QString &directory, quint64 generation
     return ready.first().at(1).value<QImage>();
 }
 
-// Fills the store with `count` entries of 512 KiB in insertion order, so later
-// entries sit nearer the end of the file. The first `cold` entries keep the
-// lowest retention priority; the rest take their index.
-bool seed(Connection &connection, int count, int cold)
+QString entryKey(int index)
+{
+    return QStringLiteral("!entry-%1").arg(index, 5, 10, QLatin1Char('0'));
+}
+
+// Fills the store with `count` entries in insertion order, so later entries sit
+// nearer the end of the file. The first `cold` entries keep the lowest
+// retention priority; the rest take their index. Retention accounts for the
+// size the ledger records, so `accounted` can declare payload at full scale
+// while each stored blob stays `stored` bytes.
+bool seed(Connection &connection, int count, int cold, int stored = 524288, qint64 accounted = 524288)
 {
     if (!connection.db.transaction()) return false;
+    QSqlQuery blob(connection.db);
+    blob.prepare(QStringLiteral("INSERT INTO artwork_blobs VALUES(?, 0, 128, 128, 0, zeroblob(?), '2000-01-01')"));
+    QSqlQuery retention(connection.db);
+    retention.prepare(QStringLiteral("INSERT INTO artwork_retention VALUES(?, ?, ?)"));
     for (int i = 0; i < count; ++i) {
-        const QString key = QStringLiteral("!entry-%1").arg(i, 3, 10, QLatin1Char('0'));
-        QSqlQuery blob(connection.db);
-        blob.prepare(QStringLiteral("INSERT INTO artwork_blobs VALUES(?, 0, 128, 128, 0, zeroblob(524288), '2000-01-01')"));
-        blob.addBindValue(key);
-        QSqlQuery retention(connection.db);
-        retention.prepare(QStringLiteral("INSERT INTO artwork_retention VALUES(?, ?, 524288)"));
-        retention.addBindValue(key);
+        blob.addBindValue(entryKey(i));
+        blob.addBindValue(stored);
+        retention.addBindValue(entryKey(i));
         retention.addBindValue(i < cold ? 0 : i);
+        retention.addBindValue(accounted);
         if (!blob.exec() || !retention.exec()) return false;
     }
+    blob.finish();
+    retention.finish();
     return connection.db.commit() && connection.exec(QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)"));
 }
 
@@ -404,6 +414,55 @@ private slots:
         QVERIFY(pin.db.commit());
         QTRY_COMPARE_WITH_TIMEOUT(observer.scalar(QStringLiteral("PRAGMA freelist_count")), 0, 10000);
         QTRY_COMPARE_WITH_TIMEOUT(QFileInfo(path + QStringLiteral("-wal")).size(), 0, 5000);
+    }
+
+    // Claim: the shipped limits retain 32,768 covers and evict exactly the
+    // least recently used one to admit the next. Rejects a smaller row cap
+    // (4,096 would discard 28,672 entries on open) and over-eviction.
+    void shippedRowCapHoldsFullLibraryAndEvictsOldest()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        const QString path = root.filePath(QStringLiteral("artwork.sqlite"));
+        const ArtworkRetentionLimits shipped;
+        cache(path, shipped);
+        {
+            Connection db(path);
+            QVERIFY(seed(db, 32768, 0, 16, 16));
+        }
+        auto worker = cache(path, shipped);
+        Connection db(path);
+        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 32768);
+        QCOMPARE(request(*worker, source(root, QStringLiteral("red"), qRgb(255, 0, 0))).pixel(0, 0), qRgb(255, 0, 0));
+        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 32768);
+        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_retention")), 32768);
+        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs WHERE cache_key = '%1'").arg(entryKey(0))), 0);
+        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs WHERE cache_key = '%1'").arg(entryKey(1))), 1);
+        QVERIFY(colors(db).contains(qRgb(255, 0, 0)));
+    }
+
+    // Claim: the shipped limits retain 512 MiB of PNG payload and evict only
+    // what admission needs beyond it. Rejects a smaller payload budget
+    // (128 MiB would discard 768 of these entries on open) and over-eviction.
+    void shippedPayloadBudgetHoldsHalfGibibyteAndEvictsOldest()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        const QString path = root.filePath(QStringLiteral("artwork.sqlite"));
+        const ArtworkRetentionLimits shipped;
+        cache(path, shipped);
+        {
+            Connection db(path);
+            QVERIFY(seed(db, 1024, 0, 16, 524288));
+        }
+        auto worker = cache(path, shipped);
+        Connection db(path);
+        QCOMPARE(db.scalar(QStringLiteral("SELECT sum(blob_bytes) FROM artwork_retention")), 512LL * 1024 * 1024);
+        QCOMPARE(request(*worker, source(root, QStringLiteral("red"), qRgb(255, 0, 0))).pixel(0, 0), qRgb(255, 0, 0));
+        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 1024);
+        QVERIFY(db.scalar(QStringLiteral("SELECT sum(blob_bytes) FROM artwork_retention")) <= 512LL * 1024 * 1024);
+        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs WHERE cache_key = '%1'").arg(entryKey(0))), 0);
+        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs WHERE cache_key = '%1'").arg(entryKey(1))), 1);
     }
 };
 
