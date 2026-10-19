@@ -12,6 +12,10 @@
   edited.
 - Import-dialog matching opens the library read-only. A missing library
   database is reported as an import error instead of being created empty.
+- Closing the import dialog never waits for its background work. Reading,
+  parsing, building the match index and matching stop on their own shortly
+  after, and quitting the app waits for any of them still stopping before it
+  shuts down.
 - Dialog imports accept up to 4 MiB per file, 25,000 text lines and 10,000
   entries, with a clear split-file message for larger input. Edited text has a
   4,194,304-code-unit limit (UTF-16); a failed load preserves the current editor text.

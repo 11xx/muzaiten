@@ -66,6 +66,11 @@ private:
     bool isCurrent(quint64 generation) const;
     void appendPreviewRow(int index, const PlaylistImportMatch &match);
     void updateSummary();
+    // A destroyed dialog never waits for its job threads. They end once their
+    // cancelled job returns, and the application joins any still running when
+    // its QApplication is destroyed, before Qt and SQL state are torn down.
+    static void retireThread(QThread *thread);
+    static void joinRetiredThreads();
 
     QString m_dbPath;
     QLineEdit *m_urlBox = nullptr;

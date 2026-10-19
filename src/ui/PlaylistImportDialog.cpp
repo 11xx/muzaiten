@@ -12,6 +12,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QPushButton>
 #include <QStyledItemDelegate>
 #include <QTableWidget>
@@ -19,7 +20,16 @@
 #include <QThread>
 #include <QVBoxLayout>
 
+#include <utility>
+
 namespace {
+
+// Job threads of destroyed dialogs, until they finish or are joined.
+QList<QPointer<QThread>> &retiredThreads()
+{
+    static QList<QPointer<QThread>> threads;
+    return threads;
+}
 
 constexpr int candidatesRole = Qt::UserRole;
 constexpr int resolutionRole = Qt::UserRole + 1;
@@ -187,6 +197,29 @@ PlaylistImportDialog::~PlaylistImportDialog()
         if (thread != nullptr) {
             thread->requestInterruption();
             thread->quit();
+            retireThread(thread);
+        }
+    }
+}
+
+void PlaylistImportDialog::retireThread(QThread *thread)
+{
+    static const bool joinAtExit = [] {
+        qAddPostRoutine(&PlaylistImportDialog::joinRetiredThreads);
+        return true;
+    }();
+    Q_UNUSED(joinAtExit);
+    QList<QPointer<QThread>> &threads = retiredThreads();
+    threads.removeIf([](const QPointer<QThread> &retired) { return retired.isNull(); });
+    threads.append(thread);
+}
+
+void PlaylistImportDialog::joinRetiredThreads()
+{
+    for (const QPointer<QThread> &thread : std::exchange(retiredThreads(), {})) {
+        if (thread != nullptr) {
+            thread->wait();
+            delete thread.data();
         }
     }
 }

@@ -37,14 +37,14 @@ read in the format the file's extension selects (`.m3u`/`.m3u8`, `.csv`,
 `.jsonl`/`.ndjson`; other extensions are detected from their content), so it
 agrees with a command-line import of the same file. The one difference is that
 the editor shows Unicode line and paragraph separators (U+2028, U+2029) as line
-breaks, so a file line containing one loads as two entries. Parsing also runs in the
-background; **Match against library** reuses the parsed entries while the text
-is unchanged. After an edit, Match parses the current editor text with
-automatic format detection. Starting
-another load, fetch or Match, editing the text, or closing the dialog discards
-outdated work. Edits clear the preview until you match again. Matching reads
-the library through a read-only connection, and nothing is added until you
-press **Add**.
+breaks, so a file line containing one loads as two entries. Parsing also runs in
+the background; **Match against library** reuses the parsed entries while the
+text is unchanged. After an edit, Match parses the current editor text with
+automatic format detection. Starting another load, fetch or Match, editing the
+text, or closing the dialog discards outdated work. Closing never waits for that
+work; it stops on its own shortly after, and quitting muzaiten waits for it to
+stop. Edits clear the preview until you match again. Matching reads the library
+through a read-only connection, and nothing is added until you press **Add**.
 
 Each dialog import accepts files up to 4 MiB, text up to 4,194,304 UTF-16 code units,
 25,000 text lines (including comments and blank lines), and 10,000 entries.

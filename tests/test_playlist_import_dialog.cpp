@@ -24,6 +24,8 @@
 #include <QTest>
 #include <QTimer>
 
+#include <thread>
+
 #define private public
 #include "ui/PlaylistImportDialog.h"
 #undef private
@@ -248,6 +250,27 @@ private slots:
         QVERIFY(thread != nullptr); // destruction does not wait for the blocked worker
         gate->release.release();
         QTRY_VERIFY(thread == nullptr);
+    }
+
+    // A destroyed dialog leaves its job threads to finish on their own, but the
+    // application joins any still running before Qt and SQL teardown; a thread
+    // left detached would outlive QApplication while its job still runs.
+    void retiredThreadsAreJoinedBeforeTeardown()
+    {
+        auto dialog = std::make_unique<PlaylistImportDialog>(m_dbPath, QStringLiteral("Test"));
+        auto gate = delayParser(*dialog);
+        QVERIFY(gate->entered.tryAcquire(1, 5000));
+        QPointer<QThread> thread = dialog->m_parseThread;
+        dialog.reset();
+        QVERIFY(thread != nullptr);
+        QVERIFY(thread->isRunning());
+        std::thread releaser([gate]() {
+            QThread::msleep(50);
+            gate->release.release();
+        });
+        PlaylistImportDialog::joinRetiredThreads();
+        releaser.join();
+        QVERIFY(thread == nullptr);
     }
 
     // Matching reads the library without creating or migrating it: a missing
