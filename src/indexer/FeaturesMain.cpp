@@ -75,10 +75,13 @@ constexpr int kProcessTimeoutMs = 10 * 60 * 1000;
 // this count, bounds how far they run ahead.
 constexpr std::size_t kStagingReaders = 4;
 // Decoded bytes the admitted tracks of one analysis pool may reserve
-// together (canonical PCM plus the analysis buffers that scale with it).
-constexpr qint64 kDefaultDecodeBudgetBytes = qint64{2} << 30;
+// together (canonical PCM plus the analysis buffers that scale with it). A
+// four-minute track reserves about 36 MB and an hour-long one about 470 MB,
+// so ordinary music is never held back below about 28 workers while hour-long
+// tracks run two at a time.
+constexpr qint64 kDefaultDecodeBudgetBytes = qint64{1} << 30;
 // Canonical PCM one track may decode before it is reported oversized: about
-// 6.8 hours of audio at 22,050 Hz mono f32.
+// 6.8 hours of audio at 22,050 Hz mono f32, over twice a three-hour track.
 constexpr qint64 kDefaultDecodeCeilingBytes = qint64{2} << 30;
 // Decoded PCM a running decode reserves beyond its estimate at a time.
 constexpr qint64 kDecodeGrowthBytes = qint64{8} << 20;

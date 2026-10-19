@@ -206,9 +206,12 @@ under a budget. Before a track decodes it reserves its canonical PCM (from
 the library's duration, or step by step as the output arrives when the
 duration is unknown or understated) plus the analysis buffers that scale
 with it; the reservation is returned when the track finishes, fails or is
-canceled. `--decode-budget N` (suffixes `K`, `M`, `G`; default 2G; `0`
+canceled. `--decode-budget N` (suffixes `K`, `M`, `G`; default 1G; `0`
 admits every track at once) bounds what the workers reserve together, so a
-folder of hour-long mixes queues instead of decoding side by side. A track
+folder of hour-long mixes queues instead of decoding side by side. A
+four-minute track reserves about 36 MB, so the default never holds back
+ordinary music below about 28 workers, while two hour-long tracks (about
+470 MB each) run at a time and a three-hour one runs alone. A track
 whose reservation alone exceeds the budget is not refused: it waits until
 nothing else is reserved and runs alone, so decoded memory stays within the
 larger of the budget and one track. `--decode-ceiling N` (default 2G, about

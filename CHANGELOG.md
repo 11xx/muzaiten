@@ -99,7 +99,10 @@
   and records the file as `oversized` with no identity or features. A stop
   request interrupts in-flight decodes, which the next refresh analyzes again,
   and the analyzer frees an hour-long track's mel buffers when the track ends.
-  The scan JSON gains a `decode_budget` object.
+  The scan JSON gains a `decode_budget` object. The budget defaults to 1 GiB
+  and the ceiling to 2 GiB of PCM (about 6.8 hours): at eight jobs a folder
+  with a three-hour and two hour-long tracks peaks at 1.4 GB instead of
+  3.4 GB, and ordinary tracks analyze as fast as before.
 
 ## [2026.10.11]
 
