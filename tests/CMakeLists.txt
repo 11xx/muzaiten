@@ -1,3 +1,8 @@
+# No test locates data through QFINDTESTDATA, so none needs Qt Test's absolute
+# source and build directories compiled in. Without them a test object is the
+# same in every checkout, and the compiler cache shares it.
+set(QT_SKIP_DEFAULT_TESTCASE_DIRS TRUE)
+
 function(add_muzaiten_test name source)
     add_executable(${name} ${source})
     target_include_directories(${name} PRIVATE
