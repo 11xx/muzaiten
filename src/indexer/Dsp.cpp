@@ -336,6 +336,39 @@ void MelBank::applyInto(const std::vector<double> &powerFrame, double *out) cons
 
 namespace {
 
+struct AnalysisScratch {
+    std::array<float, kNFft> boundaryFrame{};
+    std::array<float, kNFft> windowed{};
+    Fft::RealFft2048::Workspace fftWorkspace;
+    std::vector<double> powerFrame;
+    std::vector<double> melPowers;
+};
+
+AnalysisScratch &analysisScratch()
+{
+    thread_local AnalysisScratch scratch;
+    return scratch;
+}
+
+// Frees an outsized mel matrix when analyze returns, on every return path.
+struct ScratchTrim {
+    AnalysisScratch &scratch;
+
+    explicit ScratchTrim(AnalysisScratch &trimmed)
+        : scratch(trimmed)
+    {
+    }
+    ScratchTrim(const ScratchTrim &) = delete;
+    ScratchTrim &operator=(const ScratchTrim &) = delete;
+
+    ~ScratchTrim()
+    {
+        if (scratch.melPowers.capacity() * sizeof(double) > kRetainedScratchBytes) {
+            std::vector<double>().swap(scratch.melPowers);
+        }
+    }
+};
+
 const MelBank &cachedMelBank(unsigned sampleRate)
 {
     thread_local std::optional<std::pair<unsigned, MelBank>> cached;
@@ -643,6 +676,19 @@ double zeroCrossingRate(std::span<const float> samples)
     return static_cast<double>(crossings) / static_cast<double>(samples.size() - 1);
 }
 
+std::size_t analysisBytes(std::size_t sampleCount)
+{
+    // One mel row per hop-spaced frame, plus about three doubles per frame
+    // for the centroid list, the onset envelope and the loudness blocks.
+    const std::size_t frames = sampleCount / kHop + 2;
+    return frames * (kNMels + 3) * sizeof(double);
+}
+
+std::size_t retainedScratchBytes()
+{
+    return analysisScratch().melPowers.capacity() * sizeof(double);
+}
+
 std::optional<ScalarFeatures> analyze(std::span<const float> samples, unsigned sampleRate)
 {
     const double rate = sampleRate;
@@ -665,15 +711,10 @@ std::optional<ScalarFeatures> analyze(std::span<const float> samples, unsigned s
     // Hot buffers live in thread-local scratch reused across tracks on the
     // same worker; analyze stays pure to callers. The mel matrix is one
     // flat frames×kNMels block so the walk performs no per-frame heap
-    // allocation.
-    struct AnalysisScratch {
-        std::array<float, kNFft> boundaryFrame{};
-        std::array<float, kNFft> windowed{};
-        Fft::RealFft2048::Workspace fftWorkspace;
-        std::vector<double> powerFrame;
-        std::vector<double> melPowers;
-    };
-    thread_local AnalysisScratch scratch;
+    // allocation. A matrix grown past kRetainedScratchBytes is freed on
+    // return, so a long track's matrix does not outlive the track.
+    AnalysisScratch &scratch = analysisScratch();
+    const ScratchTrim trim{scratch};
 
     // Reflected padding is virtual: interior frames read the caller's samples
     // directly, and only the handful of frames overlapping either reflected

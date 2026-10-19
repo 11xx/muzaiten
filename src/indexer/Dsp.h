@@ -17,6 +17,7 @@
 
 #include "indexer/DspVersion.h"
 
+#include <cstddef>
 #include <optional>
 #include <span>
 #include <vector>
@@ -54,6 +55,19 @@ struct ScalarFeatures {
 // Analyze the canonical decode of one track. Returns nullopt for input too
 // short to analyze (< 5 s).
 std::optional<ScalarFeatures> analyze(std::span<const float> samples, unsigned sampleRate);
+
+// Upper bound on what analyze() allocates for `sampleCount` samples beyond
+// the samples themselves: the mel matrix and the per-frame series, all of
+// which scale with duration.
+std::size_t analysisBytes(std::size_t sampleCount);
+
+// analyze() keeps its mel matrix on the calling thread for the next track
+// only up to this size (about six minutes of audio); a larger one is freed
+// before analyze() returns.
+inline constexpr std::size_t kRetainedScratchBytes = std::size_t{16} << 20;
+
+// Mel-matrix capacity the calling thread currently retains.
+std::size_t retainedScratchBytes();
 
 // The building blocks below are exposed for tests and oracle tooling.
 

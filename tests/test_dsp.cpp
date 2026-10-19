@@ -164,6 +164,7 @@ private slots:
     void sineZeroCrossingRateTracksFrequency();
     void cleanRoomRealFftMatchesV1Reference();
     void v2ScalarsStayWithinMeasuredV1Tolerance();
+    void outsizedScratchIsReleasedAfterTheTrack();
 };
 
 void DspTest::tooShortInputYieldsNothing()
@@ -505,6 +506,32 @@ void DspTest::v2ScalarsStayWithinMeasuredV1Tolerance()
 
     // Short-input contract stays pinned alongside the numeric oracle.
     QVERIFY(!Dsp::analyze(makeSine(440.0, 0.5, 1.0), Dsp::kSampleRateHz).has_value());
+}
+
+// Claim: the analyzer's thread-local mel matrix outlives a track only up to
+// kRetainedScratchBytes, so a long track's matrix is not live memory after
+// the track's decoded-memory reservation ends. Rejects retaining the largest
+// matrix a worker ever needed.
+void DspTest::outsizedScratchIsReleasedAfterTheTrack()
+{
+    const std::vector<float> ordinary = makeNoise(Dsp::kSampleRateHz * 60, 5);
+    QVERIFY(Dsp::analyze(ordinary, Dsp::kSampleRateHz).has_value());
+    const std::size_t ordinaryScratch = Dsp::retainedScratchBytes();
+    QVERIFY(ordinaryScratch > 0);
+    QVERIFY(ordinaryScratch <= Dsp::kRetainedScratchBytes);
+    QVERIFY(ordinaryScratch <= Dsp::analysisBytes(ordinary.size()));
+
+    // Eight minutes needs a mel matrix past the retention limit.
+    const std::vector<float> outsized = makeNoise(Dsp::kSampleRateHz * 8 * 60, 9);
+    QVERIFY(Dsp::analysisBytes(outsized.size()) > Dsp::kRetainedScratchBytes);
+    QVERIFY(Dsp::analyze(outsized, Dsp::kSampleRateHz).has_value());
+    QVERIFY2(Dsp::retainedScratchBytes() <= Dsp::kRetainedScratchBytes,
+             qPrintable(QStringLiteral("retained %1 bytes after an outsized track")
+                            .arg(Dsp::retainedScratchBytes())));
+
+    // The next ordinary track still analyzes with fresh scratch.
+    QVERIFY(Dsp::analyze(ordinary, Dsp::kSampleRateHz).has_value());
+    QCOMPARE(Dsp::retainedScratchBytes(), ordinaryScratch);
 }
 
 QTEST_APPLESS_MAIN(DspTest)
