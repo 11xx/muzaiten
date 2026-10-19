@@ -26,6 +26,10 @@ LINKER_TYPE                ?= $(if $(shell command -v mold 2>/dev/null),MOLD,$(i
 # every git worktree share one cache: a new worktree compiles only the files its
 # branch changed. Override: `COMPILER_CACHE=`.
 COMPILER_CACHE             ?= $(shell command -v ccache 2>/dev/null)
+# Private D-Bus session for the test suite, auto-detected and a no-op when absent:
+# test instances register MPRIS players and notifications, and on the desktop's
+# session bus they show up in its media controls. Override: `TEST_BUS=`.
+TEST_BUS                   ?= $(if $(shell command -v dbus-run-session 2>/dev/null),dbus-run-session --,)
 QT_QPA_PLATFORM            ?= offscreen
 MUZAITEN_LASTFM_API_KEY    ?=
 MUZAITEN_LASTFM_SHARED_SECRET ?=
@@ -137,7 +141,7 @@ build: configure
 rebuild: clean build
 
 test:
-	$(CTEST) --test-dir $(BUILD_DIR) --output-on-failure
+	$(TEST_BUS) $(CTEST) --test-dir $(BUILD_DIR) --output-on-failure
 
 smoke:
 	timeout 2s env QT_QPA_PLATFORM=$(QT_QPA_PLATFORM) ./$(APP); \

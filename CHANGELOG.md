@@ -38,6 +38,9 @@
   checkout, tests no longer compile in Qt Test's absolute directories, and the
   embedded Last.fm credentials reach the code through a generated header, so
   only the two files that use them depend on their values.
+- `make test` runs the suite on a private D-Bus session when `dbus-run-session`
+  is installed, so test instances never appear as media players in the
+  desktop's media controls. `TEST_BUS=` runs it on the current session.
 
 ### Artwork
 
