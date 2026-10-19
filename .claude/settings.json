@@ -4,5 +4,8 @@
     "pr": "",
     "sessionUrl": false
   },
-  "autoMemoryEnabled": false
+  "autoMemoryEnabled": false,
+  "env": {
+    "QT_QPA_PLATFORM": "offscreen"
+  }
 }
