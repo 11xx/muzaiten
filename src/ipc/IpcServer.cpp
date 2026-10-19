@@ -9,6 +9,8 @@
 #include <QLocalSocket>
 #include <QPointer>
 
+#include <utility>
+
 namespace {
 
 // A line is one request; cap the buffer so a misbehaving client cannot grow
@@ -45,6 +47,34 @@ IpcServer::~IpcServer() = default;
 void IpcServer::setHandler(Handler handler)
 {
     m_handler = std::move(handler);
+}
+
+IpcServer::Reply IpcServer::deferReply()
+{
+    if (m_handlerCall == nullptr) {
+        return {};
+    }
+    m_handlerCall->deferred = true;
+    return [server = QPointer<IpcServer>(this), socket = QPointer<QLocalSocket>(m_handlerCall->socket),
+            request = m_handlerCall->request](const QJsonObject &payload) {
+        if (server.isNull() || socket.isNull()) {
+            return;
+        }
+        server->answer(socket, request, encodeReply(payload));
+    };
+}
+
+void IpcServer::answer(QLocalSocket *socket, quint64 request, const QByteArray &reply)
+{
+    const auto order = m_replyOrder.find(socket);
+    if (order == m_replyOrder.end() || request < order->nextReply || order->ready.contains(request)) {
+        return;
+    }
+    order->ready.insert(request, reply);
+    while (order->ready.contains(order->nextReply)) {
+        socket->write(order->ready.take(order->nextReply));
+        ++order->nextReply;
+    }
 }
 
 bool IpcServer::listen(QString path)
@@ -91,9 +121,11 @@ void IpcServer::onNewConnection()
     while (QLocalSocket *socket = m_server->nextPendingConnection()) {
         socket->setReadBufferSize(maxRequestBytes + 1);
         m_buffers.insert(socket, {});
+        m_replyOrder.insert(socket, {});
         connect(socket, &QLocalSocket::readyRead, this, [this, socket]() { onReadyRead(socket); });
         connect(socket, &QLocalSocket::disconnected, this, [this, socket]() {
             m_buffers.remove(socket);
+            m_replyOrder.remove(socket);
             socket->deleteLater();
         });
     }
@@ -123,11 +155,16 @@ void IpcServer::onReadyRead(QLocalSocket *socket)
         if (line.isEmpty()) {
             continue;
         }
+        HandlerCall call{socket, m_replyOrder[socket].nextRequest++};
+        HandlerCall *const outerCall = std::exchange(m_handlerCall, &call);
         const QByteArray reply = replyFor(line);
+        m_handlerCall = outerCall;
         if (guard.isNull()) {
             return;  // the client went away while the handler ran
         }
-        socket->write(reply);
+        if (!call.deferred) {
+            answer(socket, call.request, reply);
+        }
     }
     if (!guard.isNull() && m_buffers.contains(socket) && m_buffers[socket].size() > maxRequestBytes) {
         socket->write(encodeReply(errorPayload(QStringLiteral("request too large"))));

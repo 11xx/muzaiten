@@ -54,6 +54,7 @@ private slots:
     void handlesMultipleRequestsPerConnection();
     void secondServerCannotStealLiveSocket();
     void rejectsOversizedCompleteRequest();
+    void deferredReplyKeepsRequestOrder();
 
 private:
     QJsonObject roundTrip(const QByteArray &line);
@@ -61,15 +62,21 @@ private:
     QTemporaryDir m_dir;
     IpcServer *m_server = nullptr;
     QString m_path;
+    IpcServer::Reply m_deferred;
 };
 
 void IpcServerTest::init()
 {
     m_server = new IpcServer(this);
     m_path = m_dir.filePath(QStringLiteral("ipc.sock"));
-    m_server->setHandler([](const QString &command, const QJsonObject &args) -> QJsonObject {
+    m_deferred = {};
+    m_server->setHandler([this](const QString &command, const QJsonObject &args) -> QJsonObject {
         if (command == QLatin1String("echo")) {
             return {{QStringLiteral("echoed"), args}};
+        }
+        if (command == QLatin1String("later")) {
+            m_deferred = m_server->deferReply();
+            return {{QStringLiteral("answered"), QStringLiteral("too early")}};
         }
         return {{QStringLiteral("error"), QStringLiteral("unknown command \"%1\"").arg(command)}};
     });
@@ -163,6 +170,35 @@ void IpcServerTest::secondServerCannotStealLiveSocket()
     const QJsonObject reply = roundTrip(R"({"command":"echo","args":{"still":true}})");
     QVERIFY(reply.value("ok").toBool());
     QCOMPARE(reply.value("echoed").toObject().value("still").toBool(), true);
+}
+
+// Claim: a handler that defers its reply answers the request through the
+// Reply it was given, and the replies to later requests on that connection
+// wait for it. Rejects a server that sends the handler's own return value, or
+// writes a later request's reply ahead of the deferred one.
+void IpcServerTest::deferredReplyKeepsRequestOrder()
+{
+    QVERIFY(!m_server->deferReply());
+    QLocalSocket socket;
+    socket.connectToServer(m_path);
+    QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+    socket.write(R"({"command":"later"})" "\n" R"({"command":"echo","args":{"n":2}})" "\n");
+    QVERIFY(QTest::qWaitFor([&] { return static_cast<bool>(m_deferred); }, 2000));
+    QByteArray data;
+    QTest::qWait(100);
+    data += socket.readAll();
+    QVERIFY2(data.isEmpty(), data.constData());
+
+    m_deferred(QJsonObject{{QStringLiteral("answered"), QStringLiteral("later")}});
+    m_deferred(QJsonObject{{QStringLiteral("answered"), QStringLiteral("twice")}});
+    QVERIFY(QTest::qWaitFor([&] {
+        data += socket.readAll();
+        return data.count('\n') >= 2;
+    }, 2000));
+    const QList<QByteArray> lines = data.split('\n');
+    QCOMPARE(lines.size(), 3);
+    QCOMPARE(QJsonDocument::fromJson(lines[0]).object().value("answered").toString(), QStringLiteral("later"));
+    QCOMPARE(QJsonDocument::fromJson(lines[1]).object().value("echoed").toObject().value("n").toInt(), 2);
 }
 
 QTEST_GUILESS_MAIN(IpcServerTest)
