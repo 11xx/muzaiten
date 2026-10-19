@@ -280,3 +280,11 @@ decode attempt on it. The reason is written when the file is scanned, so a
 library built before this existed shows it after `Library > Force full rescan`.
 Unsupported files are hidden by default — enable `View > List unsupported
 files in explorer` while in an explorer view to show them.
+
+The scanner hands tag results to the window in batches and waits for each one
+to be saved before passing on the next, so a busy window holds at most two
+batches, never a whole scan. The background metadata fill works the same way.
+If the library database rejects a batch, the scan or fill stops there: the
+status bar shows one `Scan failed: …` or `Metadata fill stopped: …` message, a
+source directory records it as its last-scan status, and a stopped fill waits
+for the next scan instead of retrying the same files.

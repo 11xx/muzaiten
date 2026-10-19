@@ -4,6 +4,7 @@
 #include "fs/MediaProbe.h"
 #include "scanner/DirectoryWalker.h"
 #include "scanner/PathMetadataGuesser.h"
+#include "scanner/ScanDelivery.h"
 #include "scanner/TagReader.h"
 
 #include <QDir>
@@ -95,6 +96,29 @@ void ScanPipeline::run()
 void ScanPipeline::cancel()
 {
     m_cancel = true;
+    if (m_options.delivery) {
+        m_options.delivery->close();
+    }
+}
+
+bool ScanPipeline::acquireDelivery()
+{
+    if (!m_options.delivery || m_options.delivery->acquire(m_cancel)) {
+        return true;
+    }
+    // A closed gate (cancel, receiver failure or teardown) ends the run like a
+    // cancel: no further batches, no missing-file detection.
+    m_cancel = true;
+    return false;
+}
+
+bool ScanPipeline::drainDelivery()
+{
+    if (!m_options.delivery || m_options.delivery->drain(m_cancel)) {
+        return true;
+    }
+    m_cancel = true;
+    return false;
 }
 
 void ScanPipeline::runScan()
@@ -175,6 +199,7 @@ void ScanPipeline::runScan()
 
     emit progress(enumerated, static_cast<qint64>(toRead.size()), 0, QStringLiteral("reading"));
     const qint64 indexed = processPaths(toRead, enumerated, QStringLiteral("reading"));
+    drainDelivery();
 
     if (!m_cancel && !incomplete) {
         QStringList missing;
@@ -205,6 +230,7 @@ void ScanPipeline::runFill()
     const qint64 total = static_cast<qint64>(paths.size());
     emit progress(total, total, 0, QStringLiteral("filling"));
     const qint64 indexed = m_cancel ? 0 : processPaths(paths, total, QStringLiteral("filling"));
+    drainDelivery();
     emit finished(total, indexed, 0, m_cancel);
 }
 
@@ -378,6 +404,9 @@ qint64 ScanPipeline::processPaths(const std::vector<std::string> &paths, qint64 
         batch.push_back(std::move(track));
         ++processed;
         if (batch.size() >= m_options.batchSize) {
+            if (!acquireDelivery()) {
+                break;
+            }
             emit batchReady(batch);
             batch.clear();
             emit progress(enumerated, static_cast<qint64>(total), processed, phase);
@@ -385,7 +414,7 @@ qint64 ScanPipeline::processPaths(const std::vector<std::string> &paths, qint64 
         }
     }
 
-    if (!batch.isEmpty()) {
+    if (!batch.isEmpty() && acquireDelivery()) {
         emit batchReady(batch);
     }
     emit progress(enumerated, static_cast<qint64>(total), processed, phase);

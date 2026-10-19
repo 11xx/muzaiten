@@ -1,16 +1,25 @@
 #include "db/Database.h"
 #include "scanner/LibraryScanner.h"
+#include "scanner/ScanDelivery.h"
 #include "scanner/ScanPipeline.h"
 
 #include <QByteArray>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QScopeGuard>
 #include <QSignalSpy>
+#include <QThread>
 #include <unistd.h>
 #include <QUuid>
+
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <thread>
 
 // Integration test for the fast-first-pass scan: a real ScanPipeline drives a
 // real Database over hand-written WAV files (no encoder dependency), exercising
@@ -24,6 +33,10 @@ private slots:
     void turboFillReadsEveryFile();
     void audioExtensionsAreSupported();
     void unreadableDirectoryDoesNotMarkTracksMissing();
+    void tagBatchesWaitForReceiverRelease_data();
+    void tagBatchesWaitForReceiverRelease();
+    void cancelWakesProducerParkedOnDelivery_data();
+    void cancelWakesProducerParkedOnDelivery();
 
 private:
     static void writeWav(const QString &path, int sampleRate, int bitsPerSample, int channels, int frames);
@@ -75,6 +88,60 @@ ScanRun runPipeline(ScanPipeline &pipeline, Database &database, bool ingestPlace
     return run;
 }
 
+// A pipeline on its own thread whose receiver (this thread) only services
+// events when the test spins the loop, so an unspun loop is a stalled receiver.
+struct ThreadedRun {
+    QThread thread;
+    ScanPipeline *pipeline = nullptr;
+    std::shared_ptr<ScanDelivery> delivery = std::make_shared<ScanDelivery>();
+    std::atomic_int emittedRows = 0;
+    std::atomic_int missingSignals = 0;
+    QStringList received;
+    int finished = 0;
+    bool canceled = false;
+
+    void start(ScanPipeline *created)
+    {
+        pipeline = created;
+        pipeline->moveToThread(&thread);
+        QObject::connect(&thread, &QThread::started, pipeline, &ScanPipeline::run);
+        QObject::connect(pipeline, &ScanPipeline::batchReady, pipeline,
+            [this](const QVector<Track> &tracks) { emittedRows += static_cast<int>(tracks.size()); }, Qt::DirectConnection);
+        QObject::connect(pipeline, &ScanPipeline::missingReady, pipeline,
+            [this](const QStringList &) { ++missingSignals; }, Qt::DirectConnection);
+        QObject::connect(pipeline, &ScanPipeline::batchReady, &thread, [this](const QVector<Track> &tracks) {
+            for (const Track &track : tracks) received.append(track.path);
+            delivery->release();
+        });
+        QObject::connect(pipeline, &ScanPipeline::finished, &thread, [this](qint64, qint64, qint64, bool wasCanceled) {
+            ++finished;
+            canceled = wasCanceled;
+        });
+        QObject::connect(pipeline, &ScanPipeline::finished, &thread, &QThread::quit, Qt::DirectConnection);
+        thread.start();
+    }
+
+    // Blocks without spinning the event loop, as a stalled GUI thread would.
+    bool waitUntilParked(std::chrono::milliseconds timeout) const
+    {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < deadline) {
+            const ScanDelivery::State state = delivery->state();
+            if (state.inFlight && state.waiting) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return false;
+    }
+
+    ~ThreadedRun()
+    {
+        delivery->close();
+        thread.quit();
+        thread.wait();
+        delete pipeline;
+    }
+};
+
 } // namespace
 
 void ScanPipelineTest::writeWav(const QString &path, int sampleRate, int bitsPerSample, int channels, int frames)
@@ -119,6 +186,102 @@ void ScanPipelineTest::unreadableDirectoryDoesNotMarkTracksMissing()
     QSignalSpy missing(&pipeline, &ScanPipeline::missingReady);
     pipeline.run();
     QCOMPARE(missing.count(), 0);
+}
+
+void ScanPipelineTest::tagBatchesWaitForReceiverRelease_data()
+{
+    QTest::addColumn<bool>("fill");
+    QTest::newRow("changed-file scan") << false;
+    QTest::newRow("background fill") << true;
+}
+
+// Claim: a stalled receiver holds one emitted tag batch, not the whole read.
+// Rejects a producer that keeps emitting batches nobody has committed.
+void ScanPipelineTest::tagBatchesWaitForReceiverRelease()
+{
+    QFETCH(bool, fill);
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+    QHash<QString, TrackFingerprint> fingerprints;
+    QStringList paths;
+    for (int i = 0; i < 40; ++i) {
+        const QString path = root.filePath(QStringLiteral("%1.wav").arg(i, 2, 10, QLatin1Char('0')));
+        writeWav(path, 44100, 16, 2, 32);
+        paths.append(path);
+        // Known and scanned, but with a stale size: every file is re-read.
+        fingerprints.insert(path, {QFileInfo(path).lastModified().toSecsSinceEpoch(), -1, true});
+    }
+    ScanPipeline::Options options;
+    options.walkerThreads = 1;
+    options.tagThreads = 2;
+    options.batchSize = 4;
+    options.lowPriority = false;
+    ThreadedRun run;
+    options.delivery = run.delivery;
+    run.start(fill ? new ScanPipeline(root.path(), paths, options)
+                   : new ScanPipeline(root.path(), 0, fingerprints, options));
+
+    QVERIFY2(run.waitUntilParked(std::chrono::seconds(10)), "the producer never waited for a release");
+    QCOMPARE(run.delivery->state().emitted, 1);
+    QCOMPARE(run.delivery->state().released, 0);
+    QCOMPARE(run.emittedRows.load(), 4);
+
+    QTRY_COMPARE_WITH_TIMEOUT(run.finished, 1, 20000);
+    QVERIFY(run.thread.wait(5000));
+    QVERIFY(!run.canceled);
+    run.received.sort();
+    QCOMPARE(run.received, paths);
+    QCOMPARE(run.delivery->state().emitted, 10);
+    QCOMPARE(run.delivery->state().released, 10);
+    QCOMPARE(run.missingSignals.load(), 0);
+}
+
+void ScanPipelineTest::cancelWakesProducerParkedOnDelivery_data()
+{
+    QTest::addColumn<bool>("closeAsFailure");
+    QTest::newRow("cancel") << false;
+    QTest::newRow("receiver failure") << true;
+}
+
+// Claim: cancel or a receiver failure wakes a producer parked on an
+// unreleased batch, and the run ends canceled without missing-file detection.
+// Rejects a producer that only wakes when the receiver drains its queue.
+void ScanPipelineTest::cancelWakesProducerParkedOnDelivery()
+{
+    QFETCH(bool, closeAsFailure);
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+    QHash<QString, TrackFingerprint> fingerprints;
+    for (int i = 0; i < 24; ++i) {
+        const QString path = root.filePath(QStringLiteral("%1.wav").arg(i));
+        writeWav(path, 44100, 16, 2, 32);
+        fingerprints.insert(path, {0, -1, true});
+    }
+    fingerprints.insert(root.filePath(QStringLiteral("absent.wav")), {0, 1, true});
+    ScanPipeline::Options options;
+    options.walkerThreads = 1;
+    options.tagThreads = 2;
+    options.batchSize = 4;
+    options.lowPriority = false;
+    ThreadedRun run;
+    options.delivery = run.delivery;
+    run.start(new ScanPipeline(root.path(), 0, fingerprints, options));
+    QVERIFY(run.waitUntilParked(std::chrono::seconds(10)));
+
+    QElapsedTimer woke;
+    woke.start();
+    if (closeAsFailure) {
+        run.delivery->close(true);
+    } else {
+        run.pipeline->cancel();
+    }
+    // The receiver still services nothing: the wake cannot come from it.
+    QVERIFY(run.thread.wait(5000));
+    QVERIFY2(woke.elapsed() < 1000, qPrintable(QStringLiteral("woke after %1 ms").arg(woke.elapsed())));
+    QCOMPARE(run.delivery->state().emitted, 1);
+    QCOMPARE(run.missingSignals.load(), 0);
+    QTRY_COMPARE(run.finished, 1);
+    QVERIFY(run.canceled);
 }
 
 void ScanPipelineTest::fastFirstPassDefersThenFills()

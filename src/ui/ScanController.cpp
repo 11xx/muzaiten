@@ -4,6 +4,7 @@
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsStore.h"
 #include "player/PlayerCore.h"
+#include "scanner/ScanDelivery.h"
 #include "scanner/ScanPipeline.h"
 #include "ui/PlaylistView.h"
 #include "ui/SearchView.h"
@@ -11,9 +12,9 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QLoggingCategory>
-#include <QMessageBox>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QScopeGuard>
 #include <QStatusBar>
 #include <QThread>
 #include <QTimer>
@@ -67,6 +68,8 @@ void ScanController::startScan(const QString &rootPath, int scanRootId)
 
     qCInfo(uiLog) << "starting scan" << rootPath;
     m_enumerationIncomplete = false;
+    m_scanError.clear();
+    m_fillError.clear();
     m_window.m_activeScanRootId = scanRootId;
     m_window.m_activeScanRootPath = cleanRoot;
     m_window.statusBar()->showMessage(QStringLiteral("Scanning %1").arg(m_window.m_activeScanRootPath));
@@ -84,6 +87,8 @@ void ScanController::startScan(const QString &rootPath, int scanRootId)
     options.forceFullRescan = m_window.m_forceFullRescan;
     options.profile = static_cast<ScanPipeline::Profile>(scanProfileSetting());
     options.guessPlaceholders = guessedPlaceholdersEnabled();
+    options.delivery = std::make_shared<ScanDelivery>();
+    m_scanDelivery = options.delivery;
 
     m_window.m_scanThread = new QThread(this);
     m_window.m_scanPipeline = new ScanPipeline(m_window.m_activeScanRootPath, scanRootId,
@@ -92,7 +97,10 @@ void ScanController::startScan(const QString &rootPath, int scanRootId)
 
     connect(m_window.m_scanThread, &QThread::started, m_window.m_scanPipeline, &ScanPipeline::run);
     connect(m_window.m_scanPipeline, &ScanPipeline::enumeratedReady, this, &ScanController::ingestEnumeratedPlaceholders);
-    connect(m_window.m_scanPipeline, &ScanPipeline::batchReady, this, &ScanController::ingestScanBatch);
+    connect(m_window.m_scanPipeline, &ScanPipeline::batchReady, this,
+            [this, delivery = options.delivery](const QVector<Track> &tracks) {
+                receiveTagBatch(tracks, *delivery, m_scanError);
+            });
     connect(m_window.m_scanPipeline, &ScanPipeline::progress, this,
             [this](qint64 enumerated, qint64 toProcess, qint64 processed, const QString &phase) {
                 // The foreground pass only enumerates and re-reads *changed* files;
@@ -106,7 +114,13 @@ void ScanController::startScan(const QString &rootPath, int scanRootId)
                     m_window.statusBar()->showMessage(QStringLiteral("Scanning: %1 files found").arg(enumerated));
                 }
             });
-    connect(m_window.m_scanPipeline, &ScanPipeline::missingReady, this, &ScanController::markScannedTracksMissing);
+    connect(m_window.m_scanPipeline, &ScanPipeline::missingReady, this,
+            [this, delivery = options.delivery](const QStringList &paths) {
+                // A scan that failed or was canceled after detection never marks.
+                if (!delivery->state().closed) {
+                    markScannedTracksMissing(paths);
+                }
+            });
     connect(m_window.m_scanPipeline, &ScanPipeline::enumerationIncomplete, this, [this] { m_enumerationIncomplete = true; });
     connect(m_window.m_scanPipeline, &ScanPipeline::finished, this, &ScanController::finishScan);
     connect(m_window.m_scanPipeline, &ScanPipeline::finished, m_window.m_scanThread, &QThread::quit);
@@ -115,7 +129,11 @@ void ScanController::startScan(const QString &rootPath, int scanRootId)
     connect(m_window.m_scanThread, &QThread::finished, this, [this]() {
         m_window.m_scanThread = nullptr;
         m_window.m_scanPipeline = nullptr;
-        if (!m_window.m_pendingScanRoots.isEmpty()) {
+        if (!m_scanError.isEmpty()) {
+            // The library could not take this scan's writes; a fill would hit
+            // the same error, so the run ends here.
+            endIngestSessionIfIdle();
+        } else if (!m_window.m_pendingScanRoots.isEmpty()) {
             startNextQueuedSourceScan();
         } else {
             m_window.m_forceFullRescan = false;
@@ -198,33 +216,49 @@ void ScanController::cancelScan()
     m_window.statusBar()->showMessage(QStringLiteral("Canceling scan..."), 5000);
 }
 
-void ScanController::ingestScanBatch(const QVector<Track> &tracks)
+QString ScanController::ingestScanBatch(const QVector<Track> &tracks)
 {
     if (tracks.isEmpty()) {
-        return;
+        return {};
     }
 
     if (!m_window.m_database->beginTransaction()) {
-        QMessageBox::warning(&m_window, QStringLiteral("Scanner"), m_window.m_database->lastError());
-        return;
+        return m_window.m_database->lastError();
     }
     for (const Track &track : tracks) {
         if (!m_window.m_database->upsertTrack(track)) {
             const QString error = m_window.m_database->lastError();
             m_window.m_database->rollbackTransaction();
-            QMessageBox::warning(&m_window, QStringLiteral("Scanner"), error);
-            return;
+            return error;
         }
     }
     if (!m_window.m_database->commitTransaction()) {
         const QString error = m_window.m_database->lastError();
         m_window.m_database->rollbackTransaction();
-        QMessageBox::warning(&m_window, QStringLiteral("Scanner"), error);
-        return;
+        return error;
     }
 
     m_window.patchQueueTracksFromMetadata(tracks);
     scheduleIncrementalRefresh();
+    return {};
+}
+
+void ScanController::receiveTagBatch(const QVector<Track> &tracks, ScanDelivery &delivery, QString &error)
+{
+    // Released on every path: committed, skipped after cancel, or failed.
+    const auto release = qScopeGuard([&delivery] { delivery.release(); });
+    if (delivery.state().closed) {
+        return;
+    }
+    const QString failure = ingestScanBatch(tracks);
+    if (failure.isEmpty()) {
+        return;
+    }
+    // One failure stops the producer; later batches already queued are skipped.
+    error = failure;
+    delivery.close(true);
+    m_window.m_pendingScanRoots.clear();
+    m_window.m_forceFullRescan = false;
 }
 
 void ScanController::ingestEnumeratedPlaceholders(const QVector<Track> &tracks)
@@ -232,8 +266,16 @@ void ScanController::ingestEnumeratedPlaceholders(const QVector<Track> &tracks)
     if (tracks.isEmpty()) {
         return;
     }
+    if (m_scanDelivery && m_scanDelivery->state().closed) {
+        return;
+    }
     if (!m_window.m_database->insertEnumeratedPlaceholders(tracks)) {
-        QMessageBox::warning(&m_window, QStringLiteral("Scanner"), m_window.m_database->lastError());
+        m_scanError = m_window.m_database->lastError();
+        if (m_scanDelivery) {
+            m_scanDelivery->close(true);
+        }
+        m_window.m_pendingScanRoots.clear();
+        m_window.m_forceFullRescan = false;
         return;
     }
     // Placeholders only surface in the directory/file view; coalesce the refresh
@@ -340,6 +382,12 @@ void ScanController::pumpMetadataFill()
     if (m_window.m_scanThread != nullptr || m_window.m_fillThread != nullptr || m_window.m_librarySource != LibrarySource::Local) {
         return;
     }
+    // A fill that could not write waits for the next scan instead of retrying
+    // the same paths against the same error.
+    if (!m_fillError.isEmpty()) {
+        endIngestSessionIfIdle();
+        return;
+    }
     const QStringList chunk = nextFillChunk();
     if (chunk.isEmpty()) {
         endIngestSessionIfIdle();
@@ -359,13 +407,17 @@ void ScanController::startMetadataFill(const QStringList &paths)
     options.lowPriority = true;
     options.batchSize = 64;  // small batches keep the UI fill smooth
     options.profile = static_cast<ScanPipeline::Profile>(scanProfileSetting());
+    options.delivery = std::make_shared<ScanDelivery>();
 
     const QString hint = QFileInfo(paths.first()).absolutePath();
     m_window.m_fillThread = new QThread(this);
     m_window.m_fillPipeline = new ScanPipeline(hint, paths, options);
     m_window.m_fillPipeline->moveToThread(m_window.m_fillThread);
     connect(m_window.m_fillThread, &QThread::started, m_window.m_fillPipeline, &ScanPipeline::run);
-    connect(m_window.m_fillPipeline, &ScanPipeline::batchReady, this, &ScanController::ingestScanBatch);
+    connect(m_window.m_fillPipeline, &ScanPipeline::batchReady, this,
+            [this, delivery = options.delivery](const QVector<Track> &tracks) {
+                receiveTagBatch(tracks, *delivery, m_fillError);
+            });
     connect(m_window.m_fillPipeline, &ScanPipeline::progress, this,
             [this](qint64, qint64 toProcess, qint64 processed, const QString &phase) {
                 Q_UNUSED(processed);
@@ -395,6 +447,13 @@ void ScanController::finishMetadataFill(qint64 enumerated, qint64 indexed, qint6
     Q_UNUSED(indexed);
     Q_UNUSED(skipped);
     Q_UNUSED(canceled);
+    if (!m_fillError.isEmpty()) {
+        const QString message = QStringLiteral("Metadata fill stopped: %1").arg(m_fillError);
+        qCWarning(uiLog).noquote() << message;
+        flushIncrementalRefresh();
+        m_window.statusBar()->showMessage(message, 10000);
+        return;
+    }
     // ingestScanBatch already refreshed the views incrementally during the chunk;
     // when the whole backlog is drained, do a final browse + search-index refresh.
     if (m_window.m_database->enumeratedOnlyPaths({}, 1).isEmpty()) {
@@ -433,9 +492,11 @@ void ScanController::finishScan(qint64 enumerated, qint64 indexed, qint64 skippe
     const bool sourceScan = m_window.m_activeScanRootId > 0;
     const QString finishedRootPath = m_window.m_activeScanRootPath;
     const QString incompleteMessage = QStringLiteral("Some directories could not be read; missing-file detection was skipped");
+    const QString failedMessage = m_scanError.isEmpty() ? QString() : QStringLiteral("Scan failed: %1").arg(m_scanError);
     if (sourceScan) {
         m_window.m_database->setScanRootLastScanned(m_window.m_activeScanRootId,
-            canceled ? QStringLiteral("Canceled") : m_enumerationIncomplete ? incompleteMessage : QString());
+            !failedMessage.isEmpty() ? failedMessage
+            : canceled ? QStringLiteral("Canceled") : m_enumerationIncomplete ? incompleteMessage : QString());
     }
     m_window.m_activeScanRootId = 0;
     m_window.m_activeScanRootPath.clear();
@@ -443,7 +504,9 @@ void ScanController::finishScan(qint64 enumerated, qint64 indexed, qint64 skippe
     m_window.m_stopScanButton->setVisible(false);
     m_window.m_stopScanButton->setEnabled(false);
     QString summary;
-    if (canceled) {
+    if (!failedMessage.isEmpty()) {
+        summary = failedMessage;
+    } else if (canceled) {
         summary = QStringLiteral("Scan canceled: %1 enumerated, %2 unchanged").arg(enumerated).arg(skipped);
     } else if (pendingFill > 0) {
         summary = QStringLiteral("Scan complete: %1 files (%2 changed, %3 unchanged), reading metadata for %4 in the background")
@@ -458,7 +521,9 @@ void ScanController::finishScan(qint64 enumerated, qint64 indexed, qint64 skippe
     if (!canceled && m_window.m_searchView != nullptr) {
         m_window.m_searchView->invalidateIndex(m_window.databasePath());
     }
-    if (m_enumerationIncomplete) {
+    if (!failedMessage.isEmpty()) {
+        qCWarning(uiLog).noquote() << failedMessage;
+    } else if (m_enumerationIncomplete) {
         m_window.statusBar()->showMessage(incompleteMessage, 10000);
     } else if (!canceled && !m_window.m_pendingScanRoots.isEmpty()) {
         m_window.statusBar()->showMessage(QStringLiteral("Source scan complete: %1").arg(finishedRootPath), 3000);

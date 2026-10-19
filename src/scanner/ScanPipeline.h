@@ -10,8 +10,11 @@
 #include <QVector>
 
 #include <atomic>
+#include <memory>
 #include <string>
 #include <vector>
+
+class ScanDelivery;
 
 // Coordinates a fast, multi-threaded, cancellable library scan:
 //   enumerate (DirectoryWalker) -> diff against DB fingerprints (skip unchanged)
@@ -35,6 +38,10 @@ public:
         bool forceFullRescan = false;  // ignore fingerprint skip, re-read everything
         bool guessPlaceholders = false;  // fill placeholder artist/album/title from the path
         Profile profile = Profile::Balanced;
+        // When set, every batchReady waits for the receiver's release of the
+        // previous one, and missingReady/finished wait for the last release.
+        // A closed gate ends the run as canceled. Null emits unacknowledged.
+        std::shared_ptr<ScanDelivery> delivery;
     };
 
     // fingerprints is path -> {mtime,size,metadataScanned} of known tracks under
@@ -71,6 +78,8 @@ private:
     void runScan();
     void runFill();
     qint64 processPaths(const std::vector<std::string> &paths, qint64 enumerated, const QString &phase);
+    bool acquireDelivery();
+    bool drainDelivery();
 
     Mode m_mode = Mode::Scan;
     QString m_rootPath;

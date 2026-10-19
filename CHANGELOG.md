@@ -120,6 +120,15 @@
   and the ceiling to 2 GiB of PCM (about 6.8 hours): at eight jobs a folder
   with a three-hour and two hour-long tracks peaks at 1.4 GB instead of
   3.4 GB, and ordinary tracks analyze as fast as before.
+### Scanning
+
+- Scans and the background metadata fill wait for each tag batch to be saved
+  before passing on the next, so a stalled window holds at most two batches
+  instead of every result of the scan.
+- A placeholder or tag batch the library database rejects stops the scan or
+  fill with one status-bar error instead of a warning dialog per batch. The
+  scan is not reported complete, skips missing-file detection and records the
+  error on its source directory; a stopped fill waits for the next scan.
 
 ## [2026.10.11]
 

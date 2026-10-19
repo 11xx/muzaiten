@@ -1,13 +1,17 @@
 #pragma once
 
 #include <QObject>
+#include <QString>
 #include <QStringList>
 #include <QVector>
+
+#include <memory>
 
 #include "core/ScanRoot.h"
 #include "core/Track.h"
 
 class MainWindow;
+class ScanDelivery;
 
 class ScanController final : public QObject {
 public:
@@ -19,7 +23,8 @@ public:
     void scanSourceRoots(const QVector<ScanRoot> &roots);
     void startNextQueuedSourceScan();
     void cancelScan();
-    void ingestScanBatch(const QVector<Track> &tracks);
+    // Commits one tag batch; returns the database error, empty on success.
+    QString ingestScanBatch(const QVector<Track> &tracks);
     void ingestEnumeratedPlaceholders(const QVector<Track> &tracks);
     void scheduleIncrementalRefresh();
     void flushIncrementalRefresh();
@@ -37,6 +42,12 @@ public:
     void markScannedTracksMissing(const QStringList &paths);
 private:
     void abortScanBeforeStart(const QString &rootPath, int scanRootId, const QString &error);
+    void receiveTagBatch(const QVector<Track> &tracks, ScanDelivery &delivery, QString &error);
     MainWindow &m_window;
     bool m_enumerationIncomplete = false;
+    // First database error of the running scan or fill; it stops that producer
+    // and is reported once when the run finishes.
+    QString m_scanError;
+    QString m_fillError;
+    std::shared_ptr<ScanDelivery> m_scanDelivery;
 };

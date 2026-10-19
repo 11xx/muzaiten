@@ -34,6 +34,9 @@ Missing files are marked missing rather than deleted from the database until you
 explicitly choose `Library > Remove missing tracks`. An incomplete directory
 enumeration skips missing-file detection so an unreadable subtree is not treated
 as deleted.
+A batch the database rejects rolls back and stops its scan or background fill.
+Batches committed before it remain; later batches are not written, missing-file
+detection is skipped, and the scan is not reported complete.
 A scan first reads all of the library's records for tracks under its directory.
 A database error, including one after some records have been read, stops the
 scan before enumerating files, adding placeholders, reading tags or marking
