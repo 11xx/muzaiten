@@ -42,8 +42,9 @@ background; **Match against library** reuses the parsed entries while the text
 is unchanged. After an edit, Match parses the current editor text with
 automatic format detection. Starting
 another load, fetch or Match, editing the text, or closing the dialog discards
-outdated work. Edits clear the preview until you match again. Nothing is added
-until you press **Add**.
+outdated work. Edits clear the preview until you match again. Matching reads
+the library through a read-only connection, and nothing is added until you
+press **Add**.
 
 Each dialog import accepts files up to 4 MiB, text up to 4,194,304 UTF-16 code units,
 25,000 text lines (including comments and blank lines), and 10,000 entries.

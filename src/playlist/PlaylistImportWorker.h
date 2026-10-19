@@ -31,7 +31,8 @@ public:
 
 public slots:
     // Builds the index on first use (kept for the worker's lifetime), then
-    // matches every entry. Signals carry the request generation for stale-result rejection.
+    // matches every entry. The library is opened read-only. Signals carry the
+    // request generation for stale-result rejection.
     void matchEntries(quint64 generation, QVector<PlaylistImport::ImportEntry> entries,
                       bool exactOnly, const PlaylistImportCancellation &cancelled);
 

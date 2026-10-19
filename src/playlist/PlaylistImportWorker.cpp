@@ -26,7 +26,7 @@ bool PlaylistImportWorker::ensureIndex(quint64 generation)
         const QString connName = QStringLiteral("playlist-import-%1")
                                      .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
         m_db = new Database(connName);
-        if (!m_db->open(m_dbPath)) {
+        if (!m_db->openReadOnly(m_dbPath)) {
             const QString err = m_db->lastError();
             delete m_db;
             m_db = nullptr;

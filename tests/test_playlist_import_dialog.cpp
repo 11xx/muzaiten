@@ -15,6 +15,7 @@
 #include <QThread>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QPointer>
 #include <QSemaphore>
 #include <QSignalSpy>
@@ -246,6 +247,21 @@ private slots:
         QVERIFY(thread != nullptr); // destruction does not wait for the blocked worker
         gate->release.release();
         QTRY_VERIFY(thread == nullptr);
+    }
+
+    // Matching reads the library without creating or migrating it: a missing
+    // library database is reported instead of being created empty.
+    void matchingNeverCreatesTheLibrary()
+    {
+        const QString missingDir = m_root->filePath(QStringLiteral("missing"));
+        const QString missing = missingDir + QStringLiteral("/library.sqlite");
+        PlaylistImportDialog dialog(missing, QStringLiteral("Test"));
+        dialog.m_input->setPlainText(QStringLiteral("Fixture Artist - First Song"));
+        dialog.runMatch();
+        QTRY_VERIFY(dialog.m_status->text().startsWith(QStringLiteral("Import error:")));
+        QVERIFY(!QFileInfo::exists(missing));
+        QVERIFY(!QFileInfo::exists(missingDir));
+        QVERIFY(!dialog.m_addButton->isEnabled());
     }
 
     void staleMatchingSignalsCannotRestorePreview()

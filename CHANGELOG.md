@@ -10,6 +10,8 @@
   format its extension selects, the same entries a command-line import of that
   file produces, and Match imports exactly those entries until the text is
   edited.
+- Import-dialog matching opens the library read-only. A missing library
+  database is reported as an import error instead of being created empty.
 - Dialog imports accept up to 4 MiB per file, 25,000 text lines and 10,000
   entries, with a clear split-file message for larger input. Edited text has a
   4,194,304-code-unit limit (UTF-16); a failed load preserves the current editor text.
