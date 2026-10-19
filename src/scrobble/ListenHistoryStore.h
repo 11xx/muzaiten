@@ -159,7 +159,12 @@ public:
     static const QString LastFm;
     static const QString ListenBrainz;
 
-    explicit ListenHistoryStore(const QString &path);
+    // ReadOnly opens an existing history whose schema is current for queries
+    // only: nothing is created, migrated or written, and the writer's lock is
+    // never taken, so another thread can read alongside the writer. isOpen() is
+    // false for a missing or outdated file.
+    enum class Access { ReadWrite, ReadOnly };
+    explicit ListenHistoryStore(const QString &path, Access access = Access::ReadWrite);
     ~ListenHistoryStore();
 
     ListenHistoryStore(const ListenHistoryStore &) = delete;

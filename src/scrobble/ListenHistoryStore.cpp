@@ -166,9 +166,32 @@ int deleteByPaths(QSqlDatabase database, const QString &table, const QString &co
 const QString ListenHistoryStore::LastFm = QStringLiteral("lastfm");
 const QString ListenHistoryStore::ListenBrainz = QStringLiteral("listenbrainz");
 
-ListenHistoryStore::ListenHistoryStore(const QString &path)
+ListenHistoryStore::ListenHistoryStore(const QString &path, Access access)
     : m_connectionName(QStringLiteral("muzaiten-history-%1").arg(reinterpret_cast<quintptr>(this)))
 {
+    if (access == Access::ReadOnly) {
+        if (!QFileInfo(path).isFile()) {
+            m_lastError = QStringLiteral("Listening history not found");
+            return;
+        }
+        m_db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_connectionName);
+        m_db.setDatabaseName(path);
+        m_db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=5000"));
+        if (!m_db.open()) {
+            m_lastError = m_db.lastError().text();
+            return;
+        }
+        QSqlQuery query(m_db);
+        query.exec(QStringLiteral("PRAGMA query_only=ON"));
+        if (!query.exec(QStringLiteral("SELECT value FROM meta WHERE key = 'schemaVersion'")) || !query.next()
+            || query.value(0).toInt() != currentSchemaVersion) {
+            m_lastError = QStringLiteral("Listening history schema is not current");
+            return;
+        }
+        m_ready = true;
+        return;
+    }
+
     QDir().mkpath(QFileInfo(path).absolutePath());
 
     m_db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_connectionName);
