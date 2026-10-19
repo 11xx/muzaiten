@@ -468,7 +468,7 @@ std::optional<double> estimateBpm(const std::vector<double> &envelope, double fr
     return bestBpm;
 }
 
-Loudness gatedLoudness(const std::vector<float> &samples, double sampleRate)
+Loudness gatedLoudness(std::span<const float> samples, double sampleRate)
 {
     const auto blockLen = static_cast<std::size_t>(kBlockSecs * sampleRate);
     const auto step = static_cast<std::size_t>((1.0 - kBlockOverlap) * kBlockSecs * sampleRate);
@@ -629,7 +629,7 @@ SpectralStats spectralStats(const PowerSpectrogram &spectrogram, double sampleRa
     };
 }
 
-double zeroCrossingRate(const std::vector<float> &samples)
+double zeroCrossingRate(std::span<const float> samples)
 {
     if (samples.size() < 2) {
         return 0.0;
@@ -643,7 +643,7 @@ double zeroCrossingRate(const std::vector<float> &samples)
     return static_cast<double>(crossings) / static_cast<double>(samples.size() - 1);
 }
 
-std::optional<ScalarFeatures> analyze(const std::vector<float> &samples, unsigned sampleRate)
+std::optional<ScalarFeatures> analyze(std::span<const float> samples, unsigned sampleRate)
 {
     const double rate = sampleRate;
     if (static_cast<double>(samples.size()) < kMinDurationSecs * rate) {

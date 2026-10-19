@@ -6,6 +6,7 @@
 #include "indexer/DecodeGate.h"
 #include "indexer/Dsp.h"
 #include "indexer/FeaturesPack.h"
+#include "indexer/PcmBuffer.h"
 #include "indexer/StagingBuffer.h"
 #include "Version.h"
 
@@ -13,6 +14,7 @@
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDateTime>
+#include <QDeadlineTimer>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -51,6 +53,7 @@
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -157,12 +160,20 @@ struct Candidate {
     // may have split or merged. -1 means a genuinely new/previously
     // ungrouped path.
     qint64 previousGroupId = -1;
+    // The library's tag duration, 0 when unknown. Only sizes the decode
+    // buffer up front; identity and features come from the decode itself.
+    qint64 durationMs = 0;
 };
 
 struct DecodedAudio {
-    QByteArray pcm;
-    std::vector<float> samples;
+    PcmBuffer pcm;
+    // Hex SHA-256 of ffmpeg's raw f32le output; empty when not requested.
+    QString decodeHash;
     qint64 durationMs = 0;
+    // Time spent hashing, a part of the decode's wall time.
+    qint64 hashMs = 0;
+
+    std::span<const float> samples() const { return pcm.samples(); }
 };
 
 struct StageTimings {
@@ -797,14 +808,21 @@ std::vector<Candidate> loadCandidates(const QString &libraryPath, int limit)
         fail(QStringLiteral("opening library %1: %2").arg(libraryPath, database.lastError().text()));
     }
 
+    // The tag duration only sizes each decode buffer ahead of time, so a
+    // library without the column still analyzes, one growth step at a time.
+    QSqlQuery columns(database);
+    const bool hasDuration =
+        columns.exec(QStringLiteral("SELECT 1 FROM pragma_table_info('tracks') WHERE name = 'duration_ms'"))
+        && columns.next();
     QString sql = QStringLiteral(
-        "SELECT path, file_mtime, file_size FROM tracks "
+        "SELECT path, file_mtime, file_size, %1 FROM tracks "
         "WHERE COALESCE(missing, 0) = 0 AND path IS NOT NULL AND path <> '' "
         // A file the scanner could not read as audio is not worth a decode
         // attempt. Not a duration test: TagLib reports no length for a valid
         // FLAC stream in an Ogg container.
         "AND COALESCE(scan_error, '') = '' "
-        "ORDER BY path");
+        "ORDER BY path")
+                      .arg(hasDuration ? QStringLiteral("duration_ms") : QStringLiteral("NULL"));
     if (limit > 0) {
         sql += QStringLiteral(" LIMIT %1").arg(limit);
     }
@@ -815,11 +833,13 @@ std::vector<Candidate> loadCandidates(const QString &libraryPath, int limit)
     }
     std::vector<Candidate> candidates;
     while (query.next()) {
-        candidates.push_back({
+        Candidate candidate{
             query.value(0).toString(),
             query.value(1).toLongLong(),
             query.value(2).toLongLong(),
-        });
+        };
+        candidate.durationMs = std::max<qint64>(0, query.value(3).toLongLong());
+        candidates.push_back(std::move(candidate));
     }
     return candidates;
 }
@@ -874,18 +894,26 @@ QString compactProcessError(QProcess &process)
     return value;
 }
 
-// keepRawPcm retains the raw f32le byte stream alongside the float samples;
-// only the identity path needs it (decode_hash is defined over those bytes).
-// Callers that just analyze should drop it — for an hour-long track the byte
-// copy alone is ~320 MB per worker.
+// Bytes of canonical f32 PCM for `durationMs` of audio.
+qint64 pcmBytesForDuration(qint64 durationMs)
+{
+    return durationMs * static_cast<qint64>(Dsp::kSampleRateHz) / 1000 * static_cast<qint64>(sizeof(float));
+}
+
+// Decodes `path` to the canonical stream and drains ffmpeg's stdout as it
+// arrives, straight into one sample buffer. With hashPcm the same bytes feed
+// the decode_hash on the way in, so no second full-length copy of the stream
+// ever exists. expectedBytes, when known, sizes the buffer up front.
 //
 // staged, when given, holds the file's compressed bytes and ffmpeg reads them
 // from its stdin instead of opening the path. Formats that need a seekable
 // input (an mp4 whose moov atom trails the samples) fail on the pipe; the
 // caller decides whether to retry from the path.
-DecodedAudio decodeCanonical(const QString &path, bool keepRawPcm = true, const QByteArray *staged = nullptr)
+DecodedAudio decodeCanonical(const QString &path, bool hashPcm, qint64 expectedBytes = 0,
+                             const QByteArray *staged = nullptr)
 {
     QProcess process;
+    process.setReadChannel(QProcess::StandardOutput);
     process.start(QStringLiteral("ffmpeg"), {
         QStringLiteral("-hide_banner"),
         QStringLiteral("-loglevel"),
@@ -905,50 +933,65 @@ DecodedAudio decodeCanonical(const QString &path, bool keepRawPcm = true, const 
         fail(QStringLiteral("spawning ffmpeg for %1").arg(path));
     }
     if (staged != nullptr) {
-        // waitForFinished drains stdout while it flushes this write, so a
+        // The wait loop below services stdin while it drains stdout, so a
         // file larger than the pipe never deadlocks against ffmpeg's output.
         process.write(*staged);
         process.closeWriteChannel();
     }
-    if (!process.waitForFinished(kProcessTimeoutMs)) {
-        process.kill();
-        process.waitForFinished(1000);
-        fail(QStringLiteral("ffmpeg timed out for %1").arg(path));
+
+    DecodedAudio decoded;
+    if (expectedBytes > 0) {
+        decoded.pcm.reserve(static_cast<std::size_t>(expectedBytes));
     }
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    const auto drain = [&]() {
+        for (qint64 available = process.bytesAvailable(); available > 0; available = process.bytesAvailable()) {
+            char *tail = decoded.pcm.appendSpace(static_cast<std::size_t>(available));
+            const qint64 read = process.read(tail, available);
+            if (read <= 0) {
+                return;
+            }
+            if (hashPcm) {
+                const auto hashStarted = std::chrono::steady_clock::now();
+                hash.addData(QByteArrayView(tail, read));
+                decoded.hashMs += elapsedMs(hashStarted);
+            }
+            decoded.pcm.commit(static_cast<std::size_t>(read));
+        }
+    };
+    const QDeadlineTimer deadline(kProcessTimeoutMs);
+    while (process.state() != QProcess::NotRunning) {
+        drain();
+        if (deadline.hasExpired()) {
+            process.kill();
+            process.waitForFinished(1000);
+            fail(QStringLiteral("ffmpeg timed out for %1").arg(path));
+        }
+        process.waitForReadyRead(static_cast<int>(std::min<qint64>(deadline.remainingTime(), 1000)));
+    }
+    drain();
     if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
         const QString detail = compactProcessError(process);
         fail(QStringLiteral("ffmpeg failed for %1%2").arg(path, detail.isEmpty() ? QString() : QStringLiteral(": ") + detail));
     }
 
-    QByteArray pcm = process.readAllStandardOutput();
-    if (pcm.isEmpty() || pcm.size() % static_cast<qsizetype>(sizeof(float)) != 0) {
+    const std::size_t byteCount = decoded.pcm.sizeBytes();
+    if (byteCount == 0 || byteCount % sizeof(float) != 0) {
         fail(QStringLiteral("ffmpeg produced invalid f32le PCM for %1").arg(path));
     }
-
-    const qsizetype sampleCount = pcm.size() / static_cast<qsizetype>(sizeof(float));
-    std::vector<float> samples;
-    samples.resize(static_cast<std::size_t>(sampleCount));
-    if constexpr (std::endian::native == std::endian::little) {
-        std::memcpy(samples.data(), pcm.constData(), static_cast<std::size_t>(pcm.size()));
-    } else {
-        const auto *data = reinterpret_cast<const uchar *>(pcm.constData());
-        for (qsizetype index = 0; index < sampleCount; ++index) {
-            const quint32 raw = qFromLittleEndian<quint32>(
-                data + index * static_cast<qsizetype>(sizeof(quint32)));
-            float sample = 0.0F;
-            static_assert(sizeof(sample) == sizeof(raw));
-            std::memcpy(&sample, &raw, sizeof(sample));
-            samples[static_cast<std::size_t>(index)] = sample;
+    if (hashPcm) {
+        decoded.decodeHash = QString::fromLatin1(hash.result().toHex());
+    }
+    const std::size_t sampleCount = byteCount / sizeof(float);
+    if constexpr (std::endian::native != std::endian::little) {
+        // The hash covers the little-endian stream as ffmpeg wrote it; the
+        // samples are converted in place only afterwards.
+        char *data = decoded.pcm.bytes();
+        for (std::size_t index = 0; index < sampleCount; ++index) {
+            char *sample = data + index * sizeof(float);
+            qToUnaligned(qFromLittleEndian<quint32>(sample), sample);
         }
     }
-
-    DecodedAudio decoded;
-    if (keepRawPcm) {
-        decoded.pcm = std::move(pcm);
-    } else {
-        pcm = QByteArray();
-    }
-    decoded.samples = std::move(samples);
     decoded.durationMs = static_cast<qint64>(
         std::llround(static_cast<double>(sampleCount) * 1000.0 / static_cast<double>(Dsp::kSampleRateHz)));
     return decoded;
@@ -966,7 +1009,7 @@ QByteArray encodeRawFingerprint(const uint32_t *fingerprint, int size)
     return blob;
 }
 
-QByteArray chromaprintFingerprint(const std::vector<float> &samples, int sampleRate)
+QByteArray chromaprintFingerprint(std::span<const float> samples, int sampleRate)
 {
     const std::size_t cappedSamples = std::min<std::size_t>(
         samples.size(), static_cast<std::size_t>(sampleRate) * 120U);
@@ -1143,41 +1186,36 @@ FileAnalysis analyzeCandidate(const Candidate &candidate, Staging *staging, Stag
     analysis.candidate = candidate;
     try {
         const auto decodeStarted = std::chrono::steady_clock::now();
+        const qint64 expectedBytes = pcmBytesForDuration(candidate.durationMs);
         DecodedAudio decoded;
         if (staged != nullptr && !staged->bytes.isEmpty()) {
             try {
-                decoded = decodeCanonical(candidate.path, true, &staged->bytes);
+                decoded = decodeCanonical(candidate.path, true, expectedBytes, &staged->bytes);
                 analysis.decodeInput = QStringLiteral("pipe");
             } catch (const std::exception &) {
                 staging->consume(*staged);
                 // The extension is recorded only when the path decode
                 // succeeds: a corrupt file must not disable staging for
                 // every other file of its format.
-                decoded = decodeCanonical(candidate.path);
+                decoded = decodeCanonical(candidate.path, true, expectedBytes);
                 analysis.decodeInput = QStringLiteral("fallback");
                 staging->fallbacks.add(fileExtension(candidate.path));
             }
             staging->consume(*staged);
         } else {
-            decoded = decodeCanonical(candidate.path);
+            decoded = decodeCanonical(candidate.path, true, expectedBytes);
         }
-        analysis.timings.decodeMs = elapsedMs(decodeStarted);
+        analysis.timings.hashMs = decoded.hashMs;
+        analysis.timings.decodeMs = elapsedMs(decodeStarted) - decoded.hashMs;
         analysis.durationMs = decoded.durationMs;
-
-        const auto hashStarted = std::chrono::steady_clock::now();
-        analysis.decodeHash = QString::fromLatin1(
-            QCryptographicHash::hash(decoded.pcm, QCryptographicHash::Sha256).toHex());
-        analysis.timings.hashMs = elapsedMs(hashStarted);
-        // The raw byte copy exists only for the hash above; release it so the
-        // worker holds one PCM copy, not two, through DSP and Chromaprint.
-        decoded.pcm = QByteArray();
+        analysis.decodeHash = decoded.decodeHash;
 
         const auto dspStarted = std::chrono::steady_clock::now();
-        analysis.scalars = Dsp::analyze(decoded.samples, Dsp::kSampleRateHz);
+        analysis.scalars = Dsp::analyze(decoded.samples(), Dsp::kSampleRateHz);
         analysis.timings.dspMs = elapsedMs(dspStarted);
         try {
             const auto fpStarted = std::chrono::steady_clock::now();
-            analysis.chromaprint = chromaprintFingerprint(decoded.samples, Dsp::kSampleRateHz);
+            analysis.chromaprint = chromaprintFingerprint(decoded.samples(), Dsp::kSampleRateHz);
             analysis.timings.fpMs = elapsedMs(fpStarted);
             analysis.status = QStringLiteral("ok");
         } catch (const std::exception &) {
@@ -1949,12 +1987,12 @@ std::optional<Dsp::ScalarFeatures> scalarsForRepresentative(const QString &path,
     if (it != extracted.constEnd()) {
         return it->known ? std::optional<Dsp::ScalarFeatures>(it->features) : std::nullopt;
     }
-    // Feature refresh never hashes, so skip the raw byte copy entirely.
+    // Feature refresh never hashes.
     const auto decodeStarted = std::chrono::steady_clock::now();
     const DecodedAudio decoded = decodeCanonical(path, false);
     timings.decodeMs = elapsedMs(decodeStarted);
     const auto dspStarted = std::chrono::steady_clock::now();
-    const auto scalars = Dsp::analyze(decoded.samples, Dsp::kSampleRateHz);
+    const auto scalars = Dsp::analyze(decoded.samples(), Dsp::kSampleRateHz);
     timings.dspMs = elapsedMs(dspStarted);
     return scalars;
 }

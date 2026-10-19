@@ -83,6 +83,13 @@
   could stop early with candidates left. A pick that does not play, because
   the queue or the session's settings changed first or the track was marked
   Never play on radio, leaves no trace.
+### Analysis
+
+- `muzaiten-features refresh` keeps one copy of each decoded track: it hashes
+  ffmpeg's output and stores the samples as they arrive, instead of buffering
+  the whole stream and copying it. One 60-minute track at one job peaks at
+  about 0.5 GB of analyzer memory instead of 1.2 GB; decode hashes and
+  features are byte-identical.
 
 ## [2026.10.11]
 

@@ -18,6 +18,7 @@
 #include "indexer/DspVersion.h"
 
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace Dsp {
@@ -52,7 +53,7 @@ struct ScalarFeatures {
 
 // Analyze the canonical decode of one track. Returns nullopt for input too
 // short to analyze (< 5 s).
-std::optional<ScalarFeatures> analyze(const std::vector<float> &samples, unsigned sampleRate);
+std::optional<ScalarFeatures> analyze(std::span<const float> samples, unsigned sampleRate);
 
 // The building blocks below are exposed for tests and oracle tooling.
 
@@ -114,7 +115,7 @@ struct Loudness {
 };
 
 // ITU-R BS.1770-4 integrated gated loudness for mono audio.
-Loudness gatedLoudness(const std::vector<float> &samples, double sampleRate);
+Loudness gatedLoudness(std::span<const float> samples, double sampleRate);
 
 struct SpectralStats {
     double centroidMeanHz = 0.0;
@@ -124,6 +125,6 @@ struct SpectralStats {
 
 SpectralStats spectralStats(const PowerSpectrogram &spectrogram, double sampleRate);
 
-double zeroCrossingRate(const std::vector<float> &samples);
+double zeroCrossingRate(std::span<const float> samples);
 
 } // namespace Dsp
