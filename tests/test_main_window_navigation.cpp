@@ -3564,8 +3564,13 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         core.stopRadio();
     }
 
-    void radioSpeculativeJitInvalidatesInFlightBatch()
+    void radioPreparedJitPickLeavesInFlightBatchValid()
     {
+        // Caller-visible claim: a just-in-time pick prepared while a batch is
+        // in flight is only a proposal. It marks no radio pick and leaves the
+        // session as the batch saw it, so the batch's pick is queued. Rejects
+        // a prepared pick that consumes constraint state and so discards the
+        // batch scored before it.
         QTemporaryDir libraryRoot;
         QVERIFY(libraryRoot.isValid());
         AppCore core;
@@ -3613,16 +3618,15 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         core.appendRadioBatch(1);
         QVERIFY(core.m_radioTopUpInProgress);
         core.player()->setRepeatMode(RepeatMode::All);
-        const QSet<QString> preparedPaths = core.m_radioPickPaths;
-        QCOMPARE(preparedPaths.size(), 1);
+        QVERIFY(core.m_radioPickPaths.isEmpty());
 
         QTRY_VERIFY_WITH_TIMEOUT(!core.m_radioTopUpInProgress, 10000);
-        for (const Track &track : core.player()->queue()) {
-            QVERIFY(!preparedPaths.contains(track.path));
-        }
+        QCOMPARE(core.player()->queue().size(), 2);
+        const QString batchPick = core.player()->queue().last().path;
+        QCOMPARE(core.m_radioPickPaths, QSet<QString>{batchPick});
         const QJsonArray usedPaths = core.m_radioSession->constraintState()
                                          .value(QStringLiteral("usedPaths")).toArray();
-        QVERIFY(usedPaths.contains(QJsonValue(*preparedPaths.cbegin())));
+        QCOMPARE(usedPaths, QJsonArray{batchPick});
         core.stopRadio();
     }
 

@@ -854,5 +854,12 @@ target_compile_features(test_taste_radio_appcore PRIVATE cxx_std_26)
 add_test(NAME test_taste_radio_appcore COMMAND test_taste_radio_appcore)
 set_tests_properties(test_taste_radio_appcore PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 45)
 
+add_executable(test_radio_jit test_radio_jit.cpp)
+target_include_directories(test_radio_jit PRIVATE ../src)
+target_link_libraries(test_radio_jit PRIVATE muzaiten_app muzaiten_ui_app Qt6::Test)
+target_compile_features(test_radio_jit PRIVATE cxx_std_26)
+add_test(NAME test_radio_jit COMMAND test_radio_jit)
+set_tests_properties(test_radio_jit PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 45)
+
 add_test(NAME test_fold_han_notice
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_fold_han_notice.py)

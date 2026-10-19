@@ -2128,47 +2128,71 @@ void AppCore::installRadioProvider(bool markPicksAsRadio)
     if (m_player == nullptr) {
         return;
     }
-    m_player->setRadioProvider([this, markPicksAsRadio](int count, const QSet<QString> &excludePaths) -> QVector<Track> {
-        if (!m_radioSession) {
-            return {};
-        }
-        const QSet<QString> neverRadioPaths = m_database != nullptr
-            ? m_database->flaggedPaths(Database::TrackFlag::NeverRadio)
-            : QSet<QString>{};
-        QSet<QString> blockedPaths = neverRadioPaths;
-        blockedPaths.unite(excludePaths);
-        // A batch that resolves nothing can still have advanced the owned RNG,
-        // consumed an anchor, or retained pending paths. Comparing the session's
-        // mutation generation catches that; comparing whether picks came back
-        // does not, and an asynchronous batch already in flight would then be
-        // scored against constraint state that has since moved.
-        const quint64 generationBefore = m_radioSession->mutationGeneration();
-        const QVector<Track> picks = m_radioSession->nextTracks(count, excludePaths, [this, blockedPaths](const QString &path) {
-            return resolveRadioPick(path, blockedPaths);
-        });
-        const bool mutated = !picks.isEmpty() || m_radioSession->mutationGeneration() != generationBefore;
-        if (mutated) {
-            ++m_radioSessionRevision;
-        }
-        recordRadioPicks(picks);
-        if (markPicksAsRadio) {
-            for (const Track &track : picks) {
-                if (!track.path.isEmpty()) {
-                    m_radioPickPaths.insert(track.path);
-                }
-            }
-        }
-        if (mutated) {
-            // After the picks are marked, since the saved document carries the
-            // pick set: saving earlier would persist a set one batch behind and
-            // a restart would not recognize the newest picks as radio's. A
-            // speculative mutation would otherwise reach disk only when some
-            // later trigger happened to save, so a restart could resume from
-            // constraint state the session had already left behind.
-            saveRadioSessionState();
-        }
-        return picks;
+    m_radioProposal.reset();
+    m_player->setRadioProvider(
+        [this, markPicksAsRadio](int count, const QSet<QString> &excludePaths) {
+            return proposeRadioPicks(count, excludePaths, markPicksAsRadio);
+        },
+        [this](const Track &pick) { return commitRadioPicks(pick); });
+}
+
+QVector<Track> AppCore::proposeRadioPicks(int count, const QSet<QString> &excludePaths, bool markPicksAsRadio)
+{
+    m_radioProposal.reset();
+    if (!m_radioSession) {
+        return {};
+    }
+    const QSet<QString> neverRadioPaths = m_database != nullptr
+        ? m_database->flaggedPaths(Database::TrackFlag::NeverRadio)
+        : QSet<QString>{};
+    QSet<QString> blockedPaths = neverRadioPaths;
+    blockedPaths.unite(excludePaths);
+    auto proposed = std::make_unique<RadioSession>(*m_radioSession);
+    const quint64 generationBefore = proposed->mutationGeneration();
+    QVector<Track> picks = proposed->nextTracks(count, excludePaths, [this, blockedPaths](const QString &path) {
+        return resolveRadioPick(path, blockedPaths);
     });
+    if (!picks.isEmpty()) {
+        m_radioProposal = RadioProposal{std::move(proposed), picks, m_radioSessionRevision, markPicksAsRadio};
+        return picks;
+    }
+    // A draw whose every candidate failed to resolve still advanced the owned
+    // RNG or consumed those candidates. Keep that, so the next draw moves past
+    // them instead of failing the same way. An asynchronous batch already in
+    // flight was scored against the state this replaces, hence the revision.
+    if (proposed->mutationGeneration() != generationBefore) {
+        *m_radioSession = std::move(*proposed);
+        ++m_radioSessionRevision;
+        saveRadioSessionState();
+    }
+    return {};
+}
+
+bool AppCore::commitRadioPicks(const Track &pick)
+{
+    // A proposal is stale once the session changed, or once its pick was
+    // excluded from radio after it was drawn.
+    std::optional<RadioProposal> proposal = std::exchange(m_radioProposal, std::nullopt);
+    const bool current = proposal.has_value() && m_radioSession
+        && proposal->sessionRevision == m_radioSessionRevision
+        && std::ranges::any_of(proposal->picks, [&pick](const Track &track) { return track.path == pick.path; })
+        && (m_database == nullptr || !m_database->trackFlag(pick.path, Database::TrackFlag::NeverRadio));
+    if (!current) {
+        return false;
+    }
+    *m_radioSession = std::move(*proposal->session);
+    ++m_radioSessionRevision;
+    recordRadioPicks(proposal->picks);
+    if (proposal->markPicksAsRadio) {
+        for (const Track &track : proposal->picks) {
+            m_radioPickPaths.insert(track.path);
+        }
+    }
+    // After the picks are marked, since the saved document carries the pick
+    // set: saving earlier would persist a set one pick behind and a restart
+    // would not recognize the newest pick as radio's.
+    saveRadioSessionState();
+    return true;
 }
 
 void AppCore::syncRadioShuffleSession()
@@ -2640,6 +2664,7 @@ void AppCore::stopRadio()
         m_player->setRadioProvider({});
     }
     m_radioSession.reset();
+    m_radioProposal.reset();
     m_radioPickPaths.clear();
     m_radioSessionKind.clear();
     m_radioSessionSeedPaths.clear();

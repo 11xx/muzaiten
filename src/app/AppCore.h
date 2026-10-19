@@ -15,6 +15,7 @@
 #include <QStringList>
 #include <QVector>
 #include <memory>
+#include <optional>
 
 class ArtworkCache;
 class Database;
@@ -263,6 +264,11 @@ private:
     Track bestRadioCopyForPick(const Track &track, const QSet<QString> &blockedPaths) const;
     Track resolveRadioPick(const QString &path, const QSet<QString> &blockedPaths) const;
     void installRadioProvider(bool markPicksAsRadio);
+    // PlayerCore's radio provider and its commit. Picks are drawn on a copy of
+    // the session that replaces it only when PlayerCore commits them, so a
+    // pick that never plays leaves no history event and no constraint state.
+    QVector<Track> proposeRadioPicks(int count, const QSet<QString> &excludePaths, bool markPicksAsRadio);
+    bool commitRadioPicks(const Track &pick);
     void recordRadioPicks(const QVector<Track> &picks);
     bool startPoolRadio(const QString &kind, const TasteProfile *taste = nullptr, const QString &name = {});
     void saveRadioSessionState();
@@ -292,6 +298,15 @@ private:
     std::unique_ptr<ListenHistoryStore> m_listenHistory;
     RadioProfileStore                  m_radioProfileStore;
     std::unique_ptr<RadioSession>      m_radioSession;
+    // The latest uncommitted provider proposal: the session as it stands after
+    // the proposed picks, valid while m_radioSessionRevision is unchanged.
+    struct RadioProposal {
+        std::unique_ptr<RadioSession> session;
+        QVector<Track> picks;
+        quint64 sessionRevision = 0;
+        bool markPicksAsRadio = false;
+    };
+    std::optional<RadioProposal>       m_radioProposal;
     PlayerCore       *m_player = nullptr;
     PlaybackBackend  *m_playback = nullptr;
     DirectDeviceResolver *m_directDevices = nullptr;

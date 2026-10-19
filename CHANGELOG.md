@@ -54,6 +54,17 @@
   write failures still return source artwork. Cache writes and reclamation
   pause while a reader holds the WAL at 64 MiB or more.
 
+### Radio
+
+- With a radio batch size of 1, each pick is chosen once, while the previous
+  track plays, and that pick is the one that plays when the track ends or Next
+  is pressed. Radio previously chose a second pick at that moment and played
+  it instead, so radio history recorded picks that never played, those picks
+  still counted against the artist, album and repeat limits, and a session
+  could stop early with candidates left. A pick that does not play, because
+  the queue or the session's settings changed first or the track was marked
+  Never play on radio, leaves no trace.
+
 ## [2026.10.11]
 
 ### Distribution

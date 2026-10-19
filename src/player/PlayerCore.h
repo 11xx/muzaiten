@@ -46,6 +46,11 @@ public:
     // Supplies up to `count` library tracks for library-wide shuffle, excluding
     // anything already in the queue. Keeps PlayerCore free of any DB dependency.
     using RandomTrackProvider = std::function<QVector<Track>(int count, const QSet<QString> &excludePaths)>;
+    // Accepts or declines a radio pick right before it enters the queue. A
+    // radio provider's picks are proposals until then, so a pick that never
+    // plays leaves nothing behind; the owner declines one proposed against
+    // session state that has since changed.
+    using RadioPickCommit = std::function<bool(const Track &pick)>;
 
     // The app decides whether a track can start normally, needs native DSD
     // output, or must wait for a user-confirmed device takeover. The decision
@@ -79,8 +84,10 @@ public:
     void setRandomTrackProvider(RandomTrackProvider provider) { m_randomTracks = std::move(provider); }
     // Radio's recommendation-driven provider. Explicit Start Radio consults it
     // while radioActive(); ambient Radio shuffle consults it for taste-aware
-    // library pulls while radioActive() remains false.
-    void setRadioProvider(RandomTrackProvider provider) { m_radioTracks = std::move(provider); }
+    // library pulls while radioActive() remains false. Each pick is committed
+    // through `commit` before it is queued; without one, every pick is
+    // accepted. Installing a provider drops a pick the previous one prepared.
+    void setRadioProvider(RandomTrackProvider provider, RadioPickCommit commit = {});
     void setPlaybackStartPlanner(PlaybackStartPlanner planner) { m_playbackStartPlanner = std::move(planner); }
 
     const QVector<Track> &queue() const { return m_queue; }
@@ -216,12 +223,20 @@ signals:
 
 private:
     // A resolved auto-advance target: either an existing queue row (`index`) or
-    // a fresh library track to append and play (`injected`).
+    // a fresh library track to append and play (`injected`). `radioPick` marks
+    // an injection the radio provider proposed, which must be committed.
     struct AutoNext {
         int index = -1;
         Track injected;
+        bool radioPick = false;
     };
     AutoNext decideAutoNext();
+    // The advance a track boundary makes: the radio extension prepared for
+    // this boundary while it still applies, otherwise a fresh decision.
+    AutoNext boundaryAutoNext();
+    // Commits a radio pick before it is queued. A declined pick is replaced by
+    // a fresh decision; a second decline ends the advance.
+    AutoNext committedAutoNext(AutoNext next);
     int pickShuffleIndex();
     void applyAutoNext(const AutoNext &next, bool userInitiated);
     void markVisited(int index);
@@ -264,6 +279,7 @@ private:
     PathResolver m_resolvePath;
     RandomTrackProvider m_randomTracks;
     RandomTrackProvider m_radioTracks;
+    RadioPickCommit m_commitRadioPick;
     PlaybackStartPlanner m_playbackStartPlanner;
     QVector<Track> m_queue;
     int m_queueIndex = -1;
@@ -279,7 +295,8 @@ private:
     bool m_radioActive = false;
     // The advance gaplessly prepared for the current track; committed when the
     // backend reports the prepared track started (so the index lands on the row
-    // actually preloaded, not a freshly re-rolled shuffle pick).
+    // actually preloaded, not a freshly re-rolled shuffle pick). A radio
+    // extension prepared here is never preloaded; the boundary plays it.
     AutoNext m_preparedNext;
     quint64 m_prepareNextGeneration = 0;
     // Queue rows already played in the current shuffle cycle (includes current).

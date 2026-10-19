@@ -174,6 +174,10 @@ private slots:
     void radioManualAppendMidQueueAdvancesBeforeProvider();
     void radioAtEndInjectsProviderPickOnAutoAdvance();
     void radioAtEndInjectsProviderPickOnManualNext();
+    void radioJitPlaysPreparedPickWithOneProviderCallPerStep();
+    void radioJitCommitsOnlyPlayedPicks();
+    void radioJitDeclinedPickIsReplacedByFreshPick();
+    void radioProviderReplacementDropsPreparedPick();
     void radioEmptyProviderFallsBackToEndOfQueue();
     void radioInactiveLeavesShuffleUntouched();
     void dsdTakeoverDefersThenStartsNatively();
@@ -1596,9 +1600,13 @@ void PlayerCoreTest::stopAfterFinalCompletionRejectsDsdTakeoverPlan()
 void PlayerCoreTest::stopAfterJitRadioLeavesQueueStopped()
 {
     m_core->resetQueue(makeTracks({"/a"}));
-    m_core->setRadioProvider([](int, const QSet<QString> &) {
-        return QVector<Track>{makeTrack(QStringLiteral("/radio"))};
-    });
+    int commits = 0;
+    m_core->setRadioProvider(
+        [](int, const QSet<QString> &) { return QVector<Track>{makeTrack(QStringLiteral("/radio"))}; },
+        [&commits](const Track &) {
+            ++commits;
+            return true;
+        });
     m_core->setRadioActive(true);
     m_core->playAt(0);
     m_core->armStopAfterCompletions(1);
@@ -1613,6 +1621,7 @@ void PlayerCoreTest::stopAfterJitRadioLeavesQueueStopped()
     QVERIFY(m_core->radioActive());
     QCOMPARE(m_backend->stopCalls, stopsBefore + 1);
     QVERIFY(!m_backend->hasSource());
+    QCOMPARE(commits, 0);
 }
 
 void PlayerCoreTest::stopAfterExhaustionDisarms()
@@ -1725,6 +1734,115 @@ void PlayerCoreTest::radioAtEndInjectsProviderPickOnManualNext()
     QCOMPARE(m_core->queue().size(), 2);
     QCOMPARE(m_core->currentTrack().path, QStringLiteral("/radio"));
     QCOMPARE(injected.count(), 1);
+}
+
+void PlayerCoreTest::radioJitPlaysPreparedPickWithOneProviderCallPerStep()
+{
+    // Caller-visible claim: each just-in-time radio step asks the provider
+    // once, and the pick prepared ahead of the boundary is the one played, at
+    // a natural end and on an explicit Next alike. Rejects asking again at
+    // the boundary, which discards the prepared pick and plays a second one.
+    m_core->resetQueue(makeTracks({"/a"}));
+    QStringList proposed;
+    m_core->setRadioProvider([&proposed](int, const QSet<QString> &) {
+        proposed.push_back(QStringLiteral("/radio-%1").arg(proposed.size() + 1));
+        return QVector<Track>{makeTrack(proposed.last())};
+    });
+    m_core->setRadioActive(true);
+    m_core->playAt(0);
+    QCOMPARE(proposed.size(), 1);
+
+    emit m_backend->finished();
+    m_core->next();
+    emit m_backend->finished();
+    m_core->next();
+
+    QStringList played;
+    for (int row = 1; row < m_core->queue().size(); ++row) {
+        played.push_back(m_core->queue().at(row).path);
+    }
+    QCOMPARE(played, proposed.mid(0, 4));
+    // Four played picks, plus the one prepared after the last of them.
+    QCOMPARE(proposed.size(), 5);
+}
+
+void PlayerCoreTest::radioJitCommitsOnlyPlayedPicks()
+{
+    // Caller-visible claim: the owner is asked to commit exactly the radio
+    // picks that enter the queue. A pick prepared for a boundary the queue
+    // no longer has is dropped uncommitted. Rejects committing a pick that
+    // never plays.
+    m_core->resetQueue(makeTracks({"/a"}));
+    QStringList proposed;
+    QStringList committed;
+    m_core->setRadioProvider(
+        [&proposed](int, const QSet<QString> &) {
+            proposed.push_back(QStringLiteral("/radio-%1").arg(proposed.size() + 1));
+            return QVector<Track>{makeTrack(proposed.last())};
+        },
+        [&committed](const Track &pick) {
+            committed.push_back(pick.path);
+            return true;
+        });
+    m_core->setRadioActive(true);
+    m_core->playAt(0);
+    m_core->appendTracks(makeTracks({"/manual"}));
+
+    emit m_backend->finished();
+    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/manual"));
+    emit m_backend->finished();
+
+    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/radio-2"));
+    QCOMPARE(proposed, (QStringList{"/radio-1", "/radio-2", "/radio-3"}));
+    QCOMPARE(committed, QStringList{"/radio-2"});
+}
+
+void PlayerCoreTest::radioJitDeclinedPickIsReplacedByFreshPick()
+{
+    // Caller-visible claim: when the owner declines the prepared pick (its
+    // session changed since), the boundary plays a fresh pick instead.
+    // Rejects playing a declined pick, and rejects stopping when a fresh pick
+    // is available.
+    m_core->resetQueue(makeTracks({"/a"}));
+    QStringList proposed;
+    QStringList committed;
+    m_core->setRadioProvider(
+        [&proposed](int, const QSet<QString> &) {
+            proposed.push_back(QStringLiteral("/radio-%1").arg(proposed.size() + 1));
+            return QVector<Track>{makeTrack(proposed.last())};
+        },
+        [&committed](const Track &pick) {
+            committed.push_back(pick.path);
+            return pick.path != QStringLiteral("/radio-1");
+        });
+    m_core->setRadioActive(true);
+    m_core->playAt(0);
+
+    m_core->next();
+
+    QCOMPARE(m_core->queue().size(), 2);
+    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/radio-2"));
+    QCOMPARE(committed, (QStringList{"/radio-1", "/radio-2"}));
+}
+
+void PlayerCoreTest::radioProviderReplacementDropsPreparedPick()
+{
+    // Caller-visible claim: a pick belongs to the provider that proposed it.
+    // After the provider is replaced, the boundary asks the new one. Rejects
+    // playing a pick from a session that has been replaced.
+    m_core->resetQueue(makeTracks({"/a"}));
+    m_core->setRadioProvider([](int, const QSet<QString> &) {
+        return QVector<Track>{makeTrack(QStringLiteral("/old-session"))};
+    });
+    m_core->setRadioActive(true);
+    m_core->playAt(0);
+    m_core->setRadioProvider([](int, const QSet<QString> &) {
+        return QVector<Track>{makeTrack(QStringLiteral("/new-session"))};
+    });
+
+    emit m_backend->finished();
+
+    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/new-session"));
 }
 
 void PlayerCoreTest::radioEmptyProviderFallsBackToEndOfQueue()

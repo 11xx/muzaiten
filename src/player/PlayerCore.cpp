@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <utility>
 
 PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
     : QObject(parent)
@@ -35,6 +36,15 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
 QString PlayerCore::resolvePath(const Track &track) const
 {
     return m_resolvePath ? m_resolvePath(track) : track.path;
+}
+
+void PlayerCore::setRadioProvider(RandomTrackProvider provider, RadioPickCommit commit)
+{
+    m_radioTracks = std::move(provider);
+    m_commitRadioPick = std::move(commit);
+    if (m_preparedNext.radioPick) {
+        m_preparedNext = {};
+    }
 }
 
 void PlayerCore::playAt(int index, bool notifyScrobbler, bool startPaused,
@@ -198,7 +208,7 @@ void PlayerCore::skipCurrentTrack()
     do {
         m_skipPending = false;
         m_backend->prepareNext({});
-        const AutoNext target = decideAutoNext();
+        const AutoNext target = committedAutoNext(decideAutoNext());
         if (!target.injected.path.isEmpty()) {
             emit aboutToInjectLibraryTrack(target.injected);
             m_queue.push_back(target.injected);
@@ -231,12 +241,12 @@ void PlayerCore::next()
         return;
     }
     // Shuffle, repeat-all and radio change what "next" means; a manual skip
-    // honours the same policy as auto-advance (a fresh decision, so library
-    // shuffle can still inject, shuffle re-rolls, and radio extends past the
-    // queue end). Repeat-one is intentionally excluded: an explicit Next moves on
-    // rather than re-looping the current track.
+    // honours the same policy as auto-advance (library shuffle can still
+    // inject, shuffle re-rolls, and radio extends past the queue end with the
+    // pick prepared for this boundary). Repeat-one is intentionally excluded:
+    // an explicit Next moves on rather than re-looping the current track.
     if (m_shuffleMode != ShuffleMode::Off || m_repeatMode == RepeatMode::All || m_radioActive) {
-        const AutoNext target = decideAutoNext();
+        const AutoNext target = boundaryAutoNext();
         if (target.index >= 0 || !target.injected.path.isEmpty()) {
             applyAutoNext(target, /*userInitiated=*/true);
             return;
@@ -901,8 +911,10 @@ void PlayerCore::prepareNext()
         return;
     }
     m_preparedNext = target;
-    // Only an in-queue follow-up can be gaplessly preloaded; library injections
-    // (and end-of-queue) preload nothing and are handled in onFinished.
+    // Only an in-queue follow-up can be gaplessly preloaded; injections (and
+    // end-of-queue) preload nothing and are handled in onFinished. A radio pick
+    // stays a proposal the owner may still decline at the boundary, which a
+    // backend already playing it could not honour.
     const bool gapless = m_preparedNext.index >= 0 && m_preparedNext.index < m_queue.size()
         && m_preparedNext.injected.path.isEmpty();
     if (!gapless) {
@@ -1089,7 +1101,7 @@ PlayerCore::AutoNext PlayerCore::decideAutoNext()
         }
         const QVector<Track> picks = m_radioTracks(1, exclude);
         if (!picks.isEmpty() && !picks.first().path.isEmpty()) {
-            return {-1, picks.first()};
+            return {-1, picks.first(), /*radioPick=*/true};
         }
     }
     // Library-wide shuffle: with the configured probability, pull a fresh track
@@ -1119,7 +1131,7 @@ PlayerCore::AutoNext PlayerCore::decideAutoNext()
             }
             const QVector<Track> picks = m_radioTracks(1, exclude);
             if (!picks.isEmpty() && !picks.first().path.isEmpty()) {
-                return {-1, picks.first()};
+                return {-1, picks.first(), /*radioPick=*/true};
             }
         }
     }
@@ -1133,6 +1145,37 @@ PlayerCore::AutoNext PlayerCore::decideAutoNext()
         return {0, {}};
     }
     return {};
+}
+
+PlayerCore::AutoNext PlayerCore::boundaryAutoNext()
+{
+    // An explicit radio session's extension past the queue end is decided once,
+    // in prepareNext. Deciding again here would ask the provider for a second
+    // pick and discard the prepared one. The checks reject a prepared pick that
+    // no longer extends this queue: radio stopped, or the queue was replaced
+    // without re-preparing.
+    const bool preparedExtensionApplies = m_preparedNext.radioPick && m_radioActive
+        && m_queueIndex >= 0 && m_queueIndex + 1 == m_queue.size()
+        && (m_shuffleMode == ShuffleMode::Off || m_shuffleForward.isEmpty())
+        && std::ranges::none_of(m_queue, [this](const Track &track) {
+               return track.path == m_preparedNext.injected.path;
+           });
+    if (preparedExtensionApplies) {
+        return committedAutoNext(std::exchange(m_preparedNext, {}));
+    }
+    return committedAutoNext(decideAutoNext());
+}
+
+PlayerCore::AutoNext PlayerCore::committedAutoNext(AutoNext next)
+{
+    if (!next.radioPick || !m_commitRadioPick || m_commitRadioPick(next.injected)) {
+        return next;
+    }
+    next = decideAutoNext();
+    if (next.radioPick && !m_commitRadioPick(next.injected)) {
+        return {};
+    }
+    return next;
 }
 
 int PlayerCore::pickShuffleIndex()
@@ -1383,9 +1426,10 @@ void PlayerCore::onFinished()
         playAt(m_queueIndex, true, false, false, /*userInitiated=*/false);
         return;
     }
-    // Decide fresh at finish time: the queue (or shuffle bag) may have changed
-    // since prepareNext, and this path runs only when nothing was preloaded.
-    const AutoNext target = decideAutoNext();
+    // This path runs only when nothing was preloaded. Decide fresh, since the
+    // queue (or shuffle bag) may have changed since prepareNext, except for a
+    // radio extension prepared for this boundary.
+    const AutoNext target = boundaryAutoNext();
     if (target.index >= 0 || !target.injected.path.isEmpty()) {
         applyAutoNext(target, /*userInitiated=*/false);
         return;

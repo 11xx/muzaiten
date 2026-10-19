@@ -82,7 +82,11 @@ below).
   radio permanently; the second keeps a track's listening history out of
   the engine's taste signals (guilty-pleasure mode).
 - **Batch size** (`Radio > Radio batch size…`) sets how many picks queue
-  ahead at a time.
+  ahead at a time. At 1, radio chooses each pick while the previous track
+  plays and queues that pick when the track ends or you press Next. Radio
+  history records only picks that played: a pick dropped because the queue or
+  the session's settings changed first, or because its track was marked Never
+  play on radio, does not count against the artist, album and repeat limits.
 - **Refill padding** (`Radio > Radio refill padding…`) sets how many queued
   tracks may remain before the next batch starts loading. The default is 5;
   use 0 to wait until playback reaches the final queued track.
