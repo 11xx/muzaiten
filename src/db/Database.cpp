@@ -2910,6 +2910,7 @@ constexpr char kMpdSearchSelect[] =
     "FROM mpd_tracks";
 
 // `pool` dedups the high-repetition fields (one buffer per distinct value).
+// The records come back unfolded; Search::foldRecordBatch folds them.
 Search::SearchRecord localRowToRecord(QSqlQuery &query, QHash<QString, QString> &pool)
 {
     Search::SearchRecord rec;
@@ -2936,7 +2937,6 @@ Search::SearchRecord localRowToRecord(QSqlQuery &query, QHash<QString, QString> 
     rec.albumArtistSort   = internString(pool, query.value(20).toString());
     rec.albumSort         = internString(pool, query.value(21).toString());
     rec.source            = Search::TrackSource::Local;
-    Search::foldRecordNorms(rec, &pool);
     return rec;
 }
 
@@ -2954,9 +2954,7 @@ Search::SearchRecord mpdRowToRecord(QSqlQuery &query, QHash<QString, QString> &p
     rec.trackNumber     = query.value(7).toInt();
     rec.discNumber      = query.value(8).toInt();
     rec.rating0To100    = -1;
-    rec.source          = Search::TrackSource::Mpd;
-    // MPD tracks carry no sort tags; just fold the display fields.
-    Search::foldRecordNorms(rec, &pool);
+    rec.source          = Search::TrackSource::Mpd; // MPD tracks carry no sort tags
     return rec;
 }
 
@@ -2977,6 +2975,7 @@ QVector<Search::SearchRecord> Database::allTracksForSearch() const
     while (query.next()) {
         records.push_back(localRowToRecord(query, pool));
     }
+    Search::foldRecordBatch(records, &pool);
     return records;
 }
 
@@ -2991,6 +2990,7 @@ QVector<Search::SearchRecord> Database::allMpdTracksForSearch() const
     while (query.next()) {
         records.push_back(mpdRowToRecord(query, pool));
     }
+    Search::foldRecordBatch(records, &pool);
     return records;
 }
 
@@ -3037,7 +3037,7 @@ bool TrackSearchCursor::nextBatch(int maxRows, QVector<Search::SearchRecord> &ou
             if (!m_query.exec(sql)) {
                 m_error = m_query.lastError().text();
                 m_phase = Phase::Done;
-                return false;
+                break;
             }
             m_execed = true;
         }
@@ -3049,13 +3049,14 @@ bool TrackSearchCursor::nextBatch(int maxRows, QVector<Search::SearchRecord> &ou
             if (m_query.lastError().isValid()) {
                 m_error = m_query.lastError().text();
                 m_phase = Phase::Done;
-                return false;
+                break;
             }
             advancePhase(); // this phase drained; fall through to the next one
         }
     }
+    Search::foldRecordBatch(out, &m_pool);
     // More may remain unless we've fully drained both phases and produced nothing.
-    return m_phase != Phase::Done || !out.isEmpty();
+    return m_error.isEmpty() && (m_phase != Phase::Done || !out.isEmpty());
 }
 
 QVector<Track> Database::mpdTracksForArtist(const QString &albumArtist, const QString &musicDirectory, const QString &albumTitleFilter) const

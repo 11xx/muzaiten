@@ -688,6 +688,55 @@ private slots:
         }
     }
 
+    void batchFoldMatchesSerialFoldInOrder()
+    {
+        // A batch folds across threads, yet every record must carry exactly the
+        // norms a serial fold gives it, at its own row: a skipped, repeated or
+        // misplaced claim would leave a row unfolded, folded twice (its sort
+        // reading lost), or holding another row's norms.
+        const QStringList titles = {QString::fromUtf8("长发重来"), QString::fromUtf8("東京の夜"),
+                                    QString::fromUtf8("악단광칠"), QString::fromUtf8("Sigur Rós"),
+                                    QStringLiteral("Plain Title")};
+        const QStringList readings = {{}, QString::fromUtf8("トウキョウノヨル"), {}, QStringLiteral("Sigur Ros"), {}};
+        const int count = 5000;
+        QVector<SearchRecord> raw;
+        raw.reserve(count);
+        for (int i = 0; i < count; ++i) {
+            SearchRecord r;
+            r.title = titles[i % titles.size()] + QLatin1Char(' ') + QString::number(i);
+            r.titleSort = readings[i % readings.size()];
+            r.artistName = r.albumArtistName = titles[(i / 7) % titles.size()];
+            r.artistSort = readings[(i / 7) % readings.size()];
+            r.albumTitle = titles[(i / 3) % titles.size()];
+            r.filename = r.title + QStringLiteral(".flac");
+            r.path = QStringLiteral("/music/") + r.artistName + QLatin1Char('/') + r.filename;
+            raw.push_back(r);
+        }
+
+        QVector<SearchRecord> serial = raw;
+        QHash<QString, QString> serialPool;
+        for (SearchRecord &r : serial) foldRecordNorms(r, &serialPool);
+        QVector<SearchRecord> batch = raw;
+        QHash<QString, QString> batchPool;
+        foldRecordBatch(batch, &batchPool);
+
+        QCOMPARE(batch.size(), serial.size());
+        for (int i = 0; i < count; ++i) {
+            const SearchRecord &b = batch[i];
+            const SearchRecord &s = serial[i];
+            const auto row = QByteArray::number(i);
+            QVERIFY2(b.normTitle == s.normTitle && b.normArtist == s.normArtist
+                         && b.normAlbumArtist == s.normAlbumArtist && b.normAlbum == s.normAlbum
+                         && b.normFilename == s.normFilename && b.normPath == s.normPath,
+                     row.constData());
+            QVERIFY2(b.titleSort.isEmpty() && b.artistSort.isEmpty(), row.constData());
+        }
+        // Interning still gives each distinct high-repetition norm one buffer.
+        QCOMPARE(batch[0].normArtist.constData(), batch[5 * 7].normArtist.constData());
+        QCOMPARE(batch[0].normArtist.constData(), batch[0].normAlbumArtist.constData());
+        QCOMPARE(batchPool.size(), serialPool.size());
+    }
+
     void totalMatchesReported()
     {
         SearchIndex idx;

@@ -10,6 +10,7 @@
 
 #include <QHash>
 #include <QString>
+#include <QVector>
 #include <QtTypes>
 
 namespace Search {
@@ -63,23 +64,11 @@ struct SearchRecord {
 
 // Compute a record's folded norm fields from its display fields and sort/reading
 // names: every folded form of each (Fold::foldSegments), the sort name's after
-// the display text's. When `pool` is given, the high-repetition norms (artist/
-// album-artist/album) are interned through it to save memory. The raw sort
-// names are folded in and then cleared to reclaim memory.
-inline void foldRecordNorms(SearchRecord &rec, QHash<QString, QString> *pool = nullptr)
+// the display text's. The raw sort names are folded in and then cleared to
+// reclaim memory. Touches only `rec`, so distinct records fold concurrently.
+inline void foldRecordFields(SearchRecord &rec)
 {
-    const auto intern = [pool](const QString &v) {
-        if (!pool || v.isEmpty()) {
-            return v;
-        }
-        const auto it = pool->constFind(v);
-        if (it != pool->constEnd()) {
-            return it.value();
-        }
-        pool->insert(v, v);
-        return v;
-    };
-    const auto foldField = [&](const QString &text, const QString &reading) {
+    const auto foldField = [](const QString &text, const QString &reading) {
         QString f = Fold::foldSegments(text);
         if (!reading.isEmpty()) {
             const QString fr = Fold::foldSegments(reading);
@@ -90,9 +79,9 @@ inline void foldRecordNorms(SearchRecord &rec, QHash<QString, QString> *pool = n
         return f;
     };
     rec.normTitle       = foldField(rec.title, rec.titleSort);
-    rec.normArtist      = intern(foldField(rec.artistName, rec.artistSort));
-    rec.normAlbumArtist = intern(foldField(rec.albumArtistName, rec.albumArtistSort));
-    rec.normAlbum       = intern(foldField(rec.albumTitle, rec.albumSort));
+    rec.normArtist      = foldField(rec.artistName, rec.artistSort);
+    rec.normAlbumArtist = foldField(rec.albumArtistName, rec.albumArtistSort);
+    rec.normAlbum       = foldField(rec.albumTitle, rec.albumSort);
     rec.normFilename    = Fold::foldSegments(rec.filename);
     rec.normPath        = Fold::foldSegments(rec.path);
     rec.titleSort.clear();
@@ -100,5 +89,39 @@ inline void foldRecordNorms(SearchRecord &rec, QHash<QString, QString> *pool = n
     rec.albumArtistSort.clear();
     rec.albumSort.clear();
 }
+
+// Share one buffer per distinct value of the high-repetition norms (artist,
+// album artist, album) through `pool`.
+inline void internRecordNorms(SearchRecord &rec, QHash<QString, QString> &pool)
+{
+    const auto intern = [&pool](QString &v) {
+        if (v.isEmpty()) {
+            return;
+        }
+        const auto it = pool.constFind(v);
+        if (it != pool.constEnd()) {
+            v = it.value();
+        } else {
+            pool.insert(v, v);
+        }
+    };
+    intern(rec.normArtist);
+    intern(rec.normAlbumArtist);
+    intern(rec.normAlbum);
+}
+
+// foldRecordFields, then internRecordNorms when `pool` is given.
+inline void foldRecordNorms(SearchRecord &rec, QHash<QString, QString> *pool = nullptr)
+{
+    foldRecordFields(rec);
+    if (pool) {
+        internRecordNorms(rec, *pool);
+    }
+}
+
+// foldRecordNorms over every record, with the folding fanned across cores in
+// contiguous slices and the interning on the calling thread in record order.
+// Each record's norms equal those of a serial foldRecordNorms.
+void foldRecordBatch(QVector<SearchRecord> &records, QHash<QString, QString> *pool = nullptr);
 
 } // namespace Search

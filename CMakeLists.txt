@@ -467,6 +467,7 @@ set(MUZAITEN_SEARCH_SOURCES
     src/search/SearchIndex.cpp
     src/search/SearchMatcher.cpp
     src/search/SearchQuery.cpp
+    src/search/SearchRecord.cpp
     src/search/SearchWorker.cpp
 )
 

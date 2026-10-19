@@ -49,7 +49,8 @@ struct RadioCandidateRow {
 };
 
 // Streaming cursor over the search row set: local tracks first, then MPD
-// tracks, folded into their norm fields as they are pulled. Lets the search
+// tracks. Each batch is read on the database connection's thread, then folded
+// into its norm fields across cores (Search::foldRecordBatch). Lets the search
 // worker build the in-memory index incrementally (fzf-from-a-pipe style)
 // instead of blocking on a full read of the library before the first query can
 // run. Obtain one from Database::beginTrackSearchStream() and pump nextBatch()
