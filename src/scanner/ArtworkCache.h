@@ -61,6 +61,7 @@ private:
     void maintainStorage();
     void disablePersistence(const QString &error);
     bool canWrite() const;
+    bool walOverBrake() const;
 
     QString m_dbPath;
     QString m_connectionName;

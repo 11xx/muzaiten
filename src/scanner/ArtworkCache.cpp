@@ -461,8 +461,12 @@ QImage ArtworkCache::lookupBlob(const QString &cacheKey)
 
 bool ArtworkCache::canWrite() const
 {
-    return m_persistent && QFileInfo(m_dbPath).size() <= m_limits.fileBytes
-        && QFileInfo(m_dbPath + QStringLiteral("-wal")).size() < m_limits.walBytes;
+    return m_persistent && QFileInfo(m_dbPath).size() <= m_limits.fileBytes && !walOverBrake();
+}
+
+bool ArtworkCache::walOverBrake() const
+{
+    return QFileInfo(m_dbPath + QStringLiteral("-wal")).size() >= m_limits.walBytes;
 }
 
 void ArtworkCache::disablePersistence(const QString &error)
@@ -580,7 +584,8 @@ void ArtworkCache::maintainStorage()
     }
     const qint64 batch = std::min(query.value(0).toLongLong(), kReclaimPagesPerPass);
     query.finish();
-    if (batch > 0) {
+    // Relocating pages writes the WAL, so reclamation waits out the brake with admission.
+    if (batch > 0 && !walOverBrake()) {
         if (!m_db.transaction()) {
             disablePersistence(m_db.lastError().text());
             return;

@@ -37,8 +37,9 @@ not rewrite their payload. Subsequent reclamation runs in batches of up to 256
 pages on that worker.
 Main-file allocation is capped at 192 MiB after reclamation. WAL and temporary
 migration files are additional storage: an external SQLite reader can defer
-checkpointing and truncation. Disk writes pause while the WAL is at least
-64 MiB, and checkpointing retries after readers release their snapshots.
+checkpointing and truncation. Disk writes, reclamation included, pause while
+the WAL is at least 64 MiB, and checkpointing retries after readers release
+their snapshots.
 
 A failed cache write rolls back admission and eviction together, disables
 persistence for that run and reports an optional-storage warning. Source art

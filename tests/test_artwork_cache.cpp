@@ -378,6 +378,33 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(path).size() < 6 * 1024 * 1024, 5000);
         QCOMPARE(observer.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 8);
     }
+
+    // Claim: reclamation honors the WAL brake like admission does. Rejects a
+    // worker that keeps relocating pages into a WAL a reader has pinned.
+    void reclamationPausesWhileWalIsOverBrake()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        const QString path = root.filePath(QStringLiteral("artwork.sqlite"));
+        cache(path);
+        QVERIFY(fragment(path));
+        Connection observer(path);
+        const qint64 freePages = observer.scalar(QStringLiteral("PRAGMA freelist_count"));
+        Connection pin(path);
+        QVERIFY(pin.db.transaction());
+        QCOMPARE(pin.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 8);
+        constexpr qint64 brake = 512 * 1024;
+        auto worker = cache(path, {.payloadBytes = 16 * 524288, .rows = 100, .fileBytes = 64 * 1024 * 1024, .walBytes = brake});
+        // Checkpoint retries come once a second; three give an unbraked worker three more passes.
+        QTest::qWait(3500);
+        // The first pass starts below the brake and may cross it by its own 256 pages.
+        const qint64 pinnedWal = QFileInfo(path + QStringLiteral("-wal")).size();
+        QVERIFY2(pinnedWal < brake + 1536 * 1024, qPrintable(QStringLiteral("WAL %1 bytes").arg(pinnedWal)));
+        QVERIFY(observer.scalar(QStringLiteral("PRAGMA freelist_count")) > freePages - 512);
+        QVERIFY(pin.db.commit());
+        QTRY_COMPARE_WITH_TIMEOUT(observer.scalar(QStringLiteral("PRAGMA freelist_count")), 0, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(QFileInfo(path + QStringLiteral("-wal")).size(), 0, 5000);
+    }
 };
 
 QTEST_GUILESS_MAIN(ArtworkCacheTest)
