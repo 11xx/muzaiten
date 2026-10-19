@@ -24,6 +24,9 @@ namespace {
 constexpr int candidatesRole = Qt::UserRole;
 constexpr int resolutionRole = Qt::UserRole + 1;
 constexpr int keepLabelRole = Qt::UserRole + 2;
+// The result index of the row's import entry, which stays with the row however
+// the preview is ordered.
+constexpr int entryRole = Qt::UserRole + 3;
 
 class CandidateDelegate final : public QStyledItemDelegate {
 public:
@@ -490,7 +493,7 @@ QHash<int, QString> PlaylistImportDialog::resolvedPaths() const
         const auto *item = m_preview->item(row, 3);
         const QString path = item == nullptr ? QString() : item->data(resolutionRole).toString();
         if (!path.isEmpty()) {
-            out.insert(row, path);
+            out.insert(item->data(entryRole).toInt(), path);
         }
     }
     return out;
@@ -529,16 +532,18 @@ void PlaylistImportDialog::appendPreviewRow(int index, const PlaylistImportMatch
         m_preview->setItem(row, 1, readOnlyItem(title));
         m_preview->setItem(row, 2, readOnlyItem(artist));
 
+        QTableWidgetItem *item = nullptr;
         if (!match.outcome.candidatePaths.isEmpty()) {
             const QString keepLabel = QStringLiteral("(keep %1)").arg(decisionLabel(match.outcome.decision));
-            auto *item = new QTableWidgetItem(keepLabel);
+            item = new QTableWidgetItem(keepLabel);
             item->setData(candidatesRole, match.outcome.candidatePaths);
             item->setData(keepLabelRole, keepLabel);
             item->setToolTip(QStringLiteral("Double-click or press F2 to choose a candidate."));
-            m_preview->setItem(row, 3, item);
         } else {
-            m_preview->setItem(row, 3, readOnlyItem(resolved));
+            item = readOnlyItem(resolved);
         }
+        item->setData(entryRole, index);
+        m_preview->setItem(row, 3, item);
     }
 }
 

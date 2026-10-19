@@ -525,6 +525,58 @@ private slots:
         QVERIFY(dialog.resolvedPaths().isEmpty());
     }
 
+    // A triage choice belongs to its import entry, not to the table row that
+    // shows it: after the preview is re-sorted, resolvedPaths() still keys the
+    // choice by the entry's result index, so Add resolves the intended line.
+    void candidateChoiceFollowsEntryAcrossSorting()
+    {
+        {
+            Database db(QStringLiteral("playlist-dialog-test"));
+            QVERIFY(db.open(m_dbPath));
+            Track track;
+            track.path = m_root->filePath(QStringLiteral("second.flac"));
+            track.parentDir = m_root->path();
+            track.filename = QStringLiteral("second.flac");
+            track.title = QStringLiteral("First Song");
+            track.artistName = QStringLiteral("Fixture Artist");
+            track.albumArtistName = track.artistName;
+            track.albumTitle = QStringLiteral("Fixture Album");
+            track.durationMs = 123000;
+            QVERIFY(db.upsertTrack(track));
+        }
+        PlaylistImportDialog dialog(m_dbPath, QStringLiteral("Test"));
+        dialog.m_input->setPlainText(QStringLiteral(
+            "Fixture Artist - First Song\nUnknown Song\nFixture Artist - First Song\n"));
+        dialog.runMatch();
+        QTRY_VERIFY(dialog.m_addButton->isEnabled());
+        QCOMPARE(dialog.results().at(0).outcome.decision, PlaylistMatcher::Decision::MultiMatch);
+
+        dialog.m_preview->edit(dialog.m_preview->model()->index(0, 3));
+        auto *combo = dialog.m_preview->findChild<QComboBox *>();
+        QVERIFY(combo != nullptr);
+        const QString chosen = combo->itemData(1).toString();
+        combo->setCurrentIndex(1);
+        QVERIFY(QMetaObject::invokeMethod(combo, "activated", Q_ARG(int, 1)));
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QCOMPARE(dialog.resolvedPaths(), (QHash<int, QString>{{0, chosen}}));
+
+        dialog.m_preview->sortItems(1, Qt::DescendingOrder);
+        QCOMPARE(dialog.m_preview->item(0, 1)->text(), QStringLiteral("Unknown Song"));
+        QCOMPARE(dialog.resolvedPaths(), (QHash<int, QString>{{0, chosen}}));
+
+        int movedRow = -1;
+        for (int row = 0; row < dialog.m_preview->rowCount(); ++row) {
+            if (dialog.m_preview->item(row, 3)->data(Qt::UserRole + 1).toString() == chosen) {
+                movedRow = row;
+            }
+        }
+        QVERIFY(movedRow > 0);
+        dialog.m_preview->edit(dialog.m_preview->model()->index(movedRow, 3));
+        combo = dialog.m_preview->findChild<QComboBox *>();
+        QVERIFY(combo != nullptr);
+        QCOMPARE(combo->currentData().toString(), chosen);
+    }
+
     void acceptedLargeFile()
     {
         PlaylistImportDialog dialog(m_dbPath, QStringLiteral("Test"));
