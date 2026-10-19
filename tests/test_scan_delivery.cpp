@@ -198,8 +198,9 @@ void ScanDeliveryTest::tagBatchFailureStopsScanOnce()
 }
 
 // Claim: a background fill whose batch cannot be committed stops after one
-// reported error and is not restarted against the same paths. Rejects a modal
-// warning per batch and a fill that re-pumps the failing chunk forever.
+// reported error and is not restarted against the same paths, while scan roots
+// the user queued stay queued. Rejects a modal warning per batch, a fill that
+// re-pumps the failing chunk forever, and a fill failure that drops the queue.
 void ScanDeliveryTest::fillFailureStopsFillOnce()
 {
     const QString root = m_state->filePath(QStringLiteral("Music"));
@@ -219,6 +220,10 @@ void ScanDeliveryTest::fillFailureStopsFillOnce()
     // The window resumes the placeholder fill on the next event-loop turn.
     QTRY_VERIFY_WITH_TIMEOUT(m_window->m_fillThread != nullptr, 5000);
     ++fills;
+    ScanRoot queued;
+    queued.id = 7;
+    queued.path = root;
+    m_window->m_pendingScanRoots = {queued};
     QTimer watch;
     QThread *seen = m_window->m_fillThread;
     connect(&watch, &QTimer::timeout, this, [&] {
@@ -240,6 +245,8 @@ void ScanDeliveryTest::fillFailureStopsFillOnce()
     QVERIFY(failures.first().contains(QStringLiteral("injected fill failure")));
     QCOMPARE(database->enumeratedOnlyCount(), 300);
     QVERIFY(!m_window->m_ingestSessionActive);
+    QCOMPARE(m_window->m_pendingScanRoots.size(), 1);
+    QCOMPARE(m_window->m_pendingScanRoots.first().id, 7);
     QVERIFY(fault.exec(QStringLiteral("DROP TRIGGER fail_fill")));
     QVERIFY2(database->beginTransaction(), qPrintable(database->lastError()));
     QVERIFY2(database->commitTransaction(), qPrintable(database->lastError()));

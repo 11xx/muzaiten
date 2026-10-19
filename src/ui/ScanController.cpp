@@ -102,7 +102,11 @@ void ScanController::startScan(const QString &rootPath, int scanRootId)
     connect(m_window.m_scanPipeline, &ScanPipeline::enumeratedReady, this, &ScanController::ingestEnumeratedPlaceholders);
     connect(m_window.m_scanPipeline, &ScanPipeline::batchReady, this,
             [this, delivery = options.delivery](const QVector<Track> &tracks) {
-                receiveTagBatch(tracks, *delivery, m_scanError);
+                if (!receiveTagBatch(tracks, *delivery, m_scanError)) {
+                    // The queued roots would fail against the same database.
+                    m_window.m_pendingScanRoots.clear();
+                    m_window.m_forceFullRescan = false;
+                }
             });
     connect(m_window.m_scanPipeline, &ScanPipeline::progress, this,
             [this](qint64 enumerated, qint64 toProcess, qint64 processed, const QString &phase) {
@@ -253,22 +257,21 @@ QString ScanController::ingestScanBatch(const QVector<Track> &tracks)
     return {};
 }
 
-void ScanController::receiveTagBatch(const QVector<Track> &tracks, ScanDelivery &delivery, QString &error)
+bool ScanController::receiveTagBatch(const QVector<Track> &tracks, ScanDelivery &delivery, QString &error)
 {
     // Released on every path: committed, skipped after cancel, or failed.
     const auto release = qScopeGuard([&delivery] { delivery.release(); });
     if (delivery.state().closed) {
-        return;
+        return true;
     }
     const QString failure = ingestScanBatch(tracks);
     if (failure.isEmpty()) {
-        return;
+        return true;
     }
     // One failure stops the producer; later batches already queued are skipped.
     error = failure;
     delivery.close(true);
-    m_window.m_pendingScanRoots.clear();
-    m_window.m_forceFullRescan = false;
+    return false;
 }
 
 void ScanController::ingestEnumeratedPlaceholders(const QVector<Track> &tracks)

@@ -42,7 +42,9 @@ public:
     void markScannedTracksMissing(const QStringList &paths);
 private:
     void finishScanWithoutFingerprints();
-    void receiveTagBatch(const QVector<Track> &tracks, ScanDelivery &delivery, QString &error);
+    // Stores one tag batch and releases its delivery slot. Returns false when
+    // the batch failed: `error` holds the failure and the delivery is closed.
+    bool receiveTagBatch(const QVector<Track> &tracks, ScanDelivery &delivery, QString &error);
     MainWindow &m_window;
     bool m_enumerationIncomplete = false;
     // First database error of the running scan or fill; it stops that producer
