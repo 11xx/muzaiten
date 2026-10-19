@@ -119,6 +119,28 @@ private:
         return m_db->upsertTrack(m_track);
     }
 
+    // Tracks with costly mixed-script tags (polyphonic Han, kana with kanji,
+    // Hangul) under one transaction, so a 3,000-row batch folds for a while.
+    bool seedLibrary(int count)
+    {
+        static const char *titles[] = {"长发重来还乐", "東京の夜の音楽", "악단광칠 노래", "Sigur Rós Café"};
+        if (!m_db->beginTransaction()) return false;
+        for (int i = 0; i < count; ++i) {
+            Track track;
+            track.title = QString::fromUtf8(titles[i % std::size(titles)]) + QLatin1Char(' ') + QString::number(i);
+            track.artistName = track.albumArtistName = QString::fromUtf8(titles[(i / 50) % std::size(titles)]);
+            track.albumTitle = QString::fromUtf8(titles[(i / 12) % std::size(titles)]);
+            track.parentDir = QStringLiteral("/fixture/bulk/%1").arg(i / 12);
+            track.filename = QStringLiteral("%1.flac").arg(i);
+            track.path = track.parentDir + QLatin1Char('/') + track.filename;
+            if (!m_db->upsertTrack(track)) {
+                m_db->rollbackTransaction();
+                return false;
+            }
+        }
+        return m_db->commitTransaction();
+    }
+
     bool seedCache()
     {
         return IndexCache::write(cachePath(), signature(), m_db->allTracksForSearch());
@@ -309,6 +331,61 @@ private slots:
         QCOMPARE(loaded.count(), 0);
         QCOMPARE(results.first().at(2).toInt(), 0);
         QVERIFY(!IndexCache::read(cachePath()).ok);
+    }
+
+    void clearDuringParallelFoldSupersedesStream()
+    {
+        // Three batches (3,000, 3,000, then the rest), each folded across
+        // threads. The clear is posted only after the second batch's read is
+        // already queued, and before the third batch can be queued, so it is
+        // pending while the second batch folds. The stream must stop there:
+        // no third batch, no completed index, nothing persisted, and a later
+        // build must still read and fold the whole library.
+        QVERIFY(seedLibrary(6500));
+        WorkerThread running(dbPath());
+        QSignalSpy grew(&running.observer, &WorkerObserver::indexGrew);
+        QSignalSpy loaded(&running.observer, &WorkerObserver::indexLoaded);
+        QSignalSpy results(&running.observer, &WorkerObserver::resultsReady);
+        QSignalSpy finished(&running.observer, &WorkerObserver::cacheWriteFinished);
+        QSemaphore secondBatchQueued;
+        QSemaphore clearPosted;
+        std::unique_ptr<QThread> poster(QThread::create([&] {
+            secondBatchQueued.acquire();
+            QMetaObject::invokeMethod(running.worker, "clearIndex", Qt::QueuedConnection);
+            clearPosted.release();
+        }));
+        poster->start();
+        int batches = 0;
+        const auto connection = connect(running.worker, &SearchWorker::indexGrew, running.worker, [&] {
+            if (++batches == 1) {
+                // Runs after this batch's handler returns, by which point the
+                // second batch's read is already queued.
+                QMetaObject::invokeMethod(running.worker, [&] { secondBatchQueued.release(); },
+                                          Qt::QueuedConnection);
+            } else {
+                clearPosted.acquire(); // the clear precedes any third batch in the queue
+            }
+        }, Qt::DirectConnection);
+        running.build();
+        QVERIFY(poster->wait(30000));
+        QMetaObject::invokeMethod(running.worker, [] {}, Qt::BlockingQueuedConnection);
+        disconnect(connection);
+        running.worker->submitQuery(1, QStringLiteral("original"), false);
+        QTRY_COMPARE(results.count(), 1);
+        QCOMPARE(results.first().at(2).toInt(), 0);
+        QCOMPARE(grew.count(), 2);
+        QCOMPARE(loaded.count(), 0);
+        QCOMPARE(finished.count(), 0);
+        QVERIFY(!IndexCache::read(cachePath()).ok);
+
+        running.build();
+        QTRY_COMPARE(loaded.count(), 1);
+        QCOMPARE(loaded.first().first().toInt(), 6501);
+        QTRY_COMPARE(finished.count(), 1);
+        QVERIFY(finished.first().first().toBool());
+        running.worker->submitQuery(2, QStringLiteral("zhangfa chonglai 6496"), false); // pinyin alternates
+        QTRY_COMPARE(results.count(), 2);
+        QCOMPARE(results.last().at(2).toInt(), 1);
     }
 
     void failedPersistenceKeepsIndexQueryable()
