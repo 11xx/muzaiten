@@ -619,6 +619,9 @@ add_test(NAME test_version
 add_test(NAME test_features_status
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_features_status.py $<TARGET_FILE:muzaiten-features>
 )
+add_test(NAME test_features_indexes
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_features_indexes.py $<TARGET_FILE:muzaiten-features>
+)
 add_test(NAME test_cli_version
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_version.py
             ${CMAKE_COMMAND} ${CMAKE_BINARY_DIR}

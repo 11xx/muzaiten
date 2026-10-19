@@ -297,6 +297,7 @@ set(MUZAITEN_HEADERS
     src/db/SettingsStore.h
     src/db/Schema.h
     src/features/FeatureStore.h
+    src/features/FeatureStoreIndexes.h
     src/features/FeatureStoreLock.h
     src/features/QualityRank.h
     src/features/SongIdentity.h

@@ -1,4 +1,5 @@
 #include "app/AppPaths.h"
+#include "features/FeatureStoreIndexes.h"
 #include "features/FeatureStoreLock.h"
 #include "features/ProviderClient.h"
 #include "fs/MediaProbe.h"
@@ -127,6 +128,11 @@ struct StatusOptions {
     bool json = false;
     // Only the provider: no feature-store path is resolved or opened.
     bool semanticOnly = false;
+};
+
+struct IndexesOptions {
+    QString featuresPath;
+    bool json = false;
 };
 
 struct ProviderOptions {
@@ -654,6 +660,40 @@ void initSemanticSchema(QSqlDatabase &database)
     transaction.commit();
 }
 
+// The FeatureStoreIndexes entries the store lacks, in list order. Reads only.
+QStringList missingStoreIndexes(QSqlDatabase &database)
+{
+    QSqlQuery list(database);
+    if (!list.exec(QStringLiteral("SELECT name FROM sqlite_master WHERE type = 'index'"))) {
+        fail(list.lastError().text());
+    }
+    QSet<QString> present;
+    while (list.next()) {
+        present.insert(list.value(0).toString());
+    }
+    if (list.lastError().isValid()) {
+        fail(list.lastError().text());
+    }
+    QStringList missing;
+    for (const FeatureStoreIndexes::Index &index : FeatureStoreIndexes::all) {
+        if (!present.contains(QLatin1String(index.name))) {
+            missing.push_back(QString::fromLatin1(index.name));
+        }
+    }
+    return missing;
+}
+
+// Creates every FeatureStoreIndexes entry the store lacks and returns their
+// names; the statements change no rows and leave existing indexes alone.
+QStringList createStoreIndexes(QSqlDatabase &database)
+{
+    const QStringList missing = missingStoreIndexes(database);
+    for (const FeatureStoreIndexes::Index &index : FeatureStoreIndexes::all) {
+        execSql(database, QString::fromLatin1(index.definition));
+    }
+    return missing;
+}
+
 void initSchema(QSqlDatabase &database)
 {
     execSql(database, QStringLiteral(
@@ -670,13 +710,6 @@ void initSchema(QSqlDatabase &database)
                           " content_group_id INTEGER,"
                           " analyzed_at INTEGER NOT NULL,"
                           " status TEXT NOT NULL DEFAULT 'ok')"));
-    // Resolving a radio pick asks which files share a pick's content group, and
-    // grouping asks the same question in bulk. Without this the lookup is a full
-    // scan of `files`, which at library scale is the dominant cost of putting a
-    // single pick in the queue.
-    execSql(database, QStringLiteral(
-                          "CREATE INDEX IF NOT EXISTS idx_files_content_group"
-                          " ON files(content_group_id)"));
     execSql(database, QStringLiteral(
                           "CREATE TABLE IF NOT EXISTS content_groups(id INTEGER PRIMARY KEY AUTOINCREMENT)"));
 
@@ -724,6 +757,7 @@ void initSchema(QSqlDatabase &database)
                           " version TEXT NOT NULL)"));
 
     initSemanticSchema(database);
+    createStoreIndexes(database);
 
     QSqlQuery created(database);
     prepareOrFail(created, QStringLiteral("INSERT OR IGNORE INTO meta(key, value) VALUES('created_at', ?)"));
@@ -2364,6 +2398,7 @@ QJsonObject statusJson(QSqlDatabase &database)
         {QStringLiteral("featured_fresh"), static_cast<double>(featured - featuredStale)},
         {QStringLiteral("featured_stale"), static_cast<double>(featuredStale)},
         {QStringLiteral("pending"), 0},
+        {QStringLiteral("missing_indexes"), QJsonArray::fromStringList(missingStoreIndexes(database))},
     };
 }
 
@@ -2518,6 +2553,8 @@ void emitPlain(const QJsonObject &object)
     for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
         if (it.value().isObject()) {
             out << it.key() << ": " << QString::fromUtf8(QJsonDocument(it.value().toObject()).toJson(QJsonDocument::Compact)) << '\n';
+        } else if (it.value().isArray()) {
+            out << it.key() << ": " << QString::fromUtf8(QJsonDocument(it.value().toArray()).toJson(QJsonDocument::Compact)) << '\n';
         } else {
             out << it.key() << ": " << it.value().toVariant().toString() << '\n';
         }
@@ -3160,6 +3197,92 @@ int runStatus(const StatusOptions &options)
     return 0;
 }
 
+// Adds the indexes an existing store with this build's schema lacks, under the
+// writer lock, and nothing else: no rows, metadata or other schema change, so a
+// store last written before an index shipped gains it without an analysis run.
+// It never creates, initializes or migrates a store; any other store is the
+// same data error (exit 4) the diagnostics report.
+int runIndexes(const IndexesOptions &options)
+{
+    const QFileInfo info(options.featuresPath);
+    if (!info.exists()) {
+        failWithCode(4, QStringLiteral("feature store absent: %1 does not exist").arg(options.featuresPath));
+    }
+    if (!info.isFile()) {
+        failUnreadableStore(options.featuresPath, QStringLiteral("not a file"));
+    }
+    const QString lockFile = FeatureStoreLock::lockPath(options.featuresPath);
+    if (lockFile.isEmpty()) {
+        failWithCode(4, QStringLiteral("could not resolve the feature store at %1").arg(options.featuresPath));
+    }
+    QLockFile lock(lockFile);
+    if (!lock.tryLock(0)) {
+        if (lock.error() == QLockFile::LockFailedError) {
+            failWithCode(5, QStringLiteral("feature store is busy"));
+        }
+        failWithCode(4, QStringLiteral("could not take the writer lock %1").arg(lockFile));
+    }
+
+    // mode=rw opens the file only if it still exists: never a new, empty store.
+    SqlConnection connection;
+    QSqlDatabase &database = connection.database();
+    database.setDatabaseName(QUrl::fromLocalFile(info.absoluteFilePath()).toString(QUrl::FullyEncoded)
+                             + QStringLiteral("?mode=rw"));
+    database.setConnectOptions(QStringLiteral("QSQLITE_OPEN_URI;QSQLITE_BUSY_TIMEOUT=5000"));
+    if (!database.open()) {
+        failUnreadableStore(options.featuresPath, database.lastError().text());
+    }
+    QString unsupported;
+    try {
+        unsupported = unsupportedSchemaCause(database);
+    } catch (const std::runtime_error &error) {
+        failUnreadableStore(options.featuresPath, QString::fromUtf8(error.what()));
+    }
+    if (!unsupported.isEmpty()) {
+        failWithCode(4, QStringLiteral("feature store unsupported: %1 %2").arg(options.featuresPath, unsupported));
+    }
+    QStringList created;
+    if (!missingStoreIndexes(database).isEmpty()) {
+        SqlTransaction transaction(database, QStringLiteral("index maintenance"));
+        created = createStoreIndexes(database);
+        transaction.commit();
+    }
+
+    if (options.json) {
+        emitJson(QJsonObject{{QStringLiteral("created"), QJsonArray::fromStringList(created)}});
+    } else {
+        QTextStream out(stdout);
+        out.setEncoding(QStringConverter::Utf8);
+        out << (created.isEmpty() ? QStringLiteral("indexes up to date")
+                                  : QStringLiteral("created: %1").arg(created.join(QStringLiteral(", "))))
+            << '\n';
+    }
+    return 0;
+}
+
+IndexesOptions parseIndexes(QStringList arguments)
+{
+    IndexesOptions options;
+    for (int index = 0; index < arguments.size(); ++index) {
+        const QString word = arguments.at(index);
+        if (word == QLatin1String("--features")) {
+            if (index + 1 >= arguments.size()) {
+                failWithCode(2, QStringLiteral("indexes --features needs a path"));
+            }
+            options.featuresPath = arguments.at(++index);
+        } else if (word == QLatin1String("--json")) {
+            options.json = true;
+        } else {
+            failWithCode(2, QStringLiteral("unknown indexes option \"%1\"").arg(word));
+        }
+    }
+    // The store must already exist, so resolving the default creates no directory.
+    if (options.featuresPath.isEmpty()) {
+        options.featuresPath = QDir(AppPaths::dataDirWithoutCreating()).filePath(QStringLiteral("features.sqlite"));
+    }
+    return options;
+}
+
 ProviderOptions parseProviderOptions(QStringList arguments, bool queryCommand)
 {
     ProviderOptions options;
@@ -3326,7 +3449,7 @@ int runNeighbors(const ProviderOptions &options)
 void printUsage()
 {
     std::fputs(
-        "Usage: muzaiten-features <refresh|status|doctor|pack|model download|query|neighbors> [options]\n"
+        "Usage: muzaiten-features <refresh|status|doctor|indexes|pack|model download|query|neighbors> [options]\n"
         "       muzaiten-features --version\n"
         "\n"
         "refresh [--library PATH] [--features PATH] [--state PATH] [--semantic|--no-semantic] [--provider PATH]\n"
@@ -3336,6 +3459,7 @@ void printUsage()
         "status [--features PATH] [--state PATH] [--provider PATH] [--json]\n"
         "status --semantic-only [--state PATH] [--provider PATH] [--json]\n"
         "doctor [--features PATH] [--state PATH] [--provider PATH] [--json]\n"
+        "indexes [--features PATH] [--json]\n"
         "pack export|import FILE [--features PATH] [--dry-run] [--replace] [--json]\n"
         "  Local scalar features only. Taste/history absent; content hashes identify recordings.\n"
         "model download [--components full|audio] [--state PATH] [--provider PATH] [--json|--progress=jsonl]\n"
@@ -3550,6 +3674,9 @@ int main(int argc, char **argv)
         }
         if (command == QLatin1String("doctor")) {
             return runStatus(parseStatus(arguments, false));
+        }
+        if (command == QLatin1String("indexes")) {
+            return runIndexes(parseIndexes(arguments));
         }
         if (command == QLatin1String("model")) {
             if (arguments.isEmpty() || arguments.takeFirst() != QLatin1String("download")) {
