@@ -18,6 +18,7 @@
 #include <QStatusBar>
 #include <QThread>
 #include <QTimer>
+#include <QUuid>
 
 Q_DECLARE_LOGGING_CATEGORY(uiLog)
 
@@ -56,18 +57,10 @@ void ScanController::startScan(const QString &rootPath, int scanRootId)
         return;
     }
 
-    // Read every known track before committing scan state. The pipeline treats
-    // paths absent from the map as new and cannot mark those records missing,
-    // so any failed read must stop here.
     const QString cleanRoot = cleanDirectoryPath(rootPath);
-    auto fingerprints = m_window.m_database->trackFingerprints(cleanRoot);
-    if (!fingerprints) {
-        abortScanBeforeStart(cleanRoot, scanRootId, fingerprints.error());
-        return;
-    }
-
     qCInfo(uiLog) << "starting scan" << rootPath;
     m_enumerationIncomplete = false;
+    m_fingerprintError.clear();
     m_scanError.clear();
     m_fillError.clear();
     m_window.m_activeScanRootId = scanRootId;
@@ -89,10 +82,20 @@ void ScanController::startScan(const QString &rootPath, int scanRootId)
     options.guessPlaceholders = guessedPlaceholdersEnabled();
     options.delivery = std::make_shared<ScanDelivery>();
     m_scanDelivery = options.delivery;
+    // Every known track under the root is read on the scan thread, over its own
+    // read-only connection, so a large library does not stall the window. The
+    // pipeline treats paths absent from the map as new and cannot mark those
+    // records missing, so a failed read ends the scan before enumeration.
+    options.loadFingerprints = [databasePath = m_window.databasePath(), cleanRoot] {
+        Database database(QStringLiteral("scan-fingerprints-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        if (!database.openReadOnly(databasePath)) {
+            return std::expected<QHash<QString, TrackFingerprint>, QString>(std::unexpected(database.lastError()));
+        }
+        return database.trackFingerprints(cleanRoot);
+    };
 
     m_window.m_scanThread = new QThread(this);
-    m_window.m_scanPipeline = new ScanPipeline(m_window.m_activeScanRootPath, scanRootId,
-                                      std::move(*fingerprints), options);
+    m_window.m_scanPipeline = new ScanPipeline(m_window.m_activeScanRootPath, scanRootId, {}, options);
     m_window.m_scanPipeline->moveToThread(m_window.m_scanThread);
 
     connect(m_window.m_scanThread, &QThread::started, m_window.m_scanPipeline, &ScanPipeline::run);
@@ -122,6 +125,13 @@ void ScanController::startScan(const QString &rootPath, int scanRootId)
                 }
             });
     connect(m_window.m_scanPipeline, &ScanPipeline::enumerationIncomplete, this, [this] { m_enumerationIncomplete = true; });
+    connect(m_window.m_scanPipeline, &ScanPipeline::fingerprintsUnavailable, this, [this](const QString &error) {
+        // A library that cannot be read would fail every queued root the same
+        // way, so the queued run ends with this one error.
+        m_fingerprintError = error;
+        m_window.m_pendingScanRoots.clear();
+        m_window.m_forceFullRescan = false;
+    });
     connect(m_window.m_scanPipeline, &ScanPipeline::finished, this, &ScanController::finishScan);
     connect(m_window.m_scanPipeline, &ScanPipeline::finished, m_window.m_scanThread, &QThread::quit);
     connect(m_window.m_scanThread, &QThread::finished, m_window.m_scanPipeline, &QObject::deleteLater);
@@ -144,23 +154,23 @@ void ScanController::startScan(const QString &rootPath, int scanRootId)
     m_window.m_scanThread->start();
 }
 
-void ScanController::abortScanBeforeStart(const QString &rootPath, int scanRootId, const QString &error)
+void ScanController::finishScanWithoutFingerprints()
 {
-    // Nothing has started: no thread, ingest session, UI progress or fill pause.
-    // A library that cannot be read would fail every queued root the same way,
-    // so the queued run ends with this one error instead of repeating it.
+    // Nothing was enumerated, written or marked. The scan thread's exit resumes
+    // the placeholder fill an earlier root of this run may have left.
+    const QString rootPath = m_window.m_activeScanRootPath;
     const QString message = QStringLiteral("Scan aborted: could not read known tracks under %1 (%2)")
-                                 .arg(rootPath, error);
-    qCWarning(uiLog) << "scan aborted before enumeration:" << rootPath << error;
-    if (scanRootId > 0) {
-        m_window.m_database->setScanRootLastScanned(scanRootId, message);
+                                 .arg(rootPath, m_fingerprintError);
+    qCWarning(uiLog) << "scan aborted before enumeration:" << rootPath << m_fingerprintError;
+    if (m_window.m_activeScanRootId > 0) {
+        m_window.m_database->setScanRootLastScanned(m_window.m_activeScanRootId, message);
     }
-    m_window.m_pendingScanRoots.clear();
-    m_window.m_forceFullRescan = false;
+    m_window.m_activeScanRootId = 0;
+    m_window.m_activeScanRootPath.clear();
+    m_window.m_scanProgress->setVisible(false);
+    m_window.m_stopScanButton->setVisible(false);
+    m_window.m_stopScanButton->setEnabled(false);
     m_window.statusBar()->showMessage(message, 10000);
-    // An earlier root of this run may have left placeholders; resume their fill
-    // as a finished run would.
-    pumpMetadataFill();
 }
 
 void ScanController::scanEnabledSourceDirectories()
@@ -481,6 +491,10 @@ void ScanController::ensureDirectoryScanned(const QString &directory)
 
 void ScanController::finishScan(qint64 enumerated, qint64 indexed, qint64 skipped, bool canceled)
 {
+    if (!m_fingerprintError.isEmpty()) {
+        finishScanWithoutFingerprints();
+        return;
+    }
     // This is the foreground pass finishing (enumerate + re-read changed files), not
     // the whole library: new files were turned into placeholders and their metadata
     // is read lazily by the background fill. Report both phases honestly.

@@ -129,6 +129,9 @@
   fill with one status-bar error instead of a warning dialog per batch. The
   scan is not reported complete, skips missing-file detection and records the
   error on its source directory; a stopped fill waits for the next scan.
+- A scan reads the library's known tracks on its own thread over a read-only
+  connection, so starting a scan of a large library no longer stalls the
+  window. A failed read still ends the scan before enumeration with one error.
 
 ## [2026.10.11]
 

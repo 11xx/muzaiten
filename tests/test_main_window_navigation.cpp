@@ -672,7 +672,7 @@ private slots:
             QVERIFY(fixture.open());
             QSqlQuery query(fixture);
             if (!lateFetch) {
-                // Only the fingerprint SELECT reads this column before the scan pipeline starts.
+                // Only the fingerprint SELECT reads this column before enumeration.
                 QVERIFY(query.exec(QStringLiteral("ALTER TABLE tracks RENAME COLUMN metadata_scanned TO metadata_scanned_fault")));
                 QVERIFY(!query.exec(QStringLiteral("SELECT path, file_mtime, file_size, metadata_scanned FROM tracks")));
             }
@@ -686,19 +686,14 @@ private slots:
         };
 
         MainWindow window(&core);
-        QSqlDatabase mainConnection;
         QString expectedError = QStringLiteral("metadata_scanned");
         if (lateFetch) {
-            for (const QString &name : QSqlDatabase::connectionNames()) {
-                if (name.startsWith(QLatin1String("main-"))) {
-                    const auto connection = QSqlDatabase::database(name);
-                    if (connection.databaseName() == core.databasePath()) mainConnection = connection;
-                }
-            }
-            QVERIFY(mainConnection.isValid());
-            const QString fixtureError = FingerprintCursorFixture::install(mainConnection);
+            // The scan reads fingerprints over its own connection, so the fault
+            // must be visible to every connection to the file.
+            const QSqlDatabase fixture = QSqlDatabase::database(fixtureConnection);
+            const QString fixtureError = FingerprintCursorFixture::installPersistent(fixture);
             QVERIFY2(fixtureError.isEmpty(), qPrintable(fixtureError));
-            QSqlQuery query(mainConnection);
+            QSqlQuery query(fixture);
             QVERIFY(query.exec(QStringLiteral("SELECT COUNT(*) FROM tracks")) && query.next());
             QCOMPARE(query.value(0).toInt(), gonePaths.size());
             QVERIFY(query.prepare(QStringLiteral(
@@ -730,12 +725,7 @@ private slots:
         dismiss.start(10);
 
         window.scanSourceRoots(database->enabledScanRoots());
-        const bool started = window.m_scanThread != nullptr;
-        if (started) {
-            window.cancelScan();
-            QTRY_VERIFY_WITH_TIMEOUT(window.m_scanThread == nullptr, 10000);
-        }
-        QVERIFY2(!started, "A failed fingerprint read must not start the scan pipeline");
+        QTRY_VERIFY_WITH_TIMEOUT(window.m_scanThread == nullptr, 10000);
         QVERIFY(window.m_scanPipeline == nullptr);
         QVERIFY(window.m_pendingScanRoots.isEmpty());
         QVERIFY(!window.m_ingestSessionActive);
@@ -756,10 +746,12 @@ private slots:
         QCOMPARE(afterFailure.at(0).lastError, failures.first());
         QVERIFY(afterFailure.at(1).lastScannedAt.isEmpty());
 
-        {
-            QSqlQuery query(lateFetch ? mainConnection : QSqlDatabase::database(fixtureConnection));
-            QVERIFY(query.exec(lateFetch ? QStringLiteral("DROP VIEW temp.tracks")
-                                        : QStringLiteral("ALTER TABLE tracks RENAME COLUMN metadata_scanned_fault TO metadata_scanned")));
+        if (lateFetch) {
+            const QString restoreError = FingerprintCursorFixture::removePersistent(QSqlDatabase::database(fixtureConnection));
+            QVERIFY2(restoreError.isEmpty(), qPrintable(restoreError));
+        } else {
+            QSqlQuery query(QSqlDatabase::database(fixtureConnection));
+            QVERIFY(query.exec(QStringLiteral("ALTER TABLE tracks RENAME COLUMN metadata_scanned_fault TO metadata_scanned")));
         }
         messages.clear();
         window.scanSourceRoots(database->enabledScanRoots());

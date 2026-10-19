@@ -41,7 +41,7 @@ public:
     void finishScan(qint64, qint64, qint64, bool);
     void markScannedTracksMissing(const QStringList &paths);
 private:
-    void abortScanBeforeStart(const QString &rootPath, int scanRootId, const QString &error);
+    void finishScanWithoutFingerprints();
     void receiveTagBatch(const QVector<Track> &tracks, ScanDelivery &delivery, QString &error);
     MainWindow &m_window;
     bool m_enumerationIncomplete = false;
@@ -49,5 +49,7 @@ private:
     // and is reported once when the run finishes.
     QString m_scanError;
     QString m_fillError;
+    // The scan could not read its known tracks and ended before enumeration.
+    QString m_fingerprintError;
     std::shared_ptr<ScanDelivery> m_scanDelivery;
 };

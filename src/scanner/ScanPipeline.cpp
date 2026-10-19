@@ -123,6 +123,20 @@ bool ScanPipeline::drainDelivery()
 
 void ScanPipeline::runScan()
 {
+    if (m_options.loadFingerprints) {
+        auto loaded = m_options.loadFingerprints();
+        if (!loaded) {
+            emit fingerprintsUnavailable(loaded.error());
+            emit finished(0, 0, 0, true);
+            return;
+        }
+        m_fingerprints = std::move(*loaded);
+    }
+    if (m_cancel) {
+        emit finished(0, 0, 0, true);
+        return;
+    }
+
     const QFileInfo root(m_rootPath);
     if (!root.isDir() || root.isSymLink()) {
         emit enumerationIncomplete();

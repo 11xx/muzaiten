@@ -7,6 +7,7 @@
 #undef private
 #include "db/Database.h"
 #include "db/SettingsStore.h"
+#include "FingerprintCursorFixture.h"
 #include "scanner/ScanPipeline.h"
 
 #include <QApplication>
@@ -34,6 +35,8 @@ private slots:
     void cleanup();
     void tagBatchFailureStopsScanOnce();
     void fillFailureStopsFillOnce();
+    void fingerprintsAreReadOffTheWindowConnection();
+    void cancelDuringFingerprintReadStartsNothing();
 
 private:
     bool writeWav(const QString &path);
@@ -240,6 +243,52 @@ void ScanDeliveryTest::fillFailureStopsFillOnce()
     QVERIFY(fault.exec(QStringLiteral("DROP TRIGGER fail_fill")));
     QVERIFY2(database->beginTransaction(), qPrintable(database->lastError()));
     QVERIFY2(database->commitTransaction(), qPrintable(database->lastError()));
+}
+
+// Claim: scan start reads the known tracks over the scan's own connection, so
+// the window's connection does no fingerprint read. Rejects a GUI-thread read:
+// the fault below exists only on the window's connection and aborts that read.
+void ScanDeliveryTest::fingerprintsAreReadOffTheWindowConnection()
+{
+    const QString root = m_state->filePath(QStringLiteral("Music"));
+    const QStringList paths = writeAlbum(root, 50);
+    QCOMPARE(paths.size(), 50);
+    Database *database = m_core->database();
+    QVERIFY(database->beginTransaction());
+    for (const QString &path : paths) {
+        QVERIFY2(database->upsertTrack(knownTrack(path, QFileInfo(path).size())), qPrintable(database->lastError()));
+    }
+    QVERIFY(database->commitTransaction());
+    startWindow(true);
+    const QString fixtureError = FingerprintCursorFixture::install(libraryConnection());
+    QVERIFY2(fixtureError.isEmpty(), qPrintable(fixtureError));
+
+    m_window->startScan(root);
+    QTRY_VERIFY_WITH_TIMEOUT(m_window->m_scanThread == nullptr, 20000);
+    QVERIFY2(m_messages.filter(QStringLiteral("Scan aborted")).isEmpty(), qPrintable(m_messages.join(QLatin1Char('\n'))));
+    QVERIFY2(m_messages.contains(QStringLiteral("Scan complete: 50 files (0 changed, 50 unchanged)")),
+             qPrintable(m_messages.join(QLatin1Char('\n'))));
+}
+
+// Regression guard: a scan canceled while its fingerprints load enumerates and
+// writes nothing, and no second scan starts until the first has ended.
+void ScanDeliveryTest::cancelDuringFingerprintReadStartsNothing()
+{
+    const QString root = m_state->filePath(QStringLiteral("Music"));
+    QCOMPARE(writeAlbum(root, 50).size(), 50);
+    startWindow(true);
+    m_window->startScan(root);
+    QVERIFY(m_window->m_scanThread != nullptr);
+    m_window->cancelScan();
+    m_window->startScan(root);
+    QVERIFY(m_messages.contains(QStringLiteral("A scan is already running")));
+    QTRY_VERIFY_WITH_TIMEOUT(m_window->m_scanThread == nullptr, 20000);
+    QCOMPARE(m_core->database()->enumeratedOnlyCount(), 0);
+    QVERIFY(!m_messages.filter(QStringLiteral("Scan canceled")).isEmpty());
+
+    m_window->startScan(root);
+    QTRY_VERIFY_WITH_TIMEOUT(m_window->m_scanThread == nullptr, 20000);
+    QCOMPARE(m_core->database()->enumeratedOnlyCount(), 50);
 }
 
 QTEST_MAIN(ScanDeliveryTest)

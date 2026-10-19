@@ -37,7 +37,8 @@ as deleted.
 A batch the database rejects rolls back and stops its scan or background fill.
 Batches committed before it remain; later batches are not written, missing-file
 detection is skipped, and the scan is not reported complete.
-A scan first reads all of the library's records for tracks under its directory.
+A scan first reads all of the library's records for tracks under its directory,
+on the scan's own read-only connection so the window stays responsive.
 A database error, including one after some records have been read, stops the
 scan before enumerating files, adding placeholders, reading tags or marking
 anything missing. The status bar and the source directory's last-scan status

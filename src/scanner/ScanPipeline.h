@@ -10,6 +10,8 @@
 #include <QVector>
 
 #include <atomic>
+#include <expected>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -42,6 +44,11 @@ public:
         // previous one, and missingReady/finished wait for the last release.
         // A closed gate ends the run as canceled. Null emits unacknowledged.
         std::shared_ptr<ScanDelivery> delivery;
+        // When set, the scan reads its fingerprints with this on the scan
+        // thread before enumerating, replacing the constructor's map. A
+        // failure emits fingerprintsUnavailable and ends the run canceled
+        // without touching the filesystem.
+        std::function<std::expected<QHash<QString, TrackFingerprint>, QString>()> loadFingerprints;
     };
 
     // fingerprints is path -> {mtime,size,metadataScanned} of known tracks under
@@ -70,6 +77,7 @@ signals:
     void progress(qint64 enumerated, qint64 toProcess, qint64 processed, QString phase);
     void missingReady(QStringList paths);
     void enumerationIncomplete();
+    void fingerprintsUnavailable(QString error);
     void finished(qint64 enumerated, qint64 indexed, qint64 skipped, bool canceled);
 
 private:
