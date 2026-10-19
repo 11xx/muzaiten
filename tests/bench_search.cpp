@@ -942,6 +942,7 @@ int coldBuild(Database &db, const QString &librarySqlite, const QString &scratch
     phase("first batch", firstBatchNs);
     phase("cursor batches", cursorNs);
     phase("index appends", streamNs - cursorNs);
+    std::printf("  peak RSS             %lld KiB\n", static_cast<long long>(peakResidentKiB()));
 
     const QByteArray digest = serializedIndexDigest(index.records(), scratch);
     if (digest.isEmpty()) return 1;
