@@ -41,9 +41,14 @@ new session is ready. A mix or seed that cannot produce a session says so in
 the status bar and leaves everything as it was. A later start replaces a start
 still preparing, and Stop discards it; neither ever plays or records picks
 from the discarded one. If the library changes while a session prepares (a
-scan writing tracks, a rating edit), that preparation is discarded and
-prepared again from the changed library, so a session never starts from a
-library that has since changed. Resuming a saved session at startup and the
+scan writing tracks, a rating edit), it is prepared once more from the changed
+library. A library that keeps changing, as during a first import, does not hold
+the start back: the second preparation is used even if the library moved
+again, after checking what plays at once against the current library. A seed
+that has left it ends the start, an artist whose chosen opening track has left
+it reports that radio is unavailable, and an opening mix or taste-seed pick
+that has left it is skipped. Later picks are always checked against the
+current library before they are queued. Resuming a saved session at startup and the
 Radio shuffle session are prepared the same way: a start or Stop made in the
 meantime wins over the resumed session.
 

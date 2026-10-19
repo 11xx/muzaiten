@@ -280,6 +280,14 @@ private:
     RadioStorePaths radioStorePaths() const;
     // The library's content revision, compared against a preparation's snapshot.
     qint64 liveLibraryRevision() const;
+    // A preparation whose snapshot the library has moved past is prepared
+    // again, at most kRadioPreparationRetries times: during a scan the library
+    // moves on every completion, and an unbounded retry would never start.
+    // The last preparation installs even when outdated; each finish checks
+    // what it queues at once (seeds, artist representative, opening picks)
+    // against the live library, and the pool's picks are resolved live later.
+    static constexpr int kRadioPreparationRetries = 1;
+    bool radioPreparationOutdated(qint64 snapshotRevision, int attempt) const;
     TrackScorer::Weights radioScoringWeights() const;
     TrackScorer::RadioSessionDecay radioSessionDecay() const;
     void applyActiveRadioProfile();
@@ -301,7 +309,7 @@ private:
     // Resumes the saved session once its rebuild, prepared on a worker,
     // finishes; a start or Stop in the meantime wins and the rebuild is dropped.
     void maybeRestoreRadioSession();
-    void prepareRestoredRadioSession(const RestoredRadioRequest &request, quint64 requestId);
+    void prepareRestoredRadioSession(const RestoredRadioRequest &request, quint64 requestId, int attempt);
     void finishRestoredRadioSession(const RestoredRadioRequest &request, RestoredRadio restored);
     void reconcileRadioPendingState();
     // Maintains the ambient, anchorless radio provider used only by
@@ -310,7 +318,7 @@ private:
     // prepared on a worker and replaces the previous one when it finishes,
     // unless a later sync, a mode change or an explicit session came first.
     void syncRadioShuffleSession();
-    void prepareRadioShuffleSession(const QString &currentPath, quint64 syncId);
+    void prepareRadioShuffleSession(const QString &currentPath, quint64 syncId, int attempt);
     void finishRadioShuffleSession(ShuffleRadioInputs inputs);
 
     // Generates up to `count` fresh picks from a snapshot of the rolling
@@ -325,17 +333,18 @@ private:
     // Seeded starts are fenced by m_radioRequestId alone, as their queue is
     // already replaced; artist and pool starts also by m_radioStartPreparationId,
     // since they leave the current radio alone until they succeed.
-    void prepareSeededRadioStart(const QStringList &seedPaths, quint64 requestId);
+    void prepareSeededRadioStart(const QStringList &seedPaths, quint64 requestId, int attempt);
     void finishSeededRadioStart(SeededRadioInputs inputs);
     // Starts an artist or pool start's preparation, superseding one still
-    // running. On a current completion, a usable(result) is handed to
-    // install(result) right after hooks.beforeQueueReplaced; hooks.finished
-    // reports the outcome either way.
+    // running. On a current completion, usable(result) checks the result
+    // against the live library, dropping what has left it, and a usable
+    // result is handed to install(result) right after
+    // hooks.beforeQueueReplaced; hooks.finished reports the outcome either way.
     template <typename Result, typename Prepare, typename Usable, typename Install>
     void prepareRadioStart(Prepare prepare, Usable usable, Install install, RadioStartHooks hooks);
     template <typename Result, typename Prepare, typename Usable, typename Install>
     void prepareRadioStartAttempt(Prepare prepare, Usable usable, Install install, RadioStartHooks hooks,
-                                  quint64 requestId, quint64 preparationId);
+                                  quint64 requestId, quint64 preparationId, int attempt);
     void finishArtistRadioStart(const QString &artistName, ArtistRadioInputs inputs);
     void finishPoolRadioStart(const PoolRadioRequest &request, PoolRadioStart start);
     // Invalidates an artist or pool start still preparing.
@@ -432,6 +441,9 @@ private:
     quint64           m_radioStartPreparationId = 0;
     // Generator for sessions built by radio starts; null means the global one.
     QRandomGenerator *m_radioRng = nullptr;
+    // Test seam: runs on the GUI thread as each worker preparation completes,
+    // before the completion is handled.
+    std::function<void()> m_radioPreparationFinishedHook;
     quint64           m_radioSessionRevision = 0;
     quint64           m_radioQueueRevision = 0;
     // "Adventurous" boost state -- see setRadioAdventurous's doc comment.

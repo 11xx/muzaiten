@@ -1332,6 +1332,11 @@ qint64 AppCore::liveLibraryRevision() const
     return m_database == nullptr ? -1 : m_database->searchContentState().revision;
 }
 
+bool AppCore::radioPreparationOutdated(qint64 snapshotRevision, int attempt) const
+{
+    return attempt < kRadioPreparationRetries && snapshotRevision != liveLibraryRevision();
+}
+
 TrackScorer::Weights AppCore::radioScoringWeights() const
 {
     return m_radioProfileStore.activeProfile().weights;
@@ -1600,14 +1605,14 @@ void AppCore::maybeRestoreRadioSession()
     request.weights = radioScoringWeights();
     request.sessionDecay = radioSessionDecay();
     request.currentPath = m_player->currentTrack().path;
-    prepareRestoredRadioSession(request, m_radioRequestId);
+    prepareRestoredRadioSession(request, m_radioRequestId, 0);
 }
 
-void AppCore::prepareRestoredRadioSession(const RestoredRadioRequest &request, quint64 requestId)
+void AppCore::prepareRestoredRadioSession(const RestoredRadioRequest &request, quint64 requestId, int attempt)
 {
     prepareRadioOnWorker<RestoredRadio>(
         [request](const RadioSources &sources) { return prepareRestoredRadio(sources, request); },
-        [this, request, requestId](RadioPrepared<RestoredRadio> prepared) {
+        [this, request, requestId, attempt](RadioPrepared<RestoredRadio> prepared) {
             // A start or Stop since the restore began owns radio and its saved state.
             if (requestId != m_radioRequestId || m_player == nullptr || m_player->radioActive()) {
                 return;
@@ -1616,8 +1621,8 @@ void AppCore::prepareRestoredRadioSession(const RestoredRadioRequest &request, q
                 qWarning("radio-restore: preparing on the GUI thread; worker stores unavailable: %s",
                          qPrintable(prepared.error));
                 prepared.result = prepareRestoredRadio(radioSources(), request);
-            } else if (prepared.libraryRevision != liveLibraryRevision()) {
-                prepareRestoredRadioSession(request, requestId);
+            } else if (radioPreparationOutdated(prepared.libraryRevision, attempt)) {
+                prepareRestoredRadioSession(request, requestId, attempt + 1);
                 return;
             }
             finishRestoredRadioSession(request, std::move(prepared.result));
@@ -1626,6 +1631,20 @@ void AppCore::prepareRestoredRadioSession(const RestoredRadioRequest &request, q
 
 void AppCore::finishRestoredRadioSession(const RestoredRadioRequest &request, RestoredRadio restored)
 {
+    // The snapshot may predate the removal of the anchors the session needs.
+    if (restored.session && request.kind == QLatin1String("seeded")) {
+        for (const QString &path : std::as_const(restored.seedPaths)) {
+            if (m_database->trackForPath(path).path.isEmpty()) {
+                restored.session.reset();
+                restored.discardReason = QStringLiteral("stale seeded session; an anchor is no longer in the library");
+                break;
+            }
+        }
+    } else if (restored.session && request.kind == QLatin1String("artist")
+               && m_database->tracksForArtist(restored.artistName).isEmpty()) {
+        restored.session.reset();
+        restored.discardReason = QStringLiteral("stale artist session; artist is no longer in the library");
+    }
     if (!restored.session) {
         if (!restored.discardReason.isEmpty()) {
             qInfo("radio-restore: clearing %s", qPrintable(restored.discardReason));
@@ -1767,14 +1786,14 @@ void AppCore::syncRadioShuffleSession()
     const QString currentPath = m_player->currentTrack().path;
     m_radioShuffleAwaitingInitialTrack =
         currentPath.isEmpty() || m_database->trackForPath(currentPath).path.isEmpty();
-    prepareRadioShuffleSession(currentPath, ++m_radioShuffleSyncId);
+    prepareRadioShuffleSession(currentPath, ++m_radioShuffleSyncId, 0);
 }
 
-void AppCore::prepareRadioShuffleSession(const QString &currentPath, quint64 syncId)
+void AppCore::prepareRadioShuffleSession(const QString &currentPath, quint64 syncId, int attempt)
 {
     prepareRadioOnWorker<ShuffleRadioInputs>(
         [currentPath](const RadioSources &sources) { return prepareShuffleRadio(sources, currentPath); },
-        [this, currentPath, syncId](RadioPrepared<ShuffleRadioInputs> prepared) {
+        [this, currentPath, syncId, attempt](RadioPrepared<ShuffleRadioInputs> prepared) {
             if (syncId != m_radioShuffleSyncId || m_player == nullptr
                 || m_player->shuffleMode() != ShuffleMode::Radio || m_player->radioActive()) {
                 return;
@@ -1783,8 +1802,8 @@ void AppCore::prepareRadioShuffleSession(const QString &currentPath, quint64 syn
                 qWarning("radio shuffle: preparing on the GUI thread; worker stores unavailable: %s",
                          qPrintable(prepared.error));
                 prepared.result = prepareShuffleRadio(radioSources(), currentPath);
-            } else if (prepared.libraryRevision != liveLibraryRevision()) {
-                prepareRadioShuffleSession(currentPath, syncId);
+            } else if (radioPreparationOutdated(prepared.libraryRevision, attempt)) {
+                prepareRadioShuffleSession(currentPath, syncId, attempt + 1);
                 return;
             }
             finishRadioShuffleSession(std::move(prepared.result));
@@ -1896,7 +1915,7 @@ bool AppCore::startRadio(const QStringList &requestedSeedPaths)
     }
 
     setRadioLoading(true);
-    prepareSeededRadioStart(seedPaths, requestId);
+    prepareSeededRadioStart(seedPaths, requestId, 0);
     return true;
 }
 
@@ -1905,8 +1924,11 @@ void AppCore::prepareRadioOnWorker(Prepare prepare, Finish finish)
 {
     auto prepared = std::make_shared<RadioPrepared<Result>>();
     auto *watcher = new QFutureWatcher<void>(this);
-    connect(watcher, &QFutureWatcher<void>::finished, this, [watcher, prepared, finish]() {
+    connect(watcher, &QFutureWatcher<void>::finished, this, [this, watcher, prepared, finish]() {
         watcher->deleteLater();
+        if (m_radioPreparationFinishedHook) {
+            m_radioPreparationFinishedHook();
+        }
         finish(std::move(*prepared));
     });
     // The worker owns every connection it reads through and every
@@ -1930,16 +1952,16 @@ void AppCore::prepareRadioStart(Prepare prepare, Usable usable, Install install,
     cancelRadioStartPreparation();
     setRadioStartPreparing(true);
     prepareRadioStartAttempt<Result>(std::move(prepare), std::move(usable), std::move(install), std::move(hooks),
-                                     m_radioRequestId, m_radioStartPreparationId);
+                                     m_radioRequestId, m_radioStartPreparationId, 0);
 }
 
 template <typename Result, typename Prepare, typename Usable, typename Install>
 void AppCore::prepareRadioStartAttempt(Prepare prepare, Usable usable, Install install, RadioStartHooks hooks,
-                                       quint64 requestId, quint64 preparationId)
+                                       quint64 requestId, quint64 preparationId, int attempt)
 {
     prepareRadioOnWorker<Result>(
         prepare,
-        [this, prepare, usable, install, hooks, requestId, preparationId](RadioPrepared<Result> prepared) {
+        [this, prepare, usable, install, hooks, requestId, preparationId, attempt](RadioPrepared<Result> prepared) {
             const auto report = [&hooks](RadioStartOutcome outcome) {
                 if (hooks.finished) {
                     hooks.finished(outcome);
@@ -1953,8 +1975,9 @@ void AppCore::prepareRadioStartAttempt(Prepare prepare, Usable usable, Install i
                 qWarning("radio: preparing on the GUI thread; worker stores unavailable: %s",
                          qPrintable(prepared.error));
                 prepared.result = prepare(radioSources());
-            } else if (prepared.libraryRevision != liveLibraryRevision()) {
-                prepareRadioStartAttempt<Result>(prepare, usable, install, hooks, requestId, preparationId);
+            } else if (radioPreparationOutdated(prepared.libraryRevision, attempt)) {
+                prepareRadioStartAttempt<Result>(prepare, usable, install, hooks, requestId, preparationId,
+                                                 attempt + 1);
                 return;
             }
             setRadioStartPreparing(false);
@@ -1970,11 +1993,11 @@ void AppCore::prepareRadioStartAttempt(Prepare prepare, Usable usable, Install i
         });
 }
 
-void AppCore::prepareSeededRadioStart(const QStringList &seedPaths, quint64 requestId)
+void AppCore::prepareSeededRadioStart(const QStringList &seedPaths, quint64 requestId, int attempt)
 {
     prepareRadioOnWorker<SeededRadioInputs>(
         [seedPaths](const RadioSources &sources) { return prepareSeededRadio(sources, seedPaths); },
-        [this, seedPaths, requestId](RadioPrepared<SeededRadioInputs> prepared) {
+        [this, seedPaths, requestId, attempt](RadioPrepared<SeededRadioInputs> prepared) {
             if (requestId != m_radioRequestId || m_database == nullptr || m_player == nullptr
                 || !m_player->radioActive()) {
                 return;
@@ -1985,8 +2008,8 @@ void AppCore::prepareSeededRadioStart(const QStringList &seedPaths, quint64 requ
                 finishSeededRadioStart(prepareSeededRadio(radioSources(), seedPaths));
                 return;
             }
-            if (prepared.libraryRevision != liveLibraryRevision()) {
-                prepareSeededRadioStart(seedPaths, requestId);
+            if (radioPreparationOutdated(prepared.libraryRevision, attempt)) {
+                prepareSeededRadioStart(seedPaths, requestId, attempt + 1);
                 return;
             }
             finishSeededRadioStart(std::move(prepared.result));
@@ -1995,7 +2018,12 @@ void AppCore::prepareSeededRadioStart(const QStringList &seedPaths, quint64 requ
 
 void AppCore::finishSeededRadioStart(SeededRadioInputs inputs)
 {
-    if (inputs.seedsMissing) {
+    // The snapshot may predate a seed's removal; the pool needs no such check,
+    // since resolveRadioPick drops a candidate that has left the library.
+    const bool seedsLive = std::ranges::all_of(inputs.seedPaths, [this](const QString &path) {
+        return !m_database->trackForPath(path).path.isEmpty();
+    });
+    if (inputs.seedsMissing || !seedsLive) {
         stopRadio();
         return;
     }
@@ -2063,7 +2091,15 @@ bool AppCore::startArtistRadio(const QString &artistName, RadioStartHooks hooks)
     }
     prepareRadioStart<ArtistRadioInputs>(
         [trimmedArtist](const RadioSources &sources) { return prepareArtistRadio(sources, trimmedArtist); },
-        [](const ArtistRadioInputs &inputs) { return !inputs.representative.path.isEmpty(); },
+        [this](ArtistRadioInputs &inputs) {
+            // The representative opens the queue, so it must still be in the
+            // library; the pool may keep tracks removed after the snapshot, as
+            // resolveRadioPick drops them at pick time.
+            if (!inputs.representative.path.isEmpty()) {
+                inputs.representative = m_database->trackForPath(inputs.representative.path);
+            }
+            return !inputs.representative.path.isEmpty();
+        },
         [this, trimmedArtist](ArtistRadioInputs inputs) { finishArtistRadioStart(trimmedArtist, std::move(inputs)); },
         std::move(hooks));
     return true;
@@ -2177,7 +2213,24 @@ bool AppCore::startPoolRadio(const QString &mode, const TasteProfile *taste, con
 
     prepareRadioStart<PoolRadioStart>(
         [request](const RadioSources &sources) { return preparePoolRadio(sources, request); },
-        [](const PoolRadioStart &start) { return start.session != nullptr; },
+        [this](PoolRadioStart &start) {
+            // The opening picks go straight to the queue, so each is resolved
+            // again against the live library; the pool may keep tracks removed
+            // after the snapshot, as resolveRadioPick drops them at pick time.
+            if (start.session == nullptr) {
+                return false;
+            }
+            const QSet<QString> neverRadioPaths = m_database->flaggedPaths(Database::TrackFlag::NeverRadio);
+            QVector<Track> livePicks;
+            for (const Track &pick : std::as_const(start.picks)) {
+                Track live = resolveRadioPick(pick.path, neverRadioPaths);
+                if (!live.path.isEmpty()) {
+                    livePicks.push_back(std::move(live));
+                }
+            }
+            start.picks = std::move(livePicks);
+            return !start.picks.isEmpty();
+        },
         [this, request](PoolRadioStart start) { finishPoolRadioStart(request, std::move(start)); },
         std::move(hooks));
     return true;

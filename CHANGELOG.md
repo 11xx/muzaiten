@@ -18,8 +18,10 @@
   current queue and session, with the `Loading radio` indicator showing, until
   the new session is ready; a start that cannot produce one reports it in the
   status bar and changes nothing. A later start or Stop discards a preparation
-  still running, and a library change during one prepares it again, so a
-  discarded preparation never plays or records picks. Picks and their
+  still running, so a discarded preparation never plays or records picks. A
+  library change during a preparation prepares it once more; a library that
+  keeps changing (a first import) still starts, with the seed, the artist's
+  opening track and the opening picks checked against the current library. Picks and their
   explanations are the same as before for the same seed and library.
 - `muzaitenctl start-artist-radio`, `start-mix` and `start-taste-radio` reply
   once the background preparation finishes, with the same words as before, or

@@ -10,6 +10,7 @@
 #include "playback/PlaybackBackend.h"
 #include "player/PlayerCore.h"
 #include "reco/RadioSession.h"
+#include "reco/TasteProfile.h"
 #include "scrobble/ListenHistoryStore.h"
 
 #include <QDir>
@@ -68,7 +69,9 @@ QStringList componentList(const QList<TrackScorer::Component> &components)
 // Radio starts prepare their session on a worker. These tests pin what that
 // must not change: the picks a seeded start makes, and that a preparation
 // overtaken by a later start, a Stop or a library change never reaches the
-// queue or the listening history.
+// queue or the listening history. A library that changes on every completion
+// (a scan importing tracks) still starts after a bounded number of
+// preparations, and what the start queues at once is checked live.
 class RadioStartPreparationTest final : public QObject {
     Q_OBJECT
 private slots:
@@ -310,6 +313,183 @@ private slots:
         QVERIFY(core.settings()->setting(QStringLiteral("radio.session.state")).isEmpty());
     }
 
+    // Claim: a seeded start finishes after kRadioPreparationRetries
+    // re-preparations even when the library changes on every completion, as
+    // it does while a scan imports tracks. Rejects an unbounded retry, which
+    // discards every preparation and never queues the tail.
+    void seededStartFinishesWhileLibraryKeepsChanging()
+    {
+        int completions = 0;
+        AppCore core(new FakePlayback, nullptr);
+        QVector<Track> tracks;
+        populateLibrary(core, &tracks);
+        core.database()->setSetting(QStringLiteral("radio.batchSize"), QStringLiteral("4"));
+        core.m_radioPreparationFinishedHook = [this, &core, &completions]() {
+            ++completions;
+            addTrack(core, completions);
+        };
+
+        QVERIFY(core.startRadio(tracks.at(5).path));
+        QTRY_VERIFY_WITH_TIMEOUT(core.m_radioSession != nullptr && !core.radioLoading(), 10000);
+
+        QCOMPARE(completions, AppCore::kRadioPreparationRetries + 1);
+        QVERIFY(core.player()->radioActive());
+        QCOMPARE(core.player()->queue().first().path, tracks.at(5).path);
+        QVERIFY(core.player()->queue().size() > 1);
+        core.m_radioPreparationFinishedHook = {};
+        core.stopRadio();
+    }
+
+    // Claim: an artist start finishes after kRadioPreparationRetries
+    // re-preparations even when the library changes on every completion.
+    // Rejects an unbounded retry, which never starts.
+    void artistStartFinishesWhileLibraryKeepsChanging()
+    {
+        int completions = 0;
+        AppCore core(new FakePlayback, nullptr);
+        populateLibrary(core);
+        sentinelQueue(core);
+        core.m_radioPreparationFinishedHook = [this, &core, &completions]() {
+            ++completions;
+            addTrack(core, completions);
+        };
+
+        Outcome start;
+        QVERIFY(core.startArtistRadio(artistName(3), start.hooks()));
+        QTRY_VERIFY_WITH_TIMEOUT(start.outcome.has_value(), 10000);
+
+        QCOMPARE(*start.outcome, AppCore::RadioStartOutcome::Started);
+        QCOMPARE(completions, AppCore::kRadioPreparationRetries + 1);
+        QCOMPARE(core.player()->queue().first().artistName, artistName(3));
+        core.m_radioPreparationFinishedHook = {};
+        core.stopRadio();
+    }
+
+    // Claim: a seed removed after the last preparation's snapshot still ends
+    // the start, although that preparation installs without another retry.
+    // Rejects installing the snapshot unchecked, which queues and records
+    // picks for a seed that has left the library, and an unbounded retry,
+    // which never ends.
+    void seedRemovedAfterLastSnapshotEndsStart()
+    {
+        int completions = 0;
+        AppCore core(new FakePlayback, nullptr);
+        QVector<Track> tracks;
+        populateLibrary(core, &tracks);
+        core.database()->setSetting(QStringLiteral("radio.batchSize"), QStringLiteral("4"));
+        const Track seed = tracks.at(11);
+        core.m_radioPreparationFinishedHook = [this, &core, &completions, &seed]() {
+            ++completions;
+            if (completions == AppCore::kRadioPreparationRetries + 1) {
+                QCOMPARE(core.database()->markTracksMissing({seed.path}), 1);
+                QCOMPARE(core.database()->removeMissingTracks(), 1);
+            } else {
+                addTrack(core, completions);
+            }
+        };
+
+        QVERIFY(core.startRadio(seed.path));
+        QTRY_VERIFY_WITH_TIMEOUT(!core.player()->radioActive(), 10000);
+
+        QCOMPARE(completions, AppCore::kRadioPreparationRetries + 1);
+        QVERIFY(core.m_radioSession == nullptr);
+        QVERIFY(!core.radioLoading());
+        QCOMPARE(core.player()->queue().size(), 1);
+        QCOMPARE(core.player()->queue().first().path, seed.path);
+        QVERIFY(core.listenHistory()->radioPickEvents().isEmpty());
+        core.m_radioPreparationFinishedHook = {};
+    }
+
+    // Claim: a pool start's opening picks, drawn on the worker, are resolved
+    // again against the live library, so a pick removed after the last
+    // snapshot is never queued or recorded. Rejects queueing the worker's
+    // picks unchecked, and an unbounded retry, which never starts.
+    void openingPickRemovedAfterSnapshotIsNotQueued()
+    {
+        int completions = 0;
+        AppCore core(new FakePlayback, nullptr);
+        QVector<Track> tracks;
+        populateLibrary(core, &tracks);
+        sentinelQueue(core);
+        core.database()->setSetting(QStringLiteral("radio.batchSize"), QStringLiteral("15"));
+        core.setRadioRefillThreshold(0);
+        TasteProfile taste;
+        taste.genres = {{QStringLiteral("bebop"), 0.5}, {QStringLiteral("krautrock"), 0.5}};
+        const QString name = QStringLiteral("Preparation seed");
+        QString error;
+        QVERIFY2(TasteProfiles::importProfile(name, taste, false, false, &error), qPrintable(error));
+        QRandomGenerator rng(20261019);
+        core.m_radioRng = &rng;
+        // The last preparation's 15 picks come from 48 tracks of 6 artists;
+        // removing all but one artist's 8 leaves at least 7 of them gone.
+        core.m_radioPreparationFinishedHook = [this, &core, &completions, &tracks]() {
+            ++completions;
+            if (completions == AppCore::kRadioPreparationRetries + 1) {
+                for (int artist = 1; artist < kArtists; ++artist) {
+                    removeArtist(core, tracks, artistName(artist));
+                }
+            } else {
+                addTrack(core, completions);
+            }
+        };
+
+        Outcome start;
+        QCOMPARE(core.startTasteRadio(name, start.hooks()), AppCore::TasteRadioStart::Started);
+        QTRY_VERIFY_WITH_TIMEOUT(start.outcome.has_value(), 10000);
+
+        QCOMPARE(completions, AppCore::kRadioPreparationRetries + 1);
+        QCOMPARE(*start.outcome, AppCore::RadioStartOutcome::Started);
+        const QVector<Track> queue = core.player()->queue();
+        QVERIFY(!queue.isEmpty());
+        for (const Track &track : queue) {
+            QVERIFY2(!core.database()->trackForPath(track.path).path.isEmpty(), qPrintable(track.path));
+        }
+        const auto events = core.listenHistory()->radioPickEvents();
+        QCOMPARE(events.size(), queue.size());
+        for (const auto &event : events) {
+            QVERIFY2(!core.database()->trackForPath(event.track.path).path.isEmpty(), qPrintable(event.track.path));
+        }
+        core.m_radioPreparationFinishedHook = {};
+        core.stopRadio();
+        core.m_radioRng = nullptr;
+    }
+
+    // Claim: the saved session comes back after kRadioPreparationRetries
+    // re-preparations even when the library changes on every completion.
+    // Rejects an unbounded retry, which never resumes radio.
+    void restoreFinishesWhileLibraryKeepsChanging()
+    {
+        QVector<Track> tracks;
+        {
+            AppCore core(new FakePlayback, nullptr);
+            populateLibrary(core, &tracks);
+        }
+        const QJsonObject saved{
+            {QStringLiteral("active"), true},
+            {QStringLiteral("kind"), QStringLiteral("seeded")},
+            {QStringLiteral("seedPaths"), QJsonArray{tracks.at(2).path}},
+        };
+        {
+            SettingsStore state(QDir(m_root->path()).filePath(QStringLiteral("state/state.sqlite")));
+            QVERIFY(state.isOpen());
+            QVERIFY(state.setSetting(QStringLiteral("radio.session.state"),
+                                     QString::fromUtf8(QJsonDocument(saved).toJson(QJsonDocument::Compact))));
+        }
+
+        int completions = 0;
+        AppCore core(new FakePlayback, nullptr);
+        core.m_radioPreparationFinishedHook = [this, &core, &completions]() {
+            ++completions;
+            addTrack(core, completions);
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(core.player()->radioActive(), 10000);
+
+        QCOMPARE(completions, AppCore::kRadioPreparationRetries + 1);
+        QCOMPARE(core.m_radioSessionSeedPaths, QStringList{tracks.at(2).path});
+        core.m_radioPreparationFinishedHook = {};
+        core.stopRadio();
+    }
+
 private:
     struct Outcome {
         std::optional<AppCore::RadioStartOutcome> outcome;
@@ -359,6 +539,20 @@ private:
             }
         }
         QVERIFY(core.database()->setGenreAlias(QStringLiteral("hard bop"), QStringLiteral("bebop")));
+    }
+
+    // A track the library did not have, which moves its revision.
+    void addTrack(AppCore &core, int number)
+    {
+        Track track;
+        track.parentDir = m_root->filePath(QStringLiteral("music"));
+        track.filename = QStringLiteral("added-%1.flac").arg(number);
+        track.path = track.parentDir + QLatin1Char('/') + track.filename;
+        track.title = QStringLiteral("Added track %1").arg(number);
+        track.artistName = track.albumArtistName = QStringLiteral("Added artist");
+        track.durationMs = 180000;
+        track.codec = QStringLiteral("flac");
+        QVERIFY2(core.database()->upsertTrack(track), qPrintable(core.database()->lastError()));
     }
 
     Track sentinelQueue(AppCore &core)
