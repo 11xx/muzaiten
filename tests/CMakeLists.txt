@@ -20,6 +20,28 @@ function(add_muzaiten_test name source)
     add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
+# Every test executable in this directory draws offscreen, however it is
+# declared: the link runs once all of the directory's targets exist.
+add_library(muzaiten_test_offscreen OBJECT TestOffscreenPlatform.cpp)
+target_link_libraries(muzaiten_test_offscreen PUBLIC Qt6::Core)
+target_compile_features(muzaiten_test_offscreen PRIVATE cxx_std_26)
+function(link_muzaiten_test_offscreen)
+    get_property(test_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(test_target IN LISTS test_targets)
+        get_target_property(test_target_type ${test_target} TYPE)
+        if(test_target_type STREQUAL "EXECUTABLE")
+            target_link_libraries(${test_target} PRIVATE muzaiten_test_offscreen)
+        endif()
+    endforeach()
+endfunction()
+cmake_language(DEFER CALL link_muzaiten_test_offscreen)
+
+# A widget test started from a shell whose platform it cannot load still runs.
+add_test(NAME test_offscreen_platform_default COMMAND test_track_menu_sections)
+set_tests_properties(test_offscreen_platform_default PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=muzaiten-no-such-platform"
+    ENVIRONMENT_MODIFICATION "MUZAITEN_TEST_DISPLAY=unset:")
+
 add_muzaiten_test(test_rating test_rating.cpp)
 add_executable(test_index_cache test_index_cache.cpp)
 target_include_directories(test_index_cache PRIVATE ../src)

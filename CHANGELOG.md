@@ -41,6 +41,9 @@
 - `make test` runs the suite on a private D-Bus session when `dbus-run-session`
   is installed, so test instances never appear as media players in the
   desktop's media controls. `TEST_BUS=` runs it on the current session.
+- Test binaries draw offscreen even when run directly from a desktop shell,
+  so a failing test cannot open windows or modal dialogs on the desktop.
+  `MUZAITEN_TEST_DISPLAY=1` keeps the platform the shell provides.
 
 ### Artwork
 
