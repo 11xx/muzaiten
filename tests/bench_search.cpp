@@ -921,8 +921,12 @@ int coldBuild(Database &db, const QString &librarySqlite, const QString &scratch
     const auto cursor = db.beginTrackSearchStream();
     QVector<Search::SearchRecord> batch;
     qint64 firstBatchNs = -1;
+    qint64 cursorNs = 0;
+    QElapsedTimer step;
     for (bool more = true; more;) {
+        step.start();
         more = cursor->nextBatch(3000, batch);
+        cursorNs += step.nsecsElapsed();
         if (!cursor->lastError().isEmpty()) {
             std::fprintf(stderr, "cursor failed: %s\n", qPrintable(cursor->lastError()));
             return 1;
@@ -936,6 +940,8 @@ int coldBuild(Database &db, const QString &librarySqlite, const QString &scratch
                 static_cast<long long>(index.size()), QThread::idealThreadCount());
     phase("stream build", streamNs);
     phase("first batch", firstBatchNs);
+    phase("cursor batches", cursorNs);
+    phase("index appends", streamNs - cursorNs);
 
     const QByteArray digest = serializedIndexDigest(index.records(), scratch);
     if (digest.isEmpty()) return 1;
