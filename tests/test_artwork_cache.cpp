@@ -261,43 +261,50 @@ private slots:
         QCOMPARE(colorTypes, (QList<int>{2, 6}));
     }
 
-    void legacyCacheShrinksAndKeepsCurrentCover()
+    // Claim: a store from before retention (or one whose conversion never
+    // finished) is replaced by an empty store at open, without rewriting its
+    // pages, and covers regenerate on request. Rejects converting it with a
+    // VACUUM, which held the worker, and a quit, for seconds on large stores.
+    void legacyCacheIsReplacedByAnEmptyStore()
     {
         QTemporaryDir root;
         QVERIFY(root.isValid());
         const QString directory = source(root, QStringLiteral("current"), qRgb(13, 29, 47));
         const QString path = root.filePath(QStringLiteral("artwork.sqlite"));
-        {
-            auto worker = cache(path);
-            QVERIFY(!request(*worker, directory).isNull());
-        }
-        qint64 oldSize = 0;
-        {
-            Connection db(path);
-            QVERIFY(db.exec(QStringLiteral("DROP TABLE artwork_retention")));
-            QVERIFY(db.exec(QStringLiteral("PRAGMA user_version=0")));
-            QVERIFY(db.exec(QStringLiteral("PRAGMA auto_vacuum=NONE")));
-            QVERIFY(db.exec(QStringLiteral("VACUUM")));
-            QVERIFY(db.db.transaction());
-            for (int i = 0; i < 64; ++i) {
-                QSqlQuery query(db.db);
-                query.prepare(QStringLiteral("INSERT INTO artwork_blobs VALUES(?, 0, 128, 128, 0, zeroblob(524288), '2000-01-01')"));
-                query.addBindValue(QStringLiteral("!obsolete-%1").arg(i));
-                QVERIFY(query.exec());
+        for (const bool retentionLedger : {false, true}) {
+            QFile::remove(path);
+            {
+                Connection db(path);
+                QVERIFY(db.exec(QStringLiteral("PRAGMA auto_vacuum=NONE")));
+                QVERIFY(db.exec(QStringLiteral(
+                    "CREATE TABLE artwork_blobs (cache_key TEXT PRIMARY KEY, source INTEGER NOT NULL, width INTEGER, "
+                    "height INTEGER, format INTEGER NOT NULL DEFAULT 0, data BLOB NOT NULL, updated_at TEXT NOT NULL)")));
+                if (retentionLedger) {
+                    QVERIFY(db.exec(QStringLiteral(
+                        "CREATE TABLE artwork_retention (cache_key TEXT PRIMARY KEY, last_access INTEGER NOT NULL, "
+                        "blob_bytes INTEGER NOT NULL) WITHOUT ROWID")));
+                    QVERIFY(db.exec(QStringLiteral("PRAGMA user_version=1")));
+                }
+                QVERIFY(db.db.transaction());
+                for (int i = 0; i < 64; ++i) {
+                    QSqlQuery query(db.db);
+                    query.prepare(QStringLiteral("INSERT INTO artwork_blobs VALUES(?, 0, 1024, 1024, 0, zeroblob(524288), '2000-01-01')"));
+                    query.addBindValue(QStringLiteral("!obsolete-%1").arg(i));
+                    QVERIFY(query.exec());
+                }
+                QVERIFY(db.db.commit());
             }
-            QVERIFY(db.db.commit());
-            QVERIFY(db.exec(QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)")));
-            oldSize = QFileInfo(path).size();
+            QVERIFY(QFileInfo(path).size() > 32 * 1024 * 1024);
+            // A budget that holds every legacy cover, so nothing is pruned.
+            auto worker = cache(path, {.payloadBytes = 64 * 1024 * 1024, .rows = 100, .fileBytes = 96 * 1024 * 1024});
+            QVERIFY(QFileInfo(path).size() < 1024 * 1024);
+            Connection db(path);
+            QCOMPARE(db.scalar(QStringLiteral("PRAGMA user_version")), 1);
+            QCOMPARE(db.scalar(QStringLiteral("PRAGMA auto_vacuum")), 2);
+            QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 0);
+            QCOMPARE(request(*worker, directory).pixel(0, 0), qRgb(13, 29, 47));
+            QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 1);
         }
-        QVERIFY(oldSize > 32 * 1024 * 1024);
-        auto worker = cache(path, 80 * 1024, 100);
-        Connection db(path);
-        QCOMPARE(db.scalar(QStringLiteral("PRAGMA user_version")), 1);
-        QCOMPARE(db.scalar(QStringLiteral("PRAGMA auto_vacuum")), 2);
-        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 1);
-        QCOMPARE(request(*worker, directory).pixel(0, 0), qRgb(13, 29, 47));
-        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(path).size() < 1024 * 1024, 5000);
-        QTRY_COMPARE_WITH_TIMEOUT(QFileInfo(path + QStringLiteral("-wal")).size(), 0, 5000);
     }
 
     void failedAdmissionRollsBackEvictionAndReturnsSourceArt()

@@ -38,9 +38,11 @@ covers regenerate from source when requested. A PNG larger than the payload
 budget is displayed without being cached. Images already delivered to the UI
 keep their pixels independently of disk retention.
 
-Legacy entries are adopted with cold retention priority. The artwork worker
-prunes them and converts a database without auto-vacuum through one rebuild;
-this can delay artwork availability on the first start with a large cache.
+A store from before retention, or one without incremental auto-vacuum, holds
+covers at a single size the views no longer request. The worker deletes it
+and starts an empty store on first open instead of rewriting it, so the first
+start and a quit during it never wait on a rebuild; covers regenerate as they
+are requested. Requests still queued when the app quits are dropped.
 The worker keeps the ledger's row and byte totals in memory, so admission
 does not scan the ledger. Hits record their recency in one transaction per
 worker turn, and the WAL is checkpointed once the worker has been idle for a
@@ -48,7 +50,7 @@ second, at once after page reclamation, or when it reaches a quarter of the
 WAL brake. Evicted covers are freed without being overwritten on disk, so eviction does
 not rewrite their payload. Subsequent reclamation runs in batches of up to 256
 pages on that worker. Main-file allocation is capped at 768 MiB after
-reclamation. WAL and temporary migration files are additional storage: an
+reclamation. WAL files are additional storage: an
 external SQLite reader can defer checkpointing and truncation. Disk writes,
 reclamation included, pause while the WAL is at least 64 MiB, and
 checkpointing retries after readers release their snapshots.

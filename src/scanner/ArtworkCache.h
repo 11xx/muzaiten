@@ -10,6 +10,8 @@
 
 #include <QtTypes>
 
+#include <atomic>
+
 class QThread;
 class QTimer;
 
@@ -107,4 +109,5 @@ private:
     QList<PendingAdmission> m_pendingAdmissions;
     QTimer *m_checkpointTimer = nullptr;
     ArtworkRetentionLimits m_limits;
+    std::atomic<bool> m_stopping{false};
 };

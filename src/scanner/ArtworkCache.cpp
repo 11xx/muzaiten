@@ -5,6 +5,7 @@
 #include <QBuffer>
 #include <QCryptographicHash>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QImageReader>
 #include <QPainter>
@@ -293,6 +294,8 @@ ArtworkCache::ArtworkCache(QString dbPath, ArtworkRetentionLimits limits, QObjec
 ArtworkCache::~ArtworkCache()
 {
     if (m_thread != nullptr) {
+        // Requests still queued behind the shutdown are dropped unanswered.
+        m_stopping.store(true);
         if (m_thread->isRunning()) {
             // A QSqlDatabase connection may only be touched from the thread that
             // created it (here, the worker via initialize()). Close and release
@@ -358,6 +361,31 @@ void ArtworkCache::initialize()
         m_db.close();
         return;
     }
+    if (!query.exec(QStringLiteral("PRAGMA page_count")) || !query.next()) {
+        initializationFailed(query.lastError());
+        return;
+    }
+    const qint64 pageCount = query.value(0).toLongLong();
+    query.finish();
+    if (!query.exec(QStringLiteral("PRAGMA auto_vacuum")) || !query.next()) {
+        initializationFailed(query.lastError());
+        return;
+    }
+    const int vacuumMode = query.value(0).toInt();
+    query.finish();
+    // A store without retention, or without incremental auto-vacuum, holds
+    // covers at one size the views no longer request; converting it would
+    // rewrite gigabytes, so it is replaced by an empty store.
+    if (pageCount > 0 && (version == 0 || vacuumMode != 2)) {
+        m_db.close();
+        for (const QString &suffix : {QString(), QStringLiteral("-wal"), QStringLiteral("-shm"), QStringLiteral("-journal")}) {
+            QFile::remove(m_dbPath + suffix);
+        }
+        if (QFileInfo::exists(m_dbPath) || !m_db.open()) {
+            disablePersistence(QStringLiteral("Cannot replace legacy artwork cache"));
+            return;
+        }
+    }
     // A short busy timeout keeps optional cache work from waiting long behind another connection.
     if (!execute(QStringLiteral("PRAGMA busy_timeout=%1").arg(kBusyTimeoutMs))
         || !execute(QStringLiteral("PRAGMA auto_vacuum=INCREMENTAL"))
@@ -380,8 +408,6 @@ void ArtworkCache::initialize()
             "last_access INTEGER NOT NULL, blob_bytes INTEGER NOT NULL) WITHOUT ROWID"))
         && query.exec(QStringLiteral(
             "CREATE INDEX IF NOT EXISTS artwork_lru ON artwork_retention(last_access, cache_key)"))
-        && (version != 0 || query.exec(QStringLiteral(
-            "INSERT OR IGNORE INTO artwork_retention SELECT cache_key, 0, length(data) FROM artwork_blobs")))
         && query.exec(QStringLiteral("SELECT count(*), coalesce(sum(blob_bytes), 0) FROM artwork_retention"))
         && query.next();
     qint64 freedRows = 0;
@@ -410,14 +436,6 @@ void ArtworkCache::initialize()
     }
     m_access = query.value(0).toLongLong();
     query.finish();
-    if (!query.exec(QStringLiteral("PRAGMA auto_vacuum")) || !query.next()) {
-        initializationFailed(query.lastError());
-        return;
-    }
-    const int vacuumMode = query.value(0).toInt();
-    query.finish();
-    // A legacy NONE-mode file needs one rebuild to acquire page back-pointers.
-    if (vacuumMode == 0 && !execute(QStringLiteral("VACUUM"))) return;
     if (!query.exec(QStringLiteral("PRAGMA page_size")) || !query.next()) {
         initializationFailed(query.lastError());
         return;
@@ -462,6 +480,7 @@ void ArtworkCache::requestArtwork(const QString &token, const QString &directory
 void ArtworkCache::handleRequest(const QString &token, const QString &directory, const QString &filePath, int pixelSize,
                                  quint64 generation)
 {
+    if (m_stopping.load()) return;
     const int artSize = std::clamp(pixelSize, ArtworkSizing::kMinCoverSize, ArtworkSizing::kMaxCoverSize);
 
     // Folder art first (preferred, shared across an album's tracks).
@@ -744,7 +763,7 @@ bool ArtworkCache::checkpoint()
 
 void ArtworkCache::maintainStorage()
 {
-    if (!m_db.isOpen()) return;
+    if (!m_db.isOpen() || m_stopping.load()) return;
     flushPendingAccess();
     retryPendingAdmissions();
     QSqlQuery query(m_db);
