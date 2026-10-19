@@ -32,6 +32,7 @@ class MprisService;
 class PlaybackBackend;
 class PlayerCore;
 class PlaylistDatabase;
+class QProcess;
 class RadioSession;
 class QueueSnapshotStore;
 class QSystemTrayIcon;
@@ -157,6 +158,11 @@ public:
     QString playlistDatabasePath() const;
     QString featuresPath() const;
     QString listenHistoryPath() const;
+    // muzaiten-features next to the app binary, else on PATH; empty when neither exists.
+    static QString featuresBinary();
+    // True while the launch's background `muzaiten-features indexes` run holds
+    // the feature store's writer lock.
+    bool featureIndexMaintenanceRunning() const;
     bool scrobbleOffline() const;
     bool trayAvailable() const;
     bool isQuitting() const;
@@ -201,6 +207,7 @@ signals:
     // Scrobblers menu (which stays open while browsing) can refresh live.
     void backfillStatusChanged();
     void radioLoadingChanged(bool loading);
+    void featureIndexMaintenanceFinished();
 
 public slots:
     void showWindow();
@@ -219,6 +226,10 @@ private:
     // ~20s after construction, eagerly resume an interrupted ListenBrainz
     // import if one is pending (see startBackfill's cancel-vs-interrupt rule).
     void maybeAutoResumeListenBrainzBackfill();
+    // Once per launch: when the feature store lacks an index and no analysis
+    // run is active, adds it with `muzaiten-features indexes` in the background.
+    void maintainFeatureIndexes();
+    void finishFeatureIndexMaintenance(const QString &failure);
     void setupMprisWiring();
     void setupScrobbleWiring();
     void setupIpcHandler();
@@ -327,6 +338,8 @@ private:
     IpcServer        *m_ipc = nullptr;
     QSystemTrayIcon  *m_tray = nullptr;
     MainWindow       *m_window = nullptr;
+    QProcess         *m_featureIndexProcess = nullptr;
+    bool              m_featureIndexMaintenanceTried = false;
     QueueSnapshotStore *m_queueSession = nullptr;
     bool              m_creatingWindow = false;
     bool              m_windowCreatedOnce = false;

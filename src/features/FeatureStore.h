@@ -69,6 +69,9 @@ public:
     QList<QPair<qint64, double>> neighborsOfGroup(qint64 groupId, int limit) const;
     SemanticGeneration activeSemanticGeneration() const;
     Status status() const;
+    // FeatureStoreIndexes entries the store lacks, read from its schema; empty
+    // when the store is closed.
+    QStringList missingIndexes() const;
 
 private:
     void close();

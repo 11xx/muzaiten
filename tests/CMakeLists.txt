@@ -812,6 +812,16 @@ target_compile_features(test_main_window_navigation PRIVATE cxx_std_26)
 add_test(NAME test_main_window_navigation COMMAND test_main_window_navigation)
 set_tests_properties(test_main_window_navigation PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
+add_executable(test_feature_index_maintenance test_feature_index_maintenance.cpp)
+add_dependencies(test_feature_index_maintenance muzaiten-features)
+target_compile_definitions(test_feature_index_maintenance PRIVATE
+    MUZAITEN_FEATURES_BINARY="$<TARGET_FILE:muzaiten-features>")
+target_include_directories(test_feature_index_maintenance PRIVATE ../src)
+target_link_libraries(test_feature_index_maintenance PRIVATE muzaiten_app muzaiten_ui_app Qt6::Core Qt6::Gui Qt6::Sql Qt6::Widgets Qt6::Test)
+target_compile_features(test_feature_index_maintenance PRIVATE cxx_std_26)
+add_test(NAME test_feature_index_maintenance COMMAND test_feature_index_maintenance)
+set_tests_properties(test_feature_index_maintenance PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
 # Offline matcher benchmark tool (dev only; not a registered test). Needs a real
 # library.sqlite copy: ./playlist_match_bench <library.sqlite> <playlist.jsonl ...>
 # Off by default so a normal build pays nothing; enable with

@@ -1,9 +1,11 @@
 #include "features/FeatureStore.h"
 
+#include "features/FeatureStoreIndexes.h"
 #include "indexer/DspVersion.h"
 
 #include <QDebug>
 #include <QFileInfo>
+#include <QSet>
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QtEndian>
@@ -498,4 +500,26 @@ FeatureStore::Status FeatureStore::status() const
                 : QStringLiteral("SELECT COUNT(*) FROM track_neighbors"));
     }
     return result;
+}
+
+QStringList FeatureStore::missingIndexes() const
+{
+    if (!isOpen()) {
+        return {};
+    }
+    QSqlQuery query(m_db);
+    if (!query.exec(QStringLiteral("SELECT name FROM sqlite_master WHERE type = 'index'"))) {
+        return {};
+    }
+    QSet<QString> present;
+    while (query.next()) {
+        present.insert(query.value(0).toString());
+    }
+    QStringList missing;
+    for (const FeatureStoreIndexes::Index &index : FeatureStoreIndexes::all) {
+        if (!present.contains(QLatin1String(index.name))) {
+            missing.push_back(QString::fromLatin1(index.name));
+        }
+    }
+    return missing;
 }

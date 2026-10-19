@@ -51,6 +51,8 @@
 #include <QJsonDocument>
 #include <QJsonParseError>
 #include <QMenu>
+#include <QProcess>
+#include <QStandardPaths>
 #include <QSystemTrayIcon>
 #include <QThread>
 #include <QTimer>
@@ -225,6 +227,9 @@ constexpr int kAdventurousExploration = 85;
 constexpr int kRadioNeighborAugmentLimit = 200;
 constexpr int kDefaultRadioRefillThreshold = 5;
 
+// Lets startup I/O settle before the index run reads the whole `files` table.
+constexpr int kFeatureIndexMaintenanceDelayMs = 2000;
+
 QSet<QString> stringSetFromJson(const QJsonValue &value)
 {
     QSet<QString> strings;
@@ -336,6 +341,11 @@ AppCore::AppCore(PlaybackBackend *backend, QObject *parent)
     m_features = std::make_unique<FeatureStore>(featuresPath());
     if (QFileInfo::exists(featuresPath()) && !m_features->isOpen()) {
         m_storageWarnings.append(QStringLiteral("Analysis features unavailable: %1").arg(featuresPath()));
+    }
+    // Only a store with the writer's own schema: `indexes` refuses any other,
+    // and the next analysis run migrates it and creates the indexes itself.
+    if (m_features->schemaVersion() == FeatureStore::maximumSchemaVersion && !m_features->missingIndexes().isEmpty()) {
+        QTimer::singleShot(kFeatureIndexMaintenanceDelayMs, this, &AppCore::maintainFeatureIndexes);
     }
     m_player = new PlayerCore(backend != nullptr ? backend : new GStreamerPlaybackBackend(), this);
     m_playback = m_player->backend();
@@ -611,6 +621,12 @@ AppCore::AppCore(PlaybackBackend *backend, QObject *parent)
 AppCore::~AppCore()
 {
     m_quitting = true;
+    if (m_featureIndexProcess != nullptr) {
+        // Interrupted index creation rolls back; the next launch tries again.
+        m_featureIndexProcess->disconnect(this);
+        m_featureIndexProcess->kill();
+        m_featureIndexProcess->waitForFinished(1000);
+    }
     if (m_window != nullptr) {
         m_window->close();
         delete m_window;
@@ -700,6 +716,73 @@ QString AppCore::playlistDatabasePath() const
 QString AppCore::featuresPath() const
 {
     return QDir(AppPaths::dataDir()).filePath(QStringLiteral("features.sqlite"));
+}
+
+QString AppCore::featuresBinary()
+{
+    const QFileInfo sibling(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("muzaiten-features")));
+    if (sibling.exists() && sibling.isExecutable()) {
+        return sibling.absoluteFilePath();
+    }
+    return QStandardPaths::findExecutable(QStringLiteral("muzaiten-features"));
+}
+
+bool AppCore::featureIndexMaintenanceRunning() const
+{
+    return m_featureIndexProcess != nullptr;
+}
+
+void AppCore::maintainFeatureIndexes()
+{
+    if (m_featureIndexMaintenanceTried) {
+        return;
+    }
+    m_featureIndexMaintenanceTried = true;
+    // An analysis run creates every index when it opens the store.
+    if (m_window != nullptr && m_window->audioAnalysisRunning()) {
+        return;
+    }
+    const QString binary = featuresBinary();
+    if (binary.isEmpty()) {
+        QTextStream(stderr) << "feature index maintenance skipped: muzaiten-features was not found next to the app or on PATH\n";
+        return;
+    }
+    auto *process = new QProcess(this);
+    m_featureIndexProcess = process;
+    process->setProgram(binary);
+    process->setArguments({QStringLiteral("indexes"), QStringLiteral("--features"), featuresPath()});
+    process->setStandardOutputFile(QProcess::nullDevice());
+    connect(process, &QProcess::finished, this, [this, process](int exitCode, QProcess::ExitStatus exitStatus) {
+        if (process != m_featureIndexProcess) {
+            return;
+        }
+        if (exitStatus == QProcess::NormalExit && exitCode == 0) {
+            finishFeatureIndexMaintenance({});
+            return;
+        }
+        QString detail = QString::fromUtf8(process->readAllStandardError()).simplified();
+        if (detail.isEmpty()) {
+            detail = exitStatus == QProcess::CrashExit ? QStringLiteral("muzaiten-features crashed")
+                                                       : QStringLiteral("exit code %1").arg(exitCode);
+        }
+        finishFeatureIndexMaintenance(detail);
+    });
+    connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError error) {
+        if (process == m_featureIndexProcess && error == QProcess::FailedToStart) {
+            finishFeatureIndexMaintenance(process->errorString());
+        }
+    });
+    process->start();
+}
+
+void AppCore::finishFeatureIndexMaintenance(const QString &failure)
+{
+    if (!failure.isEmpty()) {
+        QTextStream(stderr) << "feature index maintenance failed: " << failure << '\n';
+    }
+    m_featureIndexProcess->deleteLater();
+    m_featureIndexProcess = nullptr;
+    emit featureIndexMaintenanceFinished();
 }
 
 QString AppCore::listenHistoryPath() const

@@ -122,7 +122,6 @@
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStatusBar>
-#include <QStandardPaths>
 #include <QThread>
 #include <QTimer>
 #include <QToolButton>
@@ -5088,6 +5087,19 @@ void MainWindow::startAudioAnalysis()
         statusBar()->showMessage(QStringLiteral("Audio analysis is already running"), 5000);
         return;
     }
+    // The launch's index run holds the writer lock for moments; a refresh
+    // started meanwhile would find the store busy and fail.
+    if (m_core->featureIndexMaintenanceRunning()) {
+        if (!m_audioAnalysisAwaitingIndexes) {
+            m_audioAnalysisAwaitingIndexes = true;
+            connect(m_core, &AppCore::featureIndexMaintenanceFinished, this, [this]() {
+                m_audioAnalysisAwaitingIndexes = false;
+                startAudioAnalysis();
+            }, Qt::SingleShotConnection);
+        }
+        statusBar()->showMessage(QStringLiteral("Starting audio analysis..."));
+        return;
+    }
 
     const QString binary = resolveMuzaitenIndexBinary();
     if (binary.isEmpty()) {
@@ -5410,12 +5422,7 @@ AudioAnalysisData::LiveStatus MainWindow::audioAnalysisLiveStatus() const
 
 QString MainWindow::resolveMuzaitenIndexBinary() const
 {
-    const QString sibling = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("muzaiten-features"));
-    const QFileInfo siblingInfo(sibling);
-    if (siblingInfo.exists() && siblingInfo.isExecutable()) {
-        return siblingInfo.absoluteFilePath();
-    }
-    return QStandardPaths::findExecutable(QStringLiteral("muzaiten-features"));
+    return AppCore::featuresBinary();
 }
 
 void MainWindow::configureMpdSource()

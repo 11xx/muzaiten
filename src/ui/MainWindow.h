@@ -101,6 +101,7 @@ public:
     // AppCore keeps the widget tree alive while it owns a PipeWire takeover, so
     // the release timers can restore the card even when the window is tray-hidden.
     bool hasTakenOverDsdDevice() const { return !m_takenOverDsdDevice.isEmpty(); }
+    bool audioAnalysisRunning() const { return m_audioAnalysisProcess != nullptr; }
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -582,6 +583,7 @@ private:
     QByteArray m_audioAnalysisStderrBuffer;
     bool m_audioAnalysisCancelRequested = false;
     bool m_audioAnalysisRestartPending = false;  // power changed mid-run: stop, then relaunch
+    bool m_audioAnalysisAwaitingIndexes = false;  // starts once the index run releases the store
     AudioAnalysisData::LiveStatus m_audioAnalysisRunState;
     // Wall clock for the running analysis: the JSONL progress protocol has
     // no elapsed field, so the GUI keeps its own.
