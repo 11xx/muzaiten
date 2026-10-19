@@ -23,6 +23,7 @@
 #include "mpris/MprisService.h"
 #include "scanner/ArtworkCache.h"
 #include "scanner/ArtworkSizing.h"
+#include "ui/ArtworkCacheDialog.h"
 #include "scanner/ScanPipeline.h"
 #include "scanner/RatingTagSyncWorker.h"
 #include "scrobble/LastFmCredentials.h"
@@ -1240,6 +1241,7 @@ MainWindow::MainWindow(AppCore *core, QWidget *parent)
     connect(m_playerBar, &PlayerBar::trackInfoPaneVisibleChanged, this, &MainWindow::applyTrackInfoPaneVisible);
     connect(m_playerBar, &PlayerBar::trackInfoPaneSettingsRequested, this, &MainWindow::configureTrackInfoPanel);
     connect(m_playerBar, &PlayerBar::albumArtResolutionRequested, this, &MainWindow::configureAlbumArtResolution);
+    connect(m_playerBar, &PlayerBar::artworkCacheRequested, this, &MainWindow::configureArtworkCache);
     connect(m_playerBar, &PlayerBar::playlistMetadataDisplayRequested, this, &MainWindow::configurePlaylistMetadataDisplay);
     connect(m_playerBar, &PlayerBar::searchRankingRequested, this, &MainWindow::configureSearchRanking);
     connect(m_playerBar, &PlayerBar::memoryReclaimRequested, this, &MainWindow::configureMemoryReclaim);
@@ -4629,6 +4631,27 @@ void MainWindow::configureAlbumArtResolution()
     // now-playing art follows this setting.
     updateCurrentAlbumArt();
     scheduleArtworkBudgetUpdate();
+}
+
+void MainWindow::configureArtworkCache()
+{
+    const qint64 saved = std::max<qint64>(0, m_state->setting(QStringLiteral("artwork.cacheBudgetBytes")).toLongLong());
+    ArtworkCacheDialog dialog(m_artworkUsage, saved, this);
+    // Live reports keep the figures current while the dialog is open.
+    const QMetaObject::Connection updates = connect(m_artworkCache, &ArtworkCache::usageChanged, &dialog,
+                                                    &ArtworkCacheDialog::setUsage);
+    m_artworkCache->requestUsage();
+    const bool accepted = dialog.exec() == QDialog::Accepted;
+    disconnect(updates);
+    if (!accepted) {
+        return;
+    }
+    if (dialog.followsRecommendation()) {
+        m_state->removeSetting(QStringLiteral("artwork.cacheBudgetBytes"));
+    } else {
+        m_state->setSetting(QStringLiteral("artwork.cacheBudgetBytes"), QString::number(dialog.budgetBytes()));
+    }
+    pushArtworkBudgetInputs();
 }
 
 void MainWindow::noteLibraryAlbumCount(const QVector<Artist> &artists)

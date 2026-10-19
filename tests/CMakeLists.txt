@@ -761,6 +761,13 @@ target_link_libraries(test_playback_profile_dialog PRIVATE muzaiten_ui_dialogs m
 target_compile_features(test_playback_profile_dialog PRIVATE cxx_std_26)
 add_test(NAME test_playback_profile_dialog COMMAND test_playback_profile_dialog)
 
+add_executable(test_artwork_cache_dialog test_artwork_cache_dialog.cpp)
+target_include_directories(test_artwork_cache_dialog PRIVATE ../src)
+target_link_libraries(test_artwork_cache_dialog PRIVATE muzaiten_ui_dialogs Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Sql Qt6::Test)
+target_compile_features(test_artwork_cache_dialog PRIVATE cxx_std_26)
+add_test(NAME test_artwork_cache_dialog COMMAND test_artwork_cache_dialog)
+set_tests_properties(test_artwork_cache_dialog PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
 add_executable(test_shared_output_routing
     test_shared_output_routing.cpp
     PrivateAudioGraph.h

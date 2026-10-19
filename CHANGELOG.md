@@ -96,6 +96,11 @@
   are dropped. Evicted covers regenerate on demand; oversized covers and
   cache write failures still return source artwork. Cache writes and
   reclamation pause while a reader holds the WAL at 64 MiB or more.
+- `View > Artwork cache…` shows the covers cached and their size on disk,
+  the album count and the recommended budget with a one-line reason, and sets
+  the budget in MiB or back to the recommendation. A budget below the
+  recommendation is flagged, since covers that do not fit regenerate while
+  scrolling.
 - Render covers at the size each view draws them. The album grid and Music
   Explorer request their tile's art size in device pixels, rounded up to a
   ladder of square sizes (128, 192, 256, 384, 512 px and up), so covers are

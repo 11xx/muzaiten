@@ -33,8 +33,9 @@ letterboxed covers keep transparent bars.
 
 ### Budget
 
-The cache holds PNG data up to a payload budget. `artwork.cacheBudgetBytes`
-in `state.sqlite` sets it; while it is unset, the cache uses a recommended
+The cache holds PNG data up to a payload budget, set in `View > Artwork
+cache…` and stored as `artwork.cacheBudgetBytes` in `state.sqlite`. While
+it is unset (`Use recommended`), the cache uses a recommended
 budget computed from this library and recomputed whenever the library, the
 grid's request size or the album art resolution changes:
 

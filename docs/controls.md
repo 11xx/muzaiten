@@ -124,7 +124,13 @@ and are not restored after restart.
 - `View > Track information panel…` — fields shown in the right-side
   info pane. `View > Album art resolution…` — size of the now-playing art in
   the right sidebar and player bar; the album grid and Music Explorer render
-  covers at the size they draw them.
+  covers at the size they draw them. `View > Artwork cache…` — shows the
+  covers cached and their size on disk, the album count, and the budget
+  recommended for this library (every album at the grid's current cover
+  size plus recent now-playing art), with a budget field in MiB and `Use
+  recommended`. While it follows the recommendation the budget grows with
+  the library; a typed budget stays fixed, and one below the recommendation
+  is flagged because covers that do not fit regenerate while scrolling.
 Both scrobbling entries open one window with two tabs, `Scrobblers` and
 `Listening history`; the entry you use decides which tab it opens on.
 

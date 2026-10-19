@@ -718,6 +718,7 @@ PlayerBar::PlayerBar(QWidget *parent)
     m_trackInfoPaneVisible->setChecked(true);
     QAction *trackInfoPaneSettings = viewMenu->addAction(QStringLiteral("Track information panel…"));
     QAction *albumArtResolution = viewMenu->addAction(QStringLiteral("Album art resolution…"));
+    QAction *artworkCache = viewMenu->addAction(QStringLiteral("Artwork cache…"));
     QAction *playlistMetadataDisplay = viewMenu->addAction(QStringLiteral("Playlist metadata display…"));
     QAction *customizePanelOrder = viewMenu->addAction(QStringLiteral("Panel order…"));
     QAction *resetPanelOrder = viewMenu->addAction(QStringLiteral("Reset panel order to default"));
@@ -1069,6 +1070,7 @@ PlayerBar::PlayerBar(QWidget *parent)
     connect(m_trackInfoPaneVisible, &QAction::toggled, this, &PlayerBar::trackInfoPaneVisibleChanged);
     connect(trackInfoPaneSettings, &QAction::triggered, this, &PlayerBar::trackInfoPaneSettingsRequested);
     connect(albumArtResolution, &QAction::triggered, this, &PlayerBar::albumArtResolutionRequested);
+    connect(artworkCache, &QAction::triggered, this, &PlayerBar::artworkCacheRequested);
     connect(playlistMetadataDisplay, &QAction::triggered, this, &PlayerBar::playlistMetadataDisplayRequested);
     connect(searchRanking, &QAction::triggered, this, &PlayerBar::searchRankingRequested);
     connect(memoryReclaim, &QAction::triggered, this, &PlayerBar::memoryReclaimRequested);

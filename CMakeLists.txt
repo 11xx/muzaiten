@@ -240,6 +240,7 @@ set(MUZAITEN_SOURCES
     src/ui/PanelOrderDialog.cpp
     src/ui/PlaybackProfileDialog.cpp
     src/ui/PlaybackResumeDialog.cpp
+    src/ui/ArtworkCacheDialog.cpp
     src/ui/StopAfterDialog.cpp
     src/ui/PanelSearchBar.cpp
     src/ui/PanelSearchController.cpp
@@ -404,6 +405,7 @@ set(MUZAITEN_HEADERS
     src/ui/PanelOrderDialog.h
     src/ui/PlaybackProfileDialog.h
     src/ui/PlaybackResumeDialog.h
+    src/ui/ArtworkCacheDialog.h
     src/ui/StopAfterDialog.h
     src/ui/PlayerBar.h
     src/ui/RadioCustomizationDialog.h
@@ -659,6 +661,7 @@ set(MUZAITEN_UI_DIALOG_SOURCES
     src/ui/RankingDialog.cpp
     src/ui/SemanticSearchDialog.cpp
     src/ui/SourceDirectoriesDialog.cpp
+    src/ui/ArtworkCacheDialog.cpp
     src/ui/StopAfterDialog.cpp
     src/ui/TrackPropertiesDialog.cpp
     src/ui/ViewKeyReferences.cpp

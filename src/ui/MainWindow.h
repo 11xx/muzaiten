@@ -263,6 +263,7 @@ private:
     void showTrackProperties(const Track &track);
     void configureTrackInfoPanel();
     void configureAlbumArtResolution();
+    void configureArtworkCache();
     int nowPlayingArtSize() const;
     // Sends the library size, view sizes and the user's budget to the artwork
     // cache, coalescing bursts of changes (startup, window resizes).

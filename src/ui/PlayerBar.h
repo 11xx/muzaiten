@@ -112,6 +112,7 @@ signals:
     void trackInfoPaneVisibleChanged(bool visible);
     void trackInfoPaneSettingsRequested();
     void albumArtResolutionRequested();
+    void artworkCacheRequested();
     void playlistMetadataDisplayRequested();
     void searchRankingRequested();
     void memoryReclaimRequested();
