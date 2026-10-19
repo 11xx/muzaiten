@@ -6,7 +6,10 @@
 
 - Playlist import reads files and parses editor text in the background, reuses
   unchanged parsed entries for matching, and discards outdated results after
-  edits, another request or dialog closure.
+  edits, another request or dialog closure. A loaded file is counted in the
+  format its extension selects, the same entries a command-line import of that
+  file produces, and Match imports exactly those entries until the text is
+  edited.
 - Dialog imports accept up to 4 MiB per file, 25,000 text lines and 10,000
   entries, with a clear split-file message for larger input. Edited text has a
   4,194,304-code-unit limit (UTF-16); a failed load preserves the current editor text.

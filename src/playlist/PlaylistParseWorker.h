@@ -27,8 +27,11 @@ public:
     static constexpr qsizetype maximumEntries = 10000;
     static QString limitError();
 
+    // Parses the file's text as the editor shows it, in the format its extension
+    // selects (content detection for other extensions).
     void readFile(quint64 generation, const QString &path,
                   const PlaylistImportCancellation &cancelled);
+    // Parses an editor snapshot with content detection.
     void parseText(quint64 generation, const QString &text,
                    const PlaylistImportCancellation &cancelled);
 

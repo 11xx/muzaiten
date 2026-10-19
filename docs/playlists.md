@@ -32,9 +32,13 @@ Add to an existing playlist or create a new one from:
   is missing).
 
 In the import dialog, **Load file…** reads the file in the background and shows
-its text for editing. Parsing also runs in the background; **Match against
-library** reuses the parsed entries while the text is unchanged. After an edit,
-Match parses the current editor text with automatic format detection. Starting
+its text for editing. The loaded count is the number of entries in that text,
+read in the format the file's extension selects (`.m3u`/`.m3u8`, `.csv`,
+`.jsonl`/`.ndjson`; other extensions are detected from their content), so it
+agrees with a command-line import of the same file. Parsing also runs in the
+background; **Match against library** reuses the parsed entries while the text
+is unchanged. After an edit, Match parses the current editor text with
+automatic format detection. Starting
 another load, fetch or Match, editing the text, or closing the dialog discards
 outdated work. Edits clear the preview until you match again. Nothing is added
 until you press **Add**.

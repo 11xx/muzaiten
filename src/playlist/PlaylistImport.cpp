@@ -385,17 +385,22 @@ QVector<ImportEntry> parseFile(const QString &filePath, QString *errorOut, Impor
     }
     QTextStream in(&file);
     const QString text = in.readAll();
+    return parse(text, formatForPath(filePath), outHeader);
+}
 
+Format formatForPath(const QString &filePath)
+{
     const QString ext = QFileInfo(filePath).suffix().toLower();
-    Format format = Format::Auto;
     if (ext == QStringLiteral("m3u") || ext == QStringLiteral("m3u8")) {
-        format = Format::M3U;
-    } else if (ext == QStringLiteral("csv")) {
-        format = Format::Csv;
-    } else if (ext == QStringLiteral("jsonl") || ext == QStringLiteral("ndjson")) {
-        format = Format::Jsonl;
+        return Format::M3U;
     }
-    return parse(text, format, outHeader);
+    if (ext == QStringLiteral("csv")) {
+        return Format::Csv;
+    }
+    if (ext == QStringLiteral("jsonl") || ext == QStringLiteral("ndjson")) {
+        return Format::Jsonl;
+    }
+    return Format::Auto;
 }
 
 QString normalizeForMatch(const QString &text)

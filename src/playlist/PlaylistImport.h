@@ -56,8 +56,11 @@ QVector<ImportEntry> parse(const QString &text, Format format = Format::Auto,
 
 Format detectFormat(const QString &text);
 
-// Reads the file (utf-8) and parses it, picking the format from the extension
-// (.m3u/.m3u8/.csv/.jsonl/.ndjson) before falling back to content detection.
+// The format a file's extension selects (.m3u/.m3u8, .csv, .jsonl/.ndjson);
+// Auto for any other extension, which leaves the choice to content detection.
+Format formatForPath(const QString &filePath);
+
+// Reads the file (utf-8) and parses it in the format formatForPath() selects.
 QVector<ImportEntry> parseFile(const QString &filePath, QString *errorOut = nullptr,
                                ImportHeader *outHeader = nullptr);
 

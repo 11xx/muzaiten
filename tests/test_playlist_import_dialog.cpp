@@ -354,6 +354,47 @@ private slots:
         QCOMPARE(dialog.m_cachedParse.header.comment, expectedHeader.comment);
     }
 
+    // A loaded file is counted in the format its extension selects, the same
+    // entries a command-line import of that file produces; content detection
+    // would read these files as plain text and count different entries.
+    void loadedCountUsesExtensionFormat_data()
+    {
+        QTest::addColumn<QString>("name");
+        QTest::addColumn<QString>("text");
+        QTest::addColumn<PlaylistImport::Format>("format");
+        QTest::addColumn<int>("count");
+        QTest::newRow("csv-alias-header")
+            << QStringLiteral("alias.csv")
+            << QStringLiteral("song,artist\nFirst Song,Fixture Artist\n")
+            << PlaylistImport::Format::Csv << 1;
+        QTest::newRow("headerless-m3u")
+            << QStringLiteral("paths.m3u")
+            << QStringLiteral("/fixture/first.flac\n/fixture/second.flac\n")
+            << PlaylistImport::Format::M3U << 2;
+        QTest::newRow("jsonl-leading-garbage")
+            << QStringLiteral("mix.jsonl")
+            << QStringLiteral("not json\n{\"title\":\"First Song\"}\n")
+            << PlaylistImport::Format::Jsonl << 1;
+    }
+
+    void loadedCountUsesExtensionFormat()
+    {
+        QFETCH(QString, name);
+        QFETCH(QString, text);
+        QFETCH(PlaylistImport::Format, format);
+        QFETCH(int, count);
+        PlaylistImportDialog dialog(m_dbPath, QStringLiteral("Test"));
+        const QString path = fixture(name, text);
+        dialog.loadPath(path);
+        QTRY_VERIFY(dialog.m_cacheValid);
+        QCOMPARE(dialog.m_status->text(),
+                 QStringLiteral("%1 entries loaded; press Match.").arg(count));
+        QCOMPARE(dialog.m_cachedParse.format, format);
+        compareEntries(dialog.m_cachedParse.entries, PlaylistImport::parseFile(path));
+        QVERIFY(PlaylistImport::parse(text).size() != count
+                || PlaylistImport::detectFormat(text) != format);
+    }
+
     void emptyAndMalformed_data()
     {
         QTest::addColumn<QString>("text");

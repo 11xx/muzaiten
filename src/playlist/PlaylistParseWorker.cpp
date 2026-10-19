@@ -11,7 +11,7 @@ bool exceedsTextLimit(const QString &text)
         || text.count(QLatin1Char('\n')) >= PlaylistParseWorker::maximumLines;
 }
 
-PlaylistImportParseResult parseSnapshot(const QString &text,
+PlaylistImportParseResult parseSnapshot(const QString &text, PlaylistImport::Format format,
                                         const PlaylistImportCancellation &cancelled)
 {
     PlaylistImportParseResult result;
@@ -19,7 +19,8 @@ PlaylistImportParseResult parseSnapshot(const QString &text,
         result.error = PlaylistParseWorker::limitError();
         return result;
     }
-    result.format = PlaylistImport::detectFormat(text);
+    result.format = format == PlaylistImport::Format::Auto ? PlaylistImport::detectFormat(text)
+                                                           : format;
     result.entries = PlaylistImport::parse(text, result.format, &result.header, cancelled.get());
     if (result.entries.size() > PlaylistParseWorker::maximumEntries) {
         result = {};
@@ -81,7 +82,7 @@ void PlaylistParseWorker::readFile(quint64 generation, const QString &path,
             document.setPlainText(text);
             editorText = document.toPlainText();
         }
-        auto result = parseSnapshot(editorText, cancelled);
+        auto result = parseSnapshot(editorText, PlaylistImport::formatForPath(path), cancelled);
         if (!cancelled->load(std::memory_order_relaxed)) {
             const QString error = result.error;
             emit fileRead(generation, text, std::move(result), error);
@@ -95,7 +96,7 @@ void PlaylistParseWorker::parseText(quint64 generation, const QString &text,
     if (cancelled->load(std::memory_order_relaxed)) {
         return;
     }
-    auto result = parseSnapshot(text, cancelled);
+    auto result = parseSnapshot(text, PlaylistImport::Format::Auto, cancelled);
     if (!cancelled->load(std::memory_order_relaxed)) {
         emit parsed(generation, std::move(result));
     }
