@@ -53,8 +53,11 @@ external SQLite reader can defer checkpointing and truncation. Disk writes,
 reclamation included, pause while the WAL is at least 64 MiB, and
 checkpointing retries after readers release their snapshots.
 
-A failed cache write rolls back admission and eviction together, disables
-persistence for that run and reports an optional-storage warning. Source art
+A cache write that finds another connection writing `artwork.sqlite` waits
+up to 50 ms, then is retried on a later worker turn; up to 16 such covers
+wait in memory, and opening the store retries every second. Any other failed
+cache write rolls back admission and eviction together, disables persistence
+for that run and reports an optional-storage warning. Source art
 continues to load. A cache schema newer than this application supports is
 bypassed without migration.
 

@@ -2,8 +2,10 @@
 
 #include <QHash>
 #include <QImage>
+#include <QList>
 #include <QObject>
 #include <QSqlDatabase>
+#include <QSqlError>
 #include <QString>
 
 #include <QtTypes>
@@ -62,14 +64,21 @@ private:
     // commit) fit the limits. Returns false on a database error; *freedRows
     // and *freedBytes report what was deleted.
     bool evict(qint64 rows, qint64 bytes, const QString &protectedKey, qint64 maxVictims, qint64 *freedRows,
-               qint64 *freedBytes);
+               qint64 *freedBytes, QSqlError *error);
     // Writes buffered hit recency inside the caller's transaction.
-    bool writePendingAccess();
+    bool writePendingAccess(QSqlError *error);
     void flushPendingAccess();
     // Returns true when a reader kept the WAL from being reset.
     bool checkpoint();
     void scheduleMaintenance(int delayMs = 0);
     void maintainStorage();
+    // Opens a write transaction that holds the write lock from its start.
+    bool beginWrite(QSqlError *error);
+    // A busy database is retried on a later worker turn; any other error
+    // disables persistence for the run.
+    void writeFailed(const QSqlError &error);
+    void initializationFailed(const QSqlError &error);
+    void retryPendingAdmissions();
     void disablePersistence(const QString &error);
     bool canWrite() const;
     bool walOverBrake() const;
@@ -88,6 +97,14 @@ private:
     // Hit recency waiting for the next write transaction.
     QHash<QString, qint64> m_pendingAccess;
     bool m_walDirty = false;
+    // Admissions a busy database deferred, retried on later worker turns.
+    struct PendingAdmission {
+        QString key;
+        int source = 0;
+        QImage image;
+        QByteArray png;
+    };
+    QList<PendingAdmission> m_pendingAdmissions;
     QTimer *m_checkpointTimer = nullptr;
     ArtworkRetentionLimits m_limits;
 };

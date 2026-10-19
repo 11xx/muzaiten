@@ -345,6 +345,36 @@ private slots:
         QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 1);
     }
 
+    // Claim: another connection's write lock delays cache writes, at open and
+    // at admission, without turning persistence off. Rejects disabling the
+    // cache for the run on the first SQLITE_BUSY.
+    void busyWriterDelaysWritesWithoutDisablingPersistence()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        const QString path = root.filePath(QStringLiteral("artwork.sqlite"));
+        cache(path);
+        Connection writer(path);
+        QVERIFY(writer.exec(QStringLiteral("BEGIN IMMEDIATE")));
+        auto worker = cache(path);
+        QSignalSpy errors(worker.get(), &ArtworkCache::cacheUnavailable);
+        const QString red = source(root, QStringLiteral("red"), qRgb(255, 0, 0));
+        QCOMPARE(request(*worker, red).pixel(0, 0), qRgb(255, 0, 0));
+        QVERIFY(writer.exec(QStringLiteral("COMMIT")));
+        QTest::qWait(1500);
+        QVERIFY(writer.exec(QStringLiteral("BEGIN IMMEDIATE")));
+        const QString green = source(root, QStringLiteral("green"), qRgb(0, 255, 0));
+        QCOMPARE(request(*worker, green).pixel(0, 0), qRgb(0, 255, 0));
+        QTest::qWait(600);
+        QCOMPARE(writer.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 0);
+        QVERIFY(writer.exec(QStringLiteral("COMMIT")));
+        QTRY_COMPARE_WITH_TIMEOUT(writer.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 1, 5000);
+        QVERIFY(colors(writer).contains(qRgb(0, 255, 0)));
+        QVERIFY(!request(*worker, red).isNull());
+        QTRY_COMPARE_WITH_TIMEOUT(writer.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 2, 5000);
+        QCOMPARE(errors.size(), 0);
+    }
+
     void newerSchemaIsBypassedWithoutChanges()
     {
         QTemporaryDir root;

@@ -95,6 +95,10 @@
   sharp on HiDPI screens and a grid cover takes about 30 to 100 KiB instead
   of about 1.2 MiB. `View > Album art resolution…` sets only the now-playing
   art in the right sidebar and player bar.
+- Another process writing the artwork cache delays cache writes instead of
+  turning the cache off for the run. Hit recency is written once per worker
+  turn and the WAL is checkpointed when the worker goes idle, which cuts the
+  disk writes of scrolling a grid.
 
 ### Radio
 
