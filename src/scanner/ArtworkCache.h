@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <QImage>
 #include <QObject>
 #include <QSqlDatabase>
@@ -8,6 +9,7 @@
 #include <QtTypes>
 
 class QThread;
+class QTimer;
 
 // Bounds on the persistent artwork store. Payload and rows bound the retained
 // PNG covers, file caps main-file allocation, and disk writes pause while the
@@ -55,7 +57,17 @@ private slots:
 private:
     QImage lookupBlob(const QString &cacheKey);
     void storeBlob(const QString &cacheKey, int source, const QImage &image, const QByteArray &png);
-    bool trimToBudget(qint64 incomingBytes, const QString &protectedKey);
+    // Deletes least recently used entries other than protectedKey, at most
+    // maxVictims, until rows and bytes (the totals the caller is about to
+    // commit) fit the limits. Returns false on a database error; *freedRows
+    // and *freedBytes report what was deleted.
+    bool evict(qint64 rows, qint64 bytes, const QString &protectedKey, qint64 maxVictims, qint64 *freedRows,
+               qint64 *freedBytes);
+    // Writes buffered hit recency inside the caller's transaction.
+    bool writePendingAccess();
+    void flushPendingAccess();
+    // Returns true when a reader kept the WAL from being reset.
+    bool checkpoint();
     void scheduleMaintenance(int delayMs = 0);
     void maintainStorage();
     void disablePersistence(const QString &error);
@@ -70,5 +82,12 @@ private:
     bool m_persistent = false;
     bool m_maintenanceScheduled = false;
     qint64 m_access = 0;
+    // Ledger totals, updated with every committed admission and eviction.
+    qint64 m_rows = 0;
+    qint64 m_payloadBytes = 0;
+    // Hit recency waiting for the next write transaction.
+    QHash<QString, qint64> m_pendingAccess;
+    bool m_walDirty = false;
+    QTimer *m_checkpointTimer = nullptr;
     ArtworkRetentionLimits m_limits;
 };

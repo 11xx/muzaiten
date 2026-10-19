@@ -183,6 +183,30 @@ private slots:
         QCOMPARE(request(*worker, green).pixel(0, 0), qRgb(0, 255, 0));
     }
 
+    // Claim: hit recency buffered within a worker turn reaches the ledger
+    // without a later admission to carry it. Rejects losing those hits, which
+    // would evict a just-viewed cover after a restart.
+    void bufferedHitsReachTheLedger()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        const QString red = source(root, QStringLiteral("red"), qRgb(255, 0, 0));
+        const QString green = source(root, QStringLiteral("green"), qRgb(0, 255, 0));
+        const QString path = root.filePath(QStringLiteral("artwork.sqlite"));
+        {
+            auto worker = cache(path);
+            QVERIFY(!request(*worker, red).isNull());
+            QVERIFY(!request(*worker, green).isNull());
+            QVERIFY(!request(*worker, red).isNull());
+        }
+        auto worker = cache(path);
+        QVERIFY(!request(*worker, source(root, QStringLiteral("blue"), qRgb(0, 0, 255))).isNull());
+        Connection db(path);
+        const auto retained = colors(db);
+        QVERIFY(retained.contains(qRgb(255, 0, 0)));
+        QVERIFY(!retained.contains(qRgb(0, 255, 0)));
+    }
+
     void revisionsSizesAndOversizedImagesStayBounded()
     {
         QTemporaryDir root;
