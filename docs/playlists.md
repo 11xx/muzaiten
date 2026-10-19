@@ -35,7 +35,9 @@ In the import dialog, **Load file…** reads the file in the background and show
 its text for editing. The loaded count is the number of entries in that text,
 read in the format the file's extension selects (`.m3u`/`.m3u8`, `.csv`,
 `.jsonl`/`.ndjson`; other extensions are detected from their content), so it
-agrees with a command-line import of the same file. Parsing also runs in the
+agrees with a command-line import of the same file. The one difference is that
+the editor shows Unicode line and paragraph separators (U+2028, U+2029) as line
+breaks, so a file line containing one loads as two entries. Parsing also runs in the
 background; **Match against library** reuses the parsed entries while the text
 is unchanged. After an edit, Match parses the current editor text with
 automatic format detection. Starting

@@ -354,6 +354,50 @@ private slots:
         QCOMPARE(dialog.m_cachedParse.header.comment, expectedHeader.comment);
     }
 
+    // The loaded count is the number of entries in the text the editor shows,
+    // and an unedited Match imports exactly those entries. The editor turns
+    // U+2028 and U+2029 into line breaks, so these files load more entries
+    // than a command-line import of the same bytes, which splits on '\n' only.
+    void loadedCountFollowsEditorLineBreaks_data()
+    {
+        QTest::addColumn<QString>("name");
+        QTest::addColumn<QString>("text");
+        QTest::addColumn<QString>("editorText");
+        QTest::addColumn<int>("count");
+        QTest::addColumn<int>("rawCount");
+        QTest::newRow("separators-plain")
+            << QStringLiteral("separators-plain.txt")
+            << QStringLiteral("Fixture Artist - First Song\nFixture Artist - Second Song\n")
+            << QStringLiteral("Fixture Artist - First\nSong\nFixture Artist - Second\nSong\n")
+            << 4 << 2;
+        QTest::newRow("csv-quoted-separator")
+            << QStringLiteral("csv-quoted-newline.csv")
+            << QStringLiteral("title,artist\n\"First Song\",Fixture Artist\n")
+            << QStringLiteral("title,artist\n\"First\nSong\",Fixture Artist\n")
+            << 2 << 1;
+    }
+
+    void loadedCountFollowsEditorLineBreaks()
+    {
+        QFETCH(QString, name);
+        QFETCH(QString, text);
+        QFETCH(QString, editorText);
+        QFETCH(int, count);
+        QFETCH(int, rawCount);
+        PlaylistImportDialog dialog(m_dbPath, QStringLiteral("Test"));
+        const QString path = fixture(name, text);
+        QCOMPARE(PlaylistImport::parseFile(path).size(), rawCount);
+        dialog.loadPath(path);
+        QTRY_VERIFY(dialog.m_cacheValid);
+        QCOMPARE(dialog.m_input->toPlainText(), editorText);
+        QCOMPARE(dialog.m_status->text(),
+                 QStringLiteral("%1 entries loaded; press Match.").arg(count));
+        QCOMPARE(dialog.m_cachedParse.entries.size(), count);
+        dialog.runMatch();
+        QTRY_VERIFY(dialog.m_addButton->isEnabled());
+        QCOMPARE(dialog.results().size(), count);
+    }
+
     // A loaded file is counted in the format its extension selects, the same
     // entries a command-line import of that file produces; content detection
     // would read these files as plain text and count different entries.
