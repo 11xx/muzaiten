@@ -94,6 +94,26 @@ QImage request(ArtworkCache &cache, const QString &directory, quint64 generation
     return ready.first().at(1).value<QImage>();
 }
 
+// Fills the store with `count` entries of 512 KiB in insertion order, so later
+// entries sit nearer the end of the file. The first `cold` entries keep the
+// lowest retention priority; the rest take their index.
+bool seed(Connection &connection, int count, int cold)
+{
+    if (!connection.db.transaction()) return false;
+    for (int i = 0; i < count; ++i) {
+        const QString key = QStringLiteral("!entry-%1").arg(i, 3, 10, QLatin1Char('0'));
+        QSqlQuery blob(connection.db);
+        blob.prepare(QStringLiteral("INSERT INTO artwork_blobs VALUES(?, 0, 128, 128, 0, zeroblob(524288), '2000-01-01')"));
+        blob.addBindValue(key);
+        QSqlQuery retention(connection.db);
+        retention.prepare(QStringLiteral("INSERT INTO artwork_retention VALUES(?, ?, 524288)"));
+        retention.addBindValue(key);
+        retention.addBindValue(i < cold ? 0 : i);
+        if (!blob.exec() || !retention.exec()) return false;
+    }
+    return connection.db.commit() && connection.exec(QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)"));
+}
+
 QList<QRgb> colors(Connection &connection)
 {
     QList<QRgb> result;
@@ -296,6 +316,31 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(QFileInfo(path + QStringLiteral("-wal")).size(), 0, 5000);
         QCOMPARE(request(*worker, last).pixel(0, 0), lastImage.pixel(0, 0));
         QVERIFY(colors(observer).contains(lastImage.pixel(0, 0)));
+    }
+
+
+    // Claim: eviction frees pages without rewriting them. Rejects a store that
+    // zeroes every evicted page through the WAL (SQLite builds with
+    // SQLITE_SECURE_DELETE), doubling eviction writes and filling the WAL a
+    // reader has pinned with zeros.
+    void evictionDoesNotRewriteEvictedPages()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        const QString path = root.filePath(QStringLiteral("artwork.sqlite"));
+        cache(path);
+        Connection pin(path);
+        QVERIFY(seed(pin, 32, 32));
+        QVERIFY(pin.db.transaction());
+        QCOMPARE(pin.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 32);
+        // Opening under a 4 MiB budget evicts 24 entries, 12 MiB of payload.
+        auto worker = cache(path, {.payloadBytes = 8 * 524288, .rows = 100, .fileBytes = 64 * 1024 * 1024});
+        Connection observer(path);
+        QCOMPARE(observer.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 8);
+        const qint64 pinnedWal = QFileInfo(path + QStringLiteral("-wal")).size();
+        QVERIFY2(pinnedWal < 6 * 1024 * 1024, qPrintable(QStringLiteral("WAL %1 bytes").arg(pinnedWal)));
+        QVERIFY(pin.db.commit());
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(path).size() < 6 * 1024 * 1024, 10000);
     }
 };
 

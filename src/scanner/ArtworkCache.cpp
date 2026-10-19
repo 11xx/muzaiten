@@ -321,7 +321,9 @@ void ArtworkCache::initialize()
         || !execute(QStringLiteral("PRAGMA auto_vacuum=INCREMENTAL"))
         || !execute(QStringLiteral("PRAGMA journal_mode=WAL"))
         || !execute(QStringLiteral("PRAGMA synchronous=NORMAL"))
-        || !execute(QStringLiteral("PRAGMA journal_size_limit=8388608"))) return;
+        || !execute(QStringLiteral("PRAGMA journal_size_limit=8388608"))
+        // Zeroing evicted covers would write their payload a second time.
+        || !execute(QStringLiteral("PRAGMA secure_delete=FAST"))) return;
 
     if (!m_db.transaction()) {
         disablePersistence(m_db.lastError().text());

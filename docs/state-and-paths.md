@@ -32,7 +32,9 @@ keep their pixels independently of disk retention.
 Legacy entries are adopted with cold retention priority. The artwork worker
 prunes them and converts a database without auto-vacuum through one rebuild;
 this can delay artwork availability on the first start with a large cache.
-Subsequent reclamation runs in batches of up to 256 pages on that worker.
+Evicted covers are freed without being overwritten on disk, so eviction does
+not rewrite their payload. Subsequent reclamation runs in batches of up to 256
+pages on that worker.
 Main-file allocation is capped at 192 MiB after reclamation. WAL and temporary
 migration files are additional storage: an external SQLite reader can defer
 checkpointing and truncation. Disk writes pause while the WAL is at least
