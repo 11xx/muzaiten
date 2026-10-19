@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Developer tooling
+
+- `make build` uses ccache when it is installed, with the checkout as its base
+  directory, so the main checkout and every git worktree share compiled
+  objects; a new worktree compiles only what its branch changed. CMake no
+  longer scans sources for C++ modules (the project has none), which removed a
+  preprocessor pass per file and the flags that made objects uncacheable.
+  Debug info and `__FILE__` record paths relative to the checkout, and the
+  embedded Last.fm credentials reach the code through a generated header, so
+  only the two files that use them depend on their values.
+
 ## [2026.10.11]
 
 ### Distribution

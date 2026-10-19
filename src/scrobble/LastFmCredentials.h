@@ -9,9 +9,10 @@
 // These are the last-resort default API key and shared secret, used when the
 // user has not provided their own via the settings dialog or the
 // LASTFM_API_KEY / LASTFM_SHARED_SECRET environment variables. The values are
-// injected at build time (see MUZAITEN_LASTFM_* in CMakeLists.txt) so real
-// secrets never enter the source tree; an empty default leaves Last.fm
-// inactive until a key is configured.
+// injected at build time (see MUZAITEN_LASTFM_* in CMakeLists.txt, which
+// writes them to the generated LastFmBuildCredentials.h) so real secrets never
+// enter the source tree; an empty default leaves Last.fm inactive until a key
+// is configured.
 //
 // The literals are XOR-obfuscated at compile time (consteval) so the plaintext
 // never appears in a `strings` dump of the binary and is only reconstructed in
@@ -20,12 +21,7 @@
 // since the XOR pad lives in the same binary; this only defeats casual scraping.
 // See docs/distribution.md for the full threat model.
 
-#ifndef MUZAITEN_LASTFM_API_KEY
-#define MUZAITEN_LASTFM_API_KEY ""
-#endif
-#ifndef MUZAITEN_LASTFM_SHARED_SECRET
-#define MUZAITEN_LASTFM_SHARED_SECRET ""
-#endif
+#include "LastFmBuildCredentials.h"
 
 namespace LastFmCredentials {
 namespace detail {

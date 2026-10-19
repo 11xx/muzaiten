@@ -16,11 +16,21 @@ set(CMAKE_AUTOUIC ON)
 set(CMAKE_AUTORCC ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+# No source is a C++ module. Scanning for them costs an extra preprocessor pass
+# per file and adds module-mapper flags that make every object uncacheable.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+
+# Paths inside the checkout are recorded relative to its root, in debug info and
+# in __FILE__ alike, so an object does not depend on where its checkout lives
+# and a compiler cache can hand it to every other checkout.
+add_compile_options($<$<CXX_COMPILER_ID:GNU,Clang>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=>)
 
 # Embedded default Last.fm credentials, injected at build time so secrets
 # never live in the source tree. Distributed builds pass real values with
 # -DMUZAITEN_LASTFM_API_KEY=... -DMUZAITEN_LASTFM_SHARED_SECRET=...; an empty
-# default leaves Last.fm inactive until the user configures their own.
+# default leaves Last.fm inactive until the user configures their own. They
+# reach the code through one generated header, so only the files that use them
+# depend on their values.
 set(MUZAITEN_LASTFM_API_KEY "" CACHE STRING "Embedded default Last.fm API key")
 set(MUZAITEN_LASTFM_SHARED_SECRET "" CACHE STRING "Embedded default Last.fm shared secret")
 
@@ -82,6 +92,11 @@ set(MUZAITEN_TOOLCHAIN_CONFIGURED "${MUZAITEN_TOOLCHAIN_ID}" CACHE INTERNAL
 configure_file(
     src/core/Version.h.in
     ${CMAKE_CURRENT_BINARY_DIR}/generated/Version.h
+    @ONLY
+)
+configure_file(
+    src/scrobble/LastFmBuildCredentials.h.in
+    ${CMAKE_CURRENT_BINARY_DIR}/generated/LastFmBuildCredentials.h
     @ONLY
 )
 
@@ -715,10 +730,6 @@ function(muzaiten_configure_library target)
     target_include_directories(${target} PUBLIC
         src
         ${CMAKE_CURRENT_BINARY_DIR}/generated
-    )
-    target_compile_definitions(${target} PUBLIC
-        MUZAITEN_LASTFM_API_KEY="${MUZAITEN_LASTFM_API_KEY}"
-        MUZAITEN_LASTFM_SHARED_SECRET="${MUZAITEN_LASTFM_SHARED_SECRET}"
     )
     target_compile_features(${target} PUBLIC cxx_std_26)
     target_compile_options(${target} PRIVATE
