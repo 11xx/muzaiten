@@ -1,11 +1,15 @@
 // Offline search probes. Built by default, deliberately absent from CTest.
 // Usage: bench_search --library PATH [--scale N] [--queries FILE] [--repeat R]
+//        bench_search --library PATH --cold-build [--digest-out FILE]
+//        bench_search --library PATH --refresh
+//        bench_search --synthesize PATH --tracks N
 //        bench_search --append-capacity
 
 #include "db/Database.h"
 #include "search/IndexCache.h"
 #include "search/SearchIndex.h"
 #include "search/SearchMatcher.h"
+#include "search/SearchWorker.h"
 
 #include <QCoreApplication>
 #include <QByteArrayView>
@@ -19,10 +23,15 @@
 #include <QJsonObject>
 #include <QProcess>
 #include <QSet>
+#include <QSqlDatabase>
+#include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QTextStream>
+#include <QThread>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstdio>
 #include <random>
 #include <climits>
@@ -729,6 +738,372 @@ int verifyIndex(const Records &records, int samples)
 }
 
 
+// A deterministic library of mixed-script tags: plain and accented Latin,
+// Japanese kana and kanji with romaji sort names, Chinese with polyphonic
+// characters, and Hangul. Fifty tracks per artist, twelve per album.
+int synthesizeLibrary(const QString &path, int trackCount)
+{
+    if (QFileInfo::exists(path)) {
+        std::fprintf(stderr, "refusing to overwrite %s\n", qPrintable(path));
+        return 2;
+    }
+    if (livePath(resolvedPath(QFileInfo(path).absolutePath()))) {
+        std::fprintf(stderr, "refusing library inside the live muzaiten data directory\n");
+        return 2;
+    }
+    static const char *latin[] = {"love", "night", "river", "golden", "electric", "silent", "midnight",
+                                  "summer", "echo", "dream", "fire", "stone", "blue", "heart", "city",
+                                  "light", "shadow", "wild", "glass", "ocean", "winter", "paper", "neon",
+                                  "velvet", "garden", "machine", "signal", "horizon", "ghost", "sugar"};
+    static const char *accented[] = {"café", "rós", "señor", "niño", "été", "mañana", "corazón", "über",
+                                     "schön", "björk", "noël", "fête", "açaí", "déjà", "naïve", "crème",
+                                     "façade", "garçon", "zoë", "øresund", "ångström", "łódź", "čaj",
+                                     "žena", "šťastný", "smørrebrød"};
+    static const char *kana[] = {"さくら", "ひかり", "うた", "そら", "ゆめ", "カタカナ", "トーキョー", "ラブ",
+                                 "メロディー", "きゃりー", "ぱみゅぱみゅ", "ちょっと", "ティー",
+                                 "ファンタジー", "しゃぼん", "っぽい"};
+    static const char *kanji[][2] = {{"東京", "tokyo"}, {"大阪", "osaka"}, {"京都", "kyoto"},
+                                     {"宇多田", "utada"}, {"夜", "yoru"}, {"桜", "sakura"},
+                                     {"青春", "seishun"}, {"世界", "sekai"}, {"未来", "mirai"},
+                                     {"恋", "koi"}, {"雨", "ame"}, {"花火", "hanabi"},
+                                     {"星空", "hoshizora"}, {"月", "tsuki"}, {"君", "kimi"},
+                                     {"心", "kokoro"}, {"風", "kaze"}};
+    static const char *han[] = {"长城", "重庆", "音乐", "银行", "行走", "快乐", "长大", "还是", "了解",
+                                "觉得", "和平", "传奇", "调皮", "数学", "周杰伦", "北京", "朝阳",
+                                "都市", "会计", "乐队", "重来", "长春", "睡觉", "得到", "传说",
+                                "调查", "便宜", "弹琴", "還有", "樂團", "長樂"};
+    static const char *hangul[] = {"사랑", "하늘", "악단광칠", "이지은", "한국어", "보천보", "노래", "바다",
+                                   "별", "꽃", "서울", "안녕", "우리", "시간", "마음", "눈물"};
+    enum Script { Latin, Accented, Japanese, Chinese, Korean };
+
+    std::mt19937_64 rng(20261019);
+    const auto pick = [&rng](std::size_t n) {
+        return static_cast<std::size_t>(std::uniform_int_distribution<std::size_t>(0, n - 1)(rng));
+    };
+    const auto capital = [](QString word) {
+        if (!word.isEmpty()) word[0] = word[0].toUpper();
+        return word;
+    };
+    struct Phrase { QString text; QString reading; };
+    const auto phrase = [&](Script script, int words) {
+        Phrase out;
+        QStringList text;
+        QStringList reading;
+        bool hasReading = false;
+        for (int w = 0; w < words; ++w) {
+            switch (script) {
+            case Latin:
+                text << capital(QString::fromUtf8(latin[pick(std::size(latin))]));
+                break;
+            case Accented:
+                text << capital(QString::fromUtf8(pick(2) ? accented[pick(std::size(accented))]
+                                                           : latin[pick(std::size(latin))]));
+                break;
+            case Japanese:
+                if (pick(2)) {
+                    const auto &entry = kanji[pick(std::size(kanji))];
+                    text << QString::fromUtf8(entry[0]);
+                    reading << capital(QString::fromUtf8(entry[1]));
+                    hasReading = true;
+                } else {
+                    const QString word = QString::fromUtf8(kana[pick(std::size(kana))]);
+                    text << word;
+                    reading << word;
+                }
+                break;
+            case Chinese:
+                text << QString::fromUtf8(han[pick(std::size(han))]);
+                break;
+            case Korean:
+                text << QString::fromUtf8(hangul[pick(std::size(hangul))]);
+                break;
+            }
+        }
+        const QString joiner = script == Japanese || script == Chinese ? QString() : QStringLiteral(" ");
+        out.text = text.join(joiner);
+        if (hasReading && pick(3)) out.reading = reading.join(QStringLiteral(" "));
+        return out;
+    };
+
+    Database db(QStringLiteral("bench-synthesize"));
+    if (!db.open(path)) {
+        std::fprintf(stderr, "database open failed: %s\n", qPrintable(db.lastError()));
+        return 1;
+    }
+    QElapsedTimer timer;
+    timer.start();
+    if (!db.beginTransaction()) return 1;
+    constexpr int kTracksPerArtist = 50;
+    constexpr int kTracksPerAlbum = 12;
+    Phrase artist;
+    Phrase album;
+    Script script = Latin;
+    for (int number = 0; number < trackCount; ++number) {
+        if (number % kTracksPerArtist == 0) {
+            static constexpr Script weights[] = {Latin, Latin, Latin, Latin, Latin, Latin, Latin,
+                                                 Accented, Accented, Accented, Japanese, Japanese,
+                                                 Japanese, Japanese, Chinese, Chinese, Chinese,
+                                                 Korean, Korean, Korean};
+            script = weights[pick(std::size(weights))];
+            artist = phrase(script, 1 + static_cast<int>(pick(3)));
+            if (script == Latin && pick(4) == 0) {
+                artist.reading = artist.text + QStringLiteral(", The");
+                artist.text = QStringLiteral("The ") + artist.text;
+            }
+        }
+        if (number % kTracksPerAlbum == 0) album = phrase(script, 1 + static_cast<int>(pick(3)));
+        Phrase title = phrase(script, 1 + static_cast<int>(pick(4)));
+        if (pick(8) == 0) title.text += QStringLiteral(" (Live)");
+        Track track;
+        track.artistName = artist.text;
+        track.albumArtistName = artist.text;
+        track.albumTitle = album.text;
+        track.title = title.text;
+        track.artistSort = artist.reading;
+        track.albumArtistSort = artist.reading;
+        track.albumSort = album.reading;
+        track.titleSort = title.reading;
+        track.trackNumber = number % kTracksPerAlbum + 1;
+        track.discNumber = 1;
+        track.date = QString::number(1960 + static_cast<int>(pick(66)));
+        track.durationMs = 120'000 + static_cast<qint64>(pick(300'000));
+        track.codec = QStringLiteral("flac");
+        track.sampleRateHz = 44'100;
+        track.bitrateKbps = 900;
+        track.channels = 2;
+        track.fileSize = 30'000'000;
+        track.fileMtime = 1'700'000'000 + number;
+        track.parentDir = QStringLiteral("/synthetic/%1/%2 [%3]")
+                              .arg(artist.text, album.text).arg(number / kTracksPerAlbum);
+        track.filename = QStringLiteral("%1 %2.flac")
+                             .arg(track.trackNumber, 2, 10, QLatin1Char('0')).arg(title.text);
+        track.path = track.parentDir + QLatin1Char('/') + track.filename;
+        if (!db.upsertTrack(track)) {
+            std::fprintf(stderr, "insert failed: %s\n", qPrintable(db.lastError()));
+            db.rollbackTransaction();
+            return 1;
+        }
+    }
+    if (!db.commitTransaction()) return 1;
+    std::printf("synthesized %d tracks into %s in %.1f ms\n", trackCount, qPrintable(path),
+                ms(timer.nsecsElapsed()));
+    return 0;
+}
+
+// The bytes the on-disk cache would hold for these records, under a fixed
+// signature so two builds of one library compare equal exactly when every
+// serialized record field does.
+QByteArray serializedIndexDigest(const QVector<Search::SearchRecord> &records, const QString &scratch)
+{
+    Search::CacheSignature fixed;
+    fixed.formatVersion = Search::IndexCache::kFormatVersion;
+    fixed.foldVersion = Search::Fold::cacheSignature();
+    fixed.schemaVersion = 1;
+    fixed.databaseId = QStringLiteral("bench");
+    fixed.databasePath = QStringLiteral("bench");
+    fixed.contentRevision = 0;
+    if (!Search::IndexCache::write(scratch, fixed, records)) return {};
+    QFile file(scratch);
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    hash.addData(&file);
+    return hash.result().toHex();
+}
+
+// The worker's cold build without its event loop: stream 3,000-row batches
+// from the cursor into the index. Then the parts of it measured alone: reading
+// the rows, the production fold, and the primary fold against every segment.
+int coldBuild(Database &db, const QString &librarySqlite, const QString &scratch, const QString &digestOut)
+{
+    QElapsedTimer timer;
+    timer.start();
+    Search::SearchIndex index;
+    const auto cursor = db.beginTrackSearchStream();
+    QVector<Search::SearchRecord> batch;
+    qint64 firstBatchNs = -1;
+    for (bool more = true; more;) {
+        more = cursor->nextBatch(3000, batch);
+        if (!cursor->lastError().isEmpty()) {
+            std::fprintf(stderr, "cursor failed: %s\n", qPrintable(cursor->lastError()));
+            return 1;
+        }
+        if (batch.isEmpty()) continue;
+        index.append(std::move(batch));
+        if (firstBatchNs < 0) firstBatchNs = timer.nsecsElapsed();
+    }
+    const qint64 streamNs = timer.nsecsElapsed();
+    std::printf("cold build: %lld records, %d threads available\n",
+                static_cast<long long>(index.size()), QThread::idealThreadCount());
+    phase("stream build", streamNs);
+    phase("first batch", firstBatchNs);
+
+    const QByteArray digest = serializedIndexDigest(index.records(), scratch);
+    if (digest.isEmpty()) return 1;
+    std::printf("  index digest         %s\n", digest.constData());
+    if (!digestOut.isEmpty()) {
+        QFile out(digestOut);
+        if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 2;
+        out.write(digest + '\n');
+    }
+
+    const QString connection = QStringLiteral("bench-raw");
+    QVector<Search::SearchRecord> raw;
+    {
+        QSqlDatabase rawDb = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
+        rawDb.setDatabaseName(librarySqlite);
+        if (!rawDb.open()) return 1;
+        timer.start();
+        QSqlQuery query(rawDb);
+        query.setForwardOnly(true);
+        if (!query.exec(QStringLiteral(
+                "SELECT path, filename, title, artist_name, album_artist_name, album_title, "
+                "title_sort, artist_sort, album_artist_sort, album_sort FROM tracks "
+                "WHERE missing = 0 AND metadata_scanned = 1"))) {
+            return 1;
+        }
+        while (query.next()) {
+            Search::SearchRecord r;
+            r.path = query.value(0).toString();
+            r.filename = query.value(1).toString();
+            r.title = query.value(2).toString();
+            r.artistName = query.value(3).toString();
+            r.albumArtistName = query.value(4).toString();
+            r.albumTitle = query.value(5).toString();
+            r.titleSort = query.value(6).toString();
+            r.artistSort = query.value(7).toString();
+            r.albumArtistSort = query.value(8).toString();
+            r.albumSort = query.value(9).toString();
+            raw.push_back(std::move(r));
+        }
+        phase("read rows", timer.nsecsElapsed());
+    }
+    QSqlDatabase::removeDatabase(connection);
+
+    timer.start();
+    {
+        QHash<QString, QString> pool;
+        for (const auto &record : raw) {
+            auto copy = record;
+            Search::foldRecordNorms(copy, &pool);
+        }
+    }
+    const qint64 foldNs = timer.nsecsElapsed();
+    phase("fold records", foldNs);
+    std::printf("  fold share           %.1f%% of the stream build\n",
+                100.0 * static_cast<double>(foldNs) / static_cast<double>(streamNs));
+
+    const auto fields = [](const Search::SearchRecord &r) {
+        return std::array<const QString *, 10>{&r.title, &r.artistName, &r.albumArtistName, &r.albumTitle,
+                                               &r.filename, &r.path, &r.titleSort, &r.artistSort,
+                                               &r.albumArtistSort, &r.albumSort};
+    };
+    qsizetype sink = 0;
+    timer.start();
+    for (const auto &record : raw) {
+        for (const QString *field : fields(record)) {
+            if (!field->isEmpty()) sink += Search::Fold::foldText(*field).size();
+        }
+    }
+    const qint64 primaryNs = timer.nsecsElapsed();
+    timer.start();
+    for (const auto &record : raw) {
+        for (const QString *field : fields(record)) {
+            if (!field->isEmpty()) sink += Search::Fold::foldSegments(*field).size();
+        }
+    }
+    const qint64 segmentsNs = timer.nsecsElapsed();
+    phase("primary folds", primaryNs);
+    phase("all segments", segmentsNs);
+    std::printf("  alternates           %.1f%% of all segments (checksum %lld)\n",
+                100.0 * static_cast<double>(segmentsNs - primaryNs) / static_cast<double>(segmentsNs),
+                static_cast<long long>(sink));
+    return 0;
+}
+
+// Drives a SearchWorker on its own thread: a cold build with no cache, the
+// cache write, one edited track, then the background refresh that edit
+// starts while the stale cache serves queries.
+int refreshProbe(const QString &librarySqlite, const QString &cacheDir)
+{
+    qputenv("MUZAITEN_CACHE_DIR", cacheDir.toUtf8());
+    QThread thread;
+    auto *worker = new Search::SearchWorker(librarySqlite);
+    worker->moveToThread(&thread);
+    QObject::connect(&thread, &QThread::finished, worker, &QObject::deleteLater);
+    QElapsedTimer clock;
+    std::atomic<qint64> firstGrew{-1}, loaded{-1}, refreshing{-1}, refreshed{-1}, written{-1};
+    std::atomic<int> count{0};
+    std::atomic<bool> published{false};
+    std::atomic<bool> failed{false};
+    QObject::connect(worker, &Search::SearchWorker::indexGrew, worker, [&](int) {
+        qint64 unset = -1;
+        firstGrew.compare_exchange_strong(unset, clock.nsecsElapsed());
+    }, Qt::DirectConnection);
+    QObject::connect(worker, &Search::SearchWorker::indexLoaded, worker, [&](int n) {
+        loaded.store(clock.nsecsElapsed());
+        count.store(n);
+    }, Qt::DirectConnection);
+    QObject::connect(worker, &Search::SearchWorker::indexRefreshing, worker, [&] {
+        refreshing.store(clock.nsecsElapsed());
+    }, Qt::DirectConnection);
+    QObject::connect(worker, &Search::SearchWorker::indexRefreshed, worker, [&](int n) {
+        refreshed.store(clock.nsecsElapsed());
+        count.store(n);
+    }, Qt::DirectConnection);
+    QObject::connect(worker, &Search::SearchWorker::cacheWriteFinished, worker, [&](bool ok) {
+        published.store(ok);
+        written.store(clock.nsecsElapsed());
+    }, Qt::DirectConnection);
+    QObject::connect(worker, &Search::SearchWorker::indexError, worker, [&](const QString &error) {
+        std::fprintf(stderr, "index error: %s\n", qPrintable(error));
+        failed.store(true);
+    }, Qt::DirectConnection);
+    thread.start();
+    const auto waitFor = [&](const std::atomic<qint64> &mark) {
+        while (mark.load() < 0 && !failed.load()) QThread::msleep(1);
+        return !failed.load();
+    };
+
+    clock.start();
+    QMetaObject::invokeMethod(worker, "buildIndex", Qt::QueuedConnection);
+    if (!waitFor(loaded) || !waitFor(written) || !published.load()) return 1;
+    std::printf("cold build through the worker: %d records\n", count.load());
+    phase("first results", firstGrew.load());
+    phase("index loaded", loaded.load());
+    phase("cache written", written.load());
+
+    {
+        const QString connection = QStringLiteral("bench-edit");
+        {
+            QSqlDatabase editDb = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
+            editDb.setDatabaseName(librarySqlite);
+            if (!editDb.open()) return 1;
+            QSqlQuery edit(editDb);
+            if (!edit.exec(QStringLiteral("UPDATE tracks SET title = title || ' (edit)' "
+                                          "WHERE id = (SELECT MIN(id) FROM tracks)"))) {
+                return 1;
+            }
+        }
+        QSqlDatabase::removeDatabase(connection);
+    }
+
+    loaded.store(-1);
+    written.store(-1);
+    published.store(false);
+    clock.start();
+    QMetaObject::invokeMethod(worker, "buildIndex", Qt::QueuedConnection);
+    if (!waitFor(loaded) || !waitFor(refreshing) || !waitFor(refreshed) || !waitFor(written)) return 1;
+    std::printf("one edited track, stale cache served: %d records\n", count.load());
+    phase("stale index loaded", loaded.load());
+    phase("refresh swapped", refreshed.load());
+    phase("refresh build", refreshed.load() - refreshing.load());
+    phase("cache rewritten", written.load());
+
+    QMetaObject::invokeMethod(worker, "clearIndex", Qt::BlockingQueuedConnection);
+    thread.quit();
+    thread.wait();
+    return published.load() ? 0 : 1;
+}
 
 } // namespace
 
@@ -746,6 +1121,9 @@ int main(int argc, char **argv)
     }
     if (argc == 2 && QString::fromLocal8Bit(argv[1]) == QStringLiteral("--help")) {
         std::printf("usage: bench_search --library PATH [--scale N] [--queries FILE] [--repeat R]\n"
+                    "       bench_search --library PATH --cold-build [--digest-out FILE]\n"
+                    "       bench_search --library PATH --refresh\n"
+                    "       bench_search --synthesize PATH --tracks N\n"
                     "       bench_search --append-capacity\n");
         return 0;
     }
@@ -757,7 +1135,12 @@ int main(int argc, char **argv)
     int verifySamples = 0;
     int verifyIndexSamples = 0;
     QString dumpPath;
+    QString digestOut;
+    QString synthesizePath;
+    int synthesizeTracks = 0;
     bool incremental = false;
+    bool coldBuildMode = false;
+    bool refreshMode = false;
     if (argc == 4 && QString::fromLocal8Bit(argv[1]) == QStringLiteral("--compare")) {
         QFile before(QString::fromLocal8Bit(argv[2])), after(QString::fromLocal8Bit(argv[3]));
         if (!before.open(QIODevice::ReadOnly) || !after.open(QIODevice::ReadOnly)) return 2;
@@ -773,6 +1156,18 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; ++i) {
         const QString arg = QString::fromLocal8Bit(argv[i]);
         if (arg == QStringLiteral("--incremental")) { incremental = true; continue; }
+        if (arg == QStringLiteral("--cold-build")) { coldBuildMode = true; continue; }
+        if (arg == QStringLiteral("--refresh")) { refreshMode = true; continue; }
+        if ((arg == QStringLiteral("--digest-out") || arg == QStringLiteral("--synthesize")) && i + 1 < argc) {
+            (arg == QStringLiteral("--digest-out") ? digestOut : synthesizePath) = QString::fromLocal8Bit(argv[++i]);
+            continue;
+        }
+        if (arg == QStringLiteral("--tracks") && i + 1 < argc) {
+            bool ok = false;
+            synthesizeTracks = QString::fromLocal8Bit(argv[++i]).toInt(&ok);
+            if (!ok || synthesizeTracks < 1) return 2;
+            continue;
+        }
         if ((arg == QStringLiteral("--library") || arg == QStringLiteral("--scale")
              || arg == QStringLiteral("--queries") || arg == QStringLiteral("--repeat")
              || arg == QStringLiteral("--dump") || arg == QStringLiteral("--mode")
@@ -800,10 +1195,13 @@ int main(int argc, char **argv)
                 else repeats = number;
             }
         } else {
-            std::fprintf(stderr, "usage: bench_search --library PATH [--scale N] [--queries FILE] [--repeat R]\n"
-                                 "       bench_search --append-capacity\n");
+            std::fprintf(stderr, "usage: bench_search --help\n");
             return 2;
         }
+    }
+    if (!synthesizePath.isEmpty()) {
+        if (synthesizeTracks < 1) return 2;
+        return synthesizeLibrary(synthesizePath, synthesizeTracks);
     }
     if (library.isEmpty() || !QFileInfo::exists(library)) {
         std::fprintf(stderr, "--library must name an existing database copy\n");
@@ -850,6 +1248,10 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "database open failed: %s\n", qPrintable(db.lastError()));
         return 1;
     }
+    if (coldBuildMode) {
+        return coldBuild(db, privateLibrary, temporary.filePath(QStringLiteral("digest.cache")), digestOut);
+    }
+    if (refreshMode) return refreshProbe(privateLibrary, temporary.filePath(QStringLiteral("cache")));
     QElapsedTimer timer;
     timer.start();
     const Records records = db.allTracksForSearch();

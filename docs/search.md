@@ -302,6 +302,21 @@ worker's 3,000-record batch size, and reports elapsed time, resident-memory
 high-water mark, observed buffer capacity changes, index generation, and matching
 digests. The mode does not open a library database and is not part of CTest.
 
+`bench_search --synthesize FILE --tracks N` writes a new library database of N
+deterministic tracks with mixed-script tags: plain and accented Latin, Japanese
+kana and kanji with romaji sort names, Chinese with polyphonic characters, and
+Hangul. The other modes take such a file, or any copy of a library, with
+`--library FILE` and work on a private copy:
+
+- `--cold-build` streams the worker's 3,000-row batches into an index, prints
+  the time to the first batch and to the whole index, and a SHA-256 of the
+  cache bytes those records serialize to (`--digest-out FILE` also writes it).
+  It then times reading the rows alone, the record fold alone, and the primary
+  fold against every segment, all on one thread.
+- `--refresh` runs a search worker through a cold build and its cache write,
+  edits one track, and times the background refresh that follows while the
+  stale cache serves queries.
+
 ## Keybindings
 
 An explicit rebuild bypasses the saved cache and reads the database, including
