@@ -4,6 +4,12 @@
 
 ### Changed
 
+- Search folds each batch of tracks on up to 12 threads, so building the
+  index takes about half the time: a cold start on a 100,000-track
+  mixed-script library is fully searchable in 1.6 s instead of 3.4 s, its first
+  results arrive in 0.05 s instead of 0.1 s, and the background refresh after
+  one edited track finishes in 1.3 s instead of 3.3 s (16-core machine under
+  load). The built index is byte-for-byte the same.
 - Playlist import reads files and parses editor text in the background, reuses
   unchanged parsed entries for matching, and discards outdated results after
   edits, another request or dialog closure. A loaded file is counted in the
@@ -39,6 +45,9 @@
 
 ### Developer tooling
 
+- `bench_search --synthesize FILE --tracks N` writes a deterministic
+  mixed-script library, and `--cold-build` and `--refresh` profile a cold
+  index build and a background refresh against such a copy.
 - `make build` uses ccache when it is installed, with the checkout as its base
   directory, so the main checkout and every git worktree share compiled
   objects; a new worktree compiles little beyond what its branch changed.

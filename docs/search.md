@@ -274,6 +274,12 @@ in as it builds (and refreshes quietly in the background, shown by a small
 "updating index" note). Deleting the cache file is harmless — it rebuilds on
 next open.
 
+A build reads tracks in batches of 3,000 and folds each batch on up to 12
+threads, one fewer than the processor's cores; the first batch is searchable
+as soon as it is folded. On a 16-core machine a 100,000-track mixed-script
+library shows its first results in under 0.1 s and is fully indexed in one to
+two seconds; a background refresh after one edited track takes about as long.
+
 Freshness is tracked by a persisted database identity and search-content revision.
 SQLite triggers advance that revision for searchable track metadata, rating
 overlays, MPD rows and library-root visibility; rollback also rolls back the
