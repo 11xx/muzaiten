@@ -1,5 +1,6 @@
 #include "scrobble/ListenHistoryStore.h"
 
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSqlDatabase>
@@ -33,6 +34,8 @@ private slots:
     void queueRemovalsDoNotAffectAffinities();
     void recordAndQueryRadioPicks();
     void radioPicksDoNotAffectAffinities();
+    void openInitializesWalBeforeFirstWrite();
+    void radioPickRowsKeepOrderPastRejectedPick();
     void schemaVersionIsCurrent();
     void destinationsDeliverIndependently();
     void backlogDrainsOldestFirstPerDestination();
@@ -111,6 +114,46 @@ private:
         track.trackNumber = 3;
         track.musicBrainz.recordingId = QStringLiteral("rec-mbid");
         return track;
+    }
+
+    // Every radio_picks column, rendered by SQLite's quote() so NULL, text and
+    // number representations are compared exactly.
+    static QStringList rawRadioPickRows(const QString &path)
+    {
+        const QString connection = QStringLiteral("raw-radio-picks");
+        QStringList rows;
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
+            db.setDatabaseName(path);
+            db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
+            if (db.open()) {
+                QSqlQuery query(db);
+                if (query.exec(QStringLiteral(
+                        "SELECT quote(id) || '|' || quote(occurred_at) || '|' || quote(track_path) || '|' || "
+                        "quote(mb_recording_id) || '|' || quote(session_kind) || '|' || quote(exploration) || '|' || "
+                        "quote(weights_json) || '|' || quote(components_json) || '|' || quote(score) "
+                        "FROM radio_picks ORDER BY id"))) {
+                    while (query.next()) rows << query.value(0).toString();
+                }
+            }
+            db.close();
+        }
+        QSqlDatabase::removeDatabase(connection);
+        return rows;
+    }
+
+    static ListenHistoryStore::RadioPickEvent radioPick(qint64 occurredAtSecs, const QString &path, double score)
+    {
+        ListenHistoryStore::RadioPickEvent pick;
+        pick.occurredAtSecs = occurredAtSecs;
+        pick.track = makeTrack();
+        pick.track.path = path;
+        pick.sessionKind = QStringLiteral("seeded");
+        pick.exploration0To100 = 25;
+        pick.weightsJson = R"({"genreWeight":3.0})";
+        pick.components = {{QStringLiteral("genre"), score}};
+        pick.score = score;
+        return pick;
     }
 };
 
@@ -622,6 +665,60 @@ void TestListenHistory::radioPicksDoNotAffectAffinities()
     QCOMPARE(after.value(track.path).listenCount, before.value(track.path).listenCount);
     QCOMPARE(after.value(track.path).baselineMax, before.value(track.path).baselineMax);
     QVERIFY(!after.contains(other.path));
+}
+
+// Claim: opening the store leaves the WAL holding a frame, so the first write
+// a session makes appends to an initialized WAL. Rejects an open that commits
+// nothing and leaves the WAL empty, which defers the WAL header sync (and the
+// new file's directory sync) to whichever write comes first, typically radio
+// pick recording on the GUI thread.
+void TestListenHistory::openInitializesWalBeforeFirstWrite()
+{
+    QTemporaryDir dir;
+    const QString path = dir.filePath(QStringLiteral("history.sqlite"));
+    const QString wal = path + QStringLiteral("-wal");
+    {
+        ListenHistoryStore store(path);
+        QVERIFY(store.isOpen());
+        QVERIFY(store.recordRadioPick(radioPick(1000, QStringLiteral("/music/a.flac"), 1.0)));
+    }
+    QVERIFY2(!QFileInfo::exists(wal), "closing the last connection checkpoints and removes the WAL");
+
+    ListenHistoryStore store(path);
+    QVERIFY(store.isOpen());
+    QVERIFY2(QFileInfo(wal).size() > 0, "the open must leave a WAL frame behind");
+    QCOMPARE(store.radioPickEvents().size(), 1);
+}
+
+// Claim: a run of picks lands as exactly those rows, in call order, and a pick
+// the store rejects writes nothing and does not stop the picks after it.
+// Rejects any change to the recorded columns' values or types, and recording
+// that stops or reorders at a rejected pick.
+void TestListenHistory::radioPickRowsKeepOrderPastRejectedPick()
+{
+    QTemporaryDir dir;
+    const QString path = dir.filePath(QStringLiteral("history.sqlite"));
+    {
+        ListenHistoryStore store(path);
+        QVERIFY(store.isOpen());
+    }
+    {
+        ListenHistoryStore store(path);
+        QVERIFY(store.isOpen());
+        ListenHistoryStore::RadioPickEvent noMbid = radioPick(2000, QStringLiteral("/music/c.flac"), 0.5);
+        noMbid.track.musicBrainz.recordingId.clear();
+        ListenHistoryStore::RadioPickEvent rejected = radioPick(2000, QStringLiteral("/music/b.flac"), 2.0);
+        rejected.sessionKind.clear();
+        QVERIFY(store.recordRadioPick(radioPick(2000, QStringLiteral("/music/a.flac"), 1.25)));
+        QVERIFY(!store.recordRadioPick(rejected));
+        QVERIFY(store.recordRadioPick(noMbid));
+        QVERIFY(store.recordRadioPick(radioPick(2001, QStringLiteral("/music/d.flac"), -0.75)));
+    }
+    QCOMPARE(rawRadioPickRows(path), (QStringList{
+        QStringLiteral(R"(1|2000|'/music/a.flac'|'rec-mbid'|'seeded'|25|'{"genreWeight":3.0}'|'[{"name":"genre","value":1.25}]'|1.25)"),
+        QStringLiteral(R"(2|2000|'/music/c.flac'|NULL|'seeded'|25|'{"genreWeight":3.0}'|'[{"name":"genre","value":0.5}]'|0.5)"),
+        QStringLiteral(R"(3|2001|'/music/d.flac'|'rec-mbid'|'seeded'|25|'{"genreWeight":3.0}'|'[{"name":"genre","value":-0.75}]'|-0.75)"),
+    }));
 }
 
 void TestListenHistory::schemaVersionIsCurrent()
