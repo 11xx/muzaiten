@@ -13,9 +13,7 @@
 #include <QTest>
 #include <QUuid>
 
-#define private public
 #include "scanner/ArtworkCache.h"
-#undef private
 
 #include <memory>
 
@@ -74,17 +72,17 @@ QString source(const QTemporaryDir &root, const QString &name, QRgb color, bool 
     return directory;
 }
 
+std::unique_ptr<ArtworkCache> cache(const QString &path, ArtworkRetentionLimits limits)
+{
+    auto result = std::make_unique<ArtworkCache>(path, 128, limits);
+    // The worker opens the store before it serves any queued call.
+    QMetaObject::invokeMethod(result.get(), [] {}, Qt::BlockingQueuedConnection);
+    return result;
+}
+
 std::unique_ptr<ArtworkCache> cache(const QString &path, qint64 bytes = 4 * 1024 * 1024, qint64 rows = 2)
 {
-    auto result = std::make_unique<ArtworkCache>(QString(), 128);
-    QMetaObject::invokeMethod(result.get(), [&] {
-        result->m_dbPath = path;
-        result->m_payloadBudget = bytes;
-        result->m_rowBudget = rows;
-        result->m_fileBudget = 8 * 1024 * 1024;
-        result->initialize();
-    }, Qt::BlockingQueuedConnection);
-    return result;
+    return cache(path, {.payloadBytes = bytes, .rows = rows, .fileBytes = 8 * 1024 * 1024});
 }
 
 QImage request(ArtworkCache &cache, const QString &directory, quint64 generation = 1)
@@ -119,8 +117,9 @@ private slots:
         const QString red = source(root, QStringLiteral("red"), qRgb(255, 0, 0));
         const QString green = source(root, QStringLiteral("green"), qRgb(0, 255, 0));
         const QString blue = source(root, QStringLiteral("blue"), qRgb(0, 0, 255));
-        auto worker = cache(root.filePath(QStringLiteral("artwork.sqlite")));
-        Connection db(worker->m_dbPath);
+        const QString path = root.filePath(QStringLiteral("artwork.sqlite"));
+        auto worker = cache(path);
+        Connection db(path);
         QCOMPARE(request(*worker, red).pixel(0, 0), qRgb(255, 0, 0));
         QVERIFY(!request(*worker, green).isNull());
         // Keep the cache identity while making a source decode impossible.
@@ -145,8 +144,9 @@ private slots:
         QTemporaryDir root;
         QVERIFY(root.isValid());
         const QString directory = source(root, QStringLiteral("noise"), qRgb(4, 9, 30), true);
-        auto worker = cache(root.filePath(QStringLiteral("artwork.sqlite")), 80 * 1024, 100);
-        Connection db(worker->m_dbPath);
+        const QString path = root.filePath(QStringLiteral("artwork.sqlite"));
+        auto worker = cache(path, 80 * 1024, 100);
+        Connection db(path);
         for (int revision = 0; revision < 8; ++revision) {
             QVERIFY(!source(root, QStringLiteral("noise"), qRgb(revision, 9, 30), true).isEmpty());
             QFile file(directory + QStringLiteral("/cover.png"));
@@ -163,8 +163,8 @@ private slots:
         QVERIFY(db.scalar(QStringLiteral("SELECT coalesce(sum(length(data)), 0) FROM artwork_blobs")) <= 80 * 1024);
         worker->setArtSize(128);
         QCOMPARE(request(*worker, directory).size(), QSize(128, 128));
-        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(worker->m_dbPath + QStringLiteral("-wal")).size() == 0, 5000);
-        QVERIFY(QFileInfo(worker->m_dbPath).size() < 2 * 1024 * 1024);
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(path + QStringLiteral("-wal")).size() == 0, 5000);
+        QVERIFY(QFileInfo(path).size() < 2 * 1024 * 1024);
     }
 
     void legacyCacheShrinksAndKeepsCurrentCover()
@@ -210,8 +210,9 @@ private slots:
     {
         QTemporaryDir root;
         QVERIFY(root.isValid());
-        auto worker = cache(root.filePath(QStringLiteral("artwork.sqlite")));
-        Connection db(worker->m_dbPath);
+        const QString path = root.filePath(QStringLiteral("artwork.sqlite"));
+        auto worker = cache(path);
+        Connection db(path);
         QVERIFY(!request(*worker, source(root, QStringLiteral("red"), qRgb(255, 0, 0))).isNull());
         QVERIFY(!request(*worker, source(root, QStringLiteral("green"), qRgb(0, 255, 0))).isNull());
         QVERIFY(db.exec(QStringLiteral(
@@ -233,8 +234,9 @@ private slots:
     {
         QTemporaryDir root;
         QVERIFY(root.isValid());
-        auto worker = cache(root.filePath(QStringLiteral("artwork.sqlite")), 80 * 1024, 1);
-        Connection db(worker->m_dbPath);
+        const QString path = root.filePath(QStringLiteral("artwork.sqlite"));
+        auto worker = cache(path, 80 * 1024, 1);
+        Connection db(path);
         const QString first = source(root, QStringLiteral("first"), qRgb(1, 2, 3), true);
         QVERIFY(!request(*worker, first).isNull());
         QVERIFY(db.db.transaction());
@@ -242,9 +244,9 @@ private slots:
         const auto oldColors = colors(db);
         QVERIFY(!request(*worker, source(root, QStringLiteral("second"), qRgb(9, 8, 7), true)).isNull());
         QCOMPARE(colors(db), oldColors);
-        QVERIFY(QFileInfo(worker->m_dbPath + QStringLiteral("-wal")).size() > 0);
+        QVERIFY(QFileInfo(path + QStringLiteral("-wal")).size() > 0);
         QVERIFY(db.db.commit());
-        QTRY_COMPARE_WITH_TIMEOUT(QFileInfo(worker->m_dbPath + QStringLiteral("-wal")).size(), 0, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(QFileInfo(path + QStringLiteral("-wal")).size(), 0, 5000);
         QVERIFY(colors(db) != oldColors);
         QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 1);
     }
@@ -272,12 +274,12 @@ private slots:
     {
         QTemporaryDir root;
         QVERIFY(root.isValid());
-        auto worker = cache(root.filePath(QStringLiteral("artwork.sqlite")), 80 * 1024, 1);
+        const QString path = root.filePath(QStringLiteral("artwork.sqlite"));
+        auto worker = cache(path, {.payloadBytes = 80 * 1024, .rows = 1, .fileBytes = 8 * 1024 * 1024, .walBytes = 128 * 1024});
         const QString first = source(root, QStringLiteral("first"), qRgb(1, 2, 3), true);
         QVERIFY(!request(*worker, first).isNull());
-        QTRY_COMPARE_WITH_TIMEOUT(QFileInfo(worker->m_dbPath + QStringLiteral("-wal")).size(), 0, 5000);
-        QMetaObject::invokeMethod(worker.get(), [&] { worker->m_walBudget = 128 * 1024; }, Qt::BlockingQueuedConnection);
-        Connection reader(worker->m_dbPath);
+        QTRY_COMPARE_WITH_TIMEOUT(QFileInfo(path + QStringLiteral("-wal")).size(), 0, 5000);
+        Connection reader(path);
         QVERIFY(reader.db.transaction());
         QCOMPARE(reader.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 1);
         QString last;
@@ -287,11 +289,11 @@ private slots:
             lastImage = request(*worker, last);
             QVERIFY(!lastImage.isNull());
         }
-        QVERIFY(QFileInfo(worker->m_dbPath + QStringLiteral("-wal")).size() >= 128 * 1024);
-        Connection observer(worker->m_dbPath);
+        QVERIFY(QFileInfo(path + QStringLiteral("-wal")).size() >= 128 * 1024);
+        Connection observer(path);
         QVERIFY(!colors(observer).contains(lastImage.pixel(0, 0)));
         QVERIFY(reader.db.commit());
-        QTRY_COMPARE_WITH_TIMEOUT(QFileInfo(worker->m_dbPath + QStringLiteral("-wal")).size(), 0, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(QFileInfo(path + QStringLiteral("-wal")).size(), 0, 5000);
         QCOMPARE(request(*worker, last).pixel(0, 0), lastImage.pixel(0, 0));
         QVERIFY(colors(observer).contains(lastImage.pixel(0, 0)));
     }

@@ -11,6 +11,16 @@
 
 class QThread;
 
+// Bounds on the persistent artwork store. Payload and rows bound the retained
+// PNG covers, file caps main-file allocation, and disk writes pause while the
+// WAL holds at least wal bytes.
+struct ArtworkRetentionLimits {
+    qint64 payloadBytes = 128 * 1024 * 1024;
+    qint64 rows = 4096;
+    qint64 fileBytes = 192 * 1024 * 1024;
+    qint64 walBytes = 64 * 1024 * 1024;
+};
+
 // Artwork cache backed by a single SQLite file (WAL). Resolution is asynchronous
 // on a dedicated worker thread: cache hit -> folder art -> embedded art (TagLib
 // PICTURE) -> miss. Results are reported via signals, tagged with the caller's
@@ -21,7 +31,7 @@ class ArtworkCache final : public QObject {
 
 public:
     // artSize is the square pixel size cached covers are rendered to.
-    explicit ArtworkCache(QString dbPath, int artSize, QObject *parent = nullptr);
+    explicit ArtworkCache(QString dbPath, int artSize, ArtworkRetentionLimits limits = {}, QObject *parent = nullptr);
     ~ArtworkCache() override;
 
     // Thread-safe. Resolves art for the given directory (folder art) and/or
@@ -60,9 +70,6 @@ private:
     bool m_persistent = false;
     bool m_maintenanceScheduled = false;
     qint64 m_access = 0;
-    qint64 m_payloadBudget = 128 * 1024 * 1024;
-    qint64 m_rowBudget = 4096;
-    qint64 m_fileBudget = 192 * 1024 * 1024;
-    qint64 m_walBudget = 64 * 1024 * 1024;
+    ArtworkRetentionLimits m_limits;
     std::atomic<int> m_artSize;
 };

@@ -2,9 +2,10 @@
 
 #include <utility>
 
-ArtworkCache::ArtworkCache(QString dbPath, int artSize, QObject *parent)
+ArtworkCache::ArtworkCache(QString dbPath, int artSize, ArtworkRetentionLimits limits, QObject *parent)
     : QObject(parent),
       m_dbPath(std::move(dbPath)),
+      m_limits(limits),
       m_artSize(artSize)
 {
 }

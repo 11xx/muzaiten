@@ -243,10 +243,11 @@ QImage embeddedArt(const QString &filePath, int maxDim)
 
 } // namespace
 
-ArtworkCache::ArtworkCache(QString dbPath, int artSize, QObject *parent)
+ArtworkCache::ArtworkCache(QString dbPath, int artSize, ArtworkRetentionLimits limits, QObject *parent)
     : QObject(parent)
     , m_dbPath(std::move(dbPath))
     , m_connectionName(QStringLiteral("artwork-cache-%1").arg(reinterpret_cast<quintptr>(this)))
+    , m_limits(limits)
     , m_artSize(std::clamp(artSize, kMinArtSize, kMaxArtSize))
 {
     m_thread = new QThread(this);
@@ -364,7 +365,7 @@ void ArtworkCache::initialize()
     }
     const qint64 pageSize = query.value(0).toLongLong();
     query.finish();
-    if (!execute(QStringLiteral("PRAGMA max_page_count=%1").arg(m_fileBudget / pageSize))) return;
+    if (!execute(QStringLiteral("PRAGMA max_page_count=%1").arg(m_limits.fileBytes / pageSize))) return;
     m_persistent = true;
     scheduleMaintenance();
 }
@@ -457,8 +458,8 @@ QImage ArtworkCache::lookupBlob(const QString &cacheKey)
 
 bool ArtworkCache::canWrite() const
 {
-    return m_persistent && QFileInfo(m_dbPath).size() <= m_fileBudget
-        && QFileInfo(m_dbPath + QStringLiteral("-wal")).size() < m_walBudget;
+    return m_persistent && QFileInfo(m_dbPath).size() <= m_limits.fileBytes
+        && QFileInfo(m_dbPath + QStringLiteral("-wal")).size() < m_limits.walBytes;
 }
 
 void ArtworkCache::disablePersistence(const QString &error)
@@ -484,7 +485,7 @@ bool ArtworkCache::trimToBudget(qint64 incomingBytes, const QString &protectedKe
     qint64 rows = query.value(0).toLongLong() + (protectedKey.isEmpty() ? 0 : 1);
     qint64 bytes = query.value(1).toLongLong() + incomingBytes;
     query.finish();
-    if (rows <= m_rowBudget && bytes <= m_payloadBudget) return true;
+    if (rows <= m_limits.rows && bytes <= m_limits.payloadBytes) return true;
 
     query.prepare(QStringLiteral(
         "SELECT cache_key, blob_bytes FROM artwork_retention WHERE cache_key != ? ORDER BY last_access, cache_key"));
@@ -494,14 +495,14 @@ bool ArtworkCache::trimToBudget(qint64 incomingBytes, const QString &protectedKe
         return false;
     }
     QStringList victims;
-    while ((rows > m_rowBudget || bytes > m_payloadBudget) && query.next()) {
+    while ((rows > m_limits.rows || bytes > m_limits.payloadBytes) && query.next()) {
         victims.append(query.value(0).toString());
         bytes -= query.value(1).toLongLong();
         --rows;
     }
     const QString selectionError = query.lastError().text();
     query.finish();
-    if (rows > m_rowBudget || bytes > m_payloadBudget) {
+    if (rows > m_limits.rows || bytes > m_limits.payloadBytes) {
         disablePersistence(selectionError.isEmpty() ? QStringLiteral("Cannot enforce artwork cache budget") : selectionError);
         return false;
     }
@@ -520,7 +521,7 @@ bool ArtworkCache::trimToBudget(qint64 incomingBytes, const QString &protectedKe
 
 void ArtworkCache::storeBlob(const QString &cacheKey, int source, const QImage &image, const QByteArray &png)
 {
-    if (!canWrite() || png.isEmpty() || png.size() > m_payloadBudget) return;
+    if (!canWrite() || png.isEmpty() || png.size() > m_limits.payloadBytes) return;
     if (!m_db.transaction()) {
         disablePersistence(m_db.lastError().text());
         return;
@@ -599,7 +600,7 @@ void ArtworkCache::maintainStorage()
         }
         const qint64 pageSize = query.value(0).toLongLong();
         query.finish();
-        if (!query.exec(QStringLiteral("PRAGMA max_page_count=%1").arg(m_fileBudget / pageSize))) {
+        if (!query.exec(QStringLiteral("PRAGMA max_page_count=%1").arg(m_limits.fileBytes / pageSize))) {
             disablePersistence(query.lastError().text());
             return;
         }
