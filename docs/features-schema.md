@@ -138,7 +138,9 @@ one. The app's own connection stays read-only throughout.
   stored as little-endian signed 32-bit values and kept compatible with
   `fpcalc -raw -json -length 120` output.
 - `content_group_id`: assigned by the indexer after grouping.
-- `status`: `ok`, `decode_failed`, or `fp_failed`.
+- `status`: `ok`, `decode_failed`, `fp_failed`, or `oversized` (the decode
+  passed the per-track `--decode-ceiling`; such a row has no duration,
+  identity or fingerprint, and no scalar row).
 
 ## Grouping
 
@@ -239,6 +241,14 @@ do not change.
 - `staging`: `budget_bytes` (the effective `--staging-bytes` value, 0 when
   off) and `fallback_extensions`, the lowercase extensions whose staged decode
   failed and were read from their path for the rest of the run.
+- `decode_budget`: decoded-memory admission across the file and feature
+  phases. `budget_bytes` and `ceiling_bytes` are the effective
+  `--decode-budget` and `--decode-ceiling` values; `peak_reserved_bytes` is
+  the most decoded memory reserved at once; `exclusive_admissions` counts
+  tracks larger than the budget that ran alone; `yields` counts decodes that
+  outgrew their estimate while every reservation was waiting to grow and
+  restarted behind an older one; `oversized` counts tracks stopped at the
+  ceiling (they are also in `failed`).
 
 NULL means the extractor could not report that value for the representative.
 Near-silence has NULL loudness and energy; a flat or empty onset envelope

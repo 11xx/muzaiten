@@ -15,6 +15,7 @@
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
+#include <QSqlRecord>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
@@ -50,6 +51,8 @@ private slots:
     void providerStatusAllowsSlowModelInspection();
     void forcedRefreshCopiesWithoutTouchingAudio();
     void orphanedFileFeatureRowsAreSwept();
+    void decodeCeilingReportsOversizedWithoutPartialWrite();
+    void decodeBudgetBoundsReservationsWithoutChangingResults();
 };
 
 namespace {
@@ -456,6 +459,51 @@ int fileRowCount(const QString &featuresPath)
     }
     QSqlDatabase::removeDatabase(connectionName);
     return count;
+}
+
+// Every identity and per-file scalar row of a store, one line each, values
+// in their stored text form.
+QStringList storeSnapshot(const QString &featuresPath)
+{
+    QStringList rows;
+    QString connectionName;
+    {
+        QSqlDatabase db = openReadOnly(featuresPath, &connectionName);
+        if (!db.open()) {
+            const QByteArray message = db.lastError().text().toUtf8();
+            QTest::qFail(message.constData(), __FILE__, __LINE__);
+        } else {
+            const QStringList queries{
+                QStringLiteral("SELECT path, duration_ms, decode_hash, "
+                               "CASE WHEN chromaprint_fp IS NULL THEN NULL ELSE hex(chromaprint_fp) END, status "
+                               "FROM files ORDER BY path"),
+                QStringLiteral("SELECT path, tempo_bpm, loudness_lufs, loudness_std_db, "
+                               "spectral_centroid_mean_hz, spectral_centroid_std_hz, spectral_flatness_mean, "
+                               "zero_crossing_rate, onset_rate_hz, energy, version "
+                               "FROM file_features ORDER BY path"),
+            };
+            for (const QString &sql : queries) {
+                QSqlQuery query(db);
+                if (!query.exec(sql)) {
+                    const QByteArray message = query.lastError().text().toUtf8();
+                    QTest::qFail(message.constData(), __FILE__, __LINE__);
+                    break;
+                }
+                while (query.next()) {
+                    QStringList columns;
+                    for (int index = 0; index < query.record().count(); ++index) {
+                        columns << (query.value(index).isNull()
+                                        ? QStringLiteral("NULL")
+                                        : query.value(index).toString());
+                    }
+                    rows << columns.join(QLatin1Char('|'));
+                }
+            }
+            db.close();
+        }
+    }
+    QSqlDatabase::removeDatabase(connectionName);
+    return rows;
 }
 
 double ffmpegIntegratedLufs(const QString &path)
@@ -2129,6 +2177,135 @@ void IndexerScanTest::orphanedFileFeatureRowsAreSwept()
         db.close();
         QSqlDatabase::removeDatabase(connectionName);
     }
+}
+
+// Claim: a stream that decodes past the per-track ceiling is reported as
+// oversized and leaves no duration, identity, fingerprint or scalar row,
+// while the run goes on with the other files. Rejects analyzing (or partly
+// recording) a stream beyond the ceiling.
+void IndexerScanTest::decodeCeilingReportsOversizedWithoutPartialWrite()
+{
+    requireTool(QStringLiteral("ffmpeg"));
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QDir audioDir(dir.filePath(QStringLiteral("audio")));
+    QVERIFY(QDir().mkpath(audioDir.absolutePath()));
+    // 10 s decodes to about 0.9 MB of canonical PCM, 40 s to about 3.5 MB.
+    const QString fits = audioDir.filePath(QStringLiteral("fits.wav"));
+    const QString runaway = audioDir.filePath(QStringLiteral("runaway.wav"));
+    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
+            QStringLiteral("anoisesrc=color=pink:duration=10:amplitude=0.2:sample_rate=44100:seed=3"), fits});
+    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
+            QStringLiteral("anoisesrc=color=pink:duration=40:amplitude=0.2:sample_rate=44100:seed=4"), runaway});
+    const QString library = dir.filePath(QStringLiteral("library.sqlite"));
+    const QString features = dir.filePath(QStringLiteral("features.sqlite"));
+    createLibrary(library, {fits, runaway});
+
+    const QJsonObject result = runIndexer({
+        QStringLiteral("refresh"), QStringLiteral("--library"), library,
+        QStringLiteral("--features"), features, QStringLiteral("--jobs"), QStringLiteral("2"),
+        QStringLiteral("--decode-ceiling"), QStringLiteral("2M"), QStringLiteral("--json"),
+    });
+    QCOMPARE(result.value(QStringLiteral("scanned")).toInt(), 2);
+    QCOMPARE(result.value(QStringLiteral("failed")).toInt(), 1);
+    const QJsonObject budget = result.value(QStringLiteral("decode_budget")).toObject();
+    QCOMPARE(budget.value(QStringLiteral("ceiling_bytes")).toDouble(), 2.0 * 1024 * 1024);
+    QCOMPARE(budget.value(QStringLiteral("oversized")).toInt(), 1);
+
+    const QStringList rows = storeSnapshot(features);
+    QVERIFY2(rows.contains(runaway + QStringLiteral("|NULL|NULL|NULL|oversized")), qPrintable(rows.join(QLatin1Char('\n'))));
+    QStringList runawayRows;
+    QStringList fitsRows;
+    for (const QString &row : rows) {
+        if (row.startsWith(runaway + QLatin1Char('|'))) {
+            runawayRows << row;
+        } else if (row.startsWith(fits + QLatin1Char('|'))) {
+            fitsRows << row;
+        }
+    }
+    // The files row only, no file_features row.
+    QCOMPARE(runawayRows.size(), 1);
+    QCOMPARE(fitsRows.size(), 2);
+    QVERIFY(fitsRows.first().endsWith(QStringLiteral("|ok")));
+    QCOMPARE(result.value(QStringLiteral("featured_groups")).toInt(), 1);
+}
+
+// Claim: the decoded-memory budget bounds what admitted tracks reserve
+// together, to the budget, or to one track's reservation when a track alone
+// exceeds it, and a failed decode returns its reservation; identity and
+// features are byte-identical to an unbudgeted run. Rejects running past the
+// budget and admission that changes results.
+void IndexerScanTest::decodeBudgetBoundsReservationsWithoutChangingResults()
+{
+    requireTool(QStringLiteral("ffmpeg"));
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QDir audioDir(dir.filePath(QStringLiteral("audio")));
+    QVERIFY(QDir().mkpath(audioDir.absolutePath()));
+    QStringList files;
+    for (int index = 0; index < 4; ++index) {
+        const QString file = audioDir.filePath(QStringLiteral("budget-%1.wav").arg(index));
+        ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
+                QStringLiteral("anoisesrc=color=pink:duration=12:amplitude=0.2:sample_rate=44100:seed=%1")
+                    .arg(20 + index),
+                file});
+        files << file;
+    }
+    // A failed decode in the middle: under an exclusive budget a reservation
+    // it kept would stall every later track.
+    const QString broken = audioDir.filePath(QStringLiteral("budget-1-broken.wav"));
+    {
+        QFile file(broken);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write(QByteArray(4096, 'x'));
+    }
+    files << broken;
+    const QString library = dir.filePath(QStringLiteral("library.sqlite"));
+    createLibrary(library, files);
+
+    const auto run = [&](const QString &name, const QString &jobs, const QString &budget) {
+        return runIndexer({
+            QStringLiteral("refresh"), QStringLiteral("--library"), library,
+            QStringLiteral("--features"), dir.filePath(name + QStringLiteral(".sqlite")),
+            QStringLiteral("--jobs"), jobs, QStringLiteral("--decode-budget"), budget, QStringLiteral("--json"),
+        });
+    };
+    const auto peak = [](const QJsonObject &result) {
+        return static_cast<qint64>(
+            result.value(QStringLiteral("decode_budget")).toObject().value(QStringLiteral("peak_reserved_bytes")).toDouble());
+    };
+    const auto exclusive = [](const QJsonObject &result) {
+        return result.value(QStringLiteral("decode_budget")).toObject().value(QStringLiteral("exclusive_admissions")).toInt();
+    };
+
+    // One worker, no budget: the peak is the largest single reservation.
+    const QJsonObject serial = run(QStringLiteral("serial"), QStringLiteral("1"), QStringLiteral("0"));
+    const qint64 oneTrack = peak(serial);
+    QVERIFY(oneTrack > 0);
+    const QJsonObject unbudgeted = run(QStringLiteral("unbudgeted"), QStringLiteral("4"), QStringLiteral("0"));
+    QCOMPARE(unbudgeted.value(QStringLiteral("failed")).toInt(), 1);
+
+    // Room for one and a half tracks: two never run together.
+    const qint64 budget = oneTrack * 3 / 2;
+    const QJsonObject bounded = run(QStringLiteral("bounded"), QStringLiteral("4"), QString::number(budget));
+    QVERIFY2(peak(bounded) <= budget, qPrintable(QStringLiteral("peak %1 > budget %2").arg(peak(bounded)).arg(budget)));
+    QCOMPARE(exclusive(bounded), 0);
+
+    // Every track larger than the budget: each runs alone.
+    const QJsonObject exclusiveRun = run(QStringLiteral("exclusive"), QStringLiteral("4"), QStringLiteral("1"));
+    QVERIFY2(peak(exclusiveRun) <= oneTrack,
+             qPrintable(QStringLiteral("peak %1 > one track %2").arg(peak(exclusiveRun)).arg(oneTrack)));
+    QCOMPARE(exclusive(exclusiveRun), files.size());
+    QCOMPARE(exclusiveRun.value(QStringLiteral("scanned")).toInt(), files.size());
+    QCOMPARE(exclusiveRun.value(QStringLiteral("failed")).toInt(), 1);
+
+    const QStringList expected = storeSnapshot(dir.filePath(QStringLiteral("unbudgeted.sqlite")));
+    QCOMPARE(expected.size(), 2 * 4 + 1);
+    QCOMPARE(storeSnapshot(dir.filePath(QStringLiteral("serial.sqlite"))), expected);
+    QCOMPARE(storeSnapshot(dir.filePath(QStringLiteral("bounded.sqlite"))), expected);
+    QCOMPARE(storeSnapshot(dir.filePath(QStringLiteral("exclusive.sqlite"))), expected);
 }
 
 QTEST_MAIN(IndexerScanTest)

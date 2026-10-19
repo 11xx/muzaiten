@@ -90,6 +90,16 @@
   the whole stream and copying it. One 60-minute track at one job peaks at
   about 0.5 GB of analyzer memory instead of 1.2 GB; decode hashes and
   features are byte-identical.
+- Native analysis admits decoded audio under a memory budget
+  (`--decode-budget`, or the `analysis.decodeBudgetBytes` setting). Each track
+  reserves its decoded PCM and analysis buffers before it decodes, so long
+  tracks queue instead of decoding side by side; a track larger than the whole
+  budget runs alone rather than being skipped. A hard per-track ceiling
+  (`--decode-ceiling`, or `analysis.decodeCeilingBytes`) stops a runaway stream
+  and records the file as `oversized` with no identity or features. A stop
+  request interrupts in-flight decodes, which the next refresh analyzes again,
+  and the analyzer frees an hour-long track's mel buffers when the track ends.
+  The scan JSON gains a `decode_budget` object.
 
 ## [2026.10.11]
 

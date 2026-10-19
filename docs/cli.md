@@ -200,6 +200,27 @@ fails on the pipe, is decoded from its path once, and that extension is read
 from the path for the rest of the run; the scan JSON lists such extensions
 under `staging.fallback_extensions`, and its `timings.stage_wait` aggregate
 shows how long decode slots waited for staged bytes.
+
+Native analysis decodes each track whole and admits that decoded memory
+under a budget. Before a track decodes it reserves its canonical PCM (from
+the library's duration, or step by step as the output arrives when the
+duration is unknown or understated) plus the analysis buffers that scale
+with it; the reservation is returned when the track finishes, fails or is
+canceled. `--decode-budget N` (suffixes `K`, `M`, `G`; default 2G; `0`
+admits every track at once) bounds what the workers reserve together, so a
+folder of hour-long mixes queues instead of decoding side by side. A track
+whose reservation alone exceeds the budget is not refused: it waits until
+nothing else is reserved and runs alone, so decoded memory stays within the
+larger of the budget and one track. `--decode-ceiling N` (default 2G, about
+6.8 hours of audio) is a hard limit on one track's decoded PCM: a stream that
+passes it is stopped and recorded with status `oversized`, without a
+duration, identity, fingerprint or features, and it is analyzed again only
+once the file changes. When a flag is absent the `analysis.decodeBudgetBytes`
+and `analysis.decodeCeilingBytes` settings in `state.sqlite` supply the
+value. The budget covers decoded audio only; compressed staging
+(`--staging-bytes`), the semantic provider and each worker's retained
+analysis buffers (at most 16 MiB) are outside it. The scan JSON reports the
+admission under `decode_budget`.
 After the scalar-feature phase, counters describe stale representative groups,
 not files. Provider embedding and neighbor events use the same JSONL stream.
 When a representative has a fresh persisted per-file scalar row, the indexer

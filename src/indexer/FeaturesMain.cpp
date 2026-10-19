@@ -74,6 +74,16 @@ constexpr int kProcessTimeoutMs = 10 * 60 * 1000;
 // concurrent sequential reads saturate a network link; the byte budget, not
 // this count, bounds how far they run ahead.
 constexpr std::size_t kStagingReaders = 4;
+// Decoded bytes the admitted tracks of one analysis pool may reserve
+// together (canonical PCM plus the analysis buffers that scale with it).
+constexpr qint64 kDefaultDecodeBudgetBytes = qint64{2} << 30;
+// Canonical PCM one track may decode before it is reported oversized: about
+// 6.8 hours of audio at 22,050 Hz mono f32.
+constexpr qint64 kDefaultDecodeCeilingBytes = qint64{2} << 30;
+// Decoded PCM a running decode reserves beyond its estimate at a time.
+constexpr qint64 kDecodeGrowthBytes = qint64{8} << 20;
+// Chromaprint reads at most this much of each track.
+constexpr int kFingerprintSeconds = 120;
 constexpr int kProviderStatusTimeoutMs = 30'000;
 constexpr double kChromaprintBerThreshold = 0.15;
 constexpr int kChromaprintOffsetFrames = 3;
@@ -113,6 +123,10 @@ struct RefreshOptions {
     // Byte budget for staging compressed files ahead of decode; 0 disables
     // staging. Unset means the state setting decides.
     std::optional<qint64> stagingBytes;
+    // Decoded-memory budget (0 disables it) and per-track PCM ceiling. Unset
+    // means the state setting, then the built-in default, decides.
+    std::optional<qint64> decodeBudgetBytes;
+    std::optional<qint64> decodeCeilingBytes;
     bool json = false;
     bool progress = false;
     bool verbose = false;
@@ -223,6 +237,8 @@ struct FileAnalysis {
     // Where ffmpeg read the file from: "path", "pipe" (staged bytes), or
     // "fallback" (staged bytes failed, path succeeded).
     QString decodeInput = QStringLiteral("path");
+    // A stop interrupted the analysis; nothing of it is written.
+    bool canceled = false;
 };
 
 struct GroupRow {
@@ -900,16 +916,144 @@ qint64 pcmBytesForDuration(qint64 durationMs)
     return durationMs * static_cast<qint64>(Dsp::kSampleRateHz) / 1000 * static_cast<qint64>(sizeof(float));
 }
 
+struct DecodeLimits {
+    // Decoded bytes the pool's admitted tracks may reserve together; 0
+    // admits every track at once.
+    qint64 budgetBytes = kDefaultDecodeBudgetBytes;
+    // Canonical PCM one track may decode; a longer stream is oversized.
+    qint64 ceilingBytes = kDefaultDecodeCeilingBytes;
+};
+
+// A decode stopped by its memory admission or a stop request rather than by
+// its input.
+class DecodeInterrupted : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+// The stream passed the per-track ceiling.
+class DecodeOversized final : public DecodeInterrupted {
+public:
+    DecodeOversized()
+        : DecodeInterrupted("decoded stream exceeds the per-track ceiling")
+    {
+    }
+};
+
+// A stop was requested.
+class DecodeCanceled final : public DecodeInterrupted {
+public:
+    DecodeCanceled()
+        : DecodeInterrupted("analysis canceled")
+    {
+    }
+};
+
+// The gate asked this decode to step aside for an older one. It is admitted
+// again with what it had already decoded as the new estimate.
+class DecodeYield final : public DecodeInterrupted {
+public:
+    explicit DecodeYield(qint64 pcmBytes)
+        : DecodeInterrupted("decode yielded its memory reservation")
+        , m_pcmBytes(pcmBytes)
+    {
+    }
+
+    qint64 pcmBytes() const { return m_pcmBytes; }
+
+private:
+    qint64 m_pcmBytes;
+};
+
+// Decoded memory a track reserves for `pcmBytes` of canonical PCM: the
+// samples, the analysis buffers that scale with them and, on the identity
+// path, Chromaprint's 16-bit copy of its window.
+qint64 decodeReservation(qint64 pcmBytes, bool fingerprint)
+{
+    const qint64 fingerprintBytes = fingerprint
+        ? qint64{kFingerprintSeconds} * Dsp::kSampleRateHz * static_cast<qint64>(sizeof(int16_t))
+        : 0;
+    return pcmBytes + static_cast<qint64>(Dsp::analysisBytes(static_cast<std::size_t>(pcmBytes) / sizeof(float)))
+        + fingerprintBytes;
+}
+
+// The library's duration as a PCM estimate, a little over the stated length
+// because tags round and decoders pad. 0 when unknown: the decode then
+// reserves as its output arrives.
+qint64 expectedPcmBytes(qint64 durationMs, const DecodeLimits &limits)
+{
+    if (durationMs <= 0) {
+        return 0;
+    }
+    const qint64 ceilingMs = limits.ceilingBytes / static_cast<qint64>(sizeof(float)) * 1000 / Dsp::kSampleRateHz;
+    const qint64 boundedMs = std::min(durationMs, ceilingMs);
+    return std::min(pcmBytesForDuration(boundedMs + boundedMs / 100 + 1000), limits.ceilingBytes);
+}
+
+// One admitted track's claim on decoded memory while ffmpeg's output
+// arrives: it grows the permit ahead of the samples and enforces the ceiling.
+class DecodeAllowance final {
+public:
+    DecodeAllowance(DecodeGate::Permit &permit, const DecodeLimits &limits, qint64 pcmBytes, bool fingerprint)
+        : m_permit(permit)
+        , m_limits(limits)
+        , m_pcmBytes(pcmBytes)
+        , m_fingerprint(fingerprint)
+    {
+    }
+
+    // PCM the permit covers.
+    qint64 pcmBytes() const { return m_pcmBytes; }
+
+    // Makes room for `pcmBytes` of PCM, or throws the reason it may not
+    // have it.
+    void require(qint64 pcmBytes)
+    {
+        if (pcmBytes > m_limits.ceilingBytes) {
+            throw DecodeOversized();
+        }
+        if (pcmBytes <= m_pcmBytes) {
+            return;
+        }
+        const qint64 target = std::min(m_limits.ceilingBytes,
+                                       std::max(pcmBytes, m_pcmBytes + std::max(m_pcmBytes / 4, kDecodeGrowthBytes)));
+        switch (m_permit.resize(decodeReservation(target, m_fingerprint), stopRequested)) {
+        case DecodeGate::Growth::Granted:
+            m_pcmBytes = target;
+            return;
+        case DecodeGate::Growth::Yield:
+            throw DecodeYield(pcmBytes);
+        case DecodeGate::Growth::Stopped:
+            throw DecodeCanceled();
+        }
+    }
+
+    // Returns what the finished decode did not use.
+    void settle(qint64 pcmBytes)
+    {
+        m_pcmBytes = pcmBytes;
+        m_permit.resize(decodeReservation(pcmBytes, m_fingerprint), stopRequested);
+    }
+
+private:
+    DecodeGate::Permit &m_permit;
+    const DecodeLimits &m_limits;
+    qint64 m_pcmBytes;
+    bool m_fingerprint;
+};
+
 // Decodes `path` to the canonical stream and drains ffmpeg's stdout as it
 // arrives, straight into one sample buffer. With hashPcm the same bytes feed
 // the decode_hash on the way in, so no second full-length copy of the stream
-// ever exists. expectedBytes, when known, sizes the buffer up front.
+// ever exists. The allowance is grown ahead of every write into the buffer;
+// when it refuses, or a stop is requested, ffmpeg is killed and the
+// DecodeInterrupted reason propagates.
 //
 // staged, when given, holds the file's compressed bytes and ffmpeg reads them
 // from its stdin instead of opening the path. Formats that need a seekable
 // input (an mp4 whose moov atom trails the samples) fail on the pipe; the
 // caller decides whether to retry from the path.
-DecodedAudio decodeCanonical(const QString &path, bool hashPcm, qint64 expectedBytes = 0,
+DecodedAudio decodeCanonical(const QString &path, bool hashPcm, DecodeAllowance &allowance,
                              const QByteArray *staged = nullptr)
 {
     QProcess process;
@@ -940,12 +1084,12 @@ DecodedAudio decodeCanonical(const QString &path, bool hashPcm, qint64 expectedB
     }
 
     DecodedAudio decoded;
-    if (expectedBytes > 0) {
-        decoded.pcm.reserve(static_cast<std::size_t>(expectedBytes));
-    }
+    decoded.pcm.reserve(static_cast<std::size_t>(allowance.pcmBytes()));
     QCryptographicHash hash(QCryptographicHash::Sha256);
     const auto drain = [&]() {
         for (qint64 available = process.bytesAvailable(); available > 0; available = process.bytesAvailable()) {
+            allowance.require(static_cast<qint64>(decoded.pcm.sizeBytes()) + available);
+            decoded.pcm.reserve(static_cast<std::size_t>(allowance.pcmBytes()));
             char *tail = decoded.pcm.appendSpace(static_cast<std::size_t>(available));
             const qint64 read = process.read(tail, available);
             if (read <= 0) {
@@ -960,16 +1104,25 @@ DecodedAudio decodeCanonical(const QString &path, bool hashPcm, qint64 expectedB
         }
     };
     const QDeadlineTimer deadline(kProcessTimeoutMs);
-    while (process.state() != QProcess::NotRunning) {
-        drain();
-        if (deadline.hasExpired()) {
-            process.kill();
-            process.waitForFinished(1000);
-            fail(QStringLiteral("ffmpeg timed out for %1").arg(path));
+    try {
+        while (process.state() != QProcess::NotRunning) {
+            drain();
+            if (stopRequested()) {
+                throw DecodeCanceled();
+            }
+            if (deadline.hasExpired()) {
+                process.kill();
+                process.waitForFinished(1000);
+                fail(QStringLiteral("ffmpeg timed out for %1").arg(path));
+            }
+            process.waitForReadyRead(static_cast<int>(std::min<qint64>(deadline.remainingTime(), 200)));
         }
-        process.waitForReadyRead(static_cast<int>(std::min<qint64>(deadline.remainingTime(), 1000)));
+        drain();
+    } catch (const DecodeInterrupted &) {
+        process.kill();
+        process.waitForFinished(1000);
+        throw;
     }
-    drain();
     if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
         const QString detail = compactProcessError(process);
         fail(QStringLiteral("ffmpeg failed for %1%2").arg(path, detail.isEmpty() ? QString() : QStringLiteral(": ") + detail));
@@ -979,6 +1132,7 @@ DecodedAudio decodeCanonical(const QString &path, bool hashPcm, qint64 expectedB
     if (byteCount == 0 || byteCount % sizeof(float) != 0) {
         fail(QStringLiteral("ffmpeg produced invalid f32le PCM for %1").arg(path));
     }
+    allowance.settle(static_cast<qint64>(byteCount));
     if (hashPcm) {
         decoded.decodeHash = QString::fromLatin1(hash.result().toHex());
     }
@@ -1012,7 +1166,7 @@ QByteArray encodeRawFingerprint(const uint32_t *fingerprint, int size)
 QByteArray chromaprintFingerprint(std::span<const float> samples, int sampleRate)
 {
     const std::size_t cappedSamples = std::min<std::size_t>(
-        samples.size(), static_cast<std::size_t>(sampleRate) * 120U);
+        samples.size(), static_cast<std::size_t>(sampleRate) * static_cast<std::size_t>(kFingerprintSeconds));
     std::vector<int16_t> pcm;
     pcm.reserve(cappedSamples);
     for (std::size_t index = 0; index < cappedSamples; ++index) {
@@ -1180,30 +1334,33 @@ void stageCandidates(const std::vector<Candidate> &pending, std::atomic_size_t &
     }
 }
 
-FileAnalysis analyzeCandidate(const Candidate &candidate, Staging *staging, StagedInput *staged)
+// Decodes, hashes, analyzes and fingerprints one admitted candidate. A
+// DecodeInterrupted reason propagates to the admission loop; any other
+// failure is the file's status.
+void analyzeAdmitted(FileAnalysis &analysis, DecodeAllowance &allowance, Staging *staging, StagedInput *staged)
 {
-    FileAnalysis analysis;
-    analysis.candidate = candidate;
+    const Candidate &candidate = analysis.candidate;
     try {
         const auto decodeStarted = std::chrono::steady_clock::now();
-        const qint64 expectedBytes = pcmBytesForDuration(candidate.durationMs);
         DecodedAudio decoded;
         if (staged != nullptr && !staged->bytes.isEmpty()) {
             try {
-                decoded = decodeCanonical(candidate.path, true, expectedBytes, &staged->bytes);
+                decoded = decodeCanonical(candidate.path, true, allowance, &staged->bytes);
                 analysis.decodeInput = QStringLiteral("pipe");
+            } catch (const DecodeInterrupted &) {
+                throw;
             } catch (const std::exception &) {
                 staging->consume(*staged);
                 // The extension is recorded only when the path decode
                 // succeeds: a corrupt file must not disable staging for
                 // every other file of its format.
-                decoded = decodeCanonical(candidate.path, true, expectedBytes);
+                decoded = decodeCanonical(candidate.path, true, allowance);
                 analysis.decodeInput = QStringLiteral("fallback");
                 staging->fallbacks.add(fileExtension(candidate.path));
             }
             staging->consume(*staged);
         } else {
-            decoded = decodeCanonical(candidate.path, true, expectedBytes);
+            decoded = decodeCanonical(candidate.path, true, allowance);
         }
         analysis.timings.hashMs = decoded.hashMs;
         analysis.timings.decodeMs = elapsedMs(decodeStarted) - decoded.hashMs;
@@ -1221,16 +1378,52 @@ FileAnalysis analyzeCandidate(const Candidate &candidate, Staging *staging, Stag
         } catch (const std::exception &) {
             analysis.status = QStringLiteral("fp_failed");
         }
+    } catch (const DecodeInterrupted &) {
+        throw;
     } catch (const std::exception &) {
         analysis.status = QStringLiteral("decode_failed");
+    }
+}
+
+// Admits the candidate's decoded memory, then analyzes it under that permit;
+// the permit covers DSP and Chromaprint too and ends with this call. An
+// oversized stream gets the `oversized` status and no identity or features.
+FileAnalysis analyzeCandidate(const Candidate &candidate, DecodeGate &gate, const DecodeLimits &limits,
+                              Staging *staging, StagedInput *staged)
+{
+    FileAnalysis analysis;
+    analysis.candidate = candidate;
+    qint64 pcmBytes = expectedPcmBytes(candidate.durationMs, limits);
+    while (true) {
+        std::optional<DecodeGate::Permit> permit = gate.admit(decodeReservation(pcmBytes, true), stopRequested);
+        if (!permit) {
+            analysis.canceled = true;
+            break;
+        }
+        DecodeAllowance allowance(*permit, limits, pcmBytes, true);
+        try {
+            analyzeAdmitted(analysis, allowance, staging, staged);
+            break;
+        } catch (const DecodeYield &yield) {
+            pcmBytes = yield.pcmBytes();
+        } catch (const DecodeOversized &) {
+            analysis.status = QStringLiteral("oversized");
+            break;
+        } catch (const DecodeCanceled &) {
+            analysis.canceled = true;
+            break;
+        }
+    }
+    if (staged != nullptr) {
+        staging->consume(*staged);
     }
     return analysis;
 }
 
 // staging, when given, runs a reader pool ahead of the decode workers; each
 // worker then waits for its candidate's bytes and feeds them to ffmpeg.
-void analyzePending(const std::vector<Candidate> &pending, int jobs, DecodeGate &gate, Staging *staging,
-                    const std::function<void(FileAnalysis &&, int, int)> &completion)
+void analyzePending(const std::vector<Candidate> &pending, int jobs, DecodeGate &gate, const DecodeLimits &limits,
+                    Staging *staging, const std::function<void(FileAnalysis &&, int, int)> &completion)
 {
     if (pending.empty()) {
         return;
@@ -1292,7 +1485,11 @@ void analyzePending(const std::vector<Candidate> &pending, int jobs, DecodeGate 
                         break;
                     }
                 }
-                FileAnalysis analysis = analyzeCandidate(pending[index], staging, staged);
+                FileAnalysis analysis = analyzeCandidate(pending[index], gate, limits, staging, staged);
+                if (analysis.canceled) {
+                    // Not written: the next run analyzes the file again.
+                    break;
+                }
                 analysis.timings.stageWaitMs = stageWaitMs;
                 {
                     std::lock_guard lock(mutex);
@@ -1979,54 +2176,82 @@ void recordScalarExtraction(QHash<QString, ScalarExtraction> &extracted, const F
     extracted.insert(analysis.candidate.path, row);
 }
 
-std::optional<Dsp::ScalarFeatures> scalarsForRepresentative(const QString &path,
+struct StaleRep {
+    qint64 groupId = 0;
+    QString path;
+    // The representative's decoded duration from its files row.
+    qint64 durationMs = 0;
+};
+
+// Throws DecodeOversized or DecodeCanceled when admission stops the decode.
+std::optional<Dsp::ScalarFeatures> scalarsForRepresentative(const StaleRep &representative,
                                                             const QHash<QString, ScalarExtraction> &extracted,
-                                                            StageTimings &timings)
+                                                            StageTimings &timings, DecodeGate &gate,
+                                                            const DecodeLimits &limits)
 {
-    const auto it = extracted.constFind(path);
+    const auto it = extracted.constFind(representative.path);
     if (it != extracted.constEnd()) {
         return it->known ? std::optional<Dsp::ScalarFeatures>(it->features) : std::nullopt;
     }
-    // Feature refresh never hashes.
-    const auto decodeStarted = std::chrono::steady_clock::now();
-    const DecodedAudio decoded = decodeCanonical(path, false);
-    timings.decodeMs = elapsedMs(decodeStarted);
-    const auto dspStarted = std::chrono::steady_clock::now();
-    const auto scalars = Dsp::analyze(decoded.samples(), Dsp::kSampleRateHz);
-    timings.dspMs = elapsedMs(dspStarted);
-    return scalars;
+    qint64 pcmBytes = expectedPcmBytes(representative.durationMs, limits);
+    while (true) {
+        std::optional<DecodeGate::Permit> permit = gate.admit(decodeReservation(pcmBytes, false), stopRequested);
+        if (!permit) {
+            throw DecodeCanceled();
+        }
+        DecodeAllowance allowance(*permit, limits, pcmBytes, false);
+        try {
+            // Feature refresh never hashes.
+            const auto decodeStarted = std::chrono::steady_clock::now();
+            const DecodedAudio decoded = decodeCanonical(representative.path, false, allowance);
+            timings.decodeMs = elapsedMs(decodeStarted);
+            const auto dspStarted = std::chrono::steady_clock::now();
+            const auto scalars = Dsp::analyze(decoded.samples(), Dsp::kSampleRateHz);
+            timings.dspMs = elapsedMs(dspStarted);
+            return scalars;
+        } catch (const DecodeYield &yield) {
+            pcmBytes = yield.pcmBytes();
+        }
+    }
 }
 
 struct FeatureFillResult {
     int processed = 0;
     int written = 0;
     int failed = 0;
+    int oversized = 0;
     int total = 0;
     bool canceled = false;
     TimingAccumulator timings;
-};
-
-struct StaleRep {
-    qint64 groupId = 0;
-    QString path;
+    DecodeGate::AdmissionStats admission;
 };
 
 struct FeatureAnalysis {
     StaleRep representative;
     std::optional<Dsp::ScalarFeatures> scalars;
     bool failed = false;
+    // A failure because the decoded stream passed the per-track ceiling.
+    bool oversized = false;
+    // A stop interrupted the analysis; nothing of it is written.
+    bool canceled = false;
     StageTimings timings;
 };
 
 void emitVerboseFeatureRepresentative(const FeatureAnalysis &analysis);
 
 FeatureAnalysis analyzeFeatureRepresentative(const StaleRep &representative,
-                                             const QHash<QString, ScalarExtraction> &extracted)
+                                             const QHash<QString, ScalarExtraction> &extracted,
+                                             DecodeGate &gate, const DecodeLimits &limits)
 {
     FeatureAnalysis analysis;
     analysis.representative = representative;
     try {
-        analysis.scalars = scalarsForRepresentative(representative.path, extracted, analysis.timings);
+        analysis.scalars = scalarsForRepresentative(representative, extracted, analysis.timings, gate, limits);
+    } catch (const DecodeCanceled &) {
+        analysis.canceled = true;
+    } catch (const DecodeOversized &) {
+        analysis.failed = true;
+        analysis.oversized = true;
     } catch (const std::exception &) {
         analysis.failed = true;
     }
@@ -2035,7 +2260,7 @@ FeatureAnalysis analyzeFeatureRepresentative(const StaleRep &representative,
 
 void analyzeFeatureRepresentatives(const std::vector<StaleRep> &representatives,
                                    const QHash<QString, ScalarExtraction> &extracted, int jobs,
-                                   DecodeGate &gate,
+                                   DecodeGate &gate, const DecodeLimits &limits,
                                    const std::function<void(FeatureAnalysis &&, int, int)> &completion)
 {
     if (representatives.empty()) {
@@ -2077,7 +2302,11 @@ void analyzeFeatureRepresentatives(const std::vector<StaleRep> &representatives,
                 if (index >= representatives.size()) {
                     break;
                 }
-                FeatureAnalysis analysis = analyzeFeatureRepresentative(representatives[index], extracted);
+                FeatureAnalysis analysis =
+                    analyzeFeatureRepresentative(representatives[index], extracted, gate, limits);
+                if (analysis.canceled) {
+                    break;
+                }
                 {
                     std::unique_lock lock(mutex);
                     ready.wait(lock, [&]() { return completed.size() < maxCompleted || stopRequested(); });
@@ -2264,13 +2493,28 @@ MaterializedStaleReps materializeStaleReps(QSqlDatabase &database)
     return stale;
 }
 
+// Fills each decode representative's duration from its files row, so its
+// decode reserves its memory up front instead of growing into it.
+void loadRepresentativeDurations(QSqlDatabase &database, std::vector<StaleRep> &representatives)
+{
+    QSqlQuery query(database);
+    prepareOrFail(query, QStringLiteral("SELECT duration_ms FROM files WHERE path = ?"));
+    for (StaleRep &representative : representatives) {
+        query.bindValue(0, representative.path);
+        execPrepared(query);
+        representative.durationMs = query.next() ? std::max<qint64>(0, query.value(0).toLongLong()) : 0;
+        query.finish();
+    }
+}
+
 FeatureFillResult ensureFeatureRows(QSqlDatabase &database,
                                     const QHash<QString, ScalarExtraction> &extracted,
-                                    int jobs, bool progress, bool verbose,
+                                    int jobs, const DecodeLimits &limits, bool progress, bool verbose,
                                     std::chrono::steady_clock::time_point scanStarted)
 {
     FeatureFillResult result;
-    const MaterializedStaleReps stale = materializeStaleReps(database);
+    MaterializedStaleReps stale = materializeStaleReps(database);
+    loadRepresentativeDurations(database, stale.decodes);
     result.total = static_cast<int>(stale.copies.size() + stale.decodes.size());
 
     const auto phaseStarted = std::chrono::steady_clock::now();
@@ -2354,6 +2598,9 @@ FeatureFillResult ensureFeatureRows(QSqlDatabase &database,
         }
         if (analysis.failed) {
             ++result.failed;
+            if (analysis.oversized) {
+                ++result.oversized;
+            }
         } else {
             bindScalarRow(upsert, analysis.representative.groupId, analysis.scalars);
             execPrepared(upsert);
@@ -2365,8 +2612,9 @@ FeatureFillResult ensureFeatureRows(QSqlDatabase &database,
     // Workers only decode and analyze. The main thread owns these QSqlQuery
     // objects so the feature database remains a single-writer connection.
     if (!stopRequested()) {
-        DecodeGate gate(std::max(1, jobs), 1, std::max(1, jobs));
-        analyzeFeatureRepresentatives(stale.decodes, extracted, jobs, gate, completion);
+        DecodeGate gate(std::max(1, jobs), 1, std::max(1, jobs), limits.budgetBytes);
+        analyzeFeatureRepresentatives(stale.decodes, extracted, jobs, gate, limits, completion);
+        result.admission = gate.admissionStats();
     }
     result.canceled = stopRequested();
 
@@ -2618,7 +2866,8 @@ void emitVerboseFeatureRepresentative(const FeatureAnalysis &analysis)
 {
     QTextStream err(stderr);
     err.setEncoding(QStringConverter::Utf8);
-    err << "representative " << (analysis.failed ? "decode_failed" : "ok")
+    err << "representative "
+        << (analysis.oversized ? "oversized" : analysis.failed ? "decode_failed" : "ok")
         << " decode=" << analysis.timings.decodeMs
         << " dsp=" << analysis.timings.dspMs
         << ' ' << analysis.representative.path << '\n';
@@ -2706,6 +2955,39 @@ void emitPhase(const QString &phase)
     err.flush();
 }
 
+// Decoded-memory admission across both analysis pools of one run.
+QJsonObject decodeBudgetJson(const DecodeLimits &limits, const DecodeGate::AdmissionStats &files,
+                             int filesOversized, const FeatureFillResult *fill)
+{
+    DecodeGate::AdmissionStats total = files;
+    int oversized = filesOversized;
+    if (fill != nullptr) {
+        total.peakReservedBytes = std::max(total.peakReservedBytes, fill->admission.peakReservedBytes);
+        total.exclusiveAdmissions += fill->admission.exclusiveAdmissions;
+        total.yields += fill->admission.yields;
+        oversized += fill->oversized;
+    }
+    return QJsonObject{
+        {QStringLiteral("budget_bytes"), static_cast<double>(limits.budgetBytes)},
+        {QStringLiteral("ceiling_bytes"), static_cast<double>(limits.ceilingBytes)},
+        {QStringLiteral("peak_reserved_bytes"), static_cast<double>(total.peakReservedBytes)},
+        {QStringLiteral("exclusive_admissions"), total.exclusiveAdmissions},
+        {QStringLiteral("yields"), total.yields},
+        {QStringLiteral("oversized"), oversized},
+    };
+}
+
+// A refresh's value for a byte-size option: the flag, then the state
+// setting, then the built-in default.
+qint64 resolveByteOption(const std::optional<qint64> &flag, const QString &statePath, const QString &key,
+                         qint64 fallback)
+{
+    if (flag) {
+        return *flag;
+    }
+    return parseByteSize(readStateSetting(statePath, key)).value_or(fallback);
+}
+
 QJsonObject runNativeRefresh(const RefreshOptions &options)
 {
     g_stopRequested.store(false, std::memory_order_relaxed);
@@ -2721,6 +3003,14 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
         parseByteSize(readStateSetting(options.statePath, QStringLiteral("analysis.stagingBytes"),
                                        QStringLiteral("0")))
             .value_or(0));
+    DecodeLimits limits;
+    limits.budgetBytes = resolveByteOption(options.decodeBudgetBytes, options.statePath,
+                                           QStringLiteral("analysis.decodeBudgetBytes"), kDefaultDecodeBudgetBytes);
+    limits.ceilingBytes = resolveByteOption(options.decodeCeilingBytes, options.statePath,
+                                            QStringLiteral("analysis.decodeCeilingBytes"), kDefaultDecodeCeilingBytes);
+    if (limits.ceilingBytes <= 0) {
+        limits.ceilingBytes = kDefaultDecodeCeilingBytes;
+    }
 
     const auto scanStarted = std::chrono::steady_clock::now();
     SqlConnection connection;
@@ -2743,10 +3033,10 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
         if (options.progress) {
             emitPhase(QStringLiteral("features"));
         }
-        const FeatureFillResult fill = ensureFeatureRows(database, {}, effective.jobs, options.progress, options.verbose,
-                                                         scanStarted);
+        const FeatureFillResult fill = ensureFeatureRows(database, {}, effective.jobs, limits, options.progress,
+                                                         options.verbose, scanStarted);
         const int featured = currentFeatureCount(database);
-        const QJsonObject payload = scanJson(0, 0, 0, groups, featured,
+        QJsonObject payload = scanJson(0, 0, 0, groups, featured,
                                              static_cast<int>(staleFeatureCount(database)),
                                              std::chrono::duration<double>(
                                                  std::chrono::steady_clock::now() - scanStarted)
@@ -2756,6 +3046,7 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
                                              effectivePowerName,
                                              effective.jobs,
                                              &fill);
+        payload.insert(QStringLiteral("decode_budget"), decodeBudgetJson(limits, {}, 0, &fill));
         return payload;
     }
 
@@ -2780,14 +3071,15 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
             if (options.progress) {
                 emitPhase(QStringLiteral("features"));
             }
-            fill = ensureFeatureRows(database, {}, effective.jobs, options.progress, options.verbose, scanStarted);
+            fill = ensureFeatureRows(database, {}, effective.jobs, limits, options.progress, options.verbose,
+                                     scanStarted);
             fillPtr = &fill;
         }
         // No last-scan summary here: a run that analyzed nothing must not
         // clobber the meta rows describing the last real scan.
         const double elapsedSecs =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - scanStarted).count();
-        const QJsonObject payload =
+        QJsonObject payload =
             scanJson(0, skipped, 0, currentGroupCount(database), currentFeatureCount(database),
                      static_cast<int>(staleFeatureCount(database)),
                      elapsedSecs,
@@ -2796,6 +3088,7 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
                      effectivePowerName,
                      effective.jobs,
                      fillPtr);
+        payload.insert(QStringLiteral("decode_budget"), decodeBudgetJson(limits, {}, 0, fillPtr));
         return payload;
     }
 
@@ -2812,6 +3105,7 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
     }
     int scanned = 0;
     int failed = 0;
+    int oversized = 0;
 
     QSqlQuery fileFeaturesUpsert(database);
     prepareFileFeaturesUpsert(fileFeaturesUpsert);
@@ -2850,6 +3144,9 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
         if (analysis.status != QLatin1String("ok")) {
             ++failed;
         }
+        if (analysis.status == QLatin1String("oversized")) {
+            ++oversized;
+        }
         timings.add(analysis.timings);
         recordScalarExtraction(extracted, analysis);
         upsertFile(database, analysis);
@@ -2868,12 +3165,12 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
     const MediaProbe::Class mediaClass = pending.empty()
         ? MediaProbe::Class::Fast
         : MediaProbe::classify(pending.front().path);
-    DecodeGate gate(effective.jobs, 1, effective.jobs);
+    DecodeGate gate(effective.jobs, 1, effective.jobs, limits.budgetBytes);
     std::unique_ptr<Staging> staging;
     if (stagingBytes > 0) {
         staging = std::make_unique<Staging>(stagingBytes, pending.size());
     }
-    analyzePending(pending, effective.jobs, gate, staging.get(), completion);
+    analyzePending(pending, effective.jobs, gate, limits, staging.get(), completion);
     const auto decodeAdaptationJson = [&]() {
         return QJsonObject{
             {QStringLiteral("media_class"), MediaProbe::name(mediaClass)},
@@ -2902,6 +3199,8 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
                      effective.jobs);
         payload.insert(QStringLiteral("decode_adaptation"), decodeAdaptationJson());
         payload.insert(QStringLiteral("staging"), stagingJson());
+        payload.insert(QStringLiteral("decode_budget"),
+                       decodeBudgetJson(limits, gate.admissionStats(), oversized, nullptr));
         return payload;
     }
 
@@ -2917,7 +3216,8 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
         if (options.progress) {
             emitPhase(QStringLiteral("features"));
         }
-        fill = ensureFeatureRows(database, extracted, effective.jobs, options.progress, options.verbose, scanStarted);
+        fill = ensureFeatureRows(database, extracted, effective.jobs, limits, options.progress, options.verbose,
+                                 scanStarted);
         fillPtr = &fill;
     }
     const double elapsedSecs =
@@ -2936,6 +3236,8 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
                  fillPtr);
     payload.insert(QStringLiteral("decode_adaptation"), decodeAdaptationJson());
     payload.insert(QStringLiteral("staging"), stagingJson());
+    payload.insert(QStringLiteral("decode_budget"),
+                   decodeBudgetJson(limits, gate.admissionStats(), oversized, fillPtr));
     return payload;
 }
 
@@ -3493,6 +3795,7 @@ void printUsage()
         "refresh [--library PATH] [--features PATH] [--state PATH] [--semantic|--no-semantic] [--provider PATH]\n"
         "        [--stage identity|features|all]\n"
         "        [--limit N] [--jobs N] [--staging-bytes N] [--semantic-decode-workers N] [--power background|balanced|turbo]\n"
+        "        [--decode-budget N] [--decode-ceiling N]\n"
         "        [--json|--progress=jsonl] [--verbose]\n"
         "status [--features PATH] [--state PATH] [--provider PATH] [--json]\n"
         "status --semantic-only [--state PATH] [--provider PATH] [--json]\n"
@@ -3588,6 +3891,27 @@ RefreshOptions parseRefresh(QStringList arguments)
                 failWithCode(2, message);
             }
             options.stagingBytes = *bytes;
+        } else if (word == QLatin1String("--decode-budget")) {
+            const QString message = QStringLiteral(
+                "refresh --decode-budget needs a byte count such as 2G (0 disables the budget)");
+            if (index + 1 >= arguments.size()) {
+                failWithCode(2, message);
+            }
+            const std::optional<qint64> bytes = parseByteSize(arguments.at(++index));
+            if (!bytes) {
+                failWithCode(2, message);
+            }
+            options.decodeBudgetBytes = *bytes;
+        } else if (word == QLatin1String("--decode-ceiling")) {
+            const QString message = QStringLiteral("refresh --decode-ceiling needs a positive byte count such as 2G");
+            if (index + 1 >= arguments.size()) {
+                failWithCode(2, message);
+            }
+            const std::optional<qint64> bytes = parseByteSize(arguments.at(++index));
+            if (!bytes || *bytes <= 0) {
+                failWithCode(2, message);
+            }
+            options.decodeCeilingBytes = *bytes;
         } else if (word == QLatin1String("--semantic-decode-workers")) {
             if (index + 1 >= arguments.size()) {
                 failWithCode(2, QStringLiteral("refresh --semantic-decode-workers needs a positive integer"));
