@@ -83,14 +83,19 @@
 
 ### Artwork
 
-- Limit persistent artwork to 512 MiB of PNG data and 32,768 covers with LRU
-  eviction. Reclaim unused SQLite pages in batches on the artwork worker and
-  cap main-file allocation at 768 MiB after reclamation. A cache file from
-  before retention is replaced by an empty one on first start rather than
-  rebuilt, so neither that start nor a quit during it waits on a rewrite of
-  gigabytes; requests still queued at quit are dropped. Evicted covers regenerate on demand; oversized covers and cache
-  write failures still return source artwork. Cache writes and reclamation
-  pause while a reader holds the WAL at 64 MiB or more.
+- Bound persistent artwork by a payload budget with LRU eviction. The budget
+  is a local setting (`artwork.cacheBudgetBytes` in `state.sqlite`); while it
+  is unset, the cache uses a budget recommended for this library: every
+  album's grid cover at the grid's current size, plus recent now-playing art
+  and headroom, at most a quarter of the free space on the cache volume. The
+  main file may grow to 1.5 times the budget. A lowered budget is enforced in
+  batches without a restart. Reclaim unused SQLite pages in batches on the
+  artwork worker. A cache file from before retention is replaced by an empty
+  one on first start rather than rebuilt, so neither that start nor a quit
+  during it waits on a rewrite of gigabytes; requests still queued at quit
+  are dropped. Evicted covers regenerate on demand; oversized covers and
+  cache write failures still return source artwork. Cache writes and
+  reclamation pause while a reader holds the WAL at 64 MiB or more.
 - Render covers at the size each view draws them. The album grid and Music
   Explorer request their tile's art size in device pixels, rounded up to a
   ladder of square sizes (128, 192, 256, 384, 512 px and up), so covers are

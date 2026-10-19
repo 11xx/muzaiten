@@ -10,6 +10,9 @@
 
 #include <QtTypes>
 
+#include "scanner/ArtworkSizing.h"
+
+#include <algorithm>
 #include <atomic>
 
 class QThread;
@@ -19,11 +22,44 @@ class QTimer;
 // PNG covers, file caps main-file allocation, and disk writes pause while the
 // WAL holds at least wal bytes.
 struct ArtworkRetentionLimits {
-    qint64 payloadBytes = 512 * 1024 * 1024;
-    qint64 rows = 32768;
-    qint64 fileBytes = 768 * 1024 * 1024;
+    qint64 payloadBytes = 0;
+    qint64 rows = 0;
+    qint64 fileBytes = 0;
     qint64 walBytes = 64 * 1024 * 1024;
+
+    // Limits for a payload budget. The main file may grow to 1.5 times the
+    // budget: each cover adds about 1.3 KiB beyond its PNG (ledger rows, keys
+    // and the partly used last page of its data), and rows are capped at one
+    // per 8 KiB of budget (at least 4,096), so that overhead stays within it.
+    static ArtworkRetentionLimits forBudget(qint64 payloadBytes)
+    {
+        const qint64 payload = std::max<qint64>(0, payloadBytes);
+        return {.payloadBytes = payload,
+                .rows = std::max<qint64>(4096, payload / 8192),
+                .fileBytes = std::max<qint64>(16LL * 1024 * 1024, payload + payload / 2)};
+    }
 };
+
+// What the views and the library ask of the cache budget.
+struct ArtworkBudgetInputs {
+    qint64 albumCount = 0;
+    int gridSize = 256;                 // ladder size the album grid requests
+    int nowPlayingSize = ArtworkSizing::kDefaultNowPlayingSize;
+    qint64 userBudgetBytes = 0;         // 0 follows the recommendation
+    bool operator==(const ArtworkBudgetInputs &) const = default;
+};
+
+// The cache's contents and budget, for display.
+struct ArtworkCacheUsage {
+    bool persistent = false;
+    qint64 covers = 0;
+    qint64 payloadBytes = 0;
+    qint64 diskBytes = 0;               // main file plus WAL
+    qint64 budgetBytes = 0;             // in force; 0 until the inputs arrive
+    ArtworkBudgetInputs inputs;
+    ArtworkSizing::Recommendation recommendation;
+};
+Q_DECLARE_METATYPE(ArtworkCacheUsage)
 
 // Artwork cache backed by a single SQLite file (WAL). Resolution is asynchronous
 // on a dedicated worker thread: cache hit -> folder art -> embedded art (TagLib
@@ -34,8 +70,19 @@ class ArtworkCache final : public QObject {
     Q_OBJECT
 
 public:
-    explicit ArtworkCache(QString dbPath, ArtworkRetentionLimits limits = {}, QObject *parent = nullptr);
+    // The budget follows setBudgetInputs; nothing is evicted before the first.
+    explicit ArtworkCache(QString dbPath, QObject *parent = nullptr);
+    // Fixed limits, enforced from the first maintenance turn.
+    ArtworkCache(QString dbPath, ArtworkRetentionLimits limits, QObject *parent = nullptr);
     ~ArtworkCache() override;
+
+    // Thread-safe. Sets what the budget is computed from: the user's budget
+    // when set, otherwise ArtworkSizing::recommendBudget over the library, the
+    // cache's own mean cover sizes and the free space on its volume. A lower
+    // budget is enforced in batches on the following maintenance turns.
+    void setBudgetInputs(const ArtworkBudgetInputs &inputs);
+    // Thread-safe. Emits usageChanged with the current contents and budget.
+    void requestUsage();
 
     // Thread-safe. Resolves art for the given directory (folder art) and/or
     // filePath (embedded art) asynchronously, rendered as a square of
@@ -50,6 +97,7 @@ signals:
     void cacheUnavailable(QString path, QString error);
     void artworkReady(QString token, QImage image, quint64 generation);
     void artworkMissing(QString token, quint64 generation);
+    void usageChanged(ArtworkCacheUsage usage);
 
 private slots:
     void initialize();
@@ -63,10 +111,19 @@ private:
     void storeBlob(const QString &cacheKey, int source, const QImage &image, const QByteArray &png);
     // Deletes least recently used entries other than protectedKey, at most
     // maxVictims, until rows and bytes (the totals the caller is about to
-    // commit) fit the limits. Returns false on a database error; *freedRows
-    // and *freedBytes report what was deleted.
+    // commit) fit the limits. Returns false with *error on a database error;
+    // *freedRows and *freedBytes report what was deleted, and *freedBySize
+    // the covers and bytes per width.
     bool evict(qint64 rows, qint64 bytes, const QString &protectedKey, qint64 maxVictims, qint64 *freedRows,
-               qint64 *freedBytes, QSqlError *error);
+               qint64 *freedBytes, QHash<int, ArtworkSizing::SizeSample> *freedBySize, QSqlError *error);
+    void start();
+    // Caps main-file growth at the file limit; returns false on a database error.
+    bool applyFileLimit();
+    void applyBudget();
+    // Deletes one batch of entries over the budget; returns true when more remain.
+    bool trimBatch();
+    void emitUsageIfChanged();
+    ArtworkCacheUsage usage() const;
     // Writes buffered hit recency inside the caller's transaction.
     bool writePendingAccess(QSqlError *error);
     void flushPendingAccess();
@@ -96,6 +153,15 @@ private:
     // Ledger totals, updated with every committed admission and eviction.
     qint64 m_rows = 0;
     qint64 m_payloadBytes = 0;
+    QHash<int, ArtworkSizing::SizeSample> m_sizes;
+    bool m_budgetKnown = false;
+    bool m_inputsKnown = false;
+    qint64 m_pageSize = 4096;
+    ArtworkBudgetInputs m_inputs;
+    ArtworkSizing::Recommendation m_recommendation;
+    qint64 m_freeBytes = -1;
+    qint64 m_freeBytesCheckedMs = 0;
+    ArtworkCacheUsage m_lastUsage;
     // Hit recency waiting for the next write transaction.
     QHash<QString, qint64> m_pendingAccess;
     bool m_walDirty = false;

@@ -9,10 +9,12 @@
 #include <QStringList>
 
 #include "app/AppCore.h"
+#include "core/Artist.h"
 #include "core/Playlist.h"
 #include "core/Track.h"
 #include "core/ScanRoot.h"
 #include "playback/PlaybackTypes.h"
+#include "scanner/ArtworkCache.h"
 #include "ui/AudioAnalysisData.h"
 #include "ui/KeybindCatalog.h"
 #include "scrobble/ScrobbleDestination.h"
@@ -262,6 +264,11 @@ private:
     void configureTrackInfoPanel();
     void configureAlbumArtResolution();
     int nowPlayingArtSize() const;
+    // Sends the library size, view sizes and the user's budget to the artwork
+    // cache, coalescing bursts of changes (startup, window resizes).
+    void scheduleArtworkBudgetUpdate();
+    void pushArtworkBudgetInputs();
+    void noteLibraryAlbumCount(const QVector<Artist> &artists);
     void configurePlaylistMetadataDisplay();
     void configureSearchRanking();
     void configureMemoryReclaim();
@@ -572,6 +579,9 @@ private:
     QTimer *m_incrementalRefreshTimer = nullptr;  // throttles browse/explorer refresh during ingest
     bool m_incrementalRefreshDirty = false;
     ArtworkCache  *m_artworkCache = nullptr;
+    QTimer        *m_artworkBudgetTimer = nullptr;
+    qint64         m_libraryAlbumCount = -1;
+    ArtworkCacheUsage m_artworkUsage;
     quint64 m_currentArtGeneration = 0;
     ListenHistoryStore *m_listenHistory = nullptr;
     ListenTracker *m_listenTracker = nullptr;

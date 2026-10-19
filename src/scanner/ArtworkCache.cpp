@@ -4,6 +4,7 @@
 
 #include <QBuffer>
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -13,6 +14,7 @@
 #include <QSet>
 #include <QSqlError>
 #include <QSqlQuery>
+#include <QStorageInfo>
 #include <QThread>
 #include <QTimer>
 #include <QVariant>
@@ -279,11 +281,27 @@ QImage embeddedArt(const QString &filePath, int maxDim)
 
 } // namespace
 
+ArtworkCache::ArtworkCache(QString dbPath, QObject *parent)
+    : QObject(parent)
+    , m_dbPath(std::move(dbPath))
+    , m_connectionName(QStringLiteral("artwork-cache-%1").arg(reinterpret_cast<quintptr>(this)))
+    , m_limits{.payloadBytes = std::numeric_limits<qint64>::max(), .rows = std::numeric_limits<qint64>::max(),
+               .fileBytes = std::numeric_limits<qint64>::max()}
+{
+    start();
+}
+
 ArtworkCache::ArtworkCache(QString dbPath, ArtworkRetentionLimits limits, QObject *parent)
     : QObject(parent)
     , m_dbPath(std::move(dbPath))
     , m_connectionName(QStringLiteral("artwork-cache-%1").arg(reinterpret_cast<quintptr>(this)))
+    , m_budgetKnown(true)
     , m_limits(limits)
+{
+    start();
+}
+
+void ArtworkCache::start()
 {
     m_thread = new QThread(this);
     moveToThread(m_thread);
@@ -408,28 +426,30 @@ void ArtworkCache::initialize()
             "last_access INTEGER NOT NULL, blob_bytes INTEGER NOT NULL) WITHOUT ROWID"))
         && query.exec(QStringLiteral(
             "CREATE INDEX IF NOT EXISTS artwork_lru ON artwork_retention(last_access, cache_key)"))
-        && query.exec(QStringLiteral("SELECT count(*), coalesce(sum(blob_bytes), 0) FROM artwork_retention"))
-        && query.next();
-    qint64 freedRows = 0;
-    qint64 freedBytes = 0;
-    QSqlError evictError;
-    if (schemaReady) {
-        m_rows = query.value(0).toLongLong();
-        m_payloadBytes = query.value(1).toLongLong();
-        query.finish();
-    }
-    const bool trimmed = schemaReady
-        && evict(m_rows, m_payloadBytes, {}, std::numeric_limits<qint64>::max(), &freedRows, &freedBytes, &evictError)
         && query.exec(QStringLiteral("PRAGMA user_version=1"));
-    if (!trimmed || !m_db.commit()) {
-        const QSqlError error = evictError.isValid() ? evictError
-            : query.lastError().isValid() ? query.lastError() : m_db.lastError();
+    if (!schemaReady || !m_db.commit()) {
+        const QSqlError error = query.lastError().isValid() ? query.lastError() : m_db.lastError();
         m_db.rollback();
         initializationFailed(error);
         return;
     }
-    m_rows -= freedRows;
-    m_payloadBytes -= freedBytes;
+    // Totals per rendered width; eviction keeps them current from here on.
+    if (!query.exec(QStringLiteral(
+            "SELECT coalesce(b.width, 0), count(*), coalesce(sum(r.blob_bytes), 0) FROM artwork_retention r "
+            "LEFT JOIN artwork_blobs b ON b.cache_key = r.cache_key GROUP BY 1"))) {
+        initializationFailed(query.lastError());
+        return;
+    }
+    m_rows = 0;
+    m_payloadBytes = 0;
+    m_sizes.clear();
+    while (query.next()) {
+        const ArtworkSizing::SizeSample sample{query.value(1).toLongLong(), query.value(2).toLongLong()};
+        m_sizes.insert(query.value(0).toInt(), sample);
+        m_rows += sample.covers;
+        m_payloadBytes += sample.bytes;
+    }
+    query.finish();
     if (!query.exec(QStringLiteral("SELECT coalesce(max(last_access), 0) FROM artwork_retention")) || !query.next()) {
         initializationFailed(query.lastError());
         return;
@@ -440,9 +460,9 @@ void ArtworkCache::initialize()
         initializationFailed(query.lastError());
         return;
     }
-    const qint64 pageSize = query.value(0).toLongLong();
+    m_pageSize = std::max<qint64>(512, query.value(0).toLongLong());
     query.finish();
-    if (!execute(QStringLiteral("PRAGMA max_page_count=%1").arg(m_limits.fileBytes / pageSize))) return;
+    if (!applyFileLimit()) return;
     m_checkpointTimer = new QTimer(this);
     m_checkpointTimer->setSingleShot(true);
     m_checkpointTimer->setInterval(kIdleCheckpointMs);
@@ -451,7 +471,130 @@ void ArtworkCache::initialize()
     });
     m_persistent = true;
     m_walDirty = true;
+    applyBudget();
+    emitUsageIfChanged();
     scheduleMaintenance();
+}
+
+bool ArtworkCache::applyFileLimit()
+{
+    // SQLite page numbers are 32-bit; it keeps the limit at or above the current size.
+    const qint64 pages = std::min<qint64>(m_limits.fileBytes / m_pageSize, 0xfffffffeLL);
+    QSqlQuery query(m_db);
+    if (query.exec(QStringLiteral("PRAGMA max_page_count=%1").arg(pages))) return true;
+    disablePersistence(query.lastError().text());
+    return false;
+}
+
+void ArtworkCache::setBudgetInputs(const ArtworkBudgetInputs &inputs)
+{
+    QMetaObject::invokeMethod(this, [this, inputs] {
+        m_inputs = inputs;
+        m_inputsKnown = true;
+        applyBudget();
+        emitUsageIfChanged();
+        scheduleMaintenance();
+    }, Qt::QueuedConnection);
+}
+
+void ArtworkCache::requestUsage()
+{
+    QMetaObject::invokeMethod(this, [this] {
+        m_lastUsage = usage();
+        emit usageChanged(m_lastUsage);
+    }, Qt::QueuedConnection);
+}
+
+void ArtworkCache::applyBudget()
+{
+    if (!m_inputsKnown) return;
+    constexpr qint64 kFreeSpaceRefreshMs = 10000;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (m_freeBytes < 0 || now - m_freeBytesCheckedMs >= kFreeSpaceRefreshMs) {
+        const QStorageInfo volume(QFileInfo(m_dbPath).absolutePath());
+        m_freeBytes = volume.isValid() ? volume.bytesAvailable() : -1;
+        m_freeBytesCheckedMs = now;
+    }
+    const ArtworkSizing::BudgetInputs budget{
+        .albumCount = m_inputs.albumCount,
+        .gridSize = m_inputs.gridSize,
+        .grid = m_sizes.value(m_inputs.gridSize),
+        .nowPlayingSize = m_inputs.nowPlayingSize,
+        .nowPlaying = m_sizes.value(m_inputs.nowPlayingSize),
+        // The cache can reuse the space its own covers hold.
+        .availableBytes = m_freeBytes >= 0 ? m_freeBytes + m_payloadBytes : -1,
+    };
+    m_recommendation = ArtworkSizing::recommendBudget(budget);
+    const qint64 payload = m_inputs.userBudgetBytes > 0 ? m_inputs.userBudgetBytes : m_recommendation.bytes;
+    if (m_budgetKnown && payload == m_limits.payloadBytes) return;
+    const qint64 walBytes = m_limits.walBytes;
+    m_limits = ArtworkRetentionLimits::forBudget(payload);
+    m_limits.walBytes = walBytes;
+    m_budgetKnown = true;
+    if (m_db.isOpen()) applyFileLimit();
+}
+
+bool ArtworkCache::trimBatch()
+{
+    constexpr qint64 kTrimBatch = 256;
+    if (!m_budgetKnown || (m_rows <= m_limits.rows && m_payloadBytes <= m_limits.payloadBytes) || !canWrite()) {
+        return false;
+    }
+    QSqlError error;
+    if (!beginWrite(&error)) {
+        writeFailed(error);
+        return false;
+    }
+    qint64 freedRows = 0;
+    qint64 freedBytes = 0;
+    QHash<int, ArtworkSizing::SizeSample> freedBySize;
+    if (!writePendingAccess(&error)
+        || !evict(m_rows, m_payloadBytes, {}, kTrimBatch, &freedRows, &freedBytes, &freedBySize, &error)
+        || !m_db.commit()) {
+        if (!error.isValid()) error = m_db.lastError();
+        m_db.rollback();
+        writeFailed(error);
+        return false;
+    }
+    m_pendingAccess.clear();
+    m_rows -= freedRows;
+    m_payloadBytes -= freedBytes;
+    for (auto it = freedBySize.cbegin(); it != freedBySize.cend(); ++it) {
+        ArtworkSizing::SizeSample &sample = m_sizes[it.key()];
+        sample.covers -= it.value().covers;
+        sample.bytes -= it.value().bytes;
+        if (sample.covers <= 0) m_sizes.remove(it.key());
+    }
+    m_walDirty = true;
+    return m_rows > m_limits.rows || m_payloadBytes > m_limits.payloadBytes;
+}
+
+ArtworkCacheUsage ArtworkCache::usage() const
+{
+    return {
+        .persistent = m_persistent,
+        .covers = m_rows,
+        .payloadBytes = m_payloadBytes,
+        .diskBytes = QFileInfo(m_dbPath).size() + QFileInfo(m_dbPath + QStringLiteral("-wal")).size(),
+        .budgetBytes = m_budgetKnown && m_inputsKnown ? m_limits.payloadBytes : 0,
+        .inputs = m_inputs,
+        .recommendation = m_recommendation,
+    };
+}
+
+void ArtworkCache::emitUsageIfChanged()
+{
+    const ArtworkCacheUsage current = usage();
+    const auto same = [](const ArtworkCacheUsage &a, const ArtworkCacheUsage &b) {
+        return a.persistent == b.persistent && a.covers == b.covers && a.payloadBytes == b.payloadBytes
+            && a.budgetBytes == b.budgetBytes && a.inputs == b.inputs
+            && a.recommendation.bytes == b.recommendation.bytes
+            && a.recommendation.gridCoverBytes == b.recommendation.gridCoverBytes
+            && a.recommendation.limitedByFreeSpace == b.recommendation.limitedByFreeSpace;
+    };
+    if (same(current, m_lastUsage)) return;
+    m_lastUsage = current;
+    emit usageChanged(current);
 }
 
 void ArtworkCache::reportStatus()
@@ -594,14 +737,16 @@ void ArtworkCache::disablePersistence(const QString &error)
 }
 
 bool ArtworkCache::evict(qint64 rows, qint64 bytes, const QString &protectedKey, qint64 maxVictims, qint64 *freedRows,
-                         qint64 *freedBytes, QSqlError *error)
+                         qint64 *freedBytes, QHash<int, ArtworkSizing::SizeSample> *freedBySize, QSqlError *error)
 {
     *freedRows = 0;
     *freedBytes = 0;
     if (rows <= m_limits.rows && bytes <= m_limits.payloadBytes) return true;
     QSqlQuery query(m_db);
     query.prepare(QStringLiteral(
-        "SELECT cache_key, blob_bytes FROM artwork_retention WHERE cache_key != ? ORDER BY last_access, cache_key"));
+        "SELECT r.cache_key, r.blob_bytes, coalesce(b.width, 0) FROM artwork_retention r "
+        "LEFT JOIN artwork_blobs b ON b.cache_key = r.cache_key WHERE r.cache_key != ? "
+        "ORDER BY r.last_access, r.cache_key"));
     query.addBindValue(protectedKey.isEmpty() ? QStringLiteral("") : protectedKey);
     if (!query.exec()) {
         *error = query.lastError();
@@ -611,7 +756,11 @@ bool ArtworkCache::evict(qint64 rows, qint64 bytes, const QString &protectedKey,
     while ((rows - *freedRows > m_limits.rows || bytes - *freedBytes > m_limits.payloadBytes)
            && victims.size() < maxVictims && query.next()) {
         victims.append(query.value(0).toString());
-        *freedBytes += query.value(1).toLongLong();
+        const qint64 victimBytes = query.value(1).toLongLong();
+        ArtworkSizing::SizeSample &freed = (*freedBySize)[query.value(2).toInt()];
+        ++freed.covers;
+        freed.bytes += victimBytes;
+        *freedBytes += victimBytes;
         ++*freedRows;
     }
     if (query.lastError().isValid()) {
@@ -692,9 +841,11 @@ void ArtworkCache::storeBlob(const QString &cacheKey, int source, const QImage &
     const qint64 bytes = m_payloadBytes - replacedBytes + png.size();
     qint64 freedRows = 0;
     qint64 freedBytes = 0;
+    QHash<int, ArtworkSizing::SizeSample> freedBySize;
     // Recency goes first so eviction sees every hit of this turn.
     stored = stored && writePendingAccess(&error)
-        && evict(rows, bytes, cacheKey, std::numeric_limits<qint64>::max(), &freedRows, &freedBytes, &error);
+        && evict(rows, bytes, cacheKey, std::numeric_limits<qint64>::max(), &freedRows, &freedBytes, &freedBySize,
+                 &error);
     if (stored && (rows - freedRows > m_limits.rows || bytes - freedBytes > m_limits.payloadBytes)) {
         stored = false;
         error = QSqlError(QStringLiteral("Cannot enforce artwork cache budget"), {}, QSqlError::UnknownError);
@@ -733,6 +884,15 @@ void ArtworkCache::storeBlob(const QString &cacheKey, int source, const QImage &
     m_pendingAccess.clear();
     m_rows = rows - freedRows;
     m_payloadBytes = bytes - freedBytes;
+    ArtworkSizing::SizeSample &admitted = m_sizes[image.width()];
+    admitted.covers += replacing ? 0 : 1;
+    admitted.bytes += png.size() - replacedBytes;
+    for (auto it = freedBySize.cbegin(); it != freedBySize.cend(); ++it) {
+        ArtworkSizing::SizeSample &sample = m_sizes[it.key()];
+        sample.covers -= it.value().covers;
+        sample.bytes -= it.value().bytes;
+        if (sample.covers <= 0) m_sizes.remove(it.key());
+    }
     m_walDirty = true;
     scheduleMaintenance();
 }
@@ -766,6 +926,10 @@ void ArtworkCache::maintainStorage()
     if (!m_db.isOpen() || m_stopping.load()) return;
     flushPendingAccess();
     retryPendingAdmissions();
+    applyBudget();
+    const bool overBudget = trimBatch();
+    emitUsageIfChanged();
+    if (overBudget) scheduleMaintenance();
     QSqlQuery query(m_db);
     if (!query.exec(QStringLiteral("PRAGMA freelist_count")) || !query.next()) {
         writeFailed(query.lastError());
@@ -811,18 +975,7 @@ void ArtworkCache::maintainStorage()
     }
     const bool morePages = query.value(0).toLongLong() > 0;
     query.finish();
-    if (!morePages) {
-        if (!query.exec(QStringLiteral("PRAGMA page_size")) || !query.next()) {
-            writeFailed(query.lastError());
-            return;
-        }
-        const qint64 pageSize = query.value(0).toLongLong();
-        query.finish();
-        if (!query.exec(QStringLiteral("PRAGMA max_page_count=%1").arg(m_limits.fileBytes / pageSize))) {
-            writeFailed(query.lastError());
-            return;
-        }
-        query.finish();
-    }
+    // Reclaimed pages lower the file below the limit SQLite last kept.
+    if (!morePages && !applyFileLimit()) return;
     if (busy || morePages) scheduleMaintenance(busy ? kCheckpointRetryMs : 0);
 }

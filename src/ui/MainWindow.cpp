@@ -854,6 +854,13 @@ MainWindow::MainWindow(AppCore *core, QWidget *parent)
 
     connect(m_artworkCache, &ArtworkCache::artworkReady, this, &MainWindow::onArtworkReady);
     connect(m_artworkCache, &ArtworkCache::artworkMissing, this, &MainWindow::onArtworkMissing);
+    connect(m_artworkCache, &ArtworkCache::usageChanged, this, [this](const ArtworkCacheUsage &usage) {
+        m_artworkUsage = usage;
+    });
+    m_artworkBudgetTimer = new QTimer(this);
+    m_artworkBudgetTimer->setSingleShot(true);
+    m_artworkBudgetTimer->setInterval(1000);
+    connect(m_artworkBudgetTimer, &QTimer::timeout, this, &MainWindow::pushArtworkBudgetInputs);
 
     // scrobbler signal connections TO the UI (statusBar, QMessageBox).
     // The workers and threads themselves are owned by AppCore.
@@ -1523,6 +1530,7 @@ MainWindow::MainWindow(AppCore *core, QWidget *parent)
     });
 
     m_albumGrid->setArtworkCache(m_artworkCache);
+    connect(m_albumGrid, &AlbumGrid::artworkRequestSizeChanged, this, &MainWindow::scheduleArtworkBudgetUpdate);
     loadPlaybackProfile();
     loadPlaybackResumeSettings();
     loadViewSettings();
@@ -1770,6 +1778,7 @@ void MainWindow::refreshArtists()
         m_artistSidebar->setMpdAvailable(sourceId > 0);
         const QVector<Artist> artists = m_database->mpdAlbumArtists();
         m_artistSidebar->setArtists(artists);
+        noteLibraryAlbumCount(artists);
         if (m_panelSearch != nullptr) {
             m_panelSearch->refreshPanel(MainPanelId::Artists);
         }
@@ -1808,6 +1817,7 @@ void MainWindow::refreshArtists()
 
     const QVector<Artist> artists = m_database->albumArtists();
     m_artistSidebar->setArtists(artists);
+    noteLibraryAlbumCount(artists);
     if (m_panelSearch != nullptr) {
         m_panelSearch->refreshPanel(MainPanelId::Artists);
     }
@@ -4618,6 +4628,33 @@ void MainWindow::configureAlbumArtResolution()
     // The album grid and Music Explorer request their own sizes; only the
     // now-playing art follows this setting.
     updateCurrentAlbumArt();
+    scheduleArtworkBudgetUpdate();
+}
+
+void MainWindow::noteLibraryAlbumCount(const QVector<Artist> &artists)
+{
+    qint64 albums = 0;
+    for (const Artist &artist : artists) albums += artist.albumCount;
+    if (albums == m_libraryAlbumCount) return;
+    m_libraryAlbumCount = albums;
+    scheduleArtworkBudgetUpdate();
+}
+
+void MainWindow::scheduleArtworkBudgetUpdate()
+{
+    if (m_artworkBudgetTimer != nullptr) m_artworkBudgetTimer->start();
+}
+
+void MainWindow::pushArtworkBudgetInputs()
+{
+    // The recommendation needs the library's size; until it is read, nothing is evicted.
+    if (m_artworkCache == nullptr || m_libraryAlbumCount < 0) return;
+    m_artworkCache->setBudgetInputs({
+        .albumCount = m_libraryAlbumCount,
+        .gridSize = m_albumGrid->artworkRequestSize(),
+        .nowPlayingSize = nowPlayingArtSize(),
+        .userBudgetBytes = std::max<qint64>(0, m_state->setting(QStringLiteral("artwork.cacheBudgetBytes")).toLongLong()),
+    });
 }
 
 void MainWindow::configurePlaylistMetadataDisplay()

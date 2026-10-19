@@ -14,6 +14,7 @@
 #include <QUuid>
 
 #include "scanner/ArtworkCache.h"
+#include "scanner/ArtworkSizing.h"
 
 #include <memory>
 
@@ -447,7 +448,7 @@ private slots:
         // Opening under a 4 MiB budget evicts 24 entries, 12 MiB of payload.
         auto worker = cache(path, {.payloadBytes = 8 * 524288, .rows = 100, .fileBytes = 64 * 1024 * 1024});
         Connection observer(path);
-        QCOMPARE(observer.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 8);
+        QTRY_COMPARE_WITH_TIMEOUT(observer.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 8, 5000);
         const qint64 pinnedWal = QFileInfo(path + QStringLiteral("-wal")).size();
         QVERIFY2(pinnedWal < 6 * 1024 * 1024, qPrintable(QStringLiteral("WAL %1 bytes").arg(pinnedWal)));
         QVERIFY(pin.db.commit());
@@ -505,53 +506,78 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(QFileInfo(path + QStringLiteral("-wal")).size(), 0, 5000);
     }
 
-    // Claim: the shipped limits retain 32,768 covers and evict exactly the
-    // least recently used one to admit the next. Rejects a smaller row cap
-    // (4,096 would discard 28,672 entries on open) and over-eviction.
-    void shippedRowCapHoldsFullLibraryAndEvictsOldest()
+    // Claim: a payload budget derives the other limits: the main file may
+    // reach 1.5 times it, and rows are capped at one per 8 KiB of it, never
+    // below 4,096.
+    void budgetDerivesFileAndRowLimits()
     {
-        QTemporaryDir root;
-        QVERIFY(root.isValid());
-        const QString path = root.filePath(QStringLiteral("artwork.sqlite"));
-        const ArtworkRetentionLimits shipped;
-        cache(path, shipped);
-        {
-            Connection db(path);
-            QVERIFY(seed(db, 32768, 0, 16, 16));
-        }
-        auto worker = cache(path, shipped);
-        Connection db(path);
-        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 32768);
-        QCOMPARE(request(*worker, source(root, QStringLiteral("red"), qRgb(255, 0, 0))).pixel(0, 0), qRgb(255, 0, 0));
-        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 32768);
-        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_retention")), 32768);
-        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs WHERE cache_key = '%1'").arg(entryKey(0))), 0);
-        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs WHERE cache_key = '%1'").arg(entryKey(1))), 1);
-        QVERIFY(colors(db).contains(qRgb(255, 0, 0)));
+        const auto large = ArtworkRetentionLimits::forBudget(512LL * 1024 * 1024);
+        QCOMPARE(large.payloadBytes, 512LL * 1024 * 1024);
+        QCOMPARE(large.fileBytes, 768LL * 1024 * 1024);
+        QCOMPARE(large.rows, 65536);
+        const auto small = ArtworkRetentionLimits::forBudget(1024 * 1024);
+        QCOMPARE(small.rows, 4096);
+        QCOMPARE(small.fileBytes, 16LL * 1024 * 1024);
     }
 
-    // Claim: the shipped limits retain 512 MiB of PNG payload and evict only
-    // what admission needs beyond it. Rejects a smaller payload budget
-    // (128 MiB would discard 768 of these entries on open) and over-eviction.
-    void shippedPayloadBudgetHoldsHalfGibibyteAndEvictsOldest()
+    // Claim: without a user budget the cache enforces the recommendation for
+    // the library it is told about, and a user budget overrides it. Rejects a
+    // fixed built-in budget and an ignored user setting.
+    void budgetFollowsRecommendationUnlessSet()
     {
         QTemporaryDir root;
         QVERIFY(root.isValid());
         const QString path = root.filePath(QStringLiteral("artwork.sqlite"));
-        const ArtworkRetentionLimits shipped;
-        cache(path, shipped);
+        auto worker = std::make_unique<ArtworkCache>(path);
+        QSignalSpy usage(worker.get(), &ArtworkCache::usageChanged);
+        worker->setBudgetInputs({.albumCount = 1000, .gridSize = 192, .nowPlayingSize = 1024});
+        auto latest = [&] { return usage.last().at(0).value<ArtworkCacheUsage>(); };
+        QTRY_VERIFY_WITH_TIMEOUT(!usage.isEmpty() && latest().budgetBytes > 0, 5000);
+        const ArtworkSizing::Recommendation expected = ArtworkSizing::recommendBudget(
+            {.albumCount = 1000, .gridSize = 192, .nowPlayingSize = 1024});
+        QCOMPARE(latest().recommendation.unboundedBytes, expected.unboundedBytes);
+        QCOMPARE(latest().budgetBytes, latest().recommendation.bytes);
+        QVERIFY(latest().budgetBytes > 0);
+        worker->setBudgetInputs({.albumCount = 1000, .gridSize = 192, .nowPlayingSize = 1024,
+                                 .userBudgetBytes = 3 * 1024 * 1024});
+        QTRY_COMPARE_WITH_TIMEOUT(latest().budgetBytes, 3LL * 1024 * 1024, 5000);
+        QCOMPARE(latest().recommendation.unboundedBytes, expected.unboundedBytes);
+    }
+
+    // Claim: nothing is evicted before the budget is known, and a lowered
+    // budget is enforced on the following maintenance turns, oldest first, in
+    // batches that leave the worker free between them. Rejects evicting
+    // against a placeholder at startup and a budget change that waits for a
+    // restart or a new admission.
+    void loweredBudgetTrimsOldestOnMaintenance()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        const QString path = root.filePath(QStringLiteral("artwork.sqlite"));
+        cache(path, ArtworkRetentionLimits::forBudget(1024LL * 1024 * 1024));
         {
             Connection db(path);
             QVERIFY(seed(db, 1024, 0, 16, 524288));
         }
-        auto worker = cache(path, shipped);
+        auto worker = std::make_unique<ArtworkCache>(path);
+        QMetaObject::invokeMethod(worker.get(), [] {}, Qt::BlockingQueuedConnection);
         Connection db(path);
-        QCOMPARE(db.scalar(QStringLiteral("SELECT sum(blob_bytes) FROM artwork_retention")), 512LL * 1024 * 1024);
-        QCOMPARE(request(*worker, source(root, QStringLiteral("red"), qRgb(255, 0, 0))).pixel(0, 0), qRgb(255, 0, 0));
+        QTest::qWait(300);
         QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 1024);
-        QVERIFY(db.scalar(QStringLiteral("SELECT sum(blob_bytes) FROM artwork_retention")) <= 512LL * 1024 * 1024);
-        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs WHERE cache_key = '%1'").arg(entryKey(0))), 0);
-        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs WHERE cache_key = '%1'").arg(entryKey(1))), 1);
+        const ArtworkBudgetInputs inputs{.albumCount = 10, .gridSize = 192, .nowPlayingSize = 1024,
+                                         .userBudgetBytes = 1024LL * 1024 * 1024};
+        worker->setBudgetInputs(inputs);
+        QTest::qWait(300);
+        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 1024);
+        ArtworkBudgetInputs lowered = inputs;
+        lowered.userBudgetBytes = 64 * 1024 * 1024;
+        worker->setBudgetInputs(lowered);
+        QTRY_COMPARE_WITH_TIMEOUT(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 128, 10000);
+        QCOMPARE(db.scalar(QStringLiteral("SELECT sum(blob_bytes) FROM artwork_retention")), 64LL * 1024 * 1024);
+        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs WHERE cache_key = '%1'").arg(entryKey(895))), 0);
+        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs WHERE cache_key = '%1'").arg(entryKey(896))), 1);
+        QCOMPARE(request(*worker, source(root, QStringLiteral("red"), qRgb(255, 0, 0))).pixel(0, 0), qRgb(255, 0, 0));
+        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs WHERE cache_key = '%1'").arg(entryKey(896))), 0);
     }
 };
 
