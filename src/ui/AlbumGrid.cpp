@@ -3,6 +3,7 @@
 #include "core/Album.h"
 #include "core/MusicSort.h"
 #include "scanner/ArtworkCache.h"
+#include "scanner/ArtworkSizing.h"
 #include "ui/AlbumArtFallback.h"
 #include "ui/AlbumGridDelegate.h"
 #include "ui/OverlayScrollBar.h"
@@ -1035,6 +1036,29 @@ void AlbumGrid::applySettingsToView()
     setSpacing(m_spacing);
     setIconSize(QSize(m_effectiveArtSize, m_effectiveArtSize));
     setGridSize(QSize(m_effectiveCellWidth, m_effectiveCellHeight));
+    updateArtworkRequestSize();
+}
+
+void AlbumGrid::updateArtworkRequestSize()
+{
+    const int size = ArtworkSizing::ladderSize(m_effectiveArtSize, devicePixelRatioF());
+    if (size == m_artworkRequestSize) {
+        return;
+    }
+    m_artworkRequestSize = size;
+    // A hidden grid re-streams its covers when it is shown again.
+    if (isVisible()) {
+        reloadArtwork();
+    }
+    emit artworkRequestSizeChanged(size);
+}
+
+bool AlbumGrid::event(QEvent *event)
+{
+    if (event->type() == QEvent::DevicePixelRatioChange) {
+        updateArtworkRequestSize();
+    }
+    return QListView::event(event);
 }
 
 void AlbumGrid::applySettingsToItems()
@@ -1289,7 +1313,7 @@ void AlbumGrid::loadNextAlbumArtwork()
         // fallback is already set at item creation; onArtworkReady fills in the
         // real cover when it arrives, guarded by the artwork generation.
         if (m_artworkCache != nullptr) {
-            m_artworkCache->requestArtwork(QString::number(row), representativeDir, QString(),
+            m_artworkCache->requestArtwork(QString::number(row), representativeDir, QString(), m_artworkRequestSize,
                                            static_cast<quint64>(m_artworkGeneration));
         }
         return;

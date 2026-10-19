@@ -34,6 +34,9 @@ public:
     // themselves are untouched, so the layout and selection survive.
     void releaseArtwork();
     void reloadArtwork();
+    // Square pixel size the grid requests covers at: its drawn art size in
+    // device pixels, rounded up to the artwork size ladder.
+    int artworkRequestSize() const { return m_artworkRequestSize; }
     void setSelectedAlbumTitle(const QString &albumTitle);
     void setRememberedOutlineVisible(bool visible);
     int loadingAngle() const { return m_loadingAngle; }
@@ -85,6 +88,7 @@ signals:
     void albumAddToQueueTemporaryRequested(const QString &albumTitle);
     void albumRatingChanged(const QString &albumArtistName, const QString &albumTitle, int rating0To100);
     void viewSettingsChanged();
+    void artworkRequestSizeChanged(int pixelSize);
 
 protected:
     void mouseMoveEvent(QMouseEvent *event) override;
@@ -93,6 +97,7 @@ protected:
     void leaveEvent(QEvent *event) override;
     void wheelEvent(QWheelEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
+    bool event(QEvent *event) override;
 
 private:
     QRect ratingRectForIndex(const QModelIndex &index) const;
@@ -103,6 +108,8 @@ private:
     // leaving it as right-edge whitespace (MusicBee-style).
     void recomputeEffectiveSizes();
     void applySettingsToView();
+    // Re-requests every cover when the drawn size moves to another ladder step.
+    void updateArtworkRequestSize();
     void applySettingsToItems();
     void applySort();
     void populateItemFromAlbum(class QStandardItem *item, const Album &album);
@@ -166,6 +173,7 @@ private:
     int m_effectiveCellWidth = 204;  // base stretched to fill the viewport width
     int m_effectiveCellHeight = 292;
     int m_effectiveArtSize = 176;
+    int m_artworkRequestSize = 192;
     int m_spacing = 6;
     int m_padding = 8;
     int m_starSize = 18;

@@ -3,6 +3,7 @@
 #include "core/HumanQuantity.h"
 #include "core/TrackDisplay.h"
 #include "scanner/ArtworkCache.h"
+#include "scanner/ArtworkSizing.h"
 #include "ui/AlbumArtFallback.h"
 #include "ui/PanelBorderStyle.h"
 #include "ui/SelectionColors.h"
@@ -294,6 +295,7 @@ protected:
         const int left = (width() - m_artSize) / 2;
         const QRect artRect(left, 10, m_artSize, m_artSize);
         if (!m_art.isNull()) {
+            painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
             painter.drawImage(artRect, m_art);
         } else {
             QIcon(AlbumArtFallback::resourcePath(palette())).paint(&painter, artRect);
@@ -812,6 +814,9 @@ bool MusicExplorerView::event(QEvent *event)
             refreshActiveHighlight();
         }
         break;
+    case QEvent::DevicePixelRatioChange:
+        requestVisibleArtwork();
+        break;
     default:
         break;
     }
@@ -1079,13 +1084,18 @@ void MusicExplorerView::requestVisibleArtwork()
     }
 }
 
+int MusicExplorerView::artworkRequestSize() const
+{
+    return ArtworkSizing::ladderSize(m_effectiveArtSize, devicePixelRatioF());
+}
+
 void MusicExplorerView::requestArtworkForAlbum(int row)
 {
     if (m_artworkCache == nullptr || row < 0 || row >= m_albums.size()) return;
     const Album &album = m_albums.at(row);
     if (album.representativeDir.isEmpty()) return;
     const QString token = QStringLiteral("musicExplorer:%1").arg(kAlbumBatchTokenBase + row);
-    m_artworkCache->requestArtwork(token, album.representativeDir, QString(), m_artworkGeneration);
+    m_artworkCache->requestArtwork(token, album.representativeDir, QString(), artworkRequestSize(), m_artworkGeneration);
 }
 
 void MusicExplorerView::setCurrentRowInternal(int row, bool ensureVisible)

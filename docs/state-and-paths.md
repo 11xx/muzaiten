@@ -22,9 +22,16 @@ restored after restart.
 ## Artwork cache
 
 `artwork.sqlite` retains up to 512 MiB of rendered PNG data and 32,768 covers.
-Successful reads refresh retention priority; the least recently used entries
-are evicted first, including superseded source revisions and older resolutions.
-Each request still uses its exact source revision and requested size. Evicted
+Each view requests covers at the size it draws them. The album grid and
+Music Explorer take their tile's art size in device pixels, so HiDPI screens
+get sharp covers, rounded up to a fixed ladder of square sizes (128, 192, 256,
+384, 512, 768, 1024 px and larger), so neighbouring zoom steps share entries;
+a cover is drawn at most 1/16 larger than it was rendered. The now-playing art
+in the right sidebar and player bar uses `View > Album art resolution…`
+(`artwork.size`, 1024 px by default). Successful reads refresh retention
+priority; the least recently used entries are evicted first, including
+superseded source revisions and sizes no view requests any more. Each request
+still uses its exact source revision and requested size. Evicted
 covers regenerate from source when requested. A PNG larger than the payload
 budget is displayed without being cached. Images already delivered to the UI
 keep their pixels independently of disk retention.

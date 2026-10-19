@@ -1,5 +1,7 @@
 #include "scanner/ArtworkCache.h"
 
+#include "scanner/ArtworkSizing.h"
+
 #include <QBuffer>
 #include <QCryptographicHash>
 #include <QDir>
@@ -24,8 +26,6 @@ namespace {
 
 constexpr int kSourceFolder = 0;
 constexpr int kSourceEmbedded = 1;
-constexpr int kMinArtSize = 128;
-constexpr int kMaxArtSize = 4096;
 constexpr qint64 kReclaimPagesPerPass = 256;
 
 QStringList folderArtCandidates()
@@ -244,12 +244,11 @@ QImage embeddedArt(const QString &filePath, int maxDim)
 
 } // namespace
 
-ArtworkCache::ArtworkCache(QString dbPath, int artSize, ArtworkRetentionLimits limits, QObject *parent)
+ArtworkCache::ArtworkCache(QString dbPath, ArtworkRetentionLimits limits, QObject *parent)
     : QObject(parent)
     , m_dbPath(std::move(dbPath))
     , m_connectionName(QStringLiteral("artwork-cache-%1").arg(reinterpret_cast<quintptr>(this)))
     , m_limits(limits)
-    , m_artSize(std::clamp(artSize, kMinArtSize, kMaxArtSize))
 {
     m_thread = new QThread(this);
     moveToThread(m_thread);
@@ -388,21 +387,18 @@ void ArtworkCache::releaseCacheMemory()
     query.exec(QStringLiteral("PRAGMA shrink_memory"));
 }
 
-void ArtworkCache::requestArtwork(const QString &token, const QString &directory, const QString &filePath, quint64 generation)
+void ArtworkCache::requestArtwork(const QString &token, const QString &directory, const QString &filePath, int pixelSize,
+                                  quint64 generation)
 {
     QMetaObject::invokeMethod(this, "handleRequest", Qt::QueuedConnection,
                               Q_ARG(QString, token), Q_ARG(QString, directory),
-                              Q_ARG(QString, filePath), Q_ARG(quint64, generation));
+                              Q_ARG(QString, filePath), Q_ARG(int, pixelSize), Q_ARG(quint64, generation));
 }
 
-void ArtworkCache::setArtSize(int artSize)
+void ArtworkCache::handleRequest(const QString &token, const QString &directory, const QString &filePath, int pixelSize,
+                                 quint64 generation)
 {
-    m_artSize.store(std::clamp(artSize, kMinArtSize, kMaxArtSize));
-}
-
-void ArtworkCache::handleRequest(const QString &token, const QString &directory, const QString &filePath, quint64 generation)
-{
-    const int artSize = m_artSize.load();
+    const int artSize = std::clamp(pixelSize, ArtworkSizing::kMinCoverSize, ArtworkSizing::kMaxCoverSize);
 
     // Folder art first (preferred, shared across an album's tracks).
     const QString folder = folderArtPath(directory);

@@ -261,6 +261,7 @@ private:
     void showTrackProperties(const Track &track);
     void configureTrackInfoPanel();
     void configureAlbumArtResolution();
+    int nowPlayingArtSize() const;
     void configurePlaylistMetadataDisplay();
     void configureSearchRanking();
     void configureMemoryReclaim();

@@ -2,23 +2,17 @@
 
 #include <utility>
 
-ArtworkCache::ArtworkCache(QString dbPath, int artSize, ArtworkRetentionLimits limits, QObject *parent)
+ArtworkCache::ArtworkCache(QString dbPath, ArtworkRetentionLimits limits, QObject *parent)
     : QObject(parent),
       m_dbPath(std::move(dbPath)),
-      m_limits(limits),
-      m_artSize(artSize)
+      m_limits(limits)
 {
 }
 
 ArtworkCache::~ArtworkCache() = default;
 
-void ArtworkCache::requestArtwork(const QString &, const QString &, const QString &, quint64)
+void ArtworkCache::requestArtwork(const QString &, const QString &, const QString &, int, quint64)
 {
-}
-
-void ArtworkCache::setArtSize(int artSize)
-{
-    m_artSize.store(artSize);
 }
 
 void ArtworkCache::initialize()
@@ -37,6 +31,6 @@ void ArtworkCache::releaseCacheMemory()
 {
 }
 
-void ArtworkCache::handleRequest(const QString &, const QString &, const QString &, quint64)
+void ArtworkCache::handleRequest(const QString &, const QString &, const QString &, int, quint64)
 {
 }

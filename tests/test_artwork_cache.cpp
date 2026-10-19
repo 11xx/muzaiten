@@ -74,7 +74,7 @@ QString source(const QTemporaryDir &root, const QString &name, QRgb color, bool 
 
 std::unique_ptr<ArtworkCache> cache(const QString &path, ArtworkRetentionLimits limits)
 {
-    auto result = std::make_unique<ArtworkCache>(path, 128, limits);
+    auto result = std::make_unique<ArtworkCache>(path, limits);
     // The worker opens the store before it serves any queued call.
     QMetaObject::invokeMethod(result.get(), [] {}, Qt::BlockingQueuedConnection);
     return result;
@@ -85,10 +85,10 @@ std::unique_ptr<ArtworkCache> cache(const QString &path, qint64 bytes = 4 * 1024
     return cache(path, {.payloadBytes = bytes, .rows = rows, .fileBytes = 8 * 1024 * 1024});
 }
 
-QImage request(ArtworkCache &cache, const QString &directory, quint64 generation = 1)
+QImage request(ArtworkCache &cache, const QString &directory, quint64 generation = 1, int size = 128)
 {
     QSignalSpy ready(&cache, &ArtworkCache::artworkReady);
-    cache.requestArtwork(QStringLiteral("cover"), directory, {}, generation);
+    cache.requestArtwork(QStringLiteral("cover"), directory, {}, size, generation);
     if (ready.isEmpty() && !ready.wait(5000)) return {};
     if (ready.first().at(2).toULongLong() != generation) return {};
     return ready.first().at(1).value<QImage>();
@@ -202,11 +202,9 @@ private slots:
             QVERIFY(db.scalar(QStringLiteral("SELECT coalesce(sum(length(data)), 0) FROM artwork_blobs")) <= 80 * 1024);
             QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 1);
         }
-        worker->setArtSize(256);
-        QCOMPARE(request(*worker, directory).size(), QSize(256, 256));
+        QCOMPARE(request(*worker, directory, 1, 256).size(), QSize(256, 256));
         QVERIFY(db.scalar(QStringLiteral("SELECT coalesce(sum(length(data)), 0) FROM artwork_blobs")) <= 80 * 1024);
-        worker->setArtSize(128);
-        QCOMPARE(request(*worker, directory).size(), QSize(128, 128));
+        QCOMPARE(request(*worker, directory, 1, 128).size(), QSize(128, 128));
         QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(path + QStringLiteral("-wal")).size() == 0, 5000);
         QVERIFY(QFileInfo(path).size() < 2 * 1024 * 1024);
     }

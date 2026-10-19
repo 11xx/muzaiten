@@ -694,6 +694,20 @@ target_compile_features(test_music_explorer_view PRIVATE cxx_std_26)
 add_test(NAME test_music_explorer_view COMMAND test_music_explorer_view)
 set_tests_properties(test_music_explorer_view PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
+add_executable(test_view_artwork_size
+    test_view_artwork_size.cpp
+    ../src/scanner/ArtworkCache.cpp
+    ../src/scanner/ArtworkCache.h
+    ../resources/resources.qrc
+)
+target_include_directories(test_view_artwork_size PRIVATE ../src ${CMAKE_CURRENT_BINARY_DIR}/../generated)
+target_link_libraries(test_view_artwork_size PRIVATE muzaiten_ui_library Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Sql Qt6::Test PkgConfig::TAGLIB)
+target_compile_features(test_view_artwork_size PRIVATE cxx_std_26)
+add_test(NAME test_view_artwork_size COMMAND test_view_artwork_size)
+set_tests_properties(test_view_artwork_size PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+add_test(NAME test_view_artwork_size_hidpi COMMAND test_view_artwork_size)
+set_tests_properties(test_view_artwork_size_hidpi PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=2")
+
 add_executable(test_panel_search_bar
     test_panel_search_bar.cpp
 )

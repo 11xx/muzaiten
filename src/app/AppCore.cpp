@@ -278,10 +278,9 @@ AppCore::AppCore(PlaybackBackend *backend, QObject *parent)
     AppPaths::writeDefaultConfigIfMissing();
     m_radioProfileStore.load(m_database->setting(QStringLiteral("radio.scoringWeights")).toUtf8());
 
-    const int artworkSize = std::clamp(m_state->setting(QStringLiteral("artwork.size"), QStringLiteral("1024")).toInt(), 128, 4096);
     const bool artworkUnavailable = std::ranges::any_of(health.issues, [](const auto &issue) { return issue.store == QStringLiteral("artwork"); });
     m_artworkCache = std::make_unique<ArtworkCache>(artworkUnavailable ? QString()
-        : QDir(AppPaths::cacheDir()).filePath(QStringLiteral("artwork.sqlite")), artworkSize);
+        : QDir(AppPaths::cacheDir()).filePath(QStringLiteral("artwork.sqlite")));
     connect(m_artworkCache.get(), &ArtworkCache::cacheUnavailable, this, [this](const QString &path, const QString &error) {
         const QString warning = QStringLiteral("Artwork cache unavailable: %1 (%2)").arg(error, path);
         m_storageWarnings.append(warning);

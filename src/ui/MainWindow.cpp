@@ -22,6 +22,7 @@
 #include "ipc/IpcServer.h"
 #include "mpris/MprisService.h"
 #include "scanner/ArtworkCache.h"
+#include "scanner/ArtworkSizing.h"
 #include "scanner/ScanPipeline.h"
 #include "scanner/RatingTagSyncWorker.h"
 #include "scrobble/LastFmCredentials.h"
@@ -4595,27 +4596,28 @@ void MainWindow::configureTrackInfoPanel()
     m_rightSidebar->configureTrackInfoPanel(this);
 }
 
+int MainWindow::nowPlayingArtSize() const
+{
+    return std::clamp(m_state->setting(QStringLiteral("artwork.size"), QStringLiteral("1024")).toInt(),
+                      ArtworkSizing::kMinCoverSize, ArtworkSizing::kMaxCoverSize);
+}
+
 void MainWindow::configureAlbumArtResolution()
 {
-    const int current = std::clamp(m_state->setting(QStringLiteral("artwork.size"), QStringLiteral("1024")).toInt(), 128, 4096);
+    const int current = nowPlayingArtSize();
     bool ok = false;
     const int size = QInputDialog::getInt(this,
                                           QStringLiteral("Album art resolution"),
-                                          QStringLiteral("Cached cover size (pixels, square).\nHigher is sharper but uses more cache space."),
-                                          current, 128, 4096, 64, &ok);
+                                          QStringLiteral("Now-playing cover size (pixels, square).\nHigher is sharper but uses more cache space."),
+                                          current, ArtworkSizing::kMinCoverSize, ArtworkSizing::kMaxCoverSize, 64, &ok);
     if (!ok || size == current) {
         return;
     }
 
     m_state->setSetting(QStringLiteral("artwork.size"), QString::number(size));
-    if (m_artworkCache != nullptr) {
-        m_artworkCache->setArtSize(size);
-    }
-    // Re-render visible art at the new resolution (new size -> new cache keys).
+    // The album grid and Music Explorer request their own sizes; only the
+    // now-playing art follows this setting.
     updateCurrentAlbumArt();
-    if (!m_currentArtist.isEmpty()) {
-        refreshAlbumGrid(true);
-    }
 }
 
 void MainWindow::configurePlaylistMetadataDisplay()
@@ -6568,7 +6570,8 @@ void MainWindow::updateCurrentAlbumArt()
     const QString resolvedPath = resolvedReadPathForTrack(m_player->currentTrack());
     const QString directory = resolvedPath.isEmpty() ? m_player->currentTrack().parentDir : QFileInfo(resolvedPath).absolutePath();
     if (m_artworkCache != nullptr) {
-        m_artworkCache->requestArtwork(QStringLiteral("current"), directory, resolvedPath, m_currentArtGeneration);
+        m_artworkCache->requestArtwork(QStringLiteral("current"), directory, resolvedPath, nowPlayingArtSize(),
+                                       m_currentArtGeneration);
     }
 }
 

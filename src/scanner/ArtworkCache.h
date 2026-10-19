@@ -7,8 +7,6 @@
 
 #include <QtTypes>
 
-#include <atomic>
-
 class QThread;
 
 // Bounds on the persistent artwork store. Payload and rows bound the retained
@@ -30,16 +28,16 @@ class ArtworkCache final : public QObject {
     Q_OBJECT
 
 public:
-    // artSize is the square pixel size cached covers are rendered to.
-    explicit ArtworkCache(QString dbPath, int artSize, ArtworkRetentionLimits limits = {}, QObject *parent = nullptr);
+    explicit ArtworkCache(QString dbPath, ArtworkRetentionLimits limits = {}, QObject *parent = nullptr);
     ~ArtworkCache() override;
 
     // Thread-safe. Resolves art for the given directory (folder art) and/or
-    // filePath (embedded art) asynchronously; replies carry back token+generation.
-    void requestArtwork(const QString &token, const QString &directory, const QString &filePath, quint64 generation);
+    // filePath (embedded art) asynchronously, rendered as a square of
+    // pixelSize (clamped to 128-4096); each size has its own cache key.
+    // Replies carry back token+generation.
+    void requestArtwork(const QString &token, const QString &directory, const QString &filePath, int pixelSize,
+                        quint64 generation);
 
-    // Thread-safe. Changes the cached cover resolution; each size has its own cache key.
-    void setArtSize(int artSize);
     Q_INVOKABLE void reportStatus();
 
 signals:
@@ -51,7 +49,8 @@ private slots:
     void initialize();
     void shutdown();
     void releaseCacheMemory();
-    void handleRequest(const QString &token, const QString &directory, const QString &filePath, quint64 generation);
+    void handleRequest(const QString &token, const QString &directory, const QString &filePath, int pixelSize,
+                       quint64 generation);
 
 private:
     QImage lookupBlob(const QString &cacheKey);
@@ -72,5 +71,4 @@ private:
     bool m_maintenanceScheduled = false;
     qint64 m_access = 0;
     ArtworkRetentionLimits m_limits;
-    std::atomic<int> m_artSize;
 };

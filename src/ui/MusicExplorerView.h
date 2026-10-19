@@ -27,6 +27,9 @@ public:
     explicit MusicExplorerView(QWidget *parent = nullptr);
 
     void setArtworkCache(ArtworkCache *cache);
+    // Square pixel size the cards request covers at: their drawn art size in
+    // device pixels, rounded up to the artwork size ladder.
+    int artworkRequestSize() const;
     void setAlbums(const QVector<Album> &albums);
     void setTrackProvider(std::function<QVector<Track>(const Album &album)> provider);
     void setTrackFlagResolver(std::function<bool(const Track &, const QString &)> resolver);

@@ -122,7 +122,9 @@ and are not restored after restart.
 - `Radio > Customization…` / `Radio > Genre curation…` — engine tuning
   ([radio.md](radio.md)).
 - `View > Track information panel…` — fields shown in the right-side
-  info pane. `View > Album art resolution…` — cached artwork size.
+  info pane. `View > Album art resolution…` — size of the now-playing art in
+  the right sidebar and player bar; the album grid and Music Explorer render
+  covers at the size they draw them.
 Both scrobbling entries open one window with two tabs, `Scrobblers` and
 `Listening history`; the entry you use decides which tab it opens on.
 

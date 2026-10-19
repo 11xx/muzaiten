@@ -89,6 +89,12 @@
   reclamation. Evicted covers regenerate on demand; oversized covers and cache
   write failures still return source artwork. Cache writes and reclamation
   pause while a reader holds the WAL at 64 MiB or more.
+- Render covers at the size each view draws them. The album grid and Music
+  Explorer request their tile's art size in device pixels, rounded up to a
+  ladder of square sizes (128, 192, 256, 384, 512 px and up), so covers are
+  sharp on HiDPI screens and a grid cover takes about 30 to 100 KiB instead
+  of about 1.2 MiB. `View > Album art resolution…` sets only the now-playing
+  art in the right sidebar and player bar.
 
 ### Radio
 
