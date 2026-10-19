@@ -169,6 +169,8 @@ private slots:
         const QDateTime modified = QFileInfo(redFile).lastModified();
         QVERIFY(redFile.open(QIODevice::ReadWrite));
         QCOMPARE(redFile.write(QByteArray(8, '\0')), 8);
+        // Restore the time after the bytes reach the file, or closing would stamp it anew.
+        QVERIFY(redFile.flush());
         QVERIFY(redFile.setFileTime(modified, QFileDevice::FileModificationTime));
         redFile.close();
         QCOMPARE(request(*worker, red, 44).pixel(0, 0), qRgb(255, 0, 0));
