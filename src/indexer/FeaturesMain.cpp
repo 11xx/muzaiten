@@ -1086,6 +1086,8 @@ DecodedAudio decodeCanonical(const QString &path, bool hashPcm, DecodeAllowance 
     DecodedAudio decoded;
     decoded.pcm.reserve(static_cast<std::size_t>(allowance.pcmBytes()));
     QCryptographicHash hash(QCryptographicHash::Sha256);
+    // Summed unrounded: each chunk hashes in well under a millisecond.
+    std::chrono::steady_clock::duration hashTime{};
     const auto drain = [&]() {
         for (qint64 available = process.bytesAvailable(); available > 0; available = process.bytesAvailable()) {
             allowance.require(static_cast<qint64>(decoded.pcm.sizeBytes()) + available);
@@ -1098,7 +1100,7 @@ DecodedAudio decodeCanonical(const QString &path, bool hashPcm, DecodeAllowance 
             if (hashPcm) {
                 const auto hashStarted = std::chrono::steady_clock::now();
                 hash.addData(QByteArrayView(tail, read));
-                decoded.hashMs += elapsedMs(hashStarted);
+                hashTime += std::chrono::steady_clock::now() - hashStarted;
             }
             decoded.pcm.commit(static_cast<std::size_t>(read));
         }
@@ -1135,6 +1137,7 @@ DecodedAudio decodeCanonical(const QString &path, bool hashPcm, DecodeAllowance 
     allowance.settle(static_cast<qint64>(byteCount));
     if (hashPcm) {
         decoded.decodeHash = QString::fromLatin1(hash.result().toHex());
+        decoded.hashMs = std::chrono::duration_cast<std::chrono::milliseconds>(hashTime).count();
     }
     const std::size_t sampleCount = byteCount / sizeof(float);
     if constexpr (std::endian::native != std::endian::little) {
