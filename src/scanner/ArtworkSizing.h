@@ -93,8 +93,9 @@ inline Recommendation recommendBudget(const BudgetInputs &inputs)
     Recommendation result;
     result.gridCoverBytes = coverBytes(inputs.gridSize, inputs.grid, &result.gridMeasured);
     const qint64 nowPlayingBytes = coverBytes(inputs.nowPlayingSize, inputs.nowPlaying);
-    const double grid = static_cast<double>(std::max<qint64>(0, inputs.albumCount)) * result.gridCoverBytes * kHeadroom;
-    const double total = grid + static_cast<double>(kRecentNowPlayingCovers) * nowPlayingBytes;
+    const double albums = static_cast<double>(std::max<qint64>(0, inputs.albumCount));
+    const double grid = albums * static_cast<double>(result.gridCoverBytes) * kHeadroom;
+    const double total = grid + static_cast<double>(kRecentNowPlayingCovers * nowPlayingBytes);
     result.unboundedBytes = std::max(kMinimumBudgetBytes, roundUpToMiB(static_cast<qint64>(std::ceil(total))));
     result.bytes = result.unboundedBytes;
     if (inputs.availableBytes >= 0) {
