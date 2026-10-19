@@ -915,7 +915,7 @@ QVector<Track> RadioSession::nextTracks(int count, const QSet<QString> &excludeP
 
             QList<std::pair<TrackScorer::Scored, const TrackScorer::Candidate *>> scored;
             scored.reserve(m_pool.size());
-            for (const TrackScorer::Candidate &candidate : m_pool) {
+            for (const TrackScorer::Candidate &candidate : std::as_const(m_pool)) {
                 if (candidate.path.isEmpty() || m_usedPaths.contains(candidate.path)
                     || excludePaths.contains(candidate.path) || anchorExcluded(candidate)) {
                     continue;
@@ -1002,7 +1002,7 @@ QVector<Track> RadioSession::nextTracks(int count, const QSet<QString> &excludeP
 
             QList<std::pair<TrackScorer::Scored, const TrackScorer::Candidate *>> scored;
             scored.reserve(m_pool.size());
-            for (const TrackScorer::Candidate &candidate : m_pool) {
+            for (const TrackScorer::Candidate &candidate : std::as_const(m_pool)) {
                 if (candidate.path.isEmpty() || m_usedPaths.contains(candidate.path)
                     || excludePaths.contains(candidate.path) || anchorExcluded(candidate)
                     || failedPaths.contains(candidate.path)) {
