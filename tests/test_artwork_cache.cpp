@@ -545,39 +545,42 @@ private slots:
     }
 
     // Claim: nothing is evicted before the budget is known, and a lowered
-    // budget is enforced on the following maintenance turns, oldest first, in
-    // batches that leave the worker free between them. Rejects evicting
-    // against a placeholder at startup and a budget change that waits for a
-    // restart or a new admission.
+    // budget is enforced on the following maintenance turns, oldest first,
+    // even when the file already exceeds the lowered file cap, and the freed
+    // pages are returned. Rejects evicting against a placeholder at startup,
+    // a budget change that waits for a restart or an admission, and a trim
+    // that the oversized file blocks.
     void loweredBudgetTrimsOldestOnMaintenance()
     {
         QTemporaryDir root;
         QVERIFY(root.isValid());
         const QString path = root.filePath(QStringLiteral("artwork.sqlite"));
-        cache(path, ArtworkRetentionLimits::forBudget(1024LL * 1024 * 1024));
+        cache(path, ArtworkRetentionLimits::forBudget(64 * 1024 * 1024));
         {
             Connection db(path);
-            QVERIFY(seed(db, 1024, 0, 16, 524288));
+            QVERIFY(seed(db, 512, 0, 65536, 65536));
         }
+        QVERIFY(QFileInfo(path).size() > 32 * 1024 * 1024);
         auto worker = std::make_unique<ArtworkCache>(path);
         QMetaObject::invokeMethod(worker.get(), [] {}, Qt::BlockingQueuedConnection);
         Connection db(path);
         QTest::qWait(300);
-        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 1024);
+        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 512);
         const ArtworkBudgetInputs inputs{.albumCount = 10, .gridSize = 192, .nowPlayingSize = 1024,
-                                         .userBudgetBytes = 1024LL * 1024 * 1024};
+                                         .userBudgetBytes = 64 * 1024 * 1024};
         worker->setBudgetInputs(inputs);
         QTest::qWait(300);
-        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 1024);
+        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 512);
         ArtworkBudgetInputs lowered = inputs;
-        lowered.userBudgetBytes = 64 * 1024 * 1024;
+        lowered.userBudgetBytes = 4 * 1024 * 1024;
         worker->setBudgetInputs(lowered);
-        QTRY_COMPARE_WITH_TIMEOUT(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 128, 10000);
-        QCOMPARE(db.scalar(QStringLiteral("SELECT sum(blob_bytes) FROM artwork_retention")), 64LL * 1024 * 1024);
-        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs WHERE cache_key = '%1'").arg(entryKey(895))), 0);
-        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs WHERE cache_key = '%1'").arg(entryKey(896))), 1);
+        QTRY_COMPARE_WITH_TIMEOUT(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 64, 10000);
+        QCOMPARE(db.scalar(QStringLiteral("SELECT sum(blob_bytes) FROM artwork_retention")), 4LL * 1024 * 1024);
+        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs WHERE cache_key = '%1'").arg(entryKey(447))), 0);
+        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs WHERE cache_key = '%1'").arg(entryKey(448))), 1);
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(path).size() < 8 * 1024 * 1024, 10000);
         QCOMPARE(request(*worker, source(root, QStringLiteral("red"), qRgb(255, 0, 0))).pixel(0, 0), qRgb(255, 0, 0));
-        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs WHERE cache_key = '%1'").arg(entryKey(896))), 0);
+        QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs WHERE cache_key = '%1'").arg(entryKey(448))), 0);
     }
 };
 

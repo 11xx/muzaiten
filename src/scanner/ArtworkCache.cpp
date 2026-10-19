@@ -537,7 +537,9 @@ void ArtworkCache::applyBudget()
 bool ArtworkCache::trimBatch()
 {
     constexpr qint64 kTrimBatch = 256;
-    if (!m_budgetKnown || (m_rows <= m_limits.rows && m_payloadBytes <= m_limits.payloadBytes) || !canWrite()) {
+    // Deleting never grows the file, so a file over a lowered cap is trimmed too.
+    if (!m_budgetKnown || (m_rows <= m_limits.rows && m_payloadBytes <= m_limits.payloadBytes) || !m_persistent
+        || walOverBrake()) {
         return false;
     }
     QSqlError error;
@@ -715,7 +717,7 @@ void ArtworkCache::initializationFailed(const QSqlError &error)
     // Lookups bypass the closed store until another connection lets it open.
     m_db.close();
     QTimer::singleShot(kInitializeRetryMs, this, [this] {
-        if (m_db.isValid() && !m_db.isOpen()) initialize();
+        if (m_db.isValid() && !m_db.isOpen() && !m_stopping.load()) initialize();
     });
 }
 
