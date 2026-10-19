@@ -121,6 +121,14 @@ schema 5 with every table above; they report an absent, older, newer,
 incompletely shaped or unreadable store as a data error (exit 4) and leave it
 unchanged. See [cli.md](cli.md#feature-orchestration).
 
+Indexes are not part of that check: a schema-5 store without
+`idx_files_content_group`, last written before the index shipped, is current,
+and `status` lists the index under `missing_indexes`. Such a store gains it
+from any `refresh`, from `muzaiten-features indexes` (which adds missing
+indexes under the writer lock and changes nothing else), or from the app,
+which runs `indexes` in the background once per launch when its store lacks
+one. The app's own connection stays read-only throughout.
+
 ## Identity Columns
 
 - `decode_hash`: SHA-256 over the canonical `ffmpeg` decode:

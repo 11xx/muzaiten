@@ -164,6 +164,7 @@ muzaiten-features refresh --no-semantic --power background
 muzaiten-features status --json
 muzaiten-features status --semantic-only --json
 muzaiten-features doctor
+muzaiten-features indexes
 muzaiten-features model download --progress=jsonl
 muzaiten-features model download --components audio   # 285 MB, radio/analysis only
 muzaiten-features query "warm piano with brushed drums" --json
@@ -227,6 +228,18 @@ stays empty (no status JSON) and the semantic provider is not consulted:
 | `feature store unsupported: PATH has schema version N, older than this build's 5` (or `newer`) | Another schema version, a missing version, or this version with a missing table, an incompatible `features` table or a pre-v5 semantic table. The store is left as it is; `refresh` upgrades an older one. |
 | `feature store unreadable: PATH: CAUSE` | SQLite could not open or read it: a damaged or non-database file, a directory, or missing permissions. `CAUSE` is SQLite's error. |
 
+`indexes` adds the indexes this build defines to an existing store that lacks
+them, such as a store last written before an index shipped, and nothing else:
+it changes no rows, metadata or other schema. It prints the names it created
+(`--json`: `{"created":[...]}`), or `indexes up to date` and writes nothing
+when the store already has every index. It takes the writer lock as `refresh`
+does and exits 5 while another writer holds it. Like `status`, it never
+creates, initializes or migrates a store: an absent path stays absent, and any
+store `status` refuses exits 4 with the same stderr line. `refresh` creates the
+same indexes each time it opens a store, and the app runs `indexes` once,
+in the background, when it starts with a store that lacks one; see
+[radio.md](radio.md#audio-analysis-content-aware-tier).
+
 `status --semantic-only` reports only the semantic provider: it resolves and
 opens no feature store, prints only the `semantic` object, and asks the
 provider for its status without a store path (capabilities, model, runtime and
@@ -242,6 +255,8 @@ the total number of existing feature rows and add `featured_fresh` /
 shows the same split and reports when the store's recorded DSP version differs
 from the version expected by the installed binary. Missing or empty store
 version metadata is displayed as `unknown`; row versions remain the authority.
+`status` and `doctor` also list under `missing_indexes` the indexes the store
+lacks (`[]` when it has them all); `indexes` adds them.
 
 Rates and ETAs are phase-local. Exit codes are 0 success/no-op, 2 invalid input,
 3 missing optional provider/model component, 4 operational failure, 5 lock

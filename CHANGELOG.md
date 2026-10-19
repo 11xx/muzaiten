@@ -27,6 +27,16 @@
   ambiguous imports render without creating a widget for every row. Selected
   paths, clearing a match and leaving it as-is retain their import semantics.
 
+### Fixed
+
+- A feature store written before radio's content-group index existed gains the
+  index when the app starts, without an audio analysis run. The app runs
+  `muzaiten-features indexes` in the background, a command that adds a
+  store's missing indexes under the writer lock and changes no rows; until
+  then each radio pick on a large library scanned the store's file table, so
+  a refill of fifteen held the window for about a third of a second.
+  `muzaiten-features status` lists missing indexes under `missing_indexes`.
+
 ### Developer tooling
 
 - `make build` uses ccache when it is installed, with the checkout as its base

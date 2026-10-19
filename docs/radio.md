@@ -309,6 +309,17 @@ resumes remaining files and stale groups. Terminal equivalent:
 muzaiten-features refresh --progress=jsonl
 ```
 
+Radio finds a pick's duplicate copies through an index on the store's file
+table, which every analysis run creates. A store written before that index
+existed gains it when the app starts: a couple of seconds after launch, unless
+an analysis is already running, the app runs `muzaiten-features indexes` in
+the background, which adds the index and changes nothing else. It shows
+nothing when that works. When the helper is missing, another writer holds the
+store or the run fails, the app writes one line to stderr and radio keeps
+working; until the index exists, each pick on a large library costs a scan of
+that table. An analysis started while the index run holds the store begins as
+soon as it finishes.
+
 `Library > Audio analysis > Analysis status…` (or
 `muzaitenctl features-status`) reports coverage. `Duplicate copies…` (or
 `duplicate-groups` / `pin-copy` / `unpin-copy`) inspects detected duplicate
