@@ -331,6 +331,7 @@ set(MUZAITEN_HEADERS
     src/reco/WeightLearner.h
     src/reco/WeightLearnerData.h
     src/scanner/ArtworkCache.h
+    src/scanner/ArtworkSizing.h
     src/scanner/DirectoryWalker.h
     src/scanner/LibraryScanner.h
     src/scanner/PathMetadataGuesser.h

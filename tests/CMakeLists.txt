@@ -59,6 +59,12 @@ target_link_libraries(test_artwork_cache PRIVATE Qt6::Core Qt6::Gui Qt6::Sql Qt6
 target_compile_features(test_artwork_cache PRIVATE cxx_std_26)
 add_test(NAME test_artwork_cache COMMAND test_artwork_cache)
 
+add_executable(test_artwork_sizing test_artwork_sizing.cpp)
+target_include_directories(test_artwork_sizing PRIVATE ../src)
+target_link_libraries(test_artwork_sizing PRIVATE Qt6::Core Qt6::Test)
+target_compile_features(test_artwork_sizing PRIVATE cxx_std_26)
+add_test(NAME test_artwork_sizing COMMAND test_artwork_sizing)
+
 add_executable(test_search_worker test_search_worker.cpp)
 target_include_directories(test_search_worker PRIVATE ../src)
 target_link_libraries(test_search_worker PRIVATE muzaiten_db muzaiten_search Qt6::Core Qt6::Test)
