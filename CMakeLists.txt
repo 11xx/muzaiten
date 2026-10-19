@@ -103,6 +103,7 @@ configure_file(
 set(MUZAITEN_SOURCES
     src/app/main.cpp
     src/app/AppCore.cpp
+    src/app/RadioPreparation.cpp
     src/app/StartupStorage.cpp
     src/app/AppPaths.cpp
     src/app/DemoScreens.cpp
@@ -278,6 +279,7 @@ set(MUZAITEN_SOURCES
 
 set(MUZAITEN_HEADERS
     src/app/AppCore.h
+    src/app/RadioPreparation.h
     src/app/AppPaths.h
     src/app/DemoScreens.h
     src/app/MuzaitenApplication.h
@@ -694,6 +696,7 @@ endif()
 
 set(MUZAITEN_APPLICATION_SOURCES
     src/app/AppCore.cpp
+    src/app/RadioPreparation.cpp
     src/app/StartupStorage.cpp
     src/app/DemoScreens.cpp
     src/app/MuzaitenApplication.cpp

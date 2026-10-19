@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app/RadioPreparation.h"
 #include "core/Track.h"
 #include "playback/PlaybackTypes.h"
 #include "reco/RadioProfile.h"
@@ -14,6 +15,7 @@
 #include <QString>
 #include <QStringList>
 #include <QVector>
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -35,6 +37,7 @@ class PlaylistDatabase;
 class QProcess;
 class RadioSession;
 class QueueSnapshotStore;
+class QRandomGenerator;
 class QSystemTrayIcon;
 class QThread;
 class SettingsStore;
@@ -96,28 +99,53 @@ public:
     void sweepOrphanScrobbleTokens();
     void setScrobbleDestinations(const ScrobbleDestinationSet &destinations);
 
+    // Every radio start prepares its session (library-wide song identity,
+    // candidate pool, affinities, embeddings) on a worker with its own
+    // read-only connections, so the GUI thread never waits on it; radioLoading()
+    // is true meanwhile. A later start or stopRadio() discards a preparation
+    // still running, and one whose library snapshot no longer matches the live
+    // library is prepared again: it never starts playback or records history.
+
     // Start a rule-based radio session seeded from one or more library tracks.
     // An already playing first seed is kept in place without restarting; another
     // seed starts immediately. Recommendation preparation and queue extension
     // follow asynchronously. Returns false when any path is not in the library.
     bool startRadio(const QStringList &seedPaths);
     bool startRadio(const QString &seedPath);
+
+    // How a start whose preparation outlives the call ended. Canceled: a later
+    // start or stopRadio() superseded it before it could replace the queue.
+    enum class RadioStartOutcome { Started, Unavailable, Canceled };
+    // Optional callbacks for such a start, run on the GUI thread.
+    // beforeQueueReplaced runs once the start succeeded, right before the queue
+    // is replaced; finished runs exactly once with the outcome.
+    struct RadioStartHooks {
+        std::function<void()> beforeQueueReplaced;
+        std::function<void(RadioStartOutcome)> finished;
+    };
+    // The starts below return whether the request was accepted; the queue
+    // changes, and hooks.finished reports the outcome, once the preparation
+    // finishes. Nothing changes when the outcome is not Started.
+
     // Start a radio session seeded from an album-artist name. Uses a synthetic
     // seed built from the artist's genre/era aggregate and opens with a
-    // representative track by that artist.
-    bool startArtistRadio(const QString &artistName);
+    // representative track by that artist. Returns false when the artist has
+    // no library tracks.
+    bool startArtistRadio(const QString &artistName, RadioStartHooks hooks = {});
     // Start a session biased by a saved taste seed. TooLarge: the seed fits the
     // exchange bound as saved but not once this library's genre aliases are
     // applied, so its session copy could not be stored; nothing changes.
+    // Unavailable here means the seed itself is missing; an empty candidate
+    // pool is reported through hooks.finished.
     enum class TasteRadioStart { Started, Unavailable, TooLarge };
-    TasteRadioStart startTasteRadio(const QString &name);
+    TasteRadioStart startTasteRadio(const QString &name, RadioStartHooks hooks = {});
     QString activeTasteSeedName() const;
-    // Start a seedless, radio-backed library mix. Returns false without state
-    // change when the mode is unknown or filtering cannot produce playable
-    // candidates.
-    bool startMix(const QString &mode);
-    // End the session: deactivates radio and tears down the provider/session.
-    // Queue contents stay as they are.
+    // Start a seedless, radio-backed library mix. Returns false when the mode
+    // is unknown; a mix whose filtering cannot produce playable candidates
+    // finishes Unavailable.
+    bool startMix(const QString &mode, RadioStartHooks hooks = {});
+    // End the session: deactivates radio, discards a start still preparing,
+    // and tears down the provider/session. Queue contents stay as they are.
     void stopRadio();
     // Replace only unplayed radio picks below queueRow. Manual queue entries and
     // every row at or above the anchor are preserved. Returns true when a refresh
@@ -245,35 +273,20 @@ private:
     // Build the scrobbler-backfill match index from the library DB (folded
     // artist+title and recording MBID -> track path).
     ScrobbleBackfill::LibraryIndex buildLibraryIndex() const;
-    QStringList radioFoldedGenresForTrack(const QString &path, const QHash<QString, QString> &genreAliases,
-                                          const QSet<QString> &ignoredRadioGenres) const;
     QStringList pathsForSongKeyOfTrack(const QString &trackPath) const;
-    QHash<QString, QString> buildResolvedSongKeyMap() const;
-    void attachRadioFeatures(QVector<TrackScorer::Candidate> &candidates) const;
-    void attachRadioFeatures(TrackScorer::Candidate &candidate) const;
-    QStringList radioNeighborCandidatePaths(const QStringList &anchorPaths) const;
-    QHash<qint64, QVector<float>> radioEmbeddingsForSession(
-        const QVector<TrackScorer::Candidate> &pool,
-        const QVector<TrackScorer::Candidate> &anchors = {}) const;
-    TrackScorer::Candidate buildRadioSeedCandidate(const Track &seed, const QStringList &seedGenresFolded,
-                                                   const QHash<QString, QString> &resolvedSongKeys) const;
-    QVector<TrackScorer::Candidate> buildRadioCandidatePool(const QStringList &informativeGenres,
-                                                            const QHash<QString, QString> &genreAliases,
-                                                            const QSet<QString> &ignoredRadioGenres,
-                                                            const QHash<QString, QString> &resolvedSongKeys,
-                                                            const QStringList &neighborAnchorPaths = {}) const;
-    QVector<TrackScorer::Candidate> buildRadioFallbackPool(int limit,
-                                                           const QHash<QString, QString> &genreAliases,
-                                                           const QSet<QString> &ignoredRadioGenres,
-                                                           const QHash<QString, QString> &resolvedSongKeys) const;
-    QHash<QString, double> buildRadioGenreIdf(const QHash<QString, QString> &genreAliases,
-                                              const QSet<QString> &ignoredRadioGenres) const;
+    // Radio's reads over this core's own (GUI-thread) stores.
+    RadioSources radioSources() const;
+    // What a start preparation's worker opens for itself.
+    RadioStorePaths radioStorePaths() const;
+    // The library's content revision, compared against a preparation's snapshot.
+    qint64 liveLibraryRevision() const;
     TrackScorer::Weights radioScoringWeights() const;
     TrackScorer::RadioSessionDecay radioSessionDecay() const;
     void applyActiveRadioProfile();
-    QHash<QString, TrackScorer::Affinity> buildRadioAffinities(const QHash<QString, QString> &resolvedSongKeys) const;
-    Track bestRadioCopyForPick(const Track &track, const QSet<QString> &blockedPaths) const;
     Track resolveRadioPick(const QString &path, const QSet<QString> &blockedPaths) const;
+    // Installs `session` (null ends it) as m_radioSession. Picks proposed or
+    // batches drawn from the session it replaces are stale from then on.
+    void replaceRadioSession(std::unique_ptr<RadioSession> session);
     void installRadioProvider(bool markPicksAsRadio);
     // PlayerCore's radio provider and its commit. Picks are drawn on a copy of
     // the session that replaces it only when PlayerCore commits them, so a
@@ -281,22 +294,54 @@ private:
     QVector<Track> proposeRadioPicks(int count, const QSet<QString> &excludePaths, bool markPicksAsRadio);
     bool commitRadioPicks(const Track &pick);
     void recordRadioPicks(const QVector<Track> &picks);
-    bool startPoolRadio(const QString &kind, const TasteProfile *taste = nullptr, const QString &name = {});
+    bool startPoolRadio(const QString &kind, const TasteProfile *taste = nullptr, const QString &name = {},
+                        RadioStartHooks hooks = {});
     void saveRadioSessionState();
     void clearRadioSessionState();
+    // Resumes the saved session once its rebuild, prepared on a worker,
+    // finishes; a start or Stop in the meantime wins and the rebuild is dropped.
     void maybeRestoreRadioSession();
+    void prepareRestoredRadioSession(const RestoredRadioRequest &request, quint64 requestId);
+    void finishRestoredRadioSession(const RestoredRadioRequest &request, RestoredRadio restored);
     void reconcileRadioPendingState();
     // Maintains the ambient, anchorless radio provider used only by
     // ShuffleMode::Radio. Explicit Start Radio owns m_radioSession while
-    // PlayerCore::radioActive() is true and takes precedence.
+    // PlayerCore::radioActive() is true and takes precedence. The session is
+    // prepared on a worker and replaces the previous one when it finishes,
+    // unless a later sync, a mode change or an explicit session came first.
     void syncRadioShuffleSession();
+    void prepareRadioShuffleSession(const QString &currentPath, quint64 syncId);
+    void finishRadioShuffleSession(ShuffleRadioInputs inputs);
 
     // Generates up to `count` fresh picks from a snapshot of the rolling
     // context on a worker, resolves the chosen paths on the GUI thread, then
     // queues them via PlayerCore::injectTracks. Stale snapshots are discarded.
     void appendRadioBatch(int count);
-    void finishSeededRadioStart(const QStringList &seedPaths, quint64 requestId);
+
+    // Runs prepare(RadioSources) on a worker over RadioWorkerStores, then
+    // finish(RadioPrepared<Result>) on the GUI thread.
+    template <typename Result, typename Prepare, typename Finish>
+    void prepareRadioOnWorker(Prepare prepare, Finish finish);
+    // Seeded starts are fenced by m_radioRequestId alone, as their queue is
+    // already replaced; artist and pool starts also by m_radioStartPreparationId,
+    // since they leave the current radio alone until they succeed.
+    void prepareSeededRadioStart(const QStringList &seedPaths, quint64 requestId);
+    void finishSeededRadioStart(SeededRadioInputs inputs);
+    // Starts an artist or pool start's preparation, superseding one still
+    // running. On a current completion, a usable(result) is handed to
+    // install(result) right after hooks.beforeQueueReplaced; hooks.finished
+    // reports the outcome either way.
+    template <typename Result, typename Prepare, typename Usable, typename Install>
+    void prepareRadioStart(Prepare prepare, Usable usable, Install install, RadioStartHooks hooks);
+    template <typename Result, typename Prepare, typename Usable, typename Install>
+    void prepareRadioStartAttempt(Prepare prepare, Usable usable, Install install, RadioStartHooks hooks,
+                                  quint64 requestId, quint64 preparationId);
+    void finishArtistRadioStart(const QString &artistName, ArtistRadioInputs inputs);
+    void finishPoolRadioStart(const PoolRadioRequest &request, PoolRadioStart start);
+    // Invalidates an artist or pool start still preparing.
+    void cancelRadioStartPreparation();
     void setRadioLoading(bool loading);
+    void setRadioStartPreparing(bool preparing);
     // Hooked off PlayerCore::currentIndexChanged: while radio is active and
     // batching (batchSize > 1), keeps the configured number of rows queued
     // ahead of the current index so the recommendation stream stays padded.
@@ -377,13 +422,23 @@ private:
     // with a 1-row queue, which would otherwise trip maybeTopUpRadioQueue and
     // double-append ahead of the deliberate initial batch.
     bool              m_radioTopUpInProgress = false;
+    // radioLoading() is m_radioBatchLoading (a start or batch is generating
+    // picks for the current session) or m_radioStartPreparing (an artist or
+    // pool start is preparing a session that is not current yet).
     bool              m_radioLoading = false;
+    bool              m_radioBatchLoading = false;
+    bool              m_radioStartPreparing = false;
     quint64           m_radioRequestId = 0;
+    quint64           m_radioStartPreparationId = 0;
+    // Generator for sessions built by radio starts; null means the global one.
+    QRandomGenerator *m_radioRng = nullptr;
     quint64           m_radioSessionRevision = 0;
     quint64           m_radioQueueRevision = 0;
     // "Adventurous" boost state -- see setRadioAdventurous's doc comment.
     bool              m_radioAdventurous = false;
     bool              m_radioShuffleSessionActive = false;
+    // Bumped by every Radio shuffle sync, so only the latest preparation installs.
+    quint64           m_radioShuffleSyncId = 0;
     // Restoring playback modes happens before restoring the saved queue. Keep
     // the initial anchorless pool usable, then rebuild it once the silent queue
     // presentation supplies the current library track.

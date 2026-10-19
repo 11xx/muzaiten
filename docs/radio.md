@@ -31,6 +31,22 @@ and replaces only the queue around it. Starting from another track plays that
 seed immediately. In both cases recommendations load in the background and an
 indeterminate status-bar indicator remains visible until the new tail arrives.
 
+Every session is prepared in the background, so the window stays responsive
+however large the library is: the library-wide song identity pass, the
+candidate pool, listening affinities and sound data are read on a worker with
+its own read-only connections. Artist radio, mixes and taste seeds keep the
+current queue and any running session until their preparation finishes; the
+`Loading radio` indicator shows meanwhile, and the queue changes only when the
+new session is ready. A mix or seed that cannot produce a session says so in
+the status bar and leaves everything as it was. A later start replaces a start
+still preparing, and Stop discards it; neither ever plays or records picks
+from the discarded one. If the library changes while a session prepares (a
+scan writing tracks, a rating edit), that preparation is discarded and
+prepared again from the changed library, so a session never starts from a
+library that has since changed. Resuming a saved session at startup and the
+Radio shuffle session are prepared the same way: a start or Stop made in the
+meantime wins over the resumed session.
+
 ## Anchor for new sessions
 
 `Radio > Anchor for new sessions` sets how far a new session may travel from

@@ -1,0 +1,198 @@
+#pragma once
+
+#include "core/Track.h"
+#include "reco/TasteProfile.h"
+#include "reco/TrackScorer.h"
+
+#include <QHash>
+#include <QJsonObject>
+#include <QSet>
+#include <QString>
+#include <QStringList>
+#include <QVector>
+
+#include <memory>
+#include <optional>
+
+class Database;
+class FeatureStore;
+class ListenHistoryStore;
+class QRandomGenerator;
+class RadioSession;
+
+// The library, analysis and listening-history reads that turn a radio request
+// into a session's inputs. Borrows its stores, so every call runs on the thread
+// that owns them: AppCore's own stores on the GUI thread, or a worker's
+// RadioWorkerStores during a start preparation. A null store reads as empty.
+class RadioSources final {
+public:
+    RadioSources(const Database *library, const FeatureStore *features, const ListenHistoryStore *history);
+
+    const Database *library() const { return m_library; }
+    const FeatureStore *features() const { return m_features; }
+
+    QStringList foldedGenresForTrack(const QString &path, const QHash<QString, QString> &genreAliases,
+                                     const QSet<QString> &ignoredRadioGenres) const;
+    // Library-wide path -> song key map with content groups merged
+    // (SongIdentity::resolvedSongKeys). Reads every track: library scale.
+    QHash<QString, QString> resolvedSongKeys() const;
+    void attachFeatures(QVector<TrackScorer::Candidate> &candidates) const;
+    void attachFeatures(TrackScorer::Candidate &candidate) const;
+    QStringList neighborCandidatePaths(const QStringList &anchorPaths) const;
+    QHash<qint64, QVector<float>> embeddingsForSession(const QVector<TrackScorer::Candidate> &pool,
+                                                       const QVector<TrackScorer::Candidate> &anchors = {}) const;
+    TrackScorer::Candidate seedCandidate(const Track &seed, const QStringList &seedGenresFolded,
+                                         const QHash<QString, QString> &resolvedSongKeys) const;
+    QVector<TrackScorer::Candidate> candidatePool(const QStringList &informativeGenres,
+                                                  const QHash<QString, QString> &genreAliases,
+                                                  const QSet<QString> &ignoredRadioGenres,
+                                                  const QHash<QString, QString> &resolvedSongKeys,
+                                                  const QStringList &neighborAnchorPaths = {}) const;
+    QVector<TrackScorer::Candidate> fallbackPool(int limit, const QHash<QString, QString> &genreAliases,
+                                                 const QSet<QString> &ignoredRadioGenres,
+                                                 const QHash<QString, QString> &resolvedSongKeys) const;
+    QHash<QString, double> genreIdf(const QHash<QString, QString> &genreAliases,
+                                    const QSet<QString> &ignoredRadioGenres) const;
+    QHash<QString, TrackScorer::Affinity> affinities(const QHash<QString, QString> &resolvedSongKeys) const;
+    Track bestCopyForPick(const Track &track, const QSet<QString> &blockedPaths) const;
+    Track resolvePick(const QString &path, const QSet<QString> &blockedPaths) const;
+
+private:
+    const Database *m_library = nullptr;
+    const FeatureStore *m_features = nullptr;
+    const ListenHistoryStore *m_history = nullptr;
+};
+
+// Where a worker opens its own connections, and whether the analysis store is
+// part of radio at all (it is only when AppCore's own copy opened).
+struct RadioStorePaths {
+    QString library;
+    QString features;
+    QString history;
+    bool featuresOpen = false;
+};
+
+// Read-only connections that one start preparation opens and closes on its
+// worker thread. Every library read happens inside one read transaction, so
+// the preparation sees a single library snapshot, and libraryRevision() names
+// it (Database::searchContentState): a different live revision at completion
+// means the library changed after the snapshot was taken.
+class RadioWorkerStores final {
+public:
+    explicit RadioWorkerStores(const RadioStorePaths &paths);
+    ~RadioWorkerStores();
+
+    RadioWorkerStores(const RadioWorkerStores &) = delete;
+    RadioWorkerStores &operator=(const RadioWorkerStores &) = delete;
+
+    bool isOpen() const { return m_error.isEmpty(); }
+    QString error() const { return m_error; }
+    qint64 libraryRevision() const { return m_libraryRevision; }
+    RadioSources sources() const;
+
+private:
+    std::unique_ptr<Database> m_library;
+    std::unique_ptr<FeatureStore> m_features;
+    std::unique_ptr<ListenHistoryStore> m_history;
+    qint64 m_libraryRevision = -1;
+    bool m_inTransaction = false;
+    QString m_error;
+};
+
+// A worker preparation's result with the library revision of the snapshot it
+// read. storesOpen is false when the worker could not open its stores.
+template <typename Result>
+struct RadioPrepared {
+    bool storesOpen = false;
+    QString error;
+    qint64 libraryRevision = -1;
+    Result result;
+};
+
+// Inputs of a seeded (Start Radio) session. `seedsMissing` reports that a
+// requested seed has left the library, which ends the start.
+struct SeededRadioInputs {
+    bool seedsMissing = false;
+    QStringList seedPaths;
+    QVector<TrackScorer::Candidate> anchors;
+    QVector<TrackScorer::Candidate> pool;
+    QHash<QString, double> genreIdf;
+    QHash<QString, TrackScorer::Affinity> affinities;
+    QHash<qint64, QVector<float>> embeddings;
+};
+
+SeededRadioInputs prepareSeededRadio(const RadioSources &sources, const QStringList &requestedSeedPaths);
+
+// A mix or taste-seed (pool) start, fully decided by the GUI thread before the
+// preparation runs; the preparation draws the opening picks too.
+struct PoolRadioRequest {
+    QString mode;
+    std::optional<TasteProfile> taste;
+    QString tasteName;
+    int batchSize = 15;
+    int exploration = 30;
+    TrackScorer::Weights weights;
+    TrackScorer::RadioSessionDecay sessionDecay;
+    qint64 nowSecs = 0;
+    QRandomGenerator *rng = nullptr;
+};
+
+// An empty `session` means the request cannot start: the filtered pool, the
+// taste seed or the opening picks came out empty.
+struct PoolRadioStart {
+    std::shared_ptr<RadioSession> session;
+    QVector<Track> picks;
+};
+
+PoolRadioStart preparePoolRadio(const RadioSources &sources, const PoolRadioRequest &request);
+
+// Inputs of an artist-seeded session. An empty `representative` means the
+// artist has left the library.
+struct ArtistRadioInputs {
+    Track representative;
+    TrackScorer::Candidate seedCandidate;
+    QVector<TrackScorer::Candidate> pool;
+    QHash<QString, double> genreIdf;
+    QHash<QString, TrackScorer::Affinity> affinities;
+    QHash<qint64, QVector<float>> embeddings;
+};
+
+ArtistRadioInputs prepareArtistRadio(const RadioSources &sources, const QString &artistName);
+
+// Inputs of the ambient Radio shuffle session, drawn around `seed`: the
+// current track when it is in the library, otherwise empty.
+struct ShuffleRadioInputs {
+    Track seed;
+    QVector<TrackScorer::Candidate> pool;
+    QHash<QString, double> genreIdf;
+    QHash<QString, TrackScorer::Affinity> affinities;
+    QHash<qint64, QVector<float>> embeddings;
+};
+
+ShuffleRadioInputs prepareShuffleRadio(const RadioSources &sources, const QString &currentPath);
+
+// A saved session (the "radio.session.state" document) to resume, with the
+// GUI-thread values its rebuild depends on.
+struct RestoredRadioRequest {
+    QJsonObject state;
+    QString kind;
+    QString anchorMode;
+    int exploration = 30;
+    qint64 nowSecs = 0;
+    TrackScorer::Weights weights;
+    TrackScorer::RadioSessionDecay sessionDecay;
+    QString currentPath;
+};
+
+// The rebuilt session with its constraint state restored. A null `session`
+// means the saved state is malformed or stale and is to be cleared;
+// `discardReason`, when set, says why.
+struct RestoredRadio {
+    std::shared_ptr<RadioSession> session;
+    QStringList seedPaths;
+    QString seedPath;
+    QString artistName;
+    QString discardReason;
+};
+
+RestoredRadio prepareRestoredRadio(const RadioSources &sources, const RestoredRadioRequest &request);

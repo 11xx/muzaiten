@@ -8,6 +8,7 @@
 #include <QSet>
 #include <QStringList>
 
+#include "app/AppCore.h"
 #include "core/Playlist.h"
 #include "core/Track.h"
 #include "core/ScanRoot.h"
@@ -20,7 +21,6 @@
 #include <functional>
 #include <memory>
 
-class AppCore;
 class QJsonObject;
 struct SavedQueuePlaylistEntry;
 class Database;
@@ -356,12 +356,16 @@ private:
     void startRadioFromSeeds(const QStringList &paths);
     void startRadioFromSeed(const QString &path);
     // Same snapshot policy as Start Radio, but seeds the session from an album
-    // artist name instead of one track path.
+    // artist name instead of one track path. The snapshot is taken when the
+    // prepared session replaces the queue.
     void startArtistRadio(const QString &artistName);
     void applyTrackFlag(const Track &track, const QString &flag, bool on);
-    // Same queue-snapshot policy as Start Radio, but starts a seedless mix over
-    // the user's listening history.
+    // Same queue-snapshot policy as Start Artist Radio, but starts a seedless
+    // mix over the user's listening history.
     void startMix(const QString &mode);
+    // Snapshots the queue when a prepared start replaces it, and shows
+    // unavailableMessage when the start cannot produce a session.
+    AppCore::RadioStartHooks radioStartHooks(const QString &unavailableMessage);
     void patchQueueTracksFromMetadata(const QVector<Track> &tracks);
     void patchQueueRows(const QVector<int> &rows);
     void refreshPlayNextRange();

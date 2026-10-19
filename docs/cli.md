@@ -50,7 +50,12 @@ muzaitenctl genre-report      # folded genre vocabulary stats
 ```
 
 Starting and stopping radio, starting a mix, and `radio-reasons` require a
-running app. The tuning, learning, genre, and alias commands run client-side,
+running app. `start-artist-radio`, `start-mix` and `start-taste-radio` answer
+once the session's background preparation finishes: `radio: started` /
+`mix: started` when it replaced the queue, `radio: unknown-artist`,
+`mix: empty-pool` or `radio: unavailable-taste-seed` when it could not start,
+and `canceled` when a later start or `stop-radio` replaced it first.
+`start-radio` answers at once, since its seed starts playing immediately. The tuning, learning, genre, and alias commands run client-side,
 with no running app needed. `radio-weights` edits the named profiles in
 `radio-profiles.json`: `set` changes the active
 profile, `save` snapshots it under a name, `apply` selects a profile, and
@@ -107,7 +112,9 @@ leaves the store unchanged.
 running/restorable sessions retain their snapshot until stopped. `start-taste-radio`
 selects a saved seed through the running application's local IPC, and
 `stop-radio` deactivates it. It prints `radio: started`,
-`radio: unavailable-taste-seed` for an unknown seed or empty candidate pool, or
+`radio: unavailable-taste-seed` for an unknown seed or empty candidate pool,
+`radio: canceled` when another start or `stop-radio` replaced it while it was
+preparing, or
 `radio: taste-seed-too-large` when the seed exceeds 64 KiB once the library's
 genre aliases are applied. Pick reasons name the seed. Export/import/list/remove
 work offline, without contacting an application or external service.

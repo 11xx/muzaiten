@@ -1,0 +1,388 @@
+#include <sstream>
+#define private public
+#include "app/AppCore.h"
+#undef private
+
+#include "core/MetadataBlob.h"
+#include "core/GenreTags.h"
+#include "db/Database.h"
+#include "db/SettingsStore.h"
+#include "playback/PlaybackBackend.h"
+#include "player/PlayerCore.h"
+#include "reco/RadioSession.h"
+#include "scrobble/ListenHistoryStore.h"
+
+#include <QDir>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QProcessEnvironment>
+#include <QRandomGenerator>
+#include <QTemporaryDir>
+#include <QThreadPool>
+#include <QtTest>
+
+#include <memory>
+#include <optional>
+
+namespace {
+
+class FakePlayback final : public PlaybackBackend {
+public:
+    void setProfile(const PlaybackProfile &) override {}
+    void play(const QUrl &url) override { m_source = url; m_state = State::Playing; }
+    void prepareNext(const QUrl &) override {}
+    void pause() override { m_state = State::Paused; }
+    void resume() override { m_state = State::Playing; }
+    void stop() override { m_source.clear(); m_state = State::Stopped; }
+    void seek(qint64) override {}
+    void setVolume(double) override {}
+    State state() const override { return m_state; }
+    bool hasSource() const override { return !m_source.isEmpty(); }
+    qint64 position() const override { return 0; }
+    qint64 duration() const override { return 180000; }
+private:
+    QUrl m_source;
+    State m_state = State::Stopped;
+};
+
+constexpr int kArtists = 6;
+constexpr int kTracksPerArtist = 8;
+
+QString artistName(int artist)
+{
+    return QStringLiteral("Preparation artist %1").arg(artist);
+}
+
+QStringList componentList(const QList<TrackScorer::Component> &components)
+{
+    QStringList listed;
+    for (const TrackScorer::Component &component : components) {
+        listed.push_back(QStringLiteral("%1=%2").arg(component.name).arg(component.value, 0, 'g', 17));
+    }
+    return listed;
+}
+
+} // namespace
+
+// Radio starts prepare their session on a worker. These tests pin what that
+// must not change: the picks a seeded start makes, and that a preparation
+// overtaken by a later start, a Stop or a library change never reaches the
+// queue or the listening history.
+class RadioStartPreparationTest final : public QObject {
+    Q_OBJECT
+private slots:
+    void initTestCase()
+    {
+        const auto environment = QProcessEnvironment::systemEnvironment();
+        for (const QString &key : environment.keys()) {
+            if (key.startsWith(QLatin1String("MUZAITEN_"))) {
+                qunsetenv(key.toUtf8().constData());
+            }
+        }
+    }
+
+    void init()
+    {
+        m_root = std::make_unique<QTemporaryDir>(QDir::tempPath() + QStringLiteral("/radio-preparation-XXXXXX"));
+        QVERIFY(m_root->isValid());
+        qputenv("MUZAITEN_STATE_ROOT", m_root->path().toUtf8());
+    }
+
+    void cleanup()
+    {
+        // A preparation still running reads this root; let it finish first.
+        QThreadPool::globalInstance()->waitForDone();
+        m_root.reset();
+    }
+
+    // Claim: a seeded start prepared on the worker queues the same first picks,
+    // with the same explanations, as the synchronous preparation of the same
+    // seed and library with the generator in the same state. Rejects a worker
+    // preparation that reads a different library view or drops one of its
+    // inputs (seed genres, aliases, neighbours), which moves picks or scores.
+    void seededStartMatchesSynchronousPreparation()
+    {
+        AppCore core(new FakePlayback, nullptr);
+        QVector<Track> tracks;
+        populateLibrary(core, &tracks);
+        core.database()->setSetting(QStringLiteral("radio.batchSize"), QStringLiteral("6"));
+        const Track seed = core.database()->trackForPath(tracks.at(3).path);
+        QVERIFY(!seed.path.isEmpty());
+
+        // The synchronous preparation, step for step as Start Radio ran it on
+        // the GUI thread.
+        const RadioSources sources = core.radioSources();
+        const QHash<QString, QString> genreAliases = core.database()->genreAliases();
+        const QSet<QString> ignoredRadioGenres = core.database()->ignoredRadioGenres();
+        const QHash<QString, QString> resolvedSongKeys = sources.resolvedSongKeys();
+        const QStringList seedGenres = sources.foldedGenresForTrack(seed.path, genreAliases, ignoredRadioGenres);
+        const TrackScorer::Candidate anchor = sources.seedCandidate(seed, seedGenres, resolvedSongKeys);
+        QVector<TrackScorer::Candidate> pool = sources.candidatePool(
+            GenreTags::informative(seedGenres), genreAliases, ignoredRadioGenres, resolvedSongKeys, {seed.path});
+        QHash<qint64, QVector<float>> embeddings = sources.embeddingsForSession(pool, {anchor});
+        QRandomGenerator synchronousRng(20261019);
+        RadioSession synchronous(std::move(pool), sources.affinities(resolvedSongKeys),
+                                 sources.genreIdf(genreAliases, ignoredRadioGenres), anchor, core.radioExploration(),
+                                 QDateTime::currentSecsSinceEpoch(), &synchronousRng, core.radioScoringWeights(),
+                                 std::move(embeddings), core.radioSessionDecay());
+        synchronous.notePlayed(seed);
+        const QVector<Track> expected = synchronous.nextTracks(5, {seed.path}, [&sources, &seed](const QString &path) {
+            return sources.resolvePick(path, {seed.path});
+        });
+        QCOMPARE(expected.size(), 5);
+
+        {
+            // The worker reads the same library snapshot through its own
+            // read-only connections.
+            const RadioWorkerStores stores(core.radioStorePaths());
+            QVERIFY2(stores.isOpen(), qPrintable(stores.error()));
+            QCOMPARE(stores.libraryRevision(), core.liveLibraryRevision());
+        }
+        QRandomGenerator workerRng(20261019);
+        core.m_radioRng = &workerRng;
+        QVERIFY(core.startRadio(seed.path));
+        QTRY_VERIFY_WITH_TIMEOUT(core.m_radioSession != nullptr && !core.radioLoading()
+                                     && core.player()->queue().size() == 6, 10000);
+        const QVector<Track> queue = core.player()->queue();
+        QCOMPARE(queue.first().path, seed.path);
+        for (int index = 0; index < expected.size(); ++index) {
+            const QString &path = expected.at(index).path;
+            QCOMPARE(queue.at(index + 1).path, path);
+            QCOMPARE(componentList(core.m_radioSession->reasonComponentsFor(path)),
+                     componentList(synchronous.reasonComponentsFor(path)));
+        }
+        core.stopRadio();
+        core.m_radioRng = nullptr;
+    }
+
+    // Claim: when a second start supersedes one still preparing, only the
+    // second replaces the queue and records picks; the first reports Canceled.
+    // Rejects a superseded preparation that still installs its session.
+    void secondStartDiscardsEarlierPreparation()
+    {
+        AppCore core(new FakePlayback, nullptr);
+        populateLibrary(core);
+        core.database()->setSetting(QStringLiteral("radio.batchSize"), QStringLiteral("3"));
+        const Track sentinel = sentinelQueue(core);
+
+        Outcome first;
+        Outcome second;
+        QVERIFY(core.startArtistRadio(artistName(0), first.hooks()));
+        QVERIFY(core.startArtistRadio(artistName(4), second.hooks()));
+        QTRY_VERIFY_WITH_TIMEOUT(first.outcome && second.outcome && !core.radioLoading(), 10000);
+
+        QCOMPARE(*first.outcome, AppCore::RadioStartOutcome::Canceled);
+        QCOMPARE(first.queueReplacements, 0);
+        QCOMPARE(*second.outcome, AppCore::RadioStartOutcome::Started);
+        QCOMPARE(second.queueReplacements, 1);
+        QCOMPARE(core.m_radioSessionArtistName, artistName(4));
+        const QVector<Track> queue = core.player()->queue();
+        QVERIFY(queue.first().path != sentinel.path);
+        QCOMPARE(queue.first().artistName, artistName(4));
+        const auto events = core.listenHistory()->radioPickEvents();
+        QVERIFY(!events.isEmpty());
+        for (const auto &event : events) {
+            QVERIFY2(!core.m_radioSession->reasonComponentsFor(event.track.path).isEmpty(),
+                     qPrintable(event.track.path));
+        }
+        core.stopRadio();
+    }
+
+    // Claim: Stop discards a start still preparing: the queue, playback and
+    // history stay as they were and the start reports Canceled. Rejects a
+    // preparation that installs after Stop.
+    void stopDiscardsPreparation()
+    {
+        AppCore core(new FakePlayback, nullptr);
+        populateLibrary(core);
+        const Track sentinel = sentinelQueue(core);
+
+        Outcome start;
+        QVERIFY(core.startArtistRadio(artistName(1), start.hooks()));
+        QVERIFY(core.radioLoading());
+        core.stopRadio();
+        QVERIFY(!core.radioLoading());
+        QTRY_VERIFY_WITH_TIMEOUT(start.outcome.has_value(), 10000);
+
+        QCOMPARE(*start.outcome, AppCore::RadioStartOutcome::Canceled);
+        QCOMPARE(start.queueReplacements, 0);
+        QVERIFY(!core.player()->radioActive());
+        QVERIFY(core.m_radioSession == nullptr);
+        QCOMPARE(core.player()->queue().size(), 1);
+        QCOMPARE(core.player()->queue().first().path, sentinel.path);
+        QVERIFY(core.listenHistory()->radioPickEvents().isEmpty());
+    }
+
+    // Claim: a library change after an artist start's preparation read its
+    // snapshot discards that preparation and prepares again from the changed
+    // library; with the artist gone the start ends Unavailable and nothing
+    // reaches the queue or history. Rejects installing the stale preparation,
+    // which would queue tracks that have left the library.
+    void libraryChangeDiscardsArtistPreparation()
+    {
+        AppCore core(new FakePlayback, nullptr);
+        QVector<Track> tracks;
+        populateLibrary(core, &tracks);
+        const Track sentinel = sentinelQueue(core);
+
+        Outcome start;
+        QVERIFY(core.startArtistRadio(artistName(2), start.hooks()));
+        // The preparation has read its snapshot and finished; its completion
+        // waits for the event loop.
+        QThreadPool::globalInstance()->waitForDone();
+        QVERIFY(!start.outcome);
+        removeArtist(core, tracks, artistName(2));
+        QTRY_VERIFY_WITH_TIMEOUT(start.outcome.has_value(), 10000);
+
+        QCOMPARE(*start.outcome, AppCore::RadioStartOutcome::Unavailable);
+        QCOMPARE(start.queueReplacements, 0);
+        QVERIFY(!core.radioLoading());
+        QVERIFY(!core.player()->radioActive());
+        QCOMPARE(core.player()->queue().size(), 1);
+        QCOMPARE(core.player()->queue().first().path, sentinel.path);
+        QVERIFY(core.listenHistory()->radioPickEvents().isEmpty());
+    }
+
+    // Claim: a seeded start whose seed leaves the library after the
+    // preparation's snapshot never queues picks from that snapshot: it is
+    // prepared again, finds the seed gone, and ends. Rejects installing the
+    // stale preparation, which would queue and record picks.
+    void libraryChangeDiscardsSeededPreparation()
+    {
+        AppCore core(new FakePlayback, nullptr);
+        QVector<Track> tracks;
+        populateLibrary(core, &tracks);
+        core.database()->setSetting(QStringLiteral("radio.batchSize"), QStringLiteral("4"));
+        const Track seed = tracks.at(9);
+
+        QVERIFY(core.startRadio(seed.path));
+        QThreadPool::globalInstance()->waitForDone();
+        QVERIFY(core.m_radioSession == nullptr);
+        QCOMPARE(core.database()->markTracksMissing({seed.path}), 1);
+        QCOMPARE(core.database()->removeMissingTracks(), 1);
+        QTRY_VERIFY_WITH_TIMEOUT(!core.player()->radioActive(), 10000);
+
+        QVERIFY(core.m_radioSession == nullptr);
+        QVERIFY(!core.radioLoading());
+        QCOMPARE(core.player()->queue().size(), 1);
+        QCOMPARE(core.player()->queue().first().path, seed.path);
+        QVERIFY(core.listenHistory()->radioPickEvents().isEmpty());
+    }
+
+    // Claim: Stop while the saved session is still being rebuilt at startup
+    // wins: radio stays off and the saved state stays cleared. Rejects a late
+    // restore that brings back the session the user just stopped.
+    void stopDuringRestoreKeepsRadioOff()
+    {
+        QVector<Track> tracks;
+        {
+            AppCore core(new FakePlayback, nullptr);
+            populateLibrary(core, &tracks);
+        }
+        const QJsonObject saved{
+            {QStringLiteral("active"), true},
+            {QStringLiteral("kind"), QStringLiteral("seeded")},
+            {QStringLiteral("seedPaths"), QJsonArray{tracks.at(1).path}},
+        };
+        {
+            SettingsStore state(QDir(m_root->path()).filePath(QStringLiteral("state/state.sqlite")));
+            QVERIFY(state.isOpen());
+            QVERIFY(state.setSetting(QStringLiteral("radio.session.state"),
+                                     QString::fromUtf8(QJsonDocument(saved).toJson(QJsonDocument::Compact))));
+        }
+
+        {
+            // Control: left alone, the saved session comes back.
+            AppCore core(new FakePlayback, nullptr);
+            QTRY_VERIFY_WITH_TIMEOUT(core.player()->radioActive(), 10000);
+            QCOMPARE(core.m_radioSessionSeedPaths, QStringList{tracks.at(1).path});
+        }
+
+        AppCore core(new FakePlayback, nullptr);
+        QVERIFY(core.m_radioSession == nullptr);
+        core.stopRadio();
+        QThreadPool::globalInstance()->waitForDone();
+        QTest::qWait(50);
+
+        QVERIFY(!core.player()->radioActive());
+        QVERIFY(core.m_radioSession == nullptr);
+        QVERIFY(core.settings()->setting(QStringLiteral("radio.session.state")).isEmpty());
+    }
+
+private:
+    struct Outcome {
+        std::optional<AppCore::RadioStartOutcome> outcome;
+        int queueReplacements = 0;
+
+        AppCore::RadioStartHooks hooks()
+        {
+            AppCore::RadioStartHooks hooks;
+            hooks.beforeQueueReplaced = [this]() { ++queueReplacements; };
+            hooks.finished = [this](AppCore::RadioStartOutcome finished) { outcome = finished; };
+            return hooks;
+        }
+    };
+
+    void populateLibrary(AppCore &core, QVector<Track> *tracks = nullptr)
+    {
+        const QStringList genres{QStringLiteral("Bebop"), QStringLiteral("Hard Bop"), QStringLiteral("Krautrock")};
+        QVERIFY(QDir(m_root->path()).mkpath(QStringLiteral("music")));
+        for (int artist = 0; artist < kArtists; ++artist) {
+            for (int number = 0; number < kTracksPerArtist; ++number) {
+                Track track;
+                track.parentDir = m_root->filePath(QStringLiteral("music"));
+                track.filename = QStringLiteral("a%1-t%2.flac").arg(artist).arg(number);
+                track.path = track.parentDir + QLatin1Char('/') + track.filename;
+                track.title = QStringLiteral("Track %1 by %2").arg(number).arg(artist);
+                track.artistName = track.albumArtistName = artistName(artist);
+                track.albumTitle = QStringLiteral("Album %1-%2").arg(artist).arg(number % 2);
+                track.trackNumber = number + 1;
+                track.date = QString::number(1960 + artist * 7 + number);
+                track.durationMs = 180000 + number * 1000;
+                track.codec = QStringLiteral("flac");
+                MetadataBlob::FullMetadata metadata;
+                QStringList trackGenres{genres.at(artist % genres.size())};
+                if (number % 3 == 0) {
+                    trackGenres.push_back(genres.at((artist + 1) % genres.size()));
+                }
+                metadata.tags.insert(QStringLiteral("GENRE"), trackGenres);
+                const auto encoded = MetadataBlob::encode(metadata);
+                track.fullMetadataBlob = encoded.data;
+                track.fullMetadataRawSize = encoded.rawSize;
+                QFile file(track.path);
+                QVERIFY(file.open(QIODevice::WriteOnly));
+                QVERIFY2(core.database()->upsertTrack(track), qPrintable(core.database()->lastError()));
+                if (tracks != nullptr) {
+                    tracks->push_back(track);
+                }
+            }
+        }
+        QVERIFY(core.database()->setGenreAlias(QStringLiteral("hard bop"), QStringLiteral("bebop")));
+    }
+
+    Track sentinelQueue(AppCore &core)
+    {
+        Track sentinel;
+        sentinel.path = QStringLiteral("/radio-preparation-sentinel.flac");
+        core.player()->resetQueue({sentinel}, 0);
+        return sentinel;
+    }
+
+    void removeArtist(AppCore &core, const QVector<Track> &tracks, const QString &artist)
+    {
+        QStringList paths;
+        for (const Track &track : tracks) {
+            if (track.artistName == artist) {
+                paths.push_back(track.path);
+            }
+        }
+        QCOMPARE(core.database()->markTracksMissing(paths), static_cast<int>(paths.size()));
+        QCOMPARE(core.database()->removeMissingTracks(), static_cast<int>(paths.size()));
+    }
+
+    std::unique_ptr<QTemporaryDir> m_root;
+};
+
+QTEST_MAIN(RadioStartPreparationTest)
+#include "test_radio_start_preparation.moc"

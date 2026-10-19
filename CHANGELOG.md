@@ -10,6 +10,21 @@
   results arrive in 0.05 s instead of 0.1 s, and the background refresh after
   one edited track finishes in 1.3 s instead of 3.3 s (16-core machine under
   load). The built index is byte-for-byte the same.
+- Radio sessions are prepared on a background worker with their own read-only
+  connections, so Start Radio, artist radio, mixes, taste seeds, Radio shuffle
+  and resuming a saved session no longer freeze the window while the
+  library-wide song identity pass and candidate pool are built (over a second
+  on a 100,000-track library). Artist radio, mixes and taste seeds keep the
+  current queue and session, with the `Loading radio` indicator showing, until
+  the new session is ready; a start that cannot produce one reports it in the
+  status bar and changes nothing. A later start or Stop discards a preparation
+  still running, and a library change during one prepares it again, so a
+  discarded preparation never plays or records picks. Picks and their
+  explanations are the same as before for the same seed and library.
+- `muzaitenctl start-artist-radio`, `start-mix` and `start-taste-radio` reply
+  once the background preparation finishes, with the same words as before, or
+  `canceled` when another start or `stop-radio` replaced the request first.
+
 - Playlist import reads files and parses editor text in the background, reuses
   unchanged parsed entries for matching, and discards outdated results after
   edits, another request or dialog closure. A loaded file is counted in the

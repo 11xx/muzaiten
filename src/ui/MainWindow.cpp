@@ -1147,7 +1147,14 @@ MainWindow::MainWindow(AppCore *core, QWidget *parent)
     connect(m_playerBar, &PlayerBar::tasteProfilesRequested, this, [this]() {
         TasteProfileDialog dialog(this);
         connect(&dialog, &TasteProfileDialog::startRequested, this, [this](const QString &name) {
-            switch (m_core->startTasteRadio(name)) {
+            const QString unavailable = QStringLiteral("Taste radio: seed or candidate pool is unavailable");
+            AppCore::RadioStartHooks hooks;
+            hooks.finished = [window = QPointer<MainWindow>(this), unavailable](AppCore::RadioStartOutcome outcome) {
+                if (window && outcome == AppCore::RadioStartOutcome::Unavailable) {
+                    window->statusBar()->showMessage(unavailable, 4000);
+                }
+            };
+            switch (m_core->startTasteRadio(name, hooks)) {
             case AppCore::TasteRadioStart::Started:
                 break;
             case AppCore::TasteRadioStart::TooLarge:
@@ -1155,7 +1162,7 @@ MainWindow::MainWindow(AppCore *core, QWidget *parent)
                     QStringLiteral("Taste radio: this seed exceeds 64 KiB once your genre aliases are applied"), 6000);
                 break;
             case AppCore::TasteRadioStart::Unavailable:
-                statusBar()->showMessage(QStringLiteral("Taste radio: seed or candidate pool is unavailable"), 4000);
+                statusBar()->showMessage(unavailable, 4000);
                 break;
             }
         });
@@ -6222,12 +6229,30 @@ void MainWindow::startArtistRadio(const QString &artistName)
     if (trimmedArtist.isEmpty()) {
         return;
     }
-    const QJsonObject previous = m_queueSnapshotStore->captureCurrentQueueSnapshot(QStringLiteral("radio"));
-    if (!m_core->startArtistRadio(trimmedArtist)) {
-        statusBar()->showMessage(QStringLiteral("Start Artist Radio: artist not found in library"), 4000);
-    } else {
-        m_queueSnapshotStore->pushQueueSnapshotToBacklog(previous);
+    const QString notFound = QStringLiteral("Start Artist Radio: artist not found in library");
+    if (!m_core->startArtistRadio(trimmedArtist, radioStartHooks(notFound))) {
+        statusBar()->showMessage(notFound, 4000);
     }
+}
+
+AppCore::RadioStartHooks MainWindow::radioStartHooks(const QString &unavailableMessage)
+{
+    // The start replaces the queue only once its preparation succeeds, so the
+    // snapshot is taken then: it holds the queue the start actually replaced.
+    AppCore::RadioStartHooks hooks;
+    const QPointer<MainWindow> window(this);
+    hooks.beforeQueueReplaced = [window]() {
+        if (window) {
+            window->m_queueSnapshotStore->pushQueueSnapshotToBacklog(
+                window->m_queueSnapshotStore->captureCurrentQueueSnapshot(QStringLiteral("radio")));
+        }
+    };
+    hooks.finished = [window, unavailableMessage](AppCore::RadioStartOutcome outcome) {
+        if (window && outcome == AppCore::RadioStartOutcome::Unavailable) {
+            window->statusBar()->showMessage(unavailableMessage, 4000);
+        }
+    };
+    return hooks;
 }
 
 void MainWindow::applyTrackFlag(const Track &track, const QString &flag, bool on)
@@ -6251,11 +6276,9 @@ void MainWindow::applyTrackFlag(const Track &track, const QString &flag, bool on
 
 void MainWindow::startMix(const QString &mode)
 {
-    const QJsonObject previous = m_queueSnapshotStore->captureCurrentQueueSnapshot(QStringLiteral("radio"));
-    if (!m_core->startMix(mode)) {
-        statusBar()->showMessage(QStringLiteral("Not enough listening data for this mix yet"), 4000);
-    } else {
-        m_queueSnapshotStore->pushQueueSnapshotToBacklog(previous);
+    const QString empty = QStringLiteral("Not enough listening data for this mix yet");
+    if (!m_core->startMix(mode, radioStartHooks(empty))) {
+        statusBar()->showMessage(empty, 4000);
     }
 }
 

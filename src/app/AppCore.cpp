@@ -134,89 +134,54 @@ std::optional<Database::TrackFlag> trackFlagFromName(const QString &flag)
     return std::nullopt;
 }
 
-// Leading 4-digit release year from a track's date fields (original date wins);
-// 0 when neither carries a parseable year.
-int trackYear(const Track &track)
-{
-    const QString date = !track.originalDate.isEmpty() ? track.originalDate : track.date;
-    if (date.size() < 4) {
-        return 0;
+// The IPC answer to an artist, mix or taste-seed radio start. Inside an IPC
+// request the answer waits for the start's outcome ("started", the given
+// unavailable word, or "canceled" when a later start or Stop superseded it);
+// a direct call is answered "started" as soon as the start is accepted.
+class DeferredRadioReply {
+public:
+    DeferredRadioReply(IpcServer *ipc, QString key, QString unavailable)
+        : m_reply(ipc != nullptr ? ipc->deferReply() : IpcServer::Reply{})
+        , m_key(std::move(key))
+        , m_unavailable(std::move(unavailable))
+    {
     }
-    bool ok = false;
-    const int year = QStringView(date).left(4).toInt(&ok);
-    return ok ? year : 0;
-}
 
-QStringList canonicalRadioGenres(const QStringList &foldedGenres, const QHash<QString, QString> &aliases,
-                                 const QSet<QString> &ignored)
-{
-    QStringList genres;
-    QSet<QString> seen;
-    genres.reserve(foldedGenres.size());
-    for (const QString &genre : foldedGenres) {
-        const QString canonical = GenreTags::canonical(genre, aliases);
-        if (canonical.isEmpty() || GenreTags::isNonGenre(canonical) || ignored.contains(canonical)
-            || seen.contains(canonical)) {
-            continue;
+    AppCore::RadioStartHooks hooks() const
+    {
+        if (!m_reply) {
+            return {};
         }
-        seen.insert(canonical);
-        genres.push_back(canonical);
+        AppCore::RadioStartHooks hooks;
+        hooks.finished = [reply = m_reply, key = m_key, unavailable = m_unavailable](
+                             AppCore::RadioStartOutcome outcome) {
+            QString word = QStringLiteral("started");
+            if (outcome == AppCore::RadioStartOutcome::Unavailable) {
+                word = unavailable;
+            } else if (outcome == AppCore::RadioStartOutcome::Canceled) {
+                word = QStringLiteral("canceled");
+            }
+            reply(QJsonObject{{key, word}});
+        };
+        return hooks;
     }
-    return genres;
-}
 
-TrackScorer::Candidate candidateFromRow(const RadioCandidateRow &row, const QHash<QString, QString> &genreAliases,
-                                        const QSet<QString> &ignoredRadioGenres,
-                                        const QHash<QString, QString> &resolvedSongKeys)
-{
-    TrackScorer::Candidate candidate;
-    candidate.path = row.path;
-    candidate.songKey = resolvedSongKeys.value(row.path, FoldKey::songKey(row.mbRecordingId, row.artistName, row.title));
-    candidate.artistFolded = FoldKey::fold(row.artistName);
-    candidate.albumKey = FoldKey::albumGroupKey(row.releaseGroupId, row.albumArtistName, row.albumTitle);
-    candidate.genresFolded = canonicalRadioGenres(row.genresFolded, genreAliases, ignoredRadioGenres);
-    candidate.year = row.year;
-    candidate.effectiveRating0To100 = row.effectiveRating0To100;
-    candidate.hasUserRating = row.hasUserRating;
-    return candidate;
-}
+    QJsonObject accepted() const { return QJsonObject{{m_key, QStringLiteral("started")}}; }
 
-QStringList mediaTagsForPath(const Database &db, const QString &path)
-{
-    QStringList media;
-    const MetadataBlob::FullMetadata metadata = db.fullMetadata(path);
-    for (auto it = metadata.tags.cbegin(); it != metadata.tags.cend(); ++it) {
-        if (it.key().compare(QStringLiteral("MEDIA"), Qt::CaseInsensitive) == 0) {
-            media.append(it.value());
+    QJsonObject refused(const QString &word) const
+    {
+        const QJsonObject payload{{m_key, word}};
+        if (m_reply) {
+            m_reply(payload);
         }
+        return payload;
     }
-    return media;
-}
 
-QualityRank::Copy qualityCopyForTrack(const Track &track, const QStringList &mediaTags)
-{
-    return QualityRank::Copy{
-        track.path,
-        track.codec,
-        track.bitDepth,
-        track.sampleRateHz,
-        track.bitrateKbps,
-        mediaTags,
-    };
-}
-
-void applyFeatureScalars(TrackScorer::Candidate &candidate, const FeatureStore::Scalars &scalars)
-{
-    if (!scalars.valid) {
-        return;
-    }
-    if (scalars.tempoBpm > 0.0) {
-        candidate.tempoBpm = scalars.tempoBpm;
-    }
-    if (scalars.energy >= 0.0) {
-        candidate.energy = scalars.energy;
-    }
-}
+private:
+    IpcServer::Reply m_reply;
+    QString m_key;
+    QString m_unavailable;
+};
 
 // Radio settings defaults/limits (plans/music-recommendation-plan.md, "Batch
 // radio queue"). batchSize == 1 must reproduce the pre-batch, pure-JIT
@@ -224,7 +189,6 @@ void applyFeatureScalars(TrackScorer::Candidate &candidate, const FeatureStore::
 constexpr int kDefaultRadioExploration = 30;
 constexpr int kDefaultRadioBatchSize = 15;
 constexpr int kAdventurousExploration = 85;
-constexpr int kRadioNeighborAugmentLimit = 200;
 constexpr int kDefaultRadioRefillThreshold = 5;
 
 // Lets startup I/O settle before the index run reads the whole `files` table.
@@ -242,18 +206,6 @@ QSet<QString> stringSetFromJson(const QJsonValue &value)
         }
     }
     return strings;
-}
-
-TrackScorer::Affinity affinityFromRow(const ListenHistoryStore::TrackAffinityRow &row)
-{
-    TrackScorer::Affinity affinity;
-    affinity.playEvents = row.playEvents;
-    affinity.finished = row.finished;
-    affinity.skipped = row.skipped;
-    affinity.lastPlayedAtSecs = row.lastPlayedAtSecs;
-    affinity.listenCount = row.listenCount;
-    affinity.baselineMax = row.baselineMax;
-    return affinity;
 }
 
 QJsonObject trackJson(const Track &track, int index = -1)
@@ -1287,20 +1239,6 @@ QJsonObject AppCore::ipcStatus() const
     return status;
 }
 
-QStringList AppCore::radioFoldedGenresForTrack(const QString &path,
-                                               const QHash<QString, QString> &genreAliases,
-                                               const QSet<QString> &ignoredRadioGenres) const
-{
-    QStringList genresFolded;
-    if (m_database == nullptr) {
-        return genresFolded;
-    }
-    for (const QString &genre : m_database->genresForTrack(path)) {
-        genresFolded.push_back(GenreTags::folded(genre));
-    }
-    return canonicalRadioGenres(genresFolded, genreAliases, ignoredRadioGenres);
-}
-
 QStringList AppCore::pathsForSongKeyOfTrack(const QString &trackPath) const
 {
     if (m_database == nullptr || trackPath.isEmpty()) {
@@ -1374,287 +1312,24 @@ QStringList AppCore::pathsForSongKeyOfTrack(const QString &trackPath) const
     return paths.isEmpty() ? QStringList{trackPath} : paths;
 }
 
-QHash<QString, QString> AppCore::buildResolvedSongKeyMap() const
+RadioSources AppCore::radioSources() const
 {
-    QHash<QString, QString> resolved;
-    if (m_database == nullptr) {
-        return resolved;
-    }
-
-    const auto rows = m_database->trackMatchRows();
-    QStringList paths;
-    paths.reserve(rows.size());
-    for (const auto &[path, artist, title, recordingMbid] : rows) {
-        Q_UNUSED(artist);
-        Q_UNUSED(title);
-        Q_UNUSED(recordingMbid);
-        paths.push_back(path);
-    }
-
-    const QHash<QString, qint64> contentGroups =
-        (m_features != nullptr && m_features->isOpen())
-            ? m_features->contentGroupsForPaths(paths)
-            : QHash<QString, qint64>{};
-
-    QList<SongIdentity::TrackIdentity> identities;
-    identities.reserve(rows.size());
-    for (const auto &[path, artist, title, recordingMbid] : rows) {
-        identities.push_back({
-            path,
-            artist,
-            title,
-            recordingMbid,
-            contentGroups.value(path, -1),
-        });
-    }
-    return SongIdentity::resolvedSongKeys(identities);
+    return RadioSources(m_database.get(), m_features.get(), m_listenHistory.get());
 }
 
-void AppCore::attachRadioFeatures(QVector<TrackScorer::Candidate> &candidates) const
+RadioStorePaths AppCore::radioStorePaths() const
 {
-    if (m_features == nullptr || !m_features->isOpen() || candidates.isEmpty()) {
-        return;
-    }
-
-    QStringList paths;
-    paths.reserve(candidates.size());
-    for (const TrackScorer::Candidate &candidate : candidates) {
-        if (!candidate.path.isEmpty()) {
-            paths.push_back(candidate.path);
-        }
-    }
-    const QHash<QString, qint64> groups = m_features->contentGroupsForPaths(paths);
-    if (groups.isEmpty()) {
-        return;
-    }
-
-    QList<qint64> groupIds;
-    QSet<qint64> seenGroups;
-    groupIds.reserve(groups.size());
-    for (auto it = groups.cbegin(); it != groups.cend(); ++it) {
-        if (it.value() < 0 || seenGroups.contains(it.value())) {
-            continue;
-        }
-        seenGroups.insert(it.value());
-        groupIds.push_back(it.value());
-    }
-    const QHash<qint64, FeatureStore::Scalars> scalarsByGroup = m_features->scalarsForGroups(groupIds);
-
-    for (TrackScorer::Candidate &candidate : candidates) {
-        const qint64 groupId = groups.value(candidate.path, -1);
-        candidate.contentGroupId = groupId;
-        applyFeatureScalars(candidate, scalarsByGroup.value(groupId));
-    }
-}
-
-void AppCore::attachRadioFeatures(TrackScorer::Candidate &candidate) const
-{
-    QVector<TrackScorer::Candidate> candidates{candidate};
-    attachRadioFeatures(candidates);
-    candidate = candidates.first();
-}
-
-QStringList AppCore::radioNeighborCandidatePaths(const QStringList &anchorPaths) const
-{
-    QStringList paths;
-    if (m_database == nullptr || m_features == nullptr || !m_features->isOpen() || anchorPaths.isEmpty()) {
-        return paths;
-    }
-
-    const QHash<QString, qint64> anchorGroups = m_features->contentGroupsForPaths(anchorPaths);
-    QSet<qint64> seenAnchorGroups;
-    QSet<QString> seenPaths;
-    for (auto it = anchorGroups.cbegin(); it != anchorGroups.cend(); ++it) {
-        const qint64 anchorGroup = it.value();
-        if (anchorGroup < 0 || seenAnchorGroups.contains(anchorGroup)) {
-            continue;
-        }
-        seenAnchorGroups.insert(anchorGroup);
-
-        const QList<QPair<qint64, double>> neighbors =
-            m_features->neighborsOfGroup(anchorGroup, kRadioNeighborAugmentLimit);
-        for (const auto &neighbor : neighbors) {
-            const QStringList groupPaths = m_features->pathsInGroup(neighbor.first);
-            if (groupPaths.isEmpty()) {
-                continue;
-            }
-            Track representative = m_database->trackForPath(groupPaths.first());
-            if (representative.path.isEmpty()) {
-                continue;
-            }
-            m_database->enrichTrackForStatus(representative);
-            const Track best = bestRadioCopyForPick(representative, {});
-            const QString path = best.path.isEmpty() ? representative.path : best.path;
-            if (!path.isEmpty() && !seenPaths.contains(path)) {
-                seenPaths.insert(path);
-                paths.push_back(path);
-            }
-        }
-    }
-    return paths;
-}
-
-QHash<qint64, QVector<float>> AppCore::radioEmbeddingsForSession(
-    const QVector<TrackScorer::Candidate> &pool,
-    const QVector<TrackScorer::Candidate> &anchors) const
-{
-    QHash<qint64, QVector<float>> embeddings;
-    if (m_features == nullptr || !m_features->isOpen()) {
-        return embeddings;
-    }
-
-    QList<qint64> groupIds;
-    QSet<qint64> seenGroups;
-    auto addGroup = [&](qint64 groupId) {
-        if (groupId < 0 || seenGroups.contains(groupId)) {
-            return;
-        }
-        seenGroups.insert(groupId);
-        groupIds.push_back(groupId);
+    return RadioStorePaths{
+        databasePath(),
+        featuresPath(),
+        listenHistoryPath(),
+        m_features != nullptr && m_features->isOpen(),
     };
-    for (const TrackScorer::Candidate &anchor : anchors) {
-        addGroup(anchor.contentGroupId);
-    }
-    for (const TrackScorer::Candidate &candidate : pool) {
-        addGroup(candidate.contentGroupId);
-    }
-    return m_features->embeddingsForGroups(groupIds);
 }
 
-TrackScorer::Candidate AppCore::buildRadioSeedCandidate(const Track &seed,
-                                                        const QStringList &seedGenresFolded,
-                                                        const QHash<QString, QString> &resolvedSongKeys) const
+qint64 AppCore::liveLibraryRevision() const
 {
-    TrackScorer::Candidate seedCandidate;
-    seedCandidate.path = seed.path;
-    seedCandidate.songKey = resolvedSongKeys.value(seed.path,
-                                                   FoldKey::songKey(seed.musicBrainz.recordingId,
-                                                                    seed.artistName, seed.title));
-    seedCandidate.artistFolded = FoldKey::fold(seed.artistName);
-    seedCandidate.albumKey = FoldKey::albumKey(seed.albumArtistName, seed.albumTitle);
-    seedCandidate.genresFolded = seedGenresFolded;
-    seedCandidate.year = trackYear(seed);
-    seedCandidate.effectiveRating0To100 = seed.effectiveRating0To100;
-    seedCandidate.hasUserRating = seed.hasUserRating;
-    attachRadioFeatures(seedCandidate);
-    return seedCandidate;
-}
-
-QVector<TrackScorer::Candidate> AppCore::buildRadioCandidatePool(const QStringList &informativeGenres,
-                                                                 const QHash<QString, QString> &genreAliases,
-                                                                 const QSet<QString> &ignoredRadioGenres,
-                                                                 const QHash<QString, QString> &resolvedSongKeys,
-                                                                 const QStringList &neighborAnchorPaths) const
-{
-    if (m_database == nullptr) {
-        return {};
-    }
-
-    QVector<RadioCandidateRow> rows;
-    if (informativeGenres.isEmpty()) {
-        // No informative genre to match on (no genres at all, only junk
-        // placeholders, or anchorless Radio shuffle): fall back to a random
-        // slice of the whole library.
-        rows = m_database->radioFallbackCandidates(2000);
-    } else {
-        // Genre-matched candidates, plus a random slice of the library blended
-        // in unconditionally: no session may be trapped inside one genre
-        // cohort. The random slice gives novelty and the rolling context an
-        // escape route; IDF-weighted scoring (TrackScorer) keeps it honest by
-        // still favoring genuine genre matches over the noise.
-        rows = m_database->radioCandidates(informativeGenres, 2000);
-        const QVector<RadioCandidateRow> randomSlice = m_database->radioFallbackCandidates(500);
-        QSet<QString> seenPaths;
-        seenPaths.reserve(rows.size());
-        for (const RadioCandidateRow &row : rows) {
-            seenPaths.insert(row.path);
-        }
-        for (const RadioCandidateRow &row : randomSlice) {
-            if (!seenPaths.contains(row.path)) {
-                seenPaths.insert(row.path);
-                rows.push_back(row);
-            }
-        }
-    }
-
-    QSet<QString> seenPaths;
-    seenPaths.reserve(rows.size());
-    for (const RadioCandidateRow &row : rows) {
-        seenPaths.insert(row.path);
-    }
-    const QStringList neighborPaths = radioNeighborCandidatePaths(neighborAnchorPaths);
-    if (!neighborPaths.isEmpty()) {
-        const QVector<RadioCandidateRow> neighborRows = m_database->radioCandidatesForPaths(neighborPaths);
-        for (const RadioCandidateRow &row : neighborRows) {
-            if (!seenPaths.contains(row.path)) {
-                seenPaths.insert(row.path);
-                rows.push_back(row);
-            }
-        }
-    }
-
-    QVector<TrackScorer::Candidate> pool;
-    pool.reserve(rows.size());
-    for (const RadioCandidateRow &row : rows) {
-        pool.push_back(candidateFromRow(row, genreAliases, ignoredRadioGenres, resolvedSongKeys));
-    }
-    // User taste flags are path-scoped storage but AppCore applies them at the
-    // recommender boundary, after every SQL candidate source has been merged.
-    pool = RadioFilters::excludeFlaggedCandidates(
-        pool, m_database->flaggedPaths(Database::TrackFlag::NeverRadio));
-    attachRadioFeatures(pool);
-    return pool;
-}
-
-QVector<TrackScorer::Candidate> AppCore::buildRadioFallbackPool(int limit,
-                                                                const QHash<QString, QString> &genreAliases,
-                                                                const QSet<QString> &ignoredRadioGenres,
-                                                                const QHash<QString, QString> &resolvedSongKeys) const
-{
-    QVector<TrackScorer::Candidate> pool;
-    if (m_database == nullptr) {
-        return pool;
-    }
-
-    const QVector<RadioCandidateRow> rows = m_database->radioFallbackCandidates(limit);
-    pool.reserve(rows.size());
-    for (const RadioCandidateRow &row : rows) {
-        pool.push_back(candidateFromRow(row, genreAliases, ignoredRadioGenres, resolvedSongKeys));
-    }
-    pool = RadioFilters::excludeFlaggedCandidates(
-        pool, m_database->flaggedPaths(Database::TrackFlag::NeverRadio));
-    attachRadioFeatures(pool);
-    return pool;
-}
-
-QHash<QString, double> AppCore::buildRadioGenreIdf(const QHash<QString, QString> &genreAliases,
-                                                   const QSet<QString> &ignoredRadioGenres) const
-{
-    QHash<QString, double> genreIdf;
-    if (m_database == nullptr) {
-        return genreIdf;
-    }
-
-    // Library-wide genre IDF map: broad/junk genres self-discount, rare genres
-    // carry real weight. Built over the FULL genre vocabulary (not just the
-    // seed's genres) because the rolling context drifts to played tracks'
-    // genres as the session goes on, and those need lookups too.
-    int taggedTrackTotal = 0;
-    const QHash<QString, int> genreDf = m_database->genreTrackCounts(&taggedTrackTotal);
-    QHash<QString, int> canonicalDf;
-    for (auto it = genreDf.cbegin(); it != genreDf.cend(); ++it) {
-        const QString canonical = GenreTags::canonical(it.key(), genreAliases);
-        if (canonical.isEmpty() || GenreTags::isNonGenre(canonical) || ignoredRadioGenres.contains(canonical)) {
-            continue;
-        }
-        canonicalDf[canonical] += it.value();
-    }
-    genreIdf.reserve(canonicalDf.size());
-    for (auto it = canonicalDf.cbegin(); it != canonicalDf.cend(); ++it) {
-        const int df = std::max(1, it.value());
-        genreIdf.insert(it.key(), std::log(std::max(2.0, static_cast<double>(taggedTrackTotal) / df)));
-    }
-    return genreIdf;
+    return m_database == nullptr ? -1 : m_database->searchContentState().revision;
 }
 
 TrackScorer::Weights AppCore::radioScoringWeights() const
@@ -1823,79 +1498,9 @@ void AppCore::recordRadioPicks(const QVector<Track> &picks)
     }
 }
 
-QHash<QString, TrackScorer::Affinity> AppCore::buildRadioAffinities(const QHash<QString, QString> &resolvedSongKeys) const
-{
-    QHash<QString, TrackScorer::Affinity> affinities;
-    if (m_database == nullptr || m_listenHistory == nullptr) {
-        return affinities;
-    }
-
-    const QSet<QString> noLearnPaths = m_database->flaggedPaths(Database::TrackFlag::NoLearn);
-    const QHash<QString, ListenHistoryStore::TrackAffinityRow> affinityRows = m_listenHistory->trackAffinities();
-    affinities.reserve(affinityRows.size());
-    for (auto it = affinityRows.cbegin(); it != affinityRows.cend(); ++it) {
-        if (noLearnPaths.contains(it.key())) {
-            continue;
-        }
-        affinities.insert(it.key(), affinityFromRow(it.value()));
-    }
-
-    QHash<QString, QString> pathToSongKey = RadioFilters::excludeFlaggedPathMappings(resolvedSongKeys, noLearnPaths);
-    return RadioFilters::excludeFlaggedAffinities(
-        AffinityPool::poolBySongKey(affinities, pathToSongKey), noLearnPaths);
-}
-
-Track AppCore::bestRadioCopyForPick(const Track &track, const QSet<QString> &blockedPaths) const
-{
-    if (m_database == nullptr || m_features == nullptr || !m_features->isOpen() || track.path.isEmpty()) {
-        return track;
-    }
-
-    const qint64 groupId = m_features->contentGroupForPath(track.path);
-    if (groupId < 0) {
-        return track;
-    }
-    const QStringList groupPaths = m_features->pathsInGroup(groupId);
-    if (groupPaths.size() < 2) {
-        return track;
-    }
-
-    const QString pinnedPath = m_database->contentGroupPin(groupId);
-    QVector<QualityRank::Copy> copies;
-    QHash<QString, Track> tracksByPath;
-    copies.reserve(groupPaths.size());
-    tracksByPath.reserve(groupPaths.size());
-    for (const QString &path : groupPaths) {
-        if (blockedPaths.contains(path)) {
-            continue;
-        }
-        Track copy = m_database->trackForPath(path);
-        if (copy.path.isEmpty()) {
-            continue;
-        }
-        m_database->enrichTrackForStatus(copy);
-        const QStringList mediaTags = mediaTagsForPath(*m_database, path);
-        copies.push_back(qualityCopyForTrack(copy, mediaTags));
-        tracksByPath.insert(path, copy);
-    }
-
-    const QString bestPath = QualityRank::bestPath(copies, pinnedPath);
-    if (bestPath.isEmpty() || bestPath == track.path) {
-        return track;
-    }
-    return tracksByPath.value(bestPath, track);
-}
-
 Track AppCore::resolveRadioPick(const QString &path, const QSet<QString> &blockedPaths) const
 {
-    if (m_database == nullptr || path.isEmpty()) {
-        return {};
-    }
-    Track track = m_database->trackForPath(path);
-    if (track.path.isEmpty()) {
-        return {};
-    }
-    return bestRadioCopyForPick(track, blockedPaths);
+    return radioSources().resolvePick(path, blockedPaths);
 }
 
 void AppCore::saveRadioSessionState()
@@ -1983,209 +1588,62 @@ void AppCore::maybeRestoreRadioSession()
         return;
     }
 
-    const QString kind = root.value(QStringLiteral("kind")).toString();
-    const int exploration = std::clamp(root.value(QStringLiteral("exploration")).toInt(kDefaultRadioExploration),
-                                       0, 100);
-    const qint64 nowSecs = QDateTime::currentSecsSinceEpoch();
-    const QHash<QString, QString> genreAliases = m_database->genreAliases();
-    const QSet<QString> ignoredRadioGenres = m_database->ignoredRadioGenres();
-    const QHash<QString, QString> resolvedSongKeys = buildResolvedSongKeyMap();
-    const TrackScorer::Weights scoringWeights = radioScoringWeights();
-    const TrackScorer::RadioSessionDecay sessionDecay = radioSessionDecay();
-    std::unique_ptr<RadioSession> restored;
-    QStringList seedPaths;
-    QString seedPath;
-    QString anchorMode = root.value(QStringLiteral("anchorMode")).toString();
-    if (anchorMode != QLatin1String("drift")) {
-        anchorMode = QStringLiteral("pinned");
-    }
-    QString artistName;
+    RestoredRadioRequest request;
+    request.state = root;
+    request.kind = root.value(QStringLiteral("kind")).toString();
+    request.anchorMode = root.value(QStringLiteral("anchorMode")).toString() == QLatin1String("drift")
+        ? QStringLiteral("drift")
+        : QStringLiteral("pinned");
+    request.exploration = std::clamp(root.value(QStringLiteral("exploration")).toInt(kDefaultRadioExploration),
+                                     0, 100);
+    request.nowSecs = QDateTime::currentSecsSinceEpoch();
+    request.weights = radioScoringWeights();
+    request.sessionDecay = radioSessionDecay();
+    request.currentPath = m_player->currentTrack().path;
+    prepareRestoredRadioSession(request, m_radioRequestId);
+}
 
-    if (kind == QLatin1String("seeded")) {
-        if (root.contains(QStringLiteral("seedPaths"))) {
-            const QJsonValue value = root.value(QStringLiteral("seedPaths"));
-            if (!value.isArray()) {
-                clearRadioSessionState();
+void AppCore::prepareRestoredRadioSession(const RestoredRadioRequest &request, quint64 requestId)
+{
+    prepareRadioOnWorker<RestoredRadio>(
+        [request](const RadioSources &sources) { return prepareRestoredRadio(sources, request); },
+        [this, request, requestId](RadioPrepared<RestoredRadio> prepared) {
+            // A start or Stop since the restore began owns radio and its saved state.
+            if (requestId != m_radioRequestId || m_player == nullptr || m_player->radioActive()) {
                 return;
             }
-            QSet<QString> seenPaths;
-            for (const QJsonValue &item : value.toArray()) {
-                if (!item.isString() || item.toString().isEmpty() || seenPaths.contains(item.toString())) {
-                    if (!item.isString() || item.toString().isEmpty()) {
-                        clearRadioSessionState();
-                        return;
-                    }
-                    continue;
-                }
-                seenPaths.insert(item.toString());
-                seedPaths.push_back(item.toString());
-            }
-        } else {
-            seedPath = root.value(QStringLiteral("seedPath")).toString();
-            if (!seedPath.isEmpty()) {
-                seedPaths.push_back(seedPath);
-            }
-        }
-        if (seedPaths.isEmpty()) {
-            qInfo("radio-restore: clearing stale seeded session; no anchors are saved");
-            clearRadioSessionState();
-            return;
-        }
-
-        QVector<Track> seedTracks;
-        seedTracks.reserve(seedPaths.size());
-        QStringList resolvedSeedPaths;
-        QSet<QString> seenResolvedPaths;
-        for (const QString &path : seedPaths) {
-            const Track seed = m_database->trackForPath(path);
-            if (seed.path.isEmpty()) {
-                qInfo("radio-restore: clearing stale seeded session; an anchor is no longer in the library");
-                clearRadioSessionState();
+            if (!prepared.storesOpen) {
+                qWarning("radio-restore: preparing on the GUI thread; worker stores unavailable: %s",
+                         qPrintable(prepared.error));
+                prepared.result = prepareRestoredRadio(radioSources(), request);
+            } else if (prepared.libraryRevision != liveLibraryRevision()) {
+                prepareRestoredRadioSession(request, requestId);
                 return;
             }
-            if (seenResolvedPaths.contains(seed.path)) {
-                continue;
-            }
-            seenResolvedPaths.insert(seed.path);
-            seedTracks.push_back(seed);
-            resolvedSeedPaths.push_back(seed.path);
-        }
-        seedPaths = std::move(resolvedSeedPaths);
-        seedPath = seedPaths.first();
+            finishRestoredRadioSession(request, std::move(prepared.result));
+        });
+}
 
-        QStringList informativeGenres;
-        QSet<QString> seenGenres;
-        QVector<TrackScorer::Candidate> anchors;
-        anchors.reserve(seedTracks.size());
-        for (const Track &seed : seedTracks) {
-            const QStringList seedGenresFolded = radioFoldedGenresForTrack(seed.path, genreAliases, ignoredRadioGenres);
-            for (const QString &genre : GenreTags::informative(seedGenresFolded)) {
-                if (!seenGenres.contains(genre)) {
-                    seenGenres.insert(genre);
-                    informativeGenres.push_back(genre);
-                }
-            }
-            anchors.push_back(buildRadioSeedCandidate(seed, seedGenresFolded, resolvedSongKeys));
+void AppCore::finishRestoredRadioSession(const RestoredRadioRequest &request, RestoredRadio restored)
+{
+    if (!restored.session) {
+        if (!restored.discardReason.isEmpty()) {
+            qInfo("radio-restore: clearing %s", qPrintable(restored.discardReason));
         }
-        QVector<TrackScorer::Candidate> pool =
-            buildRadioCandidatePool(informativeGenres, genreAliases, ignoredRadioGenres,
-                                    resolvedSongKeys, seedPaths);
-        QHash<QString, TrackScorer::Affinity> affinities = buildRadioAffinities(resolvedSongKeys);
-        QHash<qint64, QVector<float>> embeddings = radioEmbeddingsForSession(pool, anchors);
-        const RadioSession::ContextMode contextMode = anchorMode == QLatin1String("drift")
-            ? RadioSession::ContextMode::MovingContext
-            : RadioSession::ContextMode::PermanentAnchor;
-        if (anchorMode == QLatin1String("pinned") && anchors.size() == 1) {
-            restored = std::make_unique<RadioSession>(
-                std::move(pool), std::move(affinities), buildRadioGenreIdf(genreAliases, ignoredRadioGenres),
-                anchors.first(), exploration, nowSecs, nullptr, scoringWeights,
-                std::move(embeddings), sessionDecay);
-        } else {
-            restored = std::make_unique<RadioSession>(
-                std::move(pool), std::move(affinities), buildRadioGenreIdf(genreAliases, ignoredRadioGenres),
-                std::move(anchors), contextMode, exploration, nowSecs, nullptr, scoringWeights,
-                std::move(embeddings), sessionDecay);
-        }
-    } else if (kind == QLatin1String("artist")) {
-        artistName = root.value(QStringLiteral("artistName")).toString().trimmed();
-        const QVector<Track> artistTracks = m_database->tracksForArtist(artistName);
-        if (artistName.isEmpty() || artistTracks.isEmpty()) {
-            qInfo("radio-restore: clearing stale artist session; artist is no longer in the library");
-            clearRadioSessionState();
-            return;
-        }
-        const QStringList seedGenresFolded = ArtistRadio::aggregateSeedGenres(
-            m_database->genreCountsForArtist(artistName), genreAliases, ignoredRadioGenres);
-        QHash<QString, TrackScorer::Affinity> affinities = buildRadioAffinities(resolvedSongKeys);
-        const Track representative = ArtistRadio::representativeTrack(artistTracks, affinities);
-        QVector<TrackScorer::Candidate> pool =
-            buildRadioCandidatePool(GenreTags::informative(seedGenresFolded), genreAliases, ignoredRadioGenres,
-                                    resolvedSongKeys,
-                                    representative.path.isEmpty() ? QStringList{} : QStringList{representative.path});
-        TrackScorer::Candidate seedCandidate = ArtistRadio::syntheticSeedCandidate(
-            artistName, seedGenresFolded, ArtistRadio::medianTrackYear(artistTracks));
-        if (m_features != nullptr && m_features->isOpen() && !representative.path.isEmpty()) {
-            seedCandidate.contentGroupId = m_features->contentGroupForPath(representative.path);
-        }
-        const QVector<TrackScorer::Candidate> anchors{seedCandidate};
-        QHash<qint64, QVector<float>> embeddings = radioEmbeddingsForSession(pool, anchors);
-        if (anchorMode == QLatin1String("pinned")) {
-            restored = std::make_unique<RadioSession>(
-                std::move(pool), std::move(affinities), buildRadioGenreIdf(genreAliases, ignoredRadioGenres),
-                seedCandidate, exploration, nowSecs, nullptr, scoringWeights,
-                std::move(embeddings), sessionDecay);
-        } else {
-            restored = std::make_unique<RadioSession>(
-                std::move(pool), std::move(affinities), buildRadioGenreIdf(genreAliases, ignoredRadioGenres),
-                QVector<TrackScorer::Candidate>{seedCandidate}, RadioSession::ContextMode::MovingContext,
-                exploration, nowSecs, nullptr, scoringWeights, std::move(embeddings), sessionDecay);
-        }
-    } else if (kind == QLatin1String("anchorless")) {
-        const Track current = m_player->currentTrack();
-        QVector<TrackScorer::Candidate> pool =
-            buildRadioCandidatePool({}, genreAliases, ignoredRadioGenres, resolvedSongKeys,
-                                    current.path.isEmpty() ? QStringList{} : QStringList{current.path});
-        if (pool.isEmpty()) {
-            qInfo("radio-restore: clearing stale anchorless session; candidate pool is empty");
-            clearRadioSessionState();
-            return;
-        }
-        QHash<qint64, QVector<float>> embeddings = radioEmbeddingsForSession(pool);
-        restored = std::make_unique<RadioSession>(std::move(pool), buildRadioAffinities(resolvedSongKeys),
-                                                  buildRadioGenreIdf(genreAliases, ignoredRadioGenres), exploration, nowSecs,
-                                                  nullptr, scoringWeights, std::move(embeddings), sessionDecay);
-    } else if (kind == QLatin1String("taste")) {
-        TasteProfile taste;
-        QString error;
-        const QJsonObject saved = root.value(QStringLiteral("tasteSeed")).toObject();
-        const QString name = saved.value(QStringLiteral("name")).toString();
-        if (!TasteProfiles::validName(name)
-            || !TasteProfiles::parse(QJsonDocument(saved.value(QStringLiteral("profile")).toObject()).toJson(),
-                                     &taste, &error)) {
-            clearRadioSessionState();
-            return;
-        }
-        QVector<TrackScorer::Candidate> pool =
-            buildRadioFallbackPool(5000, genreAliases, ignoredRadioGenres, resolvedSongKeys);
-        if (pool.isEmpty()) {
-            clearRadioSessionState();
-            return;
-        }
-        QHash<qint64, QVector<float>> embeddings = radioEmbeddingsForSession(pool);
-        restored = std::make_unique<RadioSession>(std::move(pool), buildRadioAffinities(resolvedSongKeys),
-            buildRadioGenreIdf(genreAliases, ignoredRadioGenres), exploration, nowSecs, nullptr,
-            scoringWeights, std::move(embeddings), sessionDecay);
-        restored->setTasteProfile(name, std::move(taste));
-    } else if (const std::optional<RadioMix::Mode> mixMode = RadioMix::modeFromString(kind)) {
-        QVector<TrackScorer::Candidate> pool =
-            buildRadioFallbackPool(5000, genreAliases, ignoredRadioGenres, resolvedSongKeys);
-        QHash<QString, TrackScorer::Affinity> affinities = buildRadioAffinities(resolvedSongKeys);
-        pool = RadioMix::filterCandidates(*mixMode, pool, affinities, nowSecs);
-        if (pool.isEmpty()) {
-            qInfo("radio-restore: clearing stale mix session; filtered pool is empty");
-            clearRadioSessionState();
-            return;
-        }
-        QHash<qint64, QVector<float>> embeddings = radioEmbeddingsForSession(pool);
-        restored = std::make_unique<RadioSession>(std::move(pool), std::move(affinities),
-                                                  buildRadioGenreIdf(genreAliases, ignoredRadioGenres), exploration, nowSecs,
-                                                  nullptr, scoringWeights, std::move(embeddings), sessionDecay);
-    } else {
-        qInfo("radio-restore: clearing malformed session state with unknown kind");
         clearRadioSessionState();
         return;
     }
 
-    restored->restoreConstraintState(root);
-    m_radioSession = std::move(restored);
-    m_radioSessionWeights = scoringWeights;
-    m_radioSessionDecay = sessionDecay;
-    m_radioSessionKind = kind;
-    m_radioSessionSeedPaths = seedPaths;
-    m_radioSessionSeedPath = seedPath;
-    m_radioSessionAnchorMode = anchorMode;
-    m_radioSessionArtistName = artistName;
-    m_radioSessionExploration = exploration;
+    const QJsonObject &root = request.state;
+    replaceRadioSession(std::make_unique<RadioSession>(std::move(*restored.session)));
+    m_radioSessionWeights = request.weights;
+    m_radioSessionDecay = request.sessionDecay;
+    m_radioSessionKind = request.kind;
+    m_radioSessionSeedPaths = restored.seedPaths;
+    m_radioSessionSeedPath = restored.seedPath;
+    m_radioSessionAnchorMode = request.anchorMode;
+    m_radioSessionArtistName = restored.artistName;
+    m_radioSessionExploration = request.exploration;
     m_radioAdventurous = false;
     m_radioShuffleSessionActive = false;
     m_radioPickPaths.clear();
@@ -2194,7 +1652,7 @@ void AppCore::maybeRestoreRadioSession()
         : root.contains(QStringLiteral("pendingPaths"))
             ? stringSetFromJson(root.value(QStringLiteral("pendingPaths")))
             : stringSetFromJson(root.value(QStringLiteral("usedPaths")));
-    const QSet<QString> anchorPaths(seedPaths.cbegin(), seedPaths.cend());
+    const QSet<QString> anchorPaths(restored.seedPaths.cbegin(), restored.seedPaths.cend());
     for (const Track &track : m_player->queue()) {
         if (!anchorPaths.contains(track.path) && persistedRadioPickPaths.contains(track.path)) {
             m_radioPickPaths.insert(track.path);
@@ -2204,6 +1662,13 @@ void AppCore::maybeRestoreRadioSession()
     installRadioProvider(/*markPicksAsRadio=*/true);
     m_player->setRadioActive(true);
     reconcileRadioPendingState();
+}
+
+void AppCore::replaceRadioSession(std::unique_ptr<RadioSession> session)
+{
+    m_radioSession = std::move(session);
+    m_radioProposal.reset();
+    ++m_radioSessionRevision;
 }
 
 void AppCore::installRadioProvider(bool markPicksAsRadio)
@@ -2284,10 +1749,11 @@ void AppCore::syncRadioShuffleSession()
         return;
     }
     if (m_player->shuffleMode() != ShuffleMode::Radio || m_player->radioActive()) {
+        ++m_radioShuffleSyncId;
         m_radioShuffleAwaitingInitialTrack = false;
         if (m_radioShuffleSessionActive) {
             m_radioShuffleSessionActive = false;
-            m_radioSession.reset();
+            replaceRadioSession({});
             m_radioSessionKind.clear();
             m_radioSessionSeedPaths.clear();
             m_radioSessionSeedPath.clear();
@@ -2298,32 +1764,38 @@ void AppCore::syncRadioShuffleSession()
         return;
     }
 
-    const QHash<QString, QString> genreAliases = m_database->genreAliases();
-    const QSet<QString> ignoredRadioGenres = m_database->ignoredRadioGenres();
-    const QHash<QString, QString> resolvedSongKeys = buildResolvedSongKeyMap();
-    const Track current = m_player->currentTrack();
-    const Track seed = current.path.isEmpty() ? Track{} : m_database->trackForPath(current.path);
-    m_radioShuffleAwaitingInitialTrack = seed.path.isEmpty();
-    const QStringList seedGenresFolded = seed.path.isEmpty()
-        ? QStringList{}
-        : radioFoldedGenresForTrack(seed.path, genreAliases, ignoredRadioGenres);
-    QVector<TrackScorer::Candidate> pool =
-        buildRadioCandidatePool(GenreTags::informative(seedGenresFolded), genreAliases, ignoredRadioGenres,
-                                resolvedSongKeys, seed.path.isEmpty() ? QStringList{} : QStringList{seed.path});
-    if (!seed.path.isEmpty()) {
-        TrackScorer::Candidate currentCandidate = buildRadioSeedCandidate(seed, seedGenresFolded, resolvedSongKeys);
-        const auto existing = std::find_if(pool.begin(), pool.end(), [&seed](const TrackScorer::Candidate &candidate) {
-            return candidate.path == seed.path;
+    const QString currentPath = m_player->currentTrack().path;
+    m_radioShuffleAwaitingInitialTrack =
+        currentPath.isEmpty() || m_database->trackForPath(currentPath).path.isEmpty();
+    prepareRadioShuffleSession(currentPath, ++m_radioShuffleSyncId);
+}
+
+void AppCore::prepareRadioShuffleSession(const QString &currentPath, quint64 syncId)
+{
+    prepareRadioOnWorker<ShuffleRadioInputs>(
+        [currentPath](const RadioSources &sources) { return prepareShuffleRadio(sources, currentPath); },
+        [this, currentPath, syncId](RadioPrepared<ShuffleRadioInputs> prepared) {
+            if (syncId != m_radioShuffleSyncId || m_player == nullptr
+                || m_player->shuffleMode() != ShuffleMode::Radio || m_player->radioActive()) {
+                return;
+            }
+            if (!prepared.storesOpen) {
+                qWarning("radio shuffle: preparing on the GUI thread; worker stores unavailable: %s",
+                         qPrintable(prepared.error));
+                prepared.result = prepareShuffleRadio(radioSources(), currentPath);
+            } else if (prepared.libraryRevision != liveLibraryRevision()) {
+                prepareRadioShuffleSession(currentPath, syncId);
+                return;
+            }
+            finishRadioShuffleSession(std::move(prepared.result));
         });
-        if (existing == pool.end()) {
-            pool.push_back(std::move(currentCandidate));
-        } else {
-            *existing = std::move(currentCandidate);
-        }
-    }
-    if (pool.isEmpty()) {
+}
+
+void AppCore::finishRadioShuffleSession(ShuffleRadioInputs inputs)
+{
+    if (inputs.pool.isEmpty()) {
         m_radioShuffleSessionActive = false;
-        m_radioSession.reset();
+        replaceRadioSession({});
         m_radioSessionKind.clear();
         m_radioSessionSeedPaths.clear();
         m_radioSessionSeedPath.clear();
@@ -2335,11 +1807,10 @@ void AppCore::syncRadioShuffleSession()
 
     m_radioSessionWeights = radioScoringWeights();
     m_radioSessionDecay = radioSessionDecay();
-    QHash<qint64, QVector<float>> embeddings = radioEmbeddingsForSession(pool);
-    m_radioSession = std::make_unique<RadioSession>(
-        std::move(pool), buildRadioAffinities(resolvedSongKeys),
-        buildRadioGenreIdf(genreAliases, ignoredRadioGenres), radioExploration(),
-        QDateTime::currentSecsSinceEpoch(), nullptr, m_radioSessionWeights, std::move(embeddings), m_radioSessionDecay);
+    replaceRadioSession(std::make_unique<RadioSession>(
+        std::move(inputs.pool), std::move(inputs.affinities), std::move(inputs.genreIdf), radioExploration(),
+        QDateTime::currentSecsSinceEpoch(), nullptr, m_radioSessionWeights, std::move(inputs.embeddings),
+        m_radioSessionDecay));
     m_radioSessionKind = QStringLiteral("anchorless");
     m_radioSessionSeedPaths.clear();
     m_radioSessionSeedPath.clear();
@@ -2348,8 +1819,8 @@ void AppCore::syncRadioShuffleSession()
     m_radioSessionExploration = radioExploration();
     m_radioShuffleSessionActive = true;
     installRadioProvider(/*markPicksAsRadio=*/false);
-    if (!seed.path.isEmpty()) {
-        m_radioSession->notePlayed(current);
+    if (!inputs.seed.path.isEmpty()) {
+        m_radioSession->notePlayed(inputs.seed);
     }
 }
 
@@ -2390,7 +1861,8 @@ bool AppCore::startRadio(const QStringList &requestedSeedPaths)
 
     const quint64 requestId = ++m_radioRequestId;
     ++m_radioQueueRevision;
-    m_radioSession.reset();
+    cancelRadioStartPreparation();
+    replaceRadioSession({});
     m_radioPickPaths.clear();
     m_radioShuffleSessionActive = false;
     m_radioSessionKind = QStringLiteral("seeded");
@@ -2424,66 +1896,109 @@ bool AppCore::startRadio(const QStringList &requestedSeedPaths)
     }
 
     setRadioLoading(true);
-    // Yield back to the event loop after playback/queue migration. Candidate
-    // preparation can touch several SQLite-backed stores, while the expensive
-    // repeated scoring for the batch itself runs on a worker below.
-    QTimer::singleShot(0, this, [this, seedPaths, requestId]() {
-        finishSeededRadioStart(seedPaths, requestId);
-    });
+    prepareSeededRadioStart(seedPaths, requestId);
     return true;
 }
 
-void AppCore::finishSeededRadioStart(const QStringList &requestedSeedPaths, quint64 requestId)
+template <typename Result, typename Prepare, typename Finish>
+void AppCore::prepareRadioOnWorker(Prepare prepare, Finish finish)
 {
-    if (requestId != m_radioRequestId || m_database == nullptr || m_player == nullptr
-        || !m_player->radioActive()) {
-        return;
-    }
-
-    QStringList seedPaths;
-    QVector<Track> seedTracks;
-    QSet<QString> seenPaths;
-    for (const QString &path : requestedSeedPaths) {
-        const Track seed = m_database->trackForPath(path);
-        if (seed.path.isEmpty()) {
-            stopRadio();
+    auto prepared = std::make_shared<RadioPrepared<Result>>();
+    auto *watcher = new QFutureWatcher<void>(this);
+    connect(watcher, &QFutureWatcher<void>::finished, this, [watcher, prepared, finish]() {
+        watcher->deleteLater();
+        finish(std::move(*prepared));
+    });
+    // The worker owns every connection it reads through and every
+    // library-scale intermediate (the song-key map above all), so they are
+    // opened, used and freed off the GUI thread.
+    watcher->setFuture(QtConcurrent::run([paths = radioStorePaths(), prepared, prepare]() {
+        const RadioWorkerStores stores(paths);
+        if (!stores.isOpen()) {
+            prepared->error = stores.error();
             return;
         }
-        if (seenPaths.contains(seed.path)) {
-            continue;
-        }
-        seenPaths.insert(seed.path);
-        seedPaths.push_back(seed.path);
-        seedTracks.push_back(seed);
-    }
-    if (seedTracks.isEmpty()) {
+        prepared->libraryRevision = stores.libraryRevision();
+        prepared->result = prepare(stores.sources());
+        prepared->storesOpen = true;
+    }));
+}
+
+template <typename Result, typename Prepare, typename Usable, typename Install>
+void AppCore::prepareRadioStart(Prepare prepare, Usable usable, Install install, RadioStartHooks hooks)
+{
+    cancelRadioStartPreparation();
+    setRadioStartPreparing(true);
+    prepareRadioStartAttempt<Result>(std::move(prepare), std::move(usable), std::move(install), std::move(hooks),
+                                     m_radioRequestId, m_radioStartPreparationId);
+}
+
+template <typename Result, typename Prepare, typename Usable, typename Install>
+void AppCore::prepareRadioStartAttempt(Prepare prepare, Usable usable, Install install, RadioStartHooks hooks,
+                                       quint64 requestId, quint64 preparationId)
+{
+    prepareRadioOnWorker<Result>(
+        prepare,
+        [this, prepare, usable, install, hooks, requestId, preparationId](RadioPrepared<Result> prepared) {
+            const auto report = [&hooks](RadioStartOutcome outcome) {
+                if (hooks.finished) {
+                    hooks.finished(outcome);
+                }
+            };
+            if (requestId != m_radioRequestId || preparationId != m_radioStartPreparationId) {
+                report(RadioStartOutcome::Canceled);
+                return;
+            }
+            if (!prepared.storesOpen) {
+                qWarning("radio: preparing on the GUI thread; worker stores unavailable: %s",
+                         qPrintable(prepared.error));
+                prepared.result = prepare(radioSources());
+            } else if (prepared.libraryRevision != liveLibraryRevision()) {
+                prepareRadioStartAttempt<Result>(prepare, usable, install, hooks, requestId, preparationId);
+                return;
+            }
+            setRadioStartPreparing(false);
+            if (!usable(prepared.result)) {
+                report(RadioStartOutcome::Unavailable);
+                return;
+            }
+            if (hooks.beforeQueueReplaced) {
+                hooks.beforeQueueReplaced();
+            }
+            install(std::move(prepared.result));
+            report(RadioStartOutcome::Started);
+        });
+}
+
+void AppCore::prepareSeededRadioStart(const QStringList &seedPaths, quint64 requestId)
+{
+    prepareRadioOnWorker<SeededRadioInputs>(
+        [seedPaths](const RadioSources &sources) { return prepareSeededRadio(sources, seedPaths); },
+        [this, seedPaths, requestId](RadioPrepared<SeededRadioInputs> prepared) {
+            if (requestId != m_radioRequestId || m_database == nullptr || m_player == nullptr
+                || !m_player->radioActive()) {
+                return;
+            }
+            if (!prepared.storesOpen) {
+                qWarning("radio: preparing on the GUI thread; worker stores unavailable: %s",
+                         qPrintable(prepared.error));
+                finishSeededRadioStart(prepareSeededRadio(radioSources(), seedPaths));
+                return;
+            }
+            if (prepared.libraryRevision != liveLibraryRevision()) {
+                prepareSeededRadioStart(seedPaths, requestId);
+                return;
+            }
+            finishSeededRadioStart(std::move(prepared.result));
+        });
+}
+
+void AppCore::finishSeededRadioStart(SeededRadioInputs inputs)
+{
+    if (inputs.seedsMissing) {
         stopRadio();
         return;
     }
-
-    const QHash<QString, QString> genreAliases = m_database->genreAliases();
-    const QSet<QString> ignoredRadioGenres = m_database->ignoredRadioGenres();
-    const QHash<QString, QString> resolvedSongKeys = buildResolvedSongKeyMap();
-    QStringList informativeGenres;
-    QSet<QString> seenGenres;
-    QVector<TrackScorer::Candidate> anchors;
-    anchors.reserve(seedTracks.size());
-    for (const Track &seed : seedTracks) {
-        const QStringList seedGenresFolded = radioFoldedGenresForTrack(seed.path, genreAliases, ignoredRadioGenres);
-        for (const QString &genre : GenreTags::informative(seedGenresFolded)) {
-            if (!seenGenres.contains(genre)) {
-                seenGenres.insert(genre);
-                informativeGenres.push_back(genre);
-            }
-        }
-        anchors.push_back(buildRadioSeedCandidate(seed, seedGenresFolded, resolvedSongKeys));
-    }
-
-    QVector<TrackScorer::Candidate> pool =
-        buildRadioCandidatePool(informativeGenres, genreAliases, ignoredRadioGenres, resolvedSongKeys, seedPaths);
-    QHash<QString, double> genreIdf = buildRadioGenreIdf(genreAliases, ignoredRadioGenres);
-    QHash<QString, TrackScorer::Affinity> affinities = buildRadioAffinities(resolvedSongKeys);
-    QHash<qint64, QVector<float>> embeddings = radioEmbeddingsForSession(pool, anchors);
 
     // Dedicated exploration knob so radio never touches the shuffle settings.
     // An armed "adventurous" boost wins over the persisted value for this
@@ -2494,27 +2009,27 @@ void AppCore::finishSeededRadioStart(const QStringList &requestedSeedPaths, quin
     const int exploration = m_radioAdventurous ? kAdventurousExploration : persistedExploration;
     m_radioAdventurous = false;
 
-    m_radioSessionSeedPaths = seedPaths;
-    m_radioSessionSeedPath = seedPaths.first();
+    m_radioSessionSeedPaths = inputs.seedPaths;
+    m_radioSessionSeedPath = inputs.seedPaths.first();
     m_radioSessionExploration = exploration;
     m_radioSessionWeights = radioScoringWeights();
     m_radioSessionDecay = radioSessionDecay();
     const QString anchorMode = m_radioSessionAnchorMode == QLatin1String("drift")
         ? QStringLiteral("drift")
         : QStringLiteral("pinned");
-    if (anchorMode == QLatin1String("pinned") && anchors.size() == 1) {
-        m_radioSession = std::make_unique<RadioSession>(
-            std::move(pool), std::move(affinities), std::move(genreIdf), anchors.first(), exploration,
-            QDateTime::currentSecsSinceEpoch(), nullptr, m_radioSessionWeights,
-            std::move(embeddings), m_radioSessionDecay);
+    if (anchorMode == QLatin1String("pinned") && inputs.anchors.size() == 1) {
+        replaceRadioSession(std::make_unique<RadioSession>(
+            std::move(inputs.pool), std::move(inputs.affinities), std::move(inputs.genreIdf),
+            inputs.anchors.first(), exploration, QDateTime::currentSecsSinceEpoch(), m_radioRng,
+            m_radioSessionWeights, std::move(inputs.embeddings), m_radioSessionDecay));
     } else {
         const RadioSession::ContextMode contextMode = anchorMode == QLatin1String("drift")
             ? RadioSession::ContextMode::MovingContext
             : RadioSession::ContextMode::PermanentAnchor;
-        m_radioSession = std::make_unique<RadioSession>(
-            std::move(pool), std::move(affinities), std::move(genreIdf), std::move(anchors), contextMode,
-            exploration, QDateTime::currentSecsSinceEpoch(), nullptr, m_radioSessionWeights,
-            std::move(embeddings), m_radioSessionDecay);
+        replaceRadioSession(std::make_unique<RadioSession>(
+            std::move(inputs.pool), std::move(inputs.affinities), std::move(inputs.genreIdf),
+            std::move(inputs.anchors), contextMode, exploration, QDateTime::currentSecsSinceEpoch(), m_radioRng,
+            m_radioSessionWeights, std::move(inputs.embeddings), m_radioSessionDecay));
     }
     // Install the scored provider; it resolves each pick to a full Track by
     // path. Stays installed regardless of batch size: it is the safety net for
@@ -2537,43 +2052,28 @@ void AppCore::finishSeededRadioStart(const QStringList &requestedSeedPaths, quin
     saveRadioSessionState();
 }
 
-bool AppCore::startArtistRadio(const QString &artistName)
+bool AppCore::startArtistRadio(const QString &artistName, RadioStartHooks hooks)
 {
     if (m_database == nullptr || m_player == nullptr) {
         return false;
     }
     const QString trimmedArtist = artistName.trimmed();
-    const QVector<Track> artistTracks = m_database->tracksForArtist(trimmedArtist);
-    if (trimmedArtist.isEmpty() || artistTracks.isEmpty()) {
+    if (trimmedArtist.isEmpty() || m_database->tracksForArtist(trimmedArtist).isEmpty()) {
         return false;
     }
-    const QHash<QString, QString> genreAliases = m_database->genreAliases();
-    const QSet<QString> ignoredRadioGenres = m_database->ignoredRadioGenres();
-    const QHash<QString, QString> resolvedSongKeys = buildResolvedSongKeyMap();
-    const QStringList seedGenresFolded = ArtistRadio::aggregateSeedGenres(
-        m_database->genreCountsForArtist(trimmedArtist), genreAliases, ignoredRadioGenres);
-    const QStringList informativeGenres = GenreTags::informative(seedGenresFolded);
+    prepareRadioStart<ArtistRadioInputs>(
+        [trimmedArtist](const RadioSources &sources) { return prepareArtistRadio(sources, trimmedArtist); },
+        [](const ArtistRadioInputs &inputs) { return !inputs.representative.path.isEmpty(); },
+        [this, trimmedArtist](ArtistRadioInputs inputs) { finishArtistRadioStart(trimmedArtist, std::move(inputs)); },
+        std::move(hooks));
+    return true;
+}
 
-    QHash<QString, double> genreIdf = buildRadioGenreIdf(genreAliases, ignoredRadioGenres);
-    QHash<QString, TrackScorer::Affinity> affinities = buildRadioAffinities(resolvedSongKeys);
-
-    const Track representative = ArtistRadio::representativeTrack(artistTracks, affinities);
-    if (representative.path.isEmpty()) {
-        return false;
-    }
+void AppCore::finishArtistRadioStart(const QString &artistName, ArtistRadioInputs inputs)
+{
     ++m_radioRequestId;
     ++m_radioQueueRevision;
     setRadioLoading(false);
-    QVector<TrackScorer::Candidate> pool =
-        buildRadioCandidatePool(informativeGenres, genreAliases, ignoredRadioGenres, resolvedSongKeys,
-                                {representative.path});
-    TrackScorer::Candidate seedCandidate = ArtistRadio::syntheticSeedCandidate(
-        trimmedArtist, seedGenresFolded, ArtistRadio::medianTrackYear(artistTracks));
-    if (m_features != nullptr && m_features->isOpen()) {
-        seedCandidate.contentGroupId = m_features->contentGroupForPath(representative.path);
-    }
-    const QVector<TrackScorer::Candidate> anchors{seedCandidate};
-    QHash<qint64, QVector<float>> embeddings = radioEmbeddingsForSession(pool, anchors);
 
     const int persistedExploration = std::clamp(
         m_database->setting(QStringLiteral("radio.exploration"), QString::number(kDefaultRadioExploration)).toInt(),
@@ -2585,39 +2085,39 @@ bool AppCore::startArtistRadio(const QString &artistName)
         m_database->setting(QStringLiteral("radio.batchSize"), QString::number(kDefaultRadioBatchSize)).toInt(),
         1, 100);
     m_radioPickPaths.clear();
-    m_radioPickPaths.insert(representative.path);
+    m_radioPickPaths.insert(inputs.representative.path);
     m_radioShuffleSessionActive = false;
     m_radioSessionKind = QStringLiteral("artist");
     m_radioSessionSeedPaths.clear();
     m_radioSessionSeedPath.clear();
     m_radioSessionAnchorMode = radioAnchorMode();
-    m_radioSessionArtistName = trimmedArtist;
+    m_radioSessionArtistName = artistName;
     m_radioSessionExploration = exploration;
 
     m_radioSessionWeights = radioScoringWeights();
     m_radioSessionDecay = radioSessionDecay();
     if (m_radioSessionAnchorMode == QLatin1String("drift")) {
-        m_radioSession = std::make_unique<RadioSession>(
-            std::move(pool), std::move(affinities), std::move(genreIdf), anchors,
-            RadioSession::ContextMode::MovingContext, exploration, QDateTime::currentSecsSinceEpoch(),
-            nullptr, m_radioSessionWeights, std::move(embeddings), m_radioSessionDecay);
+        replaceRadioSession(std::make_unique<RadioSession>(
+            std::move(inputs.pool), std::move(inputs.affinities), std::move(inputs.genreIdf),
+            QVector<TrackScorer::Candidate>{inputs.seedCandidate}, RadioSession::ContextMode::MovingContext,
+            exploration, QDateTime::currentSecsSinceEpoch(), m_radioRng, m_radioSessionWeights,
+            std::move(inputs.embeddings), m_radioSessionDecay));
     } else {
-        m_radioSession = std::make_unique<RadioSession>(
-            std::move(pool), std::move(affinities), std::move(genreIdf), seedCandidate,
-            exploration, QDateTime::currentSecsSinceEpoch(), nullptr, m_radioSessionWeights,
-            std::move(embeddings), m_radioSessionDecay);
+        replaceRadioSession(std::make_unique<RadioSession>(
+            std::move(inputs.pool), std::move(inputs.affinities), std::move(inputs.genreIdf), inputs.seedCandidate,
+            exploration, QDateTime::currentSecsSinceEpoch(), m_radioRng, m_radioSessionWeights,
+            std::move(inputs.embeddings), m_radioSessionDecay));
     }
     installRadioProvider(/*markPicksAsRadio=*/true);
     m_player->setRadioActive(true);
     m_radioTopUpInProgress = true;
     m_player->clearAll();
-    m_player->appendAndPlay(representative);
+    m_player->appendAndPlay(inputs.representative);
     m_radioTopUpInProgress = false;
     if (m_radioBatchSize > 1) {
         appendRadioBatch(m_radioBatchSize - 1);
     }
     saveRadioSessionState();
-    return true;
 }
 
 QString AppCore::activeTasteSeedName() const
@@ -2625,7 +2125,7 @@ QString AppCore::activeTasteSeedName() const
     return m_radioSession == nullptr ? QString{} : m_radioSession->tasteProfileName();
 }
 
-AppCore::TasteRadioStart AppCore::startTasteRadio(const QString &name)
+AppCore::TasteRadioStart AppCore::startTasteRadio(const QString &name, RadioStartHooks hooks)
 {
     QMap<QString, TasteProfile> profiles;
     QString error;
@@ -2637,89 +2137,72 @@ AppCore::TasteRadioStart AppCore::startTasteRadio(const QString &name)
     if (TasteProfiles::exceedsBound(TasteProfiles::withAliases(profiles[name], m_database->genreAliases()))) {
         return TasteRadioStart::TooLarge;
     }
-    return startPoolRadio(QStringLiteral("taste"), &profiles[name], name)
+    return startPoolRadio(QStringLiteral("taste"), &profiles[name], name, std::move(hooks))
         ? TasteRadioStart::Started : TasteRadioStart::Unavailable;
 }
 
-bool AppCore::startMix(const QString &mode)
+bool AppCore::startMix(const QString &mode, RadioStartHooks hooks)
 {
     if (!RadioMix::modeFromString(mode)) {
         return false;
     }
-    return startPoolRadio(mode);
+    return startPoolRadio(mode, nullptr, {}, std::move(hooks));
 }
 
-bool AppCore::startPoolRadio(const QString &mode, const TasteProfile *taste, const QString &name)
+bool AppCore::startPoolRadio(const QString &mode, const TasteProfile *taste, const QString &name,
+                             RadioStartHooks hooks)
 {
     const std::optional<RadioMix::Mode> mixMode = RadioMix::modeFromString(mode);
     if ((!mixMode && taste == nullptr) || m_database == nullptr || m_player == nullptr) {
         return false;
     }
-    const QHash<QString, QString> genreAliases = m_database->genreAliases();
-    const QSet<QString> ignoredRadioGenres = m_database->ignoredRadioGenres();
-    const QHash<QString, QString> resolvedSongKeys = buildResolvedSongKeyMap();
-    QVector<TrackScorer::Candidate> pool =
-        buildRadioFallbackPool(5000, genreAliases, ignoredRadioGenres, resolvedSongKeys);
-    QHash<QString, TrackScorer::Affinity> affinities = buildRadioAffinities(resolvedSongKeys);
-    const qint64 nowSecs = QDateTime::currentSecsSinceEpoch();
-    if (mixMode) {
-        pool = RadioMix::filterCandidates(*mixMode, pool, affinities, nowSecs);
-    }
-    if (pool.isEmpty()) {
-        return false;
-    }
 
-    const int batchSize = std::clamp(
+    PoolRadioRequest request;
+    request.mode = mode;
+    if (taste != nullptr) {
+        request.taste = *taste;
+    }
+    request.tasteName = name;
+    request.batchSize = std::clamp(
         m_database->setting(QStringLiteral("radio.batchSize"), QString::number(kDefaultRadioBatchSize)).toInt(),
         1, 100);
     const int persistedExploration = std::clamp(
         m_database->setting(QStringLiteral("radio.exploration"), QString::number(kDefaultRadioExploration)).toInt(),
         0, 100);
-    const int exploration = m_radioAdventurous ? kAdventurousExploration : persistedExploration;
-    const TrackScorer::Weights sessionWeights = radioScoringWeights();
-    const TrackScorer::RadioSessionDecay sessionDecay = radioSessionDecay();
-    QHash<qint64, QVector<float>> embeddings = radioEmbeddingsForSession(pool);
-    auto session = std::make_unique<RadioSession>(std::move(pool), affinities,
-                                                   buildRadioGenreIdf(genreAliases, ignoredRadioGenres),
-                                                   exploration, nowSecs, nullptr, sessionWeights,
-                                                   std::move(embeddings), sessionDecay);
-    if (taste != nullptr) {
-        TasteProfile canonical = TasteProfiles::withAliases(*taste, genreAliases);
-        QByteArray bytes;
-        QString error;
-        if (!TasteProfiles::encode(canonical, &bytes, &error)) {
-            return false;
-        }
-        session->setTasteProfile(name, std::move(canonical));
-    }
-    const QSet<QString> neverRadioPaths = m_database != nullptr
-        ? m_database->flaggedPaths(Database::TrackFlag::NeverRadio)
-        : QSet<QString>{};
-    QVector<Track> picks = session->nextTracks(batchSize, {}, [this, neverRadioPaths](const QString &path) {
-        return resolveRadioPick(path, neverRadioPaths);
-    });
-    if (picks.isEmpty()) {
-        return false;
-    }
+    request.exploration = m_radioAdventurous ? kAdventurousExploration : persistedExploration;
+    request.weights = radioScoringWeights();
+    request.sessionDecay = radioSessionDecay();
+    request.nowSecs = QDateTime::currentSecsSinceEpoch();
+    request.rng = m_radioRng;
 
+    prepareRadioStart<PoolRadioStart>(
+        [request](const RadioSources &sources) { return preparePoolRadio(sources, request); },
+        [](const PoolRadioStart &start) { return start.session != nullptr; },
+        [this, request](PoolRadioStart start) { finishPoolRadioStart(request, std::move(start)); },
+        std::move(hooks));
+    return true;
+}
+
+void AppCore::finishPoolRadioStart(const PoolRadioRequest &request, PoolRadioStart start)
+{
     ++m_radioRequestId;
     ++m_radioQueueRevision;
     setRadioLoading(false);
-    m_radioBatchSize = batchSize;
-    m_radioSessionWeights = sessionWeights;
-    m_radioSessionDecay = sessionDecay;
+    m_radioBatchSize = request.batchSize;
+    m_radioSessionWeights = request.weights;
+    m_radioSessionDecay = request.sessionDecay;
     m_radioAdventurous = false;
     m_radioPickPaths.clear();
     m_radioShuffleSessionActive = false;
-    m_radioSessionKind = mode.trimmed().toLower();
+    m_radioSessionKind = request.mode.trimmed().toLower();
     m_radioSessionSeedPaths.clear();
     m_radioSessionSeedPath.clear();
     m_radioSessionAnchorMode = QStringLiteral("pinned");
     m_radioSessionArtistName.clear();
-    m_radioSessionExploration = exploration;
-    m_radioSession = std::move(session);
-    recordRadioPicks(picks);
-    for (const Track &track : picks) {
+    m_radioSessionExploration = request.exploration;
+    replaceRadioSession(std::make_unique<RadioSession>(std::move(*start.session)));
+    recordRadioPicks(start.picks);
+    for (const Track &track : start.picks) {
         if (!track.path.isEmpty()) {
             m_radioPickPaths.insert(track.path);
         }
@@ -2729,25 +2212,30 @@ bool AppCore::startPoolRadio(const QString &mode, const TasteProfile *taste, con
     m_player->setRadioActive(true);
     m_radioTopUpInProgress = true;
     m_player->clearAll();
-    m_player->injectTracks(picks);
+    m_player->injectTracks(start.picks);
     m_player->playAt(0, true, false, /*explicitJump=*/true);
     m_radioTopUpInProgress = false;
     saveRadioSessionState();
-    return true;
+}
+
+void AppCore::cancelRadioStartPreparation()
+{
+    ++m_radioStartPreparationId;
+    setRadioStartPreparing(false);
 }
 
 void AppCore::stopRadio()
 {
     ++m_radioRequestId;
     ++m_radioQueueRevision;
+    cancelRadioStartPreparation();
     m_radioTopUpInProgress = false;
     setRadioLoading(false);
     if (m_player != nullptr) {
         m_player->setRadioActive(false);
         m_player->setRadioProvider({});
     }
-    m_radioSession.reset();
-    m_radioProposal.reset();
+    replaceRadioSession({});
     m_radioPickPaths.clear();
     m_radioSessionKind.clear();
     m_radioSessionSeedPaths.clear();
@@ -2762,6 +2250,14 @@ void AppCore::stopRadio()
 
 void AppCore::setRadioLoading(bool loading)
 {
+    m_radioBatchLoading = loading;
+    setRadioStartPreparing(m_radioStartPreparing);
+}
+
+void AppCore::setRadioStartPreparing(bool preparing)
+{
+    m_radioStartPreparing = preparing;
+    const bool loading = m_radioBatchLoading || m_radioStartPreparing;
     if (m_radioLoading == loading) {
         return;
     }
@@ -3430,15 +2926,17 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         if (!TasteProfiles::validName(name)) {
             return error(QStringLiteral("start-taste-radio needs a local seed name."));
         }
-        switch (startTasteRadio(name)) {
+        const QString unavailable = QStringLiteral("unavailable-taste-seed");
+        DeferredRadioReply reply(m_ipc, QStringLiteral("radio"), unavailable);
+        switch (startTasteRadio(name, reply.hooks())) {
         case TasteRadioStart::Started:
-            return QJsonObject{{QStringLiteral("radio"), QStringLiteral("started")}};
+            return reply.accepted();
         case TasteRadioStart::TooLarge:
-            return QJsonObject{{QStringLiteral("radio"), QStringLiteral("taste-seed-too-large")}};
+            return reply.refused(QStringLiteral("taste-seed-too-large"));
         case TasteRadioStart::Unavailable:
             break;
         }
-        return QJsonObject{{QStringLiteral("radio"), QStringLiteral("unavailable-taste-seed")}};
+        return reply.refused(unavailable);
     }
     if (command == QLatin1String("start-radio")) {
         const QString path = QFileInfo(args.value(QStringLiteral("path")).toString()).absoluteFilePath();
@@ -3454,18 +2952,17 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         if (artist.isEmpty()) {
             return error(QStringLiteral("start-artist-radio needs an \"artist\""));
         }
-        const bool started = startArtistRadio(artist);
-        return QJsonObject{{QStringLiteral("radio"),
-                            started ? QStringLiteral("started") : QStringLiteral("unknown-artist")}};
+        DeferredRadioReply reply(m_ipc, QStringLiteral("radio"), QStringLiteral("unknown-artist"));
+        return startArtistRadio(artist, reply.hooks()) ? reply.accepted()
+                                                       : reply.refused(QStringLiteral("unknown-artist"));
     }
     if (command == QLatin1String("start-mix")) {
         const QString mode = args.value(QStringLiteral("mode")).toString().trimmed().toLower();
         if (!RadioMix::modeFromString(mode)) {
             return QJsonObject{{QStringLiteral("mix"), QStringLiteral("unknown-mode")}};
         }
-        const bool started = startMix(mode);
-        return QJsonObject{{QStringLiteral("mix"),
-                            started ? QStringLiteral("started") : QStringLiteral("empty-pool")}};
+        DeferredRadioReply reply(m_ipc, QStringLiteral("mix"), QStringLiteral("empty-pool"));
+        return startMix(mode, reply.hooks()) ? reply.accepted() : reply.refused(QStringLiteral("empty-pool"));
     }
     if (command == QLatin1String("radio-reasons")) {
         QJsonArray picks;

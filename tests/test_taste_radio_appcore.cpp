@@ -114,12 +114,14 @@ private slots:
             QVERIFY(core.database()->setGenreAlias(QStringLiteral("noise"), QStringLiteral("noise/drone")));
             core.database()->setSetting(QStringLiteral("radio.exploration"), QStringLiteral("0"));
             core.database()->setSetting(QStringLiteral("radio.batchSize"), QStringLiteral("2"));
+            // No refill: the opening batch is the whole queue once the start settles.
+            core.setRadioRefillThreshold(0);
             QVERIFY2(TasteProfiles::importProfile(name, source, false, false, &error), qPrintable(error));
             QVERIFY(!core.player()->radioActive());
             QVERIFY(core.handleIpcCommand(QStringLiteral("start-taste-radio"), {}).contains(QStringLiteral("error")));
             QCOMPARE(core.handleIpcCommand(QStringLiteral("start-taste-radio"), {{QStringLiteral("name"), name}})
                          .value(QStringLiteral("radio")).toString(), QStringLiteral("started"));
-            QVERIFY(core.player()->radioActive());
+            QTRY_VERIFY_WITH_TIMEOUT(core.player()->radioActive() && !core.radioLoading(), 10000);
             QCOMPARE(core.activeTasteSeedName(), name);
             queue = core.player()->queue();
             QCOMPARE(queue.size(), 2);
@@ -141,7 +143,7 @@ private slots:
             AppCore core(new FakePlayback, nullptr);
             core.player()->resetQueue(queue, 0);
             core.maybeRestoreRadioSession();
-            QVERIFY(core.player()->radioActive());
+            QTRY_VERIFY_WITH_TIMEOUT(core.player()->radioActive(), 10000);
             QCOMPARE(core.activeTasteSeedName(), name);
             QCOMPARE(core.m_radioSession->tasteProfileBytes(), QJsonDocument(saved.value(QStringLiteral("tasteSeed"))
                 .toObject().value(QStringLiteral("profile")).toObject()).toJson());
@@ -230,6 +232,7 @@ private slots:
         };
         // Control: without the alias the same seed starts.
         QCOMPARE(start(), QStringLiteral("started"));
+        QTRY_VERIFY_WITH_TIMEOUT(core.player()->radioActive(), 10000);
         core.stopRadio();
         QVERIFY(!core.player()->radioActive());
         const QVector<Track> queue = core.player()->queue();
@@ -278,9 +281,9 @@ private slots:
                                      QString::fromUtf8(QJsonDocument(state).toJson())));
         }
         AppCore core(new FakePlayback, nullptr);
+        QTRY_VERIFY_WITH_TIMEOUT(core.settings()->setting(QStringLiteral("radio.session.state")).isEmpty(), 10000);
         QVERIFY(!core.player()->radioActive());
         QVERIFY(core.activeTasteSeedName().isEmpty());
-        QVERIFY(core.settings()->setting(QStringLiteral("radio.session.state")).isEmpty());
     }
 private:
     std::unique_ptr<QTemporaryDir> m_root;

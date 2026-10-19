@@ -83,6 +83,8 @@
 
 #include <QPushButton>
 
+#include <optional>
+
 #include "AudioDeviceFixtures.h"
 #include "FingerprintCursorFixture.h"
 #include "SemanticDescendantFixture.h"
@@ -1916,7 +1918,14 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
 
         core.appendRadioBatch(1);
         QVERIFY(core.m_radioTopUpInProgress);
-        QVERIFY(!core.startMix(QStringLiteral("rediscovery")));
+        std::optional<AppCore::RadioStartOutcome> mixOutcome;
+        AppCore::RadioStartHooks hooks;
+        hooks.finished = [&mixOutcome](AppCore::RadioStartOutcome outcome) { mixOutcome = outcome; };
+        QVERIFY(core.startMix(QStringLiteral("rediscovery"), hooks));
+        QVERIFY(core.player()->radioActive());
+        QVERIFY(core.m_radioSession != nullptr);
+        QTRY_VERIFY_WITH_TIMEOUT(mixOutcome.has_value(), 10000);
+        QCOMPARE(*mixOutcome, AppCore::RadioStartOutcome::Unavailable);
         QVERIFY(core.player()->radioActive());
         QVERIFY(core.m_radioSession != nullptr);
 
@@ -1951,7 +1960,12 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         core.database()->setSetting(QStringLiteral("radio.batchSize"), QStringLiteral("1"));
         QVERIFY(core.startRadio(seed.path));
         QVERIFY(core.player()->radioActive());
-        QVERIFY(!core.startMix(QStringLiteral("rediscovery")));
+        std::optional<AppCore::RadioStartOutcome> mixOutcome;
+        AppCore::RadioStartHooks hooks;
+        hooks.finished = [&mixOutcome](AppCore::RadioStartOutcome outcome) { mixOutcome = outcome; };
+        QVERIFY(core.startMix(QStringLiteral("rediscovery"), hooks));
+        QTRY_VERIFY_WITH_TIMEOUT(mixOutcome.has_value(), 10000);
+        QCOMPARE(*mixOutcome, AppCore::RadioStartOutcome::Unavailable);
 
         QTRY_VERIFY_WITH_TIMEOUT(core.m_radioSession != nullptr, 10000);
         QVERIFY(core.player()->radioActive());
@@ -1972,6 +1986,9 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
 
         window.startMix(QStringLiteral("rediscovery"));
         window.startArtistRadio(QStringLiteral("Missing Artist"));
+        QTRY_VERIFY_WITH_TIMEOUT(!core.radioLoading(), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(window.statusBar()->currentMessage(),
+                                  QStringLiteral("Not enough listening data for this mix yet"), 10000);
 
         QCOMPARE(window.m_player->queue().size(), 1);
         QCOMPARE(window.m_player->queue().first().path, current.path);
@@ -3819,6 +3836,7 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
                                         QString::fromUtf8(QJsonDocument(state).toJson(QJsonDocument::Compact)));
             core.m_radioRestoreDone = false;
             core.maybeRestoreRadioSession();
+            QTRY_VERIFY_WITH_TIMEOUT(core.player()->radioActive(), 10000);
             QCOMPARE(core.m_radioPickPaths, expectedPaths);
         };
 

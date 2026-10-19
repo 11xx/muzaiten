@@ -380,16 +380,17 @@ std::optional<Fixture> buildFixture(AppCore &core, const QStringList &seedPaths,
 
     const QHash<QString, QString> genreAliases = database->genreAliases();
     const QSet<QString> ignoredRadioGenres = database->ignoredRadioGenres();
-    const QHash<QString, QString> resolvedSongKeys = core.buildResolvedSongKeyMap();
+    const RadioSources sources = core.radioSources();
+    const QHash<QString, QString> resolvedSongKeys = sources.resolvedSongKeys();
 
     Fixture fixture;
     fixture.nowSecs = QDateTime::currentSecsSinceEpoch();
     fixture.exploration = core.radioExploration();
     fixture.weights = core.radioScoringWeights();
     fixture.sessionDecay = core.radioSessionDecay();
-    fixture.affinities = core.buildRadioAffinities(resolvedSongKeys);
-    fixture.genreIdf = core.buildRadioGenreIdf(genreAliases, ignoredRadioGenres);
-    fixture.pool = core.buildRadioFallbackPool(poolLimit, genreAliases, ignoredRadioGenres, resolvedSongKeys);
+    fixture.affinities = sources.affinities(resolvedSongKeys);
+    fixture.genreIdf = sources.genreIdf(genreAliases, ignoredRadioGenres);
+    fixture.pool = sources.fallbackPool(poolLimit, genreAliases, ignoredRadioGenres, resolvedSongKeys);
     if (fixture.pool.isEmpty()) {
         *error = QStringLiteral("isolated library produced an empty radio candidate pool");
         return std::nullopt;
@@ -420,8 +421,8 @@ std::optional<Fixture> buildFixture(AppCore &core, const QStringList &seedPaths,
             *error = QStringLiteral("embedded seed path disappeared from the isolated library: %1").arg(path);
             return std::nullopt;
         }
-        const QStringList genres = core.radioFoldedGenresForTrack(path, genreAliases, ignoredRadioGenres);
-        const TrackScorer::Candidate anchor = core.buildRadioSeedCandidate(seed, genres, resolvedSongKeys);
+        const QStringList genres = sources.foldedGenresForTrack(path, genreAliases, ignoredRadioGenres);
+        const TrackScorer::Candidate anchor = sources.seedCandidate(seed, genres, resolvedSongKeys);
         if (anchor.contentGroupId < 0) {
             *error = QStringLiteral("embedded seed has no content group: %1").arg(path);
             return std::nullopt;
@@ -434,7 +435,7 @@ std::optional<Fixture> buildFixture(AppCore &core, const QStringList &seedPaths,
 
 QHash<qint64, QVector<float>> hydrateEmbeddings(AppCore &core, const Fixture &fixture)
 {
-    return core.radioEmbeddingsForSession(fixture.pool, fixture.anchors);
+    return core.radioSources().embeddingsForSession(fixture.pool, fixture.anchors);
 }
 
 bool sameEmbeddingKeys(const QHash<qint64, QVector<float>> &expected,
