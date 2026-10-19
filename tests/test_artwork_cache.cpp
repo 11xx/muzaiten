@@ -114,6 +114,18 @@ bool seed(Connection &connection, int count, int cold)
     return connection.db.commit() && connection.exec(QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)"));
 }
 
+// Leaves 16 MiB of free pages at the front of the file and 4 MiB of live
+// entries behind them, so reclaiming the free pages relocates live ones.
+bool fragment(const QString &path)
+{
+    Connection connection(path);
+    return seed(connection, 40, 32)
+        && connection.exec(QStringLiteral("DELETE FROM artwork_blobs WHERE cache_key IN "
+                                          "(SELECT cache_key FROM artwork_retention WHERE last_access = 0)"))
+        && connection.exec(QStringLiteral("DELETE FROM artwork_retention WHERE last_access = 0"))
+        && connection.exec(QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)"));
+}
+
 QList<QRgb> colors(Connection &connection)
 {
     QList<QRgb> result;
@@ -341,6 +353,30 @@ private slots:
         QVERIFY2(pinnedWal < 6 * 1024 * 1024, qPrintable(QStringLiteral("WAL %1 bytes").arg(pinnedWal)));
         QVERIFY(pin.db.commit());
         QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(path).size() < 6 * 1024 * 1024, 10000);
+    }
+
+    // Claim: a reclamation pass frees a batch of up to 256 pages. Rejects a
+    // pass that frees a single page, which a reader pinning the WAL (one
+    // checkpoint retry per second) turns into a page per second.
+    void reclamationFreesBatchesWhileReaderPinsWal()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        const QString path = root.filePath(QStringLiteral("artwork.sqlite"));
+        cache(path);
+        QVERIFY(fragment(path));
+        Connection observer(path);
+        const qint64 freePages = observer.scalar(QStringLiteral("PRAGMA freelist_count"));
+        QVERIFY(freePages >= 4096);
+        Connection pin(path);
+        QVERIFY(pin.db.transaction());
+        QCOMPARE(pin.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 8);
+        auto worker = cache(path, {.payloadBytes = 16 * 524288, .rows = 100, .fileBytes = 64 * 1024 * 1024});
+        QTRY_VERIFY_WITH_TIMEOUT(observer.scalar(QStringLiteral("PRAGMA freelist_count")) <= freePages - 256, 5000);
+        QVERIFY(pin.db.commit());
+        QTRY_COMPARE_WITH_TIMEOUT(observer.scalar(QStringLiteral("PRAGMA freelist_count")), 0, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(path).size() < 6 * 1024 * 1024, 5000);
+        QCOMPARE(observer.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 8);
     }
 };
 

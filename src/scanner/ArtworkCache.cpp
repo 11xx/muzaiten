@@ -26,6 +26,7 @@ constexpr int kSourceFolder = 0;
 constexpr int kSourceEmbedded = 1;
 constexpr int kMinArtSize = 128;
 constexpr int kMaxArtSize = 4096;
+constexpr qint64 kReclaimPagesPerPass = 256;
 
 QStringList folderArtCandidates()
 {
@@ -573,16 +574,31 @@ void ArtworkCache::maintainStorage()
 {
     if (!m_db.isOpen()) return;
     QSqlQuery query(m_db);
-    if (!query.exec(QStringLiteral("PRAGMA incremental_vacuum(256)"))) {
+    if (!query.exec(QStringLiteral("PRAGMA freelist_count")) || !query.next()) {
         disablePersistence(query.lastError().text());
         return;
     }
-    while (query.next()) {} // Step the complete bounded vacuum statement.
-    if (query.lastError().isValid()) {
-        disablePersistence(query.lastError().text());
-        return;
-    }
+    const qint64 batch = std::min(query.value(0).toLongLong(), kReclaimPagesPerPass);
     query.finish();
+    if (batch > 0) {
+        if (!m_db.transaction()) {
+            disablePersistence(m_db.lastError().text());
+            return;
+        }
+        // QSqlQuery finishes a column-less pragma after its first step, so each
+        // execution frees one page and a pass repeats it in one transaction.
+        query.prepare(QStringLiteral("PRAGMA incremental_vacuum(1)"));
+        bool reclaimed = true;
+        for (qint64 page = 0; page < batch && reclaimed; ++page) reclaimed = query.exec();
+        const QString error = query.lastError().text();
+        query.finish();
+        if (!reclaimed || !m_db.commit()) {
+            const QString commitError = m_db.lastError().text();
+            m_db.rollback();
+            disablePersistence(error.isEmpty() ? commitError : error);
+            return;
+        }
+    }
     if (!query.exec(QStringLiteral("PRAGMA wal_checkpoint(TRUNCATE)")) || !query.next()) {
         disablePersistence(query.lastError().text());
         return;
