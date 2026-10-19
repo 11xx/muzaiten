@@ -209,6 +209,34 @@ private slots:
         QVERIFY(QFileInfo(path).size() < 2 * 1024 * 1024);
     }
 
+    // Claim: an opaque square cover is stored as an RGB PNG, and a letterboxed
+    // one keeps its transparent bars. Rejects storing an alpha channel for
+    // every pixel of an opaque cover, about 13% of its PNG size.
+    void opaqueCoversAreStoredWithoutAlpha()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        const QString path = root.filePath(QStringLiteral("artwork.sqlite"));
+        auto worker = cache(path, 4 * 1024 * 1024, 10);
+        const QString square = source(root, QStringLiteral("square"), qRgb(20, 40, 60), true);
+        const QString wide = root.filePath(QStringLiteral("wide"));
+        QDir().mkpath(wide);
+        QImage banner(256, 128, QImage::Format_RGB32);
+        banner.fill(qRgb(90, 10, 10));
+        QVERIFY(banner.save(wide + QStringLiteral("/cover.png")));
+        QVERIFY(!request(*worker, square).hasAlphaChannel());
+        const QImage letterboxed = request(*worker, wide);
+        QCOMPARE(qAlpha(letterboxed.pixel(0, 0)), 0);
+        QCOMPARE(qAlpha(letterboxed.pixel(64, 64)), 255);
+        Connection db(path);
+        QSqlQuery query(db.db);
+        QVERIFY(query.exec(QStringLiteral("SELECT width, data FROM artwork_blobs ORDER BY rowid")));
+        QList<int> colorTypes;
+        while (query.next()) colorTypes.append(static_cast<unsigned char>(query.value(1).toByteArray().at(25)));
+        // PNG IHDR color type: 2 is RGB, 6 is RGB with alpha.
+        QCOMPARE(colorTypes, (QList<int>{2, 6}));
+    }
+
     void legacyCacheShrinksAndKeepsCurrentCover()
     {
         QTemporaryDir root;

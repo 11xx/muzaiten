@@ -31,7 +31,9 @@ in the right sidebar and player bar uses `View > Album art resolution…`
 (`artwork.size`, 1024 px by default). Successful reads refresh retention
 priority; the least recently used entries are evicted first, including
 superseded source revisions and sizes no view requests any more. Each request
-still uses its exact source revision and requested size. Evicted
+still uses its exact source revision and requested size. A cover that fills
+its square opaquely is stored as an RGB PNG; letterboxed covers keep
+transparent bars. Evicted
 covers regenerate from source when requested. A PNG larger than the payload
 budget is displayed without being cached. Images already delivered to the UI
 keep their pixels independently of disk retention.

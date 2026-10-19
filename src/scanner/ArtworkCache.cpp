@@ -175,14 +175,30 @@ QString cacheKeyFor(const QString &path, char kind, int artSize)
     return QString::fromLatin1(hash.result().toHex());
 }
 
+bool isOpaque(const QImage &image)
+{
+    if (!image.hasAlphaChannel()) return true;
+    const QImage argb = image.convertToFormat(QImage::Format_ARGB32);
+    for (int y = 0; y < argb.height(); ++y) {
+        const auto *row = reinterpret_cast<const QRgb *>(argb.constScanLine(y));
+        if (!std::all_of(row, row + argb.width(), [](QRgb pixel) { return qAlpha(pixel) == 255; })) return false;
+    }
+    return true;
+}
+
 QImage squareArt(const QImage &source, int artSize)
 {
     if (source.isNull()) {
         return {};
     }
+    const QImage scaled = source.scaled(artSize, artSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    // A cover that fills the square opaquely is encoded without the alpha
+    // channel, which PNG would otherwise store for every pixel.
+    if (scaled.size() == QSize(artSize, artSize) && isOpaque(scaled)) {
+        return scaled.convertToFormat(QImage::Format_RGB32);
+    }
     QImage square(artSize, artSize, QImage::Format_ARGB32);
     square.fill(Qt::transparent);
-    const QImage scaled = source.scaled(artSize, artSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
     QPainter painter(&square);
     painter.drawImage((artSize - scaled.width()) / 2, (artSize - scaled.height()) / 2, scaled);
     painter.end();
