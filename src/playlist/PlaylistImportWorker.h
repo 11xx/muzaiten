@@ -31,8 +31,9 @@ public:
 
 public slots:
     // Builds the index on first use (kept for the worker's lifetime), then
-    // matches every entry. The library is opened read-only. Signals carry the
-    // request generation for stale-result rejection.
+    // matches every entry. The library is opened read-only, and a cancelled
+    // request stops between index batches or entries without emitting.
+    // Signals carry the request generation for stale-result rejection.
     void matchEntries(quint64 generation, QVector<PlaylistImport::ImportEntry> entries,
                       bool exactOnly, const PlaylistImportCancellation &cancelled);
 
@@ -43,7 +44,7 @@ signals:
     void error(quint64 generation, QString message);
 
 private:
-    bool ensureIndex(quint64 generation);
+    bool ensureIndex(quint64 generation, const PlaylistImportCancellation &cancelled);
 
     QString m_dbPath;
     Search::SearchIndex m_index;

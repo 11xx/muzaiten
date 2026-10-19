@@ -8,12 +8,14 @@
 #include <QString>
 
 #include <algorithm>
+#include <memory>
 
 namespace PlaylistImport {
 
-Search::SearchIndex buildMatchIndex(Database &db)
+std::optional<Search::SearchIndex> buildMatchIndex(Database &db,
+                                                  const std::function<bool()> &cancelled)
 {
-    QVector<Search::SearchRecord> records = db.allTracksForSearch();
+    constexpr int kBatchRows = 2000;
     const Search::RankConfig rank =
         Search::RankConfig::fromJsonString(db.setting(QStringLiteral("search.ranking")));
     QVector<Search::ExcludeMatcher> excludes;
@@ -24,21 +26,45 @@ Search::SearchIndex buildMatchIndex(Database &db)
             excludes.append(matcher);
         }
     }
-    if (!excludes.isEmpty()) {
-        records.erase(std::remove_if(records.begin(), records.end(),
-                          [&excludes](const Search::SearchRecord &rec) {
-                              for (const Search::ExcludeMatcher &m : excludes) {
-                                  if (m.matches(rec)) {
-                                      return true;
-                                  }
-                              }
-                              return false;
-                          }),
-                      records.end());
-    }
+    const auto excluded = [&excludes](const Search::SearchRecord &rec) {
+        if (rec.source != Search::TrackSource::Local) {
+            return true;
+        }
+        for (const Search::ExcludeMatcher &m : excludes) {
+            if (m.matches(rec)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // The stream yields every local track before any MPD one, so the first MPD
+    // record ends the library tracks.
+    const std::unique_ptr<TrackSearchCursor> cursor = db.beginTrackSearchStream();
     Search::SearchIndex index;
-    index.build(records);
+    QVector<Search::SearchRecord> batch;
+    for (bool more = true; more;) {
+        if (cancelled()) {
+            return std::nullopt;
+        }
+        more = cursor->nextBatch(kBatchRows, batch);
+        const bool libraryEnded = std::ranges::any_of(batch, [](const Search::SearchRecord &rec) {
+            return rec.source != Search::TrackSource::Local;
+        });
+        batch.erase(std::remove_if(batch.begin(), batch.end(), excluded), batch.end());
+        index.append(std::move(batch));
+        batch = {};
+        more = more && !libraryEnded;
+    }
+    if (cancelled()) {
+        return std::nullopt;
+    }
     return index;
+}
+
+Search::SearchIndex buildMatchIndex(Database &db)
+{
+    return *buildMatchIndex(db, [] { return false; });
 }
 
 } // namespace PlaylistImport

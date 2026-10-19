@@ -2,6 +2,9 @@
 
 #include "search/SearchIndex.h"
 
+#include <functional>
+#include <optional>
+
 class Database;
 
 namespace PlaylistImport {
@@ -12,5 +15,10 @@ namespace PlaylistImport {
 // modal's worker, the background drop-import worker — so the candidate set is
 // identical regardless of how the import was started.
 Search::SearchIndex buildMatchIndex(Database &db);
+
+// The same index, read in batches that each start by consulting `cancelled`;
+// nothing is returned once it reports true.
+std::optional<Search::SearchIndex> buildMatchIndex(Database &db,
+                                                  const std::function<bool()> &cancelled);
 
 } // namespace PlaylistImport

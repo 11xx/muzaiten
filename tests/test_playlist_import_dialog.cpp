@@ -1,6 +1,7 @@
 #include "db/Database.h"
 #include "playlist/PlaylistImport.h"
 #include "playlist/PlaylistImportWorker.h"
+#include "playlist/PlaylistMatchIndex.h"
 #include "playlist/PlaylistParseWorker.h"
 #include "playlist/import/YouTubeImport.h"
 
@@ -262,6 +263,21 @@ private slots:
         QVERIFY(!QFileInfo::exists(missing));
         QVERIFY(!QFileInfo::exists(missingDir));
         QVERIFY(!dialog.m_addButton->isEnabled());
+    }
+
+    // The match index is read in batches that each consult the cancellation, so
+    // a cancelled job never runs a library-sized build to completion.
+    void matchIndexBuildStopsWhenCancelled()
+    {
+        Database db(QStringLiteral("playlist-index-test"));
+        QVERIFY(db.openReadOnly(m_dbPath));
+        int checks = 0;
+        QVERIFY(!PlaylistImport::buildMatchIndex(db, [&checks]() { return ++checks > 1; }));
+        QCOMPARE(checks, 2);
+        const auto index = PlaylistImport::buildMatchIndex(db, []() { return false; });
+        QVERIFY(index.has_value());
+        QCOMPARE(index->size(), PlaylistImport::buildMatchIndex(db).size());
+        QCOMPARE(index->size(), 1);
     }
 
     void staleMatchingSignalsCannotRestorePreview()

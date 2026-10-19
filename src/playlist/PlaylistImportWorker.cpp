@@ -17,7 +17,8 @@ PlaylistImportWorker::~PlaylistImportWorker()
     delete m_db;
 }
 
-bool PlaylistImportWorker::ensureIndex(quint64 generation)
+bool PlaylistImportWorker::ensureIndex(quint64 generation,
+                                       const PlaylistImportCancellation &cancelled)
 {
     if (m_indexBuilt) {
         return true;
@@ -34,7 +35,14 @@ bool PlaylistImportWorker::ensureIndex(quint64 generation)
             return false;
         }
     }
-    m_index = PlaylistImport::buildMatchIndex(*m_db);
+    auto index = PlaylistImport::buildMatchIndex(*m_db, [&cancelled]() {
+        return cancelled->load(std::memory_order_relaxed)
+            || QThread::currentThread()->isInterruptionRequested();
+    });
+    if (!index) {
+        return false;
+    }
+    m_index = std::move(*index);
     m_indexBuilt = true;
     return true;
 }
@@ -43,7 +51,7 @@ void PlaylistImportWorker::matchEntries(quint64 generation,
                                        QVector<PlaylistImport::ImportEntry> entries, bool exactOnly,
                                        const PlaylistImportCancellation &cancelled)
 {
-    if (cancelled->load(std::memory_order_relaxed) || !ensureIndex(generation)) {
+    if (cancelled->load(std::memory_order_relaxed) || !ensureIndex(generation, cancelled)) {
         return;
     }
     const int total = static_cast<int>(entries.size());
