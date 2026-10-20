@@ -208,7 +208,7 @@ private slots:
         QTest::newRow("word in a file name") << QStringLiteral("'roll'") << QVector<int>{0};
         QTest::newRow("path field") << QStringLiteral("'path:rock'") << QVector<int>{0, 1};
         QTest::newRow("single letter") << QStringLiteral("'a'") << QVector<int>{2};
-        QTest::newRow("negated word") << QStringLiteral("!'rock'") << QVector<int>{2, 3, 4};
+        QTest::newRow("negated word") << QStringLiteral("!'rock'") << QVector<int>{2, 3, 4, 5};
         QTest::newRow("astral letter continues a word")
             << QString::fromUtf8("'\xf0\xa0\x80\x80'") << QVector<int>{3};
         QTest::newRow("mark continues a word")
@@ -219,9 +219,9 @@ private slots:
             << QVector<int>{4};
         QTest::newRow("alternatives") << QStringLiteral("jazz | 'rock'") << QVector<int>{0, 1, 2};
         QTest::newRow("alternatives and a term") << QStringLiteral("jazz | rock 'roll'") << QVector<int>{0};
-        QTest::newRow("negated alternative") << QStringLiteral("!rock | jazz") << QVector<int>{2, 3, 4};
+        QTest::newRow("negated alternative") << QStringLiteral("!rock | jazz") << QVector<int>{2, 3, 4, 5};
         QTest::newRow("field alternatives") << QStringLiteral("artist:quiet | title:a") << QVector<int>{1, 2};
-        QTest::newRow("anchored alternatives") << QStringLiteral("^/m | ^a") << QVector<int>{0, 1, 2, 3, 4};
+        QTest::newRow("anchored alternatives") << QStringLiteral("^/m | ^a") << QVector<int>{0, 1, 2, 3, 4, 5};
     }
 
     void boundaryAndOrAgreeWithPerRecordMatcher()
@@ -239,6 +239,8 @@ private slots:
                        QStringLiteral("Other"), QStringLiteral("Four"), QStringLiteral("/music/y.flac")),
             makeRecord(QString::fromUtf8("\xe0\xa4\xa8\xe0\xa4\xae\xe0\xa4\xb8\xe0\xa5\x8d\xe0\xa4\xa4\xe0\xa5\x87"),
                        QStringLiteral("Other"), QStringLiteral("Five"), QStringLiteral("/music/z.flac")),
+            makeRecord(QString::fromUtf8("\xf0\xa0\x80\x81\xf0\xa0\x80\x80 \xf0\xa0\x80\x80\xf0\xa0\x80\x81"),
+                       QStringLiteral("Other"), QStringLiteral("Six"), QStringLiteral("/music/w.flac")),
         };
         SearchIndex index;
         index.build(records);
