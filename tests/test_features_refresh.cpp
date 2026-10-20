@@ -12,6 +12,7 @@
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QRegularExpression>
+#include <QScopeGuard>
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
@@ -30,6 +31,10 @@
 #include <limits>
 #include <optional>
 #include <thread>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 class IndexerScanTest final : public QObject {
     Q_OBJECT
@@ -1171,47 +1176,79 @@ void IndexerScanTest::cancelPersistsCompletedRowsAndRerunSkipsThem()
     const QDir audioDir(dir.filePath(QStringLiteral("audio")));
     QVERIFY(QDir().mkpath(audioDir.absolutePath()));
 
+    constexpr int kFiles = 4;
+    constexpr int kCompleted = kFiles - 1;
+    const auto tone = [](int index) {
+        return QStringLiteral("sine=frequency=%1:duration=10:sample_rate=44100").arg(330 + index * 70);
+    };
     QStringList files;
-    for (int index = 0; index < 4; ++index) {
-        const QString file = audioDir.filePath(QStringLiteral("cancel-%1.wav").arg(index));
-        ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
-                QStringLiteral("sine=frequency=%1:duration=120:sample_rate=44100").arg(330 + index * 70),
-                file});
-        files << file;
+    for (int index = 0; index < kFiles; ++index) {
+        files << audioDir.filePath(QStringLiteral("cancel-%1.wav").arg(index));
     }
+    for (int index = 0; index < kCompleted; ++index) {
+        ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"), tone(index), files.at(index)});
+    }
+    // The last file in path order is a FIFO nobody writes: the single worker
+    // stalls opening it once the others complete, so the cancel always lands
+    // mid-scan with exactly kCompleted analyzed files, however loaded the host.
+    const QString stalled = files.last();
+    QCOMPARE(::mkfifo(QFile::encodeName(stalled).constData(), 0600), 0);
 
     const QString library = dir.filePath(QStringLiteral("library.sqlite"));
     const QString features = dir.filePath(QStringLiteral("features.sqlite"));
     createLibrary(library, files);
 
+    // An explicit state path and --no-semantic keep the invoking user's
+    // settings from adding a provider phase or staging readers to the run.
     const QStringList scanArgs{
         QStringLiteral("refresh"),
         QStringLiteral("--library"),
         library,
         QStringLiteral("--features"),
         features,
+        QStringLiteral("--state"),
+        dir.filePath(QStringLiteral("state.sqlite")),
+        QStringLiteral("--no-semantic"),
         QStringLiteral("--jobs"),
         QStringLiteral("1"),
         QStringLiteral("--progress=jsonl"),
     };
 
     QProcess process;
-    process.setReadChannel(QProcess::StandardOutput);
-    process.start(muzaitenIndexPath(), scanArgs);
+    // Runs before the QProcess destructor kills an indexer a failed check left
+    // running: opening the FIFO for writing hands its ffmpeg child EOF instead
+    // of leaving it blocked forever on a FIFO nobody will open.
+    const auto releaseStalledDecode = qScopeGuard([&stalled]() {
+        const int fd = ::open(QFile::encodeName(stalled).constData(), O_WRONLY | O_NONBLOCK);
+        if (fd >= 0) {
+            ::close(fd);
+        }
+    });
+    process.setReadChannel(QProcess::StandardError);
+    process.start(muzaitenIndexPath(), scanArgs + QStringList{QStringLiteral("--verbose")});
     QVERIFY2(process.waitForStarted(5000), qPrintable(process.errorString()));
 
+    // --verbose reports each analyzed file on stderr as it is recorded.
     QByteArray progressBytes;
+    QByteArray verboseBytes;
+    const auto completedFiles = [&]() {
+        int count = 0;
+        for (int index = 0; index < kCompleted; ++index) {
+            if (verboseBytes.contains(QFile::encodeName(files.at(index)) + '\n')) {
+                ++count;
+            }
+        }
+        return count;
+    };
     QElapsedTimer timer;
     timer.start();
-    bool sawProgress = false;
-    const QRegularExpression progressPattern(QStringLiteral("\"event\":\"progress\""));
-    while (timer.elapsed() < 120000 && process.state() != QProcess::NotRunning && !sawProgress) {
-        if (process.waitForReadyRead(1000)) {
-            progressBytes.append(process.readAllStandardOutput());
-            sawProgress = QString::fromUtf8(progressBytes).contains(progressPattern);
-        }
+    while (timer.elapsed() < 120000 && process.state() != QProcess::NotRunning
+           && completedFiles() < kCompleted) {
+        process.waitForReadyRead(1000);
+        verboseBytes.append(process.readAllStandardError());
+        progressBytes.append(process.readAllStandardOutput());
     }
-    QVERIFY2(sawProgress, qPrintable(QString::fromUtf8(progressBytes)));
+    QVERIFY2(completedFiles() == kCompleted, qPrintable(QString::fromUtf8(verboseBytes + progressBytes)));
 
     process.terminate();
     QVERIFY2(process.waitForFinished(120000), qPrintable(process.errorString()));
@@ -1220,12 +1257,13 @@ void IndexerScanTest::cancelPersistsCompletedRowsAndRerunSkipsThem()
     QCOMPARE(process.exitCode(), 130);
 
     const QJsonObject canceled = parseJsonlResult(progressBytes);
-    QVERIFY(canceled.value(QStringLiteral("canceled")).toBool());
-    QVERIFY(canceled.value(QStringLiteral("scanned")).toInt() > 0);
+    QVERIFY2(canceled.value(QStringLiteral("canceled")).toBool(), progressBytes.constData());
+    QCOMPARE(canceled.value(QStringLiteral("scanned")).toInt(), kCompleted);
     const int persisted = fileRowCount(features);
-    QVERIFY(persisted > 0);
-    QCOMPARE(persisted, canceled.value(QStringLiteral("scanned")).toInt());
+    QCOMPARE(persisted, kCompleted);
 
+    QVERIFY(QFile::remove(stalled));
+    ffmpeg({QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"), tone(kCompleted), stalled});
     const QJsonObject rerun = runIndexer(scanArgs);
     QCOMPARE(rerun.value(QStringLiteral("canceled")).toBool(), false);
     QCOMPARE(rerun.value(QStringLiteral("skipped")).toInt(), persisted);
