@@ -131,7 +131,7 @@ private slots:
         m_modules.clear();
         m_modules.insert(m_main, m_graph->addSink(m_main));
         m_modules.insert(m_other, m_graph->addSink(m_other));
-        m_graph->setDefaultSink(m_main);
+        QVERIFY(m_graph->setDefaultSink(m_main));
     }
 
     void cleanup()
@@ -220,12 +220,7 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), m_main, 8000);
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
 
-        if (wiremix) {
-            m_graph->mixerMove(m_other);
-        } else {
-            m_graph->pulseMove(m_other);
-        }
-        QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), m_other, 8000);
+        QVERIFY(wiremix ? m_graph->mixerMove(m_other) : m_graph->pulseMove(m_other));
 
         backend.pause();
         QTRY_VERIFY_WITH_TIMEOUT(m_graph->streams().isEmpty(), 8000);
@@ -267,7 +262,7 @@ private slots:
         // A new device becomes the default, and a capture-only one appears.
         const QString newcomer = QStringLiteral("muz_new_%1").arg(m_round);
         m_modules.insert(newcomer, m_graph->addSink(newcomer));
-        m_graph->setDefaultSink(newcomer);
+        QVERIFY(m_graph->setDefaultSink(newcomer));
         m_modules.insert(QStringLiteral("source"),
                          m_graph->run({QStringLiteral("pactl"), QStringLiteral("load-module"),
                                        QStringLiteral("module-null-source"),
@@ -454,11 +449,7 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), preferred, 8000);
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
 
-        if (wiremix) {
-            m_graph->mixerMove(m_other);
-        } else {
-            m_graph->pulseMove(m_other);
-        }
+        QVERIFY(wiremix ? m_graph->mixerMove(m_other) : m_graph->pulseMove(m_other));
         QTRY_COMPARE_WITH_TIMEOUT(adopted.count(), 1, 8000);
         QCOMPARE(adopted.first().at(0).toString(), m_other);
         QCOMPARE(backend.outputStatus().preferredEndpoint, m_other);
@@ -500,13 +491,8 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), preferred, 8000);
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
 
-        if (wiremix) {
-            m_graph->mixerMove(m_other);
-        } else {
-            m_graph->pulseMove(m_other);
-        }
-        // No event processing from here until the next stream is open.
-        QVERIFY(PrivateAudioGraph::waitFor([&] { return m_graph->route() == m_other; }));
+        // No event processing from the move until the next stream is open.
+        QVERIFY(wiremix ? m_graph->mixerMove(m_other) : m_graph->pulseMove(m_other));
         const int movedStream = m_graph->streamIndex();
         backend.play(url("long-b"));
         QVERIFY(PrivateAudioGraph::waitFor([&] {
@@ -542,8 +528,7 @@ private slots:
 
         // From the move until the reopened stream is checked, the owner
         // thread runs nothing: only the sink-side reopen can keep the move.
-        m_graph->mixerMove(m_other);
-        QVERIFY(PrivateAudioGraph::waitFor([&] { return m_graph->route() == m_other; }));
+        QVERIFY(m_graph->mixerMove(m_other));
         const int movedStream = m_graph->streamIndex();
         QVERIFY(PrivateAudioGraph::waitFor([&] {
             return m_graph->streamIndex() >= 0 && m_graph->streamIndex() != movedStream;
@@ -627,7 +612,7 @@ private slots:
                       QStringLiteral("-P"), QStringLiteral("{ node.name = \"%1\" }").arg(name), path("long-a")});
         QVERIFY(player.waitForStarted(3000));
         QTRY_COMPARE_WITH_TIMEOUT(watch.linkedSink(), m_main, 8000);
-        m_graph->mixerMove(m_other);
+        QVERIFY(m_graph->mixerMove(m_other));
         QTRY_COMPARE_WITH_TIMEOUT(watch.linkedSink(), m_other, 8000);
         QTRY_VERIFY_WITH_TIMEOUT(!changed.isEmpty() && changed.last().first().toString() == m_other, 3000);
         player.kill();
@@ -731,8 +716,7 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
 
         // No event processing from the move until the new output is chosen.
-        m_graph->mixerMove(m_other);
-        QVERIFY(PrivateAudioGraph::waitFor([&] { return m_graph->route() == m_other; }));
+        QVERIFY(m_graph->mixerMove(m_other));
         QThread::msleep(300);
         profile.sharedEndpoint = chosen;
         backend.setProfile(profile);

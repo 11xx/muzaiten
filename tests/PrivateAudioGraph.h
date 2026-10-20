@@ -142,9 +142,11 @@ public:
         run({QStringLiteral("pactl"), QStringLiteral("unload-module"), module});
     }
 
-    void setDefaultSink(const QString &name)
+    // Returns whether the server reports |name| as the default afterwards.
+    bool setDefaultSink(const QString &name)
     {
-        run({QStringLiteral("pactl"), QStringLiteral("set-default-sink"), name});
+        return applyUntilVisible([&] { run({QStringLiteral("pactl"), QStringLiteral("set-default-sink"), name}); },
+                          [&] { return run({QStringLiteral("pactl"), QStringLiteral("get-default-sink")}) == name; });
     }
 
     QStringList sinkNames() const
@@ -188,50 +190,67 @@ public:
         return all.size() == 1 ? all.first().first : -1;
     }
 
-    // The target the only playback stream requested when it was created (its
+    // The target the playback stream requested when it was created (its
     // node's target.object property), as distinct from where it is linked.
-    QString requestedTarget() const
+    // Waits up to |ms| for a stream to exist: the sink element closes and
+    // reopens its stream at a format probe or change, and none is open in
+    // between.
+    QString requestedTarget(int ms = 3000) const
     {
-        const QJsonArray objects = QJsonDocument::fromJson(run({QStringLiteral("pw-dump")}).toUtf8()).array();
-        for (const QJsonValue &value : objects) {
-            const QJsonObject props = value.toObject().value(QStringLiteral("info")).toObject()
-                                          .value(QStringLiteral("props")).toObject();
-            if (props.value(QStringLiteral("media.class")).toString() == QStringLiteral("Stream/Output/Audio")) {
-                return props.value(QStringLiteral("target.object")).toString();
+        QString target;
+        waitFor([&] {
+            const QJsonArray objects = QJsonDocument::fromJson(run({QStringLiteral("pw-dump")}).toUtf8()).array();
+            for (const QJsonValue &value : objects) {
+                const QJsonObject props = value.toObject().value(QStringLiteral("info")).toObject()
+                                              .value(QStringLiteral("props")).toObject();
+                if (props.value(QStringLiteral("media.class")).toString() == QStringLiteral("Stream/Output/Audio")) {
+                    target = props.value(QStringLiteral("target.object")).toString();
+                    return true;
+                }
             }
-        }
-        return {};
+            return false;
+        }, ms);
+        return target;
     }
 
     // Move the only playback stream the way Wiremix does: clear the stream's
     // target.object metadata, then write the sink's node id as target.node.
-    void mixerMove(const QString &sink)
+    // Returns whether the stream is linked to |sink| afterwards.
+    bool mixerMove(const QString &sink)
     {
-        const QJsonArray objects = QJsonDocument::fromJson(run({QStringLiteral("pw-dump")}).toUtf8()).array();
-        int streamId = -1;
-        int sinkId = -1;
-        for (const QJsonValue &value : objects) {
-            const QJsonObject object = value.toObject();
-            const QJsonObject props = object.value(QStringLiteral("info")).toObject()
-                                          .value(QStringLiteral("props")).toObject();
-            if (props.value(QStringLiteral("media.class")).toString() == QStringLiteral("Stream/Output/Audio")) {
-                streamId = object.value(QStringLiteral("id")).toInt();
-            } else if (props.value(QStringLiteral("node.name")).toString() == sink
-                       && props.value(QStringLiteral("media.class")).toString() == QStringLiteral("Audio/Sink")) {
-                sinkId = object.value(QStringLiteral("id")).toInt();
+        return applyUntilVisible([&] {
+            const QJsonArray objects = QJsonDocument::fromJson(run({QStringLiteral("pw-dump")}).toUtf8()).array();
+            int streamId = -1;
+            int sinkId = -1;
+            for (const QJsonValue &value : objects) {
+                const QJsonObject object = value.toObject();
+                const QJsonObject props = object.value(QStringLiteral("info")).toObject()
+                                              .value(QStringLiteral("props")).toObject();
+                if (props.value(QStringLiteral("media.class")).toString() == QStringLiteral("Stream/Output/Audio")) {
+                    streamId = object.value(QStringLiteral("id")).toInt();
+                } else if (props.value(QStringLiteral("node.name")).toString() == sink
+                           && props.value(QStringLiteral("media.class")).toString() == QStringLiteral("Audio/Sink")) {
+                    sinkId = object.value(QStringLiteral("id")).toInt();
+                }
             }
-        }
-        run({QStringLiteral("pw-metadata"), QStringLiteral("-n"), QStringLiteral("default"), QStringLiteral("-d"),
-             QString::number(streamId), QStringLiteral("target.object")});
-        run({QStringLiteral("pw-metadata"), QStringLiteral("-n"), QStringLiteral("default"),
-             QString::number(streamId), QStringLiteral("target.node"), QString::number(sinkId),
-             QStringLiteral("Spa:Id")});
+            run({QStringLiteral("pw-metadata"), QStringLiteral("-n"), QStringLiteral("default"),
+                 QStringLiteral("-d"), QString::number(streamId), QStringLiteral("target.object")});
+            run({QStringLiteral("pw-metadata"), QStringLiteral("-n"), QStringLiteral("default"),
+                 QString::number(streamId), QStringLiteral("target.node"), QString::number(sinkId),
+                 QStringLiteral("Spa:Id")});
+        }, [&] { return route() == sink; });
     }
 
     // Move the only playback stream through the PulseAudio protocol.
-    void pulseMove(const QString &sink)
+    // Returns whether the stream is linked to |sink| afterwards.
+    bool pulseMove(const QString &sink)
     {
-        run({QStringLiteral("pactl"), QStringLiteral("move-sink-input"), QString::number(streamIndex()), sink});
+        return applyUntilVisible(
+            [&] {
+                run({QStringLiteral("pactl"), QStringLiteral("move-sink-input"), QString::number(streamIndex()),
+                     sink});
+            },
+            [&] { return route() == sink; });
     }
 
     // Whether audible (non-zero) samples reach |sink| within |ms|, read from
@@ -281,6 +300,24 @@ public:
     }
 
 private:
+    // Issue |change| until |visible| holds, at most four times. A metadata
+    // write from a short-lived client can be lost: under CPU contention
+    // pipewire-pulse can acknowledge one (a stream move, a default sink) to
+    // pactl, which then disconnects, and the write never reaches the graph.
+    // The command reports success and nothing changes. Issuing the same change
+    // again is idempotent.
+    template<typename Change, typename Visible>
+    static bool applyUntilVisible(Change change, Visible visible)
+    {
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            change();
+            if (waitFor(visible, 2000)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static bool copyConfig(const QString &relative, const QString &destination)
     {
         for (const QString &base : {QStringLiteral("/usr/share/"), QStringLiteral("/usr/local/share/"),
