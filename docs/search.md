@@ -358,10 +358,11 @@ running. Terminal search ignores GUI exclusions.
 | Pattern | Meaning |
 |---------|---------|
 | `miles blue` | Both "miles" AND "blue" anywhere in the record (orderless) |
-| `!classical` | Negate: exclude matches |
+| `!classical` | Negate: exclude tracks containing "classical" |
 | `^miles` | Prefix anchor: field must start with "miles" |
 | `blue$` | Suffix anchor: field must end with "blue" |
 | `'exact` | Force exact match in fuzzy mode |
+| `!'clsc` | Fuzzy mode: exclude fuzzy matches of "clsc" |
 | `artist:davis` | Match only in artist/album-artist field |
 | `album:blue` | Match only in album title |
 | `title:what` | Match only in track title |
@@ -392,10 +393,18 @@ name (`The Wall` and `Wall, The`). Anchors and fuzzy matching check each form
 on its own, so `^wall` and `the wall$` both find that title. Exclusion globs
 with a leading or trailing `*` behave the same way.
 
+Fuzzy mode matches and scores with fzf's algorithm and follows fzf's
+operator rules. A bare term matches its letters in order with gaps
+(`mlsdvs` finds `Miles Davis`), within one field and one folded form of it.
+A negated term, an anchored term and a `'` term match exactly, as in
+plain mode, and `'` on a negated term makes the exclusion fuzzy again
+(`!'clsc` drops `Classical`).
+
 A fuzzy free-text term matches a file path within one folder name or the
 file name, the library's own root folders included, so letters scattered
 across several folders do not add up to a match. A term containing `/`, and
-any `path:` term, matches the whole path, across folders.
+any `path:` term, matches the whole path, across folders. Panel search
+(`/`, `Ctrl+F` for fuzzy) follows the same rules.
 
 Literal text in exclusion globs folds like a search query, so `*café*`
 matches `Café`, and `*東京*` matches the simplified primary fold of `東京`.

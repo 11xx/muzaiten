@@ -70,6 +70,17 @@
   decides afresh, when the queue, the shuffle mode or its chance changes
   first, or the track goes missing. Next under shuffle still picks a fresh
   queue row.
+- Fuzzy search returns what fzf's matcher matches under fzf's operator
+  rules. `!term` excludes tracks containing the text exactly, as in fzf
+  (`!ik` keeps 91,672 of 100,000 tracks instead of 79,205), `!'term`
+  excludes fuzzy matches, and `^` and `$` anchor exactly instead of being
+  ignored (`^gold` finds 3,919 tracks instead of 16,339). Panel search in
+  fuzzy mode matches a path inside one folder or file name, like the
+  library search, instead of across folders. The per-track matcher the
+  index is checked against disagreed with the index on 1,030 of 6,000
+  sampled fuzzy queries on a 100,000-track mixed-script library, through
+  the folder rule; the two agree on every query. Plain mode results are
+  unchanged.
 - A feature store written before radio's content-group index existed gains the
   index when the app starts, without an audio analysis run. The app runs
   `muzaiten-features indexes` in the background, a command that adds a
