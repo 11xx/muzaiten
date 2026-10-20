@@ -206,7 +206,7 @@ QVector<ScoredResult> SearchIndex::match(const SearchQuery &query, bool fuzzyMod
         const Term &term = query.terms[t];
         if (!usesPathTree(term, fuzzyMode)) continue;
         FolderTerm &state = folderTerms[static_cast<std::size_t>(t)];
-        state.fuzzy = fuzzyMode && !term.forceExact;
+        state.fuzzy = isFuzzyTerm(term, fuzzyMode);
         state.holds.reserve(m_folders.size());
         for (const FolderNode &folder : m_folders) {
             const bool own = (folder.mask & termMasks[t]) == termMasks[t]
@@ -388,8 +388,7 @@ QVector<int> termPositions(const QString &hay, const Term &term, bool fuzzyMode)
     const auto span = [&](qsizetype start) {
         for (qsizetype k = 0; k < needle.length(); ++k) positions.append(static_cast<int>(start + k));
     };
-    const bool exact = term.forceExact || !fuzzyMode;
-    if (!exact) {
+    if (isFuzzyTerm(term, fuzzyMode)) {
         const MatchResult mr = fuzzyMatchV2(hay, needle, /*caseSensitive=*/true, /*withPositions=*/true);
         if (mr.matched()) positions = mr.positions;
         return positions;
@@ -424,8 +423,7 @@ QVector<int> highlightPositions(const QString &text, const SearchQuery &query,
     QVector<int> positions;
     for (const Term &term : query.terms) {
         if (!termAppliesTo(term, field) || term.text.isEmpty()) continue;
-        if (field == HighlightField::Path && term.kind == TermKind::FreeText
-            && fuzzyMode && !term.forceExact && usesPathTree(term, fuzzyMode)) {
+        if (field == HighlightField::Path && pathByComponent(term, fuzzyMode)) {
             int bestScore = INT_MIN;
             QVector<int> bestPositions;
             for (const Fold::FoldResult &folded : folds) {

@@ -79,6 +79,13 @@ using NormMasks = std::array<quint64, NormSlotCount>;
 quint64 normCharacterMask(QStringView text);
 NormMasks recordNormMasks(const SearchRecord &rec);
 QVector<quint64> termCharacterMasks(const SearchQuery &query);
+// Whether a text term matches the path field inside one folder name or the
+// file name rather than across the whole path: a fuzzy free-text term without
+// '/' does, so letters scattered over several folders never add up to a match.
+bool pathByComponent(const Term &term, bool fuzzyMode);
+// Whether the index may decide a term's path field through its folder table:
+// every term that matches by component, and every unanchored exact term
+// without '/', whose substring lies inside one component anyway.
 bool usesPathTree(const Term &term, bool fuzzyMode);
 // Decides a text term's path field through the index's folder table: with
 // `score` false it returns 0 when the path holds the term and INT_MIN when not;

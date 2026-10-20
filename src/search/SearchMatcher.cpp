@@ -123,17 +123,34 @@ void consider(int score, int &best)
     }
 }
 
+// The best score of a fuzzy needle aligned inside one '/'-separated component
+// of a path segment: a folder name or the file name.
+int componentFieldScore(QStringView segment, QStringView needle, int weight)
+{
+    int best = INT_MIN;
+    for (qsizetype start = 0; start <= segment.size();) {
+        qsizetype end = segment.indexOf(QLatin1Char('/'), start);
+        if (end < 0) end = segment.size();
+        consider(fuzzyFieldScore(segment.mid(start, end - start), needle, weight), best);
+        if (end == segment.size()) break;
+        start = end + 1;
+    }
+    return best;
+}
+
 // Anchors and fuzzy alignment answer per segment of the norm; an unanchored
-// substring cannot span segments, so it scans the whole norm at once.
+// substring cannot span segments, so it scans the whole norm at once. With
+// `byComponent`, a fuzzy term aligns inside one component of a segment.
 // `segmented` is 1 or 0 when the caller knows whether the norm holds a
 // separator, -1 to look.
 int scoreTextField(const QString &norm, const Term &term, bool fuzzyMode, int weight,
-                   int segmented = -1)
+                   bool byComponent = false, int segmented = -1)
 {
-    const bool exact = term.forceExact || !fuzzyMode;
+    const bool exact = !isFuzzyTerm(term, fuzzyMode);
     const auto scoreSegment = [&](QStringView segment) {
-        return exact ? exactFieldScore(segment, term, weight)
-                     : fuzzyFieldScore(segment, term.text, weight);
+        if (exact) return exactFieldScore(segment, term, weight);
+        return byComponent ? componentFieldScore(segment, term.text, weight)
+                           : fuzzyFieldScore(segment, term.text, weight);
     };
     if ((exact && !term.prefixAnchor && !term.suffixAnchor) || segmented == 0
         || (segmented < 0 && !norm.contains(Fold::kSegmentSeparator))) {
@@ -191,7 +208,9 @@ int textTermScore(const MatchDocument &doc, const Term &term, bool fuzzyMode)
             }
             continue;
         }
-        consider(scoreTextField(field.normText, term, fuzzyMode, weight), best);
+        consider(scoreTextField(field.normText, term, fuzzyMode, weight,
+                                field.role == MatchFieldRole::Path && pathByComponent(term, fuzzyMode)),
+                 best);
     }
     return best;
 }
@@ -232,7 +251,8 @@ bool termMatches(const MatchDocument &doc, const Term &term, bool fuzzyMode, int
 int textTermScore(const SearchRecord &rec, const Term &term, bool fuzzyMode)
 {
     auto fieldScore = [&](const QString &norm, MatchFieldRole role) {
-        return scoreTextField(norm, term, fuzzyMode, fieldWeight(role));
+        return scoreTextField(norm, term, fuzzyMode, fieldWeight(role),
+                              role == MatchFieldRole::Path && pathByComponent(term, fuzzyMode));
     };
 
     int best = INT_MIN;
@@ -422,7 +442,7 @@ bool isTextKind(TermKind kind)
 // first character's doubled bonus).
 int maxTextScore(const Term &term, bool fuzzyMode)
 {
-    if (term.forceExact || !fuzzyMode) {
+    if (!isFuzzyTerm(term, fuzzyMode)) {
         if (term.prefixAnchor && term.suffixAnchor) return 40;
         if (term.prefixAnchor) return 30;
         if (term.suffixAnchor) return 12;
@@ -483,12 +503,27 @@ bool maskDecides(const Term &term)
     return (c >= u'a' && c <= u'z') || (c >= u'0' && c <= u'9');
 }
 
+// Whether one component of some segment of a path holds the needle as a
+// subsequence.
+bool componentSubsequence(QStringView norm, QStringView needle)
+{
+    for (qsizetype start = 0; start <= norm.size();) {
+        qsizetype end = start;
+        while (end < norm.size() && norm[end] != QLatin1Char('/') && norm[end] != Fold::kSegmentSeparator) ++end;
+        if (isSubsequence(norm.mid(start, end - start), needle)) return true;
+        if (end == norm.size()) break;
+        start = end + 1;
+    }
+    return false;
+}
+
 bool maskedFieldHolds(QStringView norm, quint64 mask, const Term &term, quint64 termMask,
-                      bool fuzzyMode)
+                      bool fuzzyMode, bool byComponent)
 {
     if (!fitsMask(mask, termMask)) return false;
-    return term.forceExact || !fuzzyMode ? norm.contains(term.text)
-                                         : segmentSubsequence(norm, term.text, segmentedFlag(mask));
+    if (!isFuzzyTerm(term, fuzzyMode)) return norm.contains(term.text);
+    return byComponent ? componentSubsequence(norm, term.text)
+                       : segmentSubsequence(norm, term.text, segmentedFlag(mask));
 }
 
 // `componentPath`, when set, scores the path field per component through the
@@ -510,6 +545,7 @@ int textTermScoreMasked(const SearchRecord &rec, const NormMasks &masks, const T
             continue;
         }
         consider(scoreTextField(rec.*field.norm, term, fuzzyMode, weight,
+                                field.slot == NormPath && pathByComponent(term, fuzzyMode),
                                 segmentedFlag(masks[field.slot])),
                  best);
     }
@@ -518,12 +554,18 @@ int textTermScoreMasked(const SearchRecord &rec, const NormMasks &masks, const T
 
 } // namespace
 
+bool pathByComponent(const Term &term, bool fuzzyMode)
+{
+    return term.kind == TermKind::FreeText && isFuzzyTerm(term, fuzzyMode)
+        && !term.text.contains(QLatin1Char('/'));
+}
+
 bool usesPathTree(const Term &term, bool fuzzyMode)
 {
     if (term.text.isEmpty() || term.prefixAnchor || term.suffixAnchor
         || term.text.contains(QLatin1Char('/'))) return false;
     return term.kind == TermKind::FreeText
-        || (term.kind == TermKind::PathText && (!fuzzyMode || term.forceExact));
+        || (term.kind == TermKind::PathText && !isFuzzyTerm(term, fuzzyMode));
 }
 
 quint64 normCharacterMask(QStringView text)
@@ -575,7 +617,7 @@ int matchSearchRecordBound(const SearchRecord &rec, const NormMasks &masks,
         const quint64 termMask = termMasks[t];
         bool matched = false;
         int score = 0;
-        const bool fuzzyTerm = fuzzyMode && !term.forceExact;
+        const bool fuzzyTerm = isFuzzyTerm(term, fuzzyMode);
         if (!isTextKind(term.kind) || term.text.isEmpty()) {
             matched = termMatches(rec, term, fuzzyMode, &score);
         } else if (fuzzyTerm || (pathLookup && usesPathTree(term, fuzzyMode))
@@ -588,7 +630,8 @@ int matchSearchRecordBound(const SearchRecord &rec, const NormMasks &masks,
                 const bool holds = field.slot == NormPath && pathLookup && usesPathTree(term, fuzzyMode)
                     ? (*pathLookup)(t, false) != INT_MIN
                     : byMask || maskedFieldHolds(rec.*field.norm, masks[field.slot], term,
-                                                  termMask, fuzzyMode);
+                                                  termMask, fuzzyMode,
+                                                  field.slot == NormPath && pathByComponent(term, fuzzyMode));
                 if (holds) {
                     matched = true;
                     score = static_cast<int>(std::min<qint64>(INT_MAX - 1,
@@ -622,8 +665,7 @@ int scoreSearchRecord(const SearchRecord &rec, const NormMasks &masks,
         int score = 0;
         bool matched;
         if (isTextKind(term.kind) && !term.text.isEmpty()) {
-            const bool componentPath = pathLookup && term.kind == TermKind::FreeText
-                && fuzzyMode && !term.forceExact && usesPathTree(term, fuzzyMode);
+            const bool componentPath = pathLookup && pathByComponent(term, fuzzyMode);
             score = textTermScoreMasked(rec, masks, term, termMasks[t], fuzzyMode,
                                         componentPath ? pathLookup : nullptr, t);
             matched = score != INT_MIN;

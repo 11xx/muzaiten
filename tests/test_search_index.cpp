@@ -155,6 +155,45 @@ private slots:
         QCOMPARE(scoped.size(), 2);
     }
 
+    // Each case is one class of record the index used to decide differently
+    // from the per-record matcher. The index and the matcher must agree on
+    // every record's membership and score, and the matcher must hold the
+    // documented rule.
+    void fuzzyIndexAgreesWithPerRecordMatcher_data()
+    {
+        QTest::addColumn<QString>("path");
+        QTest::addColumn<QString>("query");
+        QTest::addColumn<bool>("referenceMatches");
+        // The matcher let a fuzzy free-text term span folders, so the index,
+        // which aligns inside one folder or file name, dropped the record.
+        QTest::newRow("term spanning folders") << QStringLiteral("/a/c/zzz.bin") << QStringLiteral("ac") << false;
+        // A negated term was a fuzzy exclusion: the matcher excluded letters
+        // spanning folders that the index let through. `!` is exact.
+        QTest::newRow("negation spanning folders") << QStringLiteral("/a/c/zzz.bin") << QStringLiteral("!ac") << true;
+        QTest::newRow("negation inside a folder") << QStringLiteral("/abc/zzz.bin") << QStringLiteral("!ac") << true;
+        // Both matched, but the matcher scored the alignment inside the whole
+        // path while the index scored it inside the file name, so rank differed.
+        QTest::newRow("score of a file name") << QStringLiteral("/xy/ab.flac") << QStringLiteral("ab") << true;
+    }
+
+    void fuzzyIndexAgreesWithPerRecordMatcher()
+    {
+        QFETCH(QString, path);
+        QFETCH(QString, query);
+        QFETCH(bool, referenceMatches);
+        const SearchRecord record = foldedPath(path);
+        const SearchQuery parsed = SearchQuery::parse(query);
+        const int reference = matchSearchRecord(record, parsed, true);
+        SearchIndex index;
+        index.build({record});
+        int total = -1;
+        const auto results = index.match(parsed, true, {}, &total);
+        QCOMPARE(total, reference != INT_MIN ? 1 : 0);
+        QCOMPARE(results.size(), total);
+        if (total) QCOMPARE(results.front().score, reference);
+        QCOMPARE(reference != INT_MIN, referenceMatches);
+    }
+
     void fuzzyPathHighlightUsesOneComponent()
     {
         const auto free = highlightPositions(QStringLiteral("/archive/acme/file.flac"),

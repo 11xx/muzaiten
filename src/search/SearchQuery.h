@@ -7,12 +7,12 @@
 //
 //   Free terms — matched against the combined text haystack (title + artist +
 //   album-artist + album + filename + path + date) or against a specific field
-//   when prefixed with "field:".  fzf-style operators are supported on free
-//   terms:
-//     ^word   — prefix anchor (must start the field)
-//     word$   — suffix anchor
-//     !word   — negate (must NOT match)
-//     'word   — force exact match even when fuzzy mode is on
+//   when prefixed with "field:".  fzf's operators are supported on free
+//   terms, with fzf's meaning in fuzzy mode (see isFuzzyTerm):
+//     ^word   — prefix anchor (must start the field), exact
+//     word$   — suffix anchor, exact
+//     !word   — negate (must NOT match), exact
+//     'word   — exact match in fuzzy mode; !'word excludes fuzzy matches
 //
 //   Quoted field values — a field value may carry spaces when double-quoted
 //   directly after the colon (strict, no space between ':' and '"'):
@@ -70,6 +70,13 @@ struct Term {
     bool      forceExact  = false;  // ' prefix (no-op when not in fuzzy mode)
     qint64    numericValue= 0;      // parsed value for numeric tokens
 };
+
+// Whether `term` matches as a subsequence scored by fzf's matcher rather than
+// as an exact substring, by fzf's operator rules: in fuzzy mode a bare term is
+// fuzzy, `'` makes it exact, `!` makes it an exact exclusion that `'` turns
+// back into a fuzzy one, and `^` or `$` anchor an exact match. In plain mode
+// every term is exact.
+bool isFuzzyTerm(const Term &term, bool fuzzyMode);
 
 struct SearchQuery {
     QVector<Term> terms;

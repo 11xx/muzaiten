@@ -119,6 +119,38 @@ private slots:
         QVERIFY(!matches(document, QStringLiteral("sx"), true));
     }
 
+    // fzf's operators keep fzf's meaning in fuzzy mode: `!` excludes exact
+    // substrings, `'` flips a term's exactness, `^` and `$` anchor exactly. A
+    // fuzzy negation would drop "abc" for `!ac`; an anchor read as a plain
+    // fuzzy term would let `^ac` match it.
+    void fuzzyModeOperatorsFollowFzf()
+    {
+        const MatchDocument document = doc(0, {field(MatchFieldRole::Title, QStringLiteral("abc"))});
+        QVERIFY(matches(document, QStringLiteral("ac"), true));
+        QVERIFY(matches(document, QStringLiteral("!ac"), true));
+        QVERIFY(!matches(document, QStringLiteral("!bc"), true));
+        QVERIFY(!matches(document, QStringLiteral("!'ac"), true));
+        QVERIFY(matches(document, QStringLiteral("!'ca"), true));
+        QVERIFY(!matches(document, QStringLiteral("'ac"), true));
+        QVERIFY(matches(document, QStringLiteral("'bc"), true));
+        QVERIFY(!matches(document, QStringLiteral("^ac"), true));
+        QVERIFY(matches(document, QStringLiteral("^ab"), true));
+        QVERIFY(!matches(document, QStringLiteral("ac$"), true));
+        QVERIFY(matches(document, QStringLiteral("bc$"), true));
+        QVERIFY(!matches(document, QStringLiteral("^ab$"), true));
+        QVERIFY(matches(document, QStringLiteral("^abc$"), true));
+    }
+
+    // A fuzzy free-text term aligns inside one folder or file name of a path,
+    // in the panel filters as in the library index; `path:` spans the path.
+    void fuzzyFreeTextMatchesOnePathComponent()
+    {
+        const MatchDocument document = doc(0, {field(MatchFieldRole::Path, QStringLiteral("/a/c/zzz.bin"))});
+        QVERIFY(!matches(document, QStringLiteral("ac"), true));
+        QVERIFY(matches(document, QStringLiteral("path:ac"), true));
+        QVERIFY(matches(document, QStringLiteral("zb"), true));
+    }
+
     void numericTermsOnlyMatchExposedValues()
     {
         const MatchDocument document = doc(0,
