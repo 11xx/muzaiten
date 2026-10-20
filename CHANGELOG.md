@@ -26,6 +26,12 @@
 - `muzaitenctl start-artist-radio`, `start-mix` and `start-taste-radio` reply
   once the background preparation finishes, with the same words as before, or
   `canceled` when another start or `stop-radio` replaced the request first.
+- The listening history settles its write-ahead log when it opens at startup,
+  so the first radio start of a session no longer pauses the window while that
+  log is created and synced to disk. Recording the opening picks on a busy
+  disk took a median 21 ms and up to 62 ms; it takes about 1 ms (100,000-track
+  library). The first play event, listen or rating of a session gains the
+  same.
 
 - Playlist import reads files and parses editor text in the background, reuses
   unchanged parsed entries for matching, and discards outdated results after
