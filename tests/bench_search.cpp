@@ -562,9 +562,10 @@ bool queries(const Search::SearchIndex &index, const QStringList &querySet, int 
     for (int mode = 0; mode < 2; ++mode) {
         if (modeChoice != 2 && modeChoice != mode) continue;
         const auto &v = overall[mode];
-        std::printf("  overall %-6s p50=%.3f ms p95=%.3f ms max=%.3f ms (%lld prefixes)\n",
-                    mode ? "fuzzy" : "plain", ms(percentile(v, 0.5)), ms(percentile(v, 0.95)),
-                    ms(*std::max_element(v.begin(), v.end())), static_cast<long long>(v.size()));
+        std::printf("  overall %-6s p50=%.3f ms p90=%.3f ms p95=%.3f ms max=%.3f ms (%lld prefixes)\n",
+                    mode ? "fuzzy" : "plain", ms(percentile(v, 0.5)), ms(percentile(v, 0.9)),
+                    ms(percentile(v, 0.95)), ms(*std::max_element(v.begin(), v.end())),
+                    static_cast<long long>(v.size()));
     }
     return true;
 }
@@ -801,15 +802,25 @@ int verifyIndex(const Records &records, int samples, quint64 seed)
             if (total < static_cast<int>(truth.size())) ++drops[fuzzy];
             else if (total > static_cast<int>(truth.size())) ++gains[fuzzy];
             if (!sameTop) ++topDifferences[fuzzy];
-            // The first record whose membership differs, else the first rank
-            // whose record or score differs.
+            // The first record whose membership differs, else the first shown
+            // record the index scores differently, else the first record the
+            // reference ranks into the list that the index left out.
             int record = -1;
             const QSet<int> indexed(matching.cbegin(), matching.cend());
             for (int i = 0; i < records.size() && record < 0; ++i) {
                 if (indexed.contains(i) != (referenceScores[static_cast<std::size_t>(i)] != INT_MIN)) record = i;
             }
+            for (qsizetype r = 0; r < results.size() && record < 0; ++r) {
+                if (results[r].score != referenceScores[static_cast<std::size_t>(results[r].index)]) {
+                    record = results[r].index;
+                }
+            }
             if (record < 0 && firstRank >= 0) {
-                record = std::min(results[firstRank].index, truth[static_cast<std::size_t>(firstRank)].index);
+                QSet<int> shown;
+                for (const auto &result : results) shown.insert(result.index);
+                for (std::size_t r = 0; r < std::min<std::size_t>(truth.size(), Search::kMaxResults) && record < 0; ++r) {
+                    if (!shown.contains(truth[r].index)) record = truth[r].index;
+                }
             }
             const Divergence divergence = record >= 0 ? divergenceDetail(records[record], parsed, fuzzy)
                                                       : Divergence{QStringLiteral("top list length"), QString()};
