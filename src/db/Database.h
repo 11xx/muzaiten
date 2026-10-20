@@ -122,8 +122,23 @@ public:
     void restoreCacheMemory();
 
     bool beginTransaction();
+    // Takes the write lock with the transaction's first statement. A writer
+    // sharing the file with another connection uses it: a deferred transaction
+    // that reads first fails instead of waiting when the other connection
+    // commits between its read and its first write.
+    bool beginImmediateTransaction();
     bool commitTransaction();
     bool rollbackTransaction();
+    // One PASSIVE checkpoint on this connection: copies what no reader still
+    // needs from the WAL into the database and never waits for a lock.
+    struct WalCheckpoint {
+        bool ok = false;
+        bool busy = false;
+        qint64 logFrames = 0;           // frames in the WAL
+        qint64 checkpointedFrames = 0;  // of those, already in the database
+        qint64 frameBytes = 0;          // bytes per frame on disk
+    };
+    WalCheckpoint checkpointWalPassive();
     // Brackets a scan/ingest run so upsertTrack can memoize artist/album ids
     // (append-only during a scan) instead of re-querying them per track. The
     // caches are cleared on begin and end; outside a session no caching happens.
@@ -133,6 +148,7 @@ public:
     // Fast first pass: insert path-derived placeholder rows (metadata_scanned=0)
     // for newly-enumerated files, without touching artists/albums. ON CONFLICT DO
     // NOTHING so it never clobbers an already-scanned row or resets its flag.
+    // One immediate transaction; a failure rolls it back.
     bool insertEnumeratedPlaceholders(const QVector<Track> &tracks);
     // path -> {file_mtime, file_size, metadata_scanned} for tracks under
     // rootPrefix, for the incremental-rescan diff. Empty rootPrefix returns all

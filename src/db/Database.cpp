@@ -948,6 +948,39 @@ bool Database::beginTransaction()
     return true;
 }
 
+bool Database::beginImmediateTransaction()
+{
+    QSqlQuery query(m_db);
+    if (!query.exec(QStringLiteral("BEGIN IMMEDIATE"))) {
+        m_lastError = query.lastError().text();
+        return false;
+    }
+    return true;
+}
+
+Database::WalCheckpoint Database::checkpointWalPassive()
+{
+    WalCheckpoint result;
+    QSqlQuery query(m_db);
+    if (!query.exec(QStringLiteral("PRAGMA page_size")) || !query.next()) {
+        m_lastError = query.lastError().text();
+        return result;
+    }
+    const qint64 pageSize = query.value(0).toLongLong();
+    query.finish();
+    if (!query.exec(QStringLiteral("PRAGMA wal_checkpoint(PASSIVE)")) || !query.next()) {
+        m_lastError = query.lastError().text();
+        return result;
+    }
+    result.ok = true;
+    result.busy = query.value(0).toInt() != 0;
+    result.logFrames = query.value(1).toLongLong();
+    result.checkpointedFrames = query.value(2).toLongLong();
+    // Each WAL frame is one page plus its 24-byte frame header.
+    result.frameBytes = pageSize + 24;
+    return result;
+}
+
 bool Database::rollbackTransaction()
 {
     m_artistIdCache.clear();
@@ -1201,8 +1234,7 @@ bool Database::insertEnumeratedPlaceholders(const QVector<Track> &tracks)
     if (tracks.isEmpty()) {
         return true;
     }
-    if (!m_db.transaction()) {
-        m_lastError = m_db.lastError().text();
+    if (!beginImmediateTransaction()) {
         return false;
     }
     QSqlQuery query(m_db);
@@ -1240,6 +1272,9 @@ bool Database::insertEnumeratedPlaceholders(const QVector<Track> &tracks)
     }
     if (!m_db.commit()) {
         m_lastError = m_db.lastError().text();
+        // A failed COMMIT leaves the transaction open; end it so the connection
+        // can begin the next one.
+        m_db.rollback();
         return false;
     }
     return true;
