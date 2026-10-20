@@ -121,16 +121,19 @@ public:
 
     void beginSession()
     {
-        if (open()) {
+        m_session = true;
+        if (m_database) {
             m_database->beginScanSession();
         }
     }
 
+    // The connection, and its page cache, lives from a session's first write
+    // to the session's end; a later write opens a fresh one.
     void endSession()
     {
-        if (m_database) {
-            m_database->endScanSession();
-        }
+        m_session = false;
+        m_database.reset();
+        m_error.clear();
     }
 
     void stamp(int scanRootId, const QString &lastError)
@@ -182,6 +185,9 @@ private:
             m_error = database->lastError();
             return false;
         }
+        if (m_session) {
+            database->beginScanSession();
+        }
         m_database = std::move(database);
         return true;
     }
@@ -231,6 +237,7 @@ private:
     Options m_options;
     std::unique_ptr<Database> m_database;
     QString m_error;
+    bool m_session = false;
 };
 
 ScanIngestService::ScanIngestService(QString databasePath, QObject *parent)

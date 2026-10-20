@@ -148,83 +148,103 @@ void ScanPipeline::runScan()
 
     const ThreadCounts threads = resolveThreads(m_rootPath, m_options);
     std::atomic_bool incomplete = false;
-    DirectoryWalker walker({threads.walkers, m_options.lowPriority, &m_cancel, &incomplete});
-    const std::vector<DirectoryWalker::Found> found = walker.enumerate(root.absoluteFilePath().toStdString());
-    const qint64 enumerated = static_cast<qint64>(found.size());
-
-    if (m_cancel) {
-        emit finished(enumerated, 0, 0, true);
-        return;
-    }
-
-    QSet<QString> seenPaths;
-    seenPaths.reserve(static_cast<int>(found.size()));
     std::vector<std::string> toRead;
-    toRead.reserve(found.size());
+    QStringList missing;
+    qint64 enumerated = 0;
     qint64 skipped = 0;
-    // Partition the enumeration: new files become directory-view placeholders now
-    // and defer their tag read to the background fill ("lazy"); changed files are
-    // re-read in the foreground (the fast incremental rescan); unchanged scanned
-    // files are skipped; existing placeholders are left for the fill. Deferring new
-    // files is what keeps a first scan fast — the foreground only does enumeration
-    // plus a handful of changed reads.
-    QVector<Track> placeholders;
-    for (const DirectoryWalker::Found &item : found) {
-        const QString path = QString::fromStdString(item.path);
-        seenPaths.insert(path);
-        const auto it = m_fingerprints.constFind(path);
-        if (it == m_fingerprints.constEnd()) {
-            const QFileInfo info(path);
-            Track placeholder;
-            placeholder.path = path;
-            placeholder.parentDir = info.absolutePath();
-            placeholder.filename = info.fileName();
-            placeholder.title = info.completeBaseName();
-            placeholder.fileSize = item.size;
-            placeholder.fileMtime = item.mtime;
-            if (m_options.guessPlaceholders) {
-                // Best-effort path parse so the row can show in the artist/album
-                // browse before its real tags are read (see PathMetadataGuesser).
-                const GuessedMetadata guessed = PathMetadataGuesser::guess(path, m_rootPath);
-                if (!guessed.title.isEmpty()) {
-                    placeholder.title = guessed.title;
-                }
-                placeholder.artistName = guessed.artist;
-                placeholder.albumArtistName = guessed.albumArtist;
-                placeholder.albumTitle = guessed.album;
-                placeholder.trackNumber = guessed.trackNumber;
+    {
+        DirectoryWalker walker({threads.walkers, m_options.lowPriority, &m_cancel, &incomplete});
+        std::vector<DirectoryWalker::Found> found = walker.enumerate(root.absoluteFilePath().toStdString());
+        enumerated = static_cast<qint64>(found.size());
+
+        if (m_cancel) {
+            emit finished(enumerated, 0, 0, true);
+            return;
+        }
+
+        // Known paths left in this map after the partition were not found on
+        // disk; only they can become missing. run() is single-shot, so the
+        // scan's own map is consumed instead of copied.
+        QHash<QString, TrackFingerprint> unseen = std::move(m_fingerprints);
+        toRead.reserve(std::min(found.size(), static_cast<std::size_t>(unseen.size())));
+        const qsizetype chunkSize = std::max(1, m_options.placeholderBatchSize);
+        QVector<Track> placeholders;
+        placeholders.reserve(chunkSize);
+        // Partition the enumeration: new files become directory-view placeholders now
+        // and defer their tag read to the background fill ("lazy"); changed files are
+        // re-read in the foreground (the fast incremental rescan); unchanged scanned
+        // files are skipped; existing placeholders are left for the fill. Deferring new
+        // files is what keeps a first scan fast — the foreground only does enumeration
+        // plus a handful of changed reads.
+        for (DirectoryWalker::Found &item : found) {
+            if (m_cancel) {
+                break;
             }
-            placeholders.push_back(std::move(placeholder));
-            continue;
+            const QString path = QString::fromStdString(item.path);
+            const auto it = unseen.find(path);
+            if (it == unseen.end()) {
+                const QFileInfo info(path);
+                Track placeholder;
+                placeholder.path = path;
+                placeholder.parentDir = info.absolutePath();
+                placeholder.filename = info.fileName();
+                placeholder.title = info.completeBaseName();
+                placeholder.fileSize = item.size;
+                placeholder.fileMtime = item.mtime;
+                if (m_options.guessPlaceholders) {
+                    // Best-effort path parse so the row can show in the artist/album
+                    // browse before its real tags are read (see PathMetadataGuesser).
+                    const GuessedMetadata guessed = PathMetadataGuesser::guess(path, m_rootPath);
+                    if (!guessed.title.isEmpty()) {
+                        placeholder.title = guessed.title;
+                    }
+                    placeholder.artistName = guessed.artist;
+                    placeholder.albumArtistName = guessed.albumArtist;
+                    placeholder.albumTitle = guessed.album;
+                    placeholder.trackNumber = guessed.trackNumber;
+                }
+                placeholders.push_back(std::move(placeholder));
+                if (placeholders.size() >= chunkSize) {
+                    if (!acquireDelivery()) {
+                        break;
+                    }
+                    emit enumeratedReady(placeholders);
+                    placeholders = QVector<Track>();
+                    placeholders.reserve(chunkSize);
+                }
+                continue;
+            }
+            const TrackFingerprint fingerprint = it.value();
+            unseen.erase(it);
+            if (!fingerprint.metadataScanned) {
+                // Existing placeholder: already visible; the background fill reads it.
+                continue;
+            }
+            if (m_options.forceFullRescan || fingerprint.mtime != item.mtime || fingerprint.size != item.size) {
+                toRead.push_back(std::move(item.path));
+            } else {
+                ++skipped;
+            }
         }
-        if (!it->metadataScanned) {
-            // Existing placeholder: already visible; the background fill reads it.
-            continue;
+        if (!m_cancel && !placeholders.isEmpty() && acquireDelivery()) {
+            emit enumeratedReady(placeholders);
         }
-        if (m_options.forceFullRescan || it->mtime != item.mtime || it->size != item.size) {
-            toRead.push_back(item.path);
-        } else {
-            ++skipped;
+        // Barrier: tag reads, missing detection and finished never overtake a
+        // placeholder chunk the receiver has not committed.
+        drainDelivery();
+        if (!m_cancel && !incomplete) {
+            missing = unseen.keys();
         }
-    }
-    if (!m_cancel && !placeholders.isEmpty()) {
-        emit enumeratedReady(placeholders);
     }
 
     emit progress(enumerated, static_cast<qint64>(toRead.size()), 0, QStringLiteral("reading"));
-    const qint64 indexed = processPaths(toRead, enumerated, QStringLiteral("reading"));
+    const qint64 indexed = m_cancel ? 0 : processPaths(toRead, enumerated, QStringLiteral("reading"));
     drainDelivery();
 
-    if (!m_cancel && !incomplete) {
-        QStringList missing;
-        for (auto it = m_fingerprints.constBegin(); it != m_fingerprints.constEnd(); ++it) {
-            if (!seenPaths.contains(it.key())) {
-                missing.append(it.key());
-            }
-        }
-        if (!missing.isEmpty()) {
-            emit missingReady(missing);
-        }
+    if (!m_cancel && !incomplete && !missing.isEmpty() && acquireDelivery()) {
+        emit missingReady(missing);
+        // Marking is a write too: finished never overtakes its commit.
+        drainDelivery();
     }
 
     if (incomplete) {

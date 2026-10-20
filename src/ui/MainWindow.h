@@ -441,8 +441,6 @@ private:
     void cancelScan();
     // Free the bit-perfect target device from PipeWire and retry playback.
     void attemptDeviceTakeover();
-    void ingestScanBatch(const QVector<Track> &tracks);
-    void ingestEnumeratedPlaceholders(const QVector<Track> &tracks);
     // Lazy background metadata fill of placeholder rows.
     void pumpMetadataFill();
     void startMetadataFill(const QStringList &paths);
@@ -456,7 +454,6 @@ private:
     void flushIncrementalRefresh();     // force a refresh now and stop the throttle
     void ensureIngestSession();
     void endIngestSessionIfIdle();
-    void markScannedTracksMissing(const QStringList &paths);
     void removeMissingTracks();
     void finishScan(qint64 enumerated, qint64 indexed, qint64 skipped, bool canceled);
     void onArtworkReady(const QString &token, const QImage &image, quint64 generation);

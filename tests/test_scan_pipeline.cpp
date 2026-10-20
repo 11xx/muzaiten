@@ -1,4 +1,5 @@
 #include "db/Database.h"
+#include "scanner/DirectoryWalker.h"
 #include "scanner/LibraryScanner.h"
 #include "scanner/ScanDelivery.h"
 #include "scanner/ScanPipeline.h"
@@ -37,6 +38,9 @@ private slots:
     void tagBatchesWaitForReceiverRelease();
     void cancelWakesProducerParkedOnDelivery_data();
     void cancelWakesProducerParkedOnDelivery();
+    void placeholderChunksFollowEnumeration_data();
+    void placeholderChunksFollowEnumeration();
+    void finishedWaitsForMissingRelease();
 
 private:
     static void writeWav(const QString &path, int sampleRate, int bitsPerSample, int channels, int frames);
@@ -282,6 +286,104 @@ void ScanPipelineTest::cancelWakesProducerParkedOnDelivery()
     QCOMPARE(run.missingSignals.load(), 0);
     QTRY_COMPARE(run.finished, 1);
     QVERIFY(run.canceled);
+}
+
+void ScanPipelineTest::placeholderChunksFollowEnumeration_data()
+{
+    QTest::addColumn<int>("chunkSize");
+    QTest::newRow("one") << 1;
+    QTest::newRow("remainder") << 3;
+    QTest::newRow("zero means one") << 0;
+    QTest::newRow("larger than the scan") << 512;
+}
+
+// Claim: placeholders arrive in chunks of at most placeholderBatchSize rows,
+// in enumeration order, independent of the tag batch size; a cancel after a
+// chunk emits no further chunk and no missing paths.
+void ScanPipelineTest::placeholderChunksFollowEnumeration()
+{
+    QFETCH(int, chunkSize);
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+    for (int i = 0; i < 11; ++i) {
+        const QString directory = root.filePath(QStringLiteral("album-%1").arg(i % 3));
+        QVERIFY(QDir().mkpath(directory));
+        writeWav(directory + QStringLiteral("/%1.wav").arg(i), 44100, 16, 2, 32);
+    }
+    DirectoryWalker walker({1, false, nullptr, nullptr});
+    QStringList expected;
+    for (const auto &found : walker.enumerate(root.path().toStdString())) expected.append(QString::fromStdString(found.path));
+    QCOMPARE(expected.size(), 11);
+    ScanPipeline::Options options;
+    options.walkerThreads = 1;
+    options.batchSize = 2;
+    options.placeholderBatchSize = chunkSize;
+    options.lowPriority = false;
+    const int cap = std::max(1, chunkSize);
+
+    ScanPipeline pipeline(root.path(), 0, {}, options);
+    QStringList delivered;
+    int chunks = 0;
+    int oversized = 0;
+    connect(&pipeline, &ScanPipeline::enumeratedReady, this, [&](const QVector<Track> &rows) {
+        ++chunks;
+        if (rows.isEmpty() || rows.size() > cap) ++oversized;
+        for (const Track &track : rows) delivered.append(track.path);
+    });
+    pipeline.run();
+    QCOMPARE(delivered, expected);
+    QCOMPARE(chunks, (11 + cap - 1) / cap);
+    QCOMPARE(oversized, 0);
+
+    const QString absent = root.filePath(QStringLiteral("absent.wav"));
+    ScanPipeline canceled(root.path(), 0, {{absent, {0, 1, true}}}, options);
+    QSignalSpy missing(&canceled, &ScanPipeline::missingReady);
+    QSignalSpy finished(&canceled, &ScanPipeline::finished);
+    int canceledChunks = 0;
+    connect(&canceled, &ScanPipeline::enumeratedReady, this, [&](const QVector<Track> &) {
+        ++canceledChunks;
+        canceled.cancel();
+    });
+    canceled.run();
+    QCOMPARE(canceledChunks, 1);
+    QCOMPARE(missing.count(), 0);
+    QCOMPARE(finished.count(), 1);
+    QVERIFY(finished.at(0).at(3).toBool());
+}
+
+// Claim: missing paths are delivered through the gate like any other write,
+// and finished is not emitted until the receiver has released them. Rejects a
+// scan whose completion overtakes the commit of its missing marks.
+void ScanPipelineTest::finishedWaitsForMissingRelease()
+{
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+    QHash<QString, TrackFingerprint> fingerprints;
+    for (int i = 0; i < 2; ++i) {
+        const QString path = root.filePath(QStringLiteral("%1.wav").arg(i));
+        writeWav(path, 44100, 16, 2, 32);
+        const QFileInfo info(path);
+        fingerprints.insert(path, {info.lastModified().toSecsSinceEpoch(), info.size(), true});
+    }
+    const QString absent = root.filePath(QStringLiteral("absent.wav"));
+    fingerprints.insert(absent, {0, 1, true});
+    ScanPipeline::Options options;
+    options.walkerThreads = 1;
+    options.lowPriority = false;
+    ThreadedRun run;
+    options.delivery = run.delivery;
+    QStringList missing;
+    run.start(new ScanPipeline(root.path(), 0, fingerprints, options));
+    connect(run.pipeline, &ScanPipeline::missingReady, this, [&](const QStringList &paths) { missing = paths; });
+
+    QVERIFY2(run.waitUntilParked(std::chrono::seconds(10)), "the producer never waited for the missing release");
+    QTRY_COMPARE(missing, QStringList{absent});
+    QTest::qWait(100);
+    QCOMPARE(run.finished, 0);
+    run.delivery->release();
+    QTRY_COMPARE_WITH_TIMEOUT(run.finished, 1, 5000);
+    QVERIFY(!run.canceled);
+    QCOMPARE(run.missingSignals.load(), 1);
 }
 
 void ScanPipelineTest::fastFirstPassDefersThenFills()

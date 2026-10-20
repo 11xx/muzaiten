@@ -21,8 +21,9 @@ class ScanDelivery;
 // Coordinates a fast, multi-threaded, cancellable library scan:
 //   enumerate (DirectoryWalker) -> diff against DB fingerprints (skip unchanged)
 //   -> parallel tag read + metadata-archive encode -> batched DB writes.
-// Lives on its own control thread; all DB writes happen on the receiver's
-// thread via the batchReady signal (single connection to library.sqlite).
+// Lives on its own control thread and owns no database connection: the
+// receiver of enumeratedReady, batchReady and missingReady commits them (in the
+// app, ScanIngestService on its own thread and connection).
 class ScanPipeline final : public QObject {
     Q_OBJECT
 
@@ -36,13 +37,17 @@ public:
         int walkerThreads = 0;   // 0 => auto from disk type
         int tagThreads = 0;      // 0 => auto from disk type
         int batchSize = 256;
+        // New-file placeholders per enumeratedReady chunk, separate from the
+        // tag batch size; values below 1 mean 1.
+        int placeholderBatchSize = 512;
         bool lowPriority = true;
         bool forceFullRescan = false;  // ignore fingerprint skip, re-read everything
         bool guessPlaceholders = false;  // fill placeholder artist/album/title from the path
         Profile profile = Profile::Balanced;
-        // When set, every batchReady waits for the receiver's release of the
-        // previous one, and missingReady/finished wait for the last release.
-        // A closed gate ends the run as canceled. Null emits unacknowledged.
+        // When set, every enumeratedReady, batchReady and missingReady waits
+        // for the receiver's release of the previous one; tag reads wait for
+        // the last placeholder chunk and finished for the last release. A
+        // closed gate ends the run as canceled. Null emits unacknowledged.
         std::shared_ptr<ScanDelivery> delivery;
         // When set, the scan reads its fingerprints with this on the scan
         // thread before enumerating, replacing the constructor's map. A
@@ -70,8 +75,10 @@ public slots:
     void cancel();
 
 signals:
-    // Path-derived rows for brand-new files, emitted after enumeration and before
-    // the tag read, so the directory/file view can show them immediately.
+    // Path-derived rows for brand-new files, emitted in chunks of at most
+    // placeholderBatchSize after enumeration and before the tag read, so the
+    // directory/file view can show them immediately. With a delivery gate each
+    // chunk waits for the previous one's release, like batchReady.
     void enumeratedReady(QVector<Track> placeholders);
     void batchReady(QVector<Track> tracks);
     void progress(qint64 enumerated, qint64 toProcess, qint64 processed, QString phase);

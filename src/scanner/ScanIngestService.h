@@ -18,7 +18,9 @@ class ScanPipeline;
 
 // Commits the library writes of scans and metadata fills on its own thread,
 // over its own read-write connection to the library, so the thread that owns
-// this object only receives notifications of what was committed.
+// this object only receives notifications of what was committed. The
+// connection is opened by the first write after a session begins and closed
+// when the session ends, so an idle service holds no connection or cache.
 //
 // Writes run in the order they were submitted, from every producer, each in
 // its own immediate transaction: a writer on another connection (the window's
@@ -66,7 +68,8 @@ public:
     void submitTracks(quint64 run, QVector<Track> tracks, std::shared_ptr<ScanDelivery> delivery);
     void submitMissing(quint64 run, QStringList paths, std::shared_ptr<ScanDelivery> delivery);
 
-    // Brackets a scan and fill run so tag batches reuse artist and album ids.
+    // Brackets a scan and fill run: tag batches reuse artist and album ids
+    // within it, and its end closes the connection.
     void beginSession();
     void endSession();
     // Records a scan root's last scan, with its error text or empty on success.

@@ -1683,8 +1683,6 @@ void MainWindow::forceRescanEnabledSourceDirectories() { m_scanController->force
 void MainWindow::scanSourceRoots(const QVector<ScanRoot> &roots) { m_scanController->scanSourceRoots(roots); }
 void MainWindow::startNextQueuedSourceScan() { m_scanController->startNextQueuedSourceScan(); }
 void MainWindow::cancelScan() { m_scanController->cancelScan(); }
-void MainWindow::ingestScanBatch(const QVector<Track> &tracks) { m_scanController->ingestScanBatch(tracks); }
-void MainWindow::ingestEnumeratedPlaceholders(const QVector<Track> &tracks) { m_scanController->ingestEnumeratedPlaceholders(tracks); }
 void MainWindow::scheduleIncrementalRefresh() { m_scanController->scheduleIncrementalRefresh(); }
 void MainWindow::flushIncrementalRefresh() { m_scanController->flushIncrementalRefresh(); }
 int MainWindow::scanProfileSetting() const { return m_scanController->scanProfileSetting(); }
@@ -1698,7 +1696,6 @@ void MainWindow::startMetadataFill(const QStringList &paths) { m_scanController-
 void MainWindow::finishMetadataFill(qint64 a, qint64 b, qint64 c, bool d) { m_scanController->finishMetadataFill(a, b, c, d); }
 void MainWindow::ensureDirectoryScanned(const QString &directory) { m_scanController->ensureDirectoryScanned(directory); }
 void MainWindow::finishScan(qint64 a, qint64 b, qint64 c, bool d) { m_scanController->finishScan(a, b, c, d); }
-void MainWindow::markScannedTracksMissing(const QStringList &paths) { m_scanController->markScannedTracksMissing(paths); }
 
 void MainWindow::removeMissingTracks()
 {
