@@ -3,7 +3,9 @@
 Shutdown stops and joins in-flight workers before destroying their owners or
 stores. A slow filesystem operation can delay exit until the operation returns.
 Scan batches commit as units; a failed batch rolls back. MPD catalog replacement
-keeps the previous catalog if the replacement fails or is interrupted.
+keeps the previous catalog if the replacement fails or is interrupted, and it
+takes the library's write lock as it begins, so a scan or an edit saving at
+that moment delays the import instead of failing it.
 
 muzaiten must assume the user's music library is irreplaceable.
 
@@ -51,6 +53,12 @@ committed. While the write-ahead log holds more than 64 MiB that an open reader
 keeps from being copied back into the database, the writer holds the scan
 after each commit until the copy catches up, so the log cannot grow without
 bound.
+The window's own library writes (ratings, flags, settings) leave copying the
+write-ahead log back into the database to a background thread: it copies once
+the log holds 500 pages and writes pause, or within a second of reaching 900
+pages while they continue, so the log is synced to disk about as often as
+SQLite's own threshold of 1,000 pages would sync it. The scan's writer copies the log back after its own
+commits, as SQLite does by default.
 A scan first reads all of the library's records for tracks under its directory,
 on the scan's own read-only connection so the window stays responsive.
 A database error, including one after some records have been read, stops the

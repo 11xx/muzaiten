@@ -57,6 +57,20 @@
   at that point took up to 26 ms, and up to 1 s and 3.6 s on a busy disk. They
   take about 1 ms, at most 7 ms on a busy disk (100,000-track library). The
   log is synced to disk at least as often as before.
+- The library's write-ahead log gets the same treatment: it is settled at
+  startup and copied into the database on the background thread, while a
+  scan's own writer keeps copying after its commits. Rating at ten ratings a
+  second on a 100,000-track library, about every 270 ratings the rating that
+  crossed the log's size limit, or the one after it, took a median 9 ms (up to
+  1.2 s), and 104 ms (up to 0.6 s) on a busy disk; it takes 0.2 ms, at most
+  0.8 ms. The session's first rating no longer syncs a new log: a median
+  16 ms becomes 8.5 ms, the rest being reads of cold library pages, and on a
+  busy disk 60 ms (up to 2 s) becomes 8 ms (up to 18 ms). Startup takes over
+  that sync instead (a median 8 ms longer, 46 ms on a busy disk). A rating
+  made while the background copy syncs the log to disk still waits for that
+  sync. A 100,000-file scan takes the same time and leaves the same library,
+  and with ratings made during it the log peaks no higher than before
+  (median 69 MB, at most 129 MB, against 71 MB and 331 MB).
 
 - Playlist import reads files and parses editor text in the background, reuses
   unchanged parsed entries for matching, and discards outdated results after
@@ -83,6 +97,12 @@
 
 ### Fixed
 
+- Adding tracks to a playlist one at a time let its write-ahead log grow until
+  the app closed, because each addition kept a read open across its write and
+  SQLite skipped every checkpoint: 2,000 additions grew it to about 25 MB. It
+  stays near SQLite's limit of about 4 MB.
+- An MPD import that began while a scan or a window edit was saving to the
+  library failed with `database is locked`; it waits for that save instead.
 - Library shuffle pulls a library track on the configured share of steps when
   a track ends, as it does on Next. With gapless playback a natural end pulled
   on only the square of that share (9% of steps at 30%), because the step
