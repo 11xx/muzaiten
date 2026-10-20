@@ -76,7 +76,11 @@ struct Term {
 // fuzzy, `'` makes it exact, `!` makes it an exact exclusion that `'` turns
 // back into a fuzzy one, and `^` or `$` anchor an exact match. In plain mode
 // every term is exact.
-bool isFuzzyTerm(const Term &term, bool fuzzyMode);
+inline bool isFuzzyTerm(const Term &term, bool fuzzyMode)
+{
+    if (!fuzzyMode || term.prefixAnchor || term.suffixAnchor) return false;
+    return term.negate ? term.forceExact : !term.forceExact;
+}
 
 struct SearchQuery {
     QVector<Term> terms;

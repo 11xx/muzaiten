@@ -286,12 +286,6 @@ SearchQuery SearchQuery::parse(const QString &queryString)
     return q;
 }
 
-bool isFuzzyTerm(const Term &term, bool fuzzyMode)
-{
-    if (!fuzzyMode || term.prefixAnchor || term.suffixAnchor) return false;
-    return term.negate ? term.forceExact : !term.forceExact;
-}
-
 bool narrows(const SearchQuery &before, const SearchQuery &after)
 {
     if (before.isEmpty() || after.terms.size() < before.terms.size()
