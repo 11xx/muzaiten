@@ -151,19 +151,22 @@ private slots:
         backend.setProfile(pulseProfile());
         QSignalSpy errors(&backend, &PlaybackBackend::errorOccurred);
         backend.play(url("long-a"));
-        QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), m_main, 8000);
+        QCOMPARE(awaitRoute(m_main), m_main);
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
 
         m_graph->removeModule(m_modules.take(m_main));
-        QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), m_other, 8000);
+        QCOMPARE(awaitRoute(m_other), m_other);
 
         const int fallbackStream = m_graph->streamIndex();
         backend.play(url("long-b"));
-        QTRY_VERIFY_WITH_TIMEOUT(m_graph->streamIndex() >= 0 && m_graph->streamIndex() != fallbackStream, 8000);
+        QVERIFY(QTest::qWaitFor([&] {
+            const int index = m_graph->streamIndex();
+            return index >= 0 && index != fallbackStream;
+        }, 8000));
         QCOMPARE(m_graph->requestedTarget(), QString());
 
         m_modules.insert(m_main, m_graph->addSink(m_main));
-        QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), m_main, 8000);
+        QCOMPARE(awaitRoute(m_main), m_main);
         QVERIFY(m_graph->carriesAudio(m_main));
         QCOMPARE(errors.count(), 0);
         backend.stop();
@@ -179,19 +182,22 @@ private slots:
         QSignalSpy advanced(&backend, &PlaybackBackend::preparedTrackStarted);
         backend.play(url("short-8k"));
         backend.prepareNext(url("long-16k"));
-        QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), m_main, 8000);
+        QCOMPARE(awaitRoute(m_main), m_main);
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
 
         m_graph->removeModule(m_modules.take(m_main));
-        QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), m_other, 8000);
+        QCOMPARE(awaitRoute(m_other), m_other);
 
         const int fallbackStream = m_graph->streamIndex();
         QTRY_COMPARE_WITH_TIMEOUT(advanced.count(), 1, 10000);
-        QTRY_VERIFY_WITH_TIMEOUT(m_graph->streamIndex() >= 0 && m_graph->streamIndex() != fallbackStream, 8000);
+        QVERIFY(QTest::qWaitFor([&] {
+            const int index = m_graph->streamIndex();
+            return index >= 0 && index != fallbackStream;
+        }, 8000));
         QCOMPARE(m_graph->requestedTarget(), QString());
 
         m_modules.insert(m_main, m_graph->addSink(m_main));
-        QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), m_main, 8000);
+        QCOMPARE(awaitRoute(m_main), m_main);
         QCOMPARE(errors.count(), 0);
         backend.stop();
     }
@@ -217,20 +223,20 @@ private slots:
         backend.setProfile(profile);
         QSignalSpy errors(&backend, &PlaybackBackend::errorOccurred);
         backend.play(url("long-a"));
-        QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), m_main, 8000);
+        QCOMPARE(awaitRoute(m_main), m_main);
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
 
         QVERIFY(wiremix ? m_graph->mixerMove(m_other) : m_graph->pulseMove(m_other));
 
         backend.pause();
-        QTRY_VERIFY_WITH_TIMEOUT(m_graph->streams().isEmpty(), 8000);
+        QVERIFY(QTest::qWaitFor([&] { return m_graph->streams().isEmpty(); }, 8000));
         // No stream exists while soft-paused, so this only rewrites what the
         // element remembers; it moves nothing.
         g_object_set(G_OBJECT(backend.m_audioSink), "device", m_main.toUtf8().constData(), nullptr);
 
         backend.resume();
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
-        QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), m_other, 8000);
+        QCOMPARE(awaitRoute(m_other), m_other);
         QCOMPARE(m_graph->requestedTarget(), QString());
         QVERIFY(m_graph->carriesAudio(m_other));
         QCOMPARE(errors.count(), 0);
@@ -252,7 +258,7 @@ private slots:
         QSignalSpy advanced(&backend, &PlaybackBackend::preparedTrackStarted);
         backend.play(url("short-8k"));
         backend.prepareNext(url("long-16k"));
-        QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), virtualSink, 8000);
+        QCOMPARE(awaitRoute(virtualSink), virtualSink);
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
         QCOMPARE(m_graph->requestedTarget(), virtualSink);
         QCOMPARE(backend.outputStatus().route, OutputStatus::Route::Preferred);
@@ -271,8 +277,11 @@ private slots:
         // The next track has another sample rate, so the sink reopens.
         const int firstStream = m_graph->streamIndex();
         QTRY_COMPARE_WITH_TIMEOUT(advanced.count(), 1, 10000);
-        QTRY_VERIFY_WITH_TIMEOUT(m_graph->streamIndex() >= 0 && m_graph->streamIndex() != firstStream, 8000);
-        QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), virtualSink, 8000);
+        QVERIFY(QTest::qWaitFor([&] {
+            const int index = m_graph->streamIndex();
+            return index >= 0 && index != firstStream;
+        }, 8000));
+        QCOMPARE(awaitRoute(virtualSink), virtualSink);
         QCOMPARE(m_graph->requestedTarget(), virtualSink);
         QCOMPARE(adopted.count(), 0);
         QCOMPARE(errors.count(), 0);
@@ -314,12 +323,12 @@ private slots:
         m_modules.insert(late, m_graph->addSink(late));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
         QVERIFY(backend.m_playingUri.endsWith(QStringLiteral("long-b.wav")));
-        QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), late, 8000);
+        QCOMPARE(awaitRoute(late), late);
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 8000);
 
         m_graph->removeModule(m_modules.take(late));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Buffering, 8000);
-        QTRY_VERIFY_WITH_TIMEOUT(m_graph->streams().isEmpty(), 8000);
+        QVERIFY(QTest::qWaitFor([&] { return m_graph->streams().isEmpty(); }, 8000));
         QVERIFY(backend.outputStatus().currentEndpoint.isEmpty());
         const qint64 held = backend.position();
         QVERIFY2(held >= 1500, qPrintable(QString::number(held)));
@@ -334,7 +343,7 @@ private slots:
 
         backend.resume();
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
-        QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), late, 8000);
+        QCOMPARE(awaitRoute(late), late);
         QVERIFY2(backend.position() >= held - 250, qPrintable(QString::number(backend.position())));
         QCOMPARE(backend.outputStatus().preferredEndpoint, late);
         QCOMPARE(errors.count(), 0);
@@ -365,19 +374,19 @@ private slots:
         QSignalSpy adopted(&backend, &PlaybackBackend::sharedEndpointChosenExternally);
         QSignalSpy errors(&backend, &PlaybackBackend::errorOccurred);
         backend.play(url("long-a"));
-        QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), preferred, 8000);
+        QCOMPARE(awaitRoute(preferred), preferred);
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
         QTRY_COMPARE_WITH_TIMEOUT(backend.outputStatus().currentEndpoint, preferred, 8000);
 
         m_graph->removeModule(m_modules.take(preferred));
-        QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), m_main, 8000);
+        QCOMPARE(awaitRoute(m_main), m_main);
         QTRY_COMPARE_WITH_TIMEOUT(backend.outputStatus().currentEndpoint, m_main, 8000);
         QTRY_COMPARE_WITH_TIMEOUT(backend.outputStatus().route, OutputStatus::Route::Fallback, 8000);
         QCOMPARE(backend.state(), PlaybackBackend::State::Playing);
         QTest::qWait(1500);
 
         m_modules.insert(preferred, m_graph->addSink(preferred));
-        QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), preferred, 8000);
+        QCOMPARE(awaitRoute(preferred), preferred);
         QTRY_COMPARE_WITH_TIMEOUT(backend.outputStatus().route, OutputStatus::Route::Preferred, 8000);
         QTest::qWait(1500);
         QCOMPARE(adopted.count(), 0);
@@ -414,14 +423,14 @@ private slots:
         m_graph->removeModule(m_modules.take(preferred));
         if (fallback) {
             QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 10000);
-            QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), m_main, 8000);
+            QCOMPARE(awaitRoute(m_main), m_main);
         } else {
             QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Buffering, 10000);
-            QTRY_VERIFY_WITH_TIMEOUT(m_graph->streams().isEmpty(), 8000);
+            QVERIFY(QTest::qWaitFor([&] { return m_graph->streams().isEmpty(); }, 8000));
         }
         m_modules.insert(preferred, m_graph->addSink(preferred));
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 10000);
-        QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), preferred, 8000);
+        QCOMPARE(awaitRoute(preferred), preferred);
         backend.stop();
     }
 
@@ -446,7 +455,7 @@ private slots:
         backend.setProfile(profile);
         QSignalSpy adopted(&backend, &PlaybackBackend::sharedEndpointChosenExternally);
         backend.play(url("long-a"));
-        QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), preferred, 8000);
+        QCOMPARE(awaitRoute(preferred), preferred);
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
 
         QVERIFY(wiremix ? m_graph->mixerMove(m_other) : m_graph->pulseMove(m_other));
@@ -455,9 +464,9 @@ private slots:
         QCOMPARE(backend.outputStatus().preferredEndpoint, m_other);
 
         backend.pause();
-        QTRY_VERIFY_WITH_TIMEOUT(m_graph->streams().isEmpty(), 8000);
+        QVERIFY(QTest::qWaitFor([&] { return m_graph->streams().isEmpty(); }, 8000));
         backend.resume();
-        QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), m_other, 8000);
+        QCOMPARE(awaitRoute(m_other), m_other);
         QCOMPARE(m_graph->requestedTarget(), m_other);
         backend.stop();
     }
@@ -488,7 +497,7 @@ private slots:
         backend.setProfile(profile);
         QSignalSpy adopted(&backend, &PlaybackBackend::sharedEndpointChosenExternally);
         backend.play(url("long-a"));
-        QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), preferred, 8000);
+        QCOMPARE(awaitRoute(preferred), preferred);
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
 
         // No event processing from the move until the next stream is open.
@@ -496,7 +505,8 @@ private slots:
         const int movedStream = m_graph->streamIndex();
         backend.play(url("long-b"));
         QVERIFY(PrivateAudioGraph::waitFor([&] {
-            return m_graph->streamIndex() >= 0 && m_graph->streamIndex() != movedStream;
+            const int index = m_graph->streamIndex();
+            return index >= 0 && index != movedStream;
         }));
         QCOMPARE(m_graph->requestedTarget(), m_other);
         QVERIFY(PrivateAudioGraph::waitFor([&] { return m_graph->route() == m_other; }));
@@ -523,7 +533,7 @@ private slots:
         started.start();
         backend.play(url("short-8k"));
         backend.prepareNext(url("long-16k"));
-        QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), preferred, 8000);
+        QCOMPARE(awaitRoute(preferred), preferred);
         QTRY_VERIFY_WITH_TIMEOUT(started.elapsed() >= 2300, 8000);
 
         // From the move until the reopened stream is checked, the owner
@@ -531,7 +541,8 @@ private slots:
         QVERIFY(m_graph->mixerMove(m_other));
         const int movedStream = m_graph->streamIndex();
         QVERIFY(PrivateAudioGraph::waitFor([&] {
-            return m_graph->streamIndex() >= 0 && m_graph->streamIndex() != movedStream;
+            const int index = m_graph->streamIndex();
+            return index >= 0 && index != movedStream;
         }, 6000));
         QCOMPARE(m_graph->requestedTarget(), m_other);
         QVERIFY(PrivateAudioGraph::waitFor([&] { return m_graph->route() == m_other; }));
@@ -568,7 +579,7 @@ private slots:
         backend.setProfile(profile);
         QSignalSpy adopted(&backend, &PlaybackBackend::sharedEndpointChosenExternally);
         backend.play(url("long-a"));
-        QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), preferred, 8000);
+        QCOMPARE(awaitRoute(preferred), preferred);
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
 
         m_graph->removeModule(m_modules.take(preferred));
@@ -577,17 +588,17 @@ private slots:
 
         if (fallback) {
             QTRY_COMPARE_WITH_TIMEOUT(backend.outputStatus().route, OutputStatus::Route::Fallback, 8000);
-            QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), m_main, 8000);
+            QCOMPARE(awaitRoute(m_main), m_main);
         } else {
             QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Buffering, 8000);
-            QTRY_VERIFY_WITH_TIMEOUT(m_graph->streams().isEmpty(), 8000);
+            QVERIFY(QTest::qWaitFor([&] { return m_graph->streams().isEmpty(); }, 8000));
         }
         QTest::qWait(2000);
         QCOMPARE(adopted.count(), 0);
         QCOMPARE(backend.outputStatus().preferredEndpoint, preferred);
 
         m_modules.insert(preferred, m_graph->addSink(preferred));
-        QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), preferred, 12000);
+        QCOMPARE(awaitRoute(preferred, 12000), preferred);
         QCOMPARE(adopted.count(), 0);
         backend.stop();
     }
@@ -712,7 +723,7 @@ private slots:
         backend.setProfile(profile);
         QSignalSpy adopted(&backend, &PlaybackBackend::sharedEndpointChosenExternally);
         backend.play(url("long-a"));
-        QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), preferred, 8000);
+        QCOMPARE(awaitRoute(preferred), preferred);
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
 
         // No event processing from the move until the new output is chosen.
@@ -727,7 +738,7 @@ private slots:
         QCOMPARE(adopted.count(), 0);
         QCOMPARE(backend.outputStatus().preferredEndpoint, chosen);
         backend.play(url("long-b"));
-        QTRY_COMPARE_WITH_TIMEOUT(m_graph->route(), chosen, 8000);
+        QCOMPARE(awaitRoute(chosen), chosen);
         QCOMPARE(m_graph->requestedTarget(), chosen);
         QTest::qWait(1500);
         QCOMPARE(adopted.count(), 0);
@@ -736,6 +747,21 @@ private slots:
     }
 
 private:
+    // The route of the only playback stream once it is |sink|, or the last
+    // route seen when |ms| pass first. The sink element opens short-lived
+    // streams of its own (a format probe before each stream, a reopen at a
+    // sample-rate change), so two graph reads in a row can differ. The verdict
+    // comes from a single read: QTRY_* reads again to confirm a match and to
+    // report a miss, and that read can land between two such streams.
+    QString awaitRoute(const QString &sink, int ms = 8000) const
+    {
+        QString seen;
+        return QTest::qWaitFor([&] {
+            seen = m_graph->route();
+            return seen == sink;
+        }, ms) ? sink : seen;
+    }
+
     QString path(const char *name) const
     {
         return m_dir.filePath(QString::fromLatin1(name) + QStringLiteral(".wav"));
