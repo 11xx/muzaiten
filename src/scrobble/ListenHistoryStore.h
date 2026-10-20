@@ -173,6 +173,9 @@ public:
     bool isOpen() const;
     QString lastError() const { return m_lastError; }
     void releaseCacheMemory();
+    // Stops commits on this connection from checkpointing the WAL, for a
+    // store that a WalCheckpointer checkpoints from its own thread.
+    bool disableAutoCheckpoint();
 
     // Records a completed listen. Duplicate (timestamp, artist, title) rows are
     // ignored so replays of the same event (e.g. session restore) collapse.

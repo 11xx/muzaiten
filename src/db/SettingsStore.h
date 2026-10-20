@@ -20,6 +20,9 @@ public:
     bool isOpen() const;
     QString lastError() const { return m_lastError; }
     void releaseCacheMemory();
+    // Stops commits on this connection from checkpointing the WAL, for a
+    // store that a WalCheckpointer checkpoints from its own thread.
+    bool disableAutoCheckpoint();
     QString setting(const QString &key, const QString &fallback = {}) const;
     bool setSetting(const QString &key, const QString &value);
     bool removeSetting(const QString &key);

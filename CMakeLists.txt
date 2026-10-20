@@ -119,6 +119,7 @@ set(MUZAITEN_SOURCES
     src/db/PlaylistDatabase.cpp
     src/db/SettingsStore.cpp
     src/db/SqlUtil.cpp
+    src/db/WalCheckpointer.cpp
     src/features/FeatureStore.cpp
     src/features/FeatureStoreLock.cpp
     src/features/QualityRank.cpp
@@ -299,6 +300,7 @@ set(MUZAITEN_HEADERS
     src/db/PlaylistDatabase.h
     src/db/SettingsStore.h
     src/db/Schema.h
+    src/db/WalCheckpointer.h
     src/features/FeatureStore.h
     src/features/FeatureStoreIndexes.h
     src/features/FeatureStoreLock.h
@@ -483,7 +485,7 @@ set(MUZAITEN_DB_SOURCES
     src/db/SettingsStore.cpp
 )
 
-set(MUZAITEN_SQL_SOURCES src/db/SqlUtil.cpp)
+set(MUZAITEN_SQL_SOURCES src/db/SqlUtil.cpp src/db/WalCheckpointer.cpp)
 
 set(MUZAITEN_FEATURES_SOURCES
     src/features/FeatureStore.cpp

@@ -85,6 +85,12 @@ bool writeWalFrame(QSqlDatabase database, QString *error)
     return true;
 }
 
+bool disableAutoCheckpoint(QSqlDatabase database)
+{
+    QSqlQuery query(database);
+    return query.exec(QStringLiteral("PRAGMA wal_autocheckpoint=0"));
+}
+
 QString likeEscaped(QString value)
 {
     value.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));

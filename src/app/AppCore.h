@@ -41,6 +41,7 @@ class QRandomGenerator;
 class QSystemTrayIcon;
 class QThread;
 class SettingsStore;
+class WalCheckpointer;
 
 class AppCore final : public QObject {
     Q_OBJECT
@@ -361,6 +362,9 @@ private:
     std::unique_ptr<ArtworkCache>      m_artworkCache;
     std::unique_ptr<FeatureStore>      m_features;
     std::unique_ptr<ListenHistoryStore> m_listenHistory;
+    // Declared after the stores it watches, so its connections close first and
+    // a store's own close remains the one that removes the WAL.
+    std::unique_ptr<WalCheckpointer>   m_walCheckpointer;
     RadioProfileStore                  m_radioProfileStore;
     std::unique_ptr<RadioSession>      m_radioSession;
     // The latest uncommitted provider proposal: the session as it stands after

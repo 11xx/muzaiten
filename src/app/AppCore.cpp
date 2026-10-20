@@ -11,6 +11,7 @@
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsStore.h"
+#include "db/WalCheckpointer.h"
 #include "features/FeatureStore.h"
 #include "features/QualityRank.h"
 #include "features/SongIdentity.h"
@@ -270,10 +271,17 @@ AppCore::AppCore(PlaybackBackend *backend, QObject *parent)
         StartupStorage::fail(QStringLiteral("playlists"), playlistDatabasePath(), m_playlistDb->lastError());
     }
 
-    m_state = std::make_unique<SettingsStore>(QDir(AppPaths::stateDir()).filePath(QStringLiteral("state.sqlite")));
-    if (!m_state->isOpen()) StartupStorage::fail(QStringLiteral("state"), QDir(AppPaths::stateDir()).filePath(QStringLiteral("state.sqlite")), m_state->lastError());
+    const QString statePath = QDir(AppPaths::stateDir()).filePath(QStringLiteral("state.sqlite"));
+    m_state = std::make_unique<SettingsStore>(statePath);
+    if (!m_state->isOpen()) StartupStorage::fail(QStringLiteral("state"), statePath, m_state->lastError());
     m_listenHistory = std::make_unique<ListenHistoryStore>(listenHistoryPath());
     if (!m_listenHistory->isOpen()) StartupStorage::fail(QStringLiteral("history"), listenHistoryPath(), m_listenHistory->lastError());
+    // Volume, queue, radio pick and play-event writes commit on this thread;
+    // checkpointing their WALs here would stall the interactive write that
+    // happens to cross the threshold.
+    m_walCheckpointer = std::make_unique<WalCheckpointer>();
+    if (m_walCheckpointer->watch(statePath)) m_state->disableAutoCheckpoint();
+    if (m_walCheckpointer->watch(listenHistoryPath())) m_listenHistory->disableAutoCheckpoint();
     sweepOrphanScrobbleTokens();
     AppPaths::writeDefaultConfigIfMissing();
     m_radioProfileStore.load(m_database->setting(QStringLiteral("radio.scoringWeights")).toUtf8());

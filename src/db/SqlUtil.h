@@ -37,4 +37,8 @@ bool validateSchemaVersion(QSqlDatabase database, const QString &table,
 // on its connection appends without syncing.
 bool writeWalFrame(QSqlDatabase database, QString *error);
 
+// Turns off the connection's automatic WAL checkpoints (wal_autocheckpoint=0).
+// Closing the last connection still checkpoints and removes the WAL.
+bool disableAutoCheckpoint(QSqlDatabase database);
+
 } // namespace SqlUtil

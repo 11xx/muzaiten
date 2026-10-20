@@ -76,6 +76,11 @@ void SettingsStore::releaseCacheMemory()
     pragma.exec(QStringLiteral("PRAGMA shrink_memory"));
 }
 
+bool SettingsStore::disableAutoCheckpoint()
+{
+    return m_ready && SqlUtil::disableAutoCheckpoint(m_db);
+}
+
 QString SettingsStore::setting(const QString &key, const QString &fallback) const
 {
     if (!m_db.isOpen()) {

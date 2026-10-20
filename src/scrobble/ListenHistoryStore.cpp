@@ -466,6 +466,11 @@ void ListenHistoryStore::releaseCacheMemory()
     pragma.exec(QStringLiteral("PRAGMA shrink_memory"));
 }
 
+bool ListenHistoryStore::disableAutoCheckpoint()
+{
+    return isOpen() && SqlUtil::disableAutoCheckpoint(m_db);
+}
+
 qint64 ListenHistoryStore::recordListen(const Track &track, qint64 listenedAtSecs,
                                         const QStringList &destinationIds)
 {
