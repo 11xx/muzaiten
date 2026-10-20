@@ -64,8 +64,8 @@
   rolled its chance twice. Each step now rolls once and draws its library
   track once, while the previous track plays, and that track is the one that
   plays: a pulling step on a 100,000-track library runs one random-track query
-  on the window's thread instead of two (a median 39 ms instead of 56 to 80 ms
-  under load). Radio shuffle likewise asks the radio engine once per step and
+  on the window's thread instead of two (a median of 35 to 42 ms instead of 55
+  to 82 ms, 16-core machine under load). Radio shuffle likewise asks the radio engine once per step and
   plays the pick it prepared. A prepared pull is set aside, and the step
   decides afresh, when the queue, the shuffle mode or its chance changes
   first, or the track goes missing. Next under shuffle still picks a fresh
