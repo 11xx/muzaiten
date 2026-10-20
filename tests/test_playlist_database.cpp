@@ -1,10 +1,14 @@
 #include "db/PlaylistDatabase.h"
 
+#include <QFile>
 #include <QFileInfo>
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QTemporaryDir>
+#include <QtEndian>
 #include <QtTest>
+
+#include <algorithm>
 
 class TestPlaylistDatabase final : public QObject {
     Q_OBJECT
@@ -20,6 +24,7 @@ private slots:
     void externalIdRoundTripAndV2Migration();
     void sourceTextRoundTripAndImmutability();
     void openInitializesWalBeforeFirstEdit();
+    void addingItemsKeepsTheWalCheckpointed();
 
 private:
     static PlaylistItem makeItem(const QString &path, const QString &title,
@@ -306,6 +311,41 @@ void TestPlaylistDatabase::openInitializesWalBeforeFirstEdit()
     QVERIFY(db.open(path));
     QVERIFY2(QFileInfo(wal).size() > 0, "the open must leave a WAL frame behind");
     QCOMPARE(db.playlists().size(), 1);
+}
+
+// Claim: appending 2,000 items keeps the WAL near SQLite's automatic
+// checkpoint threshold of 1,000 frames, because each addition finishes its
+// read before it writes. Rejects an addItem whose ordinal SELECT stays active
+// across its INSERT and commit: the connection then never leaves its read
+// transaction, no checkpoint runs, and the WAL grows with every item (three
+// frames each) until the store closes.
+void TestPlaylistDatabase::addingItemsKeepsTheWalCheckpointed()
+{
+    QTemporaryDir dir;
+    const QString path = dir.filePath(QStringLiteral("playlists.sqlite"));
+    PlaylistDatabase db(QStringLiteral("pl-test-wal-bound"));
+    QVERIFY(db.open(path));
+    const qint64 id = db.createPlaylist(QStringLiteral("Long"));
+    QVERIFY(id > 0);
+
+    QFile wal(path + QStringLiteral("-wal"));
+    QVERIFY(wal.open(QIODevice::ReadOnly));
+    const QByteArray header = wal.read(32);
+    QCOMPARE(header.size(), 32);
+    // The WAL header stores the page size at offset 8; each frame is a page
+    // plus a 24-byte frame header.
+    const qint64 frameBytes = qFromBigEndian<quint32>(header.constData() + 8) + 24;
+    qint64 mostFrames = 0;
+    for (int i = 0; i < 2000; ++i) {
+        QVERIFY(db.addItem(id, makeItem(QStringLiteral("/music/%1.flac").arg(i), QStringLiteral("Song %1").arg(i))) > 0);
+        mostFrames = std::max(mostFrames, (QFileInfo(wal.fileName()).size() - 32) / frameBytes);
+    }
+
+    QVERIFY2(mostFrames < 1100, qPrintable(QStringLiteral("the WAL reached %1 frames").arg(mostFrames)));
+    const QVector<PlaylistItem> items = db.items(id);
+    QCOMPARE(items.size(), 2000);
+    QCOMPARE(items.last().ordinal, 1999);
+    QCOMPARE(items.last().trackPath, QStringLiteral("/music/1999.flac"));
 }
 
 QTEST_MAIN(TestPlaylistDatabase)

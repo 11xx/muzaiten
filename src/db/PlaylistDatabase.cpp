@@ -362,6 +362,10 @@ qint64 PlaylistDatabase::addItem(qint64 playlistId, const PlaylistItem &item)
     if (maxQuery.exec() && maxQuery.next()) {
         ordinal = maxQuery.value(0).toInt();
     }
+    // While a statement is active the connection stays in its read
+    // transaction, and SQLite skips the automatic checkpoint after the commits
+    // below.
+    maxQuery.finish();
 
     const qint64 now = nowSecs();
     QSqlQuery query(m_db);
