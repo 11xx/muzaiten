@@ -2,6 +2,8 @@
 // Usage: bench_search --library PATH [--scale N] [--queries FILE] [--repeat R]
 //        bench_search --library PATH --cold-build [--digest-out FILE]
 //        bench_search --library PATH --refresh
+//        bench_search --library PATH --verify-bounds N [--seed S]
+//        bench_search --library PATH --verify-index N [--seed S]
 //        bench_search --synthesize PATH --tracks N
 //        bench_search --append-capacity
 
@@ -22,6 +24,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
+#include <QMap>
 #include <QSet>
 #include <QSqlDatabase>
 #include <QSqlQuery>
@@ -35,6 +38,7 @@
 #include <cstdio>
 #include <random>
 #include <climits>
+#include <thread>
 
 #ifdef Q_OS_LINUX
 #include <sys/resource.h>
@@ -598,9 +602,9 @@ bool runScale(const Records &original, int scale, const Search::CacheSignature &
 // Randomized check of the matcher's prefilter against the original matcher:
 // membership agrees, the bound never undercuts the score, an exact bound is
 // the score, and the masked scorer returns the original score.
-int verifyBounds(const Records &records, int samples)
+int verifyBounds(const Records &records, int samples, quint64 seed)
 {
-    std::mt19937_64 rng(20260927);
+    std::mt19937_64 rng(seed);
     const auto pick = [&](qsizetype n) {
         return std::uniform_int_distribution<qsizetype>(0, std::max<qsizetype>(0, n - 1))(rng);
     };
@@ -660,25 +664,86 @@ int verifyBounds(const Records &records, int samples)
 }
 
 
-// End-to-end check of SearchIndex::match against the original matcher run over
-// every record and fully sorted: same total, same top results in order.
-int verifyIndex(const Records &records, int samples)
+// Which side decided a record differently, and where: the first term whose
+// one-term query the index and the reference answer differently, and the first
+// field of that term where they differ, with the index route that field takes.
+struct Divergence {
+    QString kind;    // branch, side and field: the class this divergence counts under
+    QString detail;
+};
+
+Divergence divergenceDetail(const Search::SearchRecord &rec, const Search::SearchQuery &query, bool fuzzy)
+{
+    const auto decide = [fuzzy](const Search::SearchRecord &record, const Search::SearchQuery &q) {
+        Search::SearchIndex one;
+        one.build({record});
+        int total = 0;
+        const auto results = one.match(q, fuzzy, {}, &total);
+        const int indexScore = total && !results.isEmpty() ? results.front().score : INT_MIN;
+        return std::pair{indexScore, Search::matchSearchRecord(record, q, fuzzy)};
+    };
+    const auto side = [](int indexScore, int referenceScore) {
+        if (indexScore == INT_MIN) return QStringLiteral("index-drops");
+        if (referenceScore == INT_MIN) return QStringLiteral("index-adds");
+        return QStringLiteral("index-scores");
+    };
+    struct Field { const char *name; QString Search::SearchRecord::*norm; };
+    static constexpr Field fields[] = {
+        {"title", &Search::SearchRecord::normTitle}, {"artist", &Search::SearchRecord::normArtist},
+        {"albumartist", &Search::SearchRecord::normAlbumArtist}, {"album", &Search::SearchRecord::normAlbum},
+        {"filename", &Search::SearchRecord::normFilename}, {"path", &Search::SearchRecord::normPath}};
+    for (const Search::Term &term : query.terms) {
+        Search::SearchQuery single;
+        single.terms = {term};
+        const auto [indexScore, referenceScore] = decide(rec, single);
+        if (indexScore == referenceScore) continue;
+        const Field *differing = nullptr;
+        int fieldIndex = indexScore, fieldReference = referenceScore;
+        for (const Field &f : fields) {
+            if ((rec.*f.norm).isEmpty()) continue;
+            Search::SearchRecord only;
+            only.*f.norm = rec.*f.norm;
+            std::tie(fieldIndex, fieldReference) = decide(only, single);
+            if (fieldIndex == fieldReference) continue;
+            differing = &f;
+            break;
+        }
+        if (!differing) std::tie(fieldIndex, fieldReference) = std::pair{indexScore, referenceScore};
+        const QString field = differing ? QString::fromLatin1(differing->name) : QStringLiteral("record");
+        const QString branch = field == QStringLiteral("path") && Search::usesPathTree(term, fuzzy)
+            ? QStringLiteral("path-tree")
+            : term.prefixAnchor || term.suffixAnchor ? QStringLiteral("anchor")
+            : fuzzy && !term.forceExact ? QStringLiteral("segment-subsequence") : QStringLiteral("exact");
+        const QString negated = term.negate ? QStringLiteral(" negated") : QString();
+        return {QStringLiteral("%1%2 %3 %4").arg(branch, negated, side(fieldIndex, fieldReference), field),
+                QStringLiteral("term [%1]%2 field %3 branch %4 %5 index=%6 reference=%7 norm [%8]")
+                    .arg(term.rawText, negated, field, branch, side(fieldIndex, fieldReference))
+                    .arg(fieldIndex).arg(fieldReference)
+                    .arg(differing ? rec.*differing->norm : QString())};
+    }
+    return {QStringLiteral("whole query"), QStringLiteral("only the full query differs")};
+}
+
+// End-to-end check of SearchIndex::match against the per-record matcher run
+// over every record and fully sorted: same total, same top results in order.
+// Every failure names the first record decided differently and why.
+int verifyIndex(const Records &records, int samples, quint64 seed)
 {
     Search::SearchIndex index;
     index.build(records);
-    std::mt19937_64 rng(7);
+    std::mt19937_64 rng(seed);
     const auto pick = [&](qsizetype n) {
         return std::uniform_int_distribution<qsizetype>(0, std::max<qsizetype>(0, n - 1))(rng);
     };
-    static const char *prefixes[] = {"", "", "", "^", "'", "!", "artist:", "title:", "path:", "album:"};
+    static const char *prefixes[] = {"", "", "", "^", "'", "!", "!'", "!^", "artist:", "title:",
+                                     "path:", "album:", "file:", "albumartist:"};
+    const int workers = std::clamp(QThread::idealThreadCount() - 1, 1, 12);
     int failures = 0;
-    int plainFailures = 0;
-    int fuzzyFailures = 0;
-    int fuzzyDrops = 0;
-    int fuzzyGains = 0;
-    int fuzzySameTotal = 0;
-    int fuzzyTopDifferences = 0;
-    int unexpectedFuzzy = 0;
+    int modeFailures[2] = {0, 0};
+    int drops[2] = {0, 0};
+    int gains[2] = {0, 0};
+    int topDifferences[2] = {0, 0};
+    QMap<QString, int> classes;
     for (int s = 0; s < samples; ++s) {
         const auto &rec = records[pick(records.size())];
         const QString *fields[] = {&rec.normTitle, &rec.normArtist, &rec.normAlbum, &rec.normPath, &rec.normFilename};
@@ -687,53 +752,83 @@ int verifyIndex(const Records &records, int samples)
         QString piece = text.mid(pick(std::max<qsizetype>(1, text.size())), 1 + pick(6)).trimmed();
         if (piece.isEmpty()) piece = QStringLiteral("a");
         QString query = QString::fromLatin1(prefixes[pick(std::size(prefixes))]) + piece;
+        if (pick(8) == 0) query += QLatin1Char('$');
         if (pick(5) == 0) query += QStringLiteral(" ") + QString(QChar(static_cast<char16_t>(u'a' + pick(26))));
         const auto parsed = Search::SearchQuery::parse(query);
         for (const bool fuzzy : {false, true}) {
+            std::vector<int> referenceScores(static_cast<std::size_t>(records.size()));
+            {
+                std::vector<std::thread> threads;
+                const qsizetype chunk = (records.size() + workers - 1) / workers;
+                for (int w = 0; w < workers; ++w) {
+                    threads.emplace_back([&, w] {
+                        const qsizetype hi = std::min(records.size(), (w + 1) * chunk);
+                        for (qsizetype i = w * chunk; i < hi; ++i) {
+                            referenceScores[static_cast<std::size_t>(i)] =
+                                Search::matchSearchRecord(records[i], parsed, fuzzy);
+                        }
+                    });
+                }
+                for (std::thread &t : threads) t.join();
+            }
             struct Hit { int score; int index; };
             std::vector<Hit> truth;
             for (int i = 0; i < records.size(); ++i) {
-                const int score = Search::matchSearchRecord(records[i], parsed, fuzzy);
-                if (score != INT_MIN) truth.push_back({score, i});
+                if (referenceScores[static_cast<std::size_t>(i)] != INT_MIN) {
+                    truth.push_back({referenceScores[static_cast<std::size_t>(i)], i});
+                }
             }
             std::sort(truth.begin(), truth.end(), [](const Hit &a, const Hit &b) {
                 return a.score != b.score ? a.score > b.score : a.index < b.index;
             });
             int total = 0;
-            const auto results = index.match(parsed, fuzzy, {}, &total);
+            QVector<int> matching;
+            const auto results = index.match(parsed, fuzzy, {}, &total, &matching);
             bool sameTop = results.size() == static_cast<qsizetype>(
                 std::min<std::size_t>(truth.size(), Search::kMaxResults));
-            for (qsizetype r = 0; sameTop && r < results.size(); ++r) {
-                sameTop = results[r].index == truth[static_cast<std::size_t>(r)].index
-                    && results[r].score == truth[static_cast<std::size_t>(r)].score;
-            }
-            const bool same = total == static_cast<int>(truth.size()) && sameTop;
-            if (!same) {
-                ++failures;
-                if (fuzzy) {
-                    ++fuzzyFailures;
-                    if (total < static_cast<int>(truth.size())) ++fuzzyDrops;
-                    else if (total > static_cast<int>(truth.size())) ++fuzzyGains;
-                    else ++fuzzySameTotal;
-                    if (!sameTop) ++fuzzyTopDifferences;
-                    if (std::none_of(parsed.terms.begin(), parsed.terms.end(), [](const Search::Term &term) {
-                            return term.kind == Search::TermKind::FreeText && !term.forceExact;
-                        })) ++unexpectedFuzzy;
-                } else {
-                    ++plainFailures;
+            qsizetype firstRank = -1;
+            for (qsizetype r = 0; r < std::min<qsizetype>(results.size(), static_cast<qsizetype>(truth.size())); ++r) {
+                if (results[r].index != truth[static_cast<std::size_t>(r)].index
+                    || results[r].score != truth[static_cast<std::size_t>(r)].score) {
+                    sameTop = false;
+                    firstRank = r;
+                    break;
                 }
             }
-            if (!same && failures <= 20) {
-                std::printf("FAIL query [%s] %s: total %d vs %zu\n", qPrintable(query),
-                            fuzzy ? "fuzzy" : "plain", total, truth.size());
+            if (total == static_cast<int>(truth.size()) && sameTop) continue;
+            ++failures;
+            ++modeFailures[fuzzy];
+            if (total < static_cast<int>(truth.size())) ++drops[fuzzy];
+            else if (total > static_cast<int>(truth.size())) ++gains[fuzzy];
+            if (!sameTop) ++topDifferences[fuzzy];
+            // The first record whose membership differs, else the first rank
+            // whose record or score differs.
+            int record = -1;
+            const QSet<int> indexed(matching.cbegin(), matching.cend());
+            for (int i = 0; i < records.size() && record < 0; ++i) {
+                if (indexed.contains(i) != (referenceScores[static_cast<std::size_t>(i)] != INT_MIN)) record = i;
             }
+            if (record < 0 && firstRank >= 0) {
+                record = std::min(results[firstRank].index, truth[static_cast<std::size_t>(firstRank)].index);
+            }
+            const Divergence divergence = record >= 0 ? divergenceDetail(records[record], parsed, fuzzy)
+                                                      : Divergence{QStringLiteral("top list length"), QString()};
+            const QString kind = QStringLiteral("%1 %2").arg(fuzzy ? "fuzzy" : "plain", divergence.kind);
+            ++classes[kind];
+            std::printf("FAIL query [%s] %s: total index %d reference %zu; record %d: %s\n",
+                        qPrintable(query), fuzzy ? "fuzzy" : "plain", total, truth.size(), record,
+                        qPrintable(divergence.detail));
         }
     }
-    std::printf("verify-index: %d queries x 2 modes, %d failures (plain %d, fuzzy %d)\n",
-                samples, failures, plainFailures, fuzzyFailures);
-    std::printf("fuzzy differences: %d total drops, %d gains, %d unchanged totals, "
-                "%d different top lists, %d without a fuzzy free-text term\n",
-                fuzzyDrops, fuzzyGains, fuzzySameTotal, fuzzyTopDifferences, unexpectedFuzzy);
+    std::printf("verify-index: seed %llu, %d queries x 2 modes, %d failures (plain %d, fuzzy %d)\n",
+                static_cast<unsigned long long>(seed), samples, failures, modeFailures[0], modeFailures[1]);
+    for (int mode = 0; mode < 2; ++mode) {
+        std::printf("%s differences: %d total drops, %d gains, %d different top lists\n",
+                    mode ? "fuzzy" : "plain", drops[mode], gains[mode], topDifferences[mode]);
+    }
+    for (auto it = classes.cbegin(); it != classes.cend(); ++it) {
+        std::printf("class %s: %d\n", qPrintable(it.key()), it.value());
+    }
     return failures ? 1 : 0;
 }
 
@@ -1130,6 +1225,8 @@ int main(int argc, char **argv)
         std::printf("usage: bench_search --library PATH [--scale N] [--queries FILE] [--repeat R]\n"
                     "       bench_search --library PATH --cold-build [--digest-out FILE]\n"
                     "       bench_search --library PATH --refresh\n"
+                    "       bench_search --library PATH --verify-bounds N [--seed S]\n"
+                    "       bench_search --library PATH --verify-index N [--seed S]\n"
                     "       bench_search --synthesize PATH --tracks N\n"
                     "       bench_search --append-capacity\n");
         return 0;
@@ -1141,6 +1238,8 @@ int main(int argc, char **argv)
     int modeChoice = 2;
     int verifySamples = 0;
     int verifyIndexSamples = 0;
+    quint64 seed = 0;
+    bool seedGiven = false;
     QString dumpPath;
     QString digestOut;
     QString synthesizePath;
@@ -1167,6 +1266,13 @@ int main(int argc, char **argv)
         if (arg == QStringLiteral("--refresh")) { refreshMode = true; continue; }
         if ((arg == QStringLiteral("--digest-out") || arg == QStringLiteral("--synthesize")) && i + 1 < argc) {
             (arg == QStringLiteral("--digest-out") ? digestOut : synthesizePath) = QString::fromLocal8Bit(argv[++i]);
+            continue;
+        }
+        if (arg == QStringLiteral("--seed") && i + 1 < argc) {
+            bool ok = false;
+            seed = QString::fromLocal8Bit(argv[++i]).toULongLong(&ok);
+            if (!ok) return 2;
+            seedGiven = true;
             continue;
         }
         if (arg == QStringLiteral("--tracks") && i + 1 < argc) {
@@ -1264,8 +1370,8 @@ int main(int argc, char **argv)
     const Records records = db.allTracksForSearch();
     std::printf("phases (QElapsedTimer nanoseconds, shown in milliseconds)\n");
     phase("load and fold", timer.nsecsElapsed());
-    if (verifySamples) return verifyBounds(records, verifySamples);
-    if (verifyIndexSamples) return verifyIndex(records, verifyIndexSamples);
+    if (verifySamples) return verifyBounds(records, verifySamples, seedGiven ? seed : 20260927);
+    if (verifyIndexSamples) return verifyIndex(records, verifyIndexSamples, seedGiven ? seed : 7);
     foldAgain(records);
     const auto signature = Search::IndexCache::currentSignature(db);
     if (!signature.valid()) return 1;
