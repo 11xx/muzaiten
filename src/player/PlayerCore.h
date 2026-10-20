@@ -4,6 +4,7 @@
 
 #include <QDeadlineTimer>
 #include <QObject>
+#include <QRandomGenerator>
 #include <QSet>
 #include <QStringList>
 #include <QTimer>
@@ -81,7 +82,8 @@ public:
 
     PlaybackBackend *backend() const { return m_backend; }
     void setPathResolver(PathResolver resolver) { m_resolvePath = std::move(resolver); }
-    void setRandomTrackProvider(RandomTrackProvider provider) { m_randomTracks = std::move(provider); }
+    // Installing a provider drops a pull the previous one prepared.
+    void setRandomTrackProvider(RandomTrackProvider provider);
     // Radio's recommendation-driven provider. Explicit Start Radio consults it
     // while radioActive(); ambient Radio shuffle consults it for taste-aware
     // library pulls while radioActive() remains false. Each pick is committed
@@ -107,6 +109,9 @@ public:
     void setLibraryShufflePercent(int percent);
     // Chance (0..100) that Radio shuffle pulls a taste-aware library track.
     void setRadioShufflePercent(int percent);
+    // Reseeds the generator behind shuffle picks and pull-chance rolls, so a
+    // sequence of advances is reproducible.
+    void seedRandom(quint32 seed) { m_random.seed(seed); }
 
     // -- radio --------------------------------------------------------------
     // An explicit Start Radio session installs a scored provider
@@ -230,9 +235,27 @@ private:
         Track injected;
         bool radioPick = false;
     };
-    AutoNext decideAutoNext();
-    // The advance a track boundary makes: the radio extension prepared for
-    // this boundary while it still applies, otherwise a fresh decision.
+    // What an advance was decided under. A prepared advance is the boundary's
+    // only while the player still matches the context it was decided in.
+    struct DecisionContext {
+        int queueIndex = -1;
+        quint64 queueRevision = 0;
+        ShuffleMode shuffleMode = ShuffleMode::Off;
+        int libraryShufflePercent = 0;
+        int radioShufflePercent = 0;
+        bool radioActive = false;
+        bool retracing = false;
+        bool operator==(const DecisionContext &) const = default;
+    };
+    DecisionContext decisionContext() const;
+    // Whether an advance rolls the Library or Radio shuffle pull chance, or
+    // keeps to the queue because the step's roll already came up empty.
+    enum class ShufflePull { Roll, Skip };
+    AutoNext decideAutoNext(ShufflePull pull = ShufflePull::Roll);
+    // The advance a track boundary makes. While the advance prepared for it
+    // still applies, its pull plays, and a prepared advance without a pull
+    // keeps to the queue (re-picking a shuffled row), so each step rolls the
+    // pull chance and asks a provider once. Otherwise it decides afresh.
     AutoNext boundaryAutoNext();
     // Commits a radio pick before it is queued. A declined pick is replaced by
     // a fresh decision; a second decline ends the advance.
@@ -298,7 +321,12 @@ private:
     // actually preloaded, not a freshly re-rolled shuffle pick). A radio
     // extension prepared here is never preloaded; the boundary plays it.
     AutoNext m_preparedNext;
+    // Set while m_preparedNext may still serve the boundary it was decided for.
+    std::optional<DecisionContext> m_preparedContext;
     quint64 m_prepareNextGeneration = 0;
+    // Counts structural queue changes (queueChanged / queueReset).
+    quint64 m_queueRevision = 0;
+    QRandomGenerator m_random{QRandomGenerator::global()->generate()};
     // Queue rows already played in the current shuffle cycle (includes current).
     QSet<int> m_shuffleVisited;
     // Previously-current rows, for retracing under shuffle on Previous (back trail).

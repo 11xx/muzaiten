@@ -25,6 +25,8 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
             m_skipDsdTakeoverBlock = false;
         }
     });
+    connect(this, &PlayerCore::queueChanged, this, [this]() { ++m_queueRevision; });
+    connect(this, &PlayerCore::queueReset, this, [this]() { ++m_queueRevision; });
     m_stopAfterTimer.setSingleShot(true);
     m_stopAfterTimer.setTimerType(Qt::PreciseTimer);
     connect(&m_stopAfterTimer,
@@ -38,12 +40,20 @@ QString PlayerCore::resolvePath(const Track &track) const
     return m_resolvePath ? m_resolvePath(track) : track.path;
 }
 
+void PlayerCore::setRandomTrackProvider(RandomTrackProvider provider)
+{
+    m_randomTracks = std::move(provider);
+    if (!m_preparedNext.injected.path.isEmpty() && !m_preparedNext.radioPick) {
+        m_preparedContext.reset();
+    }
+}
+
 void PlayerCore::setRadioProvider(RandomTrackProvider provider, RadioPickCommit commit)
 {
     m_radioTracks = std::move(provider);
     m_commitRadioPick = std::move(commit);
     if (m_preparedNext.radioPick) {
-        m_preparedNext = {};
+        m_preparedContext.reset();
     }
 }
 
@@ -242,8 +252,8 @@ void PlayerCore::next()
     }
     // Shuffle, repeat-all and radio change what "next" means; a manual skip
     // honours the same policy as auto-advance (library shuffle can still
-    // inject, shuffle re-rolls, and radio extends past the queue end with the
-    // pick prepared for this boundary). Repeat-one is intentionally excluded:
+    // pull the track prepared for this boundary, shuffle re-picks the row, and
+    // radio extends past the queue end). Repeat-one is intentionally excluded:
     // an explicit Next moves on rather than re-looping the current track.
     if (m_shuffleMode != ShuffleMode::Off || m_repeatMode == RepeatMode::All || m_radioActive) {
         const AutoNext target = boundaryAutoNext();
@@ -785,6 +795,9 @@ void PlayerCore::markTracksMissing(const QStringList &paths)
     for (const QString &path : paths) {
         missingPaths.insert(path);
     }
+    if (missingPaths.contains(m_preparedNext.injected.path)) {
+        m_preparedContext.reset();
+    }
     QVector<int> changedRows;
     bool currentUpdated = false;
     for (int row = 0; row < m_queue.size(); ++row) {
@@ -888,6 +901,7 @@ void PlayerCore::prepareNext()
         return;
     }
     m_preparedNext = {};
+    m_preparedContext.reset();
     if (m_queueIndex < 0 || m_queueIndex >= m_queue.size()) {
         m_backend->setGaplessStopPending(stopGapless);
         if (generation != m_prepareNextGeneration) {
@@ -911,6 +925,7 @@ void PlayerCore::prepareNext()
         return;
     }
     m_preparedNext = target;
+    m_preparedContext = decisionContext();
     // Only an in-queue follow-up can be gaplessly preloaded; injections (and
     // end-of-queue) preload nothing and are handled in onFinished. A radio pick
     // stays a proposal the owner may still decline at the boundary, which a
@@ -1073,7 +1088,13 @@ void PlayerCore::setRadioActive(bool active)
     emit radioActiveChanged(m_radioActive);
 }
 
-PlayerCore::AutoNext PlayerCore::decideAutoNext()
+PlayerCore::DecisionContext PlayerCore::decisionContext() const
+{
+    return {m_queueIndex, m_queueRevision, m_shuffleMode, m_libraryShufflePercent,
+            m_radioShufflePercent, m_radioActive, !m_shuffleForward.isEmpty()};
+}
+
+PlayerCore::AutoNext PlayerCore::decideAutoNext(ShufflePull pull)
 {
     if (m_queue.isEmpty() || m_queueIndex < 0) {
         return {};
@@ -1106,8 +1127,9 @@ PlayerCore::AutoNext PlayerCore::decideAutoNext()
     }
     // Library-wide shuffle: with the configured probability, pull a fresh track
     // from the whole library instead of advancing within the queue.
-    if (m_shuffleMode == ShuffleMode::Library && m_randomTracks && m_libraryShufflePercent > 0) {
-        if (QRandomGenerator::global()->bounded(100) < m_libraryShufflePercent) {
+    if (pull == ShufflePull::Roll && m_shuffleMode == ShuffleMode::Library && m_randomTracks
+        && m_libraryShufflePercent > 0) {
+        if (m_random.bounded(100) < m_libraryShufflePercent) {
             QSet<QString> exclude;
             exclude.reserve(m_queue.size());
             for (const Track &track : m_queue) {
@@ -1122,8 +1144,9 @@ PlayerCore::AutoNext PlayerCore::decideAutoNext()
     // Ambient Radio shuffle: same queue-vs-library semantics as Library shuffle,
     // but taste-aware pulls use the radio provider. Explicit Start Radio is
     // handled above by m_radioActive and always takes precedence.
-    if (m_shuffleMode == ShuffleMode::Radio && m_radioTracks && m_radioShufflePercent > 0) {
-        if (QRandomGenerator::global()->bounded(100) < m_radioShufflePercent) {
+    if (pull == ShufflePull::Roll && m_shuffleMode == ShuffleMode::Radio && m_radioTracks
+        && m_radioShufflePercent > 0) {
+        if (m_random.bounded(100) < m_radioShufflePercent) {
             QSet<QString> exclude;
             exclude.reserve(m_queue.size());
             for (const Track &track : m_queue) {
@@ -1149,21 +1172,23 @@ PlayerCore::AutoNext PlayerCore::decideAutoNext()
 
 PlayerCore::AutoNext PlayerCore::boundaryAutoNext()
 {
-    // An explicit radio session's extension past the queue end is decided once,
-    // in prepareNext. Deciding again here would ask the provider for a second
-    // pick and discard the prepared one. The checks reject a prepared pick that
-    // no longer extends this queue: radio stopped, or the queue was replaced
-    // without re-preparing.
-    const bool preparedExtensionApplies = m_preparedNext.radioPick && m_radioActive
-        && m_queueIndex >= 0 && m_queueIndex + 1 == m_queue.size()
-        && (m_shuffleMode == ShuffleMode::Off || m_shuffleForward.isEmpty())
-        && std::ranges::none_of(m_queue, [this](const Track &track) {
-               return track.path == m_preparedNext.injected.path;
-           });
-    if (preparedExtensionApplies) {
-        return committedAutoNext(std::exchange(m_preparedNext, {}));
+    // The prepared advance already rolled this step's pull chance and asked
+    // the provider. Deciding again would roll and ask a second time, raising
+    // the pull rate and discarding the prepared pull.
+    const bool preparedApplies = m_preparedContext && *m_preparedContext == decisionContext();
+    m_preparedContext.reset();
+    if (!preparedApplies) {
+        return committedAutoNext(decideAutoNext());
     }
-    return committedAutoNext(decideAutoNext());
+    const AutoNext prepared = m_preparedNext;
+    if (prepared.injected.path.isEmpty()) {
+        return committedAutoNext(decideAutoNext(ShufflePull::Skip));
+    }
+    const bool pullPlayable = !resolvePath(prepared.injected).isEmpty()
+        && std::ranges::none_of(m_queue, [&prepared](const Track &track) {
+               return track.path == prepared.injected.path;
+           });
+    return committedAutoNext(pullPlayable ? prepared : decideAutoNext());
 }
 
 PlayerCore::AutoNext PlayerCore::committedAutoNext(AutoNext next)
@@ -1207,7 +1232,7 @@ int PlayerCore::pickShuffleIndex()
             }
         }
     }
-    return candidates.at(QRandomGenerator::global()->bounded(static_cast<int>(candidates.size())));
+    return candidates.at(m_random.bounded(static_cast<int>(candidates.size())));
 }
 
 void PlayerCore::applyAutoNext(const AutoNext &next, bool userInitiated)
@@ -1426,9 +1451,8 @@ void PlayerCore::onFinished()
         playAt(m_queueIndex, true, false, false, /*userInitiated=*/false);
         return;
     }
-    // This path runs only when nothing was preloaded. Decide fresh, since the
-    // queue (or shuffle bag) may have changed since prepareNext, except for a
-    // radio extension prepared for this boundary.
+    // This path runs only when nothing was preloaded: a pull, an advance the
+    // backend could not preload, or the end of the queue.
     const AutoNext target = boundaryAutoNext();
     if (target.index >= 0 || !target.injected.path.isEmpty()) {
         applyAutoNext(target, /*userInitiated=*/false);

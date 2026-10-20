@@ -5,6 +5,8 @@
 #include <QSignalSpy>
 #include <QTest>
 
+#include <algorithm>
+
 // Fake backend: records calls, lets tests drive gapless/finished transitions.
 class FakeBackend final : public PlaybackBackend {
     Q_OBJECT
@@ -180,6 +182,14 @@ private slots:
     void radioProviderReplacementDropsPreparedPick();
     void radioEmptyProviderFallsBackToEndOfQueue();
     void radioInactiveLeavesShuffleUntouched();
+    void libraryShuffleDrawsOncePerStep();
+    void radioShuffleDrawsOncePerStep();
+    void libraryShufflePullRateMatchesPercent();
+    void queueShuffleNextRepicksPreparedRow();
+    void preparedPullYieldsToReplacedQueue();
+    void preparedPullYieldsToLoweredPercent();
+    void preparedPullYieldsToShuffleModeChange();
+    void preparedPullYieldsToMissingTrack();
     void dsdTakeoverDefersThenStartsNatively();
     void deferredDsdTakeoverRestoresSavedPosition();
     void declinedDsdSkipsContiguousBlockUntilPlaybackStarts();
@@ -217,6 +227,13 @@ private slots:
     void declinedDsdUnderRepeatAllStopsInsteadOfLooping();
 
 private:
+    // A natural end as the backend reports it: the preloaded row takes over
+    // gaplessly, or, with nothing preloaded, the track finishes.
+    void endTrackNaturally();
+    // Installs a library provider that proposes "/lib-1", "/lib-2", ... and
+    // records every proposal.
+    void installCountingLibraryProvider(QStringList &proposed);
+
     FakeBackend *m_backend = nullptr;   // owned by m_core
     std::unique_ptr<PlayerCore> m_core;
 };
@@ -1882,6 +1899,241 @@ void PlayerCoreTest::radioInactiveLeavesShuffleUntouched()
     m_core->next();
     QCOMPARE(m_core->currentTrack().path, QStringLiteral("/lib"));
     QCOMPARE(radioCalls, 0);
+}
+
+void PlayerCoreTest::endTrackNaturally()
+{
+    if (!m_backend->preparedUrls.isEmpty() && !m_backend->preparedUrls.last().isEmpty()) {
+        emit m_backend->preparedTrackStarted();
+    } else {
+        emit m_backend->finished();
+    }
+}
+
+void PlayerCoreTest::installCountingLibraryProvider(QStringList &proposed)
+{
+    m_core->setRandomTrackProvider([&proposed](int, const QSet<QString> &) {
+        proposed.push_back(QStringLiteral("/lib-%1").arg(proposed.size() + 1));
+        return QVector<Track>{makeTrack(proposed.last())};
+    });
+}
+
+void PlayerCoreTest::libraryShuffleDrawsOncePerStep()
+{
+    // Caller-visible claim: each library-shuffle step asks the library for one
+    // track, the one prepared ahead of the boundary, and plays it, on an
+    // explicit Next and at a natural end alike. Rejects drawing again at the
+    // boundary, which discards the prepared track and queries twice per step.
+    m_core->resetQueue(makeTracks({"/a", "/b"}));
+    QStringList proposed;
+    installCountingLibraryProvider(proposed);
+    m_core->setShuffleMode(ShuffleMode::Library);
+    m_core->setLibraryShufflePercent(100);
+    m_core->playAt(0);
+    QCOMPARE(proposed.size(), 1);
+
+    for (int step = 0; step < 6; ++step) {
+        const QString prepared = proposed.last();
+        if (step % 2 == 0) {
+            m_core->next();
+        } else {
+            endTrackNaturally();
+        }
+        QCOMPARE(m_core->currentTrack().path, prepared);
+        // The played track, plus the one prepared after it.
+        QCOMPARE(proposed.size(), step + 2);
+    }
+}
+
+void PlayerCoreTest::radioShuffleDrawsOncePerStep()
+{
+    // Caller-visible claim: ambient Radio shuffle asks the radio provider once
+    // per step and commits the pick it prepared. Rejects a second proposal at
+    // the boundary that replaces the prepared one.
+    m_core->resetQueue(makeTracks({"/a", "/b"}));
+    QStringList proposed;
+    QStringList committed;
+    m_core->setRadioProvider(
+        [&proposed](int, const QSet<QString> &) {
+            proposed.push_back(QStringLiteral("/radio-%1").arg(proposed.size() + 1));
+            return QVector<Track>{makeTrack(proposed.last())};
+        },
+        [&committed](const Track &pick) {
+            committed.push_back(pick.path);
+            return true;
+        });
+    m_core->setShuffleMode(ShuffleMode::Radio);
+    m_core->setRadioShufflePercent(100);
+    m_core->playAt(0);
+    QCOMPARE(proposed.size(), 1);
+
+    for (int step = 0; step < 6; ++step) {
+        if (step % 2 == 0) {
+            m_core->next();
+        } else {
+            endTrackNaturally();
+        }
+        QCOMPARE(proposed.size(), step + 2);
+    }
+    QCOMPARE(committed, proposed.mid(0, 6));
+}
+
+void PlayerCoreTest::libraryShufflePullRateMatchesPercent()
+{
+    // Caller-visible claim: Library shuffle pulls a library track on the
+    // configured share of steps, on explicit Next and at natural ends alike.
+    // Rejects rolling twice per step: re-rolling only a prepared queue advance
+    // pulls on p + (1 - p) p of Next steps (0.51 at 30%), and re-rolling only a
+    // prepared pull pulls on p * p of natural ends (0.09). The seed makes the
+    // 1,000 steps of each kind reproducible; the bound sits 5 standard
+    // deviations from 0.30.
+    QVector<Track> queue;
+    for (int row = 0; row < 8; ++row) {
+        queue.push_back(makeTrack(QStringLiteral("/q%1").arg(row)));
+    }
+    m_core->resetQueue(queue);
+    QStringList proposed;
+    installCountingLibraryProvider(proposed);
+    m_core->seedRandom(20261019);
+    m_core->setRepeatMode(RepeatMode::All);
+    m_core->setShuffleMode(ShuffleMode::Library);
+    m_core->setLibraryShufflePercent(30);
+    m_core->playAt(0);
+
+    constexpr int stepsPerKind = 1000;
+    int nextPulls = 0;
+    int naturalPulls = 0;
+    for (int step = 0; step < 2 * stepsPerKind; ++step) {
+        const qsizetype sizeBefore = m_core->queue().size();
+        const bool explicitNext = step % 2 == 0;
+        if (explicitNext) {
+            m_core->next();
+        } else {
+            endTrackNaturally();
+        }
+        if (m_core->queue().size() > sizeBefore) {
+            ++(explicitNext ? nextPulls : naturalPulls);
+        }
+    }
+    const double nextRate = double(nextPulls) / stepsPerKind;
+    const double naturalRate = double(naturalPulls) / stepsPerKind;
+    QVERIFY2(nextRate > 0.23 && nextRate < 0.37, qPrintable(QString::number(nextRate)));
+    QVERIFY2(naturalRate > 0.23 && naturalRate < 0.37, qPrintable(QString::number(naturalRate)));
+}
+
+void PlayerCoreTest::queueShuffleNextRepicksPreparedRow()
+{
+    // Caller-visible claim: an explicit Next under queue shuffle rolls a fresh
+    // row rather than playing the row preloaded for a natural end. Rejects
+    // reusing the prepared row on Next.
+    QVector<Track> queue;
+    for (int row = 0; row < 10; ++row) {
+        queue.push_back(makeTrack(QStringLiteral("/q%1").arg(row)));
+    }
+    m_core->resetQueue(queue);
+    m_core->seedRandom(7);
+    m_core->setRepeatMode(RepeatMode::All);
+    m_core->setShuffleMode(ShuffleMode::Queue);
+    m_core->playAt(0);
+
+    int repicked = 0;
+    for (int step = 0; step < 40; ++step) {
+        const QUrl prepared = m_backend->preparedUrls.last();
+        m_core->next();
+        if (QUrl::fromLocalFile(m_core->currentTrack().path) != prepared) {
+            ++repicked;
+        }
+    }
+    QVERIFY(repicked > 0);
+}
+
+void PlayerCoreTest::preparedPullYieldsToReplacedQueue()
+{
+    // Caller-visible claim: a library track prepared for a queue that has
+    // since been replaced is not played; the boundary draws for the queue it
+    // advances. Rejects playing the stale pull.
+    m_core->resetQueue(makeTracks({"/a", "/b"}));
+    QStringList proposed;
+    installCountingLibraryProvider(proposed);
+    m_core->setShuffleMode(ShuffleMode::Library);
+    m_core->setLibraryShufflePercent(100);
+    m_core->playAt(0);
+    QCOMPARE(proposed, QStringList{"/lib-1"});
+
+    m_core->resetQueue(makeTracks({"/a", "/c"}), 0);
+    m_core->next();
+
+    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/lib-2"));
+}
+
+void PlayerCoreTest::preparedPullYieldsToLoweredPercent()
+{
+    // Caller-visible claim: lowering the pull chance applies to the very next
+    // step. Rejects playing a pull rolled under the previous chance.
+    m_core->resetQueue(makeTracks({"/a", "/b"}));
+    QStringList proposed;
+    installCountingLibraryProvider(proposed);
+    m_core->setShuffleMode(ShuffleMode::Library);
+    m_core->setLibraryShufflePercent(100);
+    m_core->playAt(0);
+    QCOMPARE(proposed, QStringList{"/lib-1"});
+
+    m_core->setLibraryShufflePercent(0);
+    m_core->next();
+
+    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
+    QCOMPARE(m_core->queue().size(), 2);
+}
+
+void PlayerCoreTest::preparedPullYieldsToShuffleModeChange()
+{
+    // Caller-visible claim: leaving Library shuffle stops library pulls at
+    // once. Rejects playing a pull prepared under Library shuffle.
+    m_core->resetQueue(makeTracks({"/a", "/b"}));
+    QStringList proposed;
+    installCountingLibraryProvider(proposed);
+    m_core->setShuffleMode(ShuffleMode::Library);
+    m_core->setLibraryShufflePercent(100);
+    m_core->playAt(0);
+    QCOMPARE(proposed, QStringList{"/lib-1"});
+
+    m_core->setShuffleMode(ShuffleMode::Queue);
+    m_core->next();
+
+    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
+    QCOMPARE(m_core->queue().size(), 2);
+}
+
+void PlayerCoreTest::preparedPullYieldsToMissingTrack()
+{
+    // Caller-visible claim: a prepared library track that went missing, or no
+    // longer resolves to a file, is replaced by a fresh draw at the boundary.
+    // Rejects playing (and then skipping) the vanished track.
+    m_core->resetQueue(makeTracks({"/a", "/b"}));
+    QStringList proposed;
+    installCountingLibraryProvider(proposed);
+    QSet<QString> vanished;
+    m_core->setPathResolver([&vanished](const Track &track) {
+        return vanished.contains(track.path) ? QString() : track.path;
+    });
+    m_core->setShuffleMode(ShuffleMode::Library);
+    m_core->setLibraryShufflePercent(100);
+    m_core->playAt(0);
+    QCOMPARE(proposed, QStringList{"/lib-1"});
+
+    m_core->markTracksMissing({QStringLiteral("/lib-1")});
+    m_core->next();
+    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/lib-2"));
+    QCOMPARE(proposed, (QStringList{"/lib-1", "/lib-2", "/lib-3"}));
+
+    vanished.insert(QStringLiteral("/lib-3"));
+    QSignalSpy unresolvable(m_core.get(), &PlayerCore::trackUnresolvable);
+    endTrackNaturally();
+    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/lib-4"));
+    QCOMPARE(unresolvable.count(), 0);
+    QVERIFY(std::ranges::none_of(m_core->queue(), [](const Track &track) {
+        return track.path == QStringLiteral("/lib-3");
+    }));
 }
 
 QTEST_GUILESS_MAIN(PlayerCoreTest)
