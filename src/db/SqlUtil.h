@@ -29,4 +29,12 @@ private:
 bool validateSchemaVersion(QSqlDatabase database, const QString &table,
                            const QString &key, int supported, QString *error);
 
+// Rewrites user_version with its own value inside the caller's write
+// transaction. That always dirties the header page, so the commit appends a
+// WAL frame even when nothing else changed. The first frame of an empty or
+// restarted WAL syncs the WAL header (and, for a new WAL file, its
+// directory); a store calls this where those syncs belong, so the next write
+// on its connection appends without syncing.
+bool writeWalFrame(QSqlDatabase database, QString *error);
+
 } // namespace SqlUtil

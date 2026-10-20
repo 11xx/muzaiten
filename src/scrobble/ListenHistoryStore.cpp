@@ -390,31 +390,12 @@ ListenHistoryStore::ListenHistoryStore(const QString &path, Access access)
         return;
     }
     if (!migrateLegacyDeliveries()) return;
-    if (!writeWalFrame()) return;
+    // On a current store the schema statements rewrite nothing, and the WAL is
+    // removed when the last connection closes: without a frame here, the
+    // session's first write would pay the fresh WAL's syncs.
+    if (!SqlUtil::writeWalFrame(m_db, &m_lastError)) return;
     m_ready = m_db.commit();
     if (!m_ready) m_lastError = m_db.lastError().text();
-}
-
-bool ListenHistoryStore::writeWalFrame()
-{
-    // On a current store the schema statements rewrite nothing, and a commit
-    // with no dirty page appends no frame. Rewriting user_version with its own
-    // value always dirties the header page. The first frame of an empty WAL
-    // syncs the WAL header (and, for a new WAL file, its directory), and the
-    // WAL is removed when the last connection closes, so each session's first
-    // write would otherwise pay those syncs.
-    QSqlQuery header(m_db);
-    if (!header.exec(QStringLiteral("PRAGMA user_version")) || !header.next()) {
-        m_lastError = header.lastError().text();
-        return false;
-    }
-    const int userVersion = header.value(0).toInt();
-    header.finish();
-    if (!header.exec(QStringLiteral("PRAGMA user_version = %1").arg(userVersion))) {
-        m_lastError = header.lastError().text();
-        return false;
-    }
-    return true;
 }
 
 bool ListenHistoryStore::migrateLegacyDeliveries()

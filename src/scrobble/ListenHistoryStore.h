@@ -248,9 +248,6 @@ private:
     // Converts the legacy fixed owed_*/sent_* columns into delivery rows for the
     // two reserved destinations, once, under its own idempotence marker.
     bool migrateLegacyDeliveries();
-    // Appends a WAL frame inside the open transaction, so syncing a fresh WAL's
-    // header happens at open rather than in the first write after it.
-    bool writeWalFrame();
     int deliveryCount(const QString &destinationId, bool sent) const;
 
     QString m_connectionName;

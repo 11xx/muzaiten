@@ -69,6 +69,22 @@ bool validateSchemaVersion(QSqlDatabase database, const QString &table,
     return true;
 }
 
+bool writeWalFrame(QSqlDatabase database, QString *error)
+{
+    QSqlQuery header(database);
+    if (!header.exec(QStringLiteral("PRAGMA user_version")) || !header.next()) {
+        if (error != nullptr) *error = header.lastError().text();
+        return false;
+    }
+    const int userVersion = header.value(0).toInt();
+    header.finish();
+    if (!header.exec(QStringLiteral("PRAGMA user_version = %1").arg(userVersion))) {
+        if (error != nullptr) *error = header.lastError().text();
+        return false;
+    }
+    return true;
+}
+
 QString likeEscaped(QString value)
 {
     value.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
