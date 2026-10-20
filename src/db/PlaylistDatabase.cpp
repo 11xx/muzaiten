@@ -196,6 +196,10 @@ bool PlaylistDatabase::migrate()
         return false;
     }
     query.finish();
+    // A current store's migration rewrites nothing, and the WAL is removed when
+    // the last connection closes: without a frame here, the session's first
+    // playlist edit would pay the fresh WAL's syncs.
+    if (!SqlUtil::writeWalFrame(m_db, &m_lastError)) return false;
     return migration.commit();
 }
 

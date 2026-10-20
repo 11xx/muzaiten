@@ -1,5 +1,6 @@
 #include "db/PlaylistDatabase.h"
 
+#include <QFileInfo>
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QTemporaryDir>
@@ -18,6 +19,7 @@ private slots:
     void candidatesRoundTripAndV1Migration();
     void externalIdRoundTripAndV2Migration();
     void sourceTextRoundTripAndImmutability();
+    void openInitializesWalBeforeFirstEdit();
 
 private:
     static PlaylistItem makeItem(const QString &path, const QString &title,
@@ -282,6 +284,28 @@ void TestPlaylistDatabase::sourceTextRoundTripAndImmutability()
     const PlaylistItem after = db.items(id).first();
     QCOMPARE(after.titleSnapshot, QStringLiteral("Different Title"));
     QCOMPARE(after.sourceText, QStringLiteral("Static-X - Skinnyman (Clean)"));
+}
+
+// Claim: opening a current store leaves a WAL frame behind, so the session's
+// first playlist edit appends to a live WAL instead of starting one (which
+// syncs the WAL header and its directory on the editing thread). Rejects an
+// open whose migration commits no frame and leaves the WAL empty.
+void TestPlaylistDatabase::openInitializesWalBeforeFirstEdit()
+{
+    QTemporaryDir dir;
+    const QString path = dir.filePath(QStringLiteral("playlists.sqlite"));
+    const QString wal = path + QStringLiteral("-wal");
+    {
+        PlaylistDatabase db(QStringLiteral("pl-test-wal-1"));
+        QVERIFY(db.open(path));
+        QVERIFY(db.createPlaylist(QStringLiteral("Kept")) > 0);
+    }
+    QVERIFY2(!QFileInfo::exists(wal), "closing the last connection checkpoints and removes the WAL");
+
+    PlaylistDatabase db(QStringLiteral("pl-test-wal-2"));
+    QVERIFY(db.open(path));
+    QVERIFY2(QFileInfo(wal).size() > 0, "the open must leave a WAL frame behind");
+    QCOMPARE(db.playlists().size(), 1);
 }
 
 QTEST_MAIN(TestPlaylistDatabase)
