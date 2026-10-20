@@ -561,6 +561,7 @@ set(MUZAITEN_SCANNER_SOURCES
     src/scanner/PathMetadataGuesser.cpp
     src/scanner/RatingTagSyncWorker.cpp
     src/scanner/ScanDelivery.cpp
+    src/scanner/ScanIngestService.cpp
     src/scanner/ScanPipeline.cpp
     src/scanner/TagRating.cpp
     src/scanner/TagRatingWriter.cpp

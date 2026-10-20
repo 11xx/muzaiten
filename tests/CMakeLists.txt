@@ -387,6 +387,14 @@ target_link_libraries(test_scan_pipeline PRIVATE muzaiten_scanner Qt6::Core Qt6:
 target_compile_features(test_scan_pipeline PRIVATE cxx_std_26)
 add_test(NAME test_scan_pipeline COMMAND test_scan_pipeline)
 
+add_executable(test_scan_ingest_service
+    test_scan_ingest_service.cpp
+)
+target_include_directories(test_scan_ingest_service PRIVATE ../src)
+target_link_libraries(test_scan_ingest_service PRIVATE muzaiten_scanner Qt6::Core Qt6::Sql Qt6::Test)
+target_compile_features(test_scan_ingest_service PRIVATE cxx_std_26)
+add_test(NAME test_scan_ingest_service COMMAND test_scan_ingest_service)
+
 add_executable(test_scan_delivery
     test_scan_delivery.cpp
     ../resources/resources.qrc
