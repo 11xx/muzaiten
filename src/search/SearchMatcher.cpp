@@ -60,7 +60,7 @@ int wordFieldScore(QStringView norm, QStringView needle, int weight)
 
 // Whether an unanchored exact term occurs in `hay`, as a whole word when it
 // asks for one.
-bool holdsExact(QStringView hay, const Term &term)
+[[gnu::always_inline]] inline bool holdsExact(QStringView hay, const Term &term)
 {
     return term.wordBoundary ? indexOfWord(hay, term.text) >= 0 : hay.contains(term.text);
 }
@@ -559,8 +559,9 @@ bool componentSubsequence(QStringView norm, QStringView needle)
     return false;
 }
 
-bool maskedFieldHolds(QStringView norm, quint64 mask, const Term &term, quint64 termMask,
-                      bool fuzzyMode, bool byComponent)
+// Inlined: the index's bound calls it for nearly every field of every record.
+[[gnu::always_inline]] inline bool maskedFieldHolds(QStringView norm, quint64 mask, const Term &term,
+                                                   quint64 termMask, bool fuzzyMode, bool byComponent)
 {
     if (!fitsMask(mask, termMask)) return false;
     if (!isFuzzyTerm(term, fuzzyMode)) return holdsExact(norm, term);
