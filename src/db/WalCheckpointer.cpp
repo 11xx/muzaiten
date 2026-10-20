@@ -1,12 +1,14 @@
 #include "db/WalCheckpointer.h"
 #include "db/SqlUtil.h"
 
+#include <QFileInfo>
 #include <QObject>
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QTimer>
 #include <QVariant>
 
+#include <algorithm>
 #include <optional>
 #include <vector>
 
@@ -34,8 +36,15 @@ public:
             // that finds a writer leaves the restart to that writer.
             ready = query.exec(QStringLiteral("PRAGMA busy_timeout=0"))
                 && query.exec(QStringLiteral("PRAGMA synchronous=NORMAL"))
+                // A restart committed here truncates the WAL to its new frames.
+                && query.exec(QStringLiteral("PRAGMA journal_size_limit=0"))
                 && query.exec(QStringLiteral("PRAGMA journal_mode")) && query.next()
                 && query.value(0).toString().compare(QLatin1String("wal"), Qt::CaseInsensitive) == 0;
+            query.finish();
+            if (ready && query.exec(QStringLiteral("PRAGMA page_size")) && query.next()) {
+                watched.frameBytes = query.value(0).toLongLong() + 24;
+            }
+            ready = ready && watched.frameBytes > 24;
         }
         const std::optional<qint64> version = ready ? dataVersion(db) : std::nullopt;
         if (!version) {
@@ -44,6 +53,7 @@ public:
             QSqlDatabase::removeDatabase(watched.connectionName);
             return false;
         }
+        watched.walPath = path + QStringLiteral("-wal");
         watched.dataVersion = *version;
         m_watched.push_back(watched);
         if (m_timer == nullptr) {
@@ -73,9 +83,9 @@ public:
 private:
     struct Watched {
         QString connectionName;
+        QString walPath;
+        qint64 frameBytes = 0;
         qint64 dataVersion = 0;
-        // Consecutive polls that found new commits since the last checkpoint.
-        int dirtyPolls = 0;
     };
 
     static std::optional<qint64> dataVersion(const QSqlDatabase &db)
@@ -88,34 +98,29 @@ private:
     void poll()
     {
         for (Watched &watched : m_watched) {
+            // The WAL file holds a 32-byte header and then whole frames; this
+            // connection's restarts truncate it, so its size counts the frames
+            // written since.
+            const qint64 frames = std::max<qint64>(0, QFileInfo(watched.walPath).size() - 32) / watched.frameBytes;
+            if (frames < WalCheckpointer::kIdleCheckpointFrames) continue;
             const QSqlDatabase db = QSqlDatabase::database(watched.connectionName, false);
             const std::optional<qint64> version = dataVersion(db);
             if (!version) continue;
-            const bool changed = *version != watched.dataVersion;
+            const bool paused = *version == watched.dataVersion;
             watched.dataVersion = *version;
-            if (changed) {
-                if (++watched.dirtyPolls < WalCheckpointer::kMaxDeferredPolls) continue;
-            } else if (watched.dirtyPolls == 0) {
-                continue;
-            }
-            if (checkpoint(db)) watched.dirtyPolls = 0;
+            if (paused || frames >= WalCheckpointer::kForcedCheckpointFrames) checkpoint(db);
         }
     }
 
-    // True when every frame was copied; false leaves the database dirty for
-    // the next poll to retry.
-    static bool checkpoint(QSqlDatabase db)
+    static void checkpoint(QSqlDatabase db)
     {
         QSqlQuery query(db);
-        if (!query.exec(QStringLiteral("PRAGMA wal_checkpoint(PASSIVE)")) || !query.next()) return false;
+        if (!query.exec(QStringLiteral("PRAGMA wal_checkpoint(PASSIVE)")) || !query.next()) return;
         const bool complete = query.value(0).toInt() == 0 && query.value(1).toInt() == query.value(2).toInt();
         query.finish();
-        if (!complete) return false;
-        // A busy writer restarts the WAL itself, so a refused transaction is
-        // not retried.
-        if (!query.exec(QStringLiteral("BEGIN IMMEDIATE"))) return true;
+        // A writer that holds the lock restarts the WAL itself.
+        if (!complete || !query.exec(QStringLiteral("BEGIN IMMEDIATE"))) return;
         if (!SqlUtil::writeWalFrame(db, nullptr) || !db.commit()) db.rollback();
-        return true;
     }
 
     std::chrono::milliseconds m_pollInterval;

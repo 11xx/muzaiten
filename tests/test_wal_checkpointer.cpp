@@ -55,6 +55,7 @@ private slots:
     void historyRecordingNeverCheckpoints();
     void settingsWritesNeverCheckpoint();
     void checkpointerRestartsTheWalOnceWritesPause();
+    void checkpointerLeavesASmallWalAlone();
     void checkpointerCheckpointsWritesThatNeverPause();
 };
 
@@ -105,11 +106,11 @@ void TestWalCheckpointer::settingsWritesNeverCheckpoint()
     QCOMPARE(store.setting(QStringLiteral("volume")), QStringLiteral("0"));
 }
 
-// Claim: when a watched store's writes pause, the checkpointer copies its WAL
-// and restarts it itself, so the store's next write appends to a live WAL
-// instead of restarting it (which syncs the WAL header on the writer's
-// thread). Rejects a checkpointer that leaves the WAL alone, and one that
-// checkpoints without restarting the WAL.
+// Claim: once a watched store's WAL holds kIdleCheckpointFrames frames and its
+// writes pause, the checkpointer copies the WAL and restarts it itself, so the
+// store's next write appends to a live WAL instead of restarting it (which
+// syncs the WAL header on the writer's thread). Rejects a checkpointer that
+// leaves the WAL alone, and one that checkpoints without restarting the WAL.
 void TestWalCheckpointer::checkpointerRestartsTheWalOnceWritesPause()
 {
     QTemporaryDir dir;
@@ -120,21 +121,50 @@ void TestWalCheckpointer::checkpointerRestartsTheWalOnceWritesPause()
     WalCheckpointer checkpointer(20ms);
     QVERIFY(checkpointer.watch(path));
 
-    for (int i = 0; i < 50; ++i) QVERIFY(store.setSetting(QStringLiteral("key.%1").arg(i), QString::number(i)));
+    for (int i = 0; i < WalCheckpointer::kIdleCheckpointFrames + 100; ++i) {
+        QVERIFY(store.setSetting(QStringLiteral("key.%1").arg(i), QString::number(i)));
+    }
     const std::optional<WalHeader> written = walHeader(path);
     QVERIFY(written.has_value());
+    QVERIFY(written->frames >= WalCheckpointer::kIdleCheckpointFrames);
 
-    QTRY_VERIFY_WITH_TIMEOUT(walHeader(path)->checkpointSequence != written->checkpointSequence, 5000);
+    // Restarted, and truncated to the restarting write's one frame.
+    QTRY_VERIFY_WITH_TIMEOUT(walHeader(path)->checkpointSequence != written->checkpointSequence
+                                 && walHeader(path)->frames == 1, 5000);
     const std::optional<WalHeader> restarted = walHeader(path);
     QVERIFY(store.setSetting(QStringLiteral("after"), QStringLiteral("restart")));
     QCOMPARE(walHeader(path)->checkpointSequence, restarted->checkpointSequence);
-    QCOMPARE(store.setting(QStringLiteral("key.49")), QStringLiteral("49"));
+    QCOMPARE(store.setting(QStringLiteral("key.%1").arg(WalCheckpointer::kIdleCheckpointFrames + 99)),
+             QString::number(WalCheckpointer::kIdleCheckpointFrames + 99));
     QCOMPARE(store.setting(QStringLiteral("after")), QStringLiteral("restart"));
 }
 
-// Claim: writes that never pause are still checkpointed, so their WAL is
-// synced and copied within a bounded number of polls. Rejects a checkpointer
-// that waits for a pause that never comes.
+// Claim: a WAL below kIdleCheckpointFrames is left alone however long its
+// writes pause, so a store written a little at a time (a playback position
+// every few seconds) is not checkpointed and synced after every write. Rejects
+// a checkpointer that checkpoints whenever writes pause.
+void TestWalCheckpointer::checkpointerLeavesASmallWalAlone()
+{
+    QTemporaryDir dir;
+    const QString path = dir.filePath(QStringLiteral("state.sqlite"));
+    SettingsStore store(path);
+    QVERIFY(store.isOpen());
+    QVERIFY(store.disableAutoCheckpoint());
+    WalCheckpointer checkpointer(10ms);
+    QVERIFY(checkpointer.watch(path));
+
+    for (int i = 0; i < 50; ++i) QVERIFY(store.setSetting(QStringLiteral("key.%1").arg(i), QString::number(i)));
+    const std::optional<WalHeader> written = walHeader(path);
+    QVERIFY(written.has_value());
+    QTest::qWait(300);
+    QCOMPARE(walHeader(path)->checkpointSequence, written->checkpointSequence);
+    QCOMPARE(walHeader(path)->frames, written->frames);
+}
+
+// Claim: writes that never pause are checkpointed once the WAL reaches
+// kForcedCheckpointFrames, before SQLite's own threshold, so the WAL is synced
+// at least as often as automatic checkpoints would sync it. Rejects a
+// checkpointer that waits for a pause that never comes.
 void TestWalCheckpointer::checkpointerCheckpointsWritesThatNeverPause()
 {
     QTemporaryDir dir;
@@ -151,12 +181,15 @@ void TestWalCheckpointer::checkpointerCheckpointsWritesThatNeverPause()
     QElapsedTimer writing;
     writing.start();
     int value = 0;
-    while (walHeader(path)->checkpointSequence == before->checkpointSequence && writing.elapsed() < 5000) {
+    qint64 mostFrames = 0;
+    while (walHeader(path)->checkpointSequence == before->checkpointSequence && writing.elapsed() < 10000) {
         QVERIFY(store.setSetting(QStringLiteral("volume"), QString::number(++value % 100)));
-        QThread::msleep(2);
+        mostFrames = std::max(mostFrames, walHeader(path)->frames);
+        QThread::usleep(500);
     }
     QVERIFY2(walHeader(path)->checkpointSequence != before->checkpointSequence,
              "continuous writes must be checkpointed without a pause");
+    QVERIFY2(mostFrames < 1000, "the checkpoint must come before SQLite's automatic threshold");
 }
 
 QTEST_MAIN(TestWalCheckpointer)

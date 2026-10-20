@@ -13,16 +13,18 @@ class WalCheckpointWorker;
 // commit after a complete one restarts the WAL and syncs its header; here both
 // happen on this thread instead of inside an interactive write.
 //
-// Every poll interval, each watched database is checked for commits by other
-// connections. Once its writes pause for a whole interval, a PASSIVE
-// checkpoint runs; one that copied every frame is followed by a one-frame
-// write that restarts the WAL, so the next write on the GUI thread appends
-// without syncing. Writes that never pause are checkpointed after
-// kMaxDeferredPolls intervals, so the WAL is synced at least that often while
-// they last.
+// Every poll interval, each watched database's WAL size is checked. A WAL of
+// kIdleCheckpointFrames frames or more is checkpointed (PASSIVE) once commits
+// by other connections pause for an interval, and at kForcedCheckpointFrames
+// even while they continue, below SQLite's automatic threshold of 1,000, so
+// the WAL is synced at least as often as automatic checkpointing would. A
+// checkpoint that copied every frame is followed by a one-frame write that
+// restarts the WAL and truncates it, so the next write on the GUI thread
+// appends without syncing.
 class WalCheckpointer final {
 public:
-    static constexpr int kMaxDeferredPolls = 30;
+    static constexpr int kIdleCheckpointFrames = 500;
+    static constexpr int kForcedCheckpointFrames = 900;
 
     explicit WalCheckpointer(std::chrono::milliseconds pollInterval = std::chrono::seconds(1));
     ~WalCheckpointer();
