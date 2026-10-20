@@ -173,6 +173,16 @@
   3.4 GB, and ordinary tracks analyze as fast as before.
 ### Scanning
 
+- Scans and the background metadata fill save to the library on a background
+  writer with its own connection, so the window no longer freezes while a scan
+  adds its new files: on a fresh 100,000-file scan the longest window stall
+  drops from a median 5.5 s (worst 6.9 s) to 6 ms (worst 13 ms), and a 10,000-file
+  scan from 0.6 s to 3 ms. Median scan time is shorter (0.86x on
+  100,000 files, 0.81x on 10,000, 0.83x for a rescan of a known 100,000-track
+  library; loaded 16-core machine) and the resulting library is the same. New
+  files are saved in chunks of 512, so a rating or playlist edit made during a
+  scan waits at most for one chunk, and the write-ahead log of a fresh
+  100,000-file scan peaks at about 6 MB instead of 150 MB.
 - Scans and the background metadata fill wait for each tag batch to be saved
   before passing on the next, so a stalled window holds at most two batches
   instead of every result of the scan.

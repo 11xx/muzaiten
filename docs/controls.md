@@ -289,9 +289,12 @@ library built before this existed shows it after `Library > Force full rescan`.
 Unsupported files are hidden by default — enable `View > List unsupported
 files in explorer` while in an explorer view to show them.
 
-The scanner hands tag results to the window in batches and waits for each one
-to be saved before passing on the next, so a busy window holds at most two
-batches, never a whole scan. The background metadata fill works the same way.
+The scanner hands new files and tag results to a background library writer in
+batches and waits for each one to be saved, and for the window to take in each
+saved tag batch, before passing on the next. The window refreshes its views
+from saved rows and makes none of the scan's writes itself, and a busy window
+holds at most two tag batches, never a whole scan. The background metadata fill
+works the same way.
 If the library database rejects a batch, the scan or fill stops there: the
 status bar shows one `Scan failed: …` or `Metadata fill stopped: …` message, a
 source directory records it as its last-scan status, and a stopped fill waits

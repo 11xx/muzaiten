@@ -37,6 +37,20 @@ as deleted.
 A batch the database rejects rolls back and stops its scan or background fill.
 Batches committed before it remain; later batches are not written, missing-file
 detection is skipped, and the scan is not reported complete.
+Scans and background fills write the library through a writer of their own, a
+background thread with its own connection, never through the window's. It
+commits new files' placeholders in chunks of 512, tag results in the scanner's
+batches, and missing-file marks and a source directory's last-scan status each
+on their own, every one in a transaction that takes the write lock before it
+reads. A rating, flag or playlist edit made in the window during a scan waits
+at most for the chunk or batch being committed, and the scan waits for the edit
+in turn: the edit is kept and the scan goes on. A canceled or failed scan keeps
+the placeholder chunks committed before it stopped; the next scan or fill reads
+their tags. A scan is reported finished only after its last-scan status is
+committed. While the write-ahead log holds more than 64 MiB that an open reader
+keeps from being copied back into the database, the writer holds the scan
+after each commit until the copy catches up, so the log cannot grow without
+bound.
 A scan first reads all of the library's records for tracks under its directory,
 on the scan's own read-only connection so the window stays responsive.
 A database error, including one after some records have been read, stops the
