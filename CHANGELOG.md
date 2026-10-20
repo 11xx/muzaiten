@@ -32,6 +32,18 @@
   disk took a median 21 ms and up to 62 ms; it takes about 1 ms (100,000-track
   library). The first play event, listen or rating of a session gains the
   same.
+- The playlists store settles its write-ahead log at startup too, so the first
+  playlist edit of a session no longer waits for that log to be created and
+  synced: it took a median 7.2 ms, and 61 ms (up to 126 ms) on a busy disk; it
+  takes under 0.4 ms.
+- The settings and listening history stores copy their write-ahead logs into
+  the database on a background thread. About once every 1,000 settings writes
+  (volume drags, queue and playback-position saves), 470 radio picks or 250
+  play events, the write that crossed the log's size limit used to pause the
+  window while the log was copied and synced: radio batches and volume drags
+  at that point took up to 26 ms, and up to 1 s and 3.6 s on a busy disk. They
+  take about 1 ms, at most 7 ms on a busy disk (100,000-track library). The
+  log is synced to disk at least as often as before.
 
 - Playlist import reads files and parses editor text in the background, reuses
   unchanged parsed entries for matching, and discards outdated results after
