@@ -82,13 +82,13 @@ public:
 
     PlaybackBackend *backend() const { return m_backend; }
     void setPathResolver(PathResolver resolver) { m_resolvePath = std::move(resolver); }
-    // Installing a provider drops a pull the previous one prepared.
+    // The next boundary decides afresh with the installed provider.
     void setRandomTrackProvider(RandomTrackProvider provider);
     // Radio's recommendation-driven provider. Explicit Start Radio consults it
     // while radioActive(); ambient Radio shuffle consults it for taste-aware
     // library pulls while radioActive() remains false. Each pick is committed
     // through `commit` before it is queued; without one, every pick is
-    // accepted. Installing a provider drops a pick the previous one prepared.
+    // accepted. The next boundary decides afresh with the installed provider.
     void setRadioProvider(RandomTrackProvider provider, RadioPickCommit commit = {});
     void setPlaybackStartPlanner(PlaybackStartPlanner planner) { m_playbackStartPlanner = std::move(planner); }
 

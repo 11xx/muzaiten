@@ -190,6 +190,7 @@ private slots:
     void preparedPullYieldsToLoweredPercent();
     void preparedPullYieldsToShuffleModeChange();
     void preparedPullYieldsToMissingTrack();
+    void providerInstalledAfterPreparingIsConsulted();
     void dsdTakeoverDefersThenStartsNatively();
     void deferredDsdTakeoverRestoresSavedPosition();
     void declinedDsdSkipsContiguousBlockUntilPlaybackStarts();
@@ -2134,6 +2135,34 @@ void PlayerCoreTest::preparedPullYieldsToMissingTrack()
     QVERIFY(std::ranges::none_of(m_core->queue(), [](const Track &track) {
         return track.path == QStringLiteral("/lib-3");
     }));
+}
+
+void PlayerCoreTest::providerInstalledAfterPreparingIsConsulted()
+{
+    // Caller-visible claim: a provider that arrives after the step was
+    // prepared (a Radio shuffle session finishing in the background, a library
+    // opening) takes part in that step. Rejects keeping to the queue because
+    // the step was prepared while no provider could pull.
+    m_core->resetQueue(makeTracks({"/a", "/b"}));
+    m_core->setShuffleMode(ShuffleMode::Radio);
+    m_core->setRadioShufflePercent(100);
+    m_core->playAt(0);
+
+    m_core->setRadioProvider([](int, const QSet<QString> &) {
+        return QVector<Track>{makeTrack(QStringLiteral("/radio"))};
+    });
+    m_core->next();
+    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/radio"));
+
+    m_core->resetQueue(makeTracks({"/a", "/b"}));
+    m_core->setShuffleMode(ShuffleMode::Library);
+    m_core->setLibraryShufflePercent(100);
+    m_core->playAt(0);
+    m_core->setRandomTrackProvider([](int, const QSet<QString> &) {
+        return QVector<Track>{makeTrack(QStringLiteral("/lib"))};
+    });
+    m_core->next();
+    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/lib"));
 }
 
 QTEST_GUILESS_MAIN(PlayerCoreTest)

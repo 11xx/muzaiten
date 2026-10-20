@@ -43,18 +43,14 @@ QString PlayerCore::resolvePath(const Track &track) const
 void PlayerCore::setRandomTrackProvider(RandomTrackProvider provider)
 {
     m_randomTracks = std::move(provider);
-    if (!m_preparedNext.injected.path.isEmpty() && !m_preparedNext.radioPick) {
-        m_preparedContext.reset();
-    }
+    m_preparedContext.reset();
 }
 
 void PlayerCore::setRadioProvider(RandomTrackProvider provider, RadioPickCommit commit)
 {
     m_radioTracks = std::move(provider);
     m_commitRadioPick = std::move(commit);
-    if (m_preparedNext.radioPick) {
-        m_preparedContext.reset();
-    }
+    m_preparedContext.reset();
 }
 
 void PlayerCore::playAt(int index, bool notifyScrobbler, bool startPaused,
