@@ -305,6 +305,7 @@ private:
     qint64 upsertArtist(const QString &name, const QString &sortName = {});
     qint64 upsertAlbum(const Track &track, qint64 albumArtistId);
     bool updateTrackSongIdentityKey(qint64 trackId, const QString &artist, const QString &title);
+    bool updateTrackSongIdentityKey(QSqlQuery &prepared, qint64 trackId, const QString &artist, const QString &title);
 
     QString m_connectionName;
     QSqlDatabase m_db;

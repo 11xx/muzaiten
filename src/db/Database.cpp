@@ -1096,13 +1096,18 @@ qint64 Database::upsertAlbum(const Track &track, qint64 albumArtistId)
 
 bool Database::updateTrackSongIdentityKey(qint64 trackId, const QString &artist, const QString &title)
 {
-    if (trackId <= 0) {
-        return false;
-    }
     QSqlQuery query(m_db);
     query.prepare(QStringLiteral(
         "INSERT INTO track_song_identity_keys(track_id, fallback_key) VALUES(?, ?) "
         "ON CONFLICT(track_id) DO UPDATE SET fallback_key=excluded.fallback_key"));
+    return updateTrackSongIdentityKey(query, trackId, artist, title);
+}
+
+bool Database::updateTrackSongIdentityKey(QSqlQuery &query, qint64 trackId, const QString &artist, const QString &title)
+{
+    if (trackId <= 0) {
+        return false;
+    }
     query.addBindValue(trackId);
     query.addBindValue(FoldKey::songKey({}, artist, title));
     if (!query.exec()) {
@@ -1243,6 +1248,11 @@ bool Database::insertEnumeratedPlaceholders(const QVector<Track> &tracks)
         "track_number, file_size, file_mtime, scanned_at, metadata_scanned) "
         "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), 0) "
         "ON CONFLICT(path) DO NOTHING RETURNING id"));
+    // Prepared once per chunk and rebound per row.
+    QSqlQuery identityKey(m_db);
+    identityKey.prepare(QStringLiteral(
+        "INSERT INTO track_song_identity_keys(track_id, fallback_key) VALUES(?, ?) "
+        "ON CONFLICT(track_id) DO UPDATE SET fallback_key=excluded.fallback_key"));
     for (const Track &track : tracks) {
         query.addBindValue(track.path);
         query.addBindValue(track.parentDir);
@@ -1263,7 +1273,7 @@ bool Database::insertEnumeratedPlaceholders(const QVector<Track> &tracks)
         }
         if (query.next()) {
             const qint64 trackId = query.value(0).toLongLong();
-            if (!updateTrackSongIdentityKey(trackId, track.artistName, track.title)) {
+            if (!updateTrackSongIdentityKey(identityKey, trackId, track.artistName, track.title)) {
                 m_db.rollback();
                 return false;
             }
