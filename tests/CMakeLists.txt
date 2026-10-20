@@ -158,6 +158,13 @@ target_compile_features(test_wal_checkpointer PRIVATE cxx_std_26)
 add_test(NAME test_wal_checkpointer COMMAND test_wal_checkpointer)
 set_tests_properties(test_wal_checkpointer PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
+add_executable(test_library_wal test_library_wal.cpp)
+target_include_directories(test_library_wal PRIVATE ../src)
+target_link_libraries(test_library_wal PRIVATE muzaiten_app muzaiten_ui_app Qt6::Sql Qt6::Test)
+target_compile_features(test_library_wal PRIVATE cxx_std_26)
+add_test(NAME test_library_wal COMMAND test_library_wal)
+set_tests_properties(test_library_wal PROPERTIES TIMEOUT 120)
+
 add_executable(test_semantic_search_data
     test_semantic_search_data.cpp
 )

@@ -978,7 +978,23 @@ Database::WalCheckpoint Database::checkpointWalPassive()
     result.checkpointedFrames = query.value(2).toLongLong();
     // Each WAL frame is one page plus its 24-byte frame header.
     result.frameBytes = pageSize + 24;
+    if (result.logFrames < 0) {
+        // The WAL file holds a 32-byte header and then whole frames.
+        const qint64 walBytes = QFileInfo(m_db.databaseName() + QStringLiteral("-wal")).size();
+        result.logFrames = std::max<qint64>(0, walBytes - 32) / result.frameBytes;
+        result.checkpointedFrames = 0;
+    }
     return result;
+}
+
+bool Database::writeWalFrame()
+{
+    return SqlUtil::writeWalFrame(m_db, &m_lastError);
+}
+
+bool Database::disableAutoCheckpoint()
+{
+    return SqlUtil::disableAutoCheckpoint(m_db);
 }
 
 bool Database::rollbackTransaction()

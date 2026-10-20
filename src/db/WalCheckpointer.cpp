@@ -100,7 +100,9 @@ private:
         for (Watched &watched : m_watched) {
             // The WAL file holds a 32-byte header and then whole frames; this
             // connection's restarts truncate it, so its size counts the frames
-            // written since.
+            // written since. A restart by a writer that checkpoints its own
+            // commits leaves the size behind, which keeps this count high
+            // until the next restart here truncates the file.
             const qint64 frames = std::max<qint64>(0, QFileInfo(watched.walPath).size() - 32) / watched.frameBytes;
             if (frames < WalCheckpointer::kIdleCheckpointFrames) continue;
             const QSqlDatabase db = QSqlDatabase::database(watched.connectionName, false);

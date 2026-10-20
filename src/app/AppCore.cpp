@@ -258,6 +258,10 @@ AppCore::AppCore(PlaybackBackend *backend, QObject *parent)
     if (!m_database->open(databasePath())) {
         StartupStorage::fail(QStringLiteral("library"), databasePath(), m_database->lastError());
     }
+    // Opening a current library writes nothing, and the WAL is removed when the
+    // last connection closes: without a frame here, the session's first rating
+    // would pay the fresh WAL's syncs. Failing it only leaves them to that write.
+    m_database->writeWalFrame();
     m_radioBatchSize = std::clamp(
         m_database->setting(QStringLiteral("radio.batchSize"), QString::number(kDefaultRadioBatchSize)).toInt(),
         1, 100);
@@ -276,10 +280,12 @@ AppCore::AppCore(PlaybackBackend *backend, QObject *parent)
     if (!m_state->isOpen()) StartupStorage::fail(QStringLiteral("state"), statePath, m_state->lastError());
     m_listenHistory = std::make_unique<ListenHistoryStore>(listenHistoryPath());
     if (!m_listenHistory->isOpen()) StartupStorage::fail(QStringLiteral("history"), listenHistoryPath(), m_listenHistory->lastError());
-    // Volume, queue, radio pick and play-event writes commit on this thread;
-    // checkpointing their WALs here would stall the interactive write that
-    // happens to cross the threshold.
+    // Rating, volume, queue, radio pick and play-event writes commit on this
+    // thread; checkpointing their WALs here would stall the interactive write
+    // that happens to cross the threshold. The scan writer's own library
+    // connection keeps its automatic checkpoints.
     m_walCheckpointer = std::make_unique<WalCheckpointer>();
+    if (m_walCheckpointer->watch(databasePath())) m_database->disableAutoCheckpoint();
     if (m_walCheckpointer->watch(statePath)) m_state->disableAutoCheckpoint();
     if (m_walCheckpointer->watch(listenHistoryPath())) m_listenHistory->disableAutoCheckpoint();
     sweepOrphanScrobbleTokens();

@@ -21,6 +21,11 @@ class WalCheckpointWorker;
 // checkpoint that copied every frame is followed by a one-frame write that
 // restarts the WAL and truncates it, so the next write on the GUI thread
 // appends without syncing.
+//
+// Another connection may write the same database with its automatic
+// checkpoints on (the library's scan writer): a checkpoint that finds one of
+// its checkpoints running is skipped, and so is a restart that finds it
+// holding the write lock.
 class WalCheckpointer final {
 public:
     static constexpr int kIdleCheckpointFrames = 500;

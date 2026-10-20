@@ -130,7 +130,10 @@ public:
     bool commitTransaction();
     bool rollbackTransaction();
     // One PASSIVE checkpoint on this connection: copies what no reader still
-    // needs from the WAL into the database and never waits for a lock.
+    // needs from the WAL into the database and never waits for a lock. While
+    // another connection is checkpointing, SQLite reports no counts; then
+    // logFrames counts every frame the WAL file holds and none of them as
+    // checkpointed.
     struct WalCheckpoint {
         bool ok = false;
         bool busy = false;
@@ -139,6 +142,12 @@ public:
         qint64 frameBytes = 0;          // bytes per frame on disk
     };
     WalCheckpoint checkpointWalPassive();
+    // Appends one WAL frame (SqlUtil::writeWalFrame), so a fresh or restarted
+    // WAL has its header synced here instead of in the next write.
+    bool writeWalFrame();
+    // Turns off this connection's automatic checkpoints, for a connection whose
+    // WAL a WalCheckpointer checkpoints from its own thread.
+    bool disableAutoCheckpoint();
     // Brackets a scan/ingest run so upsertTrack can memoize artist/album ids
     // (append-only during a scan) instead of re-querying them per track. The
     // caches are cleared on begin and end; outside a session no caching happens.
