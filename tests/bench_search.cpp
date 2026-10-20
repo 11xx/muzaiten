@@ -600,6 +600,35 @@ bool runScale(const Records &original, int scale, const Search::CacheSignature &
     return queries(index, querySet, repeats, modeChoice, dump, scale, incremental);
 }
 
+// A random letter-or-digit run of `text`, for `'word'` terms that can match
+// whole words; `fallback` when the text has none.
+QString randomWord(const QString &text, const QString &fallback, auto &pick)
+{
+    QStringList words;
+    QString word;
+    for (const QChar c : text) {
+        if (c.isLetterOrNumber() || c.isMark()) {
+            word += c;
+        } else if (!word.isEmpty()) {
+            words.append(word);
+            word.clear();
+        }
+    }
+    if (!word.isEmpty()) words.append(word);
+    return words.isEmpty() ? fallback : words[pick(words.size())];
+}
+
+// A `'word'` term around `word`: negated or anchored outside the quotes, field
+// prefix inside them.
+QString randomBoundaryTerm(const QString &word, auto &pick)
+{
+    static const char *outer[] = {"", "", "", "!", "^"};
+    static const char *field[] = {"", "", "", "artist:", "title:", "album:", "path:", "file:"};
+    return QString::fromLatin1(outer[pick(std::size(outer))]) + QLatin1Char('\'')
+        + QString::fromLatin1(field[pick(std::size(field))]) + word + QLatin1Char('\'')
+        + (pick(8) == 0 ? QStringLiteral("$") : QString());
+}
+
 // Randomized check of the matcher's prefilter against the original matcher:
 // membership agrees, the bound never undercuts the score, an exact bound is
 // the score, and the masked scorer returns the original score.
@@ -634,8 +663,16 @@ int verifyBounds(const Records &records, int samples, quint64 seed)
     for (int s = 0; s < samples; ++s) {
         const auto &rec = records[pick(records.size())];
         const auto &other = records[pick(records.size())];
-        QString query = QString::fromLatin1(prefixes[pick(std::size(prefixes))])
-            + fragment(pick(10) < 7 ? rec : other) + (pick(8) == 0 ? QStringLiteral("$") : QString());
+        const auto term = [&](const Search::SearchRecord &from) {
+            if (pick(5) == 0) {
+                const QStringList segments = fieldOf(from).split(Search::Fold::kSegmentSeparator);
+                return randomBoundaryTerm(randomWord(segments[pick(segments.size())], fragment(from), pick), pick);
+            }
+            return QString::fromLatin1(prefixes[pick(std::size(prefixes))]) + fragment(from)
+                + (pick(8) == 0 ? QStringLiteral("$") : QString());
+        };
+        QString query = term(pick(10) < 7 ? rec : other);
+        if (pick(4) == 0) query += QStringLiteral(" | ") + term(pick(2) ? rec : other);
         if (pick(4) == 0) query += QLatin1Char(' ') + fragment(pick(2) ? rec : other);
         const auto parsed = Search::SearchQuery::parse(query);
         const auto masks = Search::recordNormMasks(rec);
@@ -714,7 +751,8 @@ Divergence divergenceDetail(const Search::SearchRecord &rec, const Search::Searc
         const QString branch = field == QStringLiteral("path") && Search::usesPathTree(term, fuzzy)
             ? QStringLiteral("path-tree")
             : term.prefixAnchor || term.suffixAnchor ? QStringLiteral("anchor")
-            : fuzzy && !term.forceExact ? QStringLiteral("segment-subsequence") : QStringLiteral("exact");
+            : Search::isFuzzyTerm(term, fuzzy) ? QStringLiteral("segment-subsequence")
+            : term.wordBoundary ? QStringLiteral("word") : QStringLiteral("exact");
         const QString negated = term.negate ? QStringLiteral(" negated") : QString();
         return {QStringLiteral("%1%2 %3 %4").arg(branch, negated, side(fieldIndex, fieldReference), field),
                 QStringLiteral("term [%1]%2 field %3 branch %4 %5 index=%6 reference=%7 norm [%8]")
@@ -745,17 +783,33 @@ int verifyIndex(const Records &records, int samples, quint64 seed)
     int gains[2] = {0, 0};
     int topDifferences[2] = {0, 0};
     QMap<QString, int> classes;
-    for (int s = 0; s < samples; ++s) {
-        const auto &rec = records[pick(records.size())];
+    int orQueries = 0;
+    int wordQueries = 0;
+    // One term from a random field of `rec`: a piece of it under a random
+    // operator, or, one time in five, a `'word'` term around one of its words.
+    const auto term = [&](const Search::SearchRecord &rec) {
         const QString *fields[] = {&rec.normTitle, &rec.normArtist, &rec.normAlbum, &rec.normPath, &rec.normFilename};
         const QStringList segments = fields[pick(5)]->split(Search::Fold::kSegmentSeparator);
         const QString text = segments[pick(segments.size())];
         QString piece = text.mid(pick(std::max<qsizetype>(1, text.size())), 1 + pick(6)).trimmed();
         if (piece.isEmpty()) piece = QStringLiteral("a");
-        QString query = QString::fromLatin1(prefixes[pick(std::size(prefixes))]) + piece;
-        if (pick(8) == 0) query += QLatin1Char('$');
+        if (pick(5) == 0) return randomBoundaryTerm(randomWord(text, piece, pick), pick);
+        QString result = QString::fromLatin1(prefixes[pick(std::size(prefixes))]) + piece;
+        if (pick(8) == 0) result += QLatin1Char('$');
+        return result;
+    };
+    for (int s = 0; s < samples; ++s) {
+        QString query = term(records[pick(records.size())]);
+        // One query in four ORs a term from another record, and one in eight
+        // a second alternative.
+        if (pick(4) == 0) {
+            query += QStringLiteral(" | ") + term(records[pick(records.size())]);
+            if (pick(2) == 0) query += QStringLiteral(" | ") + term(records[pick(records.size())]);
+        }
         if (pick(5) == 0) query += QStringLiteral(" ") + QString(QChar(static_cast<char16_t>(u'a' + pick(26))));
         const auto parsed = Search::SearchQuery::parse(query);
+        orQueries += std::ranges::any_of(parsed.terms, &Search::Term::orWithPrevious);
+        wordQueries += std::ranges::any_of(parsed.terms, &Search::Term::wordBoundary);
         for (const bool fuzzy : {false, true}) {
             std::vector<int> referenceScores(static_cast<std::size_t>(records.size()));
             {
@@ -833,6 +887,7 @@ int verifyIndex(const Records &records, int samples, quint64 seed)
     }
     std::printf("verify-index: seed %llu, %d queries x 2 modes, %d failures (plain %d, fuzzy %d)\n",
                 static_cast<unsigned long long>(seed), samples, failures, modeFailures[0], modeFailures[1]);
+    std::printf("query mix: %d with an OR group, %d with a 'word' term\n", orQueries, wordQueries);
     for (int mode = 0; mode < 2; ++mode) {
         std::printf("%s differences: %d total drops, %d gains, %d different top lists\n",
                     mode ? "fuzzy" : "plain", drops[mode], gains[mode], topDifferences[mode]);
