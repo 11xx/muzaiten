@@ -363,6 +363,8 @@ running. Terminal search ignores GUI exclusions.
 | `blue$` | Suffix anchor: field must end with "blue" |
 | `'exact` | Force exact match in fuzzy mode |
 | `!'clsc` | Fuzzy mode: exclude fuzzy matches of "clsc" |
+| `'blue'` | Whole word: "blue" with a word boundary at both ends, not "blues" |
+| `jazz \| blues` | Either term: a lone `\|` ORs the terms beside it |
 | `artist:davis` | Match only in artist/album-artist field |
 | `album:blue` | Match only in album title |
 | `title:what` | Match only in track title |
@@ -386,7 +388,8 @@ were read separately from extensions still stores the extension there, so
 `codec:alac` finds nothing until `Library > Force full rescan` re-reads those
 files.
 
-Combine freely: `miles ext:flac rating:>=80 !live`
+Combine freely: `miles ext:flac rating:>=80 !live`, or
+`'blue' artist:davis | artist:coltrane !live`
 
 A field can have more than one folded form: its display text and its sort
 name (`The Wall` and `Wall, The`). Anchors and fuzzy matching check each form
@@ -399,6 +402,31 @@ operator rules. A bare term matches its letters in order with gaps
 A negated term, an anchored term and a `'` term match exactly, as in
 plain mode, and `'` on a negated term makes the exclusion fuzzy again
 (`!'clsc` drops `Classical`).
+
+Both modes take fzf's whole-word and OR operators. A term quoted at both
+ends, `'word'`, matches the exact text with a word boundary on each side: the
+start or end of the field, or a character that is not a letter, a digit or a
+combining mark. `'rock'` finds `Rock and Roll` and `Don't Rock (Live)` but not
+`Rocky`. Apostrophes and underscores bound words too, and a word beside an
+underscore ranks below the others. CJK ideographs are letters, so `'东京'`
+finds `东京 夜曲` but not `东京都`. `!'rock'` excludes only the whole word,
+`^` and `$` outside the quotes anchor it (`^'the'` finds `The Wall`, not
+`Theme`), and a field prefix goes inside them (`'artist:can'`). Unlike fzf,
+which reads `^'the'` as the literal text `'the'` and drops the `$` of
+`'the'$`, the anchors combine with the quotes, and a combining mark (as in
+Devanagari or Thai) continues a word instead of ending it.
+
+A lone `|` ORs the terms on either side of it, and binds tighter than the AND
+between terms: `^core go$ | rb$ | py$` finds tracks with a field that starts
+with `core` and one that ends with `go`, `rb` or `py`. Every kind of term can be an alternative,
+field and numeric ones included (`artist:davis | album:davis`,
+`year:<1970 | year:>2010`), and a negated one is satisfied when its text is
+absent: `!live | acoustic` keeps studio tracks and live acoustic ones. A
+track matching several alternatives ranks by its best one. As in fzf, a `|`
+before the first term or right after another `|` is literal text, a trailing
+`|` does nothing, and `a|b` without spaces is one term. In a terminal, quote
+the query so the shell does not read the bar as a pipe:
+`muzaitenctl search 'beatles | stones'`.
 
 A fuzzy free-text term matches a file path within one folder name or the
 file name, the library's own root folders included, so letters scattered

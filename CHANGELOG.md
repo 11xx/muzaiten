@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- Search takes fzf's whole-word and OR operators, in plain and fuzzy mode,
+  in the library search, panel search and `muzaitenctl search`. A term
+  quoted at both ends matches whole words only: `'night'` finds 8,678 tracks
+  of a 100,000-track library where `night` also finds `Midnight` (15,312).
+  `!`, `^`, `$` and field prefixes combine with it (`^'the'`,
+  `'artist:can'`). A lone `|` ORs the terms beside it, binding tighter than
+  the AND between terms, so `^core go$ | rb$ | py$` reads as in fzf and
+  `love | night` finds 21,340 tracks. Both used to be read as literal text
+  and found nothing. Queries without them return the same results as
+  before, and the index answers both exactly as the per-track matcher does.
+
 ### Changed
 
 - Search folds each batch of tracks on up to 12 threads, so building the
