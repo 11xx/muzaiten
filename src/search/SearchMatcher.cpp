@@ -43,6 +43,28 @@ bool isBoundaryChar(QChar c)
         || c == QLatin1Char('[') || c == QLatin1Char(',') || c == Fold::kSegmentSeparator;
 }
 
+// The best whole-word occurrence: every one starts a word, the earliest
+// scores highest, and one beside an underscore ranks below the others, as in
+// fzf (an underscore before the word costs more than one after it).
+int wordFieldScore(QStringView norm, QStringView needle, int weight)
+{
+    int best = INT_MIN;
+    for (qsizetype idx = indexOfWord(norm, needle); idx >= 0; idx = indexOfWord(norm, needle, idx + 1)) {
+        int s = weight + (idx == 0 ? 25 : 18) + static_cast<int>(std::max<qsizetype>(0, 20 - idx));
+        if (idx > 0 && norm[idx - 1] == QLatin1Char('_')) s -= 2;
+        if (idx + needle.size() < norm.size() && norm[idx + needle.size()] == QLatin1Char('_')) s -= 1;
+        best = std::max(best, s);
+    }
+    return best;
+}
+
+// Whether an unanchored exact term occurs in `hay`, as a whole word when it
+// asks for one.
+bool holdsExact(QStringView hay, const Term &term)
+{
+    return term.wordBoundary ? indexOfWord(hay, term.text) >= 0 : hay.contains(term.text);
+}
+
 int exactFieldScore(QStringView norm, const Term &term, int weight)
 {
     const QString &needle = term.text;
@@ -54,10 +76,17 @@ int exactFieldScore(QStringView norm, const Term &term, int weight)
         return norm == needle ? weight + 40 : INT_MIN;
     }
     if (term.prefixAnchor) {
-        return norm.startsWith(needle) ? weight + 30 : INT_MIN;
+        return norm.startsWith(needle)
+                && (!term.wordBoundary || atWordBoundaries(norm, 0, needle.size()))
+            ? weight + 30 : INT_MIN;
     }
     if (term.suffixAnchor) {
-        return norm.endsWith(needle) ? weight + 12 : INT_MIN;
+        return norm.endsWith(needle)
+                && (!term.wordBoundary || atWordBoundaries(norm, norm.size() - needle.size(), needle.size()))
+            ? weight + 12 : INT_MIN;
+    }
+    if (term.wordBoundary) {
+        return wordFieldScore(norm, needle, weight);
     }
 
     const int idx = static_cast<int>(norm.indexOf(needle));
@@ -349,7 +378,7 @@ bool termMatches(const SearchRecord &rec, const Term &term, bool fuzzyMode, int 
         return m;
     }
     case TermKind::CodecText: {
-        const bool m = !rec.codec.isEmpty() && rec.codec.contains(term.text);
+        const bool m = !rec.codec.isEmpty() && holdsExact(rec.codec, term);
         if (m) {
             *score = 60;
         }
@@ -366,26 +395,39 @@ bool termMatches(const SearchRecord &rec, const Term &term, bool fuzzyMode, int 
     }
 }
 
+// Whether term `t` is the last of its OR group.
+bool endsGroup(const SearchQuery &query, qsizetype t)
+{
+    return t + 1 == query.terms.size() || !query.terms[t + 1].orWithPrevious;
+}
+
+// Sums each OR group's best matching term; a group without one rejects the
+// record. A negated term matches with score 0 when its text is absent.
 int matchTerms(auto termMatcher, const SearchQuery &query)
 {
     if (query.isEmpty()) {
         return INT_MIN;
     }
 
-    int total = 0;
-    for (const Term &term : query.terms) {
+    qint64 total = 0;
+    int group = INT_MIN;
+    for (qsizetype t = 0; t < query.terms.size(); ++t) {
+        const Term &term = query.terms[t];
         int s = 0;
         bool m = termMatcher(term, &s);
         if (term.negate) {
             m = !m;
             s = 0;
         }
-        if (!m) {
+        if (m) group = std::max(group, s);
+        if (!endsGroup(query, t)) continue;
+        if (group == INT_MIN) {
             return INT_MIN;
         }
-        total = static_cast<int>(std::min<qint64>(INT_MAX - 1, static_cast<qint64>(total) + s));
+        total = std::min<qint64>(INT_MAX - 1, total + group);
+        group = INT_MIN;
     }
-    return total;
+    return static_cast<int>(total);
 }
 
 // ---- index-side prefilter --------------------------------------------------
@@ -498,7 +540,7 @@ bool segmentSubsequence(QStringView norm, QStringView needle, bool segmented = t
 // alone answers whether a field contains it.
 bool maskDecides(const Term &term)
 {
-    if (term.text.size() != 1) return false;
+    if (term.text.size() != 1 || term.wordBoundary) return false;
     const char16_t c = term.text.front().unicode();
     return (c >= u'a' && c <= u'z') || (c >= u'0' && c <= u'9');
 }
@@ -521,7 +563,7 @@ bool maskedFieldHolds(QStringView norm, quint64 mask, const Term &term, quint64 
                       bool fuzzyMode, bool byComponent)
 {
     if (!fitsMask(mask, termMask)) return false;
-    if (!isFuzzyTerm(term, fuzzyMode)) return norm.contains(term.text);
+    if (!isFuzzyTerm(term, fuzzyMode)) return holdsExact(norm, term);
     return byComponent ? componentSubsequence(norm, term.text)
                        : segmentSubsequence(norm, term.text, segmentedFlag(mask));
 }
@@ -553,6 +595,38 @@ int textTermScoreMasked(const SearchRecord &rec, const NormMasks &masks, const T
 }
 
 } // namespace
+
+bool atWordBoundaries(QStringView text, qsizetype start, qsizetype length)
+{
+    const auto isWord = [](char32_t c) {
+        if (c < 0x80) return (c >= u'a' && c <= u'z') || (c >= u'A' && c <= u'Z') || (c >= u'0' && c <= u'9');
+        return QChar::isLetterOrNumber(c) || QChar::isMark(c);
+    };
+    const qsizetype end = start + length;
+    if (start > 0) {
+        char32_t before = text[start - 1].unicode();
+        if (QChar::isLowSurrogate(before) && start > 1 && text[start - 2].isHighSurrogate()) {
+            before = QChar::surrogateToUcs4(text[start - 2], text[start - 1]);
+        }
+        if (isWord(before)) return false;
+    }
+    if (end < text.size()) {
+        char32_t after = text[end].unicode();
+        if (QChar::isHighSurrogate(after) && end + 1 < text.size() && text[end + 1].isLowSurrogate()) {
+            after = QChar::surrogateToUcs4(text[end], text[end + 1]);
+        }
+        if (isWord(after)) return false;
+    }
+    return true;
+}
+
+qsizetype indexOfWord(QStringView text, QStringView needle, qsizetype from)
+{
+    for (qsizetype idx = text.indexOf(needle, from); idx >= 0; idx = text.indexOf(needle, idx + 1)) {
+        if (atWordBoundaries(text, idx, needle.size())) return idx;
+    }
+    return -1;
+}
 
 bool pathByComponent(const Term &term, bool fuzzyMode)
 {
@@ -612,6 +686,7 @@ int matchSearchRecordBound(const SearchRecord &rec, const NormMasks &masks,
     *exact = true;
     if (query.isEmpty()) return INT_MIN;
     qint64 total = 0;
+    int group = INT_MIN;
     for (qsizetype t = 0; t < query.terms.size(); ++t) {
         const Term &term = query.terms[t];
         const quint64 termMask = termMasks[t];
@@ -648,8 +723,11 @@ int matchSearchRecordBound(const SearchRecord &rec, const NormMasks &masks,
             matched = !matched;
             score = 0;
         }
-        if (!matched) return INT_MIN;
-        total = std::min<qint64>(INT_MAX - 1, total + score);
+        if (matched) group = std::max(group, score);
+        if (!endsGroup(query, t)) continue;
+        if (group == INT_MIN) return INT_MIN;
+        total = std::min<qint64>(INT_MAX - 1, total + group);
+        group = INT_MIN;
     }
     return static_cast<int>(total);
 }
@@ -660,6 +738,7 @@ int scoreSearchRecord(const SearchRecord &rec, const NormMasks &masks,
 {
     if (query.isEmpty()) return INT_MIN;
     qint64 total = 0;
+    int group = INT_MIN;
     for (qsizetype t = 0; t < query.terms.size(); ++t) {
         const Term &term = query.terms[t];
         int score = 0;
@@ -676,8 +755,11 @@ int scoreSearchRecord(const SearchRecord &rec, const NormMasks &masks,
             matched = !matched;
             score = 0;
         }
-        if (!matched) return INT_MIN;
-        total = std::min<qint64>(INT_MAX - 1, total + score);
+        if (matched) group = std::max(group, score);
+        if (!endsGroup(query, t)) continue;
+        if (group == INT_MIN) return INT_MIN;
+        total = std::min<qint64>(INT_MAX - 1, total + group);
+        group = INT_MIN;
     }
     return static_cast<int>(total);
 }

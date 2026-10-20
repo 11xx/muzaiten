@@ -57,6 +57,15 @@ struct PanelMatch {
     int score = 0;
 };
 
+// Whether text[start, start + length) has a word boundary at both ends, fzf's
+// rule for a `'word'` term: each end is the text's edge or a character other
+// than a letter, a digit or a combining mark. Characters outside the BMP are
+// judged whole, never by their surrogate halves.
+bool atWordBoundaries(QStringView text, qsizetype start, qsizetype length);
+// The first occurrence of `needle` at or after `from` with a word boundary at
+// both ends, or -1.
+qsizetype indexOfWord(QStringView text, QStringView needle, qsizetype from = 0);
+
 int matchDocument(const MatchDocument &doc, const SearchQuery &query, bool fuzzyMode);
 QVector<PanelMatch> matchDocumentsInDisplayOrder(const QVector<MatchDocument> &docs,
                                                   const SearchQuery &query,

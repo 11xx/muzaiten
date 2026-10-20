@@ -197,21 +197,28 @@ QVector<ScoredResult> SearchIndex::match(const SearchQuery &query, bool fuzzyMod
         }
         return true;
     };
+    // A term without '/' that holds in a path lies inside one component, and
+    // the '/' or the path's edge around a component bounds a word as well.
     struct FolderTerm {
         bool fuzzy = false;
+        bool word = false;
         std::vector<quint8> holds;
     };
     std::vector<FolderTerm> folderTerms(static_cast<std::size_t>(query.terms.size()));
+    const auto holds = [&](const FolderTerm &state, QStringView hay, QStringView needle) {
+        if (state.fuzzy) return subsequence(hay, needle);
+        return state.word ? indexOfWord(hay, needle) >= 0 : hay.contains(needle);
+    };
     for (qsizetype t = 0; t < query.terms.size(); ++t) {
         const Term &term = query.terms[t];
         if (!usesPathTree(term, fuzzyMode)) continue;
         FolderTerm &state = folderTerms[static_cast<std::size_t>(t)];
         state.fuzzy = isFuzzyTerm(term, fuzzyMode);
+        state.word = term.wordBoundary;
         state.holds.reserve(m_folders.size());
         for (const FolderNode &folder : m_folders) {
             const bool own = (folder.mask & termMasks[t]) == termMasks[t]
-                && (state.fuzzy ? subsequence(folder.component, term.text)
-                                : folder.component.contains(term.text));
+                && holds(state, folder.component, term.text);
             state.holds.push_back(own || (folder.parent >= 0
                                           && state.holds[static_cast<std::size_t>(folder.parent)]));
         }
@@ -285,8 +292,7 @@ QVector<ScoredResult> SearchIndex::match(const SearchQuery &query, bool fuzzyMod
                                                           segment.filenameEnd - segment.filenameStart);
                     if (!score) {
                         if (segment.leaf >= 0 && state.holds[static_cast<std::size_t>(segment.leaf)]) return 0;
-                        if (filenameFits && (state.fuzzy ? subsequence(filename, needle)
-                                                         : filename.contains(needle))) return 0;
+                        if (filenameFits && holds(state, filename, needle)) return 0;
                         continue;
                     }
                     if (filenameFits) consider(filename);
@@ -393,14 +399,19 @@ QVector<int> termPositions(const QString &hay, const Term &term, bool fuzzyMode)
         if (mr.matched()) positions = mr.positions;
         return positions;
     }
+    const auto bounded = [&](qsizetype start) {
+        return !term.wordBoundary || atWordBoundaries(hay, start, needle.length());
+    };
     if (term.prefixAnchor && term.suffixAnchor) {
         if (hay == needle) span(0);
     } else if (term.prefixAnchor) {
-        if (hay.startsWith(needle)) span(0);
+        if (hay.startsWith(needle) && bounded(0)) span(0);
     } else if (term.suffixAnchor) {
-        if (hay.endsWith(needle)) span(hay.length() - needle.length());
+        if (hay.endsWith(needle) && bounded(hay.length() - needle.length())) span(hay.length() - needle.length());
     } else {
-        for (qsizetype idx = hay.indexOf(needle); idx >= 0; idx = hay.indexOf(needle, idx + 1)) span(idx);
+        for (qsizetype idx = hay.indexOf(needle); idx >= 0; idx = hay.indexOf(needle, idx + 1)) {
+            if (bounded(idx)) span(idx);
+        }
     }
     return positions;
 }

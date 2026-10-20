@@ -73,6 +73,73 @@ private slots:
         QVERIFY(q.terms[0].forceExact);
     }
 
+    // `'word'` is fzf's exact-boundary term; a quote on one end only, or a
+    // pair with nothing inside, keeps its older meaning.
+    void boundaryTerm()
+    {
+        SearchQuery q = SearchQuery::parse(QStringLiteral("'miles'"));
+        QCOMPARE(q.terms.size(), 1);
+        QVERIFY(q.terms[0].wordBoundary);
+        QVERIFY(!q.terms[0].forceExact);
+        QCOMPARE(q.terms[0].text, QStringLiteral("miles"));
+
+        q = SearchQuery::parse(QStringLiteral("!^'miles'$"));
+        QCOMPARE(q.terms.size(), 1);
+        QVERIFY(q.terms[0].wordBoundary && q.terms[0].negate);
+        QVERIFY(q.terms[0].prefixAnchor && q.terms[0].suffixAnchor);
+        QCOMPARE(q.terms[0].text, QStringLiteral("miles"));
+
+        q = SearchQuery::parse(QStringLiteral("'artist:\"miles davis\"'"));
+        QCOMPARE(q.terms.size(), 1);
+        QVERIFY(q.terms[0].wordBoundary);
+        QCOMPARE(q.terms[0].kind, TermKind::ArtistText);
+        QCOMPARE(q.terms[0].text, QStringLiteral("miles davis"));
+
+        q = SearchQuery::parse(QStringLiteral("'a' '' miles' ''$"));
+        QCOMPARE(q.terms.size(), 4);
+        QVERIFY(q.terms[0].wordBoundary);
+        QCOMPARE(q.terms[0].text, QStringLiteral("a"));
+        QVERIFY(!q.terms[1].wordBoundary && q.terms[1].forceExact);
+        QCOMPARE(q.terms[1].text, QStringLiteral("'"));
+        QVERIFY(!q.terms[2].wordBoundary);
+        QCOMPARE(q.terms[2].text, QStringLiteral("miles'"));
+        QVERIFY(!q.terms[3].wordBoundary && q.terms[3].forceExact && q.terms[3].suffixAnchor);
+    }
+
+    // A lone `|` after a term joins the next term to its group, as in fzf: a
+    // trailing bar does nothing, and a bar with no term before it, or right
+    // after another bar, is literal text.
+    void barJoinsAlternatives()
+    {
+        SearchQuery q = SearchQuery::parse(QStringLiteral("^core go$ | rb$ | py$"));
+        QCOMPARE(q.terms.size(), 4);
+        QVERIFY(!q.terms[0].orWithPrevious);
+        QVERIFY(!q.terms[1].orWithPrevious);
+        QVERIFY(q.terms[2].orWithPrevious);
+        QVERIFY(q.terms[3].orWithPrevious);
+        QCOMPARE(q.terms[3].text, QStringLiteral("py"));
+
+        q = SearchQuery::parse(QStringLiteral("| a | | b |"));
+        QCOMPARE(q.terms.size(), 4);
+        QCOMPARE(q.terms[0].text, QStringLiteral("|"));
+        QCOMPARE(q.terms[1].text, QStringLiteral("a"));
+        QVERIFY(!q.terms[1].orWithPrevious);
+        QCOMPARE(q.terms[2].text, QStringLiteral("|"));
+        QVERIFY(q.terms[2].orWithPrevious);
+        QCOMPARE(q.terms[3].text, QStringLiteral("b"));
+        QVERIFY(!q.terms[3].orWithPrevious);
+
+        // A term that parses to nothing leaves the bar waiting for the next one.
+        q = SearchQuery::parse(QStringLiteral("a | rating:x artist:b a|b \"|\""));
+        QCOMPARE(q.terms.size(), 4);
+        QVERIFY(q.terms[1].orWithPrevious);
+        QCOMPARE(q.terms[1].kind, TermKind::ArtistText);
+        QCOMPARE(q.terms[2].text, QStringLiteral("a|b"));
+        QVERIFY(!q.terms[2].orWithPrevious);
+        QCOMPARE(q.terms[3].text, QStringLiteral("|"));
+        QVERIFY(!q.terms[3].orWithPrevious);
+    }
+
     void artistFieldToken()
     {
         const SearchQuery q = SearchQuery::parse(QStringLiteral("artist:davis"));

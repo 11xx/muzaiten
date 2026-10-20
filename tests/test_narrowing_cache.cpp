@@ -43,6 +43,40 @@ private slots:
         check("'blue", "'blues", true);
         check("ab", "ab/", false);
         check("ab/", "ab/c", true);
+        // A new alternative widens its group; a growing alternative narrows it.
+        check("blue", "blue |", true);
+        check("blue |", "blue | r", false);
+        check("blue | r", "blue | ro", true);
+        check("blue | r", "blue | r miles", true);
+        check("blue r", "blue | r", false);
+        // A longer whole word is a different word.
+        check("'blue'", "'blues'", false);
+        check("'blue", "'blue'", false);
+    }
+
+    // Typing an OR group keeps the cached run equal to a fresh scan: the
+    // alternative appended after `|` must not be read as a narrowing conjunct.
+    void orGroupParity()
+    {
+        SearchIndex index;
+        index.build({record(QStringLiteral("Blue Moon"), QStringLiteral("/music/blue.ogg")),
+                     record(QStringLiteral("Red Sky"), QStringLiteral("/music/red.ogg")),
+                     record(QStringLiteral("Other"), QStringLiteral("/music/other.ogg"))});
+        for (const bool fuzzy : {false, true}) {
+            NarrowingCache cache;
+            for (const QString &text : {QStringLiteral("blue"), QStringLiteral("blue |"),
+                                        QStringLiteral("blue | r"), QStringLiteral("blue | re"),
+                                        QStringLiteral("blue | red")}) {
+                const SearchQuery query = SearchQuery::parse(text);
+                int cached = -1, fresh = -1;
+                cache.run(index, query, fuzzy, {}, 0, &cached);
+                index.match(query, fuzzy, {}, &fresh);
+                QCOMPARE(cached, fresh);
+            }
+            int total = -1;
+            cache.run(index, SearchQuery::parse(QStringLiteral("blue | red")), fuzzy, {}, 0, &total);
+            QCOMPARE(total, 2);
+        }
     }
 
     // A fuzzy term gaining '/' leaves per-folder path matching for the whole

@@ -51,7 +51,12 @@ void SearchMatcherBoundsTest::masksAndIndex()
                            QStringLiteral("album:blue"), QStringLiteral("path:music"),
                            QStringLiteral("file:ab"), QStringLiteral("albumartist:river"),
                            QStringLiteral("ab river"), QStringLiteral("a !river"),
-                           QStringLiteral("title:ab$"), QStringLiteral("title:ab artist:river")};
+                           QStringLiteral("title:ab$"), QStringLiteral("title:ab artist:river"),
+                           QStringLiteral("'ab'"), QStringLiteral("'blue'"), QStringLiteral("!'ab'"),
+                           QStringLiteral("^'blue'"), QStringLiteral("'moon'$"), QStringLiteral("'music'"),
+                           QStringLiteral("'a'"), QStringLiteral("ab | river"), QStringLiteral("!ab | moon"),
+                           QStringLiteral("title:ab | artist:river"), QStringLiteral("'4' | ab$"),
+                           QStringLiteral("blue | 'night' !river")};
     std::mt19937 rng(20260927);
     for (int i = 0; i < 140; ++i) {
         const auto &rec = records[static_cast<int>(rng() % records.size())];

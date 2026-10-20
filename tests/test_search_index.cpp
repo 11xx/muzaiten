@@ -194,6 +194,88 @@ private slots:
         QCOMPARE(reference != INT_MIN, referenceMatches);
     }
 
+    // The index answers `'word'` and `|` exactly as the per-record matcher
+    // does, through its folder table, masks and bounds, and both hold the
+    // documented rules: a word inside a folder or file name is bounded by '/'
+    // and '.', a letter outside the BMP continues a word, and so does a
+    // combining mark.
+    void boundaryAndOrAgreeWithPerRecordMatcher_data()
+    {
+        QTest::addColumn<QString>("query");
+        QTest::addColumn<QVector<int>>("expected");
+        QTest::newRow("word in a folder") << QStringLiteral("'rock'") << QVector<int>{0, 1};
+        QTest::newRow("part of a folder") << QStringLiteral("'roc'") << QVector<int>{};
+        QTest::newRow("word in a file name") << QStringLiteral("'roll'") << QVector<int>{0};
+        QTest::newRow("path field") << QStringLiteral("'path:rock'") << QVector<int>{0, 1};
+        QTest::newRow("single letter") << QStringLiteral("'a'") << QVector<int>{2};
+        QTest::newRow("negated word") << QStringLiteral("!'rock'") << QVector<int>{2, 3, 4};
+        QTest::newRow("astral letter continues a word")
+            << QString::fromUtf8("'\xf0\xa0\x80\x80'") << QVector<int>{3};
+        QTest::newRow("mark continues a word")
+            << QString::fromUtf8("'\xe0\xa4\xa8\xe0\xa4\xae\xe0\xa4\xb8\xe0\xa5\x8d\xe0\xa4\xa4'")
+            << QVector<int>{};
+        QTest::newRow("whole word with marks")
+            << QString::fromUtf8("'\xe0\xa4\xa8\xe0\xa4\xae\xe0\xa4\xb8\xe0\xa5\x8d\xe0\xa4\xa4\xe0\xa5\x87'")
+            << QVector<int>{4};
+        QTest::newRow("alternatives") << QStringLiteral("jazz | 'rock'") << QVector<int>{0, 1, 2};
+        QTest::newRow("alternatives and a term") << QStringLiteral("jazz | rock 'roll'") << QVector<int>{0};
+        QTest::newRow("negated alternative") << QStringLiteral("!rock | jazz") << QVector<int>{2, 3, 4};
+        QTest::newRow("field alternatives") << QStringLiteral("artist:quiet | title:a") << QVector<int>{1, 2};
+        QTest::newRow("anchored alternatives") << QStringLiteral("^/m | ^a") << QVector<int>{0, 1, 2, 3, 4};
+    }
+
+    void boundaryAndOrAgreeWithPerRecordMatcher()
+    {
+        QFETCH(QString, query);
+        QFETCH(QVector<int>, expected);
+        const QVector<SearchRecord> records = {
+            makeRecord(QStringLiteral("Night"), QStringLiteral("Loud"), QStringLiteral("One"),
+                       QStringLiteral("/music/rock/roll.flac")),
+            makeRecord(QStringLiteral("Day"), QStringLiteral("Quiet"), QStringLiteral("Two"),
+                       QStringLiteral("/music/rock/rolls.flac")),
+            makeRecord(QStringLiteral("A jazz tune"), QStringLiteral("Quiet"), QStringLiteral("Three"),
+                       QStringLiteral("/music/rocks/x.flac")),
+            makeRecord(QString::fromUtf8("\xf0\xa0\x80\x80 \xf0\xa0\x80\x80\xf0\xa0\x80\x81"),
+                       QStringLiteral("Other"), QStringLiteral("Four"), QStringLiteral("/music/y.flac")),
+            makeRecord(QString::fromUtf8("\xe0\xa4\xa8\xe0\xa4\xae\xe0\xa4\xb8\xe0\xa5\x8d\xe0\xa4\xa4\xe0\xa5\x87"),
+                       QStringLiteral("Other"), QStringLiteral("Five"), QStringLiteral("/music/z.flac")),
+        };
+        SearchIndex index;
+        index.build(records);
+        const SearchQuery parsed = SearchQuery::parse(query);
+        for (const bool fuzzy : {false, true}) {
+            QVector<int> reference;
+            for (int i = 0; i < records.size(); ++i) {
+                if (matchSearchRecord(records[i], parsed, fuzzy) != INT_MIN) reference.append(i);
+            }
+            QCOMPARE(reference, expected);
+            int total = -1;
+            const auto results = index.match(parsed, fuzzy, {}, &total);
+            QCOMPARE(total, expected.size());
+            for (const ScoredResult &result : results) {
+                QVERIFY(expected.contains(result.index));
+                QCOMPARE(result.score, matchSearchRecord(records[result.index], parsed, fuzzy));
+            }
+        }
+    }
+
+    // Highlighting marks only the whole-word occurrences of `'word'`, and the
+    // alternatives of an OR group that occur in the field.
+    void boundaryAndOrHighlight()
+    {
+        for (const bool fuzzy : {false, true}) {
+            QCOMPARE(highlightPositions(QStringLiteral("Rocky Rock"), SearchQuery::parse(QStringLiteral("'rock'")),
+                                        HighlightField::Title, fuzzy),
+                     (QVector<int>{6, 7, 8, 9}));
+            QCOMPARE(highlightPositions(QStringLiteral("Rock Rocky"), SearchQuery::parse(QStringLiteral("^'rock'")),
+                                        HighlightField::Title, fuzzy),
+                     (QVector<int>{0, 1, 2, 3}));
+            QCOMPARE(highlightPositions(QStringLiteral("Blue Jazz"), SearchQuery::parse(QStringLiteral("'jazz' | blue")),
+                                        HighlightField::Title, fuzzy),
+                     (QVector<int>{0, 1, 2, 3, 5, 6, 7, 8}));
+        }
+    }
+
     void fuzzyPathHighlightUsesOneComponent()
     {
         const auto free = highlightPositions(QStringLiteral("/archive/acme/file.flac"),

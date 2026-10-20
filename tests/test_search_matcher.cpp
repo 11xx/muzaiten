@@ -151,6 +151,131 @@ private slots:
         QVERIFY(matches(document, QStringLiteral("zb"), true));
     }
 
+    // `'word'` matches the exact text with a word boundary at both ends, as
+    // fzf's exact-boundary match does: the field's start or end, or a
+    // character that is neither a letter, a digit nor a combining mark,
+    // apostrophes and underscores included. Read as a literal quote, the term
+    // would match nothing; read as a substring, `'ock'` would match "Rock".
+    void boundaryTermMatchesWholeWords()
+    {
+        const MatchDocument rock = doc(0, {field(MatchFieldRole::Title, QStringLiteral("Rock and Roll"))});
+        const MatchDocument punctuated = doc(1, {field(MatchFieldRole::Title, QStringLiteral("Don't Stop (Live_Take)"))});
+        const MatchDocument han = doc(2, {field(MatchFieldRole::Title, QString::fromUtf8("东京 夜曲"))});
+        const MatchDocument hanRun = doc(3, {field(MatchFieldRole::Title, QString::fromUtf8("东京都"))});
+        for (const bool fuzzy : {false, true}) {
+            QVERIFY(matches(rock, QStringLiteral("'rock'"), fuzzy));        // field start
+            QVERIFY(matches(rock, QStringLiteral("'roll'"), fuzzy));        // field end
+            QVERIFY(matches(rock, QStringLiteral("'and'"), fuzzy));         // between spaces
+            QVERIFY(!matches(rock, QStringLiteral("'ock'"), fuzzy));
+            QVERIFY(!matches(rock, QStringLiteral("'ro'"), fuzzy));
+            QVERIFY(!matches(rock, QStringLiteral("'rl'"), fuzzy));         // exact even in fuzzy mode
+            QVERIFY(matches(punctuated, QStringLiteral("'don'"), fuzzy));   // before an apostrophe
+            QVERIFY(matches(punctuated, QStringLiteral("'t'"), fuzzy));     // after one
+            QVERIFY(matches(punctuated, QStringLiteral("'live'"), fuzzy));  // after '(' and before '_'
+            QVERIFY(matches(punctuated, QStringLiteral("'take'"), fuzzy));  // between '_' and ')'
+            QVERIFY(!matches(punctuated, QStringLiteral("'liv'"), fuzzy));
+            QVERIFY(matches(han, QString::fromUtf8("'东京'"), fuzzy));
+            QVERIFY(!matches(hanRun, QString::fromUtf8("'东京'"), fuzzy));  // ideographs are letters
+        }
+    }
+
+    // `!'word'` excludes whole-word matches only, and an anchor outside the
+    // quotes pins the word to the field's start or end.
+    void boundaryTermNegatesAndAnchors()
+    {
+        const MatchDocument rock = doc(0, {field(MatchFieldRole::Title, QStringLiteral("Rock and Roll"))});
+        const MatchDocument rocky = doc(1, {field(MatchFieldRole::Title, QStringLiteral("Rocky Road"))});
+        for (const bool fuzzy : {false, true}) {
+            QVERIFY(!matches(rock, QStringLiteral("!'rock'"), fuzzy));
+            QVERIFY(matches(rocky, QStringLiteral("!'rock'"), fuzzy));
+            QVERIFY(matches(rock, QStringLiteral("^'rock'"), fuzzy));
+            QVERIFY(!matches(rocky, QStringLiteral("^'rock'"), fuzzy));
+            QVERIFY(matches(rocky, QStringLiteral("^rock"), fuzzy));
+            QVERIFY(matches(rock, QStringLiteral("'and'"), fuzzy));
+            QVERIFY(!matches(rock, QStringLiteral("'and'$"), fuzzy));
+            QVERIFY(matches(rock, QStringLiteral("'roll'$"), fuzzy));
+            QVERIFY(matches(rock, QStringLiteral("'title:roll'"), fuzzy));
+            QVERIFY(!matches(rock, QStringLiteral("'title:rol'"), fuzzy));
+        }
+    }
+
+    // A lone `|` between terms ORs them, binding tighter than the AND between
+    // terms: `^core go$ | rb$ | py$` needs "core" at the start and one of the
+    // three endings. Read as a literal "|", the query would match nothing.
+    void barTermOrsAdjacentTerms()
+    {
+        const QVector<MatchDocument> documents = {
+            doc(0, {field(MatchFieldRole::Title, QStringLiteral("core main go"))}),
+            doc(1, {field(MatchFieldRole::Title, QStringLiteral("core lib rb"))}),
+            doc(2, {field(MatchFieldRole::Title, QStringLiteral("core tool py"))}),
+            doc(3, {field(MatchFieldRole::Title, QStringLiteral("core page js"))}),
+            doc(4, {field(MatchFieldRole::Title, QStringLiteral("lib go"))}),
+        };
+        for (const bool fuzzy : {false, true}) {
+            QVector<int> rows;
+            for (const PanelMatch &m : matchDocumentsInDisplayOrder(
+                     documents, SearchQuery::parse(QStringLiteral("^core go$ | rb$ | py$")), fuzzy)) {
+                rows.append(m.row);
+            }
+            QCOMPARE(rows, (QVector<int>{0, 1, 2}));
+            QVERIFY(matches(documents[4], QStringLiteral("js | go"), fuzzy));
+            QVERIFY(!matches(documents[4], QStringLiteral("js | py"), fuzzy));
+            // A trailing bar is ignored; a leading or doubled one is literal text.
+            QVERIFY(matches(documents[4], QStringLiteral("go |"), fuzzy));
+            QVERIFY(!matches(documents[4], QStringLiteral("| go"), fuzzy));
+            QVERIFY(!matches(documents[4], QStringLiteral("js | | go"), fuzzy));
+            QVERIFY(matches(doc(5, {field(MatchFieldRole::Title, QStringLiteral("a|b"))}),
+                            QStringLiteral("a|b"), fuzzy));
+        }
+    }
+
+    // A negated alternative is satisfied by its absence, as in fzf:
+    // `!live | acoustic` keeps every track without "live" and the live
+    // acoustic takes.
+    void barTermOrsNegatedAlternatives()
+    {
+        const MatchDocument live = doc(0, {field(MatchFieldRole::Title, QStringLiteral("Song (Live)"))});
+        const MatchDocument liveAcoustic = doc(1, {field(MatchFieldRole::Title, QStringLiteral("Song (Live Acoustic)"))});
+        const MatchDocument studio = doc(2, {field(MatchFieldRole::Title, QStringLiteral("Song"))});
+        for (const bool fuzzy : {false, true}) {
+            QVERIFY(!matches(live, QStringLiteral("!live | acoustic"), fuzzy));
+            QVERIFY(matches(liveAcoustic, QStringLiteral("!live | acoustic"), fuzzy));
+            QVERIFY(matches(studio, QStringLiteral("!live | acoustic"), fuzzy));
+            QVERIFY(matches(live, QStringLiteral("song !live | !acoustic"), fuzzy));
+            QVERIFY(!matches(liveAcoustic, QStringLiteral("song !live | !acoustic"), fuzzy));
+        }
+    }
+
+    // Field prefixes keep their field inside an OR group.
+    void barTermKeepsFieldPrefixes()
+    {
+        const MatchDocument byArtist = doc(0, {field(MatchFieldRole::Artist, QStringLiteral("Miles Davis")),
+                                               field(MatchFieldRole::Title, QStringLiteral("So What"))});
+        const MatchDocument byAlbum = doc(1, {field(MatchFieldRole::Album, QStringLiteral("Davis Sessions")),
+                                              field(MatchFieldRole::Title, QStringLiteral("Blue"))});
+        const MatchDocument byTitle = doc(2, {field(MatchFieldRole::Title, QStringLiteral("Davis Song"))});
+        const MatchDocument year = doc(3, {field(MatchFieldRole::Title, QStringLiteral("Old"))},
+                                       {{TermKind::Year, 1959}});
+        for (const bool fuzzy : {false, true}) {
+            const QString query = QStringLiteral("artist:davis | album:davis");
+            QVERIFY(matches(byArtist, query, fuzzy));
+            QVERIFY(matches(byAlbum, query, fuzzy));
+            QVERIFY(!matches(byTitle, query, fuzzy));
+            QVERIFY(matches(year, QStringLiteral("year:<1960 | year:>2010"), fuzzy));
+            QVERIFY(!matches(year, QStringLiteral("year:>1960 | title:new"), fuzzy));
+        }
+    }
+
+    // A record that matches several alternatives ranks by its best one.
+    void barGroupScoresItsBestAlternative()
+    {
+        const MatchDocument document = doc(0, {field(MatchFieldRole::Title, QStringLiteral("Blue")),
+                                               field(MatchFieldRole::Path, QStringLiteral("/x/green.flac"))});
+        const SearchQuery title = SearchQuery::parse(QStringLiteral("blue"));
+        const SearchQuery either = SearchQuery::parse(QStringLiteral("green | blue"));
+        QCOMPARE(matchDocument(document, either, false), matchDocument(document, title, false));
+    }
+
     void numericTermsOnlyMatchExposedValues()
     {
         const MatchDocument document = doc(0,

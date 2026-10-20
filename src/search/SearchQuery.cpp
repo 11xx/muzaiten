@@ -127,6 +127,19 @@ QString foldFieldValue(const QString &value)
                                               : Fold::foldText(value);
 }
 
+// The text between the quotes of a `'word'` term, which `^` and `$` may
+// anchor from outside the quotes, or a null string when `s` is not one. As in
+// fzf, the quotes must enclose at least one character.
+QString boundaryInner(const QString &s)
+{
+    const qsizetype start = s.startsWith(QLatin1Char('^')) ? 1 : 0;
+    const qsizetype end = s.size() > start && s.endsWith(QLatin1Char('$')) ? s.size() - 1 : s.size();
+    if (end - start < 3 || s.at(start) != QLatin1Char('\'') || s.at(end - 1) != QLatin1Char('\'')) {
+        return {};
+    }
+    return s.mid(start + 1, end - start - 2);
+}
+
 Term parseSingleToken(const QString &raw)
 {
     Term term;
@@ -138,17 +151,24 @@ Term parseSingleToken(const QString &raw)
         term.negate = true;
         s = s.mid(1);
     }
-    if (s.startsWith(QLatin1Char('\''))) {
-        term.forceExact = true;
-        s = s.mid(1);
-    }
-    if (s.startsWith(QLatin1Char('^'))) {
-        term.prefixAnchor = true;
-        s = s.mid(1);
-    }
-    if (s.endsWith(QLatin1Char('$')) && !s.isEmpty()) {
-        term.suffixAnchor = true;
-        s = s.chopped(1);
+    if (const QString inner = boundaryInner(s); !inner.isNull()) {
+        term.wordBoundary = true;
+        term.prefixAnchor = s.startsWith(QLatin1Char('^'));
+        term.suffixAnchor = s.endsWith(QLatin1Char('$'));
+        s = inner;
+    } else {
+        if (s.startsWith(QLatin1Char('\''))) {
+            term.forceExact = true;
+            s = s.mid(1);
+        }
+        if (s.startsWith(QLatin1Char('^'))) {
+            term.prefixAnchor = true;
+            s = s.mid(1);
+        }
+        if (s.endsWith(QLatin1Char('$'))) {
+            term.suffixAnchor = true;
+            s = s.chopped(1);
+        }
     }
 
     // --- field: prefix ---
@@ -276,10 +296,22 @@ SearchQuery SearchQuery::parse(const QString &queryString)
     SearchQuery q;
     if (queryString.trimmed().isEmpty()) return q;
 
+    // fzf's rule: a lone bar after a term, but not right after another bar,
+    // joins the next term that parses to the current group.
+    bool joinNext = false;
+    bool afterBar = false;
     const QStringList tokens = tokenizeQuery(queryString);
     for (const QString &token : tokens) {
-        const Term t = parseSingleToken(token);
+        if (token == QLatin1String("|") && !q.terms.isEmpty() && !afterBar) {
+            joinNext = true;
+            afterBar = true;
+            continue;
+        }
+        afterBar = false;
+        Term t = parseSingleToken(token);
         if (!t.text.isEmpty() || t.kind >= TermKind::Year) {
+            t.orWithPrevious = joinNext;
+            joinNext = false;
             q.terms.append(t);
         }
     }
@@ -299,10 +331,13 @@ bool narrows(const SearchQuery &before, const SearchQuery &after)
             && oldTerm.prefixAnchor == newTerm.prefixAnchor
             && oldTerm.suffixAnchor == newTerm.suffixAnchor
             && oldTerm.forceExact == newTerm.forceExact
+            && oldTerm.wordBoundary == newTerm.wordBoundary
+            && oldTerm.orWithPrevious == newTerm.orWithPrevious
             && oldTerm.numericValue == newTerm.numericValue;
         if (same) continue;
         if (++changed > 1 || oldTerm.negate || newTerm.negate || oldTerm.suffixAnchor
-            || newTerm.suffixAnchor || oldTerm.kind != newTerm.kind
+            || newTerm.suffixAnchor || oldTerm.wordBoundary || newTerm.wordBoundary
+            || oldTerm.orWithPrevious != newTerm.orWithPrevious || oldTerm.kind != newTerm.kind
             || oldTerm.op != newTerm.op || oldTerm.prefixAnchor != newTerm.prefixAnchor
             || oldTerm.forceExact != newTerm.forceExact
             || oldTerm.numericValue != newTerm.numericValue
@@ -314,7 +349,7 @@ bool narrows(const SearchQuery &before, const SearchQuery &after)
             return false;
         }
     }
-    return true;
+    return after.terms.size() == before.terms.size() || !after.terms.back().orWithPrevious;
 }
 
 QString quoteFieldValue(const QString &raw)
