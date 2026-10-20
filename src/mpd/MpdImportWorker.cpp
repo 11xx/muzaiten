@@ -50,7 +50,9 @@ void MpdImportWorker::run()
         return;
     }
 
-    if (!database.beginTransaction()) {
+    // The scan writer and the window write the library too; a transaction that
+    // read before taking the write lock could not wait for theirs.
+    if (!database.beginImmediateTransaction()) {
         emit finished(0, database.lastError());
         return;
     }

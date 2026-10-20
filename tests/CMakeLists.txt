@@ -446,6 +446,14 @@ target_link_libraries(test_mpd_client PRIVATE muzaiten_mpd Qt6::Core Qt6::Networ
 target_compile_features(test_mpd_client PRIVATE cxx_std_26)
 add_test(NAME test_mpd_client COMMAND test_mpd_client)
 
+add_executable(test_mpd_import_worker
+    test_mpd_import_worker.cpp
+)
+target_include_directories(test_mpd_import_worker PRIVATE ../src)
+target_link_libraries(test_mpd_import_worker PRIVATE muzaiten_mpd muzaiten_db Qt6::Core Qt6::Network Qt6::Sql Qt6::Test)
+target_compile_features(test_mpd_import_worker PRIVATE cxx_std_26)
+add_test(NAME test_mpd_import_worker COMMAND test_mpd_import_worker)
+
 add_executable(test_listenbrainz_url
     test_listenbrainz_url.cpp
 )
