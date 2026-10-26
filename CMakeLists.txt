@@ -444,6 +444,8 @@ set(MUZAITEN_HEADERS
 
 set(MUZAITEN_CORE_SOURCES
     src/app/AppPaths.cpp
+    src/core/AsyncResult.h
+    src/core/MediaRef.cpp
     src/core/GenreTags.cpp
     src/core/HumanQuantity.cpp
     src/core/MetadataBlob.cpp
@@ -540,6 +542,8 @@ set(MUZAITEN_PLAYLIST_SOURCES
 
 set(MUZAITEN_PLAYER_SOURCES
     src/player/PlayerCore.cpp
+    src/player/LocalMediaResolver.cpp
+    src/player/PlaybackSessionTracker.cpp
 )
 
 set(MUZAITEN_PLAYBACK_SOURCES
