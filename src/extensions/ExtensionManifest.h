@@ -1,0 +1,16 @@
+#pragma once
+
+#include "extensions/ExtensionTypes.h"
+#include <QByteArray>
+
+struct ExtensionManifest {
+    ExtensionStatus status;
+    QString path;
+    QStringList arguments;
+    QByteArray fingerprint;
+    bool valid = false;
+};
+namespace ExtensionManifestReader {
+ExtensionManifest read(const QString &path);
+QVector<ExtensionManifest> discover(const QStringList &directories);
+}

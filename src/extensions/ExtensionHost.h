@@ -1,0 +1,42 @@
+#pragma once
+
+#include "extensions/ExtensionTypes.h"
+#include <QObject>
+#include <chrono>
+#include <functional>
+#include <memory>
+
+class SettingsStore;
+class MediaResolver;
+struct PlaybackSessionEvent;
+
+// All methods and callbacks run on the owning runtime thread.
+class ExtensionHost final : public QObject {
+    Q_OBJECT
+public:
+    struct Paths {
+        QStringList manifestDirs;
+        QString dataRoot, stateRoot, cacheRoot, outboxPath;
+    };
+    static Paths defaultPaths();
+    ExtensionHost(Paths paths, SettingsStore &settings, QObject *parent = nullptr);
+    ~ExtensionHost() override;
+    QVector<ExtensionStatus> extensions() const;
+    bool setEnabled(const QString &id, bool enabled, bool acknowledgeBacklog = false);
+    QString lastError() const;
+    Async::RequestId invokeAction(const QString &id, const QString &action, const QJsonObject &input,
+                                  std::function<void(Async::Result<ActionResult>)> done);
+    void cancel(Async::RequestId request);
+    MediaResolver &resolver();
+    void recordSessionEvent(const PlaybackSessionEvent &event);
+    void shutdown(std::chrono::milliseconds budget, std::function<void()> done);
+    QJsonObject handleIpc(const QString &command, const QJsonObject &args);
+signals:
+    void extensionsChanged();
+    void notice(QString message, int timeoutMs);
+    // IPC invokes use this signal. The runtime applies queue-only semantics.
+    void actionReady(ActionResult result);
+private:
+    class Impl;
+    std::unique_ptr<Impl> d;
+};

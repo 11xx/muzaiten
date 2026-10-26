@@ -122,6 +122,10 @@ void printUsage()
         "  start-mix <mode>        start rediscovery or deepcuts radio mix\n"
         "  radio-reasons          show live radio pick explanations\n"
         "  stop-radio              stop the current radio session\n"
+        "  extensions list | status [id]  inspect Extensions without starting them\n"
+        "  extensions enable <id>  approve manifest and executable; runs unsandboxed user code\n"
+        "  extensions disable <id> [--acknowledge-backlog]  retain pending reports\n"
+        "  extensions invoke <id> <action> [json-object]  submit an extension action\n"
         "\n"
         "Options:\n"
         "  --json                  print the raw JSON reply\n"
@@ -2250,6 +2254,36 @@ int main(int argc, char **argv)
         return runGenreAlias(arguments, json);
     }
 
+    if (command == QLatin1String("extensions")) {
+        const QString verb = arguments.isEmpty() ? QStringLiteral("status") : arguments.takeFirst();
+        if (verb == QLatin1String("list") || verb == QLatin1String("status")) {
+            if (arguments.size() > (verb == QLatin1String("status") ? 1 : 0))
+                return fail(QStringLiteral("extensions list takes no arguments; status accepts an optional id"));
+            if (!arguments.isEmpty()) args.insert(QStringLiteral("id"), arguments.takeFirst());
+        } else if (verb == QLatin1String("enable") || verb == QLatin1String("disable")) {
+            const bool acknowledge = arguments.removeAll(QStringLiteral("--acknowledge-backlog")) > 0;
+            if (arguments.size() != 1 || (acknowledge && verb != QLatin1String("disable")))
+                return fail(QStringLiteral("extensions enable/disable needs an id; only disable accepts --acknowledge-backlog"));
+            args.insert(QStringLiteral("id"), arguments.takeFirst());
+            args.insert(QStringLiteral("acknowledge_backlog"), acknowledge);
+        } else if (verb == QLatin1String("invoke")) {
+            if (arguments.size() < 2 || arguments.size() > 3)
+                return fail(QStringLiteral("extensions invoke needs an id, action and optional JSON object"));
+            args.insert(QStringLiteral("id"), arguments.takeFirst());
+            args.insert(QStringLiteral("action"), arguments.takeFirst());
+            QJsonObject input;
+            if (!arguments.isEmpty()) {
+                QJsonParseError error;
+                const auto document = QJsonDocument::fromJson(arguments.first().toUtf8(), &error);
+                if (error.error != QJsonParseError::NoError || !document.isObject())
+                    return fail(QStringLiteral("Extension input must be a JSON object"));
+                input = document.object();
+            }
+            args.insert(QStringLiteral("input"), input);
+        } else return fail(QStringLiteral("Unknown extensions verb"));
+        command = QStringLiteral("extensions-") + verb;
+    }
+
     if (command == QLatin1String("jump")
         || (command == QLatin1String("queue") && !arguments.isEmpty())) {
         bool ok = false;
@@ -2421,6 +2455,27 @@ int main(int argc, char **argv)
     }
     if (!response.value(QStringLiteral("ok")).toBool()) {
         return fail(response.value(QStringLiteral("error")).toString(QStringLiteral("unknown error")));
+    }
+    if (command.startsWith(QStringLiteral("extensions-"))) {
+        if (response.contains(QStringLiteral("extensions"))) {
+            const auto values = response.value(QStringLiteral("extensions")).toArray();
+            for (const auto &value : values) {
+                const auto extension = value.toObject();
+                const qint64 oldest = extension.value(QStringLiteral("oldest_unacked_ms")).toInteger();
+                const qint64 age = oldest > 0 ? std::max<qint64>(0, QDateTime::currentMSecsSinceEpoch() - oldest) / 1000 : 0;
+                std::printf("%s\t%s\tbacklog=%lld\toldest=%llds\t%s\n",
+                    qPrintable(extension.value(QStringLiteral("id")).toString()),
+                    qPrintable(extension.value(QStringLiteral("state")).toString()),
+                    static_cast<long long>(extension.value(QStringLiteral("outbox_backlog")).toInteger()),
+                    static_cast<long long>(age), qPrintable(extension.value(QStringLiteral("last_error")).toString()));
+            }
+            if (values.isEmpty()) std::printf("No extensions found\n");
+            if (!response.value(QStringLiteral("storage_ready")).toBool())
+                std::printf("Report storage is not ready: %s\n", qPrintable(response.value(QStringLiteral("storage_error")).toString()));
+        } else if (command == QLatin1String("extensions-invoke")) {
+            std::printf("Action accepted: request %lld\n", static_cast<long long>(response.value(QStringLiteral("request")).toInteger()));
+        } else std::printf("Extension change accepted\n");
+        return 0;
     }
     if (command == QLatin1String("queue")) {
         const QJsonArray tracks = response.value(QStringLiteral("tracks")).toArray();

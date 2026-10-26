@@ -1,0 +1,134 @@
+#include "extensions/ExtensionManifest.h"
+
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QRegularExpression>
+#include <QSet>
+
+namespace ExtensionManifestReader {
+ExtensionManifest read(const QString &path)
+{
+    ExtensionManifest result;
+    result.path = QFileInfo(path).absoluteFilePath();
+    result.status.id = QFileInfo(path).fileName().chopped(QStringLiteral(".extension.json").size());
+    result.status.name = result.status.id;
+    result.status.state = ExtensionStatus::State::Refused;
+    auto fail = [&](const QString &message) {
+        result.status.message = message;
+        result.status.lastError = message;
+        return result;
+    };
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly) || file.size() > 1024 * 1024)
+        return fail(QStringLiteral("Cannot read extension manifest within size limit"));
+    const QByteArray bytes = file.readAll();
+    QJsonParseError parse;
+    const auto document = QJsonDocument::fromJson(bytes, &parse);
+    if (parse.error != QJsonParseError::NoError || !document.isObject())
+        return fail(QStringLiteral("Invalid extension manifest JSON"));
+    const auto object = document.object();
+    const QString id = object.value(QStringLiteral("id")).toString();
+    static const QRegularExpression idPattern(QStringLiteral("^[a-z0-9][a-z0-9.-]{0,63}$"));
+    if (!idPattern.match(id).hasMatch()) return fail(QStringLiteral("Invalid extension identifier"));
+    result.status.id = id;
+    if (object.value(QStringLiteral("manifest_version")) != QJsonValue(1)
+        || !object.value(QStringLiteral("protocol_versions")).toArray().contains(1))
+        return fail(QStringLiteral("Unsupported extension manifest or protocol version"));
+    for (const auto &key : {QStringLiteral("args"), QStringLiteral("capabilities"), QStringLiteral("actions")}) {
+        if (object.contains(key) && !object.value(key).isArray())
+            return fail(QStringLiteral("Extension manifest lists must be arrays"));
+    }
+    result.status.name = object.value(QStringLiteral("name")).toString();
+    result.status.version = object.value(QStringLiteral("version")).toString();
+    result.status.publisher = object.value(QStringLiteral("publisher")).toString();
+    if (result.status.name.isEmpty() || result.status.name.size() > 80
+        || result.status.version.isEmpty() || result.status.version.size() > 80
+        || result.status.publisher.size() > 256)
+        return fail(QStringLiteral("Invalid extension name, version or publisher"));
+    const QString executable = object.value(QStringLiteral("executable")).toString();
+    const QFileInfo executableInfo(QDir(QFileInfo(path).absolutePath()).absoluteFilePath(executable));
+    if (executable.isEmpty() || !executableInfo.isFile() || !executableInfo.isExecutable()
+        || executableInfo.permission(QFile::WriteOther))
+        return fail(QStringLiteral("Extension executable must be a non-world-writable executable file"));
+    result.status.executable = executableInfo.canonicalFilePath();
+    const auto args = object.value(QStringLiteral("args")).toArray();
+    if (args.size() > 64) return fail(QStringLiteral("Too many extension arguments"));
+    for (const auto &arg : args) {
+        if (!arg.isString() || arg.toString().size() > 4096 || arg.toString().contains(QChar::Null))
+            return fail(QStringLiteral("Invalid extension argument"));
+        result.arguments.append(arg.toString());
+    }
+    const QStringList supported{QStringLiteral("actions"), QStringLiteral("media.resolve"), QStringLiteral("playback.report")};
+    for (const auto &capability : object.value(QStringLiteral("capabilities")).toArray()) {
+        if (!capability.isString() || !supported.contains(capability.toString()))
+            return fail(QStringLiteral("Unsupported extension capability"));
+        if (!result.status.capabilities.contains(capability.toString()))
+            result.status.capabilities.append(capability.toString());
+    }
+    QSet<QString> actionIds;
+    const auto actions = object.value(QStringLiteral("actions")).toArray();
+    if (actions.size() > 100) return fail(QStringLiteral("Too many extension actions"));
+    for (const auto &value : actions) {
+        const auto action = value.toObject();
+        ExtensionAction a{action.value(QStringLiteral("id")).toString(),
+                          action.value(QStringLiteral("label")).toString(),
+                          action.value(QStringLiteral("placement")).toString(),
+                          action.value(QStringLiteral("input")).toString()};
+        if (!result.status.capabilities.contains(QStringLiteral("actions"))
+            || !idPattern.match(a.id).hasMatch() || actionIds.contains(a.id)
+            || a.label.isEmpty() || a.label.size() > 80 || a.label.contains(QLatin1Char('\n'))
+            || a.placement != QStringLiteral("extensions-menu")
+            || (a.input != QStringLiteral("none") && a.input != QStringLiteral("text")))
+            return fail(QStringLiteral("Invalid extension action"));
+        actionIds.insert(a.id);
+        result.status.actions.append(a);
+    }
+    QFile binary(result.status.executable);
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    if (!binary.open(QIODevice::ReadOnly) || !hash.addData(&binary))
+        return fail(QStringLiteral("Cannot fingerprint extension executable"));
+    const QByteArray binaryHash = hash.result();
+    hash.reset();
+    hash.addData(bytes);
+    hash.addData(QByteArray(1, '\0'));
+    hash.addData(result.status.executable.toUtf8());
+    hash.addData(QByteArray(1, '\0'));
+    hash.addData(binaryHash);
+    result.fingerprint = hash.result().toHex();
+    result.valid = true;
+    result.status.state = ExtensionStatus::State::Disabled;
+    return result;
+}
+
+QVector<ExtensionManifest> discover(const QStringList &directories)
+{
+    QVector<ExtensionManifest> result;
+    QSet<QString> seenPaths;
+    QHash<QString, qsizetype> ids;
+    for (const auto &directory : directories) {
+        QDir dir(directory);
+        for (const auto &entry : dir.entryInfoList({QStringLiteral("*.extension.json")}, QDir::Files, QDir::Name)) {
+            const QString canonical = entry.canonicalFilePath();
+            if (seenPaths.contains(canonical)) continue;
+            seenPaths.insert(canonical);
+            auto manifest = read(entry.absoluteFilePath());
+            const auto previous = ids.constFind(manifest.status.id);
+            if (previous != ids.cend()) {
+                auto &other = result[*previous];
+                other.valid = false;
+                other.status.state = ExtensionStatus::State::Refused;
+                other.status.message = other.status.lastError = QStringLiteral("Duplicate extension identifier");
+                continue;
+            }
+            ids.insert(manifest.status.id, result.size());
+            result.append(std::move(manifest));
+        }
+    }
+    return result;
+}
+}

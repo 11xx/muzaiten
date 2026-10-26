@@ -1,0 +1,237 @@
+# Extensions protocol v1
+
+An extension is an independently distributed executable described by a
+`*.extension.json` manifest. The host starts one process per enabled extension
+and communicates through UTF-8 JSONL on standard input and output. Extensions
+run as the user with the user's permissions. There is no security sandbox.
+Each extension owns its credentials, network requests, provider rules and
+provider-facing reporting. The host implements no provider client.
+
+## Discovery and approval
+
+The host discovers manifests at startup in the application's data directory
+under `extensions/`, then `$XDG_DATA_DIRS/muzaiten/extensions`, then directories
+listed in `MUZAITEN_EXTENSIONS_PATH` (colon-separated on Unix). Duplicate
+identifiers are refused. An isolated `MUZAITEN_STATE_ROOT` or `--state-root`
+restricts automatic discovery to `<root>/data/extensions`; the explicit
+`MUZAITEN_EXTENSIONS_PATH` directories remain available. Development roots use
+the same restriction. Host-installed extensions are not discovered in these
+isolated instances.
+
+All extensions default to disabled. Enabling explicitly authorizes execution
+and pins a SHA-256 fingerprint of the manifest bytes, canonical executable path
+and executable bytes. A changed fingerprint requires approval before another
+process starts. Dependencies loaded by that executable are outside this
+fingerprint. Approval does not establish trust in the publisher. Enablement is
+accepted through the application's settings write-behind mechanism; storage
+failures are reported through the application's storage warning surface.
+
+```json
+{
+  "manifest_version": 1,
+  "id": "example.fixture",
+  "name": "Example",
+  "version": "1.0",
+  "publisher": "Unverified publisher text",
+  "executable": "./extension",
+  "args": [],
+  "protocol_versions": [1],
+  "capabilities": ["actions", "media.resolve", "playback.report"],
+  "actions": [
+    {"id": "favorites", "label": "Favorites", "placement": "extensions-menu", "input": "none"}
+  ]
+}
+```
+
+Identifiers match `[a-z0-9][a-z0-9.-]{0,63}`. Executable paths resolve relative
+to the manifest and must name an executable regular file that is not
+world-writable. Manifests are limited to 1 MiB, arguments to 64 strings of at
+most 4096 characters, and actions to 100 entries. Action identifiers must be
+unique. Labels are plain text, at most 80 characters; UI code must escape `&`
+when constructing a QAction. Action input is `none` or `text`.
+
+Per-extension directories are exported as `MUZAITEN_EXTENSION_DATA_DIR`,
+`MUZAITEN_EXTENSION_STATE_DIR` and `MUZAITEN_EXTENSION_CACHE_DIR`, under the
+application's `data/extensions-data/<id>`, `state/extensions/<id>` and
+`cache/extensions/<id>`. The process working directory is its data directory.
+The inherited environment is restricted to `HOME`, `PATH`, `LANG`, `LC_*`,
+`XDG_*`, `DBUS_SESSION_BUS_ADDRESS`, `WAYLAND_DISPLAY` and `DISPLAY`.
+This environment filtering is not a sandbox.
+
+## Framing and lifecycle
+
+Every message is one JSON object followed by LF. Its `v` field is `1`, and its
+`type` field selects the message. A complete line, including LF, is at most
+1 MiB. Invalid UTF-8, malformed JSON, unknown message types, truly unsolicited
+reply identifiers and invalid acknowledgements terminate the process. Standard
+error and extension `log` payloads are drained without recording their content.
+Host diagnostics contain only host-owned codes, in a bounded 64 KiB
+`cache/extensions/<id>/host.log`. Arbitrary extension output may contain secrets
+or resolved URLs, so it is not copied into status, notices or host logs.
+
+The host starts an approved extension lazily for an action, resolution or
+retained report. Startup alone and read-only list/status commands do not start
+a disabled or idle extension. An idle process with no requests or retained
+reports stops after ten minutes. Crashes back off for 1 s, then 5 s; three
+failures within 120 s block restarts for the session until explicit re-enabling.
+A host shutdown kills extension processes asynchronously and closes the report
+worker within the supplied shutdown budget. Durable unacknowledged reports
+remain available on restart.
+
+Host handshake:
+
+```json
+{"v":1,"type":"hello","protocol_versions":[1],"host":{"name":"muzaiten","version":"..."},"granted":["actions","media.resolve","playback.report"]}
+```
+
+The extension must answer within five seconds, with identity matching its
+manifest and the same granted capabilities:
+
+```json
+{"v":1,"type":"hello","protocol_version":1,"extension":{"id":"example.fixture","version":"1.0"},"capabilities":["actions","media.resolve","playback.report"]}
+```
+
+The extension may send `notify` messages named `status`, with
+`data.state` equal to `ready`, `needs-attention` or `unavailable`. Only the
+state is exposed; the host supplies visible explanatory text.
+
+## Requests
+
+```json
+{"v":1,"type":"request","id":17,"method":"media.resolve","params":{"item":"track-17","purpose":"play"},"deadline_ms":8000}
+{"v":1,"type":"reply","id":17,"result":{"handle":{}}}
+{"v":1,"type":"reply","id":18,"error":{"code":"unavailable","message":"Unavailable"}}
+{"v":1,"type":"cancel","id":19}
+```
+
+A reply has exactly one of `result` (an object) or `error`. Request identifiers
+are positive integers local to one process instance and never reused within
+that instance. The host permits sixteen outstanding requests, including sent
+requests awaiting cancellation replies. Deadlines include handshake time.
+The caller receives exactly one terminal result: success, failure, cancellation
+or timeout. A cancelled or timed-out sent request receives `cancel`; the
+extension still replies once. It has two seconds to release that in-flight
+slot before the host terminates it. A bounded set of recently retired IDs
+allows late replies and duplicate replies to be ignored. Truly unknown IDs
+remain protocol errors. Extensions cannot originate host requests in v1.
+
+### Actions
+
+`actions.invoke` takes `{ "action": "favorites", "input": {} }`. Input JSON
+is limited to 16 KiB. The action must be declared in the manifest. It returns:
+
+```json
+{"kind":"enqueue","items":[{"item":"track-17","title":"Example","artist":"Example Artist","duration_ms":180000}]}
+```
+
+Queue result kinds are `enqueue`, `play-next` and `play-now`, with at most 5000
+items. A message result is `{ "kind": "message", "text": "Completed" }`.
+Each item requires an opaque `item` of at most 512 UTF-8 bytes and a nonempty
+`title`. Optional fields are `artist`, `album_artist`, `album`, `duration_ms`,
+`track_number`, `disc_number`, `date`, `codec`, `sample_rate_hz`, `bit_depth`
+and `channels`. Queue actions never mirror items into a playlist.
+
+The stable queue identity is `muzaiten-ext:<id>/<percent-encoded item>`. This
+identity, rather than a stream URL, is persisted in tracks and queue snapshots.
+
+### Resolution
+
+`media.resolve` takes `{ "item": "track-17", "purpose": "play" }` or purpose
+`prepare-next`, and returns:
+
+```json
+{"handle":{"url":"https://example.invalid/ephemeral-stream","expires_at_ms":2000000000000,"report_context":{"stream_id":"opaque-correlation"},"format":{"codec":"flac"}}}
+```
+
+Handles are ephemeral. Allowed URLs are HTTPS, local file URLs and HTTP to
+literal loopback addresses or `localhost`. Expiry is required and must be a
+future Unix time in milliseconds. Playback re-resolves near expiry. URL text
+is limited to 16 KiB. `report_context` is an object of at most 4 KiB. It must
+contain only durable correlation data suitable for the local outbox, never
+credentials or an ephemeral URL. Format metadata is informational; the playback
+backend determines the actual format. Native DSD output is local-file-only;
+extension media use normal output even when their container is DSD.
+
+The host never persists the handle URL or exposes it in IPC, MPRIS, notices,
+track metadata or technical information. Raw GStreamer debug output is outside
+the host's redaction boundary.
+
+### Playback reports
+
+```json
+{"v":1,"type":"event","seq":1042,"name":"playback.session","data":{"session":"uuid","event_seq":3,"kind":"paused","item":"track-17","report_context":{"stream_id":"opaque-correlation"},"at_ms":2000000000000,"position_ms":45000,"audible_ms":30000,"accounting_method":"estimated-rendered-progress","recovered":false}}
+{"v":1,"type":"ack","seq":1042}
+```
+
+The host reports only an extension's own media. Kinds are `started`, `paused`,
+`resumed`, `seeked`, `stall_started`, `stall_ended`, `progress` and `ended`.
+The accounting method labels position advances clipped by elapsed time while
+Playing. `audible_ms` is a compatibility field for estimated rendered progress;
+it excludes seek jumps and is not physical audible-output proof. Extensions
+choose their provider accounting from these facts. `report_context` follows
+the session, and `session:event_seq` is its stable idempotency key.
+
+Events are committed to the separate `state/extensions.sqlite` before delivery.
+Delivery is ordered per extension and at least once, with a window of at most
+256 delivered, unacknowledged events per process. The durable unacknowledged
+backlog has no truncation limit. An extension must durably accept an event in
+its own storage before acknowledging it. Its provider-facing reporting,
+retries and outbox are its responsibility.
+
+`ack.seq` is cumulative for that extension's actually delivered sequences.
+A sequence delivered only to another extension, an undelivered future sequence
+or an unsolicited acknowledgement is rejected. The host commits acknowledgements
+before releasing the delivery window. Duplicate acknowledgements for already
+committed delivery are harmless while their sequence remains in the bounded
+recent-acknowledgement history. Older unsolicited sequences are rejected.
+A restart redelivers all unacknowledged events
+with their original sequence and idempotency key. Open session checkpoints
+produce a synthetic `ended` event with `reason: interrupted`, `recovered: true`
+and the last persisted progress estimate. Acknowledged rows are eligible for
+pruning after seven days; unacknowledged rows are never automatically pruned.
+
+Disabling with a backlog requires explicit acknowledgement and preserves all
+pending reports. Removing an extension's executable or manifest does not remove
+its outbox. Status includes backlog count, oldest event timestamp and last
+host error. The UI and CLI derive backlog age from that timestamp. Reports
+pending for more than 24 hours produce a notice.
+
+## IPC and command line
+
+The runtime handles these commands, with arguments in an `args` object:
+
+| Command | Arguments | Result |
+| --- | --- | --- |
+| `extensions-list` | none | `extensions`, `storage_ready`, `storage_error` |
+| `extensions-status` | optional `id` | same, filtered by id |
+| `extensions-enable` | `id` | `accepted: true` after approval is accepted |
+| `extensions-disable` | `id`, optional `acknowledge_backlog: true` | retains the backlog |
+| `extensions-invoke` | `id`, `action`, `input` object | `accepted: true`, `request` |
+
+`extensions-invoke` acknowledges submission, not completion. The runtime applies
+successful action results to the queue and surfaces failures as notices.
+
+```sh
+muzaitenctl extensions list
+muzaitenctl --json extensions status example.fixture
+muzaitenctl extensions enable example.fixture
+muzaitenctl extensions invoke example.fixture favorites '{"text":"example"}'
+muzaitenctl extensions disable example.fixture --acknowledge-backlog
+```
+
+Enabling is authorization to run the fingerprinted local program without a
+sandbox. A GUI must present that fact when requesting enablement. A GUI disable
+confirmation must show the backlog and pass `acknowledge_backlog` only after
+an explicit user acknowledgement.
+
+## Offline fixture
+
+`tests/fixtures/extension_fixture.py` is an executable offline extension. A test
+manifest points its executable to that file and declares the sample capabilities
+and an action. Its `--id` and `--version` arguments must match the manifest.
+Its `--fault` argument supports `hello-timeout`, `bad-version`, `bad-json`,
+`bad-utf8`, `oversize-line`, `unknown-reply-id`, `duplicate-reply`, `never-reply`,
+`slow-cancel`, `crash-on-resolve`, `secret-url`, `no-ack`, `ack-ahead`,
+`crash-before-ack` and `hang-on-shutdown`. Fault selection is a manifest argument;
+arbitrary fixture environment variables are not passed through the host.
+The fixture durably accepts reports in its own SQLite store before sending ack.
