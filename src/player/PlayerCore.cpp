@@ -1,13 +1,18 @@
 #include "player/PlayerCore.h"
 
 #include "playback/PlaybackBackend.h"
+#include "core/MediaRef.h"
+#include "player/PlaybackSessionTracker.h"
 
+#include <QDateTime>
 #include <QHash>
+#include <QPointer>
 #include <QRandomGenerator>
 #include <QUrl>
 
 #include <algorithm>
 #include <chrono>
+#include <memory>
 #include <utility>
 
 PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
@@ -16,6 +21,13 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
 {
     Q_ASSERT(m_backend != nullptr);
     m_backend->setParent(this);
+    m_sessionTracker = new PlaybackSessionTracker(this);
+    connect(m_sessionTracker, &PlaybackSessionTracker::eventReady, this, &PlayerCore::playbackSessionEvent);
+    connect(m_backend, &PlaybackBackend::stateChanged, m_sessionTracker, &PlaybackSessionTracker::stateChanged);
+    connect(m_backend, &PlaybackBackend::positionChanged, m_sessionTracker, &PlaybackSessionTracker::sample);
+    connect(m_backend, &PlaybackBackend::errorOccurred, this, [this](const QString &error) {
+        m_sessionTracker->end(PlaybackSessionEvent::EndReason::Error, error);
+    });
     connect(m_backend, &PlaybackBackend::preparedTrackStarted, this, &PlayerCore::onPreparedTrackStarted);
     connect(m_backend, &PlaybackBackend::finished, this, &PlayerCore::onFinished);
     connect(m_backend, &PlaybackBackend::stateChanged, this, [this](PlaybackBackend::State state) {
@@ -33,6 +45,35 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
             &QTimer::timeout,
             this,
             &PlayerCore::handleStopAfterDeadlineWakeup);
+}
+
+PlayerCore::~PlayerCore()
+{
+    cancelMediaResolution();
+    m_sessionTracker->end(PlaybackSessionEvent::EndReason::Shutdown);
+}
+
+void PlayerCore::setMediaResolver(MediaResolver *resolver)
+{
+    cancelMediaResolution();
+    m_mediaResolver = resolver;
+}
+
+void PlayerCore::cancelMediaResolution()
+{
+    ++m_startGeneration;
+    ++m_prepareNextGeneration;
+    const auto start = std::exchange(m_resolveRequest, 0);
+    const auto prepared = std::exchange(m_prepareResolveRequest, 0);
+    if (m_mediaResolver) {
+        if (start) m_mediaResolver->cancel(start);
+        if (prepared) m_mediaResolver->cancel(prepared);
+    }
+}
+
+void PlayerCore::finishPlaybackSession(PlaybackSessionEvent::EndReason reason)
+{
+    m_sessionTracker->end(reason);
 }
 
 QString PlayerCore::resolvePath(const Track &track) const
@@ -60,6 +101,9 @@ void PlayerCore::playAt(int index, bool notifyScrobbler, bool startPaused,
     if (index < 0 || index >= m_queue.size()) {
         return;
     }
+    cancelMediaResolution();
+    m_startUserInitiated = userInitiated;
+    if (userInitiated) m_resolutionFailures = 0;
 
     // A user may move on while the status-bar takeover question is visible. The
     // timer/button callback is intentionally allowed to arrive later, but it
@@ -93,6 +137,44 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused)
 {
     const Track track = m_queue.at(m_queueIndex);
     if (track.path.isEmpty()) {
+        return;
+    }
+    if (isExtensionMedia(track.path)) {
+        if (!m_mediaResolver || !MediaRef::fromUri(track.path)) {
+            emit trackUnresolvable(track);
+            skipCurrentTrack();
+            return;
+        }
+        m_sessionTracker->end(PlaybackSessionEvent::EndReason::Replaced);
+        m_backend->prepareNext({});
+        m_backend->stop();
+        const quint64 generation = m_startGeneration;
+        const quint64 revision = m_queueRevision;
+        const int index = m_queueIndex;
+        QPointer<PlayerCore> guard(this);
+        const auto completed = std::make_shared<bool>(false);
+        const auto request = m_mediaResolver->resolve(track, ResolvePurpose::Play,
+            [guard, completed, generation, revision, index, track, notifyScrobbler, startPaused]
+            (Async::Result<PlayableSource> result) {
+                *completed = true;
+                if (!guard || generation != guard->m_startGeneration || revision != guard->m_queueRevision
+                    || index != guard->m_queueIndex || index >= guard->m_queue.size()
+                    || guard->m_queue.at(index).path != track.path) return;
+                guard->m_resolveRequest = 0;
+                if (!result.ok() || result.value->url.isEmpty()
+                    || (result.value->expiresAtMs > 0
+                        && result.value->expiresAtMs <= QDateTime::currentMSecsSinceEpoch() + 30000)) {
+                    emit guard->trackStartSkipped(track, QStringLiteral("Extension media is unavailable or its stream handle has expired"));
+                    if (++guard->m_resolutionFailures >= guard->m_queue.size()) {
+                        guard->stop();
+                        return;
+                    }
+                    guard->skipCurrentTrack();
+                    return;
+                }
+                guard->startResolvedTrack(track, *result.value, notifyScrobbler, startPaused, {});
+            });
+        if (!*completed) m_resolveRequest = request;
         return;
     }
     const QString playbackPath = resolvePath(track);
@@ -133,6 +215,13 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused)
 void PlayerCore::startTrack(const Track &track, const QString &playbackPath, bool notifyScrobbler,
                             bool startPaused, const PlaybackStartPlan &plan)
 {
+    startResolvedTrack(track, PlayableSource{QUrl::fromLocalFile(playbackPath), 0, {}, true},
+                       notifyScrobbler, startPaused, plan);
+}
+
+void PlayerCore::startResolvedTrack(const Track &track, const PlayableSource &source, bool notifyScrobbler,
+                                   bool startPaused, const PlaybackStartPlan &plan)
+{
     m_backend->setOutputMode(plan.action == PlaybackStartPlan::Action::NativeDsd
                                  ? PlaybackBackend::OutputMode::NativeDsd
                                  : PlaybackBackend::OutputMode::Normal,
@@ -140,12 +229,17 @@ void PlayerCore::startTrack(const Track &track, const QString &playbackPath, boo
 
     m_pendingStagedStartPath.clear();
     m_currentTrack = track;
+    if (startPaused && !notifyScrobbler) m_pendingStagedStartPath = track.path;
+    m_activeSource = source;
+    m_resolutionFailures = 0;
+    m_sessionTracker->stage(track, source.reportContext, m_startUserInitiated);
+    m_backend->setSourceIdentity(track.path, source.url);
     markVisited(m_queueIndex);
     emit currentTrackChanged(m_currentTrack, notifyScrobbler);
     if (startPaused) {
-        m_backend->loadPaused(QUrl::fromLocalFile(playbackPath));
+        m_backend->loadPaused(source.url);
     } else {
-        m_backend->play(QUrl::fromLocalFile(playbackPath));
+        m_backend->play(source.url);
     }
     prepareNext();
 }
@@ -254,6 +348,7 @@ void PlayerCore::next()
     if (m_shuffleMode != ShuffleMode::Off || m_repeatMode == RepeatMode::All || m_radioActive) {
         const AutoNext target = boundaryAutoNext();
         if (target.index >= 0 || !target.injected.path.isEmpty()) {
+            m_sessionTracker->end(PlaybackSessionEvent::EndReason::Skipped);
             applyAutoNext(target, /*userInitiated=*/true);
             return;
         }
@@ -261,6 +356,7 @@ void PlayerCore::next()
         return;
     }
     if (m_queueIndex + 1 < m_queue.size()) {
+        m_sessionTracker->end(PlaybackSessionEvent::EndReason::Skipped);
         playAt(m_queueIndex + 1);
     }
 }
@@ -270,6 +366,7 @@ void PlayerCore::previous()
     if (m_queue.isEmpty()) {
         return;
     }
+    m_sessionTracker->end(PlaybackSessionEvent::EndReason::Skipped);
     emit aboutToNavigateWithoutRejecting();
     if (m_shuffleMode != ShuffleMode::Off && !m_shuffleHistory.isEmpty()) {
         int previousIndex = m_shuffleHistory.takeLast();
@@ -344,6 +441,8 @@ void PlayerCore::play()
 
 void PlayerCore::stop()
 {
+    cancelMediaResolution();
+    m_sessionTracker->end(PlaybackSessionEvent::EndReason::Stopped);
     m_pendingStagedStartPath.clear();
     disarmStopAfter(/*restoreGaplessPreparation=*/false);
     m_backend->stop();
@@ -402,7 +501,13 @@ void PlayerCore::seekRelative(qint64 offsetMs)
 {
     const qint64 duration = std::max<qint64>(0, m_backend->duration());
     const qint64 requested = m_backend->position() + offsetMs;
-    m_backend->seek(duration > 0 ? std::clamp<qint64>(requested, 0, duration) : std::max<qint64>(0, requested));
+    seekTo(duration > 0 ? std::clamp<qint64>(requested, 0, duration) : std::max<qint64>(0, requested));
+}
+
+void PlayerCore::seekTo(qint64 positionMs)
+{
+    m_sessionTracker->seek(m_backend->position(), positionMs);
+    m_backend->seek(positionMs);
 }
 
 void PlayerCore::setVolume(double volume0To1)
@@ -716,9 +821,11 @@ void PlayerCore::clearKeepingCurrent()
 
 void PlayerCore::clearAll()
 {
+    cancelMediaResolution();
     m_pendingStagedStartPath.clear();
     disarmStopAfter(/*restoreGaplessPreparation=*/false);
     m_backend->stabilizeGaplessHandoff();
+    m_sessionTracker->end(PlaybackSessionEvent::EndReason::Stopped);
     m_queue.clear();
     m_queueIndex = -1;
     m_playNextInsertIndex = -1;
@@ -885,6 +992,8 @@ void PlayerCore::presentTrack(const Track &track)
 
 void PlayerCore::prepareNext()
 {
+    const auto pending = std::exchange(m_prepareResolveRequest, 0);
+    if (m_mediaResolver && pending) m_mediaResolver->cancel(pending);
     const quint64 generation = ++m_prepareNextGeneration;
     const bool stopGapless = m_stopAfterMode == StopAfterMode::NaturalCompletions
         && m_stopAfterRemainingCompletions == 1;
@@ -947,11 +1056,36 @@ void PlayerCore::prepareNext()
         m_backend->prepareNext({});
         return;
     }
-    const QString nextPath = resolvePath(m_queue.at(m_preparedNext.index));
+    const Track candidate = m_queue.at(m_preparedNext.index);
+    const QString nextPath = isExtensionMedia(candidate.path) ? QString() : resolvePath(candidate);
     m_backend->setGaplessStopPending(stopGapless);
     if (generation != m_prepareNextGeneration) {
         return;
     }
+    if (!stopGapless && isExtensionMedia(candidate.path)) {
+        m_backend->prepareNext({});
+        if (!m_mediaResolver) return;
+        const quint64 revision = m_queueRevision;
+        QPointer<PlayerCore> guard(this);
+        const auto completed = std::make_shared<bool>(false);
+        const auto request = m_mediaResolver->resolve(candidate, ResolvePurpose::PrepareNext,
+            [guard, completed, generation, revision, candidate](Async::Result<PlayableSource> result) {
+                *completed = true;
+                if (!guard || generation != guard->m_prepareNextGeneration
+                    || revision != guard->m_queueRevision) return;
+                guard->m_prepareResolveRequest = 0;
+                if (!result.ok() || result.value->url.isEmpty()
+                    || (result.value->expiresAtMs > 0
+                        && result.value->expiresAtMs <= QDateTime::currentMSecsSinceEpoch() + 30000)) return;
+                guard->m_preparedSource = *result.value;
+                guard->m_backend->setSourceIdentity(candidate.path, result.value->url);
+                guard->m_backend->prepareNext(result.value->url);
+            });
+        if (!*completed) m_prepareResolveRequest = request;
+        return;
+    }
+    m_preparedSource = PlayableSource{nextPath.isEmpty() ? QUrl() : QUrl::fromLocalFile(nextPath), 0, {}, true};
+    m_backend->setSourceIdentity(candidate.path, m_preparedSource.url);
     m_backend->prepareNext(stopGapless || nextPath.isEmpty()
                                 ? QUrl()
                                 : QUrl::fromLocalFile(nextPath));
@@ -1327,7 +1461,8 @@ void PlayerCore::stageExistingAutoNext(const AutoNext &next)
 {
     if (next.injected.path.isEmpty() && next.index >= 0 && next.index < m_queue.size()) {
         const Track candidate = m_queue.at(next.index);
-        const QString candidatePath = resolvePath(candidate);
+        const bool extension = isExtensionMedia(candidate.path);
+        const QString candidatePath = extension ? candidate.path : resolvePath(candidate);
         const PlaybackStartPlan plan = m_playbackStartPlanner
             ? m_playbackStartPlanner(candidate) : PlaybackStartPlan{};
         if (candidatePath.isEmpty()
@@ -1357,8 +1492,15 @@ void PlayerCore::stageExistingAutoNext(const AutoNext &next)
         m_pendingStagedStartPath = m_currentTrack.path;
         markVisited(m_queueIndex);
         emit currentTrackChanged(m_currentTrack, /*notifyScrobbler=*/false);
-        m_backend->loadPaused(QUrl::fromLocalFile(candidatePath));
-        prepareNext();
+        if (extension) {
+            m_startUserInitiated = false;
+            playCurrent(false, true);
+        } else {
+            m_activeSource = PlayableSource{QUrl::fromLocalFile(candidatePath), 0, {}, true};
+            m_sessionTracker->stage(candidate, {}, false);
+            m_backend->loadPaused(m_activeSource.url);
+            prepareNext();
+        }
         return;
     }
     m_pendingStagedStartPath.clear();
@@ -1400,6 +1542,8 @@ void PlayerCore::onPreparedTrackStarted()
     emit playNextRangeChanged();
     m_pendingStagedStartPath.clear();
     m_currentTrack = m_queue.at(m_queueIndex);
+    m_activeSource = m_preparedSource;
+    m_sessionTracker->gapless(m_currentTrack, m_activeSource.reportContext);
     if (triggered) {
         m_pendingStagedStartPath = m_currentTrack.path;
     }
@@ -1416,6 +1560,7 @@ void PlayerCore::onPreparedTrackStarted()
 
 void PlayerCore::onFinished()
 {
+    m_sessionTracker->end(PlaybackSessionEvent::EndReason::Natural);
     if (m_queue.isEmpty() || m_queueIndex < 0) {
         disarmStopAfter(/*restoreGaplessPreparation=*/false);
         m_pendingStagedStartPath.clear();

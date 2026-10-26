@@ -1,6 +1,8 @@
 #pragma once
 
 #include "core/Track.h"
+#include "player/MediaResolver.h"
+#include "player/PlaybackSessionEvent.h"
 
 #include <QDeadlineTimer>
 #include <QObject>
@@ -15,6 +17,7 @@
 #include <optional>
 
 class PlaybackBackend;
+class PlaybackSessionTracker;
 
 // Auto-advance behaviour when a track ends or the queue runs out.
 enum class RepeatMode {
@@ -79,6 +82,10 @@ public:
 
     // Takes ownership of the (required) backend; tests inject a fake.
     explicit PlayerCore(PlaybackBackend *backend, QObject *parent = nullptr);
+    ~PlayerCore() override;
+    void setMediaResolver(MediaResolver *resolver);
+    void finishPlaybackSession(PlaybackSessionEvent::EndReason reason);
+    void seekTo(qint64 positionMs);
 
     PlaybackBackend *backend() const { return m_backend; }
     void setPathResolver(PathResolver resolver) { m_resolvePath = std::move(resolver); }
@@ -177,6 +184,7 @@ public:
     void prepareNext();
 
 signals:
+    void playbackSessionEvent(const PlaybackSessionEvent &event);
     // Emitted before a navigation that should not count as rejecting the
     // outgoing track: Previous, or a direct jump to a chosen queue row.
     void aboutToNavigateWithoutRejecting();
@@ -282,6 +290,9 @@ private:
     void playCurrent(bool notifyScrobbler, bool startPaused);
     void startTrack(const Track &track, const QString &playbackPath, bool notifyScrobbler,
                     bool startPaused, const PlaybackStartPlan &plan);
+    void startResolvedTrack(const Track &track, const PlayableSource &source, bool notifyScrobbler,
+                            bool startPaused, const PlaybackStartPlan &plan);
+    void cancelMediaResolution();
     void skipCurrentTrack();
     void collapsePlayNextIfStale();
     void scheduleStopAfterDeadlineWakeup();
@@ -294,6 +305,15 @@ private:
     QString resolvePath(const Track &track) const;
 
     PlaybackBackend *m_backend = nullptr;
+    MediaResolver *m_mediaResolver = nullptr;
+    PlaybackSessionTracker *m_sessionTracker = nullptr;
+    Async::RequestId m_resolveRequest = 0;
+    Async::RequestId m_prepareResolveRequest = 0;
+    quint64 m_startGeneration = 0;
+    bool m_startUserInitiated = true;
+    qsizetype m_resolutionFailures = 0;
+    PlayableSource m_activeSource;
+    PlayableSource m_preparedSource;
     QDeadlineTimer m_stopAfterDeadline;
     QTimer m_stopAfterTimer;
     StopAfterMode m_stopAfterMode = StopAfterMode::None;
