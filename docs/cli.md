@@ -32,6 +32,24 @@ muzaitenctl play-file <path>  # append a file and play it
 muzaitenctl raise             # show and focus the window
 ```
 
+## Extensions
+
+```sh
+muzaitenctl extensions list
+muzaitenctl extensions status [id]
+muzaitenctl extensions enable <id>
+muzaitenctl extensions disable <id> [--acknowledge-backlog]
+muzaitenctl extensions invoke <id> <action> [json-object]
+```
+
+These commands target the running instance. `list` and `status` inspect helpers
+without starting them. `enable` approves the current manifest and executable;
+the helper runs as the current user without a sandbox. `disable` retains
+reports and needs `--acknowledge-backlog` when any remain pending. `invoke`
+submits an action and returns its request identity; an accepted request does
+not mean that playback or a provider-side operation completed. See
+[Extensions](extensions.md) and [the protocol](extension-protocol.md).
+
 ## Radio
 
 ```sh

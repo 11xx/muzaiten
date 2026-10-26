@@ -1,7 +1,7 @@
 #include "ui/ViewStatePersistence.h"
 #include "ui/MainWindow.h"
-#include "db/SettingsStore.h"
-#include "player/PlayerCore.h"
+#include "db/SettingsMirror.h"
+#include "runtime/CoreClient.h"
 #include "ui/AlbumGrid.h"
 #include "ui/ArtistSidebar.h"
 #include "ui/MainPanelKeybindings.h"
@@ -70,7 +70,6 @@ void ViewStatePersistence::loadViewSettings()
     m_window.m_playerBar->setAlwaysShowTray(m_window.m_state->setting(QStringLiteral("tray.alwaysVisible"), QStringLiteral("false")) == QStringLiteral("true"));
 
     const int volume = std::clamp(m_window.m_state->setting(QStringLiteral("volume"), QStringLiteral("100")).toInt(), 0, 100);
-    m_window.m_player->setVolume(static_cast<double>(volume) / 100.0);
     m_window.m_playerBar->setVolume(volume);
     m_window.m_albumGrid->applyViewSettingsJson(m_window.m_state->setting(QStringLiteral("albumGrid.view")));
     m_window.m_artistSidebar->applyViewSettingsJson(m_window.m_state->setting(QStringLiteral("artistSidebar.view")));

@@ -1,5 +1,8 @@
 #include "playback/OutputEndpointMonitor.h"
 
+#include "playback/AudioDeviceControl.h"
+#include "core/ThreadGuard.h"
+
 #include <QMetaObject>
 
 #include <algorithm>
@@ -77,6 +80,7 @@ QString OutputEndpointMonitor::providerFor(const QString &sinkFactory)
 
 QVector<OutputEndpoint> OutputEndpointMonitor::probe(const QString &sinkFactory)
 {
+    MUZAITEN_ASSERT_NOT_GUI("OutputEndpointMonitor::probe");
     QVector<OutputEndpoint> result;
     GstDeviceProvider *provider = makeProvider(sinkFactory);
     if (provider == nullptr) {
@@ -196,6 +200,7 @@ void OutputEndpointMonitor::add(const QString &name, const QString &label)
     if (name.isEmpty()) {
         return;
     }
+    AudioDeviceControl::invalidateSnapshot();
     const bool known = m_endpoints.contains(name);
     m_endpoints.insert(name, label);
     if (!known) {
@@ -206,6 +211,7 @@ void OutputEndpointMonitor::add(const QString &name, const QString &label)
 void OutputEndpointMonitor::remove(const QString &name)
 {
     if (m_endpoints.remove(name) > 0) {
+        AudioDeviceControl::invalidateSnapshot();
         emit endpointRemoved(name);
     }
 }

@@ -1,6 +1,7 @@
 #include "ui/PanelSearchController.h"
 
 #include "search/SearchQuery.h"
+#include "ui/AsyncUiWork.h"
 #include "ui/NavigableTableView.h"
 
 #include <QAbstractItemView>
@@ -66,6 +67,8 @@ void PanelSearchController::replaceTarget(MainPanelTarget target)
         if (registered.id != target.id) {
             continue;
         }
+        ++m_state[registered.id].modelRevision;
+        m_state[registered.id].documentsReady = false;
         removeTargetMappings(registered);
         registered = std::move(target);
         installTargetMappings(registered);
@@ -136,6 +139,9 @@ void PanelSearchController::deactivateForNonMainView()
 
 void PanelSearchController::refreshPanel(MainPanelId id)
 {
+    PanelState &state = m_state[id];
+    ++state.modelRevision;
+    state.documentsReady = false;
     rebuildMatches(id, false, true);
 }
 
@@ -305,6 +311,8 @@ void PanelSearchController::escapeSearch()
         return;
     }
     state.query.clear();
+    ++state.queryRevision;
+    state.searching = false;
     state.matches.clear();
     state.currentMatch = -1;
     setVisible(false);
@@ -319,6 +327,8 @@ void PanelSearchController::confirmSearch()
     PanelState &state = m_state[m_activePanel];
     if (state.matches.isEmpty()) {
         state.query.clear();
+        ++state.queryRevision;
+        state.searching = false;
         state.currentMatch = -1;
     }
     setVisible(false);
@@ -345,31 +355,50 @@ void PanelSearchController::rebuildMatches(MainPanelId id, bool jumpToFirst, boo
     }
 
     PanelState &state = m_state[id];
-    state.matches.clear();
-    state.currentMatch = -1;
-
+    const quint64 queryRevision = ++state.queryRevision;
     if (state.query.trimmed().isEmpty()) {
+        state.matches.clear();
+        state.currentMatch = -1;
+        state.searching = false;
         updateSearchUi();
         return;
     }
-
-    state.matches = Search::matchDocumentsInDisplayOrder(target->documents(), Search::SearchQuery::parse(state.query), m_fuzzyMode);
-    if (!state.matches.isEmpty()) {
-        int matchIndex = 0;
-        const int current = target->currentRow();
-        for (int i = 0; i < state.matches.size(); ++i) {
-            if (state.matches.at(i).row >= current) {
-                matchIndex = i;
-                break;
-            }
-        }
-        state.currentMatch = matchIndex;
-        if (jumpToFirst) {
-            target->setCurrentRow(state.matches.at(matchIndex).row);
-        }
-    } else if (showNoMatchNotice && id == m_activePanel) {
-        emit statusMessage(QStringLiteral("No matches for '%1' in %2").arg(state.query, target->label), 3000);
+    if (!state.documentsReady) {
+        state.documents = target->documents ? target->documents() : QVector<Search::MatchDocument>{};
+        state.documentsReady = true;
     }
+    const quint64 modelRevision = state.modelRevision;
+    const auto documents = state.documents;
+    const auto query = Search::SearchQuery::parse(state.query);
+    const bool fuzzy = m_fuzzyMode;
+    state.searching = true;
+    AsyncUiWork::run(this,
+        [documents, query, fuzzy]() {
+            return Search::matchDocumentsInDisplayOrder(documents, query, fuzzy);
+        },
+        [this, id, modelRevision, queryRevision, jumpToFirst, showNoMatchNotice]
+        (QVector<Search::PanelMatch> matches) {
+            PanelState &currentState = m_state[id];
+            MainPanelTarget *currentTarget = targetForId(id);
+            if (!currentTarget || currentState.modelRevision != modelRevision
+                || currentState.queryRevision != queryRevision) return;
+            currentState.searching = false;
+            currentState.matches = std::move(matches);
+            currentState.currentMatch = -1;
+            if (!currentState.matches.isEmpty()) {
+                int matchIndex = 0;
+                const int current = currentTarget->currentRow();
+                for (int i = 0; i < currentState.matches.size(); ++i) {
+                    if (currentState.matches.at(i).row >= current) { matchIndex = i; break; }
+                }
+                currentState.currentMatch = matchIndex;
+                if (jumpToFirst) currentTarget->setCurrentRow(currentState.matches.at(matchIndex).row);
+            } else if (showNoMatchNotice && id == m_activePanel) {
+                emit statusMessage(QStringLiteral("No matches for '%1' in %2")
+                    .arg(currentState.query, currentTarget->label), 3000);
+            }
+            updateSearchUi();
+        });
     updateSearchUi();
 }
 
@@ -391,6 +420,8 @@ void PanelSearchController::updateSearchUi()
         m_status->setText(QStringLiteral("No rows · %1").arg(mode));
     } else if (state.query.trimmed().isEmpty()) {
         m_status->setText(QStringLiteral("%1 rows · %2").arg(rows).arg(mode));
+    } else if (state.searching) {
+        m_status->setText(QStringLiteral("Searching · %1").arg(mode));
     } else if (state.matches.isEmpty()) {
         m_status->setText(QStringLiteral("No matches · %1").arg(mode));
     } else {
@@ -543,8 +574,7 @@ void PanelSearchController::cycleMatch(int direction)
         openSearch();
         return;
     }
-    rebuildMatches(m_activePanel, false, true);
-    if (state.matches.isEmpty()) {
+    if (state.searching || state.matches.isEmpty()) {
         return;
     }
     if (state.currentMatch < 0) {

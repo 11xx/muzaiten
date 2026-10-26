@@ -233,7 +233,11 @@ void ScanPipeline::runScan()
         // placeholder chunk the receiver has not committed.
         drainDelivery();
         if (!m_cancel && !incomplete) {
-            missing = unseen.keys();
+            missing.reserve(unseen.size());
+            for (auto it = unseen.cbegin(); it != unseen.cend(); ++it) {
+                if (m_cancel) break;
+                missing.append(it.key());
+            }
         }
     }
 
@@ -259,6 +263,7 @@ void ScanPipeline::runFill()
     std::vector<std::string> paths;
     paths.reserve(static_cast<std::size_t>(m_fillPaths.size()));
     for (qsizetype i = 0; i < m_fillPaths.size(); ++i) {
+        if (m_cancel) break;
         paths.push_back(m_fillPaths.at(i).toStdString());
     }
     const qint64 total = static_cast<qint64>(paths.size());

@@ -2,6 +2,7 @@
 
 #include "core/Playlist.h"
 
+#include <QHash>
 #include <QSqlDatabase>
 #include <QString>
 #include <QVector>
@@ -20,6 +21,10 @@ public:
     PlaylistDatabase &operator=(const PlaylistDatabase &) = delete;
 
     bool open(const QString &path);
+    bool openReadOnly(const QString &path);
+    bool beginBatch();
+    bool commitBatch();
+    void rollbackBatch();
     QString lastError() const { return m_lastError; }
     void releaseCacheMemory();
 
@@ -34,7 +39,10 @@ public:
     // Items, always returned ordered by ordinal. addItem appends at the end and
     // returns the new item id; the playlist's updated_at is bumped on any change.
     QVector<PlaylistItem> items(qint64 playlistId) const;
+    QHash<qint64, QVector<PlaylistItem>> itemsForPlaylists(const QVector<qint64> &playlistIds) const;
     qint64 addItem(qint64 playlistId, const PlaylistItem &item);
+    QVector<qint64> appendItems(qint64 playlistId, const QVector<PlaylistItem> &items);
+    QVector<PlaylistItem> appendItemsWithRows(qint64 playlistId, const QVector<PlaylistItem> &items);
     bool updateItem(const PlaylistItem &item);
     bool removeItem(qint64 itemId);
     int markItemsMissing(const QStringList &paths);

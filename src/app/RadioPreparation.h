@@ -22,7 +22,7 @@ class RadioSession;
 
 // The library, analysis and listening-history reads that turn a radio request
 // into a session's inputs. Borrows its stores, so every call runs on the thread
-// that owns them: AppCore's own stores on the GUI thread, or a worker's
+// that owns them: AppCore's own stores on the runtime thread, or a worker's
 // RadioWorkerStores during a start preparation. A null store reads as empty.
 class RadioSources final {
 public:
@@ -123,7 +123,7 @@ struct SeededRadioInputs {
 
 SeededRadioInputs prepareSeededRadio(const RadioSources &sources, const QStringList &requestedSeedPaths);
 
-// A mix or taste-seed (pool) start, fully decided by the GUI thread before the
+// A mix or taste-seed (pool) start, fully decided by the runtime thread before the
 // preparation runs; the preparation draws the opening picks too.
 struct PoolRadioRequest {
     QString mode;
@@ -172,7 +172,7 @@ struct ShuffleRadioInputs {
 ShuffleRadioInputs prepareShuffleRadio(const RadioSources &sources, const QString &currentPath);
 
 // A saved session (the "radio.session.state" document) to resume, with the
-// GUI-thread values its rebuild depends on.
+// runtime-thread values its rebuild depends on.
 struct RestoredRadioRequest {
     QJsonObject state;
     QString kind;

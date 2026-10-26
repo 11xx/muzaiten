@@ -1,6 +1,10 @@
 #include "playback/GStreamerPlaybackBackend.h"
 
 #include "playback/AudioDeviceControl.h"
+#include "playback/PlaybackRedaction.h"
+#include "core/ThreadGuard.h"
+
+#include <QThread>
 #include "playback/OutputEndpointMonitor.h"
 #include "playback/PipeWireStreamWatch.h"
 
@@ -182,6 +186,7 @@ constexpr GstSeekFlags kSeekFlags
 GStreamerPlaybackBackend::GStreamerPlaybackBackend(QObject *parent)
     : PlaybackBackend(parent)
 {
+    assertRuntimeEntry();
     initializeGStreamer();
     m_profile.backend = QStringLiteral("gstreamer");
     m_profile.sink = QStringLiteral("auto");
@@ -220,6 +225,7 @@ GStreamerPlaybackBackend::GStreamerPlaybackBackend(QObject *parent)
 
 GStreamerPlaybackBackend::~GStreamerPlaybackBackend()
 {
+    assertRuntimeEntry();
     removeAudioSinkProbe();
     if (m_playbin != nullptr) {
         gst_element_set_state(m_playbin, GST_STATE_NULL);
@@ -230,8 +236,23 @@ GStreamerPlaybackBackend::~GStreamerPlaybackBackend()
     stopReadAhead();
 }
 
+void GStreamerPlaybackBackend::assertRuntimeEntry() const
+{
+    MUZAITEN_ASSERT_NOT_GUI("GStreamerPlaybackBackend");
+    Q_ASSERT(thread() == QThread::currentThread());
+}
+
+bool GStreamerPlaybackBackend::acceptsSource(const QUrl &url) const
+{
+    if (!url.isValid() || url.isRelative())
+        return false;
+    const QString scheme = url.scheme().toLower();
+    return scheme == QStringLiteral("file") || scheme == QStringLiteral("http") || scheme == QStringLiteral("https");
+}
+
 void GStreamerPlaybackBackend::setProfile(const PlaybackProfile &profile)
 {
+    assertRuntimeEntry();
     // Only rebuild the pipeline when an output-affecting field actually changes;
     // read-ahead (and any other non-output tweak) must not tear down a playing
     // pipeline.  This keeps a settings change seamless for the user.
@@ -255,7 +276,7 @@ void GStreamerPlaybackBackend::setProfile(const PlaybackProfile &profile)
         m_resumeOnOutput = false;
         finishTargetTransition();
         rebuildPipeline();
-        // MainWindow owns transport restoration for output changes. It must
+        // OutputController owns transport restoration for output changes. It must
         // coordinate the rebuild with PipeWire ownership first; restoring here
         // as well races a second play/seek and can lose either position or
         // play/pause intent during shared ↔ bit-perfect transitions.
@@ -297,7 +318,13 @@ bool GStreamerPlaybackBackend::outputConfigDiffers(const PlaybackProfile &a,
 
 void GStreamerPlaybackBackend::play(const QUrl &url)
 {
+    assertRuntimeEntry();
     if (url.isEmpty()) {
+        return;
+    }
+    if (!acceptsSource(url)) {
+        updateState(State::Error);
+        emit errorOccurred(QStringLiteral("Unsupported media address"));
         return;
     }
     noteTransportRequest();
@@ -336,7 +363,13 @@ void GStreamerPlaybackBackend::play(const QUrl &url)
 
 void GStreamerPlaybackBackend::loadPaused(const QUrl &url)
 {
+    assertRuntimeEntry();
     if (url.isEmpty()) {
+        return;
+    }
+    if (!acceptsSource(url)) {
+        updateState(State::Error);
+        emit errorOccurred(QStringLiteral("Unsupported media address"));
         return;
     }
     noteTransportRequest();
@@ -368,12 +401,14 @@ void GStreamerPlaybackBackend::loadPaused(const QUrl &url)
 
 void GStreamerPlaybackBackend::setOutputMode(OutputMode mode, const QString &dsdDevice)
 {
+    assertRuntimeEntry();
     m_pendingOutputMode = mode;
     m_dsdDevice = dsdDevice;
 }
 
 PlaybackBackend::DsdSupport GStreamerPlaybackBackend::dsdSupport() const
 {
+    assertRuntimeEntry();
     DsdSupport support;
     // The .dsf/.dsdiff demuxer comes from gst-libav; the DSD→PCM decoders too.
     // dsdconvert (gst-plugins-base) plus alsasink's audio/x-dsd support give the
@@ -577,10 +612,28 @@ void GStreamerPlaybackBackend::loadUri(const QString &uri, State targetState, qi
     m_pollTimer.start();
 }
 
+void GStreamerPlaybackBackend::setSourceIdentity(const QString &stableMediaUri, const QUrl &resolvedUrl)
+{
+    assertRuntimeEntry();
+    const QString uri = QString::fromUtf8(resolvedUrl.toEncoded());
+    QStringList liveUris;
+    {
+        const QMutexLocker locker(&m_mutex);
+        liveUris = {m_currentUri, m_playingUri, m_preparedUri, m_deferredDsdUri};
+    }
+    liveUris.append(uri);
+    m_redactedSourceUris.removeIf([&liveUris](const QString &registered) { return !liveUris.contains(registered); });
+    if (stableMediaUri.startsWith(QStringLiteral("muzaiten-ext:")) || PlaybackRedaction::isRemote(uri)) {
+        m_redactedSourceUris.removeAll(uri);
+        m_redactedSourceUris.append(uri);
+    }
+}
+
 void GStreamerPlaybackBackend::prepareNext(const QUrl &url)
 {
+    assertRuntimeEntry();
     QString uri;
-    if (!url.isEmpty()) {
+    if (!url.isEmpty() && acceptsSource(url)) {
         uri = uriForUrl(url);
         // Pull the next track's head into the page cache now so the gapless
         // hand-off doesn't stall on a cold read; the persistent sliding window
@@ -593,6 +646,7 @@ void GStreamerPlaybackBackend::prepareNext(const QUrl &url)
 
 void GStreamerPlaybackBackend::setGaplessStopPending(bool pending)
 {
+    assertRuntimeEntry();
     QMutexLocker locker(&m_mutex);
     m_gaplessStopPending = pending;
     if (pending) {
@@ -602,6 +656,7 @@ void GStreamerPlaybackBackend::setGaplessStopPending(bool pending)
 
 void GStreamerPlaybackBackend::pause()
 {
+    assertRuntimeEntry();
     if (m_waitingForOutput) {
         // Nothing is open; only the intent for the endpoint's return changes.
         m_resumeOnOutput = false;
@@ -688,6 +743,7 @@ void GStreamerPlaybackBackend::pauseInternal(bool release)
 
 void GStreamerPlaybackBackend::resume()
 {
+    assertRuntimeEntry();
     if (!m_deferredDsdUri.isEmpty()) {
         // playDsd() checks the device again and defers once more if absent.
         const QString uri = std::exchange(m_deferredDsdUri, QString());
@@ -760,6 +816,7 @@ void GStreamerPlaybackBackend::resume()
 
 void GStreamerPlaybackBackend::stop()
 {
+    assertRuntimeEntry();
     noteTransportRequest();
     observeRouteBeforeClose();
     m_deferredDsdUri.clear();
@@ -803,6 +860,7 @@ void GStreamerPlaybackBackend::stop()
 
 void GStreamerPlaybackBackend::seek(qint64 positionMs)
 {
+    assertRuntimeEntry();
     noteTransportRequest();
     if (m_playbin == nullptr) {
         return;
@@ -911,7 +969,7 @@ void GStreamerPlaybackBackend::failPositionRestore(const QString &message)
     m_targetState = State::Error;
     finishTargetTransition();
     updateState(State::Error);
-    emit errorOccurred(message);
+    emit errorOccurred(PlaybackRedaction::text(message));
 }
 
 void GStreamerPlaybackBackend::issueSeek(qint64 positionMs)
@@ -1025,6 +1083,7 @@ void GStreamerPlaybackBackend::reloadCurrentAtPosition(qint64 positionMs, State 
 
 void GStreamerPlaybackBackend::setVolume(double volume0To1)
 {
+    assertRuntimeEntry();
     m_volume = std::clamp(volume0To1, 0.0, 1.0);
     // The native DSD pipeline is bit-perfect passthrough — it has no "volume"
     // element, and poking a non-existent property would warn. Volume on DSD is
@@ -1036,27 +1095,32 @@ void GStreamerPlaybackBackend::setVolume(double volume0To1)
 
 PlaybackBackend::State GStreamerPlaybackBackend::state() const
 {
+    assertRuntimeEntry();
     return m_state;
 }
 
 bool GStreamerPlaybackBackend::hasSource() const
 {
+    assertRuntimeEntry();
     QMutexLocker locker(&m_mutex);
     return !m_currentUri.isEmpty();
 }
 
 qint64 GStreamerPlaybackBackend::position() const
 {
+    assertRuntimeEntry();
     return m_positionMs;
 }
 
 qint64 GStreamerPlaybackBackend::duration() const
 {
+    assertRuntimeEntry();
     return m_durationMs;
 }
 
 void GStreamerPlaybackBackend::stabilizeGaplessHandoff()
 {
+    assertRuntimeEntry();
     // Once the sink has accepted the successor it is the audible truth, so
     // commit it before the owner mutates queue indices. An armed-only handoff
     // can still be canceled safely by reloading the outgoing source at its
@@ -1488,6 +1552,7 @@ void GStreamerPlaybackBackend::deferDsdStart(const QUrl &url, State targetState,
 
 void GStreamerPlaybackBackend::retryDirectDevice()
 {
+    assertRuntimeEntry();
     if (m_waitingForOutput && m_waitingForDirect && m_resumeOnOutput) {
         resume();
     }
@@ -1495,6 +1560,7 @@ void GStreamerPlaybackBackend::retryDirectDevice()
 
 QVector<OutputEndpoint> GStreamerPlaybackBackend::sharedEndpoints(const QString &sinkChoice) const
 {
+    assertRuntimeEntry();
     const QString factory = sharedSinkFactory(sinkChoice);
     if (m_endpoints != nullptr && m_endpoints->running() && m_monitoredFactory == factory) {
         return m_endpoints->endpoints();
@@ -1780,6 +1846,7 @@ void GStreamerPlaybackBackend::confirmExternalMove()
 
 OutputStatus GStreamerPlaybackBackend::outputStatus() const
 {
+    assertRuntimeEntry();
     OutputStatus status;
     if (m_dsdActive || m_waitingForDirect || m_profile.mode == QStringLiteral("bit-perfect")) {
         status.transport = QStringLiteral("ALSA");
@@ -2057,7 +2124,18 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
         GError *error = nullptr;
         gchar *debug = nullptr;
         gst_message_parse_error(message, &error, &debug);
-        const QString text = error != nullptr ? QString::fromUtf8(error->message) : QStringLiteral("Unknown GStreamer error");
+        QString rawText = error != nullptr ? QString::fromUtf8(error->message) : QStringLiteral("Unknown GStreamer error");
+        QStringList sourceUris;
+        {
+            const QMutexLocker locker(&m_mutex);
+            sourceUris = {m_currentUri, m_playingUri, m_preparedUri, m_deferredDsdUri};
+        }
+        const bool privateSource = sourceUris.isEmpty() ? !m_redactedSourceUris.isEmpty()
+            : std::any_of(sourceUris.cbegin(), sourceUris.cend(), [this](const QString &uri) {
+                return !uri.isEmpty() && m_redactedSourceUris.contains(uri);
+            });
+        const QString text = PlaybackRedaction::error(rawText, sourceUris, privateSource);
+        rawText.clear();
         if (error != nullptr) {
             g_error_free(error);
         }
@@ -2096,7 +2174,7 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
     }
     case GST_MESSAGE_EOS: {
         // A short successor may reach EOS while its sink-start callback waits
-        // on a busy UI thread. Advance before publishing finished(), so
+        // on the runtime thread. Advance before publishing finished(), so
         // PlayerCore finishes the row that was actually audible.
         commitSinkStartedGaplessAdvanceIfNeeded();
         m_targetState = State::Stopped;
@@ -2239,6 +2317,7 @@ QString GStreamerPlaybackBackend::uriForUrl(const QUrl &url) const
 
 void GStreamerPlaybackBackend::onGaplessTrackAdvanced()
 {
+    assertRuntimeEntry();
     // The prepared track has become the current one (no play() call fires for a
     // gapless advance), so re-point the read-ahead window at the new file.
     QString uri;

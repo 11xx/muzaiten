@@ -31,7 +31,7 @@ public:
     // device pixels, rounded up to the artwork size ladder.
     int artworkRequestSize() const;
     void setAlbums(const QVector<Album> &albums);
-    void setTrackProvider(std::function<QVector<Track>(const Album &album)> provider);
+    void setTrackProvider(std::function<void(const Album &, QObject *, std::function<void(QVector<Track>)>)> provider);
     void setTrackFlagResolver(std::function<bool(const Track &, const QString &)> resolver);
     void setQueueIsPlaylistSourced(bool sourced);
     void refreshExpandedTracks();
@@ -147,7 +147,8 @@ private:
     QVector<AlbumCard *> m_cards;
     QVector<QWidget *> m_gridRows;
     QHash<QString, QImage> m_artByTitle;
-    std::function<QVector<Track>(const Album &album)> m_trackProvider;
+    std::function<void(const Album &, QObject *, std::function<void(QVector<Track>)>)> m_trackProvider;
+    quint64 m_tracksRevision = 0;
     int m_currentAlbumRow = -1;
     int m_expandedAlbumRow = -1;
     int m_columnCount = 1;

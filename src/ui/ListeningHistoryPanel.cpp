@@ -1,4 +1,6 @@
 #include "ui/ListeningHistoryPanel.h"
+#include "runtime/LibraryReader.h"
+#include "runtime/LibraryWriter.h"
 
 #include "core/HumanQuantity.h"
 #include "ui/DenseTableDelegate.h"
@@ -226,10 +228,11 @@ private:
 
 } // namespace
 
-ListeningHistoryPanel::ListeningHistoryPanel(ListenHistoryStore *store,
+ListeningHistoryPanel::ListeningHistoryPanel(LibraryReader *reader, LibraryWriter *writer,
                                                ScrobbleDestinationSet destinations, QWidget *parent)
     : QWidget(parent)
-    , m_store(store)
+    , m_reader(reader)
+    , m_writer(writer)
     , m_destinations(std::move(destinations))
 {
     auto *layout = new QVBoxLayout(this);
@@ -427,15 +430,27 @@ void ListeningHistoryPanel::updateDestinationButton()
 
 void ListeningHistoryPanel::reload()
 {
-    if (m_store == nullptr || !m_store->isOpen()) {
-        static_cast<ListeningHistoryModel *>(m_model)->setRows({});
-        m_summary->setText(QStringLiteral("Listening history is unavailable."));
-        updateActions();
-        return;
-    }
-
-    static_cast<ListeningHistoryModel *>(m_model)->setRows(m_store->historyRows(kHistoryLimit));
-    const int total = m_store->totalCount();
+    if (!m_reader) { m_summary->setText(QStringLiteral("Listening history is unavailable.")); return; }
+    struct Snapshot { QList<ListenHistoryStore::HistoryRow> rows; int total = 0; QHash<QString,int> pending, sent; };
+    const quint64 revision = ++m_revision;
+    const auto destinations = m_destinations;
+    m_summary->setText(QStringLiteral("Loading listening history"));
+    m_reader->read(this, revision, [destinations](LibraryReader::Stores &stores) {
+        Snapshot snapshot;
+        snapshot.rows = stores.history.historyRows(kHistoryLimit);
+        snapshot.total = stores.history.totalCount();
+        for (const auto &destination : destinations.items) {
+            snapshot.pending.insert(destination.id, stores.history.pendingCount(destination.id));
+            snapshot.sent.insert(destination.id, stores.history.sentCount(destination.id));
+        }
+        return snapshot;
+    }, [this, revision](Async::Result<Snapshot> result) {
+        if (revision != m_revision) return;
+        if (!result.ok()) { m_summary->setText(result.error.message); return; }
+        static_cast<ListeningHistoryModel *>(m_model)->setRows(std::move(result.value->rows));
+        const int total = result.value->total;
+        m_pendingCounts = result.value->pending;
+        m_sentCounts = result.value->sent;
     const QStringList ids = scopedDestinationIds();
     const QString shown = QStringLiteral("Showing latest %1 of %2 listens.")
                               .arg(std::min(kHistoryLimit, total))
@@ -446,8 +461,8 @@ void ListeningHistoryPanel::reload()
         int owed = 0;
         int sent = 0;
         for (const ScrobbleDestination &destination : m_destinations.items) {
-            owed += m_store->pendingCount(destination.id) + m_store->sentCount(destination.id);
-            sent += m_store->sentCount(destination.id);
+            owed += m_pendingCounts.value(destination.id) + m_sentCounts.value(destination.id);
+            sent += m_sentCounts.value(destination.id);
         }
         m_summary->setText(QStringLiteral("%1 %2/%3 sent across %4 destinations.")
                                .arg(shown)
@@ -457,14 +472,14 @@ void ListeningHistoryPanel::reload()
     } else if (ids.size() == 1) {
         m_summary->setText(QStringLiteral("%1 %2: %3 pending, %4 sent.")
                                .arg(shown, destinationName(ids.first()))
-                               .arg(m_store->pendingCount(ids.first()))
-                               .arg(m_store->sentCount(ids.first())));
+                               .arg(m_pendingCounts.value(ids.first()))
+                               .arg(m_sentCounts.value(ids.first())));
     } else {
         int pending = 0;
         int sent = 0;
         for (const QString &id : ids) {
-            pending += m_store->pendingCount(id);
-            sent += m_store->sentCount(id);
+            pending += m_pendingCounts.value(id);
+            sent += m_sentCounts.value(id);
         }
         m_summary->setText(QStringLiteral("%1 %2 destinations: %3 pending, %4 sent.")
                                .arg(shown)
@@ -473,6 +488,7 @@ void ListeningHistoryPanel::reload()
                                .arg(sent));
     }
     updateActions();
+    });
 }
 
 QList<qint64> ListeningHistoryPanel::selectedIds() const
@@ -510,35 +526,41 @@ QString ListeningHistoryPanel::destinationName(const QString &destinationId) con
 void ListeningHistoryPanel::queueSelected()
 {
     const QStringList ids = scopedDestinationIds();
-    if (m_store == nullptr || ids.isEmpty() || m_view == nullptr || m_view->selectionModel() == nullptr) {
+    if (m_reader == nullptr || ids.isEmpty() || m_view == nullptr || m_view->selectionModel() == nullptr) {
         return;
     }
     auto *model = static_cast<ListeningHistoryModel *>(m_model);
     const QModelIndexList selected = m_view->selectionModel()->selectedRows();
 
-    int total = 0;
-    for (const QString &destinationId : ids) {
-        const int changed = m_store->markOwed(destinationId, model->idsQueueableFor(selected, destinationId));
-        total += changed;
-        emit backlogChanged(destinationId, changed);
-    }
-    reload();
-    emit statusMessageRequested(QStringLiteral("Marked %1 history listens to scrobble to %2")
-                                    .arg(total)
-                                    .arg(ids.size() == 1 ? destinationName(ids.first())
-                                                         : QStringLiteral("%1 destinations").arg(ids.size())),
-                                5000);
+    if (!m_writer) return;
+    QHash<QString, QList<qint64>> queueable;
+    for (const QString &id : ids) queueable.insert(id, model->idsQueueableFor(selected, id));
+    auto counts = std::make_shared<QHash<QString, int>>();
+    m_writer->write(this, 0, [queueable, counts](LibraryWriter::Stores &stores, QString &error) {
+        for (auto it = queueable.cbegin(); it != queueable.cend(); ++it) {
+            const int changed = stores.history.markOwed(it.key(), it.value());
+            if (changed < 0) { error = stores.history.lastError(); return false; }
+            counts->insert(it.key(), changed);
+        }
+        return true;
+    }, [this, counts](Async::Result<bool> result) {
+        if (!result.ok()) { m_summary->setText(result.error.message); return; }
+        int total = 0;
+        for (auto it = counts->cbegin(); it != counts->cend(); ++it) { total += it.value(); emit backlogChanged(it.key(), it.value()); }
+        reload();
+        emit statusMessageRequested(QStringLiteral("Marked %1 history listens to scrobble").arg(total), 5000);
+    });
 }
 
 void ListeningHistoryPanel::retryPending()
 {
     const QStringList ids = scopedDestinationIds();
-    if (m_store == nullptr || ids.isEmpty()) {
+    if (m_reader == nullptr || ids.isEmpty()) {
         return;
     }
     int total = 0;
     for (const QString &destinationId : ids) {
-        const int pending = m_store->pendingCount(destinationId);
+        const int pending = m_pendingCounts.value(destinationId);
         total += pending;
         emit backlogChanged(destinationId, pending);
     }
@@ -552,22 +574,24 @@ void ListeningHistoryPanel::retryPending()
 void ListeningHistoryPanel::clearBacklogs()
 {
     const QStringList ids = scopedDestinationIds();
-    if (m_store == nullptr || ids.isEmpty()) {
+    if (m_reader == nullptr || ids.isEmpty()) {
         return;
     }
-    int total = 0;
-    for (const QString &destinationId : ids) {
-        total += m_store->clearPending(destinationId);
-        // Clearing leaves nothing owed, so the owner is told the backlog moved
-        // without being asked to upload it.
-        emit backlogChanged(destinationId, 0);
-    }
-    reload();
-    emit statusMessageRequested(QStringLiteral("Cleared %1 pending scrobbles for %2")
-                                    .arg(total)
-                                    .arg(ids.size() == 1 ? destinationName(ids.first())
-                                                         : QStringLiteral("%1 destinations").arg(ids.size())),
-                                5000);
+    if (!m_writer) return;
+    auto total = std::make_shared<int>(0);
+    m_writer->write(this, 0, [ids, total](LibraryWriter::Stores &stores, QString &error) {
+        for (const QString &id : ids) {
+            const int changed = stores.history.clearPending(id);
+            if (changed < 0) { error = stores.history.lastError(); return false; }
+            *total += changed;
+        }
+        return true;
+    }, [this, ids, total](Async::Result<bool> result) {
+        if (!result.ok()) { m_summary->setText(result.error.message); return; }
+        for (const QString &id : ids) emit backlogChanged(id, 0);
+        reload();
+        emit statusMessageRequested(QStringLiteral("Cleared %1 pending scrobbles").arg(*total), 5000);
+    });
 }
 
 void ListeningHistoryPanel::forgetSelectedBehavior()
@@ -609,7 +633,7 @@ void ListeningHistoryPanel::updateActions()
     // to queue into, clear, or retry.
     int pending = 0;
     for (const QString &destinationId : ids) {
-        pending += m_store == nullptr ? 0 : m_store->pendingCount(destinationId);
+        pending += m_reader == nullptr ? 0 : m_pendingCounts.value(destinationId);
     }
 
     m_queueSelected->setEnabled(!ids.isEmpty() && !selectedRows.isEmpty()

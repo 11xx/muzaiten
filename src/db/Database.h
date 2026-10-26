@@ -28,6 +28,7 @@
 #include "search/SearchRecord.h"
 
 class Database;
+class SettingsMirror;
 
 // One library track offered to the radio recommender (Stage 1). Deliberately
 // lighter than Track: only the fields TrackScorer needs, plus the raw genre and
@@ -225,6 +226,7 @@ public:
     QHash<qint64, QString> contentGroupPins() const;
     bool setContentGroupPin(qint64 groupId, const QString &path);
     bool removeContentGroupPin(qint64 groupId);
+    std::shared_ptr<SettingsMirror> settingsMirror() const { return m_settingsMirror; }
     QString setting(const QString &key, const QString &fallback = {}) const;
     QStringList settingKeys(const QString &prefix) const;
     bool setSetting(const QString &key, const QString &value);
@@ -239,6 +241,8 @@ public:
     bool removeScanRoot(int id);
     bool setScanRootLastScanned(int id, const QString &lastError = {});
     Track trackForPath(const QString &path) const;
+    // Preserves input order and duplicates; absent paths produce empty Tracks.
+    QVector<Track> tracksForPaths(const QStringList &paths) const;
     // Lightweight (path, artist_name, title, musicbrainz_recording_id) rows for
     // every non-missing library track, for building the scrobbler-backfill match
     // index without loading full Track objects.
@@ -309,6 +313,7 @@ public:
     SearchContentState searchContentState() const;
 
 private:
+    bool loadSettingsMirror(const QString &path);
     bool ensureSearchRevision();
     bool rebuildTrackGenres(bool clearFirst, QString *error);
     qint64 upsertArtist(const QString &name, const QString &sortName = {});
@@ -318,7 +323,8 @@ private:
 
     QString m_connectionName;
     QSqlDatabase m_db;
-    QString m_lastError;
+    mutable QString m_lastError;
+    std::shared_ptr<SettingsMirror> m_settingsMirror;
 
     // Per-scan-session id memoization (see beginScanSession). Only consulted
     // while m_scanSession is true; artists/albums are append-only during a scan

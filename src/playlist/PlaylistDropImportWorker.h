@@ -1,24 +1,25 @@
 #pragma once
 
-// Background matcher for drag-and-dropped playlist files. Unlike the modal's
-// PlaylistImportWorker (one batch → one preview), this fills several already-created
-// placeholder playlists at once and streams each resolved item back so the view can
-// fill live. It is interruptible: requestStop() ends matching after the current
-// entry, leaving whatever was matched so far in place.
+// Parses and matches dropped playlists over worker-owned SQL connections.
+// Persistent mode commits bounded item batches before publishing value updates.
+// Cancellation preserves every committed batch.
 
 #include "playlist/PlaylistImport.h"
+#include "core/Playlist.h"
 #include "playlist/PlaylistImportWorker.h"  // PlaylistImportMatch
 #include "search/SearchIndex.h"
 
-#include <QAtomicInt>
 #include <QMetaType>
 #include <QMutex>
 #include <QObject>
 #include <QSet>
 #include <QString>
 #include <QVector>
+#include <atomic>
+#include <memory>
 
 class Database;
+class PlaylistDatabase;
 
 // One placeholder playlist plus the entries to resolve into it.
 struct DropImportJob {
@@ -30,22 +31,27 @@ class PlaylistDropImportWorker : public QObject {
     Q_OBJECT
 public:
     explicit PlaylistDropImportWorker(QString dbPath, QObject *parent = nullptr);
+    PlaylistDropImportWorker(QString dbPath, QString playlistDbPath, QObject *parent = nullptr);
     ~PlaylistDropImportWorker() override;
 
     // Thread-safe: asks the run loop to stop after the current entry.
-    void requestStop() { m_stop.storeRelaxed(1); }
+    void requestStop() { m_stop->store(true, std::memory_order_relaxed); }
 
     // Thread-safe: asks the run loop to stop filling just this playlist (and
     // skip it if it hasn't started yet), leaving the rest of the batch running.
     void skipPlaylist(qint64 playlistId);
 
 public slots:
-    // Builds the (exclude-filtered) index once, then resolves every job's entries
-    // in order, emitting itemMatched per entry and playlistFinished per job.
+    // Builds the exclude-filtered index once and resolves entries in order.
+    // With a playlist store, itemsCommitted follows each committed batch;
+    // otherwise itemMatched carries each match without writing it.
     void run(QVector<DropImportJob> jobs);
+    void runFiles(QStringList paths);
 
 signals:
     void indexBuilding();
+    void playlistsCreated(QVector<Playlist> playlists);
+    void itemsCommitted(qint64 playlistId, QVector<PlaylistItem> items);
     void itemMatched(qint64 playlistId, PlaylistImportMatch match);
     void playlistFinished(qint64 playlistId);
     void finished(bool interrupted);
@@ -54,12 +60,16 @@ signals:
 private:
     bool ensureIndex();
     bool isSkipped(qint64 playlistId);
+    bool ensurePlaylists();
+    bool commitBatch(qint64 playlistId, QVector<PlaylistItem> &items);
 
     QString m_dbPath;
     Search::SearchIndex m_index;
     bool m_indexBuilt = false;
     Database *m_db = nullptr;  // opened on the worker thread
-    QAtomicInt m_stop{0};
+    QString m_playlistDbPath;
+    PlaylistDatabase *m_playlists = nullptr;
+    std::shared_ptr<std::atomic_bool> m_stop = std::make_shared<std::atomic_bool>(false);
     QMutex m_skipMutex;
     QSet<qint64> m_skip;  // playlists to stop filling individually
 };

@@ -1,4 +1,5 @@
 #include "ui/MusicExplorerView.h"
+#include <QPointer>
 
 #include "core/HumanQuantity.h"
 #include "core/TrackDisplay.h"
@@ -552,7 +553,7 @@ void MusicExplorerView::setAlbums(const QVector<Album> &albums)
     rebuildLayout();
 }
 
-void MusicExplorerView::setTrackProvider(std::function<QVector<Track>(const Album &)> provider)
+void MusicExplorerView::setTrackProvider(std::function<void(const Album &, QObject *, std::function<void(QVector<Track>)>)> provider)
 {
     m_trackProvider = std::move(provider);
     refreshExpandedTracks();
@@ -1248,10 +1249,14 @@ void MusicExplorerView::refreshExpandedTracks()
     const int row = m_expandedAlbumRow >= 0 && m_expandedAlbumRow < m_albums.size()
         ? m_expandedAlbumRow
         : rowForTitle(m_expandedAlbumTitle);
-    const QVector<Track> tracks = (m_trackProvider && row >= 0)
-        ? m_trackProvider(m_albums.at(row))
-        : QVector<Track>{};
-    m_inlineTrackTable->setTracks(tracks);
+    const quint64 revision = ++m_tracksRevision;
+    if (!m_trackProvider || row < 0) return;
+    const QString title = m_expandedAlbumTitle;
+    const QPointer<MusicExplorerView> guard(this);
+    m_trackProvider(m_albums.at(row), this, [guard, revision, title](QVector<Track> tracks) {
+        if (!guard || guard->m_tracksRevision != revision || guard->m_expandedAlbumTitle != title) return;
+        guard->m_inlineTrackTable->setTracks(tracks);
+    });
 }
 
 void MusicExplorerView::updateCardSelection()

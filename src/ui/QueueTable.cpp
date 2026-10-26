@@ -703,7 +703,10 @@ QueueTable::QueueTable(QueueTablePreset preset, QWidget *parent)
     connect(m_view, &QWidget::customContextMenuRequested, this, &QueueTable::showQueueMenu);
     connect(queueView, &NavigableTableView::rowsReorderRequested, this,
             [this](const QVector<int> &rows, int destinationRow) {
-                emit rowsMoveRequested(rows, destinationRow);
+                CoreCommand command; command.kind = CoreCommand::Kind::MoveRows;
+                command.destination = destinationRow; command.row.queueRevision = m_dragRevision;
+                for (const int row : rows) command.rows.append(m_dragRows.value(row, RowRef{m_dragRevision, row, {}}));
+                emit queueCommandRequested(command);
             });
     connect(m_ratingDelegate, &StarRatingDelegate::ratingEdited, this, [this](const QModelIndex &index, int rating) {
         const Track track = index.data(TrackRole).value<Track>();
@@ -1025,6 +1028,12 @@ void QueueTable::applyKeyBindings()
 
 bool QueueTable::eventFilter(QObject *watched, QEvent *event)
 {
+    if (watched == m_view->viewport() && event->type() == QEvent::MouseButtonPress && m_store) {
+        m_dragRevision = m_store->revision();
+        m_dragRows.clear();
+        for (int row = 0; row < m_store->tracks().size(); ++row) m_dragRows.append(m_store->rowRef(row));
+    }
+
     if (watched == m_view && event->type() == QEvent::Show) {
         scheduleRestoreScrollToCurrentRow();
     }
@@ -1173,11 +1182,14 @@ void QueueTable::showQueueMenu(const QPoint &pos)
 
     const Track track = m_store->tracks().at(row);
     const QVector<int> actionRows = selectedRowsForAction();
+    const RowRef actionRow = m_store->rowRef(row);
+    QVector<RowRef> actionRefs;
+    for (const int selected : actionRows) actionRefs.append(m_store->rowRef(selected));
     QVector<Track> actionTracks;
     actionTracks.reserve(actionRows.size());
-    for (int actionRow : actionRows) {
-        if (actionRow >= 0 && actionRow < m_store->tracks().size()) {
-            const Track candidate = m_store->tracks().at(actionRow);
+    for (int selectedRow : actionRows) {
+        if (selectedRow >= 0 && selectedRow < m_store->tracks().size()) {
+            const Track candidate = m_store->tracks().at(selectedRow);
             if (!candidate.path.isEmpty()) {
                 actionTracks.push_back(candidate);
             }
@@ -1199,7 +1211,10 @@ void QueueTable::showQueueMenu(const QPoint &pos)
         }
     };
     QAction *play = menu.addAction(QStringLiteral("Play"));
-    connect(play, &QAction::triggered, this, [this, row]() { emit trackActivated(row); });
+    connect(play, &QAction::triggered, this, [this, actionRow] {
+        CoreCommand command; command.kind = CoreCommand::Kind::PlayAt; command.row = actionRow; command.explicitJump = true;
+        emit queueCommandRequested(command);
+    });
 
     TrackMenuSections::Callbacks callbacks;
     callbacks.addToPlaylist = [this, actionTracks]() {
@@ -1209,8 +1224,9 @@ void QueueTable::showQueueMenu(const QPoint &pos)
     };
     callbacks.startRadio = [this, actionTracks]() { emit startRadioRequested(actionTracks); };
     if (m_radioActive) {
-        callbacks.refreshRadioPicksBelow = [this, row]() {
-            emit refreshRadioPicksBelowRequested(row);
+        callbacks.refreshRadioPicksBelow = [this, actionRow] {
+            CoreCommand command; command.kind = CoreCommand::Kind::RefreshRadioPicks; command.row = actionRow;
+            emit queueCommandRequested(command);
         };
     }
     callbacks.setNeverRadio = [setFlagForTracks](bool on) { setFlagForTracks(QStringLiteral("never_radio"), on); };
@@ -1238,8 +1254,11 @@ void QueueTable::showQueueMenu(const QPoint &pos)
         menu.addSeparator();
         QAction *removeMissing = menu.addAction(QStringLiteral("Remove missing track from queue"));
         removeMissing->setEnabled(!missingRows.isEmpty());
-        connect(removeMissing, &QAction::triggered, this, [this, missingRows]() {
-            emit rowsRemoveRequested(missingRows);
+        QVector<RowRef> missingRefs;
+        for (const int selected : missingRows) missingRefs.append(m_store->rowRef(selected));
+        connect(removeMissing, &QAction::triggered, this, [this, missingRefs, actionRow] {
+            CoreCommand command; command.kind = CoreCommand::Kind::RemoveRows; command.rows = missingRefs; command.row = actionRow;
+            emit queueCommandRequested(command);
         });
         QAction *removeAllMissing = menu.addAction(QStringLiteral("Remove all missing tracks from library"));
         connect(removeAllMissing, &QAction::triggered, this, [this]() {
@@ -1250,14 +1269,9 @@ void QueueTable::showQueueMenu(const QPoint &pos)
         menu.addSeparator();
     }
     QAction *removeSelected = menu.addAction(QStringLiteral("Remove selected"));
-    connect(removeSelected, &QAction::triggered, this, [this]() {
-        QVector<int> rows;
-        const QModelIndexList selected = m_view->selectionModel()->selectedRows();
-        rows.reserve(selected.size());
-        for (const QModelIndex &index : selected) {
-            rows.push_back(index.row());
-        }
-        emit rowsRemoveRequested(rows);
+    connect(removeSelected, &QAction::triggered, this, [this, actionRefs, actionRow] {
+        CoreCommand command; command.kind = CoreCommand::Kind::RemoveRows; command.rows = actionRefs; command.row = actionRow;
+        emit queueCommandRequested(command);
     });
 
     appendQueueWideActions(menu);

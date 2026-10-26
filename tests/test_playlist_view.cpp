@@ -1,9 +1,15 @@
 #include "db/PlaylistDatabase.h"
+#include "db/Database.h"
+#include "runtime/LibraryReader.h"
+#include "runtime/LibraryWriter.h"
+#include "scrobble/ListenHistoryStore.h"
 #include "ui/HeaderLabelStyle.h"
 #include "ui/PlaylistView.h"
 #include "ui/TableViewState.h"
 
 #include <QApplication>
+#include <QDir>
+#include <QFileInfo>
 #include <algorithm>
 #include <QBrush>
 #include <QDateTime>
@@ -31,6 +37,66 @@
 #include <QUuid>
 
 namespace {
+
+class PlaylistServices final {
+public:
+    PlaylistServices(const QString &root, const PlaylistDatabase &playlists)
+        : m_paths{QDir(root).filePath(QStringLiteral("library.sqlite")),
+                  QDir(root).filePath(QStringLiteral("playlists.sqlite")),
+                  QDir(root).filePath(QStringLiteral("history.sqlite")),
+                  QDir(root).filePath(QStringLiteral("features.sqlite"))},
+          m_library(QUuid::createUuid().toString()), m_history(m_paths.history),
+          m_reader(m_paths), m_writer(m_paths)
+    {
+        m_open = m_library.open(m_paths.library) && m_history.isOpen();
+        if (!m_open) return;
+        for (const auto &playlist : playlists.playlists()) {
+            for (const auto &item : playlists.items(playlist.id)) {
+                if (item.trackPath.isEmpty()) continue;
+                Track track;
+                track.path = item.trackPath;
+                track.parentDir = QFileInfo(item.trackPath).absolutePath();
+                track.filename = QFileInfo(item.trackPath).fileName();
+                track.title = item.titleSnapshot.isNull() ? QStringLiteral("") : item.titleSnapshot;
+                track.artistName = item.artistSnapshot.isNull() ? QStringLiteral("") : item.artistSnapshot;
+                track.albumArtistName = track.artistName;
+                track.albumTitle = item.albumSnapshot.isNull() ? QStringLiteral("") : item.albumSnapshot;
+                track.durationMs = item.durationMs;
+                m_open = m_library.upsertTrack(track) && m_open;
+            }
+        }
+    }
+    ~PlaylistServices()
+    {
+        bool readerStopped = false;
+        bool writerStopped = false;
+        QObject::connect(&m_reader, &LibraryReader::stopped, &m_context, [&readerStopped] { readerStopped = true; });
+        QObject::connect(&m_writer, &LibraryWriter::stopped, &m_context, [&writerStopped] { writerStopped = true; });
+        m_reader.stop(); m_writer.stop();
+        if (!QTest::qWaitFor([&] { return readerStopped && writerStopped; }, 10000))
+            QTest::qFail("Playlist workers did not stop", __FILE__, __LINE__);
+    }
+    bool isOpen() const { return m_open; }
+    bool attach(PlaylistView &view)
+    {
+        if (!m_open) return false;
+        view.setLibraryServices(&m_reader, &m_writer);
+        return waitForSelector(view);
+    }
+    bool waitForSelector(PlaylistView &view) const
+    {
+        auto *header = view.findChild<QLabel *>(QStringLiteral("PlaylistHeader"));
+        return header && QTest::qWaitFor([header] { return header->toolTip().isEmpty(); }, 10000);
+    }
+private:
+    LibraryReader::Paths m_paths;
+    Database m_library;
+    ListenHistoryStore m_history;
+    LibraryReader m_reader;
+    LibraryWriter m_writer;
+    QObject m_context;
+    bool m_open = false;
+};
 
 QTableView *itemTable(PlaylistView &view)
 {
@@ -131,10 +197,12 @@ private slots:
         QVERIFY(db.addItem(id, item) > 0);
         item.artistSnapshot = QStringLiteral("The Asteroids Galaxy Tour");
         QVERIFY(db.addItem(id, item) > 0);
+        PlaylistServices services(temporary.path(), db);
+        QVERIFY(services.isOpen());
         PlaylistView view;
-        view.setDatabase(&db);
+        QVERIFY(services.attach(view));
         view.selectForDemo(QStringLiteral("Forza"), QStringLiteral("the asteroids galaxy tour hurricane"));
-        QCOMPARE(itemTable(view)->currentIndex().row(), 1);
+        QTRY_COMPARE(itemTable(view)->currentIndex().row(), 1);
     }
 
     void inactivePlaylistSelectionUsesReadableText()
@@ -146,8 +214,10 @@ private slots:
         PlaylistItem item;
         item.titleSnapshot = QStringLiteral("Track");
         QVERIFY(db.addItem(id, item) > 0);
+        PlaylistServices services(temporary.path(), db);
+        QVERIFY(services.isOpen());
         PlaylistView view;
-        view.setDatabase(&db);
+        QVERIFY(services.attach(view));
         view.resize(800, 400);
         view.show();
         QVERIFY(QTest::qWaitForWindowExposed(&view));
@@ -155,7 +225,7 @@ private slots:
         QCoreApplication::processEvents();
         auto *list = view.findChild<QListWidget *>(QStringLiteral("PlaylistList"));
         QVERIFY(list != nullptr);
-        QVERIFY(itemTable(view)->hasFocus());
+        QTRY_VERIFY(itemTable(view)->hasFocus());
         QStyleOptionViewItem option;
         option.initFrom(list);
         option.widget = list;
@@ -302,10 +372,13 @@ private slots:
         const QString expectedMeta = QDateTime::fromSecsSinceEpoch(queue.savedAt)
                                          .toString(QStringLiteral("yyyy-MM-dd'T'HH:mm:ss"));
 
+        PlaylistServices services(dir.path(), db);
+        QVERIFY(services.isOpen());
         PlaylistView view;
         view.resize(320, 420);
-        view.setDatabase(&db);
+        QVERIFY(services.attach(view));
         view.setSavedQueueEntries({queue});
+        QVERIFY(services.waitForSelector(view));
         view.show();
         QVERIFY(QTest::qWaitForWindowExposed(&view));
         QCoreApplication::processEvents();
@@ -339,14 +412,17 @@ private slots:
         };
         // Deliberately scrambled input order: the view groups and orders them
         // manual → auto → radio regardless.
+        PlaylistServices services(dir.path(), db);
+        QVERIFY(services.isOpen());
         PlaylistView view;
         view.resize(320, 420);
-        view.setDatabase(&db);
+        QVERIFY(services.attach(view));
         view.setSavedQueueEntries({
             makeQueue(QStringLiteral("radio-1"), SavedQueuePlaylistEntry::Kind::Radio),
             makeQueue(QStringLiteral("manual-1"), SavedQueuePlaylistEntry::Kind::Manual),
             makeQueue(QStringLiteral("auto-1"), SavedQueuePlaylistEntry::Kind::Auto),
         });
+        QVERIFY(services.waitForSelector(view));
         view.show();
         QVERIFY(QTest::qWaitForWindowExposed(&view));
 
@@ -382,12 +458,15 @@ private slots:
         queue.name = queue.id;
         queue.kind = SavedQueuePlaylistEntry::Kind::Manual;
 
+        PlaylistServices services(dir.path(), db);
+        QVERIFY(services.isOpen());
         PlaylistView view;
         const QJsonObject root{{QStringLiteral("unfoldedQueueGroups"),
                                 QJsonArray{QStringLiteral("manual")}}};
         view.applyViewSettingsJson(QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact)));
-        view.setDatabase(&db);
+        QVERIFY(services.attach(view));
         view.setSavedQueueEntries({queue});
+        QVERIFY(services.waitForSelector(view));
 
         auto *list = view.findChild<QListWidget *>();
         QVERIFY(list != nullptr);
@@ -411,9 +490,11 @@ private slots:
         const qint64 longId = db.createPlaylist(longName);
         QVERIFY(shortId > 0 && longId > 0);
 
+        PlaylistServices services(dir.path(), db);
+        QVERIFY(services.isOpen());
         PlaylistView view;
         view.resize(900, 420);
-        view.setDatabase(&db);
+        QVERIFY(services.attach(view));
         view.show();
         QVERIFY(QTest::qWaitForWindowExposed(&view));
 
@@ -421,12 +502,12 @@ private slots:
         QVERIFY(header != nullptr);
 
         view.selectPlaylist(shortId);
-        QCoreApplication::processEvents();
-        QVERIFY(header->isHidden());
+        QTRY_COMPARE(view.currentPlaylistId(), shortId);
+        QTRY_VERIFY(header->isHidden());
 
         view.selectPlaylist(longId);
-        QCoreApplication::processEvents();
-        QVERIFY(!header->isHidden());
+        QTRY_COMPARE(view.currentPlaylistId(), longId);
+        QTRY_VERIFY(!header->isHidden());
         QVERIFY(header->text().contains(longName));
     }
 
@@ -449,9 +530,11 @@ private slots:
             }
         }
 
+        PlaylistServices services(dir.path(), db);
+        QVERIFY(services.isOpen());
         PlaylistView view;
         view.resize(900, 220);
-        view.setDatabase(&db);
+        QVERIFY(services.attach(view));
         view.show();
         QVERIFY(QTest::qWaitForWindowExposed(&view));
         view.selectItemById(selectedId);
@@ -463,6 +546,7 @@ private slots:
 
         // MainWindow refreshes the selector whenever returning to key-5.
         view.reloadPlaylists();
+        QVERIFY(services.waitForSelector(view));
         QCoreApplication::processEvents();
 
         QCOMPARE(table->verticalScrollBar()->value(), scrollBefore);
@@ -483,9 +567,11 @@ private slots:
         });
         QCOMPARE(ids.size(), 80);
 
+        PlaylistServices services(dir.path(), db);
+        QVERIFY(services.isOpen());
         PlaylistView view;
         view.resize(900, 220);
-        view.setDatabase(&db);
+        QVERIFY(services.attach(view));
         view.show();
         QVERIFY(QTest::qWaitForWindowExposed(&view));
         view.selectPlaylist(playlistId);
@@ -505,7 +591,9 @@ private slots:
         QVector<qint64> reversed = ids;
         std::reverse(reversed.begin(), reversed.end());
         QVERIFY(db.reorderItems(playlistId, reversed));
+        QSignalSpy reloaded(&view, &PlaylistView::viewSettingsChanged);
         view.reloadItems();
+        QVERIFY(QTest::qWaitFor([&reloaded] { return !reloaded.isEmpty(); }, 10000));
         QCoreApplication::processEvents();
 
         const QHash<QString, int> rowsAfter = rowsByIdentity(*table);
@@ -532,9 +620,11 @@ private slots:
         });
         QCOMPARE(ids.size(), 60);
 
+        PlaylistServices services(dir.path(), db);
+        QVERIFY(services.isOpen());
         PlaylistView view;
         view.resize(900, 220);
-        view.setDatabase(&db);
+        QVERIFY(services.attach(view));
         view.show();
         QVERIFY(QTest::qWaitForWindowExposed(&view));
         view.selectPlaylist(playlistId);
@@ -575,9 +665,11 @@ private slots:
         });
         QCOMPARE(ids.size(), 60);
 
+        PlaylistServices services(dir.path(), db);
+        QVERIFY(services.isOpen());
         PlaylistView view;
         view.resize(900, 220);
-        view.setDatabase(&db);
+        QVERIFY(services.attach(view));
         view.show();
         QVERIFY(QTest::qWaitForWindowExposed(&view));
         view.selectPlaylist(playlistId);
@@ -595,8 +687,9 @@ private slots:
 
         PlaylistItem item;
         item.titleSnapshot = QStringLiteral("Aardvark");
-        QVERIFY(db.addItem(playlistId, item) > 0);
-        view.refreshImportingPlaylist(playlistId);
+        const auto appended = db.appendItemsWithRows(playlistId, {item});
+        QCOMPARE(appended.size(), 1);
+        view.appendImportedItems(playlistId, appended);
         QCoreApplication::processEvents();
 
         const QHash<QString, int> rowsAfter = rowsByIdentity(*table);
@@ -622,13 +715,17 @@ private slots:
         QCOMPARE(addItems(db, firstId, 30, [](int i) { return QStringLiteral("First %1").arg(i); }).size(), 30);
         QCOMPARE(addItems(db, secondId, 30, [](int i) { return QStringLiteral("Second %1").arg(i); }).size(), 30);
 
+        PlaylistServices services(dir.path(), db);
+        QVERIFY(services.isOpen());
         PlaylistView view;
         view.resize(900, 220);
-        view.setDatabase(&db);
+        QVERIFY(services.attach(view));
         view.show();
         QVERIFY(QTest::qWaitForWindowExposed(&view));
         view.selectPlaylist(firstId);
-        QCoreApplication::processEvents();
+        QTRY_COMPARE(view.currentPlaylistId(), firstId);
+        QTRY_COMPARE(identityAt(*itemTable(view), 0),
+                     QStringLiteral("item:%1").arg(db.items(firstId).first().id));
         QTableView *table = itemTable(view);
         QVERIFY(table != nullptr);
         establishState(*table, {2, 9}, 6, 4);
@@ -637,20 +734,26 @@ private slots:
         const QPair<QString, int> firstAnchor = topAnchor(*table);
 
         view.selectPlaylist(secondId);
-        QCoreApplication::processEvents();
+        QTRY_COMPARE(view.currentPlaylistId(), secondId);
+        QTRY_COMPARE(identityAt(*itemTable(view), 0),
+                     QStringLiteral("item:%1").arg(db.items(secondId).first().id));
         establishState(*table, {3, 14}, 10, 8);
         const QSet<QString> secondSelected = selectedIdentities(*table);
         const QString secondCurrent = currentIdentity(*table);
         const QPair<QString, int> secondAnchor = topAnchor(*table);
 
         view.selectPlaylist(firstId);
-        QCoreApplication::processEvents();
+        QTRY_COMPARE(view.currentPlaylistId(), firstId);
+        QTRY_COMPARE(identityAt(*itemTable(view), 0),
+                     QStringLiteral("item:%1").arg(db.items(firstId).first().id));
         QCOMPARE(selectedIdentities(*table), firstSelected);
         QCOMPARE(currentIdentity(*table), firstCurrent);
         QCOMPARE(topAnchor(*table), firstAnchor);
 
         view.selectPlaylist(secondId);
-        QCoreApplication::processEvents();
+        QTRY_COMPARE(view.currentPlaylistId(), secondId);
+        QTRY_COMPARE(identityAt(*itemTable(view), 0),
+                     QStringLiteral("item:%1").arg(db.items(secondId).first().id));
         QCOMPARE(selectedIdentities(*table), secondSelected);
         QCOMPARE(currentIdentity(*table), secondCurrent);
         QCOMPARE(topAnchor(*table), secondAnchor);
@@ -666,9 +769,11 @@ private slots:
         QVERIFY(playlistId > 0);
         QCOMPARE(addItems(db, playlistId, 50, [](int i) { return QStringLiteral("Idle %1").arg(i); }).size(), 50);
 
+        PlaylistServices services(dir.path(), db);
+        QVERIFY(services.isOpen());
         PlaylistView view(nullptr, 30);
         view.resize(900, 220);
-        view.setDatabase(&db);
+        QVERIFY(services.attach(view));
         view.show();
         QVERIFY(QTest::qWaitForWindowExposed(&view));
         view.selectPlaylist(playlistId);
@@ -687,6 +792,7 @@ private slots:
         view.show();
         QVERIFY(QTest::qWaitForWindowExposed(&view));
         view.reloadPlaylists();
+        QVERIFY(services.waitForSelector(view));
         QCoreApplication::processEvents();
         QVERIFY(table->model()->rowCount() > 0);
         QCOMPARE(selectedIdentities(*table), selectedBefore);
@@ -744,13 +850,10 @@ private slots:
             QVERIFY(db.addItem(playlistId, item) > 0);
         }
 
+        PlaylistServices services(dir.path(), db);
+        QVERIFY(services.isOpen());
         PlaylistView view;
-        view.setDatabase(&db);
-        view.setTrackResolver([](const QString &path) {
-            Track track;
-            track.path = path;
-            return track;
-        });
+        QVERIFY(services.attach(view));
         view.selectPlaylist(playlistId);
         view.resize(900, 420);
         view.show();
@@ -801,9 +904,11 @@ private slots:
         const qint64 playlistId = db.createPlaylist(QStringLiteral("Empty"));
         QVERIFY(playlistId > 0);
 
+        PlaylistServices services(dir.path(), db);
+        QVERIFY(services.isOpen());
         PlaylistView view;
         view.resize(900, 260);
-        view.setDatabase(&db);
+        QVERIFY(services.attach(view));
         view.selectPlaylist(playlistId);
         view.show();
         QVERIFY(QTest::qWaitForWindowExposed(&view));
@@ -856,9 +961,11 @@ private slots:
         item.titleSnapshot = QStringLiteral("Current");
         QVERIFY(db.addItem(playlistId, item) > 0);
 
+        PlaylistServices services(dir.path(), db);
+        QVERIFY(services.isOpen());
         PlaylistView view;
         view.resize(900, 260);
-        view.setDatabase(&db);
+        QVERIFY(services.attach(view));
         view.selectPlaylist(playlistId);
         view.setNowPlaying(item.trackPath, playlistId);
         view.show();

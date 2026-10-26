@@ -1,4 +1,6 @@
 #include "features/FeatureStore.h"
+#include "core/ThreadGuard.h"
+#include "db/SqlUtil.h"
 
 #include "features/FeatureStoreIndexes.h"
 #include "indexer/DspVersion.h"
@@ -99,7 +101,7 @@ QVector<float> embeddingFromBlob(const QByteArray &blob, int dim)
 
 qint64 scalarCount(QSqlDatabase database, const QString &sql)
 {
-    QSqlQuery query(database);
+    SqlUtil::Query query(database);
     if (!query.exec(sql) || !query.next()) {
         return 0;
     }
@@ -113,7 +115,7 @@ bool hasTable(const QSqlDatabase &database, const QString &table)
 
 QString metaValue(QSqlDatabase database, const QString &key)
 {
-    QSqlQuery query(database);
+    SqlUtil::Query query(database);
     query.prepare(QStringLiteral("SELECT value FROM meta WHERE key = ?"));
     query.addBindValue(key);
     if (!query.exec() || !query.next()) {
@@ -142,10 +144,10 @@ FeatureStore::FeatureStore(const QString &path)
         return;
     }
 
-    QSqlQuery queryOnly(m_db);
+    SqlUtil::Query queryOnly(m_db);
     queryOnly.exec(QStringLiteral("PRAGMA query_only=ON"));
 
-    QSqlQuery versionQuery(m_db);
+    SqlUtil::Query versionQuery(m_db);
     if (!versionQuery.exec(QStringLiteral("SELECT value FROM meta WHERE key = 'schema_version'"))
         || !versionQuery.next()) {
         qWarning("FeatureStore: %s has no readable schema_version", qPrintable(path));
@@ -172,6 +174,7 @@ FeatureStore::~FeatureStore()
 
 void FeatureStore::close()
 {
+    MUZAITEN_ASSERT_NOT_GUI("FeatureStore::close");
     m_schemaVersion = -1;
     if (m_db.isValid()) {
         m_db.close();
@@ -185,21 +188,24 @@ void FeatureStore::close()
 
 bool FeatureStore::isOpen() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("FeatureStore::isOpen");
     return m_db.isOpen() && isSupportedSchemaVersion(m_schemaVersion);
 }
 
 int FeatureStore::schemaVersion() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("FeatureStore::schemaVersion");
     return m_schemaVersion;
 }
 
 qint64 FeatureStore::contentGroupForPath(const QString &path) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("FeatureStore::contentGroupForPath");
     if (!isOpen() || path.isEmpty()) {
         return -1;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "SELECT content_group_id FROM files "
         "WHERE path = ? AND content_group_id IS NOT NULL"));
@@ -212,6 +218,7 @@ qint64 FeatureStore::contentGroupForPath(const QString &path) const
 
 QHash<QString, qint64> FeatureStore::contentGroupsForPaths(const QStringList &paths) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("FeatureStore::contentGroupsForPaths");
     QHash<QString, qint64> groups;
     if (!isOpen() || paths.isEmpty()) {
         return groups;
@@ -219,7 +226,7 @@ QHash<QString, qint64> FeatureStore::contentGroupsForPaths(const QStringList &pa
 
     for (qsizetype start = 0; start < paths.size(); start += kMaxSqlBindings) {
         const qsizetype count = std::min(kMaxSqlBindings, paths.size() - start);
-        QSqlQuery query(m_db);
+        SqlUtil::Query query(m_db);
         query.prepare(QStringLiteral(
             "SELECT path, content_group_id FROM files "
             "WHERE content_group_id IS NOT NULL AND path IN (%1)")
@@ -239,12 +246,13 @@ QHash<QString, qint64> FeatureStore::contentGroupsForPaths(const QStringList &pa
 
 QVector<qint64> FeatureStore::contentGroupIds(int minSize) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("FeatureStore::contentGroupIds");
     QVector<qint64> groups;
     if (!isOpen()) {
         return groups;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "SELECT content_group_id FROM files "
         "WHERE content_group_id IS NOT NULL "
@@ -262,12 +270,13 @@ QVector<qint64> FeatureStore::contentGroupIds(int minSize) const
 
 QStringList FeatureStore::pathsInGroup(qint64 groupId) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("FeatureStore::pathsInGroup");
     QStringList paths;
     if (!isOpen() || groupId < 0) {
         return paths;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "SELECT path FROM files WHERE content_group_id = ? ORDER BY path"));
     query.addBindValue(groupId);
@@ -282,6 +291,7 @@ QStringList FeatureStore::pathsInGroup(qint64 groupId) const
 
 FeatureStore::Scalars FeatureStore::scalarsForGroup(qint64 groupId) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("FeatureStore::scalarsForGroup");
     if (!isOpen() || groupId < 0) {
         return {};
     }
@@ -291,7 +301,7 @@ FeatureStore::Scalars FeatureStore::scalarsForGroup(qint64 groupId) const
     // store last written by an older binary) read as absent until the
     // indexer recomputes them — radio silently consuming old-scale scalars
     // would be worse than briefly having none.
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("SELECT %1 FROM features WHERE content_group_id = ? AND version = ?")
                       .arg(scalarColumnList(m_schemaVersion, false)));
     query.addBindValue(groupId);
@@ -304,6 +314,7 @@ FeatureStore::Scalars FeatureStore::scalarsForGroup(qint64 groupId) const
 
 QHash<qint64, FeatureStore::Scalars> FeatureStore::scalarsForGroups(const QList<qint64> &groupIds) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("FeatureStore::scalarsForGroups");
     QHash<qint64, Scalars> rows;
     if (!isOpen() || groupIds.isEmpty()) {
         return rows;
@@ -311,7 +322,7 @@ QHash<qint64, FeatureStore::Scalars> FeatureStore::scalarsForGroups(const QList<
 
     for (qsizetype start = 0; start < groupIds.size(); start += kMaxSqlBindings) {
         const qsizetype count = std::min(kMaxSqlBindings, groupIds.size() - start);
-        QSqlQuery query(m_db);
+        SqlUtil::Query query(m_db);
         query.prepare(QStringLiteral("SELECT %1 FROM features WHERE content_group_id IN (%2)"
                                      " AND version = ?")
                           .arg(scalarColumnList(m_schemaVersion, true), placeholders(count)));
@@ -331,11 +342,12 @@ QHash<qint64, FeatureStore::Scalars> FeatureStore::scalarsForGroups(const QList<
 
 QVector<float> FeatureStore::embeddingForGroup(qint64 groupId) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("FeatureStore::embeddingForGroup");
     if (!isOpen() || groupId < 0) {
         return {};
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(m_schemaVersion >= 5
         ? QStringLiteral(
               "SELECT e.dim, e.vector FROM embeddings e JOIN semantic_generations g"
@@ -350,6 +362,7 @@ QVector<float> FeatureStore::embeddingForGroup(qint64 groupId) const
 
 QHash<qint64, QVector<float>> FeatureStore::embeddingsForGroups(const QList<qint64> &groupIds) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("FeatureStore::embeddingsForGroups");
     QHash<qint64, QVector<float>> rows;
     if (!isOpen() || groupIds.isEmpty()) {
         return rows;
@@ -357,7 +370,7 @@ QHash<qint64, QVector<float>> FeatureStore::embeddingsForGroups(const QList<qint
 
     for (qsizetype start = 0; start < groupIds.size(); start += kMaxSqlBindings) {
         const qsizetype count = std::min(kMaxSqlBindings, groupIds.size() - start);
-        QSqlQuery query(m_db);
+        SqlUtil::Query query(m_db);
         query.prepare(m_schemaVersion >= 5
             ? QStringLiteral(
                   "SELECT e.content_group_id, e.dim, e.vector FROM embeddings e"
@@ -386,12 +399,13 @@ QHash<qint64, QVector<float>> FeatureStore::embeddingsForGroups(const QList<qint
 
 QList<QPair<qint64, double>> FeatureStore::neighborsOfGroup(qint64 groupId, int limit) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("FeatureStore::neighborsOfGroup");
     QList<QPair<qint64, double>> rows;
     if (!isOpen() || groupId < 0 || limit <= 0) {
         return rows;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(m_schemaVersion >= 5
         ? QStringLiteral(
               "SELECT n.neighbor_group_id, n.cosine FROM track_neighbors n"
@@ -417,11 +431,12 @@ QList<QPair<qint64, double>> FeatureStore::neighborsOfGroup(qint64 groupId, int 
 
 FeatureStore::SemanticGeneration FeatureStore::activeSemanticGeneration() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("FeatureStore::activeSemanticGeneration");
     SemanticGeneration generation;
     if (!isOpen() || m_schemaVersion < 5 || !hasTable(m_db, QStringLiteral("semantic_generations"))) {
         return generation;
     }
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     if (!query.exec(QStringLiteral(
             "SELECT id, capability, model, checkpoint_sha256, feature_revision, vector_dim"
             " FROM semantic_generations WHERE active <> 0 ORDER BY id DESC LIMIT 1"))
@@ -439,12 +454,13 @@ FeatureStore::SemanticGeneration FeatureStore::activeSemanticGeneration() const
 
 FeatureStore::Status FeatureStore::status() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("FeatureStore::status");
     Status result;
     if (!isOpen()) {
         return result;
     }
 
-    QSqlQuery filesQuery(m_db);
+    SqlUtil::Query filesQuery(m_db);
     if (filesQuery.exec(QStringLiteral(
             "SELECT COUNT(*),"
             " SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END),"
@@ -457,7 +473,7 @@ FeatureStore::Status FeatureStore::status() const
     }
     result.groups = scalarCount(m_db, QStringLiteral("SELECT COUNT(*) FROM content_groups"));
     result.featured = scalarCount(m_db, QStringLiteral("SELECT COUNT(*) FROM features"));
-    QSqlQuery freshQuery(m_db);
+    SqlUtil::Query freshQuery(m_db);
     freshQuery.prepare(QStringLiteral("SELECT COUNT(*) FROM features WHERE version = ?"));
     freshQuery.addBindValue(QLatin1String(Dsp::kDspVersion));
     if (freshQuery.exec() && freshQuery.next()) {
@@ -474,7 +490,7 @@ FeatureStore::Status FeatureStore::status() const
                       "SELECT COUNT(DISTINCT e.content_group_id) FROM embeddings e"
                       " JOIN semantic_generations g ON g.id = e.generation_id AND g.active <> 0")
                 : QStringLiteral("SELECT COUNT(DISTINCT content_group_id) FROM embeddings"));
-        QSqlQuery embeddingQuery(m_db);
+        SqlUtil::Query embeddingQuery(m_db);
         const QString embeddingSql = m_schemaVersion >= 5
             ? QStringLiteral(
                   "SELECT g.model, g.feature_revision, COUNT(*) AS n FROM embeddings e"
@@ -504,10 +520,11 @@ FeatureStore::Status FeatureStore::status() const
 
 QStringList FeatureStore::missingIndexes() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("FeatureStore::missingIndexes");
     if (!isOpen()) {
         return {};
     }
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     if (!query.exec(QStringLiteral("SELECT name FROM sqlite_master WHERE type = 'index'"))) {
         return {};
     }

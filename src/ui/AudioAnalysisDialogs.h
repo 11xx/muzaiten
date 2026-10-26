@@ -6,7 +6,8 @@
 
 #include <functional>
 
-class Database;
+class LibraryReader;
+class LibraryWriter;
 class QFormLayout;
 class QLabel;
 class QPushButton;
@@ -46,7 +47,7 @@ class DuplicateCopiesDialog final : public QDialog {
     Q_OBJECT
 
 public:
-    DuplicateCopiesDialog(Database *db, const QString &featuresPath, QWidget *parent = nullptr);
+    DuplicateCopiesDialog(LibraryReader *reader, LibraryWriter *writer, const QString &featuresPath, QWidget *parent = nullptr);
 
 private:
     void refresh();
@@ -57,7 +58,9 @@ private:
     qint64 selectedGroupId() const;
     QString selectedCopyPath() const;
 
-    Database *m_db = nullptr;
+    LibraryReader *m_reader = nullptr;
+    LibraryWriter *m_writer = nullptr;
+    quint64 m_revision = 0;
     QString m_featuresPath;
     QLabel *m_status = nullptr;
     QTableWidget *m_groupsTable = nullptr;

@@ -1,9 +1,37 @@
 #pragma once
 
 #include <QSqlDatabase>
+#include <QSqlQuery>
 #include <QString>
 
 namespace SqlUtil {
+
+// Collects query failures within one worker operation, including failures from
+// store methods whose value return alone cannot distinguish an empty result.
+class ErrorCapture final {
+public:
+    ErrorCapture();
+    ~ErrorCapture();
+    ErrorCapture(const ErrorCapture &) = delete;
+    ErrorCapture &operator=(const ErrorCapture &) = delete;
+    const QString &error() const { return m_error; }
+    static void record(const QString &message);
+private:
+    ErrorCapture *m_previous = nullptr;
+    QString m_error;
+};
+
+class Query : public QSqlQuery {
+public:
+    using QSqlQuery::QSqlQuery;
+    bool prepare(const QString &sql);
+    bool exec();
+    bool exec(const QString &sql);
+    bool next();
+    bool execBatch(BatchExecutionMode mode = ValuesAsRows);
+private:
+    bool checked(bool ok);
+};
 
 QString likeEscaped(QString value);
 bool tableHasColumn(QSqlDatabase database, const QString &table, const QString &column);

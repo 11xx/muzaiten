@@ -8,6 +8,19 @@
 #include <QtTest/QtTest>
 
 #include <memory>
+#include <utility>
+
+namespace {
+template <typename Work>
+auto queuedTrackProvider(Work work)
+{
+    return [work = std::move(work)](const Album &album, QObject *context,
+                                   std::function<void(QVector<Track>)> done) {
+        QTimer::singleShot(0, context,
+            [tracks = work(album), done = std::move(done)]() mutable { done(std::move(tracks)); });
+    };
+}
+}
 
 class MusicExplorerViewTest final : public QObject {
     Q_OBJECT
@@ -74,7 +87,7 @@ void MusicExplorerViewTest::expandsExactlyOneAlbumAndShowsAllTracks()
 {
     MusicExplorerView view;
     view.resize(720, 640);
-    view.setTrackProvider([](const Album &album) { return makeTracks(album.title); });
+    view.setTrackProvider(queuedTrackProvider([](const Album &album) { return makeTracks(album.title); }));
     view.setAlbums(makeAlbums());
     view.show();
     QVERIFY(QTest::qWaitForWindowExposed(&view));
@@ -83,7 +96,7 @@ void MusicExplorerViewTest::expandsExactlyOneAlbumAndShowsAllTracks()
     QCOMPARE(view.expandedAlbumTitle(), QStringLiteral("Two"));
     QCOMPARE(view.expandedPanelCountForTests(), 1);
     QVERIFY(view.inlineTrackTableForTests() != nullptr);
-    QCOMPARE(view.inlineTrackTableForTests()->rowCount(), 3);
+    QTRY_COMPARE(view.inlineTrackTableForTests()->rowCount(), 3);
     QVERIFY(view.pointerXForTests() > 0);
 }
 
@@ -106,7 +119,7 @@ void MusicExplorerViewTest::albumKeysMoveByAlbumAndNFocusesTracks()
 {
     MusicExplorerView view;
     view.resize(720, 640);
-    view.setTrackProvider([](const Album &album) { return makeTracks(album.title); });
+    view.setTrackProvider(queuedTrackProvider([](const Album &album) { return makeTracks(album.title); }));
     view.setAlbums(makeAlbums());
     view.show();
     QVERIFY(QTest::qWaitForWindowExposed(&view));
@@ -119,23 +132,23 @@ void MusicExplorerViewTest::albumKeysMoveByAlbumAndNFocusesTracks()
 
     QTest::keyClick(&view, Qt::Key_N);
     QTRY_COMPARE(view.expandedPanelCountForTests(), 1);
-    QVERIFY(view.inlineTrackTableForTests()->hasFocus());
+    QTRY_VERIFY(view.inlineTrackTableForTests()->hasFocus());
     QVERIFY(view.inlineTrackTableForTests()->isVisible());
-    QVERIFY(view.inlineTrackTableForTests()->rowCount() > 0);
+    QTRY_VERIFY(view.inlineTrackTableForTests()->rowCount() > 0);
 }
 
 void MusicExplorerViewTest::lNarrowsAndHUnnarrows()
 {
     MusicExplorerView view;
     view.resize(720, 640);
-    view.setTrackProvider([](const Album &album) { return makeTracks(album.title); });
+    view.setTrackProvider(queuedTrackProvider([](const Album &album) { return makeTracks(album.title); }));
     view.setAlbums(makeAlbums());
     view.show();
     QVERIFY(QTest::qWaitForWindowExposed(&view));
 
     QTest::keyClick(&view, Qt::Key_L);
     QTRY_COMPARE(view.expandedPanelCountForTests(), 1);
-    QVERIFY(view.inlineTrackTableForTests()->hasFocus());
+    QTRY_VERIFY(view.inlineTrackTableForTests()->hasFocus());
 
     QTest::keyClick(view.inlineTrackTableForTests(), Qt::Key_H);
     QTRY_COMPARE(view.expandedPanelCountForTests(), 0);
@@ -147,7 +160,7 @@ void MusicExplorerViewTest::inlineTrackKeysScrollParentArea()
     MusicExplorerView view;
     view.resize(520, 320);
     view.setNavigationScrollPadding(2);
-    view.setTrackProvider([](const Album &album) { return makeTracks(album.title, 36); });
+    view.setTrackProvider(queuedTrackProvider([](const Album &album) { return makeTracks(album.title, 36); }));
     view.setAlbums(makeAlbums());
     view.show();
     QVERIFY(QTest::qWaitForWindowExposed(&view));
@@ -156,7 +169,7 @@ void MusicExplorerViewTest::inlineTrackKeysScrollParentArea()
     QTRY_COMPARE(view.expandedPanelCountForTests(), 1);
     auto *table = view.inlineTrackTableForTests();
     QVERIFY(table != nullptr);
-    QVERIFY(table->hasFocus());
+    QTRY_VERIFY(table->hasFocus());
     const int startScroll = view.scrollValueForTests();
 
     for (int i = 0; i < 30; ++i) {
@@ -189,7 +202,7 @@ void MusicExplorerViewTest::expandedTrackTableUsesNeutralPaletteWithoutArtwork()
 {
     MusicExplorerView view;
     view.resize(720, 640);
-    view.setTrackProvider([](const Album &album) { return makeTracks(album.title); });
+    view.setTrackProvider(queuedTrackProvider([](const Album &album) { return makeTracks(album.title); }));
     view.setAlbums(makeAlbums());
     view.show();
     QVERIFY(QTest::qWaitForWindowExposed(&view));
@@ -212,7 +225,7 @@ void MusicExplorerViewTest::expandedPanelSurvivesResizeAndRefocus()
 {
     MusicExplorerView view;
     view.resize(720, 640);
-    view.setTrackProvider([](const Album &album) { return makeTracks(album.title); });
+    view.setTrackProvider(queuedTrackProvider([](const Album &album) { return makeTracks(album.title); }));
     view.setAlbums(makeAlbums());
     view.show();
     QVERIFY(QTest::qWaitForWindowExposed(&view));
@@ -233,13 +246,13 @@ void MusicExplorerViewTest::inlineTrackKeysNavigateAndReturnFocus()
 {
     MusicExplorerView view;
     view.resize(720, 640);
-    view.setTrackProvider([](const Album &album) { return makeTracks(album.title); });
+    view.setTrackProvider(queuedTrackProvider([](const Album &album) { return makeTracks(album.title); }));
     view.setAlbums(makeAlbums());
     view.show();
     QVERIFY(QTest::qWaitForWindowExposed(&view));
 
     view.selectAlbumTitle(QStringLiteral("Two"), true);
-    QVERIFY(view.inlineTrackTableForTests()->hasFocus());
+    QTRY_VERIFY(view.inlineTrackTableForTests()->hasFocus());
     QCOMPARE(view.inlineTrackTableForTests()->currentRow(), 0);
 
     QTest::keyClick(view.inlineTrackTableForTests(), Qt::Key_J);
@@ -253,7 +266,7 @@ void MusicExplorerViewTest::mouseClickExpandsAndShowsVisibleTracks()
 {
     MusicExplorerView view;
     view.resize(720, 640);
-    view.setTrackProvider([](const Album &album) { return makeTracks(album.title); });
+    view.setTrackProvider(queuedTrackProvider([](const Album &album) { return makeTracks(album.title); }));
     view.setAlbums(makeAlbums());
     view.show();
     QVERIFY(QTest::qWaitForWindowExposed(&view));
@@ -268,33 +281,33 @@ void MusicExplorerViewTest::mouseClickExpandsAndShowsVisibleTracks()
     QTRY_COMPARE(view.expandedPanelCountForTests(), 1);
     QVERIFY(view.inlineTrackTableForTests() != nullptr);
     QVERIFY(view.inlineTrackTableForTests()->isVisible());
-    QVERIFY(view.inlineTrackTableForTests()->rowCount() > 0);
+    QTRY_VERIFY(view.inlineTrackTableForTests()->rowCount() > 0);
 }
 
 void MusicExplorerViewTest::selectionMovesExpandedPanel()
 {
     MusicExplorerView view;
     view.resize(720, 640);
-    view.setTrackProvider([](const Album &album) { return makeTracks(album.title); });
+    view.setTrackProvider(queuedTrackProvider([](const Album &album) { return makeTracks(album.title); }));
     view.setAlbums(makeAlbums());
     view.show();
     QVERIFY(QTest::qWaitForWindowExposed(&view));
 
     view.selectAlbumTitle(QStringLiteral("One"), false);
     QCOMPARE(view.expandedPanelCountForTests(), 1);
-    QCOMPARE(view.inlineTrackTableForTests()->rowCount(), 2);
+    QTRY_COMPARE(view.inlineTrackTableForTests()->rowCount(), 2);
 
     view.selectAlbumTitle(QStringLiteral("Three"), false);
     QCOMPARE(view.expandedAlbumTitle(), QStringLiteral("Three"));
     QCOMPARE(view.expandedPanelCountForTests(), 1);
-    QCOMPARE(view.inlineTrackTableForTests()->rowCount(), 1);
+    QTRY_COMPARE(view.inlineTrackTableForTests()->rowCount(), 1);
 }
 
 void MusicExplorerViewTest::switchingExpandedAlbumReusesCardsAndKeepsFocus()
 {
     MusicExplorerView view;
     view.resize(720, 640);
-    view.setTrackProvider([](const Album &album) { return makeTracks(album.title); });
+    view.setTrackProvider(queuedTrackProvider([](const Album &album) { return makeTracks(album.title); }));
     view.setAlbums(makeAlbums());
     view.show();
     QVERIFY(QTest::qWaitForWindowExposed(&view));
@@ -302,7 +315,7 @@ void MusicExplorerViewTest::switchingExpandedAlbumReusesCardsAndKeepsFocus()
 
     view.selectAlbumTitle(QStringLiteral("One"), true);
     QCOMPARE(view.expandedAlbumTitle(), QStringLiteral("One"));
-    QVERIFY(view.inlineTrackTableForTests()->hasFocus());
+    QTRY_VERIFY(view.inlineTrackTableForTests()->hasFocus());
 
     QVector<QWidget *> before;
     for (int row = 0; row < 3; ++row) {
@@ -318,14 +331,14 @@ void MusicExplorerViewTest::switchingExpandedAlbumReusesCardsAndKeepsFocus()
     for (int row = 0; row < 3; ++row) {
         QCOMPARE(view.cardWidgetForTests(row), before.at(row));
     }
-    QVERIFY(view.inlineTrackTableForTests()->hasFocus());
+    QTRY_VERIFY(view.inlineTrackTableForTests()->hasFocus());
 }
 
 void MusicExplorerViewTest::expandAndCollapseReuseCards()
 {
     MusicExplorerView view;
     view.resize(720, 640);
-    view.setTrackProvider([](const Album &album) { return makeTracks(album.title); });
+    view.setTrackProvider(queuedTrackProvider([](const Album &album) { return makeTracks(album.title); }));
     view.setAlbums(makeAlbums());
     view.show();
     QVERIFY(QTest::qWaitForWindowExposed(&view));
@@ -356,7 +369,7 @@ void MusicExplorerViewTest::redundantSetAlbumsKeepsCards()
 {
     MusicExplorerView view;
     view.resize(720, 640);
-    view.setTrackProvider([](const Album &album) { return makeTracks(album.title); });
+    view.setTrackProvider(queuedTrackProvider([](const Album &album) { return makeTracks(album.title); }));
     view.setAlbums(makeAlbums());
     view.show();
     QVERIFY(QTest::qWaitForWindowExposed(&view));
@@ -379,7 +392,7 @@ void MusicExplorerViewTest::albumDoubleClickDoesNotPlay()
 {
     MusicExplorerView view;
     view.resize(720, 640);
-    view.setTrackProvider([](const Album &album) { return makeTracks(album.title); });
+    view.setTrackProvider(queuedTrackProvider([](const Album &album) { return makeTracks(album.title); }));
     view.setAlbums(makeAlbums());
     view.show();
     QVERIFY(QTest::qWaitForWindowExposed(&view));
@@ -397,7 +410,7 @@ void MusicExplorerViewTest::currentCardUsesFullActiveHighlight()
 {
     MusicExplorerView view;
     view.resize(720, 640);
-    view.setTrackProvider([](const Album &album) { return makeTracks(album.title); });
+    view.setTrackProvider(queuedTrackProvider([](const Album &album) { return makeTracks(album.title); }));
     view.setAlbums(makeAlbums());
     view.show();
     QVERIFY(QTest::qWaitForWindowExposed(&view));
@@ -422,7 +435,7 @@ void MusicExplorerViewTest::albumActionsForwardSignals()
 {
     MusicExplorerView view;
     view.resize(720, 640);
-    view.setTrackProvider([](const Album &album) { return makeTracks(album.title); });
+    view.setTrackProvider(queuedTrackProvider([](const Album &album) { return makeTracks(album.title); }));
     view.setAlbums(makeAlbums());
     view.setCurrentRow(1);
     QSignalSpy addSpy(&view, &MusicExplorerView::albumAddToQueueRequested);
@@ -475,7 +488,7 @@ void MusicExplorerViewTest::inlineTrackEmptyMenuOffersFullTableActions()
 {
     MusicExplorerView view;
     view.resize(720, 640);
-    view.setTrackProvider([](const Album &album) { return makeTracks(album.title); });
+    view.setTrackProvider(queuedTrackProvider([](const Album &album) { return makeTracks(album.title); }));
     view.setAlbums(makeAlbums());
     view.show();
     QVERIFY(QTest::qWaitForWindowExposed(&view));
@@ -484,7 +497,7 @@ void MusicExplorerViewTest::inlineTrackEmptyMenuOffersFullTableActions()
     auto *table = view.inlineTrackTableForTests();
     QVERIFY(table != nullptr);
     QTRY_VERIFY(table->isVisible());
-    QCOMPARE(table->rowCount(), 3);
+    QTRY_COMPARE(table->rowCount(), 3);
 
     QStringList actions;
     bool sawMenu = false;

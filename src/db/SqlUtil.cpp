@@ -5,15 +5,41 @@
 #include <QStringList>
 #include <QVariant>
 #include <QUuid>
+#include <utility>
 
 namespace SqlUtil {
+
+namespace {
+thread_local ErrorCapture *activeErrors = nullptr;
+}
+
+ErrorCapture::ErrorCapture() : m_previous(std::exchange(activeErrors, this)) {}
+ErrorCapture::~ErrorCapture() { activeErrors = m_previous; }
+void ErrorCapture::record(const QString &message)
+{
+    if (activeErrors != nullptr && activeErrors->m_error.isEmpty())
+        activeErrors->m_error = message;
+}
+
+bool Query::checked(bool ok)
+{
+    if (!ok && lastError().isValid())
+        ErrorCapture::record(lastError().text());
+    return ok;
+}
+bool Query::prepare(const QString &sql) { return checked(QSqlQuery::prepare(sql)); }
+bool Query::exec() { return checked(QSqlQuery::exec()); }
+bool Query::exec(const QString &sql) { return checked(QSqlQuery::exec(sql)); }
+bool Query::next() { return checked(QSqlQuery::next()); }
+bool Query::execBatch(BatchExecutionMode mode) { return checked(QSqlQuery::execBatch(mode)); }
+
 
 Savepoint::Savepoint(QSqlDatabase database, QString *error)
     : m_database(std::move(database))
     , m_name(QStringLiteral("sp_") + QUuid::createUuid().toString(QUuid::Id128))
     , m_error(error)
 {
-    QSqlQuery query(m_database);
+    SqlUtil::Query query(m_database);
     m_active = query.exec(QStringLiteral("SAVEPOINT ") + m_name);
     if (!m_active && m_error != nullptr) *m_error = query.lastError().text();
 }
@@ -21,7 +47,7 @@ Savepoint::Savepoint(QSqlDatabase database, QString *error)
 Savepoint::~Savepoint()
 {
     if (m_active) {
-        QSqlQuery query(m_database);
+        SqlUtil::Query query(m_database);
         query.exec(QStringLiteral("ROLLBACK TO ") + m_name);
         query.exec(QStringLiteral("RELEASE ") + m_name);
     }
@@ -30,7 +56,7 @@ Savepoint::~Savepoint()
 bool Savepoint::commit()
 {
     if (!m_active) return false;
-    QSqlQuery query(m_database);
+    SqlUtil::Query query(m_database);
     if (!query.exec(QStringLiteral("RELEASE ") + m_name)) {
         if (m_error != nullptr) *m_error = query.lastError().text();
         return false;
@@ -42,7 +68,7 @@ bool Savepoint::commit()
 bool validateSchemaVersion(QSqlDatabase database, const QString &table,
                            const QString &key, int supported, QString *error)
 {
-    QSqlQuery query(database);
+    SqlUtil::Query query(database);
     query.prepare(QStringLiteral("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?"));
     query.addBindValue(table);
     if (!query.exec()) {
@@ -71,7 +97,7 @@ bool validateSchemaVersion(QSqlDatabase database, const QString &table,
 
 bool writeWalFrame(QSqlDatabase database, QString *error)
 {
-    QSqlQuery header(database);
+    SqlUtil::Query header(database);
     if (!header.exec(QStringLiteral("PRAGMA user_version")) || !header.next()) {
         if (error != nullptr) *error = header.lastError().text();
         return false;
@@ -87,7 +113,7 @@ bool writeWalFrame(QSqlDatabase database, QString *error)
 
 bool disableAutoCheckpoint(QSqlDatabase database)
 {
-    QSqlQuery query(database);
+    SqlUtil::Query query(database);
     return query.exec(QStringLiteral("PRAGMA wal_autocheckpoint=0"));
 }
 
@@ -101,7 +127,7 @@ QString likeEscaped(QString value)
 
 bool tableHasColumn(QSqlDatabase database, const QString &table, const QString &column)
 {
-    QSqlQuery query(database);
+    SqlUtil::Query query(database);
     if (!query.exec(QStringLiteral("PRAGMA table_info(%1)").arg(table))) {
         return false;
     }
@@ -119,7 +145,7 @@ bool ensureColumn(QSqlDatabase database, const QString &table, const QString &co
     if (tableHasColumn(database, table, column)) {
         return true;
     }
-    QSqlQuery query(database);
+    SqlUtil::Query query(database);
     if (!query.exec(QStringLiteral("ALTER TABLE %1 ADD COLUMN %2").arg(table, definition))) {
         if (error != nullptr) {
             *error = query.lastError().text();

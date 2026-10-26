@@ -2,6 +2,7 @@
 
 #include "Version.h"
 #include "db/Database.h"
+#include "core/MediaRef.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -330,19 +331,36 @@ MprisService::MprisService(QObject *parent, bool registerImmediately)
     if (registerImmediately) registerService();
 }
 
+MprisService::~MprisService()
+{
+    unregisterService();
+}
+
+void MprisService::unregisterService()
+{
+    if (!m_objectRegistered && !m_serviceRegistered) return;
+    auto bus = QDBusConnection::sessionBus();
+    if (m_objectRegistered) bus.unregisterObject(QString::fromLatin1(objectPath));
+    if (m_serviceRegistered) bus.unregisterService(m_serviceName);
+    m_objectRegistered = false;
+    m_serviceRegistered = false;
+    m_registered = false;
+}
+
 void MprisService::registerService()
 {
     if (m_registered) return;
     auto bus = QDBusConnection::sessionBus();
     const QString baseName = QStringLiteral("org.mpris.MediaPlayer2.muzaiten");
     m_serviceName = baseName;
-    bool serviceRegistered = bus.registerService(m_serviceName);
-    if (!serviceRegistered) {
+    m_serviceRegistered = bus.registerService(m_serviceName);
+    if (!m_serviceRegistered) {
         m_serviceName = QStringLiteral("%1.instance%2").arg(baseName).arg(QCoreApplication::applicationPid());
-        serviceRegistered = bus.registerService(m_serviceName);
+        m_serviceRegistered = bus.registerService(m_serviceName);
     }
-    const bool objectRegistered = bus.registerObject(QString::fromLatin1(objectPath), this, QDBusConnection::ExportAdaptors);
-    m_registered = bus.isConnected() && serviceRegistered && objectRegistered;
+    m_objectRegistered = bus.registerObject(QString::fromLatin1(objectPath), this, QDBusConnection::ExportAdaptors);
+    m_registered = bus.isConnected() && m_serviceRegistered && m_objectRegistered;
+    if (!m_registered) unregisterService();
 }
 
 void MprisService::setDatabase(const Database *database)
@@ -429,7 +447,7 @@ void MprisService::setTrack(const Track &track)
 {
     m_track = track;
     m_currentMeta = {};
-    if (m_database != nullptr && !m_track.path.isEmpty()) {
+    if (m_database != nullptr && !m_track.path.isEmpty() && !isExtensionMedia(m_track.path)) {
         // The queue/album loaders build a light Track; pull the full scanned
         // record so the rich sections (audio, MusicBrainz, sort names, blob
         // tags) are actually populated for the now-playing track.
@@ -589,7 +607,7 @@ QVariantMap MprisService::buildMetadata(const Track &track) const
         map.insert(QStringLiteral("mpris:length"), msToUsec(track.durationMs > 0 ? track.durationMs : m_durationMs));
     }
     if (!track.path.isEmpty()) {
-        map.insert(QStringLiteral("xesam:url"), QUrl::fromLocalFile(track.path).toString());
+        map.insert(QStringLiteral("xesam:url"), (isExtensionMedia(track.path) ? track.path : QUrl::fromLocalFile(track.path).toString()));
     }
     const QString title = titleForTrack(track);
     if (!title.isEmpty()) {
@@ -724,7 +742,7 @@ QString MprisService::buildCurrentTrackJson(const Track &track) const
 
     QJsonObject file;
     insertString(file, QStringLiteral("path"), track.path);
-    insertString(file, QStringLiteral("url"), track.path.isEmpty() ? QString() : QUrl::fromLocalFile(track.path).toString());
+    insertString(file, QStringLiteral("url"), track.path.isEmpty() ? QString() : (isExtensionMedia(track.path) ? track.path : QUrl::fromLocalFile(track.path).toString()));
     insertString(file, QStringLiteral("parent_dir"), track.parentDir);
     insertString(file, QStringLiteral("name"), track.filename);
     insertPositive(file, QStringLiteral("size"), track.fileSize);

@@ -144,6 +144,7 @@ private:
     int       m_spinnerFrame = 0;
     bool      m_fuzzyMode    = false;
     quint64   m_queryId      = 0;
+    quint64 m_resultRevision = 0;
     int       m_totalIndexed = 0;
     int       m_matchCount   = 0;  // total matches for the current query (uncapped)
     int       m_hiddenMatchCount = 0;

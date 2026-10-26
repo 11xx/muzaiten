@@ -9,6 +9,7 @@
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QSet>
+#include <QStringDecoder>
 
 namespace ExtensionManifestReader {
 ExtensionManifest read(const QString &path)
@@ -27,6 +28,9 @@ ExtensionManifest read(const QString &path)
     if (!file.open(QIODevice::ReadOnly) || file.size() > 1024 * 1024)
         return fail(QStringLiteral("Cannot read extension manifest within size limit"));
     const QByteArray bytes = file.readAll();
+    QStringDecoder decoder(QStringDecoder::Utf8, QStringConverter::Flag::Stateless);
+    [[maybe_unused]] const QString decoded = decoder.decode(bytes);
+    if (decoder.hasError()) return fail(QStringLiteral("Invalid extension manifest UTF-8"));
     QJsonParseError parse;
     const auto document = QJsonDocument::fromJson(bytes, &parse);
     if (parse.error != QJsonParseError::NoError || !document.isObject())

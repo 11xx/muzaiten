@@ -1,6 +1,8 @@
 #include "ui/GenreCurationDialog.h"
 
 #include "db/Database.h"
+#include "runtime/LibraryReader.h"
+#include "runtime/LibraryWriter.h"
 
 #include <QAbstractItemView>
 #include <QDialogButtonBox>
@@ -39,9 +41,10 @@ QString selectedTableText(const QTableWidget *table, int column)
 
 } // namespace
 
-GenreCurationDialog::GenreCurationDialog(Database *db, QWidget *parent)
+GenreCurationDialog::GenreCurationDialog(LibraryReader *reader, LibraryWriter *writer, QWidget *parent)
     : QDialog(parent)
-    , m_db(db)
+    , m_reader(reader)
+    , m_writer(writer)
 {
     setWindowTitle(QStringLiteral("Genre curation"));
     resize(820, 560);
@@ -120,21 +123,15 @@ GenreCurationDialog::GenreCurationDialog(Database *db, QWidget *parent)
     connect(removeIgnoredButton, &QPushButton::clicked, this, &GenreCurationDialog::removeIgnoredGenre);
     connect(m_vocabularyFilter, &QLineEdit::textChanged, this, &GenreCurationDialog::refreshVocabulary);
 
-    refreshAliases();
-    refreshIgnored();
-    int taggedTrackTotal = 0;
-    m_vocabularyRows = m_db == nullptr ? QVector<GenreCuration::ReportRow>()
-                                       : GenreCuration::buildReportRows(*m_db, &taggedTrackTotal);
-    Q_UNUSED(taggedTrackTotal);
-    refreshVocabulary();
+    reload();
 }
 
 void GenreCurationDialog::refreshAliases()
 {
-    if (m_db == nullptr || m_aliases == nullptr) {
+    if (m_reader == nullptr || m_aliases == nullptr) {
         return;
     }
-    const QHash<QString, QString> aliases = m_db->genreAliases();
+    const QHash<QString, QString> aliases = m_aliasValues;
     QStringList keys = aliases.keys();
     keys.sort(Qt::CaseInsensitive);
     m_aliases->setRowCount(0);
@@ -148,11 +145,11 @@ void GenreCurationDialog::refreshAliases()
 
 void GenreCurationDialog::refreshIgnored()
 {
-    if (m_db == nullptr || m_ignored == nullptr) {
+    if (m_reader == nullptr || m_ignored == nullptr) {
         return;
     }
     QStringList ignored;
-    for (const QString &genre : m_db->ignoredRadioGenres()) {
+    for (const QString &genre : m_ignoredValues) {
         ignored.push_back(genre);
     }
     ignored.sort(Qt::CaseInsensitive);
@@ -232,34 +229,33 @@ void GenreCurationDialog::editAlias()
         showError(validation.error);
         return;
     }
-    if (validation.aliasFolded != currentAlias && !m_db->removeGenreAlias(currentAlias)) {
-        showError(m_db->lastError());
-        return;
-    }
-    setAlias(validation.aliasFolded, validation.canonicalFolded);
+    mutate([validation, currentAlias](Database &db, QString &error) {
+        if (validation.aliasFolded != currentAlias && !db.removeGenreAlias(currentAlias)) {
+            error = db.lastError(); return false;
+        }
+        if (db.setGenreAlias(validation.aliasFolded, validation.canonicalFolded)) return true;
+        error = db.lastError(); return false;
+    });
 }
 
 void GenreCurationDialog::removeAlias()
 {
-    if (m_db == nullptr) {
+    if (m_reader == nullptr) {
         return;
     }
     const QString alias = selectedTableText(m_aliases, 0);
     if (alias.isEmpty()) {
         return;
     }
-    if (!m_db->removeGenreAlias(alias)) {
-        showError(m_db->lastError());
-        return;
-    }
-    refreshAliases();
-    m_vocabularyRows = GenreCuration::buildReportRows(*m_db);
-    refreshVocabulary();
+    mutate([alias](Database &db, QString &error) {
+        if (db.removeGenreAlias(alias)) return true;
+        error = db.lastError(); return false;
+    });
 }
 
 void GenreCurationDialog::addIgnoredGenre()
 {
-    if (m_db == nullptr) {
+    if (m_reader == nullptr) {
         return;
     }
     bool ok = false;
@@ -268,38 +264,29 @@ void GenreCurationDialog::addIgnoredGenre()
     if (!ok) {
         return;
     }
-    QString error;
-    const QString canonical = GenreCuration::canonicalGenreInput(*m_db, genre, &error);
-    if (!error.isEmpty()) {
-        showError(error);
-        return;
-    }
-    if (!m_db->setRadioGenreIgnored(canonical, true)) {
-        showError(m_db->lastError());
-        return;
-    }
-    refreshIgnored();
-    m_vocabularyRows = GenreCuration::buildReportRows(*m_db);
-    refreshVocabulary();
+    mutate([genre](Database &db, QString &error) {
+        const QString canonical = GenreCuration::canonicalGenreInput(db, genre, &error);
+        if (!error.isEmpty()) return false;
+        if (db.setRadioGenreIgnored(canonical, true)) return true;
+        error = db.lastError(); return false;
+    });
 }
 
 void GenreCurationDialog::removeIgnoredGenre()
 {
-    if (m_db == nullptr || m_ignored == nullptr || m_ignored->currentItem() == nullptr) {
+    if (m_reader == nullptr || m_ignored == nullptr || m_ignored->currentItem() == nullptr) {
         return;
     }
-    if (!m_db->setRadioGenreIgnored(m_ignored->currentItem()->text(), false)) {
-        showError(m_db->lastError());
-        return;
-    }
-    refreshIgnored();
-    m_vocabularyRows = GenreCuration::buildReportRows(*m_db);
-    refreshVocabulary();
+    const QString genre = m_ignored->currentItem()->text();
+    mutate([genre](Database &db, QString &error) {
+        if (db.setRadioGenreIgnored(genre, false)) return true;
+        error = db.lastError(); return false;
+    });
 }
 
 void GenreCurationDialog::setAlias(const QString &alias, const QString &canonical)
 {
-    if (m_db == nullptr) {
+    if (m_reader == nullptr) {
         return;
     }
     const GenreCuration::AliasValidation validation = GenreCuration::validateAlias(alias, canonical);
@@ -307,16 +294,47 @@ void GenreCurationDialog::setAlias(const QString &alias, const QString &canonica
         showError(validation.error);
         return;
     }
-    if (!m_db->setGenreAlias(validation.aliasFolded, validation.canonicalFolded)) {
-        showError(m_db->lastError());
-        return;
-    }
-    refreshAliases();
-    m_vocabularyRows = GenreCuration::buildReportRows(*m_db);
-    refreshVocabulary();
+    mutate([validation](Database &db, QString &error) {
+        if (db.setGenreAlias(validation.aliasFolded, validation.canonicalFolded)) return true;
+        error = db.lastError(); return false;
+    });
 }
 
 void GenreCurationDialog::showError(const QString &message)
 {
     QMessageBox::warning(this, QStringLiteral("Genre curation"), message);
+}
+
+void GenreCurationDialog::reload()
+{
+    if (!m_reader) return;
+    struct Snapshot { QVector<GenreCuration::ReportRow> rows; QHash<QString, QString> aliases; QStringList ignored; };
+    const quint64 revision = ++m_revision;
+    setWindowTitle(QStringLiteral("Genre curation: loading"));
+    m_reader->read(this, revision, [](LibraryReader::Stores &stores) {
+        Snapshot value;
+        value.rows = GenreCuration::buildReportRows(stores.library);
+        value.aliases = stores.library.genreAliases();
+        for (const QString &genre : stores.library.ignoredRadioGenres()) value.ignored.push_back(genre);
+        return value;
+    }, [this, revision](Async::Result<Snapshot> result) {
+        if (revision != m_revision) return;
+        setWindowTitle(QStringLiteral("Genre curation"));
+        if (!result.ok()) { if (result.status == Async::Status::Failed) showError(result.error.message); return; }
+        m_vocabularyRows = std::move(result.value->rows);
+        m_aliasValues = std::move(result.value->aliases);
+        m_ignoredValues = std::move(result.value->ignored);
+        refreshAliases(); refreshIgnored(); refreshVocabulary();
+    });
+}
+
+void GenreCurationDialog::mutate(std::function<bool(Database &, QString &)> work)
+{
+    if (!m_writer) return;
+    m_writer->write(this, 0, [work = std::move(work)](LibraryWriter::Stores &stores, QString &error) {
+        return work(stores.library, error);
+    }, [this](Async::Result<bool> result) {
+        if (!result.ok()) { showError(result.error.message); return; }
+        reload();
+    });
 }

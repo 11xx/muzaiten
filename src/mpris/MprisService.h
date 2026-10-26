@@ -15,7 +15,9 @@ class MprisService final : public QObject {
 
 public:
     explicit MprisService(QObject *parent = nullptr, bool registerImmediately = true);
+    ~MprisService() override;
     void registerService();
+    void unregisterService();
 
     // Optional: lets the service enrich the current track with the full scanned
     // record (audio props, MusicBrainz, sort/reading names, blob tags) for the
@@ -72,6 +74,8 @@ private:
     const Database *m_database = nullptr;
     QString m_serviceName;
     bool m_registered = false;
+    bool m_serviceRegistered = false;
+    bool m_objectRegistered = false;
     Track m_track;
     MetadataBlob::FullMetadata m_currentMeta;  // decoded blob for m_track (rich tags)
     PlaybackBackend::State m_state = PlaybackBackend::State::Stopped;

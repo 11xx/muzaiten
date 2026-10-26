@@ -6,6 +6,8 @@
 #include <QHash>
 
 class AppCore;
+class CoreClient;
+#include <functional>
 class QComboBox;
 class QCloseEvent;
 class QDoubleSpinBox;
@@ -18,7 +20,7 @@ class RadioCustomizationDialog final : public QDialog {
     Q_OBJECT
 
 public:
-    explicit RadioCustomizationDialog(AppCore *core, QWidget *parent = nullptr);
+    explicit RadioCustomizationDialog(CoreClient *core, QWidget *parent = nullptr);
 
 protected:
     void reject() override;
@@ -35,7 +37,13 @@ private:
     void exportProfile();
     void importProfile();
 
-    AppCore *m_core = nullptr;
+    void queryState(std::function<bool(AppCore &, QString &)> action = {}, bool setBaseline = true);
+    CoreClient *m_core = nullptr;
+    RadioProfile m_activeProfile;
+    QVector<RadioProfile> m_profileValues;
+    bool m_canUndo = false;
+    bool m_canRedo = false;
+    quint64 m_revision = 0;
     QComboBox *m_profiles = nullptr;
     QHash<QString, QDoubleSpinBox *> m_weightControls;
     QSpinBox *m_decayStart = nullptr;

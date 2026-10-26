@@ -1,4 +1,9 @@
 #include "scrobble/ListenBrainzUrl.h"
+#include "scrobble/ListenHistoryStore.h"
+#include "db/Database.h"
+#include "db/PlaylistDatabase.h"
+#include "runtime/LibraryReader.h"
+#include "runtime/LibraryWriter.h"
 #include "scrobble/ScrobbleDestination.h"
 #include "ui/ScrobblersPanel.h"
 #include "ui/ToggleSwitch.h"
@@ -9,6 +14,9 @@
 #include <QLineEdit>
 #include <QPushButton>
 #include <QTest>
+#include <QTemporaryDir>
+#include <QSignalSpy>
+#include <QUuid>
 
 // The panel saves as it is edited, so these drive the controls a user drives
 // and assert on what reached the callbacks.
@@ -17,6 +25,7 @@ class ScrobblersPanelTest final : public QObject {
 
 private slots:
     void init();
+    void cleanup();
     void aTokenIsWrittenAsSoonAsItIsTyped();
     void anAddedServerIsWithheldUntilItHasAnAddress();
     void aServerWithoutAnAddressCannotBeEnabled();
@@ -46,6 +55,10 @@ private:
         return {ScrobbleTestResult::Outcome::Unanswered, {}, error};
     }
 
+    std::unique_ptr<QTemporaryDir> m_dir;
+    std::unique_ptr<LibraryReader> m_reader;
+    std::unique_ptr<LibraryWriter> m_writer;
+    QString m_readError;
     QHash<QString, QString> m_tokens;
     ScrobbleDestinationSet m_saved;
     int m_saveCount = 0;
@@ -53,9 +66,15 @@ private:
 
     std::unique_ptr<ScrobblersPanel> makePanel(const ScrobbleDestinationSet &destinations)
     {
-        auto panel = std::make_unique<ScrobblersPanel>(destinations, nullptr, m_callbacks);
+        auto panel = std::make_unique<ScrobblersPanel>(destinations, m_reader.get(), m_writer.get(), m_callbacks);
         panel->show();
-        QCoreApplication::processEvents();
+        const QString pendingName = ScrobbleDestinationConfig::lastFmId() + QStringLiteral(".pending");
+        const bool loaded = QTest::qWaitFor([&] {
+            auto *pending = panel->findChild<QLabel *>(pendingName);
+            return !m_readError.isEmpty() || (pending && pending->text() == QStringLiteral("1"));
+        }, 10000);
+        if (!loaded || !m_readError.isEmpty())
+            QTest::qFail(qPrintable(m_readError.isEmpty() ? QStringLiteral("The panel did not load its pending count") : m_readError), __FILE__, __LINE__);
         return panel;
     }
 
@@ -107,6 +126,28 @@ private:
 
 void ScrobblersPanelTest::init()
 {
+    m_dir = std::make_unique<QTemporaryDir>();
+    QVERIFY(m_dir->isValid());
+    const LibraryReader::Paths paths{
+        m_dir->filePath(QStringLiteral("library.sqlite")), m_dir->filePath(QStringLiteral("playlists.sqlite")),
+        m_dir->filePath(QStringLiteral("history.sqlite")), m_dir->filePath(QStringLiteral("features.sqlite"))};
+    {
+        Database library(QUuid::createUuid().toString());
+        QVERIFY2(library.open(paths.library), qPrintable(library.lastError()));
+        PlaylistDatabase playlists(QUuid::createUuid().toString());
+        QVERIFY2(playlists.open(paths.playlists), qPrintable(playlists.lastError()));
+        ListenHistoryStore history(paths.history);
+        QVERIFY2(history.isOpen(), qPrintable(history.lastError()));
+        Track track;
+        track.path = QStringLiteral("/synthetic/pending-listen.flac");
+        track.title = QStringLiteral("Pending listen");
+        track.artistName = QStringLiteral("Synthetic artist");
+        QVERIFY(history.recordListen(track, 1000, {ScrobbleDestinationConfig::lastFmId()}) > 0);
+    }
+    m_readError.clear();
+    m_reader = std::make_unique<LibraryReader>(paths);
+    m_writer = std::make_unique<LibraryWriter>(paths);
+    connect(m_reader.get(), &LibraryReader::readFailed, this, [this](quint64, const QString &error) { m_readError = error; });
     m_tokens.clear();
     m_saved = {};
     m_saveCount = 0;
@@ -124,6 +165,20 @@ void ScrobblersPanelTest::init()
     m_callbacks.readOffline = []() { return false; };
     m_callbacks.writeOffline = [](bool) {};
     m_callbacks.openLastFmSettings = []() {};
+}
+
+void ScrobblersPanelTest::cleanup()
+{
+    if (m_reader && m_writer) {
+        QSignalSpy readerStopped(m_reader.get(), &LibraryReader::stopped);
+        QSignalSpy writerStopped(m_writer.get(), &LibraryWriter::stopped);
+        m_reader->stop();
+        m_writer->stop();
+        QVERIFY(QTest::qWaitFor([&] { return !readerStopped.isEmpty() && !writerStopped.isEmpty(); }, 10000));
+    }
+    m_reader.reset();
+    m_writer.reset();
+    m_dir.reset();
 }
 
 void ScrobblersPanelTest::aTokenIsWrittenAsSoonAsItIsTyped()

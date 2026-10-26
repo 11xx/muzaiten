@@ -1,0 +1,263 @@
+#include "runtime/CoreClient.h"
+
+#include "app/AppCore.h"
+#include "db/SettingsMirror.h"
+#include "runtime/OutputController.h"
+#include <QMetaObject>
+
+BackendClient::BackendClient(CoreClient &client) : QObject(&client), m_client(client) {}
+PlayerClient::PlayerClient(CoreClient &client) : QObject(&client), m_client(client) {}
+
+PlaybackBackend::State BackendClient::state() const { return m_client.snapshot().state; }
+bool BackendClient::hasSource() const { return m_client.snapshot().hasSource; }
+qint64 BackendClient::position() const { return m_client.snapshot().positionMs; }
+qint64 BackendClient::duration() const { return m_client.snapshot().durationMs; }
+OutputStatus BackendClient::outputStatus() const { return m_client.snapshot().output; }
+PlaybackBackend::DsdSupport BackendClient::dsdSupport() const { return m_client.snapshot().dsdSupport; }
+bool BackendClient::supportsSharedEndpoint() const { return m_client.snapshot().supportsSharedEndpoint; }
+void BackendClient::pause() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::Pause}); }
+void BackendClient::resume() { m_client.player()->play(); }
+void BackendClient::stop() { m_client.player()->stop(); }
+void BackendClient::seek(qint64 position) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::Seek, .number = position}); }
+void BackendClient::setVolume(double volume) { m_client.player()->setVolume(volume); }
+void BackendClient::setProfile(const PlaybackProfile &profile)
+{
+    CoreCommand command{.kind = CoreCommand::Kind::ApplyPlaybackProfile};
+    command.profile = profile; m_client.post(std::move(command));
+}
+Async::RequestId BackendClient::sharedEndpoints(const QString &sink, QObject *context,
+    std::function<void(Async::Result<QVector<OutputEndpoint>>)> done)
+{
+    return m_client.queryValue(context, [sink](AppCore &core) { return core.backend()->sharedEndpoints(sink); },
+                               std::move(done));
+}
+
+BackendClient *PlayerClient::backend() const { return m_client.backend(); }
+const QVector<Track> &PlayerClient::queue() const { return m_client.snapshot().queue.tracks; }
+int PlayerClient::queueIndex() const { return m_client.snapshot().queue.currentIndex; }
+int PlayerClient::playNextInsertIndex() const { return m_client.snapshot().queue.playNextInsertIndex; }
+const Track &PlayerClient::currentTrack() const { return m_client.snapshot().currentTrack; }
+double PlayerClient::volume() const { return m_client.snapshot().volume; }
+RepeatMode PlayerClient::repeatMode() const { return m_client.snapshot().repeatMode; }
+ShuffleMode PlayerClient::shuffleMode() const { return m_client.snapshot().shuffleMode; }
+int PlayerClient::libraryShufflePercent() const { return m_client.snapshot().libraryShufflePercent; }
+int PlayerClient::radioShufflePercent() const { return m_client.snapshot().radioShufflePercent; }
+bool PlayerClient::radioActive() const { return m_client.snapshot().radioActive; }
+PlayerCore::StopAfterStatus PlayerClient::stopAfterStatus() const { return m_client.snapshot().stopAfter; }
+std::optional<PlayerCore::DsdTakeoverRequest> PlayerClient::pendingDsdTakeoverRequest() const
+{ return m_client.snapshot().pendingDsdTakeover; }
+RowRef PlayerClient::rowRef(int row) const
+{
+    const auto &queue = m_client.snapshot().queue;
+    return RowRef{queue.revision, row, row >= 0 && row < queue.tracks.size() ? queue.tracks.at(row).path : QString()};
+}
+void PlayerClient::playAt(int row, bool notify, bool paused, bool jump, bool user)
+{ playAt(rowRef(row), notify, paused, jump, user); }
+Async::RequestId PlayerClient::playAt(RowRef row, bool notify, bool paused, bool jump, bool user)
+{
+    CoreCommand command{.kind = CoreCommand::Kind::PlayAt, .row = std::move(row)};
+    command.notifyScrobbler = notify; command.startPaused = paused;
+    command.explicitJump = jump; command.userInitiated = user;
+    return m_client.post(std::move(command));
+}
+void PlayerClient::next() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::Next}); }
+void PlayerClient::previous() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::Previous}); }
+void PlayerClient::togglePlayPause() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::TogglePlayPause}); }
+void PlayerClient::play() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::Play}); }
+void PlayerClient::stop() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::Stop}); }
+void PlayerClient::seekRelative(qint64 offset) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::SeekRelative, .number = offset}); }
+void PlayerClient::setVolume(double volume) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::SetVolume, .real = volume}); }
+void PlayerClient::setRepeatMode(RepeatMode mode) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::SetRepeatMode, .number = static_cast<int>(mode)}); }
+void PlayerClient::setShuffleMode(ShuffleMode mode) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::SetShuffleMode, .number = static_cast<int>(mode)}); }
+void PlayerClient::setLibraryShufflePercent(int value) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::SetLibraryShufflePercent, .number = value}); }
+void PlayerClient::setRadioShufflePercent(int value) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::SetRadioShufflePercent, .number = value}); }
+void PlayerClient::setRadioActive(bool value) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::SetRadioActive, .flag = value}); }
+void PlayerClient::appendAndPlay(const Track &track) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::AppendAndPlay, .tracks = {track}}); }
+void PlayerClient::playTracksNext(const QVector<Track> &tracks) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::PlayTracksNext, .tracks = tracks}); }
+void PlayerClient::appendTracks(const QVector<Track> &tracks) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::AppendTracks, .tracks = tracks}); }
+void PlayerClient::injectTracks(const QVector<Track> &tracks) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::InjectTracks, .tracks = tracks}); }
+void PlayerClient::moveRows(const QVector<int> &rows, int destination)
+{
+    CoreCommand command{.kind = CoreCommand::Kind::MoveRows};
+    command.row.queueRevision = m_client.snapshot().queue.revision;
+    for (int row : rows) command.rows.append(rowRef(row));
+    command.destination = destination; m_client.post(std::move(command));
+}
+void PlayerClient::removeRows(const QVector<int> &rows)
+{
+    CoreCommand command{.kind = CoreCommand::Kind::RemoveRows};
+    command.row.queueRevision = m_client.snapshot().queue.revision;
+    for (int row : rows) command.rows.append(rowRef(row));
+    m_client.post(std::move(command));
+}
+void PlayerClient::clearKeepingCurrent() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::ClearKeepingCurrent}); }
+void PlayerClient::clearAll() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::ClearAll}); }
+void PlayerClient::collapsePlayNext() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::CollapsePlayNext}); }
+void PlayerClient::patchTracksFromMetadata(const QVector<Track> &tracks) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::PatchTracks, .tracks = tracks}); }
+void PlayerClient::markTracksMissing(const QStringList &paths) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::MarkMissing, .paths = paths}); }
+void PlayerClient::updateTrackRating(const QString &path, int rating, bool user)
+{ m_client.post(CoreCommand{.kind = CoreCommand::Kind::UpdateRating, .text = path, .number = rating, .flag = user}); }
+void PlayerClient::applyRatingSync(const QString &path, int rating)
+{ m_client.post(CoreCommand{.kind = CoreCommand::Kind::ApplyRatingSync, .text = path, .number = rating}); }
+void PlayerClient::resetQueue(const QVector<Track> &tracks, int index, int boundary)
+{ m_client.post(CoreCommand{.kind = CoreCommand::Kind::ResetQueue, .tracks = tracks, .index = index, .boundary = boundary}); }
+void PlayerClient::replaceAndPlay(const QVector<Track> &tracks, int index, bool notify, bool paused, bool jump, bool user)
+{
+    CoreCommand command{.kind = CoreCommand::Kind::ReplaceAndPlay, .tracks = tracks, .index = index};
+    command.notifyScrobbler = notify; command.startPaused = paused;
+    command.explicitJump = jump; command.userInitiated = user;
+    m_client.post(std::move(command));
+}
+void PlayerClient::presentTrack(const Track &track) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::PresentTrack, .tracks = {track}}); }
+void PlayerClient::prepareNext() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::PrepareNext}); }
+void PlayerClient::armStopAfterMinutes(int minutes) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::ArmStopAfterMinutes, .number = minutes}); }
+void PlayerClient::armStopAfterDuration(std::chrono::milliseconds duration) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::ArmStopAfterDuration, .number = duration.count()}); }
+void PlayerClient::armStopAfterCompletions(int count) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::ArmStopAfterCompletions, .number = count}); }
+void PlayerClient::cancelStopAfter() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::CancelStopAfter}); }
+void PlayerClient::resolveDsdTakeover(bool accepted)
+{ m_client.post(CoreCommand{.kind = CoreCommand::Kind::ResolveDsdTakeover, .number = static_cast<qint64>(m_client.snapshot().takeoverRequestId), .flag = accepted}); }
+void PlayerClient::setPendingDsdResumePosition(qint64 position) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::SetPendingDsdResumePosition, .number = position}); }
+
+CoreClient::CoreClient(RuntimeHost &host, QObject *parent)
+    : QObject(parent), m_host(&host), m_player(new PlayerClient(*this)), m_backend(new BackendClient(*this))
+{
+    connect(&host, &RuntimeHost::environmentReady, this, [this](RuntimeEnvironment environment) {
+        m_environment = std::move(environment); emit environmentReady(m_environment);
+    });
+    connect(&host, &RuntimeHost::ready, this, [this] { m_ready = true; emit ready(); });
+    connect(&host, &RuntimeHost::stopped, this, [this] { m_ready = false; });
+    connect(&host, &RuntimeHost::snapshotChanged, this, &CoreClient::acceptSnapshot);
+    connect(&host, &RuntimeHost::commandFinished, this, &CoreClient::commandFinished);
+    connect(&host, &RuntimeHost::notice, this, &CoreClient::notice);
+    connect(&host, &RuntimeHost::showWindowRequested, this, &CoreClient::showWindowRequested);
+    connect(&host, &RuntimeHost::releaseWindowRequested, this, &CoreClient::releaseWindowRequested);
+    connect(&host, &RuntimeHost::quitRequested, this, &CoreClient::quitRequested);
+    connect(&host, &RuntimeHost::playerEvent, this, [this](const QString &event, Track track, QString detail) {
+        if (event == QStringLiteral("unresolvable")) emit m_player->trackUnresolvable(track);
+        else if (event == QStringLiteral("skipped")) emit m_player->trackStartSkipped(track, detail);
+        else if (event == QStringLiteral("error")) emit m_backend->errorOccurred(detail);
+        else if (event == QStringLiteral("stop-after")) emit m_player->stopAfterTriggered();
+    });
+    connect(&host, &RuntimeHost::lastFmAuthenticationUrlReady, this, &CoreClient::lastFmAuthenticationUrlReady);
+    connect(&host, &RuntimeHost::lastFmAuthenticationSucceeded, this, &CoreClient::lastFmAuthenticationSucceeded);
+    connect(&host, &RuntimeHost::lastFmAuthenticationFailed, this, &CoreClient::lastFmAuthenticationFailed);
+    connect(&host, &RuntimeHost::scrobbleTokenValidated, this, &CoreClient::scrobbleTokenValidated);
+    connect(&host, &RuntimeHost::scrobbleBacklogProcessed, this, &CoreClient::scrobbleBacklogProcessed);
+    connect(&host, &RuntimeHost::scrobbleSubmissionFailed, this, &CoreClient::scrobbleSubmissionFailed);
+    connect(&host, &RuntimeHost::extensionsChanged, this, &CoreClient::extensionsChanged);
+    connect(&host, &RuntimeHost::servicesChanged, this, &CoreClient::servicesChanged);
+    connect(&host, &RuntimeHost::scanProgress, this, &CoreClient::scanProgress);
+    connect(&host, &RuntimeHost::scanFinished, this, &CoreClient::scanFinished);
+    connect(&host, &RuntimeHost::scanBusyChanged, this, &CoreClient::scanBusyChanged);
+    connect(&host, &RuntimeHost::libraryChanged, this, &CoreClient::libraryChanged);
+    connect(&host, &RuntimeHost::playlistsChanged, this, &CoreClient::playlistsChanged);
+    connect(&host, &RuntimeHost::tracksCommitted, this, &CoreClient::tracksCommitted);
+    connect(&host, &RuntimeHost::tracksMarkedMissing, this, &CoreClient::tracksMarkedMissing);
+    connect(&host, &RuntimeHost::importMpdProgress, this, &CoreClient::importMpdProgress);
+    connect(&host, &RuntimeHost::importMpdFinished, this, &CoreClient::importMpdFinished);
+    connect(&host, &RuntimeHost::importPlaylistsCreated, this, &CoreClient::importPlaylistsCreated);
+    connect(&host, &RuntimeHost::importPlaylistItemsAppended, this, &CoreClient::importPlaylistItemsAppended);
+    connect(&host, &RuntimeHost::importPlaylistFinished, this, &CoreClient::importPlaylistFinished);
+    connect(&host, &RuntimeHost::importDropFinished, this, &CoreClient::importDropFinished);
+    connect(&host, &RuntimeHost::ratingChanged, this, &CoreClient::ratingChanged);
+    connect(&host, &RuntimeHost::ratingProgress, this, &CoreClient::ratingProgress);
+    connect(&host, &RuntimeHost::ratingFinished, this, &CoreClient::ratingFinished);
+    connect(&host, &RuntimeHost::albumRatingChanged, this, &CoreClient::albumRatingChanged);
+    connect(&host, &RuntimeHost::analysisStatusChanged, this, &CoreClient::analysisStatusChanged);
+    connect(&host, &RuntimeHost::analysisFinished, this, &CoreClient::analysisFinished);
+    connect(&host, &RuntimeHost::semanticStatusFinished, this, &CoreClient::semanticStatusFinished);
+    connect(&host, &RuntimeHost::semanticModelProgress, this, &CoreClient::semanticModelProgress);
+    connect(&host, &RuntimeHost::semanticModelFinished, this, &CoreClient::semanticModelFinished);
+    connect(&host, &RuntimeHost::backfillStatusChanged, this, &CoreClient::backfillStatusChanged);
+    connect(&host, &RuntimeHost::featureIndexMaintenanceFinished, this, &CoreClient::featureIndexMaintenanceFinished);
+}
+
+Async::RequestId CoreClient::post(CoreCommand command)
+{
+    const auto request = ++m_nextRequest;
+    if (m_host) m_host->enqueue(request, std::move(command));
+    else QMetaObject::invokeMethod(this, [this, request] {
+        emit commandFinished({request, 0, Async::Status::Canceled, {QStringLiteral("runtime_gone"), QStringLiteral("Runtime is unavailable")}});
+    }, Qt::QueuedConnection);
+    return request;
+}
+
+Async::RequestId CoreClient::query(QObject *context, std::function<QJsonObject(AppCore &)> work,
+                                   std::function<void(Async::Result<QJsonObject>)> done)
+{
+    const auto request = ++m_nextRequest;
+    if (m_host) m_host->enqueueWork(request, context ? context : this, std::move(work), std::move(done));
+    else {
+        QPointer<QObject> receiver(context ? context : this);
+        QMetaObject::invokeMethod(receiver, [receiver, done = std::move(done), request] {
+            if (receiver && done) done({request, 0, Async::Status::Canceled, {},
+                {QStringLiteral("runtime_gone"), QStringLiteral("Runtime is unavailable")}});
+        }, Qt::QueuedConnection);
+    }
+    return request;
+}
+Async::RequestId CoreClient::post(std::function<void(AppCore &)> work)
+{
+    return query(this, [work = std::move(work)](AppCore &core) { work(core); return QJsonObject{}; },
+                 [this](Async::Result<QJsonObject> reply) {
+        emit commandFinished({reply.request, reply.revision, reply.status, reply.error});
+    });
+}
+Async::RequestId CoreClient::barrier(QObject *context, std::function<void()> done)
+{
+    return query(context, [](AppCore &) { return QJsonObject{}; },
+                 [done = std::move(done)](Async::Result<QJsonObject>) { if (done) done(); });
+}
+void CoreClient::showWindow() { post(CoreCommand{.kind = CoreCommand::Kind::ShowWindow}); }
+void CoreClient::releaseWindow() { post(CoreCommand{.kind = CoreCommand::Kind::ReleaseWindow}); }
+void CoreClient::quit() { post(CoreCommand{.kind = CoreCommand::Kind::Quit}); }
+
+void CoreClient::acceptSnapshot(PlayerSnapshot snapshot)
+{
+    if (snapshot.revision < m_snapshot.revision) return;
+    const PlayerSnapshot old = std::move(m_snapshot);
+    m_snapshot = std::move(snapshot);
+    const auto &current = m_snapshot;
+    if (old.queue.resetSerial != current.queue.resetSerial) emit m_player->queueReset();
+    else if (old.queue.revision != current.queue.revision) emit m_player->queueChanged();
+    else if (old.queue.contentRevision != current.queue.contentRevision) {
+        QVector<int> rows; rows.reserve(current.queue.tracks.size());
+        for (qsizetype i = 0; i < current.queue.tracks.size(); ++i) rows.append(static_cast<int>(i));
+        emit m_player->queueTracksChanged(rows);
+    }
+    if (old.currentIndexSerial != current.currentIndexSerial)
+        emit m_player->currentIndexChanged(current.queue.currentIndex, current.userInitiated);
+    if (old.currentTrackSerial != current.currentTrackSerial) {
+        if (current.currentTrack.path.isEmpty()) emit m_player->playbackCleared();
+        else emit m_player->currentTrackChanged(current.currentTrack, current.notifyScrobbler);
+    } else if (old.queue.contentRevision != current.queue.contentRevision) emit m_player->currentTrackUpdated(current.currentTrack);
+    if (old.queue.playNextInsertIndex != current.queue.playNextInsertIndex) emit m_player->playNextRangeChanged();
+    if (old.volume != current.volume) emit m_player->volumeChanged(current.volume);
+    if (old.repeatMode != current.repeatMode) emit m_player->repeatModeChanged(current.repeatMode);
+    if (old.shuffleMode != current.shuffleMode) emit m_player->shuffleModeChanged(current.shuffleMode);
+    if (old.libraryShufflePercent != current.libraryShufflePercent) emit m_player->libraryShufflePercentChanged(current.libraryShufflePercent);
+    if (old.radioShufflePercent != current.radioShufflePercent) emit m_player->radioShufflePercentChanged(current.radioShufflePercent);
+    if (old.radioActive != current.radioActive) emit m_player->radioActiveChanged(current.radioActive);
+    if (old.radioLoading != current.radioLoading) emit radioLoadingChanged(current.radioLoading);
+    if (old.stopAfter.mode != current.stopAfter.mode || old.stopAfter.remainingMs != current.stopAfter.remainingMs
+        || old.stopAfter.remainingCompletions != current.stopAfter.remainingCompletions) emit m_player->stopAfterChanged();
+    if (old.state != current.state) emit m_backend->stateChanged(current.state);
+    if (old.positionMs != current.positionMs) emit m_backend->positionChanged(current.positionMs);
+    if (old.durationMs != current.durationMs) emit m_backend->durationChanged(current.durationMs);
+    if (old.technicalInfo != current.technicalInfo) emit m_backend->technicalInfoChanged(current.technicalInfo);
+    if (!(old.output == current.output)) emit m_backend->outputStatusChanged();
+    if (old.takeoverRequestId != current.takeoverRequestId && current.pendingDsdTakeover)
+        emit m_player->dsdTakeoverRequested(current.pendingDsdTakeover->track, current.pendingDsdTakeover->device);
+    emit snapshotChanged(current);
+}
+
+ScrobbleDestinationSet CoreClient::scrobbleDestinations() const
+{
+    return ScrobbleDestinationConfig::load([settings = m_environment.librarySettings](const QString &key) {
+        return settings ? settings->setting(key) : QString();
+    });
+}
+void CoreClient::setScrobbleDestinations(const ScrobbleDestinationSet &destinations)
+{
+    post([destinations](AppCore &core) { core.setScrobbleDestinations(destinations); });
+}

@@ -1,21 +1,61 @@
 #include "playback/AudioDeviceControl.h"
 
+#include "core/ThreadGuard.h"
+
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QPointer>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QProcess>
 #include <QStandardPaths>
 #include <QTimer>
 
 #include <utility>
+#include <chrono>
 
 namespace AudioDeviceControl {
 
 namespace {
 
 constexpr int kProcessTimeoutMs = 3000;
+constexpr auto kGraphLifetime = std::chrono::milliseconds(750);
+
+struct GraphCache {
+    QMutex mutex;
+    Snapshot graph;
+    bool valid = false;
+    quint64 revision = 0;
+    std::chrono::steady_clock::time_point expires;
+};
+
+GraphCache &graphCache()
+{
+    static GraphCache cache;
+    return cache;
+}
+
+std::optional<Snapshot> cachedSnapshot()
+{
+    auto &cache = graphCache();
+    const QMutexLocker lock(&cache.mutex);
+    if (cache.valid && std::chrono::steady_clock::now() < cache.expires)
+        return cache.graph;
+    return std::nullopt;
+}
+
+void cacheSnapshot(const Snapshot &graph, quint64 revision)
+{
+    auto &cache = graphCache();
+    const QMutexLocker lock(&cache.mutex);
+    if (cache.revision == revision) {
+        cache.graph = graph;
+        cache.valid = true;
+        cache.expires = std::chrono::steady_clock::now() + kGraphLifetime;
+    }
+}
 
 // pw-dump stores numeric props as JSON strings ("3"); accept either form.
 int propToInt(const QJsonValue &value, int fallback = -1)
@@ -34,6 +74,7 @@ int propToInt(const QJsonValue &value, int fallback = -1)
 // on missing binary, timeout, or non-zero exit.
 bool run(const QString &program, const QStringList &args, QByteArray *out, QString *error)
 {
+    MUZAITEN_ASSERT_NOT_GUI("AudioDeviceControl::run");
     if (QStandardPaths::findExecutable(program).isEmpty()) {
         if (error != nullptr)
             *error = QStringLiteral("%1 is not installed").arg(program);
@@ -215,7 +256,18 @@ bool setProfile(const DeviceState &dev, int profileIndex, QString *error)
             *error = QStringLiteral("Device or profile is unknown");
         return false;
     }
-    return tooling().setProfile(dev.pwId, profileIndex, error);
+    // Cached graph ids are unsuitable authority for a hardware-changing action.
+    invalidateSnapshot();
+    const auto current = findSelected(snapshot(), dev.stableId, dev.hwPath);
+    if (!current || (dev.stableId.isEmpty() && current->pwId != dev.pwId)) {
+        if (error != nullptr)
+            *error = QStringLiteral("The selected audio device is no longer available");
+        return false;
+    }
+    const bool changed = tooling().setProfile(current->pwId, profileIndex, error);
+    if (changed)
+        invalidateSnapshot();
+    return changed;
 }
 
 struct SinkNode {
@@ -258,6 +310,7 @@ std::optional<SinkNode> findSinkNode(const Snapshot &graph, const QString &hwPat
 
 Tooling setTooling(Tooling replacement)
 {
+    invalidateSnapshot();
     return std::exchange(tooling(), std::move(replacement));
 }
 
@@ -266,23 +319,50 @@ bool toolingAvailable()
     return tooling().available();
 }
 
+void invalidateSnapshot()
+{
+    auto &cache = graphCache();
+    const QMutexLocker lock(&cache.mutex);
+    cache.valid = false;
+    ++cache.revision;
+}
+
+quint64 snapshotRevision()
+{
+    auto &cache = graphCache();
+    const QMutexLocker lock(&cache.mutex);
+    return cache.revision;
+}
+
 Snapshot snapshot()
 {
-    return parseSnapshot(tooling().dump());
+    MUZAITEN_ASSERT_NOT_GUI("AudioDeviceControl::snapshot");
+    const quint64 revision = snapshotRevision();
+    if (const auto graph = cachedSnapshot())
+        return *graph;
+    const Snapshot graph = parseSnapshot(tooling().dump());
+    cacheSnapshot(graph, revision);
+    return graph;
 }
 
 void readSnapshot(QObject *context, std::function<void(const Snapshot &)> done)
 {
+    const quint64 revision = snapshotRevision();
+    if (const auto graph = cachedSnapshot()) {
+        QTimer::singleShot(0, context, [graph = *graph, done = std::move(done)]() { done(graph); });
+        return;
+    }
     const Tooling &current = tooling();
     if (!current.dumpAsync) {
         done(snapshot());
         return;
     }
     const QPointer<QObject> guard(context);
-    current.dumpAsync(context, [guard, done = std::move(done)](std::optional<QByteArray> out) {
-        if (guard) {
-            done(parseSnapshot(out));
-        }
+    current.dumpAsync(context, [guard, revision, done = std::move(done)](std::optional<QByteArray> out) {
+        const Snapshot graph = parseSnapshot(out);
+        cacheSnapshot(graph, revision);
+        if (guard)
+            done(graph);
     });
 }
 

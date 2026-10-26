@@ -1,0 +1,63 @@
+# Extensions
+
+Extensions add optional actions and media sources through separately shipped
+helper programs. Muzaiten works with none installed. Each helper uses the
+[versioned extension protocol](extension-protocol.md); it does not share a
+native C++ ABI or receive widget or database pointers.
+
+## Enablement
+
+Open the Extensions manager to inspect discovered helpers and their actions,
+state, last error, and reporting backlog. Extensions start disabled. Enabling
+one approves the current manifest and executable fingerprints. A changed
+manifest or executable needs approval again.
+
+An enabled helper runs as the current user without a sandbox. Capability
+grants restrict the protocol operations the host accepts; they do not restrict
+the helper's operating-system permissions. Install only helpers you trust.
+
+The same controls are available through the running instance:
+
+```sh
+muzaitenctl extensions list
+muzaitenctl extensions status example.provider
+muzaitenctl extensions enable example.provider
+muzaitenctl extensions invoke example.provider favorites
+muzaitenctl extensions disable example.provider
+```
+
+If reports remain pending, disabling needs an explicit acknowledgement:
+
+```sh
+muzaitenctl extensions disable example.provider --acknowledge-backlog
+```
+
+Acknowledgement permits disabling; it does not delete the backlog. Listing
+and status inspection do not start helpers.
+
+## Media and reporting
+
+Actions can display a message or add items to the playback queue. An item has
+a stable extension identity and an opaque media identity. The queue stores
+those identities, not a signed streaming URL. The extension resolves an item
+to a short-lived source when needed. Native DSD remains a local-file feature.
+
+Muzaiten records playback starts, pauses, resumes, seeks, stalls, progress and
+ends with stable session and event identities. Reported rendered duration is
+an estimate from bounded position advances while playing; seeks do not add
+listening time. The accounting method accompanies the events. This is not a
+measurement of acoustic output or a decision that a service must count a play.
+
+Events are persisted before delivery, retained until acknowledged, and may
+be delivered again. The extension acknowledges durable receipt and owns its
+provider-facing outbox, accounting rules and network requests. Muzaiten's
+backlog count is distinct from confirmation that a provider accepted a report.
+Disabling or removing a helper keeps its unacknowledged events. A recovered
+unfinished session is marked interrupted.
+
+Provider clients own their credentials and service-specific behavior and can
+be distributed independently. Muzaiten includes no Qobuz client. Separating
+the packages does not determine a service's permission to use its API.
+
+See [state and paths](state-and-paths.md) for discovery and storage locations,
+and [the asynchronous core](async-core.md) for runtime ownership.

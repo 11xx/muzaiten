@@ -446,6 +446,8 @@ set(MUZAITEN_CORE_SOURCES
     src/app/AppPaths.cpp
     src/core/AsyncResult.h
     src/core/MediaRef.cpp
+    src/core/PlainText.cpp
+    src/core/ThreadGuard.cpp
     src/core/GenreTags.cpp
     src/core/HumanQuantity.cpp
     src/core/MetadataBlob.cpp
@@ -485,6 +487,8 @@ set(MUZAITEN_DB_SOURCES
     src/db/SearchRevision.cpp
     src/db/PlaylistDatabase.cpp
     src/db/SettingsStore.cpp
+    src/db/SettingsMirror.cpp
+    src/db/AsyncStoreWorker.h
 )
 
 set(MUZAITEN_SQL_SOURCES src/db/SqlUtil.cpp src/db/WalCheckpointer.cpp)
@@ -517,6 +521,7 @@ set(MUZAITEN_RECO_SOURCES
 )
 
 set(MUZAITEN_SCROBBLE_SOURCES
+    src/scrobble/HistoryWriter.cpp
     src/scrobble/BackfillParse.cpp
     src/scrobble/LastFmApi.cpp
     src/scrobble/LastFmScrobbler.cpp
@@ -557,11 +562,9 @@ set(MUZAITEN_PLAYBACK_SOURCES
     src/playback/PipeWireStreamWatch.h
     src/playback/PlaybackBackend.h
     src/playback/PlaybackProfileJson.cpp
-    src/playback/QtPlaybackBackend.cpp
 )
 
 set(MUZAITEN_SCANNER_SOURCES
-    src/scanner/ArtworkCache.cpp
     src/scanner/DirectoryWalker.cpp
     src/scanner/LibraryScanner.cpp
     src/scanner/PathMetadataGuesser.cpp
@@ -677,6 +680,10 @@ set(MUZAITEN_UI_DIALOG_SOURCES
 
 set(MUZAITEN_UI_SOURCES)
 set(MUZAITEN_UI_APP_SOURCES
+    src/ui/DesktopShell.cpp
+    src/ui/ExtensionsDialog.cpp
+    src/ui/StallProbe.cpp
+    src/ui/AsyncUiWork.h
     src/ui/AlbumArtView.cpp
     src/ui/ArtistSidebar.cpp
     src/ui/FileExplorerView.cpp
@@ -706,10 +713,32 @@ if(MUZAITEN_UI_SOURCES)
     message(FATAL_ERROR "UI sources have no library owner: ${MUZAITEN_UI_SOURCES}")
 endif()
 
-set(MUZAITEN_APPLICATION_SOURCES
+set(MUZAITEN_RUNTIME_SOURCES
     src/app/AppCore.cpp
     src/app/RadioPreparation.cpp
     src/app/StartupStorage.cpp
+    src/runtime/AnalysisService.cpp
+    src/runtime/CoreClient.cpp
+    src/runtime/ImportService.cpp
+    src/runtime/LibraryReader.cpp
+    src/runtime/LibraryWriter.cpp
+    src/runtime/OutputController.cpp
+    src/runtime/PlaybackStateKeeper.cpp
+    src/runtime/QueueSession.cpp
+    src/runtime/RatingSyncService.cpp
+    src/runtime/RuntimeHost.cpp
+    src/runtime/ScanService.cpp
+    src/runtime/SnapshotPublisher.cpp
+    src/extensions/ExtensionHost.cpp
+    src/extensions/ExtensionManifest.cpp
+    src/extensions/ExtensionMediaResolver.cpp
+    src/extensions/ExtensionOutbox.cpp
+    src/extensions/ExtensionProcess.cpp
+    src/extensions/ExtensionTypes.cpp
+)
+
+set(MUZAITEN_ARTWORK_SOURCES src/scanner/ArtworkCache.cpp)
+set(MUZAITEN_APPLICATION_SOURCES
     src/app/DemoScreens.cpp
     src/app/MuzaitenApplication.cpp
 )
@@ -741,6 +770,9 @@ list(REMOVE_ITEM MUZAITEN_UNASSIGNED_SOURCES
     ${MUZAITEN_UI_DIALOG_SOURCES}
     ${MUZAITEN_UI_APP_SOURCES}
     ${MUZAITEN_APPLICATION_SOURCES}
+    ${MUZAITEN_RUNTIME_SOURCES}
+    ${MUZAITEN_ARTWORK_SOURCES}
+    src/playback/QtPlaybackBackend.cpp
 )
 if(MUZAITEN_UNASSIGNED_SOURCES)
     message(FATAL_ERROR "Application sources have no library owner: ${MUZAITEN_UNASSIGNED_SOURCES}")
@@ -805,7 +837,7 @@ target_link_libraries(muzaiten_db PUBLIC muzaiten_core muzaiten_search muzaiten_
 
 add_library(muzaiten_features STATIC ${MUZAITEN_FEATURES_SOURCES})
 muzaiten_configure_library(muzaiten_features)
-target_link_libraries(muzaiten_features PUBLIC muzaiten_core Qt6::Core Qt6::Sql)
+target_link_libraries(muzaiten_features PUBLIC muzaiten_core Qt6::Core Qt6::Sql PRIVATE muzaiten_sql)
 
 add_library(muzaiten_reco STATIC ${MUZAITEN_RECO_SOURCES})
 muzaiten_configure_library(muzaiten_reco)
@@ -813,7 +845,7 @@ target_link_libraries(muzaiten_reco PUBLIC muzaiten_core Qt6::Core PRIVATE muzai
 
 add_library(muzaiten_scrobble STATIC ${MUZAITEN_SCROBBLE_SOURCES})
 muzaiten_configure_library(muzaiten_scrobble)
-target_link_libraries(muzaiten_scrobble PUBLIC muzaiten_core muzaiten_sql Qt6::Core Qt6::Network Qt6::Sql)
+target_link_libraries(muzaiten_scrobble PUBLIC muzaiten_core muzaiten_sql Qt6::Core Qt6::Network Qt6::Sql PRIVATE muzaiten_db)
 
 add_library(muzaiten_playlist STATIC ${MUZAITEN_PLAYLIST_SOURCES})
 muzaiten_configure_library(muzaiten_playlist)
@@ -823,7 +855,6 @@ target_link_libraries(muzaiten_playlist PUBLIC
     muzaiten_db
     Qt6::Core
     Qt6::Network
-    PRIVATE Qt6::Gui
 )
 
 add_library(muzaiten_player STATIC ${MUZAITEN_PLAYER_SOURCES})
@@ -832,7 +863,7 @@ target_link_libraries(muzaiten_player PUBLIC muzaiten_core Qt6::Core)
 
 add_library(muzaiten_playback STATIC ${MUZAITEN_PLAYBACK_SOURCES})
 muzaiten_configure_library(muzaiten_playback)
-target_link_libraries(muzaiten_playback PUBLIC Qt6::Core PRIVATE Qt6::Multimedia PkgConfig::GSTREAMER)
+target_link_libraries(muzaiten_playback PUBLIC muzaiten_core Qt6::Core PRIVATE PkgConfig::GSTREAMER)
 if(PIPEWIRE_FOUND)
     target_link_libraries(muzaiten_playback PRIVATE PkgConfig::PIPEWIRE)
     target_compile_definitions(muzaiten_playback PRIVATE MUZAITEN_HAVE_PIPEWIRE=1)
@@ -844,7 +875,6 @@ target_link_libraries(muzaiten_scanner PUBLIC
     muzaiten_core
     muzaiten_db
     Qt6::Core
-    Qt6::Gui
     Qt6::Sql
     PRIVATE PkgConfig::TAGLIB
 )
@@ -860,6 +890,43 @@ target_link_libraries(muzaiten_mpd PUBLIC muzaiten_core Qt6::Core Qt6::Network P
 add_library(muzaiten_mpris STATIC ${MUZAITEN_MPRIS_SOURCES})
 muzaiten_configure_library(muzaiten_mpris)
 target_link_libraries(muzaiten_mpris PUBLIC muzaiten_core muzaiten_player Qt6::Core Qt6::DBus PRIVATE muzaiten_db)
+
+add_library(muzaiten_runtime STATIC ${MUZAITEN_RUNTIME_SOURCES})
+muzaiten_configure_library(muzaiten_runtime)
+target_link_libraries(muzaiten_runtime PUBLIC
+    muzaiten_core muzaiten_db muzaiten_features muzaiten_ipc muzaiten_mpd
+    muzaiten_mpris muzaiten_player muzaiten_playback muzaiten_playlist
+    muzaiten_reco muzaiten_scanner muzaiten_scrobble muzaiten_search
+    Qt6::Core Qt6::Concurrent Qt6::DBus Qt6::Network Qt6::Sql
+    PkgConfig::GSTREAMER PkgConfig::TAGLIB PkgConfig::ZSTD
+)
+
+add_library(muzaiten_artwork STATIC ${MUZAITEN_ARTWORK_SOURCES})
+muzaiten_configure_library(muzaiten_artwork)
+target_link_libraries(muzaiten_artwork PUBLIC muzaiten_core Qt6::Core Qt6::Gui Qt6::Sql PRIVATE PkgConfig::TAGLIB)
+
+function(muzaiten_require_headless target visited)
+    if(target IN_LIST visited)
+        return()
+    endif()
+    list(APPEND visited "${target}")
+    foreach(property LINK_LIBRARIES INTERFACE_LINK_LIBRARIES)
+        get_target_property(dependencies "${target}" "${property}")
+        if(NOT dependencies)
+            continue()
+        endif()
+        foreach(dependency IN LISTS dependencies)
+            if(dependency MATCHES "Qt6?::(Gui|Widgets|Multimedia)([^A-Za-z]|$)")
+                message(FATAL_ERROR "Headless runtime dependency ${target} links ${dependency}")
+            endif()
+            string(REGEX REPLACE "^\\$<LINK_ONLY:([^>]+)>$" "\\1" dependency "${dependency}")
+            if(TARGET "${dependency}")
+                muzaiten_require_headless("${dependency}" "${visited}")
+            endif()
+        endforeach()
+    endforeach()
+endfunction()
+muzaiten_require_headless(muzaiten_runtime "")
 
 add_library(muzaiten_ui_support STATIC ${MUZAITEN_UI_SUPPORT_SOURCES})
 muzaiten_configure_library(muzaiten_ui_support)
@@ -944,6 +1011,8 @@ target_link_libraries(muzaiten_ui_dialogs PUBLIC
 add_library(muzaiten_ui_app STATIC ${MUZAITEN_UI_APP_SOURCES})
 muzaiten_configure_library(muzaiten_ui_app)
 target_link_libraries(muzaiten_ui_app PUBLIC
+    muzaiten_runtime
+    muzaiten_artwork
     muzaiten_ui_library
     muzaiten_ui_tables
     muzaiten_ui_search
@@ -976,6 +1045,8 @@ target_link_libraries(muzaiten_ui_app PUBLIC
 add_library(muzaiten_app STATIC ${MUZAITEN_APPLICATION_SOURCES})
 muzaiten_configure_library(muzaiten_app)
 target_link_libraries(muzaiten_app PUBLIC
+    muzaiten_runtime
+    muzaiten_ui_app
     muzaiten_core
     muzaiten_db
     muzaiten_features
@@ -1001,6 +1072,12 @@ target_link_libraries(muzaiten_app PUBLIC
     PkgConfig::TAGLIB
     PkgConfig::ZSTD
 )
+
+foreach(frontend_target
+    muzaiten_ui_support muzaiten_ui_data muzaiten_ui_search muzaiten_ui_tables
+    muzaiten_ui_library muzaiten_ui_scrobble muzaiten_ui_dialogs)
+    target_link_libraries(${frontend_target} PUBLIC muzaiten_runtime Qt6::Concurrent)
+endforeach()
 
 add_executable(muzaiten src/app/main.cpp resources/resources.qrc)
 muzaiten_configure_executable(muzaiten)

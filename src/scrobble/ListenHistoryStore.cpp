@@ -1,4 +1,5 @@
 #include "scrobble/ListenHistoryStore.h"
+#include "core/ThreadGuard.h"
 #include "db/SqlUtil.h"
 #include <QSqlError>
 
@@ -149,7 +150,7 @@ int deleteByPaths(QSqlDatabase database, const QString &table, const QString &co
         return 0;
     }
 
-    QSqlQuery query(database);
+    SqlUtil::Query query(database);
     query.prepare(QStringLiteral("DELETE FROM %1 WHERE %2 IN (%3)")
                       .arg(table, column, placeholders(paths.size())));
     for (const QString &path : paths) {
@@ -169,6 +170,7 @@ const QString ListenHistoryStore::ListenBrainz = QStringLiteral("listenbrainz");
 ListenHistoryStore::ListenHistoryStore(const QString &path, Access access)
     : m_connectionName(QStringLiteral("muzaiten-history-%1").arg(reinterpret_cast<quintptr>(this)))
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::ListenHistoryStore");
     if (access == Access::ReadOnly) {
         if (!QFileInfo(path).isFile()) {
             m_lastError = QStringLiteral("Listening history not found");
@@ -181,7 +183,7 @@ ListenHistoryStore::ListenHistoryStore(const QString &path, Access access)
             m_lastError = m_db.lastError().text();
             return;
         }
-        QSqlQuery query(m_db);
+        SqlUtil::Query query(m_db);
         query.exec(QStringLiteral("PRAGMA query_only=ON"));
         if (!query.exec(QStringLiteral("SELECT value FROM meta WHERE key = 'schemaVersion'")) || !query.next()
             || query.value(0).toInt() != currentSchemaVersion) {
@@ -201,7 +203,7 @@ ListenHistoryStore::ListenHistoryStore(const QString &path, Access access)
         return;
     }
 
-    QSqlQuery pragma(m_db);
+    SqlUtil::Query pragma(m_db);
     pragma.exec(QStringLiteral("PRAGMA journal_mode=WAL"));
     pragma.exec(QStringLiteral("PRAGMA synchronous=NORMAL"));
     pragma.exec(QStringLiteral("PRAGMA busy_timeout=5000"));
@@ -214,7 +216,7 @@ ListenHistoryStore::ListenHistoryStore(const QString &path, Access access)
     }
     const auto rollback = qScopeGuard([this] { if (!m_ready) m_db.rollback(); });
     if (!SqlUtil::validateSchemaVersion(m_db, QStringLiteral("meta"), QStringLiteral("schemaVersion"), currentSchemaVersion, &m_lastError)) return;
-    QSqlQuery create(m_db);
+    SqlUtil::Query create(m_db);
     if (!create.exec(QStringLiteral(
         "CREATE TABLE IF NOT EXISTS listens ("
         " id INTEGER PRIMARY KEY,"
@@ -380,7 +382,7 @@ ListenHistoryStore::ListenHistoryStore(const QString &path, Access access)
         return;
     }
 
-    QSqlQuery version(m_db);
+    SqlUtil::Query version(m_db);
     version.prepare(QStringLiteral(
         "INSERT INTO meta(key, value) VALUES('schemaVersion', ?) "
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value"));
@@ -396,10 +398,12 @@ ListenHistoryStore::ListenHistoryStore(const QString &path, Access access)
     if (!SqlUtil::writeWalFrame(m_db, &m_lastError)) return;
     m_ready = m_db.commit();
     if (!m_ready) m_lastError = m_db.lastError().text();
+    if (!m_ready) m_lastError = m_db.lastError().text();
 }
 
 bool ListenHistoryStore::migrateLegacyDeliveries()
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::migrateLegacyDeliveries");
     if (!m_db.isOpen() || metaValue(QString::fromLatin1(kDeliveryMigrationKey)) == QLatin1String("1")) {
         return m_db.isOpen();
     }
@@ -412,7 +416,7 @@ bool ListenHistoryStore::migrateLegacyDeliveries()
     if (!migration.active()) return false;
 
     const auto convert = [this](const QString &owedColumn, const QString &sentColumn, const QString &destinationId) {
-        QSqlQuery query(m_db);
+        SqlUtil::Query query(m_db);
         query.prepare(QStringLiteral("INSERT OR IGNORE INTO listen_deliveries(listen_id, destination_id, sent) "
                                      "SELECT id, ?, %1 FROM listens WHERE %2 = 1")
                           .arg(sentColumn, owedColumn));
@@ -431,7 +435,7 @@ bool ListenHistoryStore::migrateLegacyDeliveries()
         return false;
     }
 
-    QSqlQuery marker(m_db);
+    SqlUtil::Query marker(m_db);
     marker.prepare(QStringLiteral("INSERT INTO meta(key, value) VALUES(?, '1') "
                                   "ON CONFLICT(key) DO UPDATE SET value = excluded.value"));
     marker.addBindValue(QString::fromLatin1(kDeliveryMigrationKey));
@@ -453,46 +457,72 @@ ListenHistoryStore::~ListenHistoryStore()
 
 bool ListenHistoryStore::isOpen() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::isOpen");
     return m_ready && m_db.isOpen();
+}
+
+bool ListenHistoryStore::beginBatch()
+{
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::beginBatch");
+    SqlUtil::Query query(m_db);
+    if (query.exec(QStringLiteral("SAVEPOINT muzaiten_history_batch"))) return true;
+    m_lastError = query.lastError().text();
+    return false;
+}
+
+bool ListenHistoryStore::commitBatch()
+{
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::commitBatch");
+    SqlUtil::Query query(m_db);
+    if (query.exec(QStringLiteral("RELEASE SAVEPOINT muzaiten_history_batch"))) return true;
+    m_lastError = query.lastError().text();
+    return false;
+}
+
+void ListenHistoryStore::rollbackBatch()
+{
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::rollbackBatch");
+    SqlUtil::Query query(m_db);
+    query.exec(QStringLiteral("ROLLBACK TO SAVEPOINT muzaiten_history_batch"));
+    query.exec(QStringLiteral("RELEASE SAVEPOINT muzaiten_history_batch"));
 }
 
 void ListenHistoryStore::releaseCacheMemory()
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::releaseCacheMemory");
     if (!m_db.isOpen()) {
         return;
     }
 
-    QSqlQuery pragma(m_db);
+    SqlUtil::Query pragma(m_db);
     pragma.exec(QStringLiteral("PRAGMA shrink_memory"));
 }
 
 bool ListenHistoryStore::disableAutoCheckpoint()
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::disableAutoCheckpoint");
     return isOpen() && SqlUtil::disableAutoCheckpoint(m_db);
 }
 
 qint64 ListenHistoryStore::recordListen(const Track &track, qint64 listenedAtSecs,
                                         const QStringList &destinationIds)
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::recordListen");
     const QString title = track.title.trimmed().isEmpty() ? track.filename : track.title.trimmed();
     const QString artist = track.artistName.trimmed().isEmpty() ? track.albumArtistName.trimmed() : track.artistName.trimmed();
     if (!m_db.isOpen() || listenedAtSecs <= 0 || title.isEmpty()) {
         return -1;
     }
 
-    if (!m_db.transaction()) {
+    SqlUtil::Savepoint transaction(m_db, &m_lastError);
+    if (!transaction.active())
         return -1;
-    }
-    const auto rollback = [this]() {
-        m_db.rollback();
-        return qint64(-1);
-    };
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     if (!query.prepare(QStringLiteral(
         "INSERT OR IGNORE INTO listens(listened_at, title, artist, album, path, duration_ms, track_json) "
         "VALUES(?, ?, ?, ?, ?, ?, ?)"))) {
-        return rollback();
+        return -1;
     }
     query.addBindValue(listenedAtSecs);
     query.addBindValue(title);
@@ -504,12 +534,12 @@ qint64 ListenHistoryStore::recordListen(const Track &track, qint64 listenedAtSec
     query.addBindValue(track.durationMs);
     query.addBindValue(QString::fromUtf8(QJsonDocument(trackToJson(track)).toJson(QJsonDocument::Compact)));
     if (!query.exec() || query.numRowsAffected() <= 0) {
-        return rollback();
+        return -1;
     }
 
     const qint64 listenId = query.lastInsertId().toLongLong();
     if (listenId <= 0) {
-        return rollback();
+        return -1;
     }
     QSet<QString> uniqueDestinations;
     for (const QString &destinationId : destinationIds) {
@@ -519,32 +549,31 @@ qint64 ListenHistoryStore::recordListen(const Track &track, qint64 listenedAtSec
         }
     }
     for (const QString &destinationId : uniqueDestinations) {
-        QSqlQuery delivery(m_db);
+        SqlUtil::Query delivery(m_db);
         if (!delivery.prepare(QStringLiteral(
                 "INSERT OR IGNORE INTO listen_deliveries(listen_id, destination_id, sent) VALUES(?, ?, 0)"))) {
-            return rollback();
+            return -1;
         }
         delivery.addBindValue(listenId);
         delivery.addBindValue(destinationId);
         if (!delivery.exec()) {
-            return rollback();
+            return -1;
         }
     }
-    if (!m_db.commit()) {
-        m_db.rollback();
+    if (!transaction.commit())
         return -1;
-    }
     return listenId;
 }
 
 QList<ListenHistoryStore::Listen> ListenHistoryStore::unsent(const QString &destinationId, int limit) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::unsent");
     QList<Listen> listens;
     if (!m_db.isOpen() || destinationId.isEmpty() || limit <= 0) {
         return listens;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "SELECT l.id, l.listened_at, l.track_json FROM listens l "
         "JOIN listen_deliveries d ON d.listen_id = l.id "
@@ -566,20 +595,23 @@ QList<ListenHistoryStore::Listen> ListenHistoryStore::unsent(const QString &dest
 
 int ListenHistoryStore::pendingCount(const QString &destinationId) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::pendingCount");
     return deliveryCount(destinationId, false);
 }
 
 int ListenHistoryStore::sentCount(const QString &destinationId) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::sentCount");
     return deliveryCount(destinationId, true);
 }
 
 int ListenHistoryStore::deliveryCount(const QString &destinationId, bool sent) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::deliveryCount");
     if (!m_db.isOpen() || destinationId.isEmpty()) {
         return 0;
     }
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "SELECT COUNT(*) FROM listen_deliveries WHERE destination_id = ? AND sent = ?"));
     query.addBindValue(destinationId);
@@ -592,10 +624,11 @@ int ListenHistoryStore::deliveryCount(const QString &destinationId, bool sent) c
 
 int ListenHistoryStore::totalCount() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::totalCount");
     if (!m_db.isOpen()) {
         return 0;
     }
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     if (!query.exec(QStringLiteral("SELECT COUNT(*) FROM listens")) || !query.next()) {
         return 0;
     }
@@ -604,10 +637,11 @@ int ListenHistoryStore::totalCount() const
 
 void ListenHistoryStore::markSent(const QString &destinationId, const QList<qint64> &ids)
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::markSent");
     if (!m_db.isOpen() || destinationId.isEmpty() || ids.isEmpty()) {
         return;
     }
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("UPDATE listen_deliveries SET sent = 1 "
                                  "WHERE destination_id = ? AND listen_id IN (%1)")
                       .arg(placeholders(ids.size())));
@@ -620,12 +654,13 @@ void ListenHistoryStore::markSent(const QString &destinationId, const QList<qint
 
 int ListenHistoryStore::clearPending(const QString &destinationId)
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::clearPending");
     if (!m_db.isOpen() || destinationId.isEmpty()) {
         return 0;
     }
     // Dropping the obligation, not the listen: local history is permanent and
     // deliveries already completed stay recorded as completed.
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("DELETE FROM listen_deliveries WHERE destination_id = ? AND sent = 0"));
     query.addBindValue(destinationId);
     if (!query.exec()) {
@@ -636,32 +671,37 @@ int ListenHistoryStore::clearPending(const QString &destinationId)
 
 int ListenHistoryStore::markOwed(const QString &destinationId, const QList<qint64> &ids)
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::markOwed");
     if (!m_db.isOpen() || destinationId.isEmpty() || ids.isEmpty()) {
         return 0;
     }
     int enqueued = 0;
-    m_db.transaction();
+    SqlUtil::Savepoint transaction(m_db, &m_lastError);
+    if (!transaction.active()) return 0;
     for (qint64 id : ids) {
-        QSqlQuery query(m_db);
+        SqlUtil::Query query(m_db);
         query.prepare(QStringLiteral(
             "INSERT OR IGNORE INTO listen_deliveries(listen_id, destination_id, sent) "
             "SELECT id, ?, 0 FROM listens WHERE id = ?"));
         query.addBindValue(destinationId);
         query.addBindValue(id);
-        if (query.exec()) {
-            enqueued += query.numRowsAffected();
+        if (!query.exec()) {
+            m_lastError = query.lastError().text();
+            return 0;
         }
+        enqueued += query.numRowsAffected();
     }
-    m_db.commit();
+    if (!transaction.commit()) return 0;
     return enqueued;
 }
 
 int ListenHistoryStore::forgetDestination(const QString &destinationId)
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::forgetDestination");
     if (!m_db.isOpen() || destinationId.isEmpty()) {
         return 0;
     }
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("DELETE FROM listen_deliveries WHERE destination_id = ?"));
     query.addBindValue(destinationId);
     if (!query.exec()) {
@@ -701,12 +741,13 @@ bool ListenHistoryStore::HistoryRow::sentTo(const QString &destinationId) const
 
 QList<ListenHistoryStore::HistoryRow> ListenHistoryStore::historyRows(int limit, int offset) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::historyRows");
     QList<HistoryRow> rows;
     if (!m_db.isOpen() || limit <= 0 || offset < 0) {
         return rows;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "SELECT id, listened_at, track_json "
         "FROM listens ORDER BY listened_at DESC, id DESC LIMIT ? OFFSET ?"));
@@ -730,7 +771,7 @@ QList<ListenHistoryStore::HistoryRow> ListenHistoryStore::historyRows(int limit,
 
     // Deliveries for exactly the page just read, in one pass, so the cost stays
     // proportional to the page rather than to the whole history.
-    QSqlQuery deliveries(m_db);
+    SqlUtil::Query deliveries(m_db);
     deliveries.prepare(QStringLiteral(
         "SELECT listen_id, destination_id, sent FROM listen_deliveries "
         "WHERE listen_id IN (%1) ORDER BY destination_id ASC")
@@ -755,11 +796,12 @@ QList<ListenHistoryStore::HistoryRow> ListenHistoryStore::historyRows(int limit,
 
 qint64 ListenHistoryStore::recordPlayEvent(const PlayEvent &event)
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::recordPlayEvent");
     if (!m_db.isOpen() || event.outcome.isEmpty() || event.sessionId.isEmpty() || event.track.path.isEmpty()) {
         return -1;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "INSERT INTO play_events(started_at, ended_at, played_ms, duration_ms, completion, outcome, "
         "user_initiated, source, shuffle_mode, track_path, mb_recording_id, previous_track_path, "
@@ -790,12 +832,13 @@ qint64 ListenHistoryStore::recordPlayEvent(const PlayEvent &event)
 
 QList<ListenHistoryStore::PlayEvent> ListenHistoryStore::recentPlayEvents(int limit, int offset) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::recentPlayEvents");
     QList<PlayEvent> events;
     if (!m_db.isOpen() || limit <= 0 || offset < 0) {
         return events;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "SELECT id, started_at, ended_at, played_ms, duration_ms, completion, outcome, user_initiated, "
         "source, shuffle_mode, previous_track_path, session_id, track_json "
@@ -828,10 +871,11 @@ QList<ListenHistoryStore::PlayEvent> ListenHistoryStore::recentPlayEvents(int li
 
 int ListenHistoryStore::playEventCount() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::playEventCount");
     if (!m_db.isOpen()) {
         return 0;
     }
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     if (!query.exec(QStringLiteral("SELECT COUNT(*) FROM play_events")) || !query.next()) {
         return 0;
     }
@@ -840,11 +884,12 @@ int ListenHistoryStore::playEventCount() const
 
 bool ListenHistoryStore::recordRatingEvent(const RatingEvent &event)
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::recordRatingEvent");
     if (!m_db.isOpen() || event.occurredAtSecs <= 0 || event.track.path.isEmpty() || event.sourceSurface.isEmpty()) {
         return false;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "INSERT INTO rating_events(occurred_at, track_path, mb_recording_id, old_user_rating, "
         "old_effective_rating, new_rating, source_surface, playing_track_path, playing_source, "
@@ -874,6 +919,7 @@ bool ListenHistoryStore::recordRatingEvent(const RatingEvent &event)
 
 QVector<ListenHistoryStore::RatingEvent> ListenHistoryStore::ratingEvents(int limit) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::ratingEvents");
     QVector<RatingEvent> events;
     if (!m_db.isOpen() || limit == 0) {
         return events;
@@ -886,7 +932,7 @@ QVector<ListenHistoryStore::RatingEvent> ListenHistoryStore::ratingEvents(int li
     if (limit > 0) {
         sql += QStringLiteral(" LIMIT ?");
     }
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(sql);
     if (limit > 0) {
         query.addBindValue(limit);
@@ -920,11 +966,12 @@ QVector<ListenHistoryStore::RatingEvent> ListenHistoryStore::ratingEvents(int li
 
 bool ListenHistoryStore::recordQueueRemoval(const QueueRemovalEvent &event)
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::recordQueueRemoval");
     if (!m_db.isOpen() || event.occurredAtSecs <= 0 || event.track.path.isEmpty()) {
         return false;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "INSERT INTO queue_removals(occurred_at, track_path, mb_recording_id, "
         "was_radio_pick, was_unheard, radio_active) "
@@ -942,6 +989,7 @@ bool ListenHistoryStore::recordQueueRemoval(const QueueRemovalEvent &event)
 
 QVector<ListenHistoryStore::QueueRemovalEvent> ListenHistoryStore::queueRemovalEvents(int limit) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::queueRemovalEvents");
     QVector<QueueRemovalEvent> events;
     if (!m_db.isOpen() || limit == 0) {
         return events;
@@ -953,7 +1001,7 @@ QVector<ListenHistoryStore::QueueRemovalEvent> ListenHistoryStore::queueRemovalE
     if (limit > 0) {
         sql += QStringLiteral(" LIMIT ?");
     }
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(sql);
     if (limit > 0) {
         query.addBindValue(limit);
@@ -977,12 +1025,13 @@ QVector<ListenHistoryStore::QueueRemovalEvent> ListenHistoryStore::queueRemovalE
 
 bool ListenHistoryStore::recordRadioPick(const RadioPickEvent &event)
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::recordRadioPick");
     if (!m_db.isOpen() || event.occurredAtSecs <= 0 || event.track.path.isEmpty()
         || event.sessionKind.isEmpty() || event.weightsJson.trimmed().isEmpty()) {
         return false;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "INSERT INTO radio_picks(occurred_at, track_path, mb_recording_id, session_kind, "
         "exploration, weights_json, components_json, score) "
@@ -1002,6 +1051,7 @@ bool ListenHistoryStore::recordRadioPick(const RadioPickEvent &event)
 
 QVector<ListenHistoryStore::RadioPickEvent> ListenHistoryStore::radioPickEvents(int limit) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::radioPickEvents");
     QVector<RadioPickEvent> events;
     if (!m_db.isOpen() || limit == 0) {
         return events;
@@ -1014,7 +1064,7 @@ QVector<ListenHistoryStore::RadioPickEvent> ListenHistoryStore::radioPickEvents(
     if (limit > 0) {
         sql += QStringLiteral(" LIMIT ?");
     }
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(sql);
     if (limit > 0) {
         query.addBindValue(limit);
@@ -1040,6 +1090,7 @@ QVector<ListenHistoryStore::RadioPickEvent> ListenHistoryStore::radioPickEvents(
 
 int ListenHistoryStore::forgetTrackBehavior(const QStringList &paths, bool includeImportedListens)
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::forgetTrackBehavior");
     if (!m_db.isOpen()) {
         return 0;
     }
@@ -1054,22 +1105,19 @@ int ListenHistoryStore::forgetTrackBehavior(const QStringList &paths, bool inclu
         return 0;
     }
 
-    if (!m_db.transaction()) {
-        return 0;
-    }
+    SqlUtil::Savepoint transaction(m_db, &m_lastError);
+    if (!transaction.active()) return 0;
     int removed = deleteByPaths(m_db, QStringLiteral("play_events"), QStringLiteral("track_path"), uniquePaths);
     if (includeImportedListens) {
         removed += deleteByPaths(m_db, QStringLiteral("imported_listens"), QStringLiteral("matched_track_path"), uniquePaths);
     }
-    if (!m_db.commit()) {
-        m_db.rollback();
-        return 0;
-    }
+    if (!transaction.commit()) return 0;
     return removed;
 }
 
 int ListenHistoryStore::recordImportedListens(const QList<ImportedListen> &rows)
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::recordImportedListens");
     if (!m_db.isOpen() || rows.isEmpty()) {
         return 0;
     }
@@ -1077,18 +1125,19 @@ int ListenHistoryStore::recordImportedListens(const QList<ImportedListen> &rows)
     // Cross-dedup lookup: does an identical (listened_at, artist, title) row
     // already exist in `listens`? Those are the user's own scrobbles muzaiten
     // submitted, so importing the service's echo of them would double-count.
-    QSqlQuery existing(m_db);
+    SqlUtil::Query existing(m_db);
     existing.prepare(QStringLiteral(
         "SELECT 1 FROM listens WHERE listened_at = ? AND artist = ? AND title = ? LIMIT 1"));
 
-    QSqlQuery insert(m_db);
+    SqlUtil::Query insert(m_db);
     insert.prepare(QStringLiteral(
         "INSERT OR IGNORE INTO imported_listens"
         "(source, listened_at, title, artist, album, mb_recording_id, matched_track_path) "
         "VALUES(?, ?, ?, ?, ?, ?, ?)"));
 
     int inserted = 0;
-    m_db.transaction();
+    SqlUtil::Savepoint transaction(m_db, &m_lastError);
+    if (!transaction.active()) return 0;
     for (const ImportedListen &row : rows) {
         const QString title = row.title.trimmed();
         const QString artist = row.artist.trimmed();
@@ -1099,7 +1148,11 @@ int ListenHistoryStore::recordImportedListens(const QList<ImportedListen> &rows)
         existing.addBindValue(row.listenedAtSecs);
         existing.addBindValue(artist);
         existing.addBindValue(title);
-        const bool ownScrobble = existing.exec() && existing.next();
+        if (!existing.exec()) {
+            m_lastError = existing.lastError().text();
+            return 0;
+        }
+        const bool ownScrobble = existing.next();
         existing.finish();
         if (ownScrobble) {
             continue;
@@ -1117,23 +1170,26 @@ int ListenHistoryStore::recordImportedListens(const QList<ImportedListen> &rows)
         insert.addBindValue(row.matchedTrackPath.isEmpty()
                                 ? QVariant(QMetaType(QMetaType::QString))
                                 : QVariant(row.matchedTrackPath));
-        if (insert.exec() && insert.numRowsAffected() > 0) {
-            ++inserted;
+        if (!insert.exec()) {
+            m_lastError = insert.lastError().text();
+            return 0;
         }
+        if (insert.numRowsAffected() > 0) ++inserted;
     }
-    m_db.commit();
+    if (!transaction.commit()) return 0;
     return inserted;
 }
 
 bool ListenHistoryStore::upsertPlaycountBaseline(const PlaycountBaseline &row)
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::upsertPlaycountBaseline");
     const QString artist = row.artist.trimmed();
     const QString title = row.title.trimmed();
     if (!m_db.isOpen() || row.source.isEmpty() || artist.isEmpty() || title.isEmpty()) {
         return false;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "INSERT INTO playcount_baselines"
         "(source, artist, title, mb_recording_id, matched_track_path, count, synced_at) "
@@ -1157,11 +1213,12 @@ bool ListenHistoryStore::upsertPlaycountBaseline(const PlaycountBaseline &row)
 
 QList<ListenHistoryStore::PlaycountBaseline> ListenHistoryStore::playcountBaselines(const QString &source) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::playcountBaselines");
     QList<PlaycountBaseline> rows;
     if (!m_db.isOpen()) {
         return rows;
     }
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "SELECT source, artist, title, mb_recording_id, matched_track_path, count, synced_at "
         "FROM playcount_baselines WHERE source = ? ORDER BY count DESC"));
@@ -1185,10 +1242,11 @@ QList<ListenHistoryStore::PlaycountBaseline> ListenHistoryStore::playcountBaseli
 
 int ListenHistoryStore::importedListenCount(const QString &source) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::importedListenCount");
     if (!m_db.isOpen()) {
         return 0;
     }
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("SELECT COUNT(*) FROM imported_listens WHERE source = ?"));
     query.addBindValue(source);
     if (!query.exec() || !query.next()) {
@@ -1199,6 +1257,7 @@ int ListenHistoryStore::importedListenCount(const QString &source) const
 
 QHash<QString, ListenHistoryStore::TrackAffinityRow> ListenHistoryStore::trackAffinities() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::trackAffinities");
     QHash<QString, TrackAffinityRow> affinities;
     if (!m_db.isOpen()) {
         return affinities;
@@ -1210,7 +1269,7 @@ QHash<QString, ListenHistoryStore::TrackAffinityRow> ListenHistoryStore::trackAf
     // rule ListenTracker uses). A skip past that point already produced a
     // listens row: the user heard the song and moved on, which is a listen,
     // not a rejection ("skipped near the end" must not read as dislike).
-    QSqlQuery events(m_db);
+    SqlUtil::Query events(m_db);
     if (events.exec(QStringLiteral(
             "SELECT track_path, COUNT(*), "
             "SUM(outcome = 'finished'), "
@@ -1228,7 +1287,7 @@ QHash<QString, ListenHistoryStore::TrackAffinityRow> ListenHistoryStore::trackAf
     }
 
     // Local listens by resolved path.
-    QSqlQuery listens(m_db);
+    SqlUtil::Query listens(m_db);
     if (listens.exec(QStringLiteral(
             "SELECT path, COUNT(*) FROM listens WHERE path IS NOT NULL AND path <> '' GROUP BY path"))) {
         while (listens.next()) {
@@ -1237,7 +1296,7 @@ QHash<QString, ListenHistoryStore::TrackAffinityRow> ListenHistoryStore::trackAf
     }
 
     // Imported listens by matched library path (unmatched rows carry NULL).
-    QSqlQuery imported(m_db);
+    SqlUtil::Query imported(m_db);
     if (imported.exec(QStringLiteral(
             "SELECT matched_track_path, COUNT(*) FROM imported_listens "
             "WHERE matched_track_path IS NOT NULL AND matched_track_path <> '' GROUP BY matched_track_path"))) {
@@ -1247,7 +1306,7 @@ QHash<QString, ListenHistoryStore::TrackAffinityRow> ListenHistoryStore::trackAf
     }
 
     // Playcount baselines: max across services (never summed — sources overlap).
-    QSqlQuery baselines(m_db);
+    SqlUtil::Query baselines(m_db);
     if (baselines.exec(QStringLiteral(
             "SELECT matched_track_path, MAX(count) FROM playcount_baselines "
             "WHERE matched_track_path IS NOT NULL AND matched_track_path <> '' GROUP BY matched_track_path"))) {
@@ -1261,10 +1320,11 @@ QHash<QString, ListenHistoryStore::TrackAffinityRow> ListenHistoryStore::trackAf
 
 QString ListenHistoryStore::metaValue(const QString &key) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::metaValue");
     if (!m_db.isOpen()) {
         return {};
     }
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("SELECT value FROM meta WHERE key = ?"));
     query.addBindValue(key);
     if (!query.exec() || !query.next()) {
@@ -1275,10 +1335,11 @@ QString ListenHistoryStore::metaValue(const QString &key) const
 
 void ListenHistoryStore::setMetaValue(const QString &key, const QString &value)
 {
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::setMetaValue");
     if (!m_db.isOpen()) {
         return;
     }
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "INSERT INTO meta(key, value) VALUES(?, ?) "
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value"));

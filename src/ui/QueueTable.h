@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/Track.h"
+#include "runtime/CoreCommands.h"
 #include "search/SearchMatcher.h"
 #include "ui/KeyBindingTypes.h"
 #include "ui/KeybindCatalog.h"
@@ -66,6 +67,7 @@ public:
     void setRadioActive(bool active) { m_radioActive = active; }
 
 signals:
+    void queueCommandRequested(CoreCommand command);
     void trackActivated(int index);
     void startRadioRequested(const QVector<Track> &tracks);
     void trackFlagChanged(const Track &track, const QString &flag, bool on);
@@ -108,6 +110,8 @@ private:
 
     QueueTablePreset m_preset = QueueTablePreset::Sidebar;
     QueueStore *m_store = nullptr;
+    Async::Revision m_dragRevision = 0;
+    QVector<RowRef> m_dragRows;
     KeyBindingMap m_keyBindings;
     QString m_keyBindingProfileName;
     KeyBindingOverrides m_keyBindingOverrides;

@@ -1,5 +1,6 @@
 #include "db/Database.h"
 #include "db/SqlUtil.h"
+#include "core/ThreadGuard.h"
 
 #include <QFileInfo>
 #include <QSet>
@@ -36,7 +37,8 @@ QString triggerName(const QString &table, const QString &operation)
 
 bool Database::ensureSearchRevision()
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("Database::ensureSearchRevision");
+    SqlUtil::Query query(m_db);
     bool identityValid = false;
     if (query.exec(QStringLiteral("SELECT database_id, revision FROM search_content_state WHERE singleton=1")) && query.next()) {
         bool ok = false;
@@ -90,8 +92,9 @@ bool Database::ensureSearchRevision()
 
 Database::SearchContentState Database::searchContentState() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::searchContentState");
     SearchContentState state;
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     if (!query.exec(QStringLiteral("SELECT database_id, revision FROM search_content_state WHERE singleton=1")) || !query.next()) return state;
     bool ok = false;
     state.revision = query.value(1).toLongLong(&ok);

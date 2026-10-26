@@ -2,6 +2,7 @@
 
 #include "core/HumanQuantity.h"
 #include "db/Database.h"
+#include "runtime/LibraryReader.h"
 #include "features/FeatureStore.h"
 #include "features/QueryEmbedding.h"
 #include "features/QueryVectorCache.h"
@@ -28,8 +29,9 @@ enum Column { ColRank = 0, ColScore, ColTitle, ColArtist, ColAlbum, ColYear, Col
 
 } // namespace
 
-SemanticSearchDialog::SemanticSearchDialog(QString libraryDbPath, QString featuresDbPath, QWidget *parent)
+SemanticSearchDialog::SemanticSearchDialog(LibraryReader *reader, QString libraryDbPath, QString featuresDbPath, QWidget *parent)
     : QDialog(parent)
+    , m_reader(reader)
     , m_libraryDbPath(std::move(libraryDbPath))
     , m_featuresDbPath(std::move(featuresDbPath))
 {
@@ -99,8 +101,7 @@ SemanticSearchDialog::SemanticSearchDialog(QString libraryDbPath, QString featur
 
 SemanticSearchDialog::~SemanticSearchDialog()
 {
-    m_generation.fetch_add(1); // orphan any in-flight worker result
-    joinWorker();
+    m_generation->fetch_add(1); // orphan any in-flight worker result
 }
 
 void SemanticSearchDialog::focusQuery()
@@ -109,40 +110,29 @@ void SemanticSearchDialog::focusQuery()
     m_query->selectAll();
 }
 
-void SemanticSearchDialog::joinWorker()
-{
-    if (m_worker.joinable()) {
-        m_worker.join();
-    }
-}
-
 void SemanticSearchDialog::submitQuery()
 {
     const QString text = m_query->text().trimmed();
     if (text.isEmpty()) {
         return;
     }
-    joinWorker();
-    const quint64 generation = m_generation.fetch_add(1) + 1;
+    if (!m_reader) return;
+    const quint64 generation = m_generation->fetch_add(1) + 1;
     m_query->setEnabled(false);
     m_status->setText(tr("Searching \"%1\"...").arg(text));
 
-    const QString libraryPath = m_libraryDbPath;
-    const QString featuresPath = m_featuresDbPath;
     auto embeddingsSnapshot = m_embeddings;
-    m_worker = std::thread([this, generation, text, libraryPath, featuresPath, embeddingsSnapshot]() {
+    const auto cancellation = m_generation;
+    m_reader->read(this, generation, [generation, text, cancellation, embeddingsSnapshot](LibraryReader::Stores &stores) {
         QueryOutcome outcome;
         QElapsedTimer embedTimer;
         embedTimer.start();
 
-        FeatureStore features(featuresPath);
+        FeatureStore &features = stores.features;
         if (!features.isOpen()) {
             outcome.error = tr("No analyzed features found. Enable semantic analysis and run "
                                "Library > Audio analysis > Analyze library audio first.");
-            QMetaObject::invokeMethod(this, [this, generation, outcome]() {
-                presentOutcome(generation, outcome);
-            }, Qt::QueuedConnection);
-            return;
+            return outcome;
         }
 
         QueryVectorCache::Identity identity;
@@ -164,13 +154,10 @@ void SemanticSearchDialog::submitQuery()
         }
         if (queryVector.isEmpty()) {
             const QueryEmbedding::Result embedded = QueryEmbedding::viaFeatures(text, kProviderTimeoutMs,
-                [this, generation] { return m_generation.load() != generation; });
+                [cancellation, generation] { return cancellation->load() != generation; });
             if (!embedded.ok()) {
                 outcome.error = embedded.error;
-                QMetaObject::invokeMethod(this, [this, generation, outcome]() {
-                    presentOutcome(generation, outcome);
-                }, Qt::QueuedConnection);
-                return;
+            return outcome;
             }
             if (identity.valid()) {
                 const QJsonObject metadata = embedded.metadata;
@@ -182,10 +169,7 @@ void SemanticSearchDialog::submitQuery()
                 if (!matches) {
                     outcome.error = tr("The provider's model no longer matches the analyzed library; "
                                        "run Library > Analyze library audio to refresh embeddings.");
-                    QMetaObject::invokeMethod(this, [this, generation, outcome]() {
-                        presentOutcome(generation, outcome);
-                    }, Qt::QueuedConnection);
-                    return;
+            return outcome;
                 }
                 QueryVectorCache cache(QueryVectorCache::defaultPath());
                 cache.store(identity, text, embedded.vector);
@@ -211,48 +195,36 @@ void SemanticSearchDialog::submitQuery()
         if (embeddings->isEmpty()) {
             outcome.error = tr("The feature store has no semantic embeddings yet. Enable semantic "
                                "analysis and run Library > Analyze library audio.");
-            QMetaObject::invokeMethod(this, [this, generation, outcome]() {
-                presentOutcome(generation, outcome);
-            }, Qt::QueuedConnection);
-            return;
+            return outcome;
         }
 
         const QVector<SemanticSearchData::GroupScore> ranked =
             SemanticSearchData::rankEmbeddings(queryVector, *embeddings, kCandidateLimit);
 
-        Database db(QStringLiteral("semantic-search-%1")
-                        .arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-        if (!db.open(libraryPath)) {
-            outcome.error = tr("Could not open the library database.");
-            QMetaObject::invokeMethod(this, [this, generation, outcome]() {
-                presentOutcome(generation, outcome);
-            }, Qt::QueuedConnection);
-            return;
-        }
+        Database &db = stores.library;
         const QHash<qint64, QString> pins = db.contentGroupPins();
-        for (const SemanticSearchData::GroupScore &candidate : ranked) {
-            Track track;
-            const QString pinned = pins.value(candidate.groupId);
-            if (!pinned.isEmpty()) {
-                track = db.trackForPath(pinned);
-            }
-            if (track.path.isEmpty()) {
-                const QStringList paths = features.pathsInGroup(candidate.groupId);
-                for (const QString &path : paths) {
-                    track = db.trackForPath(path);
-                    if (!track.path.isEmpty()) {
-                        break;
-                    }
-                }
-            }
-            if (track.path.isEmpty()) {
-                continue;
-            }
-            outcome.rows.push_back({track, candidate.groupId, candidate.score});
-            if (outcome.rows.size() >= kResultLimit) {
-                break;
-            }
+        QHash<qint64, QStringList> groupPaths;
+        QStringList paths;
+        for (const auto &candidate : ranked) {
+            QStringList choices;
+            if (!pins.value(candidate.groupId).isEmpty()) choices.push_back(pins.value(candidate.groupId));
+            choices += features.pathsInGroup(candidate.groupId);
+            groupPaths.insert(candidate.groupId, choices);
+            paths += choices;
         }
+        paths.removeDuplicates();
+        QHash<QString, Track> tracks;
+        for (const Track &track : db.tracksForPaths(paths)) if (!track.path.isEmpty()) tracks.insert(track.path, track);
+        for (const auto &candidate : ranked) {
+            Track track;
+            for (const QString &path : groupPaths.value(candidate.groupId)) {
+                if (tracks.contains(path)) { track = tracks.value(path); break; }
+            }
+            if (track.path.isEmpty()) continue;
+            outcome.rows.push_back({track, candidate.groupId, candidate.score});
+            if (outcome.rows.size() >= kResultLimit) break;
+        }
+
         outcome.statusDetail = tr("%1 matches from %2 embeddings. Query %3 ms (%4), ranking %5 ms.")
                                    .arg(outcome.rows.size())
                                    .arg(QLocale().toString(static_cast<qlonglong>(embeddings->size())))
@@ -260,15 +232,17 @@ void SemanticSearchDialog::submitQuery()
                                    .arg(fromCache ? tr("cached") : tr("provider"))
                                    .arg(rankTimer.elapsed());
 
-        QMetaObject::invokeMethod(this, [this, generation, outcome]() {
-            presentOutcome(generation, outcome);
-        }, Qt::QueuedConnection);
+        return outcome;
+    }, [this, generation](Async::Result<QueryOutcome> result) {
+        if (generation != m_generation->load()) return;
+        if (result.ok()) presentOutcome(generation, std::move(*result.value));
+        else { QueryOutcome failed; failed.error = result.error.message; presentOutcome(generation, std::move(failed)); }
     });
 }
 
 void SemanticSearchDialog::presentOutcome(quint64 generation, QueryOutcome outcome)
 {
-    if (generation != m_generation.load()) {
+    if (generation != m_generation->load()) {
         return; // superseded or closing
     }
     m_query->setEnabled(true);

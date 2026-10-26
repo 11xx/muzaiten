@@ -1,4 +1,5 @@
 #include "scanner/LibraryScanner.h"
+#include "core/MediaRef.h"
 
 #include "scanner/TagReader.h"
 
@@ -14,6 +15,7 @@ LibraryScanner::LibraryScanner(QObject *parent)
 QVector<Track> LibraryScanner::scan(const QString &rootPath) const
 {
     QVector<Track> tracks;
+    if (isExtensionMedia(rootPath)) return tracks;
     const QFileInfo root(rootPath);
     if (!root.isDir() || root.isSymLink()) {
         return tracks;
@@ -67,6 +69,6 @@ const QSet<QString> &LibraryScanner::supportedAudioExtensions()
 
 bool LibraryScanner::isSupportedAudioFile(const QString &path)
 {
-    return supportedAudioExtensions().contains(QFileInfo(path).suffix().toLower());
+    return !isExtensionMedia(path) && supportedAudioExtensions().contains(QFileInfo(path).suffix().toLower());
 }
 

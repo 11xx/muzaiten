@@ -3,13 +3,15 @@
 #include "playback/AudioDeviceControl.h"
 
 #include <QFileSystemWatcher>
+#include <QHash>
+
+#include <chrono>
 #include <QObject>
 #include <QTimer>
 
 // Resolves the direct card right before it is used. Card numbers change only
-// when a sound card appears or disappears, which shows as an entry added to or
-// removed from /dev/snd; a resolved card is reused until then, so a check
-// before every open costs no PipeWire query while nothing was plugged.
+// when a sound card appears or disappears. Device-node and graph changes
+// invalidate resolved cards; misses expire to allow delayed registration.
 class DirectDeviceResolver final : public QObject {
     Q_OBJECT
 
@@ -31,6 +33,10 @@ private:
     QFileSystemWatcher m_watcher;
     QTimer m_settle;
     bool m_watching = false;
-    QString m_cachedId;
-    AudioDeviceControl::DirectTarget m_cached;
+    struct Entry {
+        AudioDeviceControl::DirectTarget target;
+        std::chrono::steady_clock::time_point expires;
+    };
+    QHash<QString, Entry> m_cache;
+    quint64 m_graphRevision = 0;
 };

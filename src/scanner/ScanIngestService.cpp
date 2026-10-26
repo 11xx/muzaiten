@@ -252,21 +252,15 @@ ScanIngestService::ScanIngestService(QString databasePath, Options options, QObj
 {
     m_thread->setObjectName(QStringLiteral("scan-ingest"));
     m_worker->moveToThread(m_thread);
+    connect(m_thread, &QThread::finished, m_worker, &QObject::deleteLater);
+    connect(m_thread, &QThread::finished, this, &ScanIngestService::stopped);
     m_thread->start();
 }
 
 ScanIngestService::~ScanIngestService()
 {
-    m_stopping = true;
-    // Queued writes ahead of this call run first and are skipped; the thread
-    // then closes the connection it opened and stops.
-    QThread *thread = m_thread;
-    post([thread](Worker &worker) {
-        worker.shutdown();
-        thread->quit();
-    });
+    shutdown();
     m_thread->wait();
-    delete m_worker;
     delete m_thread;
 }
 
@@ -336,4 +330,19 @@ void ScanIngestService::stampScanRoot(int scanRootId, QString lastError)
 void ScanIngestService::whenCommitted(std::function<void()> done)
 {
     post([done = std::move(done)](Worker &worker) mutable { worker.barrier(std::move(done)); });
+}
+
+void ScanIngestService::shutdown()
+{
+    if (m_stopping.exchange(true)) return;
+    QThread *thread = m_thread;
+    post([thread](Worker &worker) {
+        worker.shutdown();
+        thread->quit();
+    });
+}
+
+bool ScanIngestService::isStopped() const
+{
+    return m_stopping && !m_thread->isRunning();
 }

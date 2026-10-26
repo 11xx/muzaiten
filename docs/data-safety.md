@@ -1,13 +1,24 @@
 # Data Safety
 
-Shutdown stops and joins in-flight workers before destroying their owners or
-stores. A slow filesystem operation can delay exit until the operation returns.
+Shutdown requests cancellation and flushes through asynchronous worker barriers
+before destroying their owners or stores. A deadline reports an unclean exit
+when work remains; the GUI does not wait indefinitely or destroy a live thread.
+Settings edits are accepted into a shared cache before their coalesced write
+commits, and persistence failures are surfaced separately.
 Scan batches commit as units; a failed batch rolls back. MPD catalog replacement
 keeps the previous catalog if the replacement fails or is interrupted, and it
 takes the library's write lock as it begins, so a scan or an edit saving at
 that moment delays the import instead of failing it.
 
 muzaiten must assume the user's music library is irreplaceable.
+
+Extension playback reports are committed to `extensions.sqlite` before they
+are sent. Delivery can repeat an event, identified by its session and event
+sequence. A helper acknowledges durable receipt and owns subsequent delivery
+to its service. Unacknowledged events are retained across disabling, removal
+and restart, and the backlog remains visible. This does not assert that the
+service accepted an event or counted a play. [Extensions](extensions.md)
+describes the accounting boundary.
 
 ## Library contract
 

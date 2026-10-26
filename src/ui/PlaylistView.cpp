@@ -1,6 +1,11 @@
 #include "ui/PlaylistView.h"
 
 #include "db/PlaylistDatabase.h"
+#include "db/Database.h"
+#include "runtime/LibraryReader.h"
+#include "runtime/LibraryWriter.h"
+#include "ui/AsyncUiWork.h"
+#include <QSignalBlocker>
 #include "ui/DenseTableDelegate.h"
 #include "ui/HeaderLabelStyle.h"
 #include "ui/IdleReleaseController.h"
@@ -904,17 +909,12 @@ QVector<Search::MatchDocument> PlaylistView::searchDocuments() const
     return docs;
 }
 
-void PlaylistView::setDatabase(PlaylistDatabase *db)
+void PlaylistView::setLibraryServices(LibraryReader *reader, LibraryWriter *writer)
 {
-    m_db = db;
+    m_reader = reader;
+    m_writer = writer;
+    if (!m_selectorContext) m_selectorContext = new QObject(this);
     reloadPlaylists();
-}
-
-void PlaylistView::setTrackResolver(std::function<Track(const QString &)> resolver)
-{
-    m_trackResolver = std::move(resolver);
-    refreshItemRatings();
-    populateItems();
 }
 
 void PlaylistView::setTrackFlagResolver(std::function<bool(const QString &, const QString &)> resolver)
@@ -1134,17 +1134,18 @@ void PlaylistView::setHeaderHeight(int height)
     m_itemTable->horizontalHeader()->setFixedHeight(std::clamp(height, 18, 40));
 }
 
-void PlaylistView::reloadPlaylists()
+void PlaylistView::populatePlaylists()
 {
-    if (m_db == nullptr) {
+    if (m_reader == nullptr) {
         return;
     }
     rememberTracklistViewState();
+    const QSignalBlocker blockSelection(m_playlistList);
     const qint64 keep = m_currentPlaylistId;
     const QString keepQueueId = m_currentQueueSnapshotId;
     m_playlistList->clear();
     const bool listActive = m_playlistList->hasFocus() || !m_itemTable->hasFocus();
-    const QVector<Playlist> playlists = m_db->playlists();
+    const QVector<Playlist> playlists = m_playlistOrder;
     for (const Playlist &playlist : playlists) {
         QString text = playlist.name;
         auto *item = new QListWidgetItem(text, m_playlistList);
@@ -1238,20 +1239,21 @@ void PlaylistView::reloadPlaylists()
                     setQueueGroupFolded(item->data(PlaylistGroupRole).toString(), false);
                 }
                 m_playlistList->setCurrentRow(row);
+                m_currentPlaylistId = currentPlaylistId();
+                m_currentQueueSnapshotId = currentQueueSnapshotId();
+                showCachedItems();
                 updatePaneFocus();
                 updateHeader();
                 return;
             }
         }
     }
-    if (keep > 0) {
-        selectPlaylist(keep);
-    } else if (m_playlistList->count() > 0) {
+    if (keep > 0) selectPlaylist(keep);
+    if (m_playlistList->currentRow() < 0 && m_playlistList->count() > 0)
         m_playlistList->setCurrentRow(nextSelectablePlaylistRow(m_playlistList, 0, +1));
-    } else {
-        m_currentPlaylistId = 0;
-        reloadItems();
-    }
+    m_currentPlaylistId = currentPlaylistId();
+    m_currentQueueSnapshotId = currentQueueSnapshotId();
+    showCachedItems();
     updatePaneFocus();
     updateHeader();
 }
@@ -1268,26 +1270,28 @@ void PlaylistView::selectPlaylist(qint64 playlistId)
 
 void PlaylistView::selectForDemo(const QString &name, const QString &trackQuery)
 {
-    int selected = -1;
-    for (int row = 0; row < m_playlistList->count(); ++row) {
-        const auto *item = m_playlistList->item(row);
-        if (item->isHidden() || !(item->flags() & Qt::ItemIsSelectable)) {
-            continue;
+    m_afterSelectorReload = [this, name, trackQuery] {
+        int selected = -1;
+        for (int row = 0; row < m_playlistList->count(); ++row) {
+            const auto *item = m_playlistList->item(row);
+            if (item->isHidden() || !(item->flags() & Qt::ItemIsSelectable)) continue;
+            if (selected < 0) selected = row;
+            if (!name.isEmpty() && item->data(PlaylistNameRole).toString().compare(name, Qt::CaseInsensitive) == 0) {
+                selected = row;
+                break;
+            }
         }
-        if (selected < 0) selected = row;
-        if (!name.isEmpty() && item->data(PlaylistNameRole).toString().compare(name, Qt::CaseInsensitive) == 0) {
-            selected = row;
-            break;
+        if (selected < 0) return;
+        m_playlistList->setCurrentRow(selected);
+        m_playlistList->scrollToItem(m_playlistList->item(selected));
+        showCachedItems();
+        const int trackRow = std::max(0, Search::firstPanelMatchRow(searchDocuments(), trackQuery));
+        if (m_itemModel->rowCount() > 0) {
+            setCurrentItemRow(trackRow);
+            m_itemTable->setFocus(Qt::OtherFocusReason);
         }
-    }
-    if (selected < 0) return;
-    m_playlistList->setCurrentRow(selected);
-    m_playlistList->scrollToItem(m_playlistList->item(selected));
-    const int trackRow = std::max(0, Search::firstPanelMatchRow(searchDocuments(), trackQuery));
-    if (m_itemModel->rowCount() > 0) {
-        setCurrentItemRow(trackRow);
-        m_itemTable->setFocus(Qt::OtherFocusReason);
-    }
+    };
+    reloadPlaylists();
 }
 
 void PlaylistView::selectItemById(qint64 itemId)
@@ -1338,11 +1342,11 @@ void PlaylistView::setPlaylistImporting(qint64 playlistId, bool importing)
 
 void PlaylistView::refreshImportingPlaylist(qint64 playlistId)
 {
-    if (m_db == nullptr || playlistId <= 0) {
+    if (m_reader == nullptr || playlistId <= 0) {
         return;
     }
     // Keep the selector count current as items stream in.
-    const int count = m_db->playlist(playlistId).itemCount;
+    const int count = m_playlists.value(playlistId).itemCount;
     for (int row = 0; row < m_playlistList->count(); ++row) {
         if (m_playlistList->item(row)->data(PlaylistIdRole).toLongLong() == playlistId) {
             m_playlistList->item(row)->setData(PlaylistItemCountRole, count);
@@ -1351,12 +1355,10 @@ void PlaylistView::refreshImportingPlaylist(qint64 playlistId)
     }
     m_playlistList->viewport()->update();
     // If the user is watching this playlist, show the new rows live.
-    if (playlistId == m_currentPlaylistId) {
-        reloadItems();
-    }
+    if (playlistId == m_currentPlaylistId) showCachedItems();
 }
 
-void PlaylistView::reloadItems()
+void PlaylistView::showCachedItems()
 {
     const QString targetKey = tracklistViewStateKey();
     if (m_loadedTracklistStateKey == targetKey) {
@@ -1371,8 +1373,8 @@ void PlaylistView::reloadItems()
                 break;
             }
         }
-    } else if (m_db != nullptr && m_currentPlaylistId > 0) {
-        m_items = m_db->items(m_currentPlaylistId);
+    } else if (m_reader != nullptr && m_currentPlaylistId > 0) {
+        m_items = m_playlistItems.value(m_currentPlaylistId);
     }
     refreshItemRatings();
     const auto stateIt = m_tracklistViewStates.constFind(targetKey);
@@ -1386,14 +1388,14 @@ void PlaylistView::reloadItems()
 
 void PlaylistView::refreshItemRatings()
 {
-    if (!m_trackResolver) {
+    if (m_trackCache.isEmpty()) {
         return;
     }
     for (PlaylistItem &item : m_items) {
         if (item.trackPath.isEmpty()) {
             continue;
         }
-        const Track track = m_trackResolver(item.trackPath);
+        const Track track = m_trackCache.value(item.trackPath);
         if (!track.path.isEmpty()) {
             item.effectiveRating0To100 = track.effectiveRating0To100;
         }
@@ -1678,11 +1680,11 @@ void PlaylistView::playCurrentPlaylist()
         emit playSavedQueueRequested(m_currentQueueSnapshotId, 0);
         return;
     }
-    if (m_db == nullptr || m_currentPlaylistId <= 0) {
+    if (m_reader == nullptr || m_currentPlaylistId <= 0) {
         return;
     }
     QStringList paths;
-    for (const PlaylistItem &item : m_db->items(m_currentPlaylistId)) {
+    for (const PlaylistItem &item : m_playlistItems.value(m_currentPlaylistId)) {
         if (isPlayablePlaylistItem(item)) {
             paths << item.trackPath;
         }
@@ -1714,11 +1716,11 @@ void PlaylistView::enqueueCurrentPlaylist(bool playNext, bool temporary)
         }
         return;
     }
-    if (m_db == nullptr || m_currentPlaylistId <= 0) {
+    if (m_reader == nullptr || m_currentPlaylistId <= 0) {
         return;
     }
     QStringList paths;
-    for (const PlaylistItem &item : m_db->items(m_currentPlaylistId)) {
+    for (const PlaylistItem &item : m_playlistItems.value(m_currentPlaylistId)) {
         if (isPlayablePlaylistItem(item)) {
             paths << item.trackPath;
         }
@@ -1885,8 +1887,8 @@ void PlaylistView::showPlaylistMenu(const QPoint &pos)
         if (!paths.isEmpty()) {
             radioSeedPath = paths.first();
         }
-    } else if (m_db != nullptr && m_currentPlaylistId > 0) {
-        for (const PlaylistItem &playlistItem : m_db->items(m_currentPlaylistId)) {
+    } else if (m_reader != nullptr && m_currentPlaylistId > 0) {
+        for (const PlaylistItem &playlistItem : m_playlistItems.value(m_currentPlaylistId)) {
             if (isPlayablePlaylistItem(playlistItem)) {
                 radioSeedPath = playlistItem.trackPath;
                 break;
@@ -2239,7 +2241,7 @@ QVector<qint64> PlaylistView::displayedItemIds() const
 
 void PlaylistView::pushUndoSnapshot()
 {
-    if (m_db == nullptr || m_currentPlaylistId <= 0) {
+    if (m_reader == nullptr || m_currentPlaylistId <= 0) {
         return;
     }
     constexpr int kMaxUndo = 50;
@@ -2251,24 +2253,20 @@ void PlaylistView::pushUndoSnapshot()
 
 void PlaylistView::undoLastChange()
 {
-    if (m_db == nullptr || m_undoStack.isEmpty()) {
+    if (m_reader == nullptr || m_undoStack.isEmpty()) {
         return;
     }
     const UndoSnapshot snapshot = m_undoStack.takeLast();
     restorePlaylistItems(snapshot.playlistId, snapshot.items);
-    // Make the restored playlist current and refresh both panes.
-    selectPlaylist(snapshot.playlistId);
-    reloadItems();
-    reloadPlaylists();
-    emit playlistItemsChanged(snapshot.playlistId);
 }
 
 void PlaylistView::restorePlaylistItems(qint64 playlistId, const QVector<PlaylistItem> &snapshot)
 {
-    if (m_db == nullptr || playlistId <= 0) {
+    if (m_reader == nullptr || playlistId <= 0) {
         return;
     }
-    const QVector<PlaylistItem> current = m_db->items(playlistId);
+    writePlaylist([playlistId, snapshot](PlaylistDatabase &db, QString &error) {
+    const QVector<PlaylistItem> current = db.items(playlistId);
     QSet<qint64> currentIds;
     for (const PlaylistItem &item : current) {
         currentIds.insert(item.id);
@@ -2284,9 +2282,9 @@ void PlaylistView::restorePlaylistItems(qint64 playlistId, const QVector<Playlis
     for (const PlaylistItem &item : snapshot) {
         qint64 id = item.id;
         if (!currentIds.contains(id)) {
-            id = m_db->addItem(playlistId, item);
+            id = db.addItem(playlistId, item);
             if (id <= 0) {
-                continue;
+                error = db.lastError(); return false;
             }
         }
         desired.push_back(id);
@@ -2294,15 +2292,17 @@ void PlaylistView::restorePlaylistItems(qint64 playlistId, const QVector<Playlis
     // Drop anything added after the snapshot (undoing an addition).
     for (const PlaylistItem &item : current) {
         if (!snapshotIds.contains(item.id)) {
-            m_db->removeItem(item.id);
+            if (!db.removeItem(item.id)) { error = db.lastError(); return false; }
         }
     }
-    m_db->reorderItems(playlistId, desired);
+    if (!db.reorderItems(playlistId, desired)) { error = db.lastError(); return false; }
+    return true;
+    }, [this, playlistId] { selectPlaylist(playlistId); emit playlistItemsChanged(playlistId); });
 }
 
 void PlaylistView::moveSelectedItems(int delta)
 {
-    if (m_db == nullptr || m_currentPlaylistId <= 0 || delta == 0 || m_itemModel->rowCount() <= 1) {
+    if (m_reader == nullptr || m_currentPlaylistId <= 0 || delta == 0 || m_itemModel->rowCount() <= 1) {
         return;
     }
     if (m_sortKey != SortKey::Ordinal || m_sortDescending) {
@@ -2351,25 +2351,20 @@ void PlaylistView::moveSelectedItems(int delta)
         }
     }
     pushUndoSnapshot();
-    if (!m_db->reorderItems(m_currentPlaylistId, ids)) {
-        QMessageBox::warning(this, QStringLiteral("Playlist"), m_db->lastError());
-        return;
-    }
-
     const int current = std::clamp(currentItemRow() + delta, 0, m_itemModel->rowCount() - 1);
-    reloadItems();
-    // reloadPlaylists() clear()s the selector list, which transiently empties the
-    // item table (currentRowChanged → reloadItems with no current playlist) and
-    // would clamp the cursor back to row 0. Refresh the selector first, then plant
-    // the cursor on the moved row last so repeated Shift+n/p chains stay put.
-    reloadPlaylists();
+    const qint64 playlistId = m_currentPlaylistId;
+    writePlaylist([playlistId, ids](PlaylistDatabase &db, QString &error) {
+        if (db.reorderItems(playlistId, ids)) return true;
+        error = db.lastError(); return false;
+    }, [this, current, delta, playlistId] {
     setCurrentItemRow(current, delta);
-    emit playlistItemsChanged(m_currentPlaylistId);
+    emit playlistItemsChanged(playlistId);
+    });
 }
 
 void PlaylistView::moveItemsToIndex(const QVector<int> &rows, int destinationRow)
 {
-    if (m_db == nullptr || m_currentPlaylistId <= 0 || rows.isEmpty() || m_itemModel->rowCount() <= 1) {
+    if (m_reader == nullptr || m_currentPlaylistId <= 0 || rows.isEmpty() || m_itemModel->rowCount() <= 1) {
         return;
     }
     // Reordering is only meaningful against the canonical ordinal order; a drag
@@ -2421,13 +2416,12 @@ void PlaylistView::moveItemsToIndex(const QVector<int> &rows, int destinationRow
     reordered += movingIds;
     reordered += rest.mid(insertAt);
     pushUndoSnapshot();
-    if (!m_db->reorderItems(m_currentPlaylistId, reordered)) {
-        QMessageBox::warning(this, QStringLiteral("Playlist"), m_db->lastError());
-        return;
-    }
+    const qint64 playlistId = m_currentPlaylistId;
+    writePlaylist([playlistId, reordered](PlaylistDatabase &db, QString &error) {
+        if (db.reorderItems(playlistId, reordered)) return true;
+        error = db.lastError(); return false;
+    }, [this, insertAt, movingIds, playlistId] {
 
-    reloadItems();
-    reloadPlaylists();
     // Park the cursor on the first moved row and select the moved block so it
     // stays visible and chainable.
     setCurrentItemRow(insertAt, 0);
@@ -2437,7 +2431,8 @@ void PlaylistView::moveItemsToIndex(const QVector<int> &rows, int destinationRow
                                  m_itemModel->index(lastRow, m_itemModel->columnCount() - 1));
         m_itemTable->selectionModel()->select(selection, QItemSelectionModel::ClearAndSelect);
     }
-    emit playlistItemsChanged(m_currentPlaylistId);
+    emit playlistItemsChanged(playlistId);
+    });
 }
 
 void PlaylistView::updatePaneFocus()
@@ -2572,7 +2567,7 @@ QString PlaylistView::selectorMetadataForSavedQueue(const SavedQueuePlaylistEntr
 
 void PlaylistView::createPlaylist()
 {
-    if (m_db == nullptr) {
+    if (m_reader == nullptr) {
         return;
     }
     bool ok = false;
@@ -2583,21 +2578,20 @@ void PlaylistView::createPlaylist()
     if (!ok || name.isEmpty()) {
         return;
     }
-    const qint64 id = m_db->createPlaylist(name);
-    if (id <= 0) {
-        QMessageBox::warning(this, QStringLiteral("Playlist"), m_db->lastError());
-        return;
-    }
-    m_currentPlaylistId = id;
-    reloadPlaylists();
+    auto id = std::make_shared<qint64>(0);
+    writePlaylist([name, id](PlaylistDatabase &db, QString &error) {
+        *id = db.createPlaylist(name);
+        if (*id > 0) return true;
+        error = db.lastError(); return false;
+    }, [this, id] { selectPlaylist(*id); });
 }
 
 void PlaylistView::renameCurrentPlaylist()
 {
-    if (m_db == nullptr || m_currentPlaylistId <= 0) {
+    if (m_reader == nullptr || m_currentPlaylistId <= 0) {
         return;
     }
-    const Playlist playlist = m_db->playlist(m_currentPlaylistId);
+    const Playlist playlist = m_playlists.value(m_currentPlaylistId);
     bool ok = false;
     const QString name = QInputDialog::getText(this, QStringLiteral("Rename playlist"),
                                                QStringLiteral("Name:"), QLineEdit::Normal,
@@ -2606,16 +2600,19 @@ void PlaylistView::renameCurrentPlaylist()
     if (!ok || name.isEmpty()) {
         return;
     }
-    m_db->renamePlaylist(m_currentPlaylistId, name);
-    reloadPlaylists();
+    const qint64 playlistId = m_currentPlaylistId;
+    writePlaylist([playlistId, name](PlaylistDatabase &db, QString &error) {
+        if (db.renamePlaylist(playlistId, name)) return true;
+        error = db.lastError(); return false;
+    });
 }
 
 void PlaylistView::editCurrentPlaylistComment()
 {
-    if (m_db == nullptr || m_currentPlaylistId <= 0) {
+    if (m_reader == nullptr || m_currentPlaylistId <= 0) {
         return;
     }
-    const Playlist playlist = m_db->playlist(m_currentPlaylistId);
+    const Playlist playlist = m_playlists.value(m_currentPlaylistId);
     bool ok = false;
     const QString comment = QInputDialog::getMultiLineText(this, QStringLiteral("Playlist comment"),
                                                            QStringLiteral("Comment for \"%1\":").arg(playlist.name),
@@ -2623,14 +2620,17 @@ void PlaylistView::editCurrentPlaylistComment()
     if (!ok) {
         return;
     }
-    m_db->setPlaylistComment(m_currentPlaylistId, comment.trimmed());
-    reloadPlaylists();
+    const qint64 playlistId = m_currentPlaylistId;
+    writePlaylist([playlistId, comment](PlaylistDatabase &db, QString &error) {
+        if (db.setPlaylistComment(playlistId, comment.trimmed())) return true;
+        error = db.lastError(); return false;
+    });
 }
 
 void PlaylistView::editCurrentItemComment()
 {
     const PlaylistItem *current = itemForDisplayRow(currentItemRow());
-    if (m_db == nullptr || current == nullptr || m_currentPlaylistId <= 0) {
+    if (m_reader == nullptr || current == nullptr || m_currentPlaylistId <= 0) {
         return;
     }
     const QString label = current->titleSnapshot.isEmpty() ? current->trackPath : current->titleSnapshot;
@@ -2643,16 +2643,18 @@ void PlaylistView::editCurrentItemComment()
     }
     PlaylistItem item = *current;
     item.comment = comment.trimmed();
-    m_db->updateItem(item);
-    reloadItems();
+    writePlaylist([item](PlaylistDatabase &db, QString &error) {
+        if (db.updateItem(item)) return true;
+        error = db.lastError(); return false;
+    });
 }
 
 void PlaylistView::deleteCurrentPlaylist()
 {
-    if (m_db == nullptr || m_currentPlaylistId <= 0) {
+    if (m_reader == nullptr || m_currentPlaylistId <= 0) {
         return;
     }
-    const Playlist playlist = m_db->playlist(m_currentPlaylistId);
+    const Playlist playlist = m_playlists.value(m_currentPlaylistId);
     if (QMessageBox::question(this, QStringLiteral("Delete playlist"),
                               QStringLiteral("Delete \"%1\"?").arg(playlist.name))
         != QMessageBox::Yes) {
@@ -2663,9 +2665,11 @@ void PlaylistView::deleteCurrentPlaylist()
     if (m_importingPlaylists.contains(m_currentPlaylistId)) {
         emit stopPlaylistImportRequested(m_currentPlaylistId);
     }
-    m_db->deletePlaylist(m_currentPlaylistId);
-    m_currentPlaylistId = 0;
-    reloadPlaylists();
+    const qint64 playlistId = m_currentPlaylistId;
+    writePlaylist([playlistId](PlaylistDatabase &db, QString &error) {
+        if (db.deletePlaylist(playlistId)) return true;
+        error = db.lastError(); return false;
+    });
 }
 
 QList<QListWidgetItem *> PlaylistView::selectedEntryItems() const
@@ -2688,8 +2692,8 @@ QStringList PlaylistView::pathsForSelectorItems(const QList<QListWidgetItem *> &
         const QString kind = item->data(PlaylistKindRole).toString();
         if (kind == QStringLiteral("queue")) {
             paths += pathsForSavedQueue(item->data(QueueSnapshotIdRole).toString(), nullptr);
-        } else if (kind == QStringLiteral("playlist") && m_db != nullptr) {
-            for (const PlaylistItem &playlistItem : m_db->items(item->data(PlaylistIdRole).toLongLong())) {
+        } else if (kind == QStringLiteral("playlist") && m_reader != nullptr) {
+            for (const PlaylistItem &playlistItem : m_playlistItems.value(item->data(PlaylistIdRole).toLongLong())) {
                 if (isPlayablePlaylistItem(playlistItem)) {
                     paths << playlistItem.trackPath;
                 }
@@ -2755,17 +2759,21 @@ void PlaylistView::deleteSelectedEntries()
         return;
     }
 
-    if (m_db != nullptr) {
+    if (m_reader != nullptr) {
         for (qint64 playlistId : playlistIds) {
             if (m_importingPlaylists.contains(playlistId)) {
                 emit stopPlaylistImportRequested(playlistId);
             }
-            m_db->deletePlaylist(playlistId);
+
             if (playlistId == m_currentPlaylistId) {
                 m_currentPlaylistId = 0;
             }
         }
     }
+    if (!playlistIds.isEmpty()) writePlaylist([playlistIds](PlaylistDatabase &db, QString &error) {
+        for (qint64 id : playlistIds) if (!db.deletePlaylist(id)) { error = db.lastError(); return false; }
+        return true;
+    });
     if (!queueKeys.isEmpty()) {
         // One signal for the whole batch: the owner deletes without another
         // prompt and refreshes the saved-queue entries (rebuilding this list).
@@ -2776,11 +2784,11 @@ void PlaylistView::deleteSelectedEntries()
 
 void PlaylistView::exportCurrentPlaylist()
 {
-    if (m_db == nullptr || m_currentPlaylistId <= 0) {
+    if (m_reader == nullptr || m_currentPlaylistId <= 0) {
         return;
     }
-    const Playlist playlist = m_db->playlist(m_currentPlaylistId);
-    const QVector<PlaylistItem> items = m_db->items(m_currentPlaylistId);
+    const Playlist playlist = m_playlists.value(m_currentPlaylistId);
+    const QVector<PlaylistItem> items = m_playlistItems.value(m_currentPlaylistId);
 
     QString selectedFilter;
     const QString path = QFileDialog::getSaveFileName(
@@ -2791,13 +2799,14 @@ void PlaylistView::exportCurrentPlaylist()
         return;
     }
 
-    QFile file(path);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
-        return;
-    }
-    QTextStream out(&file);
     const bool csv = path.endsWith(QStringLiteral(".csv"), Qt::CaseInsensitive)
         || selectedFilter.contains(QStringLiteral("csv"), Qt::CaseInsensitive);
+    AsyncUiWork::run(this, [path, items, csv]() -> QString {
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        return file.errorString();
+    }
+    QTextStream out(&file);
 
     if (csv) {
         const auto field = [](const QString &value) {
@@ -2825,6 +2834,11 @@ void PlaylistView::exportCurrentPlaylist()
                 << item.titleSnapshot << '\n' << item.trackPath << '\n';
         }
     }
+        out.flush();
+        return file.error() == QFile::NoError ? QString() : file.errorString();
+    }, [this](QString error) {
+        if (!error.isEmpty()) QMessageBox::warning(this, QStringLiteral("Export playlist"), error);
+    });
 }
 
 void PlaylistView::removeSelectedItems()
@@ -2839,7 +2853,7 @@ void PlaylistView::removeSelectedMissingItems()
 
 void PlaylistView::removeSelectedItemsImpl(bool missingOnly)
 {
-    if (m_db == nullptr || m_currentPlaylistId <= 0 || m_itemTable->selectionModel() == nullptr) {
+    if (m_reader == nullptr || m_currentPlaylistId <= 0 || m_itemTable->selectionModel() == nullptr) {
         return;
     }
     QVector<int> rows;
@@ -2868,12 +2882,11 @@ void PlaylistView::removeSelectedItemsImpl(bool missingOnly)
     std::sort(targets.begin(), targets.end(),
               [](const PlaylistItem &a, const PlaylistItem &b) { return a.ordinal > b.ordinal; });
     pushUndoSnapshot();
-    for (const PlaylistItem &item : targets) {
-        m_db->removeItem(item.id);
-    }
-    reloadItems();
-    reloadPlaylists();
-    emit playlistItemsChanged(m_currentPlaylistId);
+    const qint64 playlistId = m_currentPlaylistId;
+    writePlaylist([targets](PlaylistDatabase &db, QString &error) {
+        for (const PlaylistItem &item : targets) if (!db.removeItem(item.id)) { error = db.lastError(); return false; }
+        return true;
+    }, [this, playlistId] { emit playlistItemsChanged(playlistId); });
 }
 
 // NOTE: the Keybinds-dialog reference for this view lives in
@@ -3266,4 +3279,120 @@ void PlaylistView::restylePanelBorders()
     if (m_itemTable != nullptr) {
         m_itemTable->setPanelBorders(panelNoBorders());
     }
+}
+
+void PlaylistView::reloadPlaylists()
+{
+    if (!m_reader) return;
+    if (!m_selectorContext) m_selectorContext = new QObject(this);
+    struct Snapshot {
+        QVector<Playlist> playlists;
+        QHash<qint64, QVector<PlaylistItem>> items;
+        QHash<QString, Track> tracks;
+    };
+    const quint64 revision = ++m_selectorRevision;
+    m_header->setToolTip(QStringLiteral("Loading playlists"));
+    m_reader->read(m_selectorContext, revision, [](LibraryReader::Stores &stores) {
+        Snapshot snapshot;
+        snapshot.playlists = stores.playlists.playlists();
+        QVector<qint64> ids;
+        for (const Playlist &playlist : snapshot.playlists) ids.push_back(playlist.id);
+        snapshot.items = stores.playlists.itemsForPlaylists(ids);
+        QStringList paths;
+        for (const auto &items : snapshot.items) for (const PlaylistItem &item : items)
+            if (!item.trackPath.isEmpty()) paths.push_back(item.trackPath);
+        paths.removeDuplicates();
+        for (const Track &track : stores.library.tracksForPaths(paths)) snapshot.tracks.insert(track.path, track);
+        return snapshot;
+    }, [this, revision](Async::Result<Snapshot> result) {
+        if (revision != m_selectorRevision) return;
+        m_header->setToolTip({});
+        if (!result.ok()) {
+            if (result.status == Async::Status::Failed) m_header->setToolTip(result.error.message);
+            m_writePending = false;
+            m_itemTable->setEnabled(true);
+            m_playlistList->setEnabled(true);
+            m_afterSelectorReload = {};
+            return;
+        }
+        ++m_itemsRevision;
+        m_reader->supersede(this, m_itemsRevision);
+        m_playlistOrder = result.value->playlists;
+        m_playlists.clear();
+        for (const Playlist &playlist : m_playlistOrder) m_playlists.insert(playlist.id, playlist);
+        m_playlistItems = std::move(result.value->items);
+        m_trackCache = std::move(result.value->tracks);
+        populatePlaylists();
+        m_writePending = false;
+        m_itemTable->setEnabled(true);
+        m_playlistList->setEnabled(true);
+        auto done = std::move(m_afterSelectorReload);
+        m_afterSelectorReload = {};
+        if (done) done();
+    });
+}
+
+void PlaylistView::reloadItems()
+{
+    if (!m_reader || m_currentPlaylistId <= 0 || !m_currentQueueSnapshotId.isEmpty()) {
+        ++m_itemsRevision;
+        showCachedItems();
+        return;
+    }
+    const qint64 id = m_currentPlaylistId;
+    const quint64 revision = ++m_itemsRevision;
+    struct ItemsSnapshot { QVector<PlaylistItem> items; QVector<Track> tracks; };
+    m_reader->read(this, revision, [id](LibraryReader::Stores &stores) {
+        ItemsSnapshot snapshot;
+        snapshot.items = stores.playlists.items(id);
+        QStringList paths;
+        for (const PlaylistItem &item : snapshot.items) if (!item.trackPath.isEmpty()) paths.push_back(item.trackPath);
+        snapshot.tracks = stores.library.tracksForPaths(paths);
+        return snapshot;
+    }, [this, id, revision](Async::Result<ItemsSnapshot> result) {
+        if (revision != m_itemsRevision || id != m_currentPlaylistId || !result.ok()) return;
+        m_playlistItems.insert(id, std::move(result.value->items));
+        for (const Track &track : result.value->tracks) m_trackCache.insert(track.path, track);
+        showCachedItems();
+    });
+}
+
+void PlaylistView::writePlaylist(std::function<bool(PlaylistDatabase &, QString &)> work,
+                                std::function<void()> done)
+{
+    if (!m_writer || m_writePending) return;
+    m_writePending = true;
+    m_itemTable->setEnabled(false);
+    m_playlistList->setEnabled(false);
+    m_writer->write(this, 0, [work = std::move(work)](LibraryWriter::Stores &stores, QString &error) {
+        return work(stores.playlists, error);
+    }, [this, done = std::move(done)](Async::Result<bool> result) {
+        if (!result.ok()) {
+            m_writePending = false;
+            m_itemTable->setEnabled(true);
+            m_playlistList->setEnabled(true);
+            QMessageBox::warning(this, QStringLiteral("Playlist"), result.error.message);
+            return;
+        }
+        m_afterSelectorReload = std::move(done);
+        reloadPlaylists();
+    });
+}
+
+void PlaylistView::appendImportedItems(qint64 playlistId, const QVector<PlaylistItem> &items)
+{
+    auto &cached = m_playlistItems[playlistId];
+    QSet<qint64> ids;
+    for (const auto &item : cached) ids.insert(item.id);
+    for (const auto &item : items) if (!ids.contains(item.id)) { cached.push_back(item); ids.insert(item.id); }
+    if (m_playlists.contains(playlistId)) m_playlists[playlistId].itemCount = static_cast<int>(cached.size());
+    if (m_currentPlaylistId == playlistId && m_currentQueueSnapshotId.isEmpty()) showCachedItems();
+    refreshImportingPlaylist(playlistId);
+}
+
+void PlaylistView::setImportingPlaylists(const QSet<qint64> &ids)
+{
+    const auto previous = m_importingPlaylists;
+    for (qint64 id : previous) if (!ids.contains(id)) setPlaylistImporting(id, false);
+    for (qint64 id : ids) setPlaylistImporting(id, true);
 }

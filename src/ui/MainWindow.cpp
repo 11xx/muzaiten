@@ -1,5 +1,4 @@
 #include "ui/MainWindow.h"
-#include "ui/SemanticStatusProcess.h"
 
 #include <limits>
 
@@ -7,31 +6,34 @@
 #include "app/AppCore.h"
 #include "app/AppPaths.h"
 #include "core/MusicSort.h"
+#include "core/MediaRef.h"
 #include "core/Rating.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
-#include "db/SettingsStore.h"
+#include "db/SettingsMirror.h"
+#include "runtime/ScanService.h"
+#include "runtime/ImportService.h"
+#include "runtime/PlaybackStateKeeper.h"
+#include "runtime/RatingSyncService.h"
+#include "runtime/AnalysisService.h"
+#include "runtime/OutputController.h"
+#include "runtime/QueueSession.h"
+#include "ui/ExtensionsDialog.h"
+#include "extensions/ExtensionHost.h"
 #include "fs/LinkRoot.h"
-#include "playback/AudioDeviceControl.h"
-#include "playback/DirectDeviceResolver.h"
 #include "player/PlayerCore.h"
 #include "playback/PlaybackBackend.h"
 #include "playback/PlaybackProfileJson.h"
 #include "mpd/MpdConfig.h"
-#include "mpd/MpdImportWorker.h"
-#include "ipc/IpcServer.h"
-#include "mpris/MprisService.h"
 #include "scanner/ArtworkCache.h"
 #include "scanner/ArtworkSizing.h"
 #include "ui/ArtworkCacheDialog.h"
-#include "scanner/ScanPipeline.h"
 #include "scanner/RatingTagSyncWorker.h"
 #include "scrobble/LastFmCredentials.h"
 #include "scrobble/LastFmScrobbler.h"
 #include "scrobble/ListenBrainzHub.h"
 #include "scrobble/ListenBrainzUrl.h"
 #include "scrobble/ListenHistoryStore.h"
-#include "scrobble/ListenTracker.h"
 #include "scrobble/ScrobbleBackfill.h"
 #include "ui/AlbumGrid.h"
 #include "ui/ArtistSidebar.h"
@@ -91,7 +93,6 @@
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QEvent>
-#include <QEventLoop>
 #include <QFileInfo>
 #include <QFileDialog>
 #include <QCheckBox>
@@ -113,7 +114,6 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QCloseEvent>
-#include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QRegularExpression>
@@ -124,7 +124,6 @@
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStatusBar>
-#include <QThread>
 #include <QTimer>
 #include <QToolButton>
 #include <QDBusConnection>
@@ -141,57 +140,7 @@ Q_LOGGING_CATEGORY(uiLog, "muzaiten.ui")
 
 namespace {
 
-// Checks that an output device changed hands about once a second, reading
-// PipeWire's graph without blocking the window, until the check holds or
-// eleven checks have failed; either way |done| runs. It stops without running
-// |done| as soon as |current| reports a newer output choice.
-class DeviceOwnershipWait final : public QObject {
-public:
-    DeviceOwnershipWait(std::function<bool(const AudioDeviceControl::Snapshot &)> ready,
-                        std::function<bool()> current, std::function<void()> done, QObject *parent)
-        : QObject(parent)
-        , m_ready(std::move(ready))
-        , m_current(std::move(current))
-        , m_done(std::move(done))
-        , m_next(new QTimer(this))
-    {
-        m_next->setSingleShot(true);
-        m_next->setInterval(1000);
-        connect(m_next, &QTimer::timeout, this, &DeviceOwnershipWait::check);
-    }
-
-    void check()
-    {
-        if (!m_current()) {
-            deleteLater();
-            return;
-        }
-        AudioDeviceControl::readSnapshot(this, [this](const AudioDeviceControl::Snapshot &graph) {
-            checked(graph);
-        });
-    }
-
-private:
-    void checked(const AudioDeviceControl::Snapshot &graph)
-    {
-        if (!m_current()) {
-            deleteLater();
-            return;
-        }
-        if (m_ready(graph) || --m_checksLeft <= 0) {
-            deleteLater();
-            m_done();
-            return;
-        }
-        m_next->start();
-    }
-
-    std::function<bool(const AudioDeviceControl::Snapshot &)> m_ready;
-    std::function<bool()> m_current;
-    std::function<void()> m_done;
-    QTimer *m_next = nullptr;
-    int m_checksLeft = 11;
-};
+quint64 nextSemanticStatusGeneration = 0;
 
 // Album titles are joined into one key string (for persistence and change
 // detection) and split back. Use the ASCII Unit Separator (0x1F), which cannot
@@ -531,47 +480,6 @@ int chooseQueueSnapshot(QWidget *parent,
     return indexOk ? index : -1;
 }
 
-// Heuristic: does a GStreamer error string read like "the output device is
-// busy / can't be opened"? Those are the failures a takeover can fix; other
-// errors (decode, file-not-found) must not flash a takeover button.
-bool deviceErrorLooksLikeBusy(const QString &error)
-{
-    static const char *const kBusyMarkers[] = {
-        "internal data stream",
-        "could not open audio device",
-        "device is being used",
-        "resource busy",
-        "device or resource busy",
-        "failed to open",
-    };
-    const QString lower = error.toLower();
-    for (const char *marker : kBusyMarkers) {
-        if (lower.contains(QLatin1String(marker)))
-            return true;
-    }
-    return false;
-}
-
-
-
-QString playbackStateName(PlaybackBackend::State state)
-{
-    switch (state) {
-    case PlaybackBackend::State::Playing:
-        return QStringLiteral("playing");
-    case PlaybackBackend::State::Paused:
-        return QStringLiteral("paused");
-    case PlaybackBackend::State::Buffering:
-        return QStringLiteral("buffering");
-    case PlaybackBackend::State::Error:
-        return QStringLiteral("error");
-    case PlaybackBackend::State::Stopped:
-        break;
-    }
-    return QStringLiteral("stopped");
-}
-
-
 Track trackFromJson(const QJsonObject &root)
 {
     Track track;
@@ -615,32 +523,29 @@ QString cleanDirectoryPath(const QString &path)
     return cleaned;
 }
 
-
-
 } // namespace
 
 static PlaylistItem playlistItemFromTrack(const Track &track, const QString &query);
 
-MainWindow::MainWindow(AppCore *core, QWidget *parent)
+MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter *writer,
+                       SettingsMirror *stateSettings, SettingsMirror *librarySettings, ArtworkCache *artwork,
+                       QWidget *parent)
     : QMainWindow(parent)
-    , m_core(core)
+    , m_core(client)
 {
     m_player    = m_core->player();
     m_playback  = m_core->backend();
-    m_database  = m_core->database();
-    m_playlistDb= m_core->playlistDatabase();
-    m_state     = m_core->settings();
-    m_artworkCache = m_core->artworkCache();
-    m_listenHistory= m_core->listenHistory();
-    m_listenTracker= m_core->listenTracker();
-    m_mpris     = m_core->mpris();
-    m_ipc       = m_core->ipc();
-    m_listenBrainzHub = m_core->listenBrainzHub();
-    m_lastFmScrobbler       = m_core->lastFmScrobbler();
-    m_scanController = new ScanController(*this);
-    m_ratingSyncController = new RatingSyncController(*this);
+    m_libraryReader = reader;
+    m_libraryWriter = writer;
+    m_state = stateSettings;
+    m_librarySettings = librarySettings;
+    m_artworkCache = artwork;
+    m_artistRequests = new QObject(this);
+    m_albumRequests = new QObject(this);
+    m_trackRequests = new QObject(this);
+    m_directoryRequests = new QObject(this);
     m_viewStatePersistence = new ViewStatePersistence(*this);
-    m_queueSnapshotStore = m_core->queueSession();
+    m_queueSnapshotStore = new QueueSnapshotStore(*m_core, *m_state, this);
     setWindowTitle(QStringLiteral("muzaiten"));
     qRegisterMetaType<RatingTagSyncSummary>("RatingTagSyncSummary");
     resize(1440, 900);
@@ -676,7 +581,7 @@ MainWindow::MainWindow(AppCore *core, QWidget *parent)
     m_trackTable = new TrackTable(m_centerSplitter);
     m_trackTable->setMinimumHeight(kPanelMinimumHeight);
     m_trackTable->setTrackFlagResolver([this](const Track &track, const QString &flag) {
-        return m_core->trackFlag(track.path, flag);
+        return cachedTrackFlag(track.path, flag);
     });
     m_centerSplitter->setStretchFactor(0, 55);
     m_centerSplitter->setStretchFactor(1, 45);
@@ -688,10 +593,10 @@ MainWindow::MainWindow(AppCore *core, QWidget *parent)
     m_rightSidebar->setMinimumWidth(kRightSidebarMinimumWidth);
     m_rightSidebar->setQueueStore(m_queueStore);
     m_rightSidebar->setPickReasonResolver([this](const QString &path) {
-        return m_core->radioPickReason(path);
+        return m_pickReasons.value(path);
     });
     m_rightSidebar->setTrackFlagResolver([this](const Track &track, const QString &flag) {
-        return m_core->trackFlag(track.path, flag);
+        return cachedTrackFlag(track.path, flag);
     });
 
     m_rootSplitter->addWidget(m_artistSidebar);
@@ -740,7 +645,7 @@ MainWindow::MainWindow(AppCore *core, QWidget *parent)
     m_radioProgress->setTextVisible(true);
     m_radioProgress->setVisible(false);
     statusBar()->addPermanentWidget(m_radioProgress);
-    connect(m_core, &AppCore::radioLoadingChanged, m_radioProgress, &QWidget::setVisible);
+    connect(m_core, &CoreClient::radioLoadingChanged, m_radioProgress, &QWidget::setVisible);
     m_radioProgress->setVisible(m_core->radioLoading());
     // Status-bar buttons act on click without taking keyboard focus from the
     // view; Tab still reaches them.
@@ -760,7 +665,6 @@ MainWindow::MainWindow(AppCore *core, QWidget *parent)
     m_outputIndicator->setVisible(false);
     statusBar()->addPermanentWidget(m_outputIndicator);
 
-    m_directDevices = m_core->directDevices();
     connect(m_takeOverDeviceButton, &QPushButton::clicked, this, [this]() {
         if (m_dsdTakeoverPromptActive) {
             resolveDsdTakeoverPrompt(/*accepted=*/true);
@@ -768,22 +672,9 @@ MainWindow::MainWindow(AppCore *core, QWidget *parent)
             attemptDeviceTakeover();
         }
     });
-    m_dsdTakeoverPromptTimer = new QTimer(this);
-    m_dsdTakeoverPromptTimer->setInterval(1000);
-    connect(m_dsdTakeoverPromptTimer, &QTimer::timeout, this, [this]() {
-        --m_dsdTakeoverSecondsRemaining;
-        if (m_dsdTakeoverSecondsRemaining <= 0) {
-            resolveDsdTakeoverPrompt(/*accepted=*/false);
-        } else {
-            updateDsdTakeoverPromptText();
-        }
-    });
-    m_takenOverDsdReleaseTimer = new QTimer(this);
-    m_takenOverDsdReleaseTimer->setSingleShot(true);
-    connect(m_takenOverDsdReleaseTimer, &QTimer::timeout, this, &MainWindow::releaseHeldOutputDevice);
-
-    // AppCore owns playback, the queue session and data stores. The window
-    // borrows them and keeps only the views and interactive prompts.
+    m_scanController = new ScanController(*this);
+    m_ratingSyncController = new RatingSyncController(*this);
+    // Frontend snapshots and queued actions keep runtime objects out of views.
     connect(m_queueSnapshotStore, &QueueSnapshotStore::sourceChanged, this, &MainWindow::refreshQueueSourceDependentUi);
     connect(m_queueSnapshotStore, &QueueSnapshotStore::snapshotsChanged, this, &MainWindow::refreshSavedQueuePlaylistEntries);
     connect(m_queueSnapshotStore, &QueueSnapshotStore::playlistItemsChanged, this, [this]() {
@@ -792,67 +683,41 @@ MainWindow::MainWindow(AppCore *core, QWidget *parent)
             m_playlistView->reloadPlaylists();
         }
     });
-    connect(m_player, &PlayerCore::queueChanged, this, &MainWindow::syncQueueState);
-    connect(m_player, &PlayerCore::queueTracksChanged, this, &MainWindow::patchQueueRows);
-    connect(m_player, &PlayerCore::currentIndexChanged, this, &MainWindow::onPlayerIndexChanged);
-    connect(m_player, &PlayerCore::playNextRangeChanged, this, &MainWindow::refreshPlayNextRange);
-    connect(m_player, &PlayerCore::currentTrackChanged, this, &MainWindow::presentTrack);
-    connect(m_player, &PlayerCore::currentTrackChanged, this, [this](const Track &track, bool) {
-        // Selecting a different playable track invalidates a still-visible DSD
-        // question. PlayerCore has already discarded its pending request; this
-        // only tears down the stale status-bar affordance.
-        if (m_dsdTakeoverPromptActive) {
-            m_dsdTakeoverPromptTimer->stop();
-            m_dsdTakeoverPromptActive = false;
-            m_pendingDsdTakeoverDevice.clear();
-            m_takeOverDeviceButton->setVisible(false);
-            m_takeOverDeviceButton->setText(QStringLiteral("Take over device"));
-        }
-        releaseDsdDeviceForPcmTrack(track);
-    });
-    connect(m_player, &PlayerCore::stopAfterChanged, this, [this]() {
+    connect(m_player, &PlayerClient::queueChanged, this, &MainWindow::syncQueueState);
+    connect(m_player, &PlayerClient::queueReset, this, &MainWindow::syncQueueState);
+    connect(m_player, &PlayerClient::queueTracksChanged, this, &MainWindow::patchQueueRows);
+    connect(m_player, &PlayerClient::currentIndexChanged, this, &MainWindow::onPlayerIndexChanged);
+    connect(m_player, &PlayerClient::playNextRangeChanged, this, &MainWindow::refreshPlayNextRange);
+    connect(m_player, &PlayerClient::currentTrackChanged, this, &MainWindow::presentTrack);
+    connect(m_player, &PlayerClient::stopAfterChanged, this, [this]() {
         m_playerBar->setStopAfterStatus(m_player->stopAfterStatus());
     });
-    connect(m_player, &PlayerCore::stopAfterTriggered, this, [this]() {
-        ++m_stopAfterTriggerGeneration;
-    });
-    connect(m_player, &PlayerCore::currentTrackUpdated, this, &MainWindow::presentCurrentTrackUpdate);
-    connect(m_player, &PlayerCore::playbackCleared, this, &MainWindow::clearPresentedTrack);
-    connect(m_player, &PlayerCore::volumeChanged, this, &MainWindow::applyPlayerVolume);
+    connect(m_player, &PlayerClient::currentTrackUpdated, this, &MainWindow::presentCurrentTrackUpdate);
+    connect(m_player, &PlayerClient::playbackCleared, this, &MainWindow::clearPresentedTrack);
+    connect(m_player, &PlayerClient::volumeChanged, this, &MainWindow::applyPlayerVolume);
     // PlayerCore is the source of truth: reflect mode changes on the player bar.
     // AppCore handles MPRIS mirroring and state persistence independently.
-    connect(m_player, &PlayerCore::repeatModeChanged, this, [this](RepeatMode mode) {
+    connect(m_player, &PlayerClient::repeatModeChanged, this, [this](RepeatMode mode) {
         m_playerBar->setRepeatMode(mode);
     });
-    connect(m_player, &PlayerCore::shuffleModeChanged, this, [this](ShuffleMode mode) {
+    connect(m_player, &PlayerClient::shuffleModeChanged, this, [this](ShuffleMode mode) {
         m_playerBar->setShuffleMode(mode);
     });
-    connect(m_player, &PlayerCore::radioActiveChanged, this, [this]() { syncRadioUiState(); });
+    connect(m_player, &PlayerClient::radioActiveChanged, this, [this]() { syncRadioUiState(); });
     // Shuffle-percent persistence is handled by AppCore (state + MPRIS).
-    connect(m_player, &PlayerCore::trackUnresolvable, this, [this](const Track &track) {
+    connect(m_player, &PlayerClient::trackUnresolvable, this, [this](const Track &track) {
         QMessageBox::warning(this, QStringLiteral("Playback"),
                              QStringLiteral("Could not resolve a readable file for %1").arg(track.path));
     });
-    connect(m_player, &PlayerCore::dsdTakeoverRequested, this, &MainWindow::showDsdTakeoverPrompt);
-    connect(m_player, &PlayerCore::trackStartSkipped, this, [this](const Track &track, const QString &reason) {
+    connect(m_player, &PlayerClient::dsdTakeoverRequested, this, &MainWindow::showDsdTakeoverPrompt);
+    connect(m_player, &PlayerClient::trackStartSkipped, this, [this](const Track &track, const QString &reason) {
         const QString title = track.title.isEmpty() ? track.filename : track.title;
         statusBar()->showMessage(reason.isEmpty()
                                      ? QStringLiteral("Skipped %1").arg(title)
                                      : QStringLiteral("Skipped %1: %2").arg(title, reason),
                                  8000);
     });
-    m_playbackStateSaveTimer = new QTimer(this);
-    m_playbackStateSaveTimer->setSingleShot(true);
-    m_playbackStateSaveTimer->setInterval(2000);
-    connect(m_playbackStateSaveTimer, &QTimer::timeout, this, [this]() {
-        savePlaybackState();
-    });
-
-    // The sidebar enriches queue tracks from the library database.
-    if (m_rightSidebar) {
-        m_rightSidebar->setDatabase(m_database);
-    }
-
+    m_rightSidebar->setLibraryReader(m_libraryReader);
     connect(m_artworkCache, &ArtworkCache::artworkReady, this, &MainWindow::onArtworkReady);
     connect(m_artworkCache, &ArtworkCache::artworkMissing, this, &MainWindow::onArtworkMissing);
     connect(m_artworkCache, &ArtworkCache::usageChanged, this, [this](const ArtworkCacheUsage &usage) {
@@ -863,90 +728,68 @@ MainWindow::MainWindow(AppCore *core, QWidget *parent)
     m_artworkBudgetTimer->setInterval(1000);
     connect(m_artworkBudgetTimer, &QTimer::timeout, this, &MainWindow::pushArtworkBudgetInputs);
 
-    // scrobbler signal connections TO the UI (statusBar, QMessageBox).
-    // The workers and threads themselves are owned by AppCore.
-    connect(m_listenBrainzHub, &ListenBrainzHub::submissionFailed, this,
-            [this](const QString &, const QString &message) { statusBar()->showMessage(message, 10000); });
-    connect(m_listenBrainzHub, &ListenBrainzHub::backlogProcessed, this,
-            [this](const QString &destinationId, int sent, int skipped, int remaining) {
-                statusBar()->showMessage(QStringLiteral("%1 processed %2 listens (%3 skipped, %4 pending)")
-                                             .arg(scrobbleDestinationName(destinationId))
-                                             .arg(sent)
-                                             .arg(skipped)
-                                             .arg(remaining),
-                                         6000);
-                updateScrobbleBacklogActions();
-            });
-    connect(m_listenBrainzHub, &ListenBrainzHub::disabledAfterFailures, this,
-            [this](const QString &destinationId, const QString &message) {
-                // Only the destination that failed is turned off; the others
-                // keep scrobbling.
-                setScrobbleDestinationEnabled(destinationId, false);
-                configureListenBrainz();
-                statusBar()->showMessage(message, 15000);
-                QMessageBox::warning(this, scrobbleDestinationName(destinationId), message);
-            });
-    connect(m_listenBrainzHub, &ListenBrainzHub::tokenValidated, this,
-            [this](const QString &destinationId, quint64, const ScrobbleTestResult &result) {
-                // While the panel is open it reports each result on the row it
-                // belongs to, and it alone knows which replies are still
-                // current. Announcing them here as well would put a superseded
-                // one in the status bar.
-                if (m_openScrobblersPanel != nullptr) {
-                    return;
-                }
-                const QString name = scrobbleDestinationName(destinationId);
-                QString message;
-                switch (result.outcome) {
-                case ScrobbleTestResult::Outcome::Accepted:
-                    message = QStringLiteral("%1 token valid: connected as %2").arg(name, result.userName);
-                    break;
-                case ScrobbleTestResult::Outcome::Rejected:
-                    message = QStringLiteral("%1 token is invalid.").arg(name);
-                    break;
-                case ScrobbleTestResult::Outcome::Unanswered:
-                    message = QStringLiteral("%1 did not answer, so its token was not checked. %2")
-                                  .arg(name, result.error);
-                    break;
-                }
-                statusBar()->showMessage(message, 8000);
-            });
-
-    connect(m_lastFmScrobbler, &LastFmScrobbler::submissionFailed, this, [this](const QString &message) {
-        statusBar()->showMessage(message, 10000);
+    connect(m_core, &CoreClient::notice, this, [this](const QString &message, int timeout) {
+        statusBar()->showMessage(message, timeout);
     });
-    connect(m_lastFmScrobbler, &LastFmScrobbler::backlogProcessed, this, [this](int sent, int skipped, int remaining) {
-        statusBar()->showMessage(QStringLiteral("Last.fm processed %1 scrobbles (%2 skipped, %3 pending)")
-                                     .arg(sent)
-                                     .arg(skipped)
-                                     .arg(remaining),
-                                 6000);
-        updateScrobbleBacklogActions();
+    connect(m_core, &CoreClient::lastFmAuthenticationUrlReady, this, [](const QUrl &url) { QDesktopServices::openUrl(url); });
+    connect(m_core, &CoreClient::backfillStatusChanged, this, &MainWindow::updateBackfillStatusDisplay);
+    connect(m_core, &CoreClient::scrobbleBacklogProcessed, this, [this](const QString &, int, int, int) { updateScrobbleBacklogActions(); });
+    connect(m_core, &CoreClient::scrobbleSubmissionFailed, this, [this](const QString &, const QString &message) { statusBar()->showMessage(message, 10000); });
+    connect(m_core, &CoreClient::snapshotChanged, this, [this](const PlayerSnapshot &snapshot) {
+        m_playbackProfile = snapshot.playbackProfile;
+        m_playerBar->setVolumeControlEnabled(snapshot.playbackProfile.softwareVolume);
+        m_playerBar->setAudioAnalysisRunStatus(snapshot.analysisRunning, AudioAnalysisData::progressLabel(m_audioAnalysisRunState));
+        m_takeoverRequestId = snapshot.takeoverRequestId;
+        m_dsdTakeoverPromptActive = snapshot.takeoverRequestId != 0;
+        m_pendingDsdTakeoverName = snapshot.takeoverDeviceLabel;
+        m_dsdTakeoverSecondsRemaining = snapshot.takeoverSecondsRemaining;
+        m_takeOverDeviceButton->setVisible(snapshot.canTakeOverOutputDevice || m_dsdTakeoverPromptActive);
+        updateDsdTakeoverPromptText();
+        updateOutputIndicator();
     });
-    connect(m_lastFmScrobbler, &LastFmScrobbler::disabledAfterFailures, this, [this](const QString &message) {
-        setScrobbleDestinationEnabled(ScrobbleDestinationConfig::lastFmId(), false);
-        configureLastFm();
-        statusBar()->showMessage(message, 15000);
-        QMessageBox::warning(this, QStringLiteral("Last.fm"), message);
+    connect(m_core, &CoreClient::importMpdProgress, this, [this](int imported, int total) {
+        statusBar()->showMessage(QStringLiteral("Importing MPD metadata: %1 / %2 tracks").arg(imported).arg(total));
     });
-    connect(m_lastFmScrobbler, &LastFmScrobbler::authenticationUrlReady, this, [this](const QUrl &url) {
-        QDesktopServices::openUrl(url);
-        statusBar()->showMessage(QStringLiteral("Authorize muzaiten in your browser; it will connect automatically."), 15000);
+    connect(m_core, &CoreClient::importMpdFinished, this, [this](int count, const QString &error, bool) {
+        if (!error.isEmpty()) showStorageError(error);
+        else statusBar()->showMessage(QStringLiteral("Imported %1 MPD tracks").arg(count), 10000);
+        loadExistingLibrary();
+        if (m_searchView) m_searchView->invalidateIndex(databasePath());
     });
-    connect(m_lastFmScrobbler, &LastFmScrobbler::authenticationSucceeded, this, [this](const QString &username, const QString &sessionKey) {
-        m_database->setSetting(QStringLiteral("lastfm.username"), username);
-        m_database->setSetting(QStringLiteral("lastfm.sessionKey"), sessionKey);
-        setScrobbleDestinationEnabled(ScrobbleDestinationConfig::lastFmId(), true);
-        configureLastFm();
-        statusBar()->showMessage(username.isEmpty() ? QStringLiteral("Last.fm authentication complete")
-                                                    : QStringLiteral("Last.fm authenticated as %1").arg(username),
-                                 8000);
+    connect(m_core, &CoreClient::importPlaylistsCreated, this, [this](const QVector<Playlist> &playlists) {
+        for (const Playlist &playlist : playlists) m_dropImportPlaylists.insert(playlist.id);
+        if (m_playlistView) { m_playlistView->reloadPlaylists(); m_playlistView->setImportingPlaylists(m_dropImportPlaylists); }
     });
-    connect(m_lastFmScrobbler, &LastFmScrobbler::authenticationFailed, this, [this](const QString &message) {
-        statusBar()->showMessage(message, 10000);
-        QMessageBox::warning(this, QStringLiteral("Last.fm"), message);
+    connect(m_core, &CoreClient::importPlaylistItemsAppended, this, [this](qint64 id, const QVector<PlaylistItem> &items) {
+        if (m_playlistView) m_playlistView->appendImportedItems(id, items);
+        syncPlaylistBackedQueue(id);
     });
-
+    connect(m_core, &CoreClient::importPlaylistFinished, this, &MainWindow::onDropImportPlaylistFinished);
+    connect(m_core, &CoreClient::importDropFinished, this, &MainWindow::finishDropImport);
+    connect(m_core, &CoreClient::semanticStatusFinished, this, [this](quint64 generation, const QJsonObject &status, const QString &error) {
+        finishSemanticStatusRequest(generation, m_semanticStatusForDownload, status, error);
+    });
+    connect(m_core, &CoreClient::semanticModelFinished, this, [this](const QString &error) {
+        statusBar()->showMessage(error.isEmpty() ? QStringLiteral("Semantic model is ready")
+            : QStringLiteral("Semantic model download failed: %1").arg(error), 8000);
+    });
+    connect(m_core, &CoreClient::analysisStatusChanged, this, [this](const AnalysisStatus &status) {
+        m_audioAnalysisRunState.running = status.running;
+        m_audioAnalysisRunState.power = status.power;
+        m_audioAnalysisRunState.elapsedSecs = status.elapsedSecs;
+        handleAudioAnalysisProgressLine(QString::fromUtf8(QJsonDocument(status.progress).toJson(QJsonDocument::Compact)));
+        m_playerBar->setAudioAnalysisRunStatus(status.running, AudioAnalysisData::progressLabel(m_audioAnalysisRunState));
+    });
+    connect(m_core, &CoreClient::analysisFinished, this, [this](const QJsonObject &result, const QString &error, bool canceled) {
+        m_audioAnalysisRunState.running = false;
+        m_playerBar->setAudioAnalysisRunStatus(false, {});
+        statusBar()->showMessage(!error.isEmpty() ? error : canceled ? QStringLiteral("Audio analysis canceled")
+            : AudioAnalysisData::finalSummary(result.value(QStringLiteral("scanned")).toInt(),
+                result.value(QStringLiteral("skipped")).toInt(), result.value(QStringLiteral("failed")).toInt(),
+                result.value(QStringLiteral("groups")).toInt(), result.value(QStringLiteral("elapsed_secs")).toDouble()), 10000);
+    });
+    connect(m_state, &SettingsMirror::writeFailed, this, [this](quint64, const QString &error) { showStorageError(error); });
+    connect(m_librarySettings, &SettingsMirror::writeFailed, this, [this](quint64, const QString &error) { showStorageError(error); });
     connect(m_artistSidebar, &ArtistSidebar::artistSelected, this, &MainWindow::selectArtist);
     connect(m_artistSidebar, &ArtistSidebar::artistPlayRequested, this, &MainWindow::playArtistReplacingQueue);
     connect(m_artistSidebar, &ArtistSidebar::artistAddToQueueRequested, this, &MainWindow::addArtistToQueue);
@@ -983,14 +826,7 @@ MainWindow::MainWindow(AppCore *core, QWidget *parent)
     connect(m_albumGrid, &AlbumGrid::albumAddToQueueTemporaryRequested, this, &MainWindow::addAlbumToQueueTemporary);
     connect(m_albumGrid, &AlbumGrid::albumStartRadioRequested, this, &MainWindow::startRadioFromAlbum);
     connect(m_albumGrid, &AlbumGrid::albumAddToPlaylistRequested, this, [this](const QStringList &titles) {
-        QVector<Track> tracks;
-        for (const QString &title : titles) {
-            const QVector<Track> albumTracks = m_librarySource == LibrarySource::Mpd
-                ? m_database->mpdTracksForArtist(m_currentArtist, mpdMusicDirectory(), title)
-                : m_database->tracksForArtist(m_currentArtist, title);
-            tracks.append(albumTracks);
-        }
-        openAddToPlaylistDialog(tracks);
+        readArtistTracks(m_currentArtist, titles, [this](QVector<Track> tracks) { openAddToPlaylistDialog(tracks); });
     });
     connect(m_albumGrid, &AlbumGrid::albumRatingChanged, this, &MainWindow::applyAlbumRating);
     connect(m_albumGrid, &AlbumGrid::viewSettingsChanged, this, &MainWindow::saveAlbumGridViewSettings);
@@ -1055,6 +891,7 @@ MainWindow::MainWindow(AppCore *core, QWidget *parent)
     connect(m_centerSplitter, &QSplitter::splitterMoved, this, [this]() {
         saveMainWindowViewSettings(/*captureSplitterSizes=*/true);
     });
+    connect(m_rightSidebar, &RightSidebar::queueCommandRequested, this, [this](CoreCommand command) { m_core->post(std::move(command)); });
     connect(m_rightSidebar, &RightSidebar::queueTrackActivated, this, [this](int index) {
         playQueueIndex(index, /*notifyScrobbler=*/true, /*startPaused=*/false, /*explicitJump=*/true);
     });
@@ -1067,8 +904,38 @@ MainWindow::MainWindow(AppCore *core, QWidget *parent)
     connect(m_rightSidebar, &RightSidebar::queueClearRequested, this, &MainWindow::clearQueue);
     connect(m_rightSidebar, &RightSidebar::clearPlayNextPriorityRequested, this, &MainWindow::clearPlayNextPriority);
     connect(m_rightSidebar, &RightSidebar::refreshRadioPicksBelowRequested,
-            this, [this](int row) { m_core->refreshRadioPicksBelow(row); });
+            this, [this](int row) { CoreCommand command; command.kind = CoreCommand::Kind::RefreshRadioPicks; command.row = m_queueStore->rowRef(row); m_core->post(command); });
     // MPRIS transport, IPC, and tray are handled by AppCore.
+    const auto refreshExtensions = [this] {
+        const auto generation = ++m_extensionsGeneration;
+        m_core->queryValue(this, [](AppCore &core) { return core.extensionHost()->extensions(); },
+            [this, generation](Async::Result<QVector<ExtensionStatus>> result) {
+                if (result.ok() && generation == m_extensionsGeneration) m_playerBar->setExtensions(*result.value);
+            });
+    };
+    connect(m_playerBar, &PlayerBar::extensionsMenuAboutToShow, this, refreshExtensions);
+    connect(m_core, &CoreClient::extensionsChanged, this, refreshExtensions);
+    connect(m_playerBar, &PlayerBar::manageExtensionsRequested, this, [this] {
+        auto *dialog = new ExtensionsDialog(m_core, this);
+        dialog->setAttribute(Qt::WA_DeleteOnClose); dialog->open();
+    });
+    connect(m_playerBar, &PlayerBar::extensionActionRequested, this, [this](const QString &id, const ExtensionAction &action) {
+        QJsonObject input;
+        if (action.input == QStringLiteral("text")) {
+            bool accepted = false;
+            const QString text = QInputDialog::getText(this, action.label, QStringLiteral("Text:"), QLineEdit::Normal, {}, &accepted);
+            if (!accepted) return;
+            input.insert(QStringLiteral("text"), text);
+        }
+        m_core->query(this, [id, actionId = action.id, input](AppCore &core) {
+            return core.extensionHost()->handleIpc(QStringLiteral("extensions-invoke"),
+                {{QStringLiteral("id"), id}, {QStringLiteral("action"), actionId}, {QStringLiteral("input"), input}});
+        }, [this](Async::Result<QJsonObject> result) {
+            if (!result.ok() || !result.value->value(QStringLiteral("ok")).toBool())
+                statusBar()->showMessage(result.ok() ? result.value->value(QStringLiteral("error")).toString() : result.error.message, 10000);
+        });
+    });
+    refreshExtensions();
     connect(m_playerBar, &PlayerBar::openLibraryRequested, this, &MainWindow::openLibraryFolder);
     connect(m_playerBar, &PlayerBar::sourceDirectoriesRequested, this, &MainWindow::configureSourceDirectories);
     connect(m_playerBar, &PlayerBar::scanEnabledSourcesRequested, this, &MainWindow::scanEnabledSourceDirectories);
@@ -1090,18 +957,15 @@ MainWindow::MainWindow(AppCore *core, QWidget *parent)
         m_state->setSetting(QStringLiteral("analysis.power"), value);
         // Apply live: stop the running scan (completed work is committed as
         // it streams) and restart it at the new power once it exits.
-        if (value != previous && m_audioAnalysisProcess != nullptr) {
-            m_audioAnalysisRestartPending = true;
+        if (value != previous && m_core->snapshot().analysisRunning) {
+            m_core->post([power](AppCore &core) { core.analysisService()->restartWithPower(power); });
             statusBar()->showMessage(QStringLiteral("Applying %1 analysis power, restarting analysis...").arg(value), 6000);
-            cancelAudioAnalysis();
         }
     });
     m_playerBar->setAnalysisPower(analysisPowerSetting());
-    m_database->setGuessedPlaceholdersVisible(guessedPlaceholdersEnabled());
     m_playerBar->setShowGuessedPlaceholders(guessedPlaceholdersEnabled());
     connect(m_playerBar, &PlayerBar::showGuessedPlaceholdersChanged, this, [this](bool show) {
         m_state->setSetting(QStringLiteral("scan.guessedPlaceholders"), show ? QStringLiteral("1") : QStringLiteral("0"));
-        m_database->setGuessedPlaceholdersVisible(show);
         if (m_librarySource == LibrarySource::Local) {
             refreshArtists();  // apply the new visibility to the browse immediately
         }
@@ -1131,11 +995,11 @@ MainWindow::MainWindow(AppCore *core, QWidget *parent)
     connect(m_playerBar, &PlayerBar::playbackResumeRequested, this, &MainWindow::configurePlaybackResume);
     connect(m_playerBar, &PlayerBar::releaseDeviceRequested, this, &MainWindow::releaseHeldOutputDevice);
     connect(m_playerBar, &PlayerBar::stopAfterMinutesRequested,
-            m_player, &PlayerCore::armStopAfterMinutes);
+            m_player, &PlayerClient::armStopAfterMinutes);
     connect(m_playerBar, &PlayerBar::stopAfterCompletionsRequested,
-            m_player, &PlayerCore::armStopAfterCompletions);
+            m_player, &PlayerClient::armStopAfterCompletions);
     connect(m_playerBar, &PlayerBar::stopAfterCancelRequested,
-            m_player, &PlayerCore::cancelStopAfter);
+            m_player, &PlayerClient::cancelStopAfter);
     connect(m_playerBar, &PlayerBar::stopAfterCustomRequested, this, [this]() {
         StopAfterDialog dialog(this);
         if (dialog.exec() != QDialog::Accepted) {
@@ -1156,29 +1020,17 @@ MainWindow::MainWindow(AppCore *core, QWidget *parent)
     connect(m_playerBar, &PlayerBar::tasteProfilesRequested, this, [this]() {
         TasteProfileDialog dialog(this);
         connect(&dialog, &TasteProfileDialog::startRequested, this, [this](const QString &name) {
-            const QString unavailable = QStringLiteral("Taste radio: seed or candidate pool is unavailable");
-            AppCore::RadioStartHooks hooks;
-            hooks.finished = [window = QPointer<MainWindow>(this), unavailable](AppCore::RadioStartOutcome outcome) {
-                if (window && outcome == AppCore::RadioStartOutcome::Unavailable) {
-                    window->statusBar()->showMessage(unavailable, 4000);
-                }
-            };
-            switch (m_core->startTasteRadio(name, hooks)) {
-            case AppCore::TasteRadioStart::Started:
-                break;
-            case AppCore::TasteRadioStart::TooLarge:
-                statusBar()->showMessage(
-                    QStringLiteral("Taste radio: this seed exceeds 64 KiB once your genre aliases are applied"), 6000);
-                break;
-            case AppCore::TasteRadioStart::Unavailable:
-                statusBar()->showMessage(unavailable, 4000);
-                break;
-            }
+            CoreCommand command;
+            command.kind = CoreCommand::Kind::StartTasteRadio;
+            command.text = name;
+            m_core->post(command);
         });
-        connect(&dialog, &TasteProfileDialog::stopRequested, m_core, &AppCore::stopRadio);
+        connect(&dialog, &TasteProfileDialog::stopRequested, this, [this] {
+            CoreCommand command; command.kind = CoreCommand::Kind::StopRadio; m_core->post(command);
+        });
         connect(&dialog, &TasteProfileDialog::removed, this, [this](const QString &name) {
-            if (m_core->activeTasteSeedName() == name) {
-                m_core->stopRadio();
+            if (m_core->snapshot().activeTasteSeedName == name) {
+                CoreCommand command; command.kind = CoreCommand::Kind::StopRadio; m_core->post(command);
             }
         });
         dialog.exec();
@@ -1204,39 +1056,19 @@ MainWindow::MainWindow(AppCore *core, QWidget *parent)
     connect(m_playerBar, &PlayerBar::listeningHistoryRequested, this, &MainWindow::showListeningHistory);
     connect(m_playerBar, &PlayerBar::scrobblersMenuAboutToShow, this, &MainWindow::updateScrobbleBacklogActions);
     connect(m_playerBar, &PlayerBar::backfillStartRequested, this, [this](const QString &service) {
-        const QString result = m_core->startBackfill(service);
-        QString message;
-        if (result == QLatin1String("already-running")) {
-            message = QStringLiteral("A scrobble backfill is already running");
-        } else if (result == QLatin1String("missing-credentials")) {
-            message = service == QLatin1String("listenbrainz")
-                ? QStringLiteral("Set a ListenBrainz token first")
-                : QStringLiteral("Set Last.fm credentials first");
-        } else if (result == QLatin1String("unknown-service")) {
-            message = QStringLiteral("Unknown backfill service \"%1\"").arg(service);
-        }
-        if (!message.isEmpty()) {
-            statusBar()->showMessage(message, 5000);
-        }
+        m_core->queryValue(this, [service](AppCore &core) { return core.startBackfill(service); },
+            [this](Async::Result<QString> result) {
+                if (result.ok() && *result.value != QStringLiteral("started"))
+                    statusBar()->showMessage(QStringLiteral("Scrobble backfill: %1").arg(*result.value), 5000);
+                updateBackfillStatusDisplay();
+            });
     });
-    connect(m_playerBar, &PlayerBar::backfillCancelRequested, this, [this]() {
-        m_core->cancelBackfill();
-        statusBar()->showMessage(QStringLiteral("Cancelling scrobble backfill..."), 4000);
-    });
-    connect(m_core, &AppCore::backfillStatusChanged, this, [this]() {
-        const AppCore::BackfillStatus status = m_core->backfillStatus();
-        // A running->idle transition is the finished/failed outcome: surface it
-        // as a transient toast exactly once (the menu shows the same text as a
-        // persistent "last outcome" line until the next run starts).
-        if (m_backfillWasRunning && !status.running && !status.lastMessage.isEmpty()) {
-            statusBar()->showMessage(status.lastMessage, 6000);
-        }
-        m_backfillWasRunning = status.running;
-        updateBackfillStatusDisplay();
+    connect(m_playerBar, &PlayerBar::backfillCancelRequested, this, [this] {
+        m_core->post([](AppCore &core) { core.cancelBackfill(); });
     });
     connect(m_playerBar, &PlayerBar::compactMenuChanged, this, &MainWindow::applyCompactMenu);
     connect(m_playerBar, &PlayerBar::alwaysShowTrayChanged, this, [this](bool enabled) {
-        m_core->setTrayAlwaysVisible(enabled);
+        m_state->setSetting(QStringLiteral("tray.alwaysVisible"), enabled ? QStringLiteral("true") : QStringLiteral("false"));
     });
     connect(m_playerBar, &PlayerBar::trackInfoPaneVisibleChanged, this, &MainWindow::applyTrackInfoPaneVisible);
     connect(m_playerBar, &PlayerBar::trackInfoPaneSettingsRequested, this, &MainWindow::configureTrackInfoPanel);
@@ -1257,27 +1089,27 @@ MainWindow::MainWindow(AppCore *core, QWidget *parent)
     connect(m_playerBar, &PlayerBar::queueMergeSavedRequested, this, &MainWindow::mergeSavedQueueViaPlayNext);
     connect(m_playerBar, &PlayerBar::queueSavedLimitRequested, this, &MainWindow::configureSavedQueueLimit);
     connect(m_playerBar, &PlayerBar::stopRadioRequested, this, [this]() {
-        m_core->stopRadio();
+        m_core->post([](AppCore &core) { core.stopRadio(); });
         statusBar()->showMessage(QStringLiteral("Radio stopped, queue kept"), 4000);
     });
     connect(m_playerBar, &PlayerBar::radioMenuAboutToShow, this, [this]() {
-        m_playerBar->setRadioAdventurous(m_core->radioAdventurous());
-        m_playerBar->setRadioAnchorMode(m_core->radioAnchorMode());
+        m_playerBar->setRadioAdventurous(m_core->snapshot().radioAdventurous);
+        m_playerBar->setRadioAnchorMode(m_core->snapshot().radioAnchorMode);
     });
     connect(m_playerBar, &PlayerBar::radioAdventurousChanged, this, [this](bool on) {
-        m_core->setRadioAdventurous(on);
+        m_core->post([on](AppCore &core) { core.setRadioAdventurous(on); });
     });
     connect(m_playerBar, &PlayerBar::radioAnchorModeChanged, this, [this](const QString &mode) {
-        m_core->setRadioAnchorMode(mode);
+        m_core->post([mode](AppCore &core) { core.setRadioAnchorMode(mode); });
     });
     connect(m_playerBar, &PlayerBar::radioExplorationSettingsRequested, this, [this]() {
         bool ok = false;
         const int percent = QInputDialog::getInt(
             this, QStringLiteral("Radio exploration"),
             QStringLiteral("How far radio strays from the seed's mood (0 = conservative, 100 = adventurous):"),
-            m_core->radioExploration(), 0, 100, 5, &ok);
+            m_core->snapshot().radioExploration, 0, 100, 5, &ok);
         if (ok) {
-            m_core->setRadioExploration(percent, /*persist=*/true);
+            m_core->post([percent](AppCore &core) { core.setRadioExploration(percent, true); });
         }
     });
     connect(m_playerBar, &PlayerBar::radioBatchSizeSettingsRequested, this, [this]() {
@@ -1285,9 +1117,9 @@ MainWindow::MainWindow(AppCore *core, QWidget *parent)
         const int size = QInputDialog::getInt(
             this, QStringLiteral("Radio batch size"),
             QStringLiteral("Picks to queue ahead at a time (1 = generate one at a time, as needed):"),
-            m_core->radioBatchSize(), 1, 100, 1, &ok);
+            m_core->snapshot().radioBatchSize, 1, 100, 1, &ok);
         if (ok) {
-            m_core->setRadioBatchSize(size);
+            m_core->post([size](AppCore &core) { core.setRadioBatchSize(size); });
         }
     });
     connect(m_playerBar, &PlayerBar::radioRefillThresholdSettingsRequested, this, [this]() {
@@ -1295,9 +1127,9 @@ MainWindow::MainWindow(AppCore *core, QWidget *parent)
         const int padding = QInputDialog::getInt(
             this, QStringLiteral("Radio refill padding"),
             QStringLiteral("Start loading a new batch when this many queued tracks remain:"),
-            m_core->radioRefillThreshold(), 0, 100, 1, &ok);
+            m_core->snapshot().radioRefillThreshold, 0, 100, 1, &ok);
         if (ok) {
-            m_core->setRadioRefillThreshold(padding);
+            m_core->post([padding](AppCore &core) { core.setRadioRefillThreshold(padding); });
         }
     });
     connect(m_playerBar, &PlayerBar::startRadioFromCurrentRequested, this, [this]() {
@@ -1367,8 +1199,8 @@ MainWindow::MainWindow(AppCore *core, QWidget *parent)
             m_player->setRadioShufflePercent(percent);
         }
     });
-    connect(m_playerBar, &PlayerBar::stopRequested, m_player, &PlayerCore::stop);
-    connect(m_playerBar, &PlayerBar::seekRequested, m_playback, &PlaybackBackend::seek);
+    connect(m_playerBar, &PlayerBar::stopRequested, m_player, &PlayerClient::stop);
+    connect(m_playerBar, &PlayerBar::seekRequested, m_playback, &BackendClient::seek);
     connect(m_playerBar, &PlayerBar::volumeChanged, this, [this](int volume) {
         const int clamped = std::clamp(volume, 0, 100);
         m_player->setVolume(static_cast<double>(clamped) / 100.0);
@@ -1409,51 +1241,17 @@ MainWindow::MainWindow(AppCore *core, QWidget *parent)
     connect(m_rightSidebar, &RightSidebar::trackLibraryRequested, this, &MainWindow::revealTrackInLibrary);
     connect(m_rightSidebar, &RightSidebar::artistRequested, this, &MainWindow::jumpToTrackInfoArtist);
     connect(m_rightSidebar, &RightSidebar::albumRequested, this, &MainWindow::jumpToTrackInfoAlbum);
-    connect(m_playback, &PlaybackBackend::positionChanged, this, &MainWindow::updatePlaybackPosition);
-    connect(m_playback, &PlaybackBackend::durationChanged, this, &MainWindow::updatePlaybackPosition);
-    connect(m_playback, &PlaybackBackend::outputStatusChanged, this, &MainWindow::updateOutputIndicator);
-    connect(m_playback, &PlaybackBackend::sharedEndpointChosenExternally, this, &MainWindow::adoptSharedEndpoint);
-    connect(m_playback, &PlaybackBackend::stateChanged, this, [this](PlaybackBackend::State state) {
+    connect(m_playback, &BackendClient::positionChanged, this, &MainWindow::updatePlaybackPosition);
+    connect(m_playback, &BackendClient::durationChanged, this, &MainWindow::updatePlaybackPosition);
+    connect(m_playback, &BackendClient::outputStatusChanged, this, &MainWindow::updateOutputIndicator);
+    connect(m_playback, &BackendClient::stateChanged, this, [this](PlaybackBackend::State state) {
         // Buffering holds the intent to play (the output may be on its way
         // back), so the button offers a pause.
         m_playerBar->setPlaying(state == PlaybackBackend::State::Playing
                                 || state == PlaybackBackend::State::Buffering);
-        // AppCore handles MPRIS, listen-tracker, and scrobbler state mirroring.
-        schedulePlaybackStateSave(state != PlaybackBackend::State::Playing);
-        if (state != PlaybackBackend::State::Error)
-            m_takeOverDeviceButton->setVisible(false);
-        // Auto-release of a held card is opt-in (a takeover is deliberate). When
-        // enabled, hand it back after playback goes idle for the configured time;
-        // otherwise it stays ours until released explicitly.
-        if (canReleaseOutputDevice()) {
-            if (state == PlaybackBackend::State::Playing) {
-                m_takenOverDsdReleaseTimer->stop();
-            } else if (m_playbackProfile.autoReleaseExclusiveDevice
-                       && (state == PlaybackBackend::State::Paused
-                           || state == PlaybackBackend::State::Stopped)) {
-                scheduleHeldDeviceRelease(
-                    std::clamp(m_playbackProfile.autoReleaseTimeoutSec, 1, 600) * 1000);
-            }
-        }
     });
-    connect(m_playback, &PlaybackBackend::errorOccurred, this, [this](const QString &errorString) {
-        if (errorString.isEmpty())
-            return;
-        statusBar()->showMessage(QStringLiteral("Playback error: %1").arg(errorString), 10000);
-
-        // A bit-perfect stream that can't open its card is almost always a busy
-        // device PipeWire is still holding. Offer an in-place takeover when the
-        // target really is held, instead of making the user hunt for a script.
-        bool offerTakeover = false;
-        if (m_playbackProfile.mode == QStringLiteral("bit-perfect")
-            && !m_playbackProfile.device.isEmpty()
-            && deviceErrorLooksLikeBusy(errorString)) {
-            if (const auto dev = AudioDeviceControl::findSelected(m_playbackProfile.deviceId,
-                                                                  m_playbackProfile.device))
-                offerTakeover = dev->heldByPipeWire();
-        }
-        m_takeOverDeviceButton->setVisible(offerTakeover);
-        m_takeOverDeviceButton->setEnabled(offerTakeover);
+    connect(m_playback, &BackendClient::errorOccurred, this, [this](const QString &error) {
+        if (!error.isEmpty()) statusBar()->showMessage(QStringLiteral("Playback error: %1").arg(error), 10000);
     });
 
     auto *queueShortcut = new QShortcut(QKeySequence(QStringLiteral("1")), this);
@@ -1541,6 +1339,8 @@ MainWindow::MainWindow(AppCore *core, QWidget *parent)
     syncRadioUiState();
     refreshSavedQueuePlaylistEntries();
     loadExplorerState();
+    const bool localSource = m_librarySource == LibrarySource::Local;
+    m_core->post([localSource](AppCore &core) { core.scanService()->setLocalSource(localSource); core.ratingSyncService()->setLocalSource(localSource); });
     m_playerBar->setScrobbleOffline(scrobbleOffline());
     configureListenBrainz();
     configureLastFm();
@@ -1554,58 +1354,8 @@ MainWindow::MainWindow(AppCore *core, QWidget *parent)
 MainWindow::~MainWindow()
 {
     cancelSemanticStatusRequest();
-    // AppCore can destroy the widget tree while playback remains live in the
-    // tray. Only restore a taken-over card here during a real application quit;
-    // otherwise releasing it would interrupt headless native DSD playback.
-    if (m_core != nullptr && m_core->isQuitting()) {
-        releaseTakenOverDsdDevice();
-    }
-    if (m_scanPipeline != nullptr) {
-        m_scanPipeline->cancel();
-    }
-    if (m_scanThread != nullptr) {
-        m_scanThread->quit();
-        m_scanThread->wait();
-    }
-    if (m_fillPipeline != nullptr) {
-        m_fillPipeline->cancel();
-    }
-    if (m_fillThread != nullptr) {
-        m_fillThread->quit();
-        m_fillThread->wait();
-    }
-    if (m_audioAnalysisProcess != nullptr) {
-        m_audioAnalysisProcess->terminate();
-        if (!m_audioAnalysisProcess->waitForFinished(3000)) {
-            m_audioAnalysisProcess->kill();
-            m_audioAnalysisProcess->waitForFinished(1000);
-        }
-    }
-    if (m_mpdImportThread != nullptr) {
-        // run() can be blocked on network I/O; cancel() (atomic) makes it and the
-        // MpdClient waits return promptly. Then join unconditionally so the worker
-        // never outlives the window and touches its DB connection during teardown.
-        if (m_mpdImportWorker != nullptr) {
-            m_mpdImportWorker->cancel();
-        }
-        m_mpdImportThread->quit();
-        if (!m_mpdImportThread->wait(5000)) {
-            m_mpdImportThread->wait();
-        }
-    }
-    if (m_dropImportThread != nullptr) {
-        // requestStop() ends matching after the current (CPU-bound, prompt) entry,
-        // so the worker never outlives the window and emits into a freed DB
-        // connection. Partial matches are already persisted via addItem.
-        if (m_dropImportWorker != nullptr) {
-            m_dropImportWorker->requestStop();
-        }
-        m_dropImportThread->quit();
-        if (!m_dropImportThread->wait(5000)) {
-            m_dropImportThread->wait();
-        }
-    }
 }
+
 
 void MainWindow::syncRadioUiState()
 {
@@ -1629,27 +1379,11 @@ void MainWindow::openLibraryFolder()
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
-    cancelSemanticStatusRequest();
-    savePlaybackState(true);
-    saveQueueState();
-    saveExplorerState();
-    saveAllViewSettings();
-    if (!m_core->isQuitting()) {
-        // Keep the window alive while a scan, fill, or MPD import is in
-        // flight — those pipelines live in MainWindow and report into
-        // window widgets.  Fall back to plain hide() so playback continues.
-        if (m_scanThread != nullptr || m_fillThread != nullptr || m_mpdImportThread != nullptr
-            || m_dropImportThread != nullptr) {
-            hide();
-            event->ignore();
-            return;
-        }
-        event->ignore();
-        QMetaObject::invokeMethod(m_core, &AppCore::releaseWindow, Qt::QueuedConnection);
-        return;
-    }
-    QMainWindow::closeEvent(event);
+    persistViewState();
+    event->ignore();
+    m_core->releaseWindow();
 }
+
 
 void MainWindow::changeEvent(QEvent *event)
 {
@@ -1666,6 +1400,7 @@ void MainWindow::changeEvent(QEvent *event)
 
 void MainWindow::persistViewState()
 {
+    cancelSemanticStatusRequest();
     saveAllViewSettings();
 }
 
@@ -1681,64 +1416,37 @@ void MainWindow::startScan(const QString &rootPath, int scanRootId) { m_scanCont
 void MainWindow::scanEnabledSourceDirectories() { m_scanController->scanEnabledSourceDirectories(); }
 void MainWindow::forceRescanEnabledSourceDirectories() { m_scanController->forceRescanEnabledSourceDirectories(); }
 void MainWindow::scanSourceRoots(const QVector<ScanRoot> &roots) { m_scanController->scanSourceRoots(roots); }
-void MainWindow::startNextQueuedSourceScan() { m_scanController->startNextQueuedSourceScan(); }
 void MainWindow::cancelScan() { m_scanController->cancelScan(); }
 void MainWindow::scheduleIncrementalRefresh() { m_scanController->scheduleIncrementalRefresh(); }
 void MainWindow::flushIncrementalRefresh() { m_scanController->flushIncrementalRefresh(); }
 int MainWindow::scanProfileSetting() const { return m_scanController->scanProfileSetting(); }
 int MainWindow::analysisPowerSetting() const { return m_scanController->analysisPowerSetting(); }
 bool MainWindow::guessedPlaceholdersEnabled() const { return m_scanController->guessedPlaceholdersEnabled(); }
-void MainWindow::ensureIngestSession() { m_scanController->ensureIngestSession(); }
-void MainWindow::endIngestSessionIfIdle() { m_scanController->endIngestSessionIfIdle(); }
-QStringList MainWindow::nextFillChunk() { return m_scanController->nextFillChunk(); }
 void MainWindow::pumpMetadataFill() { m_scanController->pumpMetadataFill(); }
 void MainWindow::startMetadataFill(const QStringList &paths) { m_scanController->startMetadataFill(paths); }
-void MainWindow::finishMetadataFill(qint64 a, qint64 b, qint64 c, bool d) { m_scanController->finishMetadataFill(a, b, c, d); }
 void MainWindow::ensureDirectoryScanned(const QString &directory) { m_scanController->ensureDirectoryScanned(directory); }
-void MainWindow::finishScan(qint64 a, qint64 b, qint64 c, bool d) { m_scanController->finishScan(a, b, c, d); }
 
 void MainWindow::removeMissingTracks()
 {
-    const int count = m_database->missingTrackCount();
-    if (count == 0) {
-        statusBar()->showMessage(QStringLiteral("No missing tracks to remove"), 5000);
-        return;
-    }
-    const auto choice = QMessageBox::question(
-        this, QStringLiteral("Remove missing tracks"),
-        QStringLiteral("Permanently remove %1 track(s) whose files are gone from the library?").arg(count));
-    if (choice != QMessageBox::Yes) {
-        return;
-    }
-    const QStringList missingPaths = m_database->missingTrackPaths();
-    QSet<QString> removedPaths;
-    removedPaths.reserve(missingPaths.size());
-    for (const QString &path : missingPaths) {
-        removedPaths.insert(path);
-    }
-    const int removed = m_database->removeMissingTracks();
-    if (removed > 0 && m_playlistDb != nullptr && m_playlistDb->markItemsMissing(missingPaths) > 0 && m_playlistView != nullptr) {
-        m_playlistView->reloadItems();
-        m_playlistView->reloadPlaylists();
-    }
-    if (removed > 0 && !removedPaths.isEmpty()) {
-        QVector<int> queueRows;
-        const QVector<Track> &queue = m_player->queue();
-        queueRows.reserve(queue.size());
-        for (int row = 0; row < queue.size(); ++row) {
-            if (removedPaths.contains(queue.at(row).path)) {
-                queueRows.push_back(row);
-            }
-        }
-        if (!queueRows.isEmpty()) {
-            removeQueueRows(queueRows);
-        }
-    }
-    refreshArtists();
-    refreshLibraryFileExplorer();
-    statusBar()->showMessage(QStringLiteral("Removed %1 missing track(s)").arg(removed), 5000);
+    readLibrary([](LibraryReader::Stores &stores) { return stores.library.missingTrackPaths(); }, [this](QStringList paths) {
+        if (paths.isEmpty()) { statusBar()->showMessage(QStringLiteral("No missing tracks to remove"), 5000); return; }
+        if (QMessageBox::question(this, QStringLiteral("Remove missing tracks"),
+            QStringLiteral("Permanently remove %1 track(s) whose files are gone from the library?").arg(paths.size())) != QMessageBox::Yes) return;
+        writeLibrary([paths](LibraryWriter::Stores &stores, QString &error) {
+            if (stores.library.removeMissingTracks() < 0) { error = stores.library.lastError(); return false; }
+            if (stores.playlists.markItemsMissing(paths) < 0) { error = stores.playlists.lastError(); return false; }
+            return true;
+        }, [this, paths] {
+            m_core->post([paths](AppCore &core) {
+                QVector<int> rows;
+                const auto &queue = core.player()->queue();
+                for (int row = 0; row < queue.size(); ++row) if (paths.contains(queue[row].path)) rows.append(row);
+                core.player()->removeRows(rows);
+            });
+            refreshArtists(); refreshLibraryFileExplorer();
+        });
+    });
 }
-
 
 void MainWindow::onArtworkReady(const QString &token, const QImage &image, quint64 generation)
 {
@@ -1758,103 +1466,53 @@ void MainWindow::onArtworkMissing(const QString &token, quint64 generation)
 
 void MainWindow::loadExistingLibrary()
 {
-    const qint64 mpdSourceId = m_database->mpdSourceId();
-    m_artistSidebar->setMpdAvailable(mpdSourceId > 0);
-    m_artistSidebar->setLibrarySourceIndex(m_librarySource == LibrarySource::Mpd ? 1 : 0);
-    if (m_librarySource == LibrarySource::Mpd && mpdSourceId <= 0) {
-        m_librarySource = LibrarySource::Local;
-        restoreCurrentSourceSelection();
-        m_artistSidebar->setLibrarySourceIndex(0);
-    }
-    refreshArtists();
+    readLibrary([](LibraryReader::Stores &stores) { return stores.library.mpdSourceId(); }, [this](qint64 id) {
+        m_mpdSourceId = id;
+        m_artistSidebar->setMpdAvailable(id > 0);
+        if (m_librarySource == LibrarySource::Mpd && id <= 0) m_librarySource = LibrarySource::Local;
+        m_artistSidebar->setLibrarySourceIndex(m_librarySource == LibrarySource::Mpd ? 1 : 0);
+        refreshArtists();
+    });
 }
+
 
 void MainWindow::refreshArtists()
 {
-    const QString sidebarArtistBefore = m_artistSidebar->currentArtistName();
-    if (m_librarySource == LibrarySource::Mpd) {
-        const qint64 sourceId = m_database->mpdSourceId();
-        m_artistSidebar->setMpdAvailable(sourceId > 0);
-        const QVector<Artist> artists = m_database->mpdAlbumArtists();
+    const auto source = m_librarySource;
+    const bool guessed = guessedPlaceholdersEnabled();
+    readLibrary(m_artistRequests, [source, guessed](LibraryReader::Stores &stores) {
+        stores.library.setGuessedPlaceholdersVisible(guessed);
+        return source == LibrarySource::Mpd ? stores.library.mpdAlbumArtists() : stores.library.albumArtists();
+    }, [this, source](QVector<Artist> artists) {
+        if (source != m_librarySource) return;
+        const QString sidebarArtistBefore = m_artistSidebar->currentArtistName();
         m_artistSidebar->setArtists(artists);
         noteLibraryAlbumCount(artists);
-        if (m_panelSearch != nullptr) {
-            m_panelSearch->refreshPanel(MainPanelId::Artists);
-        }
-        const bool preserveNavigationCursor = !sidebarArtistBefore.isEmpty()
-            && sidebarArtistBefore != m_currentArtist
+        if (m_panelSearch) m_panelSearch->refreshPanel(MainPanelId::Artists);
+        const bool preserveCursor = !sidebarArtistBefore.isEmpty() && sidebarArtistBefore != m_currentArtist
             && m_artistSidebar->currentArtistName() == sidebarArtistBefore;
-        if (!m_currentArtist.isEmpty()
-            && (preserveNavigationCursor || m_artistSidebar->selectArtist(m_currentArtist, /*reveal=*/false))) {
+        if (!m_currentArtist.isEmpty() && (preserveCursor || m_artistSidebar->selectArtist(m_currentArtist, false))) {
             showArtist(m_currentArtist, true, false);
             return;
         }
-        if (!m_currentArtist.isEmpty()) {
-            m_currentArtist.clear();
-            m_selectedAlbumTitles.clear();
-            m_selectedAlbumTitle.clear();
-            m_loadedPanelArtist.clear();
-            m_loadedPanelAlbumFilter.clear();
-            m_loadedPanelSource = m_librarySource;
-        }
-        if (!artists.isEmpty() && m_currentArtist.isEmpty()) {
+        m_currentArtist.clear();
+        m_selectedAlbumTitles.clear();
+        m_selectedAlbumTitle.clear();
+        m_loadedPanelArtist.clear();
+        m_loadedPanelAlbumFilter.clear();
+        m_loadedPanelSource = source;
+        if (!artists.isEmpty()) {
             m_artistSidebar->selectArtist(artists.first().name);
             showArtist(artists.first().name, true, true);
-            return;
-        }
-        if (artists.isEmpty()) {
-            m_currentArtist.clear();
-            m_selectedAlbumTitles.clear();
-            m_selectedAlbumTitle.clear();
-            m_loadedPanelArtist.clear();
-            m_loadedPanelAlbumFilter.clear();
-            m_loadedPanelSource = m_librarySource;
+        } else {
+            m_visibleAlbums.clear();
+            m_albumGrid->setAlbums({});
+            m_trackTable->setTracks({});
             rememberCurrentSourceSelection();
         }
-        return;
-    }
-
-    const QVector<Artist> artists = m_database->albumArtists();
-    m_artistSidebar->setArtists(artists);
-    noteLibraryAlbumCount(artists);
-    if (m_panelSearch != nullptr) {
-        m_panelSearch->refreshPanel(MainPanelId::Artists);
-    }
-
-    const bool preserveNavigationCursor = !sidebarArtistBefore.isEmpty()
-        && sidebarArtistBefore != m_currentArtist
-        && m_artistSidebar->currentArtistName() == sidebarArtistBefore;
-    if (!m_currentArtist.isEmpty()
-        && (preserveNavigationCursor || m_artistSidebar->selectArtist(m_currentArtist, /*reveal=*/false))) {
-        showArtist(m_currentArtist, true, false);
-        return;
-    }
-
-    if (!m_currentArtist.isEmpty()) {
-        m_currentArtist.clear();
-        m_selectedAlbumTitles.clear();
-        m_selectedAlbumTitle.clear();
-        m_loadedPanelArtist.clear();
-        m_loadedPanelAlbumFilter.clear();
-        m_loadedPanelSource = m_librarySource;
-    }
-
-    if (!artists.isEmpty() && m_currentArtist.isEmpty()) {
-        m_artistSidebar->selectArtist(artists.first().name);
-        showArtist(artists.first().name, true, true);
-        return;
-    }
-
-    if (artists.isEmpty()) {
-        m_currentArtist.clear();
-        m_selectedAlbumTitles.clear();
-        m_selectedAlbumTitle.clear();
-        m_loadedPanelArtist.clear();
-        m_loadedPanelAlbumFilter.clear();
-        m_loadedPanelSource = m_librarySource;
-        rememberCurrentSourceSelection();
-    }
+    });
 }
+
 
 void MainWindow::selectArtist(const QString &artistName)
 {
@@ -1969,44 +1627,45 @@ void MainWindow::clearAlbumFilter()
 
 void MainWindow::refreshAlbumGrid(bool freshLoad)
 {
-    if (m_currentArtist.isEmpty()) {
-        return;
-    }
-    QVector<Album> albums;
-    if (m_librarySource == LibrarySource::Mpd) {
-        albums = m_database->mpdAlbumsForArtist(m_currentArtist, mpdMusicDirectory());
-    } else {
-        albums = m_database->albumsForArtist(m_currentArtist);
-    }
-    m_albumGrid->setAlbums(albums, freshLoad);
-    if (m_musicExplorerView != nullptr) {
-        m_musicExplorerView->setAlbums(albums);
-    }
-    m_albumGrid->setSelectedAlbumTitle(m_selectedAlbumTitle);
-    if (m_panelSearch != nullptr) {
-        m_panelSearch->refreshPanel(MainPanelId::Albums);
-    }
+    if (m_currentArtist.isEmpty()) return;
+    const auto source = m_librarySource;
+    const QString artist = m_currentArtist;
+    const QString musicDir = mpdMusicDirectory();
+    const bool guessed = guessedPlaceholdersEnabled();
+    readLibrary(m_albumRequests, [source, artist, musicDir, guessed](LibraryReader::Stores &stores) {
+        stores.library.setGuessedPlaceholdersVisible(guessed);
+        return source == LibrarySource::Mpd ? stores.library.mpdAlbumsForArtist(artist, musicDir) : stores.library.albumsForArtist(artist);
+    }, [this, source, artist, freshLoad](QVector<Album> albums) {
+        if (source != m_librarySource || artist != m_currentArtist) return;
+        m_visibleAlbums = albums;
+        m_albumGrid->setAlbums(albums, freshLoad);
+        if (m_musicExplorerView) m_musicExplorerView->setAlbums(albums);
+        m_albumGrid->setSelectedAlbumTitle(m_selectedAlbumTitle);
+        if (m_panelSearch) m_panelSearch->refreshPanel(MainPanelId::Albums);
+    });
 }
+
 
 void MainWindow::refreshTrackTable()
 {
-    if (m_currentArtist.isEmpty()) {
-        return;
-    }
-    // One query for the whole selection (empty = whole artist), ordered by the
-    // normal album sort instead of selection order.
-    if (m_librarySource == LibrarySource::Mpd) {
-        m_trackTable->setTracks(m_database->mpdTracksForArtist(m_currentArtist, mpdMusicDirectory(), m_selectedAlbumTitles));
-    } else {
-        m_trackTable->setTracks(m_database->tracksForArtist(m_currentArtist, m_selectedAlbumTitles));
-    }
-    if (m_panelSearch != nullptr) {
-        m_panelSearch->refreshPanel(MainPanelId::Tracks);
-    }
-    if (m_musicExplorerView != nullptr) {
-        m_musicExplorerView->refreshExpandedTracks();
-    }
+    if (m_currentArtist.isEmpty()) return;
+    const auto source = m_librarySource;
+    const QString artist = m_currentArtist;
+    const QStringList albums = m_selectedAlbumTitles;
+    const QString musicDir = mpdMusicDirectory();
+    const bool guessed = guessedPlaceholdersEnabled();
+    readLibrary(m_trackRequests, [source, artist, albums, musicDir, guessed](LibraryReader::Stores &stores) {
+        stores.library.setGuessedPlaceholdersVisible(guessed);
+        return source == LibrarySource::Mpd ? stores.library.mpdTracksForArtist(artist, musicDir, albums) : stores.library.tracksForArtist(artist, albums);
+    }, [this, source, artist, albums](QVector<Track> tracks) {
+        if (source != m_librarySource || artist != m_currentArtist || albums != m_selectedAlbumTitles) return;
+        loadTrackAnnotations(tracks);
+        m_trackTable->setTracks(tracks);
+        if (m_panelSearch) m_panelSearch->refreshPanel(MainPanelId::Tracks);
+        if (m_musicExplorerView) m_musicExplorerView->refreshExpandedTracks();
+    });
 }
+
 
 void MainWindow::applyTrackRating(const Track &t, int r, const QString &s) { m_ratingSyncController->applyTrackRating(t, r, s); }
 void MainWindow::startRatingTagSync(const QVector<Track> &t, int s) { m_ratingSyncController->startRatingTagSync(t, s); }
@@ -2160,10 +1819,10 @@ QueueScreen *MainWindow::ensureQueueScreen()
     m_queueScreen = new QueueScreen(m_mainStack);
     m_queueScreen->setQueueStore(m_queueStore);
     m_queueScreen->setPickReasonResolver([this](const QString &path) {
-        return m_core->radioPickReason(path);
+        return m_pickReasons.value(path);
     });
     m_queueScreen->setTrackFlagResolver([this](const Track &track, const QString &flag) {
-        return m_core->trackFlag(track.path, flag);
+        return cachedTrackFlag(track.path, flag);
     });
     m_queueScreen->applyViewSettingsJson(m_state->setting(QStringLiteral("queueScreen.view")));
     m_queueScreen->setKeyBindingProfileName(m_state->setting(QStringLiteral("queueScreen.keyBindingProfile"),
@@ -2176,6 +1835,7 @@ QueueScreen *MainWindow::ensureQueueScreen()
     m_queueScreen->setQueueIsPlaylistSourced(queueIsPlaylistSourced());
     m_queueScreen->setRadioActive(m_player->radioActive());
 
+    connect(m_queueScreen, &QueueScreen::queueCommandRequested, this, [this](CoreCommand command) { m_core->post(std::move(command)); });
     connect(m_queueScreen, &QueueScreen::queueTrackActivated, this, [this](int index) {
         playQueueIndex(index, /*notifyScrobbler=*/true, /*startPaused=*/false, /*explicitJump=*/true);
     });
@@ -2203,7 +1863,7 @@ QueueScreen *MainWindow::ensureQueueScreen()
     connect(m_queueScreen, &QueueScreen::saveQueueAsRequested, this, &MainWindow::saveCurrentQueueAs);
     connect(m_queueScreen, &QueueScreen::restorePreviousQueueRequested, this, &MainWindow::restorePreviousQueue);
     connect(m_queueScreen, &QueueScreen::refreshRadioPicksBelowRequested,
-            this, [this](int row) { m_core->refreshRadioPicksBelow(row); });
+            this, [this](int row) { CoreCommand command; command.kind = CoreCommand::Kind::RefreshRadioPicks; command.row = m_queueStore->rowRef(row); m_core->post(command); });
     connect(m_queueScreen, &QueueScreen::unlinkQueueFromPlaylistRequested, this, &MainWindow::unlinkQueueFromPlaylist);
     connect(m_queueScreen, &QueueScreen::trackLibraryRequested, this, &MainWindow::revealTrackInLibrary);
     connect(m_queueScreen, &QueueScreen::viewSettingsChanged, this, &MainWindow::saveQueueScreenViewSettings);
@@ -2219,10 +1879,10 @@ SearchView *MainWindow::ensureSearchView()
     }
 
     m_searchView = new SearchView(m_mainStack, idleReleaseMs());
-    m_searchView->setRankConfig(Search::RankConfig::fromJsonString(m_database->setting(QStringLiteral("search.ranking"))));
+    m_searchView->setRankConfig(Search::RankConfig::fromJsonString(m_librarySettings->setting(QStringLiteral("search.ranking"))));
     m_searchView->setQueueIsPlaylistSourced(queueIsPlaylistSourced());
     m_searchView->setTrackFlagResolver([this](const Track &track, const QString &flag) {
-        return m_core->trackFlag(track.path, flag);
+        return cachedTrackFlag(track.path, flag);
     });
 
     connect(m_searchView, &SearchView::addToQueueRequested, this, [this](const QVector<Track> &tracks) {
@@ -2239,8 +1899,11 @@ SearchView *MainWindow::ensureSearchView()
     });
     connect(m_searchView, &SearchView::playNowRequested, this, [this](const QVector<Track> &tracks) {
         if (tracks.isEmpty()) return;
-        addTracksToQueue(tracks);
-        playQueueIndex(static_cast<int>(m_player->queue().size()) - static_cast<int>(tracks.size()));
+        m_core->post([tracks](AppCore &core) {
+            const int start = static_cast<int>(core.player()->queue().size());
+            core.player()->appendTracks(tracks);
+            core.player()->playAt(start);
+        });
     });
     connect(m_searchView, &SearchView::semanticSearchRequested, this, &MainWindow::openSemanticSearchDialog);
     connect(m_searchView, &SearchView::findInLibraryRequested, this, &MainWindow::revealTrackInLibrary);
@@ -2281,9 +1944,8 @@ void MainWindow::ensureFileExplorers()
     m_freeRoamFileExplorer->setModeTitle(QStringLiteral("File System Explorer"));
     m_freeRoamFileExplorer->setQueueIsPlaylistSourced(queueIsPlaylistSourced());
 
-    const auto trackResolver = [this](const QString &path) { return m_database->trackForPath(path); };
-    m_libraryFileExplorer->setTrackResolver(trackResolver);
-    m_freeRoamFileExplorer->setTrackResolver(trackResolver);
+    m_libraryFileExplorer->setLibraryReader(m_libraryReader);
+    m_freeRoamFileExplorer->setLibraryReader(m_libraryReader);
 
     const KeyBindingOverrides explorerOverrides = savedKeyBindingOverrides(KeyBindingScopeId::Explorer);
     m_libraryFileExplorer->setKeyBindingOverrides(explorerOverrides);
@@ -2447,15 +2109,21 @@ MusicExplorerView *MainWindow::ensureMusicExplorerView()
     m_musicExplorerView->setArtworkCache(m_artworkCache);
     m_musicExplorerView->setQueueIsPlaylistSourced(queueIsPlaylistSourced());
     m_musicExplorerView->setTrackFlagResolver([this](const Track &track, const QString &flag) {
-        return m_core->trackFlag(track.path, flag);
+        return cachedTrackFlag(track.path, flag);
     });
     m_musicExplorerView->applyAlbumGridViewSettingsJson(m_albumGrid->viewSettingsJson());
     m_musicExplorerView->applyTrackTableViewSettingsJson(m_state->setting(QStringLiteral("trackTable.view")));
-    m_musicExplorerView->setTrackProvider([this](const Album &album) {
-        const QString albumArtist = album.albumArtistName.isEmpty() ? m_currentArtist : album.albumArtistName;
-        return m_librarySource == LibrarySource::Mpd
-            ? m_database->mpdTracksForArtist(albumArtist, mpdMusicDirectory(), album.title)
-            : m_database->tracksForArtist(albumArtist, album.title);
+    m_musicExplorerView->setTrackProvider([this](const Album &album, QObject *context, std::function<void(QVector<Track>)> done) {
+        const QString artist = album.albumArtistName.isEmpty() ? m_currentArtist : album.albumArtistName;
+        const QString title = album.title;
+        const bool mpd = m_librarySource == LibrarySource::Mpd;
+        const QString musicDir = mpdMusicDirectory();
+        readLibrary(context, [artist, title, mpd, musicDir](LibraryReader::Stores &stores) {
+            return mpd ? stores.library.mpdTracksForArtist(artist, musicDir, title) : stores.library.tracksForArtist(artist, title);
+        }, [this, done = std::move(done)](QVector<Track> tracks) mutable {
+            loadTrackAnnotations(tracks);
+            done(std::move(tracks));
+        });
     });
 
     connect(m_musicExplorerView, &MusicExplorerView::albumPlayNextRequested, this, &MainWindow::playNextAlbum);
@@ -2465,14 +2133,7 @@ MusicExplorerView *MainWindow::ensureMusicExplorerView()
     connect(m_musicExplorerView, &MusicExplorerView::albumAddToQueueTemporaryRequested, this, &MainWindow::addAlbumToQueueTemporary);
     connect(m_musicExplorerView, &MusicExplorerView::albumStartRadioRequested, this, &MainWindow::startRadioFromAlbum);
     connect(m_musicExplorerView, &MusicExplorerView::albumAddToPlaylistRequested, this, [this](const QStringList &titles) {
-        QVector<Track> tracks;
-        for (const QString &title : titles) {
-            const QVector<Track> albumTracks = m_librarySource == LibrarySource::Mpd
-                ? m_database->mpdTracksForArtist(m_currentArtist, mpdMusicDirectory(), title)
-                : m_database->tracksForArtist(m_currentArtist, title);
-            tracks.append(albumTracks);
-        }
-        openAddToPlaylistDialog(tracks);
+        readArtistTracks(m_currentArtist, titles, [this](QVector<Track> tracks) { openAddToPlaylistDialog(tracks); });
     });
     connect(m_musicExplorerView, &MusicExplorerView::albumRatingChanged, this, &MainWindow::applyAlbumRating);
     connect(m_musicExplorerView, &MusicExplorerView::trackActivated, this, &MainWindow::appendAndPlayTrack);
@@ -2510,11 +2171,7 @@ MusicExplorerView *MainWindow::ensureMusicExplorerView()
     connect(m_musicExplorerView, &MusicExplorerView::trackTableViewSettingsChanged, this, &MainWindow::saveTrackTableViewSettings);
 
     m_libraryCenterStack->addWidget(m_musicExplorerView);
-    if (!m_currentArtist.isEmpty()) {
-        m_musicExplorerView->setAlbums(m_librarySource == LibrarySource::Mpd
-                                           ? m_database->mpdAlbumsForArtist(m_currentArtist, mpdMusicDirectory())
-                                           : m_database->albumsForArtist(m_currentArtist));
-    }
+    m_musicExplorerView->setAlbums(m_visibleAlbums);
     return m_musicExplorerView;
 }
 
@@ -2673,12 +2330,9 @@ PlaylistView *MainWindow::ensurePlaylistView()
     }
 
     m_playlistView = new PlaylistView(m_mainStack, idleReleaseMs());
-    m_playlistView->setDatabase(m_playlistDb);
-    m_playlistView->setTrackResolver([this](const QString &path) {
-        return m_database != nullptr ? m_database->trackForPath(path) : Track();
-    });
+    m_playlistView->setLibraryServices(m_libraryReader, m_libraryWriter);
     m_playlistView->setTrackFlagResolver([this](const QString &path, const QString &flag) {
-        return m_core->trackFlag(path, flag);
+        return cachedTrackFlag(path, flag);
     });
     m_playlistView->applyViewSettingsJson(m_state->setting(QStringLiteral("playlistView.view")));
     m_playlistView->setSavedQueueEntries(savedQueuePlaylistEntries());
@@ -2702,30 +2356,31 @@ PlaylistView *MainWindow::ensurePlaylistView()
     // Playlist view (key 5). Resolves stored paths against the live library;
     // playing a playlist replaces the queue (snapshotting the previous one).
     connect(m_playlistView, &PlaylistView::playPathsRequested, this, [this](const QStringList &paths, int startIndex) {
-        const QVector<Track> tracks = tracksForPaths(paths);
-        if (!tracks.isEmpty()) {
-            const qint64 playlistId = m_playlistView->currentPlaylistId();
-            const Playlist playlist = m_playlistDb != nullptr ? m_playlistDb->playlist(playlistId) : Playlist();
-            replaceQueueWithTracks(tracks, startIndex,
-                                   QStringLiteral("playlist"),
-                                   playlistId,
-                                   playlist.name);
-        }
+        const qint64 id = m_playlistView->currentPlaylistId();
+        readLibrary([paths, id](LibraryReader::Stores &stores) {
+            return std::make_pair(stores.library.tracksForPaths(paths), stores.playlists.playlist(id));
+        }, [this, id, startIndex](auto values) {
+            replaceQueueWithTracks(values.first, startIndex, QStringLiteral("playlist"), id, values.second.name);
+        });
     });
     connect(m_playlistView, &PlaylistView::addPathsToQueueRequested, this, [this](const QStringList &paths) {
-        enqueueTracksFromMenu(tracksForPaths(paths), QueueAddMode::Append, false);
+        readLibrary([paths](LibraryReader::Stores &stores) { return stores.library.tracksForPaths(paths); },
+            [this](QVector<Track> tracks) { enqueueTracksFromMenu(tracks, QueueAddMode::Append, false); });
     });
     connect(m_playlistView, &PlaylistView::playNextPathsRequested, this, [this](const QStringList &paths) {
-        enqueueTracksFromMenu(tracksForPaths(paths), QueueAddMode::PlayNext, false);
+        readLibrary([paths](LibraryReader::Stores &stores) { return stores.library.tracksForPaths(paths); },
+            [this](QVector<Track> tracks) { enqueueTracksFromMenu(tracks, QueueAddMode::PlayNext, false); });
     });
     connect(m_playlistView, &PlaylistView::addPathsToQueueTemporaryRequested, this, [this](const QStringList &paths) {
-        enqueueTracksFromMenu(tracksForPaths(paths), QueueAddMode::Append, true);
+        readLibrary([paths](LibraryReader::Stores &stores) { return stores.library.tracksForPaths(paths); },
+            [this](QVector<Track> tracks) { enqueueTracksFromMenu(tracks, QueueAddMode::Append, true); });
     });
     connect(m_playlistView, &PlaylistView::playNextPathsTemporaryRequested, this, [this](const QStringList &paths) {
-        enqueueTracksFromMenu(tracksForPaths(paths), QueueAddMode::PlayNext, true);
+        readLibrary([paths](LibraryReader::Stores &stores) { return stores.library.tracksForPaths(paths); },
+            [this](QVector<Track> tracks) { enqueueTracksFromMenu(tracks, QueueAddMode::PlayNext, true); });
     });
     connect(m_playlistView, &PlaylistView::propertiesForPathRequested, this, [this](const QString &path) {
-        showTrackProperties(m_database->trackForPath(path));
+        Track track; track.path = path; showTrackProperties(track);
     });
     connect(m_playlistView, &PlaylistView::trackFlagChanged, this, [this](const QString &path, const QString &flag, bool on) {
         Track track;
@@ -2743,7 +2398,8 @@ PlaylistView *MainWindow::ensurePlaylistView()
     connect(m_playlistView, &PlaylistView::resolveMultiMatchesRequested, this, &MainWindow::resolvePlaylistMultiMatches);
     connect(m_playlistView, &PlaylistView::playlistItemsChanged, this, &MainWindow::syncPlaylistBackedQueue);
     connect(m_playlistView, &PlaylistView::addToPlaylistRequested, this, [this](const QStringList &paths) {
-        openAddToPlaylistDialog(tracksForPaths(paths));
+        readLibrary([paths](LibraryReader::Stores &stores) { return stores.library.tracksForPaths(paths); },
+            [this](QVector<Track> tracks) { openAddToPlaylistDialog(tracks); });
     });
     connect(m_playlistView, &PlaylistView::removeAllMissingTracksRequested, this, &MainWindow::removeMissingTracks);
     connect(m_playlistView, &PlaylistView::playSavedQueueRequested, this, &MainWindow::playQueueSnapshotById);
@@ -2753,10 +2409,7 @@ PlaylistView *MainWindow::ensurePlaylistView()
     connect(m_playlistView, &PlaylistView::deleteSavedQueuesConfirmedRequested, this,
             &MainWindow::deleteQueueSnapshotsConfirmed);
     connect(m_playlistView, &PlaylistView::trackRatingChanged, this, [this](const QString &path, int rating) {
-        Track track = m_database != nullptr ? m_database->trackForPath(path) : Track();
-        if (track.path.isEmpty()) {
-            track.path = path;
-        }
+        Track track; track.path = path;
         applyTrackRating(track, rating, QStringLiteral("playlist"));
     });
 
@@ -2793,9 +2446,7 @@ void MainWindow::switchMainView(MainView view)
     } else if (view == MainView::LibraryMusicExplorer) {
         MusicExplorerView *musicExplorer = ensureMusicExplorerView();
         if (!m_currentArtist.isEmpty()) {
-            musicExplorer->setAlbums(m_librarySource == LibrarySource::Mpd
-                                         ? m_database->mpdAlbumsForArtist(m_currentArtist, mpdMusicDirectory())
-                                         : m_database->albumsForArtist(m_currentArtist));
+            musicExplorer->setAlbums(m_visibleAlbums);
         }
         m_libraryCenterStack->setCurrentWidget(musicExplorer);
         m_mainStack->setCurrentWidget(m_rootSplitter);
@@ -2865,7 +2516,6 @@ bool MainWindow::showDemoAlbum(const QString &artistName, const QString &albumTi
         }
         return false;
     }
-    QCoreApplication::processEvents(QEventLoop::AllEvents, 100);
     if (!m_albumGrid->selectAlbumTitleForDemo(albumTitle)) {
         m_albumGrid->setCurrentRow(0);
     }
@@ -2873,66 +2523,49 @@ bool MainWindow::showDemoAlbum(const QString &artistName, const QString &albumTi
     return true;
 }
 
-bool MainWindow::showDemoNowPlaying(const QString &query, bool playing, double positionRatio, QString *error)
+void MainWindow::showDemoNowPlaying(const QString &query, bool playing, double positionRatio, std::function<void(bool, QString)> done)
 {
-    Q_UNUSED(error);
     const QString needle = query.trimmed();
-
-    Track track = m_database->trackForPath(needle);
-    if (track.path.isEmpty()) {
-        const QVector<Track> matches = m_database->searchTracksLike(needle, 1);
-        if (!matches.isEmpty()) {
-            track = matches.first();
+    const QVector<Track> queue = m_player->queue();
+    auto *context = new QObject(this);
+    m_libraryReader->read(context, 1, [needle, queue](LibraryReader::Stores &stores) {
+        Track track = stores.library.trackForPath(needle);
+        if (track.path.isEmpty()) {
+            const auto matches = stores.library.searchTracksLike(needle, 1);
+            if (!matches.isEmpty()) track = matches.first();
         }
-    }
-    if (track.path.isEmpty()) {
-        const QStringList terms = needle.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
-        if (!terms.isEmpty()) {
-            const QVector<Track> candidates = m_database->searchTracksLike(terms.first(), std::numeric_limits<int>::max());
-            for (const Track &candidate : candidates) {
-                const QString haystack = QStringLiteral("%1 %2 %3 %4")
-                                             .arg(candidate.title,
-                                                  candidate.artistName,
-                                                  candidate.albumArtistName,
-                                                  candidate.albumTitle)
-                                             .toCaseFolded();
-                const bool allTermsMatch = std::ranges::all_of(terms, [&haystack](const QString &term) {
-                    return haystack.contains(term.toCaseFolded());
-                });
-                if (allTermsMatch) {
-                    track = candidate;
-                    break;
-                }
-            }
-        }
-    }
-    if (track.path.isEmpty()) {
-        if (!m_player->queue().isEmpty()) {
-            track = m_player->queue().first();
-        } else {
-            const auto artists = m_database->albumArtists();
+        if (track.path.isEmpty() && !queue.isEmpty()) track = queue.first();
+        if (track.path.isEmpty()) {
+            const auto artists = stores.library.albumArtists();
             if (!artists.isEmpty()) {
-                const auto tracks = m_database->tracksForArtist(artists.first().name);
+                const auto tracks = stores.library.tracksForArtist(artists.first().name);
                 if (!tracks.isEmpty()) track = tracks.first();
             }
         }
-    }
-    if (track.path.isEmpty()) return true;
-
-    QVector<Track> queue = m_player->queue();
-    auto found = std::ranges::find(queue, track.path, &Track::path);
-    int index = static_cast<int>(std::distance(queue.begin(), found));
-    if (found == queue.end()) queue.push_back(track);
-    m_player->resetQueue(queue, index, index + 1);
-    syncQueueState();
-
-    m_player->presentTrack(track);
-    const qint64 durationMs = std::max<qint64>(0, track.durationMs);
-    const double safeRatio = std::clamp(positionRatio, 0.0, 1.0);
-    m_playerBar->setPosition(static_cast<qint64>(std::llround(static_cast<double>(durationMs) * safeRatio)), durationMs);
-    m_playerBar->setPlaying(playing);
-    return true;
+        return track;
+    }, [this, context, playing, positionRatio, done = std::move(done)](Async::Result<Track> result) mutable {
+        context->deleteLater();
+        if (!result.ok()) { done(false, result.error.message); return; }
+        const auto track = *result.value;
+        if (track.path.isEmpty()) { done(true, {}); return; }
+        m_core->post([track](AppCore &core) {
+            auto queuedTracks = core.player()->queue();
+            const auto found = std::ranges::find(queuedTracks, track.path, &Track::path);
+            const int index = static_cast<int>(std::distance(queuedTracks.begin(), found));
+            if (found == queuedTracks.end()) queuedTracks.append(track);
+            core.player()->resetQueue(queuedTracks, index, index + 1);
+            core.player()->presentTrack(track);
+        });
+        m_core->barrier(this, [this, track, playing, positionRatio, done = std::move(done)]() mutable {
+            presentNowPlaying(track);
+            const auto duration = std::max<qint64>(0, track.durationMs);
+            m_playerBar->setPosition(std::llround(static_cast<double>(duration) * std::clamp(positionRatio, 0.0, 1.0)), duration);
+            m_playerBar->setPlaying(playing);
+            done(true, {});
+        });
+    });
 }
+
 
 void MainWindow::showDemoPlaylist(const QString &name, const QString &trackQuery)
 {
@@ -2962,7 +2595,7 @@ void MainWindow::showDemoFileExplorer(bool library, const QString &path, const Q
     if (library) {
         m_libraryExplorerDirectory = path.trimmed().isEmpty() ? QString() : cleanDirectoryPath(path);
         switchMainView(MainView::LibraryFileExplorer);
-        m_libraryFileExplorer->selectTrackForDemo(trackQuery);
+        refreshLibraryFileExplorer([this, trackQuery] { m_libraryFileExplorer->selectTrackForDemo(trackQuery); });
     } else {
         if (QFileInfo(path).isDir()) m_freeRoamDirectory = QFileInfo(path).absoluteFilePath();
         switchMainView(MainView::FreeRoamFileExplorer);
@@ -2990,6 +2623,11 @@ void MainWindow::jumpToPlayingSong()
 
 void MainWindow::revealTrackInLibrary(const Track &track)
 {
+    if (isExtensionMedia(track.path)) {
+        statusBar()->showMessage(QStringLiteral("This track belongs to an extension and has no local library file"), 5000);
+        return;
+    }
+
     if (track.path.isEmpty()) {
         return;
     }
@@ -3030,8 +2668,11 @@ void MainWindow::revealTrackInLibrary(const Track &track)
         ensureLibraryFileExplorer()->revealFile(track.path);
         break;
     case MainView::FreeRoamFileExplorer: {
-        const QString resolved = resolvedReadPathForTrack(track);
-        ensureFreeRoamFileExplorer()->revealFile(resolved.isEmpty() ? track.path : resolved);
+        readLibrary([track](LibraryReader::Stores &stores) {
+            return PathResolver(stores.library.linkRoots()).resolveLocalPath(track.path, PathUse::Read).preferredPath;
+        }, [this, track](QString resolved) {
+            if (m_mainView == MainView::FreeRoamFileExplorer) ensureFreeRoamFileExplorer()->revealFile(resolved.isEmpty() ? track.path : resolved);
+        });
         break;
     }
     case MainView::Search:
@@ -3090,22 +2731,22 @@ void MainWindow::setFreeRoamDirectory(const QString &path)
     saveMainWindowViewSettings();
 }
 
-void MainWindow::refreshLibraryFileExplorer()
+void MainWindow::refreshLibraryFileExplorer(std::function<void()> loaded)
 {
-    if (m_libraryFileExplorer == nullptr) {
-        return;
-    }
-    const QStringList directories = m_database->localLibraryDirectories(m_libraryExplorerDirectory);
-    const QVector<Track> tracks = m_libraryExplorerDirectory.isEmpty() ? QVector<Track>() : m_database->tracksForDirectory(m_libraryExplorerDirectory);
-    if (!m_libraryExplorerDirectory.isEmpty() && directories.isEmpty() && tracks.isEmpty()) {
-        m_libraryExplorerDirectory.clear();
-        m_libraryFileExplorer->setRootPath(QString());
-        m_libraryFileExplorer->setLibraryEntries(m_database->localLibraryDirectories(), {});
-        return;
-    }
-    m_libraryFileExplorer->setRootPath(m_libraryExplorerDirectory);
-    m_libraryFileExplorer->setLibraryEntries(directories, tracks);
+    if (!m_libraryFileExplorer) return;
+    const QString directory = m_libraryExplorerDirectory;
+    readLibrary(m_directoryRequests, [directory](LibraryReader::Stores &stores) {
+        return std::make_pair(stores.library.localLibraryDirectories(directory),
+            directory.isEmpty() ? QVector<Track>{} : stores.library.tracksForDirectory(directory));
+    }, [this, directory, loaded = std::move(loaded)](auto rows) {
+        if (directory != m_libraryExplorerDirectory || !m_libraryFileExplorer) return;
+        m_libraryFileExplorer->setRootPath(directory);
+        m_libraryFileExplorer->setLibraryEntries(rows.first, rows.second);
+        loadTrackAnnotations(rows.second);
+        if (loaded) loaded();
+    });
 }
+
 
 void MainWindow::adoptQueueSession()
 {
@@ -3133,20 +2774,13 @@ QJsonObject MainWindow::queueSnapshotObject(const QString &name, const QString &
 QVector<Track> MainWindow::tracksFromSnapshotObject(const QJsonObject &snapshot) const
 {
     QVector<Track> tracks;
-    const QJsonArray array = snapshot.value(QStringLiteral("tracks")).toArray();
-    tracks.reserve(array.size());
-    for (const QJsonValue &value : array) {
+    for (const auto &value : snapshot.value(QStringLiteral("tracks")).toArray()) {
         Track track = trackFromJson(value.toObject());
-        if (track.path.isEmpty()) {
-            continue;
-        }
-        // Re-resolve against the live library so stale snapshot metadata (ratings,
-        // technical fields) is refreshed; keep the snapshot copy if it is gone.
-        const Track refreshed = m_database->trackForPath(track.path);
-        tracks.push_back(refreshed.path.isEmpty() ? track : refreshed);
+        if (!track.path.isEmpty()) tracks.push_back(std::move(track));
     }
     return tracks;
 }
+
 
 QJsonObject MainWindow::loadQueueSnapshotsRoot() const { return m_queueSnapshotStore->loadQueueSnapshotsRoot(); }
 
@@ -3431,45 +3065,23 @@ void MainWindow::enqueueTracksFromMenu(const QVector<Track> &tracks, QueueAddMod
 
 void MainWindow::adoptQueueSnapshot(const QJsonObject &snapshot, const QVector<Track> &tracks, int playIndex)
 {
-    if (tracks.isEmpty()) {
-        return;
-    }
-    qint64 playlistId = snapshot.value(QStringLiteral("sourcePlaylistId")).toString().toLongLong();
-    if (playlistId <= 0) playlistId = static_cast<qint64>(snapshot.value(QStringLiteral("sourcePlaylistId")).toDouble(0));
+    if (tracks.isEmpty()) return;
+    const qint64 playlistId = snapshot.value(QStringLiteral("sourcePlaylistId")).toVariant().toLongLong();
     m_queueSnapshotStore->setQueueIdentity(snapshot.value(QStringLiteral("id")).toString(),
-                                          snapshot.value(QStringLiteral("sourceKind")).toString(), playlistId,
-                                          snapshot.value(QStringLiteral("sourceName")).toString());
-    ensureCurrentQueueIdentity();
-    m_player->resetQueue(tracks);
-    m_queueStore->setTracks(m_player->queue());
-    // resetQueue() does not emit queueChanged, so syncQueueState() won't run here;
-    // push the source-dependent UI (playlist-mirror items, merge gating) directly.
-    refreshQueueSourceDependentUi();
-    const int start = std::clamp(playIndex, 0, static_cast<int>(m_player->queue().size()) - 1);
-    playQueueIndex(start);
+        snapshot.value(QStringLiteral("sourceKind")).toString(), playlistId, snapshot.value(QStringLiteral("sourceName")).toString());
+    m_player->replaceAndPlay(tracks, std::clamp(playIndex, 0, static_cast<int>(tracks.size()) - 1));
 }
 
-void MainWindow::replaceQueueWithTracks(const QVector<Track> &tracks, int playIndex,
-                                        const QString &sourceKind,
-                                        qint64 sourcePlaylistId,
-                                        const QString &sourceName)
+
+void MainWindow::replaceQueueWithTracks(const QVector<Track> &tracks, int playIndex, const QString &sourceKind,
+                                       qint64 playlistId, const QString &sourceName)
 {
-    if (tracks.isEmpty()) {
-        return;
-    }
-    // Preserve only real spontaneous queues. Source-backed album/playlist
-    // playback is reconstructible from its source until it is mutated.
+    if (tracks.isEmpty()) return;
     snapshotCurrentQueueAsPrevious();
-
-    m_player->resetQueue(tracks);
-    m_queueSnapshotStore->setQueueIdentity(newQueueIdentity(), sourceKind, sourcePlaylistId, sourceName);
-    m_queueStore->setTracks(m_player->queue());
-    // resetQueue() does not emit queueChanged, so syncQueueState() won't run here;
-    // push the source-dependent UI (playlist-mirror items, merge gating) directly.
-    refreshQueueSourceDependentUi();
-    const int start = std::clamp(playIndex, 0, static_cast<int>(m_player->queue().size()) - 1);
-    playQueueIndex(start);
+    m_queueSnapshotStore->setQueueIdentity(newQueueIdentity(), sourceKind, playlistId, sourceName);
+    m_player->replaceAndPlay(tracks, std::clamp(playIndex, 0, static_cast<int>(tracks.size()) - 1));
 }
+
 
 void MainWindow::restorePreviousQueue()
 {
@@ -3653,35 +3265,16 @@ void MainWindow::restoreCurrentSourceSelection()
 void MainWindow::loadPlaybackProfile()
 {
     m_playbackProfile = m_core->activePlaybackProfile();
-    // The cached hw:N can drift across reboots / device launch order; recover
-    // the current index from the stable device id when we have one. When the
-    // card is absent the saved number stays a stale cache: the backend checks
-    // the identity again before opening and waits instead.
-    if (m_playbackProfile.mode == QStringLiteral("bit-perfect")
-        && !m_playbackProfile.deviceId.isEmpty()) {
-        const AudioDeviceControl::DirectTarget target =
-            m_directDevices->resolve(m_playbackProfile.deviceId, m_playbackProfile.device);
-        if (target.status == AudioDeviceControl::DirectTarget::Status::Resolved) {
-            m_playbackProfile.device = target.hwPath;
-        }
-    }
-    m_core->setActivePlaybackProfile(m_playbackProfile);
-    m_playback->setProfile(m_playbackProfile);
     m_playerBar->setVolumeControlEnabled(m_playbackProfile.softwareVolume);
 }
 
-void MainWindow::savePlaybackProfile()
-{
-    if (!m_core->saveActivePlaybackProfile(m_playbackProfile)) {
-        qWarning("muzaiten: could not save output profile: %s", qPrintable(m_core->playbackProfileSaveError()));
-        statusBar()->showMessage(QStringLiteral("Could not save output profile: %1")
-                                     .arg(m_core->playbackProfileSaveError()), 8000);
-    }
-}
+
+void MainWindow::savePlaybackProfile() { m_playback->setProfile(m_playbackProfile); }
+
 
 void MainWindow::loadPlaybackResumeSettings()
 {
-    const QJsonObject root = QJsonDocument::fromJson(m_database->setting(QStringLiteral("playback.resumeSettings")).toUtf8()).object();
+    const QJsonObject root = QJsonDocument::fromJson(m_librarySettings->setting(QStringLiteral("playback.resumeSettings")).toUtf8()).object();
     m_savePlaybackPositionEnabled = root.value(QStringLiteral("savePosition")).toBool(true);
     m_restorePlaybackStateEnabled = root.value(QStringLiteral("restorePlaybackState")).toBool(true);
 }
@@ -3691,145 +3284,34 @@ void MainWindow::savePlaybackResumeSettings()
     QJsonObject root;
     root.insert(QStringLiteral("savePosition"), m_savePlaybackPositionEnabled);
     root.insert(QStringLiteral("restorePlaybackState"), m_restorePlaybackStateEnabled);
-    m_database->setSetting(QStringLiteral("playback.resumeSettings"), QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact)));
+    m_librarySettings->setSetting(QStringLiteral("playback.resumeSettings"), QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact)));
+    const bool save = m_savePlaybackPositionEnabled, restore = m_restorePlaybackStateEnabled;
+    m_core->post([save, restore](AppCore &core) { core.playbackStateKeeper()->setResumeSettings(save, restore); });
 }
 
 void MainWindow::schedulePlaybackStateSave(bool immediate)
 {
-    if (!m_savePlaybackPositionEnabled && !m_restorePlaybackStateEnabled) {
-        return;
-    }
-    if (immediate) {
-        savePlaybackState();
-        return;
-    }
-    if (m_playbackStateSaveTimer != nullptr) {
-        m_playbackStateSaveTimer->start();
-    }
+    m_core->post([immediate](AppCore &core) { core.playbackStateKeeper()->schedule(immediate); });
 }
+
 
 void MainWindow::savePlaybackState(bool force)
 {
-    if (!m_savePlaybackPositionEnabled && !m_restorePlaybackStateEnabled) {
-        return;
-    }
-
-    const qint64 positionMs = m_savePlaybackPositionEnabled ? std::max<qint64>(0, m_playback->position()) : 0;
-    const PlaybackBackend::State state = m_playback->state();
-    // Waiting for an output keeps the intent to play across a restart.
-    const QString stateName = playbackStateName(state == PlaybackBackend::State::Buffering
-                                                    ? PlaybackBackend::State::Playing : state);
-    const bool meaningfulPositionChange = std::llabs(positionMs - m_lastSavedPlaybackPositionMs) >= 5000;
-    const bool stateChanged = stateName != m_lastSavedPlaybackState;
-    const bool trackChanged = m_player->currentTrack().path != m_lastSavedPlaybackTrackPath;
-    if (!force && !meaningfulPositionChange && !stateChanged && !trackChanged) {
-        return;
-    }
-
-    QJsonObject root;
-    root.insert(QStringLiteral("queueIndex"), m_player->queueIndex());
-    root.insert(QStringLiteral("trackPath"), m_player->currentTrack().path);
-    root.insert(QStringLiteral("positionMs"), QString::number(positionMs));
-    root.insert(QStringLiteral("state"), stateName);
-    m_state->setSetting(QStringLiteral("playback.state"), QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact)));
-    m_lastSavedPlaybackPositionMs = positionMs;
-    m_lastSavedPlaybackTrackPath = m_player->currentTrack().path;
-    m_lastSavedPlaybackState = stateName;
-}
-
-void MainWindow::restoreSavedPlaybackState()
-{
-    if (!m_restorePlaybackStateEnabled) {
-        return;
-    }
-
-    const QJsonObject root = QJsonDocument::fromJson(m_state->setting(QStringLiteral("playback.state")).toUtf8()).object();
-    const int queueIndex = root.value(QStringLiteral("queueIndex")).toInt(-1);
-    const QString trackPath = root.value(QStringLiteral("trackPath")).toString();
-    const qint64 positionMs = root.value(QStringLiteral("positionMs")).toString().toLongLong();
-    const QString state = root.value(QStringLiteral("state")).toString(QStringLiteral("stopped"));
-    if (queueIndex < 0 || queueIndex >= m_player->queue().size() || trackPath.isEmpty()
-        || m_player->queue().at(queueIndex).path != trackPath) {
-        return;
-    }
-    if (state != QStringLiteral("playing") && state != QStringLiteral("paused")) {
-        return;
-    }
-
-    resumePlaybackAt(queueIndex, positionMs, /*playing=*/state == QStringLiteral("playing"),
-                     /*settleDelayMs=*/250);
-}
-
-void MainWindow::resumePlaybackAt(int queueIndex, qint64 positionMs, bool playing, int settleDelayMs)
-{
-    // For a paused resume, load the source directly into PAUSED state so the
-    // audio device is never opened and no audio blip occurs. For a playing
-    // resume, start normally; the backend will be in Playing state by the time
-    // the settle timer fires.
-    // Either way, skip scrobbler notification here — the backend transiently
-    // reports states while starting up. Notify only when the session is
-    // genuinely playing (checked in the settle timer below).
-    const quint64 stopAfterTriggerGeneration = m_stopAfterTriggerGeneration;
-    playQueueIndex(queueIndex, /*notifyScrobbler=*/false, /*startPaused=*/!playing);
-    // The settle step belongs to this start: a newer track, seek, stop or
-    // output choice in the meantime supersedes it.
-    const quint64 transportRequests = m_playback->transportRequests();
-    const quint64 outputTransition = m_outputTransitionGeneration;
-    const QString trackPath = m_player->currentTrack().path;
-    const int startedIndex = m_player->queueIndex();
-    QTimer::singleShot(settleDelayMs, this, [this, positionMs, playing, stopAfterTriggerGeneration,
-                                             transportRequests, outputTransition, trackPath, startedIndex]() {
-        if (stopAfterTriggerGeneration != m_stopAfterTriggerGeneration
-            || transportRequests != m_playback->transportRequests()
-            || outputTransition != m_outputTransitionGeneration
-            || startedIndex != m_player->queueIndex() || trackPath != m_player->currentTrack().path) {
-            return;
-        }
-        if (positionMs > 0) {
-            m_playback->seek(positionMs);
-            m_playerBar->setPosition(positionMs, std::max<qint64>(m_playback->duration(), m_player->currentTrack().durationMs));
-            m_mpris->setPositionMs(positionMs);
-        }
-        // Resume the scrobble session at the restored position rather than
-        // starting a fresh one (which would lose already-elapsed time and
-        // re-scrobble tracks that crossed the threshold before the restart).
-        // For a paused resume, set up the session now so that when the user
-        // later hits play, playbackStateChanged() continues the session
-        // (including sending a rate-limited "now playing") without waiting
-        // for the next track.
-        const bool actuallyPlaying = playing
-            && m_playback->state() == PlaybackBackend::State::Playing;
-        m_core->resumeScrobblers(m_player->currentTrack(), std::max<qint64>(0, positionMs), actuallyPlaying);
-        const bool restoredIntent = actuallyPlaying
-            || (!playing && m_playback->state() == PlaybackBackend::State::Paused);
-        if (restoredIntent && m_profileTakeoverResumePending
-            && m_player->currentTrack().path == m_profileTakeoverTrackPath) {
-            m_profileTakeoverResumePending = false;
-        }
-        savePlaybackState(true);
-    });
+    m_core->post([force](AppCore &core) { core.playbackStateKeeper()->save(force); });
 }
 
 void MainWindow::configurePlaybackProfile()
 {
     PlaybackProfileDialog dialog(this);
-    const QString sharedChoice = m_playbackProfile.sharedSink.isEmpty()
-        ? QStringLiteral("auto") : m_playbackProfile.sharedSink;
-    dialog.setSharedEndpoints(m_playback->sharedEndpoints(sharedChoice), m_playback->supportsSharedEndpoint());
-    dialog.setOutputStatus(m_playback->outputStatus());
-    const QMetaObject::Connection statusUpdates = connect(
-        m_playback, &PlaybackBackend::outputStatusChanged, &dialog,
-        [this, &dialog]() { dialog.setOutputStatus(m_playback->outputStatus()); });
+    dialog.setCoreClient(m_core);
     dialog.setProfile(m_playbackProfile);
-    const int result = dialog.exec();
-    disconnect(statusUpdates);
-    if (result != QDialog::Accepted) {
-        return;
-    }
-    const PlaybackProfile previous = m_playbackProfile;
-    applyProfileTransition(previous, dialog.profile(),
-                           dialog.releasedDeviceHw(), dialog.releasedSinkNodeId());
+    dialog.requestSharedEndpoints(m_playbackProfile.sharedSink.isEmpty() ? QStringLiteral("auto") : m_playbackProfile.sharedSink);
+    dialog.setOutputStatus(m_playback->outputStatus());
+    connect(m_playback, &BackendClient::outputStatusChanged, &dialog, [this, &dialog] { dialog.setOutputStatus(m_playback->outputStatus()); });
+    if (dialog.exec() == QDialog::Accepted)
+        applyProfileTransition(m_playbackProfile, dialog.profile(), dialog.releasedDeviceHw(), dialog.releasedSinkNodeId());
 }
+
 
 void MainWindow::updateOutputIndicator()
 {
@@ -3860,522 +3342,49 @@ void MainWindow::updateOutputIndicator()
     m_outputIndicator->setVisible(!text.isEmpty());
 }
 
-void MainWindow::adoptSharedEndpoint(const QString &name, const QString &label)
+void MainWindow::applyProfileTransition(const PlaybackProfile &, const PlaybackProfile &next,
+                                        const QString &releasedHw, int sink)
 {
-    // The backend requests the route and AppCore owns its current profile;
-    // keep this window's copy in step.
-    m_playbackProfile.sharedEndpoint = name;
-    m_playbackProfile.sharedEndpointLabel = label;
-    if (!m_core->playbackProfileSaveError().isEmpty()) {
-        statusBar()->showMessage(QStringLiteral("Output changed for this session; could not save it: %1")
-                                     .arg(m_core->playbackProfileSaveError()), 8000);
-        return;
-    }
-    statusBar()->showMessage(QStringLiteral("Output set to %1, as chosen in a mixer")
-                                 .arg(label.isEmpty() ? name : label), 6000);
-}
-
-void MainWindow::applyProfileTransition(const PlaybackProfile &previous, const PlaybackProfile &next,
-                                        const QString &manuallyReleasedHw, int manualSinkNodeId)
-{
-    // The single hand-off path shared by every output transition — the profile
-    // dialog, the "Release device" action, and the idle auto-release timer. It
-    // frees any exclusively-held card before the new sink is built and resumes the
-    // current track through it. Keeping it in one place is what makes the delicate
-    // bit-perfect→shared PipeWire hand-back behave identically everywhere.
-    m_playbackProfile = next;
-    savePlaybackProfile();
-    m_playerBar->setVolumeControlEnabled(m_playbackProfile.softwareVolume);
-
-    // Capture what to resume after the output is rebuilt: the same track at the
-    // same elapsed position and play/pause state it had before the switch.
-    // Buffering is a wait for a missing output with the intent to play, held
-    // at its position: choosing another output resumes it there. A paused
-    // wait reports Paused and stays paused.
-    const PlaybackBackend::State priorState = m_playback->state();
-    const int queueIndex = m_player->queueIndex();
-    const qint64 positionMs = m_playback->position();
-    const bool wasPlaying = priorState == PlaybackBackend::State::Playing
-        || priorState == PlaybackBackend::State::Buffering;
-    const bool wasActive = queueIndex >= 0
-        && (wasPlaying || priorState == PlaybackBackend::State::Paused);
-    if (next.mode == QStringLiteral("bit-perfect") && wasActive) {
-        m_profileTakeoverResumePending = true;
-        m_profileTakeoverTrackPath = m_player->currentTrack().path;
-        m_profileTakeoverPositionMs = positionMs;
-        m_profileTakeoverWasPlaying = wasPlaying;
-    }
-
-    // Free a card we were holding exclusively *before* the new sink is built, so
-    // a shared sink targeting that same device isn't left silent (and a stale
-    // bit-perfect/DSD takeover isn't stranded).
-    int previousSinkNodeId = manualSinkNodeId;
-    QString releasedId;
-    QString releasedHw = releaseDeviceForProfileSwitch(previous, next, &previousSinkNodeId, &releasedId);
-    if (releasedHw.isEmpty() && next.mode == QStringLiteral("shared")
-        && !manuallyReleasedHw.isEmpty() && manuallyReleasedHw == previous.device) {
-        // A caller (the dialog) can hand the card back before arriving here. Its
-        // saved pre-release node id lets the hand-off wait distinguish the old sink
-        // from the one WirePlumber will create after the change settles.
-        releasedHw = manuallyReleasedHw;
-        releasedId = previous.deviceId;
-    }
-    applyOutputProfile(next, releasedHw, previousSinkNodeId,
-                       queueIndex, positionMs, wasActive, wasPlaying, releasedId);
-}
-
-void MainWindow::applyOutputProfile(const PlaybackProfile &next, const QString &releasedHw,
-                                    int previousSinkNodeId, int queueIndex, qint64 positionMs,
-                                    bool wasActive, bool wasPlaying, const QString &releasedId)
-{
-    PlaybackProfile applied = next;
-    if (!releasedHw.isEmpty() && applied.mode == QStringLiteral("shared")) {
-        // Keep the physical release separate from the persisted shared profile:
-        // this one rebuilt sink must be pinned to the card we just returned.
-        // Otherwise WirePlumber can select the first available loopback during
-        // the device's delayed graph rebuild, leaving the new stream silent.
-        applied.device = releasedHw;
-    }
-    const quint64 stopAfterTriggerGeneration = m_stopAfterTriggerGeneration;
-    const quint64 transition = ++m_outputTransitionGeneration;
-    const QString saveError = m_core->playbackProfileSaveError();
-    const auto showStatus = [this, saveError](const QString &message, int durationMs) {
-        if (saveError.isEmpty()) {
-            statusBar()->showMessage(message, durationMs);
-        } else {
-            statusBar()->showMessage(QStringLiteral("Output changed for this session; could not save it: %1")
-                                         .arg(saveError), 8000);
-        }
-    };
-    const auto apply = [this, applied, releasedId, queueIndex, positionMs, wasActive, wasPlaying,
-                        stopAfterTriggerGeneration, transition, showStatus]() {
-        if (transition != m_outputTransitionGeneration) {
-            return;  // a newer output choice owns the backend now
-        }
-        PlaybackProfile target = applied;
-        if (!releasedId.isEmpty() && !target.device.isEmpty()) {
-            // Pin the returned card only if its number still names it.
-            const auto dev = AudioDeviceControl::findByStableId(releasedId);
-            if (!dev || dev->hwPath != target.device) {
-                target.device.clear();
-            }
-        }
-        m_playback->setProfile(target);
-        if (wasActive && stopAfterTriggerGeneration == m_stopAfterTriggerGeneration) {
-            // Re-open the current track at the captured position; the settle
-            // delay lets the freshly-built sink preroll before the seek.
-            resumePlaybackAt(queueIndex, positionMs, wasPlaying, /*settleDelayMs=*/600);
-        }
-        showStatus(QStringLiteral("Playback output updated"), 3000);
-    };
-
-    // Figure out which device-ownership change (if any) must settle first:
-    //  - released a card (→ shared): wait for PipeWire to reclaim it (held=true).
-    //  - switching to bit-perfect: wait for its device to be free/taken-over.
-    QString waitHw;
-    QString waitId;
-    bool wantHeld = false;
-    if (!releasedHw.isEmpty()) {
-        waitHw = releasedHw;
-        waitId = releasedId;
-        wantHeld = true;
-    } else if (next.mode == QStringLiteral("bit-perfect") && !next.device.isEmpty()) {
-        // No takeover has happened yet: open immediately and let the existing
-        // busy-device error offer the explicit Take over action. Waiting here
-        // cannot free a card PipeWire still owns; it only delays that action.
-        const auto dev = AudioDeviceControl::findSelected(next.deviceId, next.device);
-        if (dev && !dev->heldByPipeWire()) {
-            waitHw = dev->hwPath;
-            waitId = next.deviceId;
-            wantHeld = false;
-        }
-    }
-
-    if (waitHw.isEmpty()) {
-        apply();
-        return;
-    }
-    showStatus(QStringLiteral("Switching output…"), 10000);
-    waitForDeviceOwnership(waitHw, waitId, wantHeld, previousSinkNodeId, apply);
-}
-
-void MainWindow::waitForDeviceOwnership(const QString &hw, const QString &stableId, bool wantHeld,
-                                        int previousSinkNodeId, std::function<void()> done)
-{
-    const quint64 transition = m_outputTransitionGeneration;
-    const auto ready = [hw, stableId, wantHeld, previousSinkNodeId](const AudioDeviceControl::Snapshot &graph) {
-        const auto dev = AudioDeviceControl::findSelected(graph, stableId, hw);
-        if (wantHeld) {
-            // An identified card that is gone will not bring a sink back, and
-            // its old number may already belong to another card.
-            if (!stableId.isEmpty() && !dev) {
-                return true;
-            }
-            // We handed the card back to PipeWire: the profile flips instantly,
-            // but the sink node (and any loopbacks re-linking off it) lag a few
-            // seconds. Wait for the node so shared playback isn't rebuilt onto a
-            // not-yet-present device and left silent.
-            const int sinkNodeId = AudioDeviceControl::sinkNodeId(graph, dev ? dev->hwPath : hw);
-            return sinkNodeId >= 0 && (previousSinkNodeId < 0 || sinkNodeId != previousSinkNodeId);
-        }
-        // A profile can report Off before the old Audio/Sink is actually gone.
-        // Wait for both conditions before opening the ALSA device directly. A
-        // card that is gone leaves nothing to wait for; a direct open checks
-        // its identity itself and waits.
-        return !dev || (!dev->heldByPipeWire() && !AudioDeviceControl::sinkNodeReady(graph, dev->hwPath));
-    };
-    // The card usually changes hands within 2–5 s. After eleven checks (about
-    // ten seconds while PipeWire answers promptly) the change is applied anyway
-    // (best effort: a stuck device then surfaces its own error/takeover
-    // affordance rather than hanging the switch).
-    auto *wait = new DeviceOwnershipWait(
-        ready, [this, transition]() { return transition == m_outputTransitionGeneration; }, std::move(done), this);
-    wait->check();
-}
-
-QString MainWindow::releaseDeviceForProfileSwitch(const PlaybackProfile &previous,
-                                                  const PlaybackProfile &next,
-                                                  int *previousSinkNodeId, QString *releasedId)
-{
-    // Which card, if any, were we holding exclusively under the old profile?
-    // A tracked DSD takeover takes precedence; otherwise a bit-perfect profile
-    // implies its configured hw device is (or will be) held Off.
-    QString heldHw = m_takenOverDsdDevice;
-    QString heldId = m_takenOverDsdDeviceId;
-    int restoreProfile = m_takenOverDsdRestoreProfile;
-    if (heldHw.isEmpty() && previous.mode == QStringLiteral("bit-perfect")) {
-        heldHw = previous.device;
-        heldId = previous.deviceId;
-        restoreProfile = -1;  // restore to the best audio profile
-    }
-    if (heldHw.isEmpty()) {
-        return {};
-    }
-    // Still bit-perfect on the very same card: keep the exclusive hold.
-    if (next.mode == QStringLiteral("bit-perfect")
-        && (heldId.isEmpty() ? next.device == heldHw : next.deviceId == heldId)) {
-        return {};
-    }
-    bool released = false;
-    bool alreadyReleased = false;
-    // Only the card we hold, by identity: another card now numbered like it
-    // is none of our business.
-    const auto dev = AudioDeviceControl::findSelected(heldId, heldHw);
-    if (dev) {
-        heldHw = dev->hwPath;
-    }
-    if (!dev || dev->heldByPipeWire()) {
-        // Already owned by PipeWire (nothing to hand back) — just drop our
-        // bookkeeping below if it pointed here.
-        alreadyReleased = dev && next.mode == QStringLiteral("shared");
-        if (alreadyReleased
-            && (m_playback->state() == PlaybackBackend::State::Playing
-                || m_playback->state() == PlaybackBackend::State::Paused)) {
-            // The dialog returned this card while the old direct pipeline was
-            // still active. Stop it before waiting for the replacement sink.
-            m_playback->stop();
-        }
-    } else {
-        // Do not let the old direct ALSA pipeline continue while PipeWire is
-        // reclaiming this card. Apart from making the transition sound as if it
-        // has not started, that leaves two owners racing the same hardware and
-        // can delay WirePlumber's sink recreation. The caller captured the
-        // queue position/state before arriving here and will reopen it only
-        // after the replacement shared sink is usable.
-        if (m_playback->state() == PlaybackBackend::State::Playing
-            || m_playback->state() == PlaybackBackend::State::Paused) {
-            m_playback->stop();
-        }
-        if (previousSinkNodeId != nullptr && *previousSinkNodeId < 0) {
-            *previousSinkNodeId = AudioDeviceControl::sinkNodeId(heldHw);
-        }
-        QString error;
-        if (AudioDeviceControl::release(*dev, restoreProfile, &error)) {
-            statusBar()->showMessage(
-                QStringLiteral("Released %1 back to PipeWire").arg(dev->description), 3000);
-            released = true;
-        } else {
-            statusBar()->showMessage(
-                QStringLiteral("Could not release %1: %2").arg(heldHw, error), 6000);
-            return {};
-        }
-    }
-    if (!m_takenOverDsdDevice.isEmpty()
-        && (m_takenOverDsdDeviceId.isEmpty() ? m_takenOverDsdDevice == heldHw
-                                             : m_takenOverDsdDeviceId == heldId)) {
-        m_takenOverDsdReleaseTimer->stop();
-        m_takenOverDsdDevice.clear();
-        m_takenOverDsdDeviceId.clear();
-        m_takenOverDsdRestoreProfile = -1;
-        m_playerBar->setReleaseDeviceVisible(false);
-    }
-    // A shared target needs the freshly recreated sink even if the dialog
-    // released it just before OK. A BP→different-BP change instead waits for
-    // the new direct card in applyOutputProfile().
-    const bool handedBack = next.mode == QStringLiteral("shared") && (released || alreadyReleased);
-    if (handedBack && releasedId != nullptr) {
-        *releasedId = heldId;
-    }
-    return handedBack ? heldHw : QString();
+    m_core->post([next, releasedHw, sink](AppCore &core) { core.playbackStateKeeper()->invalidateResume(); core.outputController()->applyProfile(next, releasedHw, sink); });
 }
 
 void MainWindow::attemptDeviceTakeover()
 {
-    ++m_outputTransitionGeneration;
-    const auto dev = AudioDeviceControl::findSelected(m_playbackProfile.deviceId, m_playbackProfile.device);
-    if (!dev) {
-        statusBar()->showMessage(QStringLiteral("That device is no longer available"), 5000);
-        m_takeOverDeviceButton->setVisible(false);
-        return;
-    }
-
-    m_takeOverDeviceButton->setEnabled(false);
-    QString error;
-    if (!AudioDeviceControl::takeOver(*dev, &error)) {
-        statusBar()->showMessage(QStringLiteral("Takeover failed: %1").arg(error), 8000);
-        m_takeOverDeviceButton->setEnabled(true);
-        return;
-    }
-    statusBar()->showMessage(
-        QStringLiteral("Took over %1, retrying playback").arg(dev->description), 4000);
-    m_takeOverDeviceButton->setVisible(false);
-
-    // Reopen only once PipeWire has removed the old Audio/Sink. A profile flip
-    // to Off is visible before its kernel device is fully released.
-    const int index = m_player->queueIndex();
-    // Prefer the exact profile-switch snapshot. The failed direct pipeline can
-    // transiently report position 0 before entering Error, so the generic
-    // "last healthy" sample is not reliable for this recovery.
-    const bool profileSwitchTrack = m_profileTakeoverResumePending
-        && index >= 0 && index < m_player->queue().size()
-        && m_player->queue().at(index).path == m_profileTakeoverTrackPath;
-    const bool sameTrack = index >= 0 && index < m_player->queue().size()
-        && m_player->queue().at(index).path == m_lastHealthyTrackPath;
-    const qint64 resumePositionMs = profileSwitchTrack ? m_profileTakeoverPositionMs
-        : (sameTrack ? m_lastHealthyPositionMs : 0);
-    const bool resumePlaying = profileSwitchTrack ? m_profileTakeoverWasPlaying : true;
-    waitForDeviceOwnership(dev->hwPath, m_playbackProfile.deviceId, /*wantHeld=*/false,
-                           /*previousSinkNodeId=*/-1, [this, index, resumePositionMs, resumePlaying]() {
-        if (index >= 0 && index < m_player->queue().size())
-            resumePlaybackAt(index, resumePositionMs, resumePlaying, /*settleDelayMs=*/250);
-    });
+    m_core->post([](AppCore &core) { core.outputController()->attemptDeviceTakeover(); });
 }
 
-void MainWindow::showDsdTakeoverPrompt(const Track &track, const QString &device)
+
+void MainWindow::showDsdTakeoverPrompt(const Track &, const QString &)
 {
-    Q_UNUSED(track);
-    if (device.isEmpty()) {
-        m_player->resolveDsdTakeover(false);
-        return;
-    }
-    m_dsdTakeoverPromptActive = true;
-    m_pendingDsdTakeoverDevice = device;
-    const auto dev = AudioDeviceControl::findSelected(m_playbackProfile.deviceId, device);
-    m_pendingDsdTakeoverName = dev ? dev->description : device;
-    m_dsdTakeoverSecondsRemaining = 10;
+    const auto &snapshot = m_core->snapshot();
+    m_takeoverRequestId = snapshot.takeoverRequestId;
+    m_pendingDsdTakeoverName = snapshot.takeoverDeviceLabel;
+    m_dsdTakeoverSecondsRemaining = snapshot.takeoverSecondsRemaining;
+    m_dsdTakeoverPromptActive = m_takeoverRequestId != 0;
     updateDsdTakeoverPromptText();
-    m_dsdTakeoverPromptTimer->start();
 }
+
 
 void MainWindow::updateDsdTakeoverPromptText()
 {
-    if (!m_dsdTakeoverPromptActive) {
-        return;
-    }
-    const QString text = QStringLiteral("DSD needs %1. Take over for bit-perfect playback? Skipping in %2s")
-                             .arg(m_pendingDsdTakeoverName)
-                             .arg(m_dsdTakeoverSecondsRemaining);
-    statusBar()->showMessage(text);
-    m_takeOverDeviceButton->setText(QStringLiteral("Take over DSD (%1s)").arg(m_dsdTakeoverSecondsRemaining));
-    m_takeOverDeviceButton->setToolTip(text);
-    m_takeOverDeviceButton->setEnabled(true);
-    m_takeOverDeviceButton->setVisible(true);
+    m_takeOverDeviceButton->setText(m_dsdTakeoverPromptActive
+        ? QStringLiteral("Take over %1 (%2s)").arg(m_pendingDsdTakeoverName).arg(m_dsdTakeoverSecondsRemaining)
+        : QStringLiteral("Take over device"));
 }
+
 
 void MainWindow::resolveDsdTakeoverPrompt(bool accepted)
 {
-    if (!m_dsdTakeoverPromptActive) {
-        return;
-    }
-    m_dsdTakeoverPromptTimer->stop();
-    m_dsdTakeoverPromptActive = false;
-    const QString devicePath = m_pendingDsdTakeoverDevice;
-    m_pendingDsdTakeoverDevice.clear();
-    m_takeOverDeviceButton->setVisible(false);
-    m_takeOverDeviceButton->setText(QStringLiteral("Take over device"));
-    m_takeOverDeviceButton->setToolTip(
-        QStringLiteral("Free the audio device from PipeWire and retry bit-perfect playback"));
-
-    if (!accepted) {
-        m_player->resolveDsdTakeover(false);
-        return;
-    }
-
-    // The prompt waited up to ten seconds: take over the card the identity
-    // names now, never whatever holds the number it had when asked.
-    const auto dev = AudioDeviceControl::findSelected(m_playbackProfile.deviceId, devicePath);
-    if (!dev) {
-        statusBar()->showMessage(QStringLiteral("The requested DSD device is no longer available"), 8000);
-        m_player->resolveDsdTakeover(false);
-        return;
-    }
-    ++m_outputTransitionGeneration;
-
-    bool tookOver = false;
-    if (dev->heldByPipeWire()) {
-        QString error;
-        if (!AudioDeviceControl::takeOver(*dev, &error)) {
-            statusBar()->showMessage(QStringLiteral("DSD takeover failed: %1").arg(error), 8000);
-            m_player->resolveDsdTakeover(false);
-            return;
-        }
-        tookOver = true;
-        m_takenOverDsdDevice = dev->hwPath;
-        m_takenOverDsdDeviceId = dev->stableId;
-        m_takenOverDsdRestoreProfile = dev->currentProfileIndex;
-        m_playerBar->setReleaseDeviceVisible(true);
-        statusBar()->showMessage(QStringLiteral("Took over %1 for native DSD playback").arg(dev->description), 4000);
-
-        // A confirmed DSD takeover is an explicit switch to exclusive output.
-        // Keep subsequent PCM tracks on the already-free ALSA device instead of
-        // immediately racing PipeWire to restore shared routing after this DSD
-        // track. Switching back to Shared remains explicit and releases the card.
-        if (m_playbackProfile.mode != QStringLiteral("bit-perfect")) {
-            m_playbackProfile.mode = QStringLiteral("bit-perfect");
-            m_playbackProfile.sink = QStringLiteral("alsa");
-            m_playbackProfile.device = dev->hwPath;
-            m_playbackProfile.deviceId = dev->stableId;
-            m_playbackProfile.deviceLabel = dev->description;
-            m_playbackProfile.softwareVolume = false;
-            m_playbackProfile.allowResample = false;
-            m_playbackProfile.releaseSinkOnPause = true;
-            savePlaybackProfile();
-            m_playback->setProfile(m_playbackProfile);
-            m_playerBar->setVolumeControlEnabled(m_playbackProfile.softwareVolume);
-        }
-    }
-
-    // PipeWire needs a brief moment to drop the card after switching its profile
-    // to Off. The PlayerCore request remains pending during this delay and safely
-    // becomes a no-op if the user selects another track in the meantime.
-    const quint64 transition = m_outputTransitionGeneration;
-    const auto start = [this, transition]() {
-        if (transition == m_outputTransitionGeneration) {
-            m_player->resolveDsdTakeover(true);
-        } else {
-            m_player->resolveDsdTakeover(false);
-        }
-    };
-    if (tookOver) {
-        QTimer::singleShot(400, this, start);
-    } else {
-        start();
-    }
+    const quint64 id = m_takeoverRequestId;
+    m_core->post([id, accepted](AppCore &core) { core.outputController()->resolveDsdTakeover(id, accepted); });
 }
 
-void MainWindow::scheduleHeldDeviceRelease(int delayMs)
-{
-    if (!canReleaseOutputDevice()) {
-        return;
-    }
-    m_takenOverDsdReleaseTimer->start(delayMs);
-}
+bool MainWindow::canReleaseOutputDevice() const { return m_core->snapshot().canReleaseOutputDevice; }
 
-void MainWindow::releaseTakenOverDsdDevice()
-{
-    if (m_takenOverDsdDevice.isEmpty()) {
-        return;
-    }
-    m_takenOverDsdReleaseTimer->stop();
-    const auto dev = AudioDeviceControl::findSelected(m_takenOverDsdDeviceId, m_takenOverDsdDevice);
-    if (!dev) {
-        statusBar()->showMessage(QStringLiteral("The taken-over DSD device is no longer available"), 8000);
-        m_takenOverDsdDevice.clear();
-        m_takenOverDsdDeviceId.clear();
-        m_takenOverDsdRestoreProfile = -1;
-        m_playerBar->setReleaseDeviceVisible(false);
-        if (isHidden() && m_core != nullptr && !m_core->isQuitting()) {
-            m_core->releaseWindow();
-        }
-        return;
-    }
-
-    QString error;
-    if (!AudioDeviceControl::release(*dev, m_takenOverDsdRestoreProfile, &error)) {
-        statusBar()->showMessage(QStringLiteral("Could not release %1: %2").arg(dev->description, error), 8000);
-        m_playerBar->setReleaseDeviceVisible(true);
-        return;
-    }
-    statusBar()->showMessage(QStringLiteral("Released %1 back to PipeWire").arg(dev->description), 4000);
-    m_takenOverDsdDevice.clear();
-    m_takenOverDsdDeviceId.clear();
-    m_takenOverDsdRestoreProfile = -1;
-    m_playerBar->setReleaseDeviceVisible(false);
-    // A tray-hidden window was retained solely to own this takeover and its
-    // timers. Once the card is restored, return to the usual memory-saving
-    // headless state.
-    if (isHidden() && m_core != nullptr && !m_core->isQuitting()) {
-        m_core->releaseWindow();
-    }
-}
-
-bool MainWindow::canReleaseOutputDevice() const
-{
-    // A DSD takeover is always releasable; otherwise a bit-perfect profile holds
-    // (or will hold) its configured card exclusively.
-    return !m_takenOverDsdDevice.isEmpty()
-        || (m_playbackProfile.mode == QStringLiteral("bit-perfect") && !m_playbackProfile.device.isEmpty());
-}
 
 void MainWindow::releaseHeldOutputDevice()
 {
-    // A tracked DSD takeover has its own restore-the-prior-profile path.
-    if (!m_takenOverDsdDevice.isEmpty()) {
-        releaseTakenOverDsdDevice();
-        return;
-    }
-    if (m_playbackProfile.mode != QStringLiteral("bit-perfect")) {
-        return;
-    }
-    // Hand the exclusive card back by switching the output to shared via the shared
-    // transition path. Materialize the full shared profile (not just mode=shared)
-    // so the persisted output has no bit-perfect leftovers — sink="alsa"/hw device
-    // behind mode="shared" would be a "ghost" that keeps opening the card directly.
-    const PlaybackProfile previous = m_playbackProfile;
-    const PlaybackProfile next = m_playbackProfile.toSharedMode();
-    applyProfileTransition(previous, next);
-}
-
-void MainWindow::releaseDsdDeviceForPcmTrack(const Track &track)
-{
-    // Only relevant when we hold a card off for native DSD and the now-current
-    // track is ordinary PCM played through the shared graph — which can't reach a
-    // card that's switched off in PipeWire. Bit-perfect plays PCM straight to the
-    // ALSA device, and a DSD follow-up keeps using the takeover, so both no-op.
-    if (m_takenOverDsdDevice.isEmpty()
-        || isDsdTrack(track)
-        || m_playbackProfile.mode == QStringLiteral("bit-perfect")) {
-        return;
-    }
-
-    const QString hw = m_takenOverDsdDevice;
-    const QString stableId = m_takenOverDsdDeviceId;
-    const int queueIndex = m_player->queueIndex();
-    const qint64 positionMs = m_playback->position();
-    const bool wasPlaying = m_playback->state() == PlaybackBackend::State::Playing;
-
-    // Hand the card back, then wait for PipeWire to rebuild its sink before
-    // restarting the track — otherwise the shared sink binds to the absent device
-    // and stays silent. (The just-started silent play continues until the restart.)
-    releaseTakenOverDsdDevice();
-    ++m_outputTransitionGeneration;
-    statusBar()->showMessage(QStringLiteral("Returning the device for shared playback…"), 10000);
-    waitForDeviceOwnership(hw, stableId, /*wantHeld=*/true, /*previousSinkNodeId=*/-1,
-                           [this, queueIndex, positionMs, wasPlaying]() {
-        if (queueIndex >= 0) {
-            resumePlaybackAt(queueIndex, positionMs, wasPlaying, /*settleDelayMs=*/600);
-        }
-    });
+    CoreCommand command; command.kind = CoreCommand::Kind::ReleaseOutputDevice; m_core->post(command);
 }
 
 void MainWindow::configurePlaybackResume()
@@ -4396,7 +3405,7 @@ void MainWindow::configurePlaybackResume()
 
 void MainWindow::loadSearchRankingConfig()
 {
-    const QString json = m_database->setting(QStringLiteral("search.ranking"));
+    const QString json = m_librarySettings->setting(QStringLiteral("search.ranking"));
     if (m_searchView != nullptr) {
         m_searchView->setRankConfig(Search::RankConfig::fromJsonString(json));
     }
@@ -4422,7 +3431,7 @@ int MainWindow::deepReleaseMs() const
 
 void MainWindow::configureSearchRanking()
 {
-    const QString json = m_database->setting(QStringLiteral("search.ranking"));
+    const QString json = m_librarySettings->setting(QStringLiteral("search.ranking"));
     const Search::RankConfig current = Search::RankConfig::fromJsonString(json);
 
     RankingDialog dialog(this);
@@ -4432,7 +3441,7 @@ void MainWindow::configureSearchRanking()
     }
 
     const Search::RankConfig updated = dialog.config();
-    m_database->setSetting(QStringLiteral("search.ranking"), updated.toJsonString());
+    m_librarySettings->setSetting(QStringLiteral("search.ranking"), updated.toJsonString());
     if (m_searchView != nullptr) {
         m_searchView->setRankConfig(updated);
     }
@@ -4483,86 +3492,53 @@ void MainWindow::configureMemoryReclaim()
 
 void MainWindow::configureLinkRoots()
 {
-    LinkRootsDialog dialog(this);
-    dialog.setLinkRoots(m_database->linkRoots());
-    if (dialog.exec() != QDialog::Accepted) {
-        return;
-    }
-
-    const QVector<LinkRoot> existing = m_database->linkRoots();
-    for (const LinkRoot &root : existing) {
-        if (!m_database->removeLinkRoot(root.id)) {
-            QMessageBox::warning(this, QStringLiteral("Link roots"), m_database->lastError());
-            return;
-        }
-    }
-
-    for (const LinkRoot &root : dialog.linkRoots()) {
-        LinkRoot saved = root;
-        saved.id = 0;
-        if (!m_database->saveLinkRoot(saved)) {
-            QMessageBox::warning(this, QStringLiteral("Link roots"), m_database->lastError());
-            return;
-        }
-    }
-
-    statusBar()->showMessage(QStringLiteral("Link roots updated"), 3000);
+    readLibrary([](LibraryReader::Stores &stores) { return stores.library.linkRoots(); }, [this](QVector<LinkRoot> existing) {
+        LinkRootsDialog dialog(this); dialog.setLinkRoots(existing);
+        if (dialog.exec() != QDialog::Accepted) return;
+        const auto updated = dialog.linkRoots();
+        writeLibrary([existing, updated](LibraryWriter::Stores &stores, QString &error) {
+            for (const auto &root : existing) if (!stores.library.removeLinkRoot(root.id)) { error = stores.library.lastError(); return false; }
+            for (auto root : updated) { root.id = 0; if (!stores.library.saveLinkRoot(root)) { error = stores.library.lastError(); return false; } }
+            return true;
+        }, [this] { statusBar()->showMessage(QStringLiteral("Link roots updated"), 3000); });
+    });
 }
+
 
 void MainWindow::configureSourceDirectories()
 {
-    SourceDirectoriesDialog dialog(this);
-    dialog.setScanRoots(m_database->scanRoots());
-    connect(&dialog, &SourceDirectoriesDialog::scanRootsRequested, this, [this](const QVector<ScanRoot> &roots) {
-        scanSourceRoots(roots);
+    readLibrary([](LibraryReader::Stores &stores) { return stores.library.scanRoots(); }, [this](QVector<ScanRoot> existing) {
+        SourceDirectoriesDialog dialog(this); dialog.setScanRoots(existing);
+        connect(&dialog, &SourceDirectoriesDialog::scanRootsRequested, this, &MainWindow::scanSourceRoots);
+        if (dialog.exec() != QDialog::Accepted) return;
+        const auto updated = dialog.scanRoots();
+        writeLibrary([existing, updated](LibraryWriter::Stores &stores, QString &error) {
+            for (const auto &root : existing) {
+                const bool present = std::ranges::any_of(updated, [&root](const auto &candidate) { return candidate.id == root.id; });
+                if (!present && !stores.library.removeScanRoot(root.id)) { error = stores.library.lastError(); return false; }
+            }
+            for (auto root : updated) if (!stores.library.saveScanRoot(root)) { error = stores.library.lastError(); return false; }
+            return true;
+        }, [this] { refreshArtists(); refreshLibraryFileExplorer(); });
     });
-    if (dialog.exec() != QDialog::Accepted) {
-        return;
-    }
-
-    const QVector<ScanRoot> updated = dialog.scanRoots();
-    const QVector<ScanRoot> existing = m_database->scanRoots();
-    for (const ScanRoot &root : existing) {
-        const bool stillPresent = std::any_of(updated.cbegin(), updated.cend(), [&root](const ScanRoot &candidate) {
-            return candidate.id == root.id;
-        });
-        if (stillPresent) {
-            continue;
-        }
-        if (!m_database->removeScanRoot(root.id)) {
-            QMessageBox::warning(this, QStringLiteral("Source directories"), m_database->lastError());
-            return;
-        }
-    }
-
-    for (const ScanRoot &root : updated) {
-        if (!m_database->saveScanRoot(root)) {
-            QMessageBox::warning(this, QStringLiteral("Source directories"), m_database->lastError());
-            return;
-        }
-    }
-
-    refreshArtists();
-    refreshLibraryFileExplorer();
-    statusBar()->showMessage(QStringLiteral("Source directories updated"), 3000);
 }
+
 
 void MainWindow::findTrackFile(const Track &track)
 {
-    if (track.path.isEmpty()) {
+    if (isExtensionMedia(track.path)) {
+        statusBar()->showMessage(QStringLiteral("This track belongs to an extension and has no local library file"), 5000);
         return;
     }
 
-    const PathResolver resolver(m_database->linkRoots());
-    const PathResolution resolution = resolver.resolveLocalPath(track.path, PathUse::Read);
-    if (resolution.preferredPath.isEmpty()) {
-        QMessageBox::warning(this,
-                             QStringLiteral("Open containing directory"),
-                             QStringLiteral("%1\n\nCandidates:\n%2")
-                                 .arg(resolution.failureReason, resolution.candidates.join(QLatin1Char('\n'))));
-        return;
-    }
-
+    if (track.path.isEmpty()) return;
+    readLibrary([track](LibraryReader::Stores &stores) {
+        return PathResolver(stores.library.linkRoots()).resolveLocalPath(track.path, PathUse::Read);
+    }, [this](PathResolution resolution) {
+        if (resolution.preferredPath.isEmpty()) {
+            QMessageBox::warning(this, QStringLiteral("Open containing directory"), resolution.failureReason);
+            return;
+        }
     // Try the FreeDesktop ShowItems D-Bus API first; it pre-selects the file
     // in the running file manager (Nautilus, Dolphin, Nemo, Thunar 3+, etc.).
     // Fall back to opening the parent directory via QDesktopServices when no
@@ -4581,24 +3557,23 @@ void MainWindow::findTrackFile(const Track &track)
         QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(resolution.preferredPath).absolutePath()));
     }
     statusBar()->showMessage(QStringLiteral("Resolved %1").arg(resolution.preferredPath), 5000);
+    });
 }
+
 
 void MainWindow::showTrackProperties(const Track &track)
 {
-    if (track.path.isEmpty()) {
-        return;
-    }
-    // The source Track may be a search/queue snapshot missing promoted fields,
-    // so prefer the fully-populated DB record and fall back to the passed copy.
-    Track full = m_database->trackForPath(track.path);
-    if (full.path.isEmpty()) {
-        full = track;
-    }
-    const MetadataBlob::FullMetadata metadata = m_database->fullMetadata(track.path);
-    auto *dialog = new TrackPropertiesDialog(full, metadata, this);
-    dialog->setAttribute(Qt::WA_DeleteOnClose);
-    dialog->show();
+    if (track.path.isEmpty()) return;
+    readLibrary([track](LibraryReader::Stores &stores) {
+        auto full = stores.library.trackForPath(track.path);
+        if (full.path.isEmpty()) full = track;
+        return std::make_pair(full, stores.library.fullMetadata(track.path));
+    }, [this](auto values) {
+        auto *dialog = new TrackPropertiesDialog(values.first, values.second, this);
+        dialog->setAttribute(Qt::WA_DeleteOnClose); dialog->show();
+    });
 }
+
 
 void MainWindow::configureTrackInfoPanel()
 {
@@ -4779,11 +3754,8 @@ void MainWindow::jumpToTrackInfoAlbum(const QString &artistName, const QString &
     }
 }
 
-void MainWindow::showGenreCuration()
-{
-    GenreCurationDialog dialog(m_database, this);
-    dialog.exec();
-}
+void MainWindow::showGenreCuration() { GenreCurationDialog dialog(m_libraryReader, m_libraryWriter, this); dialog.exec(); }
+
 
 void MainWindow::showRadioCustomization()
 {
@@ -4793,7 +3765,7 @@ void MainWindow::showRadioCustomization()
 
 void MainWindow::showAnalysisStatus()
 {
-    AudioAnalysisStatusDialog dialog(m_core->featuresPath(),
+    AudioAnalysisStatusDialog dialog(m_core->environment().featuresPath,
                                      [this]() { return audioAnalysisLiveStatus(); },
                                      resolveMuzaitenIndexBinary(),
                                      this);
@@ -4815,57 +3787,45 @@ bool MainWindow::semanticStatusRequestCurrent(quint64 generation) const
     return generation == m_semanticStatusGeneration
         && m_semanticStatusPathTimer != nullptr && m_semanticStatusPathTimer->isActive()
         && m_semanticStatusBinary == resolveMuzaitenIndexBinary()
-        && m_semanticStatusFeaturesPath == m_core->featuresPath()
+        && m_semanticStatusFeaturesPath == QDir(AppPaths::dataDirWithoutCreating()).filePath(QStringLiteral("features.sqlite"))
         && m_semanticStatusProviderPath == m_state->setting(QStringLiteral("analysis.semantic.providerPath"));
 }
 
 void MainWindow::cancelSemanticStatusRequest()
 {
-    ++m_semanticStatusGeneration;
-    if (m_semanticStatusPathTimer != nullptr) {
-        m_semanticStatusPathTimer->stop();
-    }
-    stopSemanticStatusProcess();
+    const quint64 canceledGeneration = m_semanticStatusGeneration;
+    const bool active = m_semanticStatusPathTimer != nullptr && m_semanticStatusPathTimer->isActive();
+    m_semanticStatusGeneration = ++nextSemanticStatusGeneration;
+    if (m_semanticStatusPathTimer) m_semanticStatusPathTimer->stop();
     if (auto *dialog = m_semanticStatusDialog.data()) {
         m_semanticStatusDialog = nullptr;
         dialog->reject();
         dialog->deleteLater();
     }
-}
-
-void MainWindow::stopSemanticStatusProcess()
-{
-    if (m_semanticStatusTimeout != nullptr) {
-        m_semanticStatusTimeout->stop();
-        m_semanticStatusTimeout = nullptr;
-    }
-    if (auto *process = m_semanticStatusProcess.data()) {
-        m_semanticStatusProcess = nullptr;
-        disconnect(process, nullptr, this, nullptr);
-        if (process->state() == QProcess::NotRunning) {
-            process->deleteLater();
-        } else {
-            process->setParent(QCoreApplication::instance());
-            static_cast<SemanticStatusProcess *>(process)->cancel();
-        }
+    if (active && canceledGeneration != 0) {
+        m_core->post([canceledGeneration](AppCore &core) {
+            core.analysisService()->cancelSemanticStatus(canceledGeneration);
+        });
     }
 }
 
 void MainWindow::startSemanticStatusRequest(bool forDownload)
 {
     cancelSemanticStatusRequest();
-    if (forDownload && m_semanticModelProcess != nullptr) {
+    if (forDownload && m_core->snapshot().semanticModelRunning) {
         statusBar()->showMessage(QStringLiteral("Semantic model download is already running"), 5000);
         return;
     }
     const quint64 generation = m_semanticStatusGeneration;
     m_semanticStatusBinary = resolveMuzaitenIndexBinary();
-    m_semanticStatusFeaturesPath = m_core->featuresPath();
+    m_semanticStatusFeaturesPath = QDir(AppPaths::dataDirWithoutCreating()).filePath(QStringLiteral("features.sqlite"));
     m_semanticStatusProviderPath = m_state->setting(QStringLiteral("analysis.semantic.providerPath"));
-    if (m_semanticStatusPathTimer == nullptr) {
+    m_semanticStatusForDownload = forDownload;
+    if (!m_semanticStatusPathTimer) {
         m_semanticStatusPathTimer = new QTimer(this);
+        m_semanticStatusPathTimer->setObjectName(QStringLiteral("semantic.status.path-watch"));
         m_semanticStatusPathTimer->setInterval(100);
-        connect(m_semanticStatusPathTimer, &QTimer::timeout, this, [this]() {
+        connect(m_semanticStatusPathTimer, &QTimer::timeout, this, [this] {
             if (!semanticStatusRequestCurrent(m_semanticStatusGeneration)) {
                 cancelSemanticStatusRequest();
                 statusBar()->showMessage(QStringLiteral("Semantic provider status canceled because its path changed"), 8000);
@@ -4874,16 +3834,13 @@ void MainWindow::startSemanticStatusRequest(bool forDownload)
     }
     m_semanticStatusPathTimer->start();
     if (m_semanticStatusBinary.isEmpty()) {
-        finishSemanticStatusRequest(generation, forDownload, {},
-                                    QStringLiteral("muzaiten-features was not found"));
+        finishSemanticStatusRequest(generation, forDownload, {}, QStringLiteral("muzaiten-features was not found"));
         return;
     }
-
     auto *waiting = new QDialog(this);
     waiting->setObjectName(QStringLiteral("semantic.status.waiting"));
     waiting->setAttribute(Qt::WA_DeleteOnClose);
-    waiting->setWindowTitle(forDownload ? QStringLiteral("Download semantic model")
-                                        : QStringLiteral("Semantic provider setup"));
+    waiting->setWindowTitle(forDownload ? QStringLiteral("Download semantic model") : QStringLiteral("Semantic provider setup"));
     auto *layout = new QVBoxLayout(waiting);
     layout->addWidget(new QLabel(QStringLiteral("Checking semantic provider status…"), waiting));
     auto *progress = new QProgressBar(waiting);
@@ -4892,61 +3849,20 @@ void MainWindow::startSemanticStatusRequest(bool forDownload)
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, waiting);
     layout->addWidget(buttons);
     connect(buttons, &QDialogButtonBox::rejected, waiting, &QDialog::reject);
-    connect(waiting, &QDialog::rejected, this, [this, waiting, generation]() {
-        if (generation == m_semanticStatusGeneration) {
-            if (m_semanticStatusDialog == waiting) m_semanticStatusDialog = nullptr;
-            cancelSemanticStatusRequest();
-            statusBar()->showMessage(QStringLiteral("Semantic provider status check canceled"), 5000);
-        }
+    connect(waiting, &QDialog::rejected, this, [this, waiting, generation] {
+        if (generation != m_semanticStatusGeneration) return;
+        if (m_semanticStatusDialog == waiting) m_semanticStatusDialog = nullptr;
+        cancelSemanticStatusRequest();
+        statusBar()->showMessage(QStringLiteral("Semantic provider status check canceled"), 5000);
     });
     m_semanticStatusDialog = waiting;
     waiting->show();
-
-    auto *process = new SemanticStatusProcess(this);
-    process->setObjectName(QStringLiteral("semantic.status.process"));
-    m_semanticStatusProcess = process;
-    auto *timeout = new QTimer(process);
-    timeout->setSingleShot(true);
-    timeout->setInterval(45'000);
-    m_semanticStatusTimeout = timeout;
-    connect(timeout, &QTimer::timeout, this, [this, generation, forDownload]() {
-        finishSemanticStatusRequest(generation, forDownload, {},
-                                    QStringLiteral("Semantic provider status check timed out after 45 seconds"));
+    const QString binary = m_semanticStatusBinary;
+    m_core->post([binary, generation](AppCore &core) {
+        core.analysisService()->requestSemanticStatus(binary, generation);
     });
-    connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
-            [this, process, generation, forDownload](int exitCode, QProcess::ExitStatus exitStatus) {
-        if (m_semanticStatusProcess != process) {
-            return;
-        }
-        const bool success = exitStatus == QProcess::NormalExit && exitCode == 0;
-        const QJsonObject semantic = success
-            ? QJsonDocument::fromJson(process->readAllStandardOutput()).object()
-                  .value(QStringLiteral("semantic")).toObject()
-            : QJsonObject{};
-        finishSemanticStatusRequest(generation, forDownload, semantic,
-            success ? QString{} : QStringLiteral("Semantic provider status check failed"));
-    });
-    connect(process, &QProcess::errorOccurred, this,
-            [this, process, generation, forDownload](QProcess::ProcessError error) {
-        if (error == QProcess::FailedToStart && m_semanticStatusProcess == process) {
-            finishSemanticStatusRequest(generation, forDownload, {},
-                QStringLiteral("Could not start semantic provider status: %1").arg(process->errorString()));
-        }
-    });
-    connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
-            process, &QObject::deleteLater);
-    connect(process, &QProcess::errorOccurred, process, [process](QProcess::ProcessError error) {
-        if (error == QProcess::FailedToStart) {
-            process->deleteLater();
-        }
-    });
-    process->setProgram(m_semanticStatusBinary);
-    // Provider-only: setup and download must work before a first analysis
-    // creates the feature store, which plain status reports as absent.
-    process->setArguments({QStringLiteral("status"), QStringLiteral("--semantic-only"), QStringLiteral("--json")});
-    timeout->start();
-    process->start();
 }
+
 
 void MainWindow::finishSemanticStatusRequest(quint64 generation, bool forDownload,
                                             const QJsonObject &semantic, const QString &error)
@@ -4957,7 +3873,9 @@ void MainWindow::finishSemanticStatusRequest(quint64 generation, bool forDownloa
         }
         return;
     }
-    stopSemanticStatusProcess();
+    m_core->post([generation](AppCore &core) {
+        core.analysisService()->cancelSemanticStatus(generation);
+    });
     if (auto *waiting = m_semanticStatusDialog.data()) {
         m_semanticStatusDialog = nullptr;
         waiting->hide();
@@ -5098,7 +4016,7 @@ void MainWindow::showSemanticModelConsent(quint64 generation, const QJsonObject 
             ? QStringLiteral("audio") : QStringLiteral("full");
         const QString binary = m_semanticStatusBinary;
         cancelSemanticStatusRequest();
-        if (accepted && m_semanticModelProcess == nullptr) {
+        if (accepted && !m_core->snapshot().semanticModelRunning) {
             startSemanticModelDownload(binary, components);
         }
     });
@@ -5108,260 +4026,22 @@ void MainWindow::showSemanticModelConsent(quint64 generation, const QJsonObject 
 
 void MainWindow::startSemanticModelDownload(const QString &binary, const QString &components)
 {
-    auto *process = new QProcess(this);
-    m_semanticModelProcess = process;
-    process->setProgram(binary);
-    process->setArguments({QStringLiteral("model"), QStringLiteral("download"),
-                           QStringLiteral("--components"), components,
-                           QStringLiteral("--progress=jsonl")});
-    connect(process, &QProcess::readyReadStandardOutput, this, [this, process]() {
-        const QList<QByteArray> lines = process->readAllStandardOutput().split('\n');
-        for (const QByteArray &line : lines) {
-            const QJsonObject event = QJsonDocument::fromJson(line).object();
-            if (event.value(QStringLiteral("event")).toString() == QLatin1String("progress")) {
-                const double completed = event.value(QStringLiteral("completed")).toDouble();
-                const double total = event.value(QStringLiteral("total")).toDouble();
-                statusBar()->showMessage(total > 0
-                    ? QStringLiteral("Downloading semantic model… %1%").arg(completed * 100.0 / total, 0, 'f', 1)
-                    : QStringLiteral("Downloading semantic model…"));
-            }
-        }
-    });
-    connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
-            this, [this, process](int exitCode, QProcess::ExitStatus status) {
-        m_semanticModelProcess = nullptr;
-        statusBar()->showMessage(status == QProcess::NormalExit && exitCode == 0
-            ? QStringLiteral("Semantic model is ready")
-            : QStringLiteral("Semantic model download failed: %1")
-                  .arg(QString::fromUtf8(process->readAllStandardError()).trimmed()),
-            10000);
-        process->deleteLater();
-    });
-    statusBar()->showMessage(QStringLiteral("Starting semantic model download…"));
-    process->start();
+    m_core->post([binary, components](AppCore &core) { core.analysisService()->downloadSemanticModel(binary, components); });
 }
 
-void MainWindow::showDuplicateCopies()
-{
-    DuplicateCopiesDialog dialog(m_database, m_core->featuresPath(), this);
-    dialog.exec();
-}
+
+void MainWindow::showDuplicateCopies() { DuplicateCopiesDialog dialog(m_libraryReader, m_libraryWriter, m_core->environment().featuresPath, this); dialog.exec(); }
+
 
 void MainWindow::startAudioAnalysis()
 {
-    if (m_audioAnalysisProcess != nullptr) {
-        statusBar()->showMessage(QStringLiteral("Audio analysis is already running"), 5000);
-        return;
-    }
-    // The launch's index run holds the writer lock for moments; a refresh
-    // started meanwhile would find the store busy and fail.
-    if (m_core->featureIndexMaintenanceRunning()) {
-        if (!m_audioAnalysisAwaitingIndexes) {
-            m_audioAnalysisAwaitingIndexes = true;
-            connect(m_core, &AppCore::featureIndexMaintenanceFinished, this, [this]() {
-                m_audioAnalysisAwaitingIndexes = false;
-                startAudioAnalysis();
-            }, Qt::SingleShotConnection);
-        }
-        statusBar()->showMessage(QStringLiteral("Starting audio analysis..."));
-        return;
-    }
-
     const QString binary = resolveMuzaitenIndexBinary();
-    if (binary.isEmpty()) {
-        statusBar()->showMessage(QStringLiteral("muzaiten-features was not found next to the app or on PATH"), 8000);
-        return;
-    }
-
-    m_audioAnalysisStdout.clear();
-    m_audioAnalysisStdoutBuffer.clear();
-    m_audioAnalysisStderr.clear();
-    m_audioAnalysisStderrBuffer.clear();
-    m_audioAnalysisCancelRequested = false;
-    m_audioAnalysisRunState = {};
-
-    auto *process = new QProcess(this);
-    m_audioAnalysisProcess = process;
-    connect(process, &QProcess::readyReadStandardOutput, this, &MainWindow::readAudioAnalysisStdout);
-    connect(process, &QProcess::readyReadStandardError, this, &MainWindow::readAudioAnalysisStderr);
-    connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
-            this, &MainWindow::finishAudioAnalysis);
-    connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError error) {
-        if (process != m_audioAnalysisProcess || error != QProcess::FailedToStart) {
-            return;
-        }
-        const QString detail = process->errorString();
-        m_audioAnalysisProcess = nullptr;
-        m_audioAnalysisRunState = {};
-        m_audioAnalysisRestartPending = false;
-        m_playerBar->setAudioAnalysisRunStatus(false, QString());
-        process->deleteLater();
-        statusBar()->showMessage(QStringLiteral("Audio analysis failed to start: %1").arg(detail), 10000);
-    });
-
-    process->setProgram(binary);
-    static const char *const analysisPowerNames[3] = {"background", "balanced", "turbo"};
-    static const char *const analysisPowerLabels[3] = {"Background", "Balanced", "Turbo"};
-    const int analysisPower = analysisPowerSetting();
-    const int boundedAnalysisPower = std::clamp(analysisPower, 0, 2);
-    process->setArguments({
-        QStringLiteral("refresh"),
-        QStringLiteral("--library"),
-        databasePath(),
-        QStringLiteral("--features"),
-        m_core->featuresPath(),
-        QStringLiteral("--power"),
-        QString::fromLatin1(analysisPowerNames[boundedAnalysisPower]),
-        QStringLiteral("--progress=jsonl"),
-    });
-
-    m_audioAnalysisRunState.running = true;
-    m_audioAnalysisRunState.phase = AudioAnalysisData::LiveStatus::Phase::AnalyzingFiles;
-    m_audioAnalysisRunState.power = QString::fromLatin1(analysisPowerLabels[boundedAnalysisPower]);
-    m_audioAnalysisRunClock.start();
-
-    m_playerBar->setAudioAnalysisRunStatus(true, QStringLiteral("Analyzing…"));
-    statusBar()->showMessage(QStringLiteral("Starting audio analysis..."));
-    process->start();
+    const int power = analysisPowerSetting();
+    m_core->post([binary, power](AppCore &core) { core.analysisService()->start(binary, power); });
 }
 
-void MainWindow::cancelAudioAnalysis()
-{
-    if (m_audioAnalysisProcess == nullptr) {
-        return;
-    }
-    QProcess *process = m_audioAnalysisProcess;
-    m_audioAnalysisCancelRequested = true;
-    m_playerBar->setAudioAnalysisRunStatus(true, QStringLiteral("Stopping analysis..."));
-    if (!m_audioAnalysisRestartPending) {
-        statusBar()->showMessage(QStringLiteral("Stopping audio analysis..."), 4000);
-    }
-    process->terminate();
-    // Feature fill is serial per representative: a long decode can legitimately
-    // take far longer than the file-phase 3s backstop. Use a long phase-aware
-    // grace so SIGTERM can produce canceled=true before SIGKILL.
-    constexpr int kFilePhaseKillGraceMs = 3000;
-    constexpr int kFeaturesPhaseKillGraceMs = 120000;
-    const int killGraceMs =
-        m_audioAnalysisRunState.phase == AudioAnalysisData::LiveStatus::Phase::WritingFeatures
-            ? kFeaturesPhaseKillGraceMs
-            : kFilePhaseKillGraceMs;
-    QTimer::singleShot(killGraceMs, this, [this, process]() {
-        if (m_audioAnalysisProcess == process && process->state() != QProcess::NotRunning) {
-            process->kill();
-        }
-    });
-}
 
-void MainWindow::readAudioAnalysisStdout()
-{
-    if (m_audioAnalysisProcess != nullptr) {
-        const QByteArray chunk = m_audioAnalysisProcess->readAllStandardOutput();
-        m_audioAnalysisStdout.append(chunk);
-        m_audioAnalysisStdoutBuffer.append(chunk);
-        for (qsizetype newline = m_audioAnalysisStdoutBuffer.indexOf('\n'); newline >= 0;
-             newline = m_audioAnalysisStdoutBuffer.indexOf('\n')) {
-            const QByteArray line = m_audioAnalysisStdoutBuffer.left(newline);
-            m_audioAnalysisStdoutBuffer.remove(0, newline + 1);
-            handleAudioAnalysisProgressLine(QString::fromUtf8(line).trimmed());
-        }
-    }
-}
-
-void MainWindow::readAudioAnalysisStderr()
-{
-    if (m_audioAnalysisProcess == nullptr) {
-        return;
-    }
-    m_audioAnalysisStderrBuffer.append(m_audioAnalysisProcess->readAllStandardError());
-    qsizetype newline = -1;
-    while ((newline = m_audioAnalysisStderrBuffer.indexOf('\n')) >= 0) {
-        const QByteArray line = m_audioAnalysisStderrBuffer.left(newline);
-        m_audioAnalysisStderrBuffer.remove(0, newline + 1);
-        handleAudioAnalysisProgressLine(QString::fromUtf8(line).trimmed());
-    }
-}
-
-void MainWindow::finishAudioAnalysis(int exitCode, QProcess::ExitStatus exitStatus)
-{
-    QProcess *process = m_audioAnalysisProcess;
-    if (process == nullptr) {
-        return;
-    }
-
-    readAudioAnalysisStdout();
-    readAudioAnalysisStderr();
-    if (!m_audioAnalysisStderrBuffer.isEmpty()) {
-        handleAudioAnalysisProgressLine(QString::fromUtf8(m_audioAnalysisStderrBuffer).trimmed());
-        m_audioAnalysisStderrBuffer.clear();
-    }
-
-    m_audioAnalysisProcess = nullptr;
-    m_playerBar->setAudioAnalysisRunStatus(false, QString());
-
-    // A power change mid-run stops the scan and restarts it below; only a
-    // user-requested stop earns the "run again to resume" message.
-    const bool restartRequested = m_audioAnalysisRestartPending && m_audioAnalysisCancelRequested;
-    m_audioAnalysisRestartPending = false;
-
-    if (m_audioAnalysisCancelRequested) {
-        if (!restartRequested) {
-            statusBar()->showMessage(
-                QStringLiteral("Audio analysis stopped: completed work is saved; run again to resume"), 8000);
-        }
-    } else if (exitStatus != QProcess::NormalExit || exitCode != 0) {
-        QString detail = QString::fromUtf8(m_audioAnalysisStderr).trimmed();
-        if (detail.isEmpty()) {
-            detail = process->errorString();
-        }
-        if (detail.isEmpty()) {
-            detail = QStringLiteral("exit code %1").arg(exitCode);
-        }
-        statusBar()->showMessage(QStringLiteral("Audio analysis failed: %1").arg(detail.left(240)), 10000);
-    } else {
-        const QList<QByteArray> lines = m_audioAnalysisStdout.trimmed().split('\n');
-        QJsonParseError parseError;
-        const QJsonDocument document = lines.isEmpty()
-            ? QJsonDocument()
-            : QJsonDocument::fromJson(lines.last(), &parseError);
-        if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
-            statusBar()->showMessage(QStringLiteral("Audio analysis finished but returned invalid JSON: %1")
-                                         .arg(parseError.errorString()),
-                                     10000);
-        } else {
-            const QJsonObject terminal = document.object();
-            const QJsonObject object = terminal.value(QStringLiteral("result")).toObject();
-            if (object.value(QStringLiteral("canceled")).toBool()) {
-                statusBar()->showMessage(
-                    QStringLiteral("Audio analysis stopped: completed work is saved; run again to resume"), 8000);
-            } else {
-                const int featuresWritten = object.value(QStringLiteral("features_written")).toInt(-1);
-                statusBar()->showMessage(
-                    AudioAnalysisData::finalSummary(object.value(QStringLiteral("scanned")).toInt(),
-                                                    object.value(QStringLiteral("skipped")).toInt(),
-                                                    object.value(QStringLiteral("failed")).toInt(),
-                                                    object.value(QStringLiteral("groups")).toInt(),
-                                                    object.value(QStringLiteral("elapsed_secs")).toDouble(),
-                                                    featuresWritten),
-                    10000);
-            }
-        }
-    }
-
-    m_audioAnalysisStdout.clear();
-    m_audioAnalysisStdoutBuffer.clear();
-    m_audioAnalysisStderr.clear();
-    m_audioAnalysisStderrBuffer.clear();
-    m_audioAnalysisCancelRequested = false;
-    // Full reset (not just running=false) so a reopened status dialog shows
-    // Idle instead of the last run's frozen phase and counters.
-    m_audioAnalysisRunState = {};
-    process->deleteLater();
-
-    if (restartRequested) {
-        startAudioAnalysis();
-    }
-}
+void MainWindow::cancelAudioAnalysis() { m_core->post([](AppCore &core) { core.analysisService()->cancel(); }); }
 
 void MainWindow::handleAudioAnalysisProgressLine(const QString &line)
 {
@@ -5389,12 +4069,6 @@ void MainWindow::handleAudioAnalysisProgressLine(const QString &line)
                     std::llround(event.value(QStringLiteral("eta_seconds")).toDouble()));
             } else {
                 m_audioAnalysisRunState.etaSecs.reset();
-            }
-            // The JSONL protocol carries no elapsed field; the run clock is
-            // the only truthful source across native and provider phases.
-            if (m_audioAnalysisRunClock.isValid()) {
-                m_audioAnalysisRunState.elapsedSecs =
-                    static_cast<double>(m_audioAnalysisRunClock.elapsed()) / 1000.0;
             }
             if (phase == QLatin1String("scalar-features")) {
                 m_audioAnalysisRunState.phase = AudioAnalysisData::LiveStatus::Phase::WritingFeatures;
@@ -5477,8 +4151,6 @@ void MainWindow::handleAudioAnalysisProgressLine(const QString &line)
         }
         return;
     }
-    m_audioAnalysisStderr.append(line.toUtf8());
-    m_audioAnalysisStderr.append('\n');
 }
 
 AudioAnalysisData::LiveStatus MainWindow::audioAnalysisLiveStatus() const
@@ -5493,7 +4165,7 @@ QString MainWindow::resolveMuzaitenIndexBinary() const
 
 void MainWindow::configureMpdSource()
 {
-    QString startPath = m_database->setting(QStringLiteral("mpd.configPath"));
+    QString startPath = m_librarySettings->setting(QStringLiteral("mpd.configPath"));
     if (startPath.isEmpty()) {
         for (const QString &candidate : MpdConfigParser::defaultConfigCandidates()) {
             if (QFileInfo::exists(candidate)) {
@@ -5522,71 +4194,35 @@ void MainWindow::configureMpdSource()
         return;
     }
 
-    m_database->setSetting(QStringLiteral("mpd.configPath"), path);
-    m_database->setSetting(QStringLiteral("mpd.musicDirectory"), config.musicDirectory);
-    m_database->setSetting(QStringLiteral("mpd.playlistDirectory"), config.playlistDirectory);
+    m_librarySettings->setSetting(QStringLiteral("mpd.configPath"), path);
+    m_librarySettings->setSetting(QStringLiteral("mpd.musicDirectory"), config.musicDirectory);
+    m_librarySettings->setSetting(QStringLiteral("mpd.playlistDirectory"), config.playlistDirectory);
     statusBar()->showMessage(QStringLiteral("MPD music directory: %1").arg(config.musicDirectory), 5000);
 }
 
 void MainWindow::importMpdLibraryMetadata()
 {
-    if (m_mpdImportThread != nullptr) {
-        statusBar()->showMessage(QStringLiteral("MPD import is already running"), 5000);
-        return;
-    }
-
-    const QString musicDirectory = mpdMusicDirectory();
-    if (musicDirectory.isEmpty()) {
+    MpdImportRequest request;
+    request.musicDirectory = mpdMusicDirectory();
+    request.configPath = m_librarySettings->setting(QStringLiteral("mpd.configPath"));
+    request.host = m_librarySettings->setting(QStringLiteral("mpd.host"), QStringLiteral("127.0.0.1"));
+    request.port = static_cast<quint16>(m_librarySettings->setting(QStringLiteral("mpd.port"), QStringLiteral("6600")).toUShort());
+    if (request.musicDirectory.isEmpty()) {
         QMessageBox::warning(this, QStringLiteral("MPD import"), QStringLiteral("Configure an MPD source first."));
         return;
     }
-
-    const QString host = m_database->setting(QStringLiteral("mpd.host"), QStringLiteral("127.0.0.1"));
-    const quint16 port = static_cast<quint16>(m_database->setting(QStringLiteral("mpd.port"), QStringLiteral("6600")).toUShort());
-    const QString configPath = m_database->setting(QStringLiteral("mpd.configPath"));
-
-    m_mpdImportThread = new QThread(this);
-    m_mpdImportWorker = new MpdImportWorker(databasePath(), configPath, musicDirectory, host, port, 5000);
-    m_mpdImportWorker->moveToThread(m_mpdImportThread);
-
-    connect(m_mpdImportThread, &QThread::started, m_mpdImportWorker, &MpdImportWorker::run);
-    connect(m_mpdImportWorker, &MpdImportWorker::progress, this, [this](int imported, int total) {
-        statusBar()->showMessage(QStringLiteral("Importing MPD metadata: %1 / %2 tracks").arg(imported).arg(total));
-    });
-    connect(m_mpdImportWorker, &MpdImportWorker::finished, this, [this](int imported, const QString &error) {
-        if (!error.isEmpty()) {
-            QMessageBox::warning(this, QStringLiteral("MPD import"), error);
-        } else {
-            statusBar()->showMessage(QStringLiteral("Imported %1 MPD tracks").arg(imported), 10000);
-            const qint64 mpdSourceId = m_database->mpdSourceId();
-            m_artistSidebar->setMpdAvailable(mpdSourceId > 0);
-            if (m_librarySource == LibrarySource::Mpd) {
-                refreshArtists();
-            }
-            // Rebuild the search index to include the newly imported MPD tracks.
-            if (m_searchView != nullptr) {
-                m_searchView->invalidateIndex(databasePath());
-            }
-        }
-        m_mpdImportThread->quit();
-    });
-    connect(m_mpdImportWorker, &MpdImportWorker::finished, m_mpdImportWorker, &QObject::deleteLater);
-    connect(m_mpdImportThread, &QThread::finished, m_mpdImportThread, &QObject::deleteLater);
-    connect(m_mpdImportThread, &QThread::finished, this, [this]() {
-        m_mpdImportThread = nullptr;
-        m_mpdImportWorker = nullptr;
-    });
-
-    statusBar()->showMessage(QStringLiteral("Starting MPD import from %1:%2").arg(host).arg(port));
-    m_mpdImportThread->start();
+    m_core->post([request](AppCore &core) { core.importService()->importMpd(request); });
 }
+
 
 void MainWindow::onLibrarySourceChanged(int index)
 {
     rememberCurrentSourceSelection();
     m_librarySource = (index == 1) ? LibrarySource::Mpd : LibrarySource::Local;
+    const bool local = m_librarySource == LibrarySource::Local;
+    m_core->post([local](AppCore &core) { core.scanService()->setLocalSource(local); core.ratingSyncService()->setLocalSource(local); });
 
-    if (m_librarySource == LibrarySource::Mpd && m_database->mpdSourceId() <= 0) {
+    if (m_librarySource == LibrarySource::Mpd && m_mpdSourceId <= 0) {
         m_artistSidebar->setMpdAvailable(false);
         m_currentArtist.clear();
         m_selectedAlbumTitles.clear();
@@ -5610,58 +4246,11 @@ void MainWindow::onLibrarySourceChanged(int index)
     refreshArtists();
 }
 
-QString MainWindow::mpdMusicDirectory() const
-{
-    QString musicDirectory = m_database->setting(QStringLiteral("mpd.musicDirectory"));
-    if (!musicDirectory.isEmpty()) {
-        return musicDirectory;
-    }
+QString MainWindow::mpdMusicDirectory() const { return m_librarySettings->setting(QStringLiteral("mpd.musicDirectory")); }
 
-    const QString configPath = m_database->setting(QStringLiteral("mpd.configPath"));
-    if (!configPath.isEmpty()) {
-        QString error;
-        const MpdConfig config = MpdConfigParser::parseFile(configPath, &error);
-        Q_UNUSED(error)
-        if (!config.musicDirectory.isEmpty()) {
-            return config.musicDirectory;
-        }
-    }
 
-    for (const QString &candidate : MpdConfigParser::defaultConfigCandidates()) {
-        if (!QFileInfo::exists(candidate)) {
-            continue;
-        }
-        QString error;
-        const MpdConfig config = MpdConfigParser::parseFile(candidate, &error);
-        Q_UNUSED(error)
-        if (!config.musicDirectory.isEmpty()) {
-            return config.musicDirectory;
-        }
-    }
+void MainWindow::configureListenBrainz() { m_core->post([](AppCore &core) { core.reconfigureScrobblers(); }); }
 
-    return {};
-}
-
-void MainWindow::configureListenBrainz()
-{
-    const ScrobbleDestinationSet destinations = m_core->scrobbleDestinations();
-
-    m_listenBrainzHub->configure(
-        destinations,
-        [this](const QString &destinationId) {
-            QString token = m_database->setting(ScrobbleDestinationConfig::tokenSettingKey(destinationId));
-            if (token.isEmpty() && destinationId == ScrobbleDestinationConfig::listenBrainzId()) {
-                token = QString::fromLocal8Bit(qgetenv("LISTENBRAINZ_TOKEN")).trimmed();
-            }
-            return token;
-        },
-        !scrobbleOffline(), listenHistoryPath());
-    if (const Track track = m_player->currentTrack(); !track.path.isEmpty()) {
-        // Queued behind the configure() above, so a destination that was just
-        // enabled has its credentials before it is told what is playing.
-        m_listenBrainzHub->adoptCurrentTrack(track, m_playback->state() == PlaybackBackend::State::Playing);
-    }
-}
 
 void MainWindow::manageScrobblers() { showScrobblingDialog(ScrobblingDialog::Tab::Scrobblers); }
 
@@ -5671,14 +4260,14 @@ void MainWindow::showScrobblingDialog(ScrobblingDialog::Tab tab)
 {
     ScrobblersPanel::Callbacks callbacks;
     callbacks.readToken = [this](const QString &id) {
-        return m_database->setting(ScrobbleDestinationConfig::tokenSettingKey(id));
+        return m_librarySettings->setting(ScrobbleDestinationConfig::tokenSettingKey(id));
     };
     callbacks.writeToken = [this](const QString &id, const QString &token) {
         const QString key = ScrobbleDestinationConfig::tokenSettingKey(id);
         if (key.isEmpty()) {
             return;
         }
-        m_database->setSetting(key, token);
+        m_librarySettings->setSetting(key, token);
     };
     callbacks.removeToken = [this](const QString &id) {
         const QString key = ScrobbleDestinationConfig::tokenSettingKey(id);
@@ -5687,14 +4276,14 @@ void MainWindow::showScrobblingDialog(ScrobblingDialog::Tab tab)
         }
         // Blanking the value would leave a row keyed by a destination that no
         // longer exists, holding a credential the user asked to be rid of.
-        m_database->removeSetting(key);
+        m_librarySettings->removeSetting(key);
     };
     callbacks.lastFmConfigured = [this]() {
-        return !m_database->setting(QStringLiteral("lastfm.sessionKey")).isEmpty();
+        return !m_librarySettings->setting(QStringLiteral("lastfm.sessionKey")).isEmpty();
     };
     callbacks.testDestination = [this](const QString &id, quint64 requestId, const QString &apiRoot,
                                       const QString &token) {
-        m_listenBrainzHub->validateToken(id, requestId, apiRoot, token);
+        m_core->post([id, requestId, apiRoot, token](AppCore &core) { core.listenBrainzHub()->validateToken(id, requestId, apiRoot, token); });
     };
     callbacks.saveDestinations = [this](const ScrobbleDestinationSet &destinations) {
         m_core->setScrobbleDestinations(destinations);
@@ -5708,8 +4297,8 @@ void MainWindow::showScrobblingDialog(ScrobblingDialog::Tab tab)
     callbacks.openLastFmSettings = [this]() { showLastFmSettings(); };
 
     const ScrobbleDestinationSet destinations = m_core->scrobbleDestinations();
-    auto *scrobblers = new ScrobblersPanel(destinations, m_listenHistory, callbacks);
-    auto *history = new ListeningHistoryPanel(m_listenHistory, destinations);
+    auto *scrobblers = new ScrobblersPanel(destinations, m_libraryReader, m_libraryWriter, callbacks);
+    auto *history = new ListeningHistoryPanel(m_libraryReader, m_libraryWriter, destinations);
 
     if (m_state != nullptr) {
         bool ok = false;
@@ -5733,10 +4322,12 @@ void MainWindow::showScrobblingDialog(ScrobblingDialog::Tab tab)
             [this](const QString &message, int timeoutMs) { statusBar()->showMessage(message, timeoutMs); });
     connect(history, &ListeningHistoryPanel::forgetBehaviorRequested, this,
             [this](const Track &track, bool includeImportedListens) {
-                const int removed = m_core->forgetTrackBehaviorForSong(track.path, includeImportedListens);
+                const QString path = track.path;
                 const QString title = track.title.trimmed().isEmpty() ? track.filename : track.title.trimmed();
-                statusBar()->showMessage(QStringLiteral("Forgot %1 listening behavior rows for \"%2\"").arg(removed).arg(title),
-                                         5000);
+                m_core->queryValue(this, [path, includeImportedListens](AppCore &core) { return core.forgetTrackBehaviorForSong(path, includeImportedListens); },
+                    [this, title](Async::Result<int> result) {
+                        if (result.ok()) statusBar()->showMessage(QStringLiteral("Forgot %1 listening behavior rows for \"%2\"").arg(*result.value).arg(title), 5000);
+                    });
             });
 
     // Last.fm can enable or disable itself from its own settings while this
@@ -5755,7 +4346,7 @@ void MainWindow::showScrobblingDialog(ScrobblingDialog::Tab tab)
     dialog.showTab(tab);
     // Test results come back from the worker thread; route them to the panel
     // for as long as the window is open.
-    const auto connection = connect(m_listenBrainzHub, &ListenBrainzHub::tokenValidated, scrobblers,
+    const auto connection = connect(m_core, &CoreClient::scrobbleTokenValidated, scrobblers,
                                     &ScrobblersPanel::reportTestResult);
     dialog.exec();
     disconnect(connection);
@@ -5791,11 +4382,13 @@ void MainWindow::setScrobbleDestinationEnabled(const QString &destinationId, boo
 
 void MainWindow::triggerScrobbleUpload(const QString &service)
 {
-    ScrobbleUploadDispatcher::dispatch(
-        m_core->scrobbleDestinations(), service,
-        [this]() { QMetaObject::invokeMethod(m_lastFmScrobbler, "uploadBacklog", Qt::QueuedConnection); },
-        [this](const QString &destinationId) { m_listenBrainzHub->uploadBacklog(destinationId); });
+    m_core->post([service](AppCore &core) {
+        ScrobbleUploadDispatcher::dispatch(core.scrobbleDestinations(), service,
+            [&core] { QMetaObject::invokeMethod(core.lastFmScrobbler(), "uploadBacklog", Qt::QueuedConnection); },
+            [&core](const QString &id) { core.listenBrainzHub()->uploadBacklog(id); });
+    });
 }
+
 
 void MainWindow::updateScrobbleBacklogActions()
 {
@@ -5810,7 +4403,15 @@ void MainWindow::updateScrobbleBacklogActions()
 
 void MainWindow::updateBackfillStatusDisplay()
 {
-    const AppCore::BackfillStatus status = m_core->backfillStatus();
+    m_core->queryValue(this, [](AppCore &core) {
+        auto *history = core.listenHistory();
+        const bool resumable = history && history->isOpen()
+            && !history->metaValue(ScrobbleBackfill::OldestTsMetaKey).isEmpty()
+            && history->metaValue(ScrobbleBackfill::CanceledMetaKey).isEmpty();
+        return std::make_pair(core.backfillStatus(), resumable);
+    }, [this](auto result) {
+        if (!result.ok()) return;
+        const auto &status = result.value->first;
     const bool isListenBrainz = status.service == ListenHistoryStore::ListenBrainz;
 
     QString text;
@@ -5833,15 +4434,12 @@ void MainWindow::updateBackfillStatusDisplay()
         text = status.lastMessage;
     }
 
-    bool lbResumable = false;
-    if (m_listenHistory != nullptr && m_listenHistory->isOpen()) {
-        const QString cursor = m_listenHistory->metaValue(ScrobbleBackfill::OldestTsMetaKey);
-        const QString canceled = m_listenHistory->metaValue(ScrobbleBackfill::CanceledMetaKey);
-        lbResumable = !cursor.isEmpty() && canceled.isEmpty();
-    }
-
-    m_playerBar->setBackfillStatus(status.running, text, lbResumable);
+        if (m_backfillWasRunning && !status.running && !status.lastMessage.isEmpty()) statusBar()->showMessage(status.lastMessage, 6000);
+        m_backfillWasRunning = status.running;
+        m_playerBar->setBackfillStatus(status.running, text, result.value->second);
+    });
 }
+
 
 bool MainWindow::scrobbleOffline() const
 {
@@ -5852,12 +4450,12 @@ QString MainWindow::listenHistoryPath() const
 {
     // History is durable, user-owned data like the library itself, so it lives
     // in the data dir rather than the (resettable) state dir.
-    return QDir(AppPaths::dataDir()).filePath(QStringLiteral("history.sqlite"));
+    return m_core->environment().historyPath;
 }
 
 void MainWindow::setScrobbleOffline(bool offline)
 {
-    m_database->setSetting(QStringLiteral("scrobble.offline"), offline ? QStringLiteral("true") : QStringLiteral("false"));
+    m_librarySettings->setSetting(QStringLiteral("scrobble.offline"), offline ? QStringLiteral("true") : QStringLiteral("false"));
     // Reconfigure both services; leaving offline mode flushes the backlog and
     // re-announces the current track, so the services reflect what is playing
     // now instead of waiting for the next one.
@@ -5868,11 +4466,9 @@ void MainWindow::setScrobbleOffline(bool offline)
                              5000);
 }
 
-
-
 QString MainWindow::lastFmApiKey() const
 {
-    QString apiKey = m_database->setting(QStringLiteral("lastfm.apiKey")).trimmed();
+    QString apiKey = m_librarySettings->setting(QStringLiteral("lastfm.apiKey")).trimmed();
     if (apiKey.isEmpty()) {
         apiKey = QString::fromLocal8Bit(qgetenv("LASTFM_API_KEY")).trimmed();
     }
@@ -5884,7 +4480,7 @@ QString MainWindow::lastFmApiKey() const
 
 QString MainWindow::lastFmSharedSecret() const
 {
-    QString secret = m_database->setting(QStringLiteral("lastfm.sharedSecret")).trimmed();
+    QString secret = m_librarySettings->setting(QStringLiteral("lastfm.sharedSecret")).trimmed();
     if (secret.isEmpty()) {
         secret = QString::fromLocal8Bit(qgetenv("LASTFM_SHARED_SECRET")).trimmed();
     }
@@ -5909,28 +4505,7 @@ bool MainWindow::hasDefaultLastFmCredentials() const
         && !fromEnvOrDefault("LASTFM_SHARED_SECRET", LastFmCredentials::defaultSharedSecret()).isEmpty();
 }
 
-void MainWindow::configureLastFm()
-{
-    const ScrobbleDestinationSet destinations = m_core->scrobbleDestinations();
-    const ScrobbleDestination *lastFm = destinations.find(ScrobbleDestinationConfig::lastFmId());
-    const bool enabled = lastFm != nullptr && lastFm->enabled;
-    const QString sessionKey = m_database->setting(QStringLiteral("lastfm.sessionKey"));
-
-    QMetaObject::invokeMethod(m_lastFmScrobbler,
-                              "configure",
-                              Qt::QueuedConnection,
-                              Q_ARG(bool, enabled),
-                              Q_ARG(bool, !scrobbleOffline()),
-                              Q_ARG(QString, lastFmApiKey()),
-                              Q_ARG(QString, lastFmSharedSecret()),
-                              Q_ARG(QString, sessionKey),
-                              Q_ARG(QString, listenHistoryPath()));
-    if (const Track track = m_player->currentTrack(); !track.path.isEmpty()) {
-        QMetaObject::invokeMethod(m_lastFmScrobbler, "adoptCurrentTrack", Qt::QueuedConnection, Q_ARG(Track, track),
-                                  Q_ARG(bool, m_playback->state() == PlaybackBackend::State::Playing));
-    }
-}
-
+void MainWindow::configureLastFm() { m_core->post([](AppCore &core) { core.reconfigureScrobblers(); }); }
 
 void MainWindow::showLastFmSettings()
 {
@@ -5984,8 +4559,8 @@ void MainWindow::showLastFmSettings()
     auto *credWidget = new QWidget(&dialog);
     auto *form = new QFormLayout(credWidget);
     form->setContentsMargins(16, 0, 0, 0);
-    auto *apiKey = new QLineEdit(m_database->setting(QStringLiteral("lastfm.apiKey")), credWidget);
-    auto *sharedSecret = new QLineEdit(m_database->setting(QStringLiteral("lastfm.sharedSecret")), credWidget);
+    auto *apiKey = new QLineEdit(m_librarySettings->setting(QStringLiteral("lastfm.apiKey")), credWidget);
+    auto *sharedSecret = new QLineEdit(m_librarySettings->setting(QStringLiteral("lastfm.sharedSecret")), credWidget);
     apiKey->setPlaceholderText(keyPlaceholder);
     sharedSecret->setPlaceholderText(secretPlaceholder);
     sharedSecret->setEchoMode(QLineEdit::Password);
@@ -6008,8 +4583,8 @@ void MainWindow::showLastFmSettings()
 
     // --- refreshStatus: updates label and button label based on current DB state ---
     const auto refreshStatus = [this, status, actionButton, state]() {
-        const QString username = m_database->setting(QStringLiteral("lastfm.username"));
-        const bool connected = !m_database->setting(QStringLiteral("lastfm.sessionKey")).isEmpty();
+        const QString username = m_librarySettings->setting(QStringLiteral("lastfm.username"));
+        const bool connected = !m_librarySettings->setting(QStringLiteral("lastfm.sessionKey")).isEmpty();
         state->confirming = false;
         state->confirmTimer->stop();
         if (connected) {
@@ -6031,16 +4606,16 @@ void MainWindow::showLastFmSettings()
 
     // --- Persist credentials from the drawer fields ---
     const auto persistCredentials = [this, apiKey, sharedSecret]() {
-        m_database->setSetting(QStringLiteral("lastfm.apiKey"), apiKey->text().trimmed());
-        m_database->setSetting(QStringLiteral("lastfm.sharedSecret"), sharedSecret->text().trimmed());
+        m_librarySettings->setSetting(QStringLiteral("lastfm.apiKey"), apiKey->text().trimmed());
+        m_librarySettings->setSetting(QStringLiteral("lastfm.sharedSecret"), sharedSecret->text().trimmed());
         configureLastFm();
     };
 
     // --- Logout helper (shared by button click and confirm-timer path) ---
     const auto doLogout = [this, refreshStatus]() {
-        QMetaObject::invokeMethod(m_lastFmScrobbler, "cancelAuthentication", Qt::QueuedConnection);
-        m_database->removeSetting(QStringLiteral("lastfm.sessionKey"));
-        m_database->removeSetting(QStringLiteral("lastfm.username"));
+        m_core->post([](AppCore &core) { QMetaObject::invokeMethod(core.lastFmScrobbler(), "cancelAuthentication", Qt::QueuedConnection); });
+        m_librarySettings->removeSetting(QStringLiteral("lastfm.sessionKey"));
+        m_librarySettings->removeSetting(QStringLiteral("lastfm.username"));
         setScrobbleDestinationEnabled(ScrobbleDestinationConfig::lastFmId(), false);
         configureLastFm();
         refreshStatus();
@@ -6055,7 +4630,7 @@ void MainWindow::showLastFmSettings()
     // --- Single button handler ---
     connect(actionButton, &QPushButton::clicked, &dialog,
             [this, &dialog, persistCredentials, doLogout, actionButton, status, state]() {
-        const bool connected = !m_database->setting(QStringLiteral("lastfm.sessionKey")).isEmpty();
+        const bool connected = !m_librarySettings->setting(QStringLiteral("lastfm.sessionKey")).isEmpty();
 
         if (!connected) {
             // Login path
@@ -6070,11 +4645,10 @@ void MainWindow::showLastFmSettings()
             actionButton->setEnabled(false);
             status->setText(QStringLiteral("Waiting for browser authorization…"));
             status->setStyleSheet(QString());
-            QMetaObject::invokeMethod(m_lastFmScrobbler,
-                                      "startAuthentication",
-                                      Qt::QueuedConnection,
-                                      Q_ARG(QString, key),
-                                      Q_ARG(QString, secret));
+            m_core->post([key, secret](AppCore &core) {
+                QMetaObject::invokeMethod(core.lastFmScrobbler(), "startAuthentication", Qt::QueuedConnection,
+                    Q_ARG(QString, key), Q_ARG(QString, secret));
+            });
         } else if (!state->confirming) {
             // First logout click → enter confirm state
             state->confirming = true;
@@ -6090,11 +4664,11 @@ void MainWindow::showLastFmSettings()
     // Auth runs on a worker thread; exec() keeps the event loop running, so
     // these queued signals update the open dialog live. Scoped to the dialog
     // so the connections drop when it closes.
-    connect(m_lastFmScrobbler, &LastFmScrobbler::authenticationSucceeded, &dialog,
-            [refreshStatus](const QString &, const QString &) {
+    connect(m_core, &CoreClient::lastFmAuthenticationSucceeded, &dialog,
+            [refreshStatus](const QString &) {
                 refreshStatus();
             });
-    connect(m_lastFmScrobbler, &LastFmScrobbler::authenticationFailed, &dialog,
+    connect(m_core, &CoreClient::lastFmAuthenticationFailed, &dialog,
             [status, actionButton](const QString &message) {
                 status->setText(QStringLiteral("Not connected: %1").arg(message));
                 status->setStyleSheet(QString());
@@ -6104,7 +4678,7 @@ void MainWindow::showLastFmSettings()
 
     dialog.exec();
     persistCredentials();
-    QMetaObject::invokeMethod(m_lastFmScrobbler, "cancelAuthentication", Qt::QueuedConnection);
+    m_core->post([](AppCore &core) { QMetaObject::invokeMethod(core.lastFmScrobbler(), "cancelAuthentication", Qt::QueuedConnection); });
 }
 
 void MainWindow::presentNowPlaying(const Track &track)
@@ -6193,16 +4767,23 @@ void MainWindow::enqueueTracksFromUi(const QVector<Track> &tracks, QueueAddMode 
     }
 }
 
-void MainWindow::moveQueueRows(const QVector<int> &rows, int destinationRow)
+void MainWindow::moveQueueRows(const QVector<int> &rows, int destination)
 {
-    m_player->moveRows(rows, destinationRow);
+    CoreCommand command; command.kind = CoreCommand::Kind::MoveRows; command.destination = destination;
+    command.row.queueRevision = m_queueStore->revision();
+    for (const int row : rows) command.rows.append(m_queueStore->rowRef(row));
+    m_core->post(command);
 }
+
 
 void MainWindow::removeQueueRows(const QVector<int> &rows)
 {
-    m_core->recordUserQueueRemovals(rows);
-    m_player->removeRows(rows);
+    CoreCommand command; command.kind = CoreCommand::Kind::RemoveRows;
+    command.row.queueRevision = m_queueStore->revision();
+    for (const int row : rows) command.rows.append(m_queueStore->rowRef(row));
+    m_core->post(command);
 }
+
 
 void MainWindow::clearQueue()
 {
@@ -6242,104 +4823,53 @@ void MainWindow::clearPlayNextPriority()
 
 void MainWindow::startRadioFromSeeds(const QStringList &paths)
 {
-    if (paths.isEmpty() || m_database == nullptr) {
-        return;
-    }
-
-    QStringList libraryPaths;
-    QSet<QString> seenPaths;
-    for (const QString &path : paths) {
-        if (path.isEmpty()) {
-            continue;
+    if (paths.isEmpty()) return;
+    m_core->post([paths](AppCore &core) {
+        QStringList seeds;
+        for (const auto &path : paths) {
+            const auto track = core.database()->trackForPath(path);
+            if (!track.path.isEmpty() && !track.missing) seeds.append(track.path);
         }
-        const Track track = m_database->trackForPath(path);
-        if (track.path.isEmpty() || seenPaths.contains(track.path)) {
-            continue;
+        seeds.removeDuplicates();
+        if (seeds.isEmpty()) {
+            emit core.notice(paths.size() == 1 ? QStringLiteral("Start Radio: that track is not in the library")
+                : QStringLiteral("Start Radio: none of these tracks are in the library"), 5000);
+            return;
         }
-        seenPaths.insert(track.path);
-        libraryPaths.push_back(track.path);
-    }
-    const QString missingMessage = paths.size() == 1
-        ? QStringLiteral("Start Radio: that track is not in the library")
-        : QStringLiteral("Start Radio: none of these tracks are in the library");
-    if (libraryPaths.isEmpty()) {
-        statusBar()->showMessage(missingMessage, 4000);
-        return;
-    }
-
-    // Capture before the queue is replaced, then publish the snapshot only if
-    // the radio start commits successfully.
-    const QJsonObject previous = m_queueSnapshotStore->captureCurrentQueueSnapshot(QStringLiteral("radio"));
-    if (!m_core->startRadio(libraryPaths)) {
-        statusBar()->showMessage(missingMessage, 4000);
-    } else {
-        m_queueSnapshotStore->pushQueueSnapshotToBacklog(previous);
-    }
+        core.startRadio(seeds);
+    });
 }
+
 
 void MainWindow::startRadioFromSeed(const QString &path)
 {
     startRadioFromSeeds(QStringList{path});
 }
 
-void MainWindow::startArtistRadio(const QString &artistName)
+void MainWindow::startArtistRadio(const QString &artist)
 {
-    const QString trimmedArtist = artistName.trimmed();
-    if (trimmedArtist.isEmpty()) {
-        return;
-    }
-    const QString notFound = QStringLiteral("Start Artist Radio: artist not found in library");
-    if (!m_core->startArtistRadio(trimmedArtist, radioStartHooks(notFound))) {
-        statusBar()->showMessage(notFound, 4000);
-    }
-}
-
-AppCore::RadioStartHooks MainWindow::radioStartHooks(const QString &unavailableMessage)
-{
-    // The start replaces the queue only once its preparation succeeds, so the
-    // snapshot is taken then: it holds the queue the start actually replaced.
-    AppCore::RadioStartHooks hooks;
-    const QPointer<MainWindow> window(this);
-    hooks.beforeQueueReplaced = [window]() {
-        if (window) {
-            window->m_queueSnapshotStore->pushQueueSnapshotToBacklog(
-                window->m_queueSnapshotStore->captureCurrentQueueSnapshot(QStringLiteral("radio")));
-        }
-    };
-    hooks.finished = [window, unavailableMessage](AppCore::RadioStartOutcome outcome) {
-        if (window && outcome == AppCore::RadioStartOutcome::Unavailable) {
-            window->statusBar()->showMessage(unavailableMessage, 4000);
-        }
-    };
-    return hooks;
+    if (artist.trimmed().isEmpty()) return;
+    CoreCommand command; command.kind = CoreCommand::Kind::StartArtistRadio; command.text = artist.trimmed(); m_core->post(command);
 }
 
 void MainWindow::applyTrackFlag(const Track &track, const QString &flag, bool on)
 {
-    if (track.path.isEmpty()) {
-        return;
-    }
-    if (!m_core->setTrackFlagForSong(track.path, flag, on)) {
-        statusBar()->showMessage(QStringLiteral("Could not update taste control"), 4000);
-        return;
-    }
-
-    const QString label = flag == QStringLiteral("never_radio")
-        ? QStringLiteral("Never play on radio")
-        : QStringLiteral("Don't learn from this");
-    const QString title = track.title.trimmed().isEmpty() ? track.filename : track.title.trimmed();
-    statusBar()->showMessage(QStringLiteral("%1 %2 for \"%3\"")
-                                 .arg(label, on ? QStringLiteral("enabled") : QStringLiteral("disabled"), title),
-                             4000);
+    if (track.path.isEmpty()) return;
+    const QString path = track.path;
+    ++m_annotationGeneration;
+    m_core->queryValue(this, [path, flag, on](AppCore &core) { return core.setTrackFlagForSong(path, flag, on); },
+        [this, path, flag, on](Async::Result<bool> result) {
+            if (!result.ok() || !*result.value) { statusBar()->showMessage(QStringLiteral("Could not update taste control"), 4000); return; }
+            m_trackFlags[path][flag] = on;
+        });
 }
+
 
 void MainWindow::startMix(const QString &mode)
 {
-    const QString empty = QStringLiteral("Not enough listening data for this mix yet");
-    if (!m_core->startMix(mode, radioStartHooks(empty))) {
-        statusBar()->showMessage(empty, 4000);
-    }
+    CoreCommand command; command.kind = CoreCommand::Kind::StartMix; command.text = mode; m_core->post(command);
 }
+
 
 void MainWindow::patchQueueTracksFromMetadata(const QVector<Track> &tracks)
 {
@@ -6399,168 +4929,106 @@ void MainWindow::refreshPlaylistNowPlaying()
 
 void MainWindow::syncQueueState()
 {
-    // PlayerCore already clamped its indices and re-prepared the gapless
-    // "next" track; push every derived view of the queue in lock-step.
-    m_queueStore->setSnapshot(m_player->queue(), m_player->queueIndex(),
-                              m_player->queueIndex() + 1, m_player->playNextInsertIndex());
-    refreshPlayNextRange();
-    if (m_panelSearch != nullptr) {
-        m_panelSearch->refreshPanel(MainPanelId::Queue);
-    }
+    m_queueStore->setSnapshot(m_core->snapshot().queue);
+    loadTrackAnnotations(m_core->snapshot().queue.tracks);
+    if (m_panelSearch) m_panelSearch->refreshPanel(MainPanelId::Queue);
     refreshQueueSourceDependentUi();
-    scheduleQueueStateSave();
 }
 
-void MainWindow::syncPlaylistBackedQueue(qint64 playlistId)
+
+void MainWindow::syncPlaylistBackedQueue(qint64 id)
 {
-    if (!queueIsPlaylistSourced() || playlistId != m_queueSnapshotStore->sourcePlaylistId() || m_playlistDb == nullptr) {
-        return;
-    }
-    QVector<Track> tracks;
-    for (const PlaylistItem &item : m_playlistDb->items(playlistId)) {
-        if (item.trackPath.isEmpty()
-            || (item.status != PlaylistItemStatus::Matched && item.status != PlaylistItemStatus::Approximate)) {
-            continue;
-        }
-        const Track track = m_database->trackForPath(item.trackPath);
-        if (!track.path.isEmpty()) {
-            tracks.push_back(track);
-        }
-    }
-    const QString currentPath = m_player->currentTrack().path;
-    int currentIndex = -1;
-    for (int i = 0; i < tracks.size(); ++i) {
-        if (tracks.at(i).path == currentPath) {
-            currentIndex = i;
-            break;
-        }
-    }
-    m_player->resetQueue(tracks, currentIndex);
-    m_player->prepareNext();
-    m_queueStore->setSnapshot(m_player->queue(), m_player->queueIndex(),
-                              m_player->queueIndex() + 1, m_player->playNextInsertIndex());
-    refreshPlayNextRange();
-    refreshPlaylistNowPlaying();
-    if (m_panelSearch != nullptr) {
-        m_panelSearch->refreshPanel(MainPanelId::Queue);
-    }
-    scheduleQueueStateSave();
+    m_core->post([id](AppCore &core) {
+        if (core.queueSession()->sourceKind() != QStringLiteral("playlist") || core.queueSession()->sourcePlaylistId() != id) return;
+        QStringList paths;
+        for (const auto &item : core.playlistDatabase()->items(id))
+            if (!item.trackPath.isEmpty() && (item.status == PlaylistItemStatus::Matched || item.status == PlaylistItemStatus::Approximate)) paths.append(item.trackPath);
+        const auto tracks = core.database()->tracksForPaths(paths);
+        const QString current = core.player()->currentTrack().path;
+        int index = -1;
+        for (int row = 0; row < tracks.size(); ++row) if (tracks[row].path == current) { index = row; break; }
+        core.player()->resetQueue(tracks, index);
+        core.player()->prepareNext();
+    });
 }
+
 
 void MainWindow::playAlbumNow(const QString &albumTitle)
 {
     playAlbumsNow(albumTitle.isEmpty() ? QStringList() : QStringList{albumTitle});
 }
 
-void MainWindow::playAlbumsNow(const QStringList &albumTitles)
+void MainWindow::playAlbumsNow(const QStringList &albums)
 {
-    if (m_currentArtist.isEmpty() || albumTitles.isEmpty()) {
-        return;
-    }
-
-    QVector<Track> tracks;
-    for (const QString &albumTitle : albumTitles) {
-        if (albumTitle.isEmpty()) {
-            continue;
-        }
-        const QVector<Track> albumTracks = m_librarySource == LibrarySource::Mpd
-            ? m_database->mpdTracksForArtist(m_currentArtist, mpdMusicDirectory(), albumTitle)
-            : m_database->tracksForArtist(m_currentArtist, albumTitle);
-        tracks += albumTracks;
-    }
-    if (tracks.isEmpty()) {
-        return;
-    }
-
-    const int startIndex = static_cast<int>(m_player->queue().size());
-    addTracksToQueue(tracks);
-    playQueueIndex(startIndex);
+    if (albums.isEmpty()) return;
+    readArtistTracks(m_currentArtist, albums, [this](QVector<Track> tracks) {
+        if (tracks.isEmpty()) return;
+        m_core->post([tracks](AppCore &core) {
+            const int start = static_cast<int>(core.player()->queue().size());
+            core.player()->appendTracks(tracks);
+            core.player()->playAt(start);
+        });
+    });
 }
 
-void MainWindow::playAlbumsReplacingQueue(const QStringList &albumTitles)
+
+void MainWindow::playAlbumsReplacingQueue(const QStringList &albums)
 {
-    if (m_currentArtist.isEmpty() || albumTitles.isEmpty()) {
-        return;
-    }
-    QVector<Track> tracks;
-    for (const QString &albumTitle : albumTitles) {
-        if (albumTitle.isEmpty()) {
-            continue;
-        }
-        tracks += m_librarySource == LibrarySource::Mpd
-            ? m_database->mpdTracksForArtist(m_currentArtist, mpdMusicDirectory(), albumTitle)
-            : m_database->tracksForArtist(m_currentArtist, albumTitle);
-    }
-    const QString sourceName = albumTitles.size() == 1
-        ? QStringLiteral("%1 - %2").arg(m_currentArtist, albumTitles.first())
-        : QStringLiteral("%1 albums by %2").arg(albumTitles.size()).arg(m_currentArtist);
-    replaceQueueWithTracks(tracks, 0, QStringLiteral("album"), 0, sourceName);
+    const auto artist = m_currentArtist;
+    readArtistTracks(artist, albums, [this, artist, albums](QVector<Track> tracks) {
+        const QString name = albums.size() == 1 ? QStringLiteral("%1 - %2").arg(artist, albums.first())
+            : QStringLiteral("%1 albums by %2").arg(albums.size()).arg(artist);
+        replaceQueueWithTracks(tracks, 0, QStringLiteral("album"), 0, name);
+    });
 }
 
-void MainWindow::playArtistReplacingQueue(const QString &artistName)
+
+void MainWindow::playArtistReplacingQueue(const QString &artist)
 {
-    const QVector<Track> tracks = tracksForArtistName(artistName);
-    replaceQueueWithTracks(tracks, 0, QStringLiteral("artist"), 0, artistName);
+    readArtistTracks(artist, {}, [this, artist](QVector<Track> tracks) { replaceQueueWithTracks(tracks, 0, QStringLiteral("artist"), 0, artist); });
 }
 
-void MainWindow::addArtistToQueue(const QString &artistName)
+
+void MainWindow::addArtistToQueue(const QString &artist)
 {
-    enqueueTracksFromMenu(tracksForArtistName(artistName), QueueAddMode::Append, false);
+    readArtistTracks(artist, {}, [this](QVector<Track> tracks) { enqueueTracksFromMenu(tracks, QueueAddMode::Append, false); });
 }
 
-void MainWindow::startRadioFromAlbum(const QString &albumTitle)
+
+void MainWindow::startRadioFromAlbum(const QString &title)
 {
-    const QVector<Track> tracks = tracksForAlbumTitle(albumTitle);
-    if (!tracks.isEmpty()) {
-        startRadioFromSeed(tracks.first().path);
-    }
+    readArtistTracks(m_currentArtist, {title}, [this](QVector<Track> tracks) { if (!tracks.isEmpty()) startRadioFromSeed(tracks.first().path); });
 }
 
-QVector<Track> MainWindow::tracksForAlbumTitle(const QString &albumTitle) const
+void MainWindow::playNextAlbum(const QString &title)
 {
-    if (m_currentArtist.isEmpty() || albumTitle.isEmpty()) {
-        return {};
-    }
-    return m_librarySource == LibrarySource::Mpd
-        ? m_database->mpdTracksForArtist(m_currentArtist, mpdMusicDirectory(), albumTitle)
-        : m_database->tracksForArtist(m_currentArtist, albumTitle);
+    readArtistTracks(m_currentArtist, {title}, [this](QVector<Track> tracks) { enqueueTracksFromMenu(tracks, QueueAddMode::PlayNext, false); });
 }
 
-QVector<Track> MainWindow::tracksForArtistName(const QString &artistName) const
+
+void MainWindow::addAlbumToQueue(const QString &title)
 {
-    const QString trimmed = artistName.trimmed();
-    if (m_database == nullptr || trimmed.isEmpty()) {
-        return {};
-    }
-    return m_librarySource == LibrarySource::Mpd
-        ? m_database->mpdTracksForArtist(trimmed, mpdMusicDirectory())
-        : m_database->tracksForArtist(trimmed);
+    readArtistTracks(m_currentArtist, {title}, [this](QVector<Track> tracks) { enqueueTracksFromMenu(tracks, QueueAddMode::Append, false); });
 }
 
-void MainWindow::playNextAlbum(const QString &albumTitle)
+
+void MainWindow::playNextAlbumTemporary(const QString &title)
 {
-    enqueueTracksFromMenu(tracksForAlbumTitle(albumTitle), QueueAddMode::PlayNext, false);
+    readArtistTracks(m_currentArtist, {title}, [this](QVector<Track> tracks) { enqueueTracksFromMenu(tracks, QueueAddMode::PlayNext, true); });
 }
 
-void MainWindow::addAlbumToQueue(const QString &albumTitle)
+
+void MainWindow::addAlbumToQueueTemporary(const QString &title)
 {
-    enqueueTracksFromMenu(tracksForAlbumTitle(albumTitle), QueueAddMode::Append, false);
+    readArtistTracks(m_currentArtist, {title}, [this](QVector<Track> tracks) { enqueueTracksFromMenu(tracks, QueueAddMode::Append, true); });
 }
 
-void MainWindow::playNextAlbumTemporary(const QString &albumTitle)
-{
-    enqueueTracksFromMenu(tracksForAlbumTitle(albumTitle), QueueAddMode::PlayNext, true);
-}
-
-void MainWindow::addAlbumToQueueTemporary(const QString &albumTitle)
-{
-    enqueueTracksFromMenu(tracksForAlbumTitle(albumTitle), QueueAddMode::Append, true);
-}
 
 void MainWindow::playQueueIndex(int index, bool notifyScrobbler, bool startPaused, bool explicitJump)
 {
-    m_player->playAt(index, notifyScrobbler, startPaused, explicitJump);
+    m_player->playAt(m_queueStore->rowRef(index), notifyScrobbler, startPaused, explicitJump);
 }
+
 
 void MainWindow::playPreviousTrack()
 {
@@ -6609,53 +5077,32 @@ void MainWindow::updatePlaybackPosition()
         : std::max<qint64>(0, m_playback->duration());
     m_playerBar->setPosition(positionMs, durationMs);
     // AppCore handles MPRIS position/duration mirroring.
-    if (m_playback->state() == PlaybackBackend::State::Playing || m_playback->state() == PlaybackBackend::State::Paused) {
-        schedulePlaybackStateSave(false);
-        m_lastHealthyTrackPath = m_player->currentTrack().path;
-        m_lastHealthyPositionMs = positionMs;
-    }
 }
 
 void MainWindow::updateCurrentAlbumArt()
 {
-    ++m_currentArtGeneration;
-    // Show the fallback immediately; the cache replies asynchronously and the
-    // generation guard drops stale results from fast track changes.
-    m_rightSidebar->setAlbumArt(QString());
-    m_playerBar->setAlbumArt(QString());
-
-    const QString resolvedPath = resolvedReadPathForTrack(m_player->currentTrack());
-    const QString directory = resolvedPath.isEmpty() ? m_player->currentTrack().parentDir : QFileInfo(resolvedPath).absolutePath();
-    if (m_artworkCache != nullptr) {
-        m_artworkCache->requestArtwork(QStringLiteral("current"), directory, resolvedPath, nowPlayingArtSize(),
-                                       m_currentArtGeneration);
-    }
+    const auto generation = ++m_currentArtGeneration;
+    m_rightSidebar->setAlbumArt(QString()); m_playerBar->setAlbumArt(QString());
+    const auto track = m_player->currentTrack();
+    if (track.path.isEmpty() || isExtensionMedia(track.path)) return;
+    readLibrary([track](LibraryReader::Stores &stores) {
+        return PathResolver(stores.library.linkRoots()).resolveLocalPath(track.path, PathUse::Read).preferredPath;
+    }, [this, track, generation](QString path) {
+        if (generation != m_currentArtGeneration || !m_artworkCache) return;
+        const QString directory = path.isEmpty() ? track.parentDir : QFileInfo(path).absolutePath();
+        m_artworkCache->requestArtwork(QStringLiteral("current"), directory, path, nowPlayingArtSize(), generation);
+    });
 }
+
 
 QString MainWindow::databasePath() const
 {
-    return QDir(AppPaths::dataDir()).filePath(QStringLiteral("library.sqlite"));
+    return m_core->environment().libraryPath;
 }
 
 QString MainWindow::playlistDatabasePath() const
 {
-    return QDir(AppPaths::dataDir()).filePath(QStringLiteral("playlists.sqlite"));
-}
-
-QVector<Track> MainWindow::tracksForPaths(const QStringList &paths) const
-{
-    QVector<Track> tracks;
-    tracks.reserve(paths.size());
-    for (const QString &path : paths) {
-        if (path.isEmpty()) {
-            continue;
-        }
-        const Track track = m_database->trackForPath(path);
-        if (!track.path.isEmpty()) {
-            tracks.push_back(track);
-        }
-    }
-    return tracks;
+    return m_core->environment().playlistPath;
 }
 
 static PlaylistItem playlistItemFromTrack(const Track &track, const QString &query)
@@ -6674,82 +5121,65 @@ static PlaylistItem playlistItemFromTrack(const Track &track, const QString &que
 
 void MainWindow::openPlaylistAddModal(qint64 playlistId)
 {
-    if (m_playlistDb == nullptr || playlistId <= 0) {
-        return;
-    }
-    const Playlist playlist = m_playlistDb->playlist(playlistId);
-    auto *dialog = new PlaylistAddDialog(databasePath(), playlist.name, this);
-    // Item ids added during this session, for C-/ undo (newest at the back).
-    auto addedIds = std::make_shared<QVector<qint64>>();
-
-    const auto refreshAdded = [this, dialog, playlistId]() {
-        QSet<QString> paths;
-        for (const PlaylistItem &item : m_playlistDb->items(playlistId)) {
-            if (!item.trackPath.isEmpty()) {
-                paths.insert(item.trackPath);
-            }
-        }
-        dialog->setAddedPaths(paths);
-    };
-    refreshAdded();
-
-    connect(dialog, &PlaylistAddDialog::itemChosen, this,
-            [this, playlistId, addedIds, refreshAdded](const Track &track, const QString &query) {
-                const qint64 id = m_playlistDb->addItem(playlistId, playlistItemFromTrack(track, query));
-                if (id > 0) {
-                    addedIds->push_back(id);
-                    if (m_playlistView != nullptr) {
-                        m_playlistView->reloadItems();
-                        m_playlistView->reloadPlaylists();
-                    }
-                    syncPlaylistBackedQueue(playlistId);
+    if (playlistId <= 0) return;
+    readLibrary([playlistId](LibraryReader::Stores &stores) {
+        return std::make_pair(stores.playlists.playlist(playlistId), stores.playlists.items(playlistId));
+    }, [this, playlistId](auto values) {
+        auto *dialog = new PlaylistAddDialog(databasePath(), values.first.name, this);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setRankConfig(Search::RankConfig::fromJsonString(m_librarySettings->setting(QStringLiteral("search.ranking"))));
+        auto items = std::make_shared<QVector<PlaylistItem>>(std::move(values.second));
+        auto addedIds = std::make_shared<QVector<qint64>>();
+        const auto refresh = [dialog, items] {
+            QSet<QString> paths;
+            for (const auto &item : *items) if (!item.trackPath.isEmpty()) paths.insert(item.trackPath);
+            dialog->setAddedPaths(paths);
+        };
+        refresh();
+        connect(dialog, &PlaylistAddDialog::itemChosen, dialog, [this, dialog, playlistId, items, addedIds, refresh](const Track &track, const QString &query) {
+            const auto item = playlistItemFromTrack(track, query);
+            m_libraryWriter->appendPlaylistItems(dialog, 1, playlistId, {item}, [this, playlistId, items, addedIds, refresh, item](Async::Result<QVector<qint64>> result) mutable {
+                if (!result.ok()) { showStorageError(result.error.message); return; }
+                for (const auto id : *result.value) {
+                    auto appended = item;
+                    appended.id = id;
+                    items->append(appended);
+                    addedIds->append(id);
                 }
-                refreshAdded();
-            });
-    connect(dialog, &PlaylistAddDialog::undoRequested, this,
-            [this, playlistId, addedIds, refreshAdded, dialog]() {
-                if (addedIds->isEmpty()) {
-                    return;
-                }
-                const qint64 last = addedIds->takeLast();
-                QString restoreQuery;
-                for (const PlaylistItem &item : m_playlistDb->items(playlistId)) {
-                    if (item.id == last) {
-                        restoreQuery = item.query;
-                        break;
-                    }
-                }
-                m_playlistDb->removeItem(last);
-                if (m_playlistView != nullptr) {
-                    m_playlistView->reloadItems();
-                    m_playlistView->reloadPlaylists();
-                }
+                refresh();
+                if (m_playlistView) { m_playlistView->reloadItems(); m_playlistView->reloadPlaylists(); }
                 syncPlaylistBackedQueue(playlistId);
-                refreshAdded();
-                dialog->setQueryText(restoreQuery);
             });
-
-    dialog->exec();
-    delete dialog;
-    if (m_playlistView != nullptr) {
-        m_playlistView->reloadItems();
-        m_playlistView->reloadPlaylists();
-    }
-    syncPlaylistBackedQueue(playlistId);
+        });
+        connect(dialog, &PlaylistAddDialog::undoRequested, dialog, [this, dialog, playlistId, items, addedIds, refresh] {
+            if (addedIds->isEmpty()) return;
+            const auto id = addedIds->takeLast();
+            m_libraryWriter->write(dialog, 1, [id](LibraryWriter::Stores &stores, QString &error) {
+                if (stores.playlists.removeItem(id)) return true;
+                error = stores.playlists.lastError();
+                return false;
+            }, [this, dialog, playlistId, items, refresh, id](Async::Result<bool> result) {
+                if (!result.ok()) { showStorageError(result.error.message); return; }
+                for (auto it = items->begin(); it != items->end(); ++it) if (it->id == id) { dialog->setQueryText(it->query); items->erase(it); break; }
+                refresh();
+                if (m_playlistView) { m_playlistView->reloadItems(); m_playlistView->reloadPlaylists(); }
+                syncPlaylistBackedQueue(playlistId);
+            });
+        });
+        dialog->open();
+    });
 }
 
-void MainWindow::openPlaylistImportDialog(qint64 playlistId)
+
+void MainWindow::openPlaylistImportDialog(qint64 id)
 {
-    if (m_playlistDb == nullptr || playlistId <= 0) {
-        return;
-    }
-    const Playlist playlist = m_playlistDb->playlist(playlistId);
-    PlaylistImportDialog dialog(databasePath(), playlist.name, this);
-    if (dialog.exec() != QDialog::Accepted) {
-        return;
-    }
-    commitImportResults(playlistId, dialog);
+    if (id <= 0) return;
+    readLibrary([id](LibraryReader::Stores &stores) { return stores.playlists.playlist(id); }, [this, id](Playlist playlist) {
+        PlaylistImportDialog dialog(databasePath(), playlist.name, this);
+        if (dialog.exec() == QDialog::Accepted) commitImportResults(id, dialog);
+    });
 }
+
 
 void MainWindow::commitImportResults(qint64 playlistId, const PlaylistImportDialog &dialog)
 {
@@ -6839,14 +5269,15 @@ PlaylistItem MainWindow::playlistItemFromImportMatch(const PlaylistImportMatch &
 }
 
 void MainWindow::commitImportItems(qint64 playlistId, const QVector<PlaylistImportMatch> &matches,
-                                   const PlaylistImport::ImportHeader &header,
-                                   const QHash<int, QString> &resolved)
+                                   const PlaylistImport::ImportHeader &header, const QHash<int, QString> &resolved)
 {
-    const Playlist playlist = m_playlistDb->playlist(playlistId);
+    auto counts = std::make_shared<std::pair<int, int>>(0, 0);
+    writeLibrary([playlistId, matches, header, resolved, counts](LibraryWriter::Stores &stores, QString &error) {
+    const Playlist playlist = stores.playlists.playlist(playlistId);
 
     // Existing import source ids in this playlist → skip re-importing the same item.
     QSet<QString> seenExternalIds;
-    const QVector<PlaylistItem> existingItems = m_playlistDb->items(playlistId);
+    const QVector<PlaylistItem> existingItems = stores.playlists.items(playlistId);
     for (const PlaylistItem &existing : existingItems) {
         if (!existing.externalId.isEmpty()) {
             seenExternalIds.insert(existing.externalId);
@@ -6857,15 +5288,16 @@ void MainWindow::commitImportItems(qint64 playlistId, const QVector<PlaylistImpo
     // comment. Renaming a populated playlist would surprise the user, so guard on it.
     if (header.present) {
         if (existingItems.isEmpty() && !header.name.isEmpty() && header.name != playlist.name) {
-            m_playlistDb->renamePlaylist(playlistId, header.name);
+            if (!stores.playlists.renamePlaylist(playlistId, header.name)) { error = stores.playlists.lastError(); return false; }
         }
         if (!header.comment.isEmpty() && playlist.comment.isEmpty()) {
-            m_playlistDb->setPlaylistComment(playlistId, header.comment);
+            if (!stores.playlists.setPlaylistComment(playlistId, header.comment)) { error = stores.playlists.lastError(); return false; }
         }
     }
 
-    int added = 0;
-    int skipped = 0;
+    int &added = counts->first;
+    int &skipped = counts->second;
+    QVector<PlaylistItem> items;
     for (int i = 0; i < matches.size(); ++i) {
         const PlaylistImportMatch &match = matches.at(i);
         const QString externalId = match.entry.externalId;
@@ -6894,7 +5326,7 @@ void MainWindow::commitImportItems(qint64 playlistId, const QVector<PlaylistImpo
             item.query = match.outcome.queryUsed;
             resolvedByPick = true;
         } else if (!chosenPath.isEmpty()) {
-            const Track picked = m_database->trackForPath(chosenPath);
+            const Track picked = stores.library.trackForPath(chosenPath);
             if (!picked.path.isEmpty()) {
                 item = playlistItemFromTrack(picked, match.outcome.queryUsed);
                 item.comment = fallbackComment;
@@ -6905,191 +5337,57 @@ void MainWindow::commitImportItems(qint64 playlistId, const QVector<PlaylistImpo
             fillItemFromOutcome(item, match);
         }
         applyImportProvenance(item, match);
-        if (m_playlistDb->addItem(playlistId, item) > 0) {
+        items.push_back(item);
+        {
             ++added;
             if (!externalId.isEmpty()) {
                 seenExternalIds.insert(externalId);
             }
         }
     }
-    if (m_playlistView != nullptr) {
-        m_playlistView->reloadItems();
-        m_playlistView->reloadPlaylists();
-    }
-    syncPlaylistBackedQueue(playlistId);
-    const QString message = skipped > 0
-        ? QStringLiteral("Imported %1 items into \"%2\" (%3 duplicates skipped)")
-              .arg(added).arg(playlist.name).arg(skipped)
-        : QStringLiteral("Imported %1 items into \"%2\"").arg(added).arg(playlist.name);
-    statusBar()->showMessage(message, 5000);
+    if (!items.isEmpty() && stores.playlists.appendItems(playlistId, items).size() != items.size()) { error = stores.playlists.lastError(); return false; }
+    return true;
+    }, [this, playlistId, counts] {
+        if (m_playlistView) { m_playlistView->reloadItems(); m_playlistView->reloadPlaylists(); }
+        syncPlaylistBackedQueue(playlistId);
+        statusBar()->showMessage(QStringLiteral("Imported %1 items (%2 duplicates skipped)").arg(counts->first).arg(counts->second), 5000);
+    });
 }
+
 
 void MainWindow::importAsNewPlaylist()
 {
-    if (m_playlistDb == nullptr) {
-        return;
-    }
     PlaylistImportDialog dialog(databasePath(), QStringLiteral("new playlist"), this);
-    if (dialog.exec() != QDialog::Accepted) {
-        return;
-    }
-    // Name the new playlist from the JSONL header, else ask.
-    const PlaylistImport::ImportHeader header = dialog.header();
-    QString name = header.present ? header.name.trimmed() : QString();
+    if (dialog.exec() != QDialog::Accepted) return;
+    const auto header = dialog.header();
+    QString name = header.present ? header.name.trimmed() : QString{};
     if (name.isEmpty()) {
         bool ok = false;
-        name = QInputDialog::getText(this, QStringLiteral("Import playlist"),
-                                     QStringLiteral("Playlist name:"), QLineEdit::Normal,
-                                     QStringLiteral("Imported playlist"), &ok)
-                   .trimmed();
-        if (!ok || name.isEmpty()) {
-            return;
-        }
+        name = QInputDialog::getText(this, QStringLiteral("Import playlist"), QStringLiteral("Playlist name:"), QLineEdit::Normal,
+            QStringLiteral("Imported playlist"), &ok).trimmed();
+        if (!ok || name.isEmpty()) return;
     }
-    const qint64 id = m_playlistDb->createPlaylist(name, header.comment);
-    if (id <= 0) {
-        return;
-    }
-    commitImportResults(id, dialog);
-}
-
-QString MainWindow::uniquePlaylistName(const QString &base) const
-{
-    QSet<QString> taken;
-    for (const Playlist &p : m_playlistDb->playlists()) {
-        taken.insert(p.name);
-    }
-    if (!taken.contains(base)) {
-        return base;
-    }
-    for (int n = 2;; ++n) {  // distinct, never silently merge two same-named files
-        const QString candidate = QStringLiteral("%1 (%2)").arg(base).arg(n);
-        if (!taken.contains(candidate)) {
-            return candidate;
-        }
-    }
+    const auto matches = dialog.results(); const auto resolved = dialog.resolvedPaths();
+    auto id = std::make_shared<qint64>(0);
+    writeLibrary([name, header, id](LibraryWriter::Stores &stores, QString &error) {
+        *id = stores.playlists.createPlaylist(name, header.comment);
+        if (*id > 0) return true;
+        error = stores.playlists.lastError();
+        return false;
+    }, [this, id, matches, resolved, header] { commitImportItems(*id, matches, header, resolved); });
 }
 
 void MainWindow::importDroppedFiles(const QStringList &paths)
 {
-    if (m_playlistDb == nullptr || m_database == nullptr || paths.isEmpty()) {
-        return;
-    }
-    // Only accept drops while the playlist view is the active surface — a drop on
-    // any other view is a no-op (the placeholder/spinner UX only makes sense here).
-    if (m_mainView != MainView::Playlist) {
-        return;
-    }
-    // Parse on the UI thread (cheap) and create one empty placeholder playlist per
-    // file *now*, so they appear immediately; the slow matching runs in the worker
-    // and fills each placeholder live.
-    QVector<DropImportJob> jobs;
-    for (const QString &file : paths) {
-        PlaylistImport::ImportHeader header;
-        QString error;
-        const QVector<PlaylistImport::ImportEntry> entries =
-            PlaylistImport::parseFile(file, &error, &header);
-        if (entries.isEmpty()) {
-            continue;
-        }
-        QString name = (header.present && !header.name.trimmed().isEmpty())
-            ? header.name.trimmed()
-            : QFileInfo(file).completeBaseName();
-        if (name.isEmpty()) {
-            name = QStringLiteral("Imported playlist");
-        }
-        const qint64 id = m_playlistDb->createPlaylist(uniquePlaylistName(name), header.comment);
-        if (id <= 0) {
-            continue;
-        }
-        jobs.push_back({id, entries});
-        m_dropImportPlaylists.insert(id);
-    }
-    if (jobs.isEmpty()) {
-        return;
-    }
-
-    // Surface the placeholders (with their spinners) and drop the user onto the
-    // first one so they watch it fill.
-    if (m_playlistView != nullptr) {
-        m_playlistView->reloadPlaylists();
-        for (const DropImportJob &job : jobs) {
-            m_playlistView->setPlaylistImporting(job.playlistId, true);
-        }
-        m_playlistView->selectPlaylist(jobs.first().playlistId);
-    }
-
-    // An import is already running — auto-matching is linear, so queue these new
-    // placeholders onto it instead of rejecting the drop. finishDropImport drains
-    // the queue into the same worker (reusing its cached match index).
-    if (m_dropImportWorker != nullptr) {
-        m_pendingDropJobs.append(jobs);
-        statusBar()->showMessage(
-            QStringLiteral("Queued %1 more playlist(s) onto the running import…").arg(jobs.size()),
-            0);
-        return;
-    }
-
-    statusBar()->showMessage(
-        QStringLiteral("Importing %1 playlist(s)… matching in the background (Esc to interrupt)")
-            .arg(jobs.size()),
-        0);
-
-    qRegisterMetaType<PlaylistImportMatch>();
-    qRegisterMetaType<DropImportJob>();
-    qRegisterMetaType<QVector<DropImportJob>>();
-    m_dropImportThread = new QThread(this);
-    m_dropImportWorker = new PlaylistDropImportWorker(databasePath());
-    m_dropImportWorker->moveToThread(m_dropImportThread);
-    connect(m_dropImportThread, &QThread::finished, m_dropImportWorker, &QObject::deleteLater);
-    connect(m_dropImportWorker, &PlaylistDropImportWorker::itemMatched,
-            this, &MainWindow::onDropImportItemMatched, Qt::QueuedConnection);
-    connect(m_dropImportWorker, &PlaylistDropImportWorker::playlistFinished,
-            this, &MainWindow::onDropImportPlaylistFinished, Qt::QueuedConnection);
-    connect(m_dropImportWorker, &PlaylistDropImportWorker::finished,
-            this, &MainWindow::finishDropImport, Qt::QueuedConnection);
-    connect(m_dropImportWorker, &PlaylistDropImportWorker::error, this, [this](const QString &message) {
-        statusBar()->showMessage(QStringLiteral("Import error: %1").arg(message), 6000);
-    });
-    m_dropImportThread->start();
-    QMetaObject::invokeMethod(m_dropImportWorker, "run", Qt::QueuedConnection,
-                              Q_ARG(QVector<DropImportJob>, jobs));
-}
-
-void MainWindow::onDropImportItemMatched(qint64 playlistId, const PlaylistImportMatch &match)
-{
-    if (m_playlistDb == nullptr) {
-        return;
-    }
-    // Drop late matches for a playlist whose import was stopped or deleted — the
-    // worker may emit a few more before it notices the skip flag.
-    if (!m_dropImportPlaylists.contains(playlistId)) {
-        return;
-    }
-    const PlaylistItem item = playlistItemFromImportMatch(match);
-    m_playlistDb->addItem(playlistId, item);
-    if (m_playlistView != nullptr) {
-        m_playlistView->refreshImportingPlaylist(playlistId);
-    }
-    syncPlaylistBackedQueue(playlistId);
+    switchMainView(MainView::Playlist);
+    m_core->post([paths](AppCore &core) { core.importService()->importDroppedFiles(paths); });
 }
 
 void MainWindow::stopPlaylistImport(qint64 playlistId)
 {
-    // Queued but not yet started: just drop its job so the worker never sees it.
-    m_pendingDropJobs.erase(
-        std::remove_if(m_pendingDropJobs.begin(), m_pendingDropJobs.end(),
-                       [playlistId](const DropImportJob &job) { return job.playlistId == playlistId; }),
-        m_pendingDropJobs.end());
-    // In flight: ask the worker to stop filling just this one.
-    if (m_dropImportWorker != nullptr) {
-        m_dropImportWorker->skipPlaylist(playlistId);
-    }
-    m_dropImportPlaylists.remove(playlistId);
-    if (m_playlistView != nullptr) {
-        m_playlistView->setPlaylistImporting(playlistId, false);
-    }
+    m_core->post([playlistId](AppCore &core) { core.importService()->stopPlaylistImport(playlistId); });
 }
+
 
 void MainWindow::onDropImportPlaylistFinished(qint64 playlistId)
 {
@@ -7100,181 +5398,84 @@ void MainWindow::onDropImportPlaylistFinished(qint64 playlistId)
     }
 }
 
-void MainWindow::cancelDropImport()
-{
-    if (m_dropImportWorker != nullptr) {
-        m_dropImportWorker->requestStop();
-        statusBar()->showMessage(QStringLiteral("Interrupting import…"), 2000);
-    }
-}
+void MainWindow::cancelDropImport() { m_core->post([](AppCore &core) { core.importService()->cancelDrops(); }); }
+
 
 void MainWindow::finishDropImport(bool interrupted)
 {
-    // Drops that landed while this run was matching were queued; feed them to the
-    // same worker (its match index is already built) instead of tearing down.
-    if (!interrupted && !m_pendingDropJobs.isEmpty() && m_dropImportWorker != nullptr) {
-        QVector<DropImportJob> next = std::move(m_pendingDropJobs);
-        m_pendingDropJobs.clear();
-        statusBar()->showMessage(
-            QStringLiteral("Importing %1 more playlist(s)… (Esc to interrupt)").arg(next.size()), 0);
-        QMetaObject::invokeMethod(m_dropImportWorker, "run", Qt::QueuedConnection,
-                                  Q_ARG(QVector<DropImportJob>, next));
-        return;  // worker/thread stay alive
-    }
-    m_pendingDropJobs.clear();
-    // Clear any spinners still showing (an interrupt skips the rest).
-    if (m_playlistView != nullptr) {
-        for (const qint64 id : m_dropImportPlaylists) {
-            m_playlistView->setPlaylistImporting(id, false);
-        }
-    }
     m_dropImportPlaylists.clear();
-    if (m_dropImportThread != nullptr) {
-        m_dropImportThread->quit();
-        m_dropImportThread->wait(3000);
-        m_dropImportThread = nullptr;
-        m_dropImportWorker = nullptr;  // deleteLater on thread finish
-    }
-    if (m_playlistView != nullptr) {
-        m_playlistView->reloadPlaylists();
-        m_playlistView->reloadItems();
-    }
-    statusBar()->showMessage(
-        interrupted ? QStringLiteral("Import interrupted, partial playlists kept.")
-                    : QStringLiteral("Import complete. Resolve multi/pending via the 'e' edit modal."),
-        6000);
+    if (m_playlistView) m_playlistView->setImportingPlaylists({});
+    statusBar()->showMessage(interrupted ? QStringLiteral("Playlist import stopped") : QStringLiteral("Playlist import complete"), 5000);
 }
+
 
 void MainWindow::openPlaylistEditModal(qint64 playlistId, qint64 itemId, const QString &query)
 {
-    if (m_playlistDb == nullptr || playlistId <= 0 || itemId <= 0) {
-        return;
-    }
-    const Playlist playlist = m_playlistDb->playlist(playlistId);
-    auto *dialog = new PlaylistAddDialog(databasePath(), playlist.name, this);
-    dialog->setEditMode(true);
-
-    QSet<QString> paths;
-    PlaylistItem editedItem;
-    for (const PlaylistItem &item : m_playlistDb->items(playlistId)) {
-        if (!item.trackPath.isEmpty()) {
-            paths.insert(item.trackPath);
+    if (playlistId <= 0 || itemId <= 0) return;
+    readLibrary([playlistId](LibraryReader::Stores &stores) {
+        return std::make_pair(stores.playlists.playlist(playlistId), stores.playlists.items(playlistId));
+    }, [this, playlistId, itemId, query](auto values) {
+        auto *dialog = new PlaylistAddDialog(databasePath(), values.first.name, this);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setRankConfig(Search::RankConfig::fromJsonString(m_librarySettings->setting(QStringLiteral("search.ranking"))));
+        dialog->setEditMode(true);
+        PlaylistItem original;
+        QSet<QString> paths;
+        for (const auto &item : values.second) {
+            if (!item.trackPath.isEmpty()) paths.insert(item.trackPath);
+            if (item.id == itemId) original = item;
         }
-        if (item.id == itemId) {
-            editedItem = item;
-        }
-    }
-    dialog->setAddedPaths(paths);
-    dialog->setQueryText(query);
-    // For MultiMatch imports, surface the stored candidate shortlist first.
-    dialog->setPreferredPaths(editedItem.candidatePaths);
-
-    // A one-line reference above the box: what this row expects. While an import
-    // is unresolved it shows the immutable import string ("Imported as: …"); a
-    // missing row shows the library track it had registered; otherwise it just
-    // names the track being edited.
-    const auto snapshotDisplay = [](const PlaylistItem &it) -> QString {
-        QString name = it.artistSnapshot.isEmpty()
-            ? it.titleSnapshot
-            : QStringLiteral("%1 - %2").arg(it.artistSnapshot, it.titleSnapshot);
-        if (!name.isEmpty() && !it.albumSnapshot.isEmpty()) {
-            name += QStringLiteral(" · %1").arg(it.albumSnapshot);
-        }
-        return name;
-    };
-    const bool unresolvedImport = !editedItem.sourceText.isEmpty()
-        && (editedItem.status == PlaylistItemStatus::Pending
-            || editedItem.status == PlaylistItemStatus::MultiMatch
-            || editedItem.status == PlaylistItemStatus::Approximate);
-    QString context;
-    if (unresolvedImport) {
-        context = QStringLiteral("Imported as:  %1").arg(editedItem.sourceText);
-    } else if (editedItem.status == PlaylistItemStatus::Missing) {
-        const QString shown = snapshotDisplay(editedItem);
-        const QString fallback = shown.isEmpty() ? editedItem.sourceText : shown;
-        if (!fallback.isEmpty()) {
-            context = QStringLiteral("Missing track was:  %1").arg(fallback);
-        }
-    } else if (const QString shown = snapshotDisplay(editedItem); !shown.isEmpty()) {
-        context = QStringLiteral("Editing:  %1").arg(shown);
-    }
-    dialog->setEditContext(context);
-
-    connect(dialog, &PlaylistAddDialog::itemChosen, this,
-            [this, itemId, comment = editedItem.comment, sourceText = editedItem.sourceText](
-                const Track &track, const QString &chosenQuery) {
-                PlaylistItem item = playlistItemFromTrack(track, chosenQuery);
-                item.id = itemId;
-                item.comment = comment;        // a replacement pick must not drop the note
-                item.sourceText = sourceText;  // nor the original imported string
-                m_playlistDb->updateItem(item);
+        dialog->setAddedPaths(paths); dialog->setQueryText(query); dialog->setPreferredPaths(original.candidatePaths);
+        const QString shown = !original.sourceText.isEmpty() ? QStringLiteral("Imported as: %1").arg(original.sourceText)
+            : QStringLiteral("Editing: %1 - %2").arg(original.artistSnapshot, original.titleSnapshot);
+        dialog->setEditContext(shown);
+        connect(dialog, &PlaylistAddDialog::itemChosen, dialog, [this, playlistId, itemId, original](const Track &track, const QString &chosenQuery) {
+            auto item = playlistItemFromTrack(track, chosenQuery);
+            item.id = itemId; item.playlistId = playlistId; item.comment = original.comment; item.sourceText = original.sourceText;
+            item.externalId = original.externalId; item.addedAt = original.addedAt;
+            writeLibrary([item](LibraryWriter::Stores &stores, QString &error) {
+                if (stores.playlists.updateItem(item)) return true;
+                error = stores.playlists.lastError();
+                return false;
+            }, [this, playlistId, itemId] {
+                if (m_playlistView) { m_playlistView->reloadItems(); m_playlistView->reloadPlaylists(); m_playlistView->selectItemById(itemId); }
+                syncPlaylistBackedQueue(playlistId);
             });
-
-    dialog->exec();
-    delete dialog;
-    if (m_playlistView != nullptr) {
-        m_playlistView->reloadItems();
-        m_playlistView->reloadPlaylists();
-        // Keep keyboard focus on the row just edited rather than snapping to the top.
-        m_playlistView->selectItemById(itemId);
-    }
-    syncPlaylistBackedQueue(playlistId);
+        });
+        dialog->open();
+    });
 }
+
 
 void MainWindow::resolvePlaylistMultiMatches(qint64 playlistId)
 {
-    if (m_playlistDb == nullptr || m_database == nullptr || playlistId <= 0) {
-        return;
-    }
-    int resolved = 0;
-    int skipped = 0;
-    for (const PlaylistItem &original : m_playlistDb->items(playlistId)) {
-        if (original.status != PlaylistItemStatus::MultiMatch) {
-            continue;
+    auto count = std::make_shared<qsizetype>(0);
+    writeLibrary([playlistId, count](LibraryWriter::Stores &stores, QString &error) {
+        QVector<PlaylistItem> updates;
+        for (auto item : stores.playlists.items(playlistId)) {
+            if (item.status != PlaylistItemStatus::MultiMatch) continue;
+            const Track track = stores.library.trackForPath(item.candidatePaths.value(0));
+            if (track.path.isEmpty()) continue;
+            auto updated = playlistItemFromTrack(track, item.query);
+            updated.id = item.id; updated.playlistId = playlistId; updated.status = PlaylistItemStatus::Approximate;
+            updated.comment = item.comment; updated.sourceText = item.sourceText; updated.externalId = item.externalId;
+            updated.addedAt = item.addedAt; updated.candidatePaths = item.candidatePaths;
+            updates.append(updated);
         }
-        // The candidate list is the matcher's close set in ranked order, so the
-        // first is the top guess (the one the edit modal hoists to the cursor).
-        const QString topCandidate = original.candidatePaths.value(0);
-        const Track track = topCandidate.isEmpty() ? Track() : m_database->trackForPath(topCandidate);
-        if (track.path.isEmpty()) {   // no candidate, or it left the library
-            ++skipped;
-            continue;
-        }
-        PlaylistItem item = playlistItemFromTrack(track, original.query);
-        item.id = original.id;
-        // Auto-picked below the user's eye — flag Approximate so it stays marked
-        // for a glance instead of passing as a confident match.
-        item.status = PlaylistItemStatus::Approximate;
-        item.comment = original.comment;             // keep the user's note,
-        item.sourceText = original.sourceText;        // the immutable import string,
-        item.externalId = original.externalId;        // the source id,
-        item.addedAt = original.addedAt;              // and the original add time.
-        item.candidatePaths = original.candidatePaths; // keep the shortlist for re-editing
-        if (m_playlistDb->updateItem(item)) {
-            ++resolved;
-        }
-    }
-    if (m_playlistView != nullptr) {
-        m_playlistView->reloadItems();
-        m_playlistView->reloadPlaylists();
-    }
-    syncPlaylistBackedQueue(playlistId);
-    if (resolved == 0 && skipped == 0) {
-        return;
-    }
-    QString message = QStringLiteral("Resolved %1 multi-match%2 to best guess (Approximate; give them a glance).")
-                          .arg(resolved)
-                          .arg(resolved == 1 ? QString() : QStringLiteral("es"));
-    if (skipped > 0) {
-        message += QStringLiteral(" %1 skipped (no candidate in the library).").arg(skipped);
-    }
-    statusBar()->showMessage(message, 6000);
+        for (const auto &item : updates) if (!stores.playlists.updateItem(item)) { error = stores.playlists.lastError(); return false; }
+        *count = updates.size(); return true;
+    }, [this, playlistId, count] {
+        if (m_playlistView) { m_playlistView->reloadItems(); m_playlistView->reloadPlaylists(); }
+        syncPlaylistBackedQueue(playlistId);
+        statusBar()->showMessage(QStringLiteral("Resolved %1 multi-matches to best guess (Approximate)").arg(*count), 6000);
+    });
 }
+
 
 void MainWindow::openSemanticSearchDialog()
 {
     if (m_semanticSearchDialog == nullptr) {
-        m_semanticSearchDialog = new SemanticSearchDialog(m_core->databasePath(), m_core->featuresPath(), this);
+        m_semanticSearchDialog = new SemanticSearchDialog(m_libraryReader, m_core->environment().libraryPath, m_core->environment().featuresPath, this);
         connect(m_semanticSearchDialog, &SemanticSearchDialog::addToQueueRequested, this,
                 [this](const QVector<Track> &tracks) {
                     enqueueTracksFromMenu(tracks, QueueAddMode::Append, false);
@@ -7286,8 +5487,11 @@ void MainWindow::openSemanticSearchDialog()
         connect(m_semanticSearchDialog, &SemanticSearchDialog::playNowRequested, this,
                 [this](const QVector<Track> &tracks) {
                     if (tracks.isEmpty()) return;
-                    addTracksToQueue(tracks);
-                    playQueueIndex(static_cast<int>(m_player->queue().size()) - static_cast<int>(tracks.size()));
+                    m_core->post([tracks](AppCore &core) {
+                        const int start = static_cast<int>(core.player()->queue().size());
+                        core.player()->appendTracks(tracks);
+                        core.player()->playAt(start);
+                    });
                 });
         connect(m_semanticSearchDialog, &SemanticSearchDialog::statusMessageRequested, this,
                 [this](const QString &message, int timeoutMs) {
@@ -7302,55 +5506,78 @@ void MainWindow::openSemanticSearchDialog()
 
 void MainWindow::openAddToPlaylistDialog(const QVector<Track> &tracks)
 {
-    if (m_playlistDb == nullptr || tracks.isEmpty()) {
-        return;
-    }
-    const QVector<Playlist> playlists = m_playlistDb->playlists();
-    QStringList names;
-    names.reserve(playlists.size());
-    for (const Playlist &p : playlists) {
-        names << p.name;
-    }
-    bool ok = false;
-    const QString chosen = QInputDialog::getItem(
-        this, QStringLiteral("Add to playlist"), QStringLiteral("Playlist:"),
-        names, 0, /*editable=*/true, &ok).trimmed();
-    if (!ok || chosen.isEmpty()) {
-        return;
-    }
-    qint64 id = 0;
-    for (const Playlist &p : playlists) {
-        if (p.name == chosen) {
-            id = p.id;
-            break;
-        }
-    }
-    if (id <= 0) {
-        id = m_playlistDb->createPlaylist(chosen);
-    }
-    if (id <= 0) {
-        return;
-    }
-    for (const Track &track : tracks) {
-        if (track.path.isEmpty()) {
-            continue;
-        }
-        m_playlistDb->addItem(id, playlistItemFromTrack(track, QString()));
-    }
-    if (m_playlistView != nullptr) {
-        m_playlistView->reloadItems();
-        m_playlistView->reloadPlaylists();
-    }
-    syncPlaylistBackedQueue(id);
+    if (tracks.isEmpty()) return;
+    readLibrary([](LibraryReader::Stores &stores) { return stores.playlists.playlists(); }, [this, tracks](QVector<Playlist> playlists) {
+        QStringList names;
+        for (const auto &playlist : playlists) names.append(playlist.name);
+        bool accepted = false;
+        const QString name = QInputDialog::getItem(this, QStringLiteral("Add to playlist"), QStringLiteral("Playlist:"), names, 0, true, &accepted).trimmed();
+        if (!accepted || name.isEmpty()) return;
+        qint64 existing = 0;
+        for (const auto &playlist : playlists) if (playlist.name == name) { existing = playlist.id; break; }
+        auto id = std::make_shared<qint64>(existing);
+        writeLibrary([tracks, name, id](LibraryWriter::Stores &stores, QString &error) {
+            if (*id <= 0) *id = stores.playlists.createPlaylist(name);
+            if (*id <= 0) { error = stores.playlists.lastError(); return false; }
+            QVector<PlaylistItem> items;
+            for (const auto &track : tracks) items.append(playlistItemFromTrack(track, {}));
+            if (stores.playlists.appendItems(*id, items).size() != items.size()) { error = stores.playlists.lastError(); return false; }
+            return true;
+        }, [this, id] {
+            if (m_playlistView) { m_playlistView->reloadItems(); m_playlistView->reloadPlaylists(); }
+            syncPlaylistBackedQueue(*id);
+        });
+    });
 }
 
-QString MainWindow::resolvedReadPathForTrack(const Track &track) const
+void MainWindow::showStorageError(const QString &message)
 {
-    if (track.path.isEmpty()) {
-        return {};
-    }
+    statusBar()->showMessage(QStringLiteral("Storage: %1").arg(message), 10000);
+}
+bool MainWindow::cachedTrackFlag(const QString &path, const QString &flag) const
+{
+    return m_trackFlags.value(path).value(flag);
+}
+void MainWindow::loadTrackAnnotations(const QVector<Track> &tracks)
+{
+    QStringList paths;
+    for (const auto &track : tracks) paths.append(track.path);
+    const auto generation = ++m_annotationGeneration;
+    m_core->queryValue(this, [paths](AppCore &core) {
+        QJsonObject result;
+        for (const auto &path : paths) {
+            QJsonObject flags;
+            for (const auto &flag : {QStringLiteral("never_radio"), QStringLiteral("no_learn")}) flags.insert(flag, core.trackFlag(path, flag));
+            flags.insert(QStringLiteral("reason"), core.radioPickReason(path));
+            result.insert(path, flags);
+        }
+        return result;
+    }, [this, generation](Async::Result<QJsonObject> result) {
+        if (!result.ok() || generation != m_annotationGeneration) return;
+        for (auto it = result.value->begin(); it != result.value->end(); ++it) {
+            const auto flags = it.value().toObject();
+            m_pickReasons[it.key()] = flags.value(QStringLiteral("reason")).toString();
+            for (auto flag = flags.begin(); flag != flags.end(); ++flag) if (flag.value().isBool()) m_trackFlags[it.key()][flag.key()] = flag.value().toBool();
+        }
+    });
+}
+void MainWindow::readArtistTracks(const QString &artist, const QStringList &albums, std::function<void(QVector<Track>)> done)
+{
+    const auto source = m_librarySource;
+    const auto musicDir = mpdMusicDirectory();
+    const bool guessed = guessedPlaceholdersEnabled();
+    readLibrary([artist, albums, source, musicDir, guessed](LibraryReader::Stores &stores) {
+        stores.library.setGuessedPlaceholdersVisible(guessed);
+        return source == LibrarySource::Mpd ? stores.library.mpdTracksForArtist(artist, musicDir, albums) : stores.library.tracksForArtist(artist, albums);
+    }, [this, done = std::move(done)](QVector<Track> tracks) mutable { loadTrackAnnotations(tracks); done(std::move(tracks)); });
+}
 
-    const PathResolver resolver(m_database->linkRoots());
-    const PathResolution resolution = resolver.resolveLocalPath(track.path, PathUse::Read);
-    return resolution.preferredPath;
+void MainWindow::writeLibrary(std::function<bool(LibraryWriter::Stores &, QString &)> work, std::function<void()> done)
+{
+    auto *context = new QObject(this);
+    m_libraryWriter->write(context, 1, std::move(work), [this, context, done = std::move(done)](Async::Result<bool> result) {
+        context->deleteLater();
+        if (!result.ok() || !*result.value) { if (result.status == Async::Status::Failed) showStorageError(result.error.message); return; }
+        if (done) done();
+    });
 }

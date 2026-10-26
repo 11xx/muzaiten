@@ -1,4 +1,5 @@
 #include <QLineEdit>
+#include <QLabel>
 #include <QTest>
 #include <QWidget>
 
@@ -6,6 +7,15 @@
 #include "ui/KeybindCatalog.h"
 #include "ui/MainPanelKeybindings.h"
 #include "ui/PanelSearchController.h"
+
+namespace {
+bool hasSearchStatus(const QWidget &widget, const QString &status)
+{
+    for (const auto *label : widget.findChildren<QLabel *>())
+        if (label->text() == status) return true;
+    return false;
+}
+}
 
 // Backing store for a fake "Artists"-style panel: a flat list of names plus the
 // currently highlighted row, all driven through the MainPanelTarget callbacks.
@@ -77,6 +87,7 @@ private slots:
 
         QTest::keyClick(&focusWidget, Qt::Key_Slash);
         QTest::keyClicks(edit, QStringLiteral("a"));  // matches every row
+        QTRY_VERIFY(hasSearchStatus(controller, QStringLiteral("1/3 · exact")));
         QCOMPARE(panel.currentRow, 0);
 
         QTest::keyClick(edit, Qt::Key_Return);  // confirm
@@ -106,6 +117,7 @@ private slots:
 
         QTest::keyClick(&focusWidget, Qt::Key_Slash);
         QTest::keyClicks(edit, QStringLiteral("zzzz"));  // matches nothing
+        QTRY_VERIFY(hasSearchStatus(controller, QStringLiteral("No matches · exact")));
         QTest::keyClick(edit, Qt::Key_Return);
 
         QVERIFY(!controller.isVisible());

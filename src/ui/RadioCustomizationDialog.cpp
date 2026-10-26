@@ -1,6 +1,7 @@
 #include "ui/RadioCustomizationDialog.h"
 
 #include "app/AppCore.h"
+#include "runtime/CoreClient.h"
 #include "reco/RadioProfileExchange.h"
 
 #include <QComboBox>
@@ -38,7 +39,7 @@ QDoubleSpinBox *makeDoubleSpinBox(double minimum, double maximum, QWidget *paren
 
 } // namespace
 
-RadioCustomizationDialog::RadioCustomizationDialog(AppCore *core, QWidget *parent)
+RadioCustomizationDialog::RadioCustomizationDialog(CoreClient *core, QWidget *parent)
     : QDialog(parent)
     , m_core(core)
 {
@@ -139,20 +140,17 @@ RadioCustomizationDialog::RadioCustomizationDialog(AppCore *core, QWidget *paren
     m_previewTimer->setInterval(500);
     connect(m_previewTimer, &QTimer::timeout, this, &RadioCustomizationDialog::flushPreview);
     connect(m_profiles, &QComboBox::currentTextChanged, this, [this](const QString &name) {
-        if (m_loading || name == m_core->activeRadioProfile().name) {
+        if (m_loading || name == m_activeProfile.name) {
             return;
         }
         flushPreview();
-        if (m_core->selectRadioProfile(name)) {
-            m_revertBaseline = m_core->activeRadioProfile();
-            reloadProfile();
-        }
+        queryState([name](AppCore &core, QString &) { return core.selectRadioProfile(name); });
     });
     connect(newProfile, &QPushButton::clicked, this, [this]() { createProfile(false); });
     connect(duplicate, &QPushButton::clicked, this, [this]() { createProfile(true); });
     connect(rename, &QPushButton::clicked, this, &RadioCustomizationDialog::renameProfile);
     connect(remove, &QPushButton::clicked, this, [this]() {
-        const RadioProfile profile = m_core->activeRadioProfile();
+        const RadioProfile profile = m_activeProfile;
         if (profile.name == QLatin1String("Default")) {
             QMessageBox::information(this, QStringLiteral("Default profile"),
                                      QStringLiteral("The Default profile cannot be deleted."));
@@ -160,43 +158,32 @@ RadioCustomizationDialog::RadioCustomizationDialog(AppCore *core, QWidget *paren
         }
         if (QMessageBox::question(this, QStringLiteral("Delete profile"),
                                   QStringLiteral("Delete the profile \"%1\"?").arg(profile.name))
-            == QMessageBox::Yes && m_core->deleteActiveRadioProfile()) {
-            m_revertBaseline = m_core->activeRadioProfile();
-            reloadProfile();
+            == QMessageBox::Yes) {
+            queryState([](AppCore &core, QString &) { return core.deleteActiveRadioProfile(); });
         }
     });
     connect(reset, &QPushButton::clicked, this, [this]() {
         flushPreview();
-        if (m_core->resetActiveRadioProfile()) {
-            m_revertBaseline = m_core->activeRadioProfile();
-            reloadProfile();
-        }
+        queryState([](AppCore &core, QString &) { return core.resetActiveRadioProfile(); });
     });
     connect(m_undo, &QPushButton::clicked, this, [this]() {
         flushPreview();
-        if (m_core->undoRadioProfile()) {
-            m_revertBaseline = m_core->activeRadioProfile();
-            reloadProfile();
-        }
+        queryState([](AppCore &core, QString &) { return core.undoRadioProfile(); });
     });
     connect(m_redo, &QPushButton::clicked, this, [this]() {
         flushPreview();
-        if (m_core->redoRadioProfile()) {
-            m_revertBaseline = m_core->activeRadioProfile();
-            reloadProfile();
-        }
+        queryState([](AppCore &core, QString &) { return core.redoRadioProfile(); });
     });
     connect(apply, &QPushButton::clicked, this, [this]() {
         flushPreview();
-        m_revertBaseline = m_core->activeRadioProfile();
+        m_revertBaseline = m_activeProfile;
         updateHistoryButtons();
     });
     connect(revert, &QPushButton::clicked, this, [this]() {
         m_previewTimer->stop();
         m_previewDirty = false;
-        if (m_core->restoreActiveRadioProfile(m_revertBaseline)) {
-            reloadProfile();
-        }
+        const RadioProfile baseline = m_revertBaseline;
+        queryState([baseline](AppCore &core, QString &) { return core.restoreActiveRadioProfile(baseline); }, false);
     });
     connect(close, &QPushButton::clicked, this, [this]() { flushPreview(); reject(); });
     connect(m_decayStart, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) { previewEdits(); });
@@ -206,13 +193,12 @@ RadioCustomizationDialog::RadioCustomizationDialog(AppCore *core, QWidget *paren
     connect(m_ratingFloor, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
             [this](double) { previewEdits(); });
 
-    m_revertBaseline = m_core->activeRadioProfile();
-    reloadProfile();
+    queryState();
 }
 
 void RadioCustomizationDialog::exportProfile()
 {
-    const RadioProfile profile = m_core->activeRadioProfile();
+    const RadioProfile profile = m_activeProfile;
     const bool tasteBearing = profile.origin != RadioProfile::Origin::Manual;
     QString disclosure = QStringLiteral("Profile: %1\n\n").arg(profile.name)
         + RadioProfileExchange::contentsDescription();
@@ -259,7 +245,7 @@ void RadioCustomizationDialog::importProfile()
         return;
     }
     bool exists = false;
-    for (const RadioProfile &entry : m_core->radioProfiles()) {
+    for (const RadioProfile &entry : m_profileValues) {
         exists = exists || entry.name == profile.name;
     }
     QDialog preview(this);
@@ -295,12 +281,10 @@ void RadioCustomizationDialog::importProfile()
         return;
     }
     flushPreview();
-    if (!m_core->importRadioProfile(profile, replace->isChecked(), &error)) {
-        QMessageBox::warning(this, QStringLiteral("Import radio profile"), error);
-        return;
-    }
-    m_revertBaseline = m_core->activeRadioProfile();
-    reloadProfile();
+    const bool replaceExisting = replace->isChecked();
+    queryState([profile, replaceExisting](AppCore &core, QString &error) {
+        return core.importRadioProfile(profile, replaceExisting, &error);
+    });
 }
 
 void RadioCustomizationDialog::reject()
@@ -318,9 +302,9 @@ void RadioCustomizationDialog::closeEvent(QCloseEvent *event)
 void RadioCustomizationDialog::reloadProfile()
 {
     m_loading = true;
-    const RadioProfile profile = m_core->activeRadioProfile();
+    const RadioProfile profile = m_activeProfile;
     m_profiles->clear();
-    for (const RadioProfile &candidate : m_core->radioProfiles()) {
+    for (const RadioProfile &candidate : m_profileValues) {
         m_profiles->addItem(candidate.name);
     }
     m_profiles->setCurrentText(profile.name);
@@ -340,7 +324,7 @@ void RadioCustomizationDialog::reloadProfile()
 
 RadioProfile RadioCustomizationDialog::editedProfile() const
 {
-    RadioProfile profile = m_core->activeRadioProfile();
+    RadioProfile profile = m_activeProfile;
     for (const TrackScorer::WeightSpec &spec : TrackScorer::weightSpecs()) {
         TrackScorer::setWeightValue(profile.weights, spec.key, m_weightControls.value(spec.key)->value());
     }
@@ -356,7 +340,9 @@ void RadioCustomizationDialog::previewEdits()
     if (m_loading) {
         return;
     }
-    m_core->previewActiveRadioProfile(editedProfile());
+    m_activeProfile = editedProfile();
+    const RadioProfile profile = m_activeProfile;
+    m_core->post([profile](AppCore &core) { core.previewActiveRadioProfile(profile); });
     m_previewDirty = true;
     m_previewTimer->start();
 }
@@ -367,15 +353,16 @@ void RadioCustomizationDialog::flushPreview()
         return;
     }
     m_previewTimer->stop();
-    m_core->commitActiveRadioProfilePreview();
+    m_core->post([](AppCore &core) { core.commitActiveRadioProfilePreview(); });
+    queryState({}, false);
     m_previewDirty = false;
     updateHistoryButtons();
 }
 
 void RadioCustomizationDialog::updateHistoryButtons()
 {
-    m_undo->setEnabled(m_core->canUndoRadioProfile());
-    m_redo->setEnabled(m_core->canRedoRadioProfile());
+    m_undo->setEnabled(m_canUndo);
+    m_redo->setEnabled(m_canRedo);
 }
 
 void RadioCustomizationDialog::createProfile(bool duplicateActive)
@@ -384,19 +371,49 @@ void RadioCustomizationDialog::createProfile(bool duplicateActive)
     const QString name = QInputDialog::getText(this, duplicateActive ? QStringLiteral("Duplicate profile")
                                                                     : QStringLiteral("New profile"),
                                                QStringLiteral("Name:"), QLineEdit::Normal, QString(), &accepted);
-    if (accepted && m_core->createRadioProfile(name, duplicateActive)) {
-        m_revertBaseline = m_core->activeRadioProfile();
-        reloadProfile();
-    }
+    if (accepted) queryState([name, duplicateActive](AppCore &core, QString &) {
+        return core.createRadioProfile(name, duplicateActive);
+    });
 }
 
 void RadioCustomizationDialog::renameProfile()
 {
     bool accepted = false;
     const QString name = QInputDialog::getText(this, QStringLiteral("Rename profile"), QStringLiteral("Name:"),
-                                               QLineEdit::Normal, m_core->activeRadioProfile().name, &accepted);
-    if (accepted && m_core->renameActiveRadioProfile(name)) {
-        m_revertBaseline = m_core->activeRadioProfile();
+                                               QLineEdit::Normal, m_activeProfile.name, &accepted);
+    if (accepted) queryState([name](AppCore &core, QString &) { return core.renameActiveRadioProfile(name); });
+}
+
+void RadioCustomizationDialog::queryState(std::function<bool(AppCore &, QString &)> action, bool setBaseline)
+{
+    if (!m_core) return;
+    struct State {
+        RadioProfile active;
+        QVector<RadioProfile> profiles;
+        bool undo = false, redo = false, ok = true;
+        QString error;
+    };
+    const quint64 revision = ++m_revision;
+    m_core->queryValue(this, [action = std::move(action)](AppCore &core) {
+        State state;
+        if (action) state.ok = action(core, state.error);
+        state.active = core.activeRadioProfile();
+        state.profiles = core.radioProfiles();
+        state.undo = core.canUndoRadioProfile();
+        state.redo = core.canRedoRadioProfile();
+        return state;
+    }, [this, revision, setBaseline](Async::Result<State> result) {
+        if (revision != m_revision) return;
+        if (!result.ok()) { QMessageBox::warning(this, QStringLiteral("Radio customization"), result.error.message); return; }
+        if (!result.value->ok) {
+            const QString error = result.value->error.isEmpty() ? QStringLiteral("The profile change could not be saved.") : result.value->error;
+            QMessageBox::warning(this, QStringLiteral("Radio customization"), error);
+        }
+        m_activeProfile = result.value->active;
+        m_profileValues = std::move(result.value->profiles);
+        m_canUndo = result.value->undo;
+        m_canRedo = result.value->redo;
+        if (setBaseline) m_revertBaseline = m_activeProfile;
         reloadProfile();
-    }
+    });
 }

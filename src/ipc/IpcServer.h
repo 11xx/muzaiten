@@ -33,7 +33,7 @@ public:
 
     void setHandler(Handler handler);
     // Called by the handler while it runs: the request is answered by the
-    // first call of the returned Reply, from any later point on the GUI
+    // first call of the returned Reply, from any later point on the owning
     // thread, and the handler's return value is discarded. Replies to later
     // requests on the same connection wait for it. Outside a handler call it
     // returns an empty Reply.

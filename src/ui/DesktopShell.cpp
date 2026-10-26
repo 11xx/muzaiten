@@ -1,0 +1,156 @@
+#include "ui/DesktopShell.h"
+
+#include "app/AppPaths.h"
+#include "app/AppCore.h"
+#include "db/SettingsMirror.h"
+#include "runtime/CoreClient.h"
+#include "runtime/LibraryReader.h"
+#include "runtime/LibraryWriter.h"
+#include "scanner/ArtworkCache.h"
+#include "ui/MainWindow.h"
+#include "ui/PlaylistImportDialog.h"
+#include "ui/StallProbe.h"
+
+#include <QApplication>
+#include <QDir>
+#include <QIcon>
+#include <QMenu>
+#include <QScopedValueRollback>
+#include <QSystemTrayIcon>
+#include <QTimer>
+
+DesktopShell::DesktopShell(QObject *parent)
+    : DesktopShell(RuntimeHost::Mode::Threaded, {}, parent) {}
+
+DesktopShell::DesktopShell(RuntimeHost::Mode mode, RuntimeHost::BackendFactory factory, QObject *parent)
+    : QObject(parent), m_runtime(new RuntimeHost(mode, std::move(factory), this)),
+      m_client(new CoreClient(*m_runtime, this)), m_tray(new QSystemTrayIcon(this)),
+      m_trayMenu(new QMenu), m_releaseTimer(new QTimer(this)), m_shutdownTimer(new QTimer(this))
+{
+    qApp->setQuitOnLastWindowClosed(false);
+#ifndef NDEBUG
+    new StallProbe(this);
+#endif
+    m_tray->setIcon(qApp->windowIcon());
+    m_tray->setToolTip(QStringLiteral("muzaiten"));
+    m_trayMenu->addAction(QStringLiteral("Show muzaiten"), this, &DesktopShell::showWindow);
+    m_trayMenu->addAction(QStringLiteral("Play / pause"), m_client->player(), &PlayerClient::togglePlayPause);
+    m_trayMenu->addAction(QStringLiteral("Next"), m_client->player(), &PlayerClient::next);
+    m_trayMenu->addAction(QStringLiteral("Stop"), m_client->player(), &PlayerClient::stop);
+    m_trayMenu->addSeparator();
+    m_trayMenu->addAction(QStringLiteral("Quit"), this, &DesktopShell::quit);
+    m_tray->setContextMenu(m_trayMenu);
+    connect(m_tray, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
+        if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) showWindow();
+    });
+    m_releaseTimer->setSingleShot(true);
+    connect(m_releaseTimer, &QTimer::timeout, this, &DesktopShell::releaseWindow);
+    m_shutdownTimer->setSingleShot(true);
+    m_shutdownTimer->setInterval(8000);
+    connect(m_shutdownTimer, &QTimer::timeout, this, [this] {
+        m_clean = false;
+        if (m_finished) return;
+        m_finished = true;
+        emit stopped(false);
+    });
+    connect(m_client, &CoreClient::ready, this, &DesktopShell::initializeFrontend);
+    connect(m_runtime, &RuntimeHost::startupFailed, this, &DesktopShell::startupFailed);
+    connect(m_client, &CoreClient::showWindowRequested, this, &DesktopShell::showWindow);
+    connect(m_client, &CoreClient::releaseWindowRequested, this, &DesktopShell::releaseWindow);
+    connect(m_client, &CoreClient::quitRequested, this, &DesktopShell::quit);
+    connect(m_runtime, &RuntimeHost::stopped, this, [this](bool clean) {
+        m_runtimeStopped = true;
+        m_clean = m_clean && clean;
+        maybeStopped();
+    });
+}
+DesktopShell::~DesktopShell()
+{
+    delete m_window;
+    if (m_artwork) { m_artwork->beginShutdown(); m_artwork->deleteLater(); }
+    delete m_trayMenu;
+}
+MainWindow *DesktopShell::window() const { return m_window; }
+void DesktopShell::start() { m_runtime->start(); }
+void DesktopShell::initializeFrontend()
+{
+    const auto &environment = m_client->environment();
+    const LibraryReader::Paths paths{environment.libraryPath, environment.playlistPath,
+                                      environment.historyPath, environment.featuresPath};
+    m_reader = new LibraryReader(paths, this);
+    m_writer = new LibraryWriter(paths, this);
+    m_artwork = new ArtworkCache(QDir(AppPaths::cacheDir()).filePath(QStringLiteral("artwork.sqlite")));
+    connect(m_reader, &LibraryReader::stopped, this, [this] { m_readerStopped = true; maybeStopped(); });
+    connect(m_writer, &LibraryWriter::stopped, this, [this] { m_writerStopped = true; maybeStopped(); });
+    connect(m_artwork, &ArtworkCache::stopped, this, [this] { m_artworkStopped = true; m_artwork->deleteLater(); m_artwork = nullptr; maybeStopped(); });
+    connect(environment.stateSettings.get(), &SettingsMirror::changed, this, [this](const QString &key) {
+        if (key == QStringLiteral("tray.alwaysVisible")) updateTray();
+    });
+    if (m_showWhenReady) showWindow();
+    emit ready();
+}
+void DesktopShell::showWindow()
+{
+    m_showWhenReady = true;
+    if (m_quitting || m_creatingWindow || !m_client->isReady() || !m_reader) return;
+    m_releaseTimer->stop();
+    if (!m_window) {
+        QScopedValueRollback<bool> creating(m_creatingWindow, true);
+        const auto &environment = m_client->environment();
+        m_window = new MainWindow(m_client, m_reader, m_writer, environment.stateSettings.get(),
+                                  environment.librarySettings.get(), m_artwork);
+    }
+    m_client->post([](AppCore &core) { core.setFrontendAvailable(true); });
+    m_window->showNormal();
+    m_window->raise();
+    m_window->activateWindow();
+    updateTray();
+}
+void DesktopShell::releaseWindow()
+{
+    m_showWhenReady = false;
+    const bool hadWindow = bool(m_window);
+    if (m_window) {
+        m_window->persistViewState();
+        m_window->hide();
+        m_window->deleteLater();
+        m_window = nullptr;
+    }
+    const auto &environment = m_client->environment();
+    if (environment.stateSettings) environment.stateSettings->flush(this);
+    if (environment.librarySettings) environment.librarySettings->flush(this);
+    if (hadWindow) m_client->post([](AppCore &core) { core.setFrontendAvailable(false); core.releaseWindow(); });
+    updateTray();
+}
+void DesktopShell::updateTray()
+{
+    const auto &state = m_client->environment().stateSettings;
+    const bool always = state && state->setting(QStringLiteral("tray.alwaysVisible"), QStringLiteral("false")) == QStringLiteral("true");
+    m_tray->setVisible(!m_quitting && (always || !m_window || !m_window->isVisible()));
+}
+void DesktopShell::quit()
+{
+    if (m_quitting) return;
+    m_quitting = true;
+    releaseWindow();
+    m_tray->hide();
+    m_shutdownTimer->start();
+    if (m_reader) m_reader->stop(); else m_readerStopped = true;
+    if (m_writer) m_writer->flush(this, [this](bool ok) { m_clean = m_clean && ok; m_writer->stop(); });
+    else m_writerStopped = true;
+    if (m_artwork) m_artwork->beginShutdown(); else m_artworkStopped = true;
+    PlaylistImportDialog::shutdownJobs(this, [this] {
+        m_importDialogsStopped = true;
+        maybeStopped();
+    });
+    m_runtime->shutdown();
+    maybeStopped();
+}
+void DesktopShell::maybeStopped()
+{
+    if (!m_quitting || m_finished || !m_runtimeStopped || !m_readerStopped || !m_writerStopped || !m_artworkStopped
+        || !m_importDialogsStopped) return;
+    m_finished = true;
+    m_shutdownTimer->stop();
+    emit stopped(m_clean);
+}

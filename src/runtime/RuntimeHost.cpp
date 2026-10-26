@@ -1,0 +1,423 @@
+#include "runtime/RuntimeHost.h"
+
+#include "app/AppCore.h"
+#include "db/Database.h"
+#include "db/SettingsStore.h"
+#include "extensions/ExtensionHost.h"
+#include "scrobble/LastFmScrobbler.h"
+#include "scrobble/ListenBrainzHub.h"
+#include "runtime/CoreClient.h"
+#include "runtime/OutputController.h"
+#include "runtime/PlaybackStateKeeper.h"
+#include "runtime/SnapshotPublisher.h"
+
+#include <QMetaObject>
+#include <QThread>
+#include <QTimer>
+#include <atomic>
+#include <algorithm>
+#include <exception>
+
+struct RuntimeHost::State {
+    QPointer<AppCore> core;
+    QPointer<SnapshotPublisher> publisher;
+    std::atomic<bool> stopping = false;
+    std::atomic<bool> clean = false;
+    std::atomic<bool> reported = false;
+};
+
+namespace {
+void deliverCommand(const QPointer<RuntimeHost> &receiver, CommandReply reply)
+{
+    if (!receiver) return;
+    QMetaObject::invokeMethod(receiver, [receiver, reply = std::move(reply)] {
+        if (receiver) emit receiver->commandFinished(reply);
+    }, Qt::QueuedConnection);
+}
+
+CommandReply executeCommand(AppCore &core, SnapshotPublisher &publisher,
+                            Async::RequestId request, const CoreCommand &command)
+{
+    CommandReply result{request, publisher.queueRevision(), Async::Status::Ok, {}};
+    auto *player = core.player();
+    auto *backend = core.backend();
+    auto *output = core.outputController();
+    using Kind = CoreCommand::Kind;
+    if (command.kind == Kind::PlayAt && !publisher.accepts(command.row)) {
+        result.status = Async::Status::Superseded;
+    }
+    if ((command.kind == Kind::MoveRows || command.kind == Kind::RemoveRows)
+        && !publisher.accepts(command.rows, command.row.queueRevision)) {
+        result.status = Async::Status::Superseded;
+    }
+    if (result.status != Async::Status::Ok) {
+        result.error = {QStringLiteral("queue_changed"), QStringLiteral("The queue changed before the command was applied")};
+        return result;
+    }
+    QVector<int> rows;
+    for (const auto &row : command.rows) rows.append(row.row);
+    if (command.kind == Kind::MoveRows && (command.destination < 0 || command.destination > player->queue().size())) {
+        result.status = Async::Status::Failed;
+        result.error = {QStringLiteral("invalid_destination"), QStringLiteral("Queue destination is outside the queue")};
+        return result;
+    }
+    // A queued output resume must never override a later explicit transport edit.
+    switch (command.kind) {
+    case Kind::Stop:
+    case Kind::Next: case Kind::Previous: case Kind::Seek: case Kind::SeekRelative:
+    case Kind::PlayAt: case Kind::AppendAndPlay: case Kind::MoveRows: case Kind::RemoveRows:
+    case Kind::ClearKeepingCurrent: case Kind::ClearAll: case Kind::ResetQueue: case Kind::ReplaceAndPlay:
+    case Kind::PlayTracksNext: case Kind::AppendTracks: case Kind::InjectTracks:
+    case Kind::CollapsePlayNext:
+        output->invalidatePendingTransport();
+        core.playbackStateKeeper()->invalidateResume();
+        break;
+    default: break;
+    }
+    switch (command.kind) {
+    case Kind::Play: player->play(); break;
+    case Kind::Pause: backend->pause(); break;
+    case Kind::TogglePlayPause: player->togglePlayPause(); break;
+    case Kind::Stop: player->stop(); break;
+    case Kind::Next: player->next(); break;
+    case Kind::Previous: player->previous(); break;
+    case Kind::Seek: player->seekTo(command.number); break;
+    case Kind::SeekRelative: player->seekRelative(command.number); break;
+    case Kind::SetVolume: player->setVolume(command.real); break;
+    case Kind::SetRepeatMode: player->setRepeatMode(static_cast<RepeatMode>(command.number)); break;
+    case Kind::SetShuffleMode: player->setShuffleMode(static_cast<ShuffleMode>(command.number)); break;
+    case Kind::SetLibraryShufflePercent: player->setLibraryShufflePercent(static_cast<int>(command.number)); break;
+    case Kind::SetRadioShufflePercent: player->setRadioShufflePercent(static_cast<int>(command.number)); break;
+    case Kind::SetRadioActive: player->setRadioActive(command.flag); break;
+    case Kind::PlayAt:
+        player->playAt(command.row.row, command.notifyScrobbler, command.startPaused,
+                       command.explicitJump, command.userInitiated); break;
+    case Kind::AppendAndPlay: if (!command.tracks.isEmpty()) player->appendAndPlay(command.tracks.first()); break;
+    case Kind::PlayTracksNext: player->playTracksNext(command.tracks); break;
+    case Kind::AppendTracks: player->appendTracks(command.tracks); break;
+    case Kind::InjectTracks: player->injectTracks(command.tracks); break;
+    case Kind::MoveRows: player->moveRows(rows, command.destination); break;
+    case Kind::RemoveRows: core.recordUserQueueRemovals(rows); player->removeRows(rows); break;
+    case Kind::ClearKeepingCurrent: player->clearKeepingCurrent(); break;
+    case Kind::ClearAll: player->clearAll(); break;
+    case Kind::CollapsePlayNext: player->collapsePlayNext(); break;
+    case Kind::ResetQueue: player->resetQueue(command.tracks, command.index, command.boundary); break;
+    case Kind::ReplaceAndPlay:
+        player->resetQueue(command.tracks, command.index);
+        if (command.index >= 0 && command.index < command.tracks.size())
+            player->playAt(command.index, command.notifyScrobbler, command.startPaused,
+                           command.explicitJump, command.userInitiated);
+        break;
+    case Kind::PresentTrack: if (!command.tracks.isEmpty()) player->presentTrack(command.tracks.first()); break;
+    case Kind::PatchTracks: player->patchTracksFromMetadata(command.tracks); break;
+    case Kind::MarkMissing: player->markTracksMissing(command.paths); break;
+    case Kind::UpdateRating: player->updateTrackRating(command.text, static_cast<int>(command.number), command.flag); break;
+    case Kind::ApplyRatingSync: player->applyRatingSync(command.text, static_cast<int>(command.number)); break;
+    case Kind::PrepareNext: player->prepareNext(); break;
+    case Kind::ArmStopAfterMinutes: player->armStopAfterMinutes(static_cast<int>(command.number)); break;
+    case Kind::ArmStopAfterDuration: player->armStopAfterDuration(std::chrono::milliseconds(command.number)); break;
+    case Kind::ArmStopAfterCompletions: player->armStopAfterCompletions(static_cast<int>(command.number)); break;
+    case Kind::CancelStopAfter: player->cancelStopAfter(); break;
+    case Kind::ResolveDsdTakeover: output->resolveDsdTakeover(static_cast<quint64>(command.number), command.flag); break;
+    case Kind::SetPendingDsdResumePosition: player->setPendingDsdResumePosition(command.number); break;
+    case Kind::ApplyPlaybackProfile: core.playbackStateKeeper()->invalidateResume(); output->applyProfile(command.profile); break;
+    case Kind::ReleaseOutputDevice: output->releaseHeldOutputDevice(); break;
+    case Kind::StartRadio:
+        if (!core.startRadio(command.paths)) {
+            result.status = Async::Status::Failed;
+            result.error = {QStringLiteral("radio_unavailable"), QStringLiteral("Start Radio: these tracks are unavailable in the library")};
+        }
+        break;
+    case Kind::StartArtistRadio:
+        if (!core.startArtistRadio(command.text, {.beforeQueueReplaced = {}, .finished = [owner = QPointer<AppCore>(&core)](AppCore::RadioStartOutcome outcome) {
+                if (owner && outcome == AppCore::RadioStartOutcome::Unavailable)
+                    emit owner->notice(QStringLiteral("Start Artist Radio: artist or candidate pool is unavailable"), 5000);
+            }})) result.status = Async::Status::Failed;
+        break;
+    case Kind::StartTasteRadio: {
+        const auto started = core.startTasteRadio(command.text, {.beforeQueueReplaced = {}, .finished = [owner = QPointer<AppCore>(&core)](AppCore::RadioStartOutcome outcome) {
+            if (owner && outcome == AppCore::RadioStartOutcome::Unavailable)
+                emit owner->notice(QStringLiteral("Taste radio: seed or candidate pool is unavailable"), 5000);
+        }});
+        if (started != AppCore::TasteRadioStart::Started) {
+            result.status = Async::Status::Failed;
+            result.error = {QStringLiteral("taste_radio_unavailable"), started == AppCore::TasteRadioStart::TooLarge
+                ? QStringLiteral("Taste radio: this seed exceeds 64 KiB once your genre aliases are applied")
+                : QStringLiteral("Taste radio: seed or candidate pool is unavailable")};
+        }
+        break;
+    }
+    case Kind::StartMix:
+        if (!core.startMix(command.text, {.beforeQueueReplaced = {}, .finished = [owner = QPointer<AppCore>(&core)](AppCore::RadioStartOutcome outcome) {
+                if (owner && outcome == AppCore::RadioStartOutcome::Unavailable)
+                    emit owner->notice(QStringLiteral("Not enough listening data for this mix yet"), 5000);
+            }})) result.status = Async::Status::Failed;
+        break;
+    case Kind::StopRadio: core.stopRadio(); break;
+    case Kind::RefreshRadioPicks:
+        if (!publisher.accepts(command.row)) result.status = Async::Status::Superseded;
+        else if (!core.refreshRadioPicksBelow(command.row.row)) result.status = Async::Status::Failed;
+        break;
+    case Kind::SetRadioExploration: core.setRadioExploration(static_cast<int>(command.number), command.flag); break;
+    case Kind::SetRadioBatchSize: core.setRadioBatchSize(static_cast<int>(command.number)); break;
+    case Kind::SetRadioRefillThreshold: core.setRadioRefillThreshold(static_cast<int>(command.number)); break;
+    case Kind::SetRadioAnchorMode: core.setRadioAnchorMode(command.text); break;
+    case Kind::SetRadioAdventurous: core.setRadioAdventurous(command.flag); break;
+    case Kind::ShowWindow: core.showWindow(); break;
+    case Kind::ReleaseWindow: core.releaseWindow(); break;
+    case Kind::Quit: core.quit(); break;
+    }
+    if (result.status == Async::Status::Failed) {
+        if (result.error.code.isEmpty())
+            result.error = {QStringLiteral("command_refused"), QStringLiteral("The requested action is unavailable")};
+        emit core.notice(result.error.message, 5000);
+    }
+    publisher.publish();
+    result.revision = publisher.queueRevision();
+    return result;
+}
+}
+
+RuntimeHost::RuntimeHost(QObject *parent) : RuntimeHost(Mode::Threaded, {}, parent) {}
+RuntimeHost::RuntimeHost(Mode mode, BackendFactory factory, QObject *parent)
+    : QObject(parent), m_state(std::make_shared<State>()), m_mode(mode), m_backendFactory(std::move(factory))
+{
+}
+
+RuntimeHost::~RuntimeHost()
+{
+    if (!m_stopping) shutdown();
+    // A stalled backend owns its thread until process exit. Destruction of the
+    // frontend must neither join it nor destroy a running QThread.
+    if (m_thread != nullptr) disconnect(m_thread, nullptr, this, nullptr);
+}
+
+AppCore *RuntimeHost::inlineRuntime() const
+{
+    if (m_mode != Mode::Inline || !m_dispatcher || m_dispatcher->thread() != QThread::currentThread()) return nullptr;
+    return m_state->core.data();
+}
+
+void RuntimeHost::start()
+{
+    if (m_started || m_stopping) return;
+    m_started = true;
+    m_dispatcher = new QObject;
+    if (m_mode == Mode::Threaded) {
+        m_thread = new QThread;
+        m_thread->setObjectName(QStringLiteral("muzaiten-runtime"));
+        m_dispatcher->moveToThread(m_thread);
+        connect(m_thread, &QThread::finished, m_dispatcher, &QObject::deleteLater);
+        connect(m_thread, &QThread::finished, m_thread, &QObject::deleteLater);
+    }
+    const QPointer<RuntimeHost> receiver(this);
+    const auto state = m_state;
+    const QPointer<QObject> dispatcher = m_dispatcher;
+    const auto factory = m_backendFactory;
+    QMetaObject::invokeMethod(dispatcher, [receiver, state, dispatcher, factory] {
+        if (state->stopping || !dispatcher) return;
+        try {
+            state->core = new AppCore(factory ? factory() : nullptr, dispatcher);
+            auto &core = *state->core;
+            state->publisher = new SnapshotPublisher(core, dispatcher);
+            auto *publisher = state->publisher.data();
+            auto *host = receiver.data();
+            if (!host) return;
+            QObject::connect(publisher, &SnapshotPublisher::snapshotChanged, host, &RuntimeHost::snapshotChanged, Qt::QueuedConnection);
+            QObject::connect(&core, &AppCore::notice, host, &RuntimeHost::notice, Qt::QueuedConnection);
+            QObject::connect(&core, &AppCore::showWindowRequested, host, &RuntimeHost::showWindowRequested, Qt::QueuedConnection);
+            QObject::connect(&core, &AppCore::releaseWindowRequested, host, &RuntimeHost::releaseWindowRequested, Qt::QueuedConnection);
+            QObject::connect(&core, &AppCore::quitRequested, host, &RuntimeHost::quitRequested, Qt::QueuedConnection);
+            QObject::connect(&core, &AppCore::backfillStatusChanged, host, &RuntimeHost::backfillStatusChanged, Qt::QueuedConnection);
+            QObject::connect(&core, &AppCore::featureIndexMaintenanceFinished, host, &RuntimeHost::featureIndexMaintenanceFinished, Qt::QueuedConnection);
+            QObject::connect(core.lastFmScrobbler(), &LastFmScrobbler::authenticationUrlReady, host, &RuntimeHost::lastFmAuthenticationUrlReady, Qt::QueuedConnection);
+            QObject::connect(core.lastFmScrobbler(), &LastFmScrobbler::authenticationSucceeded, &core,
+                [receiver](const QString &username, const QString &) {
+                    if (receiver) QMetaObject::invokeMethod(receiver, [receiver, username] {
+                        if (receiver) emit receiver->lastFmAuthenticationSucceeded(username);
+                    }, Qt::QueuedConnection);
+                });
+            QObject::connect(core.lastFmScrobbler(), &LastFmScrobbler::authenticationFailed, host, &RuntimeHost::lastFmAuthenticationFailed, Qt::QueuedConnection);
+            QObject::connect(core.listenBrainzHub(), &ListenBrainzHub::tokenValidated, host, &RuntimeHost::scrobbleTokenValidated, Qt::QueuedConnection);
+            QObject::connect(core.listenBrainzHub(), &ListenBrainzHub::backlogProcessed, host, &RuntimeHost::scrobbleBacklogProcessed, Qt::QueuedConnection);
+            QObject::connect(core.listenBrainzHub(), &ListenBrainzHub::submissionFailed, host, &RuntimeHost::scrobbleSubmissionFailed, Qt::QueuedConnection);
+            QObject::connect(core.lastFmScrobbler(), &LastFmScrobbler::backlogProcessed, host,
+                [receiver](int sent, int skipped, int remaining) {
+                    if (receiver) emit receiver->scrobbleBacklogProcessed(ScrobbleDestinationConfig::lastFmId(), sent, skipped, remaining);
+                }, Qt::QueuedConnection);
+            QObject::connect(core.lastFmScrobbler(), &LastFmScrobbler::submissionFailed, host,
+                [receiver](const QString &message) {
+                    if (receiver) emit receiver->scrobbleSubmissionFailed(ScrobbleDestinationConfig::lastFmId(), message);
+                }, Qt::QueuedConnection);
+            QObject::connect(core.extensionHost(), &ExtensionHost::extensionsChanged, host, &RuntimeHost::extensionsChanged, Qt::QueuedConnection);
+            QObject::connect(core.scanService(), &ScanService::progress, host, &RuntimeHost::scanProgress, Qt::QueuedConnection);
+            QObject::connect(core.scanService(), &ScanService::finished, host, &RuntimeHost::scanFinished, Qt::QueuedConnection);
+            QObject::connect(core.scanService(), &ScanService::busyChanged, host, &RuntimeHost::scanBusyChanged, Qt::QueuedConnection);
+            QObject::connect(core.scanService(), &ScanService::libraryChanged, host, &RuntimeHost::libraryChanged, Qt::QueuedConnection);
+            QObject::connect(core.scanService(), &ScanService::playlistsChanged, host, &RuntimeHost::playlistsChanged, Qt::QueuedConnection);
+            QObject::connect(core.scanService(), &ScanService::tracksCommitted, host, &RuntimeHost::tracksCommitted, Qt::QueuedConnection);
+            QObject::connect(core.scanService(), &ScanService::tracksMarkedMissing, host, &RuntimeHost::tracksMarkedMissing, Qt::QueuedConnection);
+            QObject::connect(core.importService(), &ImportService::mpdProgress, host, &RuntimeHost::importMpdProgress, Qt::QueuedConnection);
+            QObject::connect(core.importService(), &ImportService::mpdFinished, host, &RuntimeHost::importMpdFinished, Qt::QueuedConnection);
+            QObject::connect(core.importService(), &ImportService::playlistsCreated, host, &RuntimeHost::importPlaylistsCreated, Qt::QueuedConnection);
+            QObject::connect(core.importService(), &ImportService::playlistItemsAppended, host, &RuntimeHost::importPlaylistItemsAppended, Qt::QueuedConnection);
+            QObject::connect(core.importService(), &ImportService::playlistFinished, host, &RuntimeHost::importPlaylistFinished, Qt::QueuedConnection);
+            QObject::connect(core.importService(), &ImportService::dropFinished, host, &RuntimeHost::importDropFinished, Qt::QueuedConnection);
+            QObject::connect(core.ratingSyncService(), &RatingSyncService::ratingChanged, host, &RuntimeHost::ratingChanged, Qt::QueuedConnection);
+            QObject::connect(core.ratingSyncService(), &RatingSyncService::progress, host, &RuntimeHost::ratingProgress, Qt::QueuedConnection);
+            QObject::connect(core.ratingSyncService(), &RatingSyncService::finished, host, &RuntimeHost::ratingFinished, Qt::QueuedConnection);
+            QObject::connect(core.ratingSyncService(), &RatingSyncService::albumRatingChanged, host, &RuntimeHost::albumRatingChanged, Qt::QueuedConnection);
+            QObject::connect(core.analysisService(), &AnalysisService::statusChanged, host, &RuntimeHost::analysisStatusChanged, Qt::QueuedConnection);
+            QObject::connect(core.analysisService(), &AnalysisService::finished, host, &RuntimeHost::analysisFinished, Qt::QueuedConnection);
+            QObject::connect(core.analysisService(), &AnalysisService::semanticStatusFinished, host, &RuntimeHost::semanticStatusFinished, Qt::QueuedConnection);
+            QObject::connect(core.analysisService(), &AnalysisService::semanticModelProgress, host, &RuntimeHost::semanticModelProgress, Qt::QueuedConnection);
+            QObject::connect(core.analysisService(), &AnalysisService::semanticModelFinished, host, &RuntimeHost::semanticModelFinished, Qt::QueuedConnection);
+            QObject::connect(core.player(), &PlayerCore::trackUnresolvable, host, [receiver](Track track) {
+                if (receiver) emit receiver->playerEvent(QStringLiteral("unresolvable"), track, {});
+            }, Qt::QueuedConnection);
+            QObject::connect(core.player(), &PlayerCore::trackStartSkipped, host, [receiver](Track track, QString reason) {
+                if (receiver) emit receiver->playerEvent(QStringLiteral("skipped"), track, reason);
+            }, Qt::QueuedConnection);
+            QObject::connect(core.player(), &PlayerCore::stopAfterTriggered, host, [receiver] {
+                if (receiver) emit receiver->playerEvent(QStringLiteral("stop-after"), {}, {});
+            }, Qt::QueuedConnection);
+            QObject::connect(core.backend(), &PlaybackBackend::errorOccurred, host, [receiver](QString reason) {
+                if (receiver) emit receiver->playerEvent(QStringLiteral("error"), {}, reason);
+            }, Qt::QueuedConnection);
+            RuntimeEnvironment environment{core.settings()->mirror(), core.database()->settingsMirror(),
+                core.databasePath(), core.playlistDatabasePath(), core.listenHistoryPath(), core.featuresPath(), core.storageWarnings()};
+            QMetaObject::invokeMethod(host, [receiver, environment = std::move(environment)] {
+                if (receiver) emit receiver->environmentReady(environment);
+            }, Qt::QueuedConnection);
+            publisher->publish();
+            QMetaObject::invokeMethod(host, [receiver] {
+                if (!receiver || receiver->m_stopping) return;
+                receiver->m_ready = true;
+                emit receiver->ready();
+            }, Qt::QueuedConnection);
+        } catch (const StartupStorage::Failure &failure) {
+            QMetaObject::invokeMethod(receiver, [receiver, report = failure.report] {
+                if (receiver) emit receiver->startupFailed(report);
+            }, Qt::QueuedConnection);
+        } catch (const std::exception &) {
+            const StartupStorage::Report report{{{QStringLiteral("runtime"), {},
+                QStringLiteral("Runtime initialization failed"), true}}, QStringLiteral("initialize")};
+            QMetaObject::invokeMethod(receiver, [receiver, report] {
+                if (receiver) emit receiver->startupFailed(report);
+            }, Qt::QueuedConnection);
+        } catch (...) {
+            const StartupStorage::Report report{{{QStringLiteral("runtime"), {},
+                QStringLiteral("Runtime initialization failed"), true}}, QStringLiteral("initialize")};
+            QMetaObject::invokeMethod(receiver, [receiver, report] {
+                if (receiver) emit receiver->startupFailed(report);
+            }, Qt::QueuedConnection);
+        }
+    }, Qt::QueuedConnection);
+    if (m_thread != nullptr) m_thread->start();
+}
+
+void RuntimeHost::enqueue(Async::RequestId request, CoreCommand command)
+{
+    const QPointer<RuntimeHost> receiver(this);
+    const auto state = m_state;
+    if (!m_dispatcher) {
+        QMetaObject::invokeMethod(this, [receiver, request] {
+            deliverCommand(receiver, {request, 0, Async::Status::Canceled,
+                {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}});
+        }, Qt::QueuedConnection);
+        return;
+    }
+    QMetaObject::invokeMethod(m_dispatcher, [state, receiver, request, command = std::move(command)] {
+        if (state->stopping || !state->core || !state->publisher) {
+            deliverCommand(receiver, {request, 0, Async::Status::Canceled,
+                {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}});
+            return;
+        }
+        try {
+            deliverCommand(receiver, executeCommand(*state->core, *state->publisher, request, command));
+        } catch (...) {
+            deliverCommand(receiver, {request, state->publisher->queueRevision(), Async::Status::Failed,
+                {QStringLiteral("command_failed"), QStringLiteral("The runtime command failed")}});
+        }
+    }, Qt::QueuedConnection);
+}
+
+void RuntimeHost::enqueueWork(Async::RequestId request, QObject *context,
+    std::function<QJsonObject(AppCore &)> work, std::function<void(Async::Result<QJsonObject>)> done)
+{
+    const QPointer<QObject> receiver(context);
+    const auto state = m_state;
+    const auto finish = [receiver, done = std::move(done)](Async::Result<QJsonObject> result) {
+        if (!receiver) return;
+        QMetaObject::invokeMethod(receiver, [receiver, done, result = std::move(result)]() mutable {
+            if (receiver && done) done(std::move(result));
+        }, Qt::QueuedConnection);
+    };
+    if (!m_dispatcher) {
+        finish({request, 0, Async::Status::Canceled, {},
+            {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}});
+        return;
+    }
+    QMetaObject::invokeMethod(m_dispatcher, [state, receiver, request, work = std::move(work), finish] {
+        if (!receiver) return;
+        if (state->stopping || !state->core || !state->publisher) {
+            finish({request, 0, Async::Status::Canceled, {},
+                {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}});
+            return;
+        }
+        Async::Result<QJsonObject> result;
+        result.request = request;
+        result.revision = state->publisher->queueRevision();
+        try {
+            result.value = work(*state->core);
+            result.status = Async::Status::Ok;
+            state->publisher->publish();
+        } catch (...) {
+            result.error = {QStringLiteral("request_failed"), QStringLiteral("The runtime request failed")};
+        }
+        finish(std::move(result));
+    }, Qt::QueuedConnection);
+}
+
+void RuntimeHost::shutdown(std::chrono::milliseconds budget)
+{
+    if (m_stopping) return;
+    m_stopping = true;
+    m_ready = false;
+    const auto state = m_state;
+    state->stopping = true;
+    const QPointer<RuntimeHost> receiver(this);
+    const QPointer<QObject> dispatcher = m_dispatcher;
+    const QPointer<QThread> thread(m_thread);
+    if (!dispatcher) {
+        if (!state->reported.exchange(true)) QMetaObject::invokeMethod(this, [receiver] {
+            if (receiver) emit receiver->stopped(true);
+        }, Qt::QueuedConnection);
+        return;
+    }
+    if (thread) {
+        connect(thread, &QThread::finished, this, [receiver, state] {
+            if (receiver && !state->reported.exchange(true)) emit receiver->stopped(state->clean);
+        });
+    }
+    QMetaObject::invokeMethod(dispatcher, [receiver, state, dispatcher, thread, budget] {
+        const auto finish = [receiver, state, dispatcher, thread](bool clean) {
+            if (state->core) { delete state->core.data(); state->core = nullptr; }
+            if (state->publisher) { delete state->publisher.data(); state->publisher = nullptr; }
+            state->clean = clean;
+            if (thread) thread->quit();
+            else {
+                if (dispatcher) dispatcher->deleteLater();
+                if (receiver) QMetaObject::invokeMethod(receiver, [receiver, state] {
+                    if (receiver && !state->reported.exchange(true)) emit receiver->stopped(state->clean);
+                }, Qt::QueuedConnection);
+            }
+        };
+        if (state->core) state->core->beginShutdown(finish, budget);
+        else finish(true);
+    }, Qt::QueuedConnection);
+    const qint64 timeout = std::max<qint64>(0, budget.count());
+    QTimer::singleShot(std::chrono::milliseconds(timeout), this, [receiver, state] {
+        if (receiver && !state->reported.exchange(true)) emit receiver->stopped(false);
+    });
+}

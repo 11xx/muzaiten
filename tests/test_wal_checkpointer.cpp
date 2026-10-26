@@ -1,8 +1,11 @@
 #include "db/SettingsStore.h"
+#include "db/SettingsMirror.h"
 #include "db/WalCheckpointer.h"
 #include "scrobble/ListenHistoryStore.h"
 
 #include <QElapsedTimer>
+#include <QEventLoop>
+#include <QTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QTemporaryDir>
@@ -48,6 +51,38 @@ static ListenHistoryStore::RadioPickEvent radioPick(int index)
     return event;
 }
 
+// Complete each intended transaction through the writer's asynchronous barrier.
+// Merely accepting an edit does not establish any WAL frames on disk.
+static bool flushSettings(SettingsStore &store)
+{
+    QEventLoop loop;
+    QTimer deadline;
+    deadline.setSingleShot(true);
+    deadline.setInterval(10000);
+    QObject::connect(&deadline, &QTimer::timeout, &loop, &QEventLoop::quit);
+    bool finished = false;
+    bool persisted = false;
+    store.mirror()->flush(&loop, [&](bool ok) {
+        finished = true;
+        persisted = ok;
+        loop.quit();
+    });
+    deadline.start();
+    loop.exec();
+    return finished && persisted;
+}
+
+static bool stopSettings(SettingsStore &store, WalCheckpointer *checkpointer = nullptr)
+{
+    QObject context;
+    bool mirrorStopped = false;
+    bool checkpointerStopped = checkpointer == nullptr;
+    QObject::connect(store.mirror().get(), &SettingsMirror::stopped, &context, [&] { mirrorStopped = true; });
+    store.mirror()->stop();
+    if (checkpointer) checkpointer->shutdown(&context, [&] { checkpointerStopped = true; });
+    return QTest::qWaitFor([&] { return mirrorStopped && checkpointerStopped; }, 10000);
+}
+
 class TestWalCheckpointer final : public QObject {
     Q_OBJECT
 
@@ -63,7 +98,7 @@ private slots:
 // 2,000 radio picks without ever checkpointing or restarting the WAL. Rejects a
 // connection that still checkpoints automatically: past about 1,000 WAL pages
 // one pick's commit runs the checkpoint and the next restarts the WAL, both
-// on the recording (GUI) thread.
+// on the recording thread.
 void TestWalCheckpointer::historyRecordingNeverCheckpoints()
 {
     QTemporaryDir dir;
@@ -94,16 +129,21 @@ void TestWalCheckpointer::settingsWritesNeverCheckpoint()
     QVERIFY(store.isOpen());
     QVERIFY(store.disableAutoCheckpoint());
     QVERIFY(store.setSetting(QStringLiteral("volume"), QStringLiteral("0")));
+    QVERIFY(flushSettings(store));
     const std::optional<WalHeader> before = walHeader(path);
     QVERIFY(before.has_value());
 
-    for (int i = 1; i <= 2000; ++i) QVERIFY(store.setSetting(QStringLiteral("volume"), QString::number(i % 100)));
+    for (int i = 1; i <= 2000; ++i) {
+        QVERIFY(store.setSetting(QStringLiteral("volume"), QString::number(i % 100)));
+        QVERIFY(flushSettings(store));
+    }
 
     const std::optional<WalHeader> after = walHeader(path);
     QVERIFY(after.has_value());
     QCOMPARE(after->checkpointSequence, before->checkpointSequence);
     QVERIFY2(after->frames > 1000, "the writes must outgrow the automatic checkpoint threshold");
     QCOMPARE(store.setting(QStringLiteral("volume")), QStringLiteral("0"));
+    QVERIFY(stopSettings(store));
 }
 
 // Claim: once a watched store's WAL holds kIdleCheckpointFrames frames and its
@@ -119,24 +159,35 @@ void TestWalCheckpointer::checkpointerRestartsTheWalOnceWritesPause()
     QVERIFY(store.isOpen());
     QVERIFY(store.disableAutoCheckpoint());
     WalCheckpointer checkpointer(20ms);
-    QVERIFY(checkpointer.watch(path));
-
     for (int i = 0; i < WalCheckpointer::kIdleCheckpointFrames + 100; ++i) {
         QVERIFY(store.setSetting(QStringLiteral("key.%1").arg(i), QString::number(i)));
+    }
+    QVERIFY(flushSettings(store));
+    // A committed WAL below the forced threshold isolates the idle condition.
+    // The checkpointer starts observing after seeding, so only this pause can
+    // authorize its first checkpoint.
+    int value = 0;
+    while (walHeader(path)->frames < WalCheckpointer::kIdleCheckpointFrames + 100) {
+        QVERIFY(store.setSetting(QStringLiteral("wal.threshold"), QString::number(++value)));
+        QVERIFY(flushSettings(store));
     }
     const std::optional<WalHeader> written = walHeader(path);
     QVERIFY(written.has_value());
     QVERIFY(written->frames >= WalCheckpointer::kIdleCheckpointFrames);
+    QVERIFY(written->frames < WalCheckpointer::kForcedCheckpointFrames);
+    QVERIFY(checkpointer.watch(path));
 
     // Restarted, and truncated to the restarting write's one frame.
     QTRY_VERIFY_WITH_TIMEOUT(walHeader(path)->checkpointSequence != written->checkpointSequence
                                  && walHeader(path)->frames == 1, 5000);
     const std::optional<WalHeader> restarted = walHeader(path);
     QVERIFY(store.setSetting(QStringLiteral("after"), QStringLiteral("restart")));
+    QVERIFY(flushSettings(store));
     QCOMPARE(walHeader(path)->checkpointSequence, restarted->checkpointSequence);
     QCOMPARE(store.setting(QStringLiteral("key.%1").arg(WalCheckpointer::kIdleCheckpointFrames + 99)),
              QString::number(WalCheckpointer::kIdleCheckpointFrames + 99));
     QCOMPARE(store.setting(QStringLiteral("after")), QStringLiteral("restart"));
+    QVERIFY(stopSettings(store, &checkpointer));
 }
 
 // Claim: a WAL below kIdleCheckpointFrames is left alone however long its
@@ -154,11 +205,13 @@ void TestWalCheckpointer::checkpointerLeavesASmallWalAlone()
     QVERIFY(checkpointer.watch(path));
 
     for (int i = 0; i < 50; ++i) QVERIFY(store.setSetting(QStringLiteral("key.%1").arg(i), QString::number(i)));
+    QVERIFY(flushSettings(store));
     const std::optional<WalHeader> written = walHeader(path);
     QVERIFY(written.has_value());
     QTest::qWait(300);
     QCOMPARE(walHeader(path)->checkpointSequence, written->checkpointSequence);
     QCOMPARE(walHeader(path)->frames, written->frames);
+    QVERIFY(stopSettings(store, &checkpointer));
 }
 
 // Claim: writes that never pause are checkpointed once the WAL reaches
@@ -175,6 +228,7 @@ void TestWalCheckpointer::checkpointerCheckpointsWritesThatNeverPause()
     WalCheckpointer checkpointer(10ms);
     QVERIFY(checkpointer.watch(path));
     QVERIFY(store.setSetting(QStringLiteral("volume"), QStringLiteral("0")));
+    QVERIFY(flushSettings(store));
     const std::optional<WalHeader> before = walHeader(path);
     QVERIFY(before.has_value());
 
@@ -184,12 +238,14 @@ void TestWalCheckpointer::checkpointerCheckpointsWritesThatNeverPause()
     qint64 mostFrames = 0;
     while (walHeader(path)->checkpointSequence == before->checkpointSequence && writing.elapsed() < 10000) {
         QVERIFY(store.setSetting(QStringLiteral("volume"), QString::number(++value % 100)));
+        QVERIFY(flushSettings(store));
         mostFrames = std::max(mostFrames, walHeader(path)->frames);
         QThread::usleep(500);
     }
     QVERIFY2(walHeader(path)->checkpointSequence != before->checkpointSequence,
              "continuous writes must be checkpointed without a pause");
     QVERIFY2(mostFrames < 1000, "the checkpoint must come before SQLite's automatic threshold");
+    QVERIFY(stopSettings(store, &checkpointer));
 }
 
 QTEST_MAIN(TestWalCheckpointer)

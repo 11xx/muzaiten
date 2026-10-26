@@ -9,6 +9,8 @@
 
 #include <optional>
 
+class LibraryReader;
+class LibraryWriter;
 class QAction;
 class QLabel;
 class QPushButton;
@@ -20,7 +22,7 @@ class ListeningHistoryPanel final : public QWidget {
     Q_OBJECT
 
 public:
-    ListeningHistoryPanel(ListenHistoryStore *store, ScrobbleDestinationSet destinations,
+    ListeningHistoryPanel(LibraryReader *reader, LibraryWriter *writer, ScrobbleDestinationSet destinations,
                            QWidget *parent = nullptr);
 
     // Adopts a destination set edited elsewhere while this panel is open,
@@ -58,7 +60,11 @@ private:
     QString destinationName(const QString &destinationId) const;
     std::optional<ListenHistoryStore::HistoryRow> selectedHistoryRow() const;
 
-    ListenHistoryStore *m_store = nullptr;
+    LibraryReader *m_reader = nullptr;
+    LibraryWriter *m_writer = nullptr;
+    quint64 m_revision = 0;
+    QHash<QString, int> m_pendingCounts;
+    QHash<QString, int> m_sentCounts;
     QAbstractTableModel *m_model = nullptr;
     QTableView *m_view = nullptr;
     ResponsiveColumnLayout *m_columnLayout = nullptr;

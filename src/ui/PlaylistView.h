@@ -16,6 +16,8 @@
 #include <QWidget>
 
 class PlaylistDatabase;
+class LibraryReader;
+class LibraryWriter;
 class NavigableTableView;
 class PanelSearchBar;
 class ResponsiveColumnLayout;
@@ -43,9 +45,8 @@ struct SavedQueuePlaylistEntry {
 
 // Key-5 playlist management centre: a playlist list on the left and the selected
 // playlist's items on the right. Keyboard-first (emacs + hjkl): h/l switch panes,
-// j/k/n/p move, Enter plays the focused playlist/item. Owns no data — reads/writes through a
-// PlaylistDatabase supplied by MainWindow and emits path-based signals that
-// MainWindow resolves against the library.
+// j/k/n/p move, Enter plays the focused playlist/item. Worker snapshots back
+// the visible rows; serialized edits update them after durable completion.
 class PlaylistView final : public QWidget {
     Q_OBJECT
 public:
@@ -54,8 +55,7 @@ public:
 
     enum class SelectorMetadata { None, CreatedAt, UpdatedAt, Comment };
 
-    void setDatabase(PlaylistDatabase *db);
-    void setTrackResolver(std::function<Track(const QString &)> resolver);
+    void setLibraryServices(LibraryReader *reader, LibraryWriter *writer);
     void setSavedQueueEntries(const QVector<SavedQueuePlaylistEntry> &entries);
     void reloadPlaylists();
     void reloadItems();
@@ -66,6 +66,8 @@ public:
     // stream in via refreshImportingPlaylist().
     void setPlaylistImporting(qint64 playlistId, bool importing);
     void refreshImportingPlaylist(qint64 playlistId);
+    void appendImportedItems(qint64 playlistId, const QVector<PlaylistItem> &items);
+    void setImportingPlaylists(const QSet<qint64> &ids);
     // Restores the item cursor to the row backing `itemId` (used after the edit
     // modal so keyboard focus stays on the row that was just edited). No-op if the
     // id is not in the current display.
@@ -255,8 +257,21 @@ private:
     // Shared removal: all selected rows, or only the missing ones when filtered.
     void removeSelectedItemsImpl(bool missingOnly);
 
-    PlaylistDatabase *m_db = nullptr;
-    std::function<Track(const QString &)> m_trackResolver;
+    void populatePlaylists();
+    void showCachedItems();
+    void writePlaylist(std::function<bool(PlaylistDatabase &, QString &)> work,
+                       std::function<void()> done = {});
+    LibraryReader *m_reader = nullptr;
+    LibraryWriter *m_writer = nullptr;
+    QObject *m_selectorContext = nullptr;
+    quint64 m_selectorRevision = 0;
+    quint64 m_itemsRevision = 0;
+    bool m_writePending = false;
+    std::function<void()> m_afterSelectorReload;
+    QHash<qint64, Playlist> m_playlists;
+    QVector<Playlist> m_playlistOrder;
+    QHash<qint64, QVector<PlaylistItem>> m_playlistItems;
+    QHash<QString, Track> m_trackCache;
     std::function<bool(const QString &, const QString &)> m_trackFlagResolver;
     qint64 m_currentPlaylistId = 0;
     QString m_currentQueueSnapshotId;

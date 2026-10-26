@@ -36,7 +36,9 @@
 #include "ui/MainWindow.h"
 #include "ui/PlayerBar.h"
 #include "ui/RightSidebar.h"
+#include "runtime/QueueSession.h"
 #undef private
+#include "NavigationFixture.h"
 
 #include <QApplication>
 #include <QEventLoop>
@@ -124,19 +126,6 @@ bool writeSilentWav(const QString &path, quint32 seconds = 1)
     return out.status() == QDataStream::Ok;
 }
 
-PlaybackProfile directProfile(const QString &stableId, const QString &hw)
-{
-    PlaybackProfile profile;
-    profile.mode = QStringLiteral("bit-perfect");
-    profile.sink = QStringLiteral("alsa");
-    profile.device = hw;
-    profile.deviceId = stableId;
-    profile.deviceLabel = QStringLiteral("Card A");
-    profile.softwareVolume = false;
-    profile.releaseSinkOnPause = true;
-    return profile;
-}
-
 QStringList trackPaths(const QVector<Track> &tracks)
 {
     QStringList paths;
@@ -160,7 +149,8 @@ QVector<Track> syntheticQueueTracks(int count)
     return tracks;
 }
 
-QJsonObject storedJsonObject(const SettingsStore &store, const QString &key)
+template <typename Store>
+QJsonObject storedJsonObject(const Store &store, const QString &key)
 {
     return QJsonDocument::fromJson(store.setting(key).toUtf8()).object();
 }
@@ -188,126 +178,25 @@ QJsonObject ipcRequest(AppCore &core, const QString &command, const QJsonObject 
     return QJsonDocument::fromJson(socket.readLine()).object();
 }
 
+bool demoNowPlaying(NavigationFixture &runtime, MainWindow &window, const QString &query,
+                    bool playing, double positionRatio)
+{
+    struct Completion { bool done = false; bool ok = false; QString error; };
+    auto result = std::make_shared<Completion>();
+    if (!runtime.drain()) return false;
+    window.showDemoNowPlaying(query, playing, positionRatio, [result](bool ok, QString error) {
+        result->ok = ok; result->error = std::move(error); result->done = true;
+    });
+    if (!QTest::qWaitFor([result] { return result->done; }, 10000) || !runtime.drain()) return false;
+    if (!result->ok) qWarning("Demo selection failed: %s", qPrintable(result->error));
+    return result->ok;
+}
+
 QString navigationStateTemplate()
 {
     const QString evidenceRoot = qEnvironmentVariable("MUZAITEN_TEST_EVIDENCE_DIR");
     return QDir(evidenceRoot.isEmpty() ? QDir::tempPath() : evidenceRoot)
         .filePath(QStringLiteral("navigation-XXXXXX"));
-}
-
-bool writeFixtureFile(const QString &path, const QByteArray &bytes)
-{
-    QFile file(path);
-    return file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(bytes) == bytes.size();
-}
-
-QJsonObject readFixtureObject(const QString &path)
-{
-    QFile file(path);
-    return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject{};
-}
-
-QJsonObject semanticStatusFixture(bool audioOnly = true, bool conversion = false)
-{
-    QJsonObject model{
-        {QStringLiteral("source"), QStringLiteral("https://example.org/model")},
-        {QStringLiteral("license"), QStringLiteral("CC0-1.0")},
-        {QStringLiteral("approximate_bytes"), 790'000'000},
-        {QStringLiteral("converted_approximate_bytes"), conversion ? 900'000'000 : 790'000'000},
-        {QStringLiteral("cache_path"), QStringLiteral("/isolated/model-cache")},
-        {QStringLiteral("sha256"), QString(64, QLatin1Char('a'))},
-    };
-    if (audioOnly) model.insert(QStringLiteral("audio_component_approximate_bytes"), 285'000'000);
-    return {{QStringLiteral("state"), QStringLiteral("provider-ready")},
-            {QStringLiteral("provider_path"), QStringLiteral("/isolated/provider")},
-            {QStringLiteral("provider_source"), QStringLiteral("saved")},
-            {QStringLiteral("provider"), QJsonObject{{QStringLiteral("model"), model}}}};
-}
-
-class DelayedSemanticStatusFixture final {
-public:
-    DelayedSemanticStatusFixture()
-        : root(QDir(qEnvironmentVariable("MUZAITEN_STATE_ROOT")).filePath(QStringLiteral("semantic-helper")))
-        , binary(QDir(root).filePath(QStringLiteral("muzaiten-features")))
-        , savedPath(qgetenv("PATH"))
-    {
-    }
-
-    ~DelayedSemanticStatusFixture() { qputenv("PATH", savedPath); }
-
-    bool install()
-    {
-        if (!QDir().mkpath(root)) return false;
-        const QByteArray script = R"PY(#!/usr/bin/env python3
-import json
-import pathlib
-import sys
-import time
-
-root = pathlib.Path(__file__).resolve().parent
-args = sys.argv[1:]
-
-def record_json(path, value):
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(value))
-    temporary.replace(path)
-
-if args[0] == "status":
-    request = json.loads((root / "request.json").read_text())
-    gate = root / request["id"]
-    gate.mkdir(exist_ok=True)
-    record_json(gate / "started.json", {"args": args})
-    while not (gate / "release").exists():
-        time.sleep(0.01)
-    print(request["stdout"], flush=True)
-    sys.exit(request["exit_code"])
-if args[:2] == ["model", "download"]:
-    record_json(root / "download.json", {"args": args})
-    print(json.dumps({"event": "progress", "completed": 1, "total": 1}), flush=True)
-    sys.exit(0)
-sys.exit(2)
-)PY";
-        if (!writeFixtureFile(binary, script)
-            || !QFile::setPermissions(binary, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner)) return false;
-        qputenv("PATH", root.toUtf8() + ':' + savedPath);
-        return prepare(QStringLiteral("first"));
-    }
-
-    bool prepare(const QString &id, const QJsonObject &semantic = semanticStatusFixture(),
-                 int exitCode = 0, bool malformed = false)
-    {
-        const QString output = malformed ? QStringLiteral("invalid JSON")
-            : QString::fromUtf8(QJsonDocument(QJsonObject{{QStringLiteral("semantic"), semantic}})
-                                    .toJson(QJsonDocument::Compact));
-        return writeFixtureFile(QDir(root).filePath(QStringLiteral("request.json")),
-            QJsonDocument(QJsonObject{{QStringLiteral("id"), id}, {QStringLiteral("stdout"), output},
-                                      {QStringLiteral("exit_code"), exitCode}}).toJson());
-    }
-
-    QString startedPath(const QString &id = QStringLiteral("first")) const
-    {
-        return QDir(root).filePath(id + QStringLiteral("/started.json"));
-    }
-
-    bool release(const QString &id = QStringLiteral("first")) const
-    {
-        return QDir().mkpath(QDir(root).filePath(id))
-            && writeFixtureFile(QDir(root).filePath(id + QStringLiteral("/release")), {});
-    }
-
-    QString downloadPath() const { return QDir(root).filePath(QStringLiteral("download.json")); }
-
-    const QString root;
-    const QString binary;
-    const QByteArray savedPath;
-};
-
-QAbstractButton *messageButton(QMessageBox *box, const QString &text)
-{
-    for (QAbstractButton *button : box->buttons()) {
-        if (button->text() == text) return button;
-    }
-    return nullptr;
 }
 
 class WindowConstructionProbe final : public QObject {
@@ -355,7 +244,7 @@ private slots:
                                           Q_ARG(quint64, quint64{1}),
                                           Q_ARG(QVector<Search::ScoredResult>, results),
                                           Q_ARG(int, 0), Q_ARG(int, 2)));
-        QVERIFY(!hidden->isHidden());
+        QTRY_VERIFY(!hidden->isHidden());
         QCoreApplication::processEvents();
         const int searchWidth = query->width();
         query->setText(QStringLiteral("green"));
@@ -409,17 +298,21 @@ private slots:
         }
         const QVector<Track> saved = savedQueue ? syntheticQueueTracks(2) : QVector<Track>{};
         {
-            AppCore fixture;
+            NavigationFixture fixtureRuntime;
+            QVERIFY2(fixtureRuntime.start(), qPrintable(fixtureRuntime.startupError()));
+            AppCore &fixture = fixtureRuntime.core();
             fixture.player()->resetQueue(saved);
             fixture.queueSession()->saveQueueState();
         }
-        AppCore core;
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
         QSignalSpy resets(core.player(), &PlayerCore::queueReset);
         QJsonObject enqueueReply;
         QJsonObject raiseReply;
         WindowConstructionProbe probe;
         probe.onConstruction = [&]() {
-            QVERIFY(core.window() == nullptr);
+            QVERIFY(coreRuntime.window() == nullptr);
             enqueueReply = ipcRequest(core, QStringLiteral("enqueue"),
                 {{QStringLiteral("paths"), paths}, {QStringLiteral("play"), true}});
             emit core.mpris()->raiseRequested();
@@ -429,7 +322,7 @@ private slots:
         };
         qApp->installEventFilter(&probe);
         const auto removeProbe = qScopeGuard([&]() { qApp->removeEventFilter(&probe); });
-        core.showWindow();
+        coreRuntime.showWindow();
         QVERIFY(probe.fired);
         QVERIFY(enqueueReply.value(QStringLiteral("ok")).toBool());
         QCOMPARE(enqueueReply.value(QStringLiteral("enqueued")).toInt(), 3);
@@ -441,7 +334,7 @@ private slots:
         QCOMPARE(core.player()->queueIndex(), saved.size());
         QCOMPARE(resets.count(), 0);
         QCOMPARE(probe.windows.size(), 1);
-        QCOMPARE(core.window()->m_queueStore->tracks().size(), expected.size());
+        QCOMPARE(coreRuntime.window()->m_queueStore->tracks().size(), expected.size());
         core.player()->stop();
     }
 
@@ -456,9 +349,13 @@ private slots:
             QVERIFY(writeSilentWav(tracks[i].path, 20));
         }
         {
-            AppCore fixture;
+            NavigationFixture fixtureRuntime;
+            QVERIFY2(fixtureRuntime.start(), qPrintable(fixtureRuntime.startupError()));
+            AppCore &fixture = fixtureRuntime.core();
             fixture.player()->resetQueue(tracks, 0, 2);
             fixture.player()->setRepeatMode(RepeatMode::All);
+            fixture.player()->playAt(0, false, true);
+            QTRY_COMPARE(fixture.backend()->state(), PlaybackBackend::State::Paused);
             fixture.queueSession()->saveQueueState();
             QVERIFY(fixture.settings()->setSetting(QStringLiteral("playback.state"),
                 QString::fromUtf8(QJsonDocument(QJsonObject{{QStringLiteral("queueIndex"), 0},
@@ -466,8 +363,10 @@ private slots:
                     {QStringLiteral("positionMs"), QStringLiteral("0")},
                     {QStringLiteral("state"), QStringLiteral("paused")}}).toJson(QJsonDocument::Compact))));
         }
-        AppCore core;
-        QVERIFY(core.window() == nullptr);
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
+        QVERIFY(coreRuntime.window() == nullptr);
         QVERIFY(core.backend()->hasSource());
         QCOMPARE(trackPaths(core.player()->queue()), trackPaths(tracks));
         QCOMPARE(core.player()->currentTrack().path, tracks.first().path);
@@ -482,7 +381,7 @@ private slots:
         QCOMPARE(core.player()->currentTrack().path, tracks.first().path);
         emit core.mpris()->nextRequested();
         QCOMPARE(core.player()->currentTrack().path, tracks.last().path);
-        QVERIFY(core.window() == nullptr);
+        QVERIFY(coreRuntime.window() == nullptr);
         core.player()->stop();
     }
 
@@ -498,17 +397,19 @@ private slots:
         }
         QString identity;
         {
-            AppCore core;
+            NavigationFixture coreRuntime;
+            QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+            [[maybe_unused]] AppCore &core = coreRuntime.core();
             core.player()->resetQueue(tracks.mid(0, 2), 0);
             core.queueSession()->setQueueIdentity(QStringLiteral("queue:playlist"), QStringLiteral("playlist"),
                                                   core.playlistDatabase()->createPlaylist(QStringLiteral("Source")),
                                                   QStringLiteral("Source"));
             identity = core.queueSession()->queueId();
-            core.showWindow();
-            QVERIFY(core.window()->queueIsPlaylistSourced());
-            core.releaseWindow();
+            coreRuntime.showWindow();
+            QVERIFY(coreRuntime.window()->queueIsPlaylistSourced());
+            coreRuntime.releaseWindow();
             QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
-            QVERIFY(core.window() == nullptr);
+            QVERIFY(coreRuntime.window() == nullptr);
             QCOMPARE(ipcRequest(core, QStringLiteral("enqueue"),
                 {{QStringLiteral("paths"), QJsonArray{tracks.last().path}}, {QStringLiteral("next"), true}})
                          .value(QStringLiteral("enqueued")).toInt(), 1);
@@ -531,24 +432,26 @@ private slots:
             const int index = core.player()->queueIndex();
             const int boundary = core.player()->playNextInsertIndex();
             QSignalSpy resets(core.player(), &PlayerCore::queueReset);
-            core.showWindow();
+            coreRuntime.showWindow();
             QCOMPARE(trackPaths(core.player()->queue()), expected);
             QCOMPARE(core.player()->queueIndex(), index);
             QCOMPARE(core.player()->playNextInsertIndex(), boundary);
             QCOMPARE(core.player()->shuffleMode(), ShuffleMode::Queue);
             QCOMPARE(core.queueSession()->queueId(), identity);
-            QVERIFY(core.window()->queueIsPlaylistSourced());
-            QCOMPARE(core.window()->m_playerBar->m_shuffleMode, ShuffleMode::Queue);
-            QCOMPARE(core.window()->m_queueStore->currentIndex(), index);
+            QVERIFY(coreRuntime.window()->queueIsPlaylistSourced());
+            QCOMPARE(coreRuntime.window()->m_playerBar->m_shuffleMode, ShuffleMode::Queue);
+            QCOMPARE(coreRuntime.window()->m_queueStore->currentIndex(), index);
             QCOMPARE(resets.count(), 0);
-            core.releaseWindow();
+            coreRuntime.releaseWindow();
             QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
             core.player()->appendTracks({tracks.first()});
             // Destruction must flush a pending headless save as well.
             core.player()->stop();
         }
-        AppCore restored;
-        QVERIFY(restored.window() == nullptr);
+        NavigationFixture restoredRuntime;
+        QVERIFY2(restoredRuntime.start(), qPrintable(restoredRuntime.startupError()));
+        AppCore &restored = restoredRuntime.core();
+        QVERIFY(restoredRuntime.window() == nullptr);
         QCOMPARE(restored.player()->queue().size(), 4);
         QCOMPARE(restored.queueSession()->queueId(), identity);
         QCOMPARE(restored.player()->shuffleMode(), ShuffleMode::Queue);
@@ -558,7 +461,9 @@ private slots:
 
     void normalSearchReopenRefreshesRetaggedRows()
     {
-        AppCore core;
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
         Track track;
         track.path = QStringLiteral("/cache/example.flac");
         track.parentDir = QStringLiteral("/cache");
@@ -569,7 +474,8 @@ private slots:
         QVERIFY(core.database()->upsertTrack(track));
         const QString cache = Search::IndexCache::defaultPath();
         {
-            MainWindow window(&core);
+            auto windowOwner = coreRuntime.makeWindow();
+            MainWindow &window = *windowOwner;
             window.switchMainView(MainView::Search);
             QTRY_COMPARE(Search::IndexCache::read(cache).records.value(0).title, QStringLiteral("Original"));
         }
@@ -582,7 +488,8 @@ private slots:
             QCoreApplication::processEvents();
             QCOMPARE(Search::IndexCache::read(cache).records.value(0).title, QStringLiteral("Original"));
         }
-        MainWindow reopened(&core);
+        auto reopenedOwner = coreRuntime.makeWindow();
+        MainWindow &reopened = *reopenedOwner;
         reopened.switchMainView(MainView::Search);
         QTRY_COMPARE(Search::IndexCache::read(cache).records.value(0).title, QStringLiteral("Retagged"));
     }
@@ -599,7 +506,9 @@ private slots:
 
     void forcedSearchRefreshReadsChangedRowsWithSameSignature()
     {
-        AppCore core;
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
         Track track;
         track.path = QStringLiteral("/review/example.flac");
         track.parentDir = QStringLiteral("/review");
@@ -608,7 +517,8 @@ private slots:
         track.artistName = track.albumArtistName = QStringLiteral("Artist");
         track.albumTitle = QStringLiteral("Album");
         QVERIFY(core.database()->upsertTrack(track));
-        MainWindow window(&core);
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
         window.switchMainView(MainView::Search);
         const QString cache = Search::IndexCache::defaultPath();
         QTRY_COMPARE(Search::IndexCache::read(cache).records.value(0).title, QStringLiteral("Original"));
@@ -618,170 +528,18 @@ private slots:
         QTRY_COMPARE(Search::IndexCache::read(cache).records.value(0).title, QStringLiteral("Changed"));
     }
 
-    void scanAbortsWhenFingerprintReadFails_data()
-    {
-        QTest::addColumn<bool>("lateFetch");
-        QTest::newRow("prepare-error") << false;
-        QTest::newRow("late-fetch-error") << true;
-    }
-
-    void scanAbortsWhenFingerprintReadFails()
-    {
-        QFETCH(bool, lateFetch);
-        QTemporaryDir music;
-        QVERIFY(music.isValid());
-        const QString rootA = QDir(music.path()).filePath(QStringLiteral("a"));
-        const QString rootB = QDir(music.path()).filePath(QStringLiteral("b"));
-        for (const QString &root : {rootA, rootB}) {
-            QVERIFY(QDir().mkpath(root));
-            QVERIFY(writeSilentWav(QDir(root).filePath(QStringLiteral("new.wav"))));
-        }
-        AppCore core;
-        Database *database = core.database();
-        // A scanned track whose file is gone: only a successful read can mark it missing.
-        Track gone;
-        gone.path = QDir(rootA).filePath(QStringLiteral("gone.wav"));
-        gone.parentDir = rootA;
-        gone.filename = QStringLiteral("gone.wav");
-        gone.title = QStringLiteral("Gone");
-        gone.fileSize = 1;
-        gone.fileMtime = 1;
-        QVERIFY2(database->upsertTrack(gone), qPrintable(database->lastError()));
-        QStringList gonePaths{gone.path};
-        if (lateFetch) {
-            Track late = gone;
-            late.filename = QStringLiteral("late.wav");
-            late.path = QDir(rootA).filePath(late.filename);
-            QVERIFY2(database->upsertTrack(late), qPrintable(database->lastError()));
-            gonePaths.append(late.path);
-        }
-        for (const QString &root : {rootA, rootB}) {
-            ScanRoot scanRoot;
-            scanRoot.name = QFileInfo(root).fileName();
-            scanRoot.path = root;
-            QVERIFY2(database->saveScanRoot(scanRoot), qPrintable(database->lastError()));
-        }
-        QCOMPARE(database->enabledScanRoots().size(), 2);
-
-        const QString fixtureConnection = QStringLiteral("fingerprint-fault-%1")
-                                              .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-        const auto removeFixture = qScopeGuard([&fixtureConnection] { QSqlDatabase::removeDatabase(fixtureConnection); });
-        {
-            QSqlDatabase fixture = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), fixtureConnection);
-            fixture.setDatabaseName(core.databasePath());
-            QVERIFY(fixture.open());
-            QSqlQuery query(fixture);
-            if (!lateFetch) {
-                // Only the fingerprint SELECT reads this column before enumeration.
-                QVERIFY(query.exec(QStringLiteral("ALTER TABLE tracks RENAME COLUMN metadata_scanned TO metadata_scanned_fault")));
-                QVERIFY(!query.exec(QStringLiteral("SELECT path, file_mtime, file_size, metadata_scanned FROM tracks")));
-            }
-            QVERIFY(query.exec(QStringLiteral("SELECT COUNT(*) FROM tracks")) && query.next());
-            QCOMPARE(query.value(0).toInt(), gonePaths.size());
-        }
-        const auto countTracks = [&fixtureConnection](const QString &where) {
-            QSqlQuery query(QSqlDatabase::database(fixtureConnection));
-            return query.exec(QStringLiteral("SELECT COUNT(*) FROM tracks WHERE ") + where) && query.next()
-                ? query.value(0).toInt() : -1;
-        };
-
-        MainWindow window(&core);
-        QString expectedError = QStringLiteral("metadata_scanned");
-        if (lateFetch) {
-            // The scan reads fingerprints over its own connection, so the fault
-            // must be visible to every connection to the file.
-            const QSqlDatabase fixture = QSqlDatabase::database(fixtureConnection);
-            const QString fixtureError = FingerprintCursorFixture::installPersistent(fixture);
-            QVERIFY2(fixtureError.isEmpty(), qPrintable(fixtureError));
-            QSqlQuery query(fixture);
-            QVERIFY(query.exec(QStringLiteral("SELECT COUNT(*) FROM tracks")) && query.next());
-            QCOMPARE(query.value(0).toInt(), gonePaths.size());
-            QVERIFY(query.prepare(QStringLiteral(
-                "SELECT path, file_mtime, file_size, metadata_scanned FROM tracks WHERE path = ? OR path LIKE ? ESCAPE '\\'")));
-            query.addBindValue(rootA);
-            query.addBindValue(rootA + QStringLiteral("/%"));
-            QVERIFY(query.exec());
-            QVERIFY(!query.lastError().isValid());
-            QVERIFY(query.next());
-            QCOMPARE(query.value(0).toString(), gone.path);
-            QVERIFY(!query.lastError().isValid());
-            QVERIFY(!query.next());
-            QVERIFY(query.lastError().isValid());
-            QCOMPARE(query.lastError().databaseText(), QStringLiteral("integer overflow"));
-            expectedError = query.lastError().text();
-        }
-        QStringList messages;
-        connect(window.statusBar(), &QStatusBar::messageChanged, &window, [&messages](const QString &message) {
-            if (!message.isEmpty()) messages.append(message);
-        });
-        QStringList dialogs;
-        QTimer dismiss;
-        connect(&dismiss, &QTimer::timeout, &window, [&dialogs] {
-            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
-                dialogs.append(box->text());
-                box->reject();
-            }
-        });
-        dismiss.start(10);
-
-        window.scanSourceRoots(database->enabledScanRoots());
-        QTRY_VERIFY_WITH_TIMEOUT(window.m_scanThread == nullptr, 10000);
-        QVERIFY(window.m_scanPipeline == nullptr);
-        QVERIFY(window.m_pendingScanRoots.isEmpty());
-        QVERIFY(!window.m_ingestSessionActive);
-        QVERIFY(window.m_activeScanRootPath.isEmpty());
-        QVERIFY(window.m_scanProgress->isHidden());
-        QVERIFY(window.m_stopScanButton->isHidden());
-        QVERIFY(dialogs.isEmpty());
-        const QStringList failures = messages.filter(QStringLiteral("Scan aborted"));
-        QCOMPARE(failures.size(), 1);
-        QVERIFY(failures.first().contains(rootA));
-        QVERIFY2(failures.first().contains(expectedError), qPrintable(failures.first()));
-        QCOMPARE(window.statusBar()->currentMessage(), failures.first());
-        QCOMPARE(countTracks(QStringLiteral("1")), gonePaths.size());
-        QCOMPARE(countTracks(QStringLiteral("COALESCE(missing, 0) <> 0")), 0);
-        const QVector<ScanRoot> afterFailure = database->scanRoots();
-        QCOMPARE(afterFailure.size(), 2);
-        QCOMPARE(afterFailure.at(0).path, rootA);
-        QCOMPARE(afterFailure.at(0).lastError, failures.first());
-        QVERIFY(afterFailure.at(1).lastScannedAt.isEmpty());
-
-        if (lateFetch) {
-            const QString restoreError = FingerprintCursorFixture::removePersistent(QSqlDatabase::database(fixtureConnection));
-            QVERIFY2(restoreError.isEmpty(), qPrintable(restoreError));
-        } else {
-            QSqlQuery query(QSqlDatabase::database(fixtureConnection));
-            QVERIFY(query.exec(QStringLiteral("ALTER TABLE tracks RENAME COLUMN metadata_scanned_fault TO metadata_scanned")));
-        }
-        messages.clear();
-        window.scanSourceRoots(database->enabledScanRoots());
-        QVERIFY(window.m_scanThread != nullptr);
-        QCOMPARE(window.m_activeScanRootPath, rootA);
-        QTRY_VERIFY_WITH_TIMEOUT(window.m_scanThread == nullptr && window.m_pendingScanRoots.isEmpty()
-                                 && window.m_fillThread == nullptr, 20000);
-        QVERIFY(dialogs.isEmpty());
-        QVERIFY(messages.filter(QStringLiteral("Scan aborted")).isEmpty());
-        const qsizetype firstDone = messages.indexOf(QStringLiteral("Source scan complete: %1").arg(rootA));
-        QVERIFY(firstDone >= 0);
-        QVERIFY(messages.lastIndexOf(QStringLiteral("Source scans complete")) > firstDone);
-        QCOMPARE(database->missingTrackPaths(), gonePaths);
-        QCOMPARE(countTracks(QStringLiteral("path LIKE '%/new.wav'")), 2);
-        for (const ScanRoot &root : database->scanRoots()) {
-            QVERIFY(root.lastError.isEmpty());
-            QVERIFY(!root.lastScannedAt.isEmpty());
-        }
-    }
-
-    void coreOwnsItsWindowUntilDestruction()
+    void desktopShellOwnsItsWindowUntilDestruction()
     {
         QPointer<MainWindow> window;
         {
-            AppCore core;
-            core.showWindow();
-            window = core.window();
+            NavigationFixture coreRuntime;
+            QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+            [[maybe_unused]] AppCore &core = coreRuntime.core();
+            coreRuntime.showWindow();
+            window = coreRuntime.window();
             QVERIFY(!window.isNull());
         }
-        QVERIFY2(window.isNull(), "The window must not outlive the stores owned by AppCore");
+        QVERIFY2(window.isNull(), "The window must not outlive DesktopShell");
     }
 
     void init()
@@ -805,599 +563,13 @@ private slots:
         qunsetenv("MUZAITEN_DEMO_SILENT_AUDIO");
     }
 
-    void semanticStatusDescendants_data()
-    {
-        QTest::addColumn<QString>("action");
-        for (const char *action : {"setup-cancel", "download-cancel", "timeout-setup",
-                                  "timeout-download", "destroy", "close", "provider-path",
-                                  "features-path", "replacement", "starting-cancel"}) {
-            QTest::newRow(action) << QString::fromLatin1(action);
-        }
-    }
-
-    void semanticStatusDescendants()
-    {
-#ifndef Q_OS_LINUX
-        QSKIP("Descendant wait-status evidence requires Linux child-subreaper support");
-#else
-        QFETCH(QString, action);
-        // A unique root per invocation: install() copies the helper binary and
-        // reads provider.json, so reusing a root would fail the second data row
-        // or trust a previous row's recorded PIDs.
-        SemanticDescendantFixture fixture(QDir(qEnvironmentVariable("MUZAITEN_STATE_ROOT"))
-                                              .filePath(QStringLiteral("descendants-%1").arg(
-                                                  QUuid::createUuid().toString(QUuid::WithoutBraces))));
-        QVERIFY(fixture.install());
-        const QByteArray savedStartLatch = qgetenv("MUZAITEN_SEMANTIC_FIXTURE_START_LATCH");
-        const auto restoreStartLatch = qScopeGuard([&]() {
-            if (savedStartLatch.isNull()) qunsetenv("MUZAITEN_SEMANTIC_FIXTURE_START_LATCH");
-            else qputenv("MUZAITEN_SEMANTIC_FIXTURE_START_LATCH", savedStartLatch);
-        });
-        if (action == QLatin1String("starting-cancel")) qputenv("MUZAITEN_SEMANTIC_FIXTURE_START_LATCH", "1");
-        const QVariant savedDataDir = qApp->property("muzaiten.dataDir");
-        const auto restoreDataDir = qScopeGuard([&]() { qApp->setProperty("muzaiten.dataDir", savedDataDir); });
-        std::unique_ptr<SemanticDescendantFixture> replacement;
-        AppCore core;
-        auto window = std::make_unique<MainWindow>(&core);
-        const bool forDownload = action != QLatin1String("setup-cancel")
-            && action != QLatin1String("timeout-setup");
-        if (forDownload) window->downloadSemanticModel();
-        else window->configureSemanticProvider();
-        QPointer<QProcess> helper = window->m_semanticStatusProcess;
-        QVERIFY(helper != nullptr);
-        const quint64 generation = window->m_semanticStatusGeneration;
-        if (action == QLatin1String("starting-cancel")) {
-            QCOMPARE(helper->state(), QProcess::Starting);
-            window->cancelSemanticStatusRequest();
-            QTRY_VERIFY_WITH_TIMEOUT(helper.isNull(), 2'000);
-            QVERIFY(!fixture.ready());
-            QVERIFY(fixture.sentinelAlive());
-            QVERIFY(fixture.recordResult(0, true, true));
-            return;
-        }
-        QTRY_VERIFY_WITH_TIMEOUT(fixture.ready(), 2'000);
-        QTRY_VERIFY_WITH_TIMEOUT(!fixture.read(QStringLiteral("sentinel")).isEmpty(), 2'000);
-        QCOMPARE(fixture.read(QStringLiteral("provider")).value(QStringLiteral("ppid")).toInteger(),
-                 fixture.read(QStringLiteral("helper")).value(QStringLiteral("pid")).toInteger());
-        const qint64 helperPid =
-            fixture.read(QStringLiteral("helper")).value(QStringLiteral("pid")).toInteger();
-        QCOMPARE(fixture.read(QStringLiteral("helper")).value(QStringLiteral("pgid")).toInteger(), helperPid);
-        QCOMPARE(fixture.read(QStringLiteral("provider")).value(QStringLiteral("pgid")).toInteger(), helperPid);
-        QVERIFY(fixture.read(QStringLiteral("sentinel")).value(QStringLiteral("pgid")).toInteger() != helperPid);
-        QVERIFY(!fixture.providerExited());
-        QVERIFY(fixture.sentinelAlive());
-        bool heartbeat = false;
-        QTimer heartbeatContext;
-        QTimer::singleShot(0, &heartbeatContext, [&]() { heartbeat = true; });
-        QElapsedTimer elapsed;
-        elapsed.start();
-        if (action.startsWith(QLatin1String("timeout-"))) {
-            QCOMPARE(window->m_semanticStatusTimeout->interval(), 45'000);
-            window->m_semanticStatusTimeout->start(1);
-        } else if (action == QLatin1String("destroy")) {
-            window.reset();
-        } else if (action == QLatin1String("close")) {
-            window->close();
-        } else if (action == QLatin1String("provider-path")) {
-            QVERIFY(core.settings()->setSetting(QStringLiteral("analysis.semantic.providerPath"),
-                                                QStringLiteral("/isolated/changed-provider")));
-        } else if (action == QLatin1String("features-path")) {
-            qApp->setProperty("muzaiten.dataDir", fixture.root.filePath(QStringLiteral("other-data")));
-        } else if (action == QLatin1String("replacement")) {
-            replacement = std::make_unique<SemanticDescendantFixture>(fixture.root.filePath(QStringLiteral("replacement")));
-            QVERIFY(replacement->install());
-            window->configureSemanticProvider();
-        } else {
-            window->m_semanticStatusDialog->findChild<QDialogButtonBox *>()
-                ->button(QDialogButtonBox::Cancel)->click();
-        }
-        const qint64 actionMs = elapsed.elapsed();
-        while (elapsed.elapsed() < 1'500
-               && (!heartbeat || !helper.isNull() || !fixture.providerExited())) QTest::qWait(10);
-        const bool providerExited = fixture.providerExited();
-        QVERIFY(fixture.recordResult(elapsed.elapsed(), helper.isNull(), heartbeat, actionMs));
-        qInfo("Descendant cancellation %s: helper=%lld provider=%lld sentinel=%lld action=%lldms exit=%lldms reaped=%d status=%d",
-              qPrintable(action),
-              fixture.read(QStringLiteral("helper")).value(QStringLiteral("pid")).toInteger(),
-              fixture.read(QStringLiteral("provider")).value(QStringLiteral("pid")).toInteger(),
-              fixture.read(QStringLiteral("sentinel")).value(QStringLiteral("pid")).toInteger(),
-              actionMs, elapsed.elapsed(), int(providerExited), fixture.providerWaitStatus);
-        QVERIFY(heartbeat);
-        if (action != QLatin1String("replacement")) {
-            QVERIFY2(actionMs < 500, "Cancellation must return without waiting on the provider");
-        }
-        QVERIFY(helper.isNull());
-        QVERIFY2(providerExited, "The provider grandchild must exit and be reaped within 1500 ms");
-        QVERIFY(WIFSIGNALED(fixture.providerWaitStatus));
-        QCOMPARE(WTERMSIG(fixture.providerWaitStatus), SIGKILL);
-        QVERIFY(fixture.sentinelAlive());
-        QVERIFY(!QFile::exists(fixture.root.filePath(QStringLiteral("provider-release"))));
-        QVERIFY(!QFile::exists(fixture.root.filePath(QStringLiteral("download.json"))));
-        if (window != nullptr && !action.startsWith(QLatin1String("timeout-"))) {
-            QVERIFY(window->m_semanticStatusGeneration != generation);
-        }
-        if (replacement != nullptr) {
-            QTRY_VERIFY_WITH_TIMEOUT(replacement->ready(), 2'000);
-            const qint64 replacementHelperPid =
-                replacement->read(QStringLiteral("helper")).value(QStringLiteral("pid")).toInteger();
-            QCOMPARE(replacement->read(QStringLiteral("helper")).value(QStringLiteral("pgid")).toInteger(),
-                     replacementHelperPid);
-            QCOMPARE(replacement->read(QStringLiteral("provider")).value(QStringLiteral("pgid")).toInteger(),
-                     replacementHelperPid);
-            QVERIFY(!replacement->providerExited());
-            QVERIFY(replacement->sentinelAlive());
-            QPointer<QProcess> newHelper = window->m_semanticStatusProcess;
-            QVERIFY(newHelper != nullptr);
-            window->finishSemanticStatusRequest(generation, true, semanticStatusFixture(), {});
-            QCOMPARE(window->m_semanticStatusProcess, newHelper);
-            window->cancelSemanticStatusRequest();
-            QTRY_VERIFY_WITH_TIMEOUT(newHelper.isNull(), 1'500);
-            QTRY_VERIFY_WITH_TIMEOUT(replacement->providerExited(), 1'500);
-            QVERIFY(replacement->sentinelAlive());
-        }
-#endif
-    }
-
-    void semanticStatusHeartbeat_data()
-    {
-        QTest::addColumn<bool>("forDownload");
-        QTest::newRow("setup") << false;
-        QTest::newRow("download") << true;
-    }
-
-    void semanticStatusHeartbeat()
-    {
-        QFETCH(bool, forDownload);
-        DelayedSemanticStatusFixture fixture;
-        QVERIFY(fixture.install());
-        AppCore core;
-        MainWindow window(&core);
-        QCOMPARE(window.resolveMuzaitenIndexBinary(), fixture.binary);
-        bool heartbeat = false;
-        QTimer::singleShot(0, &window, [&]() { heartbeat = true; });
-        if (forDownload) window.downloadSemanticModel();
-        else window.configureSemanticProvider();
-        QVERIFY(window.m_semanticStatusProcess != nullptr);
-        QCOMPARE(window.m_semanticStatusTimeout->interval(), 45'000);
-        auto *waiting = window.m_semanticStatusDialog.data();
-        QVERIFY(waiting != nullptr && waiting->isVisible());
-        QCOMPARE(waiting->objectName(), QStringLiteral("semantic.status.waiting"));
-        QVERIFY(waiting->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Cancel) != nullptr);
-        QTRY_VERIFY(heartbeat);
-        QTRY_VERIFY(QFileInfo::exists(fixture.startedPath()));
-        QVERIFY(!QFileInfo::exists(QDir(fixture.root).filePath(QStringLiteral("first/release"))));
-        QVERIFY(window.m_semanticStatusProcess != nullptr);
-        QCOMPARE(readFixtureObject(fixture.startedPath()).value(QStringLiteral("args")).toArray(),
-                 (QJsonArray{QStringLiteral("status"), QStringLiteral("--semantic-only"),
-                             QStringLiteral("--json")}));
-        QVERIFY(!QFileInfo::exists(fixture.downloadPath()));
-        QVERIFY(fixture.release());
-        const QString resultName = forDownload ? QStringLiteral("semantic.model.consent")
-                                               : QStringLiteral("semantic.provider.setup");
-        QTRY_VERIFY(window.m_semanticStatusDialog != nullptr
-                    && window.m_semanticStatusDialog->objectName() == resultName);
-        QVERIFY(window.m_semanticStatusProcess == nullptr);
-        QVERIFY(!QFileInfo::exists(fixture.downloadPath()));
-        window.cancelSemanticStatusRequest();
-        QTRY_VERIFY(window.findChildren<QProcess *>(QStringLiteral("semantic.status.process")).isEmpty());
-    }
-
-    void semanticStatusRealHelperWithoutFeatureStore_data()
-    {
-        QTest::addColumn<bool>("forDownload");
-        QTest::newRow("setup") << false;
-        QTest::newRow("download") << true;
-    }
-
-    // The real native helper with a synthetic provider, before any analysis
-    // has created a feature store: setup and the download consent still get
-    // the provider's status, and canceling downloads nothing.
-    void semanticStatusRealHelperWithoutFeatureStore()
-    {
-        QFETCH(bool, forDownload);
-        const QString root = QDir(qEnvironmentVariable("MUZAITEN_STATE_ROOT")).filePath(QStringLiteral("real-helper"));
-        const QString helper = QDir(root).filePath(QStringLiteral("muzaiten-features"));
-        const QString provider = QDir(root).filePath(QStringLiteral("provider"));
-        QVERIFY(QDir().mkpath(root));
-        QVERIFY(QFile::link(QStringLiteral(MUZAITEN_FEATURES_BINARY), helper));
-        QVERIFY(writeFixtureFile(provider, R"PY(#!/usr/bin/env python3
-import json
-import pathlib
-import sys
-
-here = pathlib.Path(__file__).resolve().parent
-request = json.loads(sys.stdin.readline())
-with open(here / "provider.log", "a") as log:
-    log.write(json.dumps(request) + "\n")
-operation = request["operation"]
-result = {"capability": "clap", "protocol_versions": [1], "provider_version": "synthetic",
-          "feature_revision": "synthetic-revision"}
-if operation == "status":
-    result.update(model={"present": False, "valid": False, "components": [], "source": "synthetic-source",
-                         "license": "synthetic-license", "approximate_bytes": 1000000, "sha256": "0" * 64,
-                         "cache_path": str(here / "model-cache")},
-                  model_extra_installed=True, device="cpu")
-elif operation != "capabilities":
-    print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "event": "error",
-                      "code": "unsupported", "message": operation}), flush=True)
-    sys.exit(2)
-print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "event": "result",
-                  "result": result}), flush=True)
-)PY"));
-        QVERIFY(QFile::setPermissions(provider, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
-        const QByteArray savedPath = qgetenv("PATH");
-        qputenv("PATH", root.toUtf8() + ':' + savedPath);
-        qputenv("MUZAITEN_FEATURES_CLAP", provider.toUtf8());
-        const auto restore = qScopeGuard([&savedPath]() {
-            qputenv("PATH", savedPath);
-            qunsetenv("MUZAITEN_FEATURES_CLAP");
-        });
-        const auto requests = [&root]() {
-            QList<QJsonObject> result;
-            QFile log(QDir(root).filePath(QStringLiteral("provider.log")));
-            if (log.open(QIODevice::ReadOnly)) {
-                for (const QByteArray &line : log.readAll().split('\n')) {
-                    if (!line.trimmed().isEmpty()) result << QJsonDocument::fromJson(line).object();
-                }
-            }
-            return result;
-        };
-
-        AppCore core;
-        MainWindow window(&core);
-        QCOMPARE(window.resolveMuzaitenIndexBinary(), helper);
-        QVERIFY(!QFileInfo::exists(core.featuresPath()));
-        if (forDownload) window.downloadSemanticModel();
-        else window.configureSemanticProvider();
-        const QString resultName = forDownload ? QStringLiteral("semantic.model.consent")
-                                               : QStringLiteral("semantic.provider.setup");
-        QTRY_VERIFY_WITH_TIMEOUT(window.m_semanticStatusDialog != nullptr
-                                     && window.m_semanticStatusDialog->objectName() == resultName, 15'000);
-        auto *box = qobject_cast<QMessageBox *>(window.m_semanticStatusDialog.data());
-        QVERIFY(box != nullptr);
-        if (forDownload) QVERIFY2(box->text().contains(QStringLiteral("synthetic-source")), qPrintable(box->text()));
-        else QCOMPARE(box->text(), QStringLiteral("model-missing"));
-        bool statusSeen = false;
-        for (const QJsonObject &request : requests()) {
-            if (request.value(QStringLiteral("operation")).toString() == QLatin1String("status")) {
-                statusSeen = true;
-                QVERIFY(!request.value(QStringLiteral("parameters")).toObject().contains(QStringLiteral("features")));
-            }
-        }
-        QVERIFY(statusSeen);
-        window.cancelSemanticStatusRequest();
-        QTRY_VERIFY(window.findChildren<QProcess *>(QStringLiteral("semantic.status.process")).isEmpty());
-        QVERIFY(window.m_semanticStatusDialog == nullptr);
-        for (const QJsonObject &request : requests()) {
-            const QString operation = request.value(QStringLiteral("operation")).toString();
-            QVERIFY2(operation == QLatin1String("capabilities") || operation == QLatin1String("status"),
-                     qPrintable(operation));
-        }
-        QVERIFY(!QFileInfo::exists(core.featuresPath()));
-    }
-
-    void semanticStatusSetupResults_data()
-    {
-        QTest::addColumn<QString>("outcome");
-        for (const char *outcome : {"success", "exit-error", "malformed", "timeout", "failed-start"}) {
-            QTest::newRow(outcome) << QString::fromLatin1(outcome);
-        }
-    }
-
-    void semanticStatusSetupResults()
-    {
-        QFETCH(QString, outcome);
-        DelayedSemanticStatusFixture fixture;
-        QVERIFY(fixture.install());
-        QVERIFY(fixture.prepare(QStringLiteral("first"), semanticStatusFixture(),
-                                outcome == QLatin1String("exit-error") ? 7 : 0,
-                                outcome == QLatin1String("malformed")));
-        if (outcome == QLatin1String("failed-start")) {
-            QVERIFY(writeFixtureFile(fixture.binary, "#!/nonexistent-semantic-interpreter\n"));
-        }
-        AppCore core;
-        QVERIFY(core.settings()->setSetting(QStringLiteral("analysis.semantic.providerPath"),
-                                            QStringLiteral("/configured/provider")));
-        MainWindow window(&core);
-        window.configureSemanticProvider();
-        QPointer<QProcess> process = window.m_semanticStatusProcess;
-        if (outcome != QLatin1String("failed-start")) {
-            QTRY_VERIFY(QFileInfo::exists(fixture.startedPath()));
-            if (outcome == QLatin1String("timeout")) {
-                QCOMPARE(window.m_semanticStatusTimeout->interval(), 45'000);
-                QVERIFY(QMetaObject::invokeMethod(window.m_semanticStatusTimeout.data(), "timeout", Qt::DirectConnection));
-            } else {
-                QVERIFY(fixture.release());
-            }
-        }
-        QTRY_VERIFY(window.m_semanticStatusDialog != nullptr
-                    && window.m_semanticStatusDialog->objectName() == QLatin1String("semantic.provider.setup"));
-        auto *box = qobject_cast<QMessageBox *>(window.m_semanticStatusDialog.data());
-        QVERIFY(box != nullptr);
-        const bool success = outcome == QLatin1String("success");
-        QCOMPARE(box->text(), success ? QStringLiteral("provider-ready")
-                                     : QStringLiteral("Provider status unavailable"));
-        QVERIFY(box->informativeText().contains(QStringLiteral("Configured path: /configured/provider")));
-        QVERIFY(box->informativeText().contains(success ? QStringLiteral("Resolved path: /isolated/provider")
-                                                       : QStringLiteral("Resolved path: none")));
-        QVERIFY(box->informativeText().contains(success ? QStringLiteral("Discovery source: saved")
-                                                       : QStringLiteral("Discovery source: none")));
-        if (outcome == QLatin1String("timeout")) {
-            QVERIFY(box->informativeText().contains(QStringLiteral("timed out after 45 seconds")));
-        }
-        if (outcome == QLatin1String("failed-start")) {
-            QVERIFY(box->informativeText().contains(QStringLiteral("Could not start")));
-        }
-        QVERIFY(!box->informativeText().contains(QChar(0x2014)));
-        QVERIFY(box->detailedText().contains(QStringLiteral("uv tool install 'muzaiten-features-clap[model]'")));
-        QVERIFY(messageButton(box, QStringLiteral("Choose executable…")) != nullptr);
-        auto *automatic = messageButton(box, QStringLiteral("Use automatic discovery"));
-        QVERIFY(automatic != nullptr);
-        QTRY_VERIFY(process.isNull());
-        automatic->click();
-        QVERIFY(core.settings()->setting(QStringLiteral("analysis.semantic.providerPath")).isEmpty());
-        QVERIFY(!window.m_semanticStatusPathTimer->isActive());
-    }
-
-    void semanticStatusSetupExecutableChoice_data()
-    {
-        QTest::addColumn<bool>("supersede");
-        QTest::newRow("save") << false;
-        QTest::newRow("superseded-picker") << true;
-    }
-
-    void semanticStatusSetupExecutableChoice()
-    {
-        QFETCH(bool, supersede);
-        DelayedSemanticStatusFixture fixture;
-        QVERIFY(fixture.install());
-        AppCore core;
-        MainWindow window(&core);
-        window.configureSemanticProvider();
-        QTRY_VERIFY(QFileInfo::exists(fixture.startedPath()));
-        QVERIFY(fixture.release());
-        QTRY_VERIFY(window.m_semanticStatusDialog != nullptr
-                    && window.m_semanticStatusDialog->objectName() == QLatin1String("semantic.provider.setup"));
-        auto *box = qobject_cast<QMessageBox *>(window.m_semanticStatusDialog.data());
-        QVERIFY(box != nullptr);
-        auto *choose = messageButton(box, QStringLiteral("Choose executable…"));
-        QVERIFY(choose != nullptr);
-        choose->click();
-        auto *picker = qobject_cast<QFileDialog *>(window.m_semanticStatusDialog.data());
-        QVERIFY(picker != nullptr);
-        if (supersede) {
-            QVERIFY(fixture.prepare(QStringLiteral("second")));
-            window.downloadSemanticModel();
-            emit picker->fileSelected(fixture.binary);
-            QVERIFY(core.settings()->setting(QStringLiteral("analysis.semantic.providerPath")).isEmpty());
-            QVERIFY(window.m_semanticStatusProcess != nullptr);
-            window.cancelSemanticStatusRequest();
-        } else {
-            picker->selectFile(fixture.binary);
-            QVERIFY(QMetaObject::invokeMethod(picker, "accept", Qt::DirectConnection));
-            QCOMPARE(core.settings()->setting(QStringLiteral("analysis.semantic.providerPath")), fixture.binary);
-            QVERIFY(!window.m_semanticStatusPathTimer->isActive());
-        }
-    }
-
-    void semanticStatusDownloadConsent_data()
-    {
-        QTest::addColumn<bool>("offerAudio");
-        QTest::addColumn<bool>("conversion");
-        QTest::addColumn<QString>("components");
-        QTest::newRow("full-bundle") << true << false << QStringLiteral("full");
-        QTest::newRow("audio-bundle") << true << false << QStringLiteral("audio");
-        QTest::newRow("conversion") << true << true << QStringLiteral("full");
-        QTest::newRow("legacy-provider") << false << false << QStringLiteral("full");
-    }
-
-    void semanticStatusDownloadConsent()
-    {
-        QFETCH(bool, offerAudio);
-        QFETCH(bool, conversion);
-        QFETCH(QString, components);
-        DelayedSemanticStatusFixture fixture;
-        QVERIFY(fixture.install());
-        QVERIFY(fixture.prepare(QStringLiteral("first"), semanticStatusFixture(offerAudio, conversion)));
-        AppCore core;
-        MainWindow window(&core);
-        window.downloadSemanticModel();
-        QTRY_VERIFY(QFileInfo::exists(fixture.startedPath()));
-        QVERIFY(fixture.release());
-        QTRY_VERIFY(window.m_semanticStatusDialog != nullptr
-                    && window.m_semanticStatusDialog->objectName() == QLatin1String("semantic.model.consent"));
-        auto *box = qobject_cast<QMessageBox *>(window.m_semanticStatusDialog.data());
-        QVERIFY(box != nullptr);
-        const QString consent = box->text();
-        QVERIFY(consent.contains(QStringLiteral("Source: https://example.org/model")));
-        QVERIFY(consent.contains(QStringLiteral("License: CC0-1.0")));
-        QVERIFY(consent.contains(QStringLiteral("Download size: about 790 MB")));
-        QCOMPARE(consent.contains(QStringLiteral("Conversion adds about 900 MB")), conversion);
-        QCOMPARE(consent.contains(QStringLiteral("Audio only: about 285 MB")), offerAudio);
-        QVERIFY(consent.contains(QStringLiteral("Cache: /isolated/model-cache")));
-        QVERIFY(consent.contains(QStringLiteral("SHA-256: ") + QString(64, QLatin1Char('a'))));
-        QVERIFY(!consent.contains(QChar(0x2014)));
-        QVERIFY(!QFileInfo::exists(fixture.downloadPath()));
-        auto *button = offerAudio ? messageButton(box, components == QLatin1String("audio")
-                ? QStringLiteral("Audio only") : QStringLiteral("Full model"))
-            : box->button(QMessageBox::Yes);
-        QVERIFY(button != nullptr);
-        button->click();
-        QTRY_VERIFY(QFileInfo::exists(fixture.downloadPath()));
-        QCOMPARE(readFixtureObject(fixture.downloadPath()).value(QStringLiteral("args")).toArray(),
-                 (QJsonArray{QStringLiteral("model"), QStringLiteral("download"),
-                             QStringLiteral("--components"), components, QStringLiteral("--progress=jsonl")}));
-        QTRY_VERIFY(window.m_semanticModelProcess == nullptr);
-        QCOMPARE(window.statusBar()->currentMessage(), QStringLiteral("Semantic model is ready"));
-        QVERIFY(!window.m_semanticStatusPathTimer->isActive());
-    }
-
-    void semanticStatusDownloadFailures_data()
-    {
-        QTest::addColumn<QString>("outcome");
-        for (const char *outcome : {"no-model", "exit-error", "malformed", "timeout", "failed-start"}) {
-            QTest::newRow(outcome) << QString::fromLatin1(outcome);
-        }
-    }
-
-    void semanticStatusDownloadFailures()
-    {
-        QFETCH(QString, outcome);
-        DelayedSemanticStatusFixture fixture;
-        QVERIFY(fixture.install());
-        QVERIFY(fixture.prepare(QStringLiteral("first"), {},
-                                outcome == QLatin1String("exit-error") ? 7 : 0,
-                                outcome == QLatin1String("malformed")));
-        if (outcome == QLatin1String("failed-start")) {
-            QVERIFY(writeFixtureFile(fixture.binary, "#!/nonexistent-semantic-interpreter\n"));
-        }
-        AppCore core;
-        MainWindow window(&core);
-        window.downloadSemanticModel();
-        QPointer<QProcess> process = window.m_semanticStatusProcess;
-        if (outcome != QLatin1String("failed-start")) {
-            QTRY_VERIFY(QFileInfo::exists(fixture.startedPath()));
-            if (outcome == QLatin1String("timeout")) {
-                QVERIFY(QMetaObject::invokeMethod(window.m_semanticStatusTimeout.data(), "timeout", Qt::DirectConnection));
-            } else {
-                QVERIFY(fixture.release());
-            }
-        }
-        QTRY_VERIFY(window.m_semanticStatusProcess == nullptr);
-        QVERIFY(window.m_semanticStatusDialog == nullptr);
-        QVERIFY(!QFileInfo::exists(fixture.downloadPath()));
-        QVERIFY(window.statusBar()->currentMessage().contains(QStringLiteral("open Semantic provider setup")));
-        if (outcome == QLatin1String("timeout")) {
-            QVERIFY(window.statusBar()->currentMessage().contains(QStringLiteral("timed out after 45 seconds")));
-        }
-        QTRY_VERIFY(process.isNull());
-        QVERIFY(!window.m_semanticStatusPathTimer->isActive());
-    }
-
-    void semanticStatusPathWatchCancels_data()
-    {
-        QTest::addColumn<bool>("atConsent");
-        QTest::newRow("preflight") << false;
-        QTest::newRow("consent") << true;
-    }
-
-    void semanticStatusPathWatchCancels()
-    {
-        QFETCH(bool, atConsent);
-        DelayedSemanticStatusFixture fixture;
-        QVERIFY(fixture.install());
-        AppCore core;
-        MainWindow window(&core);
-        window.downloadSemanticModel();
-        const quint64 generation = window.m_semanticStatusGeneration;
-        QPointer<QProcess> process = window.m_semanticStatusProcess;
-        QTRY_VERIFY(QFileInfo::exists(fixture.startedPath()));
-        if (atConsent) {
-            QVERIFY(fixture.release());
-            QTRY_VERIFY(window.m_semanticStatusDialog != nullptr
-                        && window.m_semanticStatusDialog->objectName() == QLatin1String("semantic.model.consent"));
-        }
-        QVERIFY(core.settings()->setSetting(QStringLiteral("analysis.semantic.providerPath"),
-                                            QStringLiteral("/changed/provider")));
-        QTRY_VERIFY(window.m_semanticStatusGeneration != generation);
-        QVERIFY(window.m_semanticStatusDialog == nullptr);
-        QVERIFY(window.m_semanticStatusProcess == nullptr);
-        QVERIFY(!window.m_semanticStatusPathTimer->isActive());
-        QVERIFY(fixture.release());
-        QTRY_VERIFY(process.isNull());
-        QVERIFY(!QFileInfo::exists(fixture.downloadPath()));
-    }
-
-    void semanticStatusStaleDownload_data()
-    {
-        QTest::addColumn<bool>("atConsent");
-        QTest::addColumn<QString>("action");
-        for (bool atConsent : {false, true}) {
-            for (const char *action : {"cancel", "setup", "download", "provider-path", "features-path",
-                                       "binary-path", "close", "destroy"}) {
-                const QByteArray tag = QByteArray(atConsent ? "consent-" : "preflight-") + action;
-                QTest::newRow(tag.constData()) << atConsent << QString::fromLatin1(action);
-            }
-        }
-    }
-
-    void semanticStatusStaleDownload()
-    {
-        QFETCH(bool, atConsent);
-        QFETCH(QString, action);
-        DelayedSemanticStatusFixture fixture;
-        QVERIFY(fixture.install());
-        const QVariant savedDataDir = qApp->property("muzaiten.dataDir");
-        const auto restoreDataDir = qScopeGuard([&]() { qApp->setProperty("muzaiten.dataDir", savedDataDir); });
-        AppCore core;
-        auto window = std::make_unique<MainWindow>(&core);
-        window->downloadSemanticModel();
-        const quint64 oldGeneration = window->m_semanticStatusGeneration;
-        QPointer<QProcess> oldProcess = window->m_semanticStatusProcess;
-        QTRY_VERIFY(QFileInfo::exists(fixture.startedPath()));
-        QPointer<QAbstractButton> staleAccept;
-        if (atConsent) {
-            QVERIFY(fixture.release());
-            QTRY_VERIFY(window->m_semanticStatusDialog != nullptr
-                        && window->m_semanticStatusDialog->objectName() == QLatin1String("semantic.model.consent"));
-            auto *box = qobject_cast<QMessageBox *>(window->m_semanticStatusDialog.data());
-            QVERIFY(box != nullptr);
-            staleAccept = messageButton(box, QStringLiteral("Full model"));
-            QVERIFY(staleAccept != nullptr);
-        }
-        if (action == QLatin1String("cancel")) {
-            if (atConsent) window->m_semanticStatusDialog->reject();
-            else window->m_semanticStatusDialog->findChild<QDialogButtonBox *>()
-                ->button(QDialogButtonBox::Cancel)->click();
-        } else if (action == QLatin1String("setup") || action == QLatin1String("download")) {
-            QVERIFY(fixture.prepare(QStringLiteral("second")));
-            if (action == QLatin1String("setup")) window->configureSemanticProvider();
-            else window->downloadSemanticModel();
-        } else if (action == QLatin1String("provider-path")) {
-            QVERIFY(core.settings()->setSetting(QStringLiteral("analysis.semantic.providerPath"),
-                                                QStringLiteral("/changed/provider")));
-        } else if (action == QLatin1String("features-path")) {
-            qApp->setProperty("muzaiten.dataDir", QDir(fixture.root).filePath(QStringLiteral("other-data")));
-        } else if (action == QLatin1String("binary-path")) {
-            QVERIFY(QFile::rename(fixture.binary, fixture.binary + QStringLiteral(".retired")));
-        } else if (action == QLatin1String("close")) {
-            window->close();
-        } else {
-            window.reset();
-        }
-        if (staleAccept != nullptr) staleAccept->click();
-        QVERIFY(fixture.release());
-        if (window != nullptr) {
-            // Exercise an obsolete completion even when cancellation killed the helper first.
-            window->finishSemanticStatusRequest(oldGeneration, true, semanticStatusFixture(), {});
-            QTRY_VERIFY(window->m_semanticStatusGeneration != oldGeneration);
-        }
-        QTRY_VERIFY(oldProcess.isNull());
-        QVERIFY(!QFileInfo::exists(fixture.downloadPath()));
-        if (action == QLatin1String("setup") || action == QLatin1String("download")) {
-            QTRY_VERIFY(QFileInfo::exists(fixture.startedPath(QStringLiteral("second"))));
-            QVERIFY(window->m_semanticStatusProcess != nullptr);
-            QVERIFY(fixture.release(QStringLiteral("second")));
-            const QString expected = action == QLatin1String("setup") ? QStringLiteral("semantic.provider.setup")
-                                                                     : QStringLiteral("semantic.model.consent");
-            QTRY_VERIFY(window->m_semanticStatusDialog != nullptr
-                        && window->m_semanticStatusDialog->objectName() == expected);
-            window->cancelSemanticStatusRequest();
-        } else if (window != nullptr) {
-            QVERIFY(window->m_semanticStatusDialog == nullptr);
-            QVERIFY(window->m_semanticStatusProcess == nullptr);
-        }
-        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
-        QVERIFY(!QFileInfo::exists(fixture.downloadPath()));
-        if (window != nullptr) {
-            QVERIFY(window->findChildren<QProcess *>(QStringLiteral("semantic.status.process")).isEmpty());
-        }
-    }
-
     void constructsAndNavigatesEveryMainView()
     {
-        AppCore core;
-        MainWindow window(&core);
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
 
         QVERIFY(window.m_queueScreen == nullptr);
         QVERIFY(window.m_searchView == nullptr);
@@ -1429,7 +601,9 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
 
     void demoNowPlayingJoinsQueueAndFallsBackWithoutPlayback()
     {
-        AppCore core;
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
         Track first;
         first.path = QStringLiteral("/demo/first.flac");
         first.parentDir = QStringLiteral("/demo");
@@ -1443,9 +617,10 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         second.title = QStringLiteral("Second");
         QVERIFY2(core.database()->upsertTrack(first), qPrintable(core.database()->lastError()));
         QVERIFY2(core.database()->upsertTrack(second), qPrintable(core.database()->lastError()));
-        MainWindow window(&core);
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
         core.player()->resetQueue({first}, 0, 1);
-        QVERIFY(window.showDemoNowPlaying(second.path, true, 0.5));
+        QVERIFY(demoNowPlaying(coreRuntime, window, second.path, true, 0.5));
         QCOMPARE(core.player()->queue().size(), 2);
         QCOMPARE(core.player()->queueIndex(), 1);
         QCOMPARE(window.m_queueStore->tracks().size(), 2);
@@ -1464,23 +639,23 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         window.show();
         QCoreApplication::processEvents();
         QCOMPARE(queueTable->currentRow(), 1);
-        QVERIFY(window.showDemoNowPlaying(second.path, false, 0.5));
+        QVERIFY(demoNowPlaying(coreRuntime, window, second.path, false, 0.5));
         QCOMPARE(core.player()->queue().size(), 2);
-        QVERIFY(window.showDemoNowPlaying(QStringLiteral("no such song"), false, 0.5));
+        QVERIFY(demoNowPlaying(coreRuntime, window, QStringLiteral("no such song"), false, 0.5));
         QCOMPARE(core.player()->currentTrack().path, first.path);
         core.player()->resetQueue({});
-        QVERIFY(window.showDemoNowPlaying(QStringLiteral("no such song"), false, 0.5));
+        QVERIFY(demoNowPlaying(coreRuntime, window, QStringLiteral("no such song"), false, 0.5));
         QVERIFY(!core.player()->currentTrack().path.isEmpty());
         QCOMPARE(core.player()->queue().size(), 1);
         QVERIFY(window.showDemoAlbum(QStringLiteral("absent artist"), QStringLiteral("absent album")));
-        QCOMPARE(window.m_artistSidebar->currentArtistName(), QStringLiteral("Artist"));
-        QCOMPARE(window.m_albumGrid->currentAlbumTitle(), QStringLiteral("Album"));
+        QTRY_COMPARE(window.m_artistSidebar->currentArtistName(), QStringLiteral("Artist"));
+        QTRY_COMPARE(window.m_albumGrid->currentAlbumTitle(), QStringLiteral("Album"));
         window.showDemoLibraryTrack(QStringLiteral("artist second"));
-        QCOMPARE(window.m_trackTable->rowCount(), 2);
+        QTRY_COMPARE(window.m_trackTable->rowCount(), 2);
         QCOMPARE(window.m_trackTable->searchDocuments().at(window.m_trackTable->currentRow()).fields.first().text,
                  QStringLiteral("Second"));
         window.showDemoFileExplorer(true, QStringLiteral("/demo/"), QStringLiteral("second artist"));
-        QCOMPARE(window.m_libraryFileExplorer->currentDirectory(), QStringLiteral("/demo"));
+        QTRY_COMPARE(window.m_libraryFileExplorer->currentDirectory(), QStringLiteral("/demo"));
         auto *tree = window.m_libraryFileExplorer->findChild<QTreeWidget *>();
         QVERIFY(tree != nullptr && tree->currentItem() != nullptr);
         QVERIFY(tree->currentItem()->text(0).contains(QStringLiteral("Second"), Qt::CaseInsensitive));
@@ -1488,32 +663,35 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
 
     void demoSelectsPlaylistAndBothFileExplorers()
     {
-        AppCore core;
-        MainWindow window(&core);
-        const qint64 one = window.m_playlistDb->createPlaylist(QStringLiteral("One"));
-        const qint64 two = window.m_playlistDb->createPlaylist(QStringLiteral("Two"));
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
+        const qint64 one = core.playlistDatabase()->createPlaylist(QStringLiteral("One"));
+        const qint64 two = core.playlistDatabase()->createPlaylist(QStringLiteral("Two"));
         QVERIFY(one > 0 && two > 0);
         PlaylistItem item;
         item.titleSnapshot = QStringLiteral("First song");
         item.trackPath = QStringLiteral("/demo/first.flac");
-        QVERIFY(window.m_playlistDb->addItem(two, item) > 0);
+        QVERIFY(core.playlistDatabase()->addItem(two, item) > 0);
         item.titleSnapshot = QStringLiteral("Selected song");
         item.trackPath = QStringLiteral("/demo/selected.flac");
-        QVERIFY(window.m_playlistDb->addItem(two, item) > 0);
+        QVERIFY(core.playlistDatabase()->addItem(two, item) > 0);
         window.showDemoPlaylist(QStringLiteral("two"), QStringLiteral("Selected"));
         QCOMPARE(window.m_mainView, MainView::Playlist);
-        QCOMPARE(window.m_playlistView->currentPlaylistId(), two);
+        QTRY_COMPARE(window.m_playlistView->currentPlaylistId(), two);
         auto *table = window.m_playlistView->findChild<QTableView *>(QStringLiteral("PlaylistItemTable"));
         QVERIFY(table != nullptr);
-        QCOMPARE(table->currentIndex().row(), 1);
+        QTRY_COMPARE(table->currentIndex().row(), 1);
         window.showDemoPlaylist(QStringLiteral("absent"), QStringLiteral("absent"));
-        QCOMPARE(window.m_playlistView->currentPlaylistId(), window.m_playlistDb->playlists().first().id);
+        QTRY_COMPARE(window.m_playlistView->currentPlaylistId(), core.playlistDatabase()->playlists().first().id);
         window.showDemoFileExplorer(true, QStringLiteral("/does-not-exist"), QStringLiteral("absent"));
         QCOMPARE(window.m_mainView, MainView::LibraryFileExplorer);
-        QCOMPARE(window.m_libraryFileExplorer->currentDirectory(), QString());
+        QTRY_COMPARE(window.m_libraryFileExplorer->currentDirectory(), QString());
         window.showDemoFileExplorer(false, m_stateRoot.path(), QStringLiteral("absent"));
         QCOMPARE(window.m_mainView, MainView::FreeRoamFileExplorer);
-        QCOMPARE(window.m_freeRoamFileExplorer->currentDirectory(), m_stateRoot.path());
+        QTRY_COMPARE(window.m_freeRoamFileExplorer->currentDirectory(), m_stateRoot.path());
         QVERIFY(window.showDemoAlbum(QStringLiteral("absent"), QStringLiteral("absent")));
         QCOMPARE(window.m_mainView, MainView::LibraryPanels);
     }
@@ -1522,14 +700,13 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
     {
         qApp->setProperty("muzaiten.demoScreensDir", QStringLiteral("isolated-demo"));
         const auto restore = qScopeGuard([] { qApp->setProperty("muzaiten.demoScreensDir", QVariant()); });
-        AppCore core;
-        const auto closeWindow = qScopeGuard([&core] {
-            delete core.m_window;
-            core.m_window = nullptr;
-        });
-        core.showWindow();
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
+        const auto closeWindow = qScopeGuard([&coreRuntime] { coreRuntime.releaseWindow(); });
+        coreRuntime.showWindow();
         QVERIFY(core.scrobbleOffline());
-        QVERIFY(core.window()->scrobbleOffline());
+        QVERIFY(coreRuntime.window()->scrobbleOffline());
         QVERIFY(!core.m_resumeDone);
     }
 
@@ -1610,9 +787,15 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
             QVERIFY2(seed.setSetting(discardedKey, QStringLiteral("discarded-token")), qPrintable(seed.lastError()));
             QVERIFY2(seed.setSetting(QStringLiteral("listenbrainz.token"), QStringLiteral("official-token")),
                      qPrintable(seed.lastError()));
+            QObject flushContext;
+            bool committed = false;
+            seed.settingsMirror()->flush(&flushContext, [&committed](bool ok) { committed = ok; });
+            QVERIFY(QTest::qWaitFor([&committed] { return committed; }, 10000));
         }
 
-        AppCore core;
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
         const ScrobbleDestinationSet loaded = core.scrobbleDestinations();
         QVERIFY(loaded.find(validId) != nullptr);
         QVERIFY(loaded.find(discardedId) == nullptr);
@@ -1636,9 +819,15 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
                      qPrintable(seed.lastError()));
             QVERIFY2(seed.setSetting(firstKey, QStringLiteral("first-token")), qPrintable(seed.lastError()));
             QVERIFY2(seed.setSetting(secondKey, QStringLiteral("second-token")), qPrintable(seed.lastError()));
+            QObject flushContext;
+            bool committed = false;
+            seed.settingsMirror()->flush(&flushContext, [&committed](bool ok) { committed = ok; });
+            QVERIFY(QTest::qWaitFor([&committed] { return committed; }, 10000));
         }
 
-        AppCore core;
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
         const ScrobbleDestinationSet loaded = core.scrobbleDestinations();
         QCOMPARE(loaded.items.size(), 2);
         QCOMPARE(core.database()->setting(firstKey), QStringLiteral("first-token"));
@@ -1650,8 +839,11 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         // The bar's own artwork is the only artwork a view without the right
         // sidebar has. isHidden(), not isVisible(): the window is never shown,
         // so nothing here is visible in the screen sense.
-        AppCore core;
-        MainWindow window(&core);
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
 
         for (const MainView view : {MainView::LibraryPanels, MainView::LibraryMusicExplorer}) {
             window.switchMainView(view);
@@ -1671,8 +863,11 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         // text is a bare gap in the bar, which is what an owner that only sets
         // art on track changes leaves behind: the first resize of a sourceless
         // AlbumArtView must not wipe the placeholder either.
-        AppCore core;
-        MainWindow window(&core);
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
         window.resize(1440, 900);
         window.show();
         QCoreApplication::processEvents();
@@ -1689,210 +884,53 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
 
     void radioUiStateSurvivesWindowRebuild()
     {
-        AppCore core;
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
         core.player()->resetQueue(syntheticQueueTracks(3), 1, 3);
         core.setRadioLoading(true);
-        core.showWindow();
-        QVERIFY(core.window() != nullptr);
+        coreRuntime.showWindow();
+        QVERIFY(coreRuntime.window() != nullptr);
 
         core.player()->setRadioActive(true);
-        QVERIFY(core.window()->m_playerBar->m_radioActive);
-        QVERIFY(core.window()->m_playerBar->m_radio->isChecked());
+        QVERIFY(coreRuntime.drain());
+        QVERIFY(coreRuntime.window()->m_playerBar->m_radioActive);
+        QVERIFY(coreRuntime.window()->m_playerBar->m_radio->isChecked());
 
-        core.releaseWindow();
+        coreRuntime.releaseWindow();
         QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
         QCoreApplication::processEvents();
-        QVERIFY(core.window() == nullptr);
+        QVERIFY(coreRuntime.window() == nullptr);
         core.player()->injectTracks(syntheticQueueTracks(4).mid(3));
         core.player()->setShuffleMode(ShuffleMode::Queue);
         const QStringList liveQueue = trackPaths(core.player()->queue());
         const QString identity = core.queueSession()->queueId();
 
-        core.showWindow();
-        QVERIFY(core.window() != nullptr);
-        QVERIFY(core.window()->m_playerBar->m_radioActive);
+        coreRuntime.showWindow();
+        QVERIFY(coreRuntime.window() != nullptr);
+        QVERIFY(coreRuntime.window()->m_playerBar->m_radioActive);
         QCOMPARE(trackPaths(core.player()->queue()), liveQueue);
         QCOMPARE(core.player()->queueIndex(), 1);
         QCOMPARE(core.player()->playNextInsertIndex(), 3);
         QCOMPARE(core.player()->shuffleMode(), ShuffleMode::Queue);
         QCOMPARE(core.queueSession()->queueId(), identity);
-        QCOMPARE(core.window()->m_queueStore->tracks().size(), 4);
-        QVERIFY(core.window()->m_playerBar->m_radio->isChecked());
-        QVERIFY(core.window()->m_playerBar->m_radio->isVisible());
-        QVERIFY(core.window()->m_playerBar->m_stopRadioAction->isEnabled());
-        QVERIFY(core.window()->m_radioProgress->isVisible());
+        QCOMPARE(coreRuntime.window()->m_queueStore->tracks().size(), 4);
+        QVERIFY(coreRuntime.window()->m_playerBar->m_radio->isChecked());
+        QVERIFY(coreRuntime.window()->m_playerBar->m_radio->isVisible());
+        QVERIFY(coreRuntime.window()->m_playerBar->m_stopRadioAction->isEnabled());
+        QVERIFY(coreRuntime.window()->m_radioProgress->isVisible());
 
         core.stopRadio();
-        core.releaseWindow();
+        coreRuntime.releaseWindow();
         QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
         QCoreApplication::processEvents();
-    }
-
-    void startupDsdTakeoverWaitsForFirstWindow()
-    {
-        FakeAudioGraph graph;
-        FakeCard card;
-        card.pwId = 42;
-        card.cardIndex = 999;
-        card.stableId = QStringLiteral("test-startup-dsd");
-        card.description = QStringLiteral("Test DSD card");
-        graph.cards.append(card);
-
-        Track dsd;
-        // The queue's codec exercises DSD planning before decoding; a WAV
-        // container keeps unrelated metadata probes on a valid media file.
-        dsd.path = m_stateRoot.filePath(QStringLiteral("startup.wav"));
-        dsd.filename = QStringLiteral("startup.wav");
-        dsd.codec = QStringLiteral("dsf");
-        QVERIFY(writeSilentWav(dsd.path));
-
-        Track next;
-        next.path = m_stateRoot.filePath(QStringLiteral("next.wav"));
-        next.filename = QStringLiteral("next.wav");
-        next.codec = QStringLiteral("wav");
-        QVERIFY(writeSilentWav(next.path));
-
-        {
-            AppCore saved;
-            if (!saved.backend()->dsdSupport().nativePassthrough) {
-                QSKIP("Native DSD plugins are not installed");
-            }
-            PlaybackProfile profile = saved.activePlaybackProfile();
-            profile.mode = QStringLiteral("shared");
-            profile.allowResample = false;
-            profile.deviceId = card.stableId;
-            profile.device = QStringLiteral("hw:999");
-            QVERIFY(saved.saveActivePlaybackProfile(profile));
-            saved.player()->resetQueue({dsd, next}, 0);
-            saved.queueSession()->saveQueueState();
-            const QJsonObject playback{{QStringLiteral("queueIndex"), 0},
-                                       {QStringLiteral("trackPath"), dsd.path},
-                                       {QStringLiteral("positionMs"), QStringLiteral("42000")},
-                                       {QStringLiteral("state"), QStringLiteral("paused")}};
-            QVERIFY(saved.settings()->setSetting(QStringLiteral("playback.state"),
-                QString::fromUtf8(QJsonDocument(playback).toJson(QJsonDocument::Compact))));
-        }
-
-        AppCore restored;
-        QCOMPARE(restored.player()->queueIndex(), 0);
-        QCOMPARE(restored.player()->currentTrack().path, dsd.path);
-        const auto pending = restored.player()->pendingDsdTakeoverRequest();
-        QVERIFY(pending.has_value());
-        QCOMPARE(pending->track.path, dsd.path);
-        QCOMPARE(pending->device, QStringLiteral("hw:999"));
-        QCOMPARE(pending->resumePositionMs, qint64{42000});
-        QCOMPARE(restored.backend()->state(), PlaybackBackend::State::Stopped);
-        QVERIFY(restored.window() == nullptr);
-        restored.m_storageWarnings.append(QStringLiteral("Synthetic storage warning"));
-        restored.showWindow();
-        QVERIFY(restored.window()->m_dsdTakeoverPromptActive);
-        QCOMPARE(restored.window()->m_pendingDsdTakeoverDevice, QStringLiteral("hw:999"));
-        QVERIFY(restored.window()->statusBar()->currentMessage().contains(QStringLiteral("DSD needs")));
-        QCOMPARE(restored.player()->queueIndex(), 0);
-    }
-
-    void dsdPlannerSurvivesWindowRelease()
-    {
-        FakeAudioGraph graph;
-        FakeCard card;
-        card.pwId = 43;
-        card.cardIndex = 999;
-        card.stableId = QStringLiteral("test-headless-dsd");
-        card.description = QStringLiteral("Test headless DSD card");
-        graph.cards.append(card);
-        AppCore core;
-        if (!core.backend()->dsdSupport().nativePassthrough) {
-            QSKIP("Native DSD plugins are not installed");
-        }
-        core.m_window = new MainWindow(&core);
-        QPointer<MainWindow> released = core.window();
-        core.releaseWindow();
-        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
-        QCoreApplication::processEvents();
-        QVERIFY(released.isNull());
-
-        PlaybackProfile active = core.activePlaybackProfile();
-        active.mode = QStringLiteral("shared");
-        active.allowResample = false;
-        active.deviceId = card.stableId;
-        active.device = QStringLiteral("hw:999");
-        core.setActivePlaybackProfile(active);
-        core.m_window = new MainWindow(&core);
-        QCOMPARE(core.window()->m_playbackProfile.allowResample, false);
-        core.releaseWindow();
-        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
-        QCoreApplication::processEvents();
-        QVERIFY(core.window() == nullptr);
-
-        const QString path = m_stateRoot.filePath(QStringLiteral("headless.dsf"));
-        QFile file(path);
-        QVERIFY(file.open(QIODevice::WriteOnly));
-        QCOMPARE(file.write("synthetic"), qint64{9});
-        file.close();
-
-        Track track;
-        track.path = path;
-        track.filename = QStringLiteral("headless.dsf");
-        track.codec = QStringLiteral("dsf");
-        QString skipReason;
-        connect(core.player(), &PlayerCore::trackStartSkipped, &core,
-                [&skipReason](const Track &, const QString &reason) { skipReason = reason; });
-        core.player()->appendTracks({track});
-        core.player()->playAt(0);
-        QVERIFY(skipReason.contains(QStringLiteral("Open the window")));
-    }
-
-    void outputChoiceRemainsActiveWhenStorageRejectsIt()
-    {
-        AppCore core;
-        const QString saved = core.database()->setting(QStringLiteral("playback.profile"));
-        QSqlDatabase library;
-        for (const QString &name : QSqlDatabase::connectionNames()) {
-            if (!name.startsWith(QStringLiteral("main-"))) continue;
-            const QSqlDatabase candidate = QSqlDatabase::database(name, false);
-            if (candidate.databaseName() == core.databasePath()) {
-                library = candidate;
-                break;
-            }
-        }
-        QVERIFY(library.isValid());
-        QSqlQuery query(library);
-        QVERIFY(query.exec(QStringLiteral("PRAGMA query_only=ON")));
-
-        PlaybackProfile active = core.activePlaybackProfile();
-        active.sharedEndpoint = QStringLiteral("synthetic-output");
-        active.allowResample = false;
-        QVERIFY(!core.saveActivePlaybackProfile(active));
-        QVERIFY(!core.playbackProfileSaveError().isEmpty());
-        QCOMPARE(core.activePlaybackProfile().sharedEndpoint, QStringLiteral("synthetic-output"));
-        QCOMPARE(core.database()->setting(QStringLiteral("playback.profile")), saved);
-        QVERIFY(query.exec(QStringLiteral("PRAGMA query_only=OFF")));
-
-        core.saveAdoptedSharedEndpoint(QStringLiteral("mixer-output"), QStringLiteral("Mixer"));
-        const PlaybackProfile stored = playbackProfileFromJson(
-            core.database()->setting(QStringLiteral("playback.profile")));
-        QCOMPARE(stored.sharedEndpoint, QStringLiteral("mixer-output"));
-        QCOMPARE(stored.allowResample, false);
-        QVERIFY(core.playbackProfileSaveError().isEmpty());
-
-        MainWindow window(&core);
-        QCOMPARE(window.m_playbackProfile.sharedEndpoint, QStringLiteral("mixer-output"));
-        QCOMPARE(window.m_playbackProfile.allowResample, false);
-
-        QVERIFY(query.exec(QStringLiteral("PRAGMA query_only=ON")));
-        PlaybackProfile changed = window.m_playbackProfile;
-        changed.sharedEndpoint = QStringLiteral("session-only-output");
-        QTest::ignoreMessage(QtWarningMsg,
-            QRegularExpression(QStringLiteral("^muzaiten: could not save output profile: ")));
-        window.applyProfileTransition(window.m_playbackProfile, changed);
-        QVERIFY(window.statusBar()->currentMessage().contains(QStringLiteral("could not save it")));
-        QCOMPARE(core.activePlaybackProfile().sharedEndpoint, QStringLiteral("session-only-output"));
-        QVERIFY(query.exec(QStringLiteral("PRAGMA query_only=OFF")));
     }
 
     void failedMixPreservesActiveRadioRefill()
     {
-        AppCore core;
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
         Track current;
         current.path = QStringLiteral("/radio-current.flac");
         core.player()->resetQueue({current}, 0);
@@ -1947,7 +985,9 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         seed.codec = QStringLiteral("wav");
         QVERIFY(writeSilentWav(seed.path));
 
-        AppCore core;
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
         QVERIFY2(core.database()->upsertTrack(seed), qPrintable(core.database()->lastError()));
         core.database()->setSetting(QStringLiteral("radio.batchSize"), QStringLiteral("1"));
         QVERIFY(core.startRadio(seed.path));
@@ -1968,22 +1008,29 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
 
     void failedRadioStartsDoNotCreateSnapshots()
     {
-        AppCore core;
-        MainWindow window(&core);
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
         Track current;
         current.path = QStringLiteral("/failed-radio-start.flac");
         window.m_player->resetQueue({current}, 0);
+        QVERIFY(coreRuntime.drain());
         const QString queueId = window.m_queueSnapshotStore->queueId();
         QVERIFY(!queueId.isEmpty());
 
         window.startMix(QStringLiteral("rediscovery"));
-        window.startArtistRadio(QStringLiteral("Missing Artist"));
+        QVERIFY(coreRuntime.drain());
         QTRY_VERIFY_WITH_TIMEOUT(!core.radioLoading(), 10000);
         QTRY_COMPARE_WITH_TIMEOUT(window.statusBar()->currentMessage(),
                                   QStringLiteral("Not enough listening data for this mix yet"), 10000);
+        window.startArtistRadio(QStringLiteral("Missing Artist"));
+        QVERIFY(coreRuntime.drain());
+        QTRY_VERIFY_WITH_TIMEOUT(!core.radioLoading(), 10000);
 
-        QCOMPARE(window.m_player->queue().size(), 1);
-        QCOMPARE(window.m_player->queue().first().path, current.path);
+        QTRY_COMPARE(window.m_player->queue().size(), 1);
+        QTRY_COMPARE(window.m_player->queue().first().path, current.path);
         QCOMPARE(window.m_queueSnapshotStore->queueId(), queueId);
         QCOMPARE(window.loadQueueSnapshotsRoot().value(QStringLiteral("radioBacklog")).toArray().size(), 0);
         QVERIFY(!core.player()->radioActive());
@@ -1995,7 +1042,9 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         QVERIFY(browsingRoot.isValid());
         const QString missing = browsingRoot.filePath(QStringLiteral("gone"));
 
-        AppCore core;
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
         QJsonObject stored{
             {QStringLiteral("freeRoamDirectory"), missing},
             {QStringLiteral("unrelated"), QStringLiteral("preserved")},
@@ -2003,7 +1052,8 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         core.settings()->setSetting(QStringLiteral("mainWindow.view"),
                                     QString::fromUtf8(QJsonDocument(stored).toJson(QJsonDocument::Compact)));
 
-        MainWindow window(&core);
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
         const QString expectedHome = MainWindow::browsableDirectoryPath(QDir::homePath());
         const QString expected = expectedHome.isEmpty()
             ? MainWindow::browsableDirectoryPath(QDir::rootPath())
@@ -2035,7 +1085,9 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         qputenv("HOME", missingHome.toUtf8());
         QCOMPARE(QDir::homePath(), missingHome);
 
-        AppCore core;
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
         QJsonObject stored{
             {QStringLiteral("freeRoamDirectory"), stale},
             {QStringLiteral("unrelated"), QStringLiteral("preserved")},
@@ -2043,7 +1095,8 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         core.settings()->setSetting(QStringLiteral("mainWindow.view"),
                                     QString::fromUtf8(QJsonDocument(stored).toJson(QJsonDocument::Compact)));
 
-        MainWindow window(&core);
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
         const QString expected = MainWindow::browsableDirectoryPath(QDir::rootPath());
         QVERIFY(!expected.isEmpty());
         QCOMPARE(window.m_freeRoamDirectory, expected);
@@ -2062,8 +1115,11 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         QVERIFY(file.open(QIODevice::WriteOnly));
         file.close();
 
-        AppCore core;
-        MainWindow window(&core);
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
         window.setFreeRoamDirectory(valid);
         FileExplorerView *explorer = window.ensureFreeRoamFileExplorer();
         const QString stored = core.settings()->setting(QStringLiteral("mainWindow.view"));
@@ -2093,7 +1149,9 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
             QSKIP("QDir reports the permission-restricted fixture as readable in this environment");
         }
 
-        AppCore core;
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
         QJsonObject stored{
             {QStringLiteral("freeRoamDirectory"), unreadable},
             {QStringLiteral("unrelated"), QStringLiteral("preserved")},
@@ -2101,7 +1159,8 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         core.settings()->setSetting(QStringLiteral("mainWindow.view"),
                                     QString::fromUtf8(QJsonDocument(stored).toJson(QJsonDocument::Compact)));
 
-        MainWindow window(&core);
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
         const QString expectedHome = MainWindow::browsableDirectoryPath(QDir::homePath());
         const QString expected = expectedHome.isEmpty()
             ? MainWindow::browsableDirectoryPath(QDir::rootPath())
@@ -2127,8 +1186,11 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         const QString child = browsingRoot.filePath(QStringLiteral("child"));
         QVERIFY(QDir().mkdir(child));
 
-        AppCore core;
-        MainWindow window(&core);
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
         window.setFreeRoamDirectory(child);
         FileExplorerView *explorer = window.ensureFreeRoamFileExplorer();
         auto *up = explorer->findChild<QToolButton *>(QStringLiteral("FileExplorerUpButton"));
@@ -2321,597 +1383,24 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         QVERIFY(!stopAfterMenu->actions().last()->isVisible());
     }
 
-    void overlappingProfileTransitionsIgnoreStopAfterTrigger()
-    {
-        FakeAudioGraph graph;
-        QTemporaryDir audioRoot;
-        QVERIFY(audioRoot.isValid());
-        QFile audioFile(audioRoot.filePath(QStringLiteral("profile-transition.wav")));
-        QVERIFY(audioFile.open(QIODevice::WriteOnly));
-        audioFile.close();
-
-        AppCore core;
-        MainWindow window(&core);
-        Track track;
-        track.path = audioFile.fileName();
-        window.m_player->resetQueue({track}, 0);
-
-        const QList<QTimer *> existingTimers = window.findChildren<QTimer *>();
-        PlaybackProfile next = window.m_playbackProfile;
-        next.device = QStringLiteral("hw:stop-after-profile-test");
-        const auto scheduleTransition = [&]() {
-            window.applyOutputProfile(next, next.device, -1, 0, 0, true, true);
-        };
-        scheduleTransition();
-        scheduleTransition();
-
-        QList<QTimer *> transitionTimers;
-        for (QTimer *timer : window.findChildren<QTimer *>()) {
-            if (!existingTimers.contains(timer) && timer->interval() == 1000) {
-                transitionTimers.append(timer);
-            }
-        }
-        QCOMPARE(transitionTimers.size(), 2);
-
-        emit core.player()->stopAfterTriggered();
-        for (QTimer *timer : transitionTimers) {
-            for (int tick = 0; tick < 10; ++tick) {
-                QVERIFY(QMetaObject::invokeMethod(timer, "timeout", Qt::DirectConnection));
-            }
-        }
-        QVERIFY(!window.m_playback->hasSource());
-    }
-
-    void sharedEndpointPersistsAndIsSurfaced()
-    {
-        AppCore core;
-        MainWindow window(&core);
-        window.m_playbackProfile.sharedEndpoint = QStringLiteral("desk_dac");
-        window.m_playbackProfile.sharedEndpointLabel = QStringLiteral("Desk DAC");
-        window.m_playbackProfile.sharedEndpointFallback = true;
-        window.savePlaybackProfile();
-        window.m_playbackProfile = PlaybackProfile{};
-        window.loadPlaybackProfile();
-        QCOMPARE(window.m_playbackProfile.sharedEndpoint, QStringLiteral("desk_dac"));
-        QCOMPARE(window.m_playbackProfile.sharedEndpointLabel, QStringLiteral("Desk DAC"));
-        QVERIFY(window.m_playbackProfile.sharedEndpointFallback);
-
-        // The silent test sink cannot route to an endpoint: that is shown,
-        // in the status bar and over IPC, rather than quietly ignored.
-        QVERIFY(!window.m_outputIndicator->isHidden());
-        QCOMPARE(window.m_outputIndicator->text(), QStringLiteral("Output choice unsupported"));
-        const QJsonObject output = core.ipcStatus().value(QStringLiteral("output")).toObject();
-        QCOMPARE(output.value(QStringLiteral("route")).toString(), QStringLiteral("unsupported"));
-        QCOMPARE(output.value(QStringLiteral("preferred")).toString(), QStringLiteral("desk_dac"));
-
-        // A choice made in a mixer, as reported by the backend, is saved.
-        emit window.m_playback->sharedEndpointChosenExternally(QStringLiteral("virtual_mix"),
-                                                                QStringLiteral("Virtual mix"));
-        QCOMPARE(window.m_playbackProfile.sharedEndpoint, QStringLiteral("virtual_mix"));
-        const QJsonObject saved = QJsonDocument::fromJson(
-            window.m_database->setting(QStringLiteral("playback.profile")).toUtf8()).object();
-        QCOMPARE(saved.value(QStringLiteral("sharedEndpoint")).toString(), QStringLiteral("virtual_mix"));
-        QCOMPARE(saved.value(QStringLiteral("sharedEndpointLabel")).toString(), QStringLiteral("Virtual mix"));
-
-        window.m_playbackProfile = PlaybackProfile{};
-        window.savePlaybackProfile();
-        window.loadPlaybackProfile();
-        QVERIFY(window.m_outputIndicator->isHidden());
-    }
-
-    // The selected direct card is gone and another card now has its number:
-    // nothing may open, take over or release that other card, and playback
-    // waits visibly instead.
-    void directIdentityRefusesReusedNumber()
-    {
-        FakeAudioGraph graph;
-        graph.cards = {{41, 2, QStringLiteral("alsa_card.b"), QStringLiteral("Card B")}};
-        QTemporaryDir audioRoot;
-        QVERIFY(audioRoot.isValid());
-        const QString audioPath = audioRoot.filePath(QStringLiteral("direct.wav"));
-        QVERIFY(writeSilentWav(audioPath));
-
-        AppCore core;
-        MainWindow window(&core);
-        window.m_playbackProfile = directProfile(QStringLiteral("alsa_card.a"), QStringLiteral("hw:2"));
-        window.savePlaybackProfile();
-        window.loadPlaybackProfile();
-        QCOMPARE(window.m_playbackProfile.device, QStringLiteral("hw:2"));
-
-        emit window.m_playback->errorOccurred(QStringLiteral("Device or resource busy"));
-        QVERIFY(window.m_takeOverDeviceButton->isHidden());
-        window.attemptDeviceTakeover();
-
-        Track track;
-        track.path = audioPath;
-        window.m_player->resetQueue({track}, 0);
-        window.m_player->playAt(0);
-        QCOMPARE(window.m_playback->state(), PlaybackBackend::State::Buffering);
-        QCOMPARE(window.m_playback->outputStatus().preferredLabel, QStringLiteral("Card A"));
-        QVERIFY(!window.m_outputIndicator->isHidden());
-        QCOMPARE(window.m_outputIndicator->text(), QStringLiteral("Waiting for Card A"));
-
-        window.applyProfileTransition(window.m_playbackProfile, window.m_playbackProfile.toSharedMode());
-        QVERIFY2(graph.profileSwitches.isEmpty(), "card B was switched");
-        window.m_playback->stop();
-    }
-
-    // Waiting for a card to change hands reads PipeWire without blocking the
-    // window: the wait returns at once, finishes once the graph shows the
-    // card's new sink, and a newer output choice ends it unfinished.
-    void deviceOwnershipWaitDoesNotBlockTheWindow()
-    {
-        FakeAudioGraph graph;
-        graph.cards = {{42, 3, QStringLiteral("alsa_card.a"), QStringLiteral("Card A"), true, false}};
-        graph.readDelayMs = 300;
-        AppCore core;
-        MainWindow window(&core);
-
-        int finished = 0;
-        QElapsedTimer clock;
-        clock.start();
-        window.waitForDeviceOwnership(QStringLiteral("hw:3"), QStringLiteral("alsa_card.a"), /*wantHeld=*/true,
-                                      /*previousSinkNodeId=*/-1, [&finished]() { ++finished; });
-        QVERIFY(clock.elapsed() < 200);
-        QCOMPARE(finished, 0);
-        QTRY_VERIFY(graph.dumps >= 1);
-        QCOMPARE(finished, 0);
-        graph.cards[0].hasSink = true;
-        QTRY_COMPARE_WITH_TIMEOUT(finished, 1, 5000);
-
-        graph.cards[0].hasSink = false;
-        window.waitForDeviceOwnership(QStringLiteral("hw:3"), QStringLiteral("alsa_card.a"), /*wantHeld=*/true,
-                                      /*previousSinkNodeId=*/-1, [&finished]() { ++finished; });
-        ++window.m_outputTransitionGeneration;
-        graph.cards[0].hasSink = true;
-        const int readsBefore = graph.dumps;
-        QTest::qWait(1800);
-        QCOMPARE(finished, 1);
-        QVERIFY(graph.dumps <= readsBefore + 1);
-    }
-
-    // The DSD takeover countdown names the device it looked up when the
-    // question opened instead of asking PipeWire again every second.
-    void dsdPromptLooksUpItsDeviceOnce()
-    {
-        FakeAudioGraph graph;
-        graph.cards = {{42, 3, QStringLiteral("alsa_card.a"), QStringLiteral("Card A")}};
-        AppCore core;
-        MainWindow window(&core);
-        window.m_playbackProfile = directProfile(QStringLiteral("alsa_card.a"), QStringLiteral("hw:3"));
-        window.showDsdTakeoverPrompt(Track{}, QStringLiteral("hw:3"));
-        const int reads = graph.dumps;
-        for (int tick = 0; tick < 3; ++tick) {
-            window.updateDsdTakeoverPromptText();
-        }
-        QCOMPARE(graph.dumps, reads);
-        QVERIFY(window.statusBar()->currentMessage().startsWith(QStringLiteral("DSD needs Card A.")));
-        window.resolveDsdTakeoverPrompt(false);
-    }
-
-    // The same card reconnected under another number is found again on the
-    // next check, without restarting or saving the profile.
-    void directIdentityRecoversAtNewNumber()
-    {
-        FakeAudioGraph graph;
-        graph.cards = {{41, 2, QStringLiteral("alsa_card.b"), QStringLiteral("Card B")}};
-        QTemporaryDir audioRoot;
-        QVERIFY(audioRoot.isValid());
-        const QString audioPath = audioRoot.filePath(QStringLiteral("direct.wav"));
-        QVERIFY(writeSilentWav(audioPath));
-
-        AppCore core;
-        MainWindow window(&core);
-        window.m_playbackProfile = directProfile(QStringLiteral("alsa_card.a"), QStringLiteral("hw:2"));
-        window.m_playback->setProfile(window.m_playbackProfile);
-        Track track;
-        track.path = audioPath;
-        window.m_player->resetQueue({track}, 0);
-        window.m_player->playAt(0);
-        QCOMPARE(window.m_playback->state(), PlaybackBackend::State::Buffering);
-
-        graph.cards.append({42, 3, QStringLiteral("alsa_card.a"), QStringLiteral("Card A"), false, false});
-        emit window.m_directDevices->cardsChanged();
-        QTRY_COMPARE_WITH_TIMEOUT(window.m_playback->state(), PlaybackBackend::State::Playing, 5000);
-        QCOMPARE(window.m_playback->outputStatus().route, OutputStatus::Route::Direct);
-        QCOMPARE(core.directDevices()->resolve(QStringLiteral("alsa_card.a"), QStringLiteral("hw:2")).hwPath,
-                 QStringLiteral("hw:3"));
-        QVERIFY(graph.profileSwitches.isEmpty());
-        window.m_playback->stop();
-    }
-
-    // The card is unplugged and another takes its number while a takeover
-    // waits for ownership: the wait must not act on the newcomer.
-    void identityChangeDuringOwnershipWaitIsCaught()
-    {
-        FakeAudioGraph graph;
-        graph.cards = {{42, 2, QStringLiteral("alsa_card.a"), QStringLiteral("Card A")}};
-        QTemporaryDir audioRoot;
-        QVERIFY(audioRoot.isValid());
-        const QString audioPath = audioRoot.filePath(QStringLiteral("direct.wav"));
-        QVERIFY(writeSilentWav(audioPath));
-
-        AppCore core;
-        MainWindow window(&core);
-        window.m_playbackProfile = directProfile(QStringLiteral("alsa_card.a"), QStringLiteral("hw:2"));
-        window.m_playback->setProfile(window.m_playbackProfile);
-        Track track;
-        track.path = audioPath;
-        window.m_player->resetQueue({track}, 0);
-
-        const QList<QTimer *> existingTimers = window.findChildren<QTimer *>();
-        window.attemptDeviceTakeover();
-        const QVector<QPair<int, int>> takenOver{{42, 0}};
-        QCOMPARE(graph.profileSwitches, takenOver);
-        QTimer *wait = nullptr;
-        for (QTimer *timer : window.findChildren<QTimer *>()) {
-            if (!existingTimers.contains(timer) && timer->interval() == 1000) {
-                wait = timer;
-            }
-        }
-        QVERIFY(wait != nullptr);
-
-        graph.cards = {{41, 2, QStringLiteral("alsa_card.b"), QStringLiteral("Card B"), false, false}};
-        window.m_directDevices->invalidate();
-        QVERIFY(QMetaObject::invokeMethod(wait, "timeout", Qt::DirectConnection));
-        QTRY_COMPARE_WITH_TIMEOUT(window.m_playback->state(), PlaybackBackend::State::Buffering, 3000);
-        QCOMPARE(graph.profileSwitches, takenOver);
-        window.m_playback->stop();
-    }
-
-    // A delayed step of an output change that has since been superseded must
-    // not reinstate its profile.
-    void supersededOutputChangeStandsDown()
-    {
-        FakeAudioGraph graph;
-        graph.cards = {{42, 3, QStringLiteral("alsa_card.a"), QStringLiteral("Card A"), false, true}};
-        AppCore core;
-        MainWindow window(&core);
-        const QList<QTimer *> existingTimers = window.findChildren<QTimer *>();
-        window.applyOutputProfile(directProfile(QStringLiteral("alsa_card.a"), QStringLiteral("hw:3")),
-                                  QString(), -1, -1, 0, false, false);
-        QTimer *wait = nullptr;
-        for (QTimer *timer : window.findChildren<QTimer *>()) {
-            if (!existingTimers.contains(timer) && timer->interval() == 1000) {
-                wait = timer;
-            }
-        }
-        QVERIFY(wait != nullptr);
-        window.applyOutputProfile(PlaybackProfile{}, QString(), -1, -1, 0, false, false);
-        QCOMPARE(window.m_playback->outputStatus().route, OutputStatus::Route::System);
-        for (int tick = 0; tick < 10; ++tick) {
-            QVERIFY(QMetaObject::invokeMethod(wait, "timeout", Qt::DirectConnection));
-        }
-        QCOMPARE(window.m_playback->outputStatus().route, OutputStatus::Route::System);
-    }
-
-    // Direct opens keep resolving the card after the window is gone while
-    // playback continues headless.
-    void directCheckOutlivesTheWindow()
-    {
-        FakeAudioGraph graph;
-        graph.cards = {{42, 3, QStringLiteral("alsa_card.a"), QStringLiteral("Card A"), false, false}};
-        QTemporaryDir audioRoot;
-        QVERIFY(audioRoot.isValid());
-        const QString audioPath = audioRoot.filePath(QStringLiteral("headless.wav"));
-        QVERIFY(writeSilentWav(audioPath));
-
-        AppCore core;
-        {
-            MainWindow window(&core);
-        }
-        core.m_playback->setProfile(directProfile(QStringLiteral("alsa_card.a"), QStringLiteral("hw:2")));
-        core.m_playback->play(QUrl::fromLocalFile(audioPath));
-        QTRY_COMPARE_WITH_TIMEOUT(core.m_playback->state(), PlaybackBackend::State::Playing, 5000);
-        graph.cards.clear();
-        core.directDevices()->invalidate();
-        core.m_playback->play(QUrl::fromLocalFile(audioPath));
-        QCOMPARE(core.m_playback->state(), PlaybackBackend::State::Buffering);
-        core.m_playback->stop();
-    }
-
-    // The saved output applies before any window exists (a tray start, an
-    // early IPC play); the window then loads the same profile.
-    void savedOutputAppliesBeforeTheWindow()
-    {
-        FakeAudioGraph graph;
-        graph.cards = {{42, 3, QStringLiteral("alsa_card.a"), QStringLiteral("Card A"), false, false}};
-        {
-            AppCore core;
-            MainWindow window(&core);
-            window.m_playbackProfile = directProfile(QStringLiteral("alsa_card.a"), QStringLiteral("hw:2"));
-            window.savePlaybackProfile();
-        }
-
-        {
-            AppCore core;
-            QCOMPARE(core.m_playback->outputStatus().route, OutputStatus::Route::Direct);
-            {
-                MainWindow window(&core);
-                QCOMPARE(window.m_playbackProfile.device, QStringLiteral("hw:3"));
-            }
-            PlaybackProfile shared;
-            shared.sharedEndpoint = QStringLiteral("desk_dac");
-            core.m_database->setSetting(QStringLiteral("playback.profile"), playbackProfileToJson(shared));
-        }
-        AppCore core;
-        QCOMPARE(core.m_playback->outputStatus().preferredEndpoint, QStringLiteral("desk_dac"));
-        core.m_database->setSetting(QStringLiteral("playback.profile"), playbackProfileToJson(PlaybackProfile{}));
-    }
-
-    // Starting playback straight into a wait for the output must leave the
-    // queue it was started from intact.
-    void waitingStartKeepsTheQueue()
-    {
-        FakeAudioGraph graph;
-        QTemporaryDir audioRoot;
-        QVERIFY(audioRoot.isValid());
-        QJsonArray paths;
-        for (const char *name : {"one.wav", "two.wav", "three.wav"}) {
-            const QString path = audioRoot.filePath(QString::fromLatin1(name));
-            QVERIFY(writeSilentWav(path));
-            paths.append(path);
-        }
-        AppCore core;
-        MainWindow window(&core);
-        window.m_playbackProfile = directProfile(QStringLiteral("alsa_card.a"), QStringLiteral("hw:2"));
-        window.m_playback->setProfile(window.m_playbackProfile);
-        const QJsonObject reply = core.handleIpcCommand(
-            QStringLiteral("enqueue"), QJsonObject{{QStringLiteral("paths"), paths}, {QStringLiteral("play"), true}});
-        QCOMPARE(window.m_playback->state(), PlaybackBackend::State::Buffering);
-        QCOMPARE(core.m_player->queue().size(), 3);
-        QTest::qWait(300);
-        QCOMPARE(core.m_player->queue().size(), 3);
-        QCOMPARE(core.m_player->queueIndex(), 0);
-        window.m_playback->stop();
-    }
-
-    // A mixer choice is saved whether or not a window exists: before the
-    // first window, after the window was released, and it is what a
-    // recreated window and a restarted app load.
-    void mixerChoiceIsSavedWithoutAWindow()
-    {
-        const auto savedEndpoint = [](AppCore &core) {
-            return QJsonDocument::fromJson(core.m_database->setting(QStringLiteral("playback.profile")).toUtf8())
-                .object().value(QStringLiteral("sharedEndpoint")).toString();
-        };
-        {
-            AppCore core;
-            PlaybackProfile profile;
-            profile.sharedEndpoint = QStringLiteral("desk_dac");
-            profile.releaseSinkOnPause = false;
-            QVERIFY(core.saveActivePlaybackProfile(profile));
-
-            emit core.m_playback->sharedEndpointChosenExternally(QStringLiteral("virtual_mix"),
-                                                                  QStringLiteral("Virtual mix"));
-            QCOMPARE(savedEndpoint(core), QStringLiteral("virtual_mix"));
-            QCOMPARE(playbackProfileFromJson(core.m_database->setting(QStringLiteral("playback.profile")))
-                         .releaseSinkOnPause, false);
-
-            {
-                MainWindow window(&core);
-                QCOMPARE(window.m_playbackProfile.sharedEndpoint, QStringLiteral("virtual_mix"));
-            }
-            // The window is gone; playback goes on and another move happens.
-            emit core.m_playback->sharedEndpointChosenExternally(QStringLiteral("headphones"),
-                                                                  QStringLiteral("Headphones"));
-            QCOMPARE(savedEndpoint(core), QStringLiteral("headphones"));
-            MainWindow recreated(&core);
-            QCOMPARE(recreated.m_playbackProfile.sharedEndpoint, QStringLiteral("headphones"));
-            QCOMPARE(recreated.m_playbackProfile.sharedEndpointLabel, QStringLiteral("Headphones"));
-
-            // With a window, its copy follows too.
-            emit core.m_playback->sharedEndpointChosenExternally(QStringLiteral("desk_dac"),
-                                                                  QStringLiteral("Desk DAC"));
-            QCOMPARE(recreated.m_playbackProfile.sharedEndpoint, QStringLiteral("desk_dac"));
-            QCOMPARE(savedEndpoint(core), QStringLiteral("desk_dac"));
-        }
-        AppCore restarted;
-        QCOMPARE(restarted.m_playback->outputStatus().preferredEndpoint, QStringLiteral("desk_dac"));
-        QVERIFY(restarted.saveActivePlaybackProfile(PlaybackProfile{}));
-    }
-
-    void outputChangeWhileWaitingResumesHeldTrack_data()
-    {
-        QTest::addColumn<bool>("pausedWait");
-        QTest::newRow("waiting to play") << false;
-        QTest::newRow("paused while waiting") << true;
-    }
-
-    // Choosing another output while playback waits for a missing one picks
-    // up the held track at its held position, playing or paused as it was.
-    void outputChangeWhileWaitingResumesHeldTrack()
-    {
-        QFETCH(bool, pausedWait);
-        FakeAudioGraph graph;
-        graph.cards = {{42, 3, QStringLiteral("alsa_card.a"), QStringLiteral("Card A"), false, false}};
-        QTemporaryDir audioRoot;
-        QVERIFY(audioRoot.isValid());
-        const QString audioPath = audioRoot.filePath(QStringLiteral("held.wav"));
-        QVERIFY(writeSilentWav(audioPath, 20));
-
-        AppCore core;
-        MainWindow window(&core);
-        window.m_playbackProfile = directProfile(QStringLiteral("alsa_card.a"), QStringLiteral("hw:3"));
-        window.m_playback->setProfile(window.m_playbackProfile);
-        Track track;
-        track.path = audioPath;
-        track.durationMs = 20'000;
-        window.m_player->resetQueue({track}, 0);
-        window.m_player->playAt(0);
-        QTRY_COMPARE_WITH_TIMEOUT(window.m_playback->state(), PlaybackBackend::State::Playing, 5000);
-        QTRY_VERIFY_WITH_TIMEOUT(window.m_playback->position() >= 1500, 8000);
-
-        // The card goes away during a pause; resuming waits for it.
-        window.m_playback->pause();
-        graph.cards.clear();
-        core.directDevices()->invalidate();
-        window.m_playback->resume();
-        QCOMPARE(window.m_playback->state(), PlaybackBackend::State::Buffering);
-        const qint64 held = window.m_playback->position();
-        QVERIFY2(held >= 1500, qPrintable(QString::number(held)));
-        if (pausedWait) {
-            window.m_playback->pause();
-            QCOMPARE(window.m_playback->state(), PlaybackBackend::State::Paused);
-        }
-
-        window.applyProfileTransition(window.m_playbackProfile, PlaybackProfile{});
-        const PlaybackBackend::State expected = pausedWait ? PlaybackBackend::State::Paused
-                                                           : PlaybackBackend::State::Playing;
-        QTRY_COMPARE_WITH_TIMEOUT(window.m_playback->state(), expected, 5000);
-        QTRY_VERIFY_WITH_TIMEOUT(window.m_playback->position() >= held - 300, 5000);
-        QCOMPARE(window.m_player->currentTrack().path, audioPath);
-        QCOMPARE(window.m_playback->outputStatus().route, OutputStatus::Route::System);
-        window.m_playback->stop();
-    }
-
-    void delayedRestoreBelongsToItsStart_data()
-    {
-        QTest::addColumn<QString>("action");
-        QTest::newRow("manual next") << QStringLiteral("next");
-        QTest::newRow("newer output change") << QStringLiteral("output");
-        QTest::newRow("user seek") << QStringLiteral("seek");
-        QTest::newRow("user pause") << QStringLiteral("pause");
-    }
-
-    // An output change restarts the track and, after a settle delay, seeks it
-    // back to where it was. Whatever the user (or a newer output change) does
-    // in that delay must not have the old position forced onto it; a pause
-    // keeps the restored position.
-    void delayedRestoreBelongsToItsStart()
-    {
-        QFETCH(QString, action);
-        QTemporaryDir audioRoot;
-        QVERIFY(audioRoot.isValid());
-        QVector<Track> tracks;
-        for (const char *name : {"first.wav", "second.wav"}) {
-            Track track;
-            track.path = audioRoot.filePath(QString::fromLatin1(name));
-            track.durationMs = 20'000;
-            QVERIFY(writeSilentWav(track.path, 20));
-            tracks.append(track);
-        }
-        AppCore core;
-        MainWindow window(&core);
-        window.m_player->resetQueue(tracks, 0);
-
-        // As an output change does: restart the track, then restore 5 s.
-        window.applyOutputProfile(PlaybackProfile{}, QString(), -1, 0, 5'000, true, true);
-        QTest::qWait(150);
-        if (action == QStringLiteral("next")) {
-            window.m_player->next();
-        } else if (action == QStringLiteral("output")) {
-            // The newer change restarts from the top: nothing may seek it.
-            window.applyOutputProfile(PlaybackProfile{}, QString(), -1, 0, 0, true, true);
-        } else if (action == QStringLiteral("seek")) {
-            window.m_playback->seek(1'000);
-        } else {
-            window.m_playback->pause();
-        }
-        QTest::qWait(1'000);
-
-        if (action == QStringLiteral("next")) {
-            QCOMPARE(window.m_player->queueIndex(), 1);
-            QVERIFY2(window.m_playback->position() < 4'000, qPrintable(QString::number(window.m_playback->position())));
-            QVERIFY(core.mpris()->positionUsec() < 4'000'000);
-        } else if (action == QStringLiteral("pause")) {
-            QCOMPARE(window.m_playback->state(), PlaybackBackend::State::Paused);
-            QVERIFY2(window.m_playback->position() >= 4'900, qPrintable(QString::number(window.m_playback->position())));
-        } else {
-            QCOMPARE(window.m_player->queueIndex(), 0);
-            QVERIFY2(window.m_playback->position() < 4'000, qPrintable(QString::number(window.m_playback->position())));
-        }
-        window.m_playback->stop();
-    }
-
-    void stopAfterTriggerCancelsDelayedResume()
-    {
-        QTemporaryDir audioRoot;
-        QVERIFY(audioRoot.isValid());
-        const QString audioPath = audioRoot.filePath(QStringLiteral("resume-race.wav"));
-        QVERIFY(writeSilentWav(audioPath));
-
-        AppCore core;
-        MainWindow window(&core);
-        Track track;
-        track.path = audioPath;
-        track.durationMs = 120'000;
-        window.m_player->resetQueue({track}, 0);
-        QSignalSpy playEvents(core.playEventRecorder(), &PlayEventRecorder::playEventReady);
-
-        window.resumePlaybackAt(0, 5'000, /*playing=*/false, /*settleDelayMs=*/100);
-        window.m_playback->stop();
-        const QString savedPlaybackState = QStringLiteral("sentinel");
-        window.m_state->setSetting(QStringLiteral("playback.state"), savedPlaybackState);
-        core.mpris()->setPositionMs(777);
-        const QString elapsed = window.m_playerBar->m_elapsed->text();
-
-        emit core.player()->stopAfterTriggered();
-        QTest::qWait(150);
-
-        QCOMPARE(core.mpris()->positionUsec(), qlonglong{777'000});
-        QCOMPARE(window.m_playerBar->m_elapsed->text(), elapsed);
-        QCOMPARE(window.m_state->setting(QStringLiteral("playback.state")), savedPlaybackState);
-        core.playEventRecorder()->flushSessionEnd();
-        QCOMPARE(playEvents.count(), 0);
-    }
-
-    void manualStopRoutesDisarmStopAfter()
-    {
-        AppCore core;
-        MainWindow window(&core);
-        const auto arm = [&core]() {
-            core.player()->armStopAfterCompletions(3);
-            QCOMPARE(core.player()->stopAfterStatus().mode, PlayerCore::StopAfterMode::NaturalCompletions);
-        };
-
-        arm();
-        emit core.mpris()->stopRequested();
-        QCOMPARE(core.player()->stopAfterStatus().mode, PlayerCore::StopAfterMode::None);
-
-        arm();
-        emit window.m_playerBar->stopRequested();
-        QCOMPARE(core.player()->stopAfterStatus().mode, PlayerCore::StopAfterMode::None);
-
-        arm();
-        QLocalSocket socket;
-        socket.connectToServer(core.ipc()->serverPath());
-        QVERIFY2(socket.waitForConnected(1000), qPrintable(socket.errorString()));
-        socket.write(QJsonDocument(QJsonObject{{QStringLiteral("command"), QStringLiteral("stop")}})
-                         .toJson(QJsonDocument::Compact) + '\n');
-        QVERIFY(socket.waitForBytesWritten(1000));
-        QTRY_VERIFY_WITH_TIMEOUT(socket.bytesAvailable() > 0, 1000);
-        const QJsonObject reply = QJsonDocument::fromJson(socket.readLine()).object();
-        QVERIFY(reply.value(QStringLiteral("ok")).toBool());
-        QCOMPARE(core.player()->stopAfterStatus().mode, PlayerCore::StopAfterMode::None);
-
-        if (auto *tray = core.findChild<QSystemTrayIcon *>(); tray != nullptr
-            && tray->contextMenu() != nullptr) {
-            QAction *stop = nullptr;
-            for (QAction *action : tray->contextMenu()->actions()) {
-                if (action->text() == QStringLiteral("Stop")) {
-                    stop = action;
-                    break;
-                }
-            }
-            QVERIFY(stop != nullptr);
-            arm();
-            stop->trigger();
-            QCOMPARE(core.player()->stopAfterStatus().mode, PlayerCore::StopAfterMode::None);
-        }
-    }
-
     void stopAfterDoesNotEnterSavedQueueOrPlaybackJson()
     {
-        AppCore core;
-        MainWindow window(&core);
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
         Track track;
         track.path = QStringLiteral("/temporary/stop-after.wav");
         track.title = QStringLiteral("Stop after test");
         window.m_player->resetQueue({track}, 0);
+        QVERIFY(coreRuntime.drain());
         window.m_player->armStopAfterCompletions(3);
+        QVERIFY(coreRuntime.drain());
         window.saveQueueState();
+        QVERIFY(coreRuntime.drain());
         window.savePlaybackState(true);
+        QVERIFY(coreRuntime.drain());
 
         const QJsonObject queue = window.queueSnapshotObject(QStringLiteral("saved queue"));
         QVERIFY(!queue.contains(QStringLiteral("stopAfter")));
@@ -2925,11 +1414,16 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
 
     void cursorOnlySaveLeavesQueueStructureUntouched()
     {
-        AppCore core;
-        MainWindow window(&core);
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
         const QVector<Track> tracks = syntheticQueueTracks(3);
         window.m_player->resetQueue(tracks, 0);
+        QVERIFY(coreRuntime.drain());
         window.saveQueueState();
+        QVERIFY(coreRuntime.drain());
 
         const QJsonObject structure = storedJsonObject(*window.m_state, QStringLiteral("queue.state"));
         QCOMPARE(structure.value(QStringLiteral("tracks")).toArray().size(), 3);
@@ -2947,7 +1441,9 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         const QString sentinel = QStringLiteral("{\"sentinel\":true}");
         QVERIFY(window.m_state->setSetting(QStringLiteral("queue.state"), sentinel));
         window.m_player->resetQueue(tracks, 2, 3);
+        QVERIFY(coreRuntime.drain());
         window.saveQueueState();
+        QVERIFY(coreRuntime.drain());
         QCOMPARE(window.m_state->setting(QStringLiteral("queue.state")), sentinel);
         cursor = storedJsonObject(*window.m_state, QStringLiteral("queue.cursor"));
         QCOMPARE(cursor.value(QStringLiteral("queueId")).toString(), queueId);
@@ -2957,24 +1453,33 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
 
     void structuralQueueChangesRewriteQueueState()
     {
-        AppCore core;
-        MainWindow window(&core);
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
         const QVector<Track> tracks = syntheticQueueTracks(3);
         window.m_player->resetQueue(tracks, 0);
+        QVERIFY(coreRuntime.drain());
         window.saveQueueState();
+        QVERIFY(coreRuntime.drain());
         const QString queueId = window.m_queueSnapshotStore->queueId();
         const QString sentinel = QStringLiteral("{\"sentinel\":true}");
 
         QVERIFY(window.m_state->setSetting(QStringLiteral("queue.state"), sentinel));
         window.m_player->appendTracks(syntheticQueueTracks(4).mid(3));
+        QVERIFY(coreRuntime.drain());
         window.saveQueueState();
+        QVERIFY(coreRuntime.drain());
         QJsonObject structure = storedJsonObject(*window.m_state, QStringLiteral("queue.state"));
         QCOMPARE(structure.value(QStringLiteral("tracks")).toArray().size(), 4);
         QCOMPARE(structure.value(QStringLiteral("queueId")).toString(), queueId);
 
         QVERIFY(window.m_state->setSetting(QStringLiteral("queue.state"), sentinel));
         window.m_player->updateTrackRating(tracks.at(1).path, 80, true);
+        QVERIFY(coreRuntime.drain());
         window.saveQueueState();
+        QVERIFY(coreRuntime.drain());
         structure = storedJsonObject(*window.m_state, QStringLiteral("queue.state"));
         const QJsonObject rated = structure.value(QStringLiteral("tracks")).toArray().at(1).toObject();
         QCOMPARE(rated.value(QStringLiteral("path")).toString(), tracks.at(1).path);
@@ -2983,7 +1488,9 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
 
         QVERIFY(window.m_state->setSetting(QStringLiteral("queue.state"), sentinel));
         window.m_queueSnapshotStore->markQueueAsSpontaneous();
+        QVERIFY(coreRuntime.drain());
         window.saveQueueState();
+        QVERIFY(coreRuntime.drain());
         structure = storedJsonObject(*window.m_state, QStringLiteral("queue.state"));
         QCOMPARE(structure.value(QStringLiteral("tracks")).toArray().size(), 4);
         QVERIFY(structure.value(QStringLiteral("queueId")).toString() != queueId);
@@ -2996,20 +1503,28 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         const QVector<Track> tracks = syntheticQueueTracks(4);
         QString queueId;
         {
-            AppCore core;
-            MainWindow window(&core);
+            NavigationFixture coreRuntime;
+            QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+            [[maybe_unused]] AppCore &core = coreRuntime.core();
+            auto windowOwner = coreRuntime.makeWindow();
+            MainWindow &window = *windowOwner;
             window.m_player->resetQueue(tracks, 1, 3);
+            QVERIFY(coreRuntime.drain());
             window.saveQueueState();
+            QVERIFY(coreRuntime.drain());
             queueId = window.m_queueSnapshotStore->queueId();
             QVERIFY(!queueId.isEmpty());
         }
         {
-            AppCore core;
-            MainWindow window(&core);
+            NavigationFixture coreRuntime;
+            QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+            [[maybe_unused]] AppCore &core = coreRuntime.core();
+            auto windowOwner = coreRuntime.makeWindow();
+            MainWindow &window = *windowOwner;
             QCOMPARE(trackPaths(window.m_player->queue()), trackPaths(tracks));
             QCOMPARE(window.m_queueSnapshotStore->queueId(), queueId);
-            QCOMPARE(window.m_player->queueIndex(), 1);
-            QCOMPARE(window.m_player->playNextInsertIndex(), 3);
+            QTRY_COMPARE(window.m_player->queueIndex(), 1);
+            QTRY_COMPARE(window.m_player->playNextInsertIndex(), 3);
         }
         {
             // A cursor that belongs to another queue is ignored; the cursor
@@ -3026,11 +1541,15 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
                                                 {QStringLiteral("playNextInsertIndex"), 1}};
                 QVERIFY(state.setSetting(QStringLiteral("queue.cursor"),
                                                     QString::fromUtf8(QJsonDocument(foreignCursor).toJson(QJsonDocument::Compact))));
+                QVERIFY(RuntimeFixture::flushSettings(state));
             }
-            AppCore core;
-            MainWindow window(&core);
-            QCOMPARE(window.m_player->queueIndex(), 2);
-            QCOMPARE(window.m_player->playNextInsertIndex(), 4);
+            NavigationFixture coreRuntime;
+            QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+            [[maybe_unused]] AppCore &core = coreRuntime.core();
+            auto windowOwner = coreRuntime.makeWindow();
+            MainWindow &window = *windowOwner;
+            QTRY_COMPARE(window.m_player->queueIndex(), 2);
+            QTRY_COMPARE(window.m_player->playNextInsertIndex(), 4);
         }
         {
             {
@@ -3040,11 +1559,15 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
                                               {QStringLiteral("playNextInsertIndex"), 41}};
                 QVERIFY(state.setSetting(QStringLiteral("queue.cursor"),
                                                     QString::fromUtf8(QJsonDocument(staleCursor).toJson(QJsonDocument::Compact))));
+                QVERIFY(RuntimeFixture::flushSettings(state));
             }
-            AppCore core;
-            MainWindow window(&core);
-            QCOMPARE(window.m_player->queueIndex(), 3);
-            QCOMPARE(window.m_player->playNextInsertIndex(), 4);
+            NavigationFixture coreRuntime;
+            QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+            [[maybe_unused]] AppCore &core = coreRuntime.core();
+            auto windowOwner = coreRuntime.makeWindow();
+            MainWindow &window = *windowOwner;
+            QTRY_COMPARE(window.m_player->queueIndex(), 3);
+            QTRY_COMPARE(window.m_player->playNextInsertIndex(), 4);
         }
     }
 
@@ -3085,7 +1608,9 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         const Track current = makeLibraryTrack(QStringLiteral("current.wav"), QStringLiteral("Current"));
         const Track target = makeLibraryTrack(QStringLiteral("target.wav"), QStringLiteral("Target"));
         {
-            AppCore fixture;
+            NavigationFixture fixtureRuntime;
+            QVERIFY2(fixtureRuntime.start(), qPrintable(fixtureRuntime.startupError()));
+            AppCore &fixture = fixtureRuntime.core();
             QVERIFY2(fixture.database()->upsertTrack(current), qPrintable(fixture.database()->lastError()));
             QVERIFY2(fixture.database()->upsertTrack(target), qPrintable(fixture.database()->lastError()));
             fixture.player()->resetQueue({current}, 0, 1);
@@ -3093,8 +1618,11 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
             fixture.player()->setRadioShufflePercent(100);
             fixture.player()->setShuffleMode(ShuffleMode::Radio);
         }
-        AppCore core;
-        MainWindow window(&core);
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
         QCOMPARE(core.player()->currentTrack().path, current.path);
 
         core.player()->next();
@@ -3106,14 +1634,17 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
 
     void radioAnchorModePersistsAndMenuActionsAreExclusive()
     {
-        AppCore core;
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
         core.database()->setSetting(QStringLiteral("radio.anchorMode"), QStringLiteral("invalid"));
         QCOMPARE(core.radioAnchorMode(), QStringLiteral("pinned"));
         core.setRadioAnchorMode(QStringLiteral("drift"));
         QCOMPARE(core.radioAnchorMode(), QStringLiteral("drift"));
         QCOMPARE(core.database()->setting(QStringLiteral("radio.anchorMode")), QStringLiteral("drift"));
 
-        MainWindow window(&core);
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
         QMenu *radioMenu = nullptr;
         for (QAction *action : window.m_playerBar->m_menuBar->actions()) {
             if (action->text() == QStringLiteral("Radio")) {
@@ -3150,6 +1681,7 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
 
         QSignalSpy modeSpy(window.m_playerBar, &PlayerBar::radioAnchorModeChanged);
         anchorMenu->actions().at(0)->trigger();
+        QVERIFY(coreRuntime.drain());
         QVERIFY(anchorMenu->actions().at(0)->isChecked());
         QVERIFY(!anchorMenu->actions().at(1)->isChecked());
         QCOMPARE(core.radioAnchorMode(), QStringLiteral("pinned"));
@@ -3179,15 +1711,20 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         libraryTrack.fullMetadataBlob = encoded.data;
         libraryTrack.fullMetadataRawSize = encoded.rawSize;
 
-        AppCore core;
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
         QVERIFY2(core.database()->upsertTrack(libraryTrack), qPrintable(core.database()->lastError()));
-        MainWindow window(&core);
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
         Track sentinel;
         sentinel.path = QStringLiteral("/sentinel.wav");
         window.m_player->resetQueue({sentinel}, 0);
+        QVERIFY(coreRuntime.drain());
         window.startRadioFromSeeds({missingPath, libraryPath, libraryPath});
+        QVERIFY(coreRuntime.drain());
 
-        QCOMPARE(window.m_player->queue().first().path, libraryPath);
+        QTRY_COMPARE(window.m_player->queue().first().path, libraryPath);
         QVERIFY(core.player()->radioActive());
         const QJsonArray radioBacklog = window.loadQueueSnapshotsRoot()
             .value(QStringLiteral("radioBacklog")).toArray();
@@ -3197,15 +1734,18 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
 
         core.stopRadio();
         window.m_player->resetQueue({sentinel}, 0);
+        QVERIFY(coreRuntime.drain());
         const int backlogBeforeMissing = window.loadQueueSnapshotsRoot()
             .value(QStringLiteral("radioBacklog")).toArray().size();
         window.startRadioFromSeeds({missingPath, libraryRoot.filePath(QStringLiteral("also-missing.wav"))});
-        QCOMPARE(window.statusBar()->currentMessage(),
+        QVERIFY(coreRuntime.drain());
+        QTRY_COMPARE(window.statusBar()->currentMessage(),
                  QStringLiteral("Start Radio: none of these tracks are in the library"));
         window.startRadioFromSeeds({missingPath});
-        QCOMPARE(window.statusBar()->currentMessage(),
+        QVERIFY(coreRuntime.drain());
+        QTRY_COMPARE(window.statusBar()->currentMessage(),
                  QStringLiteral("Start Radio: that track is not in the library"));
-        QCOMPARE(window.m_player->queue().first().path, sentinel.path);
+        QTRY_COMPARE(window.m_player->queue().first().path, sentinel.path);
         QVERIFY(!core.player()->radioActive());
         QCOMPARE(window.loadQueueSnapshotsRoot().value(QStringLiteral("radioBacklog")).toArray().size(),
                  backlogBeforeMissing);
@@ -3213,23 +1753,35 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
 
     void fileExplorerRadioKeepsResolvableMixedSelection()
     {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        NavigationFixture coreRuntime([] { return new RuntimeTest::InertPlayback; });
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
         Track unresolved;
-        unresolved.path = QStringLiteral("/free-roam/a-unresolved.wav");
+        unresolved.path = directory.filePath(QStringLiteral("a-unresolved.wav"));
         unresolved.filename = QStringLiteral("a-unresolved.wav");
         Track libraryTrack;
-        libraryTrack.path = QStringLiteral("/library/b-library.wav");
+        libraryTrack.path = directory.filePath(QStringLiteral("b-library.wav"));
         libraryTrack.filename = QStringLiteral("b-library.wav");
+        libraryTrack.parentDir = directory.path();
+        libraryTrack.title = QStringLiteral("Library track");
+        libraryTrack.artistName = libraryTrack.albumArtistName = QStringLiteral("Fixture artist");
+        libraryTrack.albumTitle = QStringLiteral("Fixture album");
 
+        QVERIFY(writeSilentWav(unresolved.path));
+        QVERIFY(writeSilentWav(libraryTrack.path));
+        QVERIFY2(coreRuntime.core().database()->upsertTrack(libraryTrack),
+                 qPrintable(coreRuntime.core().database()->lastError()));
         FileExplorerView view;
-        view.setTrackResolver([libraryTrack](const QString &path) {
-            return path == libraryTrack.path ? libraryTrack : Track{};
-        });
-        view.setLibraryEntries({}, {unresolved, libraryTrack});
+        view.setLibraryReader(coreRuntime.reader());
+        view.setMode(FileExplorerMode::FreeRoam);
+        view.setRootPath(directory.path());
         view.resize(640, 260);
         view.show();
         QVERIFY(QTest::qWaitForWindowExposed(&view));
         auto *tree = view.findChild<QTreeWidget *>();
         QVERIFY(tree != nullptr);
+        QTRY_COMPARE(tree->topLevelItemCount(), 2);
         tree->selectAll();
 
         QSignalSpy startSpy(&view, &FileExplorerView::startRadioRequested);
@@ -3272,7 +1824,9 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
             return row;
         };
 
-        AppCore core;
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
         const QString anchorPath = QStringLiteral("/anchor.wav");
         const QVector<TrackScorer::Candidate> pool{
             candidate(QStringLiteral("/pick-a.wav"), QStringLiteral("artist-a")),
@@ -3361,7 +1915,9 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
             return row;
         };
 
-        AppCore core;
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
         core.player()->setPathResolver([](const Track &track) { return track.path; });
         QVector<TrackScorer::Candidate> pool;
         pool.reserve(5);
@@ -3452,7 +2008,9 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
             return row;
         };
 
-        AppCore core;
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
         core.player()->setPathResolver([](const Track &track) { return track.path; });
         const QString anchorPath = QStringLiteral("/forward-anchor.wav");
         const QVector<TrackScorer::Candidate> pool{
@@ -3517,7 +2075,9 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         generatedTrack.fileMtime = 1;
         generatedTrack.codec = QStringLiteral("wav");
 
-        AppCore core;
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
         QVERIFY2(core.database()->upsertTrack(generatedTrack), qPrintable(core.database()->lastError()));
         core.player()->setPathResolver([](const Track &track) { return track.path; });
         TrackScorer::Candidate generated;
@@ -3582,7 +2142,9 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         // batch scored before it.
         QTemporaryDir libraryRoot;
         QVERIFY(libraryRoot.isValid());
-        AppCore core;
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
 
         QVector<TrackScorer::Candidate> candidates;
         for (int index = 0; index < 2; ++index) {
@@ -3658,7 +2220,9 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         generatedTrack.fileMtime = 1;
         generatedTrack.codec = QStringLiteral("wav");
 
-        AppCore core;
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
         QVERIFY2(core.database()->upsertTrack(generatedTrack), qPrintable(core.database()->lastError()));
         TrackScorer::Candidate generated;
         generated.path = generatedPath;
@@ -3730,7 +2294,9 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         // starts and no track-start save follows to paper over the order the
         // provider itself writes in.
 
-        AppCore core;
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
         for (const Track &track : {current, candidateTrack}) {
             QVERIFY2(core.database()->upsertTrack(track), qPrintable(core.database()->lastError()));
         }
@@ -3768,7 +2334,9 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
 
     void radioPickRestoreUsesExplicitIdentity()
     {
-        AppCore core;
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
         Track anchor;
         anchor.path = QStringLiteral("/restore-anchor.wav");
         anchor.artistName = QStringLiteral("Anchor");
@@ -3879,14 +2447,17 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         const QString missing = libraryRoot.filePath(QStringLiteral("missing.wav"));
 
         {
-            AppCore core;
+            NavigationFixture coreRuntime;
+            QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+            [[maybe_unused]] AppCore &core = coreRuntime.core();
             QVERIFY2(core.database()->upsertTrack(first), qPrintable(core.database()->lastError()));
             QVERIFY2(core.database()->upsertTrack(second), qPrintable(core.database()->lastError()));
             QVERIFY2(core.database()->upsertTrack(rockCandidate), qPrintable(core.database()->lastError()));
             QVERIFY2(core.database()->upsertTrack(jazzCandidate), qPrintable(core.database()->lastError()));
             core.database()->setSetting(QStringLiteral("radio.batchSize"), QStringLiteral("3"));
             core.setRadioAnchorMode(QStringLiteral("drift"));
-            MainWindow window(&core);
+            auto windowOwner = coreRuntime.makeWindow();
+            MainWindow &window = *windowOwner;
 
             Track sentinel;
             sentinel.path = QStringLiteral("/sentinel.wav");
@@ -3917,13 +2488,16 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
             QVERIFY(queuedPaths.contains(rockCandidate.path));
             QVERIFY(queuedPaths.contains(jazzCandidate.path));
             window.saveQueueState();
+            QVERIFY(coreRuntime.drain());
             core.player()->setRadioActive(false);
             core.player()->setRadioProvider({});
             core.player()->stop();
         }
 
-        AppCore restored;
-        restored.showWindow();
+        NavigationFixture restoredRuntime;
+        QVERIFY2(restoredRuntime.start(), qPrintable(restoredRuntime.startupError()));
+        AppCore &restored = restoredRuntime.core();
+        restoredRuntime.showWindow();
         QTRY_VERIFY_WITH_TIMEOUT(restored.player()->radioActive(), 5000);
         QCOMPARE(restored.player()->queue().first().path, first.path);
         const QJsonObject restoredState = QJsonDocument::fromJson(
@@ -3933,7 +2507,7 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         restored.player()->setRadioActive(false);
         restored.player()->setRadioProvider({});
         restored.player()->stop();
-        restored.releaseWindow();
+        restoredRuntime.releaseWindow();
         QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
         QCoreApplication::processEvents();
     }
@@ -3991,8 +2565,11 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
 
     void savedQueueLimitsDefaultToFifteenUnlessUnlimited()
     {
-        AppCore core;
-        MainWindow window(&core);
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
 
         QCOMPARE(window.savedQueueLimitSetting(), 15);
         QCOMPARE(window.radioSavedQueueLimitSetting(), 15);
@@ -4014,8 +2591,11 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
 
     void radioSnapshotsAreTaggedAndLabeled()
     {
-        AppCore core;
-        MainWindow window(&core);
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
         window.m_state->removeSetting(QStringLiteral("queue.snapshots"));
 
         Track track;
@@ -4023,9 +2603,12 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         track.title = QStringLiteral("Radio Seed");
         track.artistName = QStringLiteral("Artist");
         window.m_player->resetQueue({track}, 0);
+        QVERIFY(coreRuntime.drain());
         window.markQueueAsSpontaneous(QStringLiteral("queue:radio-test"));
+        QVERIFY(coreRuntime.drain());
 
         window.snapshotCurrentQueueAsPrevious(QStringLiteral("radio"));
+        QVERIFY(coreRuntime.drain());
 
         const QJsonObject root = window.loadQueueSnapshotsRoot();
         const QJsonArray radioBacklog = root.value(QStringLiteral("radioBacklog")).toArray();
@@ -4044,8 +2627,11 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
 
     void radioSnapshotsUseSeparateFifteenEntryBucket()
     {
-        AppCore core;
-        MainWindow window(&core);
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
         window.m_state->removeSetting(QStringLiteral("queue.snapshots"));
         window.m_state->setSetting(QStringLiteral("queue.savedQueueUnlimited"), QStringLiteral("0"));
         window.m_state->setSetting(QStringLiteral("queue.radioSavedQueueUnlimited"), QStringLiteral("0"));
@@ -4056,8 +2642,11 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
             track.title = QStringLiteral("Regular %1").arg(i);
             track.artistName = QStringLiteral("Artist");
             window.m_player->resetQueue({track}, 0);
+            QVERIFY(coreRuntime.drain());
             window.markQueueAsSpontaneous(QStringLiteral("queue:regular-%1").arg(i));
+            QVERIFY(coreRuntime.drain());
             window.snapshotCurrentQueueAsPrevious();
+            QVERIFY(coreRuntime.drain());
         }
         for (int i = 0; i < 17; ++i) {
             Track track;
@@ -4065,8 +2654,11 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
             track.title = QStringLiteral("Radio %1").arg(i);
             track.artistName = QStringLiteral("Artist");
             window.m_player->resetQueue({track}, 0);
+            QVERIFY(coreRuntime.drain());
             window.markQueueAsSpontaneous(QStringLiteral("queue:radio-%1").arg(i));
+            QVERIFY(coreRuntime.drain());
             window.snapshotCurrentQueueAsPrevious(QStringLiteral("radio"));
+            QVERIFY(coreRuntime.drain());
         }
 
         const QJsonObject root = window.loadQueueSnapshotsRoot();
@@ -4085,8 +2677,11 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
 
     void radioAddsUsePlayNextPolicy()
     {
-        AppCore core;
-        MainWindow window(&core);
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
 
         const auto makeTrack = [](const QString &path) {
             Track track;
@@ -4112,46 +2707,56 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         };
 
         window.m_player->resetQueue({savedAddOne, savedAddTwo}, 0);
+        QVERIFY(coreRuntime.drain());
         window.markQueueAsSpontaneous(QStringLiteral("queue:saved-add"));
+        QVERIFY(coreRuntime.drain());
         const QJsonObject savedSnapshot = window.queueSnapshotObject(QStringLiteral("saved queue"));
         QJsonObject snapshotRoot = window.loadQueueSnapshotsRoot();
         QJsonArray savedQueues = snapshotRoot.value(QStringLiteral("saved")).toArray();
         savedQueues.append(savedSnapshot);
         snapshotRoot.insert(QStringLiteral("saved"), savedQueues);
         window.saveQueueSnapshotsRoot(snapshotRoot);
+        QVERIFY(coreRuntime.drain());
         const QString savedId = savedSnapshot.value(QStringLiteral("id")).toString();
         QVERIFY(!savedId.isEmpty());
 
         window.m_player->resetQueue({current, radioPickOne, radioPickTwo}, 0, 1);
-        QCOMPARE(window.m_player->queueIndex(), 0);
+        QVERIFY(coreRuntime.drain());
+        QTRY_COMPARE(window.m_player->queueIndex(), 0);
         window.m_player->setRadioActive(true);
-        QVERIFY(window.m_player->radioActive());
+        QVERIFY(coreRuntime.drain());
+        QTRY_VERIFY(window.m_player->radioActive());
 
         window.enqueueTracksFromMenu({firstAddOne, firstAddTwo}, QueueAddMode::Append, false);
-        QCOMPARE(queuePaths(), (QStringList{
+        QVERIFY(coreRuntime.drain());
+        QTRY_COMPARE(queuePaths(), (QStringList{
             current.path, firstAddOne.path, firstAddTwo.path, radioPickOne.path, radioPickTwo.path,
         }));
-        QCOMPARE(window.m_player->playNextInsertIndex(), 3);
+        QTRY_COMPARE(window.m_player->playNextInsertIndex(), 3);
 
         window.enqueueTracksFromMenu({secondAddOne, secondAddTwo}, QueueAddMode::Append, false);
-        QCOMPARE(queuePaths(), (QStringList{
+        QVERIFY(coreRuntime.drain());
+        QTRY_COMPARE(queuePaths(), (QStringList{
             current.path, firstAddOne.path, firstAddTwo.path,
             secondAddOne.path, secondAddTwo.path, radioPickOne.path, radioPickTwo.path,
         }));
-        QCOMPARE(window.m_player->playNextInsertIndex(), 5);
+        QTRY_COMPARE(window.m_player->playNextInsertIndex(), 5);
 
         window.addQueueSnapshotByIdToQueue(savedId);
-        QCOMPARE(queuePaths(), (QStringList{
+        QVERIFY(coreRuntime.drain());
+        QTRY_COMPARE(queuePaths(), (QStringList{
             current.path, firstAddOne.path, firstAddTwo.path,
             secondAddOne.path, secondAddTwo.path, savedAddOne.path, savedAddTwo.path,
             radioPickOne.path, radioPickTwo.path,
         }));
-        QCOMPARE(window.m_player->playNextInsertIndex(), 7);
+        QTRY_COMPARE(window.m_player->playNextInsertIndex(), 7);
 
         window.m_player->setRadioActive(false);
+        QVERIFY(coreRuntime.drain());
         QVERIFY(!window.m_player->radioActive());
         window.enqueueTracksFromMenu({regularAdd}, QueueAddMode::Append, false);
-        QCOMPARE(queuePaths(), (QStringList{
+        QVERIFY(coreRuntime.drain());
+        QTRY_COMPARE(queuePaths(), (QStringList{
             current.path, firstAddOne.path, firstAddTwo.path,
             secondAddOne.path, secondAddTwo.path, savedAddOne.path, savedAddTwo.path,
             radioPickOne.path, radioPickTwo.path, regularAdd.path,
@@ -4160,8 +2765,11 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
 
     void unlimitedSavedQueueTogglesDisableTrimming()
     {
-        AppCore core;
-        MainWindow window(&core);
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
         window.m_state->removeSetting(QStringLiteral("queue.snapshots"));
         window.m_state->setSetting(QStringLiteral("queue.savedQueueUnlimited"), QStringLiteral("1"));
         window.m_state->setSetting(QStringLiteral("queue.radioSavedQueueUnlimited"), QStringLiteral("1"));
@@ -4172,16 +2780,22 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
             regularTrack.title = QStringLiteral("Unlimited Regular %1").arg(i);
             regularTrack.artistName = QStringLiteral("Artist");
             window.m_player->resetQueue({regularTrack}, 0);
+            QVERIFY(coreRuntime.drain());
             window.markQueueAsSpontaneous(QStringLiteral("queue:unlimited-regular-%1").arg(i));
+            QVERIFY(coreRuntime.drain());
             window.snapshotCurrentQueueAsPrevious();
+            QVERIFY(coreRuntime.drain());
 
             Track radioTrack;
             radioTrack.path = QStringLiteral("/music/unlimited-radio-%1.flac").arg(i);
             radioTrack.title = QStringLiteral("Unlimited Radio %1").arg(i);
             radioTrack.artistName = QStringLiteral("Artist");
             window.m_player->resetQueue({radioTrack}, 0);
+            QVERIFY(coreRuntime.drain());
             window.markQueueAsSpontaneous(QStringLiteral("queue:unlimited-radio-%1").arg(i));
+            QVERIFY(coreRuntime.drain());
             window.snapshotCurrentQueueAsPrevious(QStringLiteral("radio"));
+            QVERIFY(coreRuntime.drain());
         }
 
         const QJsonObject root = window.loadQueueSnapshotsRoot();
@@ -4191,8 +2805,11 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
 
     void legacyRadioSnapshotsMoveOutOfRegularBacklog()
     {
-        AppCore core;
-        MainWindow window(&core);
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
         window.m_state->removeSetting(QStringLiteral("queue.snapshots"));
 
         Track radioTrack;
@@ -4200,7 +2817,9 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         radioTrack.title = QStringLiteral("Legacy Radio");
         radioTrack.artistName = QStringLiteral("Artist");
         window.m_player->resetQueue({radioTrack}, 0);
+        QVERIFY(coreRuntime.drain());
         window.markQueueAsSpontaneous(QStringLiteral("queue:legacy-radio"));
+        QVERIFY(coreRuntime.drain());
         const QJsonObject legacyRadio = window.queueSnapshotObject(QString(), QStringLiteral("radio"));
 
         Track regularTrack;
@@ -4208,7 +2827,9 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         regularTrack.title = QStringLiteral("Legacy Regular");
         regularTrack.artistName = QStringLiteral("Artist");
         window.m_player->resetQueue({regularTrack}, 0);
+        QVERIFY(coreRuntime.drain());
         window.markQueueAsSpontaneous(QStringLiteral("queue:legacy-regular"));
+        QVERIFY(coreRuntime.drain());
         const QJsonObject legacyRegular = window.queueSnapshotObject(QString());
 
         QJsonArray legacyBacklog;
@@ -4217,14 +2838,18 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         QJsonObject legacyRoot;
         legacyRoot.insert(QStringLiteral("backlog"), legacyBacklog);
         window.saveQueueSnapshotsRoot(legacyRoot);
+        QVERIFY(coreRuntime.drain());
 
         Track newRegularTrack;
         newRegularTrack.path = QStringLiteral("/music/new-regular.flac");
         newRegularTrack.title = QStringLiteral("New Regular");
         newRegularTrack.artistName = QStringLiteral("Artist");
         window.m_player->resetQueue({newRegularTrack}, 0);
+        QVERIFY(coreRuntime.drain());
         window.markQueueAsSpontaneous(QStringLiteral("queue:new-regular"));
+        QVERIFY(coreRuntime.drain());
         window.snapshotCurrentQueueAsPrevious();
+        QVERIFY(coreRuntime.drain());
 
         const QJsonObject root = window.loadQueueSnapshotsRoot();
         const QJsonArray backlog = root.value(QStringLiteral("backlog")).toArray();
@@ -4238,8 +2863,11 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
 
     void legacySnapshotsKeepFallbackLabel()
     {
-        AppCore core;
-        MainWindow window(&core);
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
         window.m_state->removeSetting(QStringLiteral("queue.snapshots"));
 
         Track track;
@@ -4247,7 +2875,9 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         track.title = QStringLiteral("Legacy");
         track.artistName = QStringLiteral("Artist");
         window.m_player->resetQueue({track}, 0);
+        QVERIFY(coreRuntime.drain());
         window.markQueueAsSpontaneous(QStringLiteral("queue:legacy-test"));
+        QVERIFY(coreRuntime.drain());
 
         QJsonObject snapshot = window.queueSnapshotObject(QString());
         snapshot.insert(QStringLiteral("id"), QStringLiteral("queue:legacy-test"));
@@ -4257,6 +2887,7 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         QJsonObject root;
         root.insert(QStringLiteral("backlog"), backlog);
         window.saveQueueSnapshotsRoot(root);
+        QVERIFY(coreRuntime.drain());
 
         const QVector<SavedQueuePlaylistEntry> entries = window.savedQueuePlaylistEntries();
         QCOMPARE(entries.size(), 1);
@@ -4265,15 +2896,26 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
 
     void musicExplorerKeepsMainPanelNavigationActive()
     {
-        AppCore core;
-        MainWindow window(&core);
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
+        for (int index = 0; index < 2; ++index) {
+            Track track;
+            track.path = QDir(qEnvironmentVariable("MUZAITEN_STATE_ROOT")).filePath(QStringLiteral("artist-%1.wav").arg(index));
+            QVERIFY(writeSilentWav(track.path));
+            track.parentDir = QFileInfo(track.path).absolutePath();
+            track.filename = QFileInfo(track.path).fileName();
+            track.title = QStringLiteral("Track %1").arg(index);
+            track.artistName = track.albumArtistName = index == 0 ? QStringLiteral("Artist One") : QStringLiteral("Artist Two");
+            track.albumTitle = QStringLiteral("Album %1").arg(index);
+            QVERIFY2(core.database()->upsertTrack(track), qPrintable(core.database()->lastError()));
+        }
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
         window.resize(900, 640);
         window.show();
         QVERIFY(QTest::qWaitForWindowExposed(&window));
-        window.m_artistSidebar->setArtists({
-            {.name = QStringLiteral("Artist One"), .albumCount = 1},
-            {.name = QStringLiteral("Artist Two"), .albumCount = 1},
-        });
+        QTRY_COMPARE(window.m_artistSidebar->rowCount(), 2);
         window.switchMainView(MainView::LibraryMusicExplorer);
         QVERIFY(window.m_musicExplorerView != nullptr);
 
@@ -4365,12 +3007,16 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
 
     void savedQueueKeysApplyWhenTheQueueScreenIsBuilt()
     {
-        AppCore core;
-        MainWindow window(&core);
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
         window.m_state->setSetting(QStringLiteral("queueScreen.keyBindingOverrides"),
                                    QStringLiteral(R"({"move_item_down":["Ctrl+J"]})"));
         const QVector<Track> tracks = syntheticQueueTracks(3);
         window.m_player->resetQueue(tracks);
+        QVERIFY(coreRuntime.drain());
         window.syncQueueState();
         window.resize(900, 640);
         window.show();
@@ -4384,20 +3030,26 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         table->setCurrentRow(0);
 
         QTest::keyClick(view, Qt::Key_J, Qt::ControlModifier);
-        QCOMPARE(window.m_player->queue().at(1).path, tracks.at(0).path);
+        QVERIFY(coreRuntime.drain());
+        QTRY_COMPARE(window.m_player->queue().at(1).path, tracks.at(0).path);
         QTest::keyClick(view, Qt::Key_N, Qt::ShiftModifier);
-        QCOMPARE(window.m_player->queue().at(1).path, tracks.at(0).path);
+        QVERIFY(coreRuntime.drain());
+        QTRY_COMPARE(window.m_player->queue().at(1).path, tracks.at(0).path);
     }
 
     void sidebarQueueShiftNAndShiftPReorderTheQueue()
     {
-        AppCore core;
-        MainWindow window(&core);
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
         window.resize(900, 640);
         window.show();
         QVERIFY(QTest::qWaitForWindowExposed(&window));
         const QVector<Track> tracks = syntheticQueueTracks(3);
         window.m_player->resetQueue(tracks);
+        QVERIFY(coreRuntime.drain());
         window.syncQueueState();
         window.switchMainView(MainView::LibraryPanels);
 
@@ -4407,25 +3059,31 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         window.m_rightSidebar->setQueueCurrentRow(1);
 
         QTest::keyClick(queue, Qt::Key_N, Qt::ShiftModifier);
-        QCOMPARE(window.m_player->queue().at(2).path, tracks.at(1).path);
-        QCOMPARE(window.m_rightSidebar->queueCurrentRow(), 2);
+        QVERIFY(coreRuntime.drain());
+        QTRY_COMPARE(window.m_player->queue().at(2).path, tracks.at(1).path);
+        QTRY_COMPARE(window.m_rightSidebar->queueCurrentRow(), 2);
 
         QTest::keyClick(queue, Qt::Key_P, Qt::ShiftModifier);
+        QVERIFY(coreRuntime.drain());
         QTest::keyClick(queue, Qt::Key_P, Qt::ShiftModifier);
-        QCOMPARE(window.m_player->queue().at(0).path, tracks.at(1).path);
-        QCOMPARE(window.m_rightSidebar->queueCurrentRow(), 0);
+        QVERIFY(coreRuntime.drain());
+        QTRY_COMPARE(window.m_player->queue().at(0).path, tracks.at(1).path);
+        QTRY_COMPARE(window.m_rightSidebar->queueCurrentRow(), 0);
     }
 
     void musicExplorerHCollapsesTracksBeforeMovingPanels()
     {
-        AppCore core;
-        MainWindow window(&core);
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
         window.resize(900, 640);
         window.show();
         QVERIFY(QTest::qWaitForWindowExposed(&window));
         window.switchMainView(MainView::LibraryMusicExplorer);
         QVERIFY(window.m_musicExplorerView != nullptr);
-        window.m_musicExplorerView->setTrackProvider([](const Album &album) {
+        window.m_musicExplorerView->setTrackProvider([](const Album &album, QObject *, std::function<void(QVector<Track>)> done) {
             QVector<Track> tracks;
             for (int i = 0; i < 3; ++i) {
                 Track track;
@@ -4437,7 +3095,7 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
                 track.trackNumber = i + 1;
                 tracks.push_back(track);
             }
-            return tracks;
+            done(std::move(tracks));
         });
         window.m_musicExplorerView->setAlbums({
             {.title = QStringLiteral("One"), .albumArtistName = QStringLiteral("Artist"), .trackCount = 3},
@@ -4464,8 +3122,11 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
 
     void focusedLibraryAlbumGridUsesActiveSelectionColors()
     {
-        AppCore core;
-        MainWindow window(&core);
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
         window.resize(900, 640);
         window.show();
         QVERIFY(QTest::qWaitForWindowExposed(&window));

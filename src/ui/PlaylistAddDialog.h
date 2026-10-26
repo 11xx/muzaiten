@@ -38,6 +38,7 @@ public:
     PlaylistAddDialog(const QString &dbPath, const QString &playlistName, QWidget *parent = nullptr);
     ~PlaylistAddDialog() override;
 
+    void setRankConfig(const Search::RankConfig &config);
     void setAddedPaths(const QSet<QString> &paths);
     // Pre-fills the query box (edit mode / undo restore) and selects the text.
     void setQueryText(const QString &query);
@@ -91,6 +92,7 @@ private:
     bool    m_indexLoaded = false;
     bool    m_editMode    = false;
     quint64 m_queryId     = 0;
+    quint64 m_resultRevision = 0;
     int     m_totalIndexed = 0;
     int     m_matchCount   = 0;
 };

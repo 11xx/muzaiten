@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QImage>
+#include <QHash>
 #include <QLabel>
 
 class AlbumArtView final : public QLabel {
@@ -20,4 +21,7 @@ private:
 
     QString m_sourcePath;
     QImage m_sourceImage;
+    QHash<QSize, QImage> m_scaledImages;
+    quint64 m_sourceRevision = 0;
+    quint64 m_scaleRevision = 0;
 };

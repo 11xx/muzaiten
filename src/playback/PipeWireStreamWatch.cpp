@@ -1,5 +1,7 @@
 #include "playback/PipeWireStreamWatch.h"
 
+#include "playback/AudioDeviceControl.h"
+
 #include <QMetaObject>
 
 #ifdef MUZAITEN_HAVE_PIPEWIRE
@@ -88,6 +90,8 @@ struct PipeWireStreamWatch::Impl {
     static void onGlobal(void *data, uint32_t id, uint32_t, const char *type, uint32_t, const spa_dict *props)
     {
         auto *self = static_cast<Impl *>(data);
+        if (spa_streq(type, PW_TYPE_INTERFACE_Device) || spa_streq(type, PW_TYPE_INTERFACE_Node))
+            AudioDeviceControl::invalidateSnapshot();
         if (props == nullptr) {
             return;
         }
@@ -124,6 +128,7 @@ struct PipeWireStreamWatch::Impl {
 
     static void onGlobalRemove(void *data, uint32_t id)
     {
+        AudioDeviceControl::invalidateSnapshot();
         auto *self = static_cast<Impl *>(data);
         if (id == self->defaultMetadata) {
             self->defaultMetadata = SPA_ID_INVALID;

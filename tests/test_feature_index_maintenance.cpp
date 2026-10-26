@@ -16,8 +16,9 @@
 #define private public
 #include "app/AppCore.h"
 #include "features/FeatureStore.h"
-#include "ui/MainWindow.h"
 #undef private
+#include "RuntimeFixture.h"
+#include "runtime/AnalysisService.h"
 
 namespace {
 
@@ -161,12 +162,11 @@ if args[0] == "refresh":
 };
 
 // Spins the event loop long enough for queued startup work to run.
-void settle()
+void settle(RuntimeFixture &runtime)
 {
-    for (int round = 0; round < 5; ++round) {
-        QCoreApplication::processEvents();
-        QTest::qWait(20);
-    }
+    if (!runtime.drain()) QTest::qFail("Runtime barrier did not settle", __FILE__, __LINE__);
+    QTest::qWait(100);
+    if (!runtime.drain()) QTest::qFail("Runtime barrier did not settle", __FILE__, __LINE__);
 }
 
 } // namespace
@@ -201,14 +201,16 @@ private slots:
         QVERIFY(helper.install());
         QVERIFY(writeStoreWithoutIndex(QDir(qEnvironmentVariable("MUZAITEN_STATE_ROOT"))
                                            .filePath(QStringLiteral("data/features.sqlite"))));
-        AppCore core;
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        AppCore &core = runtime.core();
         QTRY_COMPARE(helper.count(QStringLiteral("indexes")), 1);
         QCOMPARE(helper.calls().first(),
                  (QStringList{QStringLiteral("indexes"), QStringLiteral("--features"), core.featuresPath()}));
         QTRY_VERIFY(!core.featureIndexMaintenanceRunning());
 
         core.maintainFeatureIndexes();
-        settle();
+        settle(runtime);
         QCOMPARE(helper.count(QStringLiteral("indexes")), 1);
         QVERIFY(!core.featureIndexMaintenanceRunning());
     }
@@ -222,7 +224,9 @@ private slots:
                                   .filePath(QStringLiteral("data/features.sqlite"));
         QVERIFY(writeStoreWithoutIndex(store));
         QVERIFY(execAll(store, {QStringLiteral("CREATE INDEX %1 ON files(content_group_id)").arg(QLatin1String(kIndex))}));
-        AppCore core;
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        AppCore &core = runtime.core();
         // Past the launch delay a store without the index waits out.
         QTest::qWait(3000);
         QVERIFY(!core.m_featureIndexMaintenanceTried);
@@ -237,20 +241,20 @@ private slots:
         QVERIFY(helper.hold(QStringLiteral("refresh")));
         QVERIFY(writeStoreWithoutIndex(QDir(qEnvironmentVariable("MUZAITEN_STATE_ROOT"))
                                            .filePath(QStringLiteral("data/features.sqlite"))));
-        AppCore core;
-        core.showWindow();
-        MainWindow *window = core.window();
-        QVERIFY(window != nullptr);
-        window->startAudioAnalysis();
-        QVERIFY(window->audioAnalysisRunning());
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        AppCore &core = runtime.core();
+        runtime.client().post([](AppCore &value) { value.analysisService()->start(AppCore::featuresBinary()); });
+        QVERIFY(runtime.drain());
+        QVERIFY(core.analysisService()->status().running);
         QTRY_COMPARE(helper.count(QStringLiteral("refresh")), 1);
         QTRY_VERIFY(core.m_featureIndexMaintenanceTried);
-        settle();
+        settle(runtime);
         QCOMPARE(helper.count(QStringLiteral("indexes")), 0);
 
         QVERIFY(helper.release(QStringLiteral("refresh")));
-        QTRY_VERIFY(!window->audioAnalysisRunning());
-        settle();
+        QTRY_VERIFY(!core.analysisService()->status().running);
+        settle(runtime);
         QCOMPARE(helper.count(QStringLiteral("indexes")), 0);
     }
 
@@ -264,25 +268,26 @@ private slots:
         QVERIFY(helper.hold(QStringLiteral("refresh")));
         QVERIFY(writeStoreWithoutIndex(QDir(qEnvironmentVariable("MUZAITEN_STATE_ROOT"))
                                            .filePath(QStringLiteral("data/features.sqlite"))));
-        AppCore core;
-        core.showWindow();
-        MainWindow *window = core.window();
-        QVERIFY(window != nullptr);
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        AppCore &core = runtime.core();
         QTRY_COMPARE(helper.count(QStringLiteral("indexes")), 1);
         QVERIFY(core.featureIndexMaintenanceRunning());
 
-        window->startAudioAnalysis();
-        window->startAudioAnalysis();
-        settle();
-        QVERIFY(!window->audioAnalysisRunning());
+        runtime.client().post([](AppCore &value) { value.analysisService()->start(AppCore::featuresBinary()); });
+        QVERIFY(runtime.drain());
+        runtime.client().post([](AppCore &value) { value.analysisService()->start(AppCore::featuresBinary()); });
+        QVERIFY(runtime.drain());
+        settle(runtime);
+        QVERIFY(!core.analysisService()->status().running);
         QCOMPARE(helper.count(QStringLiteral("refresh")), 0);
 
         QVERIFY(helper.release(QStringLiteral("indexes")));
         QTRY_COMPARE(helper.count(QStringLiteral("refresh")), 1);
-        QVERIFY(window->audioAnalysisRunning());
+        QVERIFY(core.analysisService()->status().running);
         QVERIFY(helper.release(QStringLiteral("refresh")));
-        QTRY_VERIFY(!window->audioAnalysisRunning());
-        settle();
+        QTRY_VERIFY(!core.analysisService()->status().running);
+        settle(runtime);
         QCOMPARE(helper.count(QStringLiteral("refresh")), 1);
     }
 
@@ -312,7 +317,9 @@ private slots:
         QCOMPARE(refresh.exitCode(), 0);
         QVERIFY(execAll(store, {QStringLiteral("DROP INDEX %1").arg(QLatin1String(kIndex))}));
 
-        AppCore core;
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        AppCore &core = runtime.core();
         QVERIFY(core.features()->isOpen());
         QCOMPARE(core.features()->missingIndexes(), QStringList{QString::fromLatin1(kIndex)});
         QTRY_VERIFY(core.m_featureIndexMaintenanceTried);
@@ -333,5 +340,5 @@ private:
     QTemporaryDir m_stateRoot{QDir(QDir::tempPath()).filePath(QStringLiteral("feature-index-XXXXXX"))};
 };
 
-QTEST_MAIN(FeatureIndexMaintenanceTest)
+QTEST_GUILESS_MAIN(FeatureIndexMaintenanceTest)
 #include "test_feature_index_maintenance.moc"

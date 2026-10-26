@@ -1,33 +1,31 @@
 #pragma once
-#include <QByteArray>
+
 #include <QObject>
 #include <QJsonObject>
 #include <QVector>
-class Database;
-class PlayerCore;
-class PlaylistDatabase;
-class SettingsStore;
-class QTimer;
+
+class CoreClient;
+class SettingsMirror;
 struct Track;
+
+// Frontend queue presentation. Durable queue policy belongs to QueueSession.
 class QueueSnapshotStore final : public QObject {
     Q_OBJECT
 public:
-    explicit QueueSnapshotStore(PlayerCore &player, Database &database, PlaylistDatabase &playlists,
-                                SettingsStore &state, QObject *parent);
-    QString queueId() const { return m_queueId; }
-    QString sourceKind() const { return m_queueSourceKind; }
-    qint64 sourcePlaylistId() const { return m_queueSourcePlaylistId; }
-    QString sourceName() const { return m_queueSourceName; }
+    QueueSnapshotStore(CoreClient &client, SettingsMirror &state, QObject *parent = nullptr);
+    QString queueId() const;
+    QString sourceKind() const;
+    qint64 sourcePlaylistId() const;
+    QString sourceName() const;
     void setQueueIdentity(const QString &id, const QString &kind = QStringLiteral("queue"),
                           qint64 playlistId = 0, const QString &name = {});
-    void setPlaylistMirrorSuppressed(bool suppressed) { m_suppressPlaylistMirror = suppressed; }
-    void loadQueueState();
+    void setPlaylistMirrorSuppressed(bool suppressed);
     void saveQueueState();
     void scheduleQueueStateSave(bool immediate = false);
-    QJsonObject queueSnapshotObject(const QString &, const QString & = {}) const;
+    QJsonObject queueSnapshotObject(const QString &name, const QString &source = {}) const;
     QJsonObject loadQueueSnapshotsRoot() const;
-    void saveQueueSnapshotsRoot(const QJsonObject &);
-    QJsonObject queueSnapshotByKey(const QString &) const;
+    void saveQueueSnapshotsRoot(const QJsonObject &root);
+    QJsonObject queueSnapshotByKey(const QString &key) const;
     int savedQueueLimitSetting() const;
     int radioSavedQueueLimitSetting() const;
     bool savedQueueUnlimitedSetting() const;
@@ -36,32 +34,14 @@ public:
     bool currentQueueBacklogEligible() const;
     QJsonObject captureCurrentQueueSnapshot(const QString &source = {});
     void pushQueueSnapshotToBacklog(const QJsonObject &snapshot);
-    void pushCurrentQueueToBacklog(const QString &, const QString & = {});
-    void snapshotCurrentQueueAsPrevious(const QString & = {});
-    void markQueueAsSpontaneous(const QString & = {});
+    void pushCurrentQueueToBacklog(const QString &name, const QString &source = {});
+    void snapshotCurrentQueueAsPrevious(const QString &source = {});
+    void markQueueAsSpontaneous(const QString &id = {});
 signals:
     void sourceChanged();
     void snapshotsChanged();
     void playlistItemsChanged();
 private:
-    void syncQueueIdentity();
-    void prepareQueueForTrackAddition(const QVector<Track> &tracks);
-    void prepareQueueForLibraryInjection(const Track &track);
-    QByteArray currentQueueStructureFingerprint() const;
-
-    PlayerCore &m_player;
-    Database &m_database;
-    PlaylistDatabase &m_playlists;
-    SettingsStore &m_state;
-    QTimer *m_saveTimer;
-    QString m_queueId;
-    QString m_queueSourceKind = QStringLiteral("queue");
-    qint64 m_queueSourcePlaylistId = 0;
-    QString m_queueSourceName;
-    bool m_restored = false;
-    bool m_suppressPlaylistMirror = false;
-    // Fingerprint of the queue structure this store last wrote to `queue.state`;
-    // empty until the first structural save of the process, so that save always
-    // writes the document.
-    QByteArray m_savedStructureFingerprint;
+    CoreClient &m_client;
+    SettingsMirror &m_state;
 };

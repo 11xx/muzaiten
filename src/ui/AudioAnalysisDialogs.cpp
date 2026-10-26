@@ -1,6 +1,9 @@
 #include "ui/AudioAnalysisDialogs.h"
 
 #include "db/Database.h"
+#include "runtime/LibraryReader.h"
+#include "runtime/LibraryWriter.h"
+#include "ui/AsyncUiWork.h"
 
 #include <QAbstractItemView>
 #include <QDialogButtonBox>
@@ -91,7 +94,11 @@ AudioAnalysisStatusDialog::AudioAnalysisStatusDialog(
     form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     root->addLayout(form, 1);
 
-    const AudioAnalysisData::StatusSummary summary = AudioAnalysisData::loadStatus(featuresPath);
+    auto *loading = valueLabel(QStringLiteral("Loading analysis status"), this);
+    form->addRow(loading);
+    AsyncUiWork::run(this, [featuresPath] { return AudioAnalysisData::loadStatus(featuresPath); },
+        [this, form, root, loading, featuresBinary](AudioAnalysisData::StatusSummary summary) {
+            form->removeRow(loading);
     form->addRow(QStringLiteral("Features path"), valueLabel(summary.path, this));
     form->addRow(QStringLiteral("Present"), valueLabel(yesNo(summary.found), this));
     form->addRow(QStringLiteral("Readable"), valueLabel(yesNo(summary.open), this));
@@ -154,6 +161,8 @@ AudioAnalysisStatusDialog::AudioAnalysisStatusDialog(
             root->addWidget(lastGroup);
         }
     }
+
+    });
 
     if (m_liveStatus) {
         auto *liveGroup = new QGroupBox(QStringLiteral("Current analysis"), this);
@@ -268,9 +277,10 @@ void AudioAnalysisStatusDialog::refreshLiveStatus()
     m_livePower->setText(status.power.isEmpty() ? QStringLiteral("-") : status.power);
 }
 
-DuplicateCopiesDialog::DuplicateCopiesDialog(Database *db, const QString &featuresPath, QWidget *parent)
+DuplicateCopiesDialog::DuplicateCopiesDialog(LibraryReader *reader, LibraryWriter *writer, const QString &featuresPath, QWidget *parent)
     : QDialog(parent)
-    , m_db(db)
+    , m_reader(reader)
+    , m_writer(writer)
     , m_featuresPath(featuresPath)
 {
     setWindowTitle(QStringLiteral("Duplicate copies"));
@@ -343,41 +353,29 @@ DuplicateCopiesDialog::DuplicateCopiesDialog(Database *db, const QString &featur
 
 void DuplicateCopiesDialog::refresh()
 {
-    m_groups.clear();
-    m_groupsTable->setRowCount(0);
-    m_copiesTable->setRowCount(0);
-    m_pinButton->setEnabled(false);
-    m_unpinButton->setEnabled(false);
-
-    if (m_db == nullptr) {
-        m_status->setText(QStringLiteral("Library database is unavailable."));
-        return;
-    }
-    if (!QFileInfo::exists(m_featuresPath)) {
-        m_status->setText(QStringLiteral("features.sqlite not found at %1").arg(m_featuresPath));
-        return;
-    }
-    FeatureStore features(m_featuresPath);
-    if (!features.isOpen()) {
-        m_status->setText(QStringLiteral("features.sqlite is unsupported or unreadable at %1").arg(m_featuresPath));
-        return;
-    }
-
-    m_groups = AudioAnalysisData::loadDuplicateGroups(*m_db, features, 2, 200);
-    if (m_groups.isEmpty()) {
-        m_status->setText(QStringLiteral("No duplicate groups found."));
-        return;
-    }
-    m_status->setText(QStringLiteral("Showing up to 200 duplicate groups from %1.").arg(m_featuresPath));
-
-    for (const AudioAnalysisData::DuplicateGroup &group : m_groups) {
-        const int row = m_groupsTable->rowCount();
-        m_groupsTable->insertRow(row);
-        m_groupsTable->setItem(row, 0, numericItem(group.groupId));
-        m_groupsTable->setItem(row, 1, numericItem(static_cast<qint64>(group.copies.size())));
-        m_groupsTable->setItem(row, 2, textItem(group.bestPath));
-    }
-    m_groupsTable->setCurrentCell(0, 0);
+    if (!m_reader) { m_status->setText(QStringLiteral("Library database is unavailable.")); return; }
+    const quint64 revision = ++m_revision;
+    m_status->setText(QStringLiteral("Loading duplicate copies"));
+    m_reader->read(this, revision, [](LibraryReader::Stores &stores) {
+        return AudioAnalysisData::loadDuplicateGroups(stores.library, stores.features, 2, 200);
+    }, [this, revision](Async::Result<QVector<AudioAnalysisData::DuplicateGroup>> result) {
+        if (revision != m_revision) return;
+        if (!result.ok()) { m_status->setText(result.error.message); return; }
+        m_groups = std::move(*result.value);
+        m_groupsTable->setRowCount(0);
+        m_copiesTable->setRowCount(0);
+        m_status->setText(m_groups.isEmpty() ? QStringLiteral("No duplicate groups found.")
+            : QStringLiteral("Showing up to 200 duplicate groups from %1.").arg(m_featuresPath));
+        for (const auto &group : m_groups) {
+            const int row = m_groupsTable->rowCount();
+            m_groupsTable->insertRow(row);
+            m_groupsTable->setItem(row, 0, numericItem(group.groupId));
+            m_groupsTable->setItem(row, 1, numericItem(static_cast<qint64>(group.copies.size())));
+            m_groupsTable->setItem(row, 2, textItem(group.bestPath));
+        }
+        if (!m_groups.isEmpty()) m_groupsTable->setCurrentCell(0, 0);
+        updateButtons();
+    });
 }
 
 void DuplicateCopiesDialog::showGroup(int row)
@@ -411,27 +409,31 @@ void DuplicateCopiesDialog::pinSelectedCopy()
 {
     const qint64 groupId = selectedGroupId();
     const QString path = selectedCopyPath();
-    if (groupId < 0 || path.isEmpty() || m_db == nullptr) {
+    if (groupId < 0 || path.isEmpty() || m_writer == nullptr) {
         return;
     }
-    if (!m_db->setContentGroupPin(groupId, path)) {
-        QMessageBox::warning(this, QStringLiteral("Duplicate copies"), m_db->lastError());
-        return;
-    }
-    refresh();
+    m_writer->write(this, 0, [groupId, path](LibraryWriter::Stores &stores, QString &error) {
+        if (stores.library.setContentGroupPin(groupId, path)) return true;
+        error = stores.library.lastError(); return false;
+    }, [this](Async::Result<bool> result) {
+        if (!result.ok()) { QMessageBox::warning(this, QStringLiteral("Duplicate copies"), result.error.message); return; }
+        refresh();
+    });
 }
 
 void DuplicateCopiesDialog::unpinSelectedGroup()
 {
     const qint64 groupId = selectedGroupId();
-    if (groupId < 0 || m_db == nullptr) {
+    if (groupId < 0 || m_writer == nullptr) {
         return;
     }
-    if (!m_db->removeContentGroupPin(groupId)) {
-        QMessageBox::warning(this, QStringLiteral("Duplicate copies"), m_db->lastError());
-        return;
-    }
-    refresh();
+    m_writer->write(this, 0, [groupId](LibraryWriter::Stores &stores, QString &error) {
+        if (stores.library.removeContentGroupPin(groupId)) return true;
+        error = stores.library.lastError(); return false;
+    }, [this](Async::Result<bool> result) {
+        if (!result.ok()) { QMessageBox::warning(this, QStringLiteral("Duplicate copies"), result.error.message); return; }
+        refresh();
+    });
 }
 
 void DuplicateCopiesDialog::updateButtons()

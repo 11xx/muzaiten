@@ -3,7 +3,6 @@
 #include <QVector>
 #include "core/Track.h"
 class MainWindow;
-class QThread;
 class RatingSyncController final : public QObject {
 public:
     explicit RatingSyncController(MainWindow &window);
@@ -18,5 +17,4 @@ public:
     void applyAlbumRating(const QString &, const QString &, int);
 private:
     MainWindow &m_window;
-    QThread *m_thread = nullptr;
 };

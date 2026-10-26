@@ -1,4 +1,5 @@
 #include "db/PlaylistDatabase.h"
+#include "core/ThreadGuard.h"
 #include "db/SqlUtil.h"
 
 #include <QDateTime>
@@ -85,6 +86,7 @@ PlaylistDatabase::~PlaylistDatabase()
 
 bool PlaylistDatabase::open(const QString &path)
 {
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::open");
     QFileInfo info(path);
     QDir().mkpath(info.absolutePath());
 
@@ -95,7 +97,7 @@ bool PlaylistDatabase::open(const QString &path)
         return false;
     }
 
-    QSqlQuery pragma(m_db);
+    SqlUtil::Query pragma(m_db);
     pragma.exec(QStringLiteral("PRAGMA journal_mode=WAL"));
     pragma.exec(QStringLiteral("PRAGMA synchronous=NORMAL"));
     pragma.exec(QStringLiteral("PRAGMA foreign_keys=ON"));
@@ -104,22 +106,68 @@ bool PlaylistDatabase::open(const QString &path)
     return migrate();
 }
 
+bool PlaylistDatabase::openReadOnly(const QString &path)
+{
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::openReadOnly");
+    if (!QFileInfo(path).isFile()) { m_lastError = QStringLiteral("Playlist database not found"); return false; }
+    m_db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_connectionName);
+    m_db.setDatabaseName(path);
+    m_db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=5000"));
+    if (!m_db.open()) { m_lastError = m_db.lastError().text(); return false; }
+    SqlUtil::Query query(m_db);
+    if (!query.exec(QStringLiteral("PRAGMA query_only=ON"))
+        || !query.exec(QStringLiteral("SELECT MAX(version) FROM schema_migrations")) || !query.next()
+        || query.value(0).toInt() != currentSchemaVersion) {
+        m_lastError = QStringLiteral("Playlist schema is not current");
+        return false;
+    }
+    return true;
+}
+
+bool PlaylistDatabase::beginBatch()
+{
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::beginBatch");
+    SqlUtil::Query query(m_db);
+    if (query.exec(QStringLiteral("SAVEPOINT muzaiten_playlist_batch"))) return true;
+    m_lastError = query.lastError().text();
+    return false;
+}
+
+bool PlaylistDatabase::commitBatch()
+{
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::commitBatch");
+    SqlUtil::Query query(m_db);
+    if (query.exec(QStringLiteral("RELEASE SAVEPOINT muzaiten_playlist_batch"))) return true;
+    m_lastError = query.lastError().text();
+    return false;
+}
+
+void PlaylistDatabase::rollbackBatch()
+{
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::rollbackBatch");
+    SqlUtil::Query query(m_db);
+    query.exec(QStringLiteral("ROLLBACK TO SAVEPOINT muzaiten_playlist_batch"));
+    query.exec(QStringLiteral("RELEASE SAVEPOINT muzaiten_playlist_batch"));
+}
+
 void PlaylistDatabase::releaseCacheMemory()
 {
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::releaseCacheMemory");
     if (!m_db.isOpen()) {
         return;
     }
 
-    QSqlQuery pragma(m_db);
+    SqlUtil::Query pragma(m_db);
     pragma.exec(QStringLiteral("PRAGMA shrink_memory"));
 }
 
 bool PlaylistDatabase::migrate()
 {
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::migrate");
     if (!SqlUtil::validateSchemaVersion(m_db, QStringLiteral("schema_migrations"), {}, currentSchemaVersion, &m_lastError)) return false;
     SqlUtil::Savepoint migration(m_db, &m_lastError);
     if (!migration.active()) return false;
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     const QStringList statements = {
         QStringLiteral("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"),
         QStringLiteral("CREATE TABLE IF NOT EXISTS playlists ("
@@ -205,7 +253,8 @@ bool PlaylistDatabase::migrate()
 
 void PlaylistDatabase::touchPlaylist(qint64 playlistId)
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::touchPlaylist");
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("UPDATE playlists SET updated_at = ? WHERE id = ?"));
     query.addBindValue(nowSecs());
     query.addBindValue(playlistId);
@@ -214,8 +263,9 @@ void PlaylistDatabase::touchPlaylist(qint64 playlistId)
 
 QVector<Playlist> PlaylistDatabase::playlists() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::playlists");
     QVector<Playlist> result;
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     if (!query.exec(QStringLiteral(
             "SELECT p.id, p.name, p.comment, p.created_at, p.updated_at, "
             "(SELECT COUNT(*) FROM playlist_items i WHERE i.playlist_id = p.id) "
@@ -238,8 +288,9 @@ QVector<Playlist> PlaylistDatabase::playlists() const
 
 Playlist PlaylistDatabase::playlist(qint64 id) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::playlist");
     Playlist playlist;
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     // Mirror playlists(): carry the live item count so single-playlist lookups
     // (e.g. the selector badge during a streaming drop-import) stay current
     // instead of reporting a default 0.
@@ -261,8 +312,9 @@ Playlist PlaylistDatabase::playlist(qint64 id) const
 
 qint64 PlaylistDatabase::createPlaylist(const QString &name, const QString &comment)
 {
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::createPlaylist");
     const qint64 now = nowSecs();
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "INSERT INTO playlists(name, comment, created_at, updated_at) VALUES(?, ?, ?, ?)"));
     query.addBindValue(name);
@@ -278,7 +330,8 @@ qint64 PlaylistDatabase::createPlaylist(const QString &name, const QString &comm
 
 bool PlaylistDatabase::renamePlaylist(qint64 id, const QString &name)
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::renamePlaylist");
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("UPDATE playlists SET name = ?, updated_at = ? WHERE id = ?"));
     query.addBindValue(name);
     query.addBindValue(nowSecs());
@@ -292,7 +345,8 @@ bool PlaylistDatabase::renamePlaylist(qint64 id, const QString &name)
 
 bool PlaylistDatabase::setPlaylistComment(qint64 id, const QString &comment)
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::setPlaylistComment");
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("UPDATE playlists SET comment = ?, updated_at = ? WHERE id = ?"));
     query.addBindValue(comment);
     query.addBindValue(nowSecs());
@@ -306,7 +360,8 @@ bool PlaylistDatabase::setPlaylistComment(qint64 id, const QString &comment)
 
 bool PlaylistDatabase::deletePlaylist(qint64 id)
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::deletePlaylist");
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("DELETE FROM playlists WHERE id = ?"));
     query.addBindValue(id);
     if (!query.exec()) {
@@ -319,86 +374,136 @@ bool PlaylistDatabase::deletePlaylist(qint64 id)
 
 QVector<PlaylistItem> PlaylistDatabase::items(qint64 playlistId) const
 {
-    QVector<PlaylistItem> result;
-    QSqlQuery query(m_db);
-    query.prepare(QStringLiteral(
-        "SELECT id, playlist_id, ordinal, track_path, title_snapshot, artist_snapshot, "
-        "album_snapshot, duration_ms, added_at, modified_at, comment, query, status, candidates, external_id, source_text "
-        "FROM playlist_items WHERE playlist_id = ? ORDER BY ordinal"));
-    query.addBindValue(playlistId);
-    if (!query.exec()) {
-        m_lastError = query.lastError().text();
-        return result;
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::items");
+    return itemsForPlaylists({playlistId}).value(playlistId);
+}
+
+QHash<qint64, QVector<PlaylistItem>> PlaylistDatabase::itemsForPlaylists(const QVector<qint64> &playlistIds) const
+{
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::itemsForPlaylists");
+    QHash<qint64, QVector<PlaylistItem>> result;
+    QVector<qint64> uniqueIds;
+    for (const auto id : playlistIds) {
+        if (!result.contains(id)) {
+            result.insert(id, {});
+            uniqueIds.push_back(id);
+        }
     }
-    while (query.next()) {
-        PlaylistItem item;
-        item.id = query.value(0).toLongLong();
-        item.playlistId = query.value(1).toLongLong();
-        item.ordinal = query.value(2).toInt();
-        item.trackPath = query.value(3).toString();
-        item.titleSnapshot = query.value(4).toString();
-        item.artistSnapshot = query.value(5).toString();
-        item.albumSnapshot = query.value(6).toString();
-        item.durationMs = query.value(7).toLongLong();
-        item.addedAt = query.value(8).toLongLong();
-        item.modifiedAt = query.value(9).toLongLong();
-        item.comment = query.value(10).toString();
-        item.query = query.value(11).toString();
-        item.status = statusFromString(query.value(12).toString());
-        item.candidatePaths = candidatesFromJson(query.value(13).toString());
-        item.externalId = query.value(14).toString();
-        item.sourceText = query.value(15).toString();
-        result.push_back(item);
+    constexpr qsizetype chunkSize = 500;
+    for (qsizetype start = 0; start < uniqueIds.size(); start += chunkSize) {
+        const auto count = std::min(chunkSize, uniqueIds.size() - start);
+        SqlUtil::Query query(m_db);
+        query.prepare(QStringLiteral(
+            "SELECT id, playlist_id, ordinal, track_path, title_snapshot, artist_snapshot, "
+            "album_snapshot, duration_ms, added_at, modified_at, comment, query, status, candidates, external_id, source_text "
+            "FROM playlist_items WHERE playlist_id IN (%1) ORDER BY playlist_id,ordinal,id")
+            .arg(SqlUtil::sqlPlaceholders(count)));
+        for (qsizetype i = 0; i < count; ++i) query.addBindValue(uniqueIds.at(start + i));
+        if (!query.exec()) { m_lastError = query.lastError().text(); return {}; }
+        while (query.next()) {
+            PlaylistItem item;
+            item.id = query.value(0).toLongLong();
+            item.playlistId = query.value(1).toLongLong();
+            item.ordinal = query.value(2).toInt();
+            item.trackPath = query.value(3).toString();
+            item.titleSnapshot = query.value(4).toString();
+            item.artistSnapshot = query.value(5).toString();
+            item.albumSnapshot = query.value(6).toString();
+            item.durationMs = query.value(7).toLongLong();
+            item.addedAt = query.value(8).toLongLong();
+            item.modifiedAt = query.value(9).toLongLong();
+            item.comment = query.value(10).toString();
+            item.query = query.value(11).toString();
+            item.status = statusFromString(query.value(12).toString());
+            item.candidatePaths = candidatesFromJson(query.value(13).toString());
+            item.externalId = query.value(14).toString();
+            item.sourceText = query.value(15).toString();
+            result[item.playlistId].push_back(std::move(item));
+        }
+        if (query.lastError().isValid()) { m_lastError = query.lastError().text(); return {}; }
     }
     return result;
 }
 
 qint64 PlaylistDatabase::addItem(qint64 playlistId, const PlaylistItem &item)
 {
-    QSqlQuery maxQuery(m_db);
-    maxQuery.prepare(QStringLiteral("SELECT COALESCE(MAX(ordinal) + 1, 0) FROM playlist_items WHERE playlist_id = ?"));
-    maxQuery.addBindValue(playlistId);
-    int ordinal = 0;
-    if (maxQuery.exec() && maxQuery.next()) {
-        ordinal = maxQuery.value(0).toInt();
-    }
-    // While a statement is active the connection stays in its read
-    // transaction, and SQLite skips the automatic checkpoint after the commits
-    // below.
-    maxQuery.finish();
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::addItem");
+    const auto ids = appendItems(playlistId, {item});
+    return ids.isEmpty() ? 0 : ids.first();
+}
 
-    const qint64 now = nowSecs();
-    QSqlQuery query(m_db);
-    query.prepare(QStringLiteral(
+QVector<qint64> PlaylistDatabase::appendItems(qint64 playlistId, const QVector<PlaylistItem> &items)
+{
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::appendItems");
+    const auto rows = appendItemsWithRows(playlistId, items);
+    QVector<qint64> ids;
+    ids.reserve(rows.size());
+    for (const auto &row : rows) ids.push_back(row.id);
+    return ids;
+}
+
+QVector<PlaylistItem> PlaylistDatabase::appendItemsWithRows(qint64 playlistId, const QVector<PlaylistItem> &items)
+{
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::appendItemsWithRows");
+    if (items.isEmpty()) return {};
+    SqlUtil::Savepoint transaction(m_db, &m_lastError);
+    if (!transaction.active()) return {};
+    SqlUtil::Query maxQuery(m_db);
+    maxQuery.prepare(QStringLiteral("SELECT COALESCE(MAX(ordinal)+1,0) FROM playlist_items WHERE playlist_id=?"));
+    maxQuery.addBindValue(playlistId);
+    if (!maxQuery.exec() || !maxQuery.next()) { m_lastError = maxQuery.lastError().text(); return {}; }
+    int ordinal = maxQuery.value(0).toInt();
+    maxQuery.finish();
+    const auto now = nowSecs();
+    SqlUtil::Query query(m_db);
+    if (!query.prepare(QStringLiteral(
         "INSERT INTO playlist_items(playlist_id, ordinal, track_path, title_snapshot, "
         "artist_snapshot, album_snapshot, duration_ms, added_at, modified_at, comment, query, status, candidates, external_id, source_text) "
-        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"));
-    query.addBindValue(playlistId);
-    query.addBindValue(ordinal);
-    query.addBindValue(item.trackPath);
-    query.addBindValue(item.titleSnapshot);
-    query.addBindValue(item.artistSnapshot);
-    query.addBindValue(item.albumSnapshot);
-    query.addBindValue(item.durationMs);
-    query.addBindValue(item.addedAt > 0 ? item.addedAt : now);
-    query.addBindValue(now);
-    query.addBindValue(item.comment);
-    query.addBindValue(item.query);
-    query.addBindValue(statusToString(item.status));
-    query.addBindValue(candidatesToJson(item.candidatePaths));
-    query.addBindValue(item.externalId);
-    query.addBindValue(item.sourceText);
-    if (!query.exec()) {
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"))) {
         m_lastError = query.lastError().text();
-        return 0;
+        return {};
     }
-    touchPlaylist(playlistId);
-    return query.lastInsertId().toLongLong();
+    QVector<PlaylistItem> rows;
+    rows.reserve(items.size());
+    for (const auto &source : items) {
+        PlaylistItem item = source;
+        item.playlistId = playlistId;
+        item.ordinal = ordinal++;
+        item.addedAt = item.addedAt > 0 ? item.addedAt : now;
+        item.modifiedAt = now;
+        query.bindValue(0, playlistId);
+        query.bindValue(1, item.ordinal);
+        query.bindValue(2, item.trackPath);
+        query.bindValue(3, item.titleSnapshot);
+        query.bindValue(4, item.artistSnapshot);
+        query.bindValue(5, item.albumSnapshot);
+        query.bindValue(6, item.durationMs);
+        query.bindValue(7, item.addedAt);
+        query.bindValue(8, item.modifiedAt);
+        query.bindValue(9, item.comment);
+        query.bindValue(10, item.query);
+        query.bindValue(11, statusToString(item.status));
+        query.bindValue(12, candidatesToJson(item.candidatePaths));
+        query.bindValue(13, item.externalId);
+        query.bindValue(14, item.sourceText);
+        if (!query.exec()) { m_lastError = query.lastError().text(); return {}; }
+        item.id = query.lastInsertId().toLongLong();
+        rows.push_back(std::move(item));
+        query.finish();
+    }
+    SqlUtil::Query touch(m_db);
+    touch.prepare(QStringLiteral("UPDATE playlists SET updated_at=? WHERE id=?"));
+    touch.addBindValue(now);
+    touch.addBindValue(playlistId);
+    if (!touch.exec()) { m_lastError = touch.lastError().text(); return {}; }
+    if (!transaction.commit()) return {};
+    return rows;
 }
 
 bool PlaylistDatabase::updateItem(const PlaylistItem &item)
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::updateItem");
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "UPDATE playlist_items SET track_path = ?, title_snapshot = ?, artist_snapshot = ?, "
         "album_snapshot = ?, duration_ms = ?, modified_at = ?, comment = ?, query = ?, status = ?, "
@@ -428,12 +533,13 @@ bool PlaylistDatabase::updateItem(const PlaylistItem &item)
 
 bool PlaylistDatabase::removeItem(qint64 itemId)
 {
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::removeItem");
     // Find the owning playlist first so its ordinals can be compacted and its
     // updated_at bumped.
     qint64 playlistId = 0;
     int ordinal = 0;
     {
-        QSqlQuery lookup(m_db);
+        SqlUtil::Query lookup(m_db);
         lookup.prepare(QStringLiteral("SELECT playlist_id, ordinal FROM playlist_items WHERE id = ?"));
         lookup.addBindValue(itemId);
         if (lookup.exec() && lookup.next()) {
@@ -444,7 +550,7 @@ bool PlaylistDatabase::removeItem(qint64 itemId)
         }
     }
 
-    QSqlQuery del(m_db);
+    SqlUtil::Query del(m_db);
     del.prepare(QStringLiteral("DELETE FROM playlist_items WHERE id = ?"));
     del.addBindValue(itemId);
     if (!del.exec()) {
@@ -452,7 +558,7 @@ bool PlaylistDatabase::removeItem(qint64 itemId)
         return false;
     }
     // Close the gap so ordinals stay contiguous.
-    QSqlQuery compact(m_db);
+    SqlUtil::Query compact(m_db);
     compact.prepare(QStringLiteral(
         "UPDATE playlist_items SET ordinal = ordinal - 1 WHERE playlist_id = ? AND ordinal > ?"));
     compact.addBindValue(playlistId);
@@ -464,16 +570,18 @@ bool PlaylistDatabase::removeItem(qint64 itemId)
 
 int PlaylistDatabase::markItemsMissing(const QStringList &paths)
 {
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::markItemsMissing");
     if (paths.isEmpty()) {
         return 0;
     }
 
     constexpr int kChunk = 500;
     int changed = 0;
-    const bool ownTransaction = m_db.transaction();
+    SqlUtil::Savepoint transaction(m_db, &m_lastError);
+    if (!transaction.active()) return 0;
     for (qsizetype start = 0; start < paths.size(); start += kChunk) {
         const qsizetype count = std::min<qsizetype>(kChunk, paths.size() - start);
-        QSqlQuery query(m_db);
+        SqlUtil::Query query(m_db);
         query.prepare(QStringLiteral(
             "UPDATE playlist_items "
             "SET status = 'missing', modified_at = ? "
@@ -485,28 +593,21 @@ int PlaylistDatabase::markItemsMissing(const QStringList &paths)
         }
         if (!query.exec()) {
             m_lastError = query.lastError().text();
-            if (ownTransaction) {
-                m_db.rollback();
-            }
-            return changed;
+            return 0;
         }
         changed += query.numRowsAffected();
     }
-    if (ownTransaction) {
-        m_db.commit();
-    }
-    return changed;
+    return transaction.commit() ? changed : 0;
 }
 
 bool PlaylistDatabase::reorderItems(qint64 playlistId, const QVector<qint64> &orderedItemIds)
 {
-    if (!m_db.transaction()) {
-        m_lastError = m_db.lastError().text();
-        return false;
-    }
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::reorderItems");
+    SqlUtil::Savepoint transaction(m_db, &m_lastError);
+    if (!transaction.active()) return false;
     int ordinal = 0;
     for (const qint64 itemId : orderedItemIds) {
-        QSqlQuery query(m_db);
+        SqlUtil::Query query(m_db);
         query.prepare(QStringLiteral(
             "UPDATE playlist_items SET ordinal = ? WHERE id = ? AND playlist_id = ?"));
         query.addBindValue(ordinal++);
@@ -514,14 +615,9 @@ bool PlaylistDatabase::reorderItems(qint64 playlistId, const QVector<qint64> &or
         query.addBindValue(playlistId);
         if (!query.exec()) {
             m_lastError = query.lastError().text();
-            m_db.rollback();
             return false;
         }
     }
-    if (!m_db.commit()) {
-        m_lastError = m_db.lastError().text();
-        return false;
-    }
     touchPlaylist(playlistId);
-    return true;
+    return transaction.commit();
 }

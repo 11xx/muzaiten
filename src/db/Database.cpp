@@ -1,4 +1,6 @@
 #include "db/Database.h"
+#include "db/SettingsMirror.h"
+#include "core/ThreadGuard.h"
 
 #include "core/FoldKey.h"
 #include "core/GenreTags.h"
@@ -98,7 +100,7 @@ QString cleanRootPath(const QString &path)
 
 bool hasScanRoots(QSqlDatabase database)
 {
-    QSqlQuery query(database);
+    SqlUtil::Query query(database);
     return query.exec(QStringLiteral("SELECT 1 FROM scan_roots LIMIT 1")) && query.next();
 }
 
@@ -342,6 +344,7 @@ Database::~Database()
 
 bool Database::open(const QString &path)
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::open");
     QFileInfo info(path);
     QDir().mkpath(info.absolutePath());
 
@@ -352,7 +355,7 @@ bool Database::open(const QString &path)
         return false;
     }
 
-    QSqlQuery pragma(m_db);
+    SqlUtil::Query pragma(m_db);
     pragma.exec(QStringLiteral("PRAGMA journal_mode=WAL"));
     pragma.exec(QStringLiteral("PRAGMA synchronous=NORMAL"));
     pragma.exec(QStringLiteral("PRAGMA foreign_keys=ON"));
@@ -364,11 +367,12 @@ bool Database::open(const QString &path)
     pragma.exec(QStringLiteral("PRAGMA mmap_size=268435456"));
     pragma.exec(QStringLiteral("PRAGMA cache_size=-%1").arg(kInteractiveCacheKiB));
 
-    return migrate();
+    return migrate() && loadSettingsMirror(path);
 }
 
 bool Database::openReadOnly(const QString &path)
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::openReadOnly");
     if (!QFileInfo(path).isFile()) {
         m_lastError = QStringLiteral("Library database not found");
         return false;
@@ -380,48 +384,67 @@ bool Database::openReadOnly(const QString &path)
         m_lastError = m_db.lastError().text();
         return false;
     }
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.exec(QStringLiteral("PRAGMA query_only=ON"));
     if (!query.exec(QStringLiteral("SELECT MAX(version) FROM schema_migrations")) || !query.next()
         || query.value(0).toInt() != Schema::currentVersion) {
         m_lastError = QStringLiteral("Library schema is not current; start muzaiten once to update it");
         return false;
     }
+    query.finish();
+    return loadSettingsMirror(path);
+}
+
+bool Database::loadSettingsMirror(const QString &path)
+{
+    MUZAITEN_ASSERT_NOT_GUI("Database::loadSettingsMirror");
+    QHash<QString, QString> values;
+    SqlUtil::Query query(m_db);
+    if (!query.exec(QStringLiteral("SELECT key,value FROM app_settings"))) {
+        m_lastError = query.lastError().text();
+        return false;
+    }
+    while (query.next()) values.insert(query.value(0).toString(), query.value(1).toString());
+    query.finish();
+    m_settingsMirror = SettingsMirror::acquire(path, SettingsMirror::Table::Library, std::move(values));
     return true;
 }
 
 void Database::releaseCacheMemory()
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::releaseCacheMemory");
     if (!m_db.isOpen()) {
         return;
     }
 
-    QSqlQuery pragma(m_db);
+    SqlUtil::Query pragma(m_db);
     pragma.exec(QStringLiteral("PRAGMA cache_size=-%1").arg(kIdleCacheKiB));
     pragma.exec(QStringLiteral("PRAGMA shrink_memory"));
 }
 
 void Database::restoreCacheMemory()
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::restoreCacheMemory");
     if (!m_db.isOpen()) {
         return;
     }
 
-    QSqlQuery pragma(m_db);
+    SqlUtil::Query pragma(m_db);
     pragma.exec(QStringLiteral("PRAGMA cache_size=-%1").arg(kInteractiveCacheKiB));
 }
 
 bool Database::rebuildTrackGenres(bool clearFirst, QString *error)
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::rebuildTrackGenres");
     SqlUtil::Savepoint transaction(m_db, error);
     if (!transaction.active()) return false;
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     if (clearFirst && !execSql(query, QStringLiteral("DELETE FROM track_genres"), error)) {
         return false;
     }
 
-    QSqlQuery bfQuery(m_db);
+    SqlUtil::Query bfQuery(m_db);
     bfQuery.prepare(QStringLiteral(
         "SELECT t.id, m.raw_size, m.data FROM tracks t JOIN track_metadata m ON m.track_id = t.id"));
     if (!bfQuery.exec()) {
@@ -431,7 +454,7 @@ bool Database::rebuildTrackGenres(bool clearFirst, QString *error)
         return false;
     }
 
-    QSqlQuery ins(m_db);
+    SqlUtil::Query ins(m_db);
     ins.prepare(QStringLiteral(
         "INSERT OR IGNORE INTO track_genres(track_id, genre, genre_folded) VALUES(?, ?, ?)"));
     while (bfQuery.next()) {
@@ -457,8 +480,9 @@ bool Database::rebuildTrackGenres(bool clearFirst, QString *error)
 
 bool Database::migrate()
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::migrate");
     if (!SqlUtil::validateSchemaVersion(m_db, QStringLiteral("schema_migrations"), {}, Schema::currentVersion, &m_lastError)) return false;
-    QSqlQuery current(m_db);
+    SqlUtil::Query current(m_db);
     const bool latest = current.exec(QStringLiteral("SELECT MAX(version), COUNT(*) FROM schema_migrations WHERE version > 0"))
         && current.next() && current.value(0).toInt() == Schema::currentVersion
         && current.value(1).toInt() == Schema::currentVersion;
@@ -471,7 +495,7 @@ bool Database::migrate()
     current.finish();
     SqlUtil::Savepoint migration(m_db, &m_lastError);
     if (!migration.active()) return false;
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     const QStringList statements = {
         QStringLiteral("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"),
         QStringLiteral("CREATE TABLE IF NOT EXISTS scan_roots (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT, scan_enabled INTEGER NOT NULL DEFAULT 1, library_enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT, last_scanned_at TEXT, last_error TEXT)"),
@@ -569,14 +593,14 @@ bool Database::migrate()
     // Guard on v7 so blobs without technical properties are not decoded again
     // on every launch.
     {
-        QSqlQuery versionCheck(m_db);
+        SqlUtil::Query versionCheck(m_db);
         versionCheck.prepare(QStringLiteral("SELECT 1 FROM schema_migrations WHERE version = 7"));
         if (!versionCheck.exec()) {
             m_lastError = versionCheck.lastError().text();
             return false;
         }
         if (!versionCheck.next()) {
-            QSqlQuery bfQuery(m_db);
+            SqlUtil::Query bfQuery(m_db);
             bfQuery.prepare(QStringLiteral(
                 "SELECT t.path, t.id, m.raw_size, m.data "
                 "FROM tracks t JOIN track_metadata m ON m.track_id = t.id "
@@ -585,7 +609,7 @@ bool Database::migrate()
                 m_lastError = bfQuery.lastError().text();
                 return false;
             }
-            QSqlQuery upd(m_db);
+            SqlUtil::Query upd(m_db);
             upd.prepare(QStringLiteral(
                 "UPDATE tracks SET sample_rate_hz=?, bitrate_kbps=?, channels=?, codec=? WHERE id=?"));
             while (bfQuery.next()) {
@@ -680,7 +704,7 @@ bool Database::migrate()
     // reruns: unlike v7's every-startup WHERE-clause backfill, decoding every
     // track's metadata blob on each launch would not scale to large libraries.
     {
-        QSqlQuery versionCheck(m_db);
+        SqlUtil::Query versionCheck(m_db);
         versionCheck.prepare(QStringLiteral("SELECT 1 FROM schema_migrations WHERE version = 10"));
         if (!versionCheck.exec()) {
             m_lastError = versionCheck.lastError().text();
@@ -727,7 +751,7 @@ bool Database::migrate()
     // packed genre tags. Metadata blobs stay untouched; track_genres is the
     // derived index and can be rebuilt deterministically.
     {
-        QSqlQuery versionCheck(m_db);
+        SqlUtil::Query versionCheck(m_db);
         versionCheck.prepare(QStringLiteral("SELECT 1 FROM schema_migrations WHERE version = 13"));
         if (!versionCheck.exec()) {
             m_lastError = versionCheck.lastError().text();
@@ -789,7 +813,7 @@ bool Database::migrate()
     // key cannot block cleanup and cached art remains associated with the kept
     // album.
     {
-        QSqlQuery versionCheck(m_db);
+        SqlUtil::Query versionCheck(m_db);
         versionCheck.prepare(QStringLiteral("SELECT 1 FROM schema_migrations WHERE version = 17"));
         if (!versionCheck.exec()) {
             m_lastError = versionCheck.lastError().text();
@@ -856,7 +880,7 @@ bool Database::migrate()
     }
 
     bool rebuildSongIdentityKeys = true;
-    QSqlQuery keyVersionQuery(m_db);
+    SqlUtil::Query keyVersionQuery(m_db);
     if (keyVersionQuery.exec(QStringLiteral(
             "SELECT key_version FROM track_song_identity_meta WHERE slot = 1"))
         && keyVersionQuery.next()) {
@@ -867,7 +891,7 @@ bool Database::migrate()
         && !execSql(query, QStringLiteral("DELETE FROM track_song_identity_keys"), &m_lastError)) {
         return false;
     }
-    QSqlQuery missingKeys(m_db);
+    SqlUtil::Query missingKeys(m_db);
     if (!missingKeys.exec(QStringLiteral(
             "SELECT t.id, t.artist_name, t.title FROM tracks t "
             "LEFT JOIN track_song_identity_keys i ON i.track_id = t.id "
@@ -887,7 +911,7 @@ bool Database::migrate()
             return false;
         }
     }
-    QSqlQuery recordKeyVersion(m_db);
+    SqlUtil::Query recordKeyVersion(m_db);
     recordKeyVersion.prepare(QStringLiteral(
         "INSERT INTO track_song_identity_meta(slot, key_version) VALUES(1, ?) "
         "ON CONFLICT(slot) DO UPDATE SET key_version=excluded.key_version"));
@@ -900,7 +924,7 @@ bool Database::migrate()
     // v18: TagLib reports an absent legacy year field as 0. Keep unknown track
     // dates NULL so album MIN(date) ignores them instead of selecting year 0.
     {
-        QSqlQuery versionCheck(m_db);
+        SqlUtil::Query versionCheck(m_db);
         versionCheck.prepare(QStringLiteral("SELECT 1 FROM schema_migrations WHERE version = 18"));
         if (!versionCheck.exec()) {
             m_lastError = versionCheck.lastError().text();
@@ -941,6 +965,7 @@ QString Database::lastError() const
 
 bool Database::beginTransaction()
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::beginTransaction");
     if (!m_db.transaction()) {
         m_lastError = m_db.lastError().text();
         return false;
@@ -950,7 +975,8 @@ bool Database::beginTransaction()
 
 bool Database::beginImmediateTransaction()
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("Database::beginImmediateTransaction");
+    SqlUtil::Query query(m_db);
     if (!query.exec(QStringLiteral("BEGIN IMMEDIATE"))) {
         m_lastError = query.lastError().text();
         return false;
@@ -960,8 +986,9 @@ bool Database::beginImmediateTransaction()
 
 Database::WalCheckpoint Database::checkpointWalPassive()
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::checkpointWalPassive");
     WalCheckpoint result;
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     if (!query.exec(QStringLiteral("PRAGMA page_size")) || !query.next()) {
         m_lastError = query.lastError().text();
         return result;
@@ -989,16 +1016,20 @@ Database::WalCheckpoint Database::checkpointWalPassive()
 
 bool Database::writeWalFrame()
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::writeWalFrame");
     return SqlUtil::writeWalFrame(m_db, &m_lastError);
 }
 
 bool Database::disableAutoCheckpoint()
 {
-    return SqlUtil::disableAutoCheckpoint(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("Database::disableAutoCheckpoint");
+    return SqlUtil::disableAutoCheckpoint(m_db)
+        && (!m_settingsMirror || m_settingsMirror->disableAutoCheckpoint());
 }
 
 bool Database::rollbackTransaction()
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::rollbackTransaction");
     m_artistIdCache.clear();
     m_albumIdCache.clear();
     if (!m_db.rollback()) {
@@ -1010,6 +1041,7 @@ bool Database::rollbackTransaction()
 
 bool Database::commitTransaction()
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::commitTransaction");
     if (!m_db.commit()) {
         m_lastError = m_db.lastError().text();
         return false;
@@ -1019,6 +1051,7 @@ bool Database::commitTransaction()
 
 void Database::beginScanSession()
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::beginScanSession");
     m_scanSession = true;
     m_artistIdCache.clear();
     m_albumIdCache.clear();
@@ -1026,6 +1059,7 @@ void Database::beginScanSession()
 
 void Database::endScanSession()
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::endScanSession");
     m_scanSession = false;
     m_artistIdCache.clear();
     m_albumIdCache.clear();
@@ -1033,6 +1067,7 @@ void Database::endScanSession()
 
 qint64 Database::upsertArtist(const QString &name, const QString &sortName)
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::upsertArtist");
     const QString safeName = name.trimmed().isEmpty() ? QStringLiteral("[unknown]") : name.trimmed();
     if (m_scanSession) {
         const auto cached = m_artistIdCache.constFind(safeName);
@@ -1040,7 +1075,7 @@ qint64 Database::upsertArtist(const QString &name, const QString &sortName)
             return cached.value();
         }
     }
-    QSqlQuery select(m_db);
+    SqlUtil::Query select(m_db);
     select.prepare(QStringLiteral("SELECT id FROM artists WHERE name = ? ORDER BY id LIMIT 1"));
     select.addBindValue(safeName);
     if (!select.exec()) {
@@ -1051,7 +1086,7 @@ qint64 Database::upsertArtist(const QString &name, const QString &sortName)
     if (select.next()) {
         id = select.value(0).toLongLong();
     } else {
-        QSqlQuery insert(m_db);
+        SqlUtil::Query insert(m_db);
         insert.prepare(QStringLiteral("INSERT INTO artists(name, sort_name, musicbrainz_artist_id) VALUES(?, ?, NULL)"));
         insert.addBindValue(safeName);
         insert.addBindValue(sortName);
@@ -1069,6 +1104,7 @@ qint64 Database::upsertArtist(const QString &name, const QString &sortName)
 
 qint64 Database::upsertAlbum(const Track &track, qint64 albumArtistId)
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::upsertAlbum");
     const QString title = track.albumTitle.trimmed().isEmpty() ? QStringLiteral("[unknown album]") : track.albumTitle.trimmed();
     QString cacheKey;
     if (m_scanSession) {
@@ -1078,7 +1114,7 @@ qint64 Database::upsertAlbum(const Track &track, qint64 albumArtistId)
             return cached.value();
         }
     }
-    QSqlQuery select(m_db);
+    SqlUtil::Query select(m_db);
     select.prepare(QStringLiteral("SELECT id FROM albums WHERE title = ? AND album_artist_id = ? ORDER BY id LIMIT 1"));
     select.addBindValue(title);
     select.addBindValue(albumArtistId);
@@ -1090,7 +1126,7 @@ qint64 Database::upsertAlbum(const Track &track, qint64 albumArtistId)
     if (select.next()) {
         id = select.value(0).toLongLong();
     } else {
-        QSqlQuery insert(m_db);
+        SqlUtil::Query insert(m_db);
         insert.prepare(QStringLiteral("INSERT INTO albums(title, album_artist_id, sort_title, date, original_date, musicbrainz_release_id, musicbrainz_release_group_id, artwork_cache_key) VALUES(?, ?, NULL, ?, ?, ?, ?, NULL)"));
         insert.addBindValue(title);
         insert.addBindValue(albumArtistId);
@@ -1112,7 +1148,8 @@ qint64 Database::upsertAlbum(const Track &track, qint64 albumArtistId)
 
 bool Database::updateTrackSongIdentityKey(qint64 trackId, const QString &artist, const QString &title)
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("Database::updateTrackSongIdentityKey");
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "INSERT INTO track_song_identity_keys(track_id, fallback_key) VALUES(?, ?) "
         "ON CONFLICT(track_id) DO UPDATE SET fallback_key=excluded.fallback_key"));
@@ -1121,6 +1158,7 @@ bool Database::updateTrackSongIdentityKey(qint64 trackId, const QString &artist,
 
 bool Database::updateTrackSongIdentityKey(QSqlQuery &query, qint64 trackId, const QString &artist, const QString &title)
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::updateTrackSongIdentityKey");
     if (trackId <= 0) {
         return false;
     }
@@ -1135,6 +1173,7 @@ bool Database::updateTrackSongIdentityKey(QSqlQuery &query, qint64 trackId, cons
 
 bool Database::upsertTrack(const Track &track)
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::upsertTrack");
     const qint64 artistId = upsertArtist(track.albumArtistName.isEmpty() ? track.artistName : track.albumArtistName);
     if (artistId == 0) {
         return false;
@@ -1144,7 +1183,7 @@ bool Database::upsertTrack(const Track &track)
         return false;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "INSERT INTO tracks(path, parent_dir, filename, title, artist_name, album_artist_name, album_title, album_id, track_number, track_total, disc_number, disc_total, duration_ms, rating_0_100, rating_source, play_count, date, original_date, musicbrainz_recording_id, musicbrainz_track_id, musicbrainz_release_id, file_size, file_mtime, scanned_at, scan_error, sample_rate_hz, bitrate_kbps, channels, codec, bit_depth, title_sort, artist_sort, album_artist_sort, album_sort) "
         "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
@@ -1195,7 +1234,7 @@ bool Database::upsertTrack(const Track &track)
         trackId = query.value(0).toLongLong();
     }
     if (trackId <= 0) {
-        QSqlQuery idQuery(m_db);
+        SqlUtil::Query idQuery(m_db);
         idQuery.prepare(QStringLiteral("SELECT id FROM tracks WHERE path = ?"));
         idQuery.addBindValue(track.path);
         if (idQuery.exec() && idQuery.next()) {
@@ -1211,7 +1250,7 @@ bool Database::upsertTrack(const Track &track)
         // avoiding a separate SELECT per track. Fall back to a lookup only if the
         // driver didn't surface the returned row.
         if (trackId > 0) {
-            QSqlQuery metaQuery(m_db);
+            SqlUtil::Query metaQuery(m_db);
             metaQuery.prepare(QStringLiteral(
                 "INSERT INTO track_metadata(track_id, format, raw_size, data) VALUES(?, 1, ?, ?) "
                 "ON CONFLICT(track_id) DO UPDATE SET format=1, raw_size=excluded.raw_size, data=excluded.data"));
@@ -1226,14 +1265,14 @@ bool Database::upsertTrack(const Track &track)
             // Delete-then-insert (not upsert) so genre tags removed on rescan
             // disappear from track_genres instead of lingering.
             const MetadataBlob::FullMetadata meta = MetadataBlob::decode(track.fullMetadataBlob, track.fullMetadataRawSize);
-            QSqlQuery deleteGenres(m_db);
+            SqlUtil::Query deleteGenres(m_db);
             deleteGenres.prepare(QStringLiteral("DELETE FROM track_genres WHERE track_id = ?"));
             deleteGenres.addBindValue(trackId);
             if (!deleteGenres.exec()) {
                 m_lastError = deleteGenres.lastError().text();
                 return false;
             }
-            QSqlQuery insertGenre(m_db);
+            SqlUtil::Query insertGenre(m_db);
             insertGenre.prepare(QStringLiteral(
                 "INSERT OR IGNORE INTO track_genres(track_id, genre, genre_folded) VALUES(?, ?, ?)"));
             for (const QString &genre : GenreTags::fromMetadata(meta)) {
@@ -1252,20 +1291,21 @@ bool Database::upsertTrack(const Track &track)
 
 bool Database::insertEnumeratedPlaceholders(const QVector<Track> &tracks)
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::insertEnumeratedPlaceholders");
     if (tracks.isEmpty()) {
         return true;
     }
     if (!beginImmediateTransaction()) {
         return false;
     }
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "INSERT INTO tracks(path, parent_dir, filename, title, artist_name, album_artist_name, album_title, "
         "track_number, file_size, file_mtime, scanned_at, metadata_scanned) "
         "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), 0) "
         "ON CONFLICT(path) DO NOTHING RETURNING id"));
     // Prepared once per chunk and rebound per row.
-    QSqlQuery identityKey(m_db);
+    SqlUtil::Query identityKey(m_db);
     identityKey.prepare(QStringLiteral(
         "INSERT INTO track_song_identity_keys(track_id, fallback_key) VALUES(?, ?) "
         "ON CONFLICT(track_id) DO UPDATE SET fallback_key=excluded.fallback_key"));
@@ -1308,6 +1348,7 @@ bool Database::insertEnumeratedPlaceholders(const QVector<Track> &tracks)
 
 QStringList Database::enumeratedOnlyPaths(const QString &parentDir, int limit) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::enumeratedOnlyPaths");
     QStringList paths;
     QString sql = QStringLiteral("SELECT t.path FROM tracks t WHERE t.metadata_scanned = 0 AND t.missing = 0");
     if (!parentDir.isEmpty()) {
@@ -1319,7 +1360,7 @@ QStringList Database::enumeratedOnlyPaths(const QString &parentDir, int limit) c
     if (limit > 0) {
         sql += QStringLiteral(" LIMIT %1").arg(limit);
     }
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(sql);
     if (!parentDir.isEmpty()) {
         query.addBindValue(parentDir);
@@ -1334,11 +1375,12 @@ QStringList Database::enumeratedOnlyPaths(const QString &parentDir, int limit) c
 
 int Database::enumeratedOnlyCount() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::enumeratedOnlyCount");
     QString sql = QStringLiteral("SELECT COUNT(*) FROM tracks t WHERE t.metadata_scanned = 0 AND t.missing = 0");
     if (hasScanRoots(m_db)) {
         sql += QStringLiteral(" AND %1").arg(enabledLibraryRootPredicate(QStringLiteral("t"), enabledLibraryRoots()));
     }
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     if (query.exec(sql) && query.next()) {
         return query.value(0).toInt();
     }
@@ -1347,8 +1389,9 @@ int Database::enumeratedOnlyCount() const
 
 std::expected<QHash<QString, TrackFingerprint>, QString> Database::trackFingerprints(const QString &rootPrefix) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::trackFingerprints");
     QHash<QString, TrackFingerprint> fingerprints;
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     // A statement that cannot be prepared carries the useful error; exec() would
     // only report that there is no query.
     if (!query.prepare(rootPrefix.isEmpty()
@@ -1379,6 +1422,7 @@ std::expected<QHash<QString, TrackFingerprint>, QString> Database::trackFingerpr
 
 int Database::markTracksMissing(const QStringList &paths)
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::markTracksMissing");
     if (paths.isEmpty()) {
         return 0;
     }
@@ -1390,7 +1434,7 @@ int Database::markTracksMissing(const QStringList &paths)
     int marked = 0;
     for (qsizetype start = 0; start < paths.size(); start += kChunk) {
         const qsizetype count = std::min<qsizetype>(kChunk, paths.size() - start);
-        QSqlQuery query(m_db);
+        SqlUtil::Query query(m_db);
         query.prepare(QStringLiteral(
             "UPDATE tracks SET missing=1, missing_since=datetime('now') WHERE missing = 0 AND path IN (%1)")
             .arg(SqlUtil::sqlPlaceholders(count)));
@@ -1409,8 +1453,9 @@ int Database::markTracksMissing(const QStringList &paths)
 
 QStringList Database::missingTrackPaths() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::missingTrackPaths");
     QStringList paths;
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     if (!query.exec(QStringLiteral("SELECT path FROM tracks WHERE missing = 1 ORDER BY path"))) {
         return paths;
     }
@@ -1422,8 +1467,9 @@ QStringList Database::missingTrackPaths() const
 
 QList<Database::TrackMatchRow> Database::trackMatchRows() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::trackMatchRows");
     QList<TrackMatchRow> rows;
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     if (!query.exec(QStringLiteral(
             "SELECT path, artist_name, title, musicbrainz_recording_id FROM tracks WHERE missing = 0"))) {
         return rows;
@@ -1440,6 +1486,7 @@ QList<Database::TrackMatchRow> Database::trackMatchRowsForIdentityKeys(
     const QStringList &recordingMbids,
     const QStringList &fallbackKeys) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::trackMatchRowsForIdentityKeys");
     QList<TrackMatchRow> rows;
     QSet<QString> seenPaths;
     constexpr qsizetype kChunk = 500;
@@ -1459,7 +1506,7 @@ QList<Database::TrackMatchRow> Database::trackMatchRowsForIdentityKeys(
             if (!extraPredicate.isEmpty()) {
                 sql += QStringLiteral(" AND ") + extraPredicate;
             }
-            QSqlQuery query(m_db);
+            SqlUtil::Query query(m_db);
             query.prepare(sql);
             for (qsizetype i = 0; i < count; ++i) {
                 query.addBindValue(values.at(start + i));
@@ -1490,7 +1537,8 @@ QList<Database::TrackMatchRow> Database::trackMatchRowsForIdentityKeys(
 
 int Database::removeMissingTracks()
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("Database::removeMissingTracks");
+    SqlUtil::Query query(m_db);
     if (!query.exec(QStringLiteral("DELETE FROM tracks WHERE missing = 1"))) {
         m_lastError = query.lastError().text();
         return 0;
@@ -1500,7 +1548,8 @@ int Database::removeMissingTracks()
 
 int Database::missingTrackCount() const
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("Database::missingTrackCount");
+    SqlUtil::Query query(m_db);
     if (query.exec(QStringLiteral("SELECT COUNT(*) FROM tracks WHERE missing = 1")) && query.next()) {
         return query.value(0).toInt();
     }
@@ -1510,7 +1559,8 @@ int Database::missingTrackCount() const
 
 MetadataBlob::FullMetadata Database::fullMetadata(const QString &path) const
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("Database::fullMetadata");
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "SELECT m.raw_size, m.data FROM track_metadata m JOIN tracks t ON t.id = m.track_id WHERE t.path = ?"));
     query.addBindValue(path);
@@ -1524,8 +1574,9 @@ MetadataBlob::FullMetadata Database::fullMetadata(const QString &path) const
 
 QStringList Database::genresForTrack(const QString &path) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::genresForTrack");
     QStringList genres;
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "SELECT g.genre FROM track_genres g JOIN tracks t ON t.id = g.track_id "
         "WHERE t.path = ? ORDER BY g.genre_folded"));
@@ -1540,10 +1591,11 @@ QStringList Database::genresForTrack(const QString &path) const
 
 QHash<QString, int> Database::genreTrackCounts(int *taggedTrackTotal) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::genreTrackCounts");
     QHash<QString, int> counts;
     // track_genres' primary key is (track_id, genre_folded), so COUNT(*) per
     // genre_folded is already a distinct-track count — no DISTINCT needed.
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     if (query.exec(QStringLiteral("SELECT genre_folded, COUNT(*) FROM track_genres GROUP BY genre_folded"))) {
         while (query.next()) {
             counts.insert(query.value(0).toString(), query.value(1).toInt());
@@ -1551,7 +1603,7 @@ QHash<QString, int> Database::genreTrackCounts(int *taggedTrackTotal) const
     }
     if (taggedTrackTotal != nullptr) {
         *taggedTrackTotal = 0;
-        QSqlQuery totalQuery(m_db);
+        SqlUtil::Query totalQuery(m_db);
         if (totalQuery.exec(QStringLiteral("SELECT COUNT(DISTINCT track_id) FROM track_genres")) && totalQuery.next()) {
             *taggedTrackTotal = totalQuery.value(0).toInt();
         }
@@ -1561,6 +1613,7 @@ QHash<QString, int> Database::genreTrackCounts(int *taggedTrackTotal) const
 
 QVector<QPair<QString, int>> Database::genreCountsForArtist(const QString &albumArtist) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::genreCountsForArtist");
     QVector<QPair<QString, int>> counts;
     if (albumArtist.isEmpty()) {
         return counts;
@@ -1576,7 +1629,7 @@ QVector<QPair<QString, int>> Database::genreCountsForArtist(const QString &album
     }
     sql += QStringLiteral(" GROUP BY g.genre_folded ORDER BY COUNT(*) DESC, g.genre_folded");
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(sql);
     query.addBindValue(albumArtist);
     if (query.exec()) {
@@ -1589,12 +1642,13 @@ QVector<QPair<QString, int>> Database::genreCountsForArtist(const QString &album
 
 QStringList Database::sampleArtistsForGenre(const QString &folded, int limit) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::sampleArtistsForGenre");
     QStringList artists;
     if (folded.isEmpty() || limit <= 0) {
         return artists;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "SELECT DISTINCT t.artist_name "
         "FROM track_genres g JOIN tracks t ON t.id = g.track_id "
@@ -1613,8 +1667,9 @@ QStringList Database::sampleArtistsForGenre(const QString &folded, int limit) co
 
 QHash<QString, QString> Database::genreAliases() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::genreAliases");
     QHash<QString, QString> aliases;
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     if (query.exec(QStringLiteral("SELECT alias_folded, canonical_folded FROM genre_aliases"))) {
         while (query.next()) {
             aliases.insert(query.value(0).toString(), query.value(1).toString());
@@ -1625,6 +1680,7 @@ QHash<QString, QString> Database::genreAliases() const
 
 bool Database::setGenreAlias(const QString &alias, const QString &canonical)
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::setGenreAlias");
     const QString aliasFolded = GenreTags::folded(alias);
     const QString canonicalFolded = GenreTags::folded(canonical);
     if (aliasFolded.isEmpty() || canonicalFolded.isEmpty()) {
@@ -1632,7 +1688,7 @@ bool Database::setGenreAlias(const QString &alias, const QString &canonical)
         return false;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "INSERT INTO genre_aliases(alias_folded, canonical_folded, updated_at) VALUES(?, ?, datetime('now')) "
         "ON CONFLICT(alias_folded) DO UPDATE SET canonical_folded=excluded.canonical_folded, updated_at=datetime('now')"));
@@ -1647,13 +1703,14 @@ bool Database::setGenreAlias(const QString &alias, const QString &canonical)
 
 bool Database::removeGenreAlias(const QString &alias)
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::removeGenreAlias");
     const QString aliasFolded = GenreTags::folded(alias);
     if (aliasFolded.isEmpty()) {
         m_lastError = QStringLiteral("Genre alias is required");
         return false;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("DELETE FROM genre_aliases WHERE alias_folded = ?"));
     query.addBindValue(aliasFolded);
     if (!query.exec()) {
@@ -1665,8 +1722,9 @@ bool Database::removeGenreAlias(const QString &alias)
 
 QSet<QString> Database::ignoredRadioGenres() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::ignoredRadioGenres");
     QSet<QString> ignored;
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     if (query.exec(QStringLiteral("SELECT genre_folded FROM radio_ignored_genres"))) {
         while (query.next()) {
             ignored.insert(query.value(0).toString());
@@ -1677,13 +1735,14 @@ QSet<QString> Database::ignoredRadioGenres() const
 
 bool Database::setRadioGenreIgnored(const QString &genreFolded, bool ignored)
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::setRadioGenreIgnored");
     const QString folded = GenreTags::folded(genreFolded);
     if (folded.isEmpty()) {
         m_lastError = QStringLiteral("Genre is required");
         return false;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     if (ignored) {
         query.prepare(QStringLiteral(
             "INSERT INTO radio_ignored_genres(genre_folded, updated_at) VALUES(?, datetime('now')) "
@@ -1701,8 +1760,9 @@ bool Database::setRadioGenreIgnored(const QString &genreFolded, bool ignored)
 
 QVector<Artist> Database::albumArtists() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::albumArtists");
     QVector<Artist> artists;
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     QString sql = QStringLiteral("SELECT album_artist_name, COUNT(DISTINCT album_title) FROM tracks t WHERE t.missing = 0 AND ")
         + visibleTrackPredicate(QStringLiteral("t"), m_showGuessedPlaceholders);
     if (hasScanRoots(m_db)) {
@@ -1721,8 +1781,9 @@ QVector<Artist> Database::albumArtists() const
 
 QVector<Album> Database::albumsForArtist(const QString &albumArtist) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::albumsForArtist");
     QVector<Album> albums;
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     const QString effectiveTrackRating = effectiveRatingSql(QStringLiteral("t.rating_0_100"),
                                                             QStringLiteral("utr.rating_0_100"),
                                                             QStringLiteral("p.status"));
@@ -1763,17 +1824,19 @@ QVector<Album> Database::albumsForArtist(const QString &albumArtist) const
 
 QVector<Track> Database::tracksForArtist(const QString &albumArtist, const QString &albumTitleFilter) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::tracksForArtist");
     return tracksForArtist(albumArtist,
                            albumTitleFilter.isEmpty() ? QStringList() : QStringList{albumTitleFilter});
 }
 
 QVector<Track> Database::tracksForArtist(const QString &albumArtist, const QStringList &albumTitleFilters) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::tracksForArtist");
     QStringList filters = albumTitleFilters;
     filters.removeAll(QString());
 
     QVector<Track> tracks;
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     QString sql = trackSelectPrefix()
         + QStringLiteral("WHERE t.album_artist_name = ? AND t.missing = 0 AND ")
         + visibleTrackPredicate(QStringLiteral("t"), m_showGuessedPlaceholders);
@@ -1798,7 +1861,8 @@ QVector<Track> Database::tracksForArtist(const QString &albumArtist, const QStri
 
 Track Database::trackForPath(const QString &path) const
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("Database::trackForPath");
+    SqlUtil::Query query(m_db);
     query.prepare(trackSelectPrefix() + QStringLiteral("WHERE t.path = ?"));
     query.addBindValue(path);
     if (!query.exec() || !query.next()) {
@@ -1807,8 +1871,46 @@ Track Database::trackForPath(const QString &path) const
     return readTrackRow(query);
 }
 
+QVector<Track> Database::tracksForPaths(const QStringList &paths) const
+{
+    MUZAITEN_ASSERT_NOT_GUI("Database::tracksForPaths");
+    QHash<QString, Track> found;
+    QStringList uniquePaths;
+    QSet<QString> seen;
+    for (const auto &path : paths) {
+        if (!path.isEmpty() && !seen.contains(path)) {
+            seen.insert(path);
+            uniquePaths.push_back(path);
+        }
+    }
+    constexpr qsizetype chunkSize = 500;
+    for (qsizetype start = 0; start < uniquePaths.size(); start += chunkSize) {
+        const auto count = std::min(chunkSize, uniquePaths.size() - start);
+        SqlUtil::Query query(m_db);
+        query.prepare(trackSelectPrefix() + QStringLiteral("WHERE t.path IN (%1)").arg(SqlUtil::sqlPlaceholders(count)));
+        for (qsizetype i = 0; i < count; ++i) query.addBindValue(uniquePaths.at(start + i));
+        if (!query.exec()) {
+            m_lastError = query.lastError().text();
+            return {};
+        }
+        while (query.next()) {
+            Track track = readTrackRow(query);
+            found.insert(track.path, std::move(track));
+        }
+        if (query.lastError().isValid()) {
+            m_lastError = query.lastError().text();
+            return {};
+        }
+    }
+    QVector<Track> result;
+    result.reserve(paths.size());
+    for (const auto &path : paths) result.push_back(found.value(path));
+    return result;
+}
+
 void Database::enrichTrackForStatus(Track &track) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::enrichTrackForStatus");
     // Fill the rich scanned columns that the queue/album loaders skip for speed,
     // so the status JSON can expose audio props, totals, sort/reading names, the
     // rating source, and the track-level MusicBrainz ids. Leaves already-set
@@ -1816,7 +1918,7 @@ void Database::enrichTrackForStatus(Track &track) const
     if (track.path.isEmpty()) {
         return;
     }
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "SELECT track_total, disc_total, rating_source, sample_rate_hz, bitrate_kbps, channels, codec, bit_depth, "
         "title_sort, artist_sort, album_artist_sort, album_sort, "
@@ -1845,13 +1947,14 @@ void Database::enrichTrackForStatus(Track &track) const
 
 QVector<Track> Database::searchTracksLike(const QString &text, int limit) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::searchTracksLike");
     QVector<Track> tracks;
     const QString needle = text.trimmed();
     if (needle.isEmpty() || limit <= 0) {
         return tracks;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(trackSelectPrefix() + QStringLiteral(
         "WHERE t.missing = 0 AND (t.title LIKE ? ESCAPE '\\' OR t.artist_name LIKE ? ESCAPE '\\' "
         "OR t.album_artist_name LIKE ? ESCAPE '\\' OR t.album_title LIKE ? ESCAPE '\\' OR t.filename LIKE ? ESCAPE '\\') "
@@ -1874,13 +1977,14 @@ QVector<Track> Database::searchTracksLike(const QString &text, int limit) const
 
 bool Database::setUserTrackRating(const QString &trackPath, int rating0To100)
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::setUserTrackRating");
     const int normalized = Rating::normalized0To100(rating0To100);
     if (!Rating::isValidStoredValue(normalized) || normalized < 0) {
         m_lastError = QStringLiteral("Invalid rating");
         return false;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "INSERT INTO user_track_ratings(track_path, rating_0_100, updated_at) VALUES(?, ?, datetime('now')) "
         "ON CONFLICT(track_path) DO UPDATE SET rating_0_100=excluded.rating_0_100, updated_at=datetime('now')"));
@@ -1895,12 +1999,13 @@ bool Database::setUserTrackRating(const QString &trackPath, int rating0To100)
 
 Database::TrackRatingSnapshot Database::trackRatingSnapshot(const QString &trackPath) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::trackRatingSnapshot");
     TrackRatingSnapshot snapshot;
     if (!m_db.isOpen() || trackPath.isEmpty()) {
         return snapshot;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "SELECT t.rating_0_100, utr.rating_0_100, p.status, t.musicbrainz_recording_id "
         "FROM tracks t "
@@ -1926,7 +2031,8 @@ Database::TrackRatingSnapshot Database::trackRatingSnapshot(const QString &track
 
 bool Database::clearUserTrackRating(const QString &trackPath)
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("Database::clearUserTrackRating");
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("DELETE FROM user_track_ratings WHERE track_path = ?"));
     query.addBindValue(trackPath);
     if (!query.exec()) {
@@ -1938,6 +2044,7 @@ bool Database::clearUserTrackRating(const QString &trackPath)
 
 bool Database::setTrackFlag(const QString &trackPath, TrackFlag flag, bool on)
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::setTrackFlag");
     if (trackPath.isEmpty()) {
         m_lastError = QStringLiteral("Track path is required");
         return false;
@@ -1948,7 +2055,7 @@ bool Database::setTrackFlag(const QString &trackPath, TrackFlag flag, bool on)
         return false;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "INSERT INTO user_track_flags(track_path, %1, updated_at) VALUES(?, ?, datetime('now')) "
         "ON CONFLICT(track_path) DO UPDATE SET %1=excluded.%1, updated_at=datetime('now')")
@@ -1964,12 +2071,13 @@ bool Database::setTrackFlag(const QString &trackPath, TrackFlag flag, bool on)
 
 bool Database::trackFlag(const QString &trackPath, TrackFlag flag) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::trackFlag");
     const QString column = trackFlagColumn(flag);
     if (trackPath.isEmpty() || column.isEmpty()) {
         return false;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("SELECT %1 FROM user_track_flags WHERE track_path = ?").arg(column));
     query.addBindValue(trackPath);
     if (!query.exec() || !query.next()) {
@@ -1980,13 +2088,14 @@ bool Database::trackFlag(const QString &trackPath, TrackFlag flag) const
 
 QSet<QString> Database::flaggedPaths(TrackFlag flag) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::flaggedPaths");
     QSet<QString> paths;
     const QString column = trackFlagColumn(flag);
     if (column.isEmpty()) {
         return paths;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     if (query.exec(QStringLiteral("SELECT track_path FROM user_track_flags WHERE %1 <> 0").arg(column))) {
         while (query.next()) {
             paths.insert(query.value(0).toString());
@@ -1997,6 +2106,7 @@ QSet<QString> Database::flaggedPaths(TrackFlag flag) const
 
 bool Database::setPendingTrackRatingWrite(const QString &trackPath, int rating0To100, const QString &status, const QString &lastError)
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::setPendingTrackRatingWrite");
     static const QStringList allowed = {
         QStringLiteral("pending"),
         QStringLiteral("synced"),
@@ -2009,7 +2119,7 @@ bool Database::setPendingTrackRatingWrite(const QString &trackPath, int rating0T
         return false;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "INSERT INTO pending_track_rating_writes(track_path, rating_0_100, status, last_error, updated_at) VALUES(?, ?, ?, ?, datetime('now')) "
         "ON CONFLICT(track_path) DO UPDATE SET rating_0_100=excluded.rating_0_100, status=excluded.status, last_error=excluded.last_error, updated_at=datetime('now')"));
@@ -2026,7 +2136,8 @@ bool Database::setPendingTrackRatingWrite(const QString &trackPath, int rating0T
 
 bool Database::clearPendingTrackRatingWrite(const QString &trackPath, int expectedRating)
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("Database::clearPendingTrackRatingWrite");
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("DELETE FROM pending_track_rating_writes WHERE track_path = ? AND (? < 0 OR rating_0_100 = ?)"));
     query.addBindValue(trackPath);
     query.addBindValue(expectedRating);
@@ -2041,7 +2152,8 @@ bool Database::clearPendingTrackRatingWrite(const QString &trackPath, int expect
 bool Database::recordRatingWriteFailure(const QString &trackPath, int expectedRating,
                                       const QString &status, const QString &error)
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("Database::recordRatingWriteFailure");
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "INSERT INTO pending_track_rating_writes(track_path, rating_0_100, status, last_error, updated_at) "
         "SELECT ?, ?, ?, ?, datetime('now') WHERE EXISTS ("
@@ -2063,8 +2175,9 @@ bool Database::recordRatingWriteFailure(const QString &trackPath, int expectedRa
 
 QVector<Track> Database::tracksWithUserRatings() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::tracksWithUserRatings");
     QVector<Track> tracks;
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.exec(QStringLiteral("SELECT %1 "
         "FROM user_track_ratings utr JOIN tracks t ON t.path = utr.track_path "
         "LEFT JOIN pending_track_rating_writes p ON p.track_path = t.path "
@@ -2078,8 +2191,9 @@ QVector<Track> Database::tracksWithUserRatings() const
 
 QVector<Track> Database::tracksWithPendingRatingWrites() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::tracksWithPendingRatingWrites");
     QVector<Track> tracks;
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.exec(QStringLiteral("SELECT %1, p.rating_0_100 "
         "FROM pending_track_rating_writes p JOIN tracks t ON t.path = p.track_path "
         "LEFT JOIN user_track_ratings utr ON utr.track_path = t.path "
@@ -2098,13 +2212,14 @@ QVector<Track> Database::tracksWithPendingRatingWrites() const
 
 bool Database::updateScannedTrackRating(const QString &trackPath, int rating0To100, Rating::Source source, qint64 fileSize, qint64 fileMtime)
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::updateScannedTrackRating");
     const int normalized = Rating::normalized0To100(rating0To100);
     if (!Rating::isValidStoredValue(normalized) || normalized < 0) {
         m_lastError = QStringLiteral("Invalid scanned rating");
         return false;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "UPDATE tracks SET rating_0_100 = ?, rating_source = ?, file_size = ?, file_mtime = ?, scanned_at = datetime('now') WHERE path = ?"));
     query.addBindValue(normalized);
@@ -2121,13 +2236,14 @@ bool Database::updateScannedTrackRating(const QString &trackPath, int rating0To1
 
 bool Database::setUserAlbumRating(const QString &albumArtistName, const QString &albumTitle, int rating0To100)
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::setUserAlbumRating");
     const int normalized = Rating::normalized0To100(rating0To100);
     if (!Rating::isValidStoredValue(normalized) || normalized < 0) {
         m_lastError = QStringLiteral("Invalid rating");
         return false;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "INSERT INTO user_album_ratings(album_artist_name, album_title, rating_0_100, updated_at) VALUES(?, ?, ?, datetime('now')) "
         "ON CONFLICT(album_artist_name, album_title) DO UPDATE SET rating_0_100=excluded.rating_0_100, updated_at=datetime('now')"));
@@ -2143,7 +2259,8 @@ bool Database::setUserAlbumRating(const QString &albumArtistName, const QString 
 
 bool Database::clearUserAlbumRating(const QString &albumArtistName, const QString &albumTitle)
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("Database::clearUserAlbumRating");
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("DELETE FROM user_album_ratings WHERE album_artist_name = ? AND album_title = ?"));
     query.addBindValue(albumArtistName);
     query.addBindValue(albumTitle);
@@ -2156,8 +2273,9 @@ bool Database::clearUserAlbumRating(const QString &albumArtistName, const QStrin
 
 QVector<Database::RadioWeightProfile> Database::radioWeightProfiles() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::radioWeightProfiles");
     QVector<RadioWeightProfile> profiles;
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     if (!query.exec(QStringLiteral(
             "SELECT name, weights_json, updated_at FROM radio_weight_profiles ORDER BY name COLLATE NOCASE ASC"))) {
         return profiles;
@@ -2174,7 +2292,8 @@ QVector<Database::RadioWeightProfile> Database::radioWeightProfiles() const
 
 QString Database::radioWeightProfile(const QString &name) const
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("Database::radioWeightProfile");
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("SELECT weights_json FROM radio_weight_profiles WHERE name = ?"));
     query.addBindValue(name);
     if (!query.exec() || !query.next()) {
@@ -2185,7 +2304,8 @@ QString Database::radioWeightProfile(const QString &name) const
 
 bool Database::saveRadioWeightProfile(const QString &name, const QString &weightsJson)
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("Database::saveRadioWeightProfile");
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "INSERT INTO radio_weight_profiles(name, weights_json, updated_at) VALUES(?, ?, datetime('now')) "
         "ON CONFLICT(name) DO UPDATE SET weights_json=excluded.weights_json, updated_at=datetime('now')"));
@@ -2200,7 +2320,8 @@ bool Database::saveRadioWeightProfile(const QString &name, const QString &weight
 
 bool Database::removeRadioWeightProfile(const QString &name)
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("Database::removeRadioWeightProfile");
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("DELETE FROM radio_weight_profiles WHERE name = ?"));
     query.addBindValue(name);
     if (!query.exec()) {
@@ -2212,7 +2333,8 @@ bool Database::removeRadioWeightProfile(const QString &name)
 
 QString Database::contentGroupPin(qint64 groupId) const
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("Database::contentGroupPin");
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("SELECT pinned_path FROM content_group_pins WHERE content_group_id = ?"));
     query.addBindValue(groupId);
     if (query.exec() && query.next()) {
@@ -2223,8 +2345,9 @@ QString Database::contentGroupPin(qint64 groupId) const
 
 QHash<qint64, QString> Database::contentGroupPins() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::contentGroupPins");
     QHash<qint64, QString> pins;
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     if (query.exec(QStringLiteral("SELECT content_group_id, pinned_path FROM content_group_pins"))) {
         while (query.next()) {
             pins.insert(query.value(0).toLongLong(), query.value(1).toString());
@@ -2235,11 +2358,12 @@ QHash<qint64, QString> Database::contentGroupPins() const
 
 bool Database::setContentGroupPin(qint64 groupId, const QString &path)
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::setContentGroupPin");
     if (groupId < 0 || path.isEmpty()) {
         return false;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "INSERT INTO content_group_pins(content_group_id, pinned_path, updated_at) "
         "VALUES(?, ?, datetime('now')) "
@@ -2256,7 +2380,8 @@ bool Database::setContentGroupPin(qint64 groupId, const QString &path)
 
 bool Database::removeContentGroupPin(qint64 groupId)
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("Database::removeContentGroupPin");
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("DELETE FROM content_group_pins WHERE content_group_id = ?"));
     query.addBindValue(groupId);
     if (!query.exec()) {
@@ -2268,67 +2393,29 @@ bool Database::removeContentGroupPin(qint64 groupId)
 
 QString Database::setting(const QString &key, const QString &fallback) const
 {
-    QSqlQuery query(m_db);
-    query.prepare(QStringLiteral("SELECT value FROM app_settings WHERE key = ?"));
-    query.addBindValue(key);
-    if (!query.exec() || !query.next()) {
-        return fallback;
-    }
-    return query.value(0).toString();
+    return m_settingsMirror ? m_settingsMirror->setting(key, fallback) : fallback;
 }
 
 QStringList Database::settingKeys(const QString &prefix) const
 {
-    QString escapedPrefix = prefix;
-    escapedPrefix.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
-    escapedPrefix.replace(QLatin1Char('%'), QStringLiteral("\\%"));
-    escapedPrefix.replace(QLatin1Char('_'), QStringLiteral("\\_"));
-
-    QSqlQuery query(m_db);
-    query.prepare(QStringLiteral("SELECT key FROM app_settings WHERE key LIKE ? ESCAPE '\\' ORDER BY key"));
-    query.addBindValue(escapedPrefix + QLatin1Char('%'));
-    if (!query.exec()) {
-        return {};
-    }
-
-    QStringList keys;
-    while (query.next()) {
-        keys.push_back(query.value(0).toString());
-    }
-    return keys;
+    return m_settingsMirror ? m_settingsMirror->settingKeys(prefix) : QStringList{};
 }
 
 bool Database::setSetting(const QString &key, const QString &value)
 {
-    QSqlQuery query(m_db);
-    query.prepare(QStringLiteral(
-        "INSERT INTO app_settings(key, value, updated_at) VALUES(?, ?, datetime('now')) "
-        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')"));
-    query.addBindValue(key);
-    query.addBindValue(value);
-    if (!query.exec()) {
-        m_lastError = query.lastError().text();
-        return false;
-    }
-    return true;
+    return m_settingsMirror && m_settingsMirror->setSetting(key, value);
 }
 
 bool Database::removeSetting(const QString &key)
 {
-    QSqlQuery query(m_db);
-    query.prepare(QStringLiteral("DELETE FROM app_settings WHERE key = ?"));
-    query.addBindValue(key);
-    if (!query.exec()) {
-        m_lastError = query.lastError().text();
-        return false;
-    }
-    return true;
+    return m_settingsMirror && m_settingsMirror->removeSetting(key);
 }
 
 QVector<LinkRoot> Database::linkRoots() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::linkRoots");
     QVector<LinkRoot> roots;
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.exec(QStringLiteral(
         "SELECT id, name, source_prefix, target_prefix, priority, readable, writable, enabled "
         "FROM link_roots "
@@ -2350,12 +2437,13 @@ QVector<LinkRoot> Database::linkRoots() const
 
 bool Database::saveLinkRoot(const LinkRoot &linkRoot)
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::saveLinkRoot");
     if (linkRoot.sourcePrefix.trimmed().isEmpty() || linkRoot.targetPrefix.trimmed().isEmpty()) {
         m_lastError = QStringLiteral("Link root source and target prefixes are required");
         return false;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     if (linkRoot.id > 0) {
         query.prepare(QStringLiteral(
             "UPDATE link_roots "
@@ -2391,7 +2479,8 @@ bool Database::saveLinkRoot(const LinkRoot &linkRoot)
 
 bool Database::removeLinkRoot(int id)
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("Database::removeLinkRoot");
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("DELETE FROM link_roots WHERE id = ?"));
     query.addBindValue(id);
     if (!query.exec()) {
@@ -2403,8 +2492,9 @@ bool Database::removeLinkRoot(int id)
 
 QVector<ScanRoot> Database::scanRoots() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::scanRoots");
     QVector<ScanRoot> roots;
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.exec(QStringLiteral(
         "SELECT id, name, path, scan_enabled, library_enabled, created_at, updated_at, last_scanned_at, last_error "
         "FROM scan_roots "
@@ -2427,6 +2517,7 @@ QVector<ScanRoot> Database::scanRoots() const
 
 QVector<ScanRoot> Database::enabledScanRoots() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::enabledScanRoots");
     QVector<ScanRoot> roots;
     for (const ScanRoot &root : scanRoots()) {
         if (root.scanEnabled) {
@@ -2438,6 +2529,7 @@ QVector<ScanRoot> Database::enabledScanRoots() const
 
 QVector<ScanRoot> Database::enabledLibraryRoots() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::enabledLibraryRoots");
     QVector<ScanRoot> roots;
     for (const ScanRoot &root : scanRoots()) {
         if (root.libraryEnabled) {
@@ -2449,6 +2541,7 @@ QVector<ScanRoot> Database::enabledLibraryRoots() const
 
 bool Database::saveScanRoot(const ScanRoot &root)
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::saveScanRoot");
     const QString path = cleanRootPath(root.path);
     if (path.trimmed().isEmpty()) {
         m_lastError = QStringLiteral("Source directory path is required");
@@ -2463,7 +2556,7 @@ bool Database::saveScanRoot(const ScanRoot &root)
 
     const QString fallbackName = info.fileName().isEmpty() ? path : info.fileName();
     const QString name = root.name.trimmed().isEmpty() ? fallbackName : root.name.trimmed();
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     if (root.id > 0) {
         query.prepare(QStringLiteral(
             "UPDATE scan_roots "
@@ -2493,7 +2586,8 @@ bool Database::saveScanRoot(const ScanRoot &root)
 
 bool Database::removeScanRoot(int id)
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("Database::removeScanRoot");
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("DELETE FROM scan_roots WHERE id = ?"));
     query.addBindValue(id);
     if (!query.exec()) {
@@ -2505,7 +2599,8 @@ bool Database::removeScanRoot(int id)
 
 bool Database::setScanRootLastScanned(int id, const QString &lastError)
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("Database::setScanRootLastScanned");
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "UPDATE scan_roots "
         "SET last_scanned_at = datetime('now'), last_error = ?, updated_at = datetime('now') "
@@ -2521,9 +2616,10 @@ bool Database::setScanRootLastScanned(int id, const QString &lastError)
 
 QVector<Track> Database::tracksForDirectory(const QString &directory) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::tracksForDirectory");
     QVector<Track> tracks;
     const QString cleanDirectory = cleanRootPath(directory);
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     QString sql = trackSelectPrefix() + QStringLiteral("WHERE t.parent_dir = ? AND t.missing = 0");
     if (hasScanRoots(m_db)) {
         sql += QStringLiteral(" AND %1").arg(enabledLibraryRootPredicate(QStringLiteral("t"), enabledLibraryRoots()));
@@ -2540,6 +2636,7 @@ QVector<Track> Database::tracksForDirectory(const QString &directory) const
 
 QVector<Track> Database::randomTracks(int count, const QSet<QString> &excludePaths) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::randomTracks");
     QVector<Track> tracks;
     if (count <= 0) {
         return tracks;
@@ -2547,7 +2644,7 @@ QVector<Track> Database::randomTracks(int count, const QSet<QString> &excludePat
     // Over-fetch so the in-memory exclusion of queued paths still leaves enough
     // rows; ORDER BY RANDOM() is fine at library scale for an occasional pick.
     const int fetch = count + static_cast<int>(excludePaths.size());
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     QString sql = trackSelectPrefix()
         + QStringLiteral("WHERE t.missing = 0 AND %1").arg(playablePredicate(QStringLiteral("t")));
     if (hasScanRoots(m_db)) {
@@ -2568,6 +2665,7 @@ QVector<Track> Database::randomTracks(int count, const QSet<QString> &excludePat
 
 QVector<RadioCandidateRow> Database::radioCandidates(const QStringList &foldedGenres, int limit) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::radioCandidates");
     QVector<RadioCandidateRow> rows;
     if (foldedGenres.isEmpty() || limit <= 0) {
         return rows;
@@ -2597,7 +2695,7 @@ QVector<RadioCandidateRow> Database::radioCandidates(const QStringList &foldedGe
     }
     sql += QStringLiteral(" GROUP BY t.id LIMIT ?");
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(sql);
     for (const QString &genre : lookupGenres) {
         query.addBindValue(genre);
@@ -2614,6 +2712,7 @@ QVector<RadioCandidateRow> Database::radioCandidates(const QStringList &foldedGe
 
 QVector<RadioCandidateRow> Database::radioFallbackCandidates(int limit) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::radioFallbackCandidates");
     QVector<RadioCandidateRow> rows;
     if (limit <= 0) {
         return rows;
@@ -2637,7 +2736,7 @@ QVector<RadioCandidateRow> Database::radioFallbackCandidates(int limit) const
     }
     sql += QStringLiteral(" GROUP BY t.id ORDER BY RANDOM() LIMIT ?");
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(sql);
     query.addBindValue(limit);
     if (!query.exec()) {
@@ -2651,6 +2750,7 @@ QVector<RadioCandidateRow> Database::radioFallbackCandidates(int limit) const
 
 QVector<RadioCandidateRow> Database::radioCandidatesForPaths(const QStringList &paths) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::radioCandidatesForPaths");
     QVector<RadioCandidateRow> rows;
     if (paths.isEmpty()) {
         return rows;
@@ -2690,7 +2790,7 @@ QVector<RadioCandidateRow> Database::radioCandidatesForPaths(const QStringList &
         }
         sql += QStringLiteral(" GROUP BY t.id");
 
-        QSqlQuery query(m_db);
+        SqlUtil::Query query(m_db);
         query.prepare(sql);
         for (qsizetype i = 0; i < count; ++i) {
             query.addBindValue(uniquePaths.at(start + i));
@@ -2707,6 +2807,7 @@ QVector<RadioCandidateRow> Database::radioCandidatesForPaths(const QStringList &
 
 bool Database::libraryRadioRows(QVector<RadioCandidateRow> *rows, QString *error) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::libraryRadioRows");
     rows->clear();
     QString sql = QStringLiteral(
         "SELECT t.path, t.artist_name, t.title, t.album_artist_name, t.album_title, "
@@ -2725,7 +2826,7 @@ bool Database::libraryRadioRows(QVector<RadioCandidateRow> *rows, QString *error
     }
     sql += QStringLiteral(" GROUP BY t.id ORDER BY t.path");
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     if (!query.exec(sql)) {
         *error = query.lastError().text();
         return false;
@@ -2743,9 +2844,10 @@ bool Database::libraryRadioRows(QVector<RadioCandidateRow> *rows, QString *error
 
 QStringList Database::localLibraryDirectories(const QString &parentDirectory) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::localLibraryDirectories");
     QStringList directories;
     const QString parent = parentDirectory.trimmed().isEmpty() ? QString() : cleanRootPath(parentDirectory);
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     QString sql = QStringLiteral("SELECT DISTINCT t.parent_dir FROM tracks t WHERE t.missing = 0");
     if (hasScanRoots(m_db)) {
         sql += QStringLiteral(" AND %1").arg(enabledLibraryRootPredicate(QStringLiteral("t"), enabledLibraryRoots()));
@@ -2787,7 +2889,8 @@ QStringList Database::localLibraryDirectories(const QString &parentDirectory) co
 
 qint64 Database::upsertMediaSource(const QString &kind, const QString &name, const QString &rootHint, const QString &configPath)
 {
-    QSqlQuery select(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("Database::upsertMediaSource");
+    SqlUtil::Query select(m_db);
     select.prepare(QStringLiteral("SELECT id FROM media_sources WHERE kind = ? AND name = ?"));
     select.addBindValue(kind);
     select.addBindValue(name);
@@ -2798,7 +2901,7 @@ qint64 Database::upsertMediaSource(const QString &kind, const QString &name, con
 
     if (select.next()) {
         const qint64 id = select.value(0).toLongLong();
-        QSqlQuery update(m_db);
+        SqlUtil::Query update(m_db);
         update.prepare(QStringLiteral(
             "UPDATE media_sources "
             "SET root_hint = ?, config_path = ?, enabled = 1, updated_at = datetime('now') "
@@ -2813,7 +2916,7 @@ qint64 Database::upsertMediaSource(const QString &kind, const QString &name, con
         return id;
     }
 
-    QSqlQuery insert(m_db);
+    SqlUtil::Query insert(m_db);
     insert.prepare(QStringLiteral(
         "INSERT INTO media_sources(kind, name, root_hint, config_path, enabled, created_at, updated_at) "
         "VALUES(?, ?, ?, ?, 1, datetime('now'), datetime('now'))"));
@@ -2830,7 +2933,8 @@ qint64 Database::upsertMediaSource(const QString &kind, const QString &name, con
 
 bool Database::clearMpdTracksForSource(qint64 sourceId)
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("Database::clearMpdTracksForSource");
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("DELETE FROM mpd_tracks WHERE source_id = ?"));
     query.addBindValue(sourceId);
     if (!query.exec()) {
@@ -2842,12 +2946,13 @@ bool Database::clearMpdTracksForSource(qint64 sourceId)
 
 bool Database::upsertMpdTrack(qint64 sourceId, const MpdTrack &track)
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::upsertMpdTrack");
     if (sourceId <= 0 || track.uri.isEmpty()) {
         m_lastError = QStringLiteral("MPD source id and URI are required");
         return false;
     }
 
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "INSERT INTO mpd_tracks(source_id, uri, title, artist_name, album_artist_name, album_title, track_number, disc_number, duration_ms, date, musicbrainz_artist_id, musicbrainz_album_artist_id, musicbrainz_album_id, musicbrainz_recording_id, musicbrainz_release_track_id, last_seen_at) "
         "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now')) "
@@ -2876,7 +2981,8 @@ bool Database::upsertMpdTrack(qint64 sourceId, const MpdTrack &track)
 
 int Database::mpdTrackCount(qint64 sourceId) const
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("Database::mpdTrackCount");
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("SELECT COUNT(*) FROM mpd_tracks WHERE source_id = ?"));
     query.addBindValue(sourceId);
     if (!query.exec() || !query.next()) {
@@ -2887,7 +2993,8 @@ int Database::mpdTrackCount(qint64 sourceId) const
 
 qint64 Database::mpdSourceId() const
 {
-    QSqlQuery query(m_db);
+    MUZAITEN_ASSERT_NOT_GUI("Database::mpdSourceId");
+    SqlUtil::Query query(m_db);
     query.exec(QStringLiteral("SELECT id FROM media_sources WHERE kind = 'mpd' ORDER BY id ASC LIMIT 1"));
     if (!query.next()) {
         return 0;
@@ -2897,8 +3004,9 @@ qint64 Database::mpdSourceId() const
 
 QVector<Artist> Database::mpdAlbumArtists() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::mpdAlbumArtists");
     QVector<Artist> artists;
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.exec(QStringLiteral(
         "SELECT album_artist_name, COUNT(DISTINCT album_title) "
         "FROM mpd_tracks "
@@ -2916,8 +3024,9 @@ QVector<Artist> Database::mpdAlbumArtists() const
 
 QVector<Album> Database::mpdAlbumsForArtist(const QString &albumArtist, const QString &musicDirectory) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::mpdAlbumsForArtist");
     QVector<Album> albums;
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "SELECT album_title, MIN(date), COUNT(*), MIN(uri) "
         "FROM mpd_tracks "
@@ -3023,8 +3132,9 @@ Search::SearchRecord mpdRowToRecord(QSqlQuery &query, QHash<QString, QString> &p
 
 QVector<Search::SearchRecord> Database::allTracksForSearch() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::allTracksForSearch");
     QVector<Search::SearchRecord> records;
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     QString sql = kLocalSearchSelect;
     if (hasScanRoots(m_db)) {
         sql += QStringLiteral(" AND %1").arg(enabledLibraryRootPredicate(QStringLiteral("t"), enabledLibraryRoots()));
@@ -3042,8 +3152,9 @@ QVector<Search::SearchRecord> Database::allTracksForSearch() const
 
 QVector<Search::SearchRecord> Database::allMpdTracksForSearch() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::allMpdTracksForSearch");
     QVector<Search::SearchRecord> records;
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     if (!query.exec(QString::fromLatin1(kMpdSearchSelect))) {
         return records;
     }
@@ -3058,6 +3169,7 @@ QVector<Search::SearchRecord> Database::allMpdTracksForSearch() const
 
 std::unique_ptr<TrackSearchCursor> Database::beginTrackSearchStream() const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::beginTrackSearchStream");
     QString localSql = kLocalSearchSelect;
     if (hasScanRoots(m_db)) {
         localSql += QStringLiteral(" AND %1").arg(enabledLibraryRootPredicate(QStringLiteral("t"), enabledLibraryRoots()));
@@ -3083,6 +3195,7 @@ void TrackSearchCursor::advancePhase()
 
 bool TrackSearchCursor::nextBatch(int maxRows, QVector<Search::SearchRecord> &out)
 {
+    MUZAITEN_ASSERT_NOT_GUI("TrackSearchCursor::nextBatch");
     out.clear();
     if (maxRows < 1) {
         maxRows = 1;
@@ -3122,17 +3235,19 @@ bool TrackSearchCursor::nextBatch(int maxRows, QVector<Search::SearchRecord> &ou
 
 QVector<Track> Database::mpdTracksForArtist(const QString &albumArtist, const QString &musicDirectory, const QString &albumTitleFilter) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::mpdTracksForArtist");
     return mpdTracksForArtist(albumArtist, musicDirectory,
                               albumTitleFilter.isEmpty() ? QStringList() : QStringList{albumTitleFilter});
 }
 
 QVector<Track> Database::mpdTracksForArtist(const QString &albumArtist, const QString &musicDirectory, const QStringList &albumTitleFilters) const
 {
+    MUZAITEN_ASSERT_NOT_GUI("Database::mpdTracksForArtist");
     QStringList filters = albumTitleFilters;
     filters.removeAll(QString());
 
     QVector<Track> tracks;
-    QSqlQuery query(m_db);
+    SqlUtil::Query query(m_db);
     QString sql = QStringLiteral(
         "SELECT uri, title, artist_name, album_artist_name, album_title, "
         "track_number, disc_number, duration_ms, date "

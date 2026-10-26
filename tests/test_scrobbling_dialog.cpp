@@ -1,4 +1,8 @@
 #include "scrobble/ScrobbleDestination.h"
+#include "db/Database.h"
+#include "db/PlaylistDatabase.h"
+#include "runtime/LibraryReader.h"
+#include "runtime/LibraryWriter.h"
 #include "ui/ListeningHistoryPanel.h"
 #include "ui/ScrobblersPanel.h"
 #include "ui/ScrobblingDialog.h"
@@ -14,6 +18,7 @@
 #include <QTabWidget>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QUuid>
 
 #include "scrobble/ListenHistoryStore.h"
 #include "ui/StickyMenu.h"
@@ -24,6 +29,25 @@ class ScrobblingDialogTest final : public QObject {
     Q_OBJECT
 
 private slots:
+    void cleanup()
+    {
+        QObject context;
+        bool readsStopped = !m_reader;
+        bool writesStopped = !m_writer;
+        if (m_reader) {
+            connect(m_reader.get(), &LibraryReader::stopped, &context, [&] { readsStopped = true; });
+            m_reader->stop();
+        }
+        if (m_writer) {
+            connect(m_writer.get(), &LibraryWriter::stopped, &context, [&] { writesStopped = true; });
+            m_writer->stop();
+        }
+        QVERIFY(QTest::qWaitFor([&] { return readsStopped && writesStopped; }, 10000));
+        m_reader.reset();
+        m_writer.reset();
+        m_store.reset();
+        m_dir.reset();
+    }
     void carriesBothPanelsAsTabs();
     void eachEntryPointOpensItsOwnTab();
     void theTabStripDoesNotOpenWearingTheFocus();
@@ -33,6 +57,8 @@ private slots:
 private:
     std::unique_ptr<QTemporaryDir> m_dir;
     std::unique_ptr<ListenHistoryStore> m_store;
+    std::unique_ptr<LibraryReader> m_reader;
+    std::unique_ptr<LibraryWriter> m_writer;
     ScrobbleDestinationSet m_destinations;
     QString m_koitoId;
 
@@ -41,6 +67,15 @@ private:
     std::unique_ptr<ScrobblingDialog> makeLiveDialog()
     {
         m_dir = std::make_unique<QTemporaryDir>();
+        const LibraryReader::Paths paths{
+            m_dir->filePath(QStringLiteral("library.sqlite")), m_dir->filePath(QStringLiteral("playlists.sqlite")),
+            m_dir->filePath(QStringLiteral("history.sqlite")), m_dir->filePath(QStringLiteral("features.sqlite"))};
+        {
+            Database library(QUuid::createUuid().toString());
+            if (!library.open(paths.library)) return {};
+            PlaylistDatabase playlists(QUuid::createUuid().toString());
+            if (!playlists.open(paths.playlists)) return {};
+        }
         m_store = std::make_unique<ListenHistoryStore>(m_dir->filePath(QStringLiteral("history.sqlite")));
         m_destinations = ScrobbleDestinationConfig::defaults();
         m_koitoId =
@@ -51,10 +86,12 @@ private:
         track.path = QStringLiteral("/music/one.flac");
         track.durationMs = 200000;
         m_store->recordListen(track, 1000, {m_koitoId});
+        m_reader = std::make_unique<LibraryReader>(paths);
+        m_writer = std::make_unique<LibraryWriter>(paths);
 
         ScrobblersPanel::Callbacks callbacks = liveCallbacks();
-        auto *scrobblers = new ScrobblersPanel(m_destinations, m_store.get(), callbacks);
-        auto *history = new ListeningHistoryPanel(m_store.get(), m_destinations);
+        auto *scrobblers = new ScrobblersPanel(m_destinations, m_reader.get(), m_writer.get(), callbacks);
+        auto *history = new ListeningHistoryPanel(m_reader.get(), m_writer.get(), m_destinations);
         return std::make_unique<ScrobblingDialog>(scrobblers, history);
     }
 
@@ -87,8 +124,8 @@ private:
         callbacks.openLastFmSettings = []() {};
 
         const ScrobbleDestinationSet destinations = ScrobbleDestinationConfig::defaults();
-        return std::make_unique<ScrobblingDialog>(new ScrobblersPanel(destinations, nullptr, callbacks),
-                                                  new ListeningHistoryPanel(nullptr, destinations));
+        return std::make_unique<ScrobblingDialog>(new ScrobblersPanel(destinations, nullptr, nullptr, callbacks),
+                                                  new ListeningHistoryPanel(nullptr, nullptr, destinations));
     }
 };
 
@@ -122,7 +159,7 @@ void ScrobblingDialogTest::aBacklogClearedInOneTabUpdatesTheOther()
     const auto dialog = makeLiveDialog();
     auto *pending = dialog->findChild<QLabel *>(m_koitoId + QStringLiteral(".pending"));
     QVERIFY(pending != nullptr);
-    QCOMPARE(pending->text(), QStringLiteral("1"));
+    QTRY_COMPARE(pending->text(), QStringLiteral("1"));
 
     auto *history = dialog->findChild<ListeningHistoryPanel *>();
     auto *menu = history->findChild<StickyMenu *>();
@@ -133,13 +170,13 @@ void ScrobblingDialogTest::aBacklogClearedInOneTabUpdatesTheOther()
     }
     for (QPushButton *candidate : history->findChildren<QPushButton *>()) {
         if (candidate->text() == QStringLiteral("Clear backlog")) {
-            QVERIFY(candidate->isEnabled());
+            QTRY_VERIFY(candidate->isEnabled());
             candidate->click();
         }
     }
 
-    QCOMPARE(m_store->pendingCount(m_koitoId), 0);
-    QCOMPARE(pending->text(), QStringLiteral("—"));
+    QTRY_COMPARE(m_store->pendingCount(m_koitoId), 0);
+    QTRY_COMPARE(pending->text(), QStringLiteral("—"));
 }
 
 void ScrobblingDialogTest::aDestinationRemovedInOneTabLeavesTheOther()

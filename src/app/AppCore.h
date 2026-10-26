@@ -16,10 +16,10 @@
 #include <QStringList>
 #include <QVector>
 #include <functional>
+#include <chrono>
 #include <memory>
 #include <optional>
 
-class ArtworkCache;
 class Database;
 class DirectDeviceResolver;
 class FeatureStore;
@@ -28,7 +28,6 @@ class LastFmScrobbler;
 class ListenBrainzHub;
 class ListenHistoryStore;
 class ListenTracker;
-class MainWindow;
 class PlayEventRecorder;
 class MprisService;
 class PlaybackBackend;
@@ -36,20 +35,27 @@ class PlayerCore;
 class PlaylistDatabase;
 class QProcess;
 class RadioSession;
-class QueueSnapshotStore;
+class QueueSession;
+class OutputController;
+class PlaybackStateKeeper;
+class ScanService;
+class ImportService;
+class RatingSyncService;
+class AnalysisService;
+class ExtensionHost;
+class HistoryWriter;
 class QRandomGenerator;
-class QSystemTrayIcon;
 class QThread;
 class SettingsStore;
 class WalCheckpointer;
 
+// AppCore and its returned services are confined to the owning runtime thread.
 class AppCore final : public QObject {
     Q_OBJECT
 
 public:
-    // Main-thread mirror of the backfill worker's state, refreshed from its
-    // progress/finished/failed signals. Consumed by the Scrobblers menu (see
-    // MainWindow::updateBackfillStatusDisplay) and the IPC "status" reply.
+    // Runtime-thread mirror of the backfill worker's state, refreshed from its
+    // progress/finished/failed signals and published to frontends and IPC.
     struct BackfillStatus {
         QString service;          // ListenHistoryStore::ListenBrainz/LastFm, empty when never run
         bool running = false;
@@ -67,26 +73,36 @@ public:
     ~AppCore() override;
 
     PlayerCore          *player() const;
+    OutputController *outputController() const { return m_output; }
+    PlaybackStateKeeper *playbackStateKeeper() const { return m_playbackStateKeeper; }
+    ScanService *scanService() const { return m_scanService; }
+    ImportService *importService() const { return m_importService; }
+    RatingSyncService *ratingSyncService() const { return m_ratingSyncService; }
+    AnalysisService *analysisService() const { return m_analysisService; }
+    ExtensionHost *extensionHost() const { return m_extensions; }
+    HistoryWriter *historyWriter() const { return m_historyWriter; }
+    void beginShutdown(std::function<void(bool)> done,
+                       std::chrono::milliseconds budget = std::chrono::milliseconds(5000));
+    void setFrontendAvailable(bool available);
+    void setAnalysisRunning(bool running) { m_analysisRunning = running; }
     bool radioLoading() const { return m_radioLoading; }
     PlaybackBackend     *backend() const;
     Database            *database() const;
     PlaylistDatabase    *playlistDatabase() const;
     SettingsStore       *settings() const;
-    QueueSnapshotStore  *queueSession() const;
-    ArtworkCache        *artworkCache() const;
+    QueueSession  *queueSession() const;
     FeatureStore        *features() const;
     ListenHistoryStore  *listenHistory() const;
     ListenTracker       *listenTracker() const;
     PlayEventRecorder   *playEventRecorder() const;
     MprisService        *mpris() const;
     IpcServer           *ipc() const;
-    // Resolves the direct output card by identity; shared with the window.
+    // Resolves the direct output card by identity for playback and output policy.
     DirectDeviceResolver *directDevices() const { return m_directDevices; }
     const PlaybackProfile &activePlaybackProfile() const { return m_activePlaybackProfile; }
     void setActivePlaybackProfile(const PlaybackProfile &profile) { m_activePlaybackProfile = profile; }
     bool saveActivePlaybackProfile(const PlaybackProfile &profile);
     QString playbackProfileSaveError() const { return m_playbackProfileSaveError; }
-    MainWindow          *window() const;
     QStringList storageWarnings() const { return m_storageWarnings; }
 
     ListenBrainzHub       *listenBrainzHub() const;
@@ -99,10 +115,11 @@ public:
     // destinations document; runs once at startup, before anything reads them.
     void sweepOrphanScrobbleTokens();
     void setScrobbleDestinations(const ScrobbleDestinationSet &destinations);
+    void reconfigureScrobblers();
 
     // Every radio start prepares its session (library-wide song identity,
     // candidate pool, affinities, embeddings) on a worker with its own
-    // read-only connections, so the GUI thread never waits on it; radioLoading()
+    // read-only connections, so the runtime thread never waits on it; radioLoading()
     // is true meanwhile. A later start or stopRadio() discards a preparation
     // still running, and one whose library snapshot no longer matches the live
     // library is prepared again: it never starts playback or records history.
@@ -117,7 +134,7 @@ public:
     // How a start whose preparation outlives the call ended. Canceled: a later
     // start or stopRadio() superseded it before it could replace the queue.
     enum class RadioStartOutcome { Started, Unavailable, Canceled };
-    // Optional callbacks for such a start, run on the GUI thread.
+    // Optional callbacks for such a start, run on the runtime thread.
     // beforeQueueReplaced runs once the start succeeded, right before the queue
     // is replaced; finished runs exactly once with the outcome.
     struct RadioStartHooks {
@@ -193,10 +210,8 @@ public:
     // the feature store's writer lock.
     bool featureIndexMaintenanceRunning() const;
     bool scrobbleOffline() const;
-    bool trayAvailable() const;
     bool isQuitting() const;
 
-    void setTrayAlwaysVisible(bool visible);
 
     // Shared start path for the scrobbler backfill, used by both the IPC
     // handler and the Scrobblers menu. Returns "started" | "already-running" |
@@ -204,7 +219,7 @@ public:
     // any stale canceled flag so a later interruption can auto-resume again.
     QString startBackfill(const QString &service);
     // Explicit cancel: the ONLY thing that stops eager auto-resume. Marks the
-    // ListenBrainz canceled flag (via the main-thread store, so it survives
+    // ListenBrainz canceled flag (via the runtime store, so it survives
     // even if the app quits before the worker acknowledges) then asks the
     // worker to abort.
     void cancelBackfill();
@@ -232,6 +247,11 @@ public:
     bool importRadioProfile(const RadioProfile &profile, bool replace, QString *error);
 
 signals:
+    void notice(QString message, int timeoutMs);
+    void showWindowRequested();
+    void releaseWindowRequested();
+    void quitRequested();
+    void radioWorkersIdle();
     // Emitted on every backfill progress/finished/failed update, so the
     // Scrobblers menu (which stays open while browsing) can refresh live.
     void backfillStatusChanged();
@@ -243,7 +263,7 @@ public slots:
     void releaseWindow();
     void quit();
 
-    // Called by MainWindow's resumePlaybackAt to resume scrobble state
+    // Called by playback restoration to resume scrobble state
     // after restoring a saved playback position.
     void resumeScrobblers(const Track &track, qint64 elapsedMs, bool playing);
     // Save an output chosen in a mixer as the profile's shared output. Lives
@@ -262,7 +282,6 @@ private:
     void setupMprisWiring();
     void setupScrobbleWiring();
     void setupIpcHandler();
-    void setupTrayIcon();
     void restoreSavedPlayback();
     void restorePlaybackModes();
     void updateMprisCapabilities();
@@ -275,7 +294,7 @@ private:
     // artist+title and recording MBID -> track path).
     ScrobbleBackfill::LibraryIndex buildLibraryIndex() const;
     QStringList pathsForSongKeyOfTrack(const QString &trackPath) const;
-    // Radio's reads over this core's own (GUI-thread) stores.
+    // Radio's reads over this core's own (runtime-thread) stores.
     RadioSources radioSources() const;
     // What a start preparation's worker opens for itself.
     RadioStorePaths radioStorePaths() const;
@@ -323,14 +342,15 @@ private:
     void finishRadioShuffleSession(ShuffleRadioInputs inputs);
 
     // Generates up to `count` fresh picks from a snapshot of the rolling
-    // context on a worker, resolves the chosen paths on the GUI thread, then
+    // context on a worker, resolves the chosen paths on the runtime thread, then
     // queues them via PlayerCore::injectTracks. Stale snapshots are discarded.
     void appendRadioBatch(int count);
 
     // Runs prepare(RadioSources) on a worker over RadioWorkerStores, then
-    // finish(RadioPrepared<Result>) on the GUI thread.
+    // finish(RadioPrepared<Result>) on the runtime thread.
     template <typename Result, typename Prepare, typename Finish>
     void prepareRadioOnWorker(Prepare prepare, Finish finish);
+    void startRadioWork(std::function<void()> work, std::function<void()> finished);
     // Seeded starts are fenced by m_radioRequestId alone, as their queue is
     // already replaced; artist and pool starts also by m_radioStartPreparationId,
     // since they leave the current radio alone until they succeed.
@@ -359,7 +379,6 @@ private:
     std::unique_ptr<Database>          m_database;
     std::unique_ptr<PlaylistDatabase>  m_playlistDb;
     std::unique_ptr<SettingsStore>     m_state;
-    std::unique_ptr<ArtworkCache>      m_artworkCache;
     std::unique_ptr<FeatureStore>      m_features;
     std::unique_ptr<ListenHistoryStore> m_listenHistory;
     // Declared after the stores it watches, so its connections close first and
@@ -379,6 +398,16 @@ private:
     PlayerCore       *m_player = nullptr;
     PlaybackBackend  *m_playback = nullptr;
     DirectDeviceResolver *m_directDevices = nullptr;
+    OutputController *m_output = nullptr;
+    PlaybackStateKeeper *m_playbackStateKeeper = nullptr;
+    ScanService *m_scanService = nullptr;
+    ImportService *m_importService = nullptr;
+    RatingSyncService *m_ratingSyncService = nullptr;
+    AnalysisService *m_analysisService = nullptr;
+    ExtensionHost *m_extensions = nullptr;
+    HistoryWriter *m_historyWriter = nullptr;
+    bool m_analysisRunning = false;
+    bool m_shutdownStarted = false;
     PlaybackProfile m_activePlaybackProfile;
     QString m_playbackProfileSaveError;
     ListenTracker    *m_listenTracker = nullptr;
@@ -388,22 +417,17 @@ private:
     LastFmScrobbler  *m_lastFmScrobbler = nullptr;
     QThread          *m_scrobbleBackfillThread = nullptr;
     ScrobbleBackfill *m_scrobbleBackfill = nullptr;
-    // Main-thread mirror of the worker's busy state, so the IPC trigger can
+    // Runtime-thread mirror of the worker's busy state, so the IPC trigger can
     // report "already running" without a cross-thread query.
     bool              m_backfillRunning = false;
     BackfillStatus    m_backfillStatus;
     MprisService     *m_mpris = nullptr;
     IpcServer        *m_ipc = nullptr;
-    QSystemTrayIcon  *m_tray = nullptr;
-    MainWindow       *m_window = nullptr;
     QProcess         *m_featureIndexProcess = nullptr;
     bool              m_featureIndexMaintenanceTried = false;
-    QueueSnapshotStore *m_queueSession = nullptr;
-    bool              m_creatingWindow = false;
-    bool              m_windowCreatedOnce = false;
+    QueueSession *m_queueSession = nullptr;
     bool              m_quitting = false;
     bool              m_resumeDone = false;
-    bool              m_trayAlwaysVisible = false;
     // Track-start attribution for play events. currentIndexChanged(index,
     // userInitiated) always precedes the matching currentTrackChanged, and
     // aboutToInjectLibraryTrack precedes it for library-shuffle injections, so
@@ -445,9 +469,10 @@ private:
     quint64           m_radioStartPreparationId = 0;
     // Generator for sessions built by radio starts; null means the global one.
     QRandomGenerator *m_radioRng = nullptr;
-    // Test seam: runs on the GUI thread as each worker preparation completes,
+    // Test seam: runs on the runtime thread as each worker preparation completes,
     // before the completion is handled.
     std::function<void()> m_radioPreparationFinishedHook;
+    QSet<QThread *> m_radioWorkers;
     quint64           m_radioSessionRevision = 0;
     quint64           m_radioQueueRevision = 0;
     // "Adventurous" boost state -- see setRadioAdventurous's doc comment.

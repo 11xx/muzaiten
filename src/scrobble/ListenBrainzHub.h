@@ -27,6 +27,7 @@ class ListenBrainzHub final : public QObject {
 public:
     explicit ListenBrainzHub(QObject *parent = nullptr);
     ~ListenBrainzHub() override;
+    void shutdown(std::function<void()> done = {});
 
     // Brings the live scrobbler set in line with `destinations`. A destination
     // that is still present keeps its existing object, and with it its backoff
@@ -63,6 +64,7 @@ private:
     ListenBrainzScrobbler *createScrobbler();
 
     QThread *m_thread = nullptr;
+    bool m_stopping = false;
     QHash<QString, ListenBrainzScrobbler *> m_scrobblers;
     // Serves validation requests for destinations that have no scrobbler yet.
     ListenBrainzScrobbler *m_probe = nullptr;

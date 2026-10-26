@@ -1,6 +1,7 @@
 #include "scanner/RatingTagSyncWorker.h"
 
 #include "db/Database.h"
+#include "core/MediaRef.h"
 #include "fs/LinkRoot.h"
 #include "scanner/TagRatingWriter.h"
 #include "scanner/TagReader.h"
@@ -40,6 +41,8 @@ void RatingTagSyncWorker::run()
 
         ++summary.checked;
         emit progress(summary.checked, total, track.path);
+
+        if (isExtensionMedia(track.path)) continue;
 
         const int desired = track.effectiveRating0To100;
         if (desired < 0) {

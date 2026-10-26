@@ -1,4 +1,5 @@
 #include "ui/AlbumArtView.h"
+#include "ui/AsyncUiWork.h"
 
 #include <QFrame>
 #include <QIcon>
@@ -16,13 +17,29 @@ AlbumArtView::AlbumArtView(QWidget *parent)
 
 void AlbumArtView::setSourcePath(const QString &path)
 {
+    if (m_sourcePath == path && !m_sourceImage.isNull()) return;
+    const quint64 revision = ++m_sourceRevision;
+    ++m_scaleRevision;
     m_sourcePath = path;
-    m_sourceImage = QImage();
-    updateScaledPixmap();
+    m_sourceImage = {};
+    m_scaledImages.clear();
+    if (path.isEmpty()) return;
+    AsyncUiWork::run(this, [path] {
+        QImageReader reader(path);
+        reader.setAutoTransform(true);
+        return reader.read();
+    }, [this, revision](QImage image) {
+        if (revision != m_sourceRevision) return;
+        m_sourceImage = std::move(image);
+        updateScaledPixmap();
+    });
 }
 
 void AlbumArtView::setSourceImage(const QImage &image)
 {
+    ++m_sourceRevision;
+    ++m_scaleRevision;
+    m_scaledImages.clear();
     m_sourceImage = image;
     m_sourcePath.clear();
     updateScaledPixmap();
@@ -45,48 +62,21 @@ void AlbumArtView::updateScaledPixmap()
     const qreal dpr = devicePixelRatioF();
     const QSize pxTarget(qRound(target.width() * dpr), qRound(target.height() * dpr));
 
-    auto applyRaster = [&](const QImage &source) {
-        if (source.isNull()) {
-            return false;
-        }
-        QPixmap scaled = QPixmap::fromImage(source.scaled(pxTarget, Qt::KeepAspectRatio, Qt::SmoothTransformation));
-        scaled.setDevicePixelRatio(dpr);
-        setPixmap(scaled);
-        return true;
+    const quint64 revision = ++m_scaleRevision;
+    if (m_sourceImage.isNull()) return;
+    auto apply = [this, dpr](const QImage &image) {
+        QPixmap pixmap = QPixmap::fromImage(image);
+        pixmap.setDevicePixelRatio(dpr);
+        setPixmap(pixmap);
     };
-
-    if (!m_sourceImage.isNull()) {
-        applyRaster(m_sourceImage);
-        return;
-    }
-
-    if (m_sourcePath.isEmpty()) {
-        // Without a source there is nothing to scale. Setting an empty pixmap
-        // here would also discard any placeholder text the owner put on the
-        // label, since QLabel holds one or the other, so the label is left as
-        // the owner last set it.
-        return;
-    }
-
-    if (m_sourcePath.endsWith(QStringLiteral(".svg"), Qt::CaseInsensitive)) {
-        QIcon icon(m_sourcePath);
-        if (icon.isNull()) {
-            setPixmap({});
-            return;
-        }
-        setPixmap(icon.pixmap(target, dpr));
-        return;
-    }
-
-    QImageReader reader(m_sourcePath);
-    if (!reader.canRead()) {
-        setPixmap({});
-        return;
-    }
-
-    const QSize sourceSize = reader.size();
-    if (sourceSize.isValid() && sourceSize.width() > 0 && sourceSize.height() > 0) {
-        reader.setScaledSize(sourceSize.scaled(pxTarget, Qt::KeepAspectRatio));
-    }
-    applyRaster(reader.read());
+    if (m_scaledImages.contains(pxTarget)) { apply(m_scaledImages.value(pxTarget)); return; }
+    const QImage source = m_sourceImage;
+    AsyncUiWork::run(this, [source, pxTarget] {
+        return source.scaled(pxTarget, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    }, [this, revision, pxTarget, apply](QImage image) {
+        if (revision != m_scaleRevision) return;
+        if (m_scaledImages.size() >= 4) m_scaledImages.clear();
+        m_scaledImages.insert(pxTarget, image);
+        apply(image);
+    });
 }

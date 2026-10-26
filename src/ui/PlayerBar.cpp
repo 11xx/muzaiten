@@ -782,7 +782,10 @@ PlayerBar::PlayerBar(QWidget *parent)
     QAction *aboutApp = helpMenu->addAction(QStringLiteral("About muzaiten…"));
     connect(aboutApp, &QAction::triggered, this, &PlayerBar::aboutRequested);
 
-    const QVector<QMenu *> styledMenus{compactMenu, fileMenu, ratingTagsMenu, scanPowerMenu, viewMenu, queueMenu, playlistMenu, playbackMenu, radioMenu, mpdMenu, historyMenu, scrobblersMenu, settingsMenu, helpMenu};
+    m_extensionsMenu = new QMenu(QStringLiteral("Extensions"), this);
+    setExtensions({});
+    connect(m_extensionsMenu, &QMenu::aboutToShow, this, &PlayerBar::extensionsMenuAboutToShow);
+    const QVector<QMenu *> styledMenus{m_extensionsMenu, compactMenu, fileMenu, ratingTagsMenu, scanPowerMenu, viewMenu, queueMenu, playlistMenu, playbackMenu, radioMenu, mpdMenu, historyMenu, scrobblersMenu, settingsMenu, helpMenu};
     for (QMenu *menu : styledMenus) {
         styleMenu(menu);
     }
@@ -794,6 +797,7 @@ PlayerBar::PlayerBar(QWidget *parent)
     compactMenu->addMenu(playbackMenu);
     compactMenu->addMenu(radioMenu);
     compactMenu->addMenu(historyMenu);
+    compactMenu->addMenu(m_extensionsMenu);
     compactMenu->addMenu(settingsMenu);
     compactMenu->addMenu(helpMenu);
 
@@ -826,6 +830,7 @@ PlayerBar::PlayerBar(QWidget *parent)
     m_menuBar->addMenu(playbackMenu);
     m_menuBar->addMenu(radioMenu);
     m_menuBar->addMenu(historyMenu);
+    m_menuBar->addMenu(m_extensionsMenu);
     m_menuBar->addMenu(settingsMenu);
     m_menuBar->addMenu(helpMenu);
     menuStripLayout->addWidget(m_menuButton);
@@ -1752,4 +1757,21 @@ void PlayerBar::cycleShuffleMode()
                                                               : ShuffleMode::Off;
     setShuffleMode(next);
     emit shuffleModeChangeRequested(next);
+}
+
+void PlayerBar::setExtensions(const QVector<ExtensionStatus> &extensions)
+{
+    if (!m_extensionsMenu) return;
+    m_extensionsMenu->clear();
+    m_extensionsMenu->addAction(QStringLiteral("Manage extensions…"), this, &PlayerBar::manageExtensionsRequested);
+    bool separator = false;
+    for (const auto &extension : extensions) {
+        if (extension.state != ExtensionStatus::State::Ready) continue;
+        for (const auto &action : extension.actions) {
+            if (action.placement != QStringLiteral("extensions-menu")) continue;
+            if (!separator) { m_extensionsMenu->addSeparator(); separator = true; }
+            m_extensionsMenu->addAction(QStringLiteral("%1: %2").arg(extension.name, action.label), this,
+                [this, id = extension.id, action] { emit extensionActionRequested(id, action); });
+        }
+    }
 }

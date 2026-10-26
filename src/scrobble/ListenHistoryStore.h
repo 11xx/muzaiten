@@ -17,8 +17,8 @@
 // record which services have already received it. Lives in the data dir
 // (`history.sqlite`) because it is durable, user-owned data like the library.
 //
-// Not thread-safe: each thread (main window, scrobbler workers) opens its own
-// instance; SQLite WAL + busy_timeout arbitrate concurrent access.
+// Not thread-safe: runtime and worker threads open their own connections.
+// SQLite WAL + busy_timeout arbitrate concurrent access.
 class ListenHistoryStore final {
 public:
     static constexpr int currentSchemaVersion = 8;
@@ -171,6 +171,9 @@ public:
     ListenHistoryStore &operator=(const ListenHistoryStore &) = delete;
 
     bool isOpen() const;
+    bool beginBatch();
+    bool commitBatch();
+    void rollbackBatch();
     QString lastError() const { return m_lastError; }
     void releaseCacheMemory();
     // Stops commits on this connection from checkpointing the WAL, for a
@@ -256,5 +259,5 @@ private:
     QString m_connectionName;
     QSqlDatabase m_db;
     bool m_ready = false;
-    QString m_lastError;
+    mutable QString m_lastError;
 };

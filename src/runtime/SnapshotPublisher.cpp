@@ -1,0 +1,148 @@
+#include "runtime/SnapshotPublisher.h"
+
+#include "app/AppCore.h"
+#include "runtime/OutputController.h"
+#include "runtime/QueueSession.h"
+#include "runtime/AnalysisService.h"
+#include "runtime/ScanService.h"
+#include "runtime/ImportService.h"
+#include "runtime/RatingSyncService.h"
+
+SnapshotPublisher::SnapshotPublisher(AppCore &core, QObject *parent)
+    : QObject(parent), m_core(core)
+{
+    auto *player = core.player();
+    auto *backend = core.backend();
+    const auto structureChanged = [this] { ++m_queueRevision; ++m_contentRevision; publish(); };
+    connect(player, &PlayerCore::queueChanged, this, structureChanged);
+    connect(player, &PlayerCore::queueReset, this, [this, structureChanged] { ++m_queueResetSerial; structureChanged(); });
+    connect(player, &PlayerCore::queueTracksChanged, this, [this] { ++m_contentRevision; publish(); });
+    connect(player, &PlayerCore::currentIndexChanged, this, [this](int, bool userInitiated) {
+        ++m_currentIndexSerial; m_userInitiated = userInitiated; publish();
+    });
+    connect(player, &PlayerCore::currentTrackChanged, this, [this](const Track &, bool notify) {
+        ++m_currentTrackSerial; m_notifyScrobbler = notify; publish();
+    });
+    connect(player, &PlayerCore::currentTrackUpdated, this, [this] { ++m_contentRevision; publish(); });
+    connect(player, &PlayerCore::playbackCleared, this, [this] { ++m_currentTrackSerial; publish(); });
+    connect(player, &PlayerCore::playNextRangeChanged, this, &SnapshotPublisher::publish);
+    connect(player, &PlayerCore::volumeChanged, this, &SnapshotPublisher::publish);
+    connect(player, &PlayerCore::repeatModeChanged, this, &SnapshotPublisher::publish);
+    connect(player, &PlayerCore::shuffleModeChanged, this, &SnapshotPublisher::publish);
+    connect(player, &PlayerCore::libraryShufflePercentChanged, this, &SnapshotPublisher::publish);
+    connect(player, &PlayerCore::radioShufflePercentChanged, this, &SnapshotPublisher::publish);
+    connect(player, &PlayerCore::radioActiveChanged, this, &SnapshotPublisher::publish);
+    connect(player, &PlayerCore::stopAfterChanged, this, &SnapshotPublisher::publish);
+    connect(backend, &PlaybackBackend::stateChanged, this, &SnapshotPublisher::publish);
+    connect(backend, &PlaybackBackend::positionChanged, this, &SnapshotPublisher::publish);
+    connect(backend, &PlaybackBackend::durationChanged, this, &SnapshotPublisher::publish);
+    connect(backend, &PlaybackBackend::outputStatusChanged, this, &SnapshotPublisher::publish);
+    connect(backend, &PlaybackBackend::technicalInfoChanged, this, [this](QString text) {
+        m_technicalInfo = std::move(text); publish();
+    });
+    connect(core.scanService(), &ScanService::busyChanged, this, &SnapshotPublisher::publish);
+    connect(core.analysisService(), &AnalysisService::statusChanged, this, &SnapshotPublisher::publish);
+    connect(core.analysisService(), &AnalysisService::semanticModelFinished, this, &SnapshotPublisher::publish);
+    connect(core.importService(), &ImportService::mpdProgress, this, &SnapshotPublisher::publish);
+    connect(core.importService(), &ImportService::mpdFinished, this, &SnapshotPublisher::publish);
+    connect(core.importService(), &ImportService::dropFinished, this, &SnapshotPublisher::publish);
+    connect(core.ratingSyncService(), &RatingSyncService::progress, this, &SnapshotPublisher::publish);
+    connect(core.ratingSyncService(), &RatingSyncService::finished, this, &SnapshotPublisher::publish);
+    connect(&core, &AppCore::backfillStatusChanged, this, &SnapshotPublisher::publish);
+    connect(&core, &AppCore::featureIndexMaintenanceFinished, this, &SnapshotPublisher::publish);
+    connect(&core, &AppCore::radioLoadingChanged, this, &SnapshotPublisher::publish);
+    connect(core.queueSession(), &QueueSession::sourceChanged, this, &SnapshotPublisher::publish);
+    connect(core.queueSession(), &QueueSession::snapshotsChanged, this, &SnapshotPublisher::publish);
+    if (auto *output = core.outputController()) {
+        connect(output, &OutputController::profileChanged, this, &SnapshotPublisher::publish);
+        connect(output, &OutputController::takeoverPromptChanged, this, &SnapshotPublisher::publish);
+        connect(output, &OutputController::takeoverPromptClosed, this, &SnapshotPublisher::publish);
+        connect(output, &OutputController::deviceActionsChanged, this, &SnapshotPublisher::publish);
+    }
+}
+
+PlayerSnapshot SnapshotPublisher::snapshot() const
+{
+    const auto *player = m_core.player();
+    const auto *backend = m_core.backend();
+    const auto *session = m_core.queueSession();
+    PlayerSnapshot result;
+    result.revision = m_revision;
+    result.queue.revision = m_queueRevision;
+    result.queue.contentRevision = m_contentRevision;
+    result.queue.resetSerial = m_queueResetSerial;
+    result.queue.tracks = player->queue();
+    result.queue.currentIndex = player->queueIndex();
+    result.queue.playNextInsertIndex = player->playNextInsertIndex();
+    result.queue.id = session->queueId();
+    result.queue.sourceKind = session->sourceKind();
+    result.queue.sourcePlaylistId = session->sourcePlaylistId();
+    result.queue.sourceName = session->sourceName();
+    result.queue.saved = session->loadQueueSnapshotsRoot();
+    result.currentTrack = player->currentTrack();
+    result.currentTrackSerial = m_currentTrackSerial;
+    result.currentIndexSerial = m_currentIndexSerial;
+    result.notifyScrobbler = m_notifyScrobbler;
+    result.userInitiated = m_userInitiated;
+    result.volume = player->volume();
+    result.repeatMode = player->repeatMode();
+    result.shuffleMode = player->shuffleMode();
+    result.libraryShufflePercent = player->libraryShufflePercent();
+    result.radioShufflePercent = player->radioShufflePercent();
+    result.radioActive = player->radioActive();
+    result.radioLoading = m_core.radioLoading();
+    result.radioExploration = m_core.radioExploration();
+    result.radioBatchSize = m_core.radioBatchSize();
+    result.radioRefillThreshold = m_core.radioRefillThreshold();
+    result.radioAnchorMode = m_core.radioAnchorMode();
+    result.radioAdventurous = m_core.radioAdventurous();
+    result.activeTasteSeedName = m_core.activeTasteSeedName();
+    result.analysisRunning = m_core.analysisService()->running();
+    result.semanticModelRunning = m_core.analysisService()->modelRunning();
+    result.scanBusy = m_core.scanService()->running();
+    result.mpdImportRunning = m_core.importService()->mpdRunning();
+    result.dropImportRunning = m_core.importService()->dropRunning();
+    result.ratingSyncRunning = m_core.ratingSyncService()->running();
+    result.featureIndexMaintenanceRunning = m_core.featureIndexMaintenanceRunning();
+    result.backfill = m_core.backfillStatus();
+    result.scrobbleOffline = m_core.scrobbleOffline();
+    result.stopAfter = player->stopAfterStatus();
+    result.pendingDsdTakeover = player->pendingDsdTakeoverRequest();
+    result.state = backend->state();
+    result.hasSource = backend->hasSource();
+    result.positionMs = backend->position();
+    result.durationMs = backend->duration();
+    result.technicalInfo = m_technicalInfo;
+    result.output = backend->outputStatus();
+    result.playbackProfile = m_core.activePlaybackProfile();
+    result.dsdSupport = backend->dsdSupport();
+    result.supportsSharedEndpoint = backend->supportsSharedEndpoint();
+    if (auto *output = m_core.outputController()) {
+        result.canReleaseOutputDevice = output->canReleaseOutputDevice();
+        result.canTakeOverOutputDevice = output->takeoverAvailable();
+        result.takeoverRequestId = output->takeoverRequestId();
+        result.takeoverDeviceLabel = output->takeoverDeviceLabel();
+        result.takeoverSecondsRemaining = output->takeoverSecondsRemaining();
+    }
+    return result;
+}
+
+bool SnapshotPublisher::accepts(const RowRef &row) const
+{
+    const auto &queue = m_core.player()->queue();
+    return row.queueRevision == m_queueRevision && row.row >= 0 && row.row < queue.size()
+        && queue.at(row.row).path == row.path;
+}
+
+bool SnapshotPublisher::accepts(const QVector<RowRef> &rows, Async::Revision revision) const
+{
+    if (revision != m_queueRevision) return false;
+    for (const auto &row : rows) if (!accepts(row)) return false;
+    return true;
+}
+
+void SnapshotPublisher::publish()
+{
+    ++m_revision;
+    emit snapshotChanged(snapshot());
+}

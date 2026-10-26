@@ -3,6 +3,7 @@
 #include <QWidget>
 
 #include "core/Track.h"
+#include "runtime/CoreCommands.h"
 #include "ui/KeybindCatalog.h"
 
 #include <functional>
@@ -34,6 +35,7 @@ public:
     void setRadioActive(bool active);
 
 signals:
+    void queueCommandRequested(CoreCommand command);
     void queueTrackActivated(int index);
     void queueTrackRatingChanged(const Track &track, int rating0To100);
     void queueRowsMoveRequested(const QVector<int> &rows, int destinationRow);

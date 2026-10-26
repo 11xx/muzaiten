@@ -40,7 +40,7 @@ bool localSocketBindBlocked(const QString &path)
 } // namespace
 
 // Exercises the IPC transport: framing, dispatch to the handler, the ok/error
-// reply envelope, and malformed input. The MainWindow-side command semantics
+// reply envelope, and malformed input. The runtime command semantics
 // are not under test here — the handler is a stub.
 class IpcServerTest final : public QObject {
     Q_OBJECT

@@ -4,11 +4,14 @@
 #include <QThread>
 
 #include <chrono>
+#include <functional>
+#include <memory>
+#include <atomic>
 
 class WalCheckpointWorker;
 
 // Checkpoints WAL-mode SQLite databases from its own thread, for stores whose
-// writes run on the GUI thread with automatic checkpointing turned off. A
+// writes run on a runtime connection with automatic checkpointing turned off. A
 // checkpoint copies the WAL into the database and syncs both, and the first
 // commit after a complete one restarts the WAL and syncs its header; here both
 // happen on this thread instead of inside an interactive write.
@@ -19,7 +22,7 @@ class WalCheckpointWorker;
 // even while they continue, below SQLite's automatic threshold of 1,000, so
 // the WAL is synced at least as often as automatic checkpointing would. A
 // checkpoint that copied every frame is followed by a one-frame write that
-// restarts the WAL and truncates it, so the next write on the GUI thread
+// restarts the WAL and truncates it, so the next write on the runtime thread
 // appends without syncing.
 //
 // Another connection may write the same database with its automatic
@@ -41,8 +44,14 @@ public:
     // database is checkpointed from here; only then may its writer turn off
     // automatic checkpointing.
     bool watch(const QString &path);
+    // Returns without joining. Completion follows worker cleanup and thread exit.
+    void shutdown(QObject *context, std::function<void()> done = {});
+    bool isStopped() const;
 
 private:
-    QThread m_thread;
+    struct State;
+    std::shared_ptr<State> m_state;
+    bool m_shutdownRequested = false;
+    QThread *m_thread = nullptr;
     WalCheckpointWorker *m_worker = nullptr;
 };

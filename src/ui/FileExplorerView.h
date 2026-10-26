@@ -15,6 +15,7 @@
 #include <functional>
 
 class QFileInfo;
+class LibraryReader;
 class QLabel;
 class QMenu;
 class QTimer;
@@ -49,9 +50,7 @@ public:
     QStringList availableKeyBindingProfiles() const;
     void setShowUnsupportedFiles(bool show);
     bool showUnsupportedFiles() const;
-    // Resolver used to reuse already-scanned track metadata/ratings (by path)
-    // instead of re-reading tags; returns a track with empty path when unknown.
-    void setTrackResolver(std::function<Track(const QString &)> resolver);
+    void setLibraryReader(LibraryReader *reader);
     void setStartDirectory(const QString &path);
     QString startDirectory() const;
     void setRowHeight(int height);
@@ -116,7 +115,8 @@ private:
     void restoreSelectionForCurrentDirectory();
     void applyRowHeight();
     void applyRowHeightToItem(QTreeWidgetItem *item) const;
-    Track trackForFile(const QString &path) const;
+    static Track trackForFile(const QString &path);
+    static QVector<Track> readDirectoryTracks(const QString &path);
     QVector<Track> tracksForDirectory(const QString &path) const;
     QVector<Track> selectedTracks() const;
 
@@ -138,7 +138,10 @@ private:
     QTimer *m_chordTimer = nullptr;
     QTimer *m_metadataTimer = nullptr;
     QList<QTreeWidgetItem *> m_pendingMetadata;
-    std::function<Track(const QString &)> m_trackResolver;
+    LibraryReader *m_reader = nullptr;
+    QHash<QString, Track> m_libraryTracks;
+    quint64 m_modelRevision = 0;
+    quint64 m_listingRevision = 0;
     FileExplorerMode m_mode = FileExplorerMode::Library;
     QString m_currentDirectory;
     KeyBindingMap m_keyBindings;

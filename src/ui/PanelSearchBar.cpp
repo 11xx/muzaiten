@@ -2,6 +2,7 @@
 
 #include "search/SearchQuery.h"
 #include "ui/KeybindCatalog.h"
+#include "ui/AsyncUiWork.h"
 
 #include <QHBoxLayout>
 #include <QKeyEvent>
@@ -37,6 +38,8 @@ PanelSearchBar::PanelSearchBar(QWidget *parent)
 void PanelSearchBar::setProviders(Providers providers)
 {
     m_providers = std::move(providers);
+    ++m_modelRevision;
+    m_documentsReady = false;
     updateUi();
 }
 
@@ -76,6 +79,8 @@ bool PanelSearchBar::escape()
     }
     const bool wasActive = isVisible() || hasActiveQuery();
     m_query.clear();
+    ++m_queryRevision;
+    m_searching = false;
     m_matches.clear();
     m_currentMatch = -1;
     setVisible(false);
@@ -92,6 +97,8 @@ void PanelSearchBar::confirm()
     // the view closes free of any constraint.
     if (m_matches.isEmpty()) {
         m_query.clear();
+        ++m_queryRevision;
+        m_searching = false;
         m_currentMatch = -1;
     }
     setVisible(false);
@@ -112,33 +119,43 @@ void PanelSearchBar::setQuery(const QString &query)
 
 void PanelSearchBar::rebuildMatches(bool jumpToFirst)
 {
-    m_matches.clear();
-    m_currentMatch = -1;
-
+    const quint64 queryRevision = ++m_queryRevision;
     if (m_query.trimmed().isEmpty() || !m_providers.documents) {
+        m_matches.clear();
+        m_currentMatch = -1;
+        m_searching = false;
         updateUi();
         return;
     }
-
-    m_matches = Search::matchDocumentsInDisplayOrder(
-        m_providers.documents(), Search::SearchQuery::parse(m_query), m_fuzzy);
-
-    if (!m_matches.isEmpty()) {
-        int matchIndex = 0;
-        const int current = m_providers.currentRow ? m_providers.currentRow() : 0;
-        for (int i = 0; i < m_matches.size(); ++i) {
-            if (m_matches.at(i).row >= current) {
-                matchIndex = i;
-                break;
-            }
-        }
-        m_currentMatch = matchIndex;
-        if (jumpToFirst && m_providers.setCurrentRow) {
-            m_providers.setCurrentRow(m_matches.at(matchIndex).row);
-        }
-    } else {
-        emit statusMessage(QStringLiteral("No matches for '%1' in %2").arg(m_query.trimmed(), m_label), 3000);
+    if (!m_documentsReady) {
+        m_documents = m_providers.documents();
+        m_documentsReady = true;
     }
+    const quint64 modelRevision = m_modelRevision;
+    const auto documents = m_documents;
+    const auto query = Search::SearchQuery::parse(m_query);
+    const bool fuzzy = m_fuzzy;
+    m_searching = true;
+    AsyncUiWork::run(this, [documents, query, fuzzy] {
+        return Search::matchDocumentsInDisplayOrder(documents, query, fuzzy);
+    }, [this, modelRevision, queryRevision, jumpToFirst](QVector<Search::PanelMatch> matches) {
+        if (modelRevision != m_modelRevision || queryRevision != m_queryRevision) return;
+        m_searching = false;
+        m_matches = std::move(matches);
+        m_currentMatch = -1;
+        if (!m_matches.isEmpty()) {
+            int matchIndex = 0;
+            const int current = m_providers.currentRow ? m_providers.currentRow() : 0;
+            for (int i = 0; i < m_matches.size(); ++i) {
+                if (m_matches.at(i).row >= current) { matchIndex = i; break; }
+            }
+            m_currentMatch = matchIndex;
+            if (jumpToFirst && m_providers.setCurrentRow) m_providers.setCurrentRow(m_matches.at(matchIndex).row);
+        } else {
+            emit statusMessage(QStringLiteral("No matches for '%1' in %2").arg(m_query.trimmed(), m_label), 3000);
+        }
+        updateUi();
+    });
     updateUi();
 }
 
@@ -148,8 +165,7 @@ void PanelSearchBar::cycle(int direction)
         open();
         return;
     }
-    rebuildMatches(/*jumpToFirst=*/false);
-    if (m_matches.isEmpty()) {
+    if (m_searching || m_matches.isEmpty()) {
         return;
     }
     if (m_currentMatch < 0) {
@@ -167,6 +183,8 @@ void PanelSearchBar::cycle(int direction)
 
 void PanelSearchBar::refresh()
 {
+    ++m_modelRevision;
+    m_documentsReady = false;
     if (hasActiveQuery()) {
         rebuildMatches(/*jumpToFirst=*/false);
     } else {
@@ -184,6 +202,8 @@ void PanelSearchBar::updateUi()
         m_status->setText(QStringLiteral("No rows · %1").arg(mode));
     } else if (m_query.trimmed().isEmpty()) {
         m_status->setText(QStringLiteral("%1 rows · %2").arg(rows).arg(mode));
+    } else if (m_searching) {
+        m_status->setText(QStringLiteral("Searching · %1").arg(mode));
     } else if (m_matches.isEmpty()) {
         m_status->setText(QStringLiteral("No matches · %1").arg(mode));
     } else {

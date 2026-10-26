@@ -3,7 +3,7 @@
 //
 // Builds a queue of N synthetic tracks inside a throwaway state root, saves it
 // once, then moves the cursor M times with a save after each move. Reports the
-// structural save, the total and mean cost of the cursor saves, and the size of
+// accepted structural save, the total and mean cost of accepted cursor saves, and the size of
 // the persisted documents. Never touches the default XDG paths and never starts
 // playback.
 //
@@ -16,8 +16,9 @@
 #define private public
 #include "app/AppCore.h"
 #include "player/PlayerCore.h"
-#include "ui/MainWindow.h"
 #undef private
+#include "RuntimeFixture.h"
+#include "runtime/QueueSession.h"
 #include "core/Track.h"
 #include "db/SettingsStore.h"
 
@@ -83,14 +84,18 @@ int main(int argc, char **argv)
     const int trackCount = positiveArg(argc, argv, 1, 5000);
     const int moves = positiveArg(argc, argv, 2, 100);
 
-    AppCore core;
-    MainWindow window(&core);
-    PlayerCore *player = window.m_player;
+    RuntimeFixture runtime;
+    if (!runtime.start()) {
+        std::fprintf(stderr, "runtime startup failed: %s\n", qPrintable(runtime.startupError()));
+        return 1;
+    }
+    AppCore &core = runtime.core();
+    PlayerCore *player = core.player();
     player->resetQueue(syntheticQueue(trackCount), 0);
 
     QElapsedTimer timer;
     timer.start();
-    window.saveQueueState();
+    core.queueSession()->saveQueueState();
     const qint64 structuralUs = timer.nsecsElapsed() / 1000;
 
     timer.restart();
@@ -98,17 +103,22 @@ int main(int argc, char **argv)
         const int index = step % trackCount;
         player->m_queueIndex = index;
         player->m_playNextInsertIndex = index + 1;
-        window.saveQueueState();
+        core.queueSession()->saveQueueState();
     }
     const qint64 cursorUs = timer.nsecsElapsed() / 1000;
 
-    const qsizetype stateBytes = window.m_state->setting(QStringLiteral("queue.state")).toUtf8().size();
-    const qsizetype cursorBytes = window.m_state->setting(QStringLiteral("queue.cursor")).toUtf8().size();
+    const qsizetype stateBytes = core.settings()->setting(QStringLiteral("queue.state")).toUtf8().size();
+    const qsizetype cursorBytes = core.settings()->setting(QStringLiteral("queue.cursor")).toUtf8().size();
 
     std::printf("tracks=%d moves=%d\n", trackCount, moves);
+    std::printf("settings=accepted_edits durability_flush=excluded_from_timing\n");
     std::printf("structural save: %.3f ms\n", structuralUs / 1000.0);
     std::printf("cursor saves: total %.3f ms, mean %.3f ms\n", cursorUs / 1000.0, cursorUs / 1000.0 / moves);
     std::printf("queue.state: %lld bytes\n", static_cast<long long>(stateBytes));
     std::printf("queue.cursor: %lld bytes\n", static_cast<long long>(cursorBytes));
+    if (!runtime.shutdown()) {
+        std::fprintf(stderr, "runtime shutdown failed\n");
+        return 1;
+    }
     return 0;
 }

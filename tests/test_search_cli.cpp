@@ -2,6 +2,7 @@
 #include "core/Rating.h"
 #include "core/Track.h"
 #include "db/Database.h"
+#include "db/SettingsMirror.h"
 #include "reco/WeightLearnerData.h"
 #include "reco/RadioProfile.h"
 #include "reco/RadioProfileExchange.h"
@@ -1070,6 +1071,12 @@ private slots:
         QVERIFY2(db.open(QDir(dataDir).filePath(QStringLiteral("library.sqlite"))), qPrintable(db.lastError()));
         QVERIFY(db.setSetting(QStringLiteral("radio.scoringWeights"),
                               QString::fromUtf8(TrackScorer::weightsToJson(legacyWeights))));
+        QObject flushed;
+        bool finished = false;
+        bool persisted = false;
+        db.settingsMirror()->flush(&flushed, [&](bool ok) { persisted = ok; finished = true; });
+        QTRY_VERIFY(finished);
+        QVERIFY(persisted);
 
         const QString ctlPath = muzaitenCtlPath();
         QVERIFY2(QFileInfo::exists(ctlPath), qPrintable(ctlPath));

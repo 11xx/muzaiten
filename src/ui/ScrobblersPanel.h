@@ -10,7 +10,8 @@
 #include <functional>
 
 class DestinationRow;
-class ListenHistoryStore;
+class LibraryReader;
+class LibraryWriter;
 class QGridLayout;
 class QLabel;
 class ToggleSwitch;
@@ -64,7 +65,7 @@ public:
         std::function<void()> openLastFmSettings;
     };
 
-    ScrobblersPanel(ScrobbleDestinationSet destinations, ListenHistoryStore *history, Callbacks callbacks,
+    ScrobblersPanel(ScrobbleDestinationSet destinations, LibraryReader *reader, LibraryWriter *writer, Callbacks callbacks,
                     QWidget *parent = nullptr);
 
     // The saved set, which omits any destination still missing its address.
@@ -102,7 +103,10 @@ private:
     quint64 nextTestRequestId();
     void updateNotices();
 
-    ListenHistoryStore *m_history = nullptr;
+    LibraryReader *m_reader = nullptr;
+    LibraryWriter *m_writer = nullptr;
+    QHash<QString, int> m_pendingCounts;
+    quint64 m_revision = 0;
     Callbacks m_callbacks;
 
     QList<DestinationRow *> m_rows;

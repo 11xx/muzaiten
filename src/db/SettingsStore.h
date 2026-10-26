@@ -2,6 +2,9 @@
 
 #include <QSqlDatabase>
 #include <QString>
+#include <memory>
+
+class SettingsMirror;
 
 // A minimal key/value SQLite store for persistent UI/view + session state, kept
 // separate from the library database so it lives under XDG_STATE_HOME and can be
@@ -12,6 +15,8 @@ class SettingsStore final {
 public:
     static constexpr int currentSchemaVersion = 1;
     explicit SettingsStore(const QString &path);
+    explicit SettingsStore(std::shared_ptr<SettingsMirror> mirror);
+    std::shared_ptr<SettingsMirror> mirror() const { return m_mirror; }
     ~SettingsStore();
 
     SettingsStore(const SettingsStore &) = delete;
@@ -32,4 +37,5 @@ private:
     QString m_lastError;
     QString m_connectionName;
     QSqlDatabase m_db;
+    std::shared_ptr<SettingsMirror> m_mirror;
 };

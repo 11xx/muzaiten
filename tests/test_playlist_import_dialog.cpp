@@ -252,10 +252,8 @@ private slots:
         QTRY_VERIFY(thread == nullptr);
     }
 
-    // A destroyed dialog leaves its job threads to finish on their own, but the
-    // application joins any still running before Qt and SQL teardown; a thread
-    // left detached would outlive QApplication while its job still runs.
-    void retiredThreadsAreJoinedBeforeTeardown()
+    // Teardown completes only after a destroyed dialog's blocked job retires.
+    void retiredJobsDrainBeforeTeardown()
     {
         auto dialog = std::make_unique<PlaylistImportDialog>(m_dbPath, QStringLiteral("Test"));
         auto gate = delayParser(*dialog);
@@ -264,12 +262,11 @@ private slots:
         dialog.reset();
         QVERIFY(thread != nullptr);
         QVERIFY(thread->isRunning());
-        std::thread releaser([gate]() {
-            QThread::msleep(50);
-            gate->release.release();
-        });
-        PlaylistImportDialog::joinRetiredThreads();
-        releaser.join();
+        bool drained = false;
+        PlaylistImportDialog::shutdownJobs(this, [&] { drained = true; });
+        QVERIFY(!drained);
+        gate->release.release();
+        QTRY_VERIFY(drained);
         QVERIFY(thread == nullptr);
     }
 

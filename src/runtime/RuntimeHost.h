@@ -1,0 +1,107 @@
+#pragma once
+
+#include "app/StartupStorage.h"
+#include "runtime/CoreCommands.h"
+#include "runtime/ScanService.h"
+#include "runtime/ImportService.h"
+#include "runtime/RatingSyncService.h"
+#include "runtime/AnalysisService.h"
+
+
+#include <QPointer>
+#include <chrono>
+#include <functional>
+#include <memory>
+
+class AppCore;
+class CoreClient;
+class PlaybackBackend;
+class QThread;
+class SnapshotPublisher;
+class SettingsMirror;
+
+struct RuntimeEnvironment {
+    std::shared_ptr<SettingsMirror> stateSettings;
+    std::shared_ptr<SettingsMirror> librarySettings;
+    QString libraryPath, playlistPath, historyPath, featuresPath;
+    QStringList storageWarnings;
+};
+Q_DECLARE_METATYPE(RuntimeEnvironment)
+
+class RuntimeHost final : public QObject {
+    Q_OBJECT
+public:
+    enum class Mode { Threaded, Inline };
+    using BackendFactory = std::function<PlaybackBackend *()>;
+    explicit RuntimeHost(QObject *parent = nullptr);
+    RuntimeHost(Mode mode, BackendFactory backendFactory = {}, QObject *parent = nullptr);
+    ~RuntimeHost() override;
+    void start();
+    void shutdown(std::chrono::milliseconds budget = std::chrono::milliseconds(5000));
+    // Owning-thread setup and inspection for Inline tests only.
+    AppCore *inlineRuntime() const;
+    bool isReady() const { return m_ready; }
+    bool isStopping() const { return m_stopping; }
+
+signals:
+    void lastFmAuthenticationUrlReady(QUrl url);
+    void lastFmAuthenticationSucceeded(QString username);
+    void lastFmAuthenticationFailed(QString message);
+    void scrobbleTokenValidated(QString destinationId, quint64 requestId, ScrobbleTestResult result);
+    void scrobbleBacklogProcessed(QString destinationId, int sentCount, int skippedCount, int remainingCount);
+    void scrobbleSubmissionFailed(QString destinationId, QString message);
+    void scanProgress(ScanProgress value);
+    void scanFinished(ScanOutcome value);
+    void scanBusyChanged(bool busy);
+    void libraryChanged();
+    void playlistsChanged();
+    void tracksCommitted(QVector<Track> tracks);
+    void tracksMarkedMissing(QStringList paths);
+    void importMpdProgress(int imported, int total);
+    void importMpdFinished(int imported, QString error, bool canceled);
+    void importPlaylistsCreated(QVector<Playlist> playlists);
+    void importPlaylistItemsAppended(qint64 playlistId, QVector<PlaylistItem> items);
+    void importPlaylistFinished(qint64 playlistId);
+    void importDropFinished(bool interrupted);
+    void ratingChanged(QString path, int effectiveRating, bool hasUserRating);
+    void ratingProgress(int checked, int total);
+    void ratingFinished(RatingTagSyncSummary summary, QString error);
+    void albumRatingChanged();
+    void analysisStatusChanged(AnalysisStatus status);
+    void analysisFinished(QJsonObject result, QString error, bool canceled);
+    void semanticStatusFinished(quint64 generation, QJsonObject semantic, QString error);
+    void semanticModelProgress(QJsonObject progress);
+    void semanticModelFinished(QString error);
+    void backfillStatusChanged();
+    void featureIndexMaintenanceFinished();
+    void ready();
+    void environmentReady(RuntimeEnvironment environment);
+    void playerEvent(QString event, Track track, QString detail);
+    void extensionsChanged();
+    void servicesChanged();
+    void startupFailed(StartupStorage::Report report);
+    void stopped(bool clean);
+    void snapshotChanged(PlayerSnapshot snapshot);
+    void commandFinished(CommandReply reply);
+    void notice(QString message, int timeoutMs);
+    void showWindowRequested();
+    void releaseWindowRequested();
+    void quitRequested();
+
+private:
+    friend class CoreClient;
+    void enqueue(Async::RequestId request, CoreCommand command);
+    void enqueueWork(Async::RequestId request, QObject *context,
+                     std::function<QJsonObject(AppCore &)> work,
+                     std::function<void(Async::Result<QJsonObject>)> done);
+    struct State;
+    std::shared_ptr<State> m_state;
+    Mode m_mode;
+    BackendFactory m_backendFactory;
+    QPointer<QThread> m_thread;
+    QPointer<QObject> m_dispatcher;
+    bool m_started = false;
+    bool m_ready = false;
+    bool m_stopping = false;
+    quint64 m_shutdownGeneration = 0;
+};

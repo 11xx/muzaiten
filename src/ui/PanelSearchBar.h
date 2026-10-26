@@ -84,6 +84,11 @@ private:
     QVector<Search::PanelMatch> m_matches;
     int m_currentMatch = -1;
     bool m_fuzzy = false;
+    bool m_searching = false;
+    bool m_documentsReady = false;
+    quint64 m_modelRevision = 0;
+    quint64 m_queryRevision = 0;
+    QVector<Search::MatchDocument> m_documents;
     QList<QKeySequence> m_escapeKeys{QKeySequence(Qt::Key_Escape)};
     QList<QKeySequence> m_nextKeys{QKeySequence(Qt::ALT | Qt::Key_N)};
     QList<QKeySequence> m_previousKeys{QKeySequence(Qt::ALT | Qt::Key_P)};

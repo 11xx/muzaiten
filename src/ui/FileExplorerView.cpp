@@ -1,4 +1,6 @@
 #include "ui/FileExplorerView.h"
+#include "ui/AsyncUiWork.h"
+#include "runtime/LibraryReader.h"
 
 #include "core/HumanQuantity.h"
 #include "core/MusicSort.h"
@@ -289,6 +291,7 @@ void FileExplorerView::releaseIdleResources()
 {
     m_metadataTimer->stop();
     m_pendingMetadata.clear();
+    ++m_modelRevision;
     m_tree->clear();
 }
 
@@ -352,6 +355,7 @@ void FileExplorerView::setMode(FileExplorerMode mode)
     m_mode = mode;
     m_metadataTimer->stop();
     m_pendingMetadata.clear();
+    ++m_modelRevision;
     m_tree->clear();
 }
 
@@ -459,6 +463,7 @@ void FileExplorerView::setLibraryEntries(const QStringList &directories, const Q
 {
     m_metadataTimer->stop();
     m_pendingMetadata.clear();
+    ++m_modelRevision;
     m_tree->clear();
     m_pathLabel->setText(m_currentDirectory.isEmpty() ? QStringLiteral("Library") : m_currentDirectory);
     for (const QString &directory : directories) {
@@ -476,45 +481,43 @@ void FileExplorerView::setLibraryEntries(const QStringList &directories, const Q
 
 void FileExplorerView::refreshFreeRoam()
 {
-    m_metadataTimer->stop();
-    m_pendingMetadata.clear();
-    m_tree->clear();
-    const QDir dir(m_currentDirectory);
-    if (!dir.exists()) {
-        return;
-    }
-
-    const QFileInfoList entries = dir.entryInfoList(QDir::Dirs | QDir::Files | QDir::Readable | QDir::NoDotAndDotDot, QDir::DirsFirst | QDir::Name);
-    for (const QFileInfo &entry : entries) {
-        if (entry.isSymLink()) {
-            continue;
-        }
-        if (entry.isDir()) {
-            addDirectoryItem(entry.absoluteFilePath());
-        } else if (LibraryScanner::isSupportedAudioFile(entry.absoluteFilePath())) {
-            // Reuse already-scanned metadata/ratings when known; otherwise show
-            // the row immediately and read its tags lazily off the UI hot path.
-            const Track known = m_trackResolver ? m_trackResolver(cleanPath(entry.absoluteFilePath())) : Track();
-            if (!known.path.isEmpty()) {
-                addTrackItem(known);
-            } else {
-                addPendingTrackItem(entry);
+    const quint64 revision = ++m_listingRevision;
+    const QString directory = m_currentDirectory;
+    auto install = [this, revision](QFileInfoList entries) {
+        if (revision != m_listingRevision || m_mode != FileExplorerMode::FreeRoam) return;
+        auto apply = [this, revision, entries](QVector<Track> knownTracks) {
+            if (revision != m_listingRevision || m_mode != FileExplorerMode::FreeRoam) return;
+            m_metadataTimer->stop();
+            m_pendingMetadata.clear();
+            ++m_modelRevision;
+            m_tree->clear();
+            m_libraryTracks.clear();
+            for (const Track &track : knownTracks) m_libraryTracks.insert(track.path, track);
+            for (const QFileInfo &entry : entries) {
+                if (entry.isSymLink()) continue;
+                if (entry.isDir()) addDirectoryItem(entry.absoluteFilePath());
+                else if (LibraryScanner::isSupportedAudioFile(entry.absoluteFilePath())) {
+                    const Track known = m_libraryTracks.value(cleanPath(entry.absoluteFilePath()));
+                    if (known.path.isEmpty()) addPendingTrackItem(entry); else addTrackItem(known);
+                } else if (m_showUnsupported) addUnsupportedItem(entry);
             }
-        } else if (m_showUnsupported) {
-            // Listing only: unsupported (incl. extension-less) files are shown
-            // but never read or played.
-            addUnsupportedItem(entry);
-        }
-    }
-
-    if (!m_pendingMetadata.isEmpty()) {
-        m_metadataTimer->start();
-    }
-    sortTopLevelItems();
-    restoreSelectionForCurrentDirectory();
-    // Force a full repaint; without this the view can keep showing the prior
-    // listing until each row is hovered.
-    m_tree->viewport()->update();
+            if (!m_pendingMetadata.isEmpty()) m_metadataTimer->start();
+            sortTopLevelItems();
+            restoreSelectionForCurrentDirectory();
+            m_tree->viewport()->update();
+        };
+        if (!m_reader) { apply({}); return; }
+        QStringList paths;
+        for (const QFileInfo &entry : entries) if (entry.isFile()) paths.push_back(cleanPath(entry.absoluteFilePath()));
+        m_reader->tracksForPaths(this, revision, paths,
+            [apply = std::move(apply)](Async::Result<QVector<Track>> result) mutable {
+                if (result.ok()) apply(std::move(*result.value));
+            });
+    };
+    AsyncUiWork::run(this, [directory] {
+        return QDir(directory).entryInfoList(QDir::Dirs | QDir::Files | QDir::Readable | QDir::NoDotAndDotDot,
+                                             QDir::DirsFirst | QDir::Name);
+    }, std::move(install));
 }
 
 void FileExplorerView::activateItem(QTreeWidgetItem *item)
@@ -600,29 +603,22 @@ void FileExplorerView::showContextMenu(const QPoint &pos)
         if (selected == nullptr) {
             return;
         }
-        const QVector<Track> tracks = tracksForDirectory(path);
-        if (selected == playAll && !tracks.isEmpty()) {
-            emit trackActivated(tracks.first());
-            if (tracks.size() > 1) {
-                QVector<Track> remaining;
-                for (qsizetype i = 1; i < tracks.size(); ++i) {
-                    remaining.push_back(tracks.at(i));
-                }
-                emit addToQueueRequested(remaining);
-            }
-        } else if (selected == playNext) {
-            emit playNextRequested(tracks);
-        } else if (selected == addQueue) {
-            emit addToQueueRequested(tracks);
-        } else if (playNextTemp != nullptr && selected == playNextTemp) {
-            emit playNextTemporaryRequested(tracks);
-        } else if (addQueueTemp != nullptr && selected == addQueueTemp) {
-            emit addToQueueTemporaryRequested(tracks);
-        } else if (selected == scan) {
-            emit importDirectoryRequested(path);
-        } else if (setStart != nullptr && selected == setStart) {
-            setStartDirectory(path);
-        }
+        if (selected == scan) { emit importDirectoryRequested(path); return; }
+        if (setStart != nullptr && selected == setStart) { setStartDirectory(path); return; }
+        const int action = selected == playAll ? 0 : selected == playNext ? 1
+            : selected == addQueue ? 2 : selected == playNextTemp ? 3 : 4;
+        auto deliver = [this, action](QVector<Track> tracks) {
+            if (action == 0 && !tracks.isEmpty()) {
+                emit trackActivated(tracks.first());
+                tracks.removeFirst();
+                if (!tracks.isEmpty()) emit addToQueueRequested(tracks);
+            } else if (action == 1) emit playNextRequested(tracks);
+            else if (action == 2) emit addToQueueRequested(tracks);
+            else if (action == 3) emit playNextTemporaryRequested(tracks);
+            else if (action == 4) emit addToQueueTemporaryRequested(tracks);
+        };
+        if (m_mode == FileExplorerMode::Library) deliver(tracksForDirectory(path));
+        else AsyncUiWork::run(this, [path] { return readDirectoryTracks(path); }, std::move(deliver));
         return;
     }
 
@@ -631,10 +627,10 @@ void FileExplorerView::showContextMenu(const QPoint &pos)
         return;
     }
     QVector<Track> libraryTracks;
-    if (m_trackResolver) {
+    if (!m_libraryTracks.isEmpty()) {
         libraryTracks.reserve(tracks.size());
         for (const Track &track : tracks) {
-            const Track libraryTrack = m_trackResolver(track.path);
+            const Track libraryTrack = m_libraryTracks.value(track.path);
             if (!libraryTrack.path.isEmpty()) {
                 libraryTracks.push_back(libraryTrack);
             }
@@ -913,16 +909,20 @@ void FileExplorerView::processNextMetadata()
         return;
     }
     QTreeWidgetItem *item = m_pendingMetadata.takeFirst();
-    if (item == nullptr) {
-        return;
-    }
+    if (item == nullptr) return;
     const QString path = item->data(0, PathRole).toString();
-    applyTrackToItem(item, trackForFile(path));
-    if (m_pendingMetadata.isEmpty()) {
-        m_metadataTimer->stop();
-        // Tags are now loaded; settle the listing under the active sort.
-        sortTopLevelItems();
-    }
+    const quint64 revision = m_modelRevision;
+    m_metadataTimer->stop();
+    AsyncUiWork::run(this, [path] { return trackForFile(path); },
+        [this, path, revision](Track track) {
+            if (revision != m_modelRevision) return;
+            for (int row = 0; row < m_tree->topLevelItemCount(); ++row) {
+                auto *current = m_tree->topLevelItem(row);
+                if (current->data(0, PathRole).toString() == path) { applyTrackToItem(current, track); break; }
+            }
+            if (m_pendingMetadata.isEmpty()) sortTopLevelItems();
+            else m_metadataTimer->start();
+        });
 }
 
 void FileExplorerView::addUnsupportedItem(const QFileInfo &info)
@@ -942,9 +942,9 @@ void FileExplorerView::addUnsupportedItem(const QFileInfo &info)
     applyRowHeightToItem(item);
 }
 
-void FileExplorerView::setTrackResolver(std::function<Track(const QString &)> resolver)
+void FileExplorerView::setLibraryReader(LibraryReader *reader)
 {
-    m_trackResolver = std::move(resolver);
+    m_reader = reader;
 }
 
 void FileExplorerView::setStartDirectory(const QString &path)
@@ -978,7 +978,7 @@ bool FileExplorerView::showUnsupportedFiles() const
     return m_showUnsupported;
 }
 
-Track FileExplorerView::trackForFile(const QString &path) const
+Track FileExplorerView::trackForFile(const QString &path)
 {
     Track track = TagReader().read(path);
     if (track.filename.isEmpty()) {
@@ -1006,13 +1006,17 @@ QVector<Track> FileExplorerView::tracksForDirectory(const QString &path) const
         return tracks;
     }
 
+    return {};
+}
+
+QVector<Track> FileExplorerView::readDirectoryTracks(const QString &path)
+{
+    QVector<Track> tracks;
     QDirIterator iterator(path, QDir::Files | QDir::Readable | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
     while (iterator.hasNext()) {
         const QString file = iterator.next();
-        const QFileInfo info(file);
-        if (!info.isSymLink() && LibraryScanner::isSupportedAudioFile(file)) {
+        if (!QFileInfo(file).isSymLink() && LibraryScanner::isSupportedAudioFile(file))
             tracks.push_back(trackForFile(file));
-        }
     }
     return tracks;
 }

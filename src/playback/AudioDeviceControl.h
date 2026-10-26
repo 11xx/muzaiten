@@ -68,8 +68,12 @@ struct Snapshot {
     QJsonArray objects;
 };
 
-// Reads the graph and blocks until it is read.
+// Reuses a short-lived graph snapshot, including empty answers. A cache miss
+// may block and belongs on the runtime thread.
 Snapshot snapshot();
+// Device-node, registry and profile changes invalidate both graph and resolver caches.
+void invalidateSnapshot();
+quint64 snapshotRevision();
 // Reads the graph without blocking the caller's thread and passes it to
 // |done|, unless |context| is destroyed first.
 void readSnapshot(QObject *context, std::function<void(const Snapshot &)> done);

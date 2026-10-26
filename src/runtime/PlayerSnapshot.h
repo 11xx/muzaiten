@@ -1,0 +1,81 @@
+#pragma once
+
+#include "core/AsyncResult.h"
+#include "app/AppCore.h"
+#include "playback/PlaybackBackend.h"
+#include "player/PlayerCore.h"
+
+#include <QJsonObject>
+#include <QMetaType>
+
+struct RowRef {
+    Async::Revision queueRevision = 0;
+    int row = -1;
+    QString path;
+};
+
+struct QueueSnapshot {
+    Async::Revision revision = 0;
+    Async::Revision contentRevision = 0;
+    quint64 resetSerial = 0;
+    QVector<Track> tracks;
+    int currentIndex = -1;
+    int playNextInsertIndex = -1;
+    QString id;
+    QString sourceKind = QStringLiteral("queue");
+    qint64 sourcePlaylistId = 0;
+    QString sourceName;
+    QJsonObject saved;
+};
+
+struct PlayerSnapshot {
+    Async::Revision revision = 0;
+    QueueSnapshot queue;
+    Track currentTrack;
+    quint64 currentTrackSerial = 0;
+    quint64 currentIndexSerial = 0;
+    bool notifyScrobbler = true;
+    bool userInitiated = false;
+    double volume = 1.0;
+    RepeatMode repeatMode = RepeatMode::Off;
+    ShuffleMode shuffleMode = ShuffleMode::Off;
+    int libraryShufflePercent = 0;
+    int radioShufflePercent = 0;
+    bool radioActive = false;
+    bool radioLoading = false;
+    int radioExploration = 30;
+    int radioBatchSize = 15;
+    int radioRefillThreshold = 5;
+    QString radioAnchorMode;
+    bool radioAdventurous = false;
+    QString activeTasteSeedName;
+    bool analysisRunning = false;
+    bool semanticModelRunning = false;
+    bool scanBusy = false;
+    bool mpdImportRunning = false;
+    bool dropImportRunning = false;
+    bool ratingSyncRunning = false;
+    bool featureIndexMaintenanceRunning = false;
+    AppCore::BackfillStatus backfill;
+    bool scrobbleOffline = false;
+    PlayerCore::StopAfterStatus stopAfter;
+    std::optional<PlayerCore::DsdTakeoverRequest> pendingDsdTakeover;
+    PlaybackBackend::State state = PlaybackBackend::State::Stopped;
+    bool hasSource = false;
+    qint64 positionMs = 0;
+    qint64 durationMs = 0;
+    QString technicalInfo;
+    OutputStatus output;
+    PlaybackProfile playbackProfile;
+    PlaybackBackend::DsdSupport dsdSupport;
+    bool supportsSharedEndpoint = false;
+    bool canReleaseOutputDevice = false;
+    bool canTakeOverOutputDevice = false;
+    quint64 takeoverRequestId = 0;
+    QString takeoverDeviceLabel;
+    int takeoverSecondsRemaining = 0;
+};
+
+Q_DECLARE_METATYPE(RowRef)
+Q_DECLARE_METATYPE(QueueSnapshot)
+Q_DECLARE_METATYPE(PlayerSnapshot)

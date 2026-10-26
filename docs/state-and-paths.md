@@ -19,6 +19,25 @@ home directory is not browsable, while preserving the other window settings.
 Stop after conditions are process-local. They are never persisted and are not
 restored after restart.
 
+## Extensions
+
+Extension manifests (`*.extension.json`) are discovered in the data directory's
+`extensions/` folder and each `$XDG_DATA_DIRS/muzaiten/extensions` folder.
+`MUZAITEN_EXTENSIONS_PATH` adds colon-separated discovery directories.
+An isolated state root or dev profile scans only its own `data/extensions/`
+and explicitly supplied extension paths, excluding host discovery directories.
+
+Each helper receives its own data directory under `extensions-data/<id>/`,
+state directory under `extensions/<id>/`, and cache directory under
+`extensions/<id>/` in the corresponding XDG roots. The host's reporting
+outbox is `extensions.sqlite` in the state directory. It holds pending
+playback facts and session recovery checkpoints; it is not a disposable cache.
+Removing a helper does not delete its unacknowledged reporting backlog.
+
+Saved queue items use stable `muzaiten-ext:` media identities. Resolved
+stream URLs and their expiry are transient and are resolved again for a
+saved item. See [Extensions](extensions.md).
+
 ## Artwork cache
 
 `artwork.sqlite` caches rendered covers as PNG. Each view requests covers at

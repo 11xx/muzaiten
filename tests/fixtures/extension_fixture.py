@@ -31,6 +31,7 @@ def main():
     store.execute("PRAGMA journal_mode=WAL")
     store.execute("PRAGMA synchronous=FULL")
     store.execute("CREATE TABLE IF NOT EXISTS accepted (session TEXT, event_seq INTEGER, payload TEXT NOT NULL, PRIMARY KEY(session,event_seq))")
+    store.execute("CREATE TABLE IF NOT EXISTS receipts (seq INTEGER NOT NULL)")
     store.commit()
     fixture = data / "fixture.wav"
     if not fixture.exists():
@@ -55,8 +56,9 @@ def main():
                 sys.stdout.buffer.flush()
                 continue
             if options.fault == "oversize-line":
-                sys.stdout.write("x" * (1024 * 1024 + 1) + "\n")
-                sys.stdout.flush()
+                emit({"type": "hello", "protocol_version": 1,
+                      "extension": {"id": options.id, "version": options.version},
+                      "capabilities": message["granted"], "padding": "x" * (1024 * 1024)})
                 continue
             emit({"type": "hello", "protocol_version": 99 if options.fault == "bad-version" else 1,
                   "extension": {"id": options.id, "version": options.version},
@@ -64,6 +66,8 @@ def main():
         elif kind == "request":
             request = message["id"]
             if options.fault in ("never-reply", "slow-cancel"):
+                continue
+            if options.fault == "late-cancel" and message.get("params", {}).get("hold"):
                 continue
             if options.fault == "unknown-reply-id":
                 emit({"type": "reply", "id": request + 100000, "result": {}})
@@ -78,6 +82,10 @@ def main():
                                      "report_context": {"fixture_stream": "offline"},
                                      "format": {"codec": "pcm", "sample_rate_hz": 48000}}}
             elif message["method"] == "actions.invoke":
+                if options.fault == "foreign-ack-on-action":
+                    sequence = message["params"].get("input", {}).get("ack_sequence")
+                    if sequence is not None:
+                        emit({"type": "ack", "seq": sequence})
                 result = {"kind": "enqueue", "items": [{"item": "fixture", "title": "Fixture", "duration_ms": 1000}]}
             else:
                 emit({"type": "reply", "id": request, "error": {"code": "unknown_method", "message": "Unsupported method"}})
@@ -86,10 +94,12 @@ def main():
             emit(reply)
             if options.fault == "duplicate-reply":
                 emit(reply)
+            emit({"type": "notify", "name": "status", "data": {"state": "ready"}})
         elif kind == "cancel":
             if options.fault == "slow-cancel":
                 time.sleep(3)
             emit({"type": "reply", "id": message["id"], "error": {"code": "canceled", "message": "Canceled"}})
+            emit({"type": "notify", "name": "status", "data": {"state": "ready"}})
         elif kind == "event":
             event = message["data"]
             payload = json.dumps(event, sort_keys=True, separators=(",", ":"))
@@ -98,6 +108,7 @@ def main():
             if previous and previous[0] != payload:
                 raise ValueError("Conflicting idempotency key")
             store.execute("INSERT OR IGNORE INTO accepted VALUES(?,?,?)", (event["session"], event["event_seq"], payload))
+            store.execute("INSERT INTO receipts VALUES(?)", (message["seq"],))
             store.commit()
             if options.fault == "crash-before-ack":
                 os._exit(24)

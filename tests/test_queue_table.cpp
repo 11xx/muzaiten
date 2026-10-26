@@ -11,6 +11,7 @@
 #include <QBrush>
 #include <QHeaderView>
 #include <QLineEdit>
+#include <QLabel>
 #include <QMenu>
 #include <QScrollBar>
 #include <QSignalSpy>
@@ -18,7 +19,16 @@
 #include <QTest>
 #include <QTimer>
 
+#include <utility>
+
 namespace {
+
+bool hasSearchStatus(const QWidget &widget, const QString &status)
+{
+    for (const auto *label : widget.findChildren<QLabel *>())
+        if (label->text() == status) return true;
+    return false;
+}
 
 QVector<Track> tracksNamed(std::initializer_list<const char *> names)
 {
@@ -266,7 +276,9 @@ private slots:
         }
         view->selectionModel()->setCurrentIndex(view->model()->index(1, 0), QItemSelectionModel::NoUpdate);
 
-        QSignalSpy playSpy(&table, &QueueTable::trackActivated);
+        QVector<CoreCommand> playCommands;
+        connect(&table, &QueueTable::queueCommandRequested, &table,
+                [&playCommands](CoreCommand command) { playCommands.push_back(std::move(command)); });
         QSignalSpy startSpy(&table, &QueueTable::startRadioRequested);
         bool sawPlay = false;
         bool sawCountedPlay = false;
@@ -300,8 +312,13 @@ private slots:
                                           Q_ARG(QPoint, clickedPoint)));
         QVERIFY(sawPlay);
         QVERIFY(!sawCountedPlay);
-        QCOMPARE(playSpy.count(), 1);
-        QCOMPARE(playSpy.first().at(0).toInt(), 1);
+        QCOMPARE(playCommands.size(), 1);
+        const CoreCommand &play = playCommands.first();
+        QCOMPARE(play.kind, CoreCommand::Kind::PlayAt);
+        QCOMPARE(play.row.queueRevision, store.revision());
+        QCOMPARE(play.row.row, 1);
+        QCOMPARE(play.row.path, second.path);
+        QVERIFY(play.explicitJump);
 
         bool sawStartRadio = false;
         QTimer::singleShot(0, [&]() {
@@ -348,7 +365,9 @@ private slots:
         auto *view = table.findChild<QTableView *>();
         QVERIFY(view != nullptr);
 
-        QSignalSpy refreshSpy(&table, &QueueTable::refreshRadioPicksBelowRequested);
+        QVector<CoreCommand> refreshCommands;
+        connect(&table, &QueueTable::queueCommandRequested, &table,
+                [&refreshCommands](CoreCommand command) { refreshCommands.push_back(std::move(command)); });
         bool sawAction = false;
         QTimer::singleShot(0, [&]() {
             auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
@@ -370,8 +389,12 @@ private slots:
                                           Qt::DirectConnection,
                                           Q_ARG(QPoint, rowRect.center())));
         QVERIFY(sawAction);
-        QCOMPARE(refreshSpy.count(), 1);
-        QCOMPARE(refreshSpy.first().first().toInt(), 0);
+        QCOMPARE(refreshCommands.size(), 1);
+        const CoreCommand &refresh = refreshCommands.first();
+        QCOMPARE(refresh.kind, CoreCommand::Kind::RefreshRadioPicks);
+        QCOMPARE(refresh.row.queueRevision, store.revision());
+        QCOMPARE(refresh.row.row, 0);
+        QCOMPARE(refresh.row.path, first.path);
     }
 
     void currentPlayingDoesNotStealSelection()
@@ -458,13 +481,14 @@ private slots:
         // Typing drives the same matcher the main panels use; two rows match
         // "gamma" and the cursor jumps to the first (row 2).
         edit->setText(QStringLiteral("gamma"));
-        QCOMPARE(table.currentRow(), 2);
+        QTRY_COMPARE(table.currentRow(), 2);
 
         edit->setText(QStringLiteral("beta"));
-        QCOMPARE(table.currentRow(), 1);
+        QTRY_COMPARE(table.currentRow(), 1);
 
         // A query with no matches leaves the cursor where it was.
         edit->setText(QStringLiteral("zzz-no-such-track"));
+        QTRY_VERIFY(hasSearchStatus(table, QStringLiteral("No matches · exact")));
         QCOMPARE(table.currentRow(), 1);
     }
 
@@ -602,6 +626,7 @@ private slots:
         table.setCurrentRow(0);
         QTest::keyClick(view, Qt::Key_Slash);
         QTest::keyClicks(edit, QStringLiteral("1"));
+        QTRY_VERIFY(hasSearchStatus(*bar, QStringLiteral("1/13 · exact")));
         const int firstMatch = table.currentRow();
         QTest::keyClick(edit, Qt::Key_Return);
         QVERIFY(bar->isSearchVisible());

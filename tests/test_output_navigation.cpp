@@ -1,0 +1,848 @@
+#include <sstream>
+
+#include "app/AppCore.h"
+#include "app/AppPaths.h"
+#include "db/Database.h"
+#include "db/SettingsMirror.h"
+#include "db/SettingsStore.h"
+#include "ipc/IpcServer.h"
+#include "mpris/MprisService.h"
+#include "playback/DirectDeviceResolver.h"
+#include "playback/PlaybackProfileJson.h"
+#include "player/PlayerCore.h"
+#include "runtime/PlaybackStateKeeper.h"
+#include "runtime/QueueSession.h"
+#include "scrobble/PlayEventRecorder.h"
+
+#define private public
+#include "runtime/OutputController.h"
+#include "ui/MainWindow.h"
+#include "ui/PlayerBar.h"
+#undef private
+
+#include "AudioDeviceFixtures.h"
+#include "NavigationFixture.h"
+
+#include <QAction>
+#include <QApplication>
+#include <QDataStream>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QEventLoop>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLabel>
+#include <QLocalSocket>
+#include <QMenu>
+#include <QPointer>
+#include <QPushButton>
+#include <QScopeGuard>
+#include <QSignalSpy>
+#include <QSqlDatabase>
+#include <QSqlError>
+#include <QSqlQuery>
+#include <QStatusBar>
+#include <QSystemTrayIcon>
+#include <QTemporaryDir>
+#include <QTimer>
+#include <QtTest>
+
+namespace {
+
+QJsonObject ipcRequest(AppCore &core, const QString &command, const QJsonObject &args = {})
+{
+    QLocalSocket socket;
+    QEventLoop loop;
+    QTimer deadline;
+    deadline.setSingleShot(true);
+    deadline.setInterval(1000);
+    QObject::connect(&socket, &QLocalSocket::connected, &loop, [&] {
+        socket.write(QJsonDocument(QJsonObject{{QStringLiteral("command"), command},
+                                              {QStringLiteral("args"), args}})
+                         .toJson(QJsonDocument::Compact) + '\n');
+    });
+    QObject::connect(&socket, &QLocalSocket::readyRead, &loop, [&] {
+        if (socket.canReadLine()) loop.quit();
+    });
+    QObject::connect(&socket, &QLocalSocket::errorOccurred, &loop, &QEventLoop::quit);
+    QObject::connect(&deadline, &QTimer::timeout, &loop, &QEventLoop::quit);
+    socket.connectToServer(core.ipc()->serverPath());
+    deadline.start();
+    loop.exec();
+    return QJsonDocument::fromJson(socket.readLine()).object();
+}
+
+bool writeSilentWav(const QString &path, quint32 seconds = 1)
+{
+    constexpr quint32 sampleRate = 8000;
+    constexpr quint16 channels = 1;
+    constexpr quint16 bitsPerSample = 16;
+    const quint32 dataBytes = sampleRate * seconds * channels * (bitsPerSample / 8);
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly)) return false;
+    QDataStream out(&file);
+    out.setByteOrder(QDataStream::LittleEndian);
+    out.writeRawData("RIFF", 4);
+    out << quint32{36 + dataBytes};
+    out.writeRawData("WAVEfmt ", 8);
+    out << quint32{16} << quint16{1} << channels << sampleRate;
+    out << quint32{sampleRate * channels * (bitsPerSample / 8)};
+    out << quint16{channels * (bitsPerSample / 8)} << bitsPerSample;
+    out.writeRawData("data", 4);
+    out << dataBytes;
+    for (quint32 sample = 0; sample < sampleRate * seconds; ++sample) out << qint16{0};
+    return out.status() == QDataStream::Ok;
+}
+
+PlaybackProfile directProfile(const QString &id, const QString &hw)
+{
+    PlaybackProfile profile;
+    profile.mode = QStringLiteral("bit-perfect");
+    profile.sink = QStringLiteral("alsa");
+    profile.device = hw;
+    profile.deviceId = id;
+    profile.deviceLabel = QStringLiteral("Card A");
+    profile.softwareVolume = false;
+    profile.releaseSinkOnPause = true;
+    return profile;
+}
+
+QString outputStateTemplate()
+{
+    const QString evidenceRoot = qEnvironmentVariable("MUZAITEN_TEST_EVIDENCE_DIR");
+    return QDir(evidenceRoot.isEmpty() ? QDir::tempPath() : evidenceRoot)
+        .filePath(QStringLiteral("output-navigation-XXXXXX"));
+}
+
+// Policy tests need deterministic native-DSD support without decoding a DSD file.
+class DsdPlayback final : public PlaybackBackend {
+public:
+    void setProfile(const PlaybackProfile &profile) override { m_profile = profile; noteTransportRequest(); emit outputStatusChanged(); }
+    void play(const QUrl &url) override { noteTransportRequest(); m_source = url; setState(State::Playing); }
+    void loadPaused(const QUrl &url) override { noteTransportRequest(); m_source = url; setState(State::Paused); }
+    void prepareNext(const QUrl &) override {}
+    void pause() override { setState(State::Paused); }
+    void resume() override { setState(State::Playing); }
+    void stop() override { noteTransportRequest(); m_source.clear(); setState(State::Stopped); }
+    void seek(qint64 position) override { noteTransportRequest(); m_position = position; emit positionChanged(position); }
+    void setVolume(double) override {}
+    State state() const override { return m_state; }
+    bool hasSource() const override { return !m_source.isEmpty(); }
+    qint64 position() const override { return m_position; }
+    qint64 duration() const override { return 180000; }
+    DsdSupport dsdSupport() const override { return {true, true}; }
+private:
+    void setState(State state) { m_state = state; emit stateChanged(state); }
+    PlaybackProfile m_profile;
+    QUrl m_source;
+    State m_state = State::Stopped;
+    qint64 m_position = 0;
+};
+
+QList<QTimer *> ownershipTimers(OutputController &output, const QList<QTimer *> &before)
+{
+    QList<QTimer *> result;
+    for (auto *timer : output.findChildren<QTimer *>())
+        if (!before.contains(timer) && timer->interval() == 1000) result.append(timer);
+    return result;
+}
+
+QSqlDatabase libraryConnection(const AppCore &core)
+{
+    for (const auto &name : QSqlDatabase::connectionNames()) {
+        if (!name.startsWith(QStringLiteral("main-"))) continue;
+        const auto candidate = QSqlDatabase::database(name, false);
+        if (candidate.databaseName() == core.databasePath()) return candidate;
+    }
+    return {};
+}
+
+QString persistedProfile(QSqlDatabase db)
+{
+    QSqlQuery query(db);
+    query.prepare(QStringLiteral("SELECT value FROM app_settings WHERE key='playback.profile'"));
+    return query.exec() && query.next() ? query.value(0).toString() : QString();
+}
+
+bool flushMirror(const std::shared_ptr<SettingsMirror> &mirror, bool expected = true)
+{
+    struct Result { bool done = false; bool ok = false; };
+    auto result = std::make_shared<Result>();
+    QObject context;
+    mirror->flush(&context, [result](bool ok) { result->done = true; result->ok = ok; });
+    return QTest::qWaitFor([result] { return result->done; }, 10000) && result->ok == expected;
+}
+
+} // namespace
+
+class OutputNavigationTest final : public QObject {
+    Q_OBJECT
+private slots:
+    void init()
+    {
+        QVERIFY(m_stateRoot.isValid());
+        if (!qEnvironmentVariableIsEmpty("MUZAITEN_TEST_EVIDENCE_DIR")) {
+            m_stateRoot.setAutoRemove(false);
+            qInfo("Retained fixture: %s", qPrintable(m_stateRoot.path()));
+        }
+        QString name = QString::fromLatin1(QTest::currentTestFunction());
+        if (qstrlen(QTest::currentDataTag()) > 0) name += QLatin1Char('/') + QString::fromLatin1(QTest::currentDataTag());
+        const QString root = m_stateRoot.filePath(name);
+        QVERIFY(QDir().mkpath(root));
+        qputenv("MUZAITEN_STATE_ROOT", root.toUtf8());
+        qputenv("MUZAITEN_DEMO_SILENT_AUDIO", "1");
+    }
+    void cleanup()
+    {
+        qunsetenv("MUZAITEN_STATE_ROOT");
+        qunsetenv("MUZAITEN_DEMO_SILENT_AUDIO");
+    }
+
+    // A paused startup request keeps its queue identity and resume position
+    // until the first frontend can ask for native device takeover.
+    void startupDsdTakeoverWaitsForFirstWindow()
+    {
+        FakeAudioGraph graph;
+        graph.cards = {{42, 999, QStringLiteral("test-startup-dsd"), QStringLiteral("Test DSD card")}};
+        Track dsd;
+        dsd.path = m_stateRoot.filePath(QStringLiteral("startup.wav"));
+        dsd.filename = QStringLiteral("startup.wav");
+        dsd.codec = QStringLiteral("dsf");
+        QVERIFY(writeSilentWav(dsd.path));
+        Track next;
+        next.path = m_stateRoot.filePath(QStringLiteral("next.wav"));
+        next.filename = QStringLiteral("next.wav");
+        next.codec = QStringLiteral("wav");
+        QVERIFY(writeSilentWav(next.path));
+        {
+            NavigationFixture saved([] { return new DsdPlayback; });
+            QVERIFY(saved.start());
+            auto &core = saved.core();
+            PlaybackProfile profile;
+            profile.allowResample = false;
+            profile.deviceId = graph.cards.first().stableId;
+            profile.device = QStringLiteral("hw:999");
+            core.outputController()->initializeProfile(profile);
+            QVERIFY(core.saveActivePlaybackProfile(profile));
+            core.player()->resetQueue({dsd, next}, 0);
+            core.queueSession()->saveQueueState();
+            core.playbackStateKeeper()->shutdown();
+            const QJsonObject playback{{QStringLiteral("queueIndex"), 0}, {QStringLiteral("trackPath"), dsd.path},
+                                       {QStringLiteral("positionMs"), QStringLiteral("42000")},
+                                       {QStringLiteral("state"), QStringLiteral("paused")}};
+            QVERIFY(core.settings()->setSetting(QStringLiteral("playback.state"),
+                QString::fromUtf8(QJsonDocument(playback).toJson(QJsonDocument::Compact))));
+            QVERIFY(flushMirror(core.settings()->mirror()));
+            QVERIFY(flushMirror(core.database()->settingsMirror()));
+        }
+        NavigationFixture restored([] { return new DsdPlayback; });
+        QVERIFY(restored.start());
+        auto &core = restored.core();
+        QTRY_COMPARE(core.player()->queueIndex(), 0);
+        QTRY_COMPARE(core.player()->currentTrack().path, dsd.path);
+        QTRY_VERIFY(core.player()->pendingDsdTakeoverRequest().has_value());
+        const auto pending = core.player()->pendingDsdTakeoverRequest();
+        QCOMPARE(pending->track.path, dsd.path);
+        QCOMPARE(pending->device, QStringLiteral("hw:999"));
+        QCOMPARE(pending->resumePositionMs, qint64{42000});
+        QCOMPARE(core.backend()->state(), PlaybackBackend::State::Stopped);
+        QVERIFY(restored.window() == nullptr);
+        emit core.notice(QStringLiteral("Synthetic storage warning"), 15000);
+        restored.showWindow();
+        QVERIFY(restored.window() != nullptr);
+        QTRY_VERIFY(restored.window()->m_dsdTakeoverPromptActive);
+        QTRY_VERIFY(restored.client()->snapshot().pendingDsdTakeover.has_value());
+        QCOMPARE(restored.client()->snapshot().pendingDsdTakeover->device, QStringLiteral("hw:999"));
+        QTRY_VERIFY(restored.window()->statusBar()->currentMessage().contains(QStringLiteral("DSD needs")));
+        QCOMPARE(core.player()->queueIndex(), 0);
+    }
+
+    void dsdPlannerSurvivesWindowRelease()
+    {
+        FakeAudioGraph graph;
+        graph.cards = {{43, 999, QStringLiteral("test-headless-dsd"), QStringLiteral("Test headless DSD card")}};
+        NavigationFixture runtime([] { return new DsdPlayback; });
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        runtime.showWindow();
+        QPointer<MainWindow> released = runtime.window();
+        runtime.releaseWindow();
+        QVERIFY(released.isNull());
+        PlaybackProfile active = core.activePlaybackProfile();
+        active.allowResample = false;
+        active.deviceId = graph.cards.first().stableId;
+        active.device = QStringLiteral("hw:999");
+        core.outputController()->initializeProfile(active);
+        QVERIFY(runtime.drain());
+        runtime.showWindow();
+        QCOMPARE(runtime.window()->m_playbackProfile.allowResample, false);
+        runtime.releaseWindow();
+        QVERIFY(runtime.window() == nullptr);
+        Track track;
+        track.path = m_stateRoot.filePath(QStringLiteral("headless.dsf"));
+        track.filename = QStringLiteral("headless.dsf");
+        track.codec = QStringLiteral("dsf");
+        QFile file(track.path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write("synthetic"), qint64{9});
+        file.close();
+        QString reason;
+        connect(core.player(), &PlayerCore::trackStartSkipped, &core,
+                [&reason](const Track &, const QString &value) { reason = value; });
+        core.player()->appendTracks({track});
+        core.player()->playAt(0);
+        QTRY_VERIFY(reason.contains(QStringLiteral("Open the window")));
+    }
+
+    // A failed durable write reports an error without undoing the selected
+    // output; a later successful write saves the current logical selection.
+    void outputChoiceRemainsActiveWhenStorageRejectsIt()
+    {
+        NavigationFixture runtime;
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        const auto mirror = core.database()->settingsMirror();
+        QVERIFY(flushMirror(mirror));
+        auto library = libraryConnection(core);
+        QVERIFY(library.isValid());
+        const QString saved = persistedProfile(library);
+        QSqlQuery query(library);
+        QVERIFY(query.exec(QStringLiteral("CREATE TRIGGER reject_profile_insert BEFORE INSERT ON app_settings "
+            "WHEN NEW.key='playback.profile' BEGIN SELECT RAISE(ABORT,'synthetic profile write failure'); END")));
+        QVERIFY(query.exec(QStringLiteral("CREATE TRIGGER reject_profile_update BEFORE UPDATE ON app_settings "
+            "WHEN NEW.key='playback.profile' BEGIN SELECT RAISE(ABORT,'synthetic profile write failure'); END")));
+        const auto restoreWrites = qScopeGuard([&query] {
+            query.exec(QStringLiteral("DROP TRIGGER IF EXISTS reject_profile_insert"));
+            query.exec(QStringLiteral("DROP TRIGGER IF EXISTS reject_profile_update"));
+        });
+        QSignalSpy failures(mirror.get(), &SettingsMirror::writeFailed);
+        auto windowOwner = runtime.makeWindow();
+        auto &window = *windowOwner;
+        PlaybackProfile active = core.activePlaybackProfile();
+        active.sharedEndpoint = QStringLiteral("synthetic-output");
+        active.allowResample = false;
+        window.applyProfileTransition(window.m_playbackProfile, active);
+        QVERIFY(runtime.drain());
+        QCOMPARE(core.activePlaybackProfile().sharedEndpoint, QStringLiteral("synthetic-output"));
+        QCOMPARE(playbackProfileFromJson(mirror->setting(QStringLiteral("playback.profile"))).sharedEndpoint,
+                 QStringLiteral("synthetic-output"));
+        QVERIFY(flushMirror(mirror, false));
+        QTRY_VERIFY(!failures.isEmpty());
+        QCOMPARE(persistedProfile(library), saved);
+        QTRY_VERIFY(window.statusBar()->currentMessage().contains(QStringLiteral("settings write failed"), Qt::CaseInsensitive));
+        QVERIFY(query.exec(QStringLiteral("DROP TRIGGER reject_profile_insert")));
+        QVERIFY(query.exec(QStringLiteral("DROP TRIGGER reject_profile_update")));
+        emit core.backend()->sharedEndpointChosenExternally(QStringLiteral("mixer-output"), QStringLiteral("Mixer"));
+        QVERIFY(flushMirror(mirror));
+        QVERIFY(runtime.drain());
+        const auto stored = playbackProfileFromJson(persistedProfile(library));
+        QCOMPARE(stored.sharedEndpoint, QStringLiteral("mixer-output"));
+        QCOMPARE(stored.allowResample, false);
+        QVERIFY(core.playbackProfileSaveError().isEmpty());
+        QTRY_COMPARE(window.m_playbackProfile.sharedEndpoint, QStringLiteral("mixer-output"));
+        QCOMPARE(window.m_playbackProfile.allowResample, false);
+    }
+
+    void overlappingProfileTransitionsIgnoreStopAfterTrigger()
+    {
+        FakeAudioGraph graph;
+        NavigationFixture runtime;
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        auto *output = core.outputController();
+        Track track;
+        track.path = m_stateRoot.filePath(QStringLiteral("profile-transition.wav"));
+        QVERIFY(writeSilentWav(track.path));
+        core.player()->resetQueue({track}, 0);
+        const auto before = output->findChildren<QTimer *>();
+        PlaybackProfile next;
+        next.device = QStringLiteral("hw:stop-after-profile-test");
+        output->applyOutputProfile(next, next.device, -1, 0, 0, true, true, {});
+        output->applyOutputProfile(next, next.device, -1, 0, 0, true, true, {});
+        const auto waits = ownershipTimers(*output, before);
+        QCOMPARE(waits.size(), 2);
+        emit core.player()->stopAfterTriggered();
+        for (auto *timer : waits)
+            for (int tick = 0; tick < 11; ++tick)
+                QVERIFY(QMetaObject::invokeMethod(timer, "timeout", Qt::DirectConnection));
+        QVERIFY(!core.backend()->hasSource());
+    }
+
+    void sharedEndpointPersistsAndIsSurfaced()
+    {
+        NavigationFixture runtime;
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        auto windowOwner = runtime.makeWindow();
+        auto &window = *windowOwner;
+        PlaybackProfile profile;
+        profile.sharedEndpoint = QStringLiteral("desk_dac");
+        profile.sharedEndpointLabel = QStringLiteral("Desk DAC");
+        profile.sharedEndpointFallback = true;
+        window.applyProfileTransition(window.m_playbackProfile, profile);
+        QVERIFY(runtime.drain());
+        QCOMPARE(window.m_playbackProfile.sharedEndpoint, QStringLiteral("desk_dac"));
+        QCOMPARE(window.m_playbackProfile.sharedEndpointLabel, QStringLiteral("Desk DAC"));
+        QVERIFY(window.m_playbackProfile.sharedEndpointFallback);
+        QVERIFY(!window.m_outputIndicator->isHidden());
+        QCOMPARE(window.m_outputIndicator->text(), QStringLiteral("Output choice unsupported"));
+        const auto status = ipcRequest(core, QStringLiteral("status")).value(QStringLiteral("output")).toObject();
+        QCOMPARE(status.value(QStringLiteral("route")).toString(), QStringLiteral("unsupported"));
+        QCOMPARE(status.value(QStringLiteral("preferred")).toString(), QStringLiteral("desk_dac"));
+        emit core.backend()->sharedEndpointChosenExternally(QStringLiteral("virtual_mix"), QStringLiteral("Virtual mix"));
+        QVERIFY(runtime.drain());
+        QCOMPARE(window.m_playbackProfile.sharedEndpoint, QStringLiteral("virtual_mix"));
+        const auto saved = QJsonDocument::fromJson(core.database()->setting(QStringLiteral("playback.profile")).toUtf8()).object();
+        QCOMPARE(saved.value(QStringLiteral("sharedEndpoint")).toString(), QStringLiteral("virtual_mix"));
+        QCOMPARE(saved.value(QStringLiteral("sharedEndpointLabel")).toString(), QStringLiteral("Virtual mix"));
+        window.applyProfileTransition(window.m_playbackProfile, PlaybackProfile{});
+        QVERIFY(runtime.drain());
+        QVERIFY(window.m_outputIndicator->isHidden());
+    }
+
+    void directIdentityRefusesReusedNumber()
+    {
+        FakeAudioGraph graph;
+        graph.cards = {{41, 2, QStringLiteral("alsa_card.b"), QStringLiteral("Card B")}};
+        NavigationFixture runtime;
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        auto windowOwner = runtime.makeWindow();
+        auto &window = *windowOwner;
+        const auto profile = directProfile(QStringLiteral("alsa_card.a"), QStringLiteral("hw:2"));
+        window.applyProfileTransition(window.m_playbackProfile, profile);
+        QVERIFY(runtime.drain());
+        QCOMPARE(window.m_playbackProfile.device, QStringLiteral("hw:2"));
+        emit core.backend()->errorOccurred(QStringLiteral("Device or resource busy"));
+        QVERIFY(runtime.drain());
+        QVERIFY(window.m_takeOverDeviceButton->isHidden());
+        window.attemptDeviceTakeover();
+        QVERIFY(runtime.drain());
+        Track track;
+        track.path = m_stateRoot.filePath(QStringLiteral("direct.wav"));
+        QVERIFY(writeSilentWav(track.path));
+        core.player()->resetQueue({track}, 0);
+        core.player()->playAt(0);
+        QTRY_COMPARE(core.backend()->state(), PlaybackBackend::State::Buffering);
+        QCOMPARE(core.backend()->outputStatus().preferredLabel, QStringLiteral("Card A"));
+        QTRY_COMPARE(window.m_outputIndicator->text(), QStringLiteral("Waiting for Card A"));
+        QVERIFY(!window.m_outputIndicator->isHidden());
+        window.applyProfileTransition(window.m_playbackProfile, profile.toSharedMode());
+        QVERIFY(runtime.drain());
+        QVERIFY2(graph.profileSwitches.isEmpty(), "card B was switched");
+        core.backend()->stop();
+    }
+
+    void deviceOwnershipWaitDoesNotBlockTheWindow()
+    {
+        FakeAudioGraph graph;
+        graph.cards = {{42, 3, QStringLiteral("alsa_card.a"), QStringLiteral("Card A"), true, false}};
+        NavigationFixture runtime;
+        QVERIFY(runtime.start());
+        auto *output = runtime.core().outputController();
+        graph.readDelayMs = 300;
+        int finished = 0;
+        QElapsedTimer clock;
+        clock.start();
+        output->waitForDeviceOwnership(QStringLiteral("hw:3"), QStringLiteral("alsa_card.a"), true, -1, [&] { ++finished; });
+        QVERIFY(clock.elapsed() < 200);
+        QCOMPARE(finished, 0);
+        QTRY_VERIFY(graph.dumps >= 1);
+        QCOMPARE(finished, 0);
+        graph.cards[0].hasSink = true;
+        QTRY_COMPARE_WITH_TIMEOUT(finished, 1, 5000);
+        graph.cards[0].hasSink = false;
+        output->waitForDeviceOwnership(QStringLiteral("hw:3"), QStringLiteral("alsa_card.a"), true, -1, [&] { ++finished; });
+        ++output->m_transition;
+        graph.cards[0].hasSink = true;
+        const int reads = graph.dumps;
+        QTest::qWait(1800);
+        QCOMPARE(finished, 1);
+        QVERIFY(graph.dumps <= reads + 1);
+    }
+
+    void dsdPromptLooksUpItsDeviceOnce()
+    {
+        FakeAudioGraph graph;
+        graph.cards = {{42, 3, QStringLiteral("alsa_card.a"), QStringLiteral("Card A")}};
+        NavigationFixture runtime([] { return new DsdPlayback; });
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        auto windowOwner = runtime.makeWindow();
+        auto &window = *windowOwner;
+        auto *output = core.outputController();
+        output->initializeProfile(directProfile(QStringLiteral("alsa_card.a"), QStringLiteral("hw:3")));
+        output->showDsdTakeoverPrompt(Track{}, QStringLiteral("hw:3"));
+        QVERIFY(runtime.drain());
+        const int reads = graph.dumps;
+        for (int tick = 0; tick < 3; ++tick)
+            QVERIFY(QMetaObject::invokeMethod(&output->m_promptTimer, "timeout", Qt::DirectConnection));
+        QVERIFY(runtime.drain());
+        QCOMPARE(graph.dumps, reads);
+        QCOMPARE(runtime.client()->snapshot().takeoverSecondsRemaining, 7);
+        QVERIFY(window.statusBar()->currentMessage().startsWith(QStringLiteral("DSD needs Card A.")));
+        window.resolveDsdTakeoverPrompt(false);
+        QVERIFY(runtime.drain());
+        QCOMPARE(output->takeoverRequestId(), quint64{0});
+    }
+
+    void directIdentityRecoversAtNewNumber()
+    {
+        FakeAudioGraph graph;
+        graph.cards = {{41, 2, QStringLiteral("alsa_card.b"), QStringLiteral("Card B")}};
+        NavigationFixture runtime;
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        core.outputController()->initializeProfile(directProfile(QStringLiteral("alsa_card.a"), QStringLiteral("hw:2")));
+        Track track;
+        track.path = m_stateRoot.filePath(QStringLiteral("direct.wav"));
+        QVERIFY(writeSilentWav(track.path));
+        core.player()->resetQueue({track}, 0);
+        core.player()->playAt(0);
+        QCOMPARE(core.backend()->state(), PlaybackBackend::State::Buffering);
+        graph.cards.append({42, 3, QStringLiteral("alsa_card.a"), QStringLiteral("Card A"), false, false});
+        core.directDevices()->invalidate();
+        emit core.directDevices()->cardsChanged();
+        QTRY_COMPARE_WITH_TIMEOUT(core.backend()->state(), PlaybackBackend::State::Playing, 5000);
+        QCOMPARE(core.backend()->outputStatus().route, OutputStatus::Route::Direct);
+        QCOMPARE(core.directDevices()->resolve(QStringLiteral("alsa_card.a"), QStringLiteral("hw:2")).hwPath, QStringLiteral("hw:3"));
+        QVERIFY(graph.profileSwitches.isEmpty());
+        core.backend()->stop();
+    }
+
+    void identityChangeDuringOwnershipWaitIsCaught()
+    {
+        FakeAudioGraph graph;
+        graph.cards = {{42, 2, QStringLiteral("alsa_card.a"), QStringLiteral("Card A")}};
+        NavigationFixture runtime;
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        auto *output = core.outputController();
+        output->initializeProfile(directProfile(QStringLiteral("alsa_card.a"), QStringLiteral("hw:2")));
+        Track track;
+        track.path = m_stateRoot.filePath(QStringLiteral("direct.wav"));
+        QVERIFY(writeSilentWav(track.path));
+        core.player()->resetQueue({track}, 0);
+        const auto before = output->findChildren<QTimer *>();
+        output->attemptDeviceTakeover();
+        const QVector<QPair<int, int>> takenOver{{42, 0}};
+        QCOMPARE(graph.profileSwitches, takenOver);
+        const auto waits = ownershipTimers(*output, before);
+        QCOMPARE(waits.size(), 1);
+        graph.cards = {{41, 2, QStringLiteral("alsa_card.b"), QStringLiteral("Card B"), false, false}};
+        core.directDevices()->invalidate();
+        QVERIFY(QMetaObject::invokeMethod(waits.first(), "timeout", Qt::DirectConnection));
+        QTRY_COMPARE_WITH_TIMEOUT(core.backend()->state(), PlaybackBackend::State::Buffering, 3000);
+        QCOMPARE(graph.profileSwitches, takenOver);
+        core.backend()->stop();
+    }
+
+    void supersededOutputChangeStandsDown()
+    {
+        FakeAudioGraph graph;
+        graph.cards = {{42, 3, QStringLiteral("alsa_card.a"), QStringLiteral("Card A"), false, true}};
+        NavigationFixture runtime;
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        auto *output = core.outputController();
+        const auto before = output->findChildren<QTimer *>();
+        output->applyOutputProfile(directProfile(QStringLiteral("alsa_card.a"), QStringLiteral("hw:3")), {}, -1, -1, 0, false, false, {});
+        const auto waits = ownershipTimers(*output, before);
+        QCOMPARE(waits.size(), 1);
+        output->applyOutputProfile(PlaybackProfile{}, {}, -1, -1, 0, false, false, {});
+        QCOMPARE(core.backend()->outputStatus().route, OutputStatus::Route::System);
+        for (int tick = 0; tick < 11; ++tick)
+            QVERIFY(QMetaObject::invokeMethod(waits.first(), "timeout", Qt::DirectConnection));
+        QCOMPARE(core.backend()->outputStatus().route, OutputStatus::Route::System);
+    }
+
+    void directCheckOutlivesTheWindow()
+    {
+        FakeAudioGraph graph;
+        graph.cards = {{42, 3, QStringLiteral("alsa_card.a"), QStringLiteral("Card A"), false, false}};
+        NavigationFixture runtime;
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        runtime.showWindow();
+        runtime.releaseWindow();
+        core.outputController()->initializeProfile(directProfile(QStringLiteral("alsa_card.a"), QStringLiteral("hw:2")));
+        Track track;
+        track.path = m_stateRoot.filePath(QStringLiteral("headless.wav"));
+        QVERIFY(writeSilentWav(track.path));
+        core.player()->resetQueue({track}, 0);
+        core.player()->playAt(0);
+        QTRY_COMPARE_WITH_TIMEOUT(core.backend()->state(), PlaybackBackend::State::Playing, 5000);
+        graph.cards.clear();
+        core.directDevices()->invalidate();
+        core.player()->playAt(0);
+        QCOMPARE(core.backend()->state(), PlaybackBackend::State::Buffering);
+        core.backend()->stop();
+    }
+
+    void savedOutputAppliesBeforeTheWindow()
+    {
+        FakeAudioGraph graph;
+        graph.cards = {{42, 3, QStringLiteral("alsa_card.a"), QStringLiteral("Card A"), false, false}};
+        {
+            NavigationFixture runtime;
+            QVERIFY(runtime.start());
+            QVERIFY(runtime.core().saveActivePlaybackProfile(directProfile(QStringLiteral("alsa_card.a"), QStringLiteral("hw:2"))));
+            QVERIFY(flushMirror(runtime.core().database()->settingsMirror()));
+        }
+        {
+            NavigationFixture runtime;
+            QVERIFY(runtime.start());
+            auto &core = runtime.core();
+            QCOMPARE(core.backend()->outputStatus().route, OutputStatus::Route::Direct);
+            {
+                auto window = runtime.makeWindow();
+                QCOMPARE(window->m_playbackProfile.device, QStringLiteral("hw:3"));
+            }
+            PlaybackProfile shared;
+            shared.sharedEndpoint = QStringLiteral("desk_dac");
+            QVERIFY(core.database()->setSetting(QStringLiteral("playback.profile"), playbackProfileToJson(shared)));
+            QVERIFY(flushMirror(core.database()->settingsMirror()));
+        }
+        NavigationFixture runtime;
+        QVERIFY(runtime.start());
+        QCOMPARE(runtime.core().backend()->outputStatus().preferredEndpoint, QStringLiteral("desk_dac"));
+        QVERIFY(runtime.core().saveActivePlaybackProfile(PlaybackProfile{}));
+    }
+
+    void waitingStartKeepsTheQueue()
+    {
+        FakeAudioGraph graph;
+        NavigationFixture runtime;
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        core.outputController()->initializeProfile(directProfile(QStringLiteral("alsa_card.a"), QStringLiteral("hw:2")));
+        QJsonArray paths;
+        for (const char *name : {"one.wav", "two.wav", "three.wav"}) {
+            const auto path = m_stateRoot.filePath(QString::fromLatin1(name));
+            QVERIFY(writeSilentWav(path));
+            paths.append(path);
+        }
+        const auto reply = ipcRequest(core, QStringLiteral("enqueue"),
+            {{QStringLiteral("paths"), paths}, {QStringLiteral("play"), true}});
+        QVERIFY(reply.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(core.backend()->state(), PlaybackBackend::State::Buffering);
+        QCOMPARE(core.player()->queue().size(), 3);
+        QTest::qWait(300);
+        QCOMPARE(core.player()->queue().size(), 3);
+        QCOMPARE(core.player()->queueIndex(), 0);
+        core.backend()->stop();
+    }
+
+    void mixerChoiceIsSavedWithoutAWindow()
+    {
+        const auto savedEndpoint = [](AppCore &core) {
+            return playbackProfileFromJson(core.database()->setting(QStringLiteral("playback.profile"))).sharedEndpoint;
+        };
+        {
+            NavigationFixture runtime;
+            QVERIFY(runtime.start());
+            auto &core = runtime.core();
+            PlaybackProfile profile;
+            profile.sharedEndpoint = QStringLiteral("desk_dac");
+            profile.releaseSinkOnPause = false;
+            core.outputController()->initializeProfile(profile);
+            QVERIFY(core.saveActivePlaybackProfile(profile));
+            emit core.backend()->sharedEndpointChosenExternally(QStringLiteral("virtual_mix"), QStringLiteral("Virtual mix"));
+            QCOMPARE(savedEndpoint(core), QStringLiteral("virtual_mix"));
+            QVERIFY(!playbackProfileFromJson(core.database()->setting(QStringLiteral("playback.profile"))).releaseSinkOnPause);
+            {
+                auto window = runtime.makeWindow();
+                QCOMPARE(window->m_playbackProfile.sharedEndpoint, QStringLiteral("virtual_mix"));
+            }
+            QVERIFY(runtime.drain());
+            emit core.backend()->sharedEndpointChosenExternally(QStringLiteral("headphones"), QStringLiteral("Headphones"));
+            QCOMPARE(savedEndpoint(core), QStringLiteral("headphones"));
+            auto recreated = runtime.makeWindow();
+            QCOMPARE(recreated->m_playbackProfile.sharedEndpoint, QStringLiteral("headphones"));
+            QCOMPARE(recreated->m_playbackProfile.sharedEndpointLabel, QStringLiteral("Headphones"));
+            emit core.backend()->sharedEndpointChosenExternally(QStringLiteral("desk_dac"), QStringLiteral("Desk DAC"));
+            QVERIFY(runtime.drain());
+            QCOMPARE(recreated->m_playbackProfile.sharedEndpoint, QStringLiteral("desk_dac"));
+            QCOMPARE(savedEndpoint(core), QStringLiteral("desk_dac"));
+            QVERIFY(flushMirror(core.database()->settingsMirror()));
+        }
+        NavigationFixture restarted;
+        QVERIFY(restarted.start());
+        QCOMPARE(restarted.core().backend()->outputStatus().preferredEndpoint, QStringLiteral("desk_dac"));
+        QVERIFY(restarted.core().saveActivePlaybackProfile(PlaybackProfile{}));
+    }
+
+    void outputChangeWhileWaitingResumesHeldTrack_data()
+    {
+        QTest::addColumn<bool>("pausedWait");
+        QTest::newRow("waiting to play") << false;
+        QTest::newRow("paused while waiting") << true;
+    }
+    void outputChangeWhileWaitingResumesHeldTrack()
+    {
+        QFETCH(bool, pausedWait);
+        FakeAudioGraph graph;
+        graph.cards = {{42, 3, QStringLiteral("alsa_card.a"), QStringLiteral("Card A"), false, false}};
+        NavigationFixture runtime;
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        auto windowOwner = runtime.makeWindow();
+        auto &window = *windowOwner;
+        core.outputController()->initializeProfile(directProfile(QStringLiteral("alsa_card.a"), QStringLiteral("hw:3")));
+        Track track;
+        track.path = m_stateRoot.filePath(QStringLiteral("held.wav"));
+        track.durationMs = 20000;
+        QVERIFY(writeSilentWav(track.path, 20));
+        core.player()->resetQueue({track}, 0);
+        core.player()->playAt(0);
+        QTRY_COMPARE_WITH_TIMEOUT(core.backend()->state(), PlaybackBackend::State::Playing, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(core.backend()->position() >= 1500, 8000);
+        core.backend()->pause();
+        graph.cards.clear();
+        core.directDevices()->invalidate();
+        core.backend()->resume();
+        QCOMPARE(core.backend()->state(), PlaybackBackend::State::Buffering);
+        const auto held = core.backend()->position();
+        QVERIFY(held >= 1500);
+        if (pausedWait) {
+            core.backend()->pause();
+            QCOMPARE(core.backend()->state(), PlaybackBackend::State::Paused);
+        }
+        window.applyProfileTransition(window.m_playbackProfile, PlaybackProfile{});
+        QVERIFY(runtime.drain());
+        const auto expected = pausedWait ? PlaybackBackend::State::Paused : PlaybackBackend::State::Playing;
+        QTRY_COMPARE_WITH_TIMEOUT(core.backend()->state(), expected, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(core.backend()->position() >= held - 300, 5000);
+        QCOMPARE(core.player()->currentTrack().path, track.path);
+        QCOMPARE(core.backend()->outputStatus().route, OutputStatus::Route::System);
+        core.backend()->stop();
+    }
+
+    void delayedRestoreBelongsToItsStart_data()
+    {
+        QTest::addColumn<QString>("action");
+        QTest::newRow("manual next") << QStringLiteral("next");
+        QTest::newRow("newer output change") << QStringLiteral("output");
+        QTest::newRow("user seek") << QStringLiteral("seek");
+        QTest::newRow("user pause") << QStringLiteral("pause");
+    }
+    void delayedRestoreBelongsToItsStart()
+    {
+        QFETCH(QString, action);
+        NavigationFixture runtime;
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        auto *output = core.outputController();
+        QVector<Track> tracks;
+        for (const char *name : {"first.wav", "second.wav"}) {
+            Track track;
+            track.path = m_stateRoot.filePath(QString::fromLatin1(name));
+            track.durationMs = 20000;
+            QVERIFY(writeSilentWav(track.path, 20));
+            tracks.append(track);
+        }
+        core.player()->resetQueue(tracks, 0);
+        output->applyOutputProfile(PlaybackProfile{}, {}, -1, 0, 5000, true, true, {});
+        QTest::qWait(150);
+        if (action == QStringLiteral("next")) {
+            runtime.client()->player()->next();
+        } else if (action == QStringLiteral("output")) {
+            output->applyOutputProfile(PlaybackProfile{}, {}, -1, 0, 0, true, true, {});
+        } else if (action == QStringLiteral("seek")) {
+            runtime.client()->backend()->seek(1000);
+        } else {
+            runtime.client()->backend()->pause();
+        }
+        QVERIFY(runtime.drain());
+        QTest::qWait(1000);
+        if (action == QStringLiteral("next")) {
+            QCOMPARE(core.player()->queueIndex(), 1);
+            QVERIFY2(core.backend()->position() < 4000, qPrintable(QString::number(core.backend()->position())));
+            QVERIFY(core.mpris()->positionUsec() < 4000000);
+        } else if (action == QStringLiteral("pause")) {
+            QCOMPARE(core.backend()->state(), PlaybackBackend::State::Paused);
+            QVERIFY2(core.backend()->position() >= 4900, qPrintable(QString::number(core.backend()->position())));
+        } else {
+            QCOMPARE(core.player()->queueIndex(), 0);
+            QVERIFY2(core.backend()->position() < 4000, qPrintable(QString::number(core.backend()->position())));
+        }
+        core.backend()->stop();
+    }
+
+    void stopAfterTriggerCancelsDelayedResume()
+    {
+        NavigationFixture runtime;
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        auto windowOwner = runtime.makeWindow();
+        auto &window = *windowOwner;
+        Track track;
+        track.path = m_stateRoot.filePath(QStringLiteral("resume-race.wav"));
+        track.durationMs = 120000;
+        QVERIFY(writeSilentWav(track.path));
+        core.player()->resetQueue({track}, 0);
+        QSignalSpy playEvents(core.playEventRecorder(), &PlayEventRecorder::playEventReady);
+        core.outputController()->resumePlaybackAt(0, 5000, false, 100);
+        QTRY_VERIFY(core.backend()->hasSource());
+        core.backend()->stop();
+        QVERIFY(runtime.drain());
+        const QString sentinel = QStringLiteral("sentinel");
+        QVERIFY(core.settings()->setSetting(QStringLiteral("playback.state"), sentinel));
+        core.mpris()->setPositionMs(777);
+        const auto elapsed = window.m_playerBar->m_elapsed->text();
+        emit core.player()->stopAfterTriggered();
+        QTest::qWait(150);
+        QCOMPARE(core.mpris()->positionUsec(), qlonglong{777000});
+        QCOMPARE(window.m_playerBar->m_elapsed->text(), elapsed);
+        QCOMPARE(core.settings()->setting(QStringLiteral("playback.state")), sentinel);
+        core.playEventRecorder()->flushSessionEnd();
+        QCOMPARE(playEvents.count(), 0);
+    }
+
+    void manualStopRoutesDisarmStopAfter()
+    {
+        NavigationFixture runtime;
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        auto windowOwner = runtime.makeWindow();
+        auto &window = *windowOwner;
+        const auto arm = [&] {
+            core.player()->armStopAfterCompletions(3);
+            QCOMPARE(core.player()->stopAfterStatus().mode, PlayerCore::StopAfterMode::NaturalCompletions);
+        };
+        arm();
+        emit core.mpris()->stopRequested();
+        QCOMPARE(core.player()->stopAfterStatus().mode, PlayerCore::StopAfterMode::None);
+        arm();
+        emit window.m_playerBar->stopRequested();
+        QVERIFY(runtime.drain());
+        QCOMPARE(core.player()->stopAfterStatus().mode, PlayerCore::StopAfterMode::None);
+        arm();
+        QLocalSocket socket;
+        socket.connectToServer(core.ipc()->serverPath());
+        QVERIFY2(socket.waitForConnected(1000), qPrintable(socket.errorString()));
+        socket.write(QJsonDocument(QJsonObject{{QStringLiteral("command"), QStringLiteral("stop")}}).toJson(QJsonDocument::Compact) + '\n');
+        QVERIFY(socket.waitForBytesWritten(1000));
+        QTRY_VERIFY_WITH_TIMEOUT(socket.bytesAvailable() > 0, 1000);
+        const auto reply = QJsonDocument::fromJson(socket.readLine()).object();
+        QVERIFY(reply.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(core.player()->stopAfterStatus().mode, PlayerCore::StopAfterMode::None);
+        auto *tray = runtime.shell().findChild<QSystemTrayIcon *>();
+        QVERIFY(tray != nullptr && tray->contextMenu() != nullptr);
+        QAction *stop = nullptr;
+        for (auto *action : tray->contextMenu()->actions())
+            if (action->text() == QStringLiteral("Stop")) stop = action;
+        QVERIFY(stop != nullptr);
+        arm();
+        stop->trigger();
+        QVERIFY(runtime.drain());
+        QCOMPARE(core.player()->stopAfterStatus().mode, PlayerCore::StopAfterMode::None);
+    }
+
+private:
+    QTemporaryDir m_stateRoot{outputStateTemplate()};
+};
+
+QTEST_MAIN(OutputNavigationTest)
+#include "test_output_navigation.moc"

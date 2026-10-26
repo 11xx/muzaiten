@@ -1,9 +1,11 @@
 #pragma once
 
 #include "playback/PlaybackBackend.h"
+#include "core/ThreadGuard.h"
 
 #include <QMutex>
 #include <QTimer>
+#include <QStringList>
 
 #include <atomic>
 
@@ -26,6 +28,7 @@ public:
     void play(const QUrl &url) override;
     void loadPaused(const QUrl &url) override;
     void prepareNext(const QUrl &url) override;
+    void setSourceIdentity(const QString &stableMediaUri, const QUrl &resolvedUrl) override;
     void setGaplessStopPending(bool pending) override;
     void pause() override;
     void resume() override;
@@ -40,10 +43,10 @@ public:
     void onGaplessTrackAdvanced() override;
     void setOutputMode(OutputMode mode, const QString &dsdDevice = QString()) override;
     DsdSupport dsdSupport() const override;
-    bool supportsSharedEndpoint() const override { return true; }
+    bool supportsSharedEndpoint() const override { assertRuntimeEntry(); return true; }
     OutputStatus outputStatus() const override;
     QVector<OutputEndpoint> sharedEndpoints(const QString &sinkChoice) const override;
-    void setDirectDeviceCheck(DirectDeviceCheck check) override { m_directCheck = std::move(check); }
+    void setDirectDeviceCheck(DirectDeviceCheck check) override { assertRuntimeEntry(); m_directCheck = std::move(check); }
     void retryDirectDevice() override;
 
     // The sink factory a shared transport choice ("auto", "pipewire",
@@ -54,6 +57,8 @@ public:
     static const char *streamTargetProperty(const QString &factory);
 
 private:
+    void assertRuntimeEntry() const;
+    bool acceptsSource(const QUrl &url) const;
     static void aboutToFinishCallback(GstElement *playbin, void *userData);
     // Links avdemux_dsf's dynamically-added src pad to dsdconvert (userData).
     static void dsdPadAddedCallback(GstElement *demux, GstPad *pad, void *userData);
@@ -192,6 +197,7 @@ private:
     void warmFileHead(const QUrl &url) const;
 
     PlaybackProfile m_profile;
+    QStringList m_redactedSourceUris;
     // The active top-level pipeline. Normally a playbin; in native-DSD mode it is
     // instead the hand-built DSD passthrough GstPipeline. Keeping the single
     // handle lets every generic operation (state, seek, bus, position) stay
@@ -229,7 +235,7 @@ private:
     // streamTarget() as the streaming thread reads it; guarded by m_mutex.
     QByteArray m_streamTargetUtf8;
     // Serializes this backend's writes of the sink's target, which happen on
-    // the GUI thread and, for format reopens, on the streaming thread.
+    // the runtime thread and, for format reopens, on the streaming thread.
     QMutex m_sinkTargetMutex;
     // A card returned from exclusive use is pinned for the first stream only:
     // it dodges a transient default while the card's sink is rebuilt, and must

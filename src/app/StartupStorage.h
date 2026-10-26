@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QJsonObject>
+#include <QMetaType>
 #include <QString>
 #include <QVector>
 #include <stdexcept>
@@ -32,3 +33,5 @@ Report inspect();
 [[noreturn]] void fail(const QString &store, const QString &path, const QString &error);
 
 } // namespace StartupStorage
+
+Q_DECLARE_METATYPE(StartupStorage::Report)

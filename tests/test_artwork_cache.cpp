@@ -73,15 +73,35 @@ QString source(const QTemporaryDir &root, const QString &name, QRgb color, bool 
     return directory;
 }
 
-std::unique_ptr<ArtworkCache> cache(const QString &path, ArtworkRetentionLimits limits)
+struct CacheDeleter {
+    void operator()(ArtworkCache *value) const
+    {
+        if (!value) return;
+        QSignalSpy stopped(value, &ArtworkCache::stopped);
+        value->beginShutdown();
+        if (!QTest::qWaitFor([&] { return !stopped.isEmpty(); }, 5000))
+            QTest::qFail("The artwork worker did not stop", __FILE__, __LINE__);
+        delete value;
+    }
+};
+using CachePtr = std::unique_ptr<ArtworkCache, CacheDeleter>;
+
+void waitInitialized(ArtworkCache &value)
 {
-    auto result = std::make_unique<ArtworkCache>(path, limits);
-    // The worker opens the store before it serves any queued call.
-    QMetaObject::invokeMethod(result.get(), [] {}, Qt::BlockingQueuedConnection);
+    QSignalSpy usage(&value, &ArtworkCache::usageChanged);
+    value.requestUsage();
+    if (!QTest::qWaitFor([&] { return !usage.isEmpty(); }, 5000))
+        QTest::qFail("The artwork worker did not initialize", __FILE__, __LINE__);
+}
+
+CachePtr cache(const QString &path, ArtworkRetentionLimits limits)
+{
+    CachePtr result(new ArtworkCache(path, limits));
+    waitInitialized(*result);
     return result;
 }
 
-std::unique_ptr<ArtworkCache> cache(const QString &path, qint64 bytes = 4 * 1024 * 1024, qint64 rows = 2)
+CachePtr cache(const QString &path, qint64 bytes = 4 * 1024 * 1024, qint64 rows = 2)
 {
     return cache(path, {.payloadBytes = bytes, .rows = rows, .fileBytes = 8 * 1024 * 1024});
 }
@@ -528,7 +548,7 @@ private slots:
         QTemporaryDir root;
         QVERIFY(root.isValid());
         const QString path = root.filePath(QStringLiteral("artwork.sqlite"));
-        auto worker = std::make_unique<ArtworkCache>(path);
+        CachePtr worker(new ArtworkCache(path));
         QSignalSpy usage(worker.get(), &ArtworkCache::usageChanged);
         worker->setBudgetInputs({.albumCount = 1000, .gridSize = 192, .nowPlayingSize = 1024});
         auto latest = [&] { return usage.last().at(0).value<ArtworkCacheUsage>(); };
@@ -561,8 +581,8 @@ private slots:
             QVERIFY(seed(db, 512, 0, 65536, 65536));
         }
         QVERIFY(QFileInfo(path).size() > 32 * 1024 * 1024);
-        auto worker = std::make_unique<ArtworkCache>(path);
-        QMetaObject::invokeMethod(worker.get(), [] {}, Qt::BlockingQueuedConnection);
+        CachePtr worker(new ArtworkCache(path));
+        waitInitialized(*worker);
         Connection db(path);
         QTest::qWait(300);
         QCOMPARE(db.scalar(QStringLiteral("SELECT count(*) FROM artwork_blobs")), 512);

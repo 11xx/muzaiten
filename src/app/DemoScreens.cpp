@@ -1,6 +1,6 @@
 #include "app/DemoScreens.h"
 
-#include "app/AppCore.h"
+#include "ui/DesktopShell.h"
 #include "ui/MainWindow.h"
 
 #include <QApplication>
@@ -18,7 +18,9 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QStandardPaths>
-#include <QThread>
+#include <QTimer>
+#include <QPointer>
+#include <memory>
 #include <algorithm>
 
 namespace {
@@ -131,13 +133,9 @@ bool applyColorScheme(const QString &scheme, QString *error)
 
 void waitForEvents(int ms)
 {
-    QElapsedTimer timer;
-    timer.start();
-    while (timer.elapsed() < ms) {
-        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
-        QThread::msleep(10);
-    }
-    QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+    QEventLoop loop;
+    QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+    loop.exec();
 }
 
 bool saveWindow(MainWindow &window, const QString &path, QString *error)
@@ -336,38 +334,20 @@ QStringList normalizedSchemes(const QStringList &schemes)
     return result;
 }
 
-bool captureOne(AppCore &core, const DemoScreens::Options &options, const QDir &dir, QString *error)
+void captureOne(DesktopShell &core, DemoScreens::Options options, QDir dir, DemoScreens::Completion done)
 {
-    MainWindow *window = core.window();
-    if (window == nullptr) {
-        if (error != nullptr) {
-            *error = QStringLiteral("demo capture requested before the main window exists");
-        }
-        return false;
-    }
-
-    if (!dir.exists() && !QDir().mkpath(dir.absolutePath())) {
-        if (error != nullptr) {
-            *error = QStringLiteral("failed to create %1").arg(dir.absolutePath());
-        }
-        return false;
-    }
-
+    QPointer<MainWindow> window = core.window();
+    if (!window) { done(false, QStringLiteral("demo capture requested before the main window exists")); return; }
+    if (!dir.exists() && !QDir().mkpath(dir.absolutePath())) { done(false, QStringLiteral("failed to create %1").arg(dir.absolutePath())); return; }
     window->resize(options.windowSize);
     window->show();
-    waitForEvents(900);
-
-    if (!window->showDemoNowPlaying(options.nowPlayingQuery,
-                                    options.nowPlaying,
-                                    options.nowPlayingPositionRatio,
-                                    error)) {
-        return false;
-    }
-
-    if (!window->showDemoAlbum(options.artistName, options.albumTitle, error)) return false;
+    window->showDemoNowPlaying(options.nowPlayingQuery, options.nowPlaying, options.nowPlayingPositionRatio,
+        [window, options, dir, done = std::move(done)](bool ok, QString error) mutable {
+        if (!ok || !window) { done(false, error); return; }
+    if (!window->showDemoAlbum(options.artistName, options.albumTitle, &error)) { done(false, error); return; }
     window->showDemoLibraryTrack(options.libraryTrack);
     waitForEvents(1800);
-    if (!saveWindow(*window, dir, QStringLiteral("01-library.png"), error)) return false;
+    if (!saveWindow(*window, dir, QStringLiteral("01-library.png"), &error)) { done(false, error); return; }
 
     activateDigitShortcut(*window, Qt::Key_4);
     if (options.searchVideo && !options.searchQuery.trimmed().isEmpty()) {
@@ -376,70 +356,90 @@ bool captureOne(AppCore &core, const DemoScreens::Options &options, const QDir &
                               options.searchQuery,
                               options.searchKeyDelayMs,
                               dir.filePath(QStringLiteral("02-search.png")),
-                              error)) {
-            return false;
+                              &error)) {
+            done(false, error); return;
         }
     } else {
         setFocusedSearchText(options.searchQuery);
-        if (!saveWindow(*window, dir, QStringLiteral("02-search.png"), error)) return false;
+        if (!saveWindow(*window, dir, QStringLiteral("02-search.png"), &error)) { done(false, error); return; }
     }
 
     window->showDemoQueue(options.queueTrack);
-    if (!saveWindow(*window, dir, QStringLiteral("03-queue.png"), error)) return false;
+    if (!saveWindow(*window, dir, QStringLiteral("03-queue.png"), &error)) { done(false, error); return; }
 
     window->showDemoPlaylist(options.playlistName, options.playlistTrack);
-    if (!saveWindow(*window, dir, QStringLiteral("04-playlists.png"), error)) return false;
+    if (!saveWindow(*window, dir, QStringLiteral("04-playlists.png"), &error)) { done(false, error); return; }
 
     window->showDemoFileExplorer(true, options.fileExplorerLibraryPath, options.fileExplorerLibraryTrack);
-    if (!saveWindow(*window, dir, QStringLiteral("05-file-explorer-library.png"), error)) return false;
+    if (!saveWindow(*window, dir, QStringLiteral("05-file-explorer-library.png"), &error)) { done(false, error); return; }
     window->showDemoFileExplorer(false, options.fileExplorerSystemPath, options.fileExplorerSystemTrack);
-    if (!saveWindow(*window, dir, QStringLiteral("06-file-explorer-system.png"), error)) return false;
+    if (!saveWindow(*window, dir, QStringLiteral("06-file-explorer-system.png"), &error)) { done(false, error); return; }
 
-    return true;
+        done(true, {});
+    });
 }
 
 } // namespace
 
 namespace DemoScreens {
 
-bool capture(AppCore &core, const Options &options, QString *error)
+void capture(DesktopShell &core, const Options &options, Completion complete)
 {
-    QDir dir(options.outputDir);
-    if (!dir.exists() && !QDir().mkpath(dir.absolutePath())) {
-        if (error != nullptr) {
-            *error = QStringLiteral("failed to create %1").arg(dir.absolutePath());
-        }
-        return false;
-    }
-
-    const QStringList schemes = normalizedSchemes(options.colorSchemes);
-    if (schemes.isEmpty()) {
-        return captureOne(core, options, dir, error);
-    }
-    const bool usesPlasmaScheme = std::ranges::any_of(schemes, [](const QString &scheme) {
-        return scheme.compare(QStringLiteral("light"), Qt::CaseInsensitive) != 0
-            && scheme.compare(QStringLiteral("dark"), Qt::CaseInsensitive) != 0;
+    const QDir dir(options.outputDir);
+    if (!dir.exists() && !QDir().mkpath(dir.absolutePath())) { complete(false, QStringLiteral("failed to create %1").arg(dir.absolutePath())); return; }
+    const auto schemes = normalizedSchemes(options.colorSchemes);
+    if (schemes.isEmpty()) { captureOne(core, options, dir, std::move(complete)); return; }
+    const bool usesPlasma = std::ranges::any_of(schemes, [](const QString &scheme) {
+        return scheme.compare(QStringLiteral("light"), Qt::CaseInsensitive) != 0 && scheme.compare(QStringLiteral("dark"), Qt::CaseInsensitive) != 0;
     });
-    const QString restoreScheme = usesPlasmaScheme ? currentPlasmaColorScheme() : QString();
-    for (const QString &scheme : schemes) {
-        if (!applyColorScheme(scheme, error)) {
-            return false;
+    struct Capture {
+        QPointer<DesktopShell> shell;
+        Options options;
+        QDir dir;
+        QStringList schemes;
+        QString restore;
+        int index = 0;
+        Completion finished;
+    };
+    auto state = std::make_shared<Capture>(Capture{&core, options, dir, schemes,
+        usesPlasma ? currentPlasmaColorScheme() : QString{}, 0, std::move(complete)});
+    auto next = std::make_shared<std::function<void()>>();
+    *next = [state, next] {
+        const auto current = state;
+        const auto continuation = next;
+        QString schemeError;
+        if (!current->shell || current->index >= current->schemes.size()) {
+            if (!current->restore.isEmpty()) applyPlasmaColorScheme(current->restore, &schemeError);
+            auto finished = std::move(current->finished);
+            const bool alive = bool(current->shell);
+            *continuation = {};
+            finished(alive, std::move(schemeError));
+            return;
         }
-        QDir schemeDir(dir.filePath(themeDirectoryName(scheme)));
-        if (!captureOne(core, options, schemeDir, error)) {
-            if (!restoreScheme.isEmpty()) {
-                QString ignored;
-                applyPlasmaColorScheme(restoreScheme, &ignored);
-            }
-            return false;
+        const QString scheme = current->schemes[current->index++];
+        if (!applyColorScheme(scheme, &schemeError)) {
+            auto finished = std::move(current->finished);
+            *continuation = {};
+            finished(false, std::move(schemeError));
+            return;
         }
-    }
-    if (!restoreScheme.isEmpty()) {
-        QString ignored;
-        applyPlasmaColorScheme(restoreScheme, &ignored);
-    }
-
-    return true;
+        captureOne(*current->shell, current->options, QDir(current->dir.filePath(themeDirectoryName(scheme))),
+            [current, continuation](bool ok, QString error) {
+                if (ok) {
+                    QTimer::singleShot(0, current->shell, [continuation] {
+                        const auto step = *continuation;
+                        if (step) step();
+                    });
+                    return;
+                }
+                if (!current->restore.isEmpty()) { QString ignored; applyPlasmaColorScheme(current->restore, &ignored); }
+                auto finished = std::move(current->finished);
+                *continuation = {};
+                finished(false, std::move(error));
+            });
+    };
+    const auto first = *next;
+    first();
 }
 
 } // namespace DemoScreens

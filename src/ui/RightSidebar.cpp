@@ -1,6 +1,7 @@
 #include "ui/RightSidebar.h"
 
 #include "db/Database.h"
+#include "runtime/LibraryReader.h"
 #include "ui/AlbumArtFallback.h"
 #include "ui/AlbumArtView.h"
 #include "ui/QueueStore.h"
@@ -51,6 +52,7 @@ RightSidebar::RightSidebar(QWidget *parent)
     m_queueTable->setTableBorders(panelBorders(1, 1, 0, 1));
     m_splitter->addWidget(m_queueTable);
 
+    connect(m_queueTable, &QueueTable::queueCommandRequested, this, &RightSidebar::queueCommandRequested);
     connect(m_queueTable, &QueueTable::trackActivated, this, &RightSidebar::queueTrackActivated);
     connect(m_queueTable, &QueueTable::trackRatingChanged, this, &RightSidebar::queueTrackRatingChanged);
     connect(m_queueTable, &QueueTable::rowsMoveRequested, this, &RightSidebar::queueRowsMoveRequested);
@@ -270,16 +272,16 @@ void RightSidebar::setAlbumArt(const QImage &image)
 
 void RightSidebar::setTrackInfo(const Track &track)
 {
-    // Queue loaders skip the rich audio columns (sampleRateHz, bitDepth, channels,
-    // bitrateKbps, codec) for speed.  Fill them now so the metadata row can show
-    // these values; it's one indexed SQL read per track change — negligible cost.
-    if (m_database != nullptr && !track.path.isEmpty()) {
-        Track rich = track;
-        m_database->enrichTrackForStatus(rich);
-        m_trackInfoPanel->setTrack(rich);
-        return;
-    }
+    const quint64 revision = ++m_trackInfoRevision;
     m_trackInfoPanel->setTrack(track);
+    if (m_reader == nullptr || track.path.isEmpty()) return;
+    m_reader->read(this, revision, [track](LibraryReader::Stores &stores) mutable {
+        Track rich = track;
+        stores.library.enrichTrackForStatus(rich);
+        return rich;
+    }, [this, revision](Async::Result<Track> result) {
+        if (revision == m_trackInfoRevision && result.ok()) m_trackInfoPanel->setTrack(*result.value);
+    });
 }
 
 void RightSidebar::setTrackInfoVisible(bool visible)

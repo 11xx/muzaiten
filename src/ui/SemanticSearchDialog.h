@@ -11,6 +11,7 @@
 #include <memory>
 #include <thread>
 
+class LibraryReader;
 class QLabel;
 class QLineEdit;
 class QPushButton;
@@ -27,7 +28,7 @@ class SemanticSearchDialog final : public QDialog {
     Q_OBJECT
 
 public:
-    SemanticSearchDialog(QString libraryDbPath, QString featuresDbPath, QWidget *parent = nullptr);
+    SemanticSearchDialog(LibraryReader *reader, QString libraryDbPath, QString featuresDbPath, QWidget *parent = nullptr);
     ~SemanticSearchDialog() override;
 
     void focusQuery();
@@ -55,8 +56,8 @@ private:
     void presentOutcome(quint64 generation, QueryOutcome outcome);
     void emitForSelection(void (SemanticSearchDialog::*signal)(QVector<Track>));
     QVector<Track> selectedTracks() const;
-    void joinWorker();
 
+    LibraryReader *m_reader = nullptr;
     QString m_libraryDbPath;
     QString m_featuresDbPath;
     QLineEdit *m_query = nullptr;
@@ -68,6 +69,5 @@ private:
     QVector<ResultRow> m_rows;
     // Loaded by the first query's worker, reused read-only afterwards.
     std::shared_ptr<QHash<qint64, QVector<float>>> m_embeddings;
-    std::thread m_worker;
-    std::atomic<quint64> m_generation{0};
+    std::shared_ptr<std::atomic<quint64>> m_generation = std::make_shared<std::atomic<quint64>>(0);
 };

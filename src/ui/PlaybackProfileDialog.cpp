@@ -1,6 +1,7 @@
 #include "ui/PlaybackProfileDialog.h"
 
 #include "playback/AudioDeviceControl.h"
+#include "runtime/CoreClient.h"
 
 #include <QCheckBox>
 #include <QColor>
@@ -29,6 +30,7 @@ namespace {
 // Qt::UserRole data stays empty so findData() on a hw path never lands on it.
 constexpr int kAbsentIdentityRole = Qt::UserRole + 1;
 constexpr int kAbsentDeviceRole = Qt::UserRole + 2;
+constexpr int kDeviceIdentityRole = Qt::UserRole + 3;
 
 // Parse /proc/asound/cards and return {display label, hw:N} pairs.
 QVector<QPair<QString, QString>> enumerateAlsaCards()
@@ -108,7 +110,7 @@ PlaybackProfileDialog::PlaybackProfileDialog(QWidget *parent)
                        "On: playback continues on the system-managed output until then."));
     sharedForm->addRow(QString(), m_endpointFallback);
 
-    connect(m_sink, &QComboBox::currentIndexChanged, this, [this]() { refreshEndpointControls(); });
+    connect(m_sink, &QComboBox::currentIndexChanged, this, [this]() { refreshEndpointControls(); requestSharedEndpoints(m_sink->currentData().toString()); });
     connect(m_endpointCombo, &QComboBox::currentIndexChanged, this, [this]() { refreshEndpointControls(); });
 
     m_softwareVolume = new QCheckBox(QStringLiteral("App controls volume"), m_sharedGroup);
@@ -140,7 +142,6 @@ PlaybackProfileDialog::PlaybackProfileDialog(QWidget *parent)
     m_deviceCombo->setEditable(true);
     m_deviceCombo->setInsertPolicy(QComboBox::NoInsert);
     m_deviceCombo->setPlaceholderText(QStringLiteral("hw:0"));
-    populateDevices();
     bpForm->addRow(QStringLiteral("Device"), m_deviceCombo);
 
     // A card PipeWire holds cannot be opened directly, so offer a one-click
@@ -156,6 +157,7 @@ PlaybackProfileDialog::PlaybackProfileDialog(QWidget *parent)
     bpForm->addRow(QString(), deviceStatusRow);
 
     connect(m_deviceCombo, &QComboBox::currentTextChanged, this, [this]() {
+        ++m_selectionRevision;
         refreshDeviceStatus();
     });
     connect(m_deviceAction, &QPushButton::clicked, this, [this]() {
@@ -254,10 +256,10 @@ PlaybackProfileDialog::PlaybackProfileDialog(QWidget *parent)
 
     layout->addLayout(bottomForm);
 
-    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
-    connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
-    layout->addWidget(buttons);
+    m_buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+    connect(m_buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
+    connect(m_buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    layout->addWidget(m_buttons);
 
     layout->activate();
     setMinimumSize(sizeHint());
@@ -285,44 +287,28 @@ void PlaybackProfileDialog::setModeActive(bool bitPerfect)
 
 void PlaybackProfileDialog::populateDevices()
 {
-    // Preserve the current selection (hw:N or typed text) across a rebuild.
     const SelectedDevice current = selectedDevice();
-    const QString selected = current.stableId.isEmpty() ? current.hwPath : QString();
-
-    // Map hw:N -> PipeWire hold state so we can flag busy cards in the list.
-    QHash<QString, bool> held;
-    for (const AudioDeviceControl::DeviceState &dev : AudioDeviceControl::enumerate())
-        held.insert(dev.hwPath, dev.heldByPipeWire());
-
     const QSignalBlocker blocker(m_deviceCombo);
     m_deviceCombo->clear();
-    for (const auto &[label, hw] : enumerateAlsaCards()) {
-        const bool busy = held.value(hw, false);
+    for (const auto &[label, hw] : m_alsaCards) {
+        const auto device = cachedDevice({}, hw);
+        const bool busy = device && device->heldByPipeWire();
         m_deviceCombo->addItem(busy ? QStringLiteral("%1 (busy)").arg(label) : label, hw);
+        const int row = m_deviceCombo->count() - 1;
+        if (device) m_deviceCombo->setItemData(row, device->stableId, kDeviceIdentityRole);
         if (busy) {
-            const int row = m_deviceCombo->count() - 1;
             m_deviceCombo->setItemData(row, QColor(Qt::red), Qt::ForegroundRole);
-            m_deviceCombo->setItemData(
-                row,
-                QStringLiteral("Held by PipeWire; take over to play bit-perfect to it"),
-                Qt::ToolTipRole);
+            m_deviceCombo->setItemData(row, QStringLiteral("Held by PipeWire; take over to play bit-perfect to it"), Qt::ToolTipRole);
         }
     }
-
-    if (!m_absentDeviceId.isEmpty()) {
-        addAbsentDeviceEntry();
-        if (!current.stableId.isEmpty()) {
-            m_deviceCombo->setCurrentIndex(m_deviceCombo->count() - 1);
-        }
-    }
-
-    if (!selected.isEmpty()) {
-        const int devIndex = m_deviceCombo->findData(selected);
-        if (devIndex >= 0)
-            m_deviceCombo->setCurrentIndex(devIndex);
-        else
-            m_deviceCombo->setCurrentText(selected);
-    }
+    if (!m_absentDeviceId.isEmpty()) addAbsentDeviceEntry();
+    int selectedRow = -1;
+    if (!current.stableId.isEmpty()) {
+        selectedRow = m_deviceCombo->findData(current.stableId, kDeviceIdentityRole);
+        if (selectedRow < 0) selectedRow = m_deviceCombo->findData(current.stableId, kAbsentIdentityRole);
+    } else if (!current.hwPath.isEmpty()) selectedRow = m_deviceCombo->findData(current.hwPath);
+    if (selectedRow >= 0) m_deviceCombo->setCurrentIndex(selectedRow);
+    else if (!current.hwPath.isEmpty()) m_deviceCombo->setCurrentText(current.hwPath);
 }
 
 void PlaybackProfileDialog::addAbsentDeviceEntry()
@@ -332,11 +318,11 @@ void PlaybackProfileDialog::addAbsentDeviceEntry()
             m_deviceCombo->removeItem(row);
         }
     }
-    const QString label = m_savedDeviceLabel.isEmpty() ? m_absentDeviceId : m_savedDeviceLabel;
+    const QString label = m_absentDeviceLabel.isEmpty() ? m_absentDeviceId : m_absentDeviceLabel;
     m_deviceCombo->addItem(QStringLiteral("%1 (unavailable)").arg(label), QString());
     const int row = m_deviceCombo->count() - 1;
     m_deviceCombo->setItemData(row, m_absentDeviceId, kAbsentIdentityRole);
-    m_deviceCombo->setItemData(row, m_savedDevice, kAbsentDeviceRole);
+    m_deviceCombo->setItemData(row, m_absentDeviceHw, kAbsentDeviceRole);
     m_deviceCombo->setItemData(row, QStringLiteral("Not connected. muzaiten waits for this device rather than "
                                                    "open another card that now has its number."),
                                Qt::ToolTipRole);
@@ -345,14 +331,22 @@ void PlaybackProfileDialog::addAbsentDeviceEntry()
 PlaybackProfileDialog::SelectedDevice PlaybackProfileDialog::selectedDevice() const
 {
     const int row = m_deviceCombo->currentIndex();
-    if (row >= 0 && m_deviceCombo->currentText() == m_deviceCombo->itemText(row)) {
-        const QString identity = m_deviceCombo->itemData(row, kAbsentIdentityRole).toString();
-        if (!identity.isEmpty()) {
-            return {m_deviceCombo->itemData(row, kAbsentDeviceRole).toString(), identity};
-        }
-    }
-    const QString itemHw = m_deviceCombo->currentData().toString();
-    return {itemHw.isEmpty() ? m_deviceCombo->currentText().trimmed() : itemHw, QString()};
+    if (row < 0 || m_deviceCombo->currentText() != m_deviceCombo->itemText(row))
+        return {m_deviceCombo->currentText().trimmed(), {}};
+    const QString absentIdentity = m_deviceCombo->itemData(row, kAbsentIdentityRole).toString();
+    if (!absentIdentity.isEmpty())
+        return {m_deviceCombo->itemData(row, kAbsentDeviceRole).toString(), absentIdentity};
+    return {m_deviceCombo->currentData().toString(), m_deviceCombo->itemData(row, kDeviceIdentityRole).toString()};
+}
+
+QString PlaybackProfileDialog::releasedDeviceHw() const
+{
+    return selectedDevice().hwPath == m_releasedDeviceHw ? m_releasedDeviceHw : QString();
+}
+
+int PlaybackProfileDialog::releasedSinkNodeId() const
+{
+    return releasedDeviceHw().isEmpty() ? -1 : m_releasedSinkNodeId;
 }
 
 void PlaybackProfileDialog::refreshDeviceStatus()
@@ -361,8 +355,22 @@ void PlaybackProfileDialog::refreshDeviceStatus()
     // bit-perfect is toggled off (its controls greyed). `active` gates the
     // colour and which action stays usable.
     const bool active = bitPerfectActive();
-
-    if (!AudioDeviceControl::toolingAvailable()) {
+    if (m_devicesLoading && !m_devicesLoaded) {
+        m_deviceStatus->setText(QStringLiteral("Loading audio devices..."));
+        m_deviceStatus->setStyleSheet(QString());
+        m_deviceAction->setVisible(false);
+        return;
+    }
+    if (!m_deviceError.isEmpty()) {
+        m_deviceStatus->setText(m_deviceError);
+        m_deviceStatus->setStyleSheet(QString());
+        m_deviceAction->setVisible(bool(m_client));
+        m_deviceAction->setText(QStringLiteral("Retry"));
+        m_deviceAction->setToolTip(QStringLiteral("Load the current audio devices again."));
+        m_deviceAction->setEnabled(m_client && !m_devicesLoading && !m_deviceActionPending);
+        return;
+    }
+    if (!m_toolingAvailable) {
         m_deviceStatus->clear();
         m_deviceAction->setVisible(false);
         return;
@@ -370,7 +378,7 @@ void PlaybackProfileDialog::refreshDeviceStatus()
 
     const SelectedDevice selected = selectedDevice();
     const std::optional<AudioDeviceControl::DeviceState> dev =
-        AudioDeviceControl::findSelected(selected.stableId, selected.hwPath);
+        cachedDevice(selected.stableId, selected.hwPath);
 
     if (!dev) {
         // An absent remembered device, a manual hw: string with no matching
@@ -408,47 +416,49 @@ void PlaybackProfileDialog::refreshDeviceStatus()
     // can be handed back without first enabling bit-perfect. A "Take over" stays
     // disabled there — taking a card over only makes sense for bit-perfect.
     m_deviceStatus->setEnabled(active);
-    m_deviceAction->setEnabled(active || !held);
+    m_deviceAction->setEnabled(m_client && !m_devicesLoading && !m_deviceActionPending && (active || !held));
 }
 
 void PlaybackProfileDialog::toggleSelectedDeviceTakeover()
 {
+    if (!m_client || m_deviceActionPending || m_devicesLoading) return;
+    if (!m_deviceError.isEmpty()) { loadDevices(); return; }
     const SelectedDevice selected = selectedDevice();
-    const std::optional<AudioDeviceControl::DeviceState> dev =
-        AudioDeviceControl::findSelected(selected.stableId, selected.hwPath);
-    if (!dev)
-        return;
-    const QString hw = dev->hwPath;
-
-    const bool releasing = !dev->heldByPipeWire();
-    const int oldSinkNodeId = releasing ? AudioDeviceControl::sinkNodeId(hw) : -1;
+    if (!cachedDevice(selected.stableId, selected.hwPath)) return;
+    m_deviceActionPending = true;
     m_deviceAction->setEnabled(false);
-    QString error;
-    const bool ok = releasing
-        ? AudioDeviceControl::release(*dev, /*restoreProfileIndex=*/-1, &error)
-        : AudioDeviceControl::takeOver(*dev, &error);
-    m_deviceAction->setEnabled(true);
-
-    if (!ok && !error.isEmpty()) {
-        m_deviceStatus->setText(error);
-        m_deviceStatus->setStyleSheet(QStringLiteral("color: #c0392b;"));
-        return;
-    }
-
-    if (releasing) {
-        // Keep the pre-release node id for MainWindow. When the dialog later
-        // changes to Shared, it must wait for a *new* sink rather than mistake
-        // this old node for the completed PipeWire hand-back.
-        m_releasedDeviceHw = hw;
-        m_releasedSinkNodeId = oldSinkNodeId;
-    } else {
-        m_releasedDeviceHw.clear();
-        m_releasedSinkNodeId = -1;
-    }
-
-    // Re-read the live state so the list colours and status reflect the change.
-    populateDevices();
-    refreshDeviceStatus();
+    m_buttons->button(QDialogButtonBox::Ok)->setEnabled(false);
+    const quint64 clientRevision = m_clientRevision;
+    const quint64 actionRevision = ++m_actionRevision;
+    const quint64 selectionRevision = m_selectionRevision;
+    struct Reply { bool ok = false; bool releasing = false; QString hw; int oldNode = -1; QString error; };
+    m_client->queryValue(this, [selected](AppCore &) {
+        Reply reply;
+        const auto graph = AudioDeviceControl::snapshot();
+        const auto current = AudioDeviceControl::findSelected(graph, selected.stableId, selected.hwPath);
+        if (!current) { reply.error = QStringLiteral("The selected device is unavailable."); return reply; }
+        reply.hw = current->hwPath;
+        reply.releasing = !current->heldByPipeWire();
+        reply.oldNode = reply.releasing ? AudioDeviceControl::sinkNodeId(graph, reply.hw) : -1;
+        reply.ok = reply.releasing ? AudioDeviceControl::release(*current, -1, &reply.error)
+                                  : AudioDeviceControl::takeOver(*current, &reply.error);
+        return reply;
+    }, [this, clientRevision, actionRevision, selectionRevision](Async::Result<Reply> result) {
+        if (clientRevision != m_clientRevision || actionRevision != m_actionRevision) return;
+        m_deviceActionPending = false;
+        m_buttons->button(QDialogButtonBox::Ok)->setEnabled(true);
+        if (!result.ok() || !result.value->ok) {
+            if (selectionRevision == m_selectionRevision) {
+                const QString error = result.ok() ? result.value->error : result.error.message;
+                refreshDeviceStatus();
+                m_deviceStatus->setText(error.isEmpty() ? QStringLiteral("The device action failed.") : error);
+            } else loadDevices();
+            return;
+        }
+        m_releasedDeviceHw = result.value->releasing ? result.value->hw : QString();
+        m_releasedSinkNodeId = result.value->releasing ? result.value->oldNode : -1;
+        loadDevices();
+    });
 }
 
 void PlaybackProfileDialog::setProfile(const PlaybackProfile &profile)
@@ -473,10 +483,13 @@ void PlaybackProfileDialog::setProfile(const PlaybackProfile &profile)
     m_savedDevice = profile.device;
     m_savedDeviceId = profile.deviceId;
     m_savedDeviceLabel = profile.deviceLabel;
+    ++m_selectionRevision;
     m_absentDeviceId.clear();
+    m_absentDeviceHw = profile.device;
+    m_absentDeviceLabel = profile.deviceLabel;
     QString device = profile.device;
     if (!profile.deviceId.isEmpty()) {
-        if (const auto dev = AudioDeviceControl::findByStableId(profile.deviceId);
+        if (const auto dev = cachedDevice(profile.deviceId, {});
             dev && !dev->hwPath.isEmpty()) {
             device = dev->hwPath;
         } else {
@@ -533,13 +546,15 @@ PlaybackProfile PlaybackProfileDialog::profile() const
     // be re-resolved later regardless of which mode is active now.
     if (!selected.stableId.isEmpty()) {
         p.deviceId = selected.stableId;
-        p.deviceLabel = m_savedDeviceLabel;
+        if (const auto live = cachedDevice(selected.stableId, device)) p.deviceLabel = live->description;
+        else if (selected.stableId == m_savedDeviceId) p.deviceLabel = m_savedDeviceLabel;
+        else p.deviceLabel = m_absentDeviceLabel;
     } else if (!device.isEmpty()) {
-        if (const auto dev = AudioDeviceControl::findByHwPath(device);
+        if (const auto dev = cachedDevice({}, device);
             dev && !dev->stableId.isEmpty()) {
             p.deviceId = dev->stableId;
             p.deviceLabel = dev->description;
-        } else if (device == m_savedDevice && !AudioDeviceControl::toolingAvailable()) {
+        } else if (device == m_savedDevice && (!m_devicesLoaded || !m_toolingAvailable)) {
             // The identity cannot be checked right now; an unchanged choice
             // keeps it rather than turning into a manual entry.
             p.deviceId = m_savedDeviceId;
@@ -610,9 +625,9 @@ void PlaybackProfileDialog::selectEndpoint(const QString &name, const QString &l
 
 void PlaybackProfileDialog::refreshEndpointControls()
 {
-    const bool transportRoutes = m_endpointsSupported && m_sink->currentData().toString() != QStringLiteral("alsa");
+    const bool transportRoutes = !m_endpointsLoading && m_endpointsSupported && m_sink->currentData().toString() != QStringLiteral("alsa");
     m_endpointCombo->setEnabled(transportRoutes);
-    m_endpointCombo->setToolTip(transportRoutes
+    m_endpointCombo->setToolTip(m_endpointsLoading ? QStringLiteral("Loading outputs...") : transportRoutes
                                     ? QString()
                                     : (m_endpointsSupported
                                            ? QStringLiteral("The ALSA transport cannot choose an output.")
@@ -655,4 +670,102 @@ void PlaybackProfileDialog::setOutputStatus(const OutputStatus &status)
         }
     }
     m_outputStatus->setText(lines.join(QLatin1Char(' ')));
+}
+
+std::optional<AudioDeviceControl::DeviceState> PlaybackProfileDialog::cachedDevice(const QString &stableId, const QString &hw) const
+{
+    for (const auto &device : m_devices) {
+        if ((!stableId.isEmpty() && device.stableId == stableId) || (stableId.isEmpty() && device.hwPath == hw)) return device;
+    }
+    return std::nullopt;
+}
+
+void PlaybackProfileDialog::setCoreClient(CoreClient *client)
+{
+    disconnect(m_statusConnection);
+    disconnect(m_clientDestroyedConnection);
+    ++m_clientRevision; ++m_devicesRevision; ++m_endpointsRevision; ++m_actionRevision;
+    m_client = client;
+    m_deviceActionPending = false;
+    m_buttons->button(QDialogButtonBox::Ok)->setEnabled(true);
+    m_devicesLoading = false; m_endpointsLoading = false;
+    m_devicesLoaded = false;
+    m_devices.clear(); m_alsaCards.clear(); m_deviceError.clear();
+    if (!client) {
+        m_endpointsSupported = false;
+        m_deviceError = QStringLiteral("Playback runtime is unavailable.");
+        refreshDeviceStatus(); refreshEndpointControls();
+        return;
+    }
+    m_endpointsSupported = client->backend()->supportsSharedEndpoint();
+    const quint64 clientRevision = m_clientRevision;
+    m_statusConnection = connect(client->backend(), &BackendClient::outputStatusChanged, this, [this, clientRevision] {
+        if (m_client && clientRevision == m_clientRevision) setOutputStatus(m_client->backend()->outputStatus());
+    });
+    m_clientDestroyedConnection = connect(client, &QObject::destroyed, this, [this, clientRevision] {
+        if (clientRevision == m_clientRevision) setCoreClient(nullptr);
+    });
+    setOutputStatus(client->backend()->outputStatus());
+    loadDevices();
+    requestSharedEndpoints(m_sink->currentData().toString());
+}
+
+void PlaybackProfileDialog::loadDevices()
+{
+    if (!m_client) return;
+    struct Snapshot { QVector<AudioDeviceControl::DeviceState> devices; QVector<QPair<QString, QString>> cards; bool available = false; };
+    const quint64 revision = ++m_devicesRevision;
+    const quint64 clientRevision = m_clientRevision;
+    m_devicesLoading = true;
+    m_deviceError.clear();
+    refreshDeviceStatus();
+    m_client->queryValue(this, [](AppCore &) {
+        Snapshot snapshot;
+        snapshot.devices = AudioDeviceControl::enumerate();
+        snapshot.cards = enumerateAlsaCards();
+        snapshot.available = AudioDeviceControl::toolingAvailable();
+        return snapshot;
+    }, [this, revision, clientRevision](Async::Result<Snapshot> result) {
+        if (revision != m_devicesRevision || clientRevision != m_clientRevision) return;
+        m_devicesLoading = false;
+        if (!result.ok()) {
+            m_deviceError = result.error.message.isEmpty() ? QStringLiteral("Audio devices could not be loaded.") : result.error.message;
+            refreshDeviceStatus();
+            return;
+        }
+        const SelectedDevice selected = selectedDevice();
+        const auto previous = cachedDevice(selected.stableId, selected.hwPath);
+        m_devices = std::move(result.value->devices);
+        m_alsaCards = std::move(result.value->cards);
+        m_toolingAvailable = result.value->available;
+        m_devicesLoaded = true;
+        if (!m_absentDeviceId.isEmpty() && cachedDevice(m_absentDeviceId, {})) m_absentDeviceId.clear();
+        if (!selected.stableId.isEmpty() && !cachedDevice(selected.stableId, {})) {
+            m_absentDeviceId = selected.stableId;
+            m_absentDeviceHw = selected.hwPath;
+            m_absentDeviceLabel = previous ? previous->description : m_savedDeviceLabel;
+        }
+        populateDevices();
+        refreshDeviceStatus();
+    });
+}
+
+void PlaybackProfileDialog::requestSharedEndpoints(const QString &sink)
+{
+    if (!m_client) return;
+    const quint64 revision = ++m_endpointsRevision;
+    const quint64 clientRevision = m_clientRevision;
+    m_endpointsLoading = true;
+    refreshEndpointControls();
+    m_client->backend()->sharedEndpoints(sink, this, [this, revision, clientRevision, sink](Async::Result<QVector<OutputEndpoint>> result) {
+        if (revision != m_endpointsRevision || clientRevision != m_clientRevision || !m_client) return;
+        m_endpointsLoading = false;
+        if (sink != m_sink->currentData().toString()) { refreshEndpointControls(); return; }
+        if (!result.ok()) {
+            m_outputStatus->setText(result.error.message.isEmpty() ? QStringLiteral("Outputs could not be loaded.") : result.error.message);
+            refreshEndpointControls();
+            return;
+        }
+        setSharedEndpoints(*result.value, m_client->backend()->supportsSharedEndpoint());
+    });
 }

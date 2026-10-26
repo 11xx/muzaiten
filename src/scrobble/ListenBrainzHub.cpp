@@ -15,11 +15,23 @@ ListenBrainzHub::ListenBrainzHub(QObject *parent)
 
 ListenBrainzHub::~ListenBrainzHub()
 {
-    // The scrobblers live on the worker thread, so they must be torn down by
-    // it. Quitting first lets each finish its current reply handler; the
-    // deleteLater connections in createScrobbler then run as the loop exits.
+    if (m_thread != nullptr && m_thread->isRunning()) {
+        disconnect(m_thread, nullptr, this, nullptr);
+        m_thread->setParent(nullptr);
+        connect(m_thread, &QThread::finished, m_thread, &QObject::deleteLater);
+        m_thread->quit();
+    }
+}
+
+void ListenBrainzHub::shutdown(std::function<void()> done)
+{
+    m_stopping = true;
+    if (!m_thread->isRunning()) {
+        if (done) QMetaObject::invokeMethod(this, std::move(done), Qt::QueuedConnection);
+        return;
+    }
+    if (done) connect(m_thread, &QThread::finished, this, std::move(done), Qt::SingleShotConnection);
     m_thread->quit();
-    m_thread->wait();
 }
 
 ListenBrainzScrobbler *ListenBrainzHub::createScrobbler()
@@ -39,6 +51,7 @@ void ListenBrainzHub::configure(const ScrobbleDestinationSet &destinations,
                                 const std::function<QString(const QString &)> &tokenFor,
                                 bool uploadAllowed, const QString &historyPath)
 {
+    if (m_stopping) return;
     QSet<QString> live;
     for (const ScrobbleDestination &destination : destinations.items) {
         if (destination.type != ScrobbleDestination::Type::ListenBrainzCompatible) {
@@ -72,6 +85,7 @@ void ListenBrainzHub::configure(const ScrobbleDestinationSet &destinations,
 
 void ListenBrainzHub::trackStarted(const Track &track)
 {
+    if (m_stopping) return;
     for (ListenBrainzScrobbler *scrobbler : std::as_const(m_scrobblers)) {
         QMetaObject::invokeMethod(scrobbler, "trackStarted", Qt::QueuedConnection, Q_ARG(Track, track));
     }
@@ -79,6 +93,7 @@ void ListenBrainzHub::trackStarted(const Track &track)
 
 void ListenBrainzHub::resumeTrack(const Track &track, qint64 elapsedMs, bool playing)
 {
+    if (m_stopping) return;
     for (ListenBrainzScrobbler *scrobbler : std::as_const(m_scrobblers)) {
         QMetaObject::invokeMethod(scrobbler, "resumeTrack", Qt::QueuedConnection, Q_ARG(Track, track),
                                   Q_ARG(qint64, elapsedMs), Q_ARG(bool, playing));
@@ -87,6 +102,7 @@ void ListenBrainzHub::resumeTrack(const Track &track, qint64 elapsedMs, bool pla
 
 void ListenBrainzHub::adoptCurrentTrack(const Track &track, bool playing)
 {
+    if (m_stopping) return;
     for (ListenBrainzScrobbler *scrobbler : std::as_const(m_scrobblers)) {
         QMetaObject::invokeMethod(scrobbler, "adoptCurrentTrack", Qt::QueuedConnection, Q_ARG(Track, track),
                                   Q_ARG(bool, playing));
@@ -95,6 +111,7 @@ void ListenBrainzHub::adoptCurrentTrack(const Track &track, bool playing)
 
 void ListenBrainzHub::playbackStateChanged(bool playing)
 {
+    if (m_stopping) return;
     for (ListenBrainzScrobbler *scrobbler : std::as_const(m_scrobblers)) {
         QMetaObject::invokeMethod(scrobbler, "playbackStateChanged", Qt::QueuedConnection, Q_ARG(bool, playing));
     }
@@ -102,6 +119,7 @@ void ListenBrainzHub::playbackStateChanged(bool playing)
 
 void ListenBrainzHub::resendNowPlaying()
 {
+    if (m_stopping) return;
     for (ListenBrainzScrobbler *scrobbler : std::as_const(m_scrobblers)) {
         QMetaObject::invokeMethod(scrobbler, "resendNowPlaying", Qt::QueuedConnection);
     }
@@ -109,6 +127,7 @@ void ListenBrainzHub::resendNowPlaying()
 
 void ListenBrainzHub::uploadBacklog()
 {
+    if (m_stopping) return;
     for (ListenBrainzScrobbler *scrobbler : std::as_const(m_scrobblers)) {
         QMetaObject::invokeMethod(scrobbler, "uploadBacklog", Qt::QueuedConnection);
     }
@@ -116,6 +135,7 @@ void ListenBrainzHub::uploadBacklog()
 
 void ListenBrainzHub::uploadBacklog(const QString &destinationId)
 {
+    if (m_stopping) return;
     if (ListenBrainzScrobbler *scrobbler = m_scrobblers.value(destinationId)) {
         QMetaObject::invokeMethod(scrobbler, "uploadBacklog", Qt::QueuedConnection);
     }
@@ -124,6 +144,7 @@ void ListenBrainzHub::uploadBacklog(const QString &destinationId)
 void ListenBrainzHub::validateToken(const QString &destinationId, quint64 requestId, const QString &apiRoot,
                                     const QString &token)
 {
+    if (m_stopping) return;
     ListenBrainzScrobbler *scrobbler = m_scrobblers.value(destinationId, m_probe);
     QMetaObject::invokeMethod(scrobbler, "validateToken", Qt::QueuedConnection, Q_ARG(QString, destinationId),
                               Q_ARG(quint64, requestId), Q_ARG(QString, apiRoot), Q_ARG(QString, token));

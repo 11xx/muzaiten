@@ -9,10 +9,11 @@
 #include <functional>
 
 #include "core/Track.h"
+#include "runtime/CoreCommands.h"
 #include "search/SearchMatcher.h"
 #include "ui/QueueTable.h"
 
-class Database;
+class LibraryReader;
 class QImage;
 class QLabel;
 class QueueStore;
@@ -26,7 +27,7 @@ class RightSidebar final : public QWidget {
 public:
     explicit RightSidebar(QWidget *parent = nullptr);
 
-    void setDatabase(const Database *db) { m_database = db; }
+    void setLibraryReader(LibraryReader *reader) { m_reader = reader; }
     void setQueueStore(QueueStore *store);
     void setPickReasonResolver(std::function<QString(const QString &)> resolver);
     void setTrackFlagResolver(std::function<bool(const Track &, const QString &)> resolver);
@@ -57,6 +58,7 @@ public:
     QVector<Search::MatchDocument> queueSearchDocuments() const;
 
 signals:
+    void queueCommandRequested(CoreCommand command);
     void queueTrackActivated(int index);
     void queueTrackRatingChanged(const Track &track, int rating0To100);
     void queueRowsMoveRequested(const QVector<int> &rows, int destinationRow);
@@ -81,7 +83,8 @@ protected:
     void changeEvent(QEvent *event) override;
 
 private:
-    const Database *m_database = nullptr;
+    LibraryReader *m_reader = nullptr;
+    quint64 m_trackInfoRevision = 0;
     QueueTable *m_queueTable = nullptr;
     QueueStore *m_queueStore = nullptr;
     QLabel *m_albumArt = nullptr;

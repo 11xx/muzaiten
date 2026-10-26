@@ -4,6 +4,14 @@
 
 ### Added
 
+- Optional Extensions run as separately shipped helper processes with a
+  versioned JSONL protocol, explicit enablement, fingerprint approval, queue
+  actions, media resolution and a status dialog and CLI. Provider clients own
+  their credentials and network behavior.
+- Playback sessions carry stable event identities through an acknowledged,
+  persistent extension outbox. Pending reports survive disabling and crashes;
+  timing identifies its rendered-progress estimate and excludes seek jumps.
+
 - Search takes fzf's whole-word and OR operators, in plain and fuzzy mode,
   in the library search, panel search and `muzaitenctl search`. A term
   quoted at both ends matches whole words only: `'night'` finds 8,678 tracks
@@ -16,6 +24,14 @@
   before, and the index answers both exactly as the per-track matcher does.
 
 ### Changed
+
+- The desktop uses queued commands and snapshots from a headless runtime.
+  PlayerCore and its playback backend share a runtime thread to preserve
+  gapless ordering. Library and history work uses owned worker connections,
+  and settings use a shared cache with coalesced writes and explicit failure
+  reporting. Window release does not own runtime service shutdown.
+- The core excludes Qt Gui, Widgets and Multimedia from its link dependencies;
+  artwork belongs to the front end and Qt playback to a separate test target.
 
 - Search folds each batch of tracks on up to 12 threads, so building the
   index takes about half the time: a cold start on a 100,000-track

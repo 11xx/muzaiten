@@ -11,6 +11,7 @@
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
+#include <QList>
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QPushButton>
@@ -18,17 +19,19 @@
 #include <QTableWidget>
 #include <QTextDocument>
 #include <QThread>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include <utility>
 
 namespace {
 
-// Job threads of destroyed dialogs, until they finish or are joined.
-QList<QPointer<QThread>> &retiredThreads()
+QList<QPointer<QThread>> jobThreads;
+
+void trackJobThread(QThread *thread)
 {
-    static QList<QPointer<QThread>> threads;
-    return threads;
+    jobThreads.removeIf([](const auto &job) { return job.isNull(); });
+    jobThreads.append(thread);
 }
 
 constexpr int candidatesRole = Qt::UserRole;
@@ -197,30 +200,24 @@ PlaylistImportDialog::~PlaylistImportDialog()
         if (thread != nullptr) {
             thread->requestInterruption();
             thread->quit();
-            retireThread(thread);
         }
     }
 }
 
-void PlaylistImportDialog::retireThread(QThread *thread)
+void PlaylistImportDialog::shutdownJobs(QObject *context, std::function<void()> finished)
 {
-    static const bool joinAtExit = [] {
-        qAddPostRoutine(&PlaylistImportDialog::joinRetiredThreads);
-        return true;
-    }();
-    Q_UNUSED(joinAtExit);
-    QList<QPointer<QThread>> &threads = retiredThreads();
-    threads.removeIf([](const QPointer<QThread> &retired) { return retired.isNull(); });
-    threads.append(thread);
-}
-
-void PlaylistImportDialog::joinRetiredThreads()
-{
-    for (const QPointer<QThread> &thread : std::exchange(retiredThreads(), {})) {
-        if (thread != nullptr) {
-            thread->wait();
-            delete thread.data();
-        }
+    jobThreads.removeIf([](const auto &thread) { return thread.isNull(); });
+    if (jobThreads.isEmpty()) {
+        QTimer::singleShot(0, context, std::move(finished));
+        return;
+    }
+    auto pending = std::make_shared<qsizetype>(jobThreads.size());
+    for (const auto &thread : jobThreads) {
+        QObject::connect(thread, &QObject::destroyed, context, [pending, finished] {
+            if (--*pending == 0) finished();
+        });
+        thread->requestInterruption();
+        thread->quit();
     }
 }
 
@@ -262,6 +259,7 @@ void PlaylistImportDialog::ensureParser()
     }
     qRegisterMetaType<PlaylistImportParseResult>();
     m_parseThread = new QThread;
+    trackJobThread(m_parseThread);
     m_parser = new PlaylistParseWorker;
     m_parser->moveToThread(m_parseThread);
     connect(m_parseThread, &QThread::finished, m_parser, &QObject::deleteLater);
@@ -331,6 +329,7 @@ void PlaylistImportDialog::ensureWorker()
     qRegisterMetaType<QVector<PlaylistImport::ImportEntry>>();
     qRegisterMetaType<PlaylistImportMatch>();
     m_workerThread = new QThread;
+    trackJobThread(m_workerThread);
     m_worker = new PlaylistImportWorker(m_dbPath);
     m_worker->moveToThread(m_workerThread);
     connect(m_worker, &PlaylistImportWorker::progress, this, &PlaylistImportDialog::onProgress,

@@ -11,6 +11,7 @@
 #include "ui/OverlayScrollBar.h"
 #include "ui/SearchResultDelegate.h"
 #include "ui/SearchResultsModel.h"
+#include "ui/AsyncUiWork.h"
 #include "ui/TrackMenuSections.h"
 
 #include <QAbstractItemView>
@@ -436,7 +437,7 @@ void SearchView::setupWorker(const QString &dbPath)
     if (m_worker) return;
     m_dbPath = dbPath;
     qRegisterMetaType<QVector<Search::ExcludeRule>>();
-    m_workerThread = new QThread(this);
+    m_workerThread = new QThread;
     m_worker = new Search::SearchWorker(dbPath);
     m_worker->moveToThread(m_workerThread);
     // Push any exclusions already configured before the worker existed.
@@ -462,21 +463,18 @@ void SearchView::setupWorker(const QString &dbPath)
             this, &SearchView::onResultsReady, Qt::QueuedConnection);
 
     connect(m_workerThread, &QThread::finished, m_worker, &QObject::deleteLater);
+    connect(m_workerThread, &QThread::finished, m_workerThread, &QObject::deleteLater);
     m_workerThread->start();
 }
 
 void SearchView::teardownWorker()
 {
+    ++m_queryId;
     if (m_workerThread) {
-        if (m_worker && m_workerThread->isRunning()) {
-            QMetaObject::invokeMethod(m_worker, "clearIndex", Qt::BlockingQueuedConnection);
-        }
+        if (m_worker) disconnect(m_worker, nullptr, this, nullptr);
         m_workerThread->quit();
-        if (!m_workerThread->wait(3000)) {
-            m_workerThread->wait();
-        }
         m_workerThread = nullptr;
-        m_worker = nullptr; // deleteLater handles it
+        m_worker = nullptr;
     }
 }
 
@@ -613,24 +611,28 @@ void SearchView::onResultsReady(quint64 queryId, QVector<Search::ScoredResult> r
 {
     if (queryId != m_queryId) return; // stale result from a superseded query
 
-    m_matchCount = totalMatches;
-    m_hiddenMatchCount = hiddenMatches;
-    // Front-end ranking: re-order the matched set by the user's criteria before
-    // handing it to the model. The engine's relevance order is the input.
-    m_ranker.sort(results);
-    // Each ScoredResult embeds a copy of its SearchRecord, so the model/delegate
-    // work entirely with data already copied across the thread boundary.
-    m_model->setResults(std::move(results));
+    const quint64 resultRevision = ++m_resultRevision;
+    const auto config = m_rankConfig;
+    AsyncUiWork::run(this, [results = std::move(results), config]() mutable {
+        Search::ResultRanker ranker;
+        ranker.setConfig(config);
+        ranker.sort(results);
+        return results;
+    }, [this, queryId, resultRevision, totalMatches, hiddenMatches](QVector<Search::ScoredResult> ranked) {
+        if (queryId != m_queryId || resultRevision != m_resultRevision) return;
+        m_matchCount = totalMatches;
+        m_hiddenMatchCount = hiddenMatches;
+        m_model->setResults(std::move(ranked));
 
-    // Always place the cursor on the first result (no mark) so keyboard
-    // navigation works immediately, like a text cursor.
-    if (m_model->rowCount() > 0) {
-        m_resultList->scrollToTop();
-        setCursorRow(0, /*select=*/false);
-    } else {
-        m_delegate->setCurrentRow(-1);
-    }
-    updateStatusLabel();
+        // Keyboard navigation starts at the first result without a mark.
+        if (m_model->rowCount() > 0) {
+            m_resultList->scrollToTop();
+            setCursorRow(0, /*select=*/false);
+        } else {
+            m_delegate->setCurrentRow(-1);
+        }
+        updateStatusLabel();
+    });
 }
 
 void SearchView::updateStatusLabel()

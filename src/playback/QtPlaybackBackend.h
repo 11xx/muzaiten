@@ -2,6 +2,8 @@
 
 #include "playback/PlaybackBackend.h"
 
+#include <QStringList>
+
 class QAudioOutput;
 class QMediaPlayer;
 
@@ -15,6 +17,7 @@ public:
     void play(const QUrl &url) override;
     void loadPaused(const QUrl &url) override;
     void prepareNext(const QUrl &url) override;
+    void setSourceIdentity(const QString &stableMediaUri, const QUrl &resolvedUrl) override;
     void pause() override;
     void resume() override;
     void stop() override;
@@ -31,4 +34,5 @@ private:
     QMediaPlayer *m_player = nullptr;
     State m_state = State::Stopped;
     PlaybackProfile m_profile;
+    QStringList m_redactedSourceUris;
 };

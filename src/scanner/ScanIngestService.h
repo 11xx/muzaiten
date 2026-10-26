@@ -78,10 +78,15 @@ public:
     // call has been committed, rejected or skipped.
     void whenCommitted(std::function<void()> done);
 
+    // Stops accepting producer work and closes the worker connection asynchronously.
+    void shutdown();
+    bool isStopped() const;
+
     // Number of held releases since construction, for diagnostics and tests.
     int walBrakeHolds() const { return m_walBrakeHolds.load(); }
 
 signals:
+    void stopped();
     void placeholdersCommitted(quint64 run, qsizetype rows);
     void tracksCommitted(quint64 run, QVector<Track> tracks);
     void missingMarked(quint64 run, QStringList paths, int marked);

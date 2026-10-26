@@ -1,6 +1,7 @@
 #pragma once
 
 #include "player/PlayerCore.h"
+#include "extensions/ExtensionTypes.h"
 
 #include <QElapsedTimer>
 #include <QList>
@@ -19,6 +20,7 @@ class PlayerBar final : public QWidget {
 public:
     explicit PlayerBar(QWidget *parent = nullptr);
 
+    void setExtensions(const QVector<ExtensionStatus> &extensions);
     void setTrackText(const QString &text);
     void setTrackInfo(const QString &title, const QString &subtitle, int rating0To100);
     void setTrackInfoPaneVisible(bool visible);
@@ -79,6 +81,9 @@ protected:
     void resizeEvent(QResizeEvent *event) override;
 
 signals:
+    void extensionsMenuAboutToShow();
+    void manageExtensionsRequested();
+    void extensionActionRequested(QString extensionId, ExtensionAction action);
     void openLibraryRequested();
     void sourceDirectoriesRequested();
     void scanEnabledSourcesRequested();
@@ -206,6 +211,7 @@ private:
     class QToolButton *m_shuffle = nullptr;
     class QToolButton *m_repeat = nullptr;
     class QToolButton *m_radio = nullptr;
+    QMenu *m_extensionsMenu = nullptr;
     class QMenu *m_radioMenu = nullptr;
     class QAction *m_radioAdventurousAction = nullptr;
     // Menu-bar mirrors of the radio indicator's session controls; kept in

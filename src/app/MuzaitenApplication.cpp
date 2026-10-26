@@ -1,7 +1,8 @@
 #include "app/MuzaitenApplication.h"
 
 #include "Version.h"
-#include "app/AppCore.h"
+#include "ui/DesktopShell.h"
+#include "runtime/CoreClient.h"
 #include "app/StartupStorage.h"
 #include "app/DemoScreens.h"
 #include "core/Track.h"
@@ -22,6 +23,7 @@
 #include <QStandardPaths>
 #include <QTimer>
 #include <QMessageBox>
+#include <functional>
 #include <QTextStream>
 
 #include <taglib/tdebuglistener.h>
@@ -134,48 +136,54 @@ int MuzaitenApplication::run()
         QTextStream(stdout) << QJsonDocument(health.json()).toJson(QJsonDocument::Compact) << '\n';
         return health.ok() ? 0 : 2;
     }
-    const auto createCore = [this]() -> std::unique_ptr<AppCore> {
-        for (;;) {
-            try {
-                auto core = std::make_unique<AppCore>();
-                for (const auto &warning : core->storageWarnings()) QTextStream(stderr) << "storage warning: " << warning << '\n';
-                return core;
-            } catch (const StartupStorage::Failure &failure) {
-                QTextStream(stderr) << QJsonDocument(failure.report.json()).toJson(QJsonDocument::Compact) << '\n';
-                if (platformName() == QStringLiteral("offscreen") || platformName() == QStringLiteral("minimal")
-                    || !property("muzaiten.demoScreensDir").toString().isEmpty()) return {};
-                QMessageBox dialog(QMessageBox::Critical, QStringLiteral("Storage unavailable"),
-                    failure.report.summary(), QMessageBox::Retry | QMessageBox::Close);
-                dialog.setTextFormat(Qt::PlainText);
-                dialog.setDefaultButton(QMessageBox::Close);
-                const auto answer = dialog.exec();
-                if (answer != QMessageBox::Retry) return {};
-            }
-        }
-    };
     const QString demoScreensDir = property("muzaiten.demoScreensDir").toString().trimmed();
     if (!demoScreensDir.isEmpty()) {
-        const bool isolatedState = !property("muzaiten.stateRoot").toString().trimmed().isEmpty()
-            || property("muzaiten.devState").toBool()
-            || qEnvironmentVariableIsSet("MUZAITEN_STATE_ROOT")
+        const bool isolated = !property("muzaiten.stateRoot").toString().trimmed().isEmpty()
+            || property("muzaiten.devState").toBool() || qEnvironmentVariableIsSet("MUZAITEN_STATE_ROOT")
             || qEnvironmentVariableIsSet("MUZAITEN_DEV_STATE");
-        if (!isolatedState) {
-            qCritical("refusing --demo-screens without --state-root, --dev-state, MUZAITEN_STATE_ROOT, or MUZAITEN_DEV_STATE");
+        if (!isolated) {
+            qCritical("refusing --demo-screens without an isolated state root");
             return 2;
         }
-
-        // The demo only emulates playback (it sets the now-playing UI state); it
-        // must never grab a real audio device. Route the GStreamer backend to a
-        // silent sink before AppCore builds the pipeline, so capturing a demo on a
-        // live desktop doesn't pop up as a phantom stream in the user's mixer.
         qputenv("MUZAITEN_DEMO_SILENT_AUDIO", "1");
-
-        auto ownedCore = createCore();
-        if (!ownedCore) return 2;
-        AppCore &core = *ownedCore;
-        core.showWindow();
-        QTimer::singleShot(0, this, [this, &core, demoScreensDir]() {
-            QString error;
+    } else if (raiseRunningInstance()) {
+        qInfo("muzaiten is already running against this state root; raised its window instead.");
+        return 0;
+    }
+    int result = 0;
+    bool restarting = false;
+    std::function<void()> start;
+    start = [this, &start, &result, &restarting, demoScreensDir] {
+        auto *shell = new DesktopShell(this);
+        connect(shell, &DesktopShell::stopped, this, [this, shell, &start, &result, &restarting](bool clean) {
+            shell->deleteLater();
+            if (restarting) { restarting = false; start(); }
+            else exit(clean ? result : result == 0 ? 1 : result);
+        });
+        connect(shell, &DesktopShell::startupFailed, this, [this, shell, &result, &restarting, demoScreensDir](const StartupStorage::Report &report) {
+            QTextStream(stderr) << QJsonDocument(report.json()).toJson(QJsonDocument::Compact) << '\n';
+            result = 2;
+            if (platformName() == QStringLiteral("offscreen") || platformName() == QStringLiteral("minimal") || !demoScreensDir.isEmpty()) {
+                shell->quit();
+                return;
+            }
+            auto *dialog = new QMessageBox(QMessageBox::Critical, QStringLiteral("Storage unavailable"),
+                report.summary(), QMessageBox::Retry | QMessageBox::Close);
+            dialog->setAttribute(Qt::WA_DeleteOnClose);
+            dialog->setTextFormat(Qt::PlainText);
+            dialog->setDefaultButton(QMessageBox::Close);
+            connect(dialog, &QDialog::finished, shell, [shell, &restarting, &result](int answer) {
+                restarting = answer == QMessageBox::Retry;
+                if (restarting) result = 0;
+                shell->quit();
+            });
+            dialog->open();
+        });
+        connect(shell, &DesktopShell::ready, this, [this, shell, demoScreensDir, &result] {
+            QTextStream errors(stderr);
+            for (const auto &warning : shell->client()->environment().storageWarnings)
+                errors << warning << Qt::endl;
+            if (demoScreensDir.isEmpty()) return;
             DemoScreens::Options options;
             options.outputDir = demoScreensDir;
             options.searchQuery = property("muzaiten.demoSearch").toString();
@@ -196,24 +204,15 @@ int MuzaitenApplication::run()
             options.searchVideo = property("muzaiten.demoSearchVideo").toBool();
             options.searchKeyDelayMs = property("muzaiten.demoSearchDelayMs").toInt();
             options.nowPlayingPositionRatio = property("muzaiten.demoNowPlayingPosition").toDouble();
-            const bool ok = DemoScreens::capture(core, options, &error);
-            if (!ok) {
-                qCritical().noquote() << error;
-            }
-            setProperty("muzaiten.demoExitCode", ok ? 0 : 1);
-            core.quit();
+            DemoScreens::capture(*shell, options, [shell, &result](bool ok, const QString &error) {
+                if (!ok) qCritical().noquote() << error;
+                result = ok ? 0 : 1;
+                shell->quit();
+            });
         });
-        exec();
-        return property("muzaiten.demoExitCode").toInt();
-    }
-
-    if (raiseRunningInstance()) {
-        qInfo("muzaiten is already running against this state root; raised its window instead.");
-        return 0;
-    }
-    auto core = createCore();
-    if (!core) return 2;
-    core->showWindow();
+        shell->start();
+    };
+    start();
     return exec();
 }
 

@@ -1,8 +1,10 @@
 #include "db/WalCheckpointer.h"
 #include "db/SqlUtil.h"
+#include "core/ThreadGuard.h"
 
 #include <QFileInfo>
 #include <QObject>
+#include <QPointer>
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QTimer>
@@ -130,24 +132,61 @@ private:
     QTimer *m_timer = nullptr;
 };
 
+struct WalCheckpointer::State {
+    std::atomic<bool> stopped{false};
+};
+
 WalCheckpointer::WalCheckpointer(std::chrono::milliseconds pollInterval)
-    : m_worker(new WalCheckpointWorker(pollInterval))
+    : m_state(std::make_shared<State>()), m_thread(new QThread),
+      m_worker(new WalCheckpointWorker(pollInterval))
 {
-    m_thread.setObjectName(QStringLiteral("WalCheckpointer"));
-    m_worker->moveToThread(&m_thread);
-    QObject::connect(&m_thread, &QThread::finished, m_worker, &QObject::deleteLater);
-    m_thread.start(QThread::LowPriority);
+    MUZAITEN_ASSERT_NOT_GUI("WalCheckpointer::WalCheckpointer");
+    m_thread->setObjectName(QStringLiteral("WalCheckpointer"));
+    m_worker->moveToThread(m_thread);
+    QObject::connect(m_thread, &QThread::finished, m_worker, &QObject::deleteLater);
+    QObject::connect(m_thread, &QThread::finished, m_thread,
+                     [state = m_state] { state->stopped.store(true, std::memory_order_release); }, Qt::DirectConnection);
+    QObject::connect(m_thread, &QThread::finished, m_thread, &QObject::deleteLater);
+    m_thread->start(QThread::LowPriority);
 }
 
 WalCheckpointer::~WalCheckpointer()
 {
-    QMetaObject::invokeMethod(m_worker, [worker = m_worker] { worker->shutdown(); }, Qt::BlockingQueuedConnection);
-    m_thread.quit();
-    m_thread.wait();
+    shutdown(nullptr);
+}
+
+bool WalCheckpointer::isStopped() const
+{
+    return m_state->stopped.load(std::memory_order_acquire);
+}
+
+void WalCheckpointer::shutdown(QObject *context, std::function<void()> done)
+{
+    if (isStopped()) {
+        if (context && done) QMetaObject::invokeMethod(context, std::move(done), Qt::QueuedConnection);
+        return;
+    }
+    if (context && done) {
+        QPointer<QObject> guard(context);
+        const auto delivered = std::make_shared<std::atomic<bool>>(false);
+        const auto finish = [guard, delivered, done = std::move(done)] {
+            if (!delivered->exchange(true) && guard && done) done();
+        };
+        QObject::connect(m_thread, &QThread::finished, context, finish, Qt::QueuedConnection);
+        if (isStopped()) QMetaObject::invokeMethod(context, finish, Qt::QueuedConnection);
+    }
+    if (m_shutdownRequested) return;
+    m_shutdownRequested = true;
+    QMetaObject::invokeMethod(m_worker, [worker = m_worker, thread = m_thread] {
+        worker->shutdown();
+        thread->quit();
+    }, Qt::QueuedConnection);
 }
 
 bool WalCheckpointer::watch(const QString &path)
 {
+    MUZAITEN_ASSERT_NOT_GUI("WalCheckpointer::watch");
+    if (m_shutdownRequested || isStopped()) return false;
     bool watching = false;
     QMetaObject::invokeMethod(m_worker, [worker = m_worker, &path, &watching] { watching = worker->watch(path); },
                               Qt::BlockingQueuedConnection);

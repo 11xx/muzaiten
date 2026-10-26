@@ -4,6 +4,7 @@
 #include <QImage>
 #include <QList>
 #include <QObject>
+#include <QPointer>
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QString>
@@ -66,15 +67,15 @@ Q_DECLARE_METATYPE(ArtworkCacheUsage)
 // PICTURE) -> miss. Results are reported via signals, tagged with the caller's
 // generation so stale replies (after fast navigation) can be dropped. Never
 // invoked during scans.
-class ArtworkCache final : public QObject {
+class ArtworkCacheWorker final : public QObject {
     Q_OBJECT
 
 public:
     // The budget follows setBudgetInputs; nothing is evicted before the first.
-    explicit ArtworkCache(QString dbPath, QObject *parent = nullptr);
+    explicit ArtworkCacheWorker(QString dbPath, QObject *parent = nullptr);
     // Fixed limits, enforced from the first maintenance turn.
-    ArtworkCache(QString dbPath, ArtworkRetentionLimits limits, QObject *parent = nullptr);
-    ~ArtworkCache() override;
+    ArtworkCacheWorker(QString dbPath, ArtworkRetentionLimits limits, QObject *parent = nullptr);
+    ~ArtworkCacheWorker() override;
 
     // Thread-safe. Sets what the budget is computed from: the user's budget
     // when set, otherwise ArtworkSizing::recommendBudget over the library, the
@@ -92,8 +93,12 @@ public:
                         quint64 generation);
 
     Q_INVOKABLE void reportStatus();
+    // Closes the worker connection and stops its event loop asynchronously.
+    // The worker deletes itself after stopped; callers never join its thread.
+    void beginShutdown();
 
 signals:
+    void stopped();
     void cacheUnavailable(QString path, QString error);
     void artworkReady(QString token, QImage image, quint64 generation);
     void artworkMissing(QString token, quint64 generation);
@@ -175,5 +180,31 @@ private:
     QList<PendingAdmission> m_pendingAdmissions;
     QTimer *m_checkpointTimer = nullptr;
     ArtworkRetentionLimits m_limits;
+    std::atomic<bool> m_stopping{false};
+};
+
+// Frontend ownership is independent of worker lifetime. Shutdown is asynchronous;
+// the worker retains its connection until its final queued cleanup completes.
+class ArtworkCache final : public QObject {
+    Q_OBJECT
+public:
+    explicit ArtworkCache(QString dbPath, QObject *parent = nullptr);
+    ArtworkCache(QString dbPath, ArtworkRetentionLimits limits, QObject *parent = nullptr);
+    ~ArtworkCache() override;
+    void setBudgetInputs(const ArtworkBudgetInputs &inputs);
+    void requestUsage();
+    void requestArtwork(const QString &token, const QString &directory, const QString &filePath,
+                        int pixelSize, quint64 generation);
+    Q_INVOKABLE void reportStatus();
+    void beginShutdown();
+signals:
+    void stopped();
+    void cacheUnavailable(QString path, QString error);
+    void artworkReady(QString token, QImage image, quint64 generation);
+    void artworkMissing(QString token, quint64 generation);
+    void usageChanged(ArtworkCacheUsage usage);
+private:
+    void attach(ArtworkCacheWorker *worker);
+    QPointer<ArtworkCacheWorker> m_worker;
     std::atomic<bool> m_stopping{false};
 };

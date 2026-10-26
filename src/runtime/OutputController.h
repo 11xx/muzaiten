@@ -1,0 +1,109 @@
+#pragma once
+
+#include "playback/AudioDeviceControl.h"
+#include "playback/PlaybackBackend.h"
+#include "player/PlayerCore.h"
+
+#include <QObject>
+#include <QTimer>
+
+#include <functional>
+
+class DirectDeviceResolver;
+
+// Owns output routing and exclusive-device policy on the player's runtime thread.
+class OutputController final : public QObject {
+    Q_OBJECT
+
+public:
+    using ProfileSaver = std::function<bool(const PlaybackProfile &, QString *error)>;
+
+    OutputController(PlayerCore *player, PlaybackBackend *backend,
+                     DirectDeviceResolver *directDevices, QObject *parent = nullptr);
+    void setProfileSaver(ProfileSaver saver);
+    void initializeProfile(const PlaybackProfile &profile);
+    const PlaybackProfile &profile() const { return m_profile; }
+    const QString &profileSaveError() const { return m_profileSaveError; }
+    quint64 transitionGeneration() const { return m_transition; }
+    bool canReleaseOutputDevice() const;
+    bool hasTakenOverDsdDevice() const { return !m_takenOverDevice.isEmpty(); }
+    bool takeoverAvailable() const { return m_takeoverAvailable; }
+    quint64 takeoverRequestId() const { return m_promptId; }
+    QString takeoverDeviceLabel() const { return m_promptLabel; }
+    int takeoverSecondsRemaining() const { return m_promptSeconds; }
+    PlayerCore::PlaybackStartPlan playbackStartPlan(const Track &track) const;
+
+public slots:
+    void applyProfile(const PlaybackProfile &profile, const QString &manuallyReleasedHw = {},
+                      int previousSinkNodeId = -1);
+    void attemptDeviceTakeover();
+    void resolveDsdTakeover(quint64 requestId, bool accepted);
+    void releaseHeldOutputDevice();
+    void setFrontendAvailable(bool available);
+    void querySharedEndpoints(quint64 requestId, const QString &sinkChoice);
+    // Call before an external transport command to supersede delayed resumes.
+    void invalidatePendingTransport();
+    void shutdown();
+
+signals:
+    void profileChanged(PlaybackProfile profile);
+    void notice(QString message, int durationMs);
+    void takeoverPromptChanged(quint64 requestId, QString deviceLabel, int secondsRemaining);
+    void takeoverPromptClosed(quint64 requestId);
+    void deviceActionsChanged(bool canRelease, bool canTakeOver);
+    void outputStatusChanged(OutputStatus status);
+    void sharedEndpointsReady(quint64 requestId, QVector<OutputEndpoint> endpoints,
+                              bool supported, OutputStatus status);
+    // Restored output starts do not create a second listen/scrobble session.
+    void playbackResumed(Track track, qint64 positionMs, bool playing);
+
+private:
+    void saveProfile();
+    void publishActions();
+    void showDsdTakeoverPrompt(const Track &track, const QString &device);
+    void closeDsdPrompt();
+    void publishDsdPrompt();
+    void handlePlaybackState(PlaybackBackend::State state);
+    void handlePlaybackError(const QString &message);
+    void rememberHealthyPosition();
+    void applyOutputProfile(const PlaybackProfile &profile, const QString &releasedHw,
+                            int previousSinkNodeId, int queueIndex, qint64 positionMs,
+                            bool wasActive, bool wasPlaying, const QString &releasedId);
+    QString releaseDeviceForProfileSwitch(const PlaybackProfile &previous, const PlaybackProfile &next,
+                                          int *previousSinkNodeId, QString *releasedId);
+    void waitForDeviceOwnership(const QString &hw, const QString &stableId, bool wantHeld,
+                                int previousSinkNodeId, std::function<void()> done);
+    void resumePlaybackAt(int queueIndex, qint64 positionMs, bool playing, int settleDelayMs);
+    bool releaseTakenOverDsdDevice();
+    void releaseDsdDeviceForPcmTrack(const Track &track);
+
+    PlayerCore *m_player;
+    PlaybackBackend *m_backend;
+    DirectDeviceResolver *m_directDevices;
+    ProfileSaver m_saveProfile;
+    PlaybackProfile m_profile;
+    QString m_profileSaveError;
+    QTimer m_promptTimer;
+    QTimer m_releaseTimer;
+    bool m_frontendAvailable = false;
+    bool m_frontendSeen = false;
+    bool m_shuttingDown = false;
+    bool m_takeoverAvailable = false;
+    quint64 m_transition = 0;
+    quint64 m_transportGeneration = 0;
+    quint64 m_nextPromptId = 0;
+    quint64 m_promptId = 0;
+    QString m_promptDevice;
+    QString m_promptDeviceId;
+    QString m_promptLabel;
+    int m_promptSeconds = 0;
+    QString m_takenOverDevice;
+    QString m_takenOverDeviceId;
+    int m_restoreProfile = -1;
+    bool m_profileResumePending = false;
+    QString m_profileTrackPath;
+    qint64 m_profilePositionMs = 0;
+    bool m_profileWasPlaying = false;
+    QString m_lastHealthyTrackPath;
+    qint64 m_lastHealthyPositionMs = 0;
+};

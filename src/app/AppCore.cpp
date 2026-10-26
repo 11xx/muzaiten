@@ -1,7 +1,7 @@
 #include "app/AppCore.h"
 #include "app/StartupStorage.h"
 #include <QScopedValueRollback>
-#include <QStatusBar>
+#include <QPointer>
 #include <QTextStream>
 
 #include "app/AppPaths.h"
@@ -32,7 +32,6 @@
 #include "reco/RadioSession.h"
 #include "reco/ReasonText.h"
 #include "reco/TrackScorer.h"
-#include "scanner/ArtworkCache.h"
 #include "scrobble/LastFmCredentials.h"
 #include "scrobble/LastFmScrobbler.h"
 #include "scrobble/ListenBrainzHub.h"
@@ -40,25 +39,29 @@
 #include "scrobble/ListenTracker.h"
 #include "scrobble/PlayEventRecorder.h"
 #include "scrobble/ScrobbleBackfill.h"
-#include "ui/MainWindow.h"
-#include "ui/QueueSnapshotStore.h"
+#include "runtime/QueueSession.h"
+#include "runtime/OutputController.h"
+#include "runtime/PlaybackStateKeeper.h"
+#include "runtime/ScanService.h"
+#include "runtime/ImportService.h"
+#include "runtime/RatingSyncService.h"
+#include "runtime/AnalysisService.h"
+#include "extensions/ExtensionHost.h"
+#include "scrobble/HistoryWriter.h"
+#include "db/SettingsMirror.h"
 
-#include <QApplication>
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
-#include <QFutureWatcher>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
-#include <QMenu>
 #include <QProcess>
 #include <QStandardPaths>
-#include <QSystemTrayIcon>
 #include <QThread>
 #include <QTimer>
 #include <QUuid>
-#include <QtConcurrentRun>
 
 #include <algorithm>
 #include <cmath>
@@ -278,8 +281,16 @@ AppCore::AppCore(PlaybackBackend *backend, QObject *parent)
     const QString statePath = QDir(AppPaths::stateDir()).filePath(QStringLiteral("state.sqlite"));
     m_state = std::make_unique<SettingsStore>(statePath);
     if (!m_state->isOpen()) StartupStorage::fail(QStringLiteral("state"), statePath, m_state->lastError());
+    connect(m_state->mirror().get(), &SettingsMirror::writeFailed, this,
+            [this](quint64, const QString &error) { emit notice(QStringLiteral("Settings write failed: %1").arg(error), 15000); });
+    connect(m_database->settingsMirror().get(), &SettingsMirror::writeFailed, this,
+            [this](quint64, const QString &error) { emit notice(QStringLiteral("Library settings write failed: %1").arg(error), 15000); });
     m_listenHistory = std::make_unique<ListenHistoryStore>(listenHistoryPath());
     if (!m_listenHistory->isOpen()) StartupStorage::fail(QStringLiteral("history"), listenHistoryPath(), m_listenHistory->lastError());
+    m_historyWriter = new HistoryWriter(listenHistoryPath(), this);
+    connect(m_historyWriter, &HistoryWriter::writeFailed, this, [this](quint64, const QString &error) {
+        emit notice(QStringLiteral("Listening history write failed: %1").arg(error), 15000);
+    });
     // Rating, volume, queue, radio pick and play-event writes commit on this
     // thread; checkpointing their WALs here would stall the interactive write
     // that happens to cross the threshold. The scan writer's own library
@@ -291,17 +302,6 @@ AppCore::AppCore(PlaybackBackend *backend, QObject *parent)
     sweepOrphanScrobbleTokens();
     AppPaths::writeDefaultConfigIfMissing();
     m_radioProfileStore.load(m_database->setting(QStringLiteral("radio.scoringWeights")).toUtf8());
-
-    const bool artworkUnavailable = std::ranges::any_of(health.issues, [](const auto &issue) { return issue.store == QStringLiteral("artwork"); });
-    m_artworkCache = std::make_unique<ArtworkCache>(artworkUnavailable ? QString()
-        : QDir(AppPaths::cacheDir()).filePath(QStringLiteral("artwork.sqlite")));
-    connect(m_artworkCache.get(), &ArtworkCache::cacheUnavailable, this, [this](const QString &path, const QString &error) {
-        const QString warning = QStringLiteral("Artwork cache unavailable: %1 (%2)").arg(error, path);
-        m_storageWarnings.append(warning);
-        QTextStream(stderr) << "storage warning: " << warning << '\n';
-        if (m_window != nullptr) m_window->statusBar()->showMessage(warning, 15000);
-    });
-    QMetaObject::invokeMethod(m_artworkCache.get(), "reportStatus", Qt::QueuedConnection);
 
     m_features = std::make_unique<FeatureStore>(featuresPath());
     if (QFileInfo::exists(featuresPath()) && !m_features->isOpen()) {
@@ -345,59 +345,20 @@ AppCore::AppCore(PlaybackBackend *backend, QObject *parent)
         m_activePlaybackProfile = profile;
         m_playback->setProfile(profile);
     }
+    m_output = new OutputController(m_player, m_playback, m_directDevices, this);
+    m_output->setProfileSaver([this](const PlaybackProfile &profile, QString *error) {
+        const bool saved = saveActivePlaybackProfile(profile);
+        if (error != nullptr) *error = playbackProfileSaveError();
+        return saved;
+    });
+    m_output->initializeProfile(m_activePlaybackProfile);
+    connect(m_output, &OutputController::profileChanged, this, [this](const PlaybackProfile &profile) {
+        m_activePlaybackProfile = profile;
+    });
+    connect(m_output, &OutputController::notice, this, &AppCore::notice);
+    connect(m_output, &OutputController::playbackResumed, this, &AppCore::resumeScrobblers);
     m_player->setPlaybackStartPlanner([this](const Track &track) {
-        PlayerCore::PlaybackStartPlan plan;
-        if (!isDsdTrack(track)) return plan;
-
-        const auto skip = [](const QString &reason) {
-            PlayerCore::PlaybackStartPlan rejected;
-            rejected.action = PlayerCore::PlaybackStartPlan::Action::Skip;
-            rejected.reason = reason;
-            return rejected;
-        };
-        const PlaybackBackend::DsdSupport support = m_playback->dsdSupport();
-        if (track.codec.compare(QStringLiteral("dff"), Qt::CaseInsensitive) == 0) {
-            return skip(QStringLiteral("DFF/DSDIFF playback isn't supported by the installed GStreamer plugins (DSF only)"));
-        }
-
-        const PlaybackProfile &profile = m_activePlaybackProfile;
-        if (profile.mode != QStringLiteral("bit-perfect") && profile.allowResample) {
-            if (support.pcmDecode) return plan;
-            return skip(QStringLiteral("DSD PCM playback needs gst-plugins-bad and gst-libav"));
-        }
-        if (!support.nativePassthrough) {
-            return skip(QStringLiteral("Native DSD playback needs gst-plugins-bad and gst-libav"));
-        }
-
-        QString device = profile.device;
-        if (profile.mode != QStringLiteral("bit-perfect")) {
-            if (profile.deviceId.isEmpty()) {
-                return skip(QStringLiteral("Choose a direct output device in Playback → Output profile before native DSD playback"));
-            }
-            const auto dev = AudioDeviceControl::findByStableId(profile.deviceId);
-            if (!dev || dev->hwPath.isEmpty()) {
-                return skip(QStringLiteral("The configured native DSD device is no longer available"));
-            }
-            device = dev->hwPath;
-            if (dev->heldByPipeWire() && !m_window && m_windowCreatedOnce) {
-                qInfo("muzaiten: native DSD takeover needs an open window; skipping the track");
-                return skip(QStringLiteral("Open the window to approve native DSD device takeover"));
-            }
-            plan.device = device;
-            plan.action = dev->heldByPipeWire()
-                ? PlayerCore::PlaybackStartPlan::Action::DeferForDsdTakeover
-                : PlayerCore::PlaybackStartPlan::Action::NativeDsd;
-            return plan;
-        }
-
-        if (device.isEmpty() && profile.deviceId.isEmpty()) {
-            return skip(QStringLiteral("Choose a bit-perfect output device before native DSD playback"));
-        }
-        const AudioDeviceControl::DirectTarget target =
-            m_directDevices->resolve(profile.deviceId, device);
-        plan.action = PlayerCore::PlaybackStartPlan::Action::NativeDsd;
-        plan.device = target.hwPath.isEmpty() ? device : target.hwPath;
-        return plan;
+        return m_output->playbackStartPlan(track);
     });
     m_player->setPathResolver([this](const Track &track) {
         if (track.path.isEmpty()) {
@@ -411,7 +372,57 @@ AppCore::AppCore(PlaybackBackend *backend, QObject *parent)
         return m_database ? m_database->randomTracks(count, excludePaths) : QVector<Track>{};
     });
 
-    m_queueSession = new QueueSnapshotStore(*m_player, *m_database, *m_playlistDb, *m_state, this);
+    m_queueSession = new QueueSession(*m_player, *m_database, *m_playlistDb, *m_state, this);
+    m_playbackStateKeeper = new PlaybackStateKeeper(*m_player, *m_playback, *m_database,
+                                                   *m_state, *m_queueSession, this);
+    connect(m_playbackStateKeeper, &PlaybackStateKeeper::resumeScrobblers, this, &AppCore::resumeScrobblers);
+    connect(m_playbackStateKeeper, &PlaybackStateKeeper::failed, this, [this](const QString &error) {
+        emit notice(QStringLiteral("Playback state save failed: %1").arg(error), 15000);
+    });
+    connect(m_output, &OutputController::playbackResumed, this, [this] { m_playbackStateKeeper->schedule(true); });
+    m_scanService = new ScanService(databasePath(), *m_database, *m_playlistDb, *m_state, this);
+    m_importService = new ImportService(databasePath(), playlistDatabasePath(), this);
+    m_ratingSyncService = new RatingSyncService(databasePath(), *m_database, *m_player, this);
+    m_analysisService = new AnalysisService(databasePath(), featuresPath(), this);
+    connect(m_scanService, &ScanService::notice, this, &AppCore::notice);
+    connect(m_importService, &ImportService::notice, this, &AppCore::notice);
+    connect(m_ratingSyncService, &RatingSyncService::notice, this, &AppCore::notice);
+    connect(m_analysisService, &AnalysisService::notice, this, &AppCore::notice);
+    connect(m_scanService, &ScanService::tracksCommitted, m_player, &PlayerCore::patchTracksFromMetadata);
+    connect(m_scanService, &ScanService::tracksMarkedMissing, m_player, &PlayerCore::markTracksMissing);
+    connect(m_ratingSyncService, &RatingSyncService::ratingEvent, this, [this](const RatingChange &change) {
+        recordRatingEvent(change.track, change.hadOldUserRating, change.oldUserRating0To100,
+                          change.oldEffectiveRating0To100, change.newRating0To100, change.sourceSurface);
+    });
+    connect(m_ratingSyncService, &RatingSyncService::queueChanged, this, [this] {
+        m_queueSession->scheduleQueueStateSave(); m_playbackStateKeeper->schedule();
+    });
+    connect(m_analysisService, &AnalysisService::statusChanged, this, [this](const AnalysisStatus &status) {
+        m_analysisRunning = status.running;
+    });
+    m_extensions = new ExtensionHost(ExtensionHost::defaultPaths(), *m_state, this);
+    m_player->setMediaResolver(&m_extensions->resolver());
+    connect(m_player, &PlayerCore::playbackSessionEvent, m_extensions, &ExtensionHost::recordSessionEvent);
+    connect(m_extensions, &ExtensionHost::notice, this, &AppCore::notice);
+    connect(m_extensions, &ExtensionHost::actionReady, this, [this](const ActionResult &result) {
+        if (m_shutdownStarted) return;
+        if (result.kind == QStringLiteral("play-now")) {
+            m_output->invalidatePendingTransport();
+            m_playbackStateKeeper->invalidateResume();
+            m_queueSession->snapshotCurrentQueueAsPrevious();
+            stopRadio();
+            m_queueSession->markQueueAsSpontaneous();
+            m_player->resetQueue(result.tracks);
+            if (!result.tracks.isEmpty()) m_player->playAt(0);
+        } else if (result.kind == QStringLiteral("play-next") || result.kind == QStringLiteral("enqueue")) {
+            m_queueSession->markQueueAsSpontaneous();
+            m_queueSession->setPlaylistMirrorSuppressed(true);
+            if (result.kind == QStringLiteral("play-next")) m_player->playTracksNext(result.tracks);
+            else m_player->appendTracks(result.tracks);
+            m_queueSession->setPlaylistMirrorSuppressed(false);
+        }
+        if (!result.message.isEmpty()) emit notice(result.message, 7000);
+    });
     m_mpris = new MprisService(this, false);
     m_mpris->setDatabase(m_database.get());
 
@@ -426,26 +437,22 @@ AppCore::AppCore(PlaybackBackend *backend, QObject *parent)
                 owed << destination.id;
             }
         }
-        m_listenHistory->recordListen(track, startedAtSecs, owed);
-        // Poke every destination the listen is owed to, by type rather than by
-        // reserved id: a custom server is owed its delivery as promptly as the
-        // official one, not whenever its retry timer next comes around.
-        for (const ScrobbleDestination &destination : destinations.items) {
-            if (!destination.enabled) {
-                continue;
-            }
-            if (destination.type == ScrobbleDestination::Type::LastFm) {
-                QMetaObject::invokeMethod(m_lastFmScrobbler, "uploadBacklog", Qt::QueuedConnection);
-            } else {
-                m_listenBrainzHub->uploadBacklog(destination.id);
-            }
-        }
+        m_historyWriter->recordListen(track, startedAtSecs, owed,
+            [this, destinations](Async::Result<qint64> result) {
+                if (!result.ok() || m_shutdownStarted) return;
+                for (const ScrobbleDestination &destination : destinations.items) {
+                    if (!destination.enabled) continue;
+                    if (destination.type == ScrobbleDestination::Type::LastFm)
+                        QMetaObject::invokeMethod(m_lastFmScrobbler, "uploadBacklog", Qt::QueuedConnection);
+                    else m_listenBrainzHub->uploadBacklog(destination.id);
+                }
+            });
     });
 
     m_playEventRecorder = new PlayEventRecorder(this);
     connect(m_playEventRecorder, &PlayEventRecorder::playEventReady, this,
             [this](ListenHistoryStore::PlayEvent event) {
-                m_listenHistory->recordPlayEvent(event);
+                m_historyWriter->recordPlayEvent(event);
             });
     // Seed the recorder with the current shuffle mode and keep it in sync so the
     // value at each track start is stamped into that track's play event.
@@ -562,6 +569,28 @@ AppCore::AppCore(PlaybackBackend *backend, QObject *parent)
 
     setupMprisWiring();
     setupScrobbleWiring();
+    connect(m_lastFmScrobbler, &LastFmScrobbler::authenticationSucceeded, this,
+            [this](const QString &username, const QString &sessionKey) {
+        m_database->setSetting(QStringLiteral("lastfm.username"), username);
+        m_database->setSetting(QStringLiteral("lastfm.sessionKey"), sessionKey);
+        auto destinations = scrobbleDestinations();
+        destinations.setEnabled(ScrobbleDestinationConfig::lastFmId(), true);
+        setScrobbleDestinations(destinations);
+    });
+    connect(m_lastFmScrobbler, &LastFmScrobbler::disabledAfterFailures, this, [this](const QString &message) {
+        auto destinations = scrobbleDestinations();
+        destinations.setEnabled(ScrobbleDestinationConfig::lastFmId(), false);
+        setScrobbleDestinations(destinations);
+        emit notice(message, 10000);
+    });
+    connect(m_listenBrainzHub, &ListenBrainzHub::disabledAfterFailures, this,
+            [this](const QString &destination, const QString &message) {
+        auto destinations = scrobbleDestinations();
+        destinations.setEnabled(destination, false);
+        setScrobbleDestinations(destinations);
+        emit notice(message, 10000);
+    });
+    reconfigureScrobblers();
     m_queueSession->loadQueueState();
     restorePlaybackModes();
     if (m_player->queueIndex() >= 0) {
@@ -574,7 +603,6 @@ AppCore::AppCore(PlaybackBackend *backend, QObject *parent)
     updateMprisCapabilities();
     m_mpris->registerService();
     setupIpcHandler();
-    setupTrayIcon();
 
     // Eagerly resume an interrupted ListenBrainz backfill, but not immediately:
     // give startup I/O (library/db opens, scan resume, tray/mpris wiring) a
@@ -585,33 +613,108 @@ AppCore::AppCore(PlaybackBackend *backend, QObject *parent)
 
 AppCore::~AppCore()
 {
+    // Normal destruction follows beginShutdown. A caller that releases a core
+    // directly still cannot destroy a live QThread or join its event loop.
+    for (QThread *thread : {m_lastFmThread, m_scrobbleBackfillThread}) {
+        if (thread != nullptr && thread->isRunning()) {
+            thread->setParent(nullptr);
+            connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+            thread->quit();
+        }
+    }
+}
+
+void AppCore::setFrontendAvailable(bool available)
+{
+    m_output->setFrontendAvailable(available);
+}
+
+void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::milliseconds budget)
+{
+    if (m_shutdownStarted) return;
+    m_shutdownStarted = true;
     m_quitting = true;
-    if (m_featureIndexProcess != nullptr) {
-        // Interrupted index creation rolls back; the next launch tries again.
-        m_featureIndexProcess->disconnect(this);
-        m_featureIndexProcess->kill();
-        m_featureIndexProcess->waitForFinished(1000);
-    }
-    if (m_window != nullptr) {
-        m_window->close();
-        delete m_window;
-        m_window = nullptr;
-    }
+    ++m_radioRequestId;
+    ++m_radioShuffleSyncId;
+    cancelRadioStartPreparation();
+    m_playbackStateKeeper->shutdown();
     m_queueSession->saveQueueState();
     saveRadioSessionState();
-    // Finalize any in-flight play event before teardown, defensively: the
-    // aboutToQuit signal may not fire on every exit path.
-    if (m_playEventRecorder != nullptr) {
-        m_playEventRecorder->flushSessionEnd();
+    m_playEventRecorder->flushSessionEnd();
+    m_player->finishPlaybackSession(PlaybackSessionEvent::EndReason::Shutdown);
+    m_player->setMediaResolver(nullptr);
+    m_output->shutdown();
+
+    struct Drain {
+        int pending = 1;
+        bool clean = true;
+        std::function<void(bool)> done;
+    };
+    const auto drain = std::make_shared<Drain>();
+    drain->done = std::move(done);
+    m_mpris->unregisterService();
+    disconnect(m_mpris, nullptr, this, nullptr);
+    disconnect(m_mpris, nullptr, m_player, nullptr);
+    const auto arrived = [this, drain] {
+        if (--drain->pending != 0) return;
+        // Every producer is stopped before the store barriers are posted.
+        const auto pending = std::make_shared<int>(3);
+        const auto stored = [this, drain, pending](bool ok) {
+            drain->clean = drain->clean && ok;
+            if (--*pending != 0) return;
+            const auto workers = std::make_shared<int>(3);
+            const auto retired = [this, drain, workers] {
+                if (--*workers != 0) return;
+                QTimer::singleShot(0, this, [drain] { if (drain->done) drain->done(drain->clean); });
+            };
+            connect(m_historyWriter, &HistoryWriter::stopped, this, retired, Qt::SingleShotConnection);
+            connect(m_state->mirror().get(), &SettingsMirror::stopped, this, retired, Qt::SingleShotConnection);
+            connect(m_database->settingsMirror().get(), &SettingsMirror::stopped, this, retired, Qt::SingleShotConnection);
+            m_historyWriter->stop();
+            m_state->mirror()->stop();
+            m_database->settingsMirror()->stop();
+        };
+        m_historyWriter->flush(this, stored);
+        m_state->mirror()->flush(this, stored);
+        m_database->settingsMirror()->flush(this, stored);
+    };
+
+    ++drain->pending;
+    m_walCheckpointer->shutdown(this, arrived);
+    if (!m_radioWorkers.isEmpty()) {
+        ++drain->pending;
+        connect(this, &AppCore::radioWorkersIdle, this, arrived, Qt::SingleShotConnection);
     }
-    if (m_lastFmThread != nullptr) {
-        m_lastFmThread->quit();
-        m_lastFmThread->wait();
+    ++drain->pending;
+    connect(m_scanService, &ScanService::stopped, this, arrived, Qt::SingleShotConnection);
+    m_scanService->shutdown();
+    ++drain->pending;
+    connect(m_importService, &ImportService::stopped, this, arrived, Qt::SingleShotConnection);
+    m_importService->shutdown();
+    ++drain->pending;
+    connect(m_ratingSyncService, &RatingSyncService::stopped, this, arrived, Qt::SingleShotConnection);
+    m_ratingSyncService->shutdown();
+    ++drain->pending;
+    connect(m_analysisService, &AnalysisService::stopped, this, arrived, Qt::SingleShotConnection);
+    m_analysisService->shutdown();
+    ++drain->pending;
+    m_extensions->shutdown(budget, arrived);
+    ++drain->pending;
+    m_listenBrainzHub->shutdown(arrived);
+    for (QThread *thread : {m_lastFmThread, m_scrobbleBackfillThread}) {
+        if (thread == nullptr || !thread->isRunning()) continue;
+        ++drain->pending;
+        connect(thread, &QThread::finished, this, arrived, Qt::SingleShotConnection);
+        thread->quit();
     }
-    if (m_scrobbleBackfillThread != nullptr) {
-        m_scrobbleBackfillThread->quit();
-        m_scrobbleBackfillThread->wait();
+    if (m_featureIndexProcess != nullptr) {
+        ++drain->pending;
+        connect(m_featureIndexProcess, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+                this, arrived, Qt::SingleShotConnection);
+        if (m_featureIndexProcess->state() == QProcess::NotRunning) arrived();
+        else m_featureIndexProcess->kill();
     }
+    arrived();
 }
 
 PlayerCore *AppCore::player() const { return m_player; }
@@ -619,15 +722,13 @@ PlaybackBackend *AppCore::backend() const { return m_playback; }
 Database *AppCore::database() const { return m_database.get(); }
 PlaylistDatabase *AppCore::playlistDatabase() const { return m_playlistDb.get(); }
 SettingsStore *AppCore::settings() const { return m_state.get(); }
-QueueSnapshotStore *AppCore::queueSession() const { return m_queueSession; }
-ArtworkCache *AppCore::artworkCache() const { return m_artworkCache.get(); }
+QueueSession *AppCore::queueSession() const { return m_queueSession; }
 FeatureStore *AppCore::features() const { return m_features.get(); }
 ListenHistoryStore *AppCore::listenHistory() const { return m_listenHistory.get(); }
 ListenTracker *AppCore::listenTracker() const { return m_listenTracker; }
 PlayEventRecorder *AppCore::playEventRecorder() const { return m_playEventRecorder; }
 MprisService *AppCore::mpris() const { return m_mpris; }
 IpcServer *AppCore::ipc() const { return m_ipc; }
-MainWindow *AppCore::window() const { return m_window; }
 ScrobbleDestinationSet AppCore::scrobbleDestinations() const
 {
     return ScrobbleDestinationConfig::load(
@@ -662,6 +763,38 @@ void AppCore::setScrobbleDestinations(const ScrobbleDestinationSet &destinations
     ScrobbleDestinationConfig::save(
         [this](const QString &key, const QString &value) { m_database->setSetting(key, value); },
         destinations);
+    reconfigureScrobblers();
+}
+
+void AppCore::reconfigureScrobblers()
+{
+    if (m_shutdownStarted || m_listenBrainzHub == nullptr || m_lastFmScrobbler == nullptr) return;
+    const auto destinations = scrobbleDestinations();
+    m_listenBrainzHub->configure(destinations, [this](const QString &destination) {
+        QString token = m_database->setting(ScrobbleDestinationConfig::tokenSettingKey(destination));
+        if (token.isEmpty() && destination == ScrobbleDestinationConfig::listenBrainzId())
+            token = QString::fromLocal8Bit(qgetenv("LISTENBRAINZ_TOKEN")).trimmed();
+        return token;
+    }, !scrobbleOffline(), listenHistoryPath());
+    QString key = m_database->setting(QStringLiteral("lastfm.apiKey")).trimmed();
+    if (key.isEmpty()) key = QString::fromLocal8Bit(qgetenv("LASTFM_API_KEY")).trimmed();
+    if (key.isEmpty()) key = QString::fromStdString(LastFmCredentials::defaultApiKey()).trimmed();
+    QString secret = m_database->setting(QStringLiteral("lastfm.sharedSecret")).trimmed();
+    if (secret.isEmpty()) secret = QString::fromLocal8Bit(qgetenv("LASTFM_SHARED_SECRET")).trimmed();
+    if (secret.isEmpty()) secret = QString::fromStdString(LastFmCredentials::defaultSharedSecret()).trimmed();
+    const auto *lastFm = destinations.find(ScrobbleDestinationConfig::lastFmId());
+    QMetaObject::invokeMethod(m_lastFmScrobbler, "configure", Qt::QueuedConnection,
+        Q_ARG(bool, lastFm != nullptr && lastFm->enabled), Q_ARG(bool, !scrobbleOffline()),
+        Q_ARG(QString, key), Q_ARG(QString, secret),
+        Q_ARG(QString, m_database->setting(QStringLiteral("lastfm.sessionKey"))),
+        Q_ARG(QString, listenHistoryPath()));
+    const Track current = m_player->currentTrack();
+    if (!current.path.isEmpty()) {
+        const bool playing = m_playback->state() == PlaybackBackend::State::Playing;
+        m_listenBrainzHub->adoptCurrentTrack(current, playing);
+        QMetaObject::invokeMethod(m_lastFmScrobbler, "adoptCurrentTrack", Qt::QueuedConnection,
+            Q_ARG(Track, current), Q_ARG(bool, playing));
+    }
 }
 
 ListenBrainzHub *AppCore::listenBrainzHub() const { return m_listenBrainzHub; }
@@ -699,12 +832,12 @@ bool AppCore::featureIndexMaintenanceRunning() const
 
 void AppCore::maintainFeatureIndexes()
 {
-    if (m_featureIndexMaintenanceTried) {
+    if (m_shutdownStarted || m_featureIndexMaintenanceTried) {
         return;
     }
     m_featureIndexMaintenanceTried = true;
     // An analysis run creates every index when it opens the store.
-    if (m_window != nullptr && m_window->audioAnalysisRunning()) {
+    if (m_analysisRunning) {
         return;
     }
     const QString binary = featuresBinary();
@@ -737,6 +870,7 @@ void AppCore::maintainFeatureIndexes()
             finishFeatureIndexMaintenance(process->errorString());
         }
     });
+    m_analysisService->setIndexMaintenanceRunning(true);
     process->start();
 }
 
@@ -747,6 +881,7 @@ void AppCore::finishFeatureIndexMaintenance(const QString &failure)
     }
     m_featureIndexProcess->deleteLater();
     m_featureIndexProcess = nullptr;
+    m_analysisService->setIndexMaintenanceRunning(false);
     emit featureIndexMaintenanceFinished();
 }
 
@@ -761,71 +896,23 @@ bool AppCore::scrobbleOffline() const
     return m_database->setting(QStringLiteral("scrobble.offline"), QStringLiteral("false")) == QStringLiteral("true");
 }
 
-bool AppCore::trayAvailable() const
-{
-    return m_tray != nullptr;
-}
-
 bool AppCore::isQuitting() const
 {
     return m_quitting;
 }
 
-void AppCore::setTrayAlwaysVisible(bool visible)
-{
-    m_trayAlwaysVisible = visible;
-    m_state->setSetting(QStringLiteral("tray.alwaysVisible"), visible ? QStringLiteral("true") : QStringLiteral("false"));
-    if (m_tray) {
-        m_tray->setVisible(visible || m_window == nullptr);
-    }
-}
-
 void AppCore::showWindow()
 {
-    if (m_creatingWindow) return;
-    if (!m_window) {
-        QScopedValueRollback<bool> constructing(m_creatingWindow, true);
-        restoreInteractiveMemory();
-        m_window = new MainWindow(this);
-        m_windowCreatedOnce = true;
-    }
-    m_window->show();
-    m_window->raise();
-    m_window->activateWindow();
-    if (!m_storageWarnings.isEmpty() && !m_player->pendingDsdTakeoverRequest()) {
-        m_window->statusBar()->showMessage(m_storageWarnings.join(QStringLiteral("; ")), 15000);
-    }
-    if (m_tray && !m_trayAlwaysVisible) {
-        m_tray->hide();
-    }
+    restoreInteractiveMemory();
+    emit showWindowRequested();
 }
 
 void AppCore::releaseWindow()
 {
-    if (!m_window) return;
-    m_windowCreatedOnce = true;
-    m_window->persistViewState();
-    // Native DSD may have switched the card's PipeWire profile off. Keep its
-    // small UI controller alive while tray-hidden so its pause/end timers can
-    // return the card; destroying it would either leak the takeover or interrupt
-    // active headless playback.
-    if (m_window->hasTakenOverDsdDevice()) {
-        m_window->hide();
-        if (m_tray && !m_trayAlwaysVisible) {
-            m_tray->show();
-        }
-        return;
-    }
-    connect(m_window, &QObject::destroyed, this, [this]() {
-        if (m_window == nullptr) {
-            releaseIdleMemory();
-        }
-    }, Qt::SingleShotConnection);
-    m_window->deleteLater();
-    m_window = nullptr;
-    if (m_tray && !m_trayAlwaysVisible) {
-        m_tray->show();
-    }
+    m_queueSession->saveQueueState();
+    saveRadioSessionState();
+    releaseIdleMemory();
+    emit releaseWindowRequested();
 }
 
 void AppCore::releaseIdleMemory()
@@ -842,9 +929,6 @@ void AppCore::releaseIdleMemory()
     if (m_listenHistory) {
         m_listenHistory->releaseCacheMemory();
     }
-    if (m_artworkCache) {
-        QMetaObject::invokeMethod(m_artworkCache.get(), "releaseCacheMemory", Qt::QueuedConnection);
-    }
 
 #if defined(__GLIBC__)
     malloc_trim(0);
@@ -860,35 +944,38 @@ void AppCore::restoreInteractiveMemory()
 
 void AppCore::quit()
 {
-    m_quitting = true;
-    // close() runs MainWindow::closeEvent, which force-saves playback, queue,
-    // explorer and view state. With m_quitting set, closeEvent accepts instead
-    // of hiding/releasing. (If the window was already released to tray, its
-    // state was saved when it closed, so there is nothing to do here.)
-    if (m_window) {
-        MainWindow *window = m_window;
-        window->close();
-        delete window;
-        m_window = nullptr;
-    }
-    QApplication::quit();
+    emit quitRequested();
 }
 
 void AppCore::setupMprisWiring()
 {
+    const auto externalTransport = [this] {
+        m_output->invalidatePendingTransport();
+        m_playbackStateKeeper->invalidateResume();
+    };
     connect(m_mpris, &MprisService::raiseRequested, this, &AppCore::showWindow);
     connect(m_player, &PlayerCore::queueChanged, this, &AppCore::updateMprisCapabilities);
     connect(m_player, &PlayerCore::queueReset, this, &AppCore::updateMprisCapabilities);
-    connect(m_mpris, &MprisService::previousRequested, m_player, &PlayerCore::previous);
-    connect(m_mpris, &MprisService::nextRequested, m_player, &PlayerCore::next);
+    connect(m_mpris, &MprisService::previousRequested, this, [this, externalTransport] {
+        externalTransport(); m_player->previous();
+    });
+    connect(m_mpris, &MprisService::nextRequested, this, [this, externalTransport] {
+        externalTransport(); m_player->next();
+    });
     connect(m_mpris, &MprisService::repeatModeRequested, m_player, &PlayerCore::setRepeatMode);
     connect(m_mpris, &MprisService::shuffleModeRequested, m_player, &PlayerCore::setShuffleMode);
     connect(m_mpris, &MprisService::pauseRequested, m_playback, &PlaybackBackend::pause);
     connect(m_mpris, &MprisService::playPauseRequested, m_player, &PlayerCore::togglePlayPause);
-    connect(m_mpris, &MprisService::stopRequested, m_player, &PlayerCore::stop);
+    connect(m_mpris, &MprisService::stopRequested, this, [this, externalTransport] {
+        externalTransport(); m_player->stop();
+    });
     connect(m_mpris, &MprisService::playRequested, m_player, &PlayerCore::play);
-    connect(m_mpris, &MprisService::seekRequested, m_playback, &PlaybackBackend::seek);
-    connect(m_mpris, &MprisService::relativeSeekRequested, m_player, &PlayerCore::seekRelative);
+    connect(m_mpris, &MprisService::seekRequested, this, [this, externalTransport](qint64 position) {
+        externalTransport(); m_player->seekTo(position);
+    });
+    connect(m_mpris, &MprisService::relativeSeekRequested, this, [this, externalTransport](qint64 offset) {
+        externalTransport(); m_player->seekRelative(offset);
+    });
     connect(m_mpris, &MprisService::volumeRequested, m_player, &PlayerCore::setVolume);
 
     connect(m_player, &PlayerCore::repeatModeChanged, this, [this](RepeatMode mode) {
@@ -1035,7 +1122,7 @@ bool AppCore::recordRatingEvent(const Track &track,
             event.playingSource = playing.path.isEmpty() ? QString() : m_currentPlayingSource;
         }
     }
-    return m_listenHistory->recordRatingEvent(event);
+    return m_historyWriter->recordRatingEvent(event) != 0;
 }
 
 void AppCore::recordUserQueueRemovals(const QVector<int> &rows)
@@ -1070,58 +1157,12 @@ void AppCore::recordUserQueueRemovals(const QVector<int> &rows)
         event.wasRadioPick = m_radioPickPaths.contains(track.path);
         event.wasUnheard = !m_queueHeardPaths.contains(track.path);
         event.radioActive = radioActive;
-        m_listenHistory->recordQueueRemoval(event);
+        m_historyWriter->recordQueueRemoval(event);
 
         if (event.wasRadioPick) {
             m_radioPickPaths.remove(track.path);
         }
     }
-}
-
-void AppCore::setupTrayIcon()
-{
-    if (!QSystemTrayIcon::isSystemTrayAvailable()) {
-        return;
-    }
-    QIcon icon = QApplication::windowIcon();
-    if (icon.isNull()) {
-        icon = QIcon(QStringLiteral(":/icons/muzaiten.svg"));
-    }
-    m_tray = new QSystemTrayIcon(icon, this);
-    m_tray->setToolTip(QStringLiteral("muzaiten"));
-    QApplication::setQuitOnLastWindowClosed(false);
-
-    auto *menu = new QMenu;
-    menu->addAction(QStringLiteral("Unhide"), this, &AppCore::showWindow);
-    menu->addSeparator();
-    menu->addAction(QStringLiteral("Play/Pause"), m_player, &PlayerCore::togglePlayPause);
-    menu->addAction(QStringLiteral("Next"), m_player, &PlayerCore::next);
-    menu->addAction(QStringLiteral("Previous"), m_player, &PlayerCore::previous);
-    menu->addAction(QStringLiteral("Stop"), m_player, &PlayerCore::stop);
-    menu->addSeparator();
-    menu->addAction(QStringLiteral("Quit"), this, &AppCore::quit);
-    m_tray->setContextMenu(menu);
-    m_trayAlwaysVisible = m_state->setting(QStringLiteral("tray.alwaysVisible"), QStringLiteral("false")) == QStringLiteral("true");
-    // Default: tray visible only while the window is hidden.  The window is
-    // shown on startup, so start hidden unless the user prefers always-visible.
-    m_tray->setVisible(m_trayAlwaysVisible);
-
-    connect(m_tray, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
-        if (reason == QSystemTrayIcon::Trigger) {
-            showWindow();
-        } else if (reason == QSystemTrayIcon::MiddleClick) {
-            m_player->togglePlayPause();
-        }
-    });
-    connect(m_player, &PlayerCore::currentTrackChanged, this, [this](const Track &track, bool) {
-        const QString title = track.title.isEmpty() ? track.filename : track.title;
-        m_tray->setToolTip(track.path.isEmpty()
-                               ? QStringLiteral("muzaiten")
-                               : QStringLiteral("%1 - %2").arg(track.artistName, title));
-    });
-    connect(m_player, &PlayerCore::playbackCleared, this, [this]() {
-        m_tray->setToolTip(QStringLiteral("muzaiten"));
-    });
 }
 
 void AppCore::restorePlaybackModes()
@@ -1140,34 +1181,7 @@ void AppCore::restoreSavedPlayback()
 {
     if (m_resumeDone) return;
     m_resumeDone = true;
-
-    const bool enabled = m_state->setting(QStringLiteral("playback.restoreStateEnabled"), QStringLiteral("true")) == QStringLiteral("true");
-    if (!enabled) return;
-
-    const QJsonObject root = QJsonDocument::fromJson(m_state->setting(QStringLiteral("playback.state")).toUtf8()).object();
-    const int queueIndex = root.value(QStringLiteral("queueIndex")).toInt(-1);
-    const QString trackPath = root.value(QStringLiteral("trackPath")).toString();
-    const qint64 positionMs = root.value(QStringLiteral("positionMs")).toString().toLongLong();
-    const QString state = root.value(QStringLiteral("state")).toString(QStringLiteral("stopped"));
-    if (queueIndex < 0 || queueIndex >= m_player->queue().size() || trackPath.isEmpty()
-        || m_player->queue().at(queueIndex).path != trackPath) {
-        return;
-    }
-    if (state != QStringLiteral("playing") && state != QStringLiteral("paused")) {
-        return;
-    }
-    m_player->playAt(queueIndex, false, state != QStringLiteral("playing"), false);
-    if (positionMs > 0) {
-        if (m_player->setPendingDsdResumePosition(positionMs)) return;
-        // Only if nothing newer was asked of playback in the meantime.
-        const quint64 transportRequests = m_playback->transportRequests();
-        QTimer::singleShot(250, this, [this, positionMs, transportRequests, trackPath]() {
-            if (transportRequests == m_playback->transportRequests()
-                && m_player->currentTrack().path == trackPath) {
-                m_playback->seek(positionMs);
-            }
-        });
-    }
+    m_playbackStateKeeper->restore();
 }
 
 void AppCore::saveAdoptedSharedEndpoint(const QString &name, const QString &label)
@@ -1491,6 +1505,7 @@ void AppCore::recordRadioPicks(const QVector<Track> &picks)
     const qint64 nowSecs = QDateTime::currentSecsSinceEpoch();
     const QString sessionKind = m_radioSessionKind.isEmpty() ? QStringLiteral("anchorless") : m_radioSessionKind;
     const QByteArray weightsJson = TrackScorer::weightsToJson(m_radioSessionWeights);
+    QVector<ListenHistoryStore::RadioPickEvent> events;
     for (const Track &track : picks) {
         if (track.path.isEmpty()) {
             continue;
@@ -1512,8 +1527,16 @@ void AppCore::recordRadioPicks(const QVector<Track> &picks)
         event.weightsJson = weightsJson;
         event.components = persistedComponents;
         event.score = score;
-        m_listenHistory->recordRadioPick(event);
+        events.append(std::move(event));
     }
+    m_historyWriter->write([events = std::move(events)](ListenHistoryStore &store) {
+        qint64 count = 0;
+        for (const auto &event : events) {
+            if (!store.recordRadioPick(event)) return qint64(-1);
+            ++count;
+        }
+        return count;
+    });
 }
 
 Track AppCore::resolveRadioPick(const QString &path, const QSet<QString> &blockedPaths) const
@@ -1631,7 +1654,7 @@ void AppCore::prepareRestoredRadioSession(const RestoredRadioRequest &request, q
                 return;
             }
             if (!prepared.storesOpen) {
-                qWarning("radio-restore: preparing on the GUI thread; worker stores unavailable: %s",
+                qWarning("radio-restore: preparing on the runtime thread; worker stores unavailable: %s",
                          qPrintable(prepared.error));
                 prepared.result = prepareRestoredRadio(radioSources(), request);
             } else if (radioPreparationOutdated(prepared.libraryRevision, attempt)) {
@@ -1777,6 +1800,7 @@ bool AppCore::commitRadioPicks(const Track &pick)
 
 void AppCore::syncRadioShuffleSession()
 {
+    if (m_shutdownStarted) return;
     if (m_player == nullptr || m_database == nullptr) {
         return;
     }
@@ -1812,7 +1836,7 @@ void AppCore::prepareRadioShuffleSession(const QString &currentPath, quint64 syn
                 return;
             }
             if (!prepared.storesOpen) {
-                qWarning("radio shuffle: preparing on the GUI thread; worker stores unavailable: %s",
+                qWarning("radio shuffle: preparing on the runtime thread; worker stores unavailable: %s",
                          qPrintable(prepared.error));
                 prepared.result = prepareShuffleRadio(radioSources(), currentPath);
             } else if (radioPreparationOutdated(prepared.libraryRevision, attempt)) {
@@ -1891,6 +1915,8 @@ bool AppCore::startRadio(const QStringList &requestedSeedPaths)
         return false;
     }
 
+    m_queueSession->pushQueueSnapshotToBacklog(
+        m_queueSession->captureCurrentQueueSnapshot(QStringLiteral("radio")));
     const quint64 requestId = ++m_radioRequestId;
     ++m_radioQueueRevision;
     cancelRadioStartPreparation();
@@ -1932,22 +1958,29 @@ bool AppCore::startRadio(const QStringList &requestedSeedPaths)
     return true;
 }
 
+void AppCore::startRadioWork(std::function<void()> work, std::function<void()> finished)
+{
+    if (m_shutdownStarted) return;
+    auto *worker = QThread::create([work = std::move(work)] {
+        try { work(); }
+        catch (...) { /* The preparation result remains unavailable. */ }
+    });
+    worker->setObjectName(QStringLiteral("muzaiten-radio"));
+    m_radioWorkers.insert(worker);
+    connect(worker, &QThread::finished, this, [this, worker, finished = std::move(finished)] {
+        m_radioWorkers.remove(worker);
+        if (!m_shutdownStarted && finished) finished();
+        if (m_radioWorkers.isEmpty()) emit radioWorkersIdle();
+    });
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    worker->start();
+}
+
 template <typename Result, typename Prepare, typename Finish>
 void AppCore::prepareRadioOnWorker(Prepare prepare, Finish finish)
 {
     auto prepared = std::make_shared<RadioPrepared<Result>>();
-    auto *watcher = new QFutureWatcher<void>(this);
-    connect(watcher, &QFutureWatcher<void>::finished, this, [this, watcher, prepared, finish]() {
-        watcher->deleteLater();
-        if (m_radioPreparationFinishedHook) {
-            m_radioPreparationFinishedHook();
-        }
-        finish(std::move(*prepared));
-    });
-    // The worker owns every connection it reads through and every
-    // library-scale intermediate (the song-key map above all), so they are
-    // opened, used and freed off the GUI thread.
-    watcher->setFuture(QtConcurrent::run([paths = radioStorePaths(), prepared, prepare]() {
+    startRadioWork([paths = radioStorePaths(), prepared, prepare] {
         const RadioWorkerStores stores(paths);
         if (!stores.isOpen()) {
             prepared->error = stores.error();
@@ -1956,7 +1989,10 @@ void AppCore::prepareRadioOnWorker(Prepare prepare, Finish finish)
         prepared->libraryRevision = stores.libraryRevision();
         prepared->result = prepare(stores.sources());
         prepared->storesOpen = true;
-    }));
+    }, [this, prepared, finish] {
+        if (m_radioPreparationFinishedHook) m_radioPreparationFinishedHook();
+        finish(std::move(*prepared));
+    });
 }
 
 template <typename Result, typename Prepare, typename Usable, typename Install>
@@ -1985,7 +2021,7 @@ void AppCore::prepareRadioStartAttempt(Prepare prepare, Usable usable, Install i
                 return;
             }
             if (!prepared.storesOpen) {
-                qWarning("radio: preparing on the GUI thread; worker stores unavailable: %s",
+                qWarning("radio: preparing on the runtime thread; worker stores unavailable: %s",
                          qPrintable(prepared.error));
                 prepared.result = prepare(radioSources());
             } else if (radioPreparationOutdated(prepared.libraryRevision, attempt)) {
@@ -1998,6 +2034,8 @@ void AppCore::prepareRadioStartAttempt(Prepare prepare, Usable usable, Install i
                 report(RadioStartOutcome::Unavailable);
                 return;
             }
+            m_queueSession->pushQueueSnapshotToBacklog(
+                m_queueSession->captureCurrentQueueSnapshot(QStringLiteral("radio")));
             if (hooks.beforeQueueReplaced) {
                 hooks.beforeQueueReplaced();
             }
@@ -2016,7 +2054,7 @@ void AppCore::prepareSeededRadioStart(const QStringList &seedPaths, quint64 requ
                 return;
             }
             if (!prepared.storesOpen) {
-                qWarning("radio: preparing on the GUI thread; worker stores unavailable: %s",
+                qWarning("radio: preparing on the runtime thread; worker stores unavailable: %s",
                          qPrintable(prepared.error));
                 finishSeededRadioStart(prepareSeededRadio(radioSources(), seedPaths));
                 return;
@@ -2489,6 +2527,7 @@ void AppCore::setRadioAdventurous(bool on)
 
 void AppCore::appendRadioBatch(int count)
 {
+    if (m_shutdownStarted) return;
     if (!m_radioSession || m_player == nullptr || count <= 0 || m_radioTopUpInProgress) {
         return;
     }
@@ -2503,15 +2542,18 @@ void AppCore::appendRadioBatch(int count)
     const quint64 queueRevision = m_radioQueueRevision;
     auto session = std::make_shared<RadioSession>(*m_radioSession);
     auto candidatePicks = std::make_shared<QVector<Track>>();
-    auto *watcher = new QFutureWatcher<void>(this);
     m_radioTopUpInProgress = true;
     setRadioLoading(true);
-    connect(watcher, &QFutureWatcher<void>::finished, this,
-            [this, watcher, session, candidatePicks, exclude, requestId, sessionRevision, queueRevision]() {
-        watcher->deleteLater();
+    startRadioWork([session, candidatePicks, count, exclude] {
+        *candidatePicks = session->nextTracks(count, exclude, [](const QString &path) {
+            Track placeholder;
+            placeholder.path = path;
+            return placeholder;
+        });
+    }, [this, session, candidatePicks, exclude, requestId, sessionRevision, queueRevision] {
         // A newer radio start owns both the loading indicator and the shared
         // in-progress flag. Its batch may already be running, so an older
-        // watcher's completion must not clear either one.
+        // worker's completion must not clear either one.
         if (requestId != m_radioRequestId) {
             return;
         }
@@ -2571,13 +2613,6 @@ void AppCore::appendRadioBatch(int count)
         saveRadioSessionState();
         setRadioLoading(false);
     });
-    watcher->setFuture(QtConcurrent::run([session, candidatePicks, count, exclude]() {
-        *candidatePicks = session->nextTracks(count, exclude, [](const QString &path) {
-            Track placeholder;
-            placeholder.path = path;
-            return placeholder;
-        });
-    }));
 }
 
 void AppCore::maybeTopUpRadioQueue()
@@ -2680,7 +2715,7 @@ QString AppCore::startBackfill(const QString &service)
                                   Q_ARG(ScrobbleBackfill::LibraryIndex, index));
     } else {
         const QString username = m_database->setting(QStringLiteral("lastfm.username")).trimmed();
-        // API key fallback chain, mirroring MainWindow::lastFmApiKey().
+        // API key fallback chain for Last.fm requests.
         QString apiKey = m_database->setting(QStringLiteral("lastfm.apiKey")).trimmed();
         if (apiKey.isEmpty()) {
             apiKey = QString::fromLocal8Bit(qgetenv("LASTFM_API_KEY")).trimmed();
@@ -2737,6 +2772,7 @@ QString AppCore::resetBackfill(const QString &service)
 
 void AppCore::maybeAutoResumeListenBrainzBackfill()
 {
+    if (m_shutdownStarted) return;
     if (!qApp->property("muzaiten.demoScreensDir").toString().isEmpty()) return;
     if (m_backfillRunning || m_listenHistory == nullptr || !m_listenHistory->isOpen()) {
         return;
@@ -2760,13 +2796,15 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         return QJsonObject{{QStringLiteral("status"), ipcStatus()}};
     };
 
+    if (m_shutdownStarted && command != QStringLiteral("status"))
+        return error(QStringLiteral("Runtime is shutting down"));
+    if (command.startsWith(QStringLiteral("extensions-"))) {
+        return m_extensions->handleIpc(command, args);
+    }
     if (command == QLatin1String("status")) {
         return ipcStatus();
     }
     if (command == QLatin1String("raise")) {
-        // Build/show the window after this IPC callback returns — showWindow()
-        // constructs a whole MainWindow and would otherwise pump the event loop
-        // from inside the socket read handler (re-entrancy → use-after-free).
         QMetaObject::invokeMethod(this, [this]() { showWindow(); }, Qt::QueuedConnection);
         return status();
     }
@@ -2783,14 +2821,20 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         return status();
     }
     if (command == QLatin1String("stop")) {
+        m_output->invalidatePendingTransport();
+        m_playbackStateKeeper->invalidateResume();
         m_player->stop();
         return status();
     }
     if (command == QLatin1String("next")) {
+        m_output->invalidatePendingTransport();
+        m_playbackStateKeeper->invalidateResume();
         m_player->next();
         return status();
     }
     if (command == QLatin1String("prev")) {
+        m_output->invalidatePendingTransport();
+        m_playbackStateKeeper->invalidateResume();
         m_player->previous();
         return status();
     }
@@ -2799,9 +2843,13 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
             const QJsonValue offset = args.contains(QStringLiteral("offset_ms"))
                 ? args.value(QStringLiteral("offset_ms"))
                 : args.value(QStringLiteral("offsetMs"));
+            m_output->invalidatePendingTransport();
+            m_playbackStateKeeper->invalidateResume();
             m_player->seekRelative(static_cast<qint64>(offset.toDouble()));
         } else if (args.contains(QStringLiteral("ms"))) {
-            m_playback->seek(std::max<qint64>(0, static_cast<qint64>(args.value(QStringLiteral("ms")).toDouble())));
+            m_output->invalidatePendingTransport();
+            m_playbackStateKeeper->invalidateResume();
+            m_player->seekTo(std::max<qint64>(0, static_cast<qint64>(args.value(QStringLiteral("ms")).toDouble())));
         } else {
             return error(QStringLiteral("seek needs \"ms\" or \"offset_ms\""));
         }
@@ -2835,6 +2883,8 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         if (index < 0 || index >= m_player->queue().size()) {
             return error(QStringLiteral("queue-jump needs \"index\" in 0..%1").arg(m_player->queue().size() - 1));
         }
+        m_output->invalidatePendingTransport();
+        m_playbackStateKeeper->invalidateResume();
         m_player->playAt(index, true, false, /*explicitJump=*/true);
         return status();
     }
@@ -2863,6 +2913,8 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
             track.filename = info.fileName();
             track.title = info.completeBaseName();
         }
+        m_output->invalidatePendingTransport();
+        m_playbackStateKeeper->invalidateResume();
         m_player->appendAndPlay(track);
         return status();
     }
@@ -2895,11 +2947,17 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         const bool next = args.value(QStringLiteral("next")).toBool();
         const int startIndex = next ? m_player->queueIndex() + 1 : static_cast<int>(m_player->queue().size());
         if (next) {
+            m_output->invalidatePendingTransport();
+            m_playbackStateKeeper->invalidateResume();
             m_player->playTracksNext(tracks);
         } else {
+            m_output->invalidatePendingTransport();
+            m_playbackStateKeeper->invalidateResume();
             m_player->appendTracks(tracks);
         }
         if (play) {
+            m_output->invalidatePendingTransport();
+            m_playbackStateKeeper->invalidateResume();
             m_player->playAt(startIndex, true, false, /*explicitJump=*/true);
         }
         QJsonObject reply = status();

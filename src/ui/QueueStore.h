@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/Track.h"
+#include "runtime/PlayerSnapshot.h"
 #include "search/SearchMatcher.h"
 
 #include <QObject>
@@ -12,6 +13,9 @@ class QueueStore final : public QObject {
 public:
     explicit QueueStore(QObject *parent = nullptr);
 
+    void setSnapshot(const QueueSnapshot &snapshot);
+    RowRef rowRef(int row) const;
+    Async::Revision revision() const { return m_revision; }
     void setSnapshot(const QVector<Track> &tracks, int currentIndex, int playNextBegin, int playNextEnd);
     void updateTrack(int row, const Track &track);
     void updateTrackRating(const QString &path, int rating0To100, bool hasUserRating);
@@ -33,6 +37,7 @@ signals:
     void playNextRangeChanged(int begin, int end);
 
 private:
+    Async::Revision m_revision = 0;
     QVector<Track> m_tracks;
     int m_currentIndex = -1;
     int m_playNextBegin = -1;

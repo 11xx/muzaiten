@@ -2,6 +2,7 @@
 #define private public
 #include "app/AppCore.h"
 #undef private
+#include "RuntimeFixture.h"
 
 #include "core/MetadataBlob.h"
 #include "core/GenreTags.h"
@@ -20,7 +21,6 @@
 #include <QProcessEnvironment>
 #include <QRandomGenerator>
 #include <QTemporaryDir>
-#include <QThreadPool>
 #include <QtTest>
 
 #include <memory>
@@ -94,8 +94,6 @@ private slots:
 
     void cleanup()
     {
-        // A preparation still running reads this root; let it finish first.
-        QThreadPool::globalInstance()->waitForDone();
         m_root.reset();
     }
 
@@ -106,7 +104,9 @@ private slots:
     // inputs (seed genres, aliases, neighbours), which moves picks or scores.
     void seededStartMatchesSynchronousPreparation()
     {
-        AppCore core(new FakePlayback, nullptr);
+        RuntimeFixture runtime([] { return new FakePlayback; });
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        AppCore &core = runtime.core();
         QVector<Track> tracks;
         populateLibrary(core, &tracks);
         core.database()->setSetting(QStringLiteral("radio.batchSize"), QStringLiteral("6"));
@@ -164,7 +164,9 @@ private slots:
     // Rejects a superseded preparation that still installs its session.
     void secondStartDiscardsEarlierPreparation()
     {
-        AppCore core(new FakePlayback, nullptr);
+        RuntimeFixture runtime([] { return new FakePlayback; });
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        AppCore &core = runtime.core();
         populateLibrary(core);
         core.database()->setSetting(QStringLiteral("radio.batchSize"), QStringLiteral("3"));
         const Track sentinel = sentinelQueue(core);
@@ -183,6 +185,7 @@ private slots:
         const QVector<Track> queue = core.player()->queue();
         QVERIFY(queue.first().path != sentinel.path);
         QCOMPARE(queue.first().artistName, artistName(4));
+        QVERIFY(runtime.flushHistory());
         const auto events = core.listenHistory()->radioPickEvents();
         QVERIFY(!events.isEmpty());
         for (const auto &event : events) {
@@ -197,7 +200,9 @@ private slots:
     // preparation that installs after Stop.
     void stopDiscardsPreparation()
     {
-        AppCore core(new FakePlayback, nullptr);
+        RuntimeFixture runtime([] { return new FakePlayback; });
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        AppCore &core = runtime.core();
         populateLibrary(core);
         const Track sentinel = sentinelQueue(core);
 
@@ -214,6 +219,7 @@ private slots:
         QVERIFY(core.m_radioSession == nullptr);
         QCOMPARE(core.player()->queue().size(), 1);
         QCOMPARE(core.player()->queue().first().path, sentinel.path);
+        QVERIFY(runtime.flushHistory());
         QVERIFY(core.listenHistory()->radioPickEvents().isEmpty());
     }
 
@@ -224,7 +230,9 @@ private slots:
     // which would queue tracks that have left the library.
     void libraryChangeDiscardsArtistPreparation()
     {
-        AppCore core(new FakePlayback, nullptr);
+        RuntimeFixture runtime([] { return new FakePlayback; });
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        AppCore &core = runtime.core();
         QVector<Track> tracks;
         populateLibrary(core, &tracks);
         const Track sentinel = sentinelQueue(core);
@@ -233,7 +241,7 @@ private slots:
         QVERIFY(core.startArtistRadio(artistName(2), start.hooks()));
         // The preparation has read its snapshot and finished; its completion
         // waits for the event loop.
-        QThreadPool::globalInstance()->waitForDone();
+        QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers.values()));
         QVERIFY(!start.outcome);
         removeArtist(core, tracks, artistName(2));
         QTRY_VERIFY_WITH_TIMEOUT(start.outcome.has_value(), 10000);
@@ -244,6 +252,7 @@ private slots:
         QVERIFY(!core.player()->radioActive());
         QCOMPARE(core.player()->queue().size(), 1);
         QCOMPARE(core.player()->queue().first().path, sentinel.path);
+        QVERIFY(runtime.flushHistory());
         QVERIFY(core.listenHistory()->radioPickEvents().isEmpty());
     }
 
@@ -253,14 +262,16 @@ private slots:
     // stale preparation, which would queue and record picks.
     void libraryChangeDiscardsSeededPreparation()
     {
-        AppCore core(new FakePlayback, nullptr);
+        RuntimeFixture runtime([] { return new FakePlayback; });
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        AppCore &core = runtime.core();
         QVector<Track> tracks;
         populateLibrary(core, &tracks);
         core.database()->setSetting(QStringLiteral("radio.batchSize"), QStringLiteral("4"));
         const Track seed = tracks.at(9);
 
         QVERIFY(core.startRadio(seed.path));
-        QThreadPool::globalInstance()->waitForDone();
+        QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers.values()));
         QVERIFY(core.m_radioSession == nullptr);
         QCOMPARE(core.database()->markTracksMissing({seed.path}), 1);
         QCOMPARE(core.database()->removeMissingTracks(), 1);
@@ -270,6 +281,7 @@ private slots:
         QVERIFY(!core.radioLoading());
         QCOMPARE(core.player()->queue().size(), 1);
         QCOMPARE(core.player()->queue().first().path, seed.path);
+        QVERIFY(runtime.flushHistory());
         QVERIFY(core.listenHistory()->radioPickEvents().isEmpty());
     }
 
@@ -280,7 +292,9 @@ private slots:
     {
         QVector<Track> tracks;
         {
-            AppCore core(new FakePlayback, nullptr);
+            RuntimeFixture runtime([] { return new FakePlayback; });
+            QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+            AppCore &core = runtime.core();
             populateLibrary(core, &tracks);
         }
         const QJsonObject saved{
@@ -293,19 +307,27 @@ private slots:
             QVERIFY(state.isOpen());
             QVERIFY(state.setSetting(QStringLiteral("radio.session.state"),
                                      QString::fromUtf8(QJsonDocument(saved).toJson(QJsonDocument::Compact))));
+            QVERIFY(RuntimeFixture::flushSettings(state));
         }
 
         {
             // Control: left alone, the saved session comes back.
-            AppCore core(new FakePlayback, nullptr);
+            RuntimeFixture runtime([] { return new FakePlayback; });
+            QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+            AppCore &core = runtime.core();
             QTRY_VERIFY_WITH_TIMEOUT(core.player()->radioActive(), 10000);
             QCOMPARE(core.m_radioSessionSeedPaths, QStringList{tracks.at(1).path});
         }
 
-        AppCore core(new FakePlayback, nullptr);
-        QVERIFY(core.m_radioSession == nullptr);
-        core.stopRadio();
-        QThreadPool::globalInstance()->waitForDone();
+        RuntimeFixture runtime([] { return new FakePlayback; });
+        bool preparationPending = false;
+        QVERIFY2(runtime.start([&preparationPending](AppCore &value) {
+            preparationPending = value.m_radioSession == nullptr && !value.m_radioWorkers.isEmpty();
+            value.stopRadio();
+        }), qPrintable(runtime.startupError()));
+        AppCore &core = runtime.core();
+        QVERIFY(preparationPending);
+        QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers.values()));
         QTest::qWait(50);
 
         QVERIFY(!core.player()->radioActive());
@@ -320,7 +342,9 @@ private slots:
     void seededStartFinishesWhileLibraryKeepsChanging()
     {
         int completions = 0;
-        AppCore core(new FakePlayback, nullptr);
+        RuntimeFixture runtime([] { return new FakePlayback; });
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        AppCore &core = runtime.core();
         QVector<Track> tracks;
         populateLibrary(core, &tracks);
         core.database()->setSetting(QStringLiteral("radio.batchSize"), QStringLiteral("4"));
@@ -346,7 +370,9 @@ private slots:
     void artistStartFinishesWhileLibraryKeepsChanging()
     {
         int completions = 0;
-        AppCore core(new FakePlayback, nullptr);
+        RuntimeFixture runtime([] { return new FakePlayback; });
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        AppCore &core = runtime.core();
         populateLibrary(core);
         sentinelQueue(core);
         core.m_radioPreparationFinishedHook = [this, &core, &completions]() {
@@ -373,7 +399,9 @@ private slots:
     void seedRemovedAfterLastSnapshotEndsStart()
     {
         int completions = 0;
-        AppCore core(new FakePlayback, nullptr);
+        RuntimeFixture runtime([] { return new FakePlayback; });
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        AppCore &core = runtime.core();
         QVector<Track> tracks;
         populateLibrary(core, &tracks);
         core.database()->setSetting(QStringLiteral("radio.batchSize"), QStringLiteral("4"));
@@ -396,6 +424,7 @@ private slots:
         QVERIFY(!core.radioLoading());
         QCOMPARE(core.player()->queue().size(), 1);
         QCOMPARE(core.player()->queue().first().path, seed.path);
+        QVERIFY(runtime.flushHistory());
         QVERIFY(core.listenHistory()->radioPickEvents().isEmpty());
         core.m_radioPreparationFinishedHook = {};
     }
@@ -407,7 +436,9 @@ private slots:
     void openingPickRemovedAfterSnapshotIsNotQueued()
     {
         int completions = 0;
-        AppCore core(new FakePlayback, nullptr);
+        RuntimeFixture runtime([] { return new FakePlayback; });
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        AppCore &core = runtime.core();
         QVector<Track> tracks;
         populateLibrary(core, &tracks);
         sentinelQueue(core);
@@ -444,6 +475,7 @@ private slots:
         for (const Track &track : queue) {
             QVERIFY2(!core.database()->trackForPath(track.path).path.isEmpty(), qPrintable(track.path));
         }
+        QVERIFY(runtime.flushHistory());
         const auto events = core.listenHistory()->radioPickEvents();
         QCOMPARE(events.size(), queue.size());
         for (const auto &event : events) {
@@ -461,7 +493,9 @@ private slots:
     {
         QVector<Track> tracks;
         {
-            AppCore core(new FakePlayback, nullptr);
+            RuntimeFixture runtime([] { return new FakePlayback; });
+            QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+            AppCore &core = runtime.core();
             populateLibrary(core, &tracks);
         }
         const QJsonObject saved{
@@ -474,14 +508,18 @@ private slots:
             QVERIFY(state.isOpen());
             QVERIFY(state.setSetting(QStringLiteral("radio.session.state"),
                                      QString::fromUtf8(QJsonDocument(saved).toJson(QJsonDocument::Compact))));
+            QVERIFY(RuntimeFixture::flushSettings(state));
         }
 
         int completions = 0;
-        AppCore core(new FakePlayback, nullptr);
-        core.m_radioPreparationFinishedHook = [this, &core, &completions]() {
-            ++completions;
-            addTrack(core, completions);
-        };
+        RuntimeFixture runtime([] { return new FakePlayback; });
+        QVERIFY2(runtime.start([this, &completions](AppCore &value) {
+            value.m_radioPreparationFinishedHook = [this, &value, &completions] {
+                ++completions;
+                addTrack(value, completions);
+            };
+        }), qPrintable(runtime.startupError()));
+        AppCore &core = runtime.core();
         QTRY_VERIFY_WITH_TIMEOUT(core.player()->radioActive(), 10000);
 
         QCOMPARE(completions, AppCore::kRadioPreparationRetries + 1);

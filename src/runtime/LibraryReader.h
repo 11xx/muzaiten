@@ -1,0 +1,84 @@
+#pragma once
+
+#include "core/AsyncResult.h"
+#include "core/Track.h"
+#include "core/Playlist.h"
+
+#include <QObject>
+#include <QString>
+#include <QStringList>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <type_traits>
+#include <utility>
+
+class Database;
+class PlaylistDatabase;
+class ListenHistoryStore;
+class FeatureStore;
+
+// Frontend dispatcher. Store references exist only inside a worker callback;
+// callbacks return owned values and must not retain a connection or QObject.
+class LibraryReader final : public QObject {
+    Q_OBJECT
+public:
+    struct Paths {
+        QString library;
+        QString playlists;
+        QString history;
+        QString features;
+    };
+    struct Stores {
+        Database &library;
+        PlaylistDatabase &playlists;
+        ListenHistoryStore &history;
+        FeatureStore &features;
+    };
+
+    explicit LibraryReader(Paths paths, QObject *parent = nullptr);
+    ~LibraryReader() override;
+
+    // A context's revision is its caller-owned model/query generation. Issuing
+    // a different revision supersedes its earlier outstanding requests.
+    template <typename Work, typename Done>
+    Async::RequestId read(QObject *context, Async::Revision revision, Work work, Done done)
+    {
+        using T = std::invoke_result_t<Work, Stores &>;
+        static_assert(!std::is_void_v<T> && !std::is_reference_v<T> && !std::is_pointer_v<T>);
+        auto value = std::make_shared<std::optional<T>>();
+        return enqueue(context, revision,
+            [value, work = std::move(work)](Stores &stores) mutable {
+                value->emplace(std::invoke(work, stores));
+            },
+            [value, done = std::move(done)](Async::RequestId request, Async::Revision current,
+                                           Async::Status status, Async::Error error) mutable {
+                Async::Result<T> result;
+                result.request = request;
+                result.revision = current;
+                result.status = status;
+                if (status == Async::Status::Ok) result.value = std::move(*value);
+                result.error = std::move(error);
+                std::invoke(done, std::move(result));
+            });
+    }
+
+    Async::RequestId tracksForPaths(QObject *context, Async::Revision revision, QStringList paths,
+        std::function<void(Async::Result<QVector<Track>>)> done);
+    Async::RequestId playlistItems(QObject *context, Async::Revision revision, qint64 playlistId,
+        std::function<void(Async::Result<QVector<PlaylistItem>>)> done);
+    void supersede(QObject *context, Async::Revision revision);
+    void cancel(Async::RequestId request);
+    void stop();
+
+signals:
+    void readFailed(quint64 request, QString error);
+    void stopped();
+
+private:
+    using Completion = std::function<void(Async::RequestId, Async::Revision, Async::Status, Async::Error)>;
+    Async::RequestId enqueue(QObject *context, Async::Revision revision,
+                            std::function<void(Stores &)> work, Completion done);
+    class Impl;
+    std::unique_ptr<Impl> m_impl;
+};

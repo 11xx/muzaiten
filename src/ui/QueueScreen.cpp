@@ -17,6 +17,7 @@ QueueScreen::QueueScreen(QWidget *parent)
     m_table->setTableBorders(panelAllBorders());
     layout->addWidget(m_table, 1);
 
+    connect(m_table, &QueueTable::queueCommandRequested, this, &QueueScreen::queueCommandRequested);
     connect(m_table, &QueueTable::trackActivated, this, &QueueScreen::queueTrackActivated);
     connect(m_table, &QueueTable::trackRatingChanged, this, &QueueScreen::queueTrackRatingChanged);
     connect(m_table, &QueueTable::rowsMoveRequested, this, &QueueScreen::queueRowsMoveRequested);

@@ -2,6 +2,8 @@
 
 #include "scrobble/ListenBrainzUrl.h"
 #include "scrobble/ListenHistoryStore.h"
+#include "runtime/LibraryReader.h"
+#include "runtime/LibraryWriter.h"
 #include "ui/ToggleSwitch.h"
 
 #include <QApplication>
@@ -259,7 +261,7 @@ public:
 
     void refreshPendingCount()
     {
-        const int pending = m_dialog->m_history != nullptr ? m_dialog->m_history->pendingCount(m_destination.id) : 0;
+        const int pending = m_dialog->m_pendingCounts.value(m_destination.id);
         setValueOrDash(m_pending, pending > 0 ? QString::number(pending) : QString());
     }
 
@@ -378,7 +380,7 @@ private:
             return true;
         }
 
-        const int pending = m_dialog->m_history != nullptr ? m_dialog->m_history->pendingCount(m_destination.id) : 0;
+        const int pending = m_dialog->m_pendingCounts.value(m_destination.id);
         if (pending > 0) {
             // The backlog belongs to the destination, not to the URL, so it
             // follows the destination to its new address. Say so before it does.
@@ -521,10 +523,11 @@ private:
     QPushButton *m_remove = nullptr;
 };
 
-ScrobblersPanel::ScrobblersPanel(ScrobbleDestinationSet destinations, ListenHistoryStore *history,
+ScrobblersPanel::ScrobblersPanel(ScrobbleDestinationSet destinations, LibraryReader *reader, LibraryWriter *writer,
                                                        Callbacks callbacks, QWidget *parent)
     : QWidget(parent)
-    , m_history(history)
+    , m_reader(reader)
+    , m_writer(writer)
     , m_callbacks(std::move(callbacks))
 {
     auto *layout = new QVBoxLayout(this);
@@ -622,6 +625,7 @@ ScrobblersPanel::ScrobblersPanel(ScrobbleDestinationSet destinations, ListenHist
     for (const ScrobbleDestination &destination : destinations.items) {
         appendRow(destination, true);
     }
+    refreshPendingCounts();
     m_grid->setRowStretch(m_nextGridRow + 64, 1);
     updateNotices();
 }
@@ -669,7 +673,7 @@ void ScrobblersPanel::addDestination()
 void ScrobblersPanel::removeRow(DestinationRow *row)
 {
     const ScrobbleDestination destination = row->destination();
-    const int pending = m_history != nullptr ? m_history->pendingCount(destination.id) : 0;
+    const int pending = m_pendingCounts.value(destination.id);
     const QString detail = pending > 0
         ? QStringLiteral("\"%1\" has %2 listens waiting to be sent. Removing it discards them.")
               .arg(row->displayName())
@@ -685,14 +689,20 @@ void ScrobblersPanel::removeRow(DestinationRow *row)
         return;
     }
 
-    m_rows.removeAll(row);
-    row->takeOutOf(m_grid);
-    row->deleteLater();
-    if (m_history != nullptr) {
-        m_history->forgetDestination(destination.id);
-    }
-    m_callbacks.removeToken(destination.id);
-    save();
+    if (!m_writer) return;
+    m_writer->write(this, 0, [destination](LibraryWriter::Stores &stores, QString &error) {
+        const int changed = stores.history.forgetDestination(destination.id);
+        if (changed >= 0) return true;
+        error = stores.history.lastError(); return false;
+    }, [this, row, destination](Async::Result<bool> result) {
+        if (!result.ok()) { QMessageBox::warning(this, QStringLiteral("Remove scrobbler"), result.error.message); return; }
+        if (!m_rows.contains(row)) return;
+        m_rows.removeAll(row);
+        row->takeOutOf(m_grid);
+        row->deleteLater();
+        m_callbacks.removeToken(destination.id);
+        save();
+    });
 }
 
 quint64 ScrobblersPanel::nextTestRequestId()
@@ -740,9 +750,19 @@ void ScrobblersPanel::adoptEnabledState(const QString &destinationId, bool enabl
 
 void ScrobblersPanel::refreshPendingCounts()
 {
-    for (DestinationRow *row : std::as_const(m_rows)) {
-        row->refreshPendingCount();
-    }
+    if (!m_reader) return;
+    QStringList ids;
+    for (DestinationRow *row : std::as_const(m_rows)) ids.push_back(row->destination().id);
+    const quint64 revision = ++m_revision;
+    m_reader->read(this, revision, [ids](LibraryReader::Stores &stores) {
+        QHash<QString, int> counts;
+        for (const QString &id : ids) counts.insert(id, stores.history.pendingCount(id));
+        return counts;
+    }, [this, revision](Async::Result<QHash<QString, int>> result) {
+        if (revision != m_revision || !result.ok()) return;
+        m_pendingCounts = std::move(*result.value);
+        for (DestinationRow *row : std::as_const(m_rows)) row->refreshPendingCount();
+    });
 }
 
 void ScrobblersPanel::updateNotices()

@@ -1,0 +1,51 @@
+# Asynchronous core
+
+The desktop is a client of a headless runtime. The `muzaiten_runtime` target
+uses Qt Core, SQL, Network, DBus and Concurrent, with no Qt Gui, Widgets or
+Multimedia dependency. Artwork decoding and desktop integration belong to
+the front end. The optional Qt playback backend belongs to the test target.
+
+## Ownership and commands
+
+`RuntimeHost` constructs `AppCore`, `PlayerCore`, the playback backend and
+their timers on one runtime thread. Their synchronous gapless decisions share
+that thread. MPRIS, IPC, radio and extension orchestration belong to the same
+runtime, independently of the window's lifetime.
+
+`CoreClient` lives with the front end. Its player and backend facades read
+cached snapshots and post commands; they do not expose runtime objects or
+database connections. Commands are queued in both threaded and inline modes.
+Queue edits identify the revision and the row's media identity, so an edit
+against a changed queue is refused rather than applied to another occurrence.
+
+Library readers and writers own separate connections on their workers.
+Results cross the boundary as values with a request identity and generation.
+A superseded query cannot replace a newer view, and callbacks cannot outlive
+their receiving object. Views retain their current rows while loading.
+
+The settings mirror shares an in-memory cache and serial write queue for each
+database and settings table. Accepted edits are visible immediately and are
+coalesced for up to 250 ms. Acceptance does not mean persistence: write errors
+and flush completion are reported separately. The running app is the sole
+writer of its settings; external tools request mutations through its IPC.
+
+## Lifetime
+
+The desktop shell owns the tray, window and artwork cache. Releasing a window
+does not stop playback, analysis, scans, imports or extension reporting.
+Shutdown is an asynchronous request with a deadline. An unclean result is
+reported when a worker cannot finish; the GUI does not join a live worker or
+destroy its thread to conceal the failure.
+
+Moving a blocking playback operation to the runtime thread protects the GUI
+event loop. A GStreamer state transition that deadlocks can still stall the
+runtime, including transport and IPC. Thread isolation is not a cure for that
+backend defect.
+
+## Extensions
+
+[Extensions](extensions.md) run in separate processes. Their media have stable
+`muzaiten-ext:` identities in queues and saved state. Resolved stream URLs
+remain ephemeral. Playback facts carry session and event identities through
+a durable reporting outbox; provider-specific accounting belongs to the
+extension. [The protocol reference](extension-protocol.md) defines the boundary.

@@ -3,8 +3,9 @@
 #include <QSize>
 #include <QString>
 #include <QStringList>
+#include <functional>
 
-class AppCore;
+class DesktopShell;
 
 namespace DemoScreens {
 
@@ -30,6 +31,7 @@ struct Options {
     double nowPlayingPositionRatio = 2.0 / 3.0;
 };
 
-bool capture(AppCore &core, const Options &options, QString *error);
+using Completion = std::function<void(bool, QString)>;
+void capture(DesktopShell &core, const Options &options, Completion done);
 
 } // namespace DemoScreens

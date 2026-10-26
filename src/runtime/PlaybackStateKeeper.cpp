@@ -1,0 +1,148 @@
+#include "runtime/PlaybackStateKeeper.h"
+#include "runtime/QueueSession.h"
+#include "db/Database.h"
+#include "db/SettingsStore.h"
+#include "player/PlayerCore.h"
+#include "playback/PlaybackBackend.h"
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <algorithm>
+#include <cstdlib>
+
+namespace {
+QString stateName(PlaybackBackend::State state)
+{
+    switch (state) {
+    case PlaybackBackend::State::Playing:
+    case PlaybackBackend::State::Buffering: return QStringLiteral("playing");
+    case PlaybackBackend::State::Paused: return QStringLiteral("paused");
+    case PlaybackBackend::State::Error: return QStringLiteral("error");
+    case PlaybackBackend::State::Stopped: return QStringLiteral("stopped");
+    }
+    return QStringLiteral("stopped");
+}
+}
+
+PlaybackStateKeeper::PlaybackStateKeeper(PlayerCore &player, PlaybackBackend &backend, Database &library,
+                                         SettingsStore &state, QueueSession &queue, QObject *parent)
+    : QObject(parent), m_player(player), m_backend(backend), m_library(library), m_state(state), m_queue(queue)
+{
+    const auto settings = QJsonDocument::fromJson(m_library.setting(QStringLiteral("playback.resumeSettings")).toUtf8()).object();
+    m_savePosition = settings.value(QStringLiteral("savePosition")).toBool(true);
+    m_restoreState = settings.value(QStringLiteral("restorePlaybackState")).toBool(true);
+    m_saveTimer.setSingleShot(true);
+    m_saveTimer.setInterval(1000);
+    connect(&m_saveTimer, &QTimer::timeout, this, [this] { save(); });
+    connect(&m_player, &PlayerCore::stopAfterTriggered, this, &PlaybackStateKeeper::invalidateResume);
+    connect(&m_player, &PlayerCore::queueChanged, this, [this] {
+        if (!m_issuingResume) invalidateResume();
+        schedule();
+    });
+    connect(&m_player, &PlayerCore::queueReset, this, [this] { invalidateResume(); schedule(); });
+    connect(&m_player, &PlayerCore::currentIndexChanged, this, [this] {
+        if (!m_issuingResume) invalidateResume();
+    });
+    connect(&m_player, &PlayerCore::currentTrackChanged, this, [this] { schedule(); });
+    connect(&m_player, &PlayerCore::currentTrackChanged, this, [this](const Track &track) {
+        if (!m_resume || m_resume->generation != m_resumeGeneration || m_resume->path != track.path
+            || m_resume->index != m_player.queueIndex() || m_player.currentTrack().path != track.path) return;
+        const auto intent = *m_resume;
+        m_resume.reset();
+        settleResume(intent);
+    }, Qt::QueuedConnection);
+    connect(&m_backend, &PlaybackBackend::stateChanged, this, [this] { schedule(); });
+    connect(&m_backend, &PlaybackBackend::positionChanged, this, [this] { schedule(); });
+}
+
+void PlaybackStateKeeper::setResumeSettings(bool savePosition, bool restoreState)
+{
+    if (m_stopping) return;
+    m_savePosition = savePosition;
+    m_restoreState = restoreState;
+    const QJsonObject settings{{QStringLiteral("savePosition"), savePosition},
+                               {QStringLiteral("restorePlaybackState"), restoreState}};
+    if (!m_library.setSetting(QStringLiteral("playback.resumeSettings"), QString::fromUtf8(QJsonDocument(settings).toJson(QJsonDocument::Compact))))
+        emit failed(m_library.lastError());
+}
+
+void PlaybackStateKeeper::schedule(bool immediate)
+{
+    if (m_stopping || (!m_savePosition && !m_restoreState)) return;
+    if (immediate) save();
+    else if (!m_saveTimer.isActive()) m_saveTimer.start();
+}
+
+void PlaybackStateKeeper::save(bool force)
+{
+    if (m_stopping || (!m_savePosition && !m_restoreState)) return;
+    const qint64 sourcePosition = m_resume ? m_resume->positionMs : m_backend.position();
+    const qint64 position = m_savePosition ? std::max<qint64>(0, sourcePosition) : 0;
+    const QString name = m_resume ? (m_resume->playing ? QStringLiteral("playing") : QStringLiteral("paused"))
+                                 : stateName(m_backend.state());
+    const QString track = m_resume ? m_resume->path : m_player.currentTrack().path;
+    if (!force && std::llabs(position - m_lastPosition) < 5000 && name == m_lastState && track == m_lastTrack) return;
+    const QJsonObject root{{QStringLiteral("queueIndex"), m_resume ? m_resume->index : m_player.queueIndex()},
+                           {QStringLiteral("trackPath"), track},
+                           {QStringLiteral("positionMs"), QString::number(position)},
+                           {QStringLiteral("state"), name}};
+    m_queue.scheduleQueueStateSave(true);
+    if (!m_state.setSetting(QStringLiteral("playback.state"), QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact)))) {
+        emit failed(m_state.lastError());
+        return;
+    }
+    m_lastPosition = position;
+    m_lastState = name;
+    m_lastTrack = track;
+}
+
+void PlaybackStateKeeper::restore()
+{
+    if (m_stopping || !m_restoreState) return;
+    const auto root = QJsonDocument::fromJson(m_state.setting(QStringLiteral("playback.state")).toUtf8()).object();
+    const int index = root.value(QStringLiteral("queueIndex")).toInt(-1);
+    const QString path = root.value(QStringLiteral("trackPath")).toString();
+    const QString state = root.value(QStringLiteral("state")).toString();
+    if (index < 0 || index >= m_player.queue().size() || path.isEmpty() || m_player.queue().at(index).path != path
+        || (state != QStringLiteral("playing") && state != QStringLiteral("paused"))) return;
+    resumeAt(index, root.value(QStringLiteral("positionMs")).toString().toLongLong(), state == QStringLiteral("playing"));
+}
+
+void PlaybackStateKeeper::invalidateResume() { ++m_resumeGeneration; m_resume.reset(); }
+
+void PlaybackStateKeeper::resumeAt(int queueIndex, qint64 positionMs, bool playing, int settleDelayMs)
+{
+    if (m_stopping || queueIndex < 0 || queueIndex >= m_player.queue().size()) return;
+    const quint64 generation = ++m_resumeGeneration;
+    m_resume = ResumeIntent{queueIndex,m_player.queue().at(queueIndex).path,positionMs,playing,settleDelayMs,generation};
+    m_issuingResume = true;
+    m_player.playAt(queueIndex, false, !playing);
+    if (m_player.pendingDsdTakeoverRequest()) m_player.setPendingDsdResumePosition(positionMs);
+    m_issuingResume = false;
+}
+
+void PlaybackStateKeeper::settleResume(const ResumeIntent &intent)
+{
+    const quint64 requests = m_backend.transportRequests();
+    QTimer::singleShot(std::max(0, intent.settleDelayMs), this, [this, intent, requests] {
+        if (intent.generation != m_resumeGeneration || requests != m_backend.transportRequests()
+            || intent.path != m_player.currentTrack().path || intent.index != m_player.queueIndex()) return;
+        if (intent.positionMs > 0) {
+            m_player.seekTo(intent.positionMs);
+            emit positionRestored(intent.positionMs);
+        }
+        const bool actuallyPlaying = intent.playing && m_backend.state() == PlaybackBackend::State::Playing;
+        emit resumeScrobblers(m_player.currentTrack(), std::max<qint64>(0, intent.positionMs), actuallyPlaying);
+        const bool restored = actuallyPlaying || (!intent.playing && m_backend.state() == PlaybackBackend::State::Paused);
+        emit resumeSettled(restored, intent.path);
+        save(true);
+    });
+}
+
+void PlaybackStateKeeper::shutdown()
+{
+    if (m_stopping) return;
+    save(true);
+    invalidateResume();
+    m_saveTimer.stop();
+    m_stopping = true;
+}

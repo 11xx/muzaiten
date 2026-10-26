@@ -1,7 +1,7 @@
 #include "playlist/PlaylistParseWorker.h"
 
 #include <QFile>
-#include <QTextDocument>
+#include "core/PlainText.h"
 
 namespace {
 
@@ -75,13 +75,7 @@ void PlaylistParseWorker::readFile(quint64 generation, const QString &path,
             emit fileRead(generation, {}, {}, limitError());
             return;
         }
-        QString editorText;
-        {
-            // QTextDocument applies the same plain-text normalization as the editor.
-            QTextDocument document;
-            document.setPlainText(text);
-            editorText = document.toPlainText();
-        }
+        const QString editorText = PlainText::normalize(text);
         auto result = parseSnapshot(editorText, PlaylistImport::formatForPath(path), cancelled);
         if (!cancelled->load(std::memory_order_relaxed)) {
             const QString error = result.error;

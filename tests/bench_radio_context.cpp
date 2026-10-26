@@ -16,6 +16,7 @@
 #define private public
 #include "app/AppCore.h"
 #undef private
+#include "RuntimeFixture.h"
 #include "core/Track.h"
 #include "db/Database.h"
 #include "features/FeatureStore.h"
@@ -596,7 +597,7 @@ bool resolveSelections(AppCore &core, const Selections &selections, ResolvedSele
 {
     Database *database = core.database();
     if (database == nullptr) {
-        *error = QStringLiteral("AppCore has no database for GUI-thread pick resolution");
+        *error = QStringLiteral("AppCore has no database for runtime-thread pick resolution");
         return false;
     }
     const QSet<QString> neverRadioPaths = database->flaggedPaths(Database::TrackFlag::NeverRadio);
@@ -609,7 +610,7 @@ bool resolveSelections(AppCore &core, const Selections &selections, ResolvedSele
         for (const QString &path : selections.pathsBySeed.at(seedIndex)) {
             const Track resolvedTrack = core.resolveRadioPick(path, blockedPaths);
             if (resolvedTrack.path.isEmpty()) {
-                *error = QStringLiteral("GUI-thread resolveRadioPick returned no track for seed %1 path %2")
+                *error = QStringLiteral("runtime-thread resolveRadioPick returned no track for seed %1 path %2")
                              .arg(seedIndex)
                              .arg(path);
                 return false;
@@ -618,7 +619,7 @@ bool resolveSelections(AppCore &core, const Selections &selections, ResolvedSele
             tracks.push_back(resolvedTrack);
         }
         if (tracks.size() != selections.pathsBySeed.at(seedIndex).size()) {
-            *error = QStringLiteral("GUI-thread pick resolution returned zero rows for seed %1").arg(seedIndex);
+            *error = QStringLiteral("runtime-thread pick resolution returned zero rows for seed %1").arg(seedIndex);
             return false;
         }
         resolved->tracksBySeed.push_back(std::move(tracks));
@@ -854,7 +855,9 @@ int main(int argc, char **argv)
     }
 
     QApplication application(argc, argv);
-    AppCore core;
+    RuntimeFixture runtime;
+    if (!runtime.start()) return fail(QStringLiteral("isolated runtime startup failed: %1").arg(runtime.startupError()));
+    AppCore &core = runtime.core();
     Database *database = core.database();
     FeatureStore *features = core.features();
     if (database == nullptr || features == nullptr || !features->isOpen()) {
@@ -1138,5 +1141,6 @@ int main(int argc, char **argv)
     printDistribution("planning", planningDisplacement);
     printDistribution("consecutive", consecutiveDisplacement);
     printDistribution("per_seed_ratio", displacementRatios);
+    if (!runtime.shutdown()) return fail(QStringLiteral("isolated runtime shutdown failed"));
     return 0;
 }

@@ -1,4 +1,6 @@
 #include "db/SettingsStore.h"
+#include "db/SettingsMirror.h"
+#include "core/ThreadGuard.h"
 #include "db/SqlUtil.h"
 
 #include <QDir>
@@ -10,6 +12,7 @@
 SettingsStore::SettingsStore(const QString &path)
     : m_connectionName(QStringLiteral("muzaiten-state-%1").arg(reinterpret_cast<quintptr>(this)))
 {
+    MUZAITEN_ASSERT_NOT_GUI("SettingsStore::open");
     QDir().mkpath(QFileInfo(path).absolutePath());
 
     m_db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_connectionName);
@@ -50,6 +53,17 @@ SettingsStore::SettingsStore(const QString &path)
     }
     create.finish();
     m_ready = migration.commit();
+    if (!m_ready) return;
+    QHash<QString, QString> values;
+    QSqlQuery snapshot(m_db);
+    if (!snapshot.exec(QStringLiteral("SELECT key,value FROM settings"))) {
+        m_lastError = snapshot.lastError().text();
+        m_ready = false;
+        return;
+    }
+    while (snapshot.next()) values.insert(snapshot.value(0).toString(), snapshot.value(1).toString());
+    snapshot.finish();
+    m_mirror = SettingsMirror::acquire(path, SettingsMirror::Table::State, std::move(values));
 }
 
 SettingsStore::~SettingsStore()
@@ -58,16 +72,18 @@ SettingsStore::~SettingsStore()
         m_db.close();
     }
     m_db = QSqlDatabase();
-    QSqlDatabase::removeDatabase(m_connectionName);
+    if (!m_connectionName.isEmpty()) QSqlDatabase::removeDatabase(m_connectionName);
 }
 
 bool SettingsStore::isOpen() const
 {
-    return m_ready && m_db.isOpen();
+    return m_ready && bool(m_mirror);
 }
 
 void SettingsStore::releaseCacheMemory()
 {
+    if (!m_db.isValid()) return;
+    MUZAITEN_ASSERT_NOT_GUI("SettingsStore::releaseCacheMemory");
     if (!m_db.isOpen()) {
         return;
     }
@@ -78,44 +94,28 @@ void SettingsStore::releaseCacheMemory()
 
 bool SettingsStore::disableAutoCheckpoint()
 {
-    return m_ready && SqlUtil::disableAutoCheckpoint(m_db);
+    if (!m_db.isValid()) return false;
+    MUZAITEN_ASSERT_NOT_GUI("SettingsStore::disableAutoCheckpoint");
+    return m_ready && m_mirror && SqlUtil::disableAutoCheckpoint(m_db)
+        && m_mirror->disableAutoCheckpoint();
+}
+
+SettingsStore::SettingsStore(std::shared_ptr<SettingsMirror> mirror)
+    : m_ready(bool(mirror)), m_mirror(std::move(mirror))
+{
 }
 
 QString SettingsStore::setting(const QString &key, const QString &fallback) const
 {
-    if (!m_db.isOpen()) {
-        return fallback;
-    }
-    QSqlQuery query(m_db);
-    query.prepare(QStringLiteral("SELECT value FROM settings WHERE key = ?"));
-    query.addBindValue(key);
-    if (!query.exec() || !query.next()) {
-        return fallback;
-    }
-    return query.value(0).toString();
+    return m_mirror ? m_mirror->setting(key, fallback) : fallback;
 }
 
 bool SettingsStore::setSetting(const QString &key, const QString &value)
 {
-    if (!m_db.isOpen()) {
-        return false;
-    }
-    QSqlQuery query(m_db);
-    query.prepare(QStringLiteral(
-        "INSERT INTO settings(key, value, updated_at) VALUES(?, ?, datetime('now')) "
-        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"));
-    query.addBindValue(key);
-    query.addBindValue(value);
-    return query.exec();
+    return m_mirror && m_mirror->setSetting(key, value);
 }
 
 bool SettingsStore::removeSetting(const QString &key)
 {
-    if (!m_db.isOpen()) {
-        return false;
-    }
-    QSqlQuery query(m_db);
-    query.prepare(QStringLiteral("DELETE FROM settings WHERE key = ?"));
-    query.addBindValue(key);
-    return query.exec();
+    return m_mirror && m_mirror->removeSetting(key);
 }

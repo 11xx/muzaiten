@@ -2,6 +2,7 @@
 #define private public
 #include "app/AppCore.h"
 #undef private
+#include "RuntimeFixture.h"
 
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
@@ -89,7 +90,9 @@ private slots:
         QVector<Track> queue;
         QJsonObject saved;
         {
-            AppCore core(new FakePlayback, nullptr);
+            RuntimeFixture runtime([] { return new FakePlayback; });
+            QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+            AppCore &core = runtime.core();
             QVERIFY(core.directDevices() == nullptr);
             QVERIFY(QDir(m_root->path()).mkpath(QStringLiteral("music")));
             for (int i = 0; i < 16; ++i) {
@@ -140,7 +143,9 @@ private slots:
             QCOMPARE(core.activeTasteSeedName(), name);
         }
         {
-            AppCore core(new FakePlayback, nullptr);
+            RuntimeFixture runtime([] { return new FakePlayback; });
+            QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+            AppCore &core = runtime.core();
             core.player()->resetQueue(queue, 0);
             core.maybeRestoreRadioSession();
             QTRY_VERIFY_WITH_TIMEOUT(core.player()->radioActive(), 10000);
@@ -153,6 +158,7 @@ private slots:
             QCOMPARE(picks.size(), 1);
             QVERIFY(core.radioPickReason(picks.first().path).contains(name));
             core.recordRadioPicks(picks);
+            QVERIFY(runtime.flushHistory());
             const auto history = core.listenHistory()->radioPickEvents();
             QVERIFY(!history.isEmpty());
             for (const auto &event : history) {
@@ -165,6 +171,7 @@ private slots:
             QVERIFY(core.activeTasteSeedName().isEmpty());
             QVERIFY(core.settings()->setting(QStringLiteral("radio.session.state")).isEmpty());
             QCOMPARE(core.startTasteRadio(name), AppCore::TasteRadioStart::Unavailable);
+            QVERIFY(runtime.flushHistory());
             QCOMPARE(core.listenHistory()->radioPickEvents().size(), history.size());
         }
     }
@@ -208,7 +215,11 @@ private slots:
         QVERIFY(!TasteProfiles::exceedsBound(seed));
         QVERIFY(TasteProfiles::exceedsBound(canonical));
 
-        AppCore core(new FakePlayback, nullptr);
+        RuntimeFixture runtime([] { return new FakePlayback; });
+
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+
+        AppCore &core = runtime.core();
         QVERIFY(QDir(m_root->path()).mkpath(QStringLiteral("music")));
         for (int i = 0; i < 4; ++i) {
             Track track;
@@ -279,8 +290,11 @@ private slots:
             QVERIFY(saved.isOpen());
             QVERIFY(saved.setSetting(QStringLiteral("radio.session.state"),
                                      QString::fromUtf8(QJsonDocument(state).toJson())));
+            QVERIFY(RuntimeFixture::flushSettings(saved));
         }
-        AppCore core(new FakePlayback, nullptr);
+        RuntimeFixture runtime([] { return new FakePlayback; });
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        AppCore &core = runtime.core();
         QTRY_VERIFY_WITH_TIMEOUT(core.settings()->setting(QStringLiteral("radio.session.state")).isEmpty(), 10000);
         QVERIFY(!core.player()->radioActive());
         QVERIFY(core.activeTasteSeedName().isEmpty());

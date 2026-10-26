@@ -177,3 +177,7 @@ signals:
 private:
     quint64 m_transportRequests = 0;
 };
+
+Q_DECLARE_METATYPE(OutputEndpoint)
+Q_DECLARE_METATYPE(QVector<OutputEndpoint>)
+Q_DECLARE_METATYPE(OutputStatus)

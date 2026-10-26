@@ -1,12 +1,14 @@
 #include "ui/PlaylistAddDialog.h"
 
-#include "db/Database.h"
+#include "db/SettingsMirror.h"
+#include "runtime/LibraryReader.h"
 #include "search/Exclusion.h"
 #include "search/SearchQuery.h"
 #include "search/SearchRecord.h"
 #include "search/SearchWorker.h"
 #include "ui/SearchResultDelegate.h"
 #include "ui/SearchResultsModel.h"
+#include "ui/AsyncUiWork.h"
 
 #include <QAbstractItemView>
 #include <QEvent>
@@ -111,21 +113,12 @@ PlaylistAddDialog::PlaylistAddDialog(const QString &dbPath, const QString &playl
     connect(m_debounce, &QTimer::timeout, this, &PlaylistAddDialog::onDebounceTimeout);
     connect(m_box, &QLineEdit::textChanged, this, [this]() { m_debounce->start(); });
 
-    // Use the user's saved Search-ranking config (same as the main search) so
-    // add-to-playlist results rank and exclude identically — one ranking system.
-    {
-        Database settingsDb(QStringLiteral("playlist-add-rank"));
-        if (settingsDb.open(dbPath)) {
-            m_rankConfig = Search::RankConfig::fromJsonString(
-                settingsDb.setting(QStringLiteral("search.ranking")));
-        }
-    }
     m_ranker.setConfig(m_rankConfig);
 
     m_box->installEventFilter(this);
 
     qRegisterMetaType<QVector<Search::ExcludeRule>>();
-    m_workerThread = new QThread(this);
+    m_workerThread = new QThread;
     m_worker = new Search::SearchWorker(dbPath);
     m_worker->moveToThread(m_workerThread);
     // The index streams in (cold) or loads from cache then refreshes in the
@@ -136,6 +129,7 @@ PlaylistAddDialog::PlaylistAddDialog(const QString &dbPath, const QString &playl
     connect(m_worker, &Search::SearchWorker::indexError, this, &PlaylistAddDialog::onIndexError, Qt::QueuedConnection);
     connect(m_worker, &Search::SearchWorker::resultsReady, this, &PlaylistAddDialog::onResultsReady, Qt::QueuedConnection);
     connect(m_workerThread, &QThread::finished, m_worker, &QObject::deleteLater);
+    connect(m_workerThread, &QThread::finished, m_workerThread, &QObject::deleteLater);
     m_workerThread->start();
     // Apply the saved exclude rules to the worker (same as the main search).
     QMetaObject::invokeMethod(m_worker, "setExclusions", Qt::QueuedConnection,
@@ -146,11 +140,12 @@ PlaylistAddDialog::PlaylistAddDialog(const QString &dbPath, const QString &playl
 
 PlaylistAddDialog::~PlaylistAddDialog()
 {
+    ++m_queryId;
     if (m_workerThread != nullptr) {
+        disconnect(m_worker, nullptr, this, nullptr);
         m_workerThread->quit();
-        m_workerThread->wait();
         m_workerThread = nullptr;
-        m_worker = nullptr;  // deleteLater on thread finish
+        m_worker = nullptr;
     }
 }
 
@@ -241,23 +236,29 @@ void PlaylistAddDialog::onResultsReady(quint64 queryId, QVector<Search::ScoredRe
     if (queryId != m_queryId) {
         return;
     }
-    m_matchCount = totalMatches;
-    m_ranker.sort(results);
-    if (!m_preferredPaths.isEmpty()) {
-        // Keep ranker order within each group, candidates first.
-        std::stable_partition(results.begin(), results.end(), [this](const Search::ScoredResult &result) {
-            return m_preferredPaths.contains(result.rec.path);
-        });
-    }
-    m_model->setResults(std::move(results));
-    if (m_model->rowCount() > 0) {
-        m_list->scrollToTop();
-        setCursorRow(0);
-    } else {
-        m_delegate->setCurrentRow(-1);
-        m_list->viewport()->update();
-    }
-    updateStatus();
+    const quint64 resultRevision = ++m_resultRevision;
+    const auto config = m_rankConfig;
+    const auto preferred = m_preferredPaths;
+    AsyncUiWork::run(this, [results = std::move(results), config, preferred]() mutable {
+        Search::ResultRanker ranker;
+        ranker.setConfig(config);
+        ranker.sort(results);
+        if (!preferred.isEmpty()) std::stable_partition(results.begin(), results.end(),
+            [&preferred](const Search::ScoredResult &result) { return preferred.contains(result.rec.path); });
+        return results;
+    }, [this, queryId, resultRevision, totalMatches](QVector<Search::ScoredResult> ranked) {
+        if (queryId != m_queryId || resultRevision != m_resultRevision) return;
+        m_matchCount = totalMatches;
+        m_model->setResults(std::move(ranked));
+        if (m_model->rowCount() > 0) {
+            m_list->scrollToTop();
+            setCursorRow(0);
+        } else {
+            m_delegate->setCurrentRow(-1);
+            m_list->viewport()->update();
+        }
+        updateStatus();
+    });
 }
 
 void PlaylistAddDialog::updateStatus()
@@ -345,4 +346,12 @@ bool PlaylistAddDialog::eventFilter(QObject *watched, QEvent *event)
         return true;
     }
     return QDialog::eventFilter(watched, event);
+}
+
+void PlaylistAddDialog::setRankConfig(const Search::RankConfig &config)
+{
+    m_rankConfig = config;
+    if (m_worker) QMetaObject::invokeMethod(m_worker, "setExclusions", Qt::QueuedConnection,
+        Q_ARG(QVector<Search::ExcludeRule>, config.excludes));
+    submitQuery();
 }

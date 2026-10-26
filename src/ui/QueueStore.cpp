@@ -107,3 +107,16 @@ QVector<Search::MatchDocument> QueueStore::searchDocuments() const
     }
     return docs;
 }
+
+void QueueStore::setSnapshot(const QueueSnapshot &snapshot)
+{
+    const bool rowsChanged = m_revision != snapshot.revision;
+    m_revision = snapshot.revision;
+    if (rowsChanged) setTracks(snapshot.tracks);
+    setCurrentIndex(snapshot.currentIndex);
+    setPlayNextRange(snapshot.currentIndex + 1, snapshot.playNextInsertIndex);
+}
+RowRef QueueStore::rowRef(int row) const
+{
+    return {m_revision, row, row >= 0 && row < m_tracks.size() ? m_tracks[row].path : QString{}};
+}

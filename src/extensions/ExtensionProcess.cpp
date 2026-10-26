@@ -232,6 +232,7 @@ void ExtensionProcess::receive(const QJsonObject &message)
             fail(QStringLiteral("protocol_mismatch")); return;
         }
         QStringList capabilities;
+        if (!message.value(QStringLiteral("capabilities")).isArray()) { fail(QStringLiteral("protocol_mismatch")); return; }
         for (const auto &v : message.value(QStringLiteral("capabilities")).toArray()) capabilities.append(v.toString());
         auto expected = m_manifest.status.capabilities;
         capabilities.sort(); expected.sort();
@@ -244,7 +245,7 @@ void ExtensionProcess::receive(const QJsonObject &message)
     if (type == QStringLiteral("reply")) {
         qint64 id = 0;
         if (!integer(message.value(QStringLiteral("id")), id)) { fail(QStringLiteral("extension_protocol_error")); return; }
-        if (m_tombstones.contains(id)) { m_cancelOutstanding.remove(id); return; }
+        if (m_tombstones.contains(id) || m_cancelOutstanding.contains(id)) { m_cancelOutstanding.remove(id); return; }
         if (!m_pending.contains(id) || !m_pending.value(id).sent
             || message.contains(QStringLiteral("result")) == message.contains(QStringLiteral("error"))
             || (message.contains(QStringLiteral("result")) && !message.value(QStringLiteral("result")).isObject())

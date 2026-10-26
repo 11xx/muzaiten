@@ -81,6 +81,11 @@ private:
         QString query;
         QVector<Search::PanelMatch> matches;
         int currentMatch = -1;
+        QVector<Search::MatchDocument> documents;
+        quint64 modelRevision = 0;
+        quint64 queryRevision = 0;
+        bool documentsReady = false;
+        bool searching = false;
     };
 
     QWidget *eventWidgetFor(QObject *watched) const;

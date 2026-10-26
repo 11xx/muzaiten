@@ -1,10 +1,17 @@
 #include <sstream>
 #include <memory>
+#include <atomic>
+#include <expected>
+#include <functional>
+#include <vector>
 #define private public
+#include "runtime/ScanService.h"
+#include "scanner/ScanPipeline.h"
 #include "app/AppCore.h"
 #include "ui/MainWindow.h"
 #include "ui/ScanController.h"
 #undef private
+#include "NavigationFixture.h"
 #include "db/Database.h"
 #include "db/SettingsStore.h"
 #include "FingerprintCursorFixture.h"
@@ -19,6 +26,8 @@
 #include <QFileInfo>
 #include <QMessageBox>
 #include <QRegularExpression>
+#include <QSemaphore>
+#include <QScopeGuard>
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
@@ -27,9 +36,10 @@
 #include <QTest>
 #include <QThread>
 #include <QTimer>
+#include <optional>
 
-// Scan ingestion at the ScanController boundary: a real AppCore, MainWindow,
-// ScanPipeline and library database in an isolated state root.
+// Queued frontend scan commands reach a real runtime service and ingestion
+// worker. Inline permits owning-thread setup of their isolated fixture stores.
 class ScanDeliveryTest final : public QObject {
     Q_OBJECT
 
@@ -53,24 +63,41 @@ private:
     void startWindow(bool holdFill);
     QSqlDatabase libraryConnection() const;
     Track knownTrack(const QString &path, qint64 size) const;
+    void submitScan(const QString &root);
+    void submitRoots(const QVector<ScanRoot> &roots);
 
     std::unique_ptr<QTemporaryDir> m_state;
-    std::unique_ptr<AppCore> m_core;
+    std::unique_ptr<NavigationFixture> m_runtime;
+    AppCore *m_core = nullptr;
+    ScanService *m_service = nullptr;
     std::unique_ptr<MainWindow> m_window;
     QStringList m_messages;
     QStringList m_dialogs;
     QTimer m_dismiss;
+    QHash<QByteArray, std::optional<QByteArray>> m_previous;
 };
 
 void ScanDeliveryTest::init()
 {
     m_state = std::make_unique<QTemporaryDir>();
     QVERIFY(m_state->isValid());
-    qputenv("MUZAITEN_STATE_ROOT", m_state->filePath(QStringLiteral("state")).toUtf8());
-    qputenv("MUZAITEN_DEMO_SILENT_AUDIO", "1");
+    const auto environment = [this](const QByteArray &key, const QByteArray &value) {
+        m_previous.insert(key, qEnvironmentVariableIsSet(key.constData())
+            ? std::optional<QByteArray>(qgetenv(key.constData())) : std::nullopt);
+        qputenv(key.constData(), value);
+    };
+    const QString root = m_state->filePath(QStringLiteral("state"));
+    environment("MUZAITEN_STATE_ROOT", root.toUtf8());
+    for (const auto &kind : {QByteArray("DATA"), QByteArray("STATE"), QByteArray("CACHE"), QByteArray("CONFIG")})
+        environment("MUZAITEN_" + kind + "_DIR", QDir(root).filePath(QString::fromLatin1(kind.toLower())).toUtf8());
+    environment("MUZAITEN_EXTENSIONS_PATH", {});
+    environment("MUZAITEN_DEMO_SILENT_AUDIO", "1");
     m_messages.clear();
     m_dialogs.clear();
-    m_core = std::make_unique<AppCore>();
+    m_runtime = std::make_unique<NavigationFixture>([] { return new RuntimeTest::InertPlayback; });
+    QVERIFY2(m_runtime->start(), qPrintable(m_runtime->startupError()));
+    m_core = &m_runtime->core();
+    m_service = m_core->scanService();
 }
 
 void ScanDeliveryTest::cleanup()
@@ -78,10 +105,15 @@ void ScanDeliveryTest::cleanup()
     m_dismiss.stop();
     m_dismiss.disconnect();
     m_window.reset();
-    m_core.reset();
+    m_runtime.reset();
+    m_core = nullptr;
+    m_service = nullptr;
     m_state.reset();
-    qunsetenv("MUZAITEN_STATE_ROOT");
-    qunsetenv("MUZAITEN_DEMO_SILENT_AUDIO");
+    for (auto it = m_previous.cbegin(); it != m_previous.cend(); ++it) {
+        if (it.value()) qputenv(it.key().constData(), *it.value());
+        else qunsetenv(it.key().constData());
+    }
+    m_previous.clear();
 }
 
 bool ScanDeliveryTest::writeWav(const QString &path)
@@ -127,11 +159,8 @@ int ScanDeliveryTest::countTracks(const QString &where) const
 
 void ScanDeliveryTest::startWindow(bool holdFill)
 {
-    m_window = std::make_unique<MainWindow>(m_core.get());
-    if (holdFill) {
-        // A never-started thread in the fill slot keeps the lazy tag fill idle.
-        m_window->m_fillThread = new QThread(m_window.get());
-    }
+    m_window = m_runtime->makeWindow();
+    m_runtime->client()->post([holdFill](AppCore &core) { core.scanService()->setLocalSource(!holdFill); });
     connect(m_window->statusBar(), &QStatusBar::messageChanged, m_window.get(), [this](const QString &message) {
         if (!message.isEmpty()) m_messages.append(message);
     });
@@ -142,6 +171,18 @@ void ScanDeliveryTest::startWindow(bool holdFill)
         }
     });
     m_dismiss.start(10);
+    QVERIFY(m_runtime->drain());
+}
+
+void ScanDeliveryTest::submitScan(const QString &root)
+{
+    m_window->startScan(root);
+    QVERIFY(m_runtime->drain());
+}
+void ScanDeliveryTest::submitRoots(const QVector<ScanRoot> &roots)
+{
+    m_window->scanSourceRoots(roots);
+    QVERIFY(m_runtime->drain());
 }
 
 QSqlDatabase ScanDeliveryTest::libraryConnection() const
@@ -197,9 +238,10 @@ void ScanDeliveryTest::tagBatchFailureStopsScanOnce()
         "CREATE TRIGGER fail_tag_batches BEFORE UPDATE ON tracks "
         "BEGIN SELECT RAISE(ABORT, 'injected tag batch failure'); END")));
 
-    m_window->scanSourceRoots(database->enabledScanRoots());
-    QVERIFY(m_window->m_scanThread != nullptr);
-    QTRY_VERIFY_WITH_TIMEOUT(m_window->m_scanThread == nullptr, 20000);
+    submitRoots(database->enabledScanRoots());
+    QVERIFY(m_service->m_scanRun > 0);
+    QTRY_VERIFY_WITH_TIMEOUT(m_service->m_scanThread == nullptr, 20000);
+    QVERIFY(m_runtime->drain());
 
     QVERIFY2(m_dialogs.isEmpty(), qPrintable(m_dialogs.join(QLatin1Char('\n'))));
     const QStringList failures = m_messages.filter(QStringLiteral("Scan failed:"));
@@ -237,45 +279,37 @@ void ScanDeliveryTest::fillFailureStopsFillOnce()
         "CREATE TRIGGER fail_fill BEFORE UPDATE ON tracks "
         "BEGIN SELECT RAISE(ABORT, 'injected fill failure'); END")));
     int fills = 0;
-    startWindow(false);
-    // The window resumes the placeholder fill on the next event-loop turn.
-    QTRY_VERIFY_WITH_TIMEOUT(m_window->m_fillThread != nullptr, 5000);
-    ++fills;
+    QObject observations;
+    connect(m_service, &ScanService::busyChanged, &observations, [&](bool active) {
+        if (active && m_service->m_fillThread) ++fills;
+    });
     ScanRoot queued;
     queued.id = 7;
     queued.path = root;
-    m_window->m_pendingScanRoots = {queued};
-    QTimer watch;
-    QThread *seen = m_window->m_fillThread;
-    connect(&watch, &QTimer::timeout, this, [&] {
-        if (m_window->m_fillThread != nullptr && m_window->m_fillThread != seen) {
-            seen = m_window->m_fillThread;
-            ++fills;
-        }
-    });
-    watch.start(1);
-    QTRY_VERIFY_WITH_TIMEOUT(m_window->m_fillThread == nullptr, 20000);
-    QTest::qWait(500);
-    watch.stop();
-
+    m_service->m_pendingRoots = {queued};
+    startWindow(false);
+    QTRY_VERIFY_WITH_TIMEOUT(fills == 1 && m_service->m_fillThread == nullptr, 20000);
+    QVERIFY(m_runtime->drain());
+    m_runtime->client()->post([](AppCore &core) { core.scanService()->pumpMetadataFill(); });
+    QVERIFY(m_runtime->drain());
     QCOMPARE(fills, 1);
-    QVERIFY(m_window->m_fillThread == nullptr);
+    QVERIFY(m_service->m_fillThread == nullptr);
     QVERIFY2(m_dialogs.isEmpty(), qPrintable(m_dialogs.join(QLatin1Char('\n'))));
     const QStringList failures = m_messages.filter(QStringLiteral("Metadata fill stopped:"));
     QCOMPARE(failures.size(), 1);
     QVERIFY(failures.first().contains(QStringLiteral("injected fill failure")));
     QCOMPARE(database->enumeratedOnlyCount(), 300);
-    QVERIFY(!m_window->m_ingestSessionActive);
-    QCOMPARE(m_window->m_pendingScanRoots.size(), 1);
-    QCOMPARE(m_window->m_pendingScanRoots.first().id, 7);
+    QVERIFY(!m_service->m_session);
+    QCOMPARE(m_service->m_pendingRoots.size(), 1);
+    QCOMPARE(m_service->m_pendingRoots.first().id, 7);
     QVERIFY(fault.exec(QStringLiteral("DROP TRIGGER fail_fill")));
     QVERIFY2(database->beginTransaction(), qPrintable(database->lastError()));
     QVERIFY2(database->commitTransaction(), qPrintable(database->lastError()));
 }
 
-// Claim: scan start reads the known tracks over the scan's own connection, so
-// the window's connection does no fingerprint read. Rejects a GUI-thread read:
-// the fault below exists only on the window's connection and aborts that read.
+// Claim: fingerprints are read over the scan worker's own connection. Rejects
+// reading them over the owning runtime's connection, where the local view
+// injects an error without affecting the worker's connection.
 void ScanDeliveryTest::fingerprintsAreReadOffTheWindowConnection()
 {
     const QString root = m_state->filePath(QStringLiteral("Music"));
@@ -291,8 +325,9 @@ void ScanDeliveryTest::fingerprintsAreReadOffTheWindowConnection()
     const QString fixtureError = FingerprintCursorFixture::install(libraryConnection());
     QVERIFY2(fixtureError.isEmpty(), qPrintable(fixtureError));
 
-    m_window->startScan(root);
-    QTRY_VERIFY_WITH_TIMEOUT(m_window->m_scanThread == nullptr, 20000);
+    submitScan(root);
+    QTRY_VERIFY_WITH_TIMEOUT(m_service->m_scanThread == nullptr, 20000);
+    QVERIFY(m_runtime->drain());
     QVERIFY2(m_messages.filter(QStringLiteral("Scan aborted")).isEmpty(), qPrintable(m_messages.join(QLatin1Char('\n'))));
     QVERIFY2(m_messages.contains(QStringLiteral("Scan complete: 50 files (0 changed, 50 unchanged)")),
              qPrintable(m_messages.join(QLatin1Char('\n'))));
@@ -305,25 +340,43 @@ void ScanDeliveryTest::cancelDuringFingerprintReadStartsNothing()
     const QString root = m_state->filePath(QStringLiteral("Music"));
     QCOMPARE(writeAlbum(root, 50).size(), 50);
     startWindow(true);
+    auto gate = std::make_shared<QSemaphore>();
+    auto entered = std::make_shared<std::atomic_bool>(false);
+    const auto release = qScopeGuard([gate] { gate->release(); });
+    QObject observations;
+    const auto admission = connect(m_service, &ScanService::busyChanged, &observations, [&](bool active) {
+        if (!active || !m_service->m_scan) return;
+        auto load = m_service->m_scan->m_options.loadFingerprints;
+        m_service->m_scan->m_options.loadFingerprints = [load = std::move(load), gate, entered]() {
+            entered->store(true);
+            if (!gate->tryAcquire(1, 10000))
+                return std::expected<QHash<QString, TrackFingerprint>, QString>(std::unexpected(QStringLiteral("Fingerprint fixture gate timed out")));
+            return load();
+        };
+    }, Qt::DirectConnection);
     m_window->startScan(root);
-    QVERIFY(m_window->m_scanThread != nullptr);
     m_window->cancelScan();
     m_window->startScan(root);
-    QVERIFY(m_messages.contains(QStringLiteral("A scan is already running")));
-    QTRY_VERIFY_WITH_TIMEOUT(m_window->m_scanThread == nullptr, 20000);
+    QVERIFY(m_runtime->drain());
+    QTRY_VERIFY(entered->load());
+    disconnect(admission);
+    QTRY_VERIFY(m_messages.contains(QStringLiteral("A scan is already running")));
+    gate->release();
+    QTRY_VERIFY_WITH_TIMEOUT(m_service->m_scanThread == nullptr, 20000);
+    QVERIFY(m_runtime->drain());
     QCOMPARE(m_core->database()->enumeratedOnlyCount(), 0);
     QVERIFY(!m_messages.filter(QStringLiteral("Scan canceled")).isEmpty());
 
-    m_window->startScan(root);
-    QTRY_VERIFY_WITH_TIMEOUT(m_window->m_scanThread == nullptr, 20000);
+    submitScan(root);
+    QTRY_VERIFY_WITH_TIMEOUT(m_service->m_scanThread == nullptr, 20000);
+    QVERIFY(m_runtime->drain());
     QCOMPARE(m_core->database()->enumeratedOnlyCount(), 50);
 }
 
-// Claim: no write of a scan or of the metadata fill that follows it runs on
-// the window's connection: placeholders, re-read tags, missing marks, the
-// source directory's stamp and the filled tags all commit elsewhere. Rejects
-// a window thread that commits scan writes: the triggers below exist only on
-// the window's connection and abort any write to tracks or scan_roots there.
+// Claim: scan and fill writes use the ingestion connection: placeholders,
+// re-read tags, missing marks, root stamps and filled tags all commit there.
+// Rejects writes through the owning runtime's connection, where local triggers
+// abort every write to tracks or scan_roots.
 void ScanDeliveryTest::scanWritesNeverRunOnTheWindowConnection()
 {
     const QString root = m_state->filePath(QStringLiteral("Music"));
@@ -351,12 +404,13 @@ void ScanDeliveryTest::scanWritesNeverRunOnTheWindowConnection()
                                 .arg(name, statement)), qPrintable(guard.lastError().text()));
     }
 
-    m_window->scanSourceRoots(database->enabledScanRoots());
-    QVERIFY(m_window->m_scanThread != nullptr);
+    submitRoots(database->enabledScanRoots());
+    QVERIFY(m_service->m_scanRun > 0);
     QTRY_VERIFY_WITH_TIMEOUT(m_messages.contains(QStringLiteral("Library metadata complete"))
                                  || !m_messages.filter(QStringLiteral("failed")).isEmpty()
                                  || !m_messages.filter(QStringLiteral("stopped")).isEmpty(), 60000);
-    QTRY_VERIFY_WITH_TIMEOUT(m_window->m_scanThread == nullptr && m_window->m_fillThread == nullptr, 20000);
+    QTRY_VERIFY_WITH_TIMEOUT(m_service->m_scanThread == nullptr && m_service->m_fillThread == nullptr, 20000);
+    QVERIFY(m_runtime->drain());
 
     QVERIFY2(m_messages.filter(QStringLiteral("Scan failed")).isEmpty(), qPrintable(m_messages.join(QLatin1Char('\n'))));
     QVERIFY2(m_messages.filter(QStringLiteral("Metadata fill stopped")).isEmpty(), qPrintable(m_messages.join(QLatin1Char('\n'))));
@@ -370,10 +424,10 @@ void ScanDeliveryTest::scanWritesNeverRunOnTheWindowConnection()
     QVERIFY(!stamped.lastScannedAt.isEmpty());
 }
 
-// Claim: a write the window makes while a scan commits, here a rating edit
-// whose transaction holds the library's write lock across event-loop turns
+// Claim: an independent caller's rating edit while a scan commits, whose
+// transaction holds the library's write lock across event-loop turns
 // and then ratings written between scan commits, is kept, and the scan waits
-// for it and completes. Rejects scan writes that share the window's
+// for it and completes. Rejects scan writes that share the caller's
 // connection or fail with "database is locked" instead of waiting.
 void ScanDeliveryTest::windowWriteDuringScanIsKeptAndScanCompletes()
 {
@@ -387,38 +441,62 @@ void ScanDeliveryTest::windowWriteDuringScanIsKeptAndScanCompletes()
     QVERIFY(database->commitTransaction());
     startWindow(true);
 
-    m_window->startScan(root);
-    QVERIFY(m_window->m_scanThread != nullptr);
-    // Held while the first placeholder chunk is waiting to be written ...
+    QObject observations;
+    auto placeholdersSubmitted = std::make_shared<std::atomic_bool>(false);
+    auto reading = std::make_shared<std::atomic_bool>(false);
+    auto tagGate = std::make_shared<QSemaphore>();
+    bool transactionOpen = false;
+    const auto release = qScopeGuard([&] {
+        tagGate->release();
+        if (transactionOpen) database->rollbackTransaction();
+    });
+    connect(m_service, &ScanService::busyChanged, &observations, [&](bool active) {
+        if (!active || !m_service->m_scan) return;
+        connect(m_service->m_scan, &ScanPipeline::enumeratedReady, &observations,
+                [placeholdersSubmitted](const QVector<Track> &) { placeholdersSubmitted->store(true); }, Qt::DirectConnection);
+        connect(m_service->m_scan, &ScanPipeline::progress, &observations,
+                [tagGate, reading](qint64, qint64, qint64, const QString &phase) {
+            if (phase == QStringLiteral("reading") && !reading->exchange(true)) tagGate->tryAcquire(1, 10000);
+        }, Qt::DirectConnection);
+    }, Qt::DirectConnection);
+    bool heldForTags = false;
+    bool committedForTags = false;
+    QStringList lockErrors;
+    connect(m_runtime->client(), &CoreClient::scanProgress, &observations, [&](const ScanProgress &progress) {
+        if (heldForTags || progress.phase != QStringLiteral("reading")) return;
+        heldForTags = true;
+        transactionOpen = database->beginTransaction();
+        if (!transactionOpen || !database->setUserTrackRating(known.last(), 70)) lockErrors.append(database->lastError());
+        tagGate->release();
+        QTimer::singleShot(300, &observations, [&] {
+            if (!database->commitTransaction()) lockErrors.append(database->lastError());
+            else transactionOpen = false;
+            committedForTags = true;
+        });
+    });
+    // Hold the independent caller connection before admitting the scan. The
+    // first placeholder submission proves its ingestion write is queued.
     QVERIFY(database->beginTransaction());
+    transactionOpen = true;
     QVERIFY2(database->setUserTrackRating(known.first(), 60), qPrintable(database->lastError()));
-    QTest::qWait(400);
+    submitScan(root);
+    QVERIFY(m_service->m_scanRun > 0);
+    QTRY_VERIFY(placeholdersSubmitted->load());
     for (const QString &path : known) QVERIFY2(database->setUserTrackRating(path, 60), qPrintable(database->lastError()));
     QVERIFY2(database->commitTransaction(), qPrintable(database->lastError()));
-    // ... and again while the first tag batch is read and written.
-    bool heldForTags = false;
-    QStringList lockErrors;
-    connect(m_window->m_scanPipeline, &ScanPipeline::progress, this,
-            [&](qint64, qint64, qint64, const QString &phase) {
-                if (heldForTags || phase != QStringLiteral("reading")) return;
-                heldForTags = true;
-                if (!database->beginTransaction() || !database->setUserTrackRating(known.last(), 70)) {
-                    lockErrors.append(database->lastError());
-                }
-                QTimer::singleShot(300, this, [&] {
-                    if (!database->commitTransaction()) lockErrors.append(database->lastError());
-                });
-            });
+    transactionOpen = false;
 
     int next = 0;
     QStringList rejected;
     QTimer edits;
-    connect(&edits, &QTimer::timeout, this, [&] {
+    connect(&edits, &QTimer::timeout, &observations, [&] {
         if (next < known.size() && !database->setUserTrackRating(known.at(next++), 80)) rejected.append(database->lastError());
     });
     edits.start(2);
-    QTRY_VERIFY_WITH_TIMEOUT(m_window->m_scanThread == nullptr, 30000);
+    QTRY_VERIFY_WITH_TIMEOUT(m_service->m_scanThread == nullptr, 30000);
     edits.stop();
+    QVERIFY(m_runtime->drain());
+    QTRY_VERIFY(committedForTags);
 
     QTRY_VERIFY(heldForTags);
     QVERIFY2(lockErrors.isEmpty(), qPrintable(lockErrors.join(QLatin1Char('\n'))));
@@ -451,13 +529,25 @@ void ScanDeliveryTest::cancelMarksNothingMissing()
     scanRoot.path = root;
     QVERIFY(database->saveScanRoot(scanRoot));
     startWindow(true);
-
-    m_window->scanSourceRoots(database->enabledScanRoots());
-    QVERIFY(m_window->m_scanController->m_ingest != nullptr);
-    connect(m_window->m_scanController->m_ingest.get(), &ScanIngestService::placeholdersCommitted, this,
-            [this] { m_window->cancelScan(); });
-    QTRY_VERIFY_WITH_TIMEOUT(m_window->m_scanThread == nullptr, 20000);
-
+    auto gate = std::make_shared<QSemaphore>();
+    auto first = std::make_shared<std::atomic_bool>(true);
+    const auto release = qScopeGuard([gate] { gate->release(); });
+    QObject observations;
+    connect(m_service, &ScanService::busyChanged, &observations, [&](bool active) {
+        if (!active || !m_service->m_scan) return;
+        connect(m_service->m_scan, &ScanPipeline::enumeratedReady, &observations,
+                [gate, first](const QVector<Track> &) {
+            if (first->exchange(false)) gate->tryAcquire(1, 10000);
+        }, Qt::DirectConnection);
+    }, Qt::DirectConnection);
+    auto &ingest = m_service->ingest();
+    connect(&ingest, &ScanIngestService::placeholdersCommitted, &observations, [this, gate, &observations] {
+        m_window->cancelScan();
+        m_runtime->client()->barrier(&observations, [gate] { gate->release(); });
+    });
+    submitRoots(database->enabledScanRoots());
+    QTRY_VERIFY_WITH_TIMEOUT(m_service->m_scanThread == nullptr, 20000);
+    QVERIFY(m_runtime->drain());
     QVERIFY2(m_messages.filter(QStringLiteral("Scan failed")).isEmpty(), qPrintable(m_messages.join(QLatin1Char('\n'))));
     QCOMPARE(m_messages.filter(QStringLiteral("Scan canceled")).size(), 1);
     QVERIFY(!database->trackForPath(gone).missing);
@@ -468,7 +558,7 @@ void ScanDeliveryTest::cancelMarksNothingMissing()
     QCOMPARE(database->scanRoots().value(0).lastError, QStringLiteral("Canceled"));
 }
 
-// Claim: when the window hears of a commit, its own connection already sees
+// Claim: when the frontend hears of a commit, an independent connection sees
 // the committed rows and an incremental refresh is scheduled; committed tag
 // results also update the play queue. Rejects a notification that runs ahead
 // of its commit or reaches no view.
@@ -487,24 +577,29 @@ void ScanDeliveryTest::viewsReceiveCommittedRows()
     queued.title = QStringLiteral("Stale queued title");
     m_window->m_player->appendTracks({queued});
 
-    m_window->startScan(root);
-    ScanIngestService *ingest = m_window->m_scanController->m_ingest.get();
+    QVERIFY(m_runtime->drain());
+    QTRY_COMPARE(m_window->m_player->queue().size(), 1);
+    QCOMPARE(m_window->m_player->queue().first().title, QStringLiteral("Stale queued title"));
+    ScanIngestService *ingest = &m_service->ingest();
     QVERIFY(ingest != nullptr);
     qsizetype committed = 0;
     QStringList seen;
-    connect(ingest, &ScanIngestService::placeholdersCommitted, this, [&](quint64, qsizetype rows) {
+    QObject observations;
+    connect(ingest, &ScanIngestService::placeholdersCommitted, &observations, [&](quint64, qsizetype rows) {
         // Later chunks may already be committed too; this one must be.
         committed += rows;
         seen.append(QStringLiteral("placeholders %1 visible %2 refresh %3")
                         .arg(committed).arg(countTracks(QStringLiteral("metadata_scanned = 0")) >= committed)
-                        .arg(m_window->m_incrementalRefreshDirty));
-    });
-    connect(ingest, &ScanIngestService::tracksCommitted, this, [&](quint64, const QVector<Track> &tracks) {
+                        .arg(m_window->m_scanController->m_refresh->isActive()));
+    }, Qt::QueuedConnection);
+    connect(ingest, &ScanIngestService::tracksCommitted, &observations, [&](quint64, const QVector<Track> &tracks) {
         seen.append(QStringLiteral("tracks %1 visible %2 refresh %3")
                         .arg(tracks.size()).arg(countTracks(QStringLiteral("file_size <> -1 AND metadata_scanned = 1")))
-                        .arg(m_window->m_incrementalRefreshDirty));
-    });
-    QTRY_VERIFY_WITH_TIMEOUT(m_window->m_scanThread == nullptr, 20000);
+                        .arg(m_window->m_scanController->m_refresh->isActive()));
+    }, Qt::QueuedConnection);
+    submitScan(root);
+    QTRY_VERIFY_WITH_TIMEOUT(m_service->m_scanThread == nullptr, 20000);
+    QVERIFY(m_runtime->drain());
 
     QCOMPARE(seen, (QStringList{
         QStringLiteral("placeholders 512 visible 1 refresh 1"),
@@ -512,7 +607,7 @@ void ScanDeliveryTest::viewsReceiveCommittedRows()
         QStringLiteral("placeholders 1100 visible 1 refresh 1"),
         QStringLiteral("tracks 3 visible 3 refresh 1"),
     }));
-    QVERIFY(m_window->m_player->queue().first().title != QStringLiteral("Stale queued title"));
+    QTRY_VERIFY(m_window->m_player->queue().first().title != QStringLiteral("Stale queued title"));
     QCOMPARE(m_window->m_player->queue().first().path, changed.first());
 }
 

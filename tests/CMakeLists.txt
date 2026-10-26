@@ -3,6 +3,30 @@
 # same in every checkout, and the compiler cache shares it.
 set(QT_SKIP_DEFAULT_TESTCASE_DIRS TRUE)
 
+add_library(muzaiten_playback_qt STATIC
+    ../src/playback/QtPlaybackBackend.cpp
+    ../src/playback/QtPlaybackBackend.h
+)
+target_include_directories(muzaiten_playback_qt PUBLIC ../src)
+target_link_libraries(muzaiten_playback_qt PUBLIC muzaiten_playback PRIVATE Qt6::Multimedia)
+target_compile_features(muzaiten_playback_qt PUBLIC cxx_std_26)
+
+add_executable(test_runtime_values test_runtime_values.cpp)
+target_link_libraries(test_runtime_values PRIVATE muzaiten_player muzaiten_playback Qt6::Core Qt6::Test)
+target_compile_features(test_runtime_values PRIVATE cxx_std_26)
+add_test(NAME test_runtime_values COMMAND test_runtime_values)
+
+foreach(extension_test protocol outbox host)
+    set(extension_target "test_extension_${extension_test}")
+    add_executable(${extension_target} "${extension_target}.cpp")
+    target_include_directories(${extension_target} PRIVATE ../src)
+    target_link_libraries(${extension_target} PRIVATE muzaiten_runtime Qt6::Core Qt6::Sql Qt6::Network Qt6::Test)
+    target_compile_features(${extension_target} PRIVATE cxx_std_26)
+    add_test(NAME ${extension_target} COMMAND ${extension_target})
+    set_tests_properties(${extension_target} PROPERTIES
+        ENVIRONMENT "MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py")
+endforeach()
+
 function(add_muzaiten_test name source)
     add_executable(${name} ${source})
     target_include_directories(${name} PRIVATE
@@ -280,7 +304,7 @@ add_executable(bench_radio_context
     bench_radio_context.cpp
 )
 target_include_directories(bench_radio_context PRIVATE ../src)
-target_link_libraries(bench_radio_context PRIVATE muzaiten_app muzaiten_ui_app)
+target_link_libraries(bench_radio_context PRIVATE muzaiten_app muzaiten_ui_app Qt6::Test)
 target_compile_features(bench_radio_context PRIVATE cxx_std_26)
 
 # Search latency benchmark. Built by default but not registered with CTest:
@@ -296,7 +320,7 @@ add_executable(bench_queue_state
     bench_queue_state.cpp
 )
 target_include_directories(bench_queue_state PRIVATE ../src)
-target_link_libraries(bench_queue_state PRIVATE muzaiten_app muzaiten_ui_app)
+target_link_libraries(bench_queue_state PRIVATE muzaiten_app muzaiten_ui_app Qt6::Test)
 target_compile_features(bench_queue_state PRIVATE cxx_std_26)
 
 add_executable(test_features_refresh
@@ -771,7 +795,7 @@ add_executable(test_gstreamer_playback
     test_gstreamer_playback.cpp
 )
 target_include_directories(test_gstreamer_playback PRIVATE ../src)
-target_link_libraries(test_gstreamer_playback PRIVATE muzaiten_player muzaiten_playback Qt6::Core Qt6::Test PkgConfig::GSTREAMER)
+target_link_libraries(test_gstreamer_playback PRIVATE muzaiten_player muzaiten_playback muzaiten_playback_qt Qt6::Core Qt6::Test PkgConfig::GSTREAMER)
 target_compile_features(test_gstreamer_playback PRIVATE cxx_std_26)
 add_test(NAME test_gstreamer_playback COMMAND test_gstreamer_playback)
 set_tests_properties(test_gstreamer_playback PROPERTIES ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1")
@@ -880,6 +904,30 @@ target_link_libraries(test_main_window_navigation PRIVATE muzaiten_app muzaiten_
 target_compile_features(test_main_window_navigation PRIVATE cxx_std_26)
 add_test(NAME test_main_window_navigation COMMAND test_main_window_navigation)
 set_tests_properties(test_main_window_navigation PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(test_semantic_status_navigation
+    test_semantic_status_navigation.cpp
+    ../resources/resources.qrc)
+target_include_directories(test_semantic_status_navigation PRIVATE ../src)
+target_link_libraries(test_semantic_status_navigation PRIVATE
+    muzaiten_app muzaiten_ui_app Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
+target_compile_features(test_semantic_status_navigation PRIVATE cxx_std_26)
+target_compile_definitions(test_semantic_status_navigation PRIVATE
+    MUZAITEN_FEATURES_BINARY="$<TARGET_FILE:muzaiten-features>")
+add_dependencies(test_semantic_status_navigation semantic_status_fixture muzaiten-features)
+add_test(NAME test_semantic_status_navigation COMMAND test_semantic_status_navigation)
+set_tests_properties(test_semantic_status_navigation PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+foreach(navigation_part output scan)
+    set(navigation_target "test_${navigation_part}_navigation")
+    add_executable(${navigation_target} "${navigation_target}.cpp" ../resources/resources.qrc)
+    target_include_directories(${navigation_target} PRIVATE ../src)
+    target_link_libraries(${navigation_target} PRIVATE
+        muzaiten_app muzaiten_ui_app Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
+    target_compile_features(${navigation_target} PRIVATE cxx_std_26)
+    add_test(NAME ${navigation_target} COMMAND ${navigation_target})
+    set_tests_properties(${navigation_target} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endforeach()
 
 add_executable(test_feature_index_maintenance test_feature_index_maintenance.cpp)
 add_dependencies(test_feature_index_maintenance muzaiten-features)

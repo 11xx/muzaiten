@@ -1,5 +1,7 @@
 #include "playback/QtPlaybackBackend.h"
 
+#include "playback/PlaybackRedaction.h"
+
 #include <QAudioOutput>
 #include <QMediaPlayer>
 
@@ -45,7 +47,9 @@ QtPlaybackBackend::QtPlaybackBackend(QObject *parent)
     connect(m_player, &QMediaPlayer::errorOccurred, this, [this](QMediaPlayer::Error, const QString &errorString) {
         m_state = State::Error;
         emit stateChanged(m_state);
-        emit errorOccurred(errorString);
+        QStringList sources = m_redactedSourceUris;
+        sources.append(QString::fromUtf8(m_player->source().toEncoded()));
+        emit errorOccurred(PlaybackRedaction::error(errorString, sources, !m_redactedSourceUris.isEmpty()));
     });
 }
 
@@ -90,6 +94,17 @@ void QtPlaybackBackend::loadPaused(const QUrl &url)
     noteTransportRequest();
     m_player->setSource(url);
     m_player->pause();
+}
+
+void QtPlaybackBackend::setSourceIdentity(const QString &stableMediaUri, const QUrl &resolvedUrl)
+{
+    const QString uri = QString::fromUtf8(resolvedUrl.toEncoded());
+    const QString current = QString::fromUtf8(m_player->source().toEncoded());
+    m_redactedSourceUris.removeIf([&current, &uri](const QString &registered) { return registered != current && registered != uri; });
+    if (stableMediaUri.startsWith(QStringLiteral("muzaiten-ext:")) || PlaybackRedaction::isRemote(uri)) {
+        m_redactedSourceUris.removeAll(uri);
+        m_redactedSourceUris.append(uri);
+    }
 }
 
 void QtPlaybackBackend::prepareNext(const QUrl &url)

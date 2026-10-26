@@ -6,6 +6,7 @@
 #include "app/AppCore.h"
 #include "player/PlayerCore.h"
 #undef private
+#include "RuntimeFixture.h"
 
 #include "core/FoldKey.h"
 #include "db/Database.h"
@@ -60,8 +61,13 @@ QStringList pathsOf(const QVector<Track> &tracks, int from = 0)
     return paths;
 }
 
-QStringList historyPaths(AppCore &core)
+QStringList historyPaths(RuntimeFixture &runtime)
 {
+    if (!runtime.flushHistory()) {
+        QTest::qFail("Listening history did not commit", __FILE__, __LINE__);
+        return {};
+    }
+    AppCore &core = runtime.core();
     QStringList paths;
     for (const ListenHistoryStore::RadioPickEvent &event : core.listenHistory()->radioPickEvents()) {
         paths.push_back(event.track.path);
@@ -101,13 +107,19 @@ private slots:
         QVERIFY(m_root->isValid());
         qputenv("MUZAITEN_STATE_ROOT", m_root->path().toUtf8());
         QVERIFY(QDir(m_root->path()).mkpath(QStringLiteral("music")));
-        m_playback = new FakePlayback;
-        m_core = std::make_unique<AppCore>(m_playback, nullptr);
+        m_runtime = std::make_unique<RuntimeFixture>([this] {
+            m_playback = new FakePlayback;
+            return m_playback;
+        });
+        QVERIFY2(m_runtime->start(), qPrintable(m_runtime->startupError()));
+        m_core = &m_runtime->core();
     }
 
     void cleanup()
     {
-        m_core.reset();
+        if (m_runtime) QVERIFY(m_runtime->shutdown());
+        m_runtime.reset();
+        m_core = nullptr;
         m_playback = nullptr;
         m_root.reset();
     }
@@ -124,7 +136,7 @@ private slots:
 
         const QStringList played = pathsOf(m_core->player()->queue(), 1);
         QCOMPARE(played.size(), 5);
-        QCOMPARE(historyPaths(*m_core), played);
+        QCOMPARE(historyPaths(*m_runtime), played);
         QCOMPARE(m_core->m_radioPickPaths, QSet<QString>(played.cbegin(), played.cend()));
     }
 
@@ -152,7 +164,7 @@ private slots:
 
         const QStringList played = pathsOf(m_core->player()->queue(), 1);
         QCOMPARE(played.size(), 1);
-        QCOMPARE(historyPaths(*m_core), played);
+        QCOMPARE(historyPaths(*m_runtime), played);
         QStringList expectedUsed{m_seed.path, played.first()};
         expectedUsed.sort();
         QCOMPARE(usedPaths(*m_core), expectedUsed);
@@ -205,7 +217,7 @@ private slots:
         QCOMPARE(proposals, 2);
         const QStringList played = pathsOf(m_core->player()->queue(), 1);
         QCOMPARE(played.size(), 1);
-        QCOMPARE(historyPaths(*m_core), played);
+        QCOMPARE(historyPaths(*m_runtime), played);
         QStringList expectedUsed{m_seed.path, played.first()};
         expectedUsed.sort();
         QCOMPARE(usedPaths(*m_core), expectedUsed);
@@ -225,7 +237,7 @@ private slots:
         emit m_playback->finished();
 
         QCOMPARE(pathsOf(m_core->player()->queue()), QStringList{m_seed.path});
-        QVERIFY(historyPaths(*m_core).isEmpty());
+        QVERIFY(historyPaths(*m_runtime).isEmpty());
     }
 
 private:
@@ -307,7 +319,8 @@ private:
     }
 
     std::unique_ptr<QTemporaryDir> m_root;
-    std::unique_ptr<AppCore> m_core;
+    std::unique_ptr<RuntimeFixture> m_runtime;
+    AppCore *m_core = nullptr;
     FakePlayback *m_playback = nullptr;
     QRandomGenerator m_rng;
     Track m_seed;

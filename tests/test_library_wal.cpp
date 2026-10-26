@@ -2,6 +2,7 @@
 // checkpoints to a WalCheckpointer, and the scan writer's connection, which
 // checkpoints its own commits and brakes on a large WAL.
 #include "app/AppCore.h"
+#include "RuntimeFixture.h"
 #include "db/Database.h"
 #include "db/WalCheckpointer.h"
 #include "playback/PlaybackBackend.h"
@@ -254,12 +255,16 @@ void LibraryWalTest::windowConnectionOpensWithAFrameAndHandsItsCheckpointsOff()
     qputenv("MUZAITEN_STATE_ROOT", root.path().toUtf8());
     QString path;
     {
-        AppCore core(new FakePlayback, nullptr);
+        RuntimeFixture runtime([] { return new FakePlayback; });
+        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        AppCore &core = runtime.core();
         path = core.databasePath();
     }
     QVERIFY2(!QFileInfo::exists(path + QStringLiteral("-wal")), "closing the last connection removes the WAL");
 
-    AppCore core(new FakePlayback, nullptr);
+    RuntimeFixture runtime([] { return new FakePlayback; });
+    QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+    AppCore &core = runtime.core();
     const std::optional<WalHeader> opened = walHeader(path);
     QVERIFY2(opened.has_value() && opened->frames >= 1, "the open must leave a WAL frame behind");
 
@@ -414,6 +419,15 @@ LibraryWalTest::ScanResult LibraryWalTest::scanWithWindowRatings(bool checkpoint
         waiting.start();
         while (!drained && waiting.elapsed() < 10000) QTest::qWait(5);
         if (!drained) result.failures.append(QStringLiteral("the service never drained"));
+        service.shutdown();
+        if (!QTest::qWaitFor([&service] { return service.isStopped(); }, 10000))
+            result.failures.append(QStringLiteral("the scan writer never stopped"));
+    }
+    if (walCheckpointer) {
+        bool stopped = false;
+        walCheckpointer->shutdown(this, [&stopped] { stopped = true; });
+        if (!QTest::qWaitFor([&stopped] { return stopped; }, 10000))
+            result.failures.append(QStringLiteral("the checkpointer never stopped"));
     }
     walCheckpointer.reset();
     result.rows = libraryRows(path, dir.path());

@@ -1,8 +1,18 @@
 #include <QtTest>
 #include <QLineEdit>
+#include <QLabel>
 
 #include "ui/PanelSearchBar.h"
 #include "search/SearchMatcher.h"
+
+namespace {
+bool hasSearchStatus(const QWidget &widget, const QString &status)
+{
+    for (const auto *label : widget.findChildren<QLabel *>())
+        if (label->text() == status) return true;
+    return false;
+}
+}
 
 // Drives the shared ncmpcpp-style search state machine: live filtering jumps to
 // the first match, Return confirms while keeping the query so M-n/M-p cycle,
@@ -48,6 +58,7 @@ void TestPanelSearchBar::filtersConfirmsAndCycles()
     auto *edit = bar.findChild<QLineEdit *>();
     QVERIFY(edit != nullptr);
     QTest::keyClicks(edit, "ap"); // matches apple(0) and apricot(2)
+    QTRY_VERIFY(hasSearchStatus(bar, QStringLiteral("1/2 · exact")));
     QVERIFY(bar.hasActiveQuery());
     QCOMPARE(current, 0); // jumped to the first match
 

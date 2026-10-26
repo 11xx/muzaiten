@@ -1,4 +1,5 @@
 #include "scanner/TagReader.h"
+#include "core/MediaRef.h"
 
 #include "core/Rating.h"
 #include "scanner/TagRating.h"
@@ -158,6 +159,12 @@ QString TagReader::currentScanFile()
 
 Track TagReader::read(const QString &path, MetadataBlob::FullMetadata *fullMetadata) const
 {
+    if (isExtensionMedia(path)) {
+        Track track;
+        track.path = path;
+        track.scanError = QStringLiteral("Extension media has no local file tags");
+        return track;
+    }
     g_currentScanFile = path;
     struct ScanFileGuard {
         ~ScanFileGuard() { g_currentScanFile.clear(); }
