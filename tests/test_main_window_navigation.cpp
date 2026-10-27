@@ -152,6 +152,25 @@ QVector<Track> syntheticQueueTracks(int count)
     return tracks;
 }
 
+Track libraryTrack(const QString &path, const QString &artist, const QString &album,
+                   const QString &title, int trackNumber = 1)
+{
+    Track track;
+    track.path = path;
+    track.parentDir = QFileInfo(path).absolutePath();
+    track.filename = QFileInfo(path).fileName();
+    track.title = title;
+    track.artistName = artist;
+    track.albumArtistName = artist;
+    track.albumTitle = album;
+    track.trackNumber = trackNumber;
+    track.durationMs = 1000;
+    track.fileSize = 1;
+    track.fileMtime = 1;
+    track.codec = QStringLiteral("wav");
+    return track;
+}
+
 template <typename Store>
 QJsonObject storedJsonObject(const Store &store, const QString &key)
 {
@@ -3268,6 +3287,58 @@ private slots:
         QVERIFY(coreRuntime.drain());
         QTRY_COMPARE(window.m_player->queue().at(0).path, tracks.at(1).path);
         QTRY_COMPARE(window.m_rightSidebar->queueCurrentRow(), 0);
+    }
+
+    void playlistQueueSyncKeepsCursorAcrossUnresolvedItems()
+    {
+        QTemporaryDir libraryRoot;
+        QVERIFY(libraryRoot.isValid());
+        const Track first = libraryTrack(libraryRoot.filePath(QStringLiteral("first.wav")),
+                                         QStringLiteral("Artist"), QStringLiteral("Album"),
+                                         QStringLiteral("First"), 1);
+        const Track second = libraryTrack(libraryRoot.filePath(QStringLiteral("second.wav")),
+                                          QStringLiteral("Artist"), QStringLiteral("Album"),
+                                          QStringLiteral("Second"), 2);
+        const Track third = libraryTrack(libraryRoot.filePath(QStringLiteral("third.wav")),
+                                         QStringLiteral("Artist"), QStringLiteral("Album"),
+                                         QStringLiteral("Third"), 3);
+
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        AppCore &core = coreRuntime.core();
+        QVERIFY2(core.database()->upsertTrack(first), qPrintable(core.database()->lastError()));
+        QVERIFY2(core.database()->upsertTrack(second), qPrintable(core.database()->lastError()));
+        QVERIFY2(core.database()->upsertTrack(third), qPrintable(core.database()->lastError()));
+
+        const qint64 playlistId = core.playlistDatabase()->createPlaylist(QStringLiteral("Queue source"));
+        QVERIFY(playlistId > 0);
+        QVector<PlaylistItem> items;
+        const auto appendItem = [&items](const QString &path) {
+            PlaylistItem item;
+            item.trackPath = path;
+            item.status = PlaylistItemStatus::Matched;
+            items.push_back(item);
+        };
+        appendItem(first.path);
+        appendItem(libraryRoot.filePath(QStringLiteral("unresolved.wav")));
+        appendItem(second.path);
+        appendItem(third.path);
+        QCOMPARE(core.playlistDatabase()->appendItems(playlistId, items).size(), items.size());
+
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
+        window.m_player->resetQueue({first, second, third}, 1);
+        core.queueSession()->setQueueIdentity(QStringLiteral("queue:playlist-sync"),
+                                              QStringLiteral("playlist"), playlistId,
+                                              QStringLiteral("Queue source"));
+        QVERIFY(coreRuntime.drain());
+        core.player()->presentTrack(second);
+
+        window.syncPlaylistBackedQueue(playlistId);
+        QVERIFY(coreRuntime.drain());
+        QCOMPARE(trackPaths(window.m_player->queue()), trackPaths({first, second, third}));
+        QCOMPARE(window.m_player->queueIndex(), 1);
+        QCOMPARE(window.m_player->currentTrack().path, second.path);
     }
 
     void musicExplorerHCollapsesTracksBeforeMovingPanels()

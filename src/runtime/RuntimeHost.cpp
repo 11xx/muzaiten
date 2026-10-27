@@ -104,7 +104,7 @@ CommandReply executeCommand(AppCore &core, SnapshotPublisher &publisher,
     case Kind::ResetQueue: player->resetQueue(command.tracks, command.index, command.boundary); break;
     case Kind::ReplaceAndPlay:
         player->resetQueue(command.tracks, command.index);
-        if (command.index >= 0 && command.index < command.tracks.size())
+        if (command.index >= 0 && command.index < player->queue().size())
             player->playAt(command.index, command.notifyScrobbler, command.startPaused,
                            command.explicitJump, command.userInitiated);
         break;

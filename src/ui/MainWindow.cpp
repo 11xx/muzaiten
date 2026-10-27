@@ -523,6 +523,23 @@ QString cleanDirectoryPath(const QString &path)
     return cleaned;
 }
 
+// tracksForPaths keeps one entry per requested path, using an empty Track for a
+// path the library no longer has. Queue operations skip those rows, so the
+// start index has to be expressed in the surviving rows before it is applied.
+QVector<Track> playableTracks(const QVector<Track> &tracks, int *startIndex = nullptr)
+{
+    QVector<Track> playable;
+    playable.reserve(tracks.size());
+    int mappedIndex = -1;
+    for (int row = 0; row < tracks.size(); ++row) {
+        if (tracks[row].path.isEmpty()) continue;
+        if (startIndex != nullptr && row == *startIndex) mappedIndex = static_cast<int>(playable.size());
+        playable.push_back(tracks[row]);
+    }
+    if (startIndex != nullptr) *startIndex = mappedIndex;
+    return playable;
+}
+
 } // namespace
 
 static PlaylistItem playlistItemFromTrack(const Track &track, const QString &query);
@@ -2404,19 +2421,19 @@ PlaylistView *MainWindow::ensurePlaylistView()
     });
     connect(m_playlistView, &PlaylistView::addPathsToQueueRequested, this, [this](const QStringList &paths) {
         readLibrary([paths](LibraryReader::Stores &stores) { return stores.library.tracksForPaths(paths); },
-            [this](QVector<Track> tracks) { enqueueTracksFromMenu(tracks, QueueAddMode::Append, false); });
+            [this](QVector<Track> tracks) { enqueueTracksFromMenu(playableTracks(tracks), QueueAddMode::Append, false); });
     });
     connect(m_playlistView, &PlaylistView::playNextPathsRequested, this, [this](const QStringList &paths) {
         readLibrary([paths](LibraryReader::Stores &stores) { return stores.library.tracksForPaths(paths); },
-            [this](QVector<Track> tracks) { enqueueTracksFromMenu(tracks, QueueAddMode::PlayNext, false); });
+            [this](QVector<Track> tracks) { enqueueTracksFromMenu(playableTracks(tracks), QueueAddMode::PlayNext, false); });
     });
     connect(m_playlistView, &PlaylistView::addPathsToQueueTemporaryRequested, this, [this](const QStringList &paths) {
         readLibrary([paths](LibraryReader::Stores &stores) { return stores.library.tracksForPaths(paths); },
-            [this](QVector<Track> tracks) { enqueueTracksFromMenu(tracks, QueueAddMode::Append, true); });
+            [this](QVector<Track> tracks) { enqueueTracksFromMenu(playableTracks(tracks), QueueAddMode::Append, true); });
     });
     connect(m_playlistView, &PlaylistView::playNextPathsTemporaryRequested, this, [this](const QStringList &paths) {
         readLibrary([paths](LibraryReader::Stores &stores) { return stores.library.tracksForPaths(paths); },
-            [this](QVector<Track> tracks) { enqueueTracksFromMenu(tracks, QueueAddMode::PlayNext, true); });
+            [this](QVector<Track> tracks) { enqueueTracksFromMenu(playableTracks(tracks), QueueAddMode::PlayNext, true); });
     });
     connect(m_playlistView, &PlaylistView::propertiesForPathRequested, this, [this](const QString &path) {
         Track track; track.path = path; showTrackProperties(track);
@@ -3115,10 +3132,11 @@ void MainWindow::adoptQueueSnapshot(const QJsonObject &snapshot, const QVector<T
 void MainWindow::replaceQueueWithTracks(const QVector<Track> &tracks, int playIndex, const QString &sourceKind,
                                        qint64 playlistId, const QString &sourceName)
 {
-    if (tracks.isEmpty()) return;
+    QVector<Track> playable = playableTracks(tracks, &playIndex);
+    if (playable.isEmpty()) return;
     snapshotCurrentQueueAsPrevious();
     m_queueSnapshotStore->setQueueIdentity(newQueueIdentity(), sourceKind, playlistId, sourceName);
-    m_player->replaceAndPlay(tracks, std::clamp(playIndex, 0, static_cast<int>(tracks.size()) - 1));
+    m_player->replaceAndPlay(playable, std::clamp(playIndex, 0, static_cast<int>(playable.size()) - 1));
 }
 
 
@@ -5013,7 +5031,7 @@ void MainWindow::syncPlaylistBackedQueue(qint64 id)
         QStringList paths;
         for (const auto &item : core.playlistDatabase()->items(id))
             if (!item.trackPath.isEmpty() && (item.status == PlaylistItemStatus::Matched || item.status == PlaylistItemStatus::Approximate)) paths.append(item.trackPath);
-        const auto tracks = core.database()->tracksForPaths(paths);
+        const auto tracks = playableTracks(core.database()->tracksForPaths(paths));
         const QString current = core.player()->currentTrack().path;
         int index = -1;
         for (int row = 0; row < tracks.size(); ++row) if (tracks[row].path == current) { index = row; break; }
