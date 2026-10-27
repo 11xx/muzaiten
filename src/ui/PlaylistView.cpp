@@ -1414,6 +1414,11 @@ void PlaylistView::updateTrackRating(const QString &path, int effectiveRating0To
             item.effectiveRating0To100 = effectiveRating0To100;
         }
     }
+    // A streaming import refreshes every item's rating from this cache, so it
+    // must hold the edit too or the next refresh reverts the shown stars.
+    if (const auto it = m_trackCache.find(path); it != m_trackCache.end()) {
+        it->effectiveRating0To100 = effectiveRating0To100;
+    }
     if (m_itemModel != nullptr) {
         m_itemModel->updateRatingForPath(path, effectiveRating0To100);
     }
