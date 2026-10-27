@@ -885,6 +885,26 @@ private slots:
         QCOMPARE(bare.text(), QStringLiteral("placeholder"));
     }
 
+    // A cover that fails to decode clears the box instead of leaving the
+    // previous track's art on screen.
+    void albumArtClearsWhenTheNewCoverCannotBeDecoded()
+    {
+        AlbumArtView view;
+        view.resize(120, 120);
+        QImage art(40, 40, QImage::Format_RGB32);
+        art.fill(qRgb(10, 20, 30));
+        view.setSourceImage(art);
+        QTRY_VERIFY_WITH_TIMEOUT(!view.pixmap().isNull(), 5000);
+
+        const QString broken = m_stateRoot.filePath(QStringLiteral("broken-cover.jpg"));
+        QFile file(broken);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write("not an image"), qint64{12});
+        file.close();
+        view.setSourcePath(broken);
+        QTRY_VERIFY_WITH_TIMEOUT(view.pixmap().isNull(), 5000);
+    }
+
     void radioUiStateSurvivesWindowRebuild()
     {
         NavigationFixture coreRuntime;
