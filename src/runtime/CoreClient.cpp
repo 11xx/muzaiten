@@ -144,6 +144,7 @@ CoreClient::CoreClient(RuntimeHost &host, QObject *parent)
     connect(&host, &RuntimeHost::scrobbleTokenValidated, this, &CoreClient::scrobbleTokenValidated);
     connect(&host, &RuntimeHost::scrobbleBacklogProcessed, this, &CoreClient::scrobbleBacklogProcessed);
     connect(&host, &RuntimeHost::scrobbleSubmissionFailed, this, &CoreClient::scrobbleSubmissionFailed);
+    connect(&host, &RuntimeHost::scrobbleDestinationDisabled, this, &CoreClient::scrobbleDestinationDisabled);
     connect(&host, &RuntimeHost::extensionsChanged, this, &CoreClient::extensionsChanged);
     connect(&host, &RuntimeHost::servicesChanged, this, &CoreClient::servicesChanged);
     connect(&host, &RuntimeHost::scanProgress, this, &CoreClient::scanProgress);

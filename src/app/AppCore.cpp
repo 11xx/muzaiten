@@ -582,6 +582,7 @@ AppCore::AppCore(PlaybackBackend *backend, QObject *parent)
         destinations.setEnabled(ScrobbleDestinationConfig::lastFmId(), false);
         setScrobbleDestinations(destinations);
         emit notice(message, 10000);
+        emit scrobbleDestinationDisabled(ScrobbleDestinationConfig::lastFmId(), message);
     });
     connect(m_listenBrainzHub, &ListenBrainzHub::disabledAfterFailures, this,
             [this](const QString &destination, const QString &message) {
@@ -589,6 +590,7 @@ AppCore::AppCore(PlaybackBackend *backend, QObject *parent)
         destinations.setEnabled(destination, false);
         setScrobbleDestinations(destinations);
         emit notice(message, 10000);
+        emit scrobbleDestinationDisabled(destination, message);
     });
     reconfigureScrobblers();
     m_queueSession->loadQueueState();

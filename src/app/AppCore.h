@@ -261,6 +261,8 @@ signals:
     // Emitted on every backfill progress/finished/failed update, so the
     // Scrobblers menu (which stays open while browsing) can refresh live.
     void backfillStatusChanged();
+    // A destination switched itself off after repeated delivery failures.
+    void scrobbleDestinationDisabled(QString destinationId, QString message);
     void radioLoadingChanged(bool loading);
     void featureIndexMaintenanceFinished();
 

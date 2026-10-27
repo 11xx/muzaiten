@@ -750,9 +750,59 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     connect(m_core, &CoreClient::notice, this, [this](const QString &message, int timeout) {
         statusBar()->showMessage(message, timeout);
     });
-    connect(m_core, &CoreClient::lastFmAuthenticationUrlReady, this, [](const QUrl &url) { QDesktopServices::openUrl(url); });
+    connect(m_core, &CoreClient::lastFmAuthenticationUrlReady, this, [this](const QUrl &url) {
+        QDesktopServices::openUrl(url);
+        statusBar()->showMessage(QStringLiteral("Authorize muzaiten in your browser; it will connect automatically."), 15000);
+    });
+    connect(m_core, &CoreClient::lastFmAuthenticationSucceeded, this, [this](const QString &username) {
+        statusBar()->showMessage(username.isEmpty() ? QStringLiteral("Last.fm authentication complete")
+                                                    : QStringLiteral("Last.fm authenticated as %1").arg(username),
+                                 8000);
+    });
+    connect(m_core, &CoreClient::lastFmAuthenticationFailed, this, [this](const QString &message) {
+        statusBar()->showMessage(message, 10000);
+        QMessageBox::warning(this, QStringLiteral("Last.fm"), message);
+    });
     connect(m_core, &CoreClient::backfillStatusChanged, this, &MainWindow::updateBackfillStatusDisplay);
-    connect(m_core, &CoreClient::scrobbleBacklogProcessed, this, [this](const QString &, int, int, int) { updateScrobbleBacklogActions(); });
+    connect(m_core, &CoreClient::scrobbleBacklogProcessed, this,
+            [this](const QString &destinationId, int sent, int skipped, int remaining) {
+                const QString message = destinationId == ScrobbleDestinationConfig::lastFmId()
+                    ? QStringLiteral("Last.fm processed %1 scrobbles (%2 skipped, %3 pending)")
+                          .arg(sent).arg(skipped).arg(remaining)
+                    : QStringLiteral("%1 processed %2 listens (%3 skipped, %4 pending)")
+                          .arg(scrobbleDestinationName(destinationId)).arg(sent).arg(skipped).arg(remaining);
+                statusBar()->showMessage(message, 6000);
+                updateScrobbleBacklogActions();
+            });
+    connect(m_core, &CoreClient::scrobbleTokenValidated, this,
+            [this](const QString &destinationId, quint64, const ScrobbleTestResult &result) {
+                if (m_openScrobblersPanel != nullptr) {
+                    return;
+                }
+                const QString name = scrobbleDestinationName(destinationId);
+                QString message;
+                switch (result.outcome) {
+                case ScrobbleTestResult::Outcome::Accepted:
+                    message = QStringLiteral("%1 token valid: connected as %2").arg(name, result.userName);
+                    break;
+                case ScrobbleTestResult::Outcome::Rejected:
+                    message = QStringLiteral("%1 token is invalid.").arg(name);
+                    break;
+                case ScrobbleTestResult::Outcome::Unanswered:
+                    message = QStringLiteral("%1 did not answer, so its token was not checked. %2")
+                                  .arg(name, result.error);
+                    break;
+                }
+                statusBar()->showMessage(message, 8000);
+            });
+    connect(m_core, &CoreClient::scrobbleDestinationDisabled, this,
+            [this](const QString &destinationId, const QString &message) {
+                if (m_openScrobblersPanel != nullptr) {
+                    m_openScrobblersPanel->adoptEnabledState(destinationId, false);
+                }
+                statusBar()->showMessage(message, 15000);
+                QMessageBox::warning(this, scrobbleDestinationName(destinationId), message);
+            });
     connect(m_core, &CoreClient::scrobbleSubmissionFailed, this, [this](const QString &, const QString &message) { statusBar()->showMessage(message, 10000); });
     connect(m_core, &CoreClient::snapshotChanged, this, [this](const PlayerSnapshot &snapshot) {
         m_playbackProfile = snapshot.playbackProfile;
@@ -1108,14 +1158,26 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     connect(m_playerBar, &PlayerBar::scrobblersMenuAboutToShow, this, &MainWindow::updateScrobbleBacklogActions);
     connect(m_playerBar, &PlayerBar::backfillStartRequested, this, [this](const QString &service) {
         m_core->queryValue(this, [service](AppCore &core) { return core.startBackfill(service); },
-            [this](Async::Result<QString> result) {
-                if (result.ok() && *result.value != QStringLiteral("started"))
-                    statusBar()->showMessage(QStringLiteral("Scrobble backfill: %1").arg(*result.value), 5000);
+            [this, service](Async::Result<QString> result) {
+                if (result.ok()) {
+                    QString message;
+                    if (*result.value == QLatin1String("already-running")) {
+                        message = QStringLiteral("A scrobble backfill is already running");
+                    } else if (*result.value == QLatin1String("missing-credentials")) {
+                        message = service == QLatin1String("listenbrainz")
+                            ? QStringLiteral("Set a ListenBrainz token first")
+                            : QStringLiteral("Set Last.fm credentials first");
+                    } else if (*result.value == QLatin1String("unknown-service")) {
+                        message = QStringLiteral("Unknown backfill service \"%1\"").arg(service);
+                    }
+                    if (!message.isEmpty()) statusBar()->showMessage(message, 5000);
+                }
                 updateBackfillStatusDisplay();
             });
     });
     connect(m_playerBar, &PlayerBar::backfillCancelRequested, this, [this] {
         m_core->post([](AppCore &core) { core.cancelBackfill(); });
+        statusBar()->showMessage(QStringLiteral("Cancelling scrobble backfill..."), 4000);
     });
     connect(m_playerBar, &PlayerBar::compactMenuChanged, this, &MainWindow::applyCompactMenu);
     connect(m_playerBar, &PlayerBar::alwaysShowTrayChanged, this, [this](bool enabled) {

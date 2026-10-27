@@ -50,6 +50,7 @@ signals:
     void scrobbleTokenValidated(QString destinationId, quint64 requestId, ScrobbleTestResult result);
     void scrobbleBacklogProcessed(QString destinationId, int sentCount, int skippedCount, int remainingCount);
     void scrobbleSubmissionFailed(QString destinationId, QString message);
+    void scrobbleDestinationDisabled(QString destinationId, QString message);
     void scanProgress(ScanProgress value);
     void scanFinished(ScanOutcome value);
     void scanBusyChanged(bool busy);

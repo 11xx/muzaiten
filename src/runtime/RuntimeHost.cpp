@@ -229,6 +229,7 @@ void RuntimeHost::start()
             QObject::connect(&core, &AppCore::releaseWindowRequested, host, &RuntimeHost::releaseWindowRequested, Qt::QueuedConnection);
             QObject::connect(&core, &AppCore::quitRequested, host, &RuntimeHost::quitRequested, Qt::QueuedConnection);
             QObject::connect(&core, &AppCore::backfillStatusChanged, host, &RuntimeHost::backfillStatusChanged, Qt::QueuedConnection);
+            QObject::connect(&core, &AppCore::scrobbleDestinationDisabled, host, &RuntimeHost::scrobbleDestinationDisabled, Qt::QueuedConnection);
             QObject::connect(&core, &AppCore::featureIndexMaintenanceFinished, host, &RuntimeHost::featureIndexMaintenanceFinished, Qt::QueuedConnection);
             QObject::connect(core.lastFmScrobbler(), &LastFmScrobbler::authenticationUrlReady, host, &RuntimeHost::lastFmAuthenticationUrlReady, Qt::QueuedConnection);
             QObject::connect(core.lastFmScrobbler(), &LastFmScrobbler::authenticationSucceeded, &core,
