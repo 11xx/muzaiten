@@ -9,6 +9,7 @@
 #include "features/FeatureStore.h"
 #include "scrobble/ListenHistoryStore.h"
 
+#include <QFileInfo>
 #include <QUuid>
 
 namespace {
@@ -18,11 +19,12 @@ public:
         : paths(std::move(storePaths)), library(QUuid::createUuid().toString()),
           playlists(QUuid::createUuid().toString()),
           history(this->paths.history, ListenHistoryStore::Access::ReadOnly),
-          features(this->paths.features)
+          m_featuresStamp(featureStamp(this->paths.features))
     {
     }
     bool open(QString &error)
     {
+        refreshFeatures();
         if (ready) return true;
         if (!library.openReadOnly(paths.library)) {
             error = library.lastError();
@@ -39,12 +41,35 @@ public:
         ready = true;
         return true;
     }
+    // features.sqlite appears only after the first analysis run. A lane keeps
+    // its stores across requests, so the feature store reopens when the file
+    // arrives (or is replaced) instead of staying closed for the session.
+    FeatureStore &featureStore()
+    {
+        refreshFeatures();
+        return *m_features;
+    }
     LibraryReader::Paths paths;
     Database library;
     PlaylistDatabase playlists;
     ListenHistoryStore history;
-    FeatureStore features;
     bool ready = false;
+private:
+    static qint64 featureStamp(const QString &path)
+    {
+        const QFileInfo info(path);
+        return info.exists() ? info.lastModified().toMSecsSinceEpoch() ^ info.size() : 0;
+    }
+    void refreshFeatures()
+    {
+        const qint64 stamp = featureStamp(paths.features);
+        if (!m_features || (!m_features->isOpen() && stamp != m_featuresStamp)) {
+            m_features = std::make_unique<FeatureStore>(paths.features);
+            m_featuresStamp = stamp;
+        }
+    }
+    std::unique_ptr<FeatureStore> m_features;
+    qint64 m_featuresStamp = 0;
 };
 }
 
@@ -68,7 +93,7 @@ Async::RequestId LibraryReader::enqueue(QObject *context, Async::Revision revisi
     return m_impl->workers.submit(context, revision,
         [work = std::move(work)](ReadStores &owned) {
             SqlUtil::ErrorCapture failures;
-            Stores stores{owned.library, owned.playlists, owned.history, owned.features};
+            Stores stores{owned.library, owned.playlists, owned.history, owned.featureStore()};
             work(stores);
             if (!failures.error().isEmpty())
                 throw std::runtime_error(failures.error().toStdString());

@@ -64,6 +64,23 @@ QString stateTemplate()
     const QString evidence = qEnvironmentVariable("MUZAITEN_TEST_EVIDENCE_DIR");
     return QDir(evidence.isEmpty() ? QDir::tempPath() : evidence).filePath(QStringLiteral("scan-navigation-XXXXXX"));
 }
+bool writeFeatureStoreSchema(const QString &path)
+{
+    const QString connection = QStringLiteral("scan-features-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    bool ok = false;
+    {
+        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
+        db.setDatabaseName(path);
+        if (db.open()) {
+            QSqlQuery query(db);
+            ok = query.exec(QStringLiteral("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)"))
+                && query.exec(QStringLiteral("INSERT INTO meta(key, value) VALUES('schema_version', '4')"));
+        }
+        db.close();
+    }
+    QSqlDatabase::removeDatabase(connection);
+    return ok;
+}
 int foregroundCount(const QSignalSpy &finished)
 {
     int count = 0;
@@ -80,6 +97,7 @@ private slots:
     void cleanup();
     void scanAbortsWhenFingerprintReadFails_data();
     void scanAbortsWhenFingerprintReadFails();
+    void featureStoreReopensAfterFileAppears();
 private:
     QTemporaryDir m_stateRoot{stateTemplate()};
     QHash<QByteArray, std::optional<QByteArray>> m_previous;
@@ -333,6 +351,40 @@ void ScanNavigationTest::scanAbortsWhenFingerprintReadFails()
     QTRY_VERIFY(runtime.window()->m_scanProgress->isHidden());
     QTRY_VERIFY(runtime.window()->m_stopScanButton->isHidden());
     QVERIFY(!runtime.window()->m_stopScanButton->isEnabled());
+}
+
+// Claim: a reader lane that started before any analysis ran sees
+// features.sqlite once it appears, instead of keeping a closed store for the
+// session. Rejects a lane that builds its feature store only once.
+void ScanNavigationTest::featureStoreReopensAfterFileAppears()
+{
+    NavigationFixture runtime;
+    QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+    LibraryReader *reader = runtime.reader();
+    QVERIFY(reader != nullptr);
+    const QString featuresPath = runtime.client()->environment().featuresPath;
+    QVERIFY(!QFileInfo::exists(featuresPath));
+
+    QObject context;
+    QVector<bool> observed;
+    const auto probe = [&] {
+        bool delivered = false;
+        reader->read(&context, 1, [](LibraryReader::Stores &stores) {
+            return stores.features.isOpen();
+        }, [&observed, &delivered](Async::Result<bool> result) {
+            if (result.ok()) observed.append(*result.value);
+            delivered = true;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(delivered, 5000);
+    };
+    probe();
+    probe();
+    QCOMPARE(observed, (QVector<bool>{false, false}));
+
+    QVERIFY(writeFeatureStoreSchema(featuresPath));
+    probe();
+    probe();
+    QCOMPARE(observed.mid(2), (QVector<bool>{true, true}));
 }
 
 QTEST_MAIN(ScanNavigationTest)
