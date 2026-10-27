@@ -106,6 +106,7 @@ private:
     LibraryReader *m_reader = nullptr;
     LibraryWriter *m_writer = nullptr;
     QHash<QString, int> m_pendingCounts;
+    bool m_pendingCountsReady = false;
     quint64 m_revision = 0;
     Callbacks m_callbacks;
 

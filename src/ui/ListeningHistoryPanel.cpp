@@ -543,12 +543,16 @@ void ListeningHistoryPanel::queueSelected()
             counts->insert(it.key(), changed);
         }
         return true;
-    }, [this, counts](Async::Result<bool> result) {
+    }, [this, counts, ids](Async::Result<bool> result) {
         if (!result.ok()) { m_summary->setText(result.error.message); return; }
         int total = 0;
         for (auto it = counts->cbegin(); it != counts->cend(); ++it) { total += it.value(); emit backlogChanged(it.key(), it.value()); }
         reload();
-        emit statusMessageRequested(QStringLiteral("Marked %1 history listens to scrobble").arg(total), 5000);
+        emit statusMessageRequested(QStringLiteral("Marked %1 history listens to scrobble to %2")
+                                        .arg(total)
+                                        .arg(ids.size() == 1 ? destinationName(ids.first())
+                                                             : QStringLiteral("%1 destinations").arg(ids.size())),
+                                    5000);
     });
 }
 
@@ -590,7 +594,11 @@ void ListeningHistoryPanel::clearBacklogs()
         if (!result.ok()) { m_summary->setText(result.error.message); return; }
         for (const QString &id : ids) emit backlogChanged(id, 0);
         reload();
-        emit statusMessageRequested(QStringLiteral("Cleared %1 pending scrobbles").arg(*total), 5000);
+        emit statusMessageRequested(QStringLiteral("Cleared %1 pending scrobbles for %2")
+                                        .arg(*total)
+                                        .arg(ids.size() == 1 ? destinationName(ids.first())
+                                                             : QStringLiteral("%1 destinations").arg(ids.size())),
+                                    5000);
     });
 }
 

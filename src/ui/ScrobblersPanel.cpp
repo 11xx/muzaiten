@@ -15,11 +15,14 @@
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPainter>
+#include <QPointer>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QStyle>
 #include <QVBoxLayout>
+
+#include <iterator>
 
 namespace {
 
@@ -263,6 +266,9 @@ public:
     {
         const int pending = m_dialog->m_pendingCounts.value(m_destination.id);
         setValueOrDash(m_pending, pending > 0 ? QString::number(pending) : QString());
+        // Removal warns about the backlog it discards, so it waits for the
+        // counts rather than reading an unanswered one as zero.
+        m_remove->setEnabled(m_dialog->m_pendingCountsReady);
     }
 
     void takeOutOf(QGridLayout *grid)
@@ -690,18 +696,36 @@ void ScrobblersPanel::removeRow(DestinationRow *row)
     }
 
     if (!m_writer) return;
-    m_writer->write(this, 0, [destination](LibraryWriter::Stores &stores, QString &error) {
+    // The settings-side removal has to outlive the panel: closing the dialog
+    // after confirming must not leave the destination and its token behind. The
+    // batch completes on the writer, and only the row's own teardown needs the
+    // panel to still exist.
+    const QPointer<ScrobblersPanel> self(this);
+    ScrobbleDestinationSet remaining = destinations();
+    for (auto it = remaining.items.begin(); it != remaining.items.end();) {
+        it = it->id == destination.id ? remaining.items.erase(it) : std::next(it);
+    }
+    const auto removeToken = m_callbacks.removeToken;
+    const auto saveDestinations = m_callbacks.saveDestinations;
+    m_writer->write(m_writer, 0, [destination](LibraryWriter::Stores &stores, QString &error) {
         const int changed = stores.history.forgetDestination(destination.id);
         if (changed >= 0) return true;
         error = stores.history.lastError(); return false;
-    }, [this, row, destination](Async::Result<bool> result) {
-        if (!result.ok()) { QMessageBox::warning(this, QStringLiteral("Remove scrobbler"), result.error.message); return; }
-        if (!m_rows.contains(row)) return;
-        m_rows.removeAll(row);
-        row->takeOutOf(m_grid);
+    }, [self, row, destination, remaining, removeToken, saveDestinations](Async::Result<bool> result) {
+        if (!result.ok()) {
+            if (self) QMessageBox::warning(self, QStringLiteral("Remove scrobbler"), result.error.message);
+            return;
+        }
+        if (removeToken) removeToken(destination.id);
+        if (!self) {
+            if (saveDestinations) saveDestinations(remaining);
+            return;
+        }
+        if (!self->m_rows.contains(row)) return;
+        self->m_rows.removeAll(row);
+        row->takeOutOf(self->m_grid);
         row->deleteLater();
-        m_callbacks.removeToken(destination.id);
-        save();
+        self->save();
     });
 }
 
@@ -759,8 +783,9 @@ void ScrobblersPanel::refreshPendingCounts()
         for (const QString &id : ids) counts.insert(id, stores.history.pendingCount(id));
         return counts;
     }, [this, revision](Async::Result<QHash<QString, int>> result) {
-        if (revision != m_revision || !result.ok()) return;
-        m_pendingCounts = std::move(*result.value);
+        if (revision != m_revision) return;
+        if (result.ok()) m_pendingCounts = std::move(*result.value);
+        m_pendingCountsReady = true;
         for (DestinationRow *row : std::as_const(m_rows)) row->refreshPendingCount();
     });
 }
