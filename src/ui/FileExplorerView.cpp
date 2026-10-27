@@ -634,7 +634,11 @@ void FileExplorerView::showContextMenu(const QPoint &pos)
         return;
     }
     QVector<Track> libraryTracks;
-    if (!m_libraryTracks.isEmpty()) {
+    if (m_mode == FileExplorerMode::Library) {
+        // Library rows are library tracks already; free-roam rows may be files
+        // the library has never seen.
+        libraryTracks = tracks;
+    } else if (!m_libraryTracks.isEmpty()) {
         libraryTracks.reserve(tracks.size());
         for (const Track &track : tracks) {
             const Track libraryTrack = m_libraryTracks.value(track.path);
