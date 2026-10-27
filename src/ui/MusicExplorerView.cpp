@@ -690,12 +690,16 @@ void MusicExplorerView::selectAlbumTitle(const QString &albumTitle, bool focusTr
     setExpandedAlbumRow(row, focusTracks);
 }
 
-void MusicExplorerView::selectTrackByPath(const QString &path)
+bool MusicExplorerView::selectTrackByPath(const QString &path)
 {
-    if (!m_expandedAlbumTitle.isEmpty()) {
-        m_inlineTrackTable->selectTrackByPath(path);
-        m_inlineTrackTable->setFocus(Qt::OtherFocusReason);
+    if (m_expandedAlbumTitle.isEmpty()) {
+        return false;
     }
+    if (!m_inlineTrackTable->selectTrackByPath(path)) {
+        return false;
+    }
+    m_inlineTrackTable->setFocus(Qt::OtherFocusReason);
+    return true;
 }
 
 int MusicExplorerView::trackRowCount() const

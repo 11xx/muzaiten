@@ -3289,6 +3289,72 @@ private slots:
         QTRY_COMPARE(window.m_rightSidebar->queueCurrentRow(), 0);
     }
 
+    void revealSelectsPlayingTrackAfterArtistChange_data()
+    {
+        QTest::addColumn<bool>("musicExplorer");
+        QTest::newRow("library panels") << false;
+        QTest::newRow("music explorer") << true;
+    }
+
+    void revealSelectsPlayingTrackAfterArtistChange()
+    {
+        QFETCH(bool, musicExplorer);
+        QTemporaryDir libraryRoot;
+        QVERIFY(libraryRoot.isValid());
+        const Track oldArtistTrack = libraryTrack(libraryRoot.filePath(QStringLiteral("old.wav")),
+                                                  QStringLiteral("Artist A"), QStringLiteral("Album A"),
+                                                  QStringLiteral("A1"), 1);
+        const Track firstPlayed = libraryTrack(libraryRoot.filePath(QStringLiteral("played-1.wav")),
+                                               QStringLiteral("Artist B"), QStringLiteral("Album B"),
+                                               QStringLiteral("B1"), 1);
+        const Track secondPlayed = libraryTrack(libraryRoot.filePath(QStringLiteral("played-2.wav")),
+                                                QStringLiteral("Artist B"), QStringLiteral("Album B"),
+                                                QStringLiteral("B2"), 2);
+
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        AppCore &core = coreRuntime.core();
+        for (const Track &track : {oldArtistTrack, firstPlayed, secondPlayed}) {
+            QVERIFY2(core.database()->upsertTrack(track), qPrintable(core.database()->lastError()));
+        }
+
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
+        window.resize(1000, 700);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QTRY_COMPARE(window.m_artistSidebar->rowCount(), 2);
+        window.showDemoArtist(QStringLiteral("Artist A"));
+        QTRY_COMPARE(window.m_artistSidebar->currentArtistName(), QStringLiteral("Artist A"));
+        QTRY_COMPARE(window.m_trackTable->rowCount(), 1);
+        if (musicExplorer) {
+            window.switchMainView(MainView::LibraryMusicExplorer);
+            QVERIFY(window.m_musicExplorerView != nullptr);
+            QTRY_COMPARE(window.m_musicExplorerView->rowCount(), 1);
+        }
+
+        window.m_player->resetQueue({secondPlayed}, 0);
+        QVERIFY(coreRuntime.drain());
+        window.revealTrackInLibrary(secondPlayed);
+        QTRY_COMPARE(window.m_artistSidebar->currentArtistName(), QStringLiteral("Artist B"));
+
+        if (musicExplorer) {
+            MusicExplorerView *view = window.m_musicExplorerView;
+            QVERIFY(view != nullptr);
+            QTRY_COMPARE(view->expandedAlbumTitle(), QStringLiteral("Album B"));
+            TrackTable *table = view->inlineTrackTableForTests();
+            QVERIFY(table != nullptr);
+            QTRY_COMPARE(table->rowCount(), 2);
+            QTRY_COMPARE(table->currentRow(), 1);
+            QCOMPARE(table->searchDocuments().at(1).fields.first().text, QStringLiteral("B2"));
+        } else {
+            QTRY_COMPARE(window.m_trackTable->rowCount(), 2);
+            QTRY_COMPARE(window.m_trackTable->currentRow(), 1);
+            QCOMPARE(window.m_trackTable->searchDocuments().at(1).fields.first().text,
+                     QStringLiteral("B2"));
+        }
+    }
+
     void playlistQueueSyncKeepsCursorAcrossUnresolvedItems()
     {
         QTemporaryDir libraryRoot;

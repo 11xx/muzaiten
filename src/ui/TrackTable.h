@@ -42,8 +42,9 @@ public:
     // In-place rating patch for the row(s) matching this path; avoids a full
     // setTracks() rebuild when a rating is edited or synced. No-op if absent.
     void updateTrackRating(const QString &path, int effectiveRating, bool hasUserRating);
-    // Selects and scrolls to the row whose track has this path (no-op if absent).
-    void selectTrackByPath(const QString &path);
+    // Selects and scrolls to the row whose track has this path. Returns false
+    // when the path is not in the current rows.
+    bool selectTrackByPath(const QString &path);
     int rowCount() const;
     int currentRow() const;
     void setCurrentRow(int row);

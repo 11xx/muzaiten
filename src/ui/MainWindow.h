@@ -179,6 +179,7 @@ private:
     void toggleFileExplorerView();
     void jumpToPlayingSong();
     void revealTrackInLibrary(const Track &track);
+    void clearPendingReveal();
     void setLibraryExplorerDirectory(const QString &path);
     void setFreeRoamDirectory(const QString &path);
     static QString browsableDirectoryPath(const QString &path);
@@ -440,6 +441,12 @@ private:
     QString m_currentArtist;
     QString m_selectedAlbumTitle;
     QStringList m_selectedAlbumTitles;
+    // A reveal whose artist rows are still loading. Applied when the matching
+    // artist and album finish loading, cleared by the next user selection.
+    QString m_pendingRevealPath;
+    QString m_pendingRevealArtist;
+    QString m_pendingRevealAlbum;
+    bool m_pendingRevealMusicExplorer = false;
     QString m_loadedPanelArtist;
     QString m_loadedPanelAlbumFilter;
     QString m_localArtist;

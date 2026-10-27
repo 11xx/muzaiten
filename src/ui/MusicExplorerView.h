@@ -55,7 +55,9 @@ public:
     void addCurrentAlbumToPlaylist();
     void playNextCurrentAlbum();
     void selectAlbumTitle(const QString &albumTitle, bool focusTracks = false);
-    void selectTrackByPath(const QString &path);
+    // Selects the row in the expanded album's tracklist. Returns false when no
+    // album is expanded or the path is not among its rows.
+    bool selectTrackByPath(const QString &path);
     int trackRowCount() const;
     int currentTrackRow() const;
     void setCurrentTrackRow(int row);

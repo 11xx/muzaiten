@@ -1572,6 +1572,7 @@ void MainWindow::refreshArtists()
 
 void MainWindow::selectArtist(const QString &artistName)
 {
+    clearPendingReveal();
     showArtist(artistName, false, true);
 }
 
@@ -1613,6 +1614,7 @@ void MainWindow::showArtist(const QString &artistName, bool forceReload, bool cl
 
 void MainWindow::selectAlbumFilter(const QString &albumTitle)
 {
+    clearPendingReveal();
     m_selectedAlbumTitles = (m_selectedAlbumTitles.size() == 1 && m_selectedAlbumTitles.first() == albumTitle)
         ? QStringList()
         : QStringList{albumTitle};
@@ -1628,6 +1630,7 @@ void MainWindow::selectAlbumFilter(const QString &albumTitle)
 
 void MainWindow::narrowAlbumFilters(const QStringList &albumTitles)
 {
+    clearPendingReveal();
     const QStringList nextAlbumTitles = normalizedAlbumTitles(albumTitles);
     if (nextAlbumTitles.isEmpty() || nextAlbumTitles == m_selectedAlbumTitles) {
         return;
@@ -1645,6 +1648,7 @@ void MainWindow::narrowAlbumFilters(const QStringList &albumTitles)
 
 void MainWindow::setAlbumNarrowFromGrid(const QStringList &albumTitles)
 {
+    clearPendingReveal();
     // Live "narrowing follows selection" path from the album grid (cursor moves,
     // mark changes). Unlike narrowAlbumFilters it refreshes only the track table
     // and updates the grid's narrow highlight in place — no album-grid rebuild —
@@ -1667,6 +1671,7 @@ void MainWindow::setAlbumNarrowFromGrid(const QStringList &albumTitles)
 
 void MainWindow::clearAlbumFilter()
 {
+    clearPendingReveal();
     if (m_selectedAlbumTitles.isEmpty()) {
         return;
     }
@@ -1695,7 +1700,22 @@ void MainWindow::refreshAlbumGrid(bool freshLoad)
         if (source != m_librarySource || artist != m_currentArtist) return;
         m_visibleAlbums = albums;
         m_albumGrid->setAlbums(albums, freshLoad);
-        if (m_musicExplorerView) m_musicExplorerView->setAlbums(albums);
+        if (m_musicExplorerView) {
+            m_musicExplorerView->setAlbums(albums);
+            const bool revealHere = m_pendingRevealMusicExplorer
+                && !m_pendingRevealPath.isEmpty()
+                && m_pendingRevealArtist == artist
+                && !m_pendingRevealAlbum.isEmpty()
+                && std::ranges::any_of(albums, [this](const Album &album) {
+                       return album.title == m_pendingRevealAlbum;
+                   });
+            if (revealHere) {
+                m_musicExplorerView->selectAlbumTitle(m_pendingRevealAlbum, true);
+                if (m_musicExplorerView->selectTrackByPath(m_pendingRevealPath)) {
+                    m_pendingRevealPath.clear();
+                }
+            }
+        }
         m_albumGrid->setSelectedAlbumTitle(m_selectedAlbumTitle);
         if (m_panelSearch) m_panelSearch->refreshPanel(MainPanelId::Albums);
     });
@@ -1717,6 +1737,13 @@ void MainWindow::refreshTrackTable()
         if (source != m_librarySource || artist != m_currentArtist || albums != m_selectedAlbumTitles) return;
         loadTrackAnnotations(tracks);
         m_trackTable->setTracks(tracks);
+        const bool revealHere = !m_pendingRevealMusicExplorer
+            && !m_pendingRevealPath.isEmpty()
+            && m_pendingRevealArtist == artist
+            && (m_pendingRevealAlbum.isEmpty() || albums.contains(m_pendingRevealAlbum));
+        if (revealHere && m_trackTable->selectTrackByPath(m_pendingRevealPath)) {
+            m_pendingRevealPath.clear();
+        }
         if (m_panelSearch) m_panelSearch->refreshPanel(MainPanelId::Tracks);
         if (m_musicExplorerView) m_musicExplorerView->refreshExpandedTracks();
     });
@@ -2176,9 +2203,18 @@ MusicExplorerView *MainWindow::ensureMusicExplorerView()
         const QString musicDir = mpdMusicDirectory();
         readLibrary(context, [artist, title, mpd, musicDir](LibraryReader::Stores &stores) {
             return mpd ? stores.library.mpdTracksForArtist(artist, musicDir, title) : stores.library.tracksForArtist(artist, title);
-        }, [this, done = std::move(done)](QVector<Track> tracks) mutable {
+        }, [this, album, artist, done = std::move(done)](QVector<Track> tracks) mutable {
             loadTrackAnnotations(tracks);
             done(std::move(tracks));
+            const bool revealHere = m_pendingRevealMusicExplorer
+                && !m_pendingRevealPath.isEmpty()
+                && m_musicExplorerView != nullptr
+                && m_musicExplorerView->expandedAlbumTitle() == album.title
+                && m_pendingRevealArtist == artist
+                && (m_pendingRevealAlbum.isEmpty() || m_pendingRevealAlbum == album.title);
+            if (revealHere && m_musicExplorerView->selectTrackByPath(m_pendingRevealPath)) {
+                m_pendingRevealPath.clear();
+            }
         });
     });
 
@@ -2701,9 +2737,17 @@ void MainWindow::revealTrackInLibrary(const Track &track)
             m_artistSidebar->selectArtist(artist);
             showArtist(artist, false, false);
         }
-        m_trackTable->selectTrackByPath(track.path);
         if (m_panelSearch != nullptr) {
             m_panelSearch->setActivePanel(MainPanelId::Tracks, true);
+        }
+        if (!artist.isEmpty()) {
+            m_pendingRevealPath = track.path;
+            m_pendingRevealArtist = artist;
+            m_pendingRevealAlbum = track.albumTitle;
+            m_pendingRevealMusicExplorer = false;
+        }
+        if (m_trackTable->selectTrackByPath(track.path)) {
+            m_pendingRevealPath.clear();
         }
         break;
     }
@@ -2712,11 +2756,19 @@ void MainWindow::revealTrackInLibrary(const Track &track)
             ? track.albumArtistName
             : track.artistName;
         if (!artist.isEmpty()) {
+            m_pendingRevealPath = track.path;
+            m_pendingRevealArtist = artist;
+            m_pendingRevealAlbum = track.albumTitle;
+            m_pendingRevealMusicExplorer = true;
             m_artistSidebar->selectArtist(artist);
             showArtist(artist, false, true);
             MusicExplorerView *musicExplorer = ensureMusicExplorerView();
-            musicExplorer->selectAlbumTitle(track.albumTitle, true);
-            musicExplorer->selectTrackByPath(track.path);
+            if (!track.albumTitle.isEmpty()) {
+                musicExplorer->selectAlbumTitle(track.albumTitle, true);
+            }
+            if (musicExplorer->selectTrackByPath(track.path)) {
+                m_pendingRevealPath.clear();
+            }
         }
         break;
     }
@@ -2742,6 +2794,14 @@ void MainWindow::revealTrackInLibrary(const Track &track)
         revealTrackInLibrary(track);
         break;
     }
+}
+
+void MainWindow::clearPendingReveal()
+{
+    m_pendingRevealPath.clear();
+    m_pendingRevealArtist.clear();
+    m_pendingRevealAlbum.clear();
+    m_pendingRevealMusicExplorer = false;
 }
 
 void MainWindow::setLibraryExplorerDirectory(const QString &path)

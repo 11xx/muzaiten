@@ -571,18 +571,19 @@ void TrackTable::updateTrackRating(const QString &path, int effectiveRating, boo
     }
 }
 
-void TrackTable::selectTrackByPath(const QString &path)
+bool TrackTable::selectTrackByPath(const QString &path)
 {
     if (path.isEmpty() || model() == nullptr) {
-        return;
+        return false;
     }
     for (int row = 0; row < model()->rowCount(); ++row) {
         const Track track = model()->index(row, 0).data(TrackRole).value<Track>();
         if (track.path == path) {
             setCurrentNavigationRow(row);
-            return;
+            return true;
         }
     }
+    return false;
 }
 
 int TrackTable::sortColumn() const
