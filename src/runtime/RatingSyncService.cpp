@@ -39,7 +39,11 @@ void RatingSyncService::applyAlbumRating(const QString &artist, const QString &a
 void RatingSyncService::start(QVector<Track> tracks, RatingTagSyncRequest::Scope scope)
 {
     if (m_stopping) return;
-    if (running()) { m_pending = true; return; }
+    if (running()) {
+        m_pending = true;
+        emit notice(QStringLiteral("Rating tag sync already running; queued latest pending writes"), 5000);
+        return;
+    }
     if (tracks.isEmpty()) { emit notice(QStringLiteral("No rating tags to sync"),5000); return; }
     RatingTagSyncRequest request;
     request.scope = scope; request.tracks = std::move(tracks); request.linkRoots = m_database.linkRoots();
@@ -74,21 +78,29 @@ void RatingSyncService::start(QVector<Track> tracks, RatingTagSyncRequest::Scope
 void RatingSyncService::syncCurrentTrack()
 {
     const auto track = m_player.currentTrack();
-    if (m_local && !track.path.isEmpty() && track.effectiveRating0To100 >= 0) start({track},RatingTagSyncRequest::Scope::Track);
+    if (!m_local || track.path.isEmpty() || track.effectiveRating0To100 < 0) {
+        emit notice(QStringLiteral("No current local rated track to sync"), 5000);
+        return;
+    }
+    start({track},RatingTagSyncRequest::Scope::Track);
 }
 void RatingSyncService::syncArtist(const QString &artist)
 {
-    if (!m_local || artist.isEmpty()) return;
+    if (!m_local || artist.isEmpty()) {
+        emit notice(QStringLiteral("No current local artist to sync"), 5000);
+        return;
+    }
     QVector<Track> tracks;
     for (const auto &track : m_database.tracksWithUserRatings() + m_database.tracksWithPendingRatingWrites()) {
         if (track.albumArtistName == artist && std::none_of(tracks.cbegin(),tracks.cend(),[&track](const Track &queued) { return queued.path == track.path; })) tracks.append(track);
     }
     start(std::move(tracks),RatingTagSyncRequest::Scope::CurrentArtist);
 }
-void RatingSyncService::syncAll() { if (m_local) start(m_database.tracksWithUserRatings(),RatingTagSyncRequest::Scope::SavedRatedTracks); }
-void RatingSyncService::retryPending() { if (m_local) start(m_database.tracksWithPendingRatingWrites(),RatingTagSyncRequest::Scope::PendingWrites); }
+void RatingSyncService::syncAll() { start(m_database.tracksWithUserRatings(),RatingTagSyncRequest::Scope::SavedRatedTracks); }
+void RatingSyncService::retryPending() { start(m_database.tracksWithPendingRatingWrites(),RatingTagSyncRequest::Scope::PendingWrites); }
 void RatingSyncService::schedulePending()
 {
+    emit notice(QStringLiteral("Queued rating tag write"), 3000);
     m_pending = true;
     QTimer::singleShot(0,this,[this] {
         if (m_stopping || running() || !std::exchange(m_pending,false)) return;

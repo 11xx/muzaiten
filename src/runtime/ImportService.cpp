@@ -14,6 +14,7 @@ void ImportService::importMpd(MpdImportRequest request)
 {
     if (m_stopping || mpdRunning()) { emit notice(QStringLiteral("MPD import is already running"),5000); return; }
     if (request.musicDirectory.isEmpty()) { emit notice(QStringLiteral("Configure an MPD source first."),5000); return; }
+    emit notice(QStringLiteral("Starting MPD import from %1:%2").arg(request.host).arg(request.port), 0);
     auto *thread = new QThread(this);
     auto *worker = new MpdImportWorker(m_databasePath,request.configPath,request.musicDirectory,request.host,request.port,request.timeoutMs);
     m_mpdThread = thread; m_mpdWorker = worker; m_mpdCanceled = false;
