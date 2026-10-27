@@ -15,14 +15,11 @@
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPainter>
-#include <QPointer>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QStyle>
 #include <QVBoxLayout>
-
-#include <iterator>
 
 namespace {
 
@@ -696,36 +693,27 @@ void ScrobblersPanel::removeRow(DestinationRow *row)
     }
 
     if (!m_writer) return;
-    // The settings-side removal has to outlive the panel: closing the dialog
-    // after confirming must not leave the destination and its token behind. The
-    // batch completes on the writer, and only the row's own teardown needs the
-    // panel to still exist.
-    const QPointer<ScrobblersPanel> self(this);
-    ScrobbleDestinationSet remaining = destinations();
-    for (auto it = remaining.items.begin(); it != remaining.items.end();) {
-        it = it->id == destination.id ? remaining.items.erase(it) : std::next(it);
-    }
-    const auto removeToken = m_callbacks.removeToken;
-    const auto saveDestinations = m_callbacks.saveDestinations;
-    m_writer->write(m_writer, 0, LibraryWriter::Store::History, [destination](LibraryWriter::Stores &stores, QString &error) {
+    // The destination leaves the configuration before its rows are forgotten, so
+    // closing the dialog mid-write cannot leave the destination and its token
+    // behind.
+    const QString token = m_callbacks.readToken ? m_callbacks.readToken(destination.id) : QString();
+    if (m_callbacks.removeToken) m_callbacks.removeToken(destination.id);
+    m_rows.removeAll(row);
+    row->takeOutOf(m_grid);
+    row->deleteLater();
+    save();
+    m_writer->write(this, 0, LibraryWriter::Store::History, [destination](LibraryWriter::Stores &stores, QString &error) {
         const int changed = stores.history.forgetDestination(destination.id);
         if (changed >= 0) return true;
         error = stores.history.lastError(); return false;
-    }, [self, row, destination, remaining, removeToken, saveDestinations](Async::Result<bool> result) {
-        if (!result.ok()) {
-            if (self) QMessageBox::warning(self, QStringLiteral("Remove scrobbler"), result.error.message);
-            return;
-        }
-        if (removeToken) removeToken(destination.id);
-        if (!self) {
-            if (saveDestinations) saveDestinations(remaining);
-            return;
-        }
-        if (!self->m_rows.contains(row)) return;
-        self->m_rows.removeAll(row);
-        row->takeOutOf(self->m_grid);
-        row->deleteLater();
-        self->save();
+    }, [this, destination, token](Async::Result<bool> result) {
+        if (result.ok()) return;
+        // The rows are still there after a failed write, so put the destination
+        // and its token back rather than leaving the two out of step.
+        if (m_callbacks.writeToken) m_callbacks.writeToken(destination.id, token);
+        appendRow(destination, true);
+        save();
+        QMessageBox::warning(this, QStringLiteral("Remove scrobbler"), result.error.message);
     });
 }
 
