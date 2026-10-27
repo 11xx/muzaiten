@@ -523,6 +523,12 @@ QString cleanDirectoryPath(const QString &path)
     return cleaned;
 }
 
+struct LibraryExplorerRows {
+    QStringList directories;
+    QVector<Track> tracks;
+    QStringList rootDirectories;
+};
+
 // tracksForPaths keeps one entry per requested path, using an empty Track for a
 // path the library no longer has. Queue operations skip those rows, so the
 // start index has to be expressed in the surviving rows before it is applied.
@@ -820,14 +826,20 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         statusBar()->showMessage(QStringLiteral("Importing MPD metadata: %1 / %2 tracks").arg(imported).arg(total));
     });
     connect(m_core, &CoreClient::importMpdFinished, this, [this](int count, const QString &error, bool) {
-        if (!error.isEmpty()) showStorageError(error);
+        if (!error.isEmpty()) QMessageBox::warning(this, QStringLiteral("MPD import"), error);
         else statusBar()->showMessage(QStringLiteral("Imported %1 MPD tracks").arg(count), 10000);
         loadExistingLibrary();
         if (m_searchView) m_searchView->invalidateIndex(databasePath());
     });
     connect(m_core, &CoreClient::importPlaylistsCreated, this, [this](const QVector<Playlist> &playlists) {
         for (const Playlist &playlist : playlists) m_dropImportPlaylists.insert(playlist.id);
-        if (m_playlistView) { m_playlistView->reloadPlaylists(); m_playlistView->setImportingPlaylists(m_dropImportPlaylists); }
+        const bool selectFirst = m_dropImportSelectNext;
+        m_dropImportSelectNext = false;
+        if (m_playlistView) {
+            m_playlistView->reloadPlaylists();
+            m_playlistView->setImportingPlaylists(m_dropImportPlaylists);
+            if (selectFirst && !playlists.isEmpty()) m_playlistView->selectPlaylist(playlists.first().id);
+        }
     });
     connect(m_core, &CoreClient::importPlaylistItemsAppended, this, [this](qint64 id, const QVector<PlaylistItem> &items) {
         if (m_playlistView) m_playlistView->appendImportedItems(id, items);
@@ -1551,19 +1563,23 @@ void MainWindow::removeMissingTracks()
         if (paths.isEmpty()) { statusBar()->showMessage(QStringLiteral("No missing tracks to remove"), 5000); return; }
         if (QMessageBox::question(this, QStringLiteral("Remove missing tracks"),
             QStringLiteral("Permanently remove %1 track(s) whose files are gone from the library?").arg(paths.size())) != QMessageBox::Yes) return;
+        auto removed = std::make_shared<int>(0);
         writeLibrary(LibraryWriter::Store::Library | LibraryWriter::Store::Playlists,
-                     [paths](LibraryWriter::Stores &stores, QString &error) {
-            if (stores.library.removeMissingTracks() < 0) { error = stores.library.lastError(); return false; }
+                     [paths, removed](LibraryWriter::Stores &stores, QString &error) {
+            *removed = stores.library.removeMissingTracks();
+            if (*removed < 0) { error = stores.library.lastError(); return false; }
             if (stores.playlists.markItemsMissing(paths) < 0) { error = stores.playlists.lastError(); return false; }
             return true;
-        }, [this, paths] {
+        }, [this, paths, removed] {
             m_core->post([paths](AppCore &core) {
                 QVector<int> rows;
                 const auto &queue = core.player()->queue();
                 for (int row = 0; row < queue.size(); ++row) if (paths.contains(queue[row].path)) rows.append(row);
                 core.player()->removeRows(rows);
             });
+            if (m_playlistView) { m_playlistView->reloadItems(); m_playlistView->reloadPlaylists(); }
             refreshArtists(); refreshLibraryFileExplorer();
+            statusBar()->showMessage(QStringLiteral("Removed %1 missing track(s)").arg(*removed), 5000);
         });
     });
 }
@@ -2922,13 +2938,24 @@ void MainWindow::refreshLibraryFileExplorer(std::function<void()> loaded)
     if (!m_libraryFileExplorer) return;
     const QString directory = m_libraryExplorerDirectory;
     readLibrary(m_directoryRequests, [directory](LibraryReader::Stores &stores) {
-        return std::make_pair(stores.library.localLibraryDirectories(directory),
-            directory.isEmpty() ? QVector<Track>{} : stores.library.tracksForDirectory(directory));
-    }, [this, directory, loaded = std::move(loaded)](auto rows) {
+        LibraryExplorerRows rows;
+        rows.directories = stores.library.localLibraryDirectories(directory);
+        rows.tracks = directory.isEmpty() ? QVector<Track>{} : stores.library.tracksForDirectory(directory);
+        if (!directory.isEmpty() && rows.directories.isEmpty() && rows.tracks.isEmpty()) {
+            rows.rootDirectories = stores.library.localLibraryDirectories();
+        }
+        return rows;
+    }, [this, directory, loaded = std::move(loaded)](LibraryExplorerRows rows) {
         if (directory != m_libraryExplorerDirectory || !m_libraryFileExplorer) return;
+        if (!directory.isEmpty() && rows.directories.isEmpty() && rows.tracks.isEmpty()) {
+            m_libraryExplorerDirectory.clear();
+            m_libraryFileExplorer->setRootPath(QString());
+            m_libraryFileExplorer->setLibraryEntries(rows.rootDirectories, {});
+            return;
+        }
         m_libraryFileExplorer->setRootPath(directory);
-        m_libraryFileExplorer->setLibraryEntries(rows.first, rows.second);
-        loadTrackAnnotations(rows.second, m_directoryRequests);
+        m_libraryFileExplorer->setLibraryEntries(rows.directories, rows.tracks);
+        loadTrackAnnotations(rows.tracks, m_directoryRequests);
         if (loaded) loaded();
     });
 }
@@ -3706,7 +3733,11 @@ void MainWindow::configureSourceDirectories()
             }
             for (auto root : updated) if (!stores.library.saveScanRoot(root)) { error = stores.library.lastError(); return false; }
             return true;
-        }, [this] { refreshArtists(); refreshLibraryFileExplorer(); });
+        }, [this] {
+            refreshArtists();
+            refreshLibraryFileExplorer();
+            statusBar()->showMessage(QStringLiteral("Source directories updated"), 3000);
+        });
     });
 }
 
@@ -3723,7 +3754,10 @@ void MainWindow::findTrackFile(const Track &track)
         return PathResolver(stores.library.linkRoots()).resolveLocalPath(track.path, PathUse::Read);
     }, [this](PathResolution resolution) {
         if (resolution.preferredPath.isEmpty()) {
-            QMessageBox::warning(this, QStringLiteral("Open containing directory"), resolution.failureReason);
+            QMessageBox::warning(this,
+                                 QStringLiteral("Open containing directory"),
+                                 QStringLiteral("%1\n\nCandidates:\n%2")
+                                     .arg(resolution.failureReason, resolution.candidates.join(QLatin1Char('\n'))));
             return;
         }
     // Try the FreeDesktop ShowItems D-Bus API first; it pre-selects the file
@@ -5043,19 +5077,19 @@ void MainWindow::clearPlayNextPriority()
 void MainWindow::startRadioFromSeeds(const QStringList &paths)
 {
     if (paths.isEmpty()) return;
-    m_core->post([paths](AppCore &core) {
+    const QString missingMessage = paths.size() == 1
+        ? QStringLiteral("Start Radio: that track is not in the library")
+        : QStringLiteral("Start Radio: none of these tracks are in the library");
+    m_core->post([paths, missingMessage](AppCore &core) {
         QStringList seeds;
         for (const auto &path : paths) {
             const auto track = core.database()->trackForPath(path);
             if (!track.path.isEmpty() && !track.missing) seeds.append(track.path);
         }
         seeds.removeDuplicates();
-        if (seeds.isEmpty()) {
-            emit core.notice(paths.size() == 1 ? QStringLiteral("Start Radio: that track is not in the library")
-                : QStringLiteral("Start Radio: none of these tracks are in the library"), 5000);
-            return;
+        if (seeds.isEmpty() || !core.startRadio(seeds)) {
+            emit core.notice(missingMessage, 4000);
         }
-        core.startRadio(seeds);
     });
 }
 
@@ -5598,6 +5632,13 @@ void MainWindow::importAsNewPlaylist()
 
 void MainWindow::importDroppedFiles(const QStringList &paths)
 {
+    if (paths.isEmpty()) return;
+    const bool running = !m_dropImportPlaylists.isEmpty();
+    m_dropImportSelectNext = true;
+    statusBar()->showMessage(running
+        ? QStringLiteral("Queued %1 more playlist(s) onto the running import…").arg(paths.size())
+        : QStringLiteral("Importing %1 playlist(s)… matching in the background (Esc to interrupt)").arg(paths.size()),
+        0);
     switchMainView(MainView::Playlist);
     m_core->post([paths](AppCore &core) { core.importService()->importDroppedFiles(paths); });
 }
@@ -5623,8 +5664,12 @@ void MainWindow::cancelDropImport() { m_core->post([](AppCore &core) { core.impo
 void MainWindow::finishDropImport(bool interrupted)
 {
     m_dropImportPlaylists.clear();
+    m_dropImportSelectNext = false;
     if (m_playlistView) m_playlistView->setImportingPlaylists({});
-    statusBar()->showMessage(interrupted ? QStringLiteral("Playlist import stopped") : QStringLiteral("Playlist import complete"), 5000);
+    statusBar()->showMessage(interrupted
+        ? QStringLiteral("Import interrupted, partial playlists kept.")
+        : QStringLiteral("Import complete. Resolve multi/pending via the 'e' edit modal."),
+        6000);
 }
 
 

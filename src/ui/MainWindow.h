@@ -488,6 +488,7 @@ private:
     QString m_semanticStatusFeaturesPath;
     QString m_semanticStatusProviderPath;
     QSet<qint64> m_dropImportPlaylists;  // placeholders still being filled
+    bool m_dropImportSelectNext = false;
     bool m_savePlaybackPositionEnabled = true;
     bool m_restorePlaybackStateEnabled = true;
     bool m_loadingViewSettings = false;
