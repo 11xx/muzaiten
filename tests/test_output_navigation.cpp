@@ -608,6 +608,38 @@ private slots:
         QCOMPARE(core.backend()->outputStatus().route, OutputStatus::Route::System);
     }
 
+    // Raising an existing window keeps the state the user left it in: a
+    // maximized window stays maximized, including across release and reopen,
+    // and a minimized one comes back visible.
+    void showWindowPreservesMaximizedState()
+    {
+        NavigationFixture runtime;
+        QVERIFY(runtime.start());
+        runtime.showWindow();
+        MainWindow *window = runtime.window();
+        QVERIFY(window != nullptr);
+
+        window->showMaximized();
+        QVERIFY(window->isMaximized());
+        runtime.showWindow();
+        QCOMPARE(runtime.window(), window);
+        QVERIFY(window->isMaximized());
+
+        window->showMinimized();
+        QVERIFY(window->isMinimized());
+        runtime.showWindow();
+        QVERIFY(!window->isMinimized());
+        QVERIFY(window->isVisible());
+
+        window->showMaximized();
+        QVERIFY(window->isMaximized());
+        runtime.releaseWindow();
+        QVERIFY(runtime.window() == nullptr);
+        runtime.showWindow();
+        QVERIFY(runtime.window() != nullptr);
+        QVERIFY(runtime.window()->isMaximized());
+    }
+
     void directCheckOutlivesTheWindow()
     {
         FakeAudioGraph graph;

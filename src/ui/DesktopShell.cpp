@@ -101,7 +101,8 @@ void DesktopShell::showWindow()
                                   environment.librarySettings.get(), m_artwork);
     }
     m_client->post([](AppCore &core) { core.setFrontendAvailable(true); });
-    m_window->showNormal();
+    if (m_window->isMinimized()) m_window->setWindowState(m_window->windowState() & ~Qt::WindowMinimized);
+    m_window->show();
     m_window->raise();
     m_window->activateWindow();
     updateTray();
