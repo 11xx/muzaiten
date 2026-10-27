@@ -1,5 +1,6 @@
 #include "player/PlayerCore.h"
 
+#include "core/MediaRef.h"
 #include "playback/PlaybackBackend.h"
 
 #include <QSignalSpy>
@@ -107,6 +108,22 @@ private:
     State m_state = State::Stopped;
 };
 
+class FakeMediaResolver final : public MediaResolver {
+public:
+    Async::RequestId resolve(const Track &, ResolvePurpose, Done done) override
+    {
+        Async::Result<PlayableSource> result;
+        result.status = Async::Status::Ok;
+        result.value = PlayableSource{QUrl(QStringLiteral("https://example.invalid/stream")), 0, {}, false};
+        done(result);
+        return ++m_lastRequest;
+    }
+    void cancel(Async::RequestId) override {}
+
+private:
+    Async::RequestId m_lastRequest = 0;
+};
+
 namespace {
 
 Track makeTrack(const QString &path)
@@ -208,6 +225,7 @@ private slots:
     void stopAfterGaplessAdvanceConsumesOnce();
     void stopAfterFinalGaplessAdvancePausesActualRow();
     void stagedStartResumesStoppedSourceViaToggle();
+    void pausedSilentStartDoesNotNotifyOnPlay();
     void stagedStartSurvivesQueuePreservingMutations();
     void resetQueueChangedCurrentClearsStagedStart();
     void queueResetEmitsOnceOnlyForReset();
@@ -218,6 +236,7 @@ private slots:
     void stopAfterRepeatOneCountsCompletions();
     void stopAfterFinalRepeatOneStagesCurrentRow();
     void stopAfterFinalCompletionStagesExistingRow();
+    void stopAfterFinalCompletionStagesExtensionRow();
     void stopAfterFinalCompletionRejectsUnresolvableCandidate();
     void stopAfterFinalCompletionRejectsDsdPredecessor();
     void stopAfterFinalCompletionRejectsDsdCandidate();
@@ -1282,6 +1301,23 @@ void PlayerCoreTest::stagedStartResumesStoppedSourceViaToggle()
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
 }
 
+void PlayerCoreTest::pausedSilentStartDoesNotNotifyOnPlay()
+{
+    m_core->resetQueue(makeTracks({"/a"}));
+    QSignalSpy currentChanged(m_core.get(), &PlayerCore::currentTrackChanged);
+
+    m_core->playAt(0, /*notifyScrobbler=*/false, /*startPaused=*/true);
+    QCOMPARE(currentChanged.count(), 1);
+    QVERIFY(!currentChanged.last().at(1).toBool());
+    QCOMPARE(m_backend->state(), PlaybackBackend::State::Paused);
+    currentChanged.clear();
+
+    m_core->play();
+
+    QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
+    QCOMPARE(currentChanged.count(), 0);
+}
+
 void PlayerCoreTest::stagedStartSurvivesQueuePreservingMutations()
 {
     m_core->resetQueue(makeTracks({"/a", "/b"}));
@@ -1513,6 +1549,34 @@ void PlayerCoreTest::stopAfterFinalCompletionStagesExistingRow()
     QVERIFY(currentChanged.last().at(1).toBool());
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
     QVERIFY(m_core->radioActive());
+}
+
+void PlayerCoreTest::stopAfterFinalCompletionStagesExtensionRow()
+{
+    FakeMediaResolver resolver;
+    m_core->setMediaResolver(&resolver);
+    const QString extension = MediaRef{QStringLiteral("example.provider"), QStringLiteral("next")}.toUri();
+    m_core->resetQueue({makeTrack("/a"), makeTrack(extension)});
+    m_core->playAt(0);
+    QSignalSpy currentChanged(m_core.get(), &PlayerCore::currentTrackChanged);
+
+    m_core->armStopAfterCompletions(1);
+    emit m_backend->finished();
+
+    QCOMPARE(m_core->currentTrack().path, extension);
+    QCOMPARE(m_backend->state(), PlaybackBackend::State::Paused);
+    QCOMPARE(m_backend->loadedPausedUrls.last(), QUrl(QStringLiteral("https://example.invalid/stream")));
+    QVERIFY(!currentChanged.isEmpty());
+    QVERIFY(!currentChanged.last().at(1).toBool());
+
+    currentChanged.clear();
+    m_core->play();
+
+    QCOMPARE(currentChanged.count(), 1);
+    QCOMPARE(currentChanged.last().at(0).value<Track>().path, extension);
+    QVERIFY(currentChanged.last().at(1).toBool());
+    QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
+    m_core->setMediaResolver(nullptr);
 }
 
 void PlayerCoreTest::stopAfterFinalCompletionRejectsUnresolvableCandidate()

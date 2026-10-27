@@ -133,7 +133,7 @@ void PlayerCore::playAt(int index, bool notifyScrobbler, bool startPaused,
     playCurrent(notifyScrobbler, startPaused);
 }
 
-void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused)
+void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool stagedStart)
 {
     const Track track = m_queue.at(m_queueIndex);
     if (track.path.isEmpty()) {
@@ -154,7 +154,7 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused)
         QPointer<PlayerCore> guard(this);
         const auto completed = std::make_shared<bool>(false);
         const auto request = m_mediaResolver->resolve(track, ResolvePurpose::Play,
-            [guard, completed, generation, revision, index, track, notifyScrobbler, startPaused]
+            [guard, completed, generation, revision, index, track, notifyScrobbler, startPaused, stagedStart]
             (Async::Result<PlayableSource> result) {
                 *completed = true;
                 if (!guard || generation != guard->m_startGeneration || revision != guard->m_queueRevision
@@ -172,7 +172,7 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused)
                     guard->skipCurrentTrack();
                     return;
                 }
-                guard->startResolvedTrack(track, *result.value, notifyScrobbler, startPaused, {});
+                guard->startResolvedTrack(track, *result.value, notifyScrobbler, startPaused, {}, stagedStart);
             });
         if (!*completed) m_resolveRequest = request;
         return;
@@ -220,7 +220,7 @@ void PlayerCore::startTrack(const Track &track, const QString &playbackPath, boo
 }
 
 void PlayerCore::startResolvedTrack(const Track &track, const PlayableSource &source, bool notifyScrobbler,
-                                   bool startPaused, const PlaybackStartPlan &plan)
+                                   bool startPaused, const PlaybackStartPlan &plan, bool stagedStart)
 {
     m_backend->setOutputMode(plan.action == PlaybackStartPlan::Action::NativeDsd
                                  ? PlaybackBackend::OutputMode::NativeDsd
@@ -229,7 +229,8 @@ void PlayerCore::startResolvedTrack(const Track &track, const PlayableSource &so
 
     m_pendingStagedStartPath.clear();
     m_currentTrack = track;
-    if (startPaused && !notifyScrobbler) m_pendingStagedStartPath = track.path;
+    // A staged silent start defers its session notification to Play.
+    if (stagedStart) m_pendingStagedStartPath = track.path;
     m_activeSource = source;
     m_resolutionFailures = 0;
     m_sessionTracker->stage(track, source.reportContext, m_startUserInitiated);
@@ -1494,7 +1495,7 @@ void PlayerCore::stageExistingAutoNext(const AutoNext &next)
         emit currentTrackChanged(m_currentTrack, /*notifyScrobbler=*/false);
         if (extension) {
             m_startUserInitiated = false;
-            playCurrent(false, true);
+            playCurrent(false, true, /*stagedStart=*/true);
         } else {
             m_activeSource = PlayableSource{QUrl::fromLocalFile(candidatePath), 0, {}, true};
             m_sessionTracker->stage(candidate, {}, false);

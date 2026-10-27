@@ -287,11 +287,11 @@ private:
     void resetShuffleState();
 
     void consumePendingStagedStart();
-    void playCurrent(bool notifyScrobbler, bool startPaused);
+    void playCurrent(bool notifyScrobbler, bool startPaused, bool stagedStart = false);
     void startTrack(const Track &track, const QString &playbackPath, bool notifyScrobbler,
                     bool startPaused, const PlaybackStartPlan &plan);
     void startResolvedTrack(const Track &track, const PlayableSource &source, bool notifyScrobbler,
-                            bool startPaused, const PlaybackStartPlan &plan);
+                            bool startPaused, const PlaybackStartPlan &plan, bool stagedStart = false);
     void cancelMediaResolution();
     void skipCurrentTrack();
     void collapsePlayNextIfStale();
