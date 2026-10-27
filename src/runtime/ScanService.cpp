@@ -117,7 +117,7 @@ void ScanService::startScan(const QString &root, int rootId)
     connect(thread, &QThread::started, pipeline, &ScanPipeline::run);
     m_scanRun = ingest().attach(pipeline, options.delivery);
     connect(pipeline, &ScanPipeline::progress, this, [this](qint64 enumerated, qint64 total, qint64 processed, const QString &phase) {
-        emit progress({enumerated, total, processed, phase, false});
+        emit progress({enumerated, total, processed, 0, phase, false});
     });
     connect(pipeline, &ScanPipeline::enumerationIncomplete, this, [this] { m_incomplete = true; });
     connect(pipeline, &ScanPipeline::fingerprintsUnavailable, this, [this](const QString &error) {
@@ -208,7 +208,12 @@ void ScanService::startMetadataFill(const QStringList &paths)
     connect(thread, &QThread::started, pipeline, &ScanPipeline::run);
     m_fillRun = ingest().attach(pipeline, options.delivery);
     connect(pipeline, &ScanPipeline::progress, this, [this](qint64 enumerated, qint64 total, qint64 processed, const QString &phase) {
-        emit progress({enumerated,total,processed,phase,true});
+        ScanProgress value{enumerated, total, processed, 0, phase, true};
+        // One indexed count per batch gives the fill's live backlog without
+        // moving a database read onto the window.
+        if (phase == QStringLiteral("filling") && total > 0)
+            value.remaining = m_database.enumeratedOnlyCount();
+        emit progress(value);
     });
     connect(pipeline, &ScanPipeline::finished, this, [this, thread = QPointer<QThread>(thread)](qint64 a, qint64 b, qint64 c, bool canceled) {
         m_fill = nullptr;

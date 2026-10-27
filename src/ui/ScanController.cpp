@@ -25,7 +25,21 @@ ScanController::ScanController(MainWindow &window)
     connect(m_window.m_core, &CoreClient::scanBusyChanged, this, setBusy);
     setBusy(m_window.m_core->snapshot().scanBusy);
     connect(m_window.m_core, &CoreClient::scanProgress, this, [this](const ScanProgress &value) {
-        m_window.statusBar()->showMessage(QStringLiteral("%1: %2 / %3").arg(value.phase).arg(value.processed).arg(value.total));
+        if (value.background) {
+            if (value.phase == QStringLiteral("filling") && value.total > 0) {
+                m_window.statusBar()->showMessage(
+                    QStringLiteral("Filling metadata: %1 tracks remaining").arg(value.remaining), 2000);
+            }
+            return;
+        }
+        if (value.phase == QStringLiteral("enumerating")) {
+            m_window.statusBar()->showMessage(QStringLiteral("Scanning: enumerating files..."));
+        } else if (value.total > 0) {
+            m_window.statusBar()->showMessage(QStringLiteral("Scanning: re-read %1 of %2 changed (%3 found)")
+                                                  .arg(value.processed).arg(value.total).arg(value.enumerated));
+        } else {
+            m_window.statusBar()->showMessage(QStringLiteral("Scanning: %1 files found").arg(value.enumerated));
+        }
     });
     connect(m_window.m_core, &CoreClient::scanFinished, this, [this](const ScanOutcome &outcome) {
         flushIncrementalRefresh();
@@ -57,7 +71,17 @@ void ScanController::scanSourceRoots(const QVector<ScanRoot> &roots)
 {
     m_window.m_core->post([roots](AppCore &core) { core.scanService()->scanSourceRoots(roots); });
 }
-void ScanController::cancelScan() { m_window.m_core->post([](AppCore &core) { core.scanService()->cancel(); }); }
+void ScanController::cancelScan()
+{
+    // The start command can still be in flight when the window asks to stop, so
+    // the request is posted regardless of the last snapshot. Feedback follows
+    // the button, which exists only once the scan is visible.
+    if (m_window.m_core->snapshot().scanBusy) {
+        m_window.m_stopScanButton->setEnabled(false);
+        m_window.statusBar()->showMessage(QStringLiteral("Canceling scan..."), 5000);
+    }
+    m_window.m_core->post([](AppCore &core) { core.scanService()->cancel(); });
+}
 void ScanController::scheduleIncrementalRefresh() { if (!m_refresh->isActive()) m_refresh->start(); }
 void ScanController::flushIncrementalRefresh()
 {

@@ -17,6 +17,7 @@ struct ScanProgress {
     qint64 enumerated = 0;
     qint64 total = 0;
     qint64 processed = 0;
+    qint64 remaining = 0;
     QString phase;
     bool background = false;
 };
