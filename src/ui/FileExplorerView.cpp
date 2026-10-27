@@ -605,8 +605,15 @@ void FileExplorerView::showContextMenu(const QPoint &pos)
         }
         if (selected == scan) { emit importDirectoryRequested(path); return; }
         if (setStart != nullptr && selected == setStart) { setStartDirectory(path); return; }
-        const int action = selected == playAll ? 0 : selected == playNext ? 1
-            : selected == addQueue ? 2 : selected == playNextTemp ? 3 : 4;
+        // Anything else is a sort or key-binding action, which changes settings
+        // rather than delivering the directory's tracks.
+        int action = -1;
+        if (selected == playAll) action = 0;
+        else if (selected == playNext) action = 1;
+        else if (selected == addQueue) action = 2;
+        else if (playNextTemp != nullptr && selected == playNextTemp) action = 3;
+        else if (addQueueTemp != nullptr && selected == addQueueTemp) action = 4;
+        if (action < 0) return;
         auto deliver = [this, action](QVector<Track> tracks) {
             if (action == 0 && !tracks.isEmpty()) {
                 emit trackActivated(tracks.first());
