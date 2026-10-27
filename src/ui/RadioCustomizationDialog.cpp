@@ -39,9 +39,9 @@ QDoubleSpinBox *makeDoubleSpinBox(double minimum, double maximum, QWidget *paren
 
 } // namespace
 
-RadioCustomizationDialog::RadioCustomizationDialog(CoreClient *core, QWidget *parent)
+RadioCustomizationDialog::RadioCustomizationDialog(CoreClient *client, QWidget *parent)
     : QDialog(parent)
-    , m_core(core)
+    , m_core(client)
 {
     setWindowTitle(QStringLiteral("Radio customization"));
     resize(560, 680);
@@ -282,8 +282,8 @@ void RadioCustomizationDialog::importProfile()
     }
     flushPreview();
     const bool replaceExisting = replace->isChecked();
-    queryState([profile, replaceExisting](AppCore &core, QString &error) {
-        return core.importRadioProfile(profile, replaceExisting, &error);
+    queryState([profile, replaceExisting](AppCore &core, QString &failure) {
+        return core.importRadioProfile(profile, replaceExisting, &failure);
     });
 }
 

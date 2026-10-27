@@ -53,7 +53,7 @@ struct Session {
     ~Session()
     {
         process.stop();
-        QTest::qWaitFor([this] { return !process.running(); }, 5000);
+        [[maybe_unused]] const bool stopped = QTest::qWaitFor([this] { return !process.running(); }, 5000);
     }
 };
 }

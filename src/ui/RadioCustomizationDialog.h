@@ -20,7 +20,7 @@ class RadioCustomizationDialog final : public QDialog {
     Q_OBJECT
 
 public:
-    explicit RadioCustomizationDialog(CoreClient *core, QWidget *parent = nullptr);
+    explicit RadioCustomizationDialog(CoreClient *client, QWidget *parent = nullptr);
 
 protected:
     void reject() override;
