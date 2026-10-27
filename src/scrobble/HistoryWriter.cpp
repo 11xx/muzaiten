@@ -27,7 +27,7 @@ public:
             if (!failures.error().isEmpty())
                 throw std::runtime_error(failures.error().toStdString());
             if (value < 0)
-                throw std::runtime_error("History write was rejected");
+                throw AsyncStoreRejection("History write was rejected");
             if (!history.commitBatch())
                 throw std::runtime_error(history.lastError().toStdString());
             return value;

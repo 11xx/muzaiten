@@ -15,6 +15,12 @@
 #include <stdexcept>
 #include <utility>
 
+// A batch rejected its input; the lane's open connections remain usable.
+class AsyncStoreRejection final : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 // The dispatcher is confined to its frontend thread. Only request flags cross
 // threads; each connection holder is created and destroyed on its worker.
 template <typename Stores> class AsyncStoreWorker final {
@@ -87,7 +93,11 @@ public:
                 if (!lane->stores->open(error))
                     throw std::runtime_error(error.isEmpty() ? "Storage could not be opened" : error.toStdString());
                 work(*lane->stores);
+                lane->failed = false;
                 deliver(Async::Status::Ok, {});
+            } catch (const AsyncStoreRejection &error) {
+                lane->failed = true;
+                deliver(Async::Status::Failed, {QStringLiteral("storage_error"), QString::fromUtf8(error.what())});
             } catch (const std::exception &error) {
                 lane->stores.reset();
                 lane->failed = true;

@@ -1,8 +1,11 @@
+#include "scrobble/HistoryWriter.h"
 #include "scrobble/ListenHistoryStore.h"
 #include "scrobble/PlayEventRecorder.h"
 
 #include <QTemporaryDir>
 #include <QtTest>
+
+#include <memory>
 
 using PlayEvent = ListenHistoryStore::PlayEvent;
 
@@ -38,6 +41,7 @@ class TestPlayEvents final : public QObject {
 private slots:
     void storeRoundTrip();
     void storeRejectsInvalid();
+    void historyWriterBarrierReportsTheLatestOutcome();
     void storeForgetBehaviorRemovesPlayEventsAndOptionalImports();
     void recorderNaturalFinish();
     void recorderEarlySkipChainsPrevious();
@@ -142,6 +146,71 @@ void TestPlayEvents::storeRejectsInvalid()
     QCOMPARE(store.playEventCount(), 0);
     // The valid baseline still records.
     QVERIFY(store.recordPlayEvent(base) > 0);
+}
+
+// Claim: a rejected write does not poison the lane's later barriers once a
+// write succeeds, while a failure that remains the latest write still fails
+// the barrier. Rejects a sticky per-lane failure flag that survives recovery.
+void TestPlayEvents::historyWriterBarrierReportsTheLatestOutcome()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    HistoryWriter writer(dir.filePath(QStringLiteral("history.sqlite")));
+    QObject context;
+
+    struct Write {
+        bool done = false;
+        Async::Status status = Async::Status::Failed;
+    };
+    struct Flush {
+        bool done = false;
+        bool ok = false;
+    };
+    const auto write = [&writer](const QString &surface) {
+        auto completion = std::make_shared<Write>();
+        ListenHistoryStore::RatingEvent event;
+        event.occurredAtSecs = 1000;
+        event.track = makeTrack(QStringLiteral("/music/rating.flac"));
+        event.sourceSurface = surface;
+        writer.recordRatingEvent(event, [completion](Async::Result<qint64> result) {
+            completion->status = result.status;
+            completion->done = true;
+        });
+        return completion;
+    };
+    const auto flush = [&writer, &context] {
+        auto completion = std::make_shared<Flush>();
+        writer.flush(&context, [completion](bool ok) {
+            completion->ok = ok;
+            completion->done = true;
+        });
+        return completion;
+    };
+
+    const auto rejected = write({});
+    QVERIFY(QTest::qWaitFor([&] { return rejected->done; }, 5000));
+    QCOMPARE(rejected->status, Async::Status::Failed);
+
+    const auto accepted = write(QStringLiteral("queue"));
+    QVERIFY(QTest::qWaitFor([&] { return accepted->done; }, 5000));
+    QCOMPARE(accepted->status, Async::Status::Ok);
+
+    const auto recovered = flush();
+    QVERIFY(QTest::qWaitFor([&] { return recovered->done; }, 5000));
+    QVERIFY(recovered->ok);
+
+    const auto rejectedAgain = write({});
+    QVERIFY(QTest::qWaitFor([&] { return rejectedAgain->done; }, 5000));
+    QCOMPARE(rejectedAgain->status, Async::Status::Failed);
+
+    const auto failed = flush();
+    QVERIFY(QTest::qWaitFor([&] { return failed->done; }, 5000));
+    QVERIFY(!failed->ok);
+
+    bool stopped = false;
+    QObject::connect(&writer, &HistoryWriter::stopped, &context, [&stopped] { stopped = true; });
+    writer.stop();
+    QVERIFY(QTest::qWaitFor([&] { return stopped; }, 5000));
 }
 
 void TestPlayEvents::storeForgetBehaviorRemovesPlayEventsAndOptionalImports()
