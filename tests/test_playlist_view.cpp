@@ -18,6 +18,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QLineEdit>
 #include <QPainter>
 #include <QStyledItemDelegate>
 #include <QStyleOptionViewItem>
@@ -552,6 +553,59 @@ private slots:
         QCOMPARE(table->verticalScrollBar()->value(), scrollBefore);
         QVERIFY(table->currentIndex().isValid());
         QCOMPARE(table->currentIndex().row(), 50);
+    }
+
+    void searchUsesTheShownPlaylistsRows()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        PlaylistDatabase db(QStringLiteral("playlist-view-search-switch-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        QVERIFY(db.open(dir.filePath(QStringLiteral("playlists.sqlite"))));
+        const qint64 firstId = db.createPlaylist(QStringLiteral("First"));
+        const qint64 secondId = db.createPlaylist(QStringLiteral("Second"));
+        QVERIFY(firstId > 0 && secondId > 0);
+        PlaylistItem firstItem;
+        firstItem.titleSnapshot = QStringLiteral("Alpha");
+        QVERIFY(db.addItem(firstId, firstItem) > 0);
+        PlaylistItem otherItem;
+        otherItem.titleSnapshot = QStringLiteral("Beta");
+        QVERIFY(db.addItem(secondId, otherItem) > 0);
+        PlaylistItem secondMatch;
+        secondMatch.titleSnapshot = QStringLiteral("Alpha");
+        const qint64 secondMatchId = db.addItem(secondId, secondMatch);
+        QVERIFY(secondMatchId > 0);
+
+        PlaylistServices services(dir.path(), db);
+        QVERIFY(services.isOpen());
+        PlaylistView view;
+        view.resize(900, 320);
+        QVERIFY(services.attach(view));
+        view.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&view));
+        view.selectPlaylist(firstId);
+        QTRY_COMPARE(view.currentPlaylistId(), firstId);
+        QTableView *table = itemTable(view);
+        QVERIFY(table != nullptr);
+        QTRY_COMPARE(table->model()->rowCount(), 1);
+        auto *edit = view.findChild<QLineEdit *>();
+        QVERIFY(edit != nullptr);
+
+        table->setFocus(Qt::OtherFocusReason);
+        QTest::keyClick(table, Qt::Key_Slash);
+        QTest::keyClicks(edit, QStringLiteral("Alpha"));
+        QTRY_COMPARE(table->currentIndex().row(), 0);
+
+        view.selectPlaylist(secondId);
+        QTRY_COMPARE(view.currentPlaylistId(), secondId);
+        QTRY_COMPARE(identityAt(*table, 1), QStringLiteral("item:%1").arg(secondMatchId));
+
+        QTest::keyClick(edit, Qt::Key_Escape); // clears the query
+        QTest::keyClick(edit, Qt::Key_Escape); // dismisses the bar
+        QVERIFY(!edit->isVisible());
+        table->setFocus(Qt::OtherFocusReason);
+        QTest::keyClick(table, Qt::Key_Slash);
+        QTest::keyClicks(edit, QStringLiteral("Alpha"));
+        QTRY_COMPARE(table->currentIndex().row(), 1);
     }
 
     void tracklistIdentityStateSurvivesDatabaseReorder()
