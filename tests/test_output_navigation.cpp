@@ -487,6 +487,57 @@ private slots:
         QCOMPARE(output->takeoverRequestId(), quint64{0});
     }
 
+    // Quitting keeps a bit-perfect card off PipeWire; only a card taken over
+    // for DSD returns to the sound server.
+    void quitKeepsABitPerfectCardOffPipeWire()
+    {
+        FakeAudioGraph graph;
+        graph.cards = {{42, 3, QStringLiteral("alsa_card.a"), QStringLiteral("Card A"), false, false}};
+        NavigationFixture runtime;
+        QVERIFY(runtime.start());
+        runtime.core().outputController()->initializeProfile(
+            directProfile(QStringLiteral("alsa_card.a"), QStringLiteral("hw:3")));
+        QVERIFY(runtime.shutdown());
+        QVERIFY2(graph.profileSwitches.isEmpty(), "quit returned the bit-perfect card to PipeWire");
+    }
+
+    // A delayed DSD start that a transport command superseded must decline its
+    // pending takeover instead of leaving the player waiting with the card held.
+    void supersededDsdStartDeclinesTheTakeover()
+    {
+        FakeAudioGraph graph;
+        graph.cards = {{42, 3, QStringLiteral("alsa_card.a"), QStringLiteral("Card A")}};
+        NavigationFixture runtime([] { return new DsdPlayback; });
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        auto windowOwner = runtime.makeWindow();
+        auto *output = core.outputController();
+        PlaybackProfile profile;
+        profile.mode = QStringLiteral("shared");
+        profile.deviceId = QStringLiteral("alsa_card.a");
+        profile.device = QStringLiteral("hw:3");
+        profile.allowResample = false;
+        output->initializeProfile(profile);
+        Track dsd;
+        dsd.path = m_stateRoot.filePath(QStringLiteral("takeover.dsf"));
+        dsd.durationMs = 20000;
+        dsd.codec = QStringLiteral("dsf");
+        QVERIFY(writeSilentWav(dsd.path));
+        core.player()->resetQueue({dsd}, 0);
+        core.player()->playAt(0);
+        QTRY_VERIFY_WITH_TIMEOUT(core.player()->pendingDsdTakeoverRequest().has_value(), 5000);
+        const quint64 id = output->takeoverRequestId();
+        QVERIFY(id != 0);
+
+        output->resolveDsdTakeover(id, true);
+        runtime.client()->backend()->seek(1000);
+        QVERIFY(runtime.drain());
+        QTest::qWait(600);
+
+        QVERIFY(!core.player()->pendingDsdTakeoverRequest().has_value());
+        QCOMPARE(core.backend()->state(), PlaybackBackend::State::Stopped);
+    }
+
     void directIdentityRecoversAtNewNumber()
     {
         FakeAudioGraph graph;

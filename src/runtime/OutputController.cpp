@@ -469,9 +469,16 @@ void OutputController::resolveDsdTakeover(quint64 requestId, bool accepted)
         publishActions();
     }
     const auto start = [this, transition, transport, requestId]() {
-        if (m_shuttingDown || transition != m_transition || transport != m_transportGeneration || requestId != m_nextPromptId)
+        if (m_shuttingDown)
             return;
-        m_player->resolveDsdTakeover(true);
+        if (transition == m_transition && transport == m_transportGeneration && requestId == m_nextPromptId) {
+            m_player->resolveDsdTakeover(true);
+            return;
+        }
+        // A newer prompt owns the pending takeover; declining this superseded
+        // start would skip the track that prompt is asking about.
+        if (requestId == m_nextPromptId)
+            m_player->resolveDsdTakeover(false);
     };
     if (tookOver)
         QTimer::singleShot(400, this, start);
@@ -646,11 +653,4 @@ void OutputController::shutdown()
     m_backend->stop();
     if (!m_takenOverDevice.isEmpty())
         releaseTakenOverDsdDevice();
-    else if (m_profile.mode == QStringLiteral("bit-perfect")) {
-        if (const auto dev = AudioDeviceControl::findSelected(m_profile.deviceId, m_profile.device); dev && !dev->heldByPipeWire()) {
-            QString error;
-            if (!AudioDeviceControl::release(*dev, -1, &error))
-                emit notice(QStringLiteral("Could not release %1: %2").arg(dev->description, error), 8000);
-        }
-    }
 }
