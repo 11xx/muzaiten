@@ -10,6 +10,7 @@ private slots:
     void mediaIdentityPreservesOpaqueItem();
     void malformedMediaIdentityIsRefused();
     void seekingNeverCountsAsRenderedProgress();
+    void realPlaybackAccumulatesRenderedProgress();
     void gaplessPairsNaturalEndWithNextSession();
     void pausedPrerollIsNotAStartedPlay();
 };
@@ -59,6 +60,25 @@ void RuntimeValuesTest::seekingNeverCountsAsRenderedProgress()
     const auto count = events.count();
     tracker.end(PlaybackSessionEvent::EndReason::Shutdown);
     QCOMPARE(events.count(), count);
+}
+
+void RuntimeValuesTest::realPlaybackAccumulatesRenderedProgress()
+{
+    PlaybackSessionTracker tracker;
+    QSignalSpy events(&tracker, &PlaybackSessionTracker::eventReady);
+    Track track;
+    track.path = QStringLiteral("playing.flac");
+    tracker.stage(track, {}, true);
+    tracker.stateChanged(PlaybackBackend::State::Playing);
+    tracker.sample(0);
+    QTest::qWait(200);
+    tracker.sample(200);
+    tracker.end(PlaybackSessionEvent::EndReason::Stopped);
+    QVERIFY(!events.isEmpty());
+    const auto end = qvariant_cast<PlaybackSessionEvent>(events.last().at(0));
+    QCOMPARE(end.kind, PlaybackSessionEvent::Kind::Ended);
+    QVERIFY2(end.audibleMs >= 150, "elapsed playing time must accumulate as rendered progress");
+    QVERIFY(end.audibleMs <= 250);
 }
 
 void RuntimeValuesTest::gaplessPairsNaturalEndWithNextSession()
