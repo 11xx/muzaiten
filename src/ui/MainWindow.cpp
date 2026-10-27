@@ -147,8 +147,6 @@ quint64 nextSemanticStatusGeneration = 0;
 // occur in a real tag value, so a title that itself contains a newline still
 // round-trips to a single filter entry instead of several bogus ones.
 constexpr char16_t kAlbumFilterSeparator = u'\x1F';
-constexpr int kRootSplitterMinimumTotal = 800;
-constexpr int kCenterSplitterMinimumTotal = 300;
 constexpr int kArtistSidebarMinimumWidth = 180;
 constexpr int kCenterPaneMinimumWidth = 500;
 constexpr int kRightSidebarMinimumWidth = 220;
