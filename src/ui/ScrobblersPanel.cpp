@@ -707,7 +707,7 @@ void ScrobblersPanel::removeRow(DestinationRow *row)
     }
     const auto removeToken = m_callbacks.removeToken;
     const auto saveDestinations = m_callbacks.saveDestinations;
-    m_writer->write(m_writer, 0, [destination](LibraryWriter::Stores &stores, QString &error) {
+    m_writer->write(m_writer, 0, LibraryWriter::Store::History, [destination](LibraryWriter::Stores &stores, QString &error) {
         const int changed = stores.history.forgetDestination(destination.id);
         if (changed >= 0) return true;
         error = stores.history.lastError(); return false;

@@ -412,7 +412,7 @@ void DuplicateCopiesDialog::pinSelectedCopy()
     if (groupId < 0 || path.isEmpty() || m_writer == nullptr) {
         return;
     }
-    m_writer->write(this, 0, [groupId, path](LibraryWriter::Stores &stores, QString &error) {
+    m_writer->write(this, 0, LibraryWriter::Store::Library, [groupId, path](LibraryWriter::Stores &stores, QString &error) {
         if (stores.library.setContentGroupPin(groupId, path)) return true;
         error = stores.library.lastError(); return false;
     }, [this](Async::Result<bool> result) {
@@ -427,7 +427,7 @@ void DuplicateCopiesDialog::unpinSelectedGroup()
     if (groupId < 0 || m_writer == nullptr) {
         return;
     }
-    m_writer->write(this, 0, [groupId](LibraryWriter::Stores &stores, QString &error) {
+    m_writer->write(this, 0, LibraryWriter::Store::Library, [groupId](LibraryWriter::Stores &stores, QString &error) {
         if (stores.library.removeContentGroupPin(groupId)) return true;
         error = stores.library.lastError(); return false;
     }, [this](Async::Result<bool> result) {

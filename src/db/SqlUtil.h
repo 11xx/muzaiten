@@ -41,7 +41,12 @@ QString sqlPlaceholders(qsizetype count);
 
 class Savepoint final {
 public:
-    Savepoint(QSqlDatabase database, QString *error);
+    // Immediate starts a transaction with BEGIN IMMEDIATE before the savepoint,
+    // so the first statement takes the write lock through the connection's busy
+    // handler. A deferred savepoint that later upgrades a read transaction to a
+    // write gets SQLITE_BUSY at once, without consulting the handler.
+    enum class Lock { Deferred, Immediate };
+    Savepoint(QSqlDatabase database, QString *error, Lock lock = Lock::Deferred);
     ~Savepoint();
     Savepoint(const Savepoint &) = delete;
     Savepoint &operator=(const Savepoint &) = delete;
@@ -52,6 +57,7 @@ private:
     QString m_name;
     QString *m_error;
     bool m_active = false;
+    bool m_outerTransaction = false;
 };
 
 bool validateSchemaVersion(QSqlDatabase database, const QString &table,

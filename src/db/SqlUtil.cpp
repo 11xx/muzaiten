@@ -34,14 +34,29 @@ bool Query::next() { return checked(QSqlQuery::next()); }
 bool Query::execBatch(BatchExecutionMode mode) { return checked(QSqlQuery::execBatch(mode)); }
 
 
-Savepoint::Savepoint(QSqlDatabase database, QString *error)
+Savepoint::Savepoint(QSqlDatabase database, QString *error, Lock lock)
     : m_database(std::move(database))
     , m_name(QStringLiteral("sp_") + QUuid::createUuid().toString(QUuid::Id128))
     , m_error(error)
 {
+    if (lock == Lock::Immediate) {
+        SqlUtil::Query begin(m_database);
+        if (!begin.exec(QStringLiteral("BEGIN IMMEDIATE"))) {
+            if (m_error != nullptr) *m_error = begin.lastError().text();
+            return;
+        }
+        m_outerTransaction = true;
+    }
     SqlUtil::Query query(m_database);
     m_active = query.exec(QStringLiteral("SAVEPOINT ") + m_name);
-    if (!m_active && m_error != nullptr) *m_error = query.lastError().text();
+    if (!m_active) {
+        if (m_error != nullptr) *m_error = query.lastError().text();
+        if (m_outerTransaction) {
+            SqlUtil::Query rollback(m_database);
+            rollback.exec(QStringLiteral("ROLLBACK"));
+            m_outerTransaction = false;
+        }
+    }
 }
 
 Savepoint::~Savepoint()
@@ -50,6 +65,10 @@ Savepoint::~Savepoint()
         SqlUtil::Query query(m_database);
         query.exec(QStringLiteral("ROLLBACK TO ") + m_name);
         query.exec(QStringLiteral("RELEASE ") + m_name);
+    }
+    if (m_outerTransaction) {
+        SqlUtil::Query query(m_database);
+        query.exec(QStringLiteral("ROLLBACK"));
     }
 }
 
@@ -62,6 +81,13 @@ bool Savepoint::commit()
         return false;
     }
     m_active = false;
+    if (m_outerTransaction) {
+        if (!query.exec(QStringLiteral("COMMIT"))) {
+            if (m_error != nullptr) *m_error = query.lastError().text();
+            return false;
+        }
+        m_outerTransaction = false;
+    }
     return true;
 }
 

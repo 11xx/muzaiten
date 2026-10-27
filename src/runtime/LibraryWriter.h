@@ -2,10 +2,21 @@
 
 #include "runtime/LibraryReader.h"
 
+#include <QFlags>
+
 class LibraryWriter final : public QObject {
     Q_OBJECT
 public:
     using Paths = LibraryReader::Paths;
+    // The stores a batch writes. Declare every store the batch touches: only a
+    // declared store opens a write transaction, so an undeclared write is not
+    // atomic while an over-declared one queues behind that store's writers.
+    enum class Store : quint8 {
+        Library = 0x1,
+        Playlists = 0x2,
+        History = 0x4,
+    };
+    Q_DECLARE_FLAGS(StoreMask, Store)
     struct Stores {
         Database &library;
         PlaylistDatabase &playlists;
@@ -17,7 +28,7 @@ public:
     // Accepted edits are serialized and survive the frontend context closing.
     // The callback is lifetime-guarded; committed/writeFailed remain observable.
     // A false batch rolls back all open savepoints. Commits are per file.
-    Async::RequestId write(QObject *context, Async::Revision revision,
+    Async::RequestId write(QObject *context, Async::Revision revision, StoreMask stores,
         std::function<bool(Stores &, QString &)> batch,
         std::function<void(Async::Result<bool>)> done = {});
     Async::RequestId appendPlaylistItems(QObject *context, Async::Revision revision,
@@ -37,3 +48,5 @@ private:
     class Impl;
     std::unique_ptr<Impl> m_impl;
 };
+
+Q_DECLARE_OPERATORS_FOR_FLAGS(LibraryWriter::StoreMask)

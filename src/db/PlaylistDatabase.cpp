@@ -128,26 +128,45 @@ bool PlaylistDatabase::beginBatch()
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::beginBatch");
     SqlUtil::Query query(m_db);
-    if (query.exec(QStringLiteral("SAVEPOINT muzaiten_playlist_batch"))) return true;
-    m_lastError = query.lastError().text();
-    return false;
+    if (!query.exec(QStringLiteral("BEGIN IMMEDIATE"))) {
+        m_lastError = query.lastError().text();
+        return false;
+    }
+    if (!query.exec(QStringLiteral("SAVEPOINT muzaiten_playlist_batch"))) {
+        m_lastError = query.lastError().text();
+        SqlUtil::Query rollback(m_db);
+        rollback.exec(QStringLiteral("ROLLBACK"));
+        return false;
+    }
+    m_batchActive = true;
+    return true;
 }
 
 bool PlaylistDatabase::commitBatch()
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::commitBatch");
     SqlUtil::Query query(m_db);
-    if (query.exec(QStringLiteral("RELEASE SAVEPOINT muzaiten_playlist_batch"))) return true;
-    m_lastError = query.lastError().text();
-    return false;
+    if (!query.exec(QStringLiteral("RELEASE SAVEPOINT muzaiten_playlist_batch"))) {
+        m_lastError = query.lastError().text();
+        return false;
+    }
+    if (!query.exec(QStringLiteral("COMMIT"))) {
+        m_lastError = query.lastError().text();
+        return false;
+    }
+    m_batchActive = false;
+    return true;
 }
 
 void PlaylistDatabase::rollbackBatch()
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::rollbackBatch");
+    if (!m_batchActive) return;
     SqlUtil::Query query(m_db);
     query.exec(QStringLiteral("ROLLBACK TO SAVEPOINT muzaiten_playlist_batch"));
     query.exec(QStringLiteral("RELEASE SAVEPOINT muzaiten_playlist_batch"));
+    query.exec(QStringLiteral("ROLLBACK"));
+    m_batchActive = false;
 }
 
 void PlaylistDatabase::releaseCacheMemory()
@@ -446,7 +465,10 @@ QVector<PlaylistItem> PlaylistDatabase::appendItemsWithRows(qint64 playlistId, c
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::appendItemsWithRows");
     if (items.isEmpty()) return {};
-    SqlUtil::Savepoint transaction(m_db, &m_lastError);
+    // Outside a batch this is the outermost transaction, so it takes the write
+    // lock up front instead of upgrading after the ordinal read.
+    SqlUtil::Savepoint transaction(m_db, &m_lastError,
+        m_batchActive ? SqlUtil::Savepoint::Lock::Deferred : SqlUtil::Savepoint::Lock::Immediate);
     if (!transaction.active()) return {};
     SqlUtil::Query maxQuery(m_db);
     maxQuery.prepare(QStringLiteral("SELECT COALESCE(MAX(ordinal)+1,0) FROM playlist_items WHERE playlist_id=?"));

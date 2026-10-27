@@ -9,6 +9,9 @@
 #include <QtTest>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <thread>
 
 class TestPlaylistDatabase final : public QObject {
     Q_OBJECT
@@ -25,6 +28,7 @@ private slots:
     void sourceTextRoundTripAndImmutability();
     void openInitializesWalBeforeFirstEdit();
     void addingItemsKeepsTheWalCheckpointed();
+    void appendWaitsForAnotherWriter();
 
 private:
     static PlaylistItem makeItem(const QString &path, const QString &title,
@@ -346,6 +350,45 @@ void TestPlaylistDatabase::addingItemsKeepsTheWalCheckpointed()
     QCOMPARE(items.size(), 2000);
     QCOMPARE(items.last().ordinal, 1999);
     QCOMPARE(items.last().trackPath, QStringLiteral("/music/1999.flac"));
+}
+
+// Claim: an append that is its own transaction waits for another playlist
+// writer through the busy handler. A deferred savepoint reads its ordinal
+// snapshot first and then fails the write upgrade at once.
+void TestPlaylistDatabase::appendWaitsForAnotherWriter()
+{
+    QTemporaryDir dir;
+    const QString path = dir.filePath(QStringLiteral("playlists.sqlite"));
+    PlaylistDatabase db(QStringLiteral("pl-test-append-wait"));
+    QVERIFY(db.open(path));
+    const qint64 id = db.createPlaylist(QStringLiteral("Mix"));
+    QVERIFY(id > 0);
+
+    std::atomic_bool holding = false;
+    std::atomic_bool release = false;
+    std::thread locker([&] {
+        PlaylistDatabase lock(QStringLiteral("pl-test-append-lock"));
+        if (!lock.open(path) || !lock.beginBatch()) return;
+        holding = true;
+        while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        lock.commitBatch();
+    });
+    QElapsedTimer started;
+    started.start();
+    while (!holding && started.elapsed() < 5000) QThread::msleep(1);
+    QVERIFY(holding);
+
+    std::thread releaser([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        release = true;
+    });
+    const QVector<PlaylistItem> rows =
+        db.appendItemsWithRows(id, {makeItem(QStringLiteral("/late.flac"), QStringLiteral("Late"))});
+    releaser.join();
+    locker.join();
+
+    QCOMPARE(rows.size(), 1);
+    QCOMPARE(db.items(id).size(), 1);
 }
 
 QTEST_MAIN(TestPlaylistDatabase)

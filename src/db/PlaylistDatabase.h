@@ -22,6 +22,9 @@ public:
 
     bool open(const QString &path);
     bool openReadOnly(const QString &path);
+    // Starts a write transaction, waiting through the connection's busy handler
+    // before the first read or write, and a savepoint inside it. Batches from
+    // several connections can overlap without failing on an upgraded read lock.
     bool beginBatch();
     bool commitBatch();
     void rollbackBatch();
@@ -56,4 +59,5 @@ private:
     QString m_connectionName;
     QSqlDatabase m_db;
     mutable QString m_lastError;
+    bool m_batchActive = false;
 };

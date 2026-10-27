@@ -331,7 +331,7 @@ void GenreCurationDialog::reload()
 void GenreCurationDialog::mutate(std::function<bool(Database &, QString &)> work)
 {
     if (!m_writer) return;
-    m_writer->write(this, 0, [work = std::move(work)](LibraryWriter::Stores &stores, QString &error) {
+    m_writer->write(this, 0, LibraryWriter::Store::Library, [work = std::move(work)](LibraryWriter::Stores &stores, QString &error) {
         return work(stores.library, error);
     }, [this](Async::Result<bool> result) {
         if (!result.ok()) { showError(result.error.message); return; }

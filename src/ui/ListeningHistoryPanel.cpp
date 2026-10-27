@@ -536,7 +536,7 @@ void ListeningHistoryPanel::queueSelected()
     QHash<QString, QList<qint64>> queueable;
     for (const QString &id : ids) queueable.insert(id, model->idsQueueableFor(selected, id));
     auto counts = std::make_shared<QHash<QString, int>>();
-    m_writer->write(this, 0, [queueable, counts](LibraryWriter::Stores &stores, QString &error) {
+    m_writer->write(this, 0, LibraryWriter::Store::History, [queueable, counts](LibraryWriter::Stores &stores, QString &error) {
         for (auto it = queueable.cbegin(); it != queueable.cend(); ++it) {
             const int changed = stores.history.markOwed(it.key(), it.value());
             if (changed < 0) { error = stores.history.lastError(); return false; }
@@ -583,7 +583,7 @@ void ListeningHistoryPanel::clearBacklogs()
     }
     if (!m_writer) return;
     auto total = std::make_shared<int>(0);
-    m_writer->write(this, 0, [ids, total](LibraryWriter::Stores &stores, QString &error) {
+    m_writer->write(this, 0, LibraryWriter::Store::History, [ids, total](LibraryWriter::Stores &stores, QString &error) {
         for (const QString &id : ids) {
             const int changed = stores.history.clearPending(id);
             if (changed < 0) { error = stores.history.lastError(); return false; }

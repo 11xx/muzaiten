@@ -3385,7 +3385,7 @@ void PlaylistView::writePlaylist(std::function<bool(PlaylistDatabase &, QString 
     };
     m_itemTable->setEnabled(false);
     m_playlistList->setEnabled(false);
-    m_writer->write(this, 0, [work = std::move(work)](LibraryWriter::Stores &stores, QString &error) {
+    m_writer->write(this, 0, LibraryWriter::Store::Playlists, [work = std::move(work)](LibraryWriter::Stores &stores, QString &error) {
         return work(stores.playlists, error);
     }, [this, done = std::move(done), finish](Async::Result<bool> result) {
         finish();

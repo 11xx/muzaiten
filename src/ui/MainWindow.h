@@ -120,7 +120,8 @@ private:
                     showStorageError(result.error.message);
             });
     }
-    void writeLibrary(std::function<bool(LibraryWriter::Stores &, QString &)> work, std::function<void()> done = {});
+    void writeLibrary(LibraryWriter::StoreMask stores,
+                      std::function<bool(LibraryWriter::Stores &, QString &)> work, std::function<void()> done = {});
     void showStorageError(const QString &message);
     void loadTrackAnnotations(const QVector<Track> &tracks);
     bool cachedTrackFlag(const QString &path, const QString &flag) const;

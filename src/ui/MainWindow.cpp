@@ -1432,7 +1432,8 @@ void MainWindow::removeMissingTracks()
         if (paths.isEmpty()) { statusBar()->showMessage(QStringLiteral("No missing tracks to remove"), 5000); return; }
         if (QMessageBox::question(this, QStringLiteral("Remove missing tracks"),
             QStringLiteral("Permanently remove %1 track(s) whose files are gone from the library?").arg(paths.size())) != QMessageBox::Yes) return;
-        writeLibrary([paths](LibraryWriter::Stores &stores, QString &error) {
+        writeLibrary(LibraryWriter::Store::Library | LibraryWriter::Store::Playlists,
+                     [paths](LibraryWriter::Stores &stores, QString &error) {
             if (stores.library.removeMissingTracks() < 0) { error = stores.library.lastError(); return false; }
             if (stores.playlists.markItemsMissing(paths) < 0) { error = stores.playlists.lastError(); return false; }
             return true;
@@ -3496,7 +3497,7 @@ void MainWindow::configureLinkRoots()
         LinkRootsDialog dialog(this); dialog.setLinkRoots(existing);
         if (dialog.exec() != QDialog::Accepted) return;
         const auto updated = dialog.linkRoots();
-        writeLibrary([existing, updated](LibraryWriter::Stores &stores, QString &error) {
+        writeLibrary(LibraryWriter::Store::Library, [existing, updated](LibraryWriter::Stores &stores, QString &error) {
             for (const auto &root : existing) if (!stores.library.removeLinkRoot(root.id)) { error = stores.library.lastError(); return false; }
             for (auto root : updated) { root.id = 0; if (!stores.library.saveLinkRoot(root)) { error = stores.library.lastError(); return false; } }
             return true;
@@ -3512,7 +3513,7 @@ void MainWindow::configureSourceDirectories()
         connect(&dialog, &SourceDirectoriesDialog::scanRootsRequested, this, &MainWindow::scanSourceRoots);
         if (dialog.exec() != QDialog::Accepted) return;
         const auto updated = dialog.scanRoots();
-        writeLibrary([existing, updated](LibraryWriter::Stores &stores, QString &error) {
+        writeLibrary(LibraryWriter::Store::Library, [existing, updated](LibraryWriter::Stores &stores, QString &error) {
             for (const auto &root : existing) {
                 const bool present = std::ranges::any_of(updated, [&root](const auto &candidate) { return candidate.id == root.id; });
                 if (!present && !stores.library.removeScanRoot(root.id)) { error = stores.library.lastError(); return false; }
@@ -5154,7 +5155,7 @@ void MainWindow::openPlaylistAddModal(qint64 playlistId)
         connect(dialog, &PlaylistAddDialog::undoRequested, dialog, [this, dialog, playlistId, items, addedIds, refresh] {
             if (addedIds->isEmpty()) return;
             const auto id = addedIds->takeLast();
-            m_libraryWriter->write(dialog, 1, [id](LibraryWriter::Stores &stores, QString &error) {
+            m_libraryWriter->write(dialog, 1, LibraryWriter::Store::Playlists, [id](LibraryWriter::Stores &stores, QString &error) {
                 if (stores.playlists.removeItem(id)) return true;
                 error = stores.playlists.lastError();
                 return false;
@@ -5272,7 +5273,7 @@ void MainWindow::commitImportItems(qint64 playlistId, const QVector<PlaylistImpo
                                    const PlaylistImport::ImportHeader &header, const QHash<int, QString> &resolved)
 {
     auto counts = std::make_shared<std::pair<int, int>>(0, 0);
-    writeLibrary([playlistId, matches, header, resolved, counts](LibraryWriter::Stores &stores, QString &error) {
+    writeLibrary(LibraryWriter::Store::Playlists, [playlistId, matches, header, resolved, counts](LibraryWriter::Stores &stores, QString &error) {
     const Playlist playlist = stores.playlists.playlist(playlistId);
 
     // Existing import source ids in this playlist → skip re-importing the same item.
@@ -5369,7 +5370,7 @@ void MainWindow::importAsNewPlaylist()
     }
     const auto matches = dialog.results(); const auto resolved = dialog.resolvedPaths();
     auto id = std::make_shared<qint64>(0);
-    writeLibrary([name, header, id](LibraryWriter::Stores &stores, QString &error) {
+    writeLibrary(LibraryWriter::Store::Playlists, [name, header, id](LibraryWriter::Stores &stores, QString &error) {
         *id = stores.playlists.createPlaylist(name, header.comment);
         if (*id > 0) return true;
         error = stores.playlists.lastError();
@@ -5433,7 +5434,7 @@ void MainWindow::openPlaylistEditModal(qint64 playlistId, qint64 itemId, const Q
             auto item = playlistItemFromTrack(track, chosenQuery);
             item.id = itemId; item.playlistId = playlistId; item.comment = original.comment; item.sourceText = original.sourceText;
             item.externalId = original.externalId; item.addedAt = original.addedAt;
-            writeLibrary([item](LibraryWriter::Stores &stores, QString &error) {
+            writeLibrary(LibraryWriter::Store::Playlists, [item](LibraryWriter::Stores &stores, QString &error) {
                 if (stores.playlists.updateItem(item)) return true;
                 error = stores.playlists.lastError();
                 return false;
@@ -5450,7 +5451,8 @@ void MainWindow::openPlaylistEditModal(qint64 playlistId, qint64 itemId, const Q
 void MainWindow::resolvePlaylistMultiMatches(qint64 playlistId)
 {
     auto count = std::make_shared<qsizetype>(0);
-    writeLibrary([playlistId, count](LibraryWriter::Stores &stores, QString &error) {
+    writeLibrary(LibraryWriter::Store::Library | LibraryWriter::Store::Playlists,
+                 [playlistId, count](LibraryWriter::Stores &stores, QString &error) {
         QVector<PlaylistItem> updates;
         for (auto item : stores.playlists.items(playlistId)) {
             if (item.status != PlaylistItemStatus::MultiMatch) continue;
@@ -5516,7 +5518,7 @@ void MainWindow::openAddToPlaylistDialog(const QVector<Track> &tracks)
         qint64 existing = 0;
         for (const auto &playlist : playlists) if (playlist.name == name) { existing = playlist.id; break; }
         auto id = std::make_shared<qint64>(existing);
-        writeLibrary([tracks, name, id](LibraryWriter::Stores &stores, QString &error) {
+        writeLibrary(LibraryWriter::Store::Playlists, [tracks, name, id](LibraryWriter::Stores &stores, QString &error) {
             if (*id <= 0) *id = stores.playlists.createPlaylist(name);
             if (*id <= 0) { error = stores.playlists.lastError(); return false; }
             QVector<PlaylistItem> items;
@@ -5572,10 +5574,11 @@ void MainWindow::readArtistTracks(const QString &artist, const QStringList &albu
     }, [this, done = std::move(done)](QVector<Track> tracks) mutable { loadTrackAnnotations(tracks); done(std::move(tracks)); });
 }
 
-void MainWindow::writeLibrary(std::function<bool(LibraryWriter::Stores &, QString &)> work, std::function<void()> done)
+void MainWindow::writeLibrary(LibraryWriter::StoreMask stores,
+                              std::function<bool(LibraryWriter::Stores &, QString &)> work, std::function<void()> done)
 {
     auto *context = new QObject(this);
-    m_libraryWriter->write(context, 1, std::move(work), [this, context, done = std::move(done)](Async::Result<bool> result) {
+    m_libraryWriter->write(context, 1, stores, std::move(work), [this, context, done = std::move(done)](Async::Result<bool> result) {
         context->deleteLater();
         if (!result.ok() || !*result.value) { if (result.status == Async::Status::Failed) showStorageError(result.error.message); return; }
         if (done) done();

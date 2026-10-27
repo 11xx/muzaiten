@@ -24,56 +24,64 @@ public:
         ready = true;
         return true;
     }
-    bool run(const std::function<bool(LibraryWriter::Stores &, QString &)> &batch, QString &error)
+    bool run(LibraryWriter::StoreMask stores, const std::function<bool(LibraryWriter::Stores &, QString &)> &batch,
+             QString &error)
     {
-        if (!library.beginImmediateTransaction()) { error = library.lastError(); return false; }
-        if (!playlists.beginBatch()) {
-            error = playlists.lastError();
-            library.rollbackTransaction();
+        const bool writesLibrary = stores.testFlag(LibraryWriter::Store::Library);
+        const bool writesPlaylists = stores.testFlag(LibraryWriter::Store::Playlists);
+        const bool writesHistory = stores.testFlag(LibraryWriter::Store::History);
+        const auto rollback = [&] {
+            if (writesHistory) history.rollbackBatch();
+            if (writesPlaylists) playlists.rollbackBatch();
+            if (writesLibrary) library.rollbackTransaction();
+        };
+        if (writesLibrary && !library.beginImmediateTransaction()) {
+            error = library.lastError();
             return false;
         }
-        if (!history.beginBatch()) {
+        if (writesPlaylists && !playlists.beginBatch()) {
+            error = playlists.lastError();
+            rollback();
+            return false;
+        }
+        if (writesHistory && !history.beginBatch()) {
             error = history.lastError();
-            playlists.rollbackBatch();
-            library.rollbackTransaction();
+            rollback();
             return false;
         }
         bool accepted = false;
         try {
             SqlUtil::ErrorCapture failures;
-            LibraryWriter::Stores stores{library, playlists, history};
-            accepted = batch(stores, error);
+            LibraryWriter::Stores written{library, playlists, history};
+            accepted = batch(written, error);
             if (!failures.error().isEmpty()) {
                 error = failures.error();
                 accepted = false;
             }
         } catch (...) {
-            history.rollbackBatch();
-            playlists.rollbackBatch();
-            library.rollbackTransaction();
+            rollback();
             throw;
         }
         if (!accepted) {
             if (error.isEmpty()) error = QStringLiteral("Storage batch was rejected");
-            history.rollbackBatch();
-            playlists.rollbackBatch();
-            library.rollbackTransaction();
+            rollback();
             return false;
         }
-        if (!history.commitBatch()) {
+        if (writesHistory && !history.commitBatch()) {
             error = history.lastError();
-            history.rollbackBatch();
-            playlists.rollbackBatch();
-            library.rollbackTransaction();
+            rollback();
             return false;
         }
-        if (!playlists.commitBatch()) {
+        if (writesPlaylists && !playlists.commitBatch()) {
             error = playlists.lastError();
-            playlists.rollbackBatch();
-            library.rollbackTransaction();
+            rollback();
             return false;
         }
-        if (!library.commitTransaction()) { error = library.lastError(); library.rollbackTransaction(); return false; }
+        if (writesLibrary && !library.commitTransaction()) {
+            error = library.lastError();
+            rollback();
+            return false;
+        }
         return true;
     }
     LibraryWriter::Paths paths;
@@ -95,13 +103,13 @@ LibraryWriter::LibraryWriter(Paths paths, QObject *parent)
     : QObject(parent), m_impl(std::make_unique<Impl>(this, std::move(paths))) {}
 LibraryWriter::~LibraryWriter() = default;
 
-Async::RequestId LibraryWriter::write(QObject *context, Async::Revision revision,
+Async::RequestId LibraryWriter::write(QObject *context, Async::Revision revision, StoreMask stores,
     std::function<bool(Stores &, QString &)> batch, std::function<void(Async::Result<bool>)> done)
 {
     const QPointer<QObject> recipient(context != nullptr ? context : this);
-    return m_impl->workers.submit(context, revision, [batch = std::move(batch)](WriteStores &stores) {
+    return m_impl->workers.submit(context, revision, [stores, batch = std::move(batch)](WriteStores &writes) {
         QString error;
-        if (!stores.run(batch, error)) throw std::runtime_error(error.toStdString());
+        if (!writes.run(stores, batch, error)) throw std::runtime_error(error.toStdString());
     }, [this, recipient, done = std::move(done)](Async::RequestId id, Async::Revision rev, Async::Status status, Async::Error error) mutable {
         if (status == Async::Status::Failed) emit writeFailed(id, error.message);
         if (status == Async::Status::Ok) emit committed(id, rev);
@@ -121,7 +129,7 @@ Async::RequestId LibraryWriter::appendPlaylistItems(QObject *context, Async::Rev
     std::function<void(Async::Result<QVector<qint64>>)> done)
 {
     auto ids = std::make_shared<QVector<qint64>>();
-    return write(context, revision,
+    return write(context, revision, Store::Playlists,
         [playlistId, items = std::move(items), ids](Stores &stores, QString &error) {
             *ids = stores.playlists.appendItems(playlistId, items);
             if (ids->size() == items.size()) return true;

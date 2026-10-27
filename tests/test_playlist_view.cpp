@@ -779,6 +779,65 @@ private slots:
         QCOMPARE(db.items(firstId).size(), 2);
     }
 
+    void playlistAndHistoryWritesDoNotWaitForALibraryLock()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const LibraryReader::Paths paths{
+            dir.filePath(QStringLiteral("library.sqlite")),
+            dir.filePath(QStringLiteral("playlists.sqlite")),
+            dir.filePath(QStringLiteral("history.sqlite")),
+            dir.filePath(QStringLiteral("features.sqlite"))};
+        LibraryWriter writer(paths);
+        QSignalSpy stopped(&writer, &LibraryWriter::stopped);
+
+        struct Completion { bool done = false; bool ok = false; QString error; };
+        const auto run = [&writer](LibraryWriter::StoreMask stores,
+                                   std::function<bool(LibraryWriter::Stores &, QString &)> batch) {
+            auto result = std::make_shared<Completion>();
+            writer.write(&writer, 0, stores, std::move(batch),
+                         [result](Async::Result<bool> reply) {
+                             result->ok = reply.ok();
+                             if (!reply.ok()) result->error = reply.error.message;
+                             result->done = true;
+                         });
+            if (!QTest::qWaitFor([&result] { return result->done; }, 20000)) {
+                result->error = QStringLiteral("The writer did not complete");
+            }
+            return *result;
+        };
+
+        // Open and migrate all three stores before another connection pins the
+        // library's write lock.
+        const Completion seeded = run(
+            LibraryWriter::Store::Playlists | LibraryWriter::Store::History,
+            [](LibraryWriter::Stores &stores, QString &) {
+                return stores.playlists.createPlaylist(QStringLiteral("Seeded")) > 0
+                    && stores.history.clearPending(QStringLiteral("lastfm")) >= 0;
+            });
+        QVERIFY2(seeded.ok, qPrintable(seeded.error));
+
+        Database locker(QUuid::createUuid().toString());
+        QVERIFY2(locker.open(paths.library), qPrintable(locker.lastError()));
+        QVERIFY(locker.beginImmediateTransaction());
+
+        const Completion playlistWrite = run(LibraryWriter::Store::Playlists,
+            [](LibraryWriter::Stores &stores, QString &) {
+                return stores.playlists.createPlaylist(QStringLiteral("While locked")) > 0;
+            });
+        const Completion historyWrite = run(LibraryWriter::Store::History,
+            [](LibraryWriter::Stores &stores, QString &) {
+                return stores.history.clearPending(QStringLiteral("lastfm")) >= 0;
+            });
+        QVERIFY(locker.rollbackTransaction());
+
+        QVERIFY2(playlistWrite.ok, qPrintable(playlistWrite.error));
+        QVERIFY2(historyWrite.ok, qPrintable(historyWrite.error));
+
+        writer.stop();
+        QVERIFY(QTest::qWaitFor([&stopped] { return !stopped.isEmpty(); }, 10000));
+    }
+
     void tracklistStateIsKeyedByPlaylist()
     {
         QTemporaryDir dir;
