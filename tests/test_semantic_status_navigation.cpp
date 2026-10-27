@@ -597,7 +597,9 @@ private slots:
         const QString helper = QDir(root).filePath(QStringLiteral("muzaiten-features"));
         const QString provider = QDir(root).filePath(QStringLiteral("provider"));
         QVERIFY(QDir().mkpath(root));
-        QVERIFY(QFile::link(QStringLiteral(MUZAITEN_FEATURES_BINARY), helper));
+        const QString featuresBinary = qEnvironmentVariable("MUZAITEN_FEATURES_BINARY");
+        QVERIFY2(QFileInfo(featuresBinary).isExecutable(), "Set MUZAITEN_FEATURES_BINARY to the built native helper");
+        QVERIFY(QFile::link(featuresBinary, helper));
         QVERIFY(writeFixtureFile(provider, R"PY(#!/usr/bin/env python3
 import json
 import pathlib

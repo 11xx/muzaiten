@@ -299,7 +299,9 @@ private slots:
         const QString root = QDir(qEnvironmentVariable("MUZAITEN_STATE_ROOT")).filePath(QStringLiteral("real-helper"));
         const QString helper = QDir(root).filePath(QStringLiteral("muzaiten-features"));
         QVERIFY(QDir().mkpath(root));
-        QVERIFY(QFile::link(QStringLiteral(MUZAITEN_FEATURES_BINARY), helper));
+        const QString featuresBinary = qEnvironmentVariable("MUZAITEN_FEATURES_BINARY");
+        QVERIFY2(QFileInfo(featuresBinary).isExecutable(), "Set MUZAITEN_FEATURES_BINARY to the built native helper");
+        QVERIFY(QFile::link(featuresBinary, helper));
         const QByteArray savedPath = qgetenv("PATH");
         qputenv("PATH", root.toUtf8() + ':' + savedPath);
         const auto restore = qScopeGuard([&savedPath]() { qputenv("PATH", savedPath); });
