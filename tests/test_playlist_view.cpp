@@ -594,6 +594,8 @@ private slots:
         QSignalSpy reloaded(&view, &PlaylistView::viewSettingsChanged);
         view.reloadItems();
         QVERIFY(QTest::qWaitFor([&reloaded] { return !reloaded.isEmpty(); }, 10000));
+        // The cached rows paint immediately; wait for the refreshed order.
+        QTRY_VERIFY(rowsByIdentity(*table).value(currentBefore) != rowsBefore.value(currentBefore));
         QCoreApplication::processEvents();
 
         const QHash<QString, int> rowsAfter = rowsByIdentity(*table);
@@ -739,6 +741,42 @@ private slots:
         QTest::keyClick(table, Qt::Key_N, Qt::ShiftModifier);
         QTRY_COMPARE(identityAt(*table, 2), moving);
         QVERIFY(table->hasFocus());
+    }
+
+    void switchingPlaylistsKeepsDeletionOnTheShownPlaylist()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        PlaylistDatabase db(QStringLiteral("playlist-view-switch-delete-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        QVERIFY(db.open(dir.filePath(QStringLiteral("playlists.sqlite"))));
+        const qint64 firstId = db.createPlaylist(QStringLiteral("First"));
+        const qint64 secondId = db.createPlaylist(QStringLiteral("Second"));
+        QVERIFY(firstId > 0 && secondId > 0);
+        QCOMPARE(addItems(db, firstId, 2, [](int i) { return QStringLiteral("First %1").arg(i); }).size(), 2);
+        const QVector<qint64> secondIds = addItems(db, secondId, 2, [](int i) { return QStringLiteral("Second %1").arg(i); });
+        QCOMPARE(secondIds.size(), 2);
+
+        PlaylistServices services(dir.path(), db);
+        QVERIFY(services.isOpen());
+        PlaylistView view;
+        view.resize(900, 260);
+        QVERIFY(services.attach(view));
+        view.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&view));
+        view.selectPlaylist(firstId);
+        QTRY_COMPARE(view.currentPlaylistId(), firstId);
+        QTableView *table = itemTable(view);
+        QVERIFY(table != nullptr);
+        QTRY_COMPARE(identityAt(*table, 0), QStringLiteral("item:%1").arg(db.items(firstId).first().id));
+
+        // No event processing: the selector snapshot already holds Second's rows.
+        view.selectPlaylist(secondId);
+        QCOMPARE(identityAt(*table, 0), QStringLiteral("item:%1").arg(secondIds.first()));
+
+        establishState(*table, {0}, 0, 0);
+        QTest::keyClick(table, Qt::Key_D, Qt::ControlModifier);
+        QTRY_COMPARE(db.items(secondId).size(), 1);
+        QCOMPARE(db.items(firstId).size(), 2);
     }
 
     void tracklistStateIsKeyedByPlaylist()

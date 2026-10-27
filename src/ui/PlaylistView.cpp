@@ -3343,6 +3343,9 @@ void PlaylistView::reloadItems()
     }
     const qint64 id = m_currentPlaylistId;
     const quint64 revision = ++m_itemsRevision;
+    // The selector snapshot holds every playlist's items, so the target's rows
+    // are already available while this refresh reads them again.
+    showCachedItems();
     struct ItemsSnapshot { QVector<PlaylistItem> items; QVector<Track> tracks; };
     m_reader->read(this, revision, [id](LibraryReader::Stores &stores) {
         ItemsSnapshot snapshot;
