@@ -856,6 +856,21 @@ private slots:
         QVERIFY(runtime.core().saveActivePlaybackProfile(PlaybackProfile{}));
     }
 
+    void savedVolumeAppliesBeforeTheFirstSnapshot()
+    {
+        {
+            SettingsStore state(QDir(AppPaths::stateDir()).filePath(QStringLiteral("state.sqlite")));
+            QVERIFY(state.isOpen());
+            QVERIFY(state.setSetting(QStringLiteral("volume"), QStringLiteral("25")));
+            QVERIFY(RuntimeFixture::flushSettings(state));
+        }
+        NavigationFixture runtime;
+        QVERIFY(runtime.start());
+        QCOMPARE(runtime.client()->snapshot().volume, 0.25);
+        auto window = runtime.makeWindow();
+        QCOMPARE(window->m_playerBar->volume(), 25);
+    }
+
     void waitingStartKeepsTheQueue()
     {
         FakeAudioGraph graph;

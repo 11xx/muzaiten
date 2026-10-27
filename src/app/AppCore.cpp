@@ -1178,6 +1178,8 @@ void AppCore::recordUserQueueRemovals(const QVector<int> &rows)
 
 void AppCore::restorePlaybackModes()
 {
+    const int volume = std::clamp(m_state->setting(QStringLiteral("volume"), QStringLiteral("100")).toInt(), 0, 100);
+    m_player->setVolume(static_cast<double>(volume) / 100.0);
     m_player->setLibraryShufflePercent(std::clamp(
         m_state->setting(QStringLiteral("playback.libraryShufflePercent"), QStringLiteral("20")).toInt(), 0, 100));
     m_player->setRadioShufflePercent(std::clamp(

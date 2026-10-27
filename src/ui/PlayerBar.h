@@ -57,6 +57,7 @@ public:
     void setPosition(qint64 positionMs, qint64 durationMs);
     void setStopAfterStatus(const PlayerCore::StopAfterStatus &status);
     void setVolume(int volume0To100);
+    int volume() const;
     void setVolumeControlEnabled(bool enabled);
     // Reflect externally-driven mode state (persisted settings, MPRIS) on the
     // transport buttons without re-emitting a change request.

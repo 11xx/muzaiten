@@ -19,6 +19,7 @@
 #include <QScopedValueRollback>
 #include <QSplitter>
 #include <algorithm>
+#include <cmath>
 
 namespace {
 constexpr int kRootSplitterMinimumTotal = 800;
@@ -69,7 +70,7 @@ void ViewStatePersistence::loadViewSettings()
     m_window.m_playerBar->setCompactMenu(playerBar.value(QStringLiteral("compactMenu")).toBool(false));
     m_window.m_playerBar->setAlwaysShowTray(m_window.m_state->setting(QStringLiteral("tray.alwaysVisible"), QStringLiteral("false")) == QStringLiteral("true"));
 
-    const int volume = std::clamp(m_window.m_state->setting(QStringLiteral("volume"), QStringLiteral("100")).toInt(), 0, 100);
+    const int volume = std::clamp(static_cast<int>(std::lround(m_window.m_player->volume() * 100.0)), 0, 100);
     m_window.m_playerBar->setVolume(volume);
     m_window.m_albumGrid->applyViewSettingsJson(m_window.m_state->setting(QStringLiteral("albumGrid.view")));
     m_window.m_artistSidebar->applyViewSettingsJson(m_window.m_state->setting(QStringLiteral("artistSidebar.view")));

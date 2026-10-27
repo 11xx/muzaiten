@@ -193,6 +193,8 @@ public:
         m_slider->setValue(std::clamp(volume0To100, 0, 100));
     }
 
+    int value() const { return m_slider->value(); }
+
     void setVolumeControlEnabled(bool enabled)
     {
         setEnabled(enabled);
@@ -1363,6 +1365,11 @@ void PlayerBar::setVolume(int volume0To100)
     if (m_volumeButton != nullptr) {
         static_cast<VolumeButton *>(m_volumeButton)->setValue(volume0To100);
     }
+}
+
+int PlayerBar::volume() const
+{
+    return m_volumeButton != nullptr ? static_cast<VolumeButton *>(m_volumeButton)->value() : 100;
 }
 
 void PlayerBar::setVolumeControlEnabled(bool enabled)
