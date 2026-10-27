@@ -66,11 +66,14 @@ const ExtensionStatus *ExtensionsDialog::selected() const
 void ExtensionsDialog::updateActions()
 {
     const ExtensionStatus *extension = selected();
-    const bool enabled = extension && extension->state != ExtensionStatus::State::Disabled
+    const bool blocked = extension && (extension->state == ExtensionStatus::State::Crashed
+        || extension->state == ExtensionStatus::State::Refused);
+    const bool enabled = extension && !blocked && extension->state != ExtensionStatus::State::Disabled
         && extension->state != ExtensionStatus::State::NeedsApproval;
     m_enable->setEnabled(extension && !m_mutating && !enabled);
     m_enable->setText(extension && extension->state == ExtensionStatus::State::NeedsApproval
-        ? QStringLiteral("Approve and enable") : QStringLiteral("Enable"));
+        ? QStringLiteral("Approve and enable")
+        : blocked ? QStringLiteral("Re-enable") : QStringLiteral("Enable"));
     m_disable->setEnabled(extension && !m_mutating && extension->state != ExtensionStatus::State::Disabled);
     m_action->setEnabled(extension && !m_mutating && extensionCanInvokeActions(extension->state)
         && !extension->actions.isEmpty());

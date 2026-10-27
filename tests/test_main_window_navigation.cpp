@@ -77,6 +77,7 @@
 #include <QSpinBox>
 #include <QSystemTrayIcon>
 #include <QTableView>
+#include <QTableWidget>
 #include <QVBoxLayout>
 #include <QTemporaryDir>
 #include <QTreeWidget>
@@ -1236,6 +1237,37 @@ private slots:
         QCOMPARE(host.focusWidget(), bar->m_previous);
         QTest::keyClick(bar->m_previous, Qt::Key_Space);
         QCOMPARE(previous.count(), 1);
+    }
+
+    void crashedExtensionCanBeReenabledInOneStep()
+    {
+        ExtensionsDialog dialog(nullptr);
+        ExtensionStatus crashed;
+        crashed.id = QStringLiteral("example.fixture");
+        crashed.name = QStringLiteral("Fixture extension");
+        crashed.version = QStringLiteral("1.0");
+        crashed.state = ExtensionStatus::State::Crashed;
+        dialog.m_extensions = {crashed};
+        dialog.m_table->setRowCount(1);
+        dialog.m_table->setItem(0, 0, new QTableWidgetItem(crashed.name));
+        dialog.m_table->selectRow(0);
+        dialog.updateActions();
+        QVERIFY(dialog.m_enable->isEnabled());
+        QCOMPARE(dialog.m_enable->text(), QStringLiteral("Re-enable"));
+
+        ExtensionStatus refused = crashed;
+        refused.state = ExtensionStatus::State::Refused;
+        dialog.m_extensions = {refused};
+        dialog.updateActions();
+        QVERIFY(dialog.m_enable->isEnabled());
+        QCOMPARE(dialog.m_enable->text(), QStringLiteral("Re-enable"));
+
+        ExtensionStatus ready = crashed;
+        ready.state = ExtensionStatus::State::Ready;
+        dialog.m_extensions = {ready};
+        dialog.updateActions();
+        QVERIFY(!dialog.m_enable->isEnabled());
+        QCOMPARE(dialog.m_enable->text(), QStringLiteral("Enable"));
     }
 
     void stoppedExtensionActionsStayAvailable()
