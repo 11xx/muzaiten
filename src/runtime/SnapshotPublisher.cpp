@@ -79,7 +79,6 @@ PlayerSnapshot SnapshotPublisher::snapshot() const
     result.queue.sourceKind = session->sourceKind();
     result.queue.sourcePlaylistId = session->sourcePlaylistId();
     result.queue.sourceName = session->sourceName();
-    result.queue.saved = session->loadQueueSnapshotsRoot();
     result.currentTrack = player->currentTrack();
     result.currentTrackSerial = m_currentTrackSerial;
     result.currentIndexSerial = m_currentIndexSerial;

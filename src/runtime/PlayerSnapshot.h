@@ -25,7 +25,6 @@ struct QueueSnapshot {
     QString sourceKind = QStringLiteral("queue");
     qint64 sourcePlaylistId = 0;
     QString sourceName;
-    QJsonObject saved;
 };
 
 struct PlayerSnapshot {
