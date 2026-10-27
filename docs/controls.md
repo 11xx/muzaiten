@@ -65,6 +65,13 @@ the album views.
 
 Refreshing a track list or playlist keeps your selection, the keyboard cursor, and the scroll position on the same rows, even when the rows move.
 
+## Extensions
+
+`Extensions → Manage extensions…` opens the manager: enable or disable
+helpers, inspect their state, errors, and reporting backlog, and run their
+actions. An enabled helper starts on demand; its extension-provided actions
+appear as `Extension: Action` entries in the same menu.
+
 ## Stop after
 
 Choose `Playback > Stop after`, or right-click anywhere on the player timeline.
