@@ -5772,10 +5772,16 @@ void MainWindow::loadTrackAnnotationsForPaths(const QStringList &paths, QObject 
     const quint64 generation = ++m_annotationGenerations[context];
     const quint64 writeEpoch = m_flagWriteEpoch;
     m_core->queryValue(context, [paths](AppCore &core) {
+        // Flagged tracks are few, so one read of each set answers a whole
+        // search or playlist instead of a lookup per row on the runtime thread.
+        Database *database = core.database();
+        const QSet<QString> neverRadio = database ? database->flaggedPaths(Database::TrackFlag::NeverRadio) : QSet<QString>();
+        const QSet<QString> noLearn = database ? database->flaggedPaths(Database::TrackFlag::NoLearn) : QSet<QString>();
         QJsonObject result;
         for (const auto &path : paths) {
             QJsonObject flags;
-            for (const auto &flag : {QStringLiteral("never_radio"), QStringLiteral("no_learn")}) flags.insert(flag, core.trackFlag(path, flag));
+            flags.insert(QStringLiteral("never_radio"), neverRadio.contains(path));
+            flags.insert(QStringLiteral("no_learn"), noLearn.contains(path));
             flags.insert(QStringLiteral("reason"), core.radioPickReason(path));
             result.insert(path, flags);
         }
