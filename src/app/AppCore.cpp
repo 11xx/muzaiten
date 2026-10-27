@@ -1006,6 +1006,9 @@ void AppCore::setupMprisWiring()
         m_mpris->setPositionMs(0);
         updateMprisCapabilities();
     });
+    connect(m_player, &PlayerCore::currentTrackUpdated, this, [this](const Track &track) {
+        m_mpris->setTrack(track);
+    });
     connect(m_player, &PlayerCore::playbackCleared, this, [this]() {
         m_mpris->setTrack({});
     });

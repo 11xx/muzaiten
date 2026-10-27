@@ -928,37 +928,57 @@ void PlayerCore::markTracksMissing(const QStringList &paths)
 
 void PlayerCore::updateTrackRating(const QString &path, int rating0To100, bool hasUserRating)
 {
-    for (Track &queuedTrack : m_queue) {
+    QVector<int> changedRows;
+    for (int row = 0; row < m_queue.size(); ++row) {
+        Track &queuedTrack = m_queue[row];
         if (queuedTrack.path != path) {
             continue;
         }
         queuedTrack.hasUserRating = hasUserRating;
         queuedTrack.effectiveRating0To100 = hasUserRating ? rating0To100 : queuedTrack.rating0To100;
+        changedRows.push_back(row);
     }
+    bool currentUpdated = false;
     if (m_currentTrack.path == path) {
         m_currentTrack.hasUserRating = hasUserRating;
         m_currentTrack.effectiveRating0To100 = hasUserRating ? rating0To100 : m_currentTrack.rating0To100;
+        currentUpdated = true;
+    }
+    if (!changedRows.isEmpty()) {
+        emit queueTracksChanged(changedRows);
+    }
+    if (currentUpdated) {
+        emit currentTrackUpdated(m_currentTrack);
     }
 }
 
 bool PlayerCore::applyRatingSync(const QString &path, int effectiveRating0To100)
 {
     const bool hasUserRating = effectiveRating0To100 >= 0;
-    for (Track &queuedTrack : m_queue) {
+    QVector<int> changedRows;
+    for (int row = 0; row < m_queue.size(); ++row) {
+        Track &queuedTrack = m_queue[row];
         if (queuedTrack.path != path) {
             continue;
         }
         queuedTrack.rating0To100 = effectiveRating0To100;
         queuedTrack.hasUserRating = hasUserRating;
         queuedTrack.effectiveRating0To100 = effectiveRating0To100;
+        changedRows.push_back(row);
     }
-    if (m_currentTrack.path != path) {
-        return false;
+    const bool currentUpdated = m_currentTrack.path == path;
+    if (currentUpdated) {
+        m_currentTrack.rating0To100 = effectiveRating0To100;
+        m_currentTrack.hasUserRating = hasUserRating;
+        m_currentTrack.effectiveRating0To100 = effectiveRating0To100;
     }
-    m_currentTrack.rating0To100 = effectiveRating0To100;
-    m_currentTrack.hasUserRating = hasUserRating;
-    m_currentTrack.effectiveRating0To100 = effectiveRating0To100;
-    return true;
+    if (!changedRows.isEmpty()) {
+        emit queueTracksChanged(changedRows);
+    }
+    if (currentUpdated) {
+        emit currentTrackUpdated(m_currentTrack);
+    }
+    return currentUpdated;
 }
 
 void PlayerCore::resetQueue(const QVector<Track> &tracks, int index, int playNextInsertIndex)

@@ -341,6 +341,39 @@ private slots:
         core.player()->stop();
     }
 
+    void ratingPlayingTrackRefreshesSnapshotAndPlayer()
+    {
+        QTemporaryDir audioRoot;
+        QVERIFY(audioRoot.isValid());
+        const QString path = audioRoot.filePath(QStringLiteral("rated.wav"));
+        QVERIFY(writeSilentWav(path, 20));
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        AppCore &core = coreRuntime.core();
+        Track track;
+        track.path = path;
+        track.parentDir = audioRoot.path();
+        track.filename = QStringLiteral("rated.wav");
+        track.title = QStringLiteral("Rated");
+        track.fileSize = 1;
+        track.fileMtime = 1;
+        QVERIFY2(core.database()->upsertTrack(track), qPrintable(core.database()->lastError()));
+        core.ratingSyncService()->setLocalSource(false);
+        core.player()->resetQueue({track}, 0);
+        core.player()->playAt(0, false);
+        QVERIFY(coreRuntime.drain());
+        QCOMPARE(core.player()->currentTrack().path, path);
+        QSignalSpy updated(coreRuntime.client()->player(), &PlayerClient::currentTrackUpdated);
+
+        core.ratingSyncService()->applyTrackRating(core.player()->currentTrack(), 80, QStringLiteral("test"));
+        QVERIFY(coreRuntime.drain());
+
+        QCOMPARE(coreRuntime.client()->snapshot().currentTrack.effectiveRating0To100, 80);
+        QVERIFY(updated.count() >= 1);
+        QCOMPARE(updated.last().at(0).value<Track>().effectiveRating0To100, 80);
+        core.player()->stop();
+    }
+
     void restoredQueueIsReadyForIpcAndMprisWithoutAWindow()
     {
         QTemporaryDir audioRoot;
