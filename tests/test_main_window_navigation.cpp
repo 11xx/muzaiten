@@ -58,6 +58,7 @@
 #include <QJsonDocument>
 #include <QAction>
 #include <QComboBox>
+#include <QDialog>
 #include <QDialogButtonBox>
 #include <QJsonObject>
 #include <QLabel>
@@ -175,6 +176,12 @@ template <typename Store>
 QJsonObject storedJsonObject(const Store &store, const QString &key)
 {
     return QJsonDocument::fromJson(store.setting(key).toUtf8()).object();
+}
+
+void writeSnapshotRoot(MainWindow &window, const QJsonObject &root)
+{
+    window.m_state->setSetting(QStringLiteral("queue.snapshots"),
+                               QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact)));
 }
 
 QJsonObject ipcRequest(AppCore &core, const QString &command, const QJsonObject &args = {})
@@ -2807,6 +2814,64 @@ private slots:
         QCOMPARE(window.radioSavedQueueLimitSetting(), 15);
     }
 
+    void restoringSavedQueueKeepsTheDisplacedQueue()
+    {
+        NavigationFixture coreRuntime([] { return new RuntimeTest::InertPlayback; });
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        [[maybe_unused]] AppCore &core = coreRuntime.core();
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
+        window.m_state->removeSetting(QStringLiteral("queue.snapshots"));
+
+        const auto makeTrack = [](const QString &path) {
+            Track track;
+            track.path = path;
+            return track;
+        };
+        const Track displacedOne = makeTrack(m_stateRoot.filePath(QStringLiteral("displaced-one.wav")));
+        const Track displacedTwo = makeTrack(m_stateRoot.filePath(QStringLiteral("displaced-two.wav")));
+        const Track restored = makeTrack(m_stateRoot.filePath(QStringLiteral("restored.wav")));
+        QVERIFY(writeSilentWav(displacedOne.path));
+        QVERIFY(writeSilentWav(displacedTwo.path));
+        QVERIFY(writeSilentWav(restored.path));
+
+        window.m_player->resetQueue({restored}, 0);
+        QVERIFY(coreRuntime.drain());
+        window.markQueueAsSpontaneous(QStringLiteral("queue:restored"));
+        QVERIFY(coreRuntime.drain());
+        window.snapshotCurrentQueueAsPrevious();
+        QVERIFY(coreRuntime.drain());
+
+        window.m_player->resetQueue({displacedOne, displacedTwo}, 0);
+        QVERIFY(coreRuntime.drain());
+        window.markQueueAsSpontaneous(QStringLiteral("queue:displaced"));
+        QVERIFY(coreRuntime.drain());
+
+        QTimer dismiss;
+        bool accepted = false;
+        connect(&dismiss, &QTimer::timeout, [&accepted, &dismiss]() {
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (dialog == nullptr) return;
+            accepted = true;
+            dismiss.stop();
+            dialog->accept();
+        });
+        dismiss.start(10);
+        window.restorePreviousQueue();
+        dismiss.stop();
+        QVERIFY(accepted);
+        QVERIFY(coreRuntime.drain());
+
+        QCOMPARE(trackPaths(window.m_player->queue()), (QStringList{restored.path}));
+        const QJsonObject root = window.loadQueueSnapshotsRoot();
+        QStringList backlogIds;
+        for (const QJsonValue &value : root.value(QStringLiteral("backlog")).toArray()) {
+            backlogIds.push_back(value.toObject().value(QStringLiteral("id")).toString());
+        }
+        QVERIFY(backlogIds.contains(QStringLiteral("queue:displaced")));
+        QVERIFY(!backlogIds.contains(QStringLiteral("queue:restored")));
+    }
+
     void radioSnapshotsAreTaggedAndLabeled()
     {
         NavigationFixture coreRuntime;
@@ -2933,7 +2998,7 @@ private slots:
         QJsonArray savedQueues = snapshotRoot.value(QStringLiteral("saved")).toArray();
         savedQueues.append(savedSnapshot);
         snapshotRoot.insert(QStringLiteral("saved"), savedQueues);
-        window.saveQueueSnapshotsRoot(snapshotRoot);
+        writeSnapshotRoot(window, snapshotRoot);
         QVERIFY(coreRuntime.drain());
         const QString savedId = savedSnapshot.value(QStringLiteral("id")).toString();
         QVERIFY(!savedId.isEmpty());
@@ -3055,7 +3120,7 @@ private slots:
         legacyBacklog.append(legacyRegular);
         QJsonObject legacyRoot;
         legacyRoot.insert(QStringLiteral("backlog"), legacyBacklog);
-        window.saveQueueSnapshotsRoot(legacyRoot);
+        writeSnapshotRoot(window, legacyRoot);
         QVERIFY(coreRuntime.drain());
 
         Track newRegularTrack;
@@ -3104,7 +3169,7 @@ private slots:
         backlog.append(snapshot);
         QJsonObject root;
         root.insert(QStringLiteral("backlog"), backlog);
-        window.saveQueueSnapshotsRoot(root);
+        writeSnapshotRoot(window, root);
         QVERIFY(coreRuntime.drain());
 
         const QVector<SavedQueuePlaylistEntry> entries = window.savedQueuePlaylistEntries();

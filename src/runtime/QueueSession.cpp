@@ -113,6 +113,60 @@ QJsonArray radioQueueBacklogFromRoot(const QJsonObject &root)
     return backlog;
 }
 
+bool removeQueueSnapshotFromArray(QJsonArray *array, const QString &keyOrId)
+{
+    if (array == nullptr || keyOrId.isEmpty()) {
+        return false;
+    }
+    for (qsizetype i = 0; i < array->size(); ++i) {
+        const QJsonObject snapshot = array->at(i).toObject();
+        if (queueSnapshotKey(snapshot) == keyOrId || snapshot.value(QStringLiteral("id")).toString() == keyOrId) {
+            array->removeAt(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool removeQueueSnapshotFromRoot(QJsonObject *root, const QString &keyOrId)
+{
+    if (root == nullptr || keyOrId.isEmpty()) {
+        return false;
+    }
+    QJsonArray backlog = queueBacklogFromRoot(*root);
+    QJsonArray radioBacklog = radioQueueBacklogFromRoot(*root);
+    const bool removedFromBacklog = removeQueueSnapshotFromArray(&backlog, keyOrId);
+    const bool removedFromRadioBacklog = removeQueueSnapshotFromArray(&radioBacklog, keyOrId);
+    const bool removedAutomatic = removedFromBacklog || removedFromRadioBacklog;
+    if (removedAutomatic) {
+        root->remove(QStringLiteral("previous"));
+        root->insert(QStringLiteral("backlog"), backlog);
+        root->insert(QStringLiteral("radioBacklog"), radioBacklog);
+        return true;
+    }
+    QJsonArray saved = root->value(QStringLiteral("saved")).toArray();
+    if (removeQueueSnapshotFromArray(&saved, keyOrId)) {
+        root->insert(QStringLiteral("saved"), saved);
+        return true;
+    }
+    const QJsonObject previous = root->value(QStringLiteral("previous")).toObject();
+    if (queueSnapshotKey(previous) == keyOrId || previous.value(QStringLiteral("id")).toString() == keyOrId) {
+        root->remove(QStringLiteral("previous"));
+        return true;
+    }
+    return false;
+}
+
+void trimQueueBacklog(QJsonArray *backlog, int limit)
+{
+    if (backlog == nullptr || limit <= 0) {
+        return;
+    }
+    while (backlog->size() > limit) {
+        backlog->removeLast();
+    }
+}
+
 QVector<QJsonObject> automaticQueueSnapshotsFromRoot(const QJsonObject &root)
 {
     QVector<QJsonObject> snapshots;
@@ -490,6 +544,89 @@ void QueueSession::snapshotCurrentQueueAsPrevious(const QString &source)
 void QueueSession::markQueueAsSpontaneous(const QString &id)
 {
     setQueueIdentity(id.isEmpty() ? newQueueIdentity() : id);
+}
+
+void QueueSession::restoreSnapshot(const QJsonObject &snapshot, const QString &snapshotKey, int playIndex)
+{
+    QVector<Track> tracks;
+    for (const QJsonValue &value : snapshot.value(QStringLiteral("tracks")).toArray()) {
+        Track track = trackFromJson(value.toObject());
+        if (!track.path.isEmpty()) {
+            tracks.push_back(std::move(track));
+        }
+    }
+    if (tracks.isEmpty()) {
+        return;
+    }
+    pushCurrentQueueToBacklog(QString());
+    QJsonObject root = loadQueueSnapshotsRoot();
+    removeQueueSnapshotFromRoot(&root, snapshotKey);
+    saveQueueSnapshotsRoot(root);
+    setQueueIdentity(snapshot.value(QStringLiteral("id")).toString(),
+                     snapshot.value(QStringLiteral("sourceKind")).toString(),
+                     snapshot.value(QStringLiteral("sourcePlaylistId")).toVariant().toLongLong(),
+                     snapshot.value(QStringLiteral("sourceName")).toString());
+    const int index = std::clamp(playIndex, 0, static_cast<int>(tracks.size()) - 1);
+    m_player.resetQueue(tracks, index);
+    m_player.playAt(index);
+}
+
+int QueueSession::removeSnapshots(const QStringList &keys)
+{
+    if (keys.isEmpty()) {
+        return 0;
+    }
+    QJsonObject root = loadQueueSnapshotsRoot();
+    int removed = 0;
+    for (const QString &key : keys) {
+        if (!key.isEmpty() && removeQueueSnapshotFromRoot(&root, key)) {
+            ++removed;
+        }
+    }
+    if (removed > 0) {
+        saveQueueSnapshotsRoot(root);
+    }
+    return removed;
+}
+
+void QueueSession::applySavedQueueLimits(bool regularUnlimited, bool radioUnlimited)
+{
+    m_state.setSetting(QStringLiteral("queue.savedQueueUnlimited"), regularUnlimited ? QStringLiteral("1") : QStringLiteral("0"));
+    m_state.setSetting(QStringLiteral("queue.radioSavedQueueUnlimited"), radioUnlimited ? QStringLiteral("1") : QStringLiteral("0"));
+    QJsonObject root = loadQueueSnapshotsRoot();
+    QJsonArray backlog = queueBacklogFromRoot(root);
+    QJsonArray radioBacklog = radioQueueBacklogFromRoot(root);
+    trimQueueBacklog(&backlog, savedQueueLimitSetting());
+    trimQueueBacklog(&radioBacklog, radioSavedQueueLimitSetting());
+    root.remove(QStringLiteral("previous"));
+    root.insert(QStringLiteral("backlog"), backlog);
+    root.insert(QStringLiteral("radioBacklog"), radioBacklog);
+    saveQueueSnapshotsRoot(root);
+}
+
+void QueueSession::saveCurrentQueueAs(const QString &name)
+{
+    if (name.isEmpty() || m_player.queue().isEmpty()) {
+        return;
+    }
+    ensureCurrentQueueIdentity();
+    QJsonObject snapshot = queueSnapshotObject(name);
+    snapshot.insert(QStringLiteral("id"), newQueueIdentity());
+    QJsonObject root = loadQueueSnapshotsRoot();
+    QJsonArray saved = root.value(QStringLiteral("saved")).toArray();
+    bool replaced = false;
+    for (qsizetype i = 0; i < saved.size(); ++i) {
+        if (saved.at(i).toObject().value(QStringLiteral("name")).toString() == name) {
+            saved.replace(i, snapshot);
+            replaced = true;
+            break;
+        }
+    }
+    if (!replaced) {
+        saved.append(snapshot);
+    }
+    root.insert(QStringLiteral("saved"), saved);
+    saveQueueSnapshotsRoot(root);
 }
 
 void QueueSession::setQueueIdentity(const QString &id, const QString &kind,

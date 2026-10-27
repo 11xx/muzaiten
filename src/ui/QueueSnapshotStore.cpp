@@ -99,10 +99,6 @@ QJsonObject QueueSnapshotStore::loadQueueSnapshotsRoot() const
 {
     return QJsonDocument::fromJson(m_state.setting(QStringLiteral("queue.snapshots")).toUtf8()).object();
 }
-void QueueSnapshotStore::saveQueueSnapshotsRoot(const QJsonObject &root)
-{
-    m_state.setSetting(QStringLiteral("queue.snapshots"), QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact)));
-}
 QJsonObject QueueSnapshotStore::queueSnapshotByKey(const QString &key) const
 {
     const auto root = loadQueueSnapshotsRoot();
@@ -139,4 +135,29 @@ void QueueSnapshotStore::snapshotCurrentQueueAsPrevious(const QString &source)
 void QueueSnapshotStore::markQueueAsSpontaneous(const QString &id)
 {
     m_client.post([id](AppCore &core) { core.queueSession()->markQueueAsSpontaneous(id); });
+}
+void QueueSnapshotStore::restoreSnapshot(const QJsonObject &snapshot, const QString &snapshotKey, int playIndex)
+{
+    m_client.post([snapshot, snapshotKey, playIndex](AppCore &core) {
+        core.queueSession()->restoreSnapshot(snapshot, snapshotKey, playIndex);
+    });
+}
+Async::RequestId QueueSnapshotStore::removeSnapshots(QObject *context, const QStringList &keys,
+                                                     std::function<void(int)> done)
+{
+    return m_client.queryValue(context, [keys](AppCore &core) {
+        return core.queueSession()->removeSnapshots(keys);
+    }, [done = std::move(done)](Async::Result<int> result) {
+        if (result.ok() && done) done(*result.value);
+    });
+}
+void QueueSnapshotStore::applySavedQueueLimits(bool regularUnlimited, bool radioUnlimited)
+{
+    m_client.post([regularUnlimited, radioUnlimited](AppCore &core) {
+        core.queueSession()->applySavedQueueLimits(regularUnlimited, radioUnlimited);
+    });
+}
+void QueueSnapshotStore::saveCurrentQueueAs(const QString &name)
+{
+    m_client.post([name](AppCore &core) { core.queueSession()->saveCurrentQueueAs(name); });
 }

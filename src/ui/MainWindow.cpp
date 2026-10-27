@@ -311,16 +311,6 @@ QJsonArray radioQueueBacklogFromRoot(const QJsonObject &root)
     return backlog;
 }
 
-void trimQueueBacklog(QJsonArray *backlog, int limit)
-{
-    if (backlog == nullptr || limit <= 0) {
-        return;
-    }
-    while (backlog->size() > limit) {
-        backlog->removeLast();
-    }
-}
-
 QVector<QJsonObject> automaticQueueSnapshotsFromRoot(const QJsonObject &root)
 {
     QVector<QJsonObject> snapshots;
@@ -357,50 +347,6 @@ QueueSnapshotChoice queueSnapshotChoice(const QJsonObject &snapshot, int ordinal
     choice.name = queueSnapshotLabel(snapshot, defaultSavedQueueName(ordinal));
     choice.meta = queueSnapshotTimestamp(queueSnapshotSavedAt(snapshot));
     return choice;
-}
-
-bool removeQueueSnapshotFromArray(QJsonArray *array, const QString &keyOrId)
-{
-    if (array == nullptr || keyOrId.isEmpty()) {
-        return false;
-    }
-    for (qsizetype i = 0; i < array->size(); ++i) {
-        const QJsonObject snapshot = array->at(i).toObject();
-        if (queueSnapshotKey(snapshot) == keyOrId || snapshot.value(QStringLiteral("id")).toString() == keyOrId) {
-            array->removeAt(i);
-            return true;
-        }
-    }
-    return false;
-}
-
-bool removeQueueSnapshotFromRoot(QJsonObject *root, const QString &keyOrId)
-{
-    if (root == nullptr || keyOrId.isEmpty()) {
-        return false;
-    }
-    QJsonArray backlog = queueBacklogFromRoot(*root);
-    QJsonArray radioBacklog = radioQueueBacklogFromRoot(*root);
-    const bool removedFromBacklog = removeQueueSnapshotFromArray(&backlog, keyOrId);
-    const bool removedFromRadioBacklog = removeQueueSnapshotFromArray(&radioBacklog, keyOrId);
-    const bool removedAutomatic = removedFromBacklog || removedFromRadioBacklog;
-    if (removedAutomatic) {
-        root->remove(QStringLiteral("previous"));
-        root->insert(QStringLiteral("backlog"), backlog);
-        root->insert(QStringLiteral("radioBacklog"), radioBacklog);
-        return true;
-    }
-    QJsonArray saved = root->value(QStringLiteral("saved")).toArray();
-    if (removeQueueSnapshotFromArray(&saved, keyOrId)) {
-        root->insert(QStringLiteral("saved"), saved);
-        return true;
-    }
-    const QJsonObject previous = root->value(QStringLiteral("previous")).toObject();
-    if (queueSnapshotKey(previous) == keyOrId || previous.value(QStringLiteral("id")).toString() == keyOrId) {
-        root->remove(QStringLiteral("previous"));
-        return true;
-    }
-    return false;
 }
 
 QVector<QueueSnapshotChoice> queueSnapshotChoicesFromRoot(const QJsonObject &root)
@@ -2997,8 +2943,6 @@ QVector<Track> MainWindow::tracksFromSnapshotObject(const QJsonObject &snapshot)
 
 QJsonObject MainWindow::loadQueueSnapshotsRoot() const { return m_queueSnapshotStore->loadQueueSnapshotsRoot(); }
 
-void MainWindow::saveQueueSnapshotsRoot(const QJsonObject &root) { m_queueSnapshotStore->saveQueueSnapshotsRoot(root); }
-
 QVector<SavedQueuePlaylistEntry> MainWindow::savedQueuePlaylistEntries() const
 {
     QVector<SavedQueuePlaylistEntry> entries;
@@ -3058,11 +3002,8 @@ void MainWindow::playQueueSnapshotById(const QString &id, int startIndex)
         statusBar()->showMessage(QStringLiteral("Saved queue is empty"), 3000);
         return;
     }
-    pushCurrentQueueToBacklog(QString());
-    QJsonObject root = loadQueueSnapshotsRoot();
-    removeQueueSnapshotFromRoot(&root, queueSnapshotKey(snapshot));
-    saveQueueSnapshotsRoot(root);
-    adoptQueueSnapshot(snapshot, tracks, std::clamp(startIndex, 0, static_cast<int>(tracks.size()) - 1));
+    m_queueSnapshotStore->restoreSnapshot(snapshot, queueSnapshotKey(snapshot),
+                                          std::clamp(startIndex, 0, static_cast<int>(tracks.size()) - 1));
 }
 
 void MainWindow::addQueueSnapshotByIdToQueue(const QString &id)
@@ -3090,7 +3031,6 @@ void MainWindow::deleteQueueSnapshotById(const QString &id)
     if (id.isEmpty()) {
         return;
     }
-    QJsonObject root = loadQueueSnapshotsRoot();
     const QJsonObject snapshot = queueSnapshotByKey(id);
     const QString name = queueSnapshotLabel(snapshot, QStringLiteral("saved queue"));
     const QString meta = queueSnapshotTimestamp(queueSnapshotSavedAt(snapshot));
@@ -3111,28 +3051,21 @@ void MainWindow::deleteQueueSnapshotById(const QString &id)
         return;
     }
 
-    removeQueueSnapshotFromRoot(&root, id);
-    saveQueueSnapshotsRoot(root);
+    m_queueSnapshotStore->removeSnapshots(this, {id}, [](int) {});
     statusBar()->showMessage(QStringLiteral("Deleted \"%1\"").arg(name), 4000);
 }
 
 void MainWindow::deleteQueueSnapshotsConfirmed(const QStringList &ids)
 {
-    QJsonObject root = loadQueueSnapshotsRoot();
-    int removed = 0;
-    for (const QString &id : ids) {
-        if (!id.isEmpty() && removeQueueSnapshotFromRoot(&root, id)) {
-            ++removed;
+    m_queueSnapshotStore->removeSnapshots(this, ids, [this](int removed) {
+        if (removed == 0) {
+            return;
         }
-    }
-    if (removed == 0) {
-        return;
-    }
-    saveQueueSnapshotsRoot(root);
-    statusBar()->showMessage(QStringLiteral("Deleted %1 saved queue%2")
-                                 .arg(removed)
-                                 .arg(removed == 1 ? QString() : QStringLiteral("s")),
-                             4000);
+        statusBar()->showMessage(QStringLiteral("Deleted %1 saved queue%2")
+                                     .arg(removed)
+                                     .arg(removed == 1 ? QString() : QStringLiteral("s")),
+                                 4000);
+    });
 }
 
 int MainWindow::savedQueueLimitSetting() const { return m_queueSnapshotStore->savedQueueLimitSetting(); }
@@ -3165,17 +3098,7 @@ void MainWindow::configureSavedQueueLimit()
     if (dialog.exec() != QDialog::Accepted) {
         return;
     }
-    m_state->setSetting(QStringLiteral("queue.savedQueueUnlimited"), regularLimit->isChecked() ? QStringLiteral("0") : QStringLiteral("1"));
-    m_state->setSetting(QStringLiteral("queue.radioSavedQueueUnlimited"), radioLimit->isChecked() ? QStringLiteral("0") : QStringLiteral("1"));
-    QJsonObject root = loadQueueSnapshotsRoot();
-    QJsonArray backlog = queueBacklogFromRoot(root);
-    QJsonArray radioBacklog = radioQueueBacklogFromRoot(root);
-    trimQueueBacklog(&backlog, savedQueueLimitSetting());
-    trimQueueBacklog(&radioBacklog, radioSavedQueueLimitSetting());
-    root.remove(QStringLiteral("previous"));
-    root.insert(QStringLiteral("backlog"), backlog);
-    root.insert(QStringLiteral("radioBacklog"), radioBacklog);
-    saveQueueSnapshotsRoot(root);
+    m_queueSnapshotStore->applySavedQueueLimits(!regularLimit->isChecked(), !radioLimit->isChecked());
     statusBar()->showMessage(QStringLiteral("Saved queue limits updated"), 4000);
 }
 
@@ -3276,16 +3199,6 @@ void MainWindow::enqueueTracksFromMenu(const QVector<Track> &tracks, QueueAddMod
     m_queueSnapshotStore->setPlaylistMirrorSuppressed(false);
 }
 
-void MainWindow::adoptQueueSnapshot(const QJsonObject &snapshot, const QVector<Track> &tracks, int playIndex)
-{
-    if (tracks.isEmpty()) return;
-    const qint64 playlistId = snapshot.value(QStringLiteral("sourcePlaylistId")).toVariant().toLongLong();
-    m_queueSnapshotStore->setQueueIdentity(snapshot.value(QStringLiteral("id")).toString(),
-        snapshot.value(QStringLiteral("sourceKind")).toString(), playlistId, snapshot.value(QStringLiteral("sourceName")).toString());
-    m_player->replaceAndPlay(tracks, std::clamp(playIndex, 0, static_cast<int>(tracks.size()) - 1));
-}
-
-
 void MainWindow::replaceQueueWithTracks(const QVector<Track> &tracks, int playIndex, const QString &sourceKind,
                                        qint64 playlistId, const QString &sourceName)
 {
@@ -3321,13 +3234,9 @@ void MainWindow::restorePreviousQueue()
     }
     // The queue being displaced returns to the backlog under its existing id, so
     // restore can toggle without manufacturing duplicate queue identities.
-    pushCurrentQueueToBacklog(QString());
-    QJsonObject updatedRoot = loadQueueSnapshotsRoot();
-    removeQueueSnapshotFromRoot(&updatedRoot, choice.key);
-    saveQueueSnapshotsRoot(updatedRoot);
     const int restoreIndex = std::clamp(snapshot.value(QStringLiteral("index")).toInt(0),
                                         0, static_cast<int>(tracks.size()) - 1);
-    adoptQueueSnapshot(snapshot, tracks, restoreIndex);
+    m_queueSnapshotStore->restoreSnapshot(snapshot, choice.key, restoreIndex);
     statusBar()->showMessage(QStringLiteral("Restored \"%1\" (%2 tracks)").arg(choice.name).arg(tracks.size()), 4000);
 }
 
@@ -3337,8 +3246,7 @@ void MainWindow::saveCurrentQueueAs()
         statusBar()->showMessage(QStringLiteral("Queue is empty"), 3000);
         return;
     }
-    QJsonObject root = loadQueueSnapshotsRoot();
-    const QString defaultName = nextSavedQueueName(root);
+    const QString defaultName = nextSavedQueueName(loadQueueSnapshotsRoot());
     bool ok = false;
     const QString name = QInputDialog::getText(this, QStringLiteral("Save queue as"),
                                                QStringLiteral("Queue-playlist name:"),
@@ -3347,24 +3255,7 @@ void MainWindow::saveCurrentQueueAs()
     if (!ok || name.isEmpty()) {
         return;
     }
-    QJsonArray saved = root.value(QStringLiteral("saved")).toArray();
-    // Replace any existing snapshot with the same name, else append.
-    ensureCurrentQueueIdentity();
-    QJsonObject snapshot = queueSnapshotObject(name);
-    snapshot.insert(QStringLiteral("id"), newQueueIdentity());
-    bool replaced = false;
-    for (qsizetype i = 0; i < saved.size(); ++i) {
-        if (saved.at(i).toObject().value(QStringLiteral("name")).toString() == name) {
-            saved.replace(i, snapshot);
-            replaced = true;
-            break;
-        }
-    }
-    if (!replaced) {
-        saved.append(snapshot);
-    }
-    root.insert(QStringLiteral("saved"), saved);
-    saveQueueSnapshotsRoot(root);
+    m_queueSnapshotStore->saveCurrentQueueAs(name);
     statusBar()->showMessage(QStringLiteral("Saved queue \"%1\"").arg(name), 4000);
 }
 

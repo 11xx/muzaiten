@@ -1,8 +1,12 @@
 #pragma once
 
+#include "core/AsyncResult.h"
+
 #include <QObject>
 #include <QJsonObject>
+#include <QStringList>
 #include <QVector>
+#include <functional>
 
 class CoreClient;
 class SettingsMirror;
@@ -24,7 +28,6 @@ public:
     void scheduleQueueStateSave(bool immediate = false);
     QJsonObject queueSnapshotObject(const QString &name, const QString &source = {}) const;
     QJsonObject loadQueueSnapshotsRoot() const;
-    void saveQueueSnapshotsRoot(const QJsonObject &root);
     QJsonObject queueSnapshotByKey(const QString &key) const;
     int savedQueueLimitSetting() const;
     int radioSavedQueueLimitSetting() const;
@@ -37,6 +40,10 @@ public:
     void pushCurrentQueueToBacklog(const QString &name, const QString &source = {});
     void snapshotCurrentQueueAsPrevious(const QString &source = {});
     void markQueueAsSpontaneous(const QString &id = {});
+    void restoreSnapshot(const QJsonObject &snapshot, const QString &snapshotKey, int playIndex);
+    Async::RequestId removeSnapshots(QObject *context, const QStringList &keys, std::function<void(int)> done);
+    void applySavedQueueLimits(bool regularUnlimited, bool radioUnlimited);
+    void saveCurrentQueueAs(const QString &name);
 signals:
     void sourceChanged();
     void snapshotsChanged();

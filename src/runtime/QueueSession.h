@@ -2,6 +2,7 @@
 #include <QByteArray>
 #include <QObject>
 #include <QJsonObject>
+#include <QStringList>
 #include <QVector>
 class Database;
 class PlayerCore;
@@ -39,6 +40,10 @@ public:
     void pushCurrentQueueToBacklog(const QString &, const QString & = {});
     void snapshotCurrentQueueAsPrevious(const QString & = {});
     void markQueueAsSpontaneous(const QString & = {});
+    void restoreSnapshot(const QJsonObject &snapshot, const QString &snapshotKey, int playIndex);
+    int removeSnapshots(const QStringList &keys);
+    void applySavedQueueLimits(bool regularUnlimited, bool radioUnlimited);
+    void saveCurrentQueueAs(const QString &name);
 signals:
     void sourceChanged();
     void snapshotsChanged();

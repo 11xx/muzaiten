@@ -192,7 +192,6 @@ private:
     QJsonObject queueSnapshotObject(const QString &name, const QString &source = {}) const;
     QVector<Track> tracksFromSnapshotObject(const QJsonObject &snapshot) const;
     QJsonObject loadQueueSnapshotsRoot() const;
-    void saveQueueSnapshotsRoot(const QJsonObject &root);
     QVector<SavedQueuePlaylistEntry> savedQueuePlaylistEntries() const;
     QJsonObject queueSnapshotByKey(const QString &keyOrId) const;
     void refreshSavedQueuePlaylistEntries();
@@ -205,7 +204,6 @@ private:
     void ensureCurrentQueueIdentity();
     bool currentQueueBacklogEligible() const;
     void pushCurrentQueueToBacklog(const QString &name, const QString &source = {});
-    void adoptQueueSnapshot(const QJsonObject &snapshot, const QVector<Track> &tracks, int playIndex);
     void markQueueAsSpontaneous(const QString &id = {});
     void loadExplorerState();
     void saveExplorerState();
