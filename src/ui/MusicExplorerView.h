@@ -149,6 +149,8 @@ private:
     QHash<QString, QImage> m_artByTitle;
     std::function<void(const Album &, QObject *, std::function<void(QVector<Track>)>)> m_trackProvider;
     quint64 m_tracksRevision = 0;
+    // The album whose tracks the inline table currently lists.
+    QString m_inlineTracksTitle;
     int m_currentAlbumRow = -1;
     int m_expandedAlbumRow = -1;
     int m_columnCount = 1;

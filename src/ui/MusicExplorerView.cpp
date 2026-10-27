@@ -1067,6 +1067,7 @@ void MusicExplorerView::clearContent()
     m_inlineTrackTable->setParent(this);
     m_inlineTrackTable->hide();
     m_expandedPanel = nullptr;
+    m_inlineTracksTitle.clear();
     m_cards.clear();
     m_gridRows.clear();
     while (QLayoutItem *item = m_rows->takeAt(0)) {
@@ -1202,6 +1203,7 @@ bool MusicExplorerView::removeExpandedPanelInPlace()
     m_expandedPanel = nullptr;
     m_expandedAlbumRow = -1;
     m_expandedAlbumTitle.clear();
+    m_inlineTracksTitle.clear();
     setFocus(Qt::OtherFocusReason);
     m_rows->activate();
     updateCardSelection();
@@ -1237,6 +1239,7 @@ void MusicExplorerView::clearExpandedAlbum()
     }
     m_expandedAlbumRow = -1;
     m_expandedAlbumTitle.clear();
+    m_inlineTracksTitle.clear();
     m_inlineTrackTable->setParent(this);
     m_inlineTrackTable->hide();
     setFocus(Qt::OtherFocusReason);
@@ -1250,12 +1253,23 @@ void MusicExplorerView::refreshExpandedTracks()
         ? m_expandedAlbumRow
         : rowForTitle(m_expandedAlbumTitle);
     const quint64 revision = ++m_tracksRevision;
-    if (!m_trackProvider || row < 0) return;
+    if (!m_trackProvider || row < 0) {
+        m_inlineTrackTable->setTracks({});
+        m_inlineTracksTitle.clear();
+        return;
+    }
     const QString title = m_expandedAlbumTitle;
+    if (m_inlineTracksTitle != title) {
+        // The table still lists the previously expanded album. Clear it before
+        // its read starts, so a row cannot activate the wrong album's track.
+        m_inlineTrackTable->setTracks({});
+        m_inlineTracksTitle.clear();
+    }
     const QPointer<MusicExplorerView> guard(this);
     m_trackProvider(m_albums.at(row), this, [guard, revision, title](QVector<Track> tracks) {
         if (!guard || guard->m_tracksRevision != revision || guard->m_expandedAlbumTitle != title) return;
         guard->m_inlineTrackTable->setTracks(tracks);
+        guard->m_inlineTracksTitle = title;
     });
 }
 
