@@ -93,11 +93,16 @@ AudioAnalysisStatusDialog::AudioAnalysisStatusDialog(
     auto *form = new QFormLayout;
     form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     root->addLayout(form, 1);
+    // The last-run section arrives asynchronously but belongs above the live
+    // section, so it fills a slot reserved before the constructor adds the
+    // live group and buttons.
+    auto *lastSlot = new QVBoxLayout;
+    root->addLayout(lastSlot);
 
     auto *loading = valueLabel(QStringLiteral("Loading analysis status"), this);
     form->addRow(loading);
     AsyncUiWork::run(this, [featuresPath] { return AudioAnalysisData::loadStatus(featuresPath); },
-        [this, form, root, loading, featuresBinary](AudioAnalysisData::StatusSummary summary) {
+        [this, form, lastSlot, loading, featuresBinary](AudioAnalysisData::StatusSummary summary) {
             form->removeRow(loading);
     form->addRow(QStringLiteral("Features path"), valueLabel(summary.path, this));
     form->addRow(QStringLiteral("Present"), valueLabel(yesNo(summary.found), this));
@@ -158,7 +163,7 @@ AudioAnalysisStatusDialog::AudioAnalysisStatusDialog(
                                         lastGroup));
             lastForm->addRow(QStringLiteral("Power"),
                              valueLabel(powerText(summary.lastRun.power), lastGroup));
-            root->addWidget(lastGroup);
+            lastSlot->addWidget(lastGroup);
         }
     }
 
