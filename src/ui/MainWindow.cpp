@@ -769,6 +769,14 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     connect(m_core, &CoreClient::semanticStatusFinished, this, [this](quint64 generation, const QJsonObject &status, const QString &error) {
         finishSemanticStatusRequest(generation, m_semanticStatusForDownload, status, error);
     });
+    connect(m_core, &CoreClient::semanticModelProgress, this, [this](const QJsonObject &event) {
+        if (event.value(QStringLiteral("event")).toString() != QLatin1String("progress")) return;
+        const double completed = event.value(QStringLiteral("completed")).toDouble();
+        const double total = event.value(QStringLiteral("total")).toDouble();
+        statusBar()->showMessage(total > 0
+            ? QStringLiteral("Downloading semantic model… %1%").arg(completed * 100.0 / total, 0, 'f', 1)
+            : QStringLiteral("Downloading semantic model…"));
+    });
     connect(m_core, &CoreClient::semanticModelFinished, this, [this](const QString &error) {
         statusBar()->showMessage(error.isEmpty() ? QStringLiteral("Semantic model is ready")
             : QStringLiteral("Semantic model download failed: %1").arg(error), 8000);

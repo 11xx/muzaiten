@@ -263,6 +263,8 @@ void AnalysisService::downloadSemanticModel(const QString &binary, const QString
     });
     process->setProgram(binary);
     process->setArguments({QStringLiteral("model"),QStringLiteral("download"),QStringLiteral("--components"),components,QStringLiteral("--progress=jsonl")});
+    emit notice(QStringLiteral("Starting semantic model download…"), 0);
+    emit semanticModelProgress({});
     process->start();
 }
 void AnalysisService::shutdown()

@@ -42,6 +42,7 @@ SnapshotPublisher::SnapshotPublisher(AppCore &core, QObject *parent)
     });
     connect(core.scanService(), &ScanService::busyChanged, this, &SnapshotPublisher::publish);
     connect(core.analysisService(), &AnalysisService::statusChanged, this, &SnapshotPublisher::publish);
+    connect(core.analysisService(), &AnalysisService::semanticModelProgress, this, &SnapshotPublisher::publish);
     connect(core.analysisService(), &AnalysisService::semanticModelFinished, this, &SnapshotPublisher::publish);
     connect(core.importService(), &ImportService::mpdProgress, this, &SnapshotPublisher::publish);
     connect(core.importService(), &ImportService::mpdFinished, this, &SnapshotPublisher::publish);
