@@ -61,14 +61,14 @@ CommandReply executeCommand(AppCore &core, SnapshotPublisher &publisher,
         result.error = {QStringLiteral("invalid_destination"), QStringLiteral("Queue destination is outside the queue")};
         return result;
     }
-    // A queued output resume must never override a later explicit transport edit.
+    // A queued output resume must never override a later explicit transport
+    // edit. Queue-only edits leave the current track in place, and the resumed
+    // row is checked against the queue when the resume runs.
     switch (command.kind) {
     case Kind::Stop:
     case Kind::Next: case Kind::Previous: case Kind::Seek: case Kind::SeekRelative:
-    case Kind::PlayAt: case Kind::AppendAndPlay: case Kind::MoveRows: case Kind::RemoveRows:
-    case Kind::ClearKeepingCurrent: case Kind::ClearAll: case Kind::ResetQueue: case Kind::ReplaceAndPlay:
-    case Kind::PlayTracksNext: case Kind::AppendTracks: case Kind::InjectTracks:
-    case Kind::CollapsePlayNext:
+    case Kind::PlayAt: case Kind::AppendAndPlay: case Kind::ClearAll: case Kind::ResetQueue:
+    case Kind::ReplaceAndPlay:
         output->invalidatePendingTransport();
         core.playbackStateKeeper()->invalidateResume();
         break;

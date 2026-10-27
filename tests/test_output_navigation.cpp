@@ -770,6 +770,45 @@ private slots:
         core.backend()->stop();
     }
 
+    // A queue edit that leaves the current track alone does not cancel the
+    // resume belonging to an output switch.
+    void queueEditDuringOutputWaitKeepsResume()
+    {
+        FakeAudioGraph graph;
+        graph.cards = {{42, 3, QStringLiteral("alsa_card.a"), QStringLiteral("Card A"), false, false}};
+        NavigationFixture runtime;
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        auto *output = core.outputController();
+        Track track;
+        track.path = m_stateRoot.filePath(QStringLiteral("queued-resume.wav"));
+        track.durationMs = 120000;
+        QVERIFY(writeSilentWav(track.path));
+        core.player()->resetQueue({track}, 0);
+        core.player()->playAt(0);
+        QTRY_COMPARE_WITH_TIMEOUT(core.backend()->state(), PlaybackBackend::State::Playing, 5000);
+        core.backend()->stop();
+
+        const auto before = output->findChildren<QTimer *>();
+        output->applyOutputProfile(PlaybackProfile{}, QStringLiteral("hw:3"), -1, 0, 5000, true, true,
+                                   QStringLiteral("alsa_card.a"));
+        const auto waits = ownershipTimers(*output, before);
+        QCOMPARE(waits.size(), 1);
+
+        Track appended;
+        appended.path = m_stateRoot.filePath(QStringLiteral("appended.wav"));
+        QVERIFY(writeSilentWav(appended.path));
+        runtime.client()->player()->appendTracks({appended});
+        QVERIFY(runtime.drain());
+
+        for (int tick = 0; tick < 11; ++tick)
+            QVERIFY(QMetaObject::invokeMethod(waits.first(), "timeout", Qt::DirectConnection));
+        QTRY_COMPARE_WITH_TIMEOUT(core.backend()->state(), PlaybackBackend::State::Playing, 2000);
+        QCOMPARE(core.player()->currentTrack().path, track.path);
+        QCOMPARE(core.player()->queue().size(), 2);
+        core.backend()->stop();
+    }
+
     void delayedRestoreBelongsToItsStart_data()
     {
         QTest::addColumn<QString>("action");
