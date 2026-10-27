@@ -15,6 +15,22 @@ QString extensionStateName(ExtensionStatus::State state)
     }
     return QStringLiteral("refused");
 }
+bool extensionCanInvokeActions(ExtensionStatus::State state)
+{
+    switch (state) {
+    case ExtensionStatus::State::Disabled:
+    case ExtensionStatus::State::NeedsApproval:
+    case ExtensionStatus::State::Crashed:
+    case ExtensionStatus::State::Refused:
+        return false;
+    case ExtensionStatus::State::Stopped:
+    case ExtensionStatus::State::Starting:
+    case ExtensionStatus::State::Ready:
+    case ExtensionStatus::State::NeedsAttention:
+        return true;
+    }
+    return false;
+}
 QJsonObject extensionStatusJson(const ExtensionStatus &status)
 {
     QJsonArray actions;

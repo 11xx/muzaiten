@@ -8,6 +8,7 @@
 #include "db/Database.h"
 #include "db/SettingsStore.h"
 #include "db/PlaylistDatabase.h"
+#include "extensions/ExtensionHost.h"
 #include "ipc/IpcServer.h"
 #include "mpris/MprisService.h"
 #include "player/PlayerCore.h"
@@ -36,6 +37,7 @@
 #include "ui/MainWindow.h"
 #include "ui/PlayerBar.h"
 #include "ui/RightSidebar.h"
+#include "ui/ExtensionsDialog.h"
 #include "runtime/QueueSession.h"
 #undef private
 #include "NavigationFixture.h"
@@ -1234,6 +1236,81 @@ private slots:
         QCOMPARE(host.focusWidget(), bar->m_previous);
         QTest::keyClick(bar->m_previous, Qt::Key_Space);
         QCOMPARE(previous.count(), 1);
+    }
+
+    void stoppedExtensionActionsStayAvailable()
+    {
+        const QString stateRoot = qEnvironmentVariable("MUZAITEN_STATE_ROOT");
+        QVERIFY(!stateRoot.isEmpty());
+        const QString manifestDir = QDir(stateRoot).filePath(QStringLiteral("data/extensions"));
+        QVERIFY(QDir().mkpath(manifestDir));
+        const QString fixture = QFileInfo(QDir(QCoreApplication::applicationDirPath())
+            .filePath(QStringLiteral("../../tests/fixtures/extension_fixture.py"))).canonicalFilePath();
+        QVERIFY2(QFileInfo(fixture).isExecutable(), qPrintable(fixture));
+        const QString executable = QDir(manifestDir).filePath(QStringLiteral("extension_fixture.py"));
+        QVERIFY(QFile::copy(fixture, executable));
+        QVERIFY(QFile::setPermissions(executable, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        const QString id = QStringLiteral("example.fixture");
+        const QJsonObject manifest{
+            {QStringLiteral("manifest_version"), 1}, {QStringLiteral("id"), id},
+            {QStringLiteral("name"), QStringLiteral("Fixture extension")},
+            {QStringLiteral("version"), QStringLiteral("1.0")},
+            {QStringLiteral("executable"), executable},
+            {QStringLiteral("args"), QJsonArray{QStringLiteral("--id"), id}},
+            {QStringLiteral("protocol_versions"), QJsonArray{1}},
+            {QStringLiteral("capabilities"), QJsonArray{QStringLiteral("actions"), QStringLiteral("media.resolve"), QStringLiteral("playback.report")}},
+            {QStringLiteral("actions"), QJsonArray{QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("fixture")},
+                {QStringLiteral("label"), QStringLiteral("Run fixture")},
+                {QStringLiteral("placement"), QStringLiteral("extensions-menu")},
+                {QStringLiteral("input"), QStringLiteral("none")}}}}};
+        QFile file(QDir(manifestDir).filePath(id + QStringLiteral(".extension.json")));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        const QByteArray bytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
+        QCOMPARE(file.write(bytes), bytes.size());
+        file.close();
+
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        AppCore &core = coreRuntime.core();
+        QTRY_VERIFY(core.extensionHost()->handleIpc(QStringLiteral("extensions-status"), {})
+            .value(QStringLiteral("storage_ready")).toBool());
+        QVERIFY(core.extensionHost()->setEnabled(id, true));
+        QCOMPARE(core.extensionHost()->extensions().first().state, ExtensionStatus::State::Stopped);
+
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
+        ExtensionsDialog dialog(coreRuntime.client(), &window);
+        QTRY_VERIFY(dialog.m_action->isEnabled());
+        QVERIFY(!dialog.m_extensions.isEmpty());
+        QCOMPARE(dialog.m_extensions.first().state, ExtensionStatus::State::Stopped);
+
+        QMenu *extensionsMenu = nullptr;
+        for (QAction *action : window.m_playerBar->m_menuBar->actions()) {
+            if (action->text() == QStringLiteral("Extensions")) {
+                extensionsMenu = action->menu();
+                break;
+            }
+        }
+        QVERIFY(extensionsMenu != nullptr);
+        emit window.m_playerBar->extensionsMenuAboutToShow();
+        QTRY_VERIFY([&] {
+            for (QAction *action : extensionsMenu->actions()) {
+                if (action->text().contains(QStringLiteral("Run fixture"))) return true;
+            }
+            return false;
+        }());
+
+        QAction *invoke = nullptr;
+        for (QAction *action : extensionsMenu->actions()) {
+            if (action->text().contains(QStringLiteral("Run fixture"))) {
+                invoke = action;
+                break;
+            }
+        }
+        QVERIFY(invoke != nullptr);
+        invoke->trigger();
+        QTRY_COMPARE(core.extensionHost()->extensions().first().state, ExtensionStatus::State::Ready);
     }
 
     void playerBarGraysVolumeWhenControlIsDisabled()

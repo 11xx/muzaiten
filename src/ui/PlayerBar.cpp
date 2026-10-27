@@ -1766,7 +1766,7 @@ void PlayerBar::setExtensions(const QVector<ExtensionStatus> &extensions)
     m_extensionsMenu->addAction(QStringLiteral("Manage extensions…"), this, &PlayerBar::manageExtensionsRequested);
     bool separator = false;
     for (const auto &extension : extensions) {
-        if (extension.state != ExtensionStatus::State::Ready) continue;
+        if (!extensionCanInvokeActions(extension.state)) continue;
         for (const auto &action : extension.actions) {
             if (action.placement != QStringLiteral("extensions-menu")) continue;
             if (!separator) { m_extensionsMenu->addSeparator(); separator = true; }

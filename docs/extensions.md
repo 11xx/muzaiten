@@ -10,7 +10,9 @@ native C++ ABI or receive widget or database pointers.
 Open the Extensions manager to inspect discovered helpers and their actions,
 state, last error, and reporting backlog. Extensions start disabled. Enabling
 one approves the current manifest and executable fingerprints. A changed
-manifest or executable needs approval again.
+manifest or executable needs approval again. An enabled helper starts on demand
+when one of its actions is invoked, so its actions remain listed while it is
+stopped or starting.
 
 An enabled helper runs as the current user without a sandbox. Capability
 grants restrict the protocol operations the host accepts; they do not restrict

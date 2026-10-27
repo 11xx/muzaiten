@@ -72,7 +72,7 @@ void ExtensionsDialog::updateActions()
     m_enable->setText(extension && extension->state == ExtensionStatus::State::NeedsApproval
         ? QStringLiteral("Approve and enable") : QStringLiteral("Enable"));
     m_disable->setEnabled(extension && !m_mutating && extension->state != ExtensionStatus::State::Disabled);
-    m_action->setEnabled(extension && !m_mutating && extension->state == ExtensionStatus::State::Ready
+    m_action->setEnabled(extension && !m_mutating && extensionCanInvokeActions(extension->state)
         && !extension->actions.isEmpty());
 }
 

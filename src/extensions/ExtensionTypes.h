@@ -26,6 +26,10 @@ struct ActionResult {
     QString message;
 };
 QString extensionStateName(ExtensionStatus::State state);
+// An enabled extension keeps its actions available while its helper is idle;
+// invoking one starts the helper. Disabled, unapproved, crashed and refused
+// entries cannot run actions.
+bool extensionCanInvokeActions(ExtensionStatus::State state);
 QJsonObject extensionStatusJson(const ExtensionStatus &status);
 Q_DECLARE_METATYPE(ExtensionAction)
 Q_DECLARE_METATYPE(ExtensionStatus)
