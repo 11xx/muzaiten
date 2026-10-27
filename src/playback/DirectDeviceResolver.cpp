@@ -17,20 +17,17 @@ AudioDeviceControl::DirectTarget DirectDeviceResolver::resolve(const QString &st
                                                                const QString &savedDevice)
 {
     using Status = AudioDeviceControl::DirectTarget::Status;
-    if (stableId.isEmpty())
-        return AudioDeviceControl::resolveDirect(stableId, savedDevice);
-    const quint64 revision = AudioDeviceControl::snapshotRevision();
-    if (revision != m_graphRevision) {
-        m_cache.clear();
-        m_graphRevision = revision;
+    if (m_watching && !stableId.isEmpty() && stableId == m_cachedId)
+        return m_cached;
+    const AudioDeviceControl::DirectTarget target = AudioDeviceControl::resolveDirect(stableId, savedDevice);
+    // Only a found card is reused; an absent one is looked for again at the
+    // next use, since PipeWire may register it after the device node appears.
+    if (target.status == Status::Resolved) {
+        m_cachedId = stableId;
+        m_cached = target;
+    } else {
+        invalidate();
     }
-    const auto now = std::chrono::steady_clock::now();
-    if (const auto entry = m_cache.constFind(stableId); entry != m_cache.cend() && now < entry->expires)
-        return entry->target;
-    const auto target = AudioDeviceControl::resolveDirect(stableId, savedDevice);
-    const auto expires = m_watching && target.status == Status::Resolved
-        ? std::chrono::steady_clock::time_point::max() : now + std::chrono::milliseconds(1500);
-    m_cache.insert(stableId, Entry{target, expires});
     return target;
 }
 
@@ -43,6 +40,6 @@ void DirectDeviceResolver::handleDeviceNodesChanged()
 void DirectDeviceResolver::invalidate()
 {
     AudioDeviceControl::invalidateSnapshot();
-    m_graphRevision = AudioDeviceControl::snapshotRevision();
-    m_cache.clear();
+    m_cachedId.clear();
+    m_cached = {};
 }

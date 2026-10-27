@@ -173,9 +173,9 @@ private slots:
         QCOMPARE(graph.profileSwitches, expected);
     }
 
-    // Found cards and misses are reused within their cache lifetime. An
-    // explicit invalidation and a device-node event each force a fresh graph.
-    void resolverCachesFoundAndMissingCardsUntilInvalidation()
+    // A found card is reused until a sound card appears or goes away; an
+    // absent one is looked for again at every use.
+    void resolverReusesOnlyFoundCards()
     {
         FakeAudioGraph graph;
         graph.cards = {{42, 3, QStringLiteral("alsa_card.a"), QStringLiteral("Card A")}};
@@ -183,18 +183,13 @@ private slots:
         QCOMPARE(resolver.resolve(QStringLiteral("alsa_card.a"), QString()).hwPath, QStringLiteral("hw:3"));
         const int afterFirst = graph.dumps;
         resolver.resolve(QStringLiteral("alsa_card.a"), QString());
-        QCOMPARE(graph.dumps, afterFirst);
+        QCOMPARE(graph.dumps, resolver.m_watching ? afterFirst : afterFirst + 1);
 
         graph.cards.clear();
         resolver.invalidate();
         QCOMPARE(resolver.resolve(QStringLiteral("alsa_card.a"), QStringLiteral("hw:3")).status, Status::Unavailable);
         const int afterAbsent = graph.dumps;
-        QCOMPARE(resolver.resolve(QStringLiteral("alsa_card.a"), QStringLiteral("hw:3")).status, Status::Unavailable);
-        QCOMPARE(graph.dumps, afterAbsent);
-
-        graph.cards = {{42, 4, QStringLiteral("alsa_card.a"), QStringLiteral("Card A")}};
-        resolver.invalidate();
-        QCOMPARE(resolver.resolve(QStringLiteral("alsa_card.a"), QStringLiteral("hw:3")).hwPath, QStringLiteral("hw:4"));
+        resolver.resolve(QStringLiteral("alsa_card.a"), QStringLiteral("hw:3"));
         QCOMPARE(graph.dumps, afterAbsent + 1);
 
         // A device-node change forgets the reused answer at once and
@@ -206,21 +201,15 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(changed.count(), 1, 3000);
     }
 
-    // A card can register after the device-node event. An unannounced arrival
-    // remains a cached miss initially, then is found when that miss expires.
-    void resolverExpiresMissingCardsForDelayedRegistration()
+    // A card may register after the device-node event; an absent answer is not
+    // reused, so the next use finds it.
+    void resolverLooksAgainForACardRegisteredAfterAMiss()
     {
         FakeAudioGraph graph;
         DirectDeviceResolver resolver;
         QCOMPARE(resolver.resolve(QStringLiteral("alsa_card.a"), QStringLiteral("hw:3")).status, Status::Unavailable);
-        const int afterAbsent = graph.dumps;
         graph.cards = {{42, 7, QStringLiteral("alsa_card.a"), QStringLiteral("Card A")}};
-        QCOMPARE(resolver.resolve(QStringLiteral("alsa_card.a"), QStringLiteral("hw:3")).status, Status::Unavailable);
-        QCOMPARE(graph.dumps, afterAbsent);
-        QTRY_COMPARE_WITH_TIMEOUT(resolver.resolve(QStringLiteral("alsa_card.a"), QStringLiteral("hw:3")).status,
-                                  Status::Resolved, 3000);
         QCOMPARE(resolver.resolve(QStringLiteral("alsa_card.a"), QStringLiteral("hw:3")).hwPath, QStringLiteral("hw:7"));
-        QCOMPARE(graph.dumps, afterAbsent + 1);
         QVERIFY(graph.profileSwitches.isEmpty());
     }
 };
