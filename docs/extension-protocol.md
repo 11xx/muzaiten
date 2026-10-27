@@ -145,7 +145,12 @@ identity, rather than a stream URL, is persisted in tracks and queue snapshots.
 
 Handles are ephemeral. Allowed URLs are HTTPS, local file URLs and HTTP to
 literal loopback addresses or `localhost`. Expiry is required and must be a
-future Unix time in milliseconds. Playback re-resolves near expiry. URL text
+future Unix time in milliseconds; the host refuses a handle that expires
+within 30 seconds of resolution. A handle resolved for `play` starts the
+track when playback is requested. The handle resolved for `prepare-next` is
+looked up once, when preparation starts, and is opened at the gapless
+boundary without being resolved again, so it must stay valid for the rest of
+the current track. URL text
 is limited to 16 KiB. `report_context` is an object of at most 4 KiB. It must
 contain only durable correlation data suitable for the local outbox, never
 credentials or an ephemeral URL. Format metadata is informational; the playback
