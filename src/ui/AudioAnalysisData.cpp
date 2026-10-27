@@ -201,6 +201,8 @@ QString progressLabel(const LiveStatus &status)
         label = QStringLiteral("Building similarity neighbors… %1/%2 groups").arg(status.analyzed).arg(status.total);
     } else if (status.phase == LiveStatus::Phase::WritingFeatures) {
         label = QStringLiteral("Writing features… %1/%2 groups").arg(status.analyzed).arg(status.total);
+    } else if (status.phase == LiveStatus::Phase::Grouping) {
+        label = QStringLiteral("Grouping…");
     } else {
         // File-phase label is byte-stable for existing tests and menu UX.
         label = QStringLiteral("Analyzing… %1/%2").arg(status.analyzed).arg(status.total);

@@ -785,16 +785,39 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         m_audioAnalysisRunState.running = status.running;
         m_audioAnalysisRunState.power = status.power;
         m_audioAnalysisRunState.elapsedSecs = status.elapsedSecs;
-        handleAudioAnalysisProgressLine(QString::fromUtf8(QJsonDocument(status.progress).toJson(QJsonDocument::Compact)));
-        m_playerBar->setAudioAnalysisRunStatus(status.running, AudioAnalysisData::progressLabel(m_audioAnalysisRunState));
+        const bool labelSet = handleAudioAnalysisProgressLine(
+            QString::fromUtf8(QJsonDocument(status.progress).toJson(QJsonDocument::Compact)));
+        if (status.running && m_audioAnalysisRunState.phase == AudioAnalysisData::LiveStatus::Phase::Idle) {
+            m_audioAnalysisRunState.phase = AudioAnalysisData::LiveStatus::Phase::AnalyzingFiles;
+        }
+        if (!labelSet) {
+            m_playerBar->setAudioAnalysisRunStatus(status.running,
+                status.running ? AudioAnalysisData::progressLabel(m_audioAnalysisRunState) : QString());
+        }
     });
     connect(m_core, &CoreClient::analysisFinished, this, [this](const QJsonObject &result, const QString &error, bool canceled) {
-        m_audioAnalysisRunState.running = false;
+        const bool restarting = m_audioAnalysisRestartPending;
+        m_audioAnalysisRestartPending = false;
+        m_audioAnalysisRunState = {};
         m_playerBar->setAudioAnalysisRunStatus(false, {});
-        statusBar()->showMessage(!error.isEmpty() ? error : canceled ? QStringLiteral("Audio analysis canceled")
-            : AudioAnalysisData::finalSummary(result.value(QStringLiteral("scanned")).toInt(),
-                result.value(QStringLiteral("skipped")).toInt(), result.value(QStringLiteral("failed")).toInt(),
-                result.value(QStringLiteral("groups")).toInt(), result.value(QStringLiteral("elapsed_secs")).toDouble()), 10000);
+        if (!error.isEmpty()) {
+            const QString message = error.startsWith(QStringLiteral("Audio analysis"))
+                ? error : QStringLiteral("Audio analysis failed: %1").arg(error);
+            statusBar()->showMessage(message, 10000);
+        } else if (canceled) {
+            if (!restarting) {
+                statusBar()->showMessage(
+                    QStringLiteral("Audio analysis stopped: completed work is saved; run again to resume"), 8000);
+            }
+        } else {
+            statusBar()->showMessage(AudioAnalysisData::finalSummary(
+                result.value(QStringLiteral("scanned")).toInt(),
+                result.value(QStringLiteral("skipped")).toInt(),
+                result.value(QStringLiteral("failed")).toInt(),
+                result.value(QStringLiteral("groups")).toInt(),
+                result.value(QStringLiteral("elapsed_secs")).toDouble(),
+                result.value(QStringLiteral("features_written")).toInt(-1)), 10000);
+        }
     });
     connect(m_state, &SettingsMirror::writeFailed, this, [this](quint64, const QString &error) { showStorageError(error); });
     connect(m_librarySettings, &SettingsMirror::writeFailed, this, [this](quint64, const QString &error) { showStorageError(error); });
@@ -966,6 +989,7 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         // Apply live: stop the running scan (completed work is committed as
         // it streams) and restart it at the new power once it exits.
         if (value != previous && m_core->snapshot().analysisRunning) {
+            m_audioAnalysisRestartPending = true;
             m_core->post([power](AppCore &core) { core.analysisService()->restartWithPower(power); });
             statusBar()->showMessage(QStringLiteral("Applying %1 analysis power, restarting analysis...").arg(value), 6000);
         }
@@ -4058,10 +4082,10 @@ void MainWindow::startAudioAnalysis()
 
 void MainWindow::cancelAudioAnalysis() { m_core->post([](AppCore &core) { core.analysisService()->cancel(); }); }
 
-void MainWindow::handleAudioAnalysisProgressLine(const QString &line)
+bool MainWindow::handleAudioAnalysisProgressLine(const QString &line)
 {
     if (line.isEmpty()) {
-        return;
+        return false;
     }
     QJsonParseError jsonError;
     const QJsonDocument eventDocument = QJsonDocument::fromJson(line.toUtf8(), &jsonError);
@@ -4100,7 +4124,7 @@ void MainWindow::handleAudioAnalysisProgressLine(const QString &line)
             }
             m_playerBar->setAudioAnalysisRunStatus(
                 true, AudioAnalysisData::progressLabel(m_audioAnalysisRunState));
-            return;
+            return true;
         }
         if (kind == QLatin1String("phase")) {
             m_audioAnalysisRunState.running = true;
@@ -4116,10 +4140,10 @@ void MainWindow::handleAudioAnalysisProgressLine(const QString &line)
             m_audioAnalysisRunState.etaSecs.reset();
             m_playerBar->setAudioAnalysisRunStatus(
                 true, AudioAnalysisData::phaseLabel(m_audioAnalysisRunState.phase) + QStringLiteral("…"));
-            return;
+            return true;
         }
         if (kind == QLatin1String("result")) {
-            return;
+            return false;
         }
     }
     static const QRegularExpression progressPattern(
@@ -4148,7 +4172,7 @@ void MainWindow::handleAudioAnalysisProgressLine(const QString &line)
             m_audioAnalysisRunState.etaSecs.reset();
         }
         m_playerBar->setAudioAnalysisRunStatus(true, AudioAnalysisData::progressLabel(m_audioAnalysisRunState));
-        return;
+        return true;
     }
     if (line == QLatin1String("phase grouping")
         || line == QLatin1String("phase features")) {
@@ -4164,8 +4188,9 @@ void MainWindow::handleAudioAnalysisProgressLine(const QString &line)
             m_audioAnalysisRunState.phase = AudioAnalysisData::LiveStatus::Phase::WritingFeatures;
             m_playerBar->setAudioAnalysisRunStatus(true, QStringLiteral("Writing features..."));
         }
-        return;
+        return true;
     }
+    return false;
 }
 
 AudioAnalysisData::LiveStatus MainWindow::audioAnalysisLiveStatus() const

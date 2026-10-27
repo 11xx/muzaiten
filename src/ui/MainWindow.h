@@ -262,7 +262,7 @@ private:
     void showDuplicateCopies();
     void startAudioAnalysis();
     void cancelAudioAnalysis();
-    void handleAudioAnalysisProgressLine(const QString &line);
+    bool handleAudioAnalysisProgressLine(const QString &line);
     AudioAnalysisData::LiveStatus audioAnalysisLiveStatus() const;
     QString resolveMuzaitenIndexBinary() const;
     void configureMpdSource();
@@ -465,6 +465,7 @@ private:
     quint64 m_currentArtGeneration = 0;
     bool m_backfillWasRunning = false;
     AudioAnalysisData::LiveStatus m_audioAnalysisRunState;
+    bool m_audioAnalysisRestartPending = false;
     bool m_semanticStatusForDownload = false;
     quint64 m_semanticStatusGeneration = 0;
     QPointer<QDialog> m_semanticStatusDialog;

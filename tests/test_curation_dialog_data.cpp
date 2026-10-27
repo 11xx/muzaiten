@@ -325,6 +325,14 @@ void CurationDialogDataTest::audioAnalysisProgressLabelsAreHumanReadable()
     QCOMPARE(AudioAnalysisData::progressLabel(status),
              QStringLiteral("Preparing model… 3/5 steps · 00:12 elapsed"));
 
+    status.phase = AudioAnalysisData::LiveStatus::Phase::Grouping;
+    status.analyzed = 0;
+    status.total = 0;
+    status.rate = -1.0;
+    status.etaSecs.reset();
+    status.elapsedSecs = 12;
+    QCOMPARE(AudioAnalysisData::progressLabel(status), QStringLiteral("Grouping… · 00:12 elapsed"));
+
     QCOMPARE(AudioAnalysisData::finalSummary(1234, 56, 2, 1201, 2530.0),
              QStringLiteral("Audio analysis: scanned 1234, skipped 56, failed 2, groups 1201 in 42m 10s (2.1s/track)"));
     QCOMPARE(AudioAnalysisData::finalSummary(1234, 56, 2, 1201, 2530.0, 64012),

@@ -145,7 +145,7 @@ void AnalysisService::finishAnalysis(int exitCode, QProcess::ExitStatus exitStat
     const bool canceled = m_status.cancelRequested || m_result.value(QStringLiteral("canceled")).toBool();
     QString error;
     if (!canceled && (exitStatus != QProcess::NormalExit || exitCode != 0)) {
-        error = QString::fromUtf8(m_diagnostics).trimmed().left(240);
+        error = QString::fromUtf8(m_diagnostics).trimmed().right(240);
         if (error.isEmpty()) error = QStringLiteral("exit code %1").arg(exitCode);
     } else if (!canceled && m_result.isEmpty()) error = QStringLiteral("Audio analysis finished but returned invalid JSON");
     const bool restart = std::exchange(m_restart,false) && !m_stopping;
