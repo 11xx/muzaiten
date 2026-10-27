@@ -4862,8 +4862,8 @@ void MainWindow::presentTrack(const Track &track, bool notifyScrobbler)
 // without resetting the position readout or scrobble state.
 void MainWindow::presentCurrentTrackUpdate(const Track &track)
 {
-    // An in-place update keeps the same path, so the cover already on screen
-    // remains the right one; requesting it again would flash the fallback.
+    // A metadata edit can change the cover of the same path.
+    updateCurrentAlbumArt(/*keepShown=*/true);
     presentNowPlaying(track);
 }
 
@@ -5228,10 +5228,10 @@ void MainWindow::updatePlaybackPosition()
     // AppCore handles MPRIS position/duration mirroring.
 }
 
-void MainWindow::updateCurrentAlbumArt()
+void MainWindow::updateCurrentAlbumArt(bool keepShown)
 {
     const auto generation = ++m_currentArtGeneration;
-    m_rightSidebar->setAlbumArt(QString()); m_playerBar->setAlbumArt(QString());
+    if (!keepShown) { m_rightSidebar->setAlbumArt(QString()); m_playerBar->setAlbumArt(QString()); }
     const auto track = m_player->currentTrack();
     if (track.path.isEmpty() || isExtensionMedia(track.path)) return;
     readLibrary([track](LibraryReader::Stores &stores) {

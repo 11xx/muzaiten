@@ -901,6 +901,38 @@ private slots:
         QTRY_COMPARE(updates.count(), 1);
     }
 
+    void inPlaceUpdateRefreshesTheCoverWithoutClearingIt()
+    {
+        NavigationFixture runtime;
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        Track current;
+        current.path = QStringLiteral("/music/current.flac");
+        core.player()->resetQueue({current}, 0);
+        core.player()->presentTrack(current);
+        QVERIFY(runtime.drain());
+        auto windowOwner = runtime.makeWindow();
+        auto &window = *windowOwner;
+        QTRY_COMPARE(window.m_player->currentTrack().path, current.path);
+        QImage cover(8, 8, QImage::Format_RGB32);
+        cover.fill(Qt::red);
+        window.m_playerBar->setAlbumArt(cover);
+        const auto generation = window.m_currentArtGeneration;
+
+        // Connected after the window's own handler, so it observes the cover
+        // the update left on screen before any artwork reply arrives.
+        bool fallbackAfterUpdate = true;
+        connect(window.m_player, &PlayerClient::currentTrackUpdated, &window, [&] {
+            fallbackAfterUpdate = window.m_playerBar->m_usingArtFallback;
+        });
+        Track refreshed = current;
+        refreshed.title = QStringLiteral("Refreshed title");
+        core.player()->patchTracksFromMetadata({refreshed});
+        QVERIFY(runtime.drain());
+        QTRY_VERIFY2(window.m_currentArtGeneration > generation, "an in-place update requests the cover again");
+        QVERIFY2(!fallbackAfterUpdate, "the cover on screen stays until the reply replaces it");
+    }
+
     void queuedWorkSurvivesTheShutdownRequest()
     {
         RuntimeFixture runtime;

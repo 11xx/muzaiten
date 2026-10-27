@@ -386,7 +386,9 @@ private:
     void resolvePlaylistMultiMatches(qint64 playlistId);
     void openAddToPlaylistDialog(const QVector<Track> &tracks);
     void openSemanticSearchDialog();
-    void updateCurrentAlbumArt();
+    // keepShown leaves the cover on screen until the reply replaces it, for a
+    // refresh of the same track.
+    void updateCurrentAlbumArt(bool keepShown = false);
     void applyTrackInfoPaneVisible(bool visible);
     void applyCompactMenu(bool compact);
     void rememberCurrentSourceSelection();
