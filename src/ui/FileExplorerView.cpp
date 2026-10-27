@@ -511,7 +511,12 @@ void FileExplorerView::refreshFreeRoam()
         for (const QFileInfo &entry : entries) if (entry.isFile()) paths.push_back(cleanPath(entry.absoluteFilePath()));
         m_reader->tracksForPaths(this, revision, paths,
             [apply = std::move(apply)](Async::Result<QVector<Track>> result) mutable {
-                if (result.ok()) apply(std::move(*result.value));
+                // A failed library read must still install the listing the disk
+                // gave; otherwise the tree keeps the previous directory's rows
+                // under the new path label. Superseded and cancelled reads keep
+                // their result unanswered.
+                if (result.status == Async::Status::Failed) apply({});
+                else if (result.ok()) apply(std::move(*result.value));
             });
     };
     AsyncUiWork::run(this, [directory] {
