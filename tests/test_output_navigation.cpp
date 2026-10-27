@@ -911,6 +911,22 @@ private slots:
         QVERIFY(*applied);
     }
 
+    void queryWorkRunsWhenItsContextIsGone()
+    {
+        RuntimeFixture runtime;
+        QVERIFY(runtime.start());
+        auto *context = new QObject;
+        auto ran = std::make_shared<bool>(false);
+        auto completed = std::make_shared<bool>(false);
+        runtime.client().query(context,
+            [ran](AppCore &) { *ran = true; return QJsonObject{}; },
+            [completed](Async::Result<QJsonObject>) { *completed = true; });
+        delete context;
+        QVERIFY(runtime.drain());
+        QVERIFY(*ran);
+        QVERIFY(!*completed);
+    }
+
     void waitingStartKeepsTheQueue()
     {
         FakeAudioGraph graph;

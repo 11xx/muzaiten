@@ -369,7 +369,6 @@ void RuntimeHost::enqueueWork(Async::RequestId request, QObject *context,
         return;
     }
     QMetaObject::invokeMethod(m_dispatcher, [state, receiver, request, work = std::move(work), finish] {
-        if (!receiver) return;
         if (state->stopping || !state->core || !state->publisher) {
             finish({request, 0, Async::Status::Canceled, {},
                 {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}});
