@@ -4286,7 +4286,37 @@ void MainWindow::onLibrarySourceChanged(int index)
     refreshArtists();
 }
 
-QString MainWindow::mpdMusicDirectory() const { return m_librarySettings->setting(QStringLiteral("mpd.musicDirectory")); }
+QString MainWindow::mpdMusicDirectory() const
+{
+    const QString setting = m_librarySettings->setting(QStringLiteral("mpd.musicDirectory"));
+    if (!setting.isEmpty()) {
+        return setting;
+    }
+
+    const QString configPath = m_librarySettings->setting(QStringLiteral("mpd.configPath"));
+    if (!configPath.isEmpty()) {
+        QString error;
+        const MpdConfig config = MpdConfigParser::parseFile(configPath, &error);
+        Q_UNUSED(error)
+        if (!config.musicDirectory.isEmpty()) {
+            return config.musicDirectory;
+        }
+    }
+
+    for (const QString &candidate : MpdConfigParser::defaultConfigCandidates()) {
+        if (!QFileInfo::exists(candidate)) {
+            continue;
+        }
+        QString error;
+        const MpdConfig config = MpdConfigParser::parseFile(candidate, &error);
+        Q_UNUSED(error)
+        if (!config.musicDirectory.isEmpty()) {
+            return config.musicDirectory;
+        }
+    }
+
+    return {};
+}
 
 
 void MainWindow::configureListenBrainz() { m_core->post([](AppCore &core) { core.reconfigureScrobblers(); }); }

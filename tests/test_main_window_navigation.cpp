@@ -1062,6 +1062,42 @@ private slots:
         core.player()->stop();
     }
 
+    void mpdMusicDirectoryFallsBackToConfigFiles()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        QVERIFY(QDir(root.path()).mkpath(QStringLiteral("xdg/mpd")));
+        const auto writeConfig = [](const QString &path, const QString &musicDirectory) {
+            QFile file(path);
+            if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) return false;
+            const QByteArray line = QStringLiteral("music_directory \"%1\"\n").arg(musicDirectory).toUtf8();
+            return file.write(line) == line.size();
+        };
+        const QString defaultConfig = root.filePath(QStringLiteral("xdg/mpd/mpd.conf"));
+        const QString configuredConfig = root.filePath(QStringLiteral("configured.conf"));
+        QVERIFY(writeConfig(defaultConfig, QStringLiteral("/srv/mpd-default")));
+        QVERIFY(writeConfig(configuredConfig, QStringLiteral("/srv/mpd-configured")));
+
+        const bool hadXdgConfigHome = qEnvironmentVariableIsSet("XDG_CONFIG_HOME");
+        const QByteArray previousXdgConfigHome = qgetenv("XDG_CONFIG_HOME");
+        qputenv("XDG_CONFIG_HOME", QDir(root.path()).filePath(QStringLiteral("xdg")).toUtf8());
+        const auto restoreXdgConfigHome = qScopeGuard([hadXdgConfigHome, previousXdgConfigHome] {
+            if (hadXdgConfigHome) qputenv("XDG_CONFIG_HOME", previousXdgConfigHome);
+            else qunsetenv("XDG_CONFIG_HOME");
+        });
+
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
+        QCOMPARE(window.mpdMusicDirectory(), QStringLiteral("/srv/mpd-default"));
+        QVERIFY(window.m_librarySettings->setSetting(QStringLiteral("mpd.configPath"), configuredConfig));
+        QCOMPARE(window.mpdMusicDirectory(), QStringLiteral("/srv/mpd-configured"));
+        QVERIFY(window.m_librarySettings->setSetting(QStringLiteral("mpd.musicDirectory"),
+                                                    QStringLiteral("/srv/mpd-setting")));
+        QCOMPARE(window.mpdMusicDirectory(), QStringLiteral("/srv/mpd-setting"));
+    }
+
     void failedRadioStartsDoNotCreateSnapshots()
     {
         NavigationFixture coreRuntime;
