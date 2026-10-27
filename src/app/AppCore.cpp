@@ -914,7 +914,6 @@ void AppCore::showWindow()
 void AppCore::releaseWindow()
 {
     saveWindowState();
-    releaseIdleMemory();
     emit releaseWindowRequested(m_frontendShowGeneration);
 }
 

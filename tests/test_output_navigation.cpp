@@ -360,6 +360,17 @@ private slots:
         QVERIFY(clean);
     }
 
+    // The deep-tier idle release addresses the cache facade the window holds.
+    void artworkCacheFacadeAcceptsTheDeepRelease()
+    {
+        NavigationFixture runtime;
+        QVERIFY(runtime.start());
+        auto *cache = runtime.shell().m_artwork;
+        QVERIFY(cache != nullptr);
+        QVERIFY(cache->metaObject()->indexOfMethod("releaseCacheMemory()") >= 0);
+        QVERIFY(QMetaObject::invokeMethod(cache, "releaseCacheMemory", Qt::QueuedConnection));
+    }
+
     // The tray carries Previous, middle-click play/pause and the now-playing
     // tooltip.
     void trayOffersPreviousMiddleClickAndNowPlayingTooltip()

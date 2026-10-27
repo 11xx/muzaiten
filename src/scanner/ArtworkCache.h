@@ -93,6 +93,8 @@ public:
                         quint64 generation);
 
     Q_INVOKABLE void reportStatus();
+    // Returns retained database pages to the allocator.
+    Q_INVOKABLE void releaseCacheMemory();
     // Closes the worker connection and stops its event loop asynchronously.
     // The worker deletes itself after stopped; callers never join its thread.
     void beginShutdown();
@@ -107,7 +109,6 @@ signals:
 private slots:
     void initialize();
     void shutdown();
-    void releaseCacheMemory();
     void handleRequest(const QString &token, const QString &directory, const QString &filePath, int pixelSize,
                        quint64 generation);
 
@@ -196,6 +197,8 @@ public:
     void requestArtwork(const QString &token, const QString &directory, const QString &filePath,
                         int pixelSize, quint64 generation);
     Q_INVOKABLE void reportStatus();
+    // Asks the worker to return retained pages to the allocator.
+    Q_INVOKABLE void releaseCacheMemory();
     void beginShutdown();
 signals:
     void stopped();

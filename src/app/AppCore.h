@@ -86,6 +86,10 @@ public:
     void setFrontendAvailable(bool available);
     // Persists the queue and radio session a closing window owns.
     void saveWindowState();
+    // Drops retained store pages once the frontend that asked for them is
+    // destroyed, and restores the interactive budget when a window opens.
+    void releaseIdleMemory();
+    void restoreInteractiveMemory();
     void setAnalysisRunning(bool running) { m_analysisRunning = running; }
     bool radioLoading() const { return m_radioLoading; }
     PlaybackBackend     *backend() const;
@@ -291,8 +295,6 @@ private:
     void restoreSavedPlayback();
     void restorePlaybackModes();
     void updateMprisCapabilities();
-    void releaseIdleMemory();
-    void restoreInteractiveMemory();
     void notifyScrobblersTrackStarted(const Track &track);
     QJsonObject handleIpcCommand(const QString &command, const QJsonObject &args);
     QJsonObject ipcStatus() const;

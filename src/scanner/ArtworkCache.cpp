@@ -1046,6 +1046,11 @@ void ArtworkCache::reportStatus()
     if (m_worker && !m_stopping.load()) QMetaObject::invokeMethod(m_worker, &ArtworkCacheWorker::reportStatus, Qt::QueuedConnection);
 }
 
+void ArtworkCache::releaseCacheMemory()
+{
+    if (m_worker && !m_stopping.load()) QMetaObject::invokeMethod(m_worker, &ArtworkCacheWorker::releaseCacheMemory, Qt::QueuedConnection);
+}
+
 void ArtworkCache::beginShutdown()
 {
     if (m_stopping.exchange(true)) return;

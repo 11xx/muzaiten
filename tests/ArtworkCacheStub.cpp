@@ -25,6 +25,7 @@ void ArtworkCache::requestArtwork(const QString &, const QString &, const QStrin
 void ArtworkCache::setBudgetInputs(const ArtworkBudgetInputs &) {}
 void ArtworkCache::requestUsage() {}
 void ArtworkCache::reportStatus() {}
+void ArtworkCache::releaseCacheMemory() {}
 void ArtworkCache::beginShutdown()
 {
     if (!m_stopping.exchange(true)) emit stopped();

@@ -125,7 +125,10 @@ void DesktopShell::showWindow()
         if (!m_storageWarnings.isEmpty() && !m_client->snapshot().pendingDsdTakeover)
             m_window->statusBar()->showMessage(m_storageWarnings.join(QStringLiteral("; ")), 15000);
     }
-    m_client->post([](AppCore &core) { core.setFrontendAvailable(true); });
+    m_client->post([](AppCore &core) {
+        core.setFrontendAvailable(true);
+        core.restoreInteractiveMemory();
+    });
     if (m_window->isMinimized()) m_window->setWindowState(m_window->windowState() & ~Qt::WindowMinimized);
     m_window->show();
     m_window->raise();
@@ -148,9 +151,16 @@ void DesktopShell::releaseWindow(bool saveRuntimeState)
     m_showWhenReady = false;
     const bool hadWindow = bool(m_window);
     if (m_window) {
-        m_window->persistViewState();
-        m_window->hide();
-        m_window->deleteLater();
+        MainWindow *released = m_window;
+        const quint64 releaseGeneration = m_showGeneration;
+        released->persistViewState();
+        released->hide();
+        connect(released, &QObject::destroyed, this, [this, releaseGeneration] {
+            // The window's widget heap is freed before the runtime trims it.
+            if (m_showGeneration != releaseGeneration) return;
+            m_client->post([](AppCore &core) { core.releaseIdleMemory(); });
+        }, Qt::SingleShotConnection);
+        released->deleteLater();
         m_window = nullptr;
     }
     const auto &environment = m_client->environment();
@@ -161,6 +171,7 @@ void DesktopShell::releaseWindow(bool saveRuntimeState)
             core.setFrontendAvailable(false);
             if (saveRuntimeState) core.saveWindowState();
         });
+        if (m_artwork) m_artwork->releaseCacheMemory();
     }
     updateTray();
 }
