@@ -34,6 +34,7 @@ private:
 
 private slots:
     void filtersConfirmsAndCycles();
+    void rebuildsAgainstChangedRows();
     void escapeDropsQuery();
 };
 
@@ -69,11 +70,47 @@ void TestPanelSearchBar::filtersConfirmsAndCycles()
 
     // M-n / M-p cycle through matches with the bar closed, and wrap around.
     bar.cycle(+1);
-    QCOMPARE(current, 2);
+    QTRY_COMPARE(current, 2);
     bar.cycle(+1);
-    QCOMPARE(current, 0); // wrapped
+    QTRY_COMPARE(current, 0); // wrapped
     bar.cycle(-1);
-    QCOMPARE(current, 2); // wrapped back
+    QTRY_COMPARE(current, 2); // wrapped back
+}
+
+void TestPanelSearchBar::rebuildsAgainstChangedRows()
+{
+    QStringList rows{QStringLiteral("alpha")};
+    int current = 0;
+
+    PanelSearchBar bar;
+    PanelSearchBar::Providers providers;
+    providers.documents = [&] { return docsFor(rows); };
+    providers.rowCount = [&] { return rows.size(); };
+    providers.currentRow = [&] { return current; };
+    providers.setCurrentRow = [&](int row) { current = row; };
+    providers.focusList = [] {};
+    bar.setProviders(providers);
+
+    bar.open();
+    auto *edit = bar.findChild<QLineEdit *>();
+    QVERIFY(edit != nullptr);
+    QTest::keyClicks(edit, QStringLiteral("alpha"));
+    QTRY_COMPARE(current, 0);
+    QTRY_VERIFY(hasSearchStatus(bar, QStringLiteral("1/1 · exact")));
+
+    // The rows are replaced by another playlist's without the providers being
+    // reset; a fresh search must see the new row.
+    rows = {QStringLiteral("beta"), QStringLiteral("alpha")};
+    QTest::keyClick(edit, Qt::Key_Escape); // drops the query and closes the bar
+    QVERIFY(!bar.hasActiveQuery());
+    bar.open();
+    QTest::keyClicks(edit, QStringLiteral("alpha"));
+    QTRY_COMPARE(current, 1);
+
+    // Cycling re-reads them too, so it does not step through old indices.
+    rows = {QStringLiteral("alpha"), QStringLiteral("beta")};
+    bar.cycle(+1);
+    QTRY_COMPARE(current, 0);
 }
 
 void TestPanelSearchBar::escapeDropsQuery()

@@ -39,7 +39,6 @@ void PanelSearchBar::setProviders(Providers providers)
 {
     m_providers = std::move(providers);
     ++m_modelRevision;
-    m_documentsReady = false;
     updateUi();
 }
 
@@ -117,7 +116,7 @@ void PanelSearchBar::setQuery(const QString &query)
     updateUi();
 }
 
-void PanelSearchBar::rebuildMatches(bool jumpToFirst)
+void PanelSearchBar::rebuildMatches(bool jumpToFirst, int cycleDirection)
 {
     const quint64 queryRevision = ++m_queryRevision;
     if (m_query.trimmed().isEmpty() || !m_providers.documents) {
@@ -127,18 +126,17 @@ void PanelSearchBar::rebuildMatches(bool jumpToFirst)
         updateUi();
         return;
     }
-    if (!m_documentsReady) {
-        m_documents = m_providers.documents();
-        m_documentsReady = true;
-    }
+    // Snapshot the rows for this run. The view's rows change without the
+    // providers changing, so every rebuild reads them afresh: a playlist
+    // switch, a re-sort or a new directory is searched as it is now.
     const quint64 modelRevision = m_modelRevision;
-    const auto documents = m_documents;
+    const auto documents = m_providers.documents();
     const auto query = Search::SearchQuery::parse(m_query);
     const bool fuzzy = m_fuzzy;
     m_searching = true;
     AsyncUiWork::run(this, [documents, query, fuzzy] {
         return Search::matchDocumentsInDisplayOrder(documents, query, fuzzy);
-    }, [this, modelRevision, queryRevision, jumpToFirst](QVector<Search::PanelMatch> matches) {
+    }, [this, modelRevision, queryRevision, jumpToFirst, cycleDirection](QVector<Search::PanelMatch> matches) {
         if (modelRevision != m_modelRevision || queryRevision != m_queryRevision) return;
         m_searching = false;
         m_matches = std::move(matches);
@@ -150,7 +148,14 @@ void PanelSearchBar::rebuildMatches(bool jumpToFirst)
                 if (m_matches.at(i).row >= current) { matchIndex = i; break; }
             }
             m_currentMatch = matchIndex;
-            if (jumpToFirst && m_providers.setCurrentRow) m_providers.setCurrentRow(m_matches.at(matchIndex).row);
+            if (jumpToFirst) {
+                if (m_providers.setCurrentRow) m_providers.setCurrentRow(m_matches.at(matchIndex).row);
+            } else if (cycleDirection != 0) {
+                const qsizetype next = (static_cast<qsizetype>(matchIndex) + cycleDirection
+                                        + m_matches.size()) % m_matches.size();
+                m_currentMatch = static_cast<int>(next);
+                if (m_providers.setCurrentRow) m_providers.setCurrentRow(m_matches.at(m_currentMatch).row);
+            }
         } else {
             emit statusMessage(QStringLiteral("No matches for '%1' in %2").arg(m_query.trimmed(), m_label), 3000);
         }
@@ -165,26 +170,18 @@ void PanelSearchBar::cycle(int direction)
         open();
         return;
     }
-    if (m_searching || m_matches.isEmpty()) {
+    if (m_searching) {
         return;
     }
-    if (m_currentMatch < 0) {
-        m_currentMatch = 0;
-    } else {
-        const qsizetype size = m_matches.size();
-        const qsizetype next = (static_cast<qsizetype>(m_currentMatch) + direction + size) % size;
-        m_currentMatch = static_cast<int>(next);
-    }
-    if (m_providers.setCurrentRow) {
-        m_providers.setCurrentRow(m_matches.at(m_currentMatch).row);
-    }
-    updateUi();
+    // Rebuild before stepping: the rows may have been reordered or replaced
+    // since the matches were computed, and their row numbers no longer name the
+    // same entries.
+    rebuildMatches(/*jumpToFirst=*/false, direction);
 }
 
 void PanelSearchBar::refresh()
 {
     ++m_modelRevision;
-    m_documentsReady = false;
     if (hasActiveQuery()) {
         rebuildMatches(/*jumpToFirst=*/false);
     } else {

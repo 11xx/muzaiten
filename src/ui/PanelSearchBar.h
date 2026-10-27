@@ -75,7 +75,10 @@ private:
     bool handleEditKey(QKeyEvent *event);
     void confirm();
     void setQuery(const QString &query);
-    void rebuildMatches(bool jumpToFirst);
+    // cycleDirection adds a previous/next step to the rebuilt matches, so a
+    // cycle steps through the rows as they are now rather than the old match
+    // indices.
+    void rebuildMatches(bool jumpToFirst, int cycleDirection = 0);
     void updateUi();
 
     Providers m_providers;
@@ -85,10 +88,8 @@ private:
     int m_currentMatch = -1;
     bool m_fuzzy = false;
     bool m_searching = false;
-    bool m_documentsReady = false;
     quint64 m_modelRevision = 0;
     quint64 m_queryRevision = 0;
-    QVector<Search::MatchDocument> m_documents;
     QList<QKeySequence> m_escapeKeys{QKeySequence(Qt::Key_Escape)};
     QList<QKeySequence> m_nextKeys{QKeySequence(Qt::ALT | Qt::Key_N)};
     QList<QKeySequence> m_previousKeys{QKeySequence(Qt::ALT | Qt::Key_P)};
