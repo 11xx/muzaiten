@@ -280,8 +280,8 @@ void ScanDeliveryTest::fillFailureStopsFillOnce()
         "BEGIN SELECT RAISE(ABORT, 'injected fill failure'); END")));
     int fills = 0;
     QObject observations;
-    connect(m_service, &ScanService::busyChanged, &observations, [&](bool active) {
-        if (active && m_service->m_fillThread) ++fills;
+    connect(m_service, &ScanService::finished, &observations, [&](const ScanOutcome &outcome) {
+        if (outcome.background) ++fills;
     });
     ScanRoot queued;
     queued.id = 7;

@@ -40,6 +40,7 @@ public:
                 SettingsStore &settings, QObject *parent = nullptr);
     ~ScanService() override;
     bool running() const;
+    bool scanning() const;
     bool idle() const;
     void startScan(const QString &root, int rootId = 0);
     void scanEnabledSourceDirectories(bool force = false);

@@ -34,6 +34,7 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScopeGuard>
+#include <QSemaphore>
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
@@ -102,6 +103,7 @@ private slots:
     void scanAbortsWhenFingerprintReadFails();
     void featureStoreReopensAfterFileAppears();
     void incrementalRefreshKeepsSearchIndex();
+    void backgroundFillLeavesScanControlsHidden();
 private:
     QTemporaryDir m_stateRoot{stateTemplate()};
     QHash<QByteArray, std::optional<QByteArray>> m_previous;
@@ -355,6 +357,44 @@ void ScanNavigationTest::scanAbortsWhenFingerprintReadFails()
     QTRY_VERIFY(runtime.window()->m_scanProgress->isHidden());
     QTRY_VERIFY(runtime.window()->m_stopScanButton->isHidden());
     QVERIFY(!runtime.window()->m_stopScanButton->isEnabled());
+}
+
+// Claim: a background metadata fill is not a foreground scan. Rejects a fill
+// that shows the progress bar and an enabled Stop button that cancels nothing.
+void ScanNavigationTest::backgroundFillLeavesScanControlsHidden()
+{
+    QTemporaryDir music;
+    QVERIFY(music.isValid());
+    const QString path = QDir(music.path()).filePath(QStringLiteral("queued.wav"));
+    QVERIFY(writeSilentWav(path));
+    NavigationFixture runtime;
+    QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+    runtime.showWindow();
+    MainWindow *window = runtime.window();
+    QVERIFY(window != nullptr);
+    AppCore &core = runtime.core();
+    auto gate = std::make_shared<QSemaphore>();
+    const auto releaseGate = qScopeGuard([gate] { gate->release(); });
+    auto held = std::make_shared<std::atomic_bool>(false);
+    QObject observations;
+    connect(core.scanService(), &ScanService::busyChanged, &observations,
+        [service = core.scanService(), gate, held, &observations](bool active) {
+            if (!active || !service->m_fill) return;
+            QObject::connect(service->m_fill, &ScanPipeline::progress, &observations,
+                [gate, held](qint64, qint64, qint64, const QString &phase) {
+                    if (phase == QStringLiteral("filling") && !held->exchange(true)) gate->tryAcquire(1, 10000);
+                }, Qt::DirectConnection);
+        }, Qt::DirectConnection);
+
+    core.scanService()->startMetadataFill({path});
+    QTRY_VERIFY_WITH_TIMEOUT(held->load() || core.scanService()->idle(), 5000);
+    QCoreApplication::processEvents();
+    QVERIFY(window->m_scanProgress->isHidden());
+    QVERIFY(window->m_stopScanButton->isHidden());
+    QVERIFY(!window->m_stopScanButton->isEnabled());
+
+    gate->release();
+    QTRY_VERIFY_WITH_TIMEOUT(core.scanService()->idle(), 10000);
 }
 
 // Claim: the throttled incremental refresh touches browse views only. Rejects

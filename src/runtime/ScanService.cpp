@@ -18,6 +18,7 @@ ScanService::ScanService(QString databasePath, Database &database, PlaylistDatab
     : QObject(parent), m_databasePath(std::move(databasePath)), m_database(database), m_playlists(playlists), m_settings(settings) {}
 ScanService::~ScanService() { Q_ASSERT(idle()); }
 bool ScanService::running() const { return m_scanThread || m_fillThread; }
+bool ScanService::scanning() const { return m_scanThread != nullptr; }
 bool ScanService::idle() const { return !running() && (!m_stopping || !m_ingest || m_ingest->isStopped()); }
 
 ScanIngestService &ScanService::ingest()
@@ -131,6 +132,7 @@ void ScanService::startScan(const QString &root, int rootId)
     connect(thread, &QThread::finished, thread, &QObject::deleteLater);
     connect(thread, &QThread::finished, this, [this] {
         m_scanThread = nullptr; m_scan = nullptr;
+        emit busyChanged(false);
         if (m_stopping || !m_scanError.isEmpty()) endSessionIfIdle();
         else if (!m_pendingRoots.isEmpty()) startNext();
         else { m_force = false; pumpMetadataFill(); }
@@ -219,7 +221,6 @@ void ScanService::startMetadataFill(const QStringList &paths)
         m_fillThread = nullptr; m_fill = nullptr;
         if (m_stopping) endSessionIfIdle(); else pumpMetadataFill();
     });
-    emit busyChanged(true);
     thread->start();
 }
 void ScanService::finishFill(qint64 enumerated, qint64 indexed, qint64 skipped, bool canceled)
