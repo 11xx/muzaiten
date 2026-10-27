@@ -112,6 +112,7 @@ private slots:
     void recoveryEndsOpenSessionOnceWithCheckpointedProgress();
     void deliveryLimitNeverTruncatesUnacknowledgedRetention();
     void failedAckDoesNotClaimDurabilityOrClearBacklog();
+    void callsAfterShutdownFailWithoutTheWorker();
 };
 
 // Claim: acknowledging A never acknowledges interleaved B events, and the
@@ -273,6 +274,45 @@ void ExtensionOutboxTest::failedAckDoesNotClaimDurabilityOrClearBacklog()
     QVERIFY(after->done && after->error.isEmpty());
     QCOMPARE(after->events.size(), 1);
     QCOMPARE(after->events.first().sequence, before->events.first().sequence);
+}
+
+// Claim: every entry point completes with failure after shutdown without
+// touching the worker, which the finished thread has already deleted. Rejects
+// re-issuing work through a dangling worker pointer.
+void ExtensionOutboxTest::callsAfterShutdownFailWithoutTheWorker()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString path = directory.filePath(QStringLiteral("extensions.sqlite"));
+    Box box(path);
+    QVERIFY(box.initialize()->ok);
+    auto closed = std::make_shared<bool>(false);
+    box.outbox->shutdown([closed] { *closed = true; });
+    QVERIFY(QTest::qWaitFor([closed] { return *closed; }, 5000));
+
+    auto initialized = std::make_shared<Completion>();
+    box.outbox->initialize([initialized](bool ok, QString error) {
+        initialized->ok = ok; initialized->error = std::move(error); initialized->done = true;
+    });
+    awaitCallback([&] { return initialized->done; });
+    QVERIFY(!initialized->ok);
+    QVERIFY(!initialized->error.isEmpty());
+
+    const auto appended = box.append(QStringLiteral("example.a"), sessionEvent(QStringLiteral("session"), 1));
+    QVERIFY(!appended->ok);
+    QVERIFY(!appended->error.isEmpty());
+
+    const auto acknowledged = box.acknowledge(QStringLiteral("example.a"), 1);
+    QVERIFY(!acknowledged->ok);
+    QVERIFY(!acknowledged->error.isEmpty());
+
+    const auto pending = box.pending(QStringLiteral("example.a"));
+    QVERIFY(pending->events.isEmpty());
+    QVERIFY(!pending->error.isEmpty());
+
+    const auto backlogs = box.backlogs();
+    QVERIFY(backlogs->values.isEmpty());
+    QVERIFY(!backlogs->error.isEmpty());
 }
 
 QTEST_GUILESS_MAIN(ExtensionOutboxTest)

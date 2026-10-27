@@ -271,7 +271,7 @@ public:
     void writeAck(const QString &id, quint64 generation)
     {
         auto *entry = find(id);
-        if (!entry || entry->generation != generation) return;
+        if (!entry || entry->generation != generation || shuttingDown) return;
         entry->ackWriting = true;
         const auto seq = entry->ackWanted;
         outbox.acknowledge(id, seq, [this, id, generation, seq](bool ok, QString problem) {

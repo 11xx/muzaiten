@@ -129,6 +129,7 @@ ExtensionOutbox::~ExtensionOutbox()
 }
 void ExtensionOutbox::initialize(Completion done)
 {
+    if (m_closed) { complete(this, std::move(done), false, storeError(false)); return; }
     QPointer<ExtensionOutbox> self(this);
     auto *worker = m_worker;
     QMetaObject::invokeMethod(worker, [worker, self, done = std::move(done)]() mutable {
@@ -138,6 +139,7 @@ void ExtensionOutbox::initialize(Completion done)
 }
 void ExtensionOutbox::append(QString extension, QJsonObject data, Completion done)
 {
+    if (m_closed) { complete(this, std::move(done), false, storeError(false)); return; }
     QPointer<ExtensionOutbox> self(this);
     auto *worker = m_worker;
     QMetaObject::invokeMethod(worker, [worker, self, extension = std::move(extension), data = std::move(data), done = std::move(done)]() mutable {
@@ -151,6 +153,7 @@ void ExtensionOutbox::append(QString extension, QJsonObject data, Completion don
 }
 void ExtensionOutbox::pending(QString extension, qint64 after, int limit, std::function<void(QVector<ExtensionOutboxEvent>, QString)> done)
 {
+    if (m_closed) { complete(this, std::move(done), QVector<ExtensionOutboxEvent>{}, storeError(false)); return; }
     QPointer<ExtensionOutbox> self(this);
     auto *worker = m_worker;
     QMetaObject::invokeMethod(worker, [worker, self, extension = std::move(extension), after, limit, done = std::move(done)]() mutable {
@@ -170,6 +173,7 @@ void ExtensionOutbox::pending(QString extension, qint64 after, int limit, std::f
 }
 void ExtensionOutbox::acknowledge(QString extension, qint64 sequence, Completion done)
 {
+    if (m_closed) { complete(this, std::move(done), false, storeError(false)); return; }
     QPointer<ExtensionOutbox> self(this);
     auto *worker = m_worker;
     QMetaObject::invokeMethod(worker, [worker, self, extension = std::move(extension), sequence, done = std::move(done)]() mutable {
@@ -186,6 +190,7 @@ void ExtensionOutbox::acknowledge(QString extension, qint64 sequence, Completion
 }
 void ExtensionOutbox::backlogs(std::function<void(QVector<ExtensionBacklog>, QString)> done)
 {
+    if (m_closed) { complete(this, std::move(done), QVector<ExtensionBacklog>{}, storeError(false)); return; }
     QPointer<ExtensionOutbox> self(this);
     auto *worker = m_worker;
     QMetaObject::invokeMethod(worker, [worker, self, done = std::move(done)]() mutable {
