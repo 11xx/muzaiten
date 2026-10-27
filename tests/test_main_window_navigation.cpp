@@ -3289,6 +3289,39 @@ private slots:
         QTRY_COMPARE(window.m_rightSidebar->queueCurrentRow(), 0);
     }
 
+    void trackAnnotationsSurviveOtherContextLoads()
+    {
+        const QString flaggedPath = QStringLiteral("/virtual/library/flagged.wav");
+        const QString plainPath = QStringLiteral("/virtual/library/plain.wav");
+        Track flagged;
+        flagged.path = flaggedPath;
+        Track plain;
+        plain.path = plainPath;
+
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        AppCore &core = coreRuntime.core();
+        QVERIFY(core.database()->setTrackFlag(flaggedPath, Database::TrackFlag::NeverRadio, true));
+
+        auto windowOwner = coreRuntime.makeWindow();
+        MainWindow &window = *windowOwner;
+        QVERIFY(coreRuntime.drain());
+        window.m_trackFlags.clear();
+
+        QObject firstContext;
+        QObject secondContext;
+        window.loadTrackAnnotations({flagged}, &firstContext);
+        window.loadTrackAnnotations({plain}, &secondContext);
+        QVERIFY(coreRuntime.drain());
+        QTRY_VERIFY(window.cachedTrackFlag(flaggedPath, QStringLiteral("never_radio")));
+
+        QObject thirdContext;
+        window.loadTrackAnnotations({flagged}, &thirdContext);
+        window.applyTrackFlag(plain, QStringLiteral("no_learn"), true);
+        QVERIFY(coreRuntime.drain());
+        QTRY_VERIFY(window.cachedTrackFlag(flaggedPath, QStringLiteral("never_radio")));
+    }
+
     void revealSelectsPlayingTrackAfterArtistChange_data()
     {
         QTest::addColumn<bool>("musicExplorer");

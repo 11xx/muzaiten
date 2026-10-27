@@ -561,6 +561,8 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     m_albumRequests = new QObject(this);
     m_trackRequests = new QObject(this);
     m_directoryRequests = new QObject(this);
+    m_queueAnnotationRequests = new QObject(this);
+    m_bulkAnnotationRequests = new QObject(this);
     m_viewStatePersistence = new ViewStatePersistence(*this);
     m_queueSnapshotStore = new QueueSnapshotStore(*m_core, *m_state, this);
     setWindowTitle(QStringLiteral("muzaiten"));
@@ -1735,7 +1737,7 @@ void MainWindow::refreshTrackTable()
         return source == LibrarySource::Mpd ? stores.library.mpdTracksForArtist(artist, musicDir, albums) : stores.library.tracksForArtist(artist, albums);
     }, [this, source, artist, albums](QVector<Track> tracks) {
         if (source != m_librarySource || artist != m_currentArtist || albums != m_selectedAlbumTitles) return;
-        loadTrackAnnotations(tracks);
+        loadTrackAnnotations(tracks, m_trackRequests);
         m_trackTable->setTracks(tracks);
         const bool revealHere = !m_pendingRevealMusicExplorer
             && !m_pendingRevealPath.isEmpty()
@@ -1966,6 +1968,9 @@ SearchView *MainWindow::ensureSearchView()
     m_searchView->setQueueIsPlaylistSourced(queueIsPlaylistSourced());
     m_searchView->setTrackFlagResolver([this](const Track &track, const QString &flag) {
         return cachedTrackFlag(track.path, flag);
+    });
+    connect(m_searchView, &SearchView::resultPathsLoaded, this, [this](const QStringList &paths) {
+        loadTrackAnnotationsForPaths(paths, m_searchView);
     });
 
     connect(m_searchView, &SearchView::addToQueueRequested, this, [this](const QVector<Track> &tracks) {
@@ -2203,8 +2208,8 @@ MusicExplorerView *MainWindow::ensureMusicExplorerView()
         const QString musicDir = mpdMusicDirectory();
         readLibrary(context, [artist, title, mpd, musicDir](LibraryReader::Stores &stores) {
             return mpd ? stores.library.mpdTracksForArtist(artist, musicDir, title) : stores.library.tracksForArtist(artist, title);
-        }, [this, album, artist, done = std::move(done)](QVector<Track> tracks) mutable {
-            loadTrackAnnotations(tracks);
+        }, [this, album, artist, context, done = std::move(done)](QVector<Track> tracks) mutable {
+            loadTrackAnnotations(tracks, context);
             done(std::move(tracks));
             const bool revealHere = m_pendingRevealMusicExplorer
                 && !m_pendingRevealPath.isEmpty()
@@ -2425,6 +2430,9 @@ PlaylistView *MainWindow::ensurePlaylistView()
     m_playlistView->setLibraryServices(m_libraryReader, m_libraryWriter);
     m_playlistView->setTrackFlagResolver([this](const QString &path, const QString &flag) {
         return cachedTrackFlag(path, flag);
+    });
+    connect(m_playlistView, &PlaylistView::itemPathsLoaded, this, [this](const QStringList &paths) {
+        loadTrackAnnotationsForPaths(paths, m_playlistView);
     });
     m_playlistView->applyViewSettingsJson(m_state->setting(QStringLiteral("playlistView.view")));
     m_playlistView->setSavedQueueEntries(savedQueuePlaylistEntries());
@@ -2858,7 +2866,7 @@ void MainWindow::refreshLibraryFileExplorer(std::function<void()> loaded)
         if (directory != m_libraryExplorerDirectory || !m_libraryFileExplorer) return;
         m_libraryFileExplorer->setRootPath(directory);
         m_libraryFileExplorer->setLibraryEntries(rows.first, rows.second);
-        loadTrackAnnotations(rows.second);
+        loadTrackAnnotations(rows.second, m_directoryRequests);
         if (loaded) loaded();
     });
 }
@@ -5005,7 +5013,7 @@ void MainWindow::applyTrackFlag(const Track &track, const QString &flag, bool on
 {
     if (track.path.isEmpty()) return;
     const QString path = track.path;
-    ++m_annotationGeneration;
+    m_trackFlagWrites[path] = ++m_flagWriteEpoch;
     m_core->queryValue(this, [path, flag, on](AppCore &core) { return core.setTrackFlagForSong(path, flag, on); },
         [this, path, flag, on](Async::Result<bool> result) {
             if (!result.ok() || !*result.value) { statusBar()->showMessage(QStringLiteral("Could not update taste control"), 4000); return; }
@@ -5079,7 +5087,7 @@ void MainWindow::refreshPlaylistNowPlaying()
 void MainWindow::syncQueueState()
 {
     m_queueStore->setSnapshot(m_core->snapshot().queue);
-    loadTrackAnnotations(m_core->snapshot().queue.tracks);
+    loadTrackAnnotations(m_core->snapshot().queue.tracks, m_queueAnnotationRequests);
     if (m_panelSearch) m_panelSearch->refreshPanel(MainPanelId::Queue);
     refreshQueueSourceDependentUi();
 }
@@ -5688,12 +5696,20 @@ bool MainWindow::cachedTrackFlag(const QString &path, const QString &flag) const
 {
     return m_trackFlags.value(path).value(flag);
 }
-void MainWindow::loadTrackAnnotations(const QVector<Track> &tracks)
+void MainWindow::loadTrackAnnotations(const QVector<Track> &tracks, QObject *context)
 {
     QStringList paths;
+    paths.reserve(tracks.size());
     for (const auto &track : tracks) paths.append(track.path);
-    const auto generation = ++m_annotationGeneration;
-    m_core->queryValue(this, [paths](AppCore &core) {
+    loadTrackAnnotationsForPaths(paths, context);
+}
+
+void MainWindow::loadTrackAnnotationsForPaths(const QStringList &paths, QObject *context)
+{
+    if (paths.isEmpty() || context == nullptr) return;
+    const quint64 generation = ++m_annotationGenerations[context];
+    const quint64 writeEpoch = m_flagWriteEpoch;
+    m_core->queryValue(context, [paths](AppCore &core) {
         QJsonObject result;
         for (const auto &path : paths) {
             QJsonObject flags;
@@ -5702,11 +5718,12 @@ void MainWindow::loadTrackAnnotations(const QVector<Track> &tracks)
             result.insert(path, flags);
         }
         return result;
-    }, [this, generation](Async::Result<QJsonObject> result) {
-        if (!result.ok() || generation != m_annotationGeneration) return;
+    }, [this, context, generation, writeEpoch](Async::Result<QJsonObject> result) {
+        if (!result.ok() || generation != m_annotationGenerations.value(context)) return;
         for (auto it = result.value->begin(); it != result.value->end(); ++it) {
             const auto flags = it.value().toObject();
             m_pickReasons[it.key()] = flags.value(QStringLiteral("reason")).toString();
+            if (m_trackFlagWrites.value(it.key()) > writeEpoch) continue;
             for (auto flag = flags.begin(); flag != flags.end(); ++flag) if (flag.value().isBool()) m_trackFlags[it.key()][flag.key()] = flag.value().toBool();
         }
     });
@@ -5719,7 +5736,7 @@ void MainWindow::readArtistTracks(const QString &artist, const QStringList &albu
     readLibrary([artist, albums, source, musicDir, guessed](LibraryReader::Stores &stores) {
         stores.library.setGuessedPlaceholdersVisible(guessed);
         return source == LibrarySource::Mpd ? stores.library.mpdTracksForArtist(artist, musicDir, albums) : stores.library.tracksForArtist(artist, albums);
-    }, [this, done = std::move(done)](QVector<Track> tracks) mutable { loadTrackAnnotations(tracks); done(std::move(tracks)); });
+    }, [this, done = std::move(done)](QVector<Track> tracks) mutable { loadTrackAnnotations(tracks, m_bulkAnnotationRequests); done(std::move(tracks)); });
 }
 
 void MainWindow::writeLibrary(LibraryWriter::StoreMask stores,

@@ -1479,6 +1479,13 @@ void PlaylistView::populateItems(const TableViewState::Snapshot &state)
     TableViewState::restore(*m_itemTable, state);
     updateHeader();
     updatePlayingHighlight();
+    QStringList paths;
+    paths.reserve(m_items.size());
+    for (const PlaylistItem &item : m_items) if (!item.trackPath.isEmpty()) paths.push_back(item.trackPath);
+    if (paths != m_annotationPaths) {
+        m_annotationPaths = paths;
+        emit itemPathsLoaded(paths);
+    }
 }
 
 void PlaylistView::cycleAddedSort()

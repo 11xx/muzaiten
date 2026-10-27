@@ -73,6 +73,9 @@ signals:
     void propertiesRequested(Track track);
     void searchRankingRequested();
     void startRadioRequested(const QVector<Track> &tracks);
+    // The paths of the rows now shown, so the owner can resolve their taste
+    // flags before the context menu needs them.
+    void resultPathsLoaded(const QStringList &paths);
     void trackFlagChanged(const Track &track, const QString &flag, bool on);
 
 protected:

@@ -124,7 +124,8 @@ private:
     void writeLibrary(LibraryWriter::StoreMask stores,
                       std::function<bool(LibraryWriter::Stores &, QString &)> work, std::function<void()> done = {});
     void showStorageError(const QString &message);
-    void loadTrackAnnotations(const QVector<Track> &tracks);
+    void loadTrackAnnotations(const QVector<Track> &tracks, QObject *context);
+    void loadTrackAnnotationsForPaths(const QStringList &paths, QObject *context);
     bool cachedTrackFlag(const QString &path, const QString &flag) const;
     void readArtistTracks(const QString &artist, const QStringList &albums,
                           std::function<void(QVector<Track>)> done);
@@ -432,9 +433,13 @@ private:
     QObject *m_albumRequests = nullptr;
     QObject *m_trackRequests = nullptr;
     QObject *m_directoryRequests = nullptr;
+    QObject *m_queueAnnotationRequests = nullptr;
+    QObject *m_bulkAnnotationRequests = nullptr;
     QHash<QObject *, Async::Revision> m_readRevisions;
     quint64 m_extensionsGeneration = 0;
-    quint64 m_annotationGeneration = 0;
+    QHash<QObject *, quint64> m_annotationGenerations;
+    quint64 m_flagWriteEpoch = 0;
+    QHash<QString, quint64> m_trackFlagWrites;
     QHash<QString, QHash<QString, bool>> m_trackFlags;
     QHash<QString, QString> m_pickReasons;
     QVector<Album> m_visibleAlbums;

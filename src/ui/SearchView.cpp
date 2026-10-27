@@ -624,6 +624,14 @@ void SearchView::onResultsReady(quint64 queryId, QVector<Search::ScoredResult> r
         m_hiddenMatchCount = hiddenMatches;
         m_model->setResults(std::move(ranked));
 
+        QStringList paths;
+        paths.reserve(m_model->rowCount());
+        for (int row = 0; row < m_model->rowCount(); ++row) {
+            const Track track = trackAt(m_model->index(row, 0));
+            if (!track.path.isEmpty()) paths.push_back(track.path);
+        }
+        emit resultPathsLoaded(paths);
+
         // Keyboard navigation starts at the first result without a mark.
         if (m_model->rowCount() > 0) {
             m_resultList->scrollToTop();

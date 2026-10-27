@@ -166,6 +166,9 @@ signals:
     // Emitted after a structural edit made directly in this view. MainWindow
     // uses it to rebuild a queue that is mirroring this playlist.
     void playlistItemsChanged(qint64 playlistId);
+    // The item paths currently displayed, so the owner can resolve their taste
+    // flags before the context menu needs them.
+    void itemPathsLoaded(const QStringList &paths);
     void viewSettingsChanged();
 
 protected:
@@ -273,6 +276,7 @@ private:
     QHash<qint64, QVector<PlaylistItem>> m_playlistItems;
     QHash<QString, Track> m_trackCache;
     std::function<bool(const QString &, const QString &)> m_trackFlagResolver;
+    QStringList m_annotationPaths;
     qint64 m_currentPlaylistId = 0;
     QString m_currentQueueSnapshotId;
     QVector<SavedQueuePlaylistEntry> m_savedQueueEntries;
