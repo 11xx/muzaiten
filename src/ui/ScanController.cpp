@@ -15,7 +15,7 @@ ScanController::ScanController(MainWindow &window)
     : QObject(&window), m_window(window), m_refresh(new QTimer(this))
 {
     m_refresh->setSingleShot(true);
-    m_refresh->setInterval(500);
+    m_refresh->setInterval(1500);
     connect(m_refresh, &QTimer::timeout, this, &ScanController::flushIncrementalRefresh);
     const auto setBusy = [this](bool busy) {
         m_window.m_scanProgress->setVisible(busy);
@@ -27,7 +27,14 @@ ScanController::ScanController(MainWindow &window)
     connect(m_window.m_core, &CoreClient::scanProgress, this, [this](const ScanProgress &value) {
         m_window.statusBar()->showMessage(QStringLiteral("%1: %2 / %3").arg(value.phase).arg(value.processed).arg(value.total));
     });
-    connect(m_window.m_core, &CoreClient::scanFinished, this, &ScanController::flushIncrementalRefresh);
+    connect(m_window.m_core, &CoreClient::scanFinished, this, [this](const ScanOutcome &outcome) {
+        flushIncrementalRefresh();
+        // A canceled pass or a fill chunk that left work queued has not settled
+        // the library; only a finished foreground pass or the drained backlog
+        // rebuilds the search index.
+        if (outcome.canceled || (outcome.background && !outcome.drained)) return;
+        if (m_window.m_searchView) m_window.m_searchView->invalidateIndex(m_window.databasePath());
+    });
     connect(m_window.m_core, &CoreClient::libraryChanged, this, &ScanController::scheduleIncrementalRefresh);
     connect(m_window.m_core, &CoreClient::playlistsChanged, this, [this] {
         if (m_window.m_playlistView) m_window.m_playlistView->reloadItems();
@@ -57,7 +64,6 @@ void ScanController::flushIncrementalRefresh()
     m_refresh->stop();
     m_window.refreshArtists();
     m_window.refreshLibraryFileExplorer();
-    if (m_window.m_searchView) m_window.m_searchView->invalidateIndex(m_window.databasePath());
 }
 int ScanController::scanProfileSetting() const
 {

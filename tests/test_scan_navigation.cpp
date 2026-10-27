@@ -15,7 +15,10 @@
 
 #define private public
 #include "ui/MainWindow.h"
+#include "ui/SearchView.h"
 #undef private
+#include "search/SearchWorker.h"
+#include "ui/ScanController.h"
 
 #include "NavigationFixture.h"
 #include "FingerprintCursorFixture.h"
@@ -98,6 +101,7 @@ private slots:
     void scanAbortsWhenFingerprintReadFails_data();
     void scanAbortsWhenFingerprintReadFails();
     void featureStoreReopensAfterFileAppears();
+    void incrementalRefreshKeepsSearchIndex();
 private:
     QTemporaryDir m_stateRoot{stateTemplate()};
     QHash<QByteArray, std::optional<QByteArray>> m_previous;
@@ -351,6 +355,31 @@ void ScanNavigationTest::scanAbortsWhenFingerprintReadFails()
     QTRY_VERIFY(runtime.window()->m_scanProgress->isHidden());
     QTRY_VERIFY(runtime.window()->m_stopScanButton->isHidden());
     QVERIFY(!runtime.window()->m_stopScanButton->isEnabled());
+}
+
+// Claim: the throttled incremental refresh touches browse views only. Rejects
+// a refresh that restarts the search-index build on every committed batch.
+void ScanNavigationTest::incrementalRefreshKeepsSearchIndex()
+{
+    NavigationFixture runtime;
+    QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+    runtime.showWindow();
+    MainWindow *window = runtime.window();
+    QVERIFY(window != nullptr);
+    SearchView *search = window->ensureSearchView();
+    QVERIFY(search != nullptr);
+    search->ensureIndexLoaded(window->databasePath());
+    QVERIFY(search->m_worker != nullptr);
+    QTRY_VERIFY_WITH_TIMEOUT(search->m_indexLoaded, 10000);
+    QTest::qWait(300);
+    QSignalSpy builds(search->m_worker, &Search::SearchWorker::cacheDecision);
+    const int buildsBefore = builds.count();
+
+    window->m_scanController->scheduleIncrementalRefresh();
+    QTest::qWait(2000);
+
+    QCOMPARE(builds.count(), buildsBefore);
+    QVERIFY(search->m_indexLoaded);
 }
 
 // Claim: a reader lane that started before any analysis ran sees

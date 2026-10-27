@@ -28,6 +28,7 @@ struct ScanOutcome {
     bool background = false;
     bool enumerationIncomplete = false;
     QString error;
+    bool drained = false;
 };
 Q_DECLARE_METATYPE(ScanProgress)
 Q_DECLARE_METATYPE(ScanOutcome)

@@ -225,10 +225,11 @@ void ScanService::startMetadataFill(const QStringList &paths)
 void ScanService::finishFill(qint64 enumerated, qint64 indexed, qint64 skipped, bool canceled)
 {
     const QString error = m_fillError.isEmpty() ? QString() : QStringLiteral("Metadata fill stopped: %1").arg(m_fillError);
-    emit finished({enumerated,indexed,skipped,canceled,true,false,error});
+    const bool drained = error.isEmpty() && m_database.enumeratedOnlyPaths({}, 1).isEmpty();
+    emit finished({enumerated,indexed,skipped,canceled,true,false,error,drained});
     emit libraryChanged();
     if (!error.isEmpty()) emit notice(error, 10000);
-    else if (m_database.enumeratedOnlyPaths({}, 1).isEmpty()) emit notice(QStringLiteral("Library metadata complete"), 4000);
+    else if (drained) emit notice(QStringLiteral("Library metadata complete"), 4000);
 }
 void ScanService::cancel()
 {
