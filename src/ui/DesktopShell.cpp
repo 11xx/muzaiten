@@ -16,7 +16,9 @@
 #include <QIcon>
 #include <QMenu>
 #include <QScopedValueRollback>
+#include <QStatusBar>
 #include <QSystemTrayIcon>
+#include <QTextStream>
 #include <QTimer>
 
 DesktopShell::DesktopShell(QObject *parent)
@@ -80,9 +82,17 @@ void DesktopShell::initializeFrontend()
     m_reader = new LibraryReader(paths, this);
     m_writer = new LibraryWriter(paths, this);
     m_artwork = new ArtworkCache(QDir(AppPaths::cacheDir()).filePath(QStringLiteral("artwork.sqlite")));
+    m_storageWarnings = environment.storageWarnings;
     connect(m_reader, &LibraryReader::stopped, this, [this] { m_readerStopped = true; maybeStopped(); });
     connect(m_writer, &LibraryWriter::stopped, this, [this] { m_writerStopped = true; maybeStopped(); });
     connect(m_artwork, &ArtworkCache::stopped, this, [this] { m_artworkStopped = true; m_artwork->deleteLater(); m_artwork = nullptr; maybeStopped(); });
+    connect(m_artwork, &ArtworkCache::cacheUnavailable, this, [this](const QString &path, const QString &error) {
+        const QString warning = QStringLiteral("Artwork cache unavailable: %1 (%2)").arg(error, path);
+        m_storageWarnings.append(warning);
+        QTextStream(stderr) << "storage warning: " << warning << '\n';
+        if (m_window) m_window->statusBar()->showMessage(warning, 15000);
+    });
+    m_artwork->reportStatus();
     connect(environment.stateSettings.get(), &SettingsMirror::changed, this, [this](const QString &key) {
         if (key == QStringLiteral("tray.alwaysVisible")) updateTray();
     });
@@ -99,6 +109,8 @@ void DesktopShell::showWindow()
         const auto &environment = m_client->environment();
         m_window = new MainWindow(m_client, m_reader, m_writer, environment.stateSettings.get(),
                                   environment.librarySettings.get(), m_artwork);
+        if (!m_storageWarnings.isEmpty() && !m_client->snapshot().pendingDsdTakeover)
+            m_window->statusBar()->showMessage(m_storageWarnings.join(QStringLiteral("; ")), 15000);
     }
     m_client->post([](AppCore &core) { core.setFrontendAvailable(true); });
     if (m_window->isMinimized()) m_window->setWindowState(m_window->windowState() & ~Qt::WindowMinimized);

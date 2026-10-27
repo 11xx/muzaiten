@@ -3,6 +3,7 @@
 #include "runtime/RuntimeHost.h"
 #include <QObject>
 #include <QPointer>
+#include <QStringList>
 
 class ArtworkCache;
 class CoreClient;
@@ -39,6 +40,7 @@ private:
     LibraryReader *m_reader = nullptr;
     LibraryWriter *m_writer = nullptr;
     ArtworkCache *m_artwork = nullptr;
+    QStringList m_storageWarnings;
     QPointer<MainWindow> m_window;
     QSystemTrayIcon *m_tray;
     QMenu *m_trayMenu;

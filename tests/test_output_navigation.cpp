@@ -179,6 +179,17 @@ bool flushMirror(const std::shared_ptr<SettingsMirror> &mirror, bool expected = 
 class OutputNavigationTest final : public QObject {
     Q_OBJECT
 private slots:
+    // An optional store that fails to open degrades the run instead of
+    // preventing startup; the warning travels through the runtime environment.
+    bool writeCorruptOptionalStore()
+    {
+        const QDir root(qEnvironmentVariable("MUZAITEN_STATE_ROOT"));
+        if (!QDir().mkpath(root.filePath(QStringLiteral("data")))) return false;
+        QFile file(root.filePath(QStringLiteral("data/features.sqlite")));
+        const QByteArray junk("not a sqlite database");
+        return file.open(QIODevice::WriteOnly) && file.write(junk) == junk.size();
+    }
+
     void init()
     {
         QVERIFY(m_stateRoot.isValid());
@@ -203,6 +214,7 @@ private slots:
     // until the first frontend can ask for native device takeover.
     void startupDsdTakeoverWaitsForFirstWindow()
     {
+        QVERIFY(writeCorruptOptionalStore());
         FakeAudioGraph graph;
         graph.cards = {{42, 999, QStringLiteral("test-startup-dsd"), QStringLiteral("Test DSD card")}};
         Track dsd;
@@ -248,14 +260,34 @@ private slots:
         QCOMPARE(pending->resumePositionMs, qint64{42000});
         QCOMPARE(core.backend()->state(), PlaybackBackend::State::Stopped);
         QVERIFY(restored.window() == nullptr);
-        emit core.notice(QStringLiteral("Synthetic storage warning"), 15000);
-        restored.showWindow();
+        QVERIFY(restored.client()->environment().storageWarnings.join(QStringLiteral("; "))
+                    .contains(QStringLiteral("Analysis features unavailable")));
+        restored.shell().showWindow();
         QVERIFY(restored.window() != nullptr);
+        // The pending DSD prompt owns the status bar; the storage warning
+        // waits instead of displacing it.
+        QVERIFY(!restored.window()->statusBar()->currentMessage().contains(QStringLiteral("Analysis features unavailable")));
+        QVERIFY(restored.drain());
         QTRY_VERIFY(restored.window()->m_dsdTakeoverPromptActive);
         QTRY_VERIFY(restored.client()->snapshot().pendingDsdTakeover.has_value());
         QCOMPARE(restored.client()->snapshot().pendingDsdTakeover->device, QStringLiteral("hw:999"));
         QTRY_VERIFY(restored.window()->statusBar()->currentMessage().contains(QStringLiteral("DSD needs")));
         QCOMPARE(core.player()->queueIndex(), 0);
+    }
+
+    // A degraded optional store is reported in the window on open when no DSD
+    // prompt is pending.
+    void startupStorageWarningsReachTheWindow()
+    {
+        QVERIFY(writeCorruptOptionalStore());
+        NavigationFixture runtime;
+        QVERIFY(runtime.start());
+        QVERIFY(runtime.client()->environment().storageWarnings.join(QStringLiteral("; "))
+                    .contains(QStringLiteral("Analysis features unavailable")));
+        runtime.showWindow();
+        QVERIFY(runtime.window() != nullptr);
+        QVERIFY2(runtime.window()->statusBar()->currentMessage().contains(QStringLiteral("Analysis features unavailable")),
+                 qPrintable(runtime.window()->statusBar()->currentMessage()));
     }
 
     void dsdPlannerSurvivesWindowRelease()
