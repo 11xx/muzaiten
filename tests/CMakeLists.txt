@@ -16,6 +16,11 @@ target_link_libraries(test_runtime_values PRIVATE muzaiten_player muzaiten_playb
 target_compile_features(test_runtime_values PRIVATE cxx_std_26)
 add_test(NAME test_runtime_values COMMAND test_runtime_values)
 
+add_executable(test_history_writer test_history_writer.cpp)
+target_link_libraries(test_history_writer PRIVATE muzaiten_scrobble Qt6::Core Qt6::Test)
+target_compile_features(test_history_writer PRIVATE cxx_std_26)
+add_test(NAME test_history_writer COMMAND test_history_writer)
+
 foreach(extension_test protocol outbox host)
     set(extension_target "test_extension_${extension_test}")
     add_executable(${extension_target} "${extension_target}.cpp")

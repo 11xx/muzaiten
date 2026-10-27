@@ -9,6 +9,7 @@
 
 // Serializes local history edits on one worker-owned connection. Each queued
 // batch commits before success is published, and a flush is an async barrier.
+// Rejected input leaves the barrier's storage-health result unchanged.
 class HistoryWriter final : public QObject {
     Q_OBJECT
 public:

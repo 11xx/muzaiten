@@ -23,6 +23,10 @@ Results cross the boundary as values with a request identity and generation.
 A superseded query cannot replace a newer view, and callbacks cannot outlive
 their receiving object. Views retain their current rows while loading.
 
+History flushes report persistence failures independently of input validation.
+A rejected history event does not make a healthy flush fail or hide an earlier
+storage failure; a successful write establishes recovery.
+
 The settings mirror shares an in-memory cache and serial write queue for each
 database and settings table. Accepted edits are visible immediately and are
 coalesced for up to 250 ms. Acceptance does not mean persistence: write errors

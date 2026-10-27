@@ -113,6 +113,9 @@
 
 ### Fixed
 
+- Rejecting an invalid history event does not report an unclean persistence
+  flush at shutdown. Earlier storage failures remain visible until a write
+  succeeds.
 - Adding tracks to a playlist one at a time let its write-ahead log grow until
   the app closed, because each addition kept a read open across its write and
   SQLite skipped every checkpoint: 2,000 additions grew it to about 25 MB. It

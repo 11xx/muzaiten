@@ -96,7 +96,6 @@ public:
                 lane->failed = false;
                 deliver(Async::Status::Ok, {});
             } catch (const AsyncStoreRejection &error) {
-                lane->failed = true;
                 deliver(Async::Status::Failed, {QStringLiteral("storage_error"), QString::fromUtf8(error.what())});
             } catch (const std::exception &error) {
                 lane->stores.reset();
