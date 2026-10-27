@@ -23,7 +23,9 @@ SnapshotPublisher::SnapshotPublisher(AppCore &core, QObject *parent)
     connect(player, &PlayerCore::currentTrackChanged, this, [this](const Track &, bool notify) {
         ++m_currentTrackSerial; m_notifyScrobbler = notify; publish();
     });
-    connect(player, &PlayerCore::currentTrackUpdated, this, [this] { ++m_contentRevision; publish(); });
+    connect(player, &PlayerCore::currentTrackUpdated, this, [this] {
+        ++m_contentRevision; ++m_currentTrackUpdateSerial; publish();
+    });
     connect(player, &PlayerCore::playbackCleared, this, [this] { ++m_currentTrackSerial; publish(); });
     connect(player, &PlayerCore::playNextRangeChanged, this, &SnapshotPublisher::publish);
     connect(player, &PlayerCore::volumeChanged, this, &SnapshotPublisher::publish);
@@ -81,6 +83,7 @@ PlayerSnapshot SnapshotPublisher::snapshot() const
     result.queue.sourceName = session->sourceName();
     result.currentTrack = player->currentTrack();
     result.currentTrackSerial = m_currentTrackSerial;
+    result.currentTrackUpdateSerial = m_currentTrackUpdateSerial;
     result.currentIndexSerial = m_currentIndexSerial;
     result.notifyScrobbler = m_notifyScrobbler;
     result.userInitiated = m_userInitiated;

@@ -230,7 +230,9 @@ void CoreClient::acceptSnapshot(PlayerSnapshot snapshot)
     if (old.currentTrackSerial != current.currentTrackSerial) {
         if (current.currentTrack.path.isEmpty()) emit m_player->playbackCleared();
         else emit m_player->currentTrackChanged(current.currentTrack, current.notifyScrobbler);
-    } else if (old.queue.contentRevision != current.queue.contentRevision) emit m_player->currentTrackUpdated(current.currentTrack);
+    } else if (old.currentTrackUpdateSerial != current.currentTrackUpdateSerial) {
+        emit m_player->currentTrackUpdated(current.currentTrack);
+    }
     if (old.queue.playNextInsertIndex != current.queue.playNextInsertIndex) emit m_player->playNextRangeChanged();
     if (old.volume != current.volume) emit m_player->volumeChanged(current.volume);
     if (old.repeatMode != current.repeatMode) emit m_player->repeatModeChanged(current.repeatMode);

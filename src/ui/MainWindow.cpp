@@ -4862,7 +4862,8 @@ void MainWindow::presentTrack(const Track &track, bool notifyScrobbler)
 // without resetting the position readout or scrobble state.
 void MainWindow::presentCurrentTrackUpdate(const Track &track)
 {
-    updateCurrentAlbumArt();
+    // An in-place update keeps the same path, so the cover already on screen
+    // remains the right one; requesting it again would flash the fallback.
     presentNowPlaying(track);
 }
 

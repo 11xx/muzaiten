@@ -23,6 +23,7 @@ private:
     Async::Revision m_contentRevision = 1;
     quint64 m_queueResetSerial = 0;
     quint64 m_currentTrackSerial = 1;
+    quint64 m_currentTrackUpdateSerial = 0;
     quint64 m_currentIndexSerial = 1;
     bool m_notifyScrobbler = true;
     bool m_userInitiated = false;

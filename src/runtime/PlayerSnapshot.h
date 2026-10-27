@@ -32,6 +32,7 @@ struct PlayerSnapshot {
     QueueSnapshot queue;
     Track currentTrack;
     quint64 currentTrackSerial = 0;
+    quint64 currentTrackUpdateSerial = 0;
     quint64 currentIndexSerial = 0;
     bool notifyScrobbler = true;
     bool userInitiated = false;

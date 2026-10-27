@@ -871,6 +871,36 @@ private slots:
         QCOMPARE(window->m_playerBar->volume(), 25);
     }
 
+    void queueMutationDoesNotRedeliverTheCurrentTrack()
+    {
+        NavigationFixture runtime;
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        Track current;
+        current.path = QStringLiteral("/music/current.flac");
+        Track appended;
+        appended.path = QStringLiteral("/music/appended.flac");
+        core.player()->resetQueue({current}, 0);
+        core.player()->presentTrack(current);
+        QVERIFY(runtime.drain());
+        QTRY_COMPARE(runtime.client()->player()->currentTrack().path, current.path);
+
+        const auto queuedRevision = runtime.client()->snapshot().queue.contentRevision;
+        QSignalSpy updates(runtime.client()->player(), &PlayerClient::currentTrackUpdated);
+        core.player()->appendTracks({appended});
+        QVERIFY(runtime.drain());
+        QTRY_VERIFY(runtime.client()->snapshot().queue.contentRevision > queuedRevision);
+        QCOMPARE(updates.count(), 0);
+
+        const auto refreshedRevision = runtime.client()->snapshot().queue.contentRevision;
+        Track refreshed = current;
+        refreshed.title = QStringLiteral("Refreshed title");
+        core.player()->patchTracksFromMetadata({refreshed});
+        QVERIFY(runtime.drain());
+        QTRY_VERIFY(runtime.client()->snapshot().queue.contentRevision > refreshedRevision);
+        QTRY_COMPARE(updates.count(), 1);
+    }
+
     void waitingStartKeepsTheQueue()
     {
         FakeAudioGraph graph;
