@@ -20,6 +20,7 @@
 #include <QTimer>
 #include <algorithm>
 #include <map>
+#include <vector>
 
 namespace {
 qint64 now() { return QDateTime::currentMSecsSinceEpoch(); }
@@ -58,7 +59,7 @@ public:
     QString error;
     bool initialized = false, backlogsLoaded = false, shuttingDown = false, refreshPending = false, outboxClosed = false;
     QTimer maintenance, shutdownTimer;
-    std::function<void()> shutdownDone;
+    std::vector<std::function<void(bool)>> shutdownDone;
     qint64 shutdownDeadline = 0;
 
     Impl(ExtensionHost *owner, Paths p, SettingsStore &store)
@@ -306,18 +307,21 @@ public:
                 entry.process->stop();
         }
     }
+    void finishShutdown(bool clean)
+    {
+        shutdownTimer.stop();
+        auto callbacks = std::move(shutdownDone);
+        for (auto &done : callbacks) if (done) done(clean);
+    }
     void checkShutdown()
     {
-        if (!shutdownDone) return;
+        if (shutdownDone.empty()) return;
         bool running = false;
         for (auto &[id, entry] : entries) if (entry.process && entry.process->running()) running = true;
-        if (outboxClosed && !running) {
-            shutdownTimer.stop(); auto done = std::move(shutdownDone); done(); return;
-        }
+        if (outboxClosed && !running) { finishShutdown(true); return; }
         if (now() >= shutdownDeadline) {
-            shutdownTimer.stop();
             emit q->notice(QStringLiteral("Extension shutdown exceeded its budget; retained reports will recover on restart"), 12000);
-            auto done = std::move(shutdownDone); done();
+            finishShutdown(false);
         }
     }
 };
@@ -479,12 +483,16 @@ void ExtensionHost::recordSessionEvent(const PlaybackSessionEvent &event)
         if (currentEntry && !d->shuttingDown && d->start(*currentEntry)) d->deliver(id);
     });
 }
-void ExtensionHost::shutdown(std::chrono::milliseconds budget, std::function<void()> done)
+void ExtensionHost::shutdown(std::chrono::milliseconds budget, std::function<void(bool)> done)
 {
-    if (d->shuttingDown) { QTimer::singleShot(0, this, std::move(done)); return; }
+    if (d->shuttingDown) {
+        if (done) d->shutdownDone.push_back(std::move(done));
+        d->checkShutdown();
+        return;
+    }
     d->shuttingDown = true;
     d->maintenance.stop();
-    d->shutdownDone = std::move(done);
+    if (done) d->shutdownDone.push_back(std::move(done));
     d->shutdownDeadline = now() + std::max<qint64>(0, budget.count());
     for (auto &[id, entry] : d->entries) if (entry.process) entry.process->stop();
     d->outbox.shutdown([this] { d->outboxClosed = true; d->checkShutdown(); });

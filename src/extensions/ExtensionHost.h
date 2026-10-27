@@ -29,7 +29,7 @@ public:
     void cancel(Async::RequestId request);
     MediaResolver &resolver();
     void recordSessionEvent(const PlaybackSessionEvent &event);
-    void shutdown(std::chrono::milliseconds budget, std::function<void()> done);
+    void shutdown(std::chrono::milliseconds budget, std::function<void(bool)> done);
     QJsonObject handleIpc(const QString &command, const QJsonObject &args);
 signals:
     void extensionsChanged();

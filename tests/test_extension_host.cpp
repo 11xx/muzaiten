@@ -99,7 +99,7 @@ public:
     {
         if (!host) return true;
         auto closed = std::make_shared<bool>(false);
-        host->shutdown(std::chrono::milliseconds(2000), [closed] { *closed = true; });
+        host->shutdown(std::chrono::milliseconds(2000), [closed](bool) { *closed = true; });
         const bool completed = QTest::qWaitFor([closed] { return *closed; }, 5000);
         host.reset();
         return completed;
@@ -170,6 +170,7 @@ private slots:
     void changedExecutableRequiresApprovalBeforeAction();
     void disableRequiresAcknowledgementAndRestartRetainsReports();
     void foreignAckBelowCommittedOwnSequenceIsRejected();
+    void shutdownBudgetReportsUnclean();
 };
 
 void ExtensionHostTest::initTestCase()
@@ -292,6 +293,19 @@ void ExtensionHostTest::foreignAckBelowCommittedOwnSequenceIsRejected()
     QVERIFY(fixture.retained(b, 0));
     QVERIFY(QTest::qWaitFor([&] { return invocation->values.size() == 1; }, 5000));
     QVERIFY(!invocation->values.first().ok());
+}
+
+// Claim: a shutdown that cannot finish inside its budget reports unclean.
+// Rejects a completion that always reports success.
+void ExtensionHostTest::shutdownBudgetReportsUnclean()
+{
+    Fixture fixture;
+    QVERIFY(fixture.directory.isValid());
+    QVERIFY(fixture.start());
+    auto clean = std::make_shared<std::optional<bool>>();
+    fixture.host->shutdown(std::chrono::milliseconds(0), [clean](bool result) { *clean = result; });
+    QVERIFY(QTest::qWaitFor([&] { return clean->has_value(); }, 5000));
+    QCOMPARE(*clean, false);
 }
 
 QTEST_GUILESS_MAIN(ExtensionHostTest)

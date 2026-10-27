@@ -698,7 +698,10 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
     connect(m_analysisService, &AnalysisService::stopped, this, arrived, Qt::SingleShotConnection);
     m_analysisService->shutdown();
     ++drain->pending;
-    m_extensions->shutdown(budget, arrived);
+    m_extensions->shutdown(budget, [arrived, drain](bool clean) {
+        drain->clean = drain->clean && clean;
+        arrived();
+    });
     ++drain->pending;
     m_listenBrainzHub->shutdown(arrived);
     for (QThread *thread : {m_lastFmThread, m_scrobbleBackfillThread}) {
