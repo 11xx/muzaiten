@@ -68,7 +68,6 @@ void PanelSearchController::replaceTarget(MainPanelTarget target)
             continue;
         }
         ++m_state[registered.id].modelRevision;
-        m_state[registered.id].documentsReady = false;
         removeTargetMappings(registered);
         registered = std::move(target);
         installTargetMappings(registered);
@@ -139,9 +138,7 @@ void PanelSearchController::deactivateForNonMainView()
 
 void PanelSearchController::refreshPanel(MainPanelId id)
 {
-    PanelState &state = m_state[id];
-    ++state.modelRevision;
-    state.documentsReady = false;
+    ++m_state[id].modelRevision;
     rebuildMatches(id, false, true);
 }
 
@@ -347,7 +344,8 @@ void PanelSearchController::setQueryForActivePanel(const QString &query)
     updateSearchUi();
 }
 
-void PanelSearchController::rebuildMatches(MainPanelId id, bool jumpToFirst, bool showNoMatchNotice)
+void PanelSearchController::rebuildMatches(MainPanelId id, bool jumpToFirst, bool showNoMatchNotice,
+                                           int cycleDirection)
 {
     MainPanelTarget *target = targetForId(id);
     if (target == nullptr) {
@@ -363,12 +361,10 @@ void PanelSearchController::rebuildMatches(MainPanelId id, bool jumpToFirst, boo
         updateSearchUi();
         return;
     }
-    if (!state.documentsReady) {
-        state.documents = target->documents ? target->documents() : QVector<Search::MatchDocument>{};
-        state.documentsReady = true;
-    }
+    // Snapshot the rows for this run: they can be reordered by the view without
+    // the panel being refreshed, and the match rows name positions, not entries.
     const quint64 modelRevision = state.modelRevision;
-    const auto documents = state.documents;
+    const auto documents = target->documents ? target->documents() : QVector<Search::MatchDocument>{};
     const auto query = Search::SearchQuery::parse(state.query);
     const bool fuzzy = m_fuzzyMode;
     state.searching = true;
@@ -376,7 +372,7 @@ void PanelSearchController::rebuildMatches(MainPanelId id, bool jumpToFirst, boo
         [documents, query, fuzzy]() {
             return Search::matchDocumentsInDisplayOrder(documents, query, fuzzy);
         },
-        [this, id, modelRevision, queryRevision, jumpToFirst, showNoMatchNotice]
+        [this, id, modelRevision, queryRevision, jumpToFirst, showNoMatchNotice, cycleDirection]
         (QVector<Search::PanelMatch> matches) {
             PanelState &currentState = m_state[id];
             MainPanelTarget *currentTarget = targetForId(id);
@@ -392,7 +388,14 @@ void PanelSearchController::rebuildMatches(MainPanelId id, bool jumpToFirst, boo
                     if (currentState.matches.at(i).row >= current) { matchIndex = i; break; }
                 }
                 currentState.currentMatch = matchIndex;
-                if (jumpToFirst) currentTarget->setCurrentRow(currentState.matches.at(matchIndex).row);
+                if (jumpToFirst) {
+                    currentTarget->setCurrentRow(currentState.matches.at(matchIndex).row);
+                } else if (cycleDirection != 0) {
+                    const qsizetype next = (static_cast<qsizetype>(matchIndex) + cycleDirection
+                                            + currentState.matches.size()) % currentState.matches.size();
+                    currentState.currentMatch = static_cast<int>(next);
+                    currentTarget->setCurrentRow(currentState.matches.at(currentState.currentMatch).row);
+                }
             } else if (showNoMatchNotice && id == m_activePanel) {
                 emit statusMessage(QStringLiteral("No matches for '%1' in %2")
                     .arg(currentState.query, currentTarget->label), 3000);
@@ -574,19 +577,12 @@ void PanelSearchController::cycleMatch(int direction)
         openSearch();
         return;
     }
-    if (state.searching || state.matches.isEmpty()) {
+    if (state.searching) {
         return;
     }
-    if (state.currentMatch < 0) {
-        state.currentMatch = 0;
-    } else {
-        const qsizetype next = (static_cast<qsizetype>(state.currentMatch) + direction + state.matches.size()) % state.matches.size();
-        state.currentMatch = static_cast<int>(next);
-    }
-    if (MainPanelTarget *target = targetForId(m_activePanel)) {
-        target->setCurrentRow(state.matches.at(state.currentMatch).row);
-    }
-    updateSearchUi();
+    // A header sort or a filter can reorder the rows without a panel refresh;
+    // rebuild first so the step lands on the row that matches now.
+    rebuildMatches(m_activePanel, false, true, direction);
 }
 
 bool PanelSearchController::handleAlbumGridKey(QKeyEvent *event, const QString &action, bool userKey)

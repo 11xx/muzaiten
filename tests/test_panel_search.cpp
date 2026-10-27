@@ -94,11 +94,38 @@ private slots:
         QVERIFY(!controller.isVisible());
 
         QTest::keyClick(&focusWidget, Qt::Key_N, Qt::AltModifier);  // M-n
-        QCOMPARE(panel.currentRow, 1);
+        QTRY_COMPARE(panel.currentRow, 1);
         QTest::keyClick(&focusWidget, Qt::Key_N, Qt::AltModifier);
-        QCOMPARE(panel.currentRow, 2);
+        QTRY_COMPARE(panel.currentRow, 2);
         QTest::keyClick(&focusWidget, Qt::Key_P, Qt::AltModifier);  // M-p back
-        QCOMPARE(panel.currentRow, 1);
+        QTRY_COMPARE(panel.currentRow, 1);
+    }
+
+    // A header sort reorders the rows without refreshing the panel. Cycling
+    // must step through the rows as they now are, not the old match indices.
+    void cycleAfterReorderLandsOnCurrentMatches()
+    {
+        FakePanel panel{{QStringLiteral("Alpha"), QStringLiteral("Beta"), QStringLiteral("Aardvark")}, 0};
+        QWidget focusWidget;
+        PanelSearchController controller;
+        QLineEdit *edit = controller.findChild<QLineEdit *>();
+        QVERIFY(edit != nullptr);
+
+        controller.registerTarget(panel.makeTarget(&focusWidget));
+        controller.setActivePanel(MainPanelId::Artists, false);
+        controller.activateForMainView();
+
+        QTest::keyClick(&focusWidget, Qt::Key_Slash);
+        QTest::keyClicks(edit, QStringLiteral("a"));  // matches every row
+        QTRY_VERIFY(hasSearchStatus(controller, QStringLiteral("1/3 · exact")));
+        QCOMPARE(panel.currentRow, 0);
+        QTest::keyClick(edit, Qt::Key_Return);
+        QVERIFY(!controller.isVisible());
+
+        // Re-sorted: Zulu sits where a match used to be, and the matches moved.
+        panel.names = {QStringLiteral("Alpha"), QStringLiteral("Zulu"), QStringLiteral("Beta")};
+        QTest::keyClick(&focusWidget, Qt::Key_N, Qt::AltModifier);
+        QTRY_COMPARE(panel.currentRow, 2);
     }
 
     // Confirming with no matches closes without leaving a constraint behind, so a

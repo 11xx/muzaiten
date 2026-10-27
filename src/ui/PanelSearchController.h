@@ -81,10 +81,8 @@ private:
         QString query;
         QVector<Search::PanelMatch> matches;
         int currentMatch = -1;
-        QVector<Search::MatchDocument> documents;
         quint64 modelRevision = 0;
         quint64 queryRevision = 0;
-        bool documentsReady = false;
         bool searching = false;
     };
 
@@ -100,7 +98,7 @@ private:
     void escapeSearch();
     void confirmSearch();
     void setQueryForActivePanel(const QString &query);
-    void rebuildMatches(MainPanelId id, bool jumpToFirst, bool showNoMatchNotice);
+    void rebuildMatches(MainPanelId id, bool jumpToFirst, bool showNoMatchNotice, int cycleDirection = 0);
     void updateSearchUi();
     void moveCurrent(int delta);
     void movePage(int direction);
