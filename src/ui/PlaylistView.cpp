@@ -26,6 +26,7 @@
 
 #include <QAbstractTableModel>
 #include <QActionGroup>
+#include <QApplication>
 #include <QClipboard>
 #include <QComboBox>
 #include <QDateTime>
@@ -61,6 +62,7 @@
 #include <QPushButton>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPointer>
 #include <QSignalBlocker>
 #include <QSplitter>
 #include <QStyleOptionViewItem>
@@ -3362,15 +3364,25 @@ void PlaylistView::writePlaylist(std::function<bool(PlaylistDatabase &, QString 
 {
     if (!m_writer || m_writePending) return;
     m_writePending = true;
+    // Disabling the focused pane hands focus to the next widget in the chain.
+    // Remember which pane held it so the completed write hands it back.
+    QWidget *const focus = QApplication::focusWidget();
+    QPointer<QWidget> refocus;
+    if (focus == m_itemTable || m_itemTable->isAncestorOf(focus)) refocus = m_itemTable;
+    else if (focus == m_playlistList || m_playlistList->isAncestorOf(focus)) refocus = m_playlistList;
+    const auto finish = [this, refocus] {
+        m_itemTable->setEnabled(true);
+        m_playlistList->setEnabled(true);
+        if (refocus != nullptr && !refocus->hasFocus()) refocus->setFocus(Qt::OtherFocusReason);
+    };
     m_itemTable->setEnabled(false);
     m_playlistList->setEnabled(false);
     m_writer->write(this, 0, [work = std::move(work)](LibraryWriter::Stores &stores, QString &error) {
         return work(stores.playlists, error);
-    }, [this, done = std::move(done)](Async::Result<bool> result) {
+    }, [this, done = std::move(done), finish](Async::Result<bool> result) {
+        finish();
         if (!result.ok()) {
             m_writePending = false;
-            m_itemTable->setEnabled(true);
-            m_playlistList->setEnabled(true);
             QMessageBox::warning(this, QStringLiteral("Playlist"), result.error.message);
             return;
         }

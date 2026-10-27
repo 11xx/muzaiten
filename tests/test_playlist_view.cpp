@@ -703,6 +703,44 @@ private slots:
         QVERIFY(rowsAfter.value(anchorBefore.first) != rowsBefore.value(anchorBefore.first));
     }
 
+    void reorderKeysKeepFocusSoTheyChain()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        PlaylistDatabase db(QStringLiteral("playlist-view-reorder-focus-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        QVERIFY(db.open(dir.filePath(QStringLiteral("playlists.sqlite"))));
+        const qint64 playlistId = db.createPlaylist(QStringLiteral("Reorderable"));
+        QVERIFY(playlistId > 0);
+        QCOMPARE(addItems(db, playlistId, 4, [](int i) { return QStringLiteral("Track %1").arg(i); }).size(), 4);
+
+        PlaylistServices services(dir.path(), db);
+        QVERIFY(services.isOpen());
+        PlaylistView view;
+        view.resize(900, 260);
+        QVERIFY(services.attach(view));
+        view.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&view));
+        view.selectPlaylist(playlistId);
+        QTRY_COMPARE(view.currentPlaylistId(), playlistId);
+        QTableView *table = itemTable(view);
+        QVERIFY(table != nullptr);
+        QTRY_COMPARE(table->model()->rowCount(), 4);
+        table->setFocus(Qt::OtherFocusReason);
+        QTRY_VERIFY(table->hasFocus());
+        establishState(*table, {0}, 0, 0);
+
+        const QString moving = identityAt(*table, 0);
+        QTest::keyClick(table, Qt::Key_N, Qt::ShiftModifier);
+        QTRY_COMPARE(identityAt(*table, 1), moving);
+        QTRY_VERIFY(table->hasFocus());
+
+        // The second press must reach the table again, not whatever widget the
+        // disabled table handed focus to.
+        QTest::keyClick(table, Qt::Key_N, Qt::ShiftModifier);
+        QTRY_COMPARE(identityAt(*table, 2), moving);
+        QVERIFY(table->hasFocus());
+    }
+
     void tracklistStateIsKeyedByPlaylist()
     {
         QTemporaryDir dir;
