@@ -290,6 +290,56 @@ private slots:
                  qPrintable(runtime.window()->statusBar()->currentMessage()));
     }
 
+    // The tray carries Previous, middle-click play/pause and the now-playing
+    // tooltip.
+    void trayOffersPreviousMiddleClickAndNowPlayingTooltip()
+    {
+        NavigationFixture runtime([] { return new RuntimeTest::InertPlayback; });
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        auto *tray = runtime.shell().findChild<QSystemTrayIcon *>();
+        QVERIFY(tray != nullptr && tray->contextMenu() != nullptr);
+        const auto action = [tray](const QString &text) -> QAction * {
+            for (QAction *candidate : tray->contextMenu()->actions())
+                if (candidate->text() == text) return candidate;
+            return nullptr;
+        };
+        QAction *previous = action(QStringLiteral("Previous"));
+        QVERIFY(previous != nullptr);
+        QCOMPARE(tray->toolTip(), QStringLiteral("muzaiten"));
+
+        Track first;
+        first.path = m_stateRoot.filePath(QStringLiteral("tray-first.wav"));
+        first.filename = QStringLiteral("tray-first.wav");
+        first.artistName = QStringLiteral("Artist");
+        first.title = QStringLiteral("First");
+        QVERIFY(writeSilentWav(first.path));
+        Track second = first;
+        second.path = m_stateRoot.filePath(QStringLiteral("tray-second.wav"));
+        second.filename = QStringLiteral("tray-second.wav");
+        second.title = QStringLiteral("Second");
+        QVERIFY(writeSilentWav(second.path));
+        runtime.client()->player()->resetQueue({first, second}, 1);
+        runtime.client()->player()->presentTrack(second);
+        QVERIFY(runtime.drain());
+        QTRY_COMPARE(tray->toolTip(), QStringLiteral("Artist - Second"));
+
+        previous->trigger();
+        QVERIFY(runtime.drain());
+        QCOMPARE(core.player()->queueIndex(), 0);
+        QTRY_COMPARE(tray->toolTip(), QStringLiteral("Artist - First"));
+        QCOMPARE(core.backend()->state(), PlaybackBackend::State::Playing);
+
+        emit tray->activated(QSystemTrayIcon::MiddleClick);
+        QVERIFY(runtime.drain());
+        QCOMPARE(core.backend()->state(), PlaybackBackend::State::Paused);
+        core.backend()->stop();
+
+        runtime.client()->player()->presentTrack(Track{});
+        QVERIFY(runtime.drain());
+        QTRY_COMPARE(tray->toolTip(), QStringLiteral("muzaiten"));
+    }
+
     void dsdPlannerSurvivesWindowRelease()
     {
         FakeAudioGraph graph;

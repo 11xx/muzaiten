@@ -38,12 +38,23 @@ DesktopShell::DesktopShell(RuntimeHost::Mode mode, RuntimeHost::BackendFactory f
     m_trayMenu->addAction(QStringLiteral("Show muzaiten"), this, &DesktopShell::showWindow);
     m_trayMenu->addAction(QStringLiteral("Play / pause"), m_client->player(), &PlayerClient::togglePlayPause);
     m_trayMenu->addAction(QStringLiteral("Next"), m_client->player(), &PlayerClient::next);
+    m_trayMenu->addAction(QStringLiteral("Previous"), m_client->player(), &PlayerClient::previous);
     m_trayMenu->addAction(QStringLiteral("Stop"), m_client->player(), &PlayerClient::stop);
     m_trayMenu->addSeparator();
     m_trayMenu->addAction(QStringLiteral("Quit"), this, &DesktopShell::quit);
     m_tray->setContextMenu(m_trayMenu);
     connect(m_tray, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
         if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) showWindow();
+        else if (reason == QSystemTrayIcon::MiddleClick) m_client->player()->togglePlayPause();
+    });
+    connect(m_client->player(), &PlayerClient::currentTrackChanged, this, [this](const Track &track, bool) {
+        const QString title = track.title.isEmpty() ? track.filename : track.title;
+        m_tray->setToolTip(track.path.isEmpty()
+                               ? QStringLiteral("muzaiten")
+                               : QStringLiteral("%1 - %2").arg(track.artistName, title));
+    });
+    connect(m_client->player(), &PlayerClient::playbackCleared, this, [this] {
+        m_tray->setToolTip(QStringLiteral("muzaiten"));
     });
     m_releaseTimer->setSingleShot(true);
     connect(m_releaseTimer, &QTimer::timeout, this, &DesktopShell::releaseWindow);
