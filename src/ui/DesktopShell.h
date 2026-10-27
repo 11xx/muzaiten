@@ -33,6 +33,8 @@ signals:
     void stopped(bool clean);
 private:
     void initializeFrontend();
+    void releaseWindow(bool saveRuntimeState);
+    void releaseWindowFromRuntime(quint64 showGeneration);
     void updateTray();
     void maybeStopped();
     RuntimeHost *m_runtime;
@@ -46,6 +48,7 @@ private:
     QMenu *m_trayMenu;
     QTimer *m_releaseTimer;
     QTimer *m_shutdownTimer;
+    quint64 m_showGeneration = 0;
     bool m_showWhenReady = true;
     bool m_creatingWindow = false;
     bool m_quitting = false;

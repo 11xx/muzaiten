@@ -626,6 +626,7 @@ AppCore::~AppCore()
 
 void AppCore::setFrontendAvailable(bool available)
 {
+    if (available) ++m_frontendShowGeneration;
     m_output->setFrontendAvailable(available);
 }
 
@@ -912,10 +913,15 @@ void AppCore::showWindow()
 
 void AppCore::releaseWindow()
 {
+    saveWindowState();
+    releaseIdleMemory();
+    emit releaseWindowRequested(m_frontendShowGeneration);
+}
+
+void AppCore::saveWindowState()
+{
     m_queueSession->saveQueueState();
     saveRadioSessionState();
-    releaseIdleMemory();
-    emit releaseWindowRequested();
 }
 
 void AppCore::releaseIdleMemory()

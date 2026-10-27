@@ -57,7 +57,7 @@ DesktopShell::DesktopShell(RuntimeHost::Mode mode, RuntimeHost::BackendFactory f
         m_tray->setToolTip(QStringLiteral("muzaiten"));
     });
     m_releaseTimer->setSingleShot(true);
-    connect(m_releaseTimer, &QTimer::timeout, this, &DesktopShell::releaseWindow);
+    connect(m_releaseTimer, &QTimer::timeout, this, [this] { releaseWindow(); });
     m_shutdownTimer->setSingleShot(true);
     m_shutdownTimer->setInterval(8000);
     connect(m_shutdownTimer, &QTimer::timeout, this, [this] {
@@ -69,7 +69,7 @@ DesktopShell::DesktopShell(RuntimeHost::Mode mode, RuntimeHost::BackendFactory f
     connect(m_client, &CoreClient::ready, this, &DesktopShell::initializeFrontend);
     connect(m_runtime, &RuntimeHost::startupFailed, this, &DesktopShell::startupFailed);
     connect(m_client, &CoreClient::showWindowRequested, this, &DesktopShell::showWindow);
-    connect(m_client, &CoreClient::releaseWindowRequested, this, &DesktopShell::releaseWindow);
+    connect(m_client, &CoreClient::releaseWindowRequested, this, &DesktopShell::releaseWindowFromRuntime);
     connect(m_client, &CoreClient::quitRequested, this, &DesktopShell::quit);
     connect(m_runtime, &RuntimeHost::stopped, this, [this](bool clean) {
         m_runtimeStopped = true;
@@ -115,11 +115,13 @@ void DesktopShell::showWindow()
     m_showWhenReady = true;
     if (m_quitting || m_creatingWindow || !m_client->isReady() || !m_reader) return;
     m_releaseTimer->stop();
+    ++m_showGeneration;
     if (!m_window) {
         QScopedValueRollback<bool> creating(m_creatingWindow, true);
         const auto &environment = m_client->environment();
         m_window = new MainWindow(m_client, m_reader, m_writer, environment.stateSettings.get(),
                                   environment.librarySettings.get(), m_artwork);
+        m_window->setCloseHandler([this] { releaseWindow(); });
         if (!m_storageWarnings.isEmpty() && !m_client->snapshot().pendingDsdTakeover)
             m_window->statusBar()->showMessage(m_storageWarnings.join(QStringLiteral("; ")), 15000);
     }
@@ -132,6 +134,17 @@ void DesktopShell::showWindow()
 }
 void DesktopShell::releaseWindow()
 {
+    releaseWindow(/*saveRuntimeState=*/true);
+}
+void DesktopShell::releaseWindowFromRuntime(quint64 showGeneration)
+{
+    // A runtime release carries the show generation it started from; a show
+    // accepted since then owns the window it opened.
+    if (showGeneration < m_showGeneration) return;
+    releaseWindow(/*saveRuntimeState=*/false);
+}
+void DesktopShell::releaseWindow(bool saveRuntimeState)
+{
     m_showWhenReady = false;
     const bool hadWindow = bool(m_window);
     if (m_window) {
@@ -143,7 +156,12 @@ void DesktopShell::releaseWindow()
     const auto &environment = m_client->environment();
     if (environment.stateSettings) environment.stateSettings->flush(this);
     if (environment.librarySettings) environment.librarySettings->flush(this);
-    if (hadWindow) m_client->post([](AppCore &core) { core.setFrontendAvailable(false); core.releaseWindow(); });
+    if (hadWindow) {
+        m_client->post([saveRuntimeState](AppCore &core) {
+            core.setFrontendAvailable(false);
+            if (saveRuntimeState) core.saveWindowState();
+        });
+    }
     updateTray();
 }
 void DesktopShell::updateTray()

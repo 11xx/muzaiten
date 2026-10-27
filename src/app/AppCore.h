@@ -84,6 +84,8 @@ public:
     void beginShutdown(std::function<void(bool)> done,
                        std::chrono::milliseconds budget = std::chrono::milliseconds(5000));
     void setFrontendAvailable(bool available);
+    // Persists the queue and radio session a closing window owns.
+    void saveWindowState();
     void setAnalysisRunning(bool running) { m_analysisRunning = running; }
     bool radioLoading() const { return m_radioLoading; }
     PlaybackBackend     *backend() const;
@@ -249,7 +251,7 @@ public:
 signals:
     void notice(QString message, int timeoutMs);
     void showWindowRequested();
-    void releaseWindowRequested();
+    void releaseWindowRequested(quint64 showGeneration);
     void quitRequested();
     void radioWorkersIdle();
     // Emitted on every backfill progress/finished/failed update, so the
@@ -272,6 +274,10 @@ public slots:
 
 private:
     QStringList m_storageWarnings;
+    // Counts the frontend shows the runtime has accepted; a release reports the
+    // count at its own start so the frontend can drop one that predates its
+    // latest show.
+    quint64 m_frontendShowGeneration = 0;
     // ~20s after construction, eagerly resume an interrupted ListenBrainz
     // import if one is pending (see startBackfill's cancel-vs-interrupt rule).
     void maybeAutoResumeListenBrainzBackfill();

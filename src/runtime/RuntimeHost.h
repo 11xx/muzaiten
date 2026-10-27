@@ -85,7 +85,7 @@ signals:
     void commandFinished(CommandReply reply);
     void notice(QString message, int timeoutMs);
     void showWindowRequested();
-    void releaseWindowRequested();
+    void releaseWindowRequested(quint64 showGeneration);
     void quitRequested();
 
 private:

@@ -191,7 +191,7 @@ signals:
     void commandFinished(CommandReply reply);
     void notice(QString message, int timeoutMs);
     void radioLoadingChanged(bool loading);
-    void showWindowRequested(); void releaseWindowRequested(); void quitRequested();
+    void showWindowRequested(); void releaseWindowRequested(quint64 showGeneration); void quitRequested();
 private:
     void acceptSnapshot(PlayerSnapshot snapshot);
     QPointer<RuntimeHost> m_host;

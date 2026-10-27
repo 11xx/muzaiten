@@ -1377,11 +1377,17 @@ void MainWindow::openLibraryFolder()
     startScan(root);
 }
 
+void MainWindow::setCloseHandler(std::function<void()> handler)
+{
+    m_closeHandler = std::move(handler);
+}
+
 void MainWindow::closeEvent(QCloseEvent *event)
 {
     persistViewState();
     event->ignore();
-    m_core->releaseWindow();
+    if (m_closeHandler) m_closeHandler();
+    else m_core->releaseWindow();
 }
 
 

@@ -79,6 +79,7 @@ public:
     ~MainWindow() override;
 
     void persistViewState();
+    void setCloseHandler(std::function<void()> handler);
     bool showDemoArtist(const QString &artistName);
     bool showDemoAlbum(const QString &artistName, const QString &albumTitle, QString *error = nullptr);
     void showDemoNowPlaying(const QString &query, bool playing, double positionRatio, std::function<void(bool, QString)> done);
@@ -417,6 +418,7 @@ private:
     int m_dsdTakeoverSecondsRemaining = 0;
     QString m_pendingDsdTakeoverName;
     CoreClient *m_core = nullptr;
+    std::function<void()> m_closeHandler;
     PlayerClient *m_player = nullptr;
     BackendClient *m_playback = nullptr;
     LibraryReader *m_libraryReader = nullptr;

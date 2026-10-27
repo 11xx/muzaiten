@@ -38,6 +38,7 @@
 #include <QPointer>
 #include <QPushButton>
 #include <QScopeGuard>
+#include <QSemaphore>
 #include <QSignalSpy>
 #include <QSqlDatabase>
 #include <QSqlError>
@@ -288,6 +289,75 @@ private slots:
         QVERIFY(runtime.window() != nullptr);
         QVERIFY2(runtime.window()->statusBar()->currentMessage().contains(QStringLiteral("Analysis features unavailable")),
                  qPrintable(runtime.window()->statusBar()->currentMessage()));
+    }
+
+    // Closing the window releases it locally, so the window is gone before the
+    // runtime has seen the request.
+    void closingTheWindowDoesNotWaitForTheRuntime()
+    {
+        NavigationFixture runtime;
+        QVERIFY(runtime.start());
+        runtime.showWindow();
+        QPointer<MainWindow> first = runtime.window();
+        QVERIFY(first != nullptr);
+        first->close();
+        QVERIFY(runtime.window() == nullptr);
+        QVERIFY(runtime.drain());
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QVERIFY(first.isNull());
+        runtime.showWindow();
+        QVERIFY(runtime.window() != nullptr);
+        QVERIFY(runtime.window()->isVisible());
+    }
+
+    // A release that started before the user reopened the window cannot delete
+    // the window the runtime answered after the reopen.
+    void releaseEchoCannotDeleteAReopenedWindow()
+    {
+        DesktopShell shell(RuntimeHost::Mode::Threaded, [] { return new RuntimeTest::InertPlayback; });
+        bool ready = false;
+        bool stopped = false;
+        bool clean = false;
+        QObject::connect(&shell, &DesktopShell::ready, &shell, [&ready] { ready = true; });
+        QObject::connect(&shell, &DesktopShell::stopped, &shell, [&stopped, &clean](bool value) {
+            stopped = true;
+            clean = value;
+        });
+        const auto shutdown = qScopeGuard([&shell] { shell.quit(); });
+        shell.start();
+        QVERIFY(QTest::qWaitFor([&ready] { return ready; }, 10000));
+        shell.showWindow();
+        QVERIFY(shell.window() != nullptr);
+
+        // Hold the runtime with a request it cannot pass, so the release below
+        // is answered only after the reopened window exists.
+        QSemaphore started;
+        QSemaphore proceed;
+        shell.client()->post([&started, &proceed](AppCore &) {
+            started.release();
+            proceed.acquire();
+        });
+        QVERIFY(started.tryAcquire(1, 10000));
+        shell.releaseWindow();
+        shell.showWindow();
+        MainWindow *reopened = shell.window();
+        QVERIFY(reopened != nullptr);
+        proceed.release();
+
+        bool settled = false;
+        shell.client()->barrier(&shell, [&settled] { settled = true; });
+        QVERIFY(QTest::qWaitFor([&settled] { return settled; }, 10000));
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        if (shell.window() != reopened) QFAIL("the release answered after the reopen deleted its window");
+        QVERIFY(reopened->isVisible());
+
+        // A release the runtime originates now does close that window.
+        shell.client()->releaseWindow();
+        QTRY_VERIFY(shell.window() == nullptr);
+
+        shell.quit();
+        QVERIFY(QTest::qWaitFor([&stopped] { return stopped; }, 10000));
+        QVERIFY(clean);
     }
 
     // The tray carries Previous, middle-click play/pause and the now-playing
