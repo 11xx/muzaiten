@@ -193,6 +193,11 @@ void ExtensionProcess::tick()
 }
 void ExtensionProcess::readOutput()
 {
+    if (m_stopping || m_failureReported) {
+        m_input.clear();
+        m_process->readAllStandardOutput();
+        return;
+    }
     qsizetype consumed = 0;
     while (m_process->bytesAvailable() > 0) {
         const QByteArray chunk = m_process->read(std::min<qint64>(65536, m_process->bytesAvailable()));

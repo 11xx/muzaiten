@@ -180,7 +180,7 @@ public:
                 auto &crashes = current->crashes;
                 crashes.erase(std::remove_if(crashes.begin(), crashes.end(), [](qint64 t) { return now() - t > 120000; }), crashes.end());
                 crashes.append(now());
-                current->blocked = crashes.size() >= 3;
+                current->blocked = current->blocked || crashes.size() >= 3;
                 constexpr qint64 delays[] = {1000, 5000, 30000};
                 current->retryAt = now() + delays[std::min<qsizetype>(crashes.size() - 1, 2)];
                 current->manifest.status.state = current->blocked ? ExtensionStatus::State::Crashed : ExtensionStatus::State::Stopped;
