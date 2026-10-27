@@ -772,8 +772,15 @@ private slots:
 
     // A queue edit that leaves the current track alone does not cancel the
     // resume belonging to an output switch.
+    void queueEditDuringOutputWaitKeepsResume_data()
+    {
+        QTest::addColumn<QString>("edit");
+        QTest::newRow("runtime append") << QStringLiteral("append");
+        QTest::newRow("ipc enqueue") << QStringLiteral("enqueue");
+    }
     void queueEditDuringOutputWaitKeepsResume()
     {
+        QFETCH(QString, edit);
         FakeAudioGraph graph;
         graph.cards = {{42, 3, QStringLiteral("alsa_card.a"), QStringLiteral("Card A"), false, false}};
         NavigationFixture runtime;
@@ -798,7 +805,13 @@ private slots:
         Track appended;
         appended.path = m_stateRoot.filePath(QStringLiteral("appended.wav"));
         QVERIFY(writeSilentWav(appended.path));
-        runtime.client()->player()->appendTracks({appended});
+        if (edit == QStringLiteral("append")) {
+            runtime.client()->player()->appendTracks({appended});
+        } else {
+            const auto reply = ipcRequest(core, QStringLiteral("enqueue"),
+                {{QStringLiteral("paths"), QJsonArray{appended.path}}});
+            QVERIFY(reply.value(QStringLiteral("ok")).toBool());
+        }
         QVERIFY(runtime.drain());
 
         for (int tick = 0; tick < 11; ++tick)

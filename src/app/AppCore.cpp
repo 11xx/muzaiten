@@ -2950,12 +2950,8 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         const bool next = args.value(QStringLiteral("next")).toBool();
         const int startIndex = next ? m_player->queueIndex() + 1 : static_cast<int>(m_player->queue().size());
         if (next) {
-            m_output->invalidatePendingTransport();
-            m_playbackStateKeeper->invalidateResume();
             m_player->playTracksNext(tracks);
         } else {
-            m_output->invalidatePendingTransport();
-            m_playbackStateKeeper->invalidateResume();
             m_player->appendTracks(tracks);
         }
         if (play) {
