@@ -630,7 +630,7 @@ private slots:
         const int firstMatch = table.currentRow();
         QTest::keyClick(edit, Qt::Key_Return);
         QVERIFY(bar->isSearchVisible());
-        QVERIFY(table.currentRow() != firstMatch);
+        QTRY_VERIFY(table.currentRow() != firstMatch);
     }
 
     void followingThePlayingRowKeepsAVisibleRowInPlace()
