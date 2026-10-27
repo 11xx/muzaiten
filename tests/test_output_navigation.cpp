@@ -901,6 +901,16 @@ private slots:
         QTRY_COMPARE(updates.count(), 1);
     }
 
+    void queuedWorkSurvivesTheShutdownRequest()
+    {
+        RuntimeFixture runtime;
+        QVERIFY(runtime.start());
+        auto applied = std::make_shared<bool>(false);
+        runtime.client().post([applied](AppCore &) { *applied = true; });
+        QVERIFY(runtime.shutdown());
+        QVERIFY(*applied);
+    }
+
     void waitingStartKeepsTheQueue()
     {
         FakeAudioGraph graph;

@@ -320,6 +320,11 @@ void RuntimeHost::enqueue(Async::RequestId request, CoreCommand command)
 {
     const QPointer<RuntimeHost> receiver(this);
     const auto state = m_state;
+    if (m_stopping) {
+        deliverCommand(receiver, {request, 0, Async::Status::Canceled,
+            {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}});
+        return;
+    }
     if (!m_dispatcher) {
         QMetaObject::invokeMethod(this, [receiver, request] {
             deliverCommand(receiver, {request, 0, Async::Status::Canceled,
@@ -353,6 +358,11 @@ void RuntimeHost::enqueueWork(Async::RequestId request, QObject *context,
             if (receiver && done) done(std::move(result));
         }, Qt::QueuedConnection);
     };
+    if (m_stopping) {
+        finish({request, 0, Async::Status::Canceled, {},
+            {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}});
+        return;
+    }
     if (!m_dispatcher) {
         finish({request, 0, Async::Status::Canceled, {},
             {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}});
@@ -385,7 +395,6 @@ void RuntimeHost::shutdown(std::chrono::milliseconds budget)
     m_stopping = true;
     m_ready = false;
     const auto state = m_state;
-    state->stopping = true;
     const QPointer<RuntimeHost> receiver(this);
     const QPointer<QObject> dispatcher = m_dispatcher;
     const QPointer<QThread> thread(m_thread);
@@ -401,6 +410,9 @@ void RuntimeHost::shutdown(std::chrono::milliseconds budget)
         });
     }
     QMetaObject::invokeMethod(dispatcher, [receiver, state, dispatcher, thread, budget] {
+        // Items already in the dispatcher queue run before this one and must
+        // not be mistaken for commands arriving after the shutdown request.
+        state->stopping = true;
         const auto finish = [receiver, state, dispatcher, thread](bool clean) {
             if (state->core) { delete state->core.data(); state->core = nullptr; }
             if (state->publisher) { delete state->publisher.data(); state->publisher = nullptr; }
