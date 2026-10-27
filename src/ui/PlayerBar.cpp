@@ -1770,7 +1770,9 @@ void PlayerBar::setExtensions(const QVector<ExtensionStatus> &extensions)
         for (const auto &action : extension.actions) {
             if (action.placement != QStringLiteral("extensions-menu")) continue;
             if (!separator) { m_extensionsMenu->addSeparator(); separator = true; }
-            m_extensionsMenu->addAction(QStringLiteral("%1: %2").arg(extension.name, action.label), this,
+            QString text = QStringLiteral("%1: %2").arg(extension.name, action.label);
+            text.replace(QLatin1Char('&'), QStringLiteral("&&"));
+            m_extensionsMenu->addAction(text, this,
                 [this, id = extension.id, action] { emit extensionActionRequested(id, action); });
         }
     }

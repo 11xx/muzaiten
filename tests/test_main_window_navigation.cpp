@@ -1253,7 +1253,7 @@ private slots:
         const QString id = QStringLiteral("example.fixture");
         const QJsonObject manifest{
             {QStringLiteral("manifest_version"), 1}, {QStringLiteral("id"), id},
-            {QStringLiteral("name"), QStringLiteral("Fixture extension")},
+            {QStringLiteral("name"), QStringLiteral("A&B fixture")},
             {QStringLiteral("version"), QStringLiteral("1.0")},
             {QStringLiteral("executable"), executable},
             {QStringLiteral("args"), QJsonArray{QStringLiteral("--id"), id}},
@@ -1261,7 +1261,7 @@ private slots:
             {QStringLiteral("capabilities"), QJsonArray{QStringLiteral("actions"), QStringLiteral("media.resolve"), QStringLiteral("playback.report")}},
             {QStringLiteral("actions"), QJsonArray{QJsonObject{
                 {QStringLiteral("id"), QStringLiteral("fixture")},
-                {QStringLiteral("label"), QStringLiteral("Run fixture")},
+                {QStringLiteral("label"), QStringLiteral("Run & fixture")},
                 {QStringLiteral("placement"), QStringLiteral("extensions-menu")},
                 {QStringLiteral("input"), QStringLiteral("none")}}}}};
         QFile file(QDir(manifestDir).filePath(id + QStringLiteral(".extension.json")));
@@ -1296,19 +1296,20 @@ private slots:
         emit window.m_playerBar->extensionsMenuAboutToShow();
         QTRY_VERIFY([&] {
             for (QAction *action : extensionsMenu->actions()) {
-                if (action->text().contains(QStringLiteral("Run fixture"))) return true;
+                if (action->text().contains(QStringLiteral("Run && fixture"))) return true;
             }
             return false;
         }());
 
         QAction *invoke = nullptr;
         for (QAction *action : extensionsMenu->actions()) {
-            if (action->text().contains(QStringLiteral("Run fixture"))) {
+            if (action->text().contains(QStringLiteral("Run && fixture"))) {
                 invoke = action;
                 break;
             }
         }
         QVERIFY(invoke != nullptr);
+        QCOMPARE(invoke->text(), QStringLiteral("A&&B fixture: Run && fixture"));
         invoke->trigger();
         QTRY_COMPARE(core.extensionHost()->extensions().first().state, ExtensionStatus::State::Ready);
     }
