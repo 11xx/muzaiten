@@ -38,6 +38,8 @@ include(CheckPIESupported)
 check_pie_supported()
 
 find_package(Qt6 6.11 REQUIRED COMPONENTS Concurrent Core DBus Gui Multimedia Network Widgets Sql Test)
+find_package(PNG REQUIRED)
+find_package(JPEG REQUIRED)
 find_package(PkgConfig REQUIRED)
 
 pkg_check_modules(TAGLIB REQUIRED IMPORTED_TARGET taglib)
@@ -806,6 +808,7 @@ set(MUZAITEN_RUNTIME_SOURCES
     src/runtime/ScanService.cpp
     src/runtime/SnapshotPublisher.cpp
     src/extensions/ExtensionAuth.cpp
+    src/extensions/ExtensionArtworkWorker.cpp
     src/extensions/ExtensionHost.cpp
     src/extensions/ExtensionCatalogueWire.cpp
     src/extensions/ExtensionSecrets.cpp
@@ -1001,7 +1004,7 @@ target_link_libraries(muzaiten_runtime PUBLIC
     muzaiten_reco muzaiten_scanner muzaiten_scrobble muzaiten_search
     Qt6::Core Qt6::Concurrent Qt6::DBus Qt6::Network Qt6::Sql
     PkgConfig::GSTREAMER PkgConfig::TAGLIB PkgConfig::ZSTD
-    PRIVATE PkgConfig::SECRET PkgConfig::SODIUM muzaiten_musicdata
+    PRIVATE PkgConfig::SECRET PkgConfig::SODIUM PNG::PNG JPEG::JPEG muzaiten_musicdata
 )
 
 add_library(muzaiten_artwork STATIC ${MUZAITEN_ARTWORK_SOURCES})

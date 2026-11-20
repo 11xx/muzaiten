@@ -1,0 +1,323 @@
+#include "extensions/ExtensionArtworkWorker.h"
+
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFile>
+#include <QScopeGuard>
+#include <QtEndian>
+#include <algorithm>
+#include <cerrno>
+#include <csetjmp>
+#include <cstring>
+#include <fcntl.h>
+#include <jpeglib.h>
+#include <linux/openat2.h>
+#include <png.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <zlib.h>
+
+using namespace Qt::StringLiterals;
+
+namespace ExtensionArtwork {
+namespace {
+class Fd {
+    int fd;
+public:
+    explicit Fd(int value) : fd(value) {}
+    ~Fd() { if (fd >= 0) ::close(fd); }
+    Fd(const Fd &) = delete;
+    Fd &operator=(const Fd &) = delete;
+    int get() const { return fd; }
+};
+
+Fd openBeneath(int dir, const QByteArray &path, quint64 flags, bool confined)
+{
+    const open_how how{flags | O_CLOEXEC, 0,
+        RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | (confined ? RESOLVE_NO_XDEV : 0ULL)};
+    return Fd(static_cast<int>(::syscall(SYS_openat2, dir, path.constData(), &how, sizeof how)));
+}
+
+Fd openRoot(const QByteArray &path)
+{
+    const Fd slash(::open("/", O_PATH | O_DIRECTORY | O_CLOEXEC));
+    return openBeneath(slash.get(), path, O_PATH | O_DIRECTORY, false);
+}
+
+bool sameInode(const struct stat &a, const struct stat &b)
+{
+    return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+bool sameTime(timespec a, timespec b) { return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec; }
+
+bool sameSource(const struct stat &a, const struct stat &b)
+{
+    return sameInode(a, b) && a.st_size == b.st_size && a.st_nlink == b.st_nlink
+        && sameTime(a.st_ctim, b.st_ctim) && sameTime(a.st_mtim, b.st_mtim);
+}
+
+bool allocate(Image &image, const ExtensionCatalogue::Artwork &descriptor, quint32 w, quint32 h, QString &error)
+{
+    if (w == 0 || h == 0) return false;
+    if (w > maxDimension || h > maxDimension || quint64(w) * h * 4 > maxPixelsBytes) {
+        error = u"image_limit"_s;
+        return false;
+    }
+    if ((descriptor.width && *descriptor.width != static_cast<int>(w))
+        || (descriptor.height && *descriptor.height != static_cast<int>(h))) {
+        error = u"descriptor_mismatch"_s;
+        return false;
+    }
+    image.width = static_cast<int>(w);
+    image.height = static_cast<int>(h);
+    image.rgba.resize(qsizetype(w) * h * 4);
+    return true;
+}
+
+struct PngInput {
+    QByteArrayView bytes;
+    qsizetype offset = 0;
+};
+
+void pngRead(png_structp png, png_bytep out, png_size_t size)
+{
+    auto &input = *static_cast<PngInput *>(png_get_io_ptr(png));
+    if (size > static_cast<size_t>(input.bytes.size() - input.offset)) png_error(png, "Incomplete PNG");
+    std::memcpy(out, input.bytes.data() + input.offset, size);
+    input.offset += static_cast<qsizetype>(size);
+}
+
+void pngFailure(png_structp png, png_const_charp) { png_longjmp(png, 1); }
+
+bool pngRows(png_structp png, png_infop info, Image &image, const ExtensionCatalogue::Artwork &descriptor,
+             const Permit &permit, QString &error)
+{
+    if (setjmp(png_jmpbuf(png))) return false;
+    png_read_info(png, info);
+    const auto w = png_get_image_width(png, info), h = png_get_image_height(png, info);
+    if (!permit.active() || !allocate(image, descriptor, w, h, error)) return false;
+    const auto color = png_get_color_type(png, info);
+    const auto depth = png_get_bit_depth(png, info);
+    if (depth == 16) png_set_strip_16(png);
+    if (color == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png);
+    if (color == PNG_COLOR_TYPE_GRAY && depth < 8) png_set_expand_gray_1_2_4_to_8(png);
+    const bool transparency = png_get_valid(png, info, PNG_INFO_tRNS);
+    if (transparency) png_set_tRNS_to_alpha(png);
+    if (color == PNG_COLOR_TYPE_GRAY || color == PNG_COLOR_TYPE_GRAY_ALPHA) png_set_gray_to_rgb(png);
+    if (!(color & PNG_COLOR_MASK_ALPHA) && !transparency) png_set_filler(png, 255, PNG_FILLER_AFTER);
+    const int passes = png_set_interlace_handling(png);
+    png_read_update_info(png, info);
+    const auto stride = image.width * 4;
+    if (png_get_rowbytes(png, info) != static_cast<size_t>(stride) || png_get_bit_depth(png, info) != 8)
+        return false;
+    auto *pixels = reinterpret_cast<png_bytep>(image.rgba.data());
+    if (passes > 1) std::memset(pixels, 0, static_cast<size_t>(image.rgba.size()));
+    for (int pass = 0; pass < passes; ++pass) {
+        for (int row = 0; row < image.height; ++row) {
+            if (!permit.active()) return false;
+            png_read_row(png, pixels + qsizetype(row) * stride, nullptr);
+        }
+    }
+    png_read_end(png, nullptr);
+    return true;
+}
+
+bool decodePng(Image &image, const ExtensionCatalogue::Artwork &descriptor, const Permit &permit, QString &error)
+{
+    if (!image.encoded.startsWith("\x89PNG\r\n\x1a\n")) return false;
+    QByteArrayView bytes(image.encoded);
+    // Filter metadata before libpng can allocate or inflate it. Retain tRNS for indexed/translucent covers.
+    QByteArray raster(bytes.first(8).toByteArray());
+    raster.reserve(bytes.size());
+    bool ended = false;
+    bool seenData = false, dataEnded = false;
+    for (qsizetype offset = 8; offset + 12 <= bytes.size() && permit.active();) {
+        const qsizetype length = qFromBigEndian<quint32>(bytes.data() + offset);
+        if (length > bytes.size() - offset - 12) return false;
+        const auto type = bytes.sliced(offset + 4, 4);
+        if (offset == 8 && (type != QByteArrayView("IHDR") || length != 13)) return false;
+        if (type == QByteArrayView("IDAT")) {
+            if (dataEnded) return false;
+            seenData = true;
+        } else if (seenData) {
+            dataEnded = true;
+        }
+        const auto letter = [](char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); };
+        if (!std::ranges::all_of(type, letter) || (type[2] & 0x20)) return false;
+        if (type == QByteArrayView("acTL") || type == QByteArrayView("fcTL") || type == QByteArrayView("fdAT")) {
+            error = u"unsupported_image"_s;
+            return false;
+        }
+        const bool critical = (type[0] & 0x20) == 0;
+        if (critical && type != QByteArrayView("IHDR") && type != QByteArrayView("PLTE")
+            && type != QByteArrayView("IDAT") && type != QByteArrayView("IEND")) return false;
+        if (critical || type == QByteArrayView("tRNS")) {
+            raster.append(bytes.sliced(offset, length + 12));
+        } else {
+            // These chunks are absent from the decoder's input, so check their CRC here.
+            const auto crc = crc32(0, reinterpret_cast<const Bytef *>(type.data()), static_cast<uInt>(length + 4));
+            if (crc != qFromBigEndian<quint32>(type.data() + length + 4)) return false;
+        }
+        offset += length + 12;
+        if (type == QByteArrayView("IEND")) {
+            ended = length == 0 && offset == bytes.size();
+            break;
+        }
+    }
+    if (!ended || !seenData || raster.size() < 33) return false;
+    const auto w = qFromBigEndian<quint32>(raster.constData() + 16);
+    const auto h = qFromBigEndian<quint32>(raster.constData() + 20);
+    if (w > maxDimension || h > maxDimension || quint64(w) * h * 4 > maxPixelsBytes) {
+        error = u"image_limit"_s;
+        return false;
+    }
+    auto *png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, pngFailure, pngFailure);
+    if (!png) return false;
+    auto *info = png_create_info_struct(png);
+    const auto cleanup = qScopeGuard([&] { png_destroy_read_struct(&png, &info, nullptr); });
+    if (!info) return false;
+    PngInput input{raster};
+    png_set_read_fn(png, &input, pngRead);
+    return pngRows(png, info, image, descriptor, permit, error);
+}
+
+struct JpegError {
+    jpeg_error_mgr manager{};
+    std::jmp_buf jump;
+};
+void jpegFailure(j_common_ptr jpeg) { std::longjmp(reinterpret_cast<JpegError *>(jpeg->err)->jump, 1); }
+void jpegMessage(j_common_ptr jpeg, int level) { if (level < 0) jpegFailure(jpeg); }
+
+bool jpegRows(jpeg_decompress_struct &jpeg, JpegError &handler, Image &image,
+              const ExtensionCatalogue::Artwork &descriptor, const Permit &permit, QString &error)
+{
+    if (setjmp(handler.jump)) return false;
+    jpeg_create_decompress(&jpeg);
+    jpeg_mem_src(&jpeg, reinterpret_cast<const unsigned char *>(image.encoded.constData()),
+                 static_cast<unsigned long>(image.encoded.size()));
+    if (jpeg_read_header(&jpeg, TRUE) != JPEG_HEADER_OK) return false;
+    if (jpeg.progressive_mode || jpeg_has_multiple_scans(&jpeg) || jpeg.arith_code
+        || (jpeg.num_components != 1 && jpeg.num_components != 3) || jpeg.data_precision != 8) {
+        error = u"unsupported_image"_s;
+        return false;
+    }
+    if (!permit.active() || !allocate(image, descriptor, jpeg.image_width, jpeg.image_height, error)) return false;
+    jpeg.out_color_space = JCS_EXT_RGBA;
+    if (!jpeg_start_decompress(&jpeg) || jpeg.output_width != jpeg.image_width
+        || jpeg.output_height != jpeg.image_height || jpeg.output_components != 4) return false;
+    auto *pixels = reinterpret_cast<JSAMPLE *>(image.rgba.data());
+    while (jpeg.output_scanline < jpeg.output_height) {
+        if (!permit.active()) return false;
+        auto *row = pixels + qsizetype(jpeg.output_scanline) * image.width * 4;
+        if (jpeg_read_scanlines(&jpeg, &row, 1) != 1) return false;
+    }
+    return jpeg_finish_decompress(&jpeg) && jpeg.src->bytes_in_buffer == 0;
+}
+
+bool decodeJpeg(Image &image, const ExtensionCatalogue::Artwork &descriptor, const Permit &permit, QString &error)
+{
+    if (!image.encoded.startsWith("\xff\xd8") || !image.encoded.endsWith("\xff\xd9")) return false;
+    jpeg_decompress_struct jpeg{};
+    JpegError handler;
+    jpeg.err = jpeg_std_error(&handler.manager);
+    handler.manager.error_exit = jpegFailure;
+    handler.manager.emit_message = jpegMessage;
+    const auto cleanup = qScopeGuard([&] { jpeg_destroy_decompress(&jpeg); });
+    return jpegRows(jpeg, handler, image, descriptor, permit, error);
+}
+}
+
+struct Root {
+    explicit Root(QByteArray name) : path(std::move(name)), fd(openRoot(path)) {}
+    QByteArray path;
+    Fd fd;
+};
+
+std::shared_ptr<const Root> pinRoot(const QString &path, const Permit &permit)
+{
+    if (!permit.active()) return {};
+    const auto absolute = QDir::cleanPath(QDir(path).absolutePath());
+    if (absolute.size() < 2 || !absolute.startsWith(u'/')) return {};
+    auto root = std::make_shared<Root>(QFile::encodeName(absolute.sliced(1)));
+    return root->fd.get() >= 0 ? root : nullptr;
+}
+
+std::optional<StagedFile> stagedFile(const QJsonObject &value, QStringView ticket, QString &error)
+{
+    error = u"invalid_resource_reply"_s;
+    if (value.value("ticket"_L1).toString() != ticket) return {};
+    auto path = value.value("path"_L1).toString();
+    if (path.isEmpty() || path.size() > 512 || path.toUtf8().size() > 512
+        || path.contains(u'\\') || std::ranges::any_of(path, [](QChar c) { return c.unicode() < 32 || c == u'\x7f'; })) {
+        error = u"invalid_resource_path"_s;
+        return {};
+    }
+    const auto parts = path.split(u'/');
+    if (parts.size() > 16 || std::ranges::any_of(parts, [](const auto &part) {
+            return part.isEmpty() || part == "."_L1 || part == ".."_L1;
+        })) {
+        error = u"invalid_resource_path"_s;
+        return {};
+    }
+    const auto size = value.value("size"_L1).toInteger(-1);
+    if (size > maxEncoded) { error = u"encoded_limit"_s; return {}; }
+    if (size <= 0) return {};
+    const auto digest = value.value("sha256"_L1).toString();
+    if (digest.size() != 64 || std::ranges::any_of(digest, [](QChar c) {
+            return !(c >= u'0' && c <= u'9') && !(c >= u'a' && c <= u'f');
+        })) return {};
+    auto mime = value.value("mime"_L1).toString();
+    if (mime != "image/png"_L1 && mime != "image/jpeg"_L1) {
+        error = u"unsupported_image"_s;
+        return {};
+    }
+    return StagedFile{std::move(path), std::move(mime), QByteArray::fromHex(digest.toLatin1()), size};
+}
+
+CheckedImage verify(const Root &root, const StagedFile &file, const ExtensionCatalogue::Artwork &descriptor,
+                    const Permit &permit)
+{
+    Image image;
+    {
+        if (!permit.active()) return {{}, u"canceled"_s};
+        const auto path = QFile::encodeName(file.path);
+        const auto fd = openBeneath(root.fd.get(), path, O_RDONLY | O_NONBLOCK | O_NOCTTY, true);
+        struct stat before{}, after{}, named{}, pinned{}, current{};
+        if (::fstat(fd.get(), &before) != 0 || !S_ISREG(before.st_mode) || before.st_nlink != 1)
+            return {{}, u"invalid_resource_source"_s};
+        if (before.st_size > maxEncoded) return {{}, u"encoded_limit"_s};
+        if (before.st_size != file.size) return {{}, u"resource_size_mismatch"_s};
+        image.encoded.resize(file.size);
+        for (qsizetype offset = 0; offset < file.size;) {
+            if (!permit.active()) return {{}, u"canceled"_s};
+            const auto count = ::read(fd.get(), image.encoded.data() + offset,
+                static_cast<size_t>(std::min<qsizetype>(file.size - offset, 64 * 1024)));
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) return {{}, u"resource_size_mismatch"_s};
+            offset += count;
+        }
+        char extra;
+        const auto slash = path.lastIndexOf('/');
+        const auto parent = openBeneath(root.fd.get(), slash < 0 ? QByteArray(".") : path.first(slash),
+                                        O_PATH | O_DIRECTORY, true);
+        const auto rootNow = openRoot(root.path);
+        if (::read(fd.get(), &extra, 1) != 0 || ::fstat(fd.get(), &after) != 0
+            || ::fstatat(parent.get(), path.constData() + (slash + 1), &named, AT_SYMLINK_NOFOLLOW) != 0
+            || ::fstat(root.fd.get(), &pinned) != 0 || ::fstat(rootNow.get(), &current) != 0
+            || !sameInode(pinned, current) || !sameSource(before, after) || !sameSource(after, named))
+            return {{}, u"invalid_resource_source"_s};
+    }
+    image.sha256 = QCryptographicHash::hash(image.encoded, QCryptographicHash::Sha256);
+    if (image.sha256 != file.sha256) return {{}, u"resource_digest_mismatch"_s};
+    if (descriptor.sha256 && image.sha256 != *descriptor.sha256) return {{}, u"descriptor_mismatch"_s};
+    image.mime = file.mime;
+    const bool png = file.mime == "image/png"_L1;
+    if ((png && image.encoded.startsWith("\xff\xd8"))
+        || (!png && image.encoded.startsWith("\x89PNG\r\n\x1a\n"))) return {{}, u"resource_mime_mismatch"_s};
+    QString error = u"invalid_image"_s;
+    const bool decoded = png ? decodePng(image, descriptor, permit, error) : decodeJpeg(image, descriptor, permit, error);
+    return decoded ? CheckedImage{std::move(image), {}} : CheckedImage{{}, std::move(error)};
+}
+}

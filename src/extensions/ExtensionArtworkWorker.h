@@ -1,0 +1,29 @@
+#pragma once
+
+#include "extensions/ExtensionArtwork.h"
+#include <QDeadlineTimer>
+#include <atomic>
+#include <memory>
+
+namespace ExtensionArtwork {
+struct Root;
+struct Permit {
+    QDeadlineTimer deadline{deadlineMs, Qt::PreciseTimer};
+    std::atomic_bool canceled = false;
+    bool active() const { return !canceled && !deadline.hasExpired(); }
+};
+struct StagedFile {
+    QString path, mime;
+    QByteArray sha256;
+    qsizetype size;
+};
+struct CheckedImage {
+    Image image;
+    QString error;
+};
+
+std::shared_ptr<const Root> pinRoot(const QString &path, const Permit &permit);
+std::optional<StagedFile> stagedFile(const QJsonObject &value, QStringView ticket, QString &error);
+CheckedImage verify(const Root &root, const StagedFile &file, const ExtensionCatalogue::Artwork &descriptor,
+                    const Permit &permit);
+}
