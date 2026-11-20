@@ -78,6 +78,9 @@ The checker uses the core value shapes by default. Callers can select
 `ValueProfile::Muzaiten` to enforce the separately pinned application
 value shapes. Fields declared opaque by the selected schema accept
 canonical CBOR without interpreting payload members or tag numbers.
+At an annotation's optional value boundary, a direct withholding marker
+must carry one of the four class names. Inside an otherwise opaque
+annotation payload the same tag number remains ordinary data.
 The build compiles the pinned CDDL and registry into C++ tables. Reading
 requires the native library and its framing and hash libraries.
 

@@ -199,6 +199,17 @@ def witnesses(fixture, selected=None):
     namespaced = {"ext": {**extra["ext"], "extensions": {"not_dotted": None}}}
     count += check("declared-extension-key", fixture.document("mzt", h, namespaced), "EXT-NAME")
 
+    annotation = {"id": identity("annotation"), "origin": identity("origin"), "at": 0,
+                  "supersedes": [], "listener": identity("listener"), "subject": identity("recording"),
+                  "kind": "example.note/1", "state": "set"}
+    marker = {"$withheld": 17}
+    for label, value, expected in (
+        ("unknown-annotation-withholding-class", marker, "PRIV-WITHHELD-PAYLOAD"),
+        ("unknown-annotation-valid-withholding", {"$withheld": "private"}, "mzt"),
+        ("unknown-annotation-opaque-child", [marker], "mzt"),
+    ):
+        count += check(label, fixture.document("mzt", h, {"annotation": {**annotation, "value": value}}), expected)
+
     # All three are closed map failures after valid framing, counts and digest.
     bad_record = {"occurrence": {"id": identity("occurrence"), "recording": None,
                                  "status": "missing", "display": {"duration_ms": True}}}

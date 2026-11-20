@@ -178,7 +178,7 @@ Diagnostic match(Rule rule, const Value &value)
     if (node.op == Op::Any)
         return nullptr;
     if (node.op == Op::Opt) {
-        if (withheld(value) && nodes[node.count].op != Op::Any)
+        if (withheld(value))
             return match(node.first, value);
         if (std::holds_alternative<std::monostate>(value.data))
             return nullptr;
