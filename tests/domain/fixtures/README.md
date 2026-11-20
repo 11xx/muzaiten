@@ -57,3 +57,12 @@ five private i59 observation mappings from a checked synthetic result.
 The SQLite files are checkpointed and gzip-compressed. The JSON sidecar
 records the generation, database digests and acknowledgement witnesses.
 The migration checks open private copies through the native coordinator.
+
+## Core 7 and History 4 pairs
+
+The witnessed `sources` and `mapped` pairs were opened and checkpointed
+through the native paired owners at signed revision
+`f25e0874023f0c1491c1aa09bb84a7cedbed72ab`. The source pair includes an
+accepted-source projection. The mapped pair includes private observation
+assignments. Both retain their original facts, trust, receipts and
+acknowledgement witnesses. The JSON sidecar gives the exact digests.

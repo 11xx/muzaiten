@@ -220,7 +220,10 @@ fill must verify. Removing a file preserves its placement. Two selected
 roots have separate placements, even when their coverage overlaps.
 
 The root and placement keys provide exact path reads and bounded,
-ordered pages. The pending index covers present pending files. Private
+ordered pages. The pending index covers present pending files. The
+scanner loads one selected root from a pinned snapshot and submits
+bounded changes through acknowledged delivery. An unchanged scan
+reserves an epoch without rewriting its file placements. Private
 placement changes leave catalogue frontiers and portable holdings alone.
 The writer records the transaction's assigned file IDs and versions with
 its command receipt. An exact replay returns those original values

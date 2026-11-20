@@ -1,10 +1,10 @@
 #pragma once
 
+#include "core/ScanFile.h"
+
 #include <atomic>
 #include <string>
 #include <vector>
-
-#include <QtTypes>
 
 // Fast parallel directory enumeration inspired by fd: a bounded pool of threads
 // pulls directories off a shared queue and classifies entries via dirent.d_type,
@@ -15,8 +15,7 @@ class DirectoryWalker {
 public:
     struct Found {
         std::string path;
-        qint64 mtime = 0;
-        qint64 size = 0;
+        ScanFileSignature signature;
     };
 
     struct Config {

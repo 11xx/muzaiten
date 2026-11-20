@@ -121,8 +121,9 @@ std::vector<DirectoryWalker::Found> DirectoryWalker::enumerate(const std::string
                         childPath.append(name);
 
                         unsigned char type = entry->d_type;
-                        if (type == DT_UNKNOWN) {
-                            struct stat st {};
+                        struct stat st;
+                        const bool hasStat = type == DT_UNKNOWN;
+                        if (hasStat) {
                             if (lstat(childPath.c_str(), &st) != 0) {
                                 incomplete();
                                 continue;
@@ -144,16 +145,12 @@ std::vector<DirectoryWalker::Found> DirectoryWalker::enumerate(const std::string
                             if (suffix.empty() || audioExtensions.find(suffix) == audioExtensions.end()) {
                                 continue;
                             }
-                            struct stat st {};
-                            if (lstat(childPath.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+                            if ((!hasStat && lstat(childPath.c_str(), &st) != 0) || !S_ISREG(st.st_mode)) {
                                 incomplete();
                                 continue;
                             }
-                            Found found;
-                            found.path = std::move(childPath);
-                            found.mtime = static_cast<qint64>(st.st_mtime);
-                            found.size = static_cast<qint64>(st.st_size);
-                            results.push_back(std::move(found));
+                            results.push_back({std::move(childPath), {st.st_size, st.st_mtim.tv_sec,
+                                static_cast<int>(st.st_mtim.tv_nsec)}});
                         }
                         // DT_LNK and other types are skipped.
                     }

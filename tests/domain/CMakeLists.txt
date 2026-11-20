@@ -53,3 +53,16 @@ add_test(NAME test_domain_source_index COMMAND test_domain_source_index)
 add_test(NAME test_domain_source_migration
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_source_migration.py"
         "$<TARGET_FILE:test_domain_source_index>" "$<TARGET_FILE:test_domain_paired_caller>")
+
+add_executable(test_domain_file_placement_caller file_placement_caller.cpp)
+set_target_properties(test_domain_file_placement_caller PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+muzaiten_configure_executable(test_domain_file_placement_caller)
+target_link_libraries(test_domain_file_placement_caller PRIVATE muzaiten_domain muzaiten_scanner
+    ${MUZAITEN_SQLITE_TARGET})
+add_test(NAME test_domain_file_placement
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_file_placement.py"
+        "$<TARGET_FILE:test_domain_file_placement_caller>")
+add_test(NAME test_domain_file_placement_migration
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_file_placement_migration.py"
+        "$<TARGET_FILE:test_domain_file_placement_caller>" "$<TARGET_FILE:test_domain_source_index>"
+        "$<TARGET_FILE:test_domain_paired_caller>")

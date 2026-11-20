@@ -1,0 +1,38 @@
+{
+  "sources": {
+    "source": "6965c6ce",
+    "witnesses": {
+      "core.sqlite": "origin_01m7xahq0rf1tvt57qvhwnkzgh\n5\nd1f8826c-7aec-45cc-b339-0d9c440cfe92\n",
+      "history.sqlite": "origin_01m7xahq19f6jtxb76hxyvv1aw\n3\ndb02d1c1-a2fe-4ee4-b6ec-1b54deaed314\n"
+    },
+    "sha256": {
+      "core.sqlite": "902edb01c2389c0f11a82b0e6895b27436e1557f559f1c6c876898abf0221a38",
+      "history.sqlite": "442c0719f02e135f10ae742de70e386b5fa50ee42defd4e6beab41d9cea9851e"
+    },
+    "generation": "localgen_01m7xahq0ferzs776y517f2xsy",
+    "mapping_rows": 0,
+    "recordings": [
+      "recording_00000000000000000000000001"
+    ],
+    "upgraded_by": "f25e0874023f0c1491c1aa09bb84a7cedbed72ab"
+  },
+  "mapped": {
+    "source": "f1489613",
+    "witnesses": {
+      "core.sqlite": "origin_01m7x1sym8e5ebsydpfxp279ff\n11\n5291b46a-7ea7-40c8-8274-b7d01d065a26\n",
+      "history.sqlite": "origin_01m7x1symmfj4sv38gpz384jpa\n7\n199cc7d0-e4ab-4412-99b9-8f60f8946045\n"
+    },
+    "sha256": {
+      "core.sqlite": "0ebf418a7af3bcdec4b555d78ae0c001523437e0646390a313f1916dfac2ca24",
+      "history.sqlite": "0c62a35f63ac92f3b5bf3d0a88cf00112850c97cbbfac32b20ef28f37736ba1d"
+    },
+    "generation": "localgen_01m7x1sykvf77a4c6r467z5ps5",
+    "mapping_rows": 5,
+    "recordings": [
+      "recording_00000000000000000000000001",
+      "recording_00000000000000000000000003",
+      "recording_01m7xb9bsqefasd22k54fr304c"
+    ],
+    "upgraded_by": "f25e0874023f0c1491c1aa09bb84a7cedbed72ab"
+  }
+}

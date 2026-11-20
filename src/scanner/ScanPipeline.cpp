@@ -125,7 +125,21 @@ bool ScanPipeline::drainDelivery()
 
 void ScanPipeline::runScan()
 {
-    if (m_options.loadFingerprints) {
+    PlacementMap placements;
+    if (m_options.loadFilePlacements) {
+        if (!m_options.delivery) {
+            emit fingerprintsUnavailable(QStringLiteral("File placement enumeration requires acknowledged delivery"));
+            emit finished(0, 0, 0, true);
+            return;
+        }
+        auto loaded = m_options.loadFilePlacements();
+        if (!loaded) {
+            emit fingerprintsUnavailable(loaded.error());
+            emit finished(0, 0, 0, true);
+            return;
+        }
+        placements = std::move(*loaded);
+    } else if (m_options.loadFingerprints) {
         auto loaded = m_options.loadFingerprints();
         if (!loaded) {
             emit fingerprintsUnavailable(loaded.error());
@@ -157,7 +171,8 @@ void ScanPipeline::runScan()
     qint64 skipped = 0;
     {
         DirectoryWalker walker({threads.walkers, m_options.lowPriority, &m_cancel, &incomplete});
-        std::vector<DirectoryWalker::Found> found = walker.enumerate(rootPath.toStdString());
+        const auto walkRoot = rootPath.toStdString();
+        std::vector<DirectoryWalker::Found> found = walker.enumerate(walkRoot);
         enumerated = static_cast<qint64>(found.size());
 
         if (m_cancel) {
@@ -172,9 +187,18 @@ void ScanPipeline::runScan()
             emit finished(enumerated, 0, 0, false);
             return;
         }
-        if (found.empty() && !m_fingerprints.isEmpty() && !incomplete) {
+        if (found.empty() && (!m_fingerprints.isEmpty() || !placements.empty()) && !incomplete) {
             emit enumerationIncomplete(QStringLiteral("Source directory is unavailable (no audio files found). Missing-file detection was skipped"));
             emit finished(0, 0, 0, false);
+            return;
+        }
+
+        if (m_options.loadFilePlacements) {
+            skipped = deliverFilePlacements(walkRoot, found, placements, incomplete);
+            if (incomplete) {
+                emit enumerationIncomplete(QStringLiteral("Some directories could not be read; missing-file detection was skipped"));
+            }
+            emit finished(enumerated, 0, skipped, m_cancel);
             return;
         }
 
@@ -207,8 +231,8 @@ void ScanPipeline::runScan()
                 placeholder.parentDir = info.absolutePath();
                 placeholder.filename = info.fileName();
                 placeholder.title = info.completeBaseName();
-                placeholder.fileSize = item.size;
-                placeholder.fileMtime = item.mtime;
+                placeholder.fileSize = item.signature.size;
+                placeholder.fileMtime = item.signature.mtimeSeconds;
                 if (m_options.guessPlaceholders) {
                     // Best-effort path parse so the row can show in the artist/album
                     // browse before its real tags are read (see PathMetadataGuesser).
@@ -245,7 +269,8 @@ void ScanPipeline::runScan()
                 // Existing placeholder: already visible; the background fill reads it.
                 continue;
             }
-            if (m_options.forceFullRescan || fingerprint.mtime != item.mtime || fingerprint.size != item.size) {
+            if (m_options.forceFullRescan || fingerprint.mtime != item.signature.mtimeSeconds
+                || fingerprint.size != item.signature.size) {
                 toRead.push_back(std::move(item.path));
             } else {
                 ++skipped;
@@ -283,6 +308,52 @@ void ScanPipeline::runScan()
         emit enumerationIncomplete(QStringLiteral("Some directories could not be read; missing-file detection was skipped"));
     }
     emit finished(enumerated, indexed, skipped, m_cancel);
+}
+
+qint64 ScanPipeline::deliverFilePlacements(std::string_view root,
+    std::vector<DirectoryWalker::Found> &found, PlacementMap &unseen, bool incomplete)
+{
+    ScanFileChanges batch;
+    const auto deliver = [&] {
+        if (batch.empty()) return true;
+        if (!acquireDelivery()) return false;
+        emit filePlacementsReady(std::exchange(batch, {}));
+        return true;
+    };
+    const auto append = [&](ScanFileChange change) {
+        if (batch.empty()) batch.reserve(maxScanFileChanges);
+        batch.push_back(std::move(change));
+        return batch.size() < maxScanFileChanges || deliver();
+    };
+
+    const auto prefix = root.size() + !root.ends_with('/');
+    qint64 unchanged = 0;
+    for (auto &item : found) {
+        if (m_cancel) break;
+        item.path.erase(0, prefix);
+        const auto old = unseen.find(item.path);
+        std::optional<std::int64_t> version;
+        if (old != unseen.end()) {
+            const auto observed = old->second;
+            unseen.erase(old);
+            if (observed.present && observed.signature == item.signature) {
+                ++unchanged;
+                continue;
+            }
+            version = observed.version;
+        }
+        if (!append({std::move(item.path), version, item.signature})) break;
+    }
+    if (!m_cancel && deliver() && !incomplete) {
+        // A partial walk can establish a sighting, never a disappearance.
+        for (const auto &[path, old] : unseen) {
+            if (m_cancel) break;
+            if (old.present && !append({path, old.version, std::nullopt})) break;
+        }
+        if (!m_cancel) deliver();
+    }
+    drainDelivery();
+    return unchanged;
 }
 
 void ScanPipeline::runFill()

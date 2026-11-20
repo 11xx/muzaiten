@@ -1,7 +1,9 @@
 #pragma once
 
+#include "core/ScanFile.h"
 #include "core/Track.h"
 #include "core/TrackFingerprint.h"
+#include "scanner/DirectoryWalker.h"
 
 #include <QHash>
 #include <QObject>
@@ -14,6 +16,8 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 class ScanDelivery;
@@ -31,6 +35,8 @@ public:
     // ramps to the disk-appropriate thread count; Turbo over-provisions for SSDs.
     // All three back off automatically when per-file read latency climbs.
     enum class Profile { Background, Balanced, Turbo };
+
+    using PlacementMap = std::unordered_map<std::string, ScanFileState>;
 
     struct Options {
         int walkerThreads = 0;   // 0 => auto from disk type
@@ -53,6 +59,10 @@ public:
         // failure emits fingerprintsUnavailable and ends the run canceled
         // without touching the filesystem.
         std::function<std::expected<QHash<QString, TrackFingerprint>, QString>()> loadFingerprints;
+        // Selects directory enumeration with private placement deltas. The
+        // producer opens one snapshot of the selected root and uses paths
+        // relative to it. Requires a delivery gate.
+        std::function<std::expected<PlacementMap, QString>()> loadFilePlacements;
     };
 
     // fingerprints is path -> {mtime,size,metadataScanned} of known tracks under
@@ -80,6 +90,7 @@ signals:
     // chunk waits for the previous one's release, like batchReady.
     void enumeratedReady(QVector<Track> placeholders);
     void batchReady(QVector<Track> tracks);
+    void filePlacementsReady(ScanFileChanges changes);
     void progress(qint64 enumerated, qint64 toProcess, qint64 processed, QString phase);
     void missingReady(QStringList paths);
     void presentReady(QStringList paths);
@@ -92,6 +103,8 @@ private:
 
     void runScan();
     void runFill();
+    qint64 deliverFilePlacements(std::string_view root, std::vector<DirectoryWalker::Found> &found,
+        PlacementMap &unseen, bool incomplete);
     qint64 processPaths(const std::vector<std::string> &paths, qint64 enumerated, const QString &phase);
     bool acquireDelivery();
     bool drainDelivery();
