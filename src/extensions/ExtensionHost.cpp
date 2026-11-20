@@ -1,4 +1,5 @@
 #include "extensions/ExtensionHost.h"
+#include "extensions/ExtensionAuth.h"
 #include "extensions/ExtensionManifest.h"
 #include "extensions/ExtensionMediaResolver.h"
 #include "extensions/ExtensionOutbox.h"
@@ -26,6 +27,7 @@
 #include <vector>
 
 namespace {
+constexpr qsizetype maxConcurrentSignIns = 8;
 qint64 now() { return QDateTime::currentMSecsSinceEpoch(); }
 QString approvalKey(const QString &id) { return QStringLiteral("extensions/approval/") + id; }
 struct Approval {
@@ -81,6 +83,7 @@ public:
     struct Entry {
         ExtensionManifest manifest;
         ExtensionProcess *process = nullptr;
+        ExtensionAuth *signIn = nullptr;
         Approval approval;
         QVector<ExtensionStoredConnection> connections;
         std::optional<ExtensionConnectionRef> binding;
@@ -174,8 +177,37 @@ public:
     {
         return entry.enabled && entry.generation == generation && entry.process && entry.process->ready();
     }
+    bool signInSlotAvailable() const
+    {
+        return std::ranges::count_if(entries, [](const auto &pair) {
+            return pair.second.signIn && pair.second.signIn->active();
+        }) < maxConcurrentSignIns;
+    }
+    bool signInAvailable(const Entry &entry) const
+    {
+        const auto &status = entry.manifest.status;
+        if (!backlogsLoaded || shuttingDown || !live(entry, entry.generation) || entry.blocked || !entry.binding
+            || entry.opening || entry.removing || !status.granted.contains(ExtensionSignIn::capability)) return false;
+        const ExtensionReadiness *global = nullptr;
+        for (const auto &readiness : status.readiness) {
+            if (readiness.capability != ExtensionSignIn::capability) continue;
+            if (readiness.connection == entry.binding) return readiness.state != ExtensionReadiness::State::Unavailable;
+            if (!readiness.connection) global = &readiness;
+        }
+        return !global || global->state != ExtensionReadiness::State::Unavailable;
+    }
+    static void invalidateSignIn(Entry &entry, bool deliver = true)
+    {
+        if (entry.signIn) entry.signIn->end(ExtensionSignIn::State::Invalidated, deliver);
+    }
+    ExtensionAuth *ownedSignIn(const QString &id, const QString &owner)
+    {
+        auto *entry = find(id);
+        return entry && entry->signIn && entry->signIn->ownedBy(owner) ? entry->signIn : nullptr;
+    }
     static void clearBinding(Entry &entry)
     {
+        invalidateSignIn(entry, false);
         entry.binding.reset();
         entry.activeWork = 0;
         entry.manifest.status.readiness.erase(
@@ -194,6 +226,17 @@ public:
     {
         auto *entry = find(id);
         if (!entry || !live(*entry, generation) || shuttingDown) { reply({}, QStringLiteral("extension_unavailable")); return; }
+        if (method == ExtensionSignIn::capability) {
+            if (!entry->manifest.status.granted.contains(ExtensionSignIn::capability))
+                reply({}, QStringLiteral("capability_denied"));
+            else if (entry->signIn && (!entry->signIn->active() || ExtensionConnectionRef::read(params) != entry->binding))
+                reply({}, QStringLiteral("stale_interaction"));
+            else if (!entry->signIn || !signInAvailable(*entry))
+                reply({}, QStringLiteral("interaction_unavailable"));
+            else
+                entry->signIn->request(params, incoming, std::move(reply));
+            return;
+        }
         if (method != QStringLiteral("connections.open")) { reply({}, QStringLiteral("unknown_method")); return; }
         if (!entry->manifest.status.granted.contains(QStringLiteral("connections"))) {
             reply({}, QStringLiteral("capability_denied")); return;
@@ -211,6 +254,7 @@ public:
             reply({}, QStringLiteral("stale_connection")); return;
         }
         entry->opening = incoming;
+        invalidateSignIn(*entry);
         ExtensionConnectionOperation operation;
         operation.kind = ExtensionConnectionOperation::Kind::Open;
         operation.extension = id;
@@ -267,11 +311,15 @@ public:
                 for (auto &known : status.readiness) {
                     if (known.capability == cap && known.connection == ref) {
                         known = value;
+                        if (cap == ExtensionSignIn::capability && !signInAvailable(*entry) && entry->signIn)
+                            entry->signIn->end(ExtensionSignIn::State::Unavailable);
                         emit q->extensionsChanged();
                         return;
                     }
                 }
                 status.readiness.append(value);
+                if (cap == ExtensionSignIn::capability && !signInAvailable(*entry) && entry->signIn)
+                    entry->signIn->end(ExtensionSignIn::State::Unavailable);
             }
             emit q->extensionsChanged();
             return;
@@ -337,6 +385,7 @@ public:
         const auto *row = currentConnection(entry);
         if (!row || row->status.ref != ref || entry.opening || entry.removing || !initialized || shuttingDown) return false;
         entry.removing = true;
+        invalidateSignIn(entry);
         ExtensionConnectionOperation operation;
         operation.kind = ExtensionConnectionOperation::Kind::Remove;
         const auto id = operation.extension = row->extension;
@@ -641,6 +690,7 @@ public:
             if (status.outboxBacklog > 0 && status.granted.contains(QStringLiteral("playback.report")) && eligible(entry)) { start(entry); deliver(id); }
             if (entry.process && entry.process->ready() && entry.process->idle() && status.outboxBacklog == 0
                 && entry.pendingWrites == 0 && entry.delivered.isEmpty()
+                && (!entry.signIn || !entry.signIn->active())
                 && (entry.activeWork == 0 || entry.activeUntil.hasExpired()) && now() - entry.idleSince >= timing.idleMs)
                 entry.process->stop();
         }
@@ -686,13 +736,18 @@ ExtensionHost::ExtensionHost(Paths paths, SettingsStore &settings, QObject *pare
     : ExtensionHost(std::move(paths), settings, Timing{}, parent) {}
 ExtensionHost::ExtensionHost(Paths paths, SettingsStore &settings, Timing timing, QObject *parent)
     : QObject(parent), d(std::make_unique<Impl>(this, std::move(paths), settings, timing)) {}
-ExtensionHost::~ExtensionHost() = default;
+ExtensionHost::~ExtensionHost()
+{
+    for (auto &[id, entry] : d->entries) delete entry.signIn;
+}
 QVector<ExtensionStatus> ExtensionHost::extensions() const
 {
     QVector<ExtensionStatus> statuses;
+    const bool hasSignInSlot = d->signInSlotAvailable();
     for (const auto &[id, entry] : d->entries) {
         auto status = entry.manifest.status;
         status.outboxBacklog += entry.pendingWrites;
+        status.signInAvailable = hasSignInSlot && d->signInAvailable(entry) && (!entry.signIn || !entry.signIn->active());
         if (extensionCanInvokeActions(status.state) && !status.granted.contains(QStringLiteral("actions"))) status.actions.clear();
         for (const auto &row : entry.connections) {
             auto connection = row.status;
@@ -744,6 +799,7 @@ bool ExtensionHost::setEnabled(const QString &id, bool enabled, bool acknowledge
         entry->manifest = std::move(current);
         entry->manifest.status.outboxBacklog = backlog;
         entry->manifest.status.oldestUnackedMs = oldest;
+        d->invalidateSignIn(*entry);
         if (entry->process) {
             ++entry->generation;
             entry->process->stop();
@@ -763,6 +819,7 @@ bool ExtensionHost::setEnabled(const QString &id, bool enabled, bool acknowledge
         entry->approval = std::move(approval);
         entry->manifest.status.granted.clear();
         entry->manifest.status.readiness.clear();
+        d->invalidateSignIn(*entry);
         d->clearBinding(*entry);
     }
     entry->enabled = enabled;
@@ -774,6 +831,45 @@ bool ExtensionHost::setEnabled(const QString &id, bool enabled, bool acknowledge
     d->tick();
     d->scheduleWakes();
     return true;
+}
+bool ExtensionHost::beginSignIn(const QString &id, const ExtensionConnectionRef &connection, const QString &owner)
+{
+    auto *entry = d->find(id);
+    if (!entry || !d->signInAvailable(*entry) || entry->binding != connection || owner.isEmpty()
+        || (entry->signIn && entry->signIn->active())) return false;
+    if (!d->signInSlotAvailable()) return false;
+    if (entry->signIn) entry->signIn->deleteLater();
+    entry->signIn = new ExtensionAuth(*entry->process, connection, entry->manifest.status.name, owner,
+        ++d->nextRequest, [this, entry] {
+            entry->idleSince = now();
+            emit extensionsChanged();
+        }, this);
+    entry->signIn->begin();
+    emit extensionsChanged();
+    return true;
+}
+ExtensionSignIn::View ExtensionHost::signInView(const QString &id, const QString &owner) const
+{
+    if (const auto *signIn = d->ownedSignIn(id, owner)) return signIn->view();
+    return {};
+}
+void ExtensionHost::cancelSignIn(const QString &id, const QString &owner)
+{
+    if (auto *signIn = d->ownedSignIn(id, owner)) signIn->end(ExtensionSignIn::State::Cancelled);
+}
+void ExtensionHost::answerSignIn(const QString &id, const QString &owner, const QString &ticket, const QString &value)
+{
+    if (auto *signIn = d->ownedSignIn(id, owner)) signIn->answer(ticket, value);
+}
+std::shared_ptr<ExtensionSignIn::Launch> ExtensionHost::prepareSignInLaunch(const QString &id, const QString &owner,
+                                                                        const QString &ticket)
+{
+    if (auto *signIn = d->ownedSignIn(id, owner)) return signIn->prepareLaunch(ticket);
+    return {};
+}
+void ExtensionHost::signInLaunched(const QString &id, const QString &owner, const QString &ticket, bool opened)
+{
+    if (auto *signIn = d->ownedSignIn(id, owner)) signIn->launched(ticket, opened);
 }
 Async::RequestId ExtensionHost::invokeAction(const QString &id, const QString &action, const QJsonObject &input,
                                             std::function<void(Async::Result<ActionResult>)> done)
@@ -873,7 +969,10 @@ void ExtensionHost::shutdown(std::chrono::milliseconds budget, std::function<voi
     d->wakeTimer.stop();
     if (done) d->shutdownDone.push_back(std::move(done));
     d->shutdownDeadline = now() + std::max<qint64>(0, budget.count());
-    for (auto &[id, entry] : d->entries) if (entry.process) entry.process->stop();
+    for (auto &[id, entry] : d->entries) {
+        d->invalidateSignIn(entry);
+        if (entry.process) entry.process->stop();
+    }
     d->outbox.shutdown([this] { d->outboxClosed = true; d->checkShutdown(); });
     d->shutdownTimer.start(25);
     d->checkShutdown();

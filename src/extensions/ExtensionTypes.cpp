@@ -101,7 +101,7 @@ QJsonObject extensionStatusJson(const ExtensionStatus &status)
             {QStringLiteral("optional_capabilities"), QJsonArray::fromStringList(status.optionalCapabilities)},
             {QStringLiteral("available_optional"), QJsonArray::fromStringList(status.availableOptional)},
             {QStringLiteral("granted"), QJsonArray::fromStringList(status.granted)},
-            {QStringLiteral("readiness"), readiness}, {QStringLiteral("connections"), connections},
+            {QStringLiteral("sign_in_available"), status.signInAvailable}, {QStringLiteral("readiness"), readiness}, {QStringLiteral("connections"), connections},
             {QStringLiteral("state"), extensionStateName(status.state)}, {QStringLiteral("message"), status.message},
             {QStringLiteral("actions"), actions}, {QStringLiteral("outbox_backlog"), status.outboxBacklog},
             {QStringLiteral("oldest_unacked_ms"), status.oldestUnackedMs}, {QStringLiteral("last_error"), status.lastError}};

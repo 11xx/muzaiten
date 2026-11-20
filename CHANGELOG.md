@@ -13,6 +13,10 @@
   extracts one active playlist or queue from a verified Music Library Bundle
   chain, and projects MZT and MHM files for sharing. File outputs are verified
   before publication and protect existing destinations.
+- Approved extensions can guide sign-in from the Extensions dialog with
+  scoped native prompts, masked input, device codes and user-approved browser
+  actions. Each prompt belongs to the active local connection.
+
 - Extensions can request separately approved optional capabilities and open
   private account connections. The Extensions dialog and `muzaitenctl` show
   grants, capability readiness, connection state and pending or unknown work.

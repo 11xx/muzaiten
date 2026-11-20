@@ -6,6 +6,8 @@
 #include <functional>
 #include <memory>
 
+namespace ExtensionSignIn { struct View; class Launch; }
+
 class SettingsStore;
 namespace AppPaths { struct Profile; }
 class MediaResolver;
@@ -33,6 +35,12 @@ public:
     bool setEnabled(const QString &id, bool enabled, bool acknowledgeBacklog = false,
                     const QStringList &optionalGrants = {});
     QString lastError() const;
+    bool beginSignIn(const QString &id, const ExtensionConnectionRef &connection, const QString &owner);
+    ExtensionSignIn::View signInView(const QString &id, const QString &owner) const;
+    void cancelSignIn(const QString &id, const QString &owner);
+    void answerSignIn(const QString &id, const QString &owner, const QString &ticket, const QString &value);
+    std::shared_ptr<ExtensionSignIn::Launch> prepareSignInLaunch(const QString &id, const QString &owner, const QString &ticket);
+    void signInLaunched(const QString &id, const QString &owner, const QString &ticket, bool opened);
     Async::RequestId invokeAction(const QString &id, const QString &action, const QJsonObject &input,
                                   std::function<void(Async::Result<ActionResult>)> done);
     void cancel(Async::RequestId request);

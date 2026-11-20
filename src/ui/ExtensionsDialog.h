@@ -2,6 +2,9 @@
 
 #include "extensions/ExtensionTypes.h"
 #include <QDialog>
+#include <QPointer>
+
+namespace ExtensionSignIn { struct View; struct Prompt; }
 
 class CoreClient;
 class QLabel;
@@ -12,6 +15,7 @@ class ExtensionsDialog final : public QDialog {
     Q_OBJECT
 public:
     explicit ExtensionsDialog(CoreClient *client, QWidget *parent = nullptr);
+    ~ExtensionsDialog() override;
 
 private:
     void refresh();
@@ -20,14 +24,23 @@ private:
     void grantOptional();
     void changeConnection(bool remove);
     void invokeSelectedAction();
+    void signIn();
+    void cancelSignIn();
+    void refreshSignIn();
+    void showSignIn(const ExtensionSignIn::View &view, const ExtensionSignIn::Prompt &prompt);
+    void launchSignInUrl(const QString &ticket);
     const ExtensionStatus *selected() const;
-    CoreClient *m_client = nullptr;
+    QPointer<CoreClient> m_client;
+    QPointer<QDialog> m_prompt;
+    QString m_signInExtension, m_signInOwner, m_promptTicket, m_signInMessage;
+    bool m_signInQuery = false, m_signInDirty = false, m_promptWaiting = false;
     QTableWidget *m_table = nullptr;
     QLabel *m_message = nullptr;
     QPushButton *m_enable = nullptr;
     QPushButton *m_disable = nullptr;
     QPushButton *m_grant = nullptr;
     QPushButton *m_connect = nullptr;
+    QPushButton *m_signIn = nullptr;
     QPushButton *m_remove = nullptr;
     QPushButton *m_action = nullptr;
     QVector<ExtensionStatus> m_extensions;

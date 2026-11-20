@@ -57,8 +57,23 @@ A connected helper can report active work, pending work, unknown upstream
 outcomes and its next wake. A scheduled wake survives restart and waits while
 the extension is disabled. A missing count means the helper has supplied
 no value. These counts are independent of the host's undelivered-report
-count. Connection controls manage local associations. Sign-in flows and
-provider services have their own protocol contracts.
+count.
+
+## Sign in
+
+In **Extensions → Manage extensions…**, select an approved extension with
+the `auth.interaction` grant and choose **Connect** if its helper is stopped
+or disconnected. When **Sign in…** becomes available, select it to start a
+native prompt for the current connection. The prompt identifies the
+extension and connection. It may ask for confirmation, a choice, private
+input, or permission to open the browser. Some services display a code to
+enter in the browser. **Cancel** ends the flow. Changing the active
+connection or disabling the extension closes its prompts.
+
+Use the extension’s readiness status to see whether it has signed in.
+Browser and prompt actions only report their own result to the helper.
+Sign-in is available from the desktop manager. CLI status can show sign-in
+availability.
 
 ## Media and reporting
 

@@ -35,7 +35,7 @@ A connection identifies an extension-account binding; the initial pending sign-i
 | `auth.interaction` | Helper | Connection, generation, prompt kind and kind-specific parameters | Host-issued ticket and expiry |
 | `auth.answer` | Host | Connection, generation, ticket, outcome and any kind-specific answer | Accepted |
 
-These methods require the `auth.interaction` grant. The offline example uses `confirm`, with outcomes `confirmed` and `cancelled`. The host owns the prompt. A real extension also needs typed URL, callback, device-code, masked-input and choice forms with the same lifecycle. The exchange is the helper's responsibility. Credentials and callback parameters stay off catalogue pages and out of diagnostics. Tickets are scoped to one process and connection generation. A stale answer returns `stale_interaction`; it cannot sign another connection in.
+These methods require the `auth.interaction` grant. The offline example uses `confirm`, with outcomes `confirmed` and `cancelled`. The host owns the prompt. The [native sign-in protocol](../extension-protocol.md#native-sign-in) defines all six forms and their production correlation fields. The exchange is the helper's responsibility. Credentials and callback parameters stay off catalogue pages and out of diagnostics. Tickets are scoped to one process and connection generation. A stale answer returns `stale_interaction`; it cannot sign another connection in.
 
 | Interaction kind | Request data | Answer |
 | --- | --- | --- |

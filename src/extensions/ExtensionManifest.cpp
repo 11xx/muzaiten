@@ -69,7 +69,7 @@ ExtensionManifest read(const QString &path)
         result.arguments.append(arg.toString());
     }
     const QStringList supported{QStringLiteral("actions"), QStringLiteral("media.resolve"),
-        QStringLiteral("playback.report"), QStringLiteral("connections"), QStringLiteral("work.status")};
+        QStringLiteral("playback.report"), QStringLiteral("connections"), QStringLiteral("work.status"), QStringLiteral("auth.interaction")};
     QSet<QString> declared;
     for (const auto &key : {QStringLiteral("capabilities"), QStringLiteral("optional_capabilities")}) {
         const bool required = key == QStringLiteral("capabilities");

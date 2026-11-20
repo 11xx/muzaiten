@@ -37,7 +37,7 @@ failures are reported through the application's storage warning surface.
   "args": [],
   "protocol_versions": [1],
   "capabilities": ["actions", "media.resolve", "playback.report"],
-  "optional_capabilities": ["connections", "work.status"],
+  "optional_capabilities": ["connections", "work.status", "auth.interaction"],
   "actions": [
     {"id": "favorites", "label": "Favorites", "placement": "extensions-menu", "input": "none"}
   ]
@@ -61,9 +61,9 @@ uses it at the next handshake. For an unchanged fingerprint, explicit enablement
 keeps previously approved optional capabilities and can add more. Capability
 grants govern the pipe. The process has the user's operating-system permissions.
 
-The host supports `actions`, `media.resolve`, `playback.report`, `connections`
-and `work.status`. See [the service design](design/extension-v1-services.md)
-for planned sign-in, secrets, catalogue, artwork and leases.
+The host supports `actions`, `media.resolve`, `playback.report`, `connections`,
+`work.status` and `auth.interaction`. The [service design](design/extension-v1-services.md)
+covers secrets, catalogue, artwork and leases.
 
 Per-extension directories are exported as `MUZAITEN_EXTENSION_DATA_DIR`,
 `MUZAITEN_EXTENSION_STATE_DIR` and `MUZAITEN_EXTENSION_CACHE_DIR`, under the
@@ -192,6 +192,80 @@ Disablement suppresses wakes and retains their schedule. Retirement clears
 the wake and retains owed work on the retired connection. A positive unknown
 count supplies no authority for provider retries. Local playback acknowledgements
 are independent of these work snapshots.
+
+### Native sign-in
+
+The `auth.interaction` grant authorizes the three sign-in methods on protocol
+1. The desktop can start sign-in for an approved, ready helper with a current
+`connections.open` binding. A scoped `auth.interaction` readiness of
+`unavailable` takes precedence over global readiness. The user starts the
+flow from **Sign in…** in the Extensions manager. The helper can report
+`needs-sign-in` without opening a prompt. The `secrets` capability has a
+separate contract.
+
+| Method | Origin | Params beyond `connection` and `generation` | Result |
+| --- | --- | --- | --- |
+| `auth.begin` | Host | Fresh host `flow` | Echo the connection and generation with the first host-issued `ticket` |
+| `auth.interaction` | Helper | Echo `flow`, supply `kind`, `purpose` and the fields below | `ticket`, `expires_in_ms`, and for `loopback-wait`, `redirect_uri` and `state` |
+| `auth.answer` | Host | `flow`, `ticket`, `outcome`, and `answer` where specified below | Echo the connection, generation and ticket with `accepted: true`. Optionally include `continue: true` to ask for another prompt |
+
+On `auth.begin`, the helper requests its first interaction in its own request
+ID space, receives the ticket, then answers `auth.begin` with that ticket.
+This exchange is subject to the normal request deadlines. The user responds
+after the first ticket has been acknowledged by the helper. A prompt holds
+no outstanding request slot while it waits. The terminal `auth.answer` uses
+a fresh request ID. A helper asking for another prompt waits until it has
+acknowledged the last outstanding answer with `continue: true`.
+
+`purpose` is required plain text and takes up to 512 UTF-8 bytes. A request can
+set a positive `expires_in_ms` of at most 120,000. The host issues the shorter
+of that lifetime and the remaining flow lifetime. Each flow lasts up to five
+minutes and issues up to sixteen tickets. Up to eight extensions can have
+an active flow, one per extension. A flow holds one ticket at a time, plus
+an optional browser ticket paired with its loopback ticket.
+
+| Kind | Additional request fields | Successful outcome and answer |
+| --- | --- | --- |
+| `confirm` | None | `confirmed` |
+| `choose` | One to eight `choices` with distinct opaque `id` strings (64 bytes) and plain `label` strings (160 bytes) | `chosen`, `{"id":"offered-id"}` |
+| `open-url` | `url`, optionally `callback_ticket` for the pending loopback in this flow | `opened` |
+| `loopback-wait` | `path` (128 bytes, slash-separated nonempty segments of ASCII letters, digits, underscore and hyphen) | `callback`, `{"code":"callback-code"}`, or `denied` without details |
+| `device-code` | `url`, plain `code` (64 bytes), and required `expires_in_ms` | `opened` |
+| `masked-input` | `credential` of `password`, `token` or `one-time-code` | `submitted`, `{"value":"user-input"}` (1,024 bytes) |
+
+URLs are HTTPS, contain a host, exclude user information, and take up to
+4,096 bytes. The sheet shows the destination authority. Launch requires
+the user to click **Open browser**. `opened` acknowledges handoff to the
+desktop launcher. The helper owns the service exchange and device polling. A completed interaction is separate from account
+readiness.
+
+A loopback interaction reserves an ephemeral port on literal `127.0.0.1`.
+The helper uses the returned `redirect_uri` and host-generated `state` in
+the authorization request. It may request `open-url` with that loopback
+ticket while the listener is pending. The listener accepts a callback once
+the user chooses **Wait for callback** or authorizes the paired browser
+launch. It accepts a bounded HTTP GET on the exact path and a single
+matching `state` query value. A single nonempty `code` (up to 2,048 bytes)
+yields `callback`. A single nonempty `error` without a code yields `denied`.
+Other query values stay private to the listener. An invalid callback leaves
+the listener available for the intended callback. A valid callback closes
+the listener. Receipts contain an empty HTTP response.
+
+A live flow can end with `cancelled`, `timed_out` or
+`interaction_unavailable` without an answer payload. Process exit, disable,
+reapproval, shutdown, and connection reopen, replacement or removal retire
+its tickets and listeners. If the old process is still reachable, the host
+can deliver an unavailable outcome scoped to the old connection. The
+helper must expire its own tickets even if its process exits or the pipe
+closes. An unavailable or unsolicited request receives
+`interaction_unavailable`; a request outside the grant receives
+`capability_denied`. A mismatched, retired or foreign correlation returns
+`stale_interaction`. Malformed parameters return `invalid_interaction` and
+extra outstanding requests return `interaction_busy`. The host accepts at
+most one terminal outcome per ticket. The public status includes
+`sign_in_available` and capability readiness. It carries no tickets,
+credentials, device codes or URLs. Keep sign-in payloads off generic
+diagnostics, out of portable state and off other protocol surfaces.
 
 ### Actions
 

@@ -2,17 +2,23 @@
 
 #include "app/AppCore.h"
 #include "extensions/ExtensionHost.h"
+#include "extensions/ExtensionAuth.h"
 #include "runtime/CoreClient.h"
 
+#include <QComboBox>
 #include <QDateTime>
 #include <QDialogButtonBox>
 #include <QHeaderView>
 #include <QInputDialog>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMessageBox>
+#include <QProcess>
 #include <QPushButton>
+#include <QStandardPaths>
 #include <QTableWidget>
 #include <QTimer>
+#include <QUuid>
 #include <QVBoxLayout>
 #include <algorithm>
 
@@ -42,6 +48,8 @@ ExtensionsDialog::ExtensionsDialog(CoreClient *client, QWidget *parent)
     m_disable = buttons->addButton(QStringLiteral("Disable"), QDialogButtonBox::ActionRole);
     m_grant = buttons->addButton(QStringLiteral("Grant capability…"), QDialogButtonBox::ActionRole);
     m_connect = buttons->addButton(QStringLiteral("Connect"), QDialogButtonBox::ActionRole);
+    m_signIn = buttons->addButton(QStringLiteral("Sign in…"), QDialogButtonBox::ActionRole);
+    m_signIn->setObjectName(QStringLiteral("extensionSignIn"));
     m_remove = buttons->addButton(QStringLiteral("Remove connection…"), QDialogButtonBox::ActionRole);
     m_action = buttons->addButton(QStringLiteral("Run action…"), QDialogButtonBox::ActionRole);
     auto *reload = buttons->addButton(QStringLiteral("Refresh"), QDialogButtonBox::ActionRole);
@@ -51,6 +59,8 @@ ExtensionsDialog::ExtensionsDialog(CoreClient *client, QWidget *parent)
     connect(m_disable, &QPushButton::clicked, this, [this] { setSelectedEnabled(false); });
     connect(m_grant, &QPushButton::clicked, this, &ExtensionsDialog::grantOptional);
     connect(m_connect, &QPushButton::clicked, this, [this] { changeConnection(false); });
+    connect(m_signIn, &QPushButton::clicked, this, &ExtensionsDialog::signIn);
+    connect(this, &QDialog::finished, this, &ExtensionsDialog::cancelSignIn);
     connect(m_remove, &QPushButton::clicked, this, [this] { changeConnection(true); });
     connect(m_action, &QPushButton::clicked, this, &ExtensionsDialog::invokeSelectedAction);
     connect(m_table, &QTableWidget::itemSelectionChanged, this, &ExtensionsDialog::updateActions);
@@ -59,9 +69,17 @@ ExtensionsDialog::ExtensionsDialog(CoreClient *client, QWidget *parent)
     timer->setInterval(2000);
     connect(timer, &QTimer::timeout, this, &ExtensionsDialog::refresh);
     timer->start();
-    if (m_client) connect(m_client, &CoreClient::extensionsChanged, this, &ExtensionsDialog::refresh);
+    if (m_client) {
+        connect(m_client, &CoreClient::extensionsChanged, this, &ExtensionsDialog::refresh);
+        connect(m_client, &CoreClient::extensionsChanged, this, &ExtensionsDialog::refreshSignIn);
+    }
     updateActions();
     refresh();
+}
+
+ExtensionsDialog::~ExtensionsDialog()
+{
+    cancelSignIn();
 }
 
 const ExtensionStatus *ExtensionsDialog::selected() const
@@ -86,6 +104,8 @@ void ExtensionsDialog::updateActions()
         && std::any_of(extension->availableOptional.cbegin(), extension->availableOptional.cend(),
             [extension](const auto &cap) { return !extension->granted.contains(cap); }));
     m_connect->setEnabled(enabled && !m_mutating && extension->granted.contains(QStringLiteral("connections")));
+    m_signIn->setText(m_signInOwner.isEmpty() ? QStringLiteral("Sign in…") : QStringLiteral("Cancel sign-in"));
+    m_signIn->setEnabled(!m_signInOwner.isEmpty() || (enabled && !m_mutating && extension->signInAvailable));
     m_remove->setEnabled(extension && !m_mutating
         && std::any_of(extension->connections.cbegin(), extension->connections.cend(), [](const auto &row) { return !row.retired; }));
     m_action->setEnabled(extension && !m_mutating && extensionCanInvokeActions(extension->state)
@@ -148,7 +168,8 @@ void ExtensionsDialog::refresh()
         }
         if (selectedRow >= 0) m_table->selectRow(selectedRow);
         else if (!m_extensions.isEmpty()) m_table->selectRow(0);
-        m_message->setText(m_extensions.isEmpty() ? QStringLiteral("No extensions are installed.")
+        m_message->setText(!m_signInMessage.isEmpty() ? m_signInMessage
+            : m_extensions.isEmpty() ? QStringLiteral("No extensions are installed.")
             : QStringLiteral("Disabling keeps every undelivered report. Changed programs require approval again."));
         updateActions();
     });
@@ -237,6 +258,217 @@ void ExtensionsDialog::changeConnection(bool remove)
         }
         updateActions();
         refresh();
+    });
+}
+
+namespace {
+bool openSignInUrl(const QUrl &url)
+{
+    if (url.isEmpty()) return false;
+    const auto program = QStandardPaths::findExecutable(QStringLiteral("xdg-open"));
+    if (program.isEmpty()) return false;
+    // Qt platform launch diagnostics can include the full URL.
+    QProcess launcher;
+    launcher.setProgram(program);
+    launcher.setArguments({url.toString(QUrl::FullyEncoded)});
+    launcher.setStandardInputFile(QProcess::nullDevice());
+    launcher.setStandardOutputFile(QProcess::nullDevice());
+    launcher.setStandardErrorFile(QProcess::nullDevice());
+    return launcher.startDetached();
+}
+
+QString signInMessage(ExtensionSignIn::State state)
+{
+    using enum ExtensionSignIn::State;
+    switch (state) {
+    case Pending: return QStringLiteral("Waiting for the extension’s sign-in request.");
+    case Finished: return QStringLiteral("Sign-in interaction finished. See the extension’s status for account readiness.");
+    case Cancelled: return QStringLiteral("Sign-in cancelled.");
+    case TimedOut: return QStringLiteral("Sign-in timed out.");
+    case Unavailable: return QStringLiteral("Native sign-in is unavailable for this connection.");
+    case Failed: return QStringLiteral("The extension could not complete sign-in.");
+    case Invalidated: return QStringLiteral("Sign-in ended because the extension or connection changed.");
+    }
+    return {};
+}
+}
+
+void ExtensionsDialog::signIn()
+{
+    using ExtensionSignIn::State;
+    if (!m_signInOwner.isEmpty()) {
+        cancelSignIn();
+        return;
+    }
+    const auto *entry = selected();
+    if (!entry || !m_client || !entry->signInAvailable) return;
+    const auto connection = std::ranges::find_if(entry->connections, [](const auto &row) { return row.connected; });
+    if (connection == entry->connections.end()) return;
+    m_signInExtension = entry->id;
+    m_signInOwner = QUuid::createUuid().toString(QUuid::Id128);
+    m_message->setText(m_signInMessage = signInMessage(State::Pending));
+    updateActions();
+    m_client->queryValue(this, [id = entry->id, ref = connection->ref, owner = m_signInOwner](AppCore &core) {
+        return core.extensionHost() && core.extensionHost()->beginSignIn(id, ref, owner);
+    }, [this, owner = m_signInOwner](Async::Result<bool> result) {
+        if (owner != m_signInOwner) return;
+        if (!result.ok() || !*result.value) {
+            m_signInOwner.clear();
+            m_message->setText(m_signInMessage = signInMessage(State::Unavailable));
+            updateActions();
+            return;
+        }
+        refreshSignIn();
+    });
+}
+
+void ExtensionsDialog::cancelSignIn()
+{
+    if (m_signInOwner.isEmpty()) return;
+    if (m_client) m_client->post([id = m_signInExtension, owner = m_signInOwner](AppCore &core) {
+        if (auto *host = core.extensionHost()) host->cancelSignIn(id, owner);
+    });
+    m_signInOwner.clear();
+    if (m_prompt) { m_prompt->hide(); m_prompt->deleteLater(); m_prompt.clear(); }
+    m_message->setText(m_signInMessage = signInMessage(ExtensionSignIn::State::Cancelled));
+    updateActions();
+}
+
+void ExtensionsDialog::refreshSignIn()
+{
+    if (m_signInOwner.isEmpty() || !m_client) return;
+    if (m_signInQuery) { m_signInDirty = true; return; }
+    m_signInQuery = true;
+    m_client->queryValue(this, [id = m_signInExtension, owner = m_signInOwner](AppCore &core) {
+        return core.extensionHost() ? core.extensionHost()->signInView(id, owner) : ExtensionSignIn::View{};
+    }, [this, owner = m_signInOwner](Async::Result<ExtensionSignIn::View> result) {
+        m_signInQuery = false;
+        const bool dirty = std::exchange(m_signInDirty, false);
+        if (owner == m_signInOwner) {
+            using ExtensionSignIn::State;
+            const auto view = result.ok() ? *result.value : ExtensionSignIn::View{};
+            if (view.prompt) {
+                showSignIn(view, *view.prompt);
+            } else if (m_prompt) {
+                m_prompt->hide();
+                m_prompt->deleteLater();
+                m_prompt.clear();
+            }
+            if (view.state != State::Pending) {
+                m_signInOwner.clear();
+                m_message->setText(m_signInMessage = signInMessage(view.state));
+                updateActions();
+            }
+        }
+        if (dirty) refreshSignIn();
+    });
+}
+
+void ExtensionsDialog::showSignIn(const ExtensionSignIn::View &view, const ExtensionSignIn::Prompt &prompt)
+{
+    using namespace ExtensionSignIn;
+    if (m_prompt && m_promptTicket == prompt.ticket && m_promptWaiting == prompt.waiting) return;
+    if (m_prompt) { m_prompt->hide(); m_prompt->deleteLater(); }
+    m_promptTicket = prompt.ticket;
+    m_promptWaiting = prompt.waiting;
+    auto *dialog = new QDialog(this);
+    m_prompt = dialog;
+    dialog->setObjectName(QStringLiteral("extensionSignInPrompt"));
+    dialog->setWindowTitle(QStringLiteral("Extension sign-in"));
+    dialog->setMinimumWidth(420);
+    auto *layout = new QVBoxLayout(dialog);
+    const auto label = [dialog, layout](const QString &text) {
+        auto *widget = new QLabel(text, dialog);
+        widget->setTextFormat(Qt::PlainText);
+        widget->setWordWrap(true);
+        layout->addWidget(widget);
+        return widget;
+    };
+    label(view.extensionName);
+    label(QStringLiteral("Connection %1").arg(view.connectionId));
+    label(prompt.purpose);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, dialog);
+    connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+    connect(dialog, &QDialog::rejected, this, [this, dialog] {
+        if (m_prompt == dialog) cancelSignIn();
+    });
+
+    QComboBox *choices = nullptr;
+    QLineEdit *secret = nullptr;
+    bool opensUrl = false;
+    QString action = QStringLiteral("Confirm");
+    if (const auto *choose = std::get_if<Choose>(&prompt.form)) {
+        choices = new QComboBox(dialog);
+        for (const auto &choice : choose->options) choices->addItem(choice.label, choice.id);
+        layout->addWidget(choices);
+        action = QStringLiteral("Choose");
+    } else if (const auto *credential = std::get_if<MaskedInput>(&prompt.form)) {
+        label(credential->credential == QStringLiteral("password") ? QStringLiteral("Password")
+            : credential->credential == QStringLiteral("token") ? QStringLiteral("Access token") : QStringLiteral("One-time code"));
+        secret = new QLineEdit(dialog);
+        secret->setEchoMode(QLineEdit::Password);
+        secret->setInputMethodHints(Qt::ImhHiddenText | Qt::ImhNoPredictiveText | Qt::ImhSensitiveData);
+        secret->setMaxLength(1024);
+        layout->addWidget(secret);
+        action = QStringLiteral("Submit");
+    } else if (std::holds_alternative<Loopback>(prompt.form)) {
+        if (prompt.waiting) label(QStringLiteral("Waiting for the browser callback."));
+        action = QStringLiteral("Wait for callback");
+    } else {
+        const auto *device = std::get_if<DeviceCode>(&prompt.form);
+        const auto *url = std::get_if<OpenUrl>(&prompt.form);
+        if (device) {
+            label(QStringLiteral("Copy or note this code before opening the browser."));
+            label(device->code)->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+        }
+        if (device || url) {
+            label(QStringLiteral("Open %1 in the browser?").arg(device ? device->url.authority() : url->url.authority()));
+            action = QStringLiteral("Open browser");
+            opensUrl = true;
+        }
+    }
+
+    auto *accept = buttons->addButton(action, QDialogButtonBox::ActionRole);
+    accept->setObjectName(QStringLiteral("extensionSignInAccept"));
+    accept->setAutoDefault(false);
+    accept->setEnabled(!secret && !prompt.waiting);
+    if (secret) connect(secret, &QLineEdit::textChanged, accept, [accept](const QString &text) {
+        accept->setEnabled(!text.isEmpty() && text.toUtf8().size() <= 1024 && std::ranges::none_of(text, [](QChar ch) {
+            return ch.category() == QChar::Other_Control || ch.category() == QChar::Other_Format;
+        }));
+    });
+    connect(accept, &QPushButton::clicked, dialog, [this, dialog, choices, secret, accept, opensUrl, ticket = prompt.ticket] {
+        if (!m_client || m_prompt != dialog) return;
+        if (opensUrl) {
+            accept->setEnabled(false);
+            launchSignInUrl(ticket);
+            return;
+        }
+        const auto value = choices ? choices->currentData().toString() : secret ? secret->text() : QString();
+        if (secret) { secret->clear(); secret->setEnabled(false); }
+        accept->setEnabled(false);
+        m_client->post([id = m_signInExtension, owner = m_signInOwner, ticket, value](AppCore &core) {
+            if (auto *host = core.extensionHost()) host->answerSignIn(id, owner, ticket, value);
+        });
+    });
+    layout->addWidget(buttons);
+    dialog->show();
+}
+
+void ExtensionsDialog::launchSignInUrl(const QString &ticket)
+{
+    m_client->queryValue(this, [id = m_signInExtension, owner = m_signInOwner, ticket](AppCore &core) {
+        auto *host = core.extensionHost();
+        return host ? host->prepareSignInLaunch(id, owner, ticket) : std::shared_ptr<ExtensionSignIn::Launch>{};
+    }, [this, id = m_signInExtension, owner = m_signInOwner, ticket](Async::Result<std::shared_ptr<ExtensionSignIn::Launch>> result) {
+        if (owner != m_signInOwner || !m_client) return;
+        const auto permit = result.ok() ? *result.value : nullptr;
+        if (!permit) { refreshSignIn(); return; }
+        const auto url = permit->claim();
+        const bool opened = openSignInUrl(url);
+        m_client->post([id, owner, ticket, opened](AppCore &core) {
+            if (auto *host = core.extensionHost()) host->signInLaunched(id, owner, ticket, opened);
+        });
     });
 }
 

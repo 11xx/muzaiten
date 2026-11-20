@@ -154,6 +154,7 @@ void ExtensionProcess::dispatch()
                                   {QStringLiteral("params"), it->params},
                                   {QStringLiteral("deadline_ms"), std::max<qint64>(1, it->deadline - now())}};
         it->sent = true;
+        if (it->method == QStringLiteral("auth.answer")) it->params.remove(QStringLiteral("answer"));
         if (!send(message)) return;
     }
 }
