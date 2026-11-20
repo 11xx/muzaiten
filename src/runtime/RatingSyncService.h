@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/StoreFile.h"
+
 #include "scanner/RatingTagSyncWorker.h"
 #include <QObject>
 
@@ -20,7 +22,7 @@ Q_DECLARE_METATYPE(RatingChange)
 class RatingSyncService final : public QObject {
     Q_OBJECT
 public:
-    RatingSyncService(QString databasePath, Database &database, PlayerCore &player,
+    RatingSyncService(StoreFile databasePath, Database &database, PlayerCore &player,
                       QObject *parent = nullptr);
     ~RatingSyncService() override;
     bool running() const;
@@ -44,7 +46,7 @@ signals:
     void notice(QString message, int timeoutMs);
     void stopped();
 private:
-    QString m_databasePath;
+    StoreFile m_databasePath;
     Database &m_database;
     PlayerCore &m_player;
     QThread *m_thread = nullptr;

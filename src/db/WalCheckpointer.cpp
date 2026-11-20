@@ -183,12 +183,12 @@ void WalCheckpointer::shutdown(QObject *context, std::function<void()> done)
     }, Qt::QueuedConnection);
 }
 
-bool WalCheckpointer::watch(const QString &path)
+bool WalCheckpointer::watch(const StoreFile &file)
 {
     MUZAITEN_ASSERT_NOT_GUI("WalCheckpointer::watch");
     if (m_shutdownRequested || isStopped()) return false;
     bool watching = false;
-    QMetaObject::invokeMethod(m_worker, [worker = m_worker, &path, &watching] { watching = worker->watch(path); },
+    QMetaObject::invokeMethod(m_worker, [worker = m_worker, &file, &watching] { watching = worker->watch(file.path()); },
                               Qt::BlockingQueuedConnection);
     return watching;
 }

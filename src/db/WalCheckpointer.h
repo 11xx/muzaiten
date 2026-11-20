@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/StoreFile.h"
+
 #include <QString>
 #include <QThread>
 
@@ -43,7 +45,7 @@ public:
     // Opens this thread's connection to the database at path. True once the
     // database is checkpointed from here; only then may its writer turn off
     // automatic checkpointing.
-    bool watch(const QString &path);
+    bool watch(const StoreFile &file);
     // Returns without joining. Completion follows worker cleanup and thread exit.
     void shutdown(QObject *context, std::function<void()> done = {});
     bool isStopped() const;

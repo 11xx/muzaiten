@@ -6,12 +6,15 @@
 #include <QFileInfo>
 #include <QSettings>
 
+#include <optional>
+
 namespace AppPaths {
 
 namespace {
 
 constexpr auto kAppSubdir = "muzaiten";
 constexpr auto kConfigFileName = "muzaiten.conf";
+const Profile *processProfile = nullptr;
 
 QString ensure(const QString &dir, bool create)
 {
@@ -19,18 +22,6 @@ QString ensure(const QString &dir, bool create)
         QDir().mkpath(dir);
     }
     return dir;
-}
-
-QString resolve(const char *flagProperty,
-                const char *envVar,
-                const char *rootSubdir,
-                const char *xdgVar,
-                const char *xdgFallback,
-                bool create);
-
-QString configDirectory(bool create)
-{
-    return resolve("muzaiten.configDir", "MUZAITEN_CONFIG_DIR", "config", "XDG_CONFIG_HOME", "/.config", create);
 }
 
 QString expandUser(const QString &path)
@@ -42,20 +33,6 @@ QString expandUser(const QString &path)
         return QDir::homePath() + path.mid(1);
     }
     return path;
-}
-
-// Reads [paths]<key> from the config file. Empty when the file or key is absent.
-// The config file location never depends on the config file, so this is safe to
-// call from path resolution (no recursion).
-QString configPathValue(const char *key, bool create)
-{
-    const QString file = QDir(configDirectory(create)).filePath(QString::fromLatin1(kConfigFileName));
-    if (!QFileInfo::exists(file)) {
-        return {};
-    }
-    QSettings settings(file, QSettings::IniFormat);
-    const QString value = settings.value(QStringLiteral("paths/") + QString::fromLatin1(key)).toString().trimmed();
-    return value.isEmpty() ? QString() : QDir(expandUser(value)).absolutePath();
 }
 
 // --state-root flag / MUZAITEN_STATE_ROOT env / --dev-state shortcut -> a single
@@ -82,90 +59,144 @@ QString combinedRoot()
     return {};
 }
 
-QString resolve(const char *flagProperty,
-                const char *envVar,
-                const char *rootSubdir,
-                const char *xdgVar,
-                const char *xdgFallback,
-                bool create)
+QString overrideDir(const char *flagProperty, const char *envVar, const QString &root, const char *subdir)
 {
     if (qApp != nullptr) {
         const QString flag = qApp->property(flagProperty).toString().trimmed();
         if (!flag.isEmpty()) {
-            return ensure(QDir(expandUser(flag)).absolutePath(), create);
+            return QDir(expandUser(flag)).absolutePath();
         }
     }
     const QString fromEnv = qEnvironmentVariable(envVar).trimmed();
     if (!fromEnv.isEmpty()) {
-        return ensure(QDir(expandUser(fromEnv)).absolutePath(), create);
+        return QDir(expandUser(fromEnv)).absolutePath();
     }
-    const QString root = combinedRoot();
-    if (!root.isEmpty()) {
-        return ensure(QDir(root).filePath(QString::fromLatin1(rootSubdir)), create);
-    }
-    // Config file layer (below CLI/env/root, above the XDG default). The config
-    // directory itself is bootstrap and cannot be set from the config file.
-    if (qstrcmp(rootSubdir, "config") != 0) {
-        const QString fromConfig = configPathValue(rootSubdir, create);
-        if (!fromConfig.isEmpty()) {
-            return ensure(fromConfig, create);
-        }
-    }
+    return root.isEmpty() ? QString() : QDir(root).filePath(QString::fromLatin1(subdir));
+}
+
+QString xdgDir(const char *xdgVar, const char *xdgFallback)
+{
     const QString xdg = qEnvironmentVariable(xdgVar).trimmed();
     const QString base = !xdg.isEmpty() ? xdg : QDir::homePath() + QString::fromLatin1(xdgFallback);
-    return ensure(QDir(base).filePath(QString::fromLatin1(kAppSubdir)), create);
+    return QDir(base).filePath(QString::fromLatin1(kAppSubdir));
 }
 
-QString dataDirectory(bool create)
+QString configuredDataOverride(const QString &root)
 {
-    return resolve("muzaiten.dataDir", "MUZAITEN_DATA_DIR", "data", "XDG_DATA_HOME", "/.local/share", create);
+    return overrideDir("muzaiten.dataDir", "MUZAITEN_DATA_DIR", root, "data");
 }
 
-QString stateDirectory(bool create)
+QString configDirectory(const QString &root, const QString &fallback)
 {
-    return resolve("muzaiten.stateDir", "MUZAITEN_STATE_DIR", "state", "XDG_STATE_HOME", "/.local/state", create);
+    const QString path = overrideDir("muzaiten.configDir", "MUZAITEN_CONFIG_DIR", root, "config");
+    return path.isEmpty() ? fallback : path;
+}
+
+QString settingPath(const QSettings *settings, const QString &key, const QString &fallback)
+{
+    const QString value = settings ? settings->value(key).toString().trimmed() : QString();
+    return value.isEmpty() ? fallback : QDir(expandUser(value)).absolutePath();
+}
+
+Profile withConfigDefaults(Profile profile, const Profile &defaults)
+{
+    const QString file = QDir(profile.config).filePath(QString::fromLatin1(kConfigFileName));
+    std::optional<QSettings> settings;
+    if ((profile.data.isEmpty() || profile.state.isEmpty() || profile.cache.isEmpty()) && QFileInfo::exists(file)) {
+        settings.emplace(file, QSettings::IniFormat);
+    }
+    const auto fill = [&settings](QString &dir, bool &usesConfig, const QString &fallback, const QString &key) {
+        if (!dir.isEmpty()) return;
+        usesConfig = true;
+        dir = settingPath(settings ? &*settings : nullptr, key, fallback);
+    };
+    fill(profile.data, profile.dataUsesConfig, defaults.data, QStringLiteral("paths/data"));
+    fill(profile.state, profile.stateUsesConfig, defaults.state, QStringLiteral("paths/state"));
+    fill(profile.cache, profile.cacheUsesConfig, defaults.cache, QStringLiteral("paths/cache"));
+    return profile;
+}
+
+QString profileDir(const Profile &profile, const QString &dir, bool usesConfig, bool create)
+{
+    if (usesConfig) ensure(profile.config, create);
+    return ensure(dir, create);
 }
 
 } // namespace
 
-QString dataDir()
+Profile xdgProfile()
 {
-    return dataDirectory(true);
+    return {{}, xdgDir("XDG_DATA_HOME", "/.local/share"), xdgDir("XDG_STATE_HOME", "/.local/state"),
+        xdgDir("XDG_CACHE_HOME", "/.cache"), xdgDir("XDG_CONFIG_HOME", "/.config")};
+}
+
+Profile ordinaryProfile()
+{
+    const auto defaults = xdgProfile();
+    return withConfigDefaults(Profile{.root = {}, .data = {}, .state = {}, .cache = {}, .config = defaults.config}, defaults);
+}
+
+Profile resolveProfile()
+{
+    const auto defaults = xdgProfile();
+    const QString root = combinedRoot();
+    return withConfigDefaults({root,
+        configuredDataOverride(root),
+        overrideDir("muzaiten.stateDir", "MUZAITEN_STATE_DIR", root, "state"),
+        overrideDir("muzaiten.cacheDir", "MUZAITEN_CACHE_DIR", root, "cache"),
+        configDirectory(root, defaults.config)}, defaults);
+}
+
+void useProcessProfile(const Profile &profile)
+{
+    Q_ASSERT(!processProfile);
+    processProfile = &profile;
+}
+
+QString requestedDataDir()
+{
+    const QString root = combinedRoot();
+    const QString path = configuredDataOverride(root);
+    if (!path.isEmpty()) return path;
+    const auto defaults = xdgProfile();
+    const QString file = QDir(configDirectory(root, defaults.config)).filePath(QString::fromLatin1(kConfigFileName));
+    const QSettings settings(file, QSettings::IniFormat);
+    return settingPath(&settings, QStringLiteral("paths/data"), defaults.data);
+}
+
+QString dataDir(const Profile &profile, bool create)
+{
+    return profileDir(profile, profile.data, profile.dataUsesConfig, create);
+}
+
+QString stateDir(const Profile &profile, bool create)
+{
+    return profileDir(profile, profile.state, profile.stateUsesConfig, create);
+}
+
+QString cacheDir(const Profile &profile, bool create)
+{
+    return profileDir(profile, profile.cache, profile.cacheUsesConfig, create);
 }
 
 QString stateDir()
 {
-    return stateDirectory(true);
+    return stateDir(processProfile ? *processProfile : resolveProfile(), true);
 }
 
 QString cacheDir()
 {
-    return resolve("muzaiten.cacheDir", "MUZAITEN_CACHE_DIR", "cache", "XDG_CACHE_HOME", "/.cache", true);
+    return cacheDir(processProfile ? *processProfile : resolveProfile(), true);
 }
 
 QString configDir()
 {
-    return configDirectory(true);
+    return ensure(processProfile ? processProfile->config : resolveProfile().config, true);
 }
 
-QString dataDirWithoutCreating()
+void writeDefaultConfigIfMissing(const Profile &profile)
 {
-    return dataDirectory(false);
-}
-
-QString stateDirWithoutCreating()
-{
-    return stateDirectory(false);
-}
-
-QString configFilePath()
-{
-    return QDir(configDir()).filePath(QString::fromLatin1(kConfigFileName));
-}
-
-void writeDefaultConfigIfMissing()
-{
-    const QString path = configFilePath();
+    const QString path = QDir(ensure(profile.config, true)).filePath(QString::fromLatin1(kConfigFileName));
     if (QFileInfo::exists(path)) {
         return;
     }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/StoreFile.h"
+
 #include "core/Track.h"
 #include "search/RankConfig.h"
 #include "search/ResultRanker.h"
@@ -36,9 +38,9 @@ public:
     // Called by MainWindow when the view becomes visible; builds the in-memory
     // index from the database on first use (kept resident for the session, with
     // a delayed release after the view is hidden — see the cleanup timer).
-    void ensureIndexLoaded(const QString &dbPath);
+    void ensureIndexLoaded(const StoreFile &dbPath);
     // Force a rebuild of the index (after a scan/import, or manual F5 / re-press 3).
-    void invalidateIndex(const QString &dbPath, bool forceRefresh = false);
+    void invalidateIndex(const StoreFile &dbPath, bool forceRefresh = false);
     void forceRefresh();
 
     // Give keyboard focus to the search box ("input mode").
@@ -98,7 +100,7 @@ private slots:
 
 private:
     void setupUi(int idleReleaseMs);
-    void setupWorker(const QString &dbPath);
+    void setupWorker(const StoreFile &dbPath);
     void teardownWorker();
     void submitQuery();
     void updateStatusLabel();
@@ -138,7 +140,7 @@ private:
     Search::RankConfig   m_rankConfig;
     Search::ResultRanker m_ranker;
 
-    QString   m_dbPath;
+    StoreFile   m_dbPath;
     std::function<bool(const Track &, const QString &)> m_trackFlagResolver;
     bool      m_indexLoaded  = false;  // first batch arrived (or load done) — queries enabled
     bool      m_indexStreaming = false; // a cold streaming build is in progress (main spinner)

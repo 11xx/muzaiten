@@ -709,6 +709,10 @@ add_test(NAME test_cli_version
 add_test(NAME test_startup_storage
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_startup_storage.py $<TARGET_FILE:muzaiten>
 )
+add_test(NAME test_store_generation
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_store_generation.py
+            $<TARGET_FILE:muzaiten> $<TARGET_FILE:muzaitenctl> $<TARGET_FILE:muzaiten-features>
+)
 add_test(NAME test_demo_screens
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_demo_screens.py
 )

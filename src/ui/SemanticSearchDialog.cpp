@@ -43,10 +43,10 @@ enum Column { ColRank = 0, ColScore, ColTitle, ColArtist, ColAlbum, ColYear, Col
 
 } // namespace
 
-SemanticSearchDialog::SemanticSearchDialog(LibraryReader *reader, QString libraryDbPath, QString featuresDbPath, QWidget *parent)
+SemanticSearchDialog::SemanticSearchDialog(LibraryReader *reader, StoreFile settings, QString featuresDbPath, QWidget *parent)
     : QDialog(parent)
     , m_reader(reader)
-    , m_libraryDbPath(std::move(libraryDbPath))
+    , m_settings(std::move(settings))
     , m_featuresDbPath(std::move(featuresDbPath))
 {
     setWindowTitle(tr("Semantic search"));
@@ -191,7 +191,7 @@ void SemanticSearchDialog::submitQuery()
         }
         const QueryVectorCache::Identity identity = featureRead.identity;
         auto embeddings = std::move(featureRead.embeddings);
-        AsyncUiWork::run(this, [text, identity, cancellation, generation] {
+        AsyncUiWork::run(this, [text, identity, cancellation, generation, settings = m_settings, featuresPath = m_featuresDbPath] {
             QueryVectorRead read;
             QElapsedTimer timer;
             timer.start();
@@ -201,7 +201,7 @@ void SemanticSearchDialog::submitQuery()
                 read.fromCache = !read.vector.isEmpty();
             }
             if (read.vector.isEmpty()) {
-                const QueryEmbedding::Result embedded = QueryEmbedding::viaFeatures(text, kProviderTimeoutMs,
+                const QueryEmbedding::Result embedded = QueryEmbedding::viaFeatures(text, settings, featuresPath, kProviderTimeoutMs,
                     [cancellation, generation] { return cancellation->load() != generation; });
                 if (!embedded.ok()) {
                     read.error = embedded.error;

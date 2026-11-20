@@ -72,16 +72,16 @@ LastFmScrobbler::LastFmScrobbler(QObject *parent)
 
 LastFmScrobbler::~LastFmScrobbler() = default;
 
-void LastFmScrobbler::configure(bool enabled, bool uploadAllowed, const QString &apiKey, const QString &sharedSecret, const QString &sessionKey, const QString &historyPath)
+void LastFmScrobbler::configure(bool enabled, bool uploadAllowed, const QString &apiKey, const QString &sharedSecret, const QString &sessionKey, const StoreFile &history)
 {
     m_enabled = enabled;
     m_uploadAllowed = uploadAllowed;
     m_apiKey = apiKey.trimmed();
     m_sharedSecret = sharedSecret.trimmed();
     m_sessionKey = sessionKey.trimmed();
-    if (m_historyPath != historyPath) {
-        m_historyPath = historyPath;
-        m_history = historyPath.isEmpty() ? nullptr : std::make_unique<ListenHistoryStore>(historyPath);
+    if (m_historyPath != history.path()) {
+        m_historyPath = history.path();
+        m_history = history.isEmpty() ? nullptr : std::make_unique<ListenHistoryStore>(history.path());
     }
     if (!canUpload()) {
         m_retryTimer->stop();

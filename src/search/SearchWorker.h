@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/StoreFile.h"
+
 // Background worker that owns the search index and runs queries off the GUI
 // thread.  Lives on its own QThread (same pattern as MpdImportWorker).
 //
@@ -31,7 +33,7 @@ public:
         const QString &, const CacheSignature &, const QVector<SearchRecord> &,
         const std::function<bool()> &)>;
     // The writer runs on the persistence thread and must honor cancellation.
-    explicit SearchWorker(const QString &dbPath, QObject *parent = nullptr, CacheWriter writer = {});
+    explicit SearchWorker(const StoreFile &dbPath, QObject *parent = nullptr, CacheWriter writer = {});
     ~SearchWorker() override;
     // Thread-safe submission: queued queries superseded before execution are skipped.
     void submitQuery(quint64 queryId, const QString &queryString, bool fuzzyMode);
@@ -88,7 +90,7 @@ private:
     void startCacheWrite();
     bool m_snapshotOpen = false;
 
-    QString   m_dbPath;
+    StoreFile   m_dbPath;
     SearchIndex m_index;       // live, queryable index
     SearchIndex m_staging;     // background-refresh build target, swapped into m_index when done
     ExclusionSet m_excludes;

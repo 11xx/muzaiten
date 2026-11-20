@@ -63,7 +63,7 @@ public:
     {
         if (m_started) return m_client.isReady();
         m_started = true;
-        m_host.start();
+        m_host.start(StoreGeneration::select());
         if (setup) m_client.post(std::move(setup));
         if (!QTest::qWaitFor([this] { return m_client.isReady() || !m_startupError.isEmpty(); }, timeoutMs)) return false;
         return m_client.isReady() && drain(timeoutMs);

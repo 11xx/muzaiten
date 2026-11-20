@@ -1,3 +1,4 @@
+#include "StoreFixtureFile.h"
 #include "scrobble/ListenHistoryStore.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
@@ -124,16 +125,16 @@ void ListeningHistoryPanelTest::init()
     m_dir = std::make_unique<QTemporaryDir>();
     QVERIFY(m_dir->isValid());
     const LibraryReader::Paths paths{
-        m_dir->filePath(QStringLiteral("library.sqlite")), m_dir->filePath(QStringLiteral("playlists.sqlite")),
-        m_dir->filePath(QStringLiteral("history.sqlite")), m_dir->filePath(QStringLiteral("features.sqlite"))};
+        StoreFixtureFile::at(m_dir->filePath(QStringLiteral("library.sqlite"))), StoreFixtureFile::at(m_dir->filePath(QStringLiteral("playlists.sqlite"))),
+        StoreFixtureFile::at(m_dir->filePath(QStringLiteral("history.sqlite"))), m_dir->filePath(QStringLiteral("features.sqlite"))};
     m_destinations = ScrobbleDestinationConfig::defaults();
     m_koitoId = m_destinations.addCustom(QStringLiteral("Koito"), QStringLiteral("https://koito.example/1"), true);
     {
         Database library(QUuid::createUuid().toString());
-        QVERIFY2(library.open(paths.library), qPrintable(library.lastError()));
+        QVERIFY2(library.open(paths.library.path()), qPrintable(library.lastError()));
         PlaylistDatabase playlists(QUuid::createUuid().toString());
-        QVERIFY2(playlists.open(paths.playlists), qPrintable(playlists.lastError()));
-        ListenHistoryStore history(paths.history);
+        QVERIFY2(playlists.open(paths.playlists.path()), qPrintable(playlists.lastError()));
+        ListenHistoryStore history(paths.history.path());
         QVERIFY2(history.isOpen(), qPrintable(history.lastError()));
         // Two listens owed to Last.fm and Koito, with one delivered to Koito.
         const qint64 first = history.recordListen(makeTrack(QStringLiteral("One")), 1000,

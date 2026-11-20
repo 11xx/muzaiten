@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/StoreFile.h"
+
 #include "core/Track.h"
 #include "scrobble/ScrobbleDestination.h"
 
@@ -35,7 +37,7 @@ public:
     // backing-off server. Destinations that disappeared are destroyed.
     void configure(const ScrobbleDestinationSet &destinations,
                    const std::function<QString(const QString &destinationId)> &tokenFor,
-                   bool uploadAllowed, const QString &historyPath);
+                   bool uploadAllowed, const StoreFile &history);
 
     void trackStarted(const Track &track);
     void resumeTrack(const Track &track, qint64 elapsedMs, bool playing);

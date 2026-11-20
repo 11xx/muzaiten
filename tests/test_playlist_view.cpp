@@ -1,3 +1,4 @@
+#include "StoreFixtureFile.h"
 #include "db/PlaylistDatabase.h"
 #include "db/Database.h"
 #include "runtime/LibraryReader.h"
@@ -42,14 +43,14 @@ namespace {
 class PlaylistServices final {
 public:
     PlaylistServices(const QString &root, const PlaylistDatabase &playlists)
-        : m_paths{QDir(root).filePath(QStringLiteral("library.sqlite")),
-                  QDir(root).filePath(QStringLiteral("playlists.sqlite")),
-                  QDir(root).filePath(QStringLiteral("history.sqlite")),
+        : m_paths{StoreFixtureFile::at(QDir(root).filePath(QStringLiteral("library.sqlite"))),
+                  StoreFixtureFile::at(QDir(root).filePath(QStringLiteral("playlists.sqlite"))),
+                  StoreFixtureFile::at(QDir(root).filePath(QStringLiteral("history.sqlite"))),
                   QDir(root).filePath(QStringLiteral("features.sqlite"))},
-          m_library(QUuid::createUuid().toString()), m_history(m_paths.history),
+          m_library(QUuid::createUuid().toString()), m_history(m_paths.history.path()),
           m_reader(m_paths), m_writer(m_paths)
     {
-        m_open = m_library.open(m_paths.library) && m_history.isOpen();
+        m_open = m_library.open(m_paths.library.path()) && m_history.isOpen();
         if (!m_open) return;
         for (const auto &playlist : playlists.playlists()) {
             for (const auto &item : playlists.items(playlist.id)) {
@@ -838,9 +839,9 @@ private slots:
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         const LibraryReader::Paths paths{
-            dir.filePath(QStringLiteral("library.sqlite")),
-            dir.filePath(QStringLiteral("playlists.sqlite")),
-            dir.filePath(QStringLiteral("history.sqlite")),
+            StoreFixtureFile::at(dir.filePath(QStringLiteral("library.sqlite"))),
+            StoreFixtureFile::at(dir.filePath(QStringLiteral("playlists.sqlite"))),
+            StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite"))),
             dir.filePath(QStringLiteral("features.sqlite"))};
         LibraryWriter writer(paths);
         QSignalSpy stopped(&writer, &LibraryWriter::stopped);
@@ -872,7 +873,7 @@ private slots:
         QVERIFY2(seeded.ok, qPrintable(seeded.error));
 
         Database locker(QUuid::createUuid().toString());
-        QVERIFY2(locker.open(paths.library), qPrintable(locker.lastError()));
+        QVERIFY2(locker.open(paths.library.path()), qPrintable(locker.lastError()));
         QVERIFY(locker.beginImmediateTransaction());
 
         const Completion playlistWrite = run(LibraryWriter::Store::Playlists,

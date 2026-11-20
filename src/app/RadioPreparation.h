@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/StoreFile.h"
+
 #include "core/Track.h"
 #include "reco/TasteProfile.h"
 #include "reco/TrackScorer.h"
@@ -66,9 +68,9 @@ private:
 // Where a worker opens its own connections, and whether the analysis store is
 // part of radio at all (it is only when AppCore's own copy opened).
 struct RadioStorePaths {
-    QString library;
+    StoreFile library;
     QString features;
-    QString history;
+    StoreFile history;
     bool featuresOpen = false;
 };
 

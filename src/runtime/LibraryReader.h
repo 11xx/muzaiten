@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/StoreFile.h"
+
 #include "core/AsyncResult.h"
 #include "core/Track.h"
 #include "core/Playlist.h"
@@ -24,9 +26,9 @@ class LibraryReader final : public QObject {
     Q_OBJECT
 public:
     struct Paths {
-        QString library;
-        QString playlists;
-        QString history;
+        StoreFile library;
+        StoreFile playlists;
+        StoreFile history;
         QString features;
     };
     struct Stores {

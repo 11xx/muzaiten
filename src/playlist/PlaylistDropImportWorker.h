@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/StoreFile.h"
+
 // Parses and matches dropped playlists over worker-owned SQL connections.
 // Persistent mode commits bounded item batches before publishing value updates.
 // Cancellation preserves every committed batch.
@@ -30,8 +32,8 @@ struct DropImportJob {
 class PlaylistDropImportWorker : public QObject {
     Q_OBJECT
 public:
-    explicit PlaylistDropImportWorker(QString dbPath, QObject *parent = nullptr);
-    PlaylistDropImportWorker(QString dbPath, QString playlistDbPath, QObject *parent = nullptr);
+    explicit PlaylistDropImportWorker(StoreFile dbPath, QObject *parent = nullptr);
+    PlaylistDropImportWorker(StoreFile dbPath, StoreFile playlistDbPath, QObject *parent = nullptr);
     ~PlaylistDropImportWorker() override;
 
     // Thread-safe: asks the run loop to stop after the current entry.
@@ -63,11 +65,11 @@ private:
     bool ensurePlaylists();
     bool commitBatch(qint64 playlistId, QVector<PlaylistItem> &items);
 
-    QString m_dbPath;
+    StoreFile m_dbPath;
     Search::SearchIndex m_index;
     bool m_indexBuilt = false;
     Database *m_db = nullptr;  // opened on the worker thread
-    QString m_playlistDbPath;
+    StoreFile m_playlistDbPath;
     PlaylistDatabase *m_playlists = nullptr;
     std::shared_ptr<std::atomic_bool> m_stop = std::make_shared<std::atomic_bool>(false);
     QMutex m_skipMutex;

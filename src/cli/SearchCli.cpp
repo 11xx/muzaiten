@@ -1,21 +1,14 @@
 #include "cli/SearchCli.h"
 
-#include "app/AppPaths.h"
 #include "db/Database.h"
 #include "search/IndexCache.h"
 #include "search/SearchRecord.h"
 
-#include <QDir>
 #include <QFile>
 #include <QUuid>
 #include <QScopeGuard>
 
 namespace SearchCli {
-
-QString libraryDbPath()
-{
-    return QDir(AppPaths::dataDir()).filePath(QStringLiteral("library.sqlite"));
-}
 
 QString cachePath()
 {
@@ -58,10 +51,10 @@ QVector<Search::SearchRecord> readAll(const Database &db, QString *error)
 
 } // namespace
 
-LoadResult loadIndex(Search::SearchIndex &index, bool forceRefresh)
+LoadResult loadIndex(const StoreFile &library, Search::SearchIndex &index, bool forceRefresh)
 {
     LoadResult result;
-    const QString path = libraryDbPath();
+    const QString &path = library.path();
     if (!QFile::exists(path)) {
         result.error = QStringLiteral("library database not found at %1").arg(path);
         return result;
@@ -102,10 +95,10 @@ LoadResult loadIndex(Search::SearchIndex &index, bool forceRefresh)
     return result;
 }
 
-LoadResult streamRecords(const std::function<void(const Search::SearchRecord &)> &sink, bool forceRefresh)
+LoadResult streamRecords(const StoreFile &library, const std::function<void(const Search::SearchRecord &)> &sink, bool forceRefresh)
 {
     LoadResult result;
-    const QString path = libraryDbPath();
+    const QString &path = library.path();
     if (!QFile::exists(path)) {
         result.error = QStringLiteral("library database not found at %1").arg(path);
         return result;

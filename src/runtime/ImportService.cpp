@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <utility>
 
-ImportService::ImportService(QString databasePath, QString playlistDatabasePath, QObject *parent)
+ImportService::ImportService(StoreFile databasePath, StoreFile playlistDatabasePath, QObject *parent)
     : QObject(parent), m_databasePath(std::move(databasePath)), m_playlistDatabasePath(std::move(playlistDatabasePath)) {}
 ImportService::~ImportService() { Q_ASSERT(idle()); }
 bool ImportService::mpdRunning() const { return m_mpdThread != nullptr; }

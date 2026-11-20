@@ -1,3 +1,4 @@
+#include "StoreFixtureFile.h"
 #include "scrobble/ListenBrainzHub.h"
 #include "scrobble/ListenBrainzUrl.h"
 #include "scrobble/ListenHistoryStore.h"
@@ -132,7 +133,7 @@ void ListenBrainzMultiDestinationTest::aRejectedTokenDisablesOnlyItsOwnDestinati
     ListenBrainzHub hub;
     QSignalSpy disabled(&hub, &ListenBrainzHub::disabledAfterFailures);
     hub.configure(
-        destinations, [](const QString &) { return QStringLiteral("token"); }, true, historyPath);
+        destinations, [](const QString &) { return QStringLiteral("token"); }, true, StoreFixtureFile::at(historyPath));
 
     // The rejecting destination turns itself off, and says which one it was.
     QTRY_VERIFY_WITH_TIMEOUT(disabled.count() >= 1, 10000);
@@ -176,7 +177,7 @@ void ListenBrainzMultiDestinationTest::anUnreachableDestinationDoesNotStallTheOt
     ListenBrainzHub hub;
     QSignalSpy failed(&hub, &ListenBrainzHub::submissionFailed);
     hub.configure(
-        destinations, [](const QString &) { return QStringLiteral("token"); }, true, historyPath);
+        destinations, [](const QString &) { return QStringLiteral("token"); }, true, StoreFixtureFile::at(historyPath));
 
     ListenHistoryStore store(historyPath);
     QTRY_COMPARE_WITH_TIMEOUT(store.pendingCount(goodId), 0, 10000);
@@ -218,7 +219,7 @@ void ListenBrainzMultiDestinationTest::transientFailuresDoNotDisableADestination
     QSignalSpy failed(&hub, &ListenBrainzHub::submissionFailed);
     QSignalSpy disabled(&hub, &ListenBrainzHub::disabledAfterFailures);
     hub.configure(
-        destinations, [](const QString &) { return QStringLiteral("token"); }, true, historyPath);
+        destinations, [](const QString &) { return QStringLiteral("token"); }, true, StoreFixtureFile::at(historyPath));
 
     // Repeated transient failures must preserve delivery obligations.
     for (int attempt = 0; attempt < 5; ++attempt) {
@@ -296,7 +297,7 @@ void ListenBrainzMultiDestinationTest::enablingMidTrackAnnouncesWhatIsPlaying()
 
     ListenBrainzHub hub;
     const auto tokenFor = [](const QString &) { return QStringLiteral("token"); };
-    hub.configure(destinations, tokenFor, true, historyPath);
+    hub.configure(destinations, tokenFor, true, StoreFixtureFile::at(historyPath));
 
     // A track starts while the destination is off: nothing is sent.
     hub.trackStarted(makeTrack(QStringLiteral("One")));
@@ -306,7 +307,7 @@ void ListenBrainzMultiDestinationTest::enablingMidTrackAnnouncesWhatIsPlaying()
     // Turning it on mid-track announces what is already playing instead of
     // waiting for the next track.
     QVERIFY(destinations.setEnabled(id, true));
-    hub.configure(destinations, tokenFor, true, historyPath);
+    hub.configure(destinations, tokenFor, true, StoreFixtureFile::at(historyPath));
     hub.adoptCurrentTrack(makeTrack(QStringLiteral("One")), true);
 
     QTRY_COMPARE_WITH_TIMEOUT(server.submitCount(), 1, 10000);
@@ -330,13 +331,13 @@ void ListenBrainzMultiDestinationTest::adoptingTheSameTrackTwiceAnnouncesItOnce(
 
     ListenBrainzHub hub;
     const auto tokenFor = [](const QString &) { return QStringLiteral("token"); };
-    hub.configure(destinations, tokenFor, true, historyPath);
+    hub.configure(destinations, tokenFor, true, StoreFixtureFile::at(historyPath));
     hub.adoptCurrentTrack(makeTrack(QStringLiteral("One")), true);
     QTRY_COMPARE_WITH_TIMEOUT(server.submitCount(), 1, 10000);
 
     // Saving settings again re-applies the same configuration; a destination
     // that has already announced this track must not announce it once more.
-    hub.configure(destinations, tokenFor, true, historyPath);
+    hub.configure(destinations, tokenFor, true, StoreFixtureFile::at(historyPath));
     hub.adoptCurrentTrack(makeTrack(QStringLiteral("One")), true);
     QTest::qWait(500);
     QCOMPARE(server.submitCount(), 1);

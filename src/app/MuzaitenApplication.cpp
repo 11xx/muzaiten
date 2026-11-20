@@ -4,6 +4,7 @@
 #include "ui/DesktopShell.h"
 #include "runtime/CoreClient.h"
 #include "app/StartupStorage.h"
+#include "app/StoreGeneration.h"
 #include "app/DemoScreens.h"
 #include "core/Track.h"
 #include "ipc/IpcSocket.h"
@@ -114,10 +115,10 @@ MuzaitenApplication::MuzaitenApplication(int &argc, char **argv)
 // and stay fully isolated, but launching a second copy against the same state
 // just raises the running one's window — two processes sharing one set of
 // sqlite stores would corrupt each other's view of the world.
-bool MuzaitenApplication::raiseRunningInstance()
+bool MuzaitenApplication::raiseRunningInstance(const QString &stateDir)
 {
     QLocalSocket socket;
-    socket.connectToServer(IpcSocket::serverPath());
+    socket.connectToServer(IpcSocket::serverPath(stateDir));
     if (!socket.waitForConnected(500)) {
         return false;  // no live instance (stale sockets refuse the connect)
     }
@@ -129,10 +130,11 @@ bool MuzaitenApplication::raiseRunningInstance()
     return true;
 }
 
-int MuzaitenApplication::run()
+int MuzaitenApplication::run() try
 {
+    const auto generation = StoreGeneration::process();
     if (property("muzaiten.checkStorage").toBool()) {
-        const auto health = StartupStorage::inspect();
+        const auto health = StartupStorage::inspect(generation);
         QTextStream(stdout) << QJsonDocument(health.json()).toJson(QJsonDocument::Compact) << '\n';
         return health.ok() ? 0 : 2;
     }
@@ -146,14 +148,14 @@ int MuzaitenApplication::run()
             return 2;
         }
         qputenv("MUZAITEN_DEMO_SILENT_AUDIO", "1");
-    } else if (raiseRunningInstance()) {
+    } else if (raiseRunningInstance(AppPaths::stateDir(generation.profile(), true))) {
         qInfo("muzaiten is already running against this state root; raised its window instead.");
         return 0;
     }
     int result = 0;
     bool restarting = false;
     std::function<void()> start;
-    start = [this, &start, &result, &restarting, demoScreensDir] {
+    start = [this, &start, &result, &restarting, &generation, demoScreensDir] {
         auto *shell = new DesktopShell(this);
         connect(shell, &DesktopShell::stopped, this, [this, shell, &start, &result, &restarting](bool clean) {
             shell->deleteLater();
@@ -210,10 +212,16 @@ int MuzaitenApplication::run()
                 shell->quit();
             });
         });
-        shell->start();
+        shell->start(generation);
     };
     start();
     return exec();
+} catch (const StoreGeneration::Refusal &failure) {
+    const StartupStorage::Report report{{{QStringLiteral("generation"), failure.path,
+        QString::fromUtf8(failure.what()), true}}, QStringLiteral("selection")};
+    QTextStream(property("muzaiten.checkStorage").toBool() ? stdout : stderr)
+        << QJsonDocument(report.json()).toJson(QJsonDocument::Compact) << '\n';
+    return 2;
 }
 
 void MuzaitenApplication::configureCommandLine()

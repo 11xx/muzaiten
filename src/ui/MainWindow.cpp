@@ -1,10 +1,11 @@
 #include "ui/MainWindow.h"
 
+#include "app/AppPaths.h"
+
 #include <limits>
 
 #include "Version.h"
 #include "app/AppCore.h"
-#include "app/AppPaths.h"
 #include "core/MusicSort.h"
 #include "core/MediaRef.h"
 #include "core/Rating.h"
@@ -1075,7 +1076,7 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     connect(m_playerBar, &PlayerBar::linkRootsRequested, this, &MainWindow::configureLinkRoots);
     connect(m_playerBar, &PlayerBar::radioCustomizationRequested, this, &MainWindow::showRadioCustomization);
     connect(m_playerBar, &PlayerBar::tasteProfilesRequested, this, [this]() {
-        TasteProfileDialog dialog(this);
+        TasteProfileDialog dialog(databasePath(), m_core->environment().featuresPath, this);
         connect(&dialog, &TasteProfileDialog::startRequested, this, [this](const QString &name) {
             CoreCommand command;
             command.kind = CoreCommand::Kind::StartTasteRadio;
@@ -3897,7 +3898,7 @@ bool MainWindow::semanticStatusRequestCurrent(quint64 generation) const
     return generation == m_semanticStatusGeneration
         && m_semanticStatusPathTimer != nullptr && m_semanticStatusPathTimer->isActive()
         && m_semanticStatusBinary == resolveMuzaitenIndexBinary()
-        && m_semanticStatusFeaturesPath == QDir(AppPaths::dataDirWithoutCreating()).filePath(QStringLiteral("features.sqlite"))
+        && m_semanticStatusDataDir == AppPaths::requestedDataDir()
         && m_semanticStatusProviderPath == m_state->setting(QStringLiteral("analysis.semantic.providerPath"));
 }
 
@@ -3928,7 +3929,7 @@ void MainWindow::startSemanticStatusRequest(bool forDownload)
     }
     const quint64 generation = m_semanticStatusGeneration;
     m_semanticStatusBinary = resolveMuzaitenIndexBinary();
-    m_semanticStatusFeaturesPath = QDir(AppPaths::dataDirWithoutCreating()).filePath(QStringLiteral("features.sqlite"));
+    m_semanticStatusDataDir = AppPaths::requestedDataDir();
     m_semanticStatusProviderPath = m_state->setting(QStringLiteral("analysis.semantic.providerPath"));
     m_semanticStatusForDownload = forDownload;
     if (!m_semanticStatusPathTimer) {
@@ -4591,7 +4592,7 @@ QString MainWindow::listenHistoryPath() const
 {
     // History is durable, user-owned data like the library itself, so it lives
     // in the data dir rather than the (resettable) state dir.
-    return m_core->environment().historyPath;
+    return m_core->environment().historyPath.path();
 }
 
 void MainWindow::setScrobbleOffline(bool offline)
@@ -5237,14 +5238,9 @@ void MainWindow::updateCurrentAlbumArt(bool keepShown)
 }
 
 
-QString MainWindow::databasePath() const
+StoreFile MainWindow::databasePath() const
 {
     return m_core->environment().libraryPath;
-}
-
-QString MainWindow::playlistDatabasePath() const
-{
-    return m_core->environment().playlistPath;
 }
 
 static PlaylistItem playlistItemFromTrack(const Track &track, const QString &query)
@@ -5629,7 +5625,8 @@ void MainWindow::resolvePlaylistMultiMatches(qint64 playlistId)
 void MainWindow::openSemanticSearchDialog()
 {
     if (m_semanticSearchDialog == nullptr) {
-        m_semanticSearchDialog = new SemanticSearchDialog(m_libraryReader, m_core->environment().libraryPath, m_core->environment().featuresPath, this);
+        m_semanticSearchDialog = new SemanticSearchDialog(m_libraryReader, m_core->environment().settingsPath,
+            m_core->environment().featuresPath, this);
         connect(m_semanticSearchDialog, &SemanticSearchDialog::addToQueueRequested, this,
                 [this](const QVector<Track> &tracks) {
                     enqueueTracksFromMenu(tracks, QueueAddMode::Append, false);

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/StoreFile.h"
+
 #include <QByteArray>
 #include <QHash>
 #include <QMap>
@@ -40,12 +42,12 @@ bool read(const QString &path, TasteProfile *profile, QString *error);
 bool write(const QString &path, const QByteArray &preview, bool replace, QString *error);
 bool aggregate(const QVector<TrackScorer::Candidate> &tracks, bool optIn, bool includeDecades,
                TasteProfile *profile, QString *error);
-bool fromLibrary(const QString &libraryPath, const QString &featuresPath, bool optIn,
+bool fromLibrary(const StoreFile &library, const QString &featuresPath, bool optIn,
                  bool includeDecades, TasteProfile *profile, QString *error);
 // The tracks fromLibrary() aggregates: playable library-root tracks not kept
 // out of learning, with canonical genres and feature scalars. Opens its own
 // read-only connections, so it may run on any thread.
-bool libraryCandidates(const QString &libraryPath, const QString &featuresPath,
+bool libraryCandidates(const StoreFile &library, const QString &featuresPath,
                        QVector<TrackScorer::Candidate> *tracks, QString *error);
 // Merge alias-canonicalized labels, drop invalid labels and normalize retained shares.
 TasteProfile withAliases(const TasteProfile &profile, const QHash<QString, QString> &aliases);

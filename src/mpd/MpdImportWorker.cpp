@@ -8,7 +8,7 @@
 #include <algorithm>
 #include <limits>
 
-MpdImportWorker::MpdImportWorker(QString databasePath,
+MpdImportWorker::MpdImportWorker(StoreFile databasePath,
                                  QString configPath,
                                  QString musicDirectory,
                                  QString host,
@@ -45,7 +45,7 @@ void MpdImportWorker::run()
     }
 
     Database database(QStringLiteral("mpd-import-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    if (!database.open(m_databasePath)) {
+    if (!database.open(m_databasePath.path())) {
         emit finished(0, database.lastError());
         return;
     }

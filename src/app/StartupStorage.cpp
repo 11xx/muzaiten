@@ -1,6 +1,6 @@
 #include "app/StartupStorage.h"
 
-#include "app/AppPaths.h"
+#include "app/StoreGeneration.h"
 #include "db/PlaylistDatabase.h"
 #include "db/Schema.h"
 #include "db/SettingsStore.h"
@@ -8,7 +8,6 @@
 #include "features/FeatureStore.h"
 #include "scrobble/ListenHistoryStore.h"
 
-#include <QDir>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QMap>
@@ -131,16 +130,15 @@ Failure::Failure(Report value)
     throw Failure(Report{{Issue{store, QFileInfo(path).absoluteFilePath(), error, true}}, QStringLiteral("initialize")});
 }
 
-Report inspect()
+Report inspect(const StoreGeneration &generation)
 {
-    const QDir data(AppPaths::dataDir()), state(AppPaths::stateDir()), cache(AppPaths::cacheDir());
     const QVector<Store> stores{
-        {QStringLiteral("library"), data.filePath(QStringLiteral("library.sqlite")), QStringLiteral("schema_migrations"), {}, Schema::currentVersion, true},
-        {QStringLiteral("playlists"), data.filePath(QStringLiteral("playlists.sqlite")), QStringLiteral("schema_migrations"), {}, PlaylistDatabase::currentSchemaVersion, true},
-        {QStringLiteral("state"), state.filePath(QStringLiteral("state.sqlite")), QStringLiteral("meta"), QStringLiteral("schemaVersion"), SettingsStore::currentSchemaVersion, true},
-        {QStringLiteral("history"), data.filePath(QStringLiteral("history.sqlite")), QStringLiteral("meta"), QStringLiteral("schemaVersion"), ListenHistoryStore::currentSchemaVersion, true},
-        {QStringLiteral("artwork"), cache.filePath(QStringLiteral("artwork.sqlite")), {}, {}, 0, false},
-        {QStringLiteral("features"), data.filePath(QStringLiteral("features.sqlite")), QStringLiteral("meta"), QStringLiteral("schema_version"), FeatureStore::maximumSchemaVersion, false, false},
+        {QStringLiteral("library"), generation.library().path(), QStringLiteral("schema_migrations"), {}, Schema::currentVersion, true},
+        {QStringLiteral("playlists"), generation.playlists().path(), QStringLiteral("schema_migrations"), {}, PlaylistDatabase::currentSchemaVersion, true},
+        {QStringLiteral("state"), generation.settings().path(), QStringLiteral("meta"), QStringLiteral("schemaVersion"), SettingsStore::currentSchemaVersion, true},
+        {QStringLiteral("history"), generation.history().path(), QStringLiteral("meta"), QStringLiteral("schemaVersion"), ListenHistoryStore::currentSchemaVersion, true},
+        {QStringLiteral("artwork"), generation.artwork(), {}, {}, 0, false},
+        {QStringLiteral("features"), generation.features(), QStringLiteral("meta"), QStringLiteral("schema_version"), FeatureStore::maximumSchemaVersion, false, false},
     };
     Report report;
     for (const auto &store : stores) {

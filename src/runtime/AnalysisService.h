@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/StoreFile.h"
+
 #include <QElapsedTimer>
 #include <QJsonObject>
 #include <QObject>
@@ -22,7 +24,7 @@ class QTimer;
 class AnalysisService final : public QObject {
     Q_OBJECT
 public:
-    AnalysisService(QString databasePath, QString featuresPath, QObject *parent = nullptr);
+    AnalysisService(StoreFile database, StoreFile settings, QString featuresPath, QObject *parent = nullptr);
     ~AnalysisService() override;
     bool running() const;
     bool modelRunning() const;
@@ -51,7 +53,8 @@ private:
     void finishAnalysis(int exitCode, QProcess::ExitStatus status);
     void maybeStopped();
     void trackProcess(QProcess *process);
-    QString m_databasePath;
+    StoreFile m_database;
+    StoreFile m_settings;
     QString m_featuresPath;
     QString m_binary;
     int m_power = 0;

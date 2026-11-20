@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/StoreFile.h"
+
 #include "core/Track.h"
 #include "fs/LinkRoot.h"
 
@@ -44,7 +46,7 @@ class RatingTagSyncWorker final : public QObject {
     Q_OBJECT
 
 public:
-    explicit RatingTagSyncWorker(QString databasePath, RatingTagSyncRequest request);
+    explicit RatingTagSyncWorker(StoreFile databasePath, RatingTagSyncRequest request);
 
 public slots:
     void run();
@@ -55,7 +57,7 @@ signals:
     void finished(RatingTagSyncSummary summary, QString error);
 
 private:
-    QString m_databasePath;
+    StoreFile m_databasePath;
     RatingTagSyncRequest m_request;
     // Written by cancel() (potentially from another thread) and read by run();
     // atomic to avoid a data race, matching ScanPipeline::m_cancel.

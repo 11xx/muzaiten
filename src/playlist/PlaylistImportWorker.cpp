@@ -6,7 +6,7 @@
 #include <QUuid>
 #include <QThread>
 
-PlaylistImportWorker::PlaylistImportWorker(QString dbPath, QObject *parent)
+PlaylistImportWorker::PlaylistImportWorker(StoreFile dbPath, QObject *parent)
     : QObject(parent)
     , m_dbPath(std::move(dbPath))
 {
@@ -27,7 +27,7 @@ bool PlaylistImportWorker::ensureIndex(quint64 generation,
         const QString connName = QStringLiteral("playlist-import-%1")
                                      .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
         m_db = new Database(connName);
-        if (!m_db->openReadOnly(m_dbPath)) {
+        if (!m_db->openReadOnly(m_dbPath.path())) {
             const QString err = m_db->lastError();
             delete m_db;
             m_db = nullptr;

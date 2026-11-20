@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/StoreFile.h"
+
 #include "core/Track.h"
 #include "scrobble/LastFmApi.h"
 #include "scrobble/ListenHistoryStore.h"
@@ -30,7 +32,7 @@ public slots:
     // uploadAllowed=false is the offline buffer: credentials stay configured
     // and history keeps accumulating, but nothing is sent (no scrobbles, no
     // now-playing) until uploads are re-allowed.
-    void configure(bool enabled, bool uploadAllowed, const QString &apiKey, const QString &sharedSecret, const QString &sessionKey, const QString &historyPath);
+    void configure(bool enabled, bool uploadAllowed, const QString &apiKey, const QString &sharedSecret, const QString &sessionKey, const StoreFile &history);
     void trackStarted(const Track &track);
     void resumeTrack(const Track &track, qint64 elapsedMs, bool playing);
     // Hand the scrobbler the track that is already playing. Enabled in the

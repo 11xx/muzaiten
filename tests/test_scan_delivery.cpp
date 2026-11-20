@@ -28,6 +28,7 @@
 #include <QRegularExpression>
 #include <QSemaphore>
 #include <QScopeGuard>
+#include <QSignalSpy>
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
@@ -51,6 +52,7 @@ private slots:
     void fingerprintsAreReadOffTheWindowConnection();
     void cancelDuringFingerprintReadStartsNothing();
     void scanWritesNeverRunOnTheWindowConnection();
+    void scanKeepsTheRuntimeSelection();
     void windowWriteDuringScanIsKeptAndScanCompletes();
     void cancelMarksNothingMissing();
     void viewsReceiveCommittedRows();
@@ -183,6 +185,42 @@ void ScanDeliveryTest::submitRoots(const QVector<ScanRoot> &roots)
 {
     m_window->scanSourceRoots(roots);
     QVERIFY(m_runtime->drain());
+}
+
+// A scan accepted by this runtime writes through its worker into the library
+// selected at startup, even if a fresh resolver would now select a sibling.
+void ScanDeliveryTest::scanKeepsTheRuntimeSelection()
+{
+    const QString sibling = m_state->filePath(QStringLiteral("sibling/data"));
+    QVERIFY(QDir().mkpath(sibling));
+    const QString siblingFile = QDir(sibling).filePath(QStringLiteral("library.sqlite"));
+    {
+        Database sentinel(QStringLiteral("scan-generation-sentinel"));
+        QVERIFY2(sentinel.open(siblingFile), qPrintable(sentinel.lastError()));
+    }
+    QFile sentinel(siblingFile);
+    QVERIFY(sentinel.open(QIODevice::ReadOnly));
+    const QByteArray before = sentinel.readAll();
+    sentinel.close();
+    const auto entries = QDir(sibling).entryList(QDir::Files);
+
+    const QByteArray selected = qgetenv("MUZAITEN_DATA_DIR");
+    const auto restore = qScopeGuard([selected] { qputenv("MUZAITEN_DATA_DIR", selected); });
+    qputenv("MUZAITEN_DATA_DIR", sibling.toUtf8());
+
+    const QString music = m_state->filePath(QStringLiteral("Music"));
+    const auto paths = writeAlbum(music, 1);
+    QCOMPARE(paths.size(), 1);
+    QSignalSpy finished(m_service, &ScanService::finished);
+    m_runtime->client()->post([music](AppCore &core) { core.scanService()->startScan(music); });
+    QTRY_VERIFY_WITH_TIMEOUT(!finished.isEmpty() && !m_service->running(), 10000);
+    const auto outcome = finished.first().first().value<ScanOutcome>();
+    QVERIFY2(outcome.error.isEmpty(), qPrintable(outcome.error));
+    QVERIFY(!outcome.canceled);
+    QCOMPARE(m_core->database()->trackForPath(paths.first()).path, paths.first());
+    QCOMPARE(QDir(sibling).entryList(QDir::Files), entries);
+    QVERIFY(sentinel.open(QIODevice::ReadOnly));
+    QCOMPARE(sentinel.readAll(), before);
 }
 
 QSqlDatabase ScanDeliveryTest::libraryConnection() const

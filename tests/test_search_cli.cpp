@@ -1,3 +1,5 @@
+#include "StoreFixtureFile.h"
+#include "app/StoreGeneration.h"
 #include "cli/SearchCli.h"
 #include "core/Rating.h"
 #include "core/Track.h"
@@ -372,7 +374,7 @@ private slots:
 
     void buildsReusesAndRefreshes()
     {
-        const QString dbPath = SearchCli::libraryDbPath();
+        const QString dbPath = StoreGeneration::select().library().path();
         {
             Database db(QStringLiteral("cli-setup-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
             QVERIFY2(db.open(dbPath), qPrintable(db.lastError()));
@@ -387,7 +389,7 @@ private slots:
 
         // Cold: builds from the DB, writes the cache, romaji query matches kanji.
         Search::SearchIndex idx;
-        const SearchCli::LoadResult cold = SearchCli::loadIndex(idx, /*forceRefresh=*/false);
+        const SearchCli::LoadResult cold = SearchCli::loadIndex(StoreGeneration::select().library(), idx, /*forceRefresh=*/false);
         QVERIFY2(cold.ok, qPrintable(cold.error));
         QVERIFY(cold.rebuilt);
         QVERIFY(!cold.usedCache);
@@ -398,7 +400,7 @@ private slots:
 
         // Warm: loads from the cache, not stale.
         Search::SearchIndex idx2;
-        const SearchCli::LoadResult warm = SearchCli::loadIndex(idx2, false);
+        const SearchCli::LoadResult warm = SearchCli::loadIndex(StoreGeneration::select().library(), idx2, false);
         QVERIFY(warm.ok);
         QVERIFY(warm.usedCache);
         QVERIFY(!warm.wasStale);
@@ -411,7 +413,7 @@ private slots:
             QVERIFY(db.upsertTrack(makeTrack(m_temp.path(), QStringLiteral("02.flac"), QStringLiteral("Changed"), 60)));
         }
         Search::SearchIndex retagged;
-        const auto automatic = SearchCli::loadIndex(retagged, false);
+        const auto automatic = SearchCli::loadIndex(StoreGeneration::select().library(), retagged, false);
         QVERIFY(automatic.rebuilt);
         QCOMPARE(retagged.match(Search::SearchQuery::parse(QStringLiteral("Changed")), false, {}).size(), 1);
 
@@ -423,21 +425,21 @@ private slots:
                      qPrintable(db.lastError()));
         }
         Search::SearchIndex idx3;
-        const SearchCli::LoadResult stale = SearchCli::loadIndex(idx3, false);
+        const SearchCli::LoadResult stale = SearchCli::loadIndex(StoreGeneration::select().library(), idx3, false);
         QVERIFY(stale.rebuilt);
         QVERIFY(stale.wasStale);
         QCOMPARE(idx3.size(), 3);
 
         // --refresh rebuilds from the DB and clears staleness.
         Search::SearchIndex idx4;
-        const SearchCli::LoadResult refreshed = SearchCli::loadIndex(idx4, /*forceRefresh=*/true);
+        const SearchCli::LoadResult refreshed = SearchCli::loadIndex(StoreGeneration::select().library(), idx4, /*forceRefresh=*/true);
         QVERIFY(refreshed.rebuilt);
         QVERIFY(!refreshed.wasStale);
         QCOMPARE(idx4.size(), 3);
 
         // After the refresh write, a plain load is fresh again.
         Search::SearchIndex idx5;
-        const SearchCli::LoadResult afterRefresh = SearchCli::loadIndex(idx5, false);
+        const SearchCli::LoadResult afterRefresh = SearchCli::loadIndex(StoreGeneration::select().library(), idx5, false);
         QVERIFY(afterRefresh.usedCache);
         QVERIFY(!afterRefresh.wasStale);
         QCOMPARE(idx5.size(), 3);
@@ -450,7 +452,7 @@ private slots:
         int fromCache = 0;
         bool sawSanshin = false;
         QVector<Search::SearchRecord> cachedRecords;
-        const SearchCli::LoadResult cached = SearchCli::streamRecords(
+        const SearchCli::LoadResult cached = SearchCli::streamRecords(StoreGeneration::select().library(),
             [&](const Search::SearchRecord &r) {
                 ++fromCache;
                 cachedRecords.push_back(r);
@@ -466,7 +468,7 @@ private slots:
 
         int fromDb = 0;
         QVector<Search::SearchRecord> rebuiltRecords;
-        const SearchCli::LoadResult rebuilt = SearchCli::streamRecords(
+        const SearchCli::LoadResult rebuilt = SearchCli::streamRecords(StoreGeneration::select().library(),
             [&](const Search::SearchRecord &r) {
                 ++fromDb;
                 rebuiltRecords.push_back(r);
@@ -623,7 +625,7 @@ private slots:
         cache.close();
 
         int rows = 0;
-        const SearchCli::LoadResult corrupt = SearchCli::streamRecords(
+        const SearchCli::LoadResult corrupt = SearchCli::streamRecords(StoreGeneration::select().library(),
             [&rows](const Search::SearchRecord &) { ++rows; }, /*forceRefresh=*/false);
         QVERIFY(!corrupt.ok);
         QVERIFY(!corrupt.usedCache);
@@ -633,7 +635,7 @@ private slots:
         QCOMPARE(corrupt.error, QStringLiteral("Search cache is corrupt; retry with --refresh"));
 
         int refreshedRows = 0;
-        const SearchCli::LoadResult refreshed = SearchCli::streamRecords(
+        const SearchCli::LoadResult refreshed = SearchCli::streamRecords(StoreGeneration::select().library(),
             [&refreshedRows](const Search::SearchRecord &) { ++refreshedRows; }, /*forceRefresh=*/true);
         QVERIFY(refreshed.ok);
         QVERIFY(refreshed.rebuilt);
@@ -642,7 +644,7 @@ private slots:
 
     void streamRecordsRebuildsStaleCacheWithoutDuplicateRows()
     {
-        const QString dbPath = SearchCli::libraryDbPath();
+        const QString dbPath = StoreGeneration::select().library().path();
         {
             Database db(QStringLiteral("cli-stream-stale-%1")
                 .arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
@@ -653,7 +655,7 @@ private slots:
         }
 
         QVector<Search::SearchRecord> records;
-        const SearchCli::LoadResult stale = SearchCli::streamRecords(
+        const SearchCli::LoadResult stale = SearchCli::streamRecords(StoreGeneration::select().library(),
             [&records](const Search::SearchRecord &record) { records.push_back(record); },
             /*forceRefresh=*/false);
         QVERIFY2(stale.ok, qPrintable(stale.error));
@@ -682,7 +684,7 @@ private slots:
 
     void semanticSearchRanksInjectedQueryVector()
     {
-        const QString dbPath = SearchCli::libraryDbPath();
+        const QString dbPath = StoreGeneration::select().library().path();
         Track warm = makeTrack(m_temp.path(), QStringLiteral("10.flac"), QStringLiteral("Warm Piano"), 70);
         warm.artistName = QStringLiteral("Alpha");
         warm.albumArtistName = QStringLiteral("Alpha");
@@ -831,7 +833,7 @@ private slots:
             recordQueueRemoval(store, before, 6990, true, true);
         }
 
-        const WeightLearnerData::LoadResult load = WeightLearnerData::loadSamplesFromPath(historyPath);
+        const WeightLearnerData::LoadResult load = WeightLearnerData::loadSamplesFromFile(StoreFixtureFile::at(historyPath));
         QVERIFY2(load.error.isEmpty(), qPrintable(load.error));
         QCOMPARE(load.playSamples, 2);
         QCOMPARE(load.removalSamples, 1);
@@ -857,7 +859,7 @@ private slots:
         QFile::remove(RadioProfileStore::storagePath());
         createRadioLearnFixture(dataDir);
         const WeightLearnerData::LoadResult load =
-            WeightLearnerData::loadSamplesFromPath(QDir(dataDir).filePath(QStringLiteral("history.sqlite")));
+            WeightLearnerData::loadSamplesFromFile(StoreFixtureFile::at(QDir(dataDir).filePath(QStringLiteral("history.sqlite"))));
         QVERIFY2(load.error.isEmpty(), qPrintable(load.error));
         QCOMPARE(load.samples.size(), qsizetype(4));
         QCOMPARE(load.playSamples, 3);

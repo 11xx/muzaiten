@@ -1,6 +1,6 @@
 #include "indexer/FeaturesPack.h"
 
-#include "app/AppPaths.h"
+#include "app/StoreGeneration.h"
 #include "features/FeatureStoreLock.h"
 #include "fs/FilePublish.h"
 #include "indexer/DspVersion.h"
@@ -425,10 +425,11 @@ QJsonObject run(QStringList arguments)
             fail(2, QStringLiteral("Unknown pack option: %1.").arg(option));
         }
     }
+    const auto generation = StoreGeneration::process({featuresPath});
     // Validate all input before even opening the store. Rejections cannot migrate it.
     const QList<QJsonObject> incoming = operation == QLatin1String("import") ? readPack(path) : QList<QJsonObject>{};
     if (featuresPath.isEmpty()) {
-        featuresPath = QDir(AppPaths::dataDir()).filePath(QStringLiteral("features.sqlite"));
+        featuresPath = generation.features();
     }
     const QFileInfo store(featuresPath);
     if (!store.isFile()) {

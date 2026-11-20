@@ -6,7 +6,7 @@
 #include <algorithm>
 #include <utility>
 
-RatingSyncService::RatingSyncService(QString databasePath, Database &database, PlayerCore &player, QObject *parent)
+RatingSyncService::RatingSyncService(StoreFile databasePath, Database &database, PlayerCore &player, QObject *parent)
     : QObject(parent), m_databasePath(std::move(databasePath)), m_database(database), m_player(player) {}
 RatingSyncService::~RatingSyncService() { Q_ASSERT(!running()); }
 bool RatingSyncService::running() const { return m_thread != nullptr; }

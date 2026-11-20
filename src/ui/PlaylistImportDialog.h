@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/StoreFile.h"
+
 #include "playlist/PlaylistImport.h"
 #include "playlist/PlaylistImportWorker.h"
 
@@ -27,7 +29,7 @@ class YouTubePlaylistFetcher;
 class PlaylistImportDialog final : public QDialog {
     Q_OBJECT
 public:
-    PlaylistImportDialog(const QString &dbPath, const QString &playlistName, QWidget *parent = nullptr);
+    PlaylistImportDialog(const StoreFile &dbPath, const QString &playlistName, QWidget *parent = nullptr);
     ~PlaylistImportDialog() override;
     static void shutdownJobs(QObject *context, std::function<void()> finished);
 
@@ -69,7 +71,7 @@ private:
     bool isCurrent(quint64 generation) const;
     void appendPreviewRow(int index, const PlaylistImportMatch &match);
     void updateSummary();
-    QString m_dbPath;
+    StoreFile m_dbPath;
     QLineEdit *m_urlBox = nullptr;
     QPushButton *m_fetchButton = nullptr;
     YouTubePlaylistFetcher *m_fetcher = nullptr;

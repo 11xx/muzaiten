@@ -1,17 +1,15 @@
 #include "ipc/IpcSocket.h"
 
-#include "app/AppPaths.h"
-
 #include <QCryptographicHash>
 #include <QDir>
 
 namespace IpcSocket {
 
-QString serverPath()
+QString serverPath(const QString &stateDir)
 {
     // The state dir is the per-instance identity: every override mechanism
     // (flags, env, --state-root, dev-state, config file) funnels through it.
-    const QByteArray identity = AppPaths::stateDir().toUtf8();
+    const QByteArray identity = stateDir.toUtf8();
     const QString hash = QString::fromLatin1(
         QCryptographicHash::hash(identity, QCryptographicHash::Sha1).toHex().left(8));
 
@@ -20,9 +18,9 @@ QString serverPath()
     return QDir(base).filePath(QStringLiteral("muzaiten-%1.sock").arg(hash));
 }
 
-QString lockPath()
+QString lockPath(const QString &stateDir)
 {
-    return QDir(AppPaths::stateDir()).filePath(QStringLiteral("muzaiten.lock"));
+    return QDir(stateDir).filePath(QStringLiteral("muzaiten.lock"));
 }
 
 } // namespace IpcSocket

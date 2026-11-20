@@ -1,3 +1,4 @@
+#include "StoreFixtureFile.h"
 #include "scrobble/HistoryWriter.h"
 
 #include <QEventLoop>
@@ -11,7 +12,7 @@
 namespace {
 class WriterFixture final {
 public:
-    WriterFixture() : writer(directory.filePath(QStringLiteral("history.sqlite"))) {}
+    WriterFixture() : writer(StoreFixtureFile::at(directory.filePath(QStringLiteral("history.sqlite")))) {}
     ~WriterFixture()
     {
         QEventLoop loop;

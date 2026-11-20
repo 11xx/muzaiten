@@ -120,7 +120,8 @@ QVector<float> parseVectorJson(const QByteArray &json, QString *error)
     return vectorFromJsonArray(vectorValue.toArray(), error);
 }
 
-Result viaFeatures(const QString &text, int timeoutMs, const std::function<bool()> &canceled)
+Result viaFeatures(const QString &text, const StoreFile &settings, const QString &featuresPath,
+                   int timeoutMs, const std::function<bool()> &canceled)
 {
     Result result;
     if (canceled && canceled()) {
@@ -138,7 +139,8 @@ Result viaFeatures(const QString &text, int timeoutMs, const std::function<bool(
     }
 
     QProcess process;
-    process.start(executable, {QStringLiteral("query"), text, QStringLiteral("--json")});
+    process.start(executable, {QStringLiteral("query"), text, QStringLiteral("--json"),
+        QStringLiteral("--state"), settings.path(), QStringLiteral("--features"), featuresPath});
     if (!process.waitForStarted(5000)) {
         result.error = QStringLiteral("semantic search could not start muzaiten-features");
         return result;

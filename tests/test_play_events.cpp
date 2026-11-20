@@ -1,3 +1,4 @@
+#include "StoreFixtureFile.h"
 #include "scrobble/HistoryWriter.h"
 #include "scrobble/ListenHistoryStore.h"
 #include "scrobble/PlayEventRecorder.h"
@@ -155,7 +156,7 @@ void TestPlayEvents::historyWriterBarrierReportsTheLatestOutcome()
 {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
-    HistoryWriter writer(dir.filePath(QStringLiteral("history.sqlite")));
+    HistoryWriter writer(StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite"))));
     QObject context;
 
     struct Write {

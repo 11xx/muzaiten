@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/StoreGeneration.h"
+
 #include "app/RadioPreparation.h"
 #include "core/Track.h"
 #include "playback/PlaybackTypes.h"
@@ -67,9 +69,8 @@ public:
         QString lastMessage;       // outcome of the most recent finished/failed run
     };
 
-    explicit AppCore(QObject *parent = nullptr);
     // An injected backend is owned by the player and supplies its device policy.
-    AppCore(PlaybackBackend *backend, QObject *parent);
+    AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *parent);
     ~AppCore() override;
 
     PlayerCore          *player() const;
@@ -207,6 +208,7 @@ public:
     void setRadioAdventurous(bool on);
 
     QString databasePath() const;
+    const StoreGeneration &stores() const { return m_stores; }
     QString playlistDatabasePath() const;
     QString featuresPath() const;
     QString listenHistoryPath() const;
@@ -386,6 +388,7 @@ private:
     // batching (batchSize > 1), keeps the configured number of rows queued
     // ahead of the current index so the recommendation stream stays padded.
     void maybeTopUpRadioQueue();
+    const StoreGeneration m_stores;
     std::unique_ptr<Database>          m_database;
     std::unique_ptr<PlaylistDatabase>  m_playlistDb;
     std::unique_ptr<SettingsStore>     m_state;

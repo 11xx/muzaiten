@@ -101,7 +101,7 @@ QTableWidgetItem *readOnlyItem(const QString &text)
 
 } // namespace
 
-PlaylistImportDialog::PlaylistImportDialog(const QString &dbPath, const QString &playlistName,
+PlaylistImportDialog::PlaylistImportDialog(const StoreFile &dbPath, const QString &playlistName,
                                            QWidget *parent)
     : QDialog(parent)
     , m_dbPath(dbPath)

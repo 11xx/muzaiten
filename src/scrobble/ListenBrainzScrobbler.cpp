@@ -67,7 +67,7 @@ ListenBrainzScrobbler::~ListenBrainzScrobbler() = default;
 
 void ListenBrainzScrobbler::configure(const QString &destinationId, const QString &displayName,
                                       const QString &apiRoot, bool enabled, bool uploadAllowed,
-                                      const QString &token, const QString &historyPath)
+                                      const QString &token, const StoreFile &history)
 {
     m_destinationId = destinationId;
     m_displayName = displayName;
@@ -76,9 +76,9 @@ void ListenBrainzScrobbler::configure(const QString &destinationId, const QStrin
     m_uploadAllowed = uploadAllowed;
     m_token = token.trimmed();
     m_consecutiveFailures = 0;
-    if (m_historyPath != historyPath) {
-        m_historyPath = historyPath;
-        m_history = historyPath.isEmpty() ? nullptr : std::make_unique<ListenHistoryStore>(historyPath);
+    if (m_historyPath != history.path()) {
+        m_historyPath = history.path();
+        m_history = history.isEmpty() ? nullptr : std::make_unique<ListenHistoryStore>(history.path());
     }
     if (!canUpload()) {
         m_retryTimer->stop();

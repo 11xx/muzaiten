@@ -43,9 +43,9 @@ PlaylistItem itemFromMatch(const PlaylistImportMatch &match)
 }
 }
 
-PlaylistDropImportWorker::PlaylistDropImportWorker(QString dbPath, QObject *parent)
+PlaylistDropImportWorker::PlaylistDropImportWorker(StoreFile dbPath, QObject *parent)
     : QObject(parent), m_dbPath(std::move(dbPath)) {}
-PlaylistDropImportWorker::PlaylistDropImportWorker(QString dbPath, QString playlistDbPath, QObject *parent)
+PlaylistDropImportWorker::PlaylistDropImportWorker(StoreFile dbPath, StoreFile playlistDbPath, QObject *parent)
     : QObject(parent), m_dbPath(std::move(dbPath)), m_playlistDbPath(std::move(playlistDbPath)) {}
 PlaylistDropImportWorker::~PlaylistDropImportWorker() { delete m_db; delete m_playlists; }
 
@@ -55,7 +55,7 @@ bool PlaylistDropImportWorker::ensureIndex()
     if (m_stop->load(std::memory_order_relaxed)) return false;
     if (!m_db) {
         m_db = new Database(QStringLiteral("playlist-drop-import-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-        if (!m_db->openReadOnly(m_dbPath)) {
+        if (!m_db->openReadOnly(m_dbPath.path())) {
             const auto message = m_db->lastError(); delete m_db; m_db = nullptr;
             emit error(message); return false;
         }
@@ -71,7 +71,7 @@ bool PlaylistDropImportWorker::ensurePlaylists()
     if (m_playlists) return true;
     if (m_playlistDbPath.isEmpty()) return false;
     m_playlists = new PlaylistDatabase(QStringLiteral("playlist-drop-write-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    if (m_playlists->open(m_playlistDbPath)) return true;
+    if (m_playlists->open(m_playlistDbPath.path())) return true;
     const auto message = m_playlists->lastError(); delete m_playlists; m_playlists = nullptr;
     emit error(message); return false;
 }

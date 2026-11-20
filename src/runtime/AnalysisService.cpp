@@ -12,8 +12,8 @@ namespace {
 constexpr qsizetype maximumLineBytes = 1024 * 1024;
 constexpr qsizetype maximumDiagnosticBytes = 64 * 1024;
 }
-AnalysisService::AnalysisService(QString databasePath, QString featuresPath, QObject *parent)
-    : QObject(parent), m_databasePath(std::move(databasePath)), m_featuresPath(std::move(featuresPath)) {}
+AnalysisService::AnalysisService(StoreFile database, StoreFile settings, QString featuresPath, QObject *parent)
+    : QObject(parent), m_database(std::move(database)), m_settings(std::move(settings)), m_featuresPath(std::move(featuresPath)) {}
 AnalysisService::~AnalysisService() { Q_ASSERT(idle()); }
 bool AnalysisService::running() const { return m_process != nullptr || m_waiting; }
 bool AnalysisService::modelRunning() const { return m_model != nullptr; }
@@ -66,7 +66,7 @@ void AnalysisService::start(const QString &binary, int power)
         emit statusChanged(status()); emit finished({},failure,false); emit notice(failure,10000);
     });
     process->setProgram(binary);
-    process->setArguments({QStringLiteral("refresh"),QStringLiteral("--library"),m_databasePath,QStringLiteral("--features"),m_featuresPath,
+    process->setArguments({QStringLiteral("refresh"),QStringLiteral("--library"),m_database.path(),QStringLiteral("--state"),m_settings.path(),QStringLiteral("--features"),m_featuresPath,
                            QStringLiteral("--power"),m_status.power,QStringLiteral("--progress=jsonl")});
     emit statusChanged(status());
     emit notice(QStringLiteral("Starting audio analysis..."),0);
@@ -217,7 +217,7 @@ void AnalysisService::requestSemanticStatus(const QString &binary, quint64 gener
             QStringLiteral("Semantic provider status check timed out after 45 seconds"));
     });
     process->setProgram(binary);
-    process->setArguments({QStringLiteral("status"), QStringLiteral("--semantic-only"), QStringLiteral("--json")});
+    process->setArguments({QStringLiteral("status"), QStringLiteral("--semantic-only"), QStringLiteral("--state"), m_settings.path(), QStringLiteral("--json")});
     timeout->start();
     process->start();
 }
@@ -262,7 +262,8 @@ void AnalysisService::downloadSemanticModel(const QString &binary, const QString
         if (error == QProcess::FailedToStart && m_model == process) { m_model = nullptr; emit semanticModelFinished(process->errorString()); }
     });
     process->setProgram(binary);
-    process->setArguments({QStringLiteral("model"),QStringLiteral("download"),QStringLiteral("--components"),components,QStringLiteral("--progress=jsonl")});
+    process->setArguments({QStringLiteral("model"),QStringLiteral("download"),QStringLiteral("--state"),m_settings.path(),
+                           QStringLiteral("--features"),m_featuresPath,QStringLiteral("--components"),components,QStringLiteral("--progress=jsonl")});
     emit notice(QStringLiteral("Starting semantic model download…"), 0);
     emit semanticModelProgress({});
     process->start();

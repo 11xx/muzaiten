@@ -1,0 +1,228 @@
+"""Profile selection at the app, offline CLI and indexer entry points."""
+import ctypes
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+APP, CTL, FEATURES = (Path(name).resolve() for name in sys.argv[1:4])
+del sys.argv[1:4]
+
+IN_OPEN = 0x20
+inotify = ctypes.CDLL(None, use_errno=True)
+
+
+def tree(root):
+    return {str(p.relative_to(root)): (
+        os.readlink(p) if p.is_symlink() else
+        (p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).hexdigest()) if p.is_file() else p.stat().st_mode
+    ) for p in root.rglob("*")}
+
+
+class StoreGenerationTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="generation-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.selected = self.root / "selected"
+        self.sibling = self.root / "sibling"
+        self.sibling.mkdir()
+        runtime = self.root / "runtime"
+        runtime.mkdir(mode=0o700)
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("MUZAITEN_")}
+        for kind in ("DATA", "STATE", "CACHE", "CONFIG"):
+            self.env[f"XDG_{kind}_HOME"] = str(self.root / f"xdg-{kind.lower()}")
+        self.env.update(QT_QPA_PLATFORM="offscreen", MUZAITEN_DEMO_SILENT_AUDIO="1",
+                        MUZAITEN_STATE_ROOT=str(self.selected), LISTENBRAINZ_TOKEN="",
+                        LASTFM_API_KEY="", LASTFM_SHARED_SECRET="", XDG_DATA_DIRS=str(self.root / "system-data"),
+                        XDG_RUNTIME_DIR=str(runtime), PATH="/usr/bin:/bin", UV_TOOL_BIN_DIR=str(self.root / "uv-bin"))
+
+    def invoke(self, binary, *args, **env):
+        return subprocess.run([str(binary), *map(str, args)], cwd=self.root,
+                              env=self.env | env, capture_output=True, text=True, timeout=30)
+
+    def launch(self, root, **env):
+        result = self.invoke(APP, "--state-root", root, "--demo-screens", self.root / "images",
+                             "--demo-theme", "light", "--demo-file-explorer-system-path", self.root, **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((root / "state/state.sqlite").is_file())
+        self.assertTrue((root / "config/muzaiten.conf").is_file())
+
+    def refusal(self, binary, *args, message, **env):
+        before = tree(self.root)
+        watcher = inotify.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        self.assertGreaterEqual(watcher, 0, os.strerror(ctypes.get_errno()))
+        try:
+            for file in self.root.rglob("*.sqlite"):
+                if not file.is_file():
+                    continue
+                watch = inotify.inotify_add_watch(watcher, os.fsencode(file), IN_OPEN)
+                self.assertGreaterEqual(watch, 0, os.strerror(ctypes.get_errno()))
+            result = self.invoke(binary, *args, MUZAITEN_STORE_GENERATION="domain-test", **env)
+            with self.assertRaises(BlockingIOError, msg=f"{binary.name} opened a database before refusing"):
+                os.read(watcher, 4096)
+        finally:
+            os.close(watcher)
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertIn(message, result.stderr + result.stdout)
+        if binary == APP:
+            report = next(json.loads(line) for line in (result.stderr + result.stdout).splitlines()
+                          if line.startswith("{"))
+            self.assertEqual(report["phase"], "selection")
+        self.assertEqual(tree(self.root), before)
+
+    def test_explicit_containment_and_parser_order(self):
+        for binary, args in [(APP, ("--check-storage",)), (CTL, ("search", "isolated")),
+                             (FEATURES, ("status", "--semantic-only"))]:
+            with self.subTest(binary=binary.name):
+                self.refusal(binary, *args, message="'domain-test' is unavailable")
+                self.refusal(binary, *args, message="requires an explicit isolated state root", MUZAITEN_STATE_ROOT="")
+                help_result = self.invoke(binary, "--help", MUZAITEN_STORE_GENERATION="domain-test")
+                self.assertEqual(help_result.returncode, 0, help_result.stderr)
+        self.refusal(APP, "--check-storage", "--state-root", self.selected,
+                     "--data-dir", self.selected / "storage", message="'domain-test' is unavailable",
+                     MUZAITEN_STATE_ROOT=str(self.sibling), MUZAITEN_DATA_DIR=str(self.sibling / "data"))
+        self.refusal(APP, "--dev-state", "--check-storage", message="'domain-test' is unavailable",
+                     MUZAITEN_STATE_ROOT="")
+        self.refusal(CTL, "search", "isolated", message="'domain-test' is unavailable",
+                     MUZAITEN_STATE_ROOT="", MUZAITEN_DEV_STATE="1")
+        malformed = self.invoke(FEATURES, "refresh", "--library", MUZAITEN_STORE_GENERATION="domain-test")
+        self.assertIn("refresh --library needs a path", malformed.stderr)
+
+    def test_mixed_profiles_refuse_before_opening_or_bootstrap(self):
+        self.launch(self.sibling)
+        self.refusal(APP, "--state-root", self.selected, "--data-dir", self.sibling / "data",
+                     "--check-storage", message="escapes the isolated state root")
+        self.refusal(CTL, "search", "isolated", message="escapes the isolated state root",
+                     MUZAITEN_DATA_DIR=str(self.sibling / "data"))
+        self.refusal(CTL, "genre-alias", "set", "isolated-old", "isolated-new",
+                     message="escapes the isolated state root", MUZAITEN_DATA_DIR=str(self.sibling / "data"))
+        self.refusal(FEATURES, "refresh", "--library", self.sibling / "data/library.sqlite",
+                     message="escapes the isolated state root")
+        self.refusal(APP, "--state-root", self.root / "xdg-data/muzaiten", "--check-storage",
+                     message="overlaps the ordinary profile")
+
+    def test_symlinked_directory_file_and_missing_suffix(self):
+        self.launch(self.sibling)
+        self.selected.mkdir()
+        link = self.selected / "data"
+        link.symlink_to(self.sibling / "data", target_is_directory=True)
+        self.refusal(APP, "--demo-screens", self.root / "refused-images",
+                     message="escapes the isolated state root")
+        self.refusal(CTL, "unpin-copy", "7", message="escapes the isolated state root",
+                     MUZAITEN_DATA_DIR=str(link / "not-created"))
+        link.unlink()
+        link.mkdir()
+        (link / "library.sqlite").symlink_to(self.sibling / "data/library.sqlite")
+        self.refusal(CTL, "unpin-copy", "7", message="escapes the isolated state root")
+        self.refusal(APP, "--check-storage", message="escapes the isolated state root")
+        (link / "library.sqlite").unlink()
+        (link / "library.sqlite").symlink_to(self.selected / "missing")
+        self.refusal(CTL, "search", "isolated", message="Cannot verify an isolated store path")
+
+    def test_contained_symlink_and_escaped_sidecar(self):
+        self.launch(self.selected)
+        alias = self.selected / "alias"
+        alias.symlink_to(self.selected / "data", target_is_directory=True)
+        self.refusal(CTL, "unpin-copy", "7", message="'domain-test' is unavailable",
+                     MUZAITEN_DATA_DIR=str(alias))
+        (self.sibling / "sidecar").touch()
+        (self.selected / "data/library.sqlite-wal").symlink_to(self.sibling / "sidecar")
+        self.refusal(CTL, "search", "isolated", message="escapes the isolated state root")
+
+    def test_legacy_app_search_and_offline_writes(self):
+        self.launch(self.sibling)
+        sibling_before = tree(self.sibling)
+        self.launch(self.selected, MUZAITEN_STORE_GENERATION="legacy")
+        library = self.selected / "data/library.sqlite"
+        features = self.selected / "data/features.sqlite"
+        song = self.root / "selected-song.wav"
+        with sqlite3.connect(features) as db:
+            db.executescript("CREATE TABLE meta (key TEXT, value TEXT);"
+                             "INSERT INTO meta VALUES ('schema_version', '5');"
+                             "CREATE TABLE files (path TEXT, status TEXT, content_group_id INTEGER);")
+            db.execute("INSERT INTO files VALUES (?, 'ok', 7)", (str(song),))
+        result = self.invoke(CTL, "search", "--cache-info")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.selected / "cache/search-index.cache").is_file())
+        result = self.invoke(CTL, "pin-copy", 7, song)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with sqlite3.connect(library) as db:
+            self.assertEqual(db.execute("SELECT pinned_path FROM content_group_pins").fetchone(), (str(song),))
+        self.refusal(CTL, "unpin-copy", 7, message="'domain-test' is unavailable")
+        result = self.invoke(CTL, "unpin-copy", "7")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with sqlite3.connect(library) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM content_group_pins").fetchone(), (0,))
+        self.assertEqual(tree(self.sibling), sibling_before)
+
+    def test_normal_bootstrap_and_ipc_use_selected_state(self):
+        self.launch(self.sibling)
+        before = tree(self.sibling)
+        with subprocess.Popen([str(APP), "--state-root", str(self.selected)], cwd=self.root,
+                              env=self.env | {"MUZAITEN_STATE_ROOT": str(self.sibling)},
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as app:
+            try:
+                deadline = time.monotonic() + 15
+                while True:
+                    status = self.invoke(CTL, "status", "--json")
+                    if status.returncode == 0:
+                        break
+                    if app.poll() is not None or time.monotonic() >= deadline:
+                        self.fail(status.stderr)
+                    time.sleep(0.05)
+                self.assertIsInstance(json.loads(status.stdout), dict)
+                self.assertTrue((self.selected / "state/state.sqlite").is_file())
+            finally:
+                app.terminate()
+                try:
+                    app.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    app.kill()
+                    app.communicate()
+        self.assertEqual(tree(self.sibling), before)
+
+    def test_legacy_diagnostics_leave_a_fresh_root_without_stores(self):
+        result = self.invoke(FEATURES, "status", "--semantic-only", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.selected.exists())
+        result = self.invoke(APP, "--check-storage")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["phase"], "preflight")
+        self.assertFalse(list(self.selected.rglob("*.sqlite")))
+        self.assertFalse((self.selected / "config/muzaiten.conf").exists())
+
+    def test_legacy_config_and_category_precedence(self):
+        config = self.root / "xdg-config/muzaiten"
+        config.mkdir(parents=True)
+        data = self.sibling / "data"
+        data.mkdir()
+        broken = data / "library.sqlite"
+        broken.write_bytes(b"fixture is not SQLite")
+        (config / "muzaiten.conf").write_text(f"[paths]\ndata={data}\n")
+
+        result = self.invoke(APP, "--check-storage", MUZAITEN_STATE_ROOT="")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["issues"][0]["path"], str(broken))
+        self.assertTrue((self.root / "xdg-state/muzaiten").is_dir())
+
+        override = str(self.selected / "data")
+        result = self.invoke(APP, "--check-storage", MUZAITEN_STATE_ROOT="", MUZAITEN_DATA_DIR=override)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        result = self.invoke(APP, "--check-storage", "--data-dir", data,
+                             MUZAITEN_STATE_ROOT="", MUZAITEN_DATA_DIR=override)
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertEqual(json.loads(result.stdout)["issues"][0]["path"], str(broken))
+        result = self.invoke(APP, "--check-storage")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(broken.read_bytes(), b"fixture is not SQLite")
+
+
+if __name__ == "__main__":
+    unittest.main()

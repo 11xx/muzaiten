@@ -86,7 +86,7 @@ QString ScrobbleBackfill::matchTrackPath(const LibraryIndex &index, const QStrin
     return it != index.byArtistTitle.constEnd() ? it.value() : QString();
 }
 
-bool ScrobbleBackfill::beginJob(Job job, const QString &historyPath)
+bool ScrobbleBackfill::beginJob(Job job, const StoreFile &history)
 {
     if (m_job != Job::None) {
         return false;
@@ -97,7 +97,7 @@ bool ScrobbleBackfill::beginJob(Job job, const QString &historyPath)
     m_inserted = 0;
     m_pageRetries = 0;
     m_lbTotalListens = 0;
-    m_history = historyPath.isEmpty() ? nullptr : std::make_unique<ListenHistoryStore>(historyPath);
+    m_history = history.isEmpty() ? nullptr : std::make_unique<ListenHistoryStore>(history.path());
     return true;
 }
 
@@ -179,7 +179,7 @@ void ScrobbleBackfill::abort()
 
 // --- ListenBrainz --------------------------------------------------------
 
-void ScrobbleBackfill::startListenBrainzImport(const QString &token, const QString &historyPath,
+void ScrobbleBackfill::startListenBrainzImport(const QString &token, const StoreFile &history,
                                                const LibraryIndex &index)
 {
     if (m_job != Job::None) {
@@ -190,7 +190,7 @@ void ScrobbleBackfill::startListenBrainzImport(const QString &token, const QStri
         emit failed(ListenHistoryStore::ListenBrainz, QStringLiteral("missing ListenBrainz token"));
         return;
     }
-    beginJob(Job::ListenBrainz, historyPath);
+    beginJob(Job::ListenBrainz, history);
     if (m_history == nullptr || !m_history->isOpen()) {
         finishFailed(QStringLiteral("history store unavailable"));
         return;
@@ -395,7 +395,7 @@ void ScrobbleBackfill::handleListenBrainzPage()
 // --- Last.fm -------------------------------------------------------------
 
 void ScrobbleBackfill::startLastFmCountSync(const QString &apiKey, const QString &username,
-                                            const QString &historyPath, const LibraryIndex &index)
+                                            const StoreFile &history, const LibraryIndex &index)
 {
     if (m_job != Job::None) {
         emit failed(ListenHistoryStore::LastFm, QStringLiteral("backfill already running"));
@@ -405,7 +405,7 @@ void ScrobbleBackfill::startLastFmCountSync(const QString &apiKey, const QString
         emit failed(ListenHistoryStore::LastFm, QStringLiteral("missing Last.fm credentials"));
         return;
     }
-    beginJob(Job::LastFm, historyPath);
+    beginJob(Job::LastFm, history);
     if (m_history == nullptr || !m_history->isOpen()) {
         finishFailed(QStringLiteral("history store unavailable"));
         return;

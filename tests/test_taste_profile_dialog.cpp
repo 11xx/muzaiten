@@ -2,6 +2,7 @@
 #include "db/Database.h"
 #include "reco/TasteProfile.h"
 #include "ui/TasteProfileDialog.h"
+#include "app/StoreGeneration.h"
 
 #include <QApplication>
 #include <QCheckBox>
@@ -82,7 +83,8 @@ void TasteProfileDialogTest::explicitPreviewAndImport()
         db.setDatabaseName(libraryPath);
         QVERIFY(db.open());
         QSqlQuery query(db);
-        TasteProfileDialog dialog;
+        const auto generation = StoreGeneration::select();
+        TasteProfileDialog dialog(generation.library(false), generation.features(false));
         QSignalSpy started(&dialog, &TasteProfileDialog::startRequested);
         auto button = [](QWidget *parent, const QString &text) {
             for (auto *candidate : parent->findChildren<QPushButton *>()) {

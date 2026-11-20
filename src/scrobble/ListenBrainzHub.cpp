@@ -49,7 +49,7 @@ ListenBrainzScrobbler *ListenBrainzHub::createScrobbler()
 
 void ListenBrainzHub::configure(const ScrobbleDestinationSet &destinations,
                                 const std::function<QString(const QString &)> &tokenFor,
-                                bool uploadAllowed, const QString &historyPath)
+                                bool uploadAllowed, const StoreFile &history)
 {
     if (m_stopping) return;
     QSet<QString> live;
@@ -68,7 +68,7 @@ void ListenBrainzHub::configure(const ScrobbleDestinationSet &destinations,
                                   Q_ARG(QString, destination.id), Q_ARG(QString, destination.name),
                                   Q_ARG(QString, destination.apiRoot), Q_ARG(bool, destination.enabled),
                                   Q_ARG(bool, uploadAllowed), Q_ARG(QString, tokenFor(destination.id)),
-                                  Q_ARG(QString, historyPath));
+                                  Q_ARG(StoreFile, history));
     }
 
     for (auto it = m_scrobblers.begin(); it != m_scrobblers.end();) {

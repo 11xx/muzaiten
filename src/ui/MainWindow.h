@@ -366,8 +366,7 @@ private:
     void removeMissingTracks();
     void onArtworkReady(const QString &token, const QImage &image, quint64 generation);
     void onArtworkMissing(const QString &token, quint64 generation);
-    QString databasePath() const;
-    QString playlistDatabasePath() const;
+    StoreFile databasePath() const;
     void openPlaylistAddModal(qint64 playlistId);
     void openPlaylistImportDialog(qint64 playlistId);
     void importAsNewPlaylist();
@@ -483,7 +482,7 @@ private:
     QPointer<QDialog> m_semanticStatusDialog;
     QTimer *m_semanticStatusPathTimer = nullptr;
     QString m_semanticStatusBinary;
-    QString m_semanticStatusFeaturesPath;
+    QString m_semanticStatusDataDir;
     QString m_semanticStatusProviderPath;
     QSet<qint64> m_dropImportPlaylists;  // placeholders still being filled
     bool m_dropImportSelectNext = false;

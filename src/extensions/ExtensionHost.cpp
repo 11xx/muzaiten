@@ -326,18 +326,15 @@ public:
     }
 };
 
-ExtensionHost::Paths ExtensionHost::defaultPaths()
+ExtensionHost::Paths ExtensionHost::defaultPaths(const AppPaths::Profile &profile)
 {
     Paths paths;
-    QString root = qApp ? qApp->property("muzaiten.stateRoot").toString().trimmed() : QString();
-    if (root.isEmpty()) root = qEnvironmentVariable("MUZAITEN_STATE_ROOT").trimmed();
-    if (root.isEmpty() && ((qApp && qApp->property("muzaiten.devState").toBool()) || qEnvironmentVariableIsSet("MUZAITEN_DEV_STATE")))
-        root = QDir(QStringLiteral("dev-state")).absolutePath();
-    paths.dataRoot = QDir(AppPaths::dataDir()).filePath(QStringLiteral("extensions-data"));
-    paths.stateRoot = QDir(AppPaths::stateDir()).filePath(QStringLiteral("extensions"));
-    paths.cacheRoot = QDir(AppPaths::cacheDir()).filePath(QStringLiteral("extensions"));
-    paths.outboxPath = QDir(AppPaths::stateDir()).filePath(QStringLiteral("extensions.sqlite"));
-    paths.manifestDirs.append(root.isEmpty() ? QDir(AppPaths::dataDir()).filePath(QStringLiteral("extensions"))
+    const QString &root = profile.root;
+    paths.dataRoot = QDir(AppPaths::dataDir(profile, true)).filePath(QStringLiteral("extensions-data"));
+    paths.stateRoot = QDir(AppPaths::stateDir(profile, true)).filePath(QStringLiteral("extensions"));
+    paths.cacheRoot = QDir(AppPaths::cacheDir(profile, true)).filePath(QStringLiteral("extensions"));
+    paths.outboxPath = QDir(AppPaths::stateDir(profile, true)).filePath(QStringLiteral("extensions.sqlite"));
+    paths.manifestDirs.append(root.isEmpty() ? QDir(AppPaths::dataDir(profile, true)).filePath(QStringLiteral("extensions"))
                                             : QDir(root).filePath(QStringLiteral("data/extensions")));
     if (root.isEmpty()) {
         const QString system = qEnvironmentVariable("XDG_DATA_DIRS", QStringLiteral("/usr/local/share:/usr/share"));

@@ -7,6 +7,7 @@
 #include <memory>
 
 class SettingsStore;
+namespace AppPaths { struct Profile; }
 class MediaResolver;
 struct PlaybackSessionEvent;
 
@@ -18,7 +19,7 @@ public:
         QStringList manifestDirs;
         QString dataRoot, stateRoot, cacheRoot, outboxPath;
     };
-    static Paths defaultPaths();
+    static Paths defaultPaths(const AppPaths::Profile &profile);
     ExtensionHost(Paths paths, SettingsStore &settings, QObject *parent = nullptr);
     ~ExtensionHost() override;
     QVector<ExtensionStatus> extensions() const;

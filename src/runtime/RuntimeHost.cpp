@@ -198,7 +198,7 @@ AppCore *RuntimeHost::inlineRuntime() const
     return m_state->core.data();
 }
 
-void RuntimeHost::start()
+void RuntimeHost::start(const StoreGeneration &generation)
 {
     if (m_started || m_stopping) return;
     m_started = true;
@@ -214,10 +214,10 @@ void RuntimeHost::start()
     const auto state = m_state;
     const QPointer<QObject> dispatcher = m_dispatcher;
     const auto factory = m_backendFactory;
-    QMetaObject::invokeMethod(dispatcher, [receiver, state, dispatcher, factory] {
+    QMetaObject::invokeMethod(dispatcher, [receiver, state, dispatcher, factory, generation] {
         if (state->stopping || !dispatcher) return;
         try {
-            state->core = new AppCore(factory ? factory() : nullptr, dispatcher);
+            state->core = new AppCore(generation, factory ? factory() : nullptr, dispatcher);
             auto &core = *state->core;
             state->publisher = new SnapshotPublisher(core, dispatcher);
             auto *publisher = state->publisher.data();
@@ -286,7 +286,8 @@ void RuntimeHost::start()
                 if (receiver) emit receiver->playerEvent(QStringLiteral("error"), {}, reason);
             }, Qt::QueuedConnection);
             RuntimeEnvironment environment{core.settings()->mirror(), core.database()->settingsMirror(),
-                core.databasePath(), core.playlistDatabasePath(), core.listenHistoryPath(), core.featuresPath(), core.storageWarnings()};
+                generation.library(false), generation.playlists(false), generation.history(false), generation.settings(false),
+                generation.features(false), generation.artwork(false), core.storageWarnings()};
             QMetaObject::invokeMethod(host, [receiver, environment = std::move(environment)] {
                 if (receiver) emit receiver->environmentReady(environment);
             }, Qt::QueuedConnection);

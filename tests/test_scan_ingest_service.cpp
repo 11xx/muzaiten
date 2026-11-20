@@ -1,3 +1,4 @@
+#include "StoreFixtureFile.h"
 #include "db/Database.h"
 #include "scanner/ScanDelivery.h"
 #include "scanner/ScanIngestService.h"
@@ -131,7 +132,7 @@ void ScanIngestServiceTest::notificationsFollowTheirCommits()
     const int rootId = m_fixture->scanRoots().value(0).id;
     QVERIFY(rootId > 0);
 
-    ScanIngestService service(databasePath());
+    ScanIngestService service(StoreFixtureFile::at(databasePath()));
     auto delivery = std::make_shared<ScanDelivery>();
     const quint64 run = service.newRun();
     QStringList events;
@@ -188,7 +189,7 @@ void ScanIngestServiceTest::rejectedWriteFailsOnceAndClosesTheGate()
         "CREATE TRIGGER fail_third BEFORE INSERT ON tracks WHEN NEW.path LIKE '%000002.flac' "
         "BEGIN SELECT RAISE(ABORT, 'injected ingest failure'); END")));
 
-    ScanIngestService service(databasePath());
+    ScanIngestService service(StoreFixtureFile::at(databasePath()));
     QStringList failures;
     QVector<quint64> committed;
     connect(&service, &ScanIngestService::failed, this, [&](quint64, const QString &error) { failures.append(error); });
@@ -229,7 +230,7 @@ void ScanIngestServiceTest::rejectedWriteFailsOnceAndClosesTheGate()
 // fails with SQLITE_BUSY when it tries to write, which would stop the scan.
 void ScanIngestServiceTest::secondWriterHoldingTheLockDelaysButDoesNotFailABatch()
 {
-    ScanIngestService service(databasePath());
+    ScanIngestService service(StoreFixtureFile::at(databasePath()));
     QStringList failures;
     int committed = 0;
     connect(&service, &ScanIngestService::failed, this, [&](quint64, const QString &error) { failures.append(error); });
@@ -268,7 +269,7 @@ void ScanIngestServiceTest::walBrakeHoldsReleaseWhileAReaderPinsTheWal()
     ScanIngestService::Options options;
     options.walBrakeBytes = 256 * 1024;
     options.walBrakeRetry = std::chrono::milliseconds(20);
-    ScanIngestService service(databasePath(), options);
+    ScanIngestService service(StoreFixtureFile::at(databasePath()), options);
     auto delivery = std::make_shared<ScanDelivery>();
     const quint64 run = service.newRun();
     QVERIFY(acquire(*delivery));
@@ -320,7 +321,7 @@ void ScanIngestServiceTest::teardownSkipsQueuedWritesAndClosesTheirGates()
         if (holder.joinable()) holder.join();
     });
     {
-        ScanIngestService service(databasePath());
+        ScanIngestService service(StoreFixtureFile::at(databasePath()));
         // Keeps the first batch waiting on the write lock while the second
         // queues behind it, until after the service has begun stopping.
         holder = std::thread([path = databasePath(), &locked] {

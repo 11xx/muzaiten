@@ -14,12 +14,12 @@ class WriteStores final {
 public:
     explicit WriteStores(LibraryWriter::Paths storePaths)
         : paths(std::move(storePaths)), library(QUuid::createUuid().toString()),
-          playlists(QUuid::createUuid().toString()), history(this->paths.history) {}
+          playlists(QUuid::createUuid().toString()), history(this->paths.history.path()) {}
     bool open(QString &error)
     {
         if (ready) return true;
-        if (!library.open(paths.library)) { error = library.lastError(); return false; }
-        if (!playlists.open(paths.playlists)) { error = playlists.lastError(); return false; }
+        if (!library.open(paths.library.path())) { error = library.lastError(); return false; }
+        if (!playlists.open(paths.playlists.path())) { error = playlists.lastError(); return false; }
         if (!history.isOpen()) { error = history.lastError(); return false; }
         ready = true;
         return true;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/StoreFile.h"
+
 #include "core/Playlist.h"
 #include "playlist/PlaylistDropImportWorker.h"
 #include <QObject>
@@ -23,7 +25,7 @@ Q_DECLARE_METATYPE(MpdImportRequest)
 class ImportService final : public QObject {
     Q_OBJECT
 public:
-    ImportService(QString databasePath, QString playlistDatabasePath, QObject *parent = nullptr);
+    ImportService(StoreFile databasePath, StoreFile playlistDatabasePath, QObject *parent = nullptr);
     ~ImportService() override;
     bool mpdRunning() const;
     bool dropRunning() const;
@@ -49,8 +51,8 @@ private:
     void runDrops(QVector<DropImportJob> jobs);
     void finishDrops(bool interrupted);
     void maybeStopped();
-    QString m_databasePath;
-    QString m_playlistDatabasePath;
+    StoreFile m_databasePath;
+    StoreFile m_playlistDatabasePath;
     QThread *m_mpdThread = nullptr;
     MpdImportWorker *m_mpdWorker = nullptr;
     QThread *m_dropThread = nullptr;

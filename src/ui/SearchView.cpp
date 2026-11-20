@@ -384,7 +384,7 @@ void SearchView::escapeOrClear()
     }
 }
 
-void SearchView::ensureIndexLoaded(const QString &dbPath)
+void SearchView::ensureIndexLoaded(const StoreFile &dbPath)
 {
     m_dbPath = dbPath;
     setupWorker(dbPath);
@@ -395,7 +395,7 @@ void SearchView::ensureIndexLoaded(const QString &dbPath)
     QMetaObject::invokeMethod(m_worker, "buildIndex", Qt::QueuedConnection);
 }
 
-void SearchView::invalidateIndex(const QString &dbPath, bool forceRefresh)
+void SearchView::invalidateIndex(const StoreFile &dbPath, bool forceRefresh)
 {
     m_dbPath = dbPath;
     if (!m_worker) return;
@@ -432,7 +432,7 @@ void SearchView::setTrackFlagResolver(std::function<bool(const Track &, const QS
     m_trackFlagResolver = std::move(resolver);
 }
 
-void SearchView::setupWorker(const QString &dbPath)
+void SearchView::setupWorker(const StoreFile &dbPath)
 {
     if (m_worker) return;
     m_dbPath = dbPath;

@@ -47,7 +47,7 @@ private:
 // Lives on the service thread and owns the connection; every member runs there.
 class ScanIngestService::Worker final : public QObject {
 public:
-    Worker(ScanIngestService &service, QString databasePath, Options options)
+    Worker(ScanIngestService &service, StoreFile databasePath, Options options)
         : m_service(service)
         , m_databasePath(std::move(databasePath))
         , m_options(options)
@@ -181,7 +181,7 @@ private:
         }
         auto database = std::make_unique<Database>(
             QStringLiteral("scan-ingest-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-        if (!database->open(m_databasePath)) {
+        if (!database->open(m_databasePath.path())) {
             m_error = database->lastError();
             return false;
         }
@@ -208,7 +208,7 @@ private:
 
     void holdForWalBrake(const ScanDelivery &delivery)
     {
-        if (QFileInfo(m_databasePath + QStringLiteral("-wal")).size() <= m_options.walBrakeBytes) {
+        if (QFileInfo(m_databasePath.path() + QStringLiteral("-wal")).size() <= m_options.walBrakeBytes) {
             return;
         }
         for (;;) {
@@ -233,19 +233,19 @@ private:
     }
 
     ScanIngestService &m_service;
-    QString m_databasePath;
+    StoreFile m_databasePath;
     Options m_options;
     std::unique_ptr<Database> m_database;
     QString m_error;
     bool m_session = false;
 };
 
-ScanIngestService::ScanIngestService(QString databasePath, QObject *parent)
+ScanIngestService::ScanIngestService(StoreFile databasePath, QObject *parent)
     : ScanIngestService(std::move(databasePath), Options{}, parent)
 {
 }
 
-ScanIngestService::ScanIngestService(QString databasePath, Options options, QObject *parent)
+ScanIngestService::ScanIngestService(StoreFile databasePath, Options options, QObject *parent)
     : QObject(parent)
     , m_thread(new QThread)
     , m_worker(new Worker(*this, std::move(databasePath), options))

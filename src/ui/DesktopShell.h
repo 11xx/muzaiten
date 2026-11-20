@@ -22,7 +22,7 @@ public:
     ~DesktopShell() override;
     CoreClient *client() const { return m_client; }
     MainWindow *window() const;
-    void start();
+    void start(const StoreGeneration &generation);
 public slots:
     void showWindow();
     void releaseWindow();

@@ -1,3 +1,4 @@
+#include "StoreFixtureFile.h"
 #include "app/AppPaths.h"
 #include "db/Database.h"
 #include "search/IndexCache.h"
@@ -65,7 +66,7 @@ signals:
 class WorkerThread {
 public:
     explicit WorkerThread(const QString &path, std::shared_ptr<WriterGate> gate = {})
-        : gate(std::move(gate)), worker(new SearchWorker(path, nullptr, this->gate ? this->gate->writer()
+        : gate(std::move(gate)), worker(new SearchWorker(StoreFixtureFile::at(path), nullptr, this->gate ? this->gate->writer()
                                                                                 : SearchWorker::CacheWriter{}))
         , observer(worker)
     {
@@ -394,7 +395,7 @@ private slots:
                                               const QVector<SearchRecord> &, const std::function<bool()> &) {
             return std::unique_ptr<IndexCache::PreparedWrite>{};
         };
-        SearchWorker worker(dbPath(), nullptr, failing);
+        SearchWorker worker(StoreFixtureFile::at(dbPath()), nullptr, failing);
         QSignalSpy finished(&worker, &SearchWorker::cacheWriteFinished);
         QSignalSpy results(&worker, &SearchWorker::resultsReady);
         worker.buildIndex();
@@ -420,7 +421,7 @@ private slots:
             canceled.store(true);
             return prepared;
         };
-        auto worker = std::make_unique<SearchWorker>(dbPath(), nullptr, writer);
+        auto worker = std::make_unique<SearchWorker>(StoreFixtureFile::at(dbPath()), nullptr, writer);
         QSignalSpy loaded(worker.get(), &SearchWorker::indexLoaded);
         worker->buildIndex();
         QTRY_COMPARE(loaded.count(), 1);

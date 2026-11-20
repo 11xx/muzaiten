@@ -49,7 +49,7 @@ Track trackFromRecord(const Search::SearchRecord &rec)
 
 } // namespace
 
-PlaylistAddDialog::PlaylistAddDialog(const QString &dbPath, const QString &playlistName, QWidget *parent)
+PlaylistAddDialog::PlaylistAddDialog(const StoreFile &dbPath, const QString &playlistName, QWidget *parent)
     : QDialog(parent)
     , m_playlistName(playlistName)
 {

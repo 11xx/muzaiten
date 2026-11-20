@@ -157,6 +157,22 @@ environment, so client and analysis commands target the matching instance.
 Explicit analyzer automation can additionally pass `--library`, `--features`,
 and `--state` paths.
 
+### Store generation
+
+Each process selects its profile once. Runtime workers open their own
+connections using that selection. The default and explicit
+`MUZAITEN_STORE_GENERATION=legacy` both use the SQLite stores described here.
+
+An experimental generation request requires an explicit combined root from
+`MUZAITEN_STATE_ROOT`, `--state-root` or the dev-state shortcut. The root must
+be separate from the ordinary XDG and config-defined profile. Category
+overrides, explicit analyzer store paths, database files and sidecars must
+resolve inside the isolated root, including through existing symlinks.
+Unverifiable paths cause selection to fail. Legacy is the only available
+generation. A contained request for another generation fails as unavailable.
+Both failures occur before storage directories, SQLite connections or
+runtime workers are created.
+
 Semantic policy lives in `state.sqlite` under
 `analysis.semantic.enabled` (default `false`),
 `analysis.semantic.providerPath` (default automatic), and
@@ -181,9 +197,11 @@ not every database page or a dry run of all migrations.
 
 Library, playlists, UI/queue state and listening history are required for normal
 startup. Errors identify the store, resolved path and cause. The GUI offers
-Retry and Close before playback, scanning or delivery starts. Offscreen/minimal
-and demo runs instead print the structured failure on stderr and exit 2. The
+Retry against the selected profile and Close before playback, scanning or
+delivery starts. Offscreen, minimal and demo runs print the structured failure
+on stderr and exit 2. The
 report's `phase` distinguishes preflight from initialization failure.
+A store-generation refusal uses the `selection` phase.
 
 Migrations commit atomically per store; a failed migration rolls back its logical
 changes. No store is reset, replaced or redirected automatically. Newer required

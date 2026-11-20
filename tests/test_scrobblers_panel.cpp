@@ -1,3 +1,4 @@
+#include "StoreFixtureFile.h"
 #include "scrobble/ListenBrainzUrl.h"
 #include "scrobble/ListenHistoryStore.h"
 #include "db/Database.h"
@@ -129,14 +130,14 @@ void ScrobblersPanelTest::init()
     m_dir = std::make_unique<QTemporaryDir>();
     QVERIFY(m_dir->isValid());
     const LibraryReader::Paths paths{
-        m_dir->filePath(QStringLiteral("library.sqlite")), m_dir->filePath(QStringLiteral("playlists.sqlite")),
-        m_dir->filePath(QStringLiteral("history.sqlite")), m_dir->filePath(QStringLiteral("features.sqlite"))};
+        StoreFixtureFile::at(m_dir->filePath(QStringLiteral("library.sqlite"))), StoreFixtureFile::at(m_dir->filePath(QStringLiteral("playlists.sqlite"))),
+        StoreFixtureFile::at(m_dir->filePath(QStringLiteral("history.sqlite"))), m_dir->filePath(QStringLiteral("features.sqlite"))};
     {
         Database library(QUuid::createUuid().toString());
-        QVERIFY2(library.open(paths.library), qPrintable(library.lastError()));
+        QVERIFY2(library.open(paths.library.path()), qPrintable(library.lastError()));
         PlaylistDatabase playlists(QUuid::createUuid().toString());
-        QVERIFY2(playlists.open(paths.playlists), qPrintable(playlists.lastError()));
-        ListenHistoryStore history(paths.history);
+        QVERIFY2(playlists.open(paths.playlists.path()), qPrintable(playlists.lastError()));
+        ListenHistoryStore history(paths.history.path());
         QVERIFY2(history.isOpen(), qPrintable(history.lastError()));
         Track track;
         track.path = QStringLiteral("/synthetic/pending-listen.flac");

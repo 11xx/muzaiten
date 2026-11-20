@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app/StoreFile.h"
 #include "core/Track.h"
 #include "ui/SemanticSearchData.h"
 
@@ -28,7 +29,7 @@ class SemanticSearchDialog final : public QDialog {
     Q_OBJECT
 
 public:
-    SemanticSearchDialog(LibraryReader *reader, QString libraryDbPath, QString featuresDbPath, QWidget *parent = nullptr);
+    SemanticSearchDialog(LibraryReader *reader, StoreFile settings, QString featuresDbPath, QWidget *parent = nullptr);
     ~SemanticSearchDialog() override;
 
     void focusQuery();
@@ -58,8 +59,8 @@ private:
     QVector<Track> selectedTracks() const;
 
     LibraryReader *m_reader = nullptr;
-    QString m_libraryDbPath;
-    QString m_featuresDbPath;
+    const StoreFile m_settings;
+    const QString m_featuresDbPath;
     QLineEdit *m_query = nullptr;
     QLabel *m_status = nullptr;
     QTreeWidget *m_results = nullptr;

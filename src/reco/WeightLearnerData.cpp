@@ -171,8 +171,9 @@ LoadResult loadSamples(const QSqlDatabase &history)
     return result;
 }
 
-LoadResult loadSamplesFromPath(const QString &path)
+LoadResult loadSamplesFromFile(const StoreFile &file)
 {
+    const QString &path = file.path();
     LoadResult result;
     const QString connectionName =
         QStringLiteral("muzaiten-radio-learn-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));

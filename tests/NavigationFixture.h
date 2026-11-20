@@ -36,7 +36,7 @@ public:
     {
         if (m_started) return m_ready;
         m_started = true;
-        m_shell.start();
+        m_shell.start(StoreGeneration::select());
         if (setup) client()->post(std::move(setup));
         return QTest::qWaitFor([this] { return m_ready || !m_error.isEmpty(); }, timeoutMs) && m_ready && drain(timeoutMs);
     }

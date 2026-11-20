@@ -9,7 +9,7 @@
 #include <QUuid>
 #include <QThread>
 
-RatingTagSyncWorker::RatingTagSyncWorker(QString databasePath, RatingTagSyncRequest request)
+RatingTagSyncWorker::RatingTagSyncWorker(StoreFile databasePath, RatingTagSyncRequest request)
     : m_databasePath(std::move(databasePath))
     , m_request(std::move(request))
 {
@@ -24,7 +24,7 @@ void RatingTagSyncWorker::run()
 {
     RatingTagSyncSummary summary;
     Database database(QStringLiteral("rating-sync-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    if (!database.open(m_databasePath)) {
+    if (!database.open(m_databasePath.path())) {
         emit finished(summary, database.lastError());
         return;
     }

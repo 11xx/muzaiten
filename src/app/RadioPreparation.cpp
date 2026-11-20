@@ -500,7 +500,7 @@ RadioWorkerStores::RadioWorkerStores(const RadioStorePaths &paths)
 {
     const QString connectionId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     m_library = std::make_unique<Database>(QStringLiteral("radio-preparation-%1").arg(connectionId));
-    if (!m_library->openReadOnly(paths.library)) {
+    if (!m_library->openReadOnly(paths.library.path())) {
         m_error = m_library->lastError();
         return;
     }
@@ -513,7 +513,7 @@ RadioWorkerStores::RadioWorkerStores(const RadioStorePaths &paths)
     if (paths.featuresOpen) {
         m_features = std::make_unique<FeatureStore>(paths.features);
     }
-    m_history = std::make_unique<ListenHistoryStore>(paths.history, ListenHistoryStore::Access::ReadOnly);
+    m_history = std::make_unique<ListenHistoryStore>(paths.history.path(), ListenHistoryStore::Access::ReadOnly);
     if (!m_history->isOpen()) {
         m_error = m_history->lastError();
     }

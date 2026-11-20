@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/StoreFile.h"
+
 #include "core/Track.h"
 #include "scrobble/ListenHistoryStore.h"
 #include "scrobble/ScrobbleDestination.h"
@@ -39,7 +41,7 @@ public slots:
     // and history keeps accumulating, but nothing is sent (no listens, no
     // playing-now) until uploads are re-allowed.
     void configure(const QString &destinationId, const QString &displayName, const QString &apiRoot,
-                   bool enabled, bool uploadAllowed, const QString &token, const QString &historyPath);
+                   bool enabled, bool uploadAllowed, const QString &token, const StoreFile &history);
     void trackStarted(const Track &track);
     void resumeTrack(const Track &track, qint64 elapsedMs, bool playing);
     // Hand a destination the track that is already playing. A destination that

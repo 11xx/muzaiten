@@ -324,7 +324,7 @@ private slots:
             clean = value;
         });
         const auto shutdown = qScopeGuard([&shell] { shell.quit(); });
-        shell.start();
+        shell.start(StoreGeneration::select());
         QVERIFY(QTest::qWaitFor([&ready] { return ready; }, 10000));
         shell.showWindow();
         QVERIFY(shell.window() != nullptr);

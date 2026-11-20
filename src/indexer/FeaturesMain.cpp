@@ -1,4 +1,4 @@
-#include "app/AppPaths.h"
+#include "app/StoreGeneration.h"
 #include "features/FeatureStoreIndexes.h"
 #include "features/FeatureStoreLock.h"
 #include "features/ProviderClient.h"
@@ -114,9 +114,9 @@ enum class Power {
 };
 
 struct RefreshOptions {
-    QString libraryPath;
+    StoreFile libraryPath;
     QString featuresPath;
-    QString statePath;
+    StoreFile statePath;
     QString providerPath;
     Stage stage = Stage::All;
     Power power = Power::Unspecified;
@@ -143,7 +143,7 @@ struct EffectivePower {
 
 struct StatusOptions {
     QString featuresPath;
-    QString statePath;
+    StoreFile statePath;
     QString providerPath;
     bool json = false;
     // Only the provider: no feature-store path is resolved or opened.
@@ -157,7 +157,7 @@ struct IndexesOptions {
 
 struct ProviderOptions {
     QString featuresPath;
-    QString statePath;
+    StoreFile statePath;
     QString providerPath;
     QString device = QStringLiteral("auto");
     QString components = QStringLiteral("full");
@@ -284,8 +284,9 @@ private:
     QSqlDatabase m_database;
 };
 
-QString readStateSetting(const QString &statePath, const QString &key, const QString &fallback = {})
+QString readStateSetting(const StoreFile &state, const QString &key, const QString &fallback = {})
 {
+    const QString &statePath = state.path();
     if (!QFileInfo::exists(statePath)) {
         return fallback;
     }
@@ -817,8 +818,9 @@ void initSchema(QSqlDatabase &database)
     execSql(database, QStringLiteral("DELETE FROM meta WHERE key = 'bliss_version'"));
 }
 
-std::vector<Candidate> loadCandidates(const QString &libraryPath, int limit)
+std::vector<Candidate> loadCandidates(const StoreFile &library, int limit)
 {
+    const QString &libraryPath = library.path();
     SqlConnection connection;
     QSqlDatabase &database = connection.database();
     database.setDatabaseName(libraryPath);
@@ -2985,7 +2987,7 @@ QJsonObject decodeBudgetJson(const DecodeLimits &limits, const DecodeGate::Admis
 
 // A refresh's value for a byte-size option: the flag, then the state
 // setting, then the built-in default.
-qint64 resolveByteOption(const std::optional<qint64> &flag, const QString &statePath, const QString &key,
+qint64 resolveByteOption(const std::optional<qint64> &flag, const StoreFile &statePath, const QString &key,
                          qint64 fallback)
 {
     if (flag) {
@@ -3623,8 +3625,9 @@ IndexesOptions parseIndexes(QStringList arguments)
         }
     }
     // The store must already exist, so resolving the default creates no directory.
+    const auto generation = StoreGeneration::process({options.featuresPath});
     if (options.featuresPath.isEmpty()) {
-        options.featuresPath = QDir(AppPaths::dataDirWithoutCreating()).filePath(QStringLiteral("features.sqlite"));
+        options.featuresPath = generation.features(false);
     }
     return options;
 }
@@ -3632,6 +3635,7 @@ IndexesOptions parseIndexes(QStringList arguments)
 ProviderOptions parseProviderOptions(QStringList arguments, bool queryCommand)
 {
     ProviderOptions options;
+    QString statePath;
     for (int index = 0; index < arguments.size(); ++index) {
         const QString word = arguments.at(index);
         if (word == QLatin1String("--features") || word == QLatin1String("--state")
@@ -3644,7 +3648,7 @@ ProviderOptions parseProviderOptions(QStringList arguments, bool queryCommand)
             if (word == QLatin1String("--features")) {
                 options.featuresPath = value;
             } else if (word == QLatin1String("--state")) {
-                options.statePath = value;
+                statePath = value;
             } else if (word == QLatin1String("--provider")) {
                 options.providerPath = value;
             } else if (word == QLatin1String("--components")) {
@@ -3671,18 +3675,15 @@ ProviderOptions parseProviderOptions(QStringList arguments, bool queryCommand)
             failWithCode(2, QStringLiteral("unknown option \"%1\"").arg(word));
         }
     }
-    if (options.featuresPath.isEmpty()) {
-        options.featuresPath = QDir(AppPaths::dataDir()).filePath(QStringLiteral("features.sqlite"));
-    }
-    if (options.statePath.isEmpty()) {
-        options.statePath = QDir(AppPaths::stateDir()).filePath(QStringLiteral("state.sqlite"));
-    }
     if (options.json && options.progress) {
         failWithCode(2, QStringLiteral("accepts only one of --json and --progress=jsonl"));
     }
     if (queryCommand && options.text.trimmed().isEmpty()) {
         failWithCode(2, QStringLiteral("query needs non-empty text"));
     }
+    const auto generation = StoreGeneration::process({options.featuresPath, statePath});
+    if (options.featuresPath.isEmpty()) options.featuresPath = generation.features();
+    options.statePath = statePath.isEmpty() ? generation.settings() : generation.inputFile(statePath);
     return options;
 }
 
@@ -3846,13 +3847,14 @@ Power parsePower(const QString &value)
 RefreshOptions parseRefresh(QStringList arguments)
 {
     RefreshOptions options;
+    QString libraryPath, statePath;
     for (int index = 0; index < arguments.size(); ++index) {
         const QString word = arguments.at(index);
         if (word == QLatin1String("--library")) {
             if (index + 1 >= arguments.size()) {
                 failWithCode(2, QStringLiteral("refresh --library needs a path"));
             }
-            options.libraryPath = arguments.at(++index);
+            libraryPath = arguments.at(++index);
         } else if (word == QLatin1String("--features")) {
             if (index + 1 >= arguments.size()) {
                 failWithCode(2, QStringLiteral("refresh --features needs a path"));
@@ -3862,7 +3864,7 @@ RefreshOptions parseRefresh(QStringList arguments)
             if (index + 1 >= arguments.size()) {
                 failWithCode(2, QStringLiteral("refresh --state needs a path"));
             }
-            options.statePath = arguments.at(++index);
+            statePath = arguments.at(++index);
         } else if (word == QLatin1String("--provider")) {
             if (index + 1 >= arguments.size()) {
                 failWithCode(2, QStringLiteral("refresh --provider needs a path"));
@@ -3952,24 +3954,20 @@ RefreshOptions parseRefresh(QStringList arguments)
             failWithCode(2, QStringLiteral("unknown refresh option \"%1\"").arg(word));
         }
     }
-    if (options.featuresPath.isEmpty()) {
-        options.featuresPath = QDir(AppPaths::dataDir()).filePath(QStringLiteral("features.sqlite"));
-    }
-    if (options.libraryPath.isEmpty()) {
-        options.libraryPath = QDir(AppPaths::dataDir()).filePath(QStringLiteral("library.sqlite"));
-    }
-    if (options.statePath.isEmpty()) {
-        options.statePath = QDir(AppPaths::stateDir()).filePath(QStringLiteral("state.sqlite"));
-    }
     if (options.json && options.progress) {
         failWithCode(2, QStringLiteral("refresh accepts only one of --json and --progress=jsonl"));
     }
+    const auto generation = StoreGeneration::process({options.featuresPath, libraryPath, statePath});
+    if (options.featuresPath.isEmpty()) options.featuresPath = generation.features();
+    options.libraryPath = libraryPath.isEmpty() ? generation.library() : generation.inputFile(libraryPath);
+    options.statePath = statePath.isEmpty() ? generation.settings() : generation.inputFile(statePath);
     return options;
 }
 
 StatusOptions parseStatus(QStringList arguments, bool semanticOnlyAllowed)
 {
     StatusOptions options;
+    QString statePath;
     bool featuresGiven = false;
     for (int index = 0; index < arguments.size(); ++index) {
         const QString word = arguments.at(index);
@@ -3987,7 +3985,7 @@ StatusOptions parseStatus(QStringList arguments, bool semanticOnlyAllowed)
             if (index + 1 >= arguments.size()) {
                 failWithCode(2, QStringLiteral("status --state needs a path"));
             }
-            options.statePath = arguments.at(++index);
+            statePath = arguments.at(++index);
         } else if (word == QLatin1String("--provider")) {
             if (index + 1 >= arguments.size()) {
                 failWithCode(2, QStringLiteral("status --provider needs a path"));
@@ -4001,12 +3999,11 @@ StatusOptions parseStatus(QStringList arguments, bool semanticOnlyAllowed)
         failWithCode(2, QStringLiteral("status --semantic-only does not read a feature store; omit --features"));
     }
     // Diagnostics only read, so resolving their defaults creates no directory.
+    const auto generation = StoreGeneration::process({options.featuresPath, statePath});
     if (options.featuresPath.isEmpty() && !options.semanticOnly) {
-        options.featuresPath = QDir(AppPaths::dataDirWithoutCreating()).filePath(QStringLiteral("features.sqlite"));
+        options.featuresPath = generation.features(false);
     }
-    if (options.statePath.isEmpty()) {
-        options.statePath = QDir(AppPaths::stateDirWithoutCreating()).filePath(QStringLiteral("state.sqlite"));
-    }
+    options.statePath = statePath.isEmpty() ? generation.settings(false) : generation.inputFile(statePath);
     return options;
 }
 
@@ -4069,6 +4066,10 @@ int main(int argc, char **argv)
     } catch (const CommandError &error) {
         std::fprintf(stderr, "muzaiten-features: %s\n", error.what());
         return error.code();
+    } catch (const StoreGeneration::Refusal &error) {
+        const QString suffix = error.path.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(error.path);
+        std::fprintf(stderr, "muzaiten-features: %s%s\n", error.what(), qPrintable(suffix));
+        return 2;
     } catch (const std::exception &error) {
         std::fprintf(stderr, "muzaiten-features: %s\n", error.what());
         return 4;

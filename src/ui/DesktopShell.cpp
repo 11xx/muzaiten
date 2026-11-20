@@ -1,6 +1,5 @@
 #include "ui/DesktopShell.h"
 
-#include "app/AppPaths.h"
 #include "app/AppCore.h"
 #include "db/SettingsMirror.h"
 #include "runtime/CoreClient.h"
@@ -12,7 +11,6 @@
 #include "ui/StallProbe.h"
 
 #include <QApplication>
-#include <QDir>
 #include <QIcon>
 #include <QMenu>
 #include <QScopedValueRollback>
@@ -84,7 +82,7 @@ DesktopShell::~DesktopShell()
     delete m_trayMenu;
 }
 MainWindow *DesktopShell::window() const { return m_window; }
-void DesktopShell::start() { m_runtime->start(); }
+void DesktopShell::start(const StoreGeneration &generation) { m_runtime->start(generation); }
 void DesktopShell::initializeFrontend()
 {
     const auto &environment = m_client->environment();
@@ -92,7 +90,7 @@ void DesktopShell::initializeFrontend()
                                       environment.historyPath, environment.featuresPath};
     m_reader = new LibraryReader(paths, this);
     m_writer = new LibraryWriter(paths, this);
-    m_artwork = new ArtworkCache(QDir(AppPaths::cacheDir()).filePath(QStringLiteral("artwork.sqlite")));
+    m_artwork = new ArtworkCache(environment.artworkPath);
     m_storageWarnings = environment.storageWarnings;
     connect(m_reader, &LibraryReader::stopped, this, [this] { m_readerStopped = true; maybeStopped(); });
     connect(m_writer, &LibraryWriter::stopped, this, [this] { m_writerStopped = true; maybeStopped(); });

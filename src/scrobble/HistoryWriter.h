@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/StoreFile.h"
+
 #include "core/AsyncResult.h"
 #include "scrobble/ListenHistoryStore.h"
 
@@ -14,7 +16,7 @@ class HistoryWriter final : public QObject {
     Q_OBJECT
 public:
     using Completion = std::function<void(Async::Result<qint64>)>;
-    explicit HistoryWriter(QString path, QObject *parent = nullptr);
+    explicit HistoryWriter(StoreFile path, QObject *parent = nullptr);
     ~HistoryWriter() override;
     // A duplicate completed listen succeeds with value 0 and adds no obligation.
     Async::RequestId recordListen(Track track, qint64 listenedAtSecs, QStringList destinations,

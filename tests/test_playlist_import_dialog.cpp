@@ -1,3 +1,4 @@
+#include "StoreFixtureFile.h"
 #include "db/Database.h"
 #include "playlist/PlaylistImport.h"
 #include "playlist/PlaylistImportWorker.h"
@@ -110,7 +111,7 @@ private slots:
 
     void unchangedLoadReusesEntriesAndHeader()
     {
-        PlaylistImportDialog dialog(m_dbPath, QStringLiteral("Test"));
+        PlaylistImportDialog dialog(StoreFixtureFile::at(m_dbPath), QStringLiteral("Test"));
         const QString text = QStringLiteral(
             "{\"playlist\":{\"name\":\"Source\",\"comment\":\"fixture\"}}\n"
             "{\"title\":\"First Song\",\"artist\":\"Fixture Artist\",\"album\":\"Album\","
@@ -140,7 +141,7 @@ private slots:
 
     void editedTextUsesEditorSnapshotAndNewFormat()
     {
-        PlaylistImportDialog dialog(m_dbPath, QStringLiteral("Test"));
+        PlaylistImportDialog dialog(StoreFixtureFile::at(m_dbPath), QStringLiteral("Test"));
         dialog.loadPath(fixture(QStringLiteral("source.jsonl"), QStringLiteral(
             "{\"playlist\":{\"name\":\"Old\"}}\n{\"title\":\"Old Song\"}\n")));
         QTRY_VERIFY(dialog.m_cacheValid);
@@ -161,7 +162,7 @@ private slots:
 
     void delayedParseKeepsHeartbeatAndNewestMatch()
     {
-        PlaylistImportDialog dialog(m_dbPath, QStringLiteral("Test"));
+        PlaylistImportDialog dialog(StoreFixtureFile::at(m_dbPath), QStringLiteral("Test"));
         auto gate = delayParser(dialog);
         QVERIFY(gate->entered.tryAcquire(1, 5000));
         int heartbeats = 0;
@@ -185,7 +186,7 @@ private slots:
 
     void newerFileAndEditRejectLateResults()
     {
-        PlaylistImportDialog dialog(m_dbPath, QStringLiteral("Test"));
+        PlaylistImportDialog dialog(StoreFixtureFile::at(m_dbPath), QStringLiteral("Test"));
         auto gate = delayParser(dialog);
         QVERIFY(gate->entered.tryAcquire(1, 5000));
         dialog.loadPath(fixture(QStringLiteral("old.m3u"), QStringLiteral("#EXTM3U\nold.flac\n")));
@@ -210,7 +211,7 @@ private slots:
 
     void fetchResultSupersedesLoadWithoutNetwork()
     {
-        PlaylistImportDialog dialog(m_dbPath, QStringLiteral("Test"));
+        PlaylistImportDialog dialog(StoreFixtureFile::at(m_dbPath), QStringLiteral("Test"));
         auto gate = delayParser(dialog);
         QVERIFY(gate->entered.tryAcquire(1, 5000));
         dialog.loadPath(fixture(QStringLiteral("old.txt"), QStringLiteral("Old file")));
@@ -234,7 +235,7 @@ private slots:
 
     void closeAndDestructionCancelPendingParse()
     {
-        auto dialog = std::make_unique<PlaylistImportDialog>(m_dbPath, QStringLiteral("Test"));
+        auto dialog = std::make_unique<PlaylistImportDialog>(StoreFixtureFile::at(m_dbPath), QStringLiteral("Test"));
         auto gate = delayParser(*dialog);
         QVERIFY(gate->entered.tryAcquire(1, 5000));
         dialog->m_input->setPlainText(QStringLiteral("Fixture Artist - First Song"));
@@ -255,7 +256,7 @@ private slots:
     // Teardown completes only after a destroyed dialog's blocked job retires.
     void retiredJobsDrainBeforeTeardown()
     {
-        auto dialog = std::make_unique<PlaylistImportDialog>(m_dbPath, QStringLiteral("Test"));
+        auto dialog = std::make_unique<PlaylistImportDialog>(StoreFixtureFile::at(m_dbPath), QStringLiteral("Test"));
         auto gate = delayParser(*dialog);
         QVERIFY(gate->entered.tryAcquire(1, 5000));
         QPointer<QThread> thread = dialog->m_parseThread;
@@ -276,7 +277,7 @@ private slots:
     {
         const QString missingDir = m_root->filePath(QStringLiteral("missing"));
         const QString missing = missingDir + QStringLiteral("/library.sqlite");
-        PlaylistImportDialog dialog(missing, QStringLiteral("Test"));
+        PlaylistImportDialog dialog(StoreFixtureFile::at(missing), QStringLiteral("Test"));
         dialog.m_input->setPlainText(QStringLiteral("Fixture Artist - First Song"));
         dialog.runMatch();
         QTRY_VERIFY(dialog.m_status->text().startsWith(QStringLiteral("Import error:")));
@@ -302,7 +303,7 @@ private slots:
 
     void staleMatchingSignalsCannotRestorePreview()
     {
-        PlaylistImportDialog dialog(m_dbPath, QStringLiteral("Test"));
+        PlaylistImportDialog dialog(StoreFixtureFile::at(m_dbPath), QStringLiteral("Test"));
         dialog.m_input->setPlainText(QStringLiteral("Fixture Artist - First Song"));
         dialog.runMatch();
         QTRY_VERIFY(dialog.m_addButton->isEnabled());
@@ -321,7 +322,7 @@ private slots:
 
     void newestMatchCancelsRunningBatch()
     {
-        PlaylistImportDialog dialog(m_dbPath, QStringLiteral("Test"));
+        PlaylistImportDialog dialog(StoreFixtureFile::at(m_dbPath), QStringLiteral("Test"));
         dialog.ensureWorker();
         auto gate = std::make_shared<WorkerGate>();
         QMetaObject::invokeMethod(dialog.m_worker, [gate]() {
@@ -345,7 +346,7 @@ private slots:
 
     void exactOnlyIsCapturedAtMatchRequest()
     {
-        PlaylistImportDialog dialog(m_dbPath, QStringLiteral("Test"));
+        PlaylistImportDialog dialog(StoreFixtureFile::at(m_dbPath), QStringLiteral("Test"));
         auto gate = delayParser(dialog);
         QVERIFY(gate->entered.tryAcquire(1, 5000));
         dialog.m_input->setPlainText(QStringLiteral("Fixture Artist First Song"));
@@ -359,7 +360,7 @@ private slots:
 
     void missingFileKeepsEditableText()
     {
-        PlaylistImportDialog dialog(m_dbPath, QStringLiteral("Test"));
+        PlaylistImportDialog dialog(StoreFixtureFile::at(m_dbPath), QStringLiteral("Test"));
         dialog.m_input->setPlainText(QStringLiteral("User text"));
         dialog.loadPath(m_root->filePath(QStringLiteral("missing.m3u")));
         QTRY_VERIFY(dialog.m_status->text().startsWith(QStringLiteral("Load failed:")));
@@ -369,7 +370,7 @@ private slots:
 
     void emptyFileKeepsExistingTextAndCache()
     {
-        PlaylistImportDialog dialog(m_dbPath, QStringLiteral("Test"));
+        PlaylistImportDialog dialog(StoreFixtureFile::at(m_dbPath), QStringLiteral("Test"));
         dialog.loadPath(fixture(QStringLiteral("first.txt"), QStringLiteral("Fixture Artist - First Song")));
         QTRY_VERIFY(dialog.m_cacheValid);
         const QString before = dialog.m_input->toPlainText();
@@ -394,7 +395,7 @@ private slots:
     void loadedCanonicalText()
     {
         QFETCH(QString, text);
-        PlaylistImportDialog dialog(m_dbPath, QStringLiteral("Test"));
+        PlaylistImportDialog dialog(StoreFixtureFile::at(m_dbPath), QStringLiteral("Test"));
         dialog.loadPath(fixture(QStringLiteral("source.txt"), text));
         QTRY_VERIFY(dialog.m_cacheValid);
         PlaylistImport::ImportHeader expectedHeader;
@@ -436,7 +437,7 @@ private slots:
         QFETCH(QString, editorText);
         QFETCH(int, count);
         QFETCH(int, rawCount);
-        PlaylistImportDialog dialog(m_dbPath, QStringLiteral("Test"));
+        PlaylistImportDialog dialog(StoreFixtureFile::at(m_dbPath), QStringLiteral("Test"));
         const QString path = fixture(name, text);
         QCOMPARE(PlaylistImport::parseFile(path).size(), rawCount);
         dialog.loadPath(path);
@@ -479,7 +480,7 @@ private slots:
         QFETCH(QString, text);
         QFETCH(PlaylistImport::Format, format);
         QFETCH(int, count);
-        PlaylistImportDialog dialog(m_dbPath, QStringLiteral("Test"));
+        PlaylistImportDialog dialog(StoreFixtureFile::at(m_dbPath), QStringLiteral("Test"));
         const QString path = fixture(name, text);
         dialog.loadPath(path);
         QTRY_VERIFY(dialog.m_cacheValid);
@@ -504,7 +505,7 @@ private slots:
     void emptyAndMalformed()
     {
         QFETCH(QString, text);
-        PlaylistImportDialog dialog(m_dbPath, QStringLiteral("Test"));
+        PlaylistImportDialog dialog(StoreFixtureFile::at(m_dbPath), QStringLiteral("Test"));
         dialog.loadPath(fixture(QStringLiteral("empty.txt"), text));
         QTRY_COMPARE(dialog.m_status->text(), QStringLiteral("No entries found in the file."));
         QVERIFY(!dialog.m_cacheValid);
@@ -532,7 +533,7 @@ private slots:
                 QVERIFY(db.upsertTrack(track));
             }
         }
-        PlaylistImportDialog dialog(m_dbPath, QStringLiteral("Test"));
+        PlaylistImportDialog dialog(StoreFixtureFile::at(m_dbPath), QStringLiteral("Test"));
         dialog.m_input->setPlainText(QStringLiteral(
             "Fixture Artist - First Song\nUnknown Song\nFixture Artist - First Song\n"));
         dialog.runMatch();
@@ -596,7 +597,7 @@ private slots:
             track.durationMs = 123000;
             QVERIFY(db.upsertTrack(track));
         }
-        PlaylistImportDialog dialog(m_dbPath, QStringLiteral("Test"));
+        PlaylistImportDialog dialog(StoreFixtureFile::at(m_dbPath), QStringLiteral("Test"));
         dialog.m_input->setPlainText(QStringLiteral(
             "Fixture Artist - First Song\nUnknown Song\nFixture Artist - First Song\n"));
         dialog.runMatch();
@@ -631,7 +632,7 @@ private slots:
 
     void acceptedLargeFile()
     {
-        PlaylistImportDialog dialog(m_dbPath, QStringLiteral("Test"));
+        PlaylistImportDialog dialog(StoreFixtureFile::at(m_dbPath), QStringLiteral("Test"));
         QString text = QStringLiteral("#EXTM3U\n");
         for (int i = 0; i < 10000; ++i) {
             text += QStringLiteral("#EXTINF:123,Fixture Artist - Song %1\n/fixture/%1.flac\n").arg(i);
@@ -646,7 +647,7 @@ private slots:
 
     void oversizedFileKeepsTextAndCache()
     {
-        PlaylistImportDialog dialog(m_dbPath, QStringLiteral("Test"));
+        PlaylistImportDialog dialog(StoreFixtureFile::at(m_dbPath), QStringLiteral("Test"));
         dialog.loadPath(fixture(QStringLiteral("first.txt"), QStringLiteral("Fixture Artist - First Song")));
         QTRY_VERIFY(dialog.m_cacheValid);
         const QString before = dialog.m_input->toPlainText();
@@ -672,7 +673,7 @@ private slots:
     void tooManyEntries()
     {
         QFETCH(bool, load);
-        PlaylistImportDialog dialog(m_dbPath, QStringLiteral("Test"));
+        PlaylistImportDialog dialog(StoreFixtureFile::at(m_dbPath), QStringLiteral("Test"));
         const QString text = QStringLiteral("Artist - Song\n").repeated(
             PlaylistParseWorker::maximumEntries + 1);
         if (load) {
@@ -691,7 +692,7 @@ private slots:
 
     void tooManyEditorLinesAvoidSnapshot()
     {
-        PlaylistImportDialog dialog(m_dbPath, QStringLiteral("Test"));
+        PlaylistImportDialog dialog(StoreFixtureFile::at(m_dbPath), QStringLiteral("Test"));
         dialog.m_input->setPlainText(QStringLiteral("# comment\n").repeated(
             PlaylistParseWorker::maximumLines));
         dialog.runMatch();

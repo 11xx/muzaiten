@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/StoreFile.h"
+
 #include "core/Track.h"
 
 #include <QObject>
@@ -49,8 +51,8 @@ public:
         std::chrono::milliseconds walBrakeRetry{100};
     };
 
-    explicit ScanIngestService(QString databasePath, QObject *parent = nullptr);
-    ScanIngestService(QString databasePath, Options options, QObject *parent = nullptr);
+    explicit ScanIngestService(StoreFile databasePath, QObject *parent = nullptr);
+    ScanIngestService(StoreFile databasePath, Options options, QObject *parent = nullptr);
     ~ScanIngestService() override;
 
     ScanIngestService(const ScanIngestService &) = delete;

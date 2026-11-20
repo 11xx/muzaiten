@@ -9,7 +9,7 @@
 namespace {
 class HistoryStores final {
 public:
-    explicit HistoryStores(const QString &path) : history(path) {}
+    explicit HistoryStores(const StoreFile &file) : history(file.path()) {}
     bool open(QString &error)
     {
         if (history.isOpen())
@@ -42,13 +42,13 @@ public:
 
 class HistoryWriter::Impl final {
 public:
-    Impl(HistoryWriter *owner, QString path)
+    Impl(HistoryWriter *owner, StoreFile path)
         : workers(owner, 1, [path = std::move(path)] { return std::make_unique<HistoryStores>(path); }, AsyncStoreWorker<HistoryStores>::Policy::AcceptedWrite) {}
     AsyncStoreWorker<HistoryStores> workers;
     Async::Revision revision = 0;
 };
 
-HistoryWriter::HistoryWriter(QString path, QObject *parent)
+HistoryWriter::HistoryWriter(StoreFile path, QObject *parent)
     : QObject(parent), m_impl(std::make_unique<Impl>(this, std::move(path))) {}
 HistoryWriter::~HistoryWriter() = default;
 

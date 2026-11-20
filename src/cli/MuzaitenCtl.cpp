@@ -6,7 +6,7 @@
 //   muzaitenctl rate 4 && notify-send "rated $(muzaitenctl status --format artist-title)"
 
 #include "cli/SearchCli.h"
-#include "app/AppPaths.h"
+#include "app/StoreGeneration.h"
 #include "core/GenreTags.h"
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
@@ -305,12 +305,7 @@ QString searchHumanLine(const Search::SearchRecord &r)
 
 QString featuresDbPath()
 {
-    return QDir(AppPaths::dataDir()).filePath(QStringLiteral("features.sqlite"));
-}
-
-QString historyDbPath()
-{
-    return QDir(AppPaths::dataDir()).filePath(QStringLiteral("history.sqlite"));
+    return StoreGeneration::process().features();
 }
 
 QJsonObject featureStatusJson(const QString &path, bool found, bool open, const FeatureStore::Status &status,
@@ -758,14 +753,14 @@ bool parseWeightsForCli(const QByteArray &json, TrackScorer::Weights *weights, Q
     return true;
 }
 
-bool loadRadioProfiles(RadioProfileStore *profiles)
+bool loadRadioProfiles(const StoreGeneration &generation, RadioProfileStore *profiles)
 {
     if (profiles == nullptr) {
         return false;
     }
 
     QByteArray legacyWeights;
-    const QString libraryPath = SearchCli::libraryDbPath();
+    const QString libraryPath = generation.library().path();
     if (QFile::exists(libraryPath)) {
         Database db(QStringLiteral("muzaitenctl-radio-profiles-%1")
                         .arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
@@ -777,13 +772,13 @@ bool loadRadioProfiles(RadioProfileStore *profiles)
     return profiles->load(legacyWeights);
 }
 
-bool loadRadioProfilesForExchange(RadioProfileStore *profiles)
+bool loadRadioProfilesForExchange(const StoreGeneration &generation, RadioProfileStore *profiles)
 {
     if (QFileInfo::exists(RadioProfileStore::storagePath())) {
         return profiles->load();
     }
     QByteArray legacyWeights;
-    const QString libraryPath = QDir(AppPaths::dataDir()).filePath(QStringLiteral("library.sqlite"));
+    const QString libraryPath = generation.library().path();
     if (QFile::exists(libraryPath)) {
         const QString connection = QStringLiteral("radio-profile-exchange-%1")
             .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
@@ -948,12 +943,14 @@ int runRadioLearn(QStringList arguments, bool json)
         }
     }
 
-    if (!QFileInfo::exists(historyDbPath())) {
-        return fail(QStringLiteral("history database not found at %1").arg(historyDbPath()));
+    const auto generation = StoreGeneration::process();
+    const auto history = generation.history();
+    if (!QFileInfo::exists(history.path())) {
+        return fail(QStringLiteral("history database not found at %1").arg(history.path()));
     }
 
     RadioProfileStore profiles;
-    if (!loadRadioProfiles(&profiles)) {
+    if (!loadRadioProfiles(generation, &profiles)) {
         return fail(QStringLiteral("could not load radio profiles"));
     }
     const QByteArray activeJson = activeWeightsJson(profiles);
@@ -963,7 +960,7 @@ int runRadioLearn(QStringList arguments, bool json)
         return fail(activeError);
     }
 
-    const WeightLearnerData::LoadResult load = WeightLearnerData::loadSamplesFromPath(historyDbPath());
+    const WeightLearnerData::LoadResult load = WeightLearnerData::loadSamplesFromFile(history);
     if (!load.error.isEmpty()) {
         return fail(load.error);
     }
@@ -1025,7 +1022,9 @@ int runRadioTaste(QStringList arguments)
     QString error;
     if (verb == QLatin1String("list") || verb == QLatin1String("remove")) {
         if (verb == QLatin1String("remove")) {
-            if (arguments.size() != 1 || !TasteProfiles::remove(arguments.first(), &error)) {
+            if (arguments.size() != 1) return fail(QStringLiteral("radio-taste remove needs one seed name."));
+            StoreGeneration::process();
+            if (!TasteProfiles::remove(arguments.first(), &error)) {
                 return fail(error.isEmpty() ? QStringLiteral("radio-taste remove needs one seed name.") : error);
             }
             return 0;
@@ -1033,6 +1032,7 @@ int runRadioTaste(QStringList arguments)
         if (!arguments.isEmpty()) {
             return fail(QStringLiteral("radio-taste list takes no arguments."));
         }
+        StoreGeneration::process();
         QMap<QString, TasteProfile> profiles;
         if (!TasteProfiles::load(&profiles, &error)) {
             return fail(error);
@@ -1082,14 +1082,14 @@ int runRadioTaste(QStringList arguments)
         if (!optIn) {
             return fail(QStringLiteral("Taste export requires explicit opt-in on every invocation: --opt-in."));
         }
-        const QDir data(AppPaths::dataDir());
-        if (!TasteProfiles::fromLibrary(data.filePath(QStringLiteral("library.sqlite")),
-                                       data.filePath(QStringLiteral("features.sqlite")), optIn,
+        const auto generation = StoreGeneration::process();
+        if (!TasteProfiles::fromLibrary(generation.library(), generation.features(), optIn,
                                        decades, &profile, &error)) {
             return fail(error);
         }
-    } else if (!TasteProfiles::read(files.first(), &profile, &error)) {
-        return fail(error);
+    } else {
+        StoreGeneration::process();
+        if (!TasteProfiles::read(files.first(), &profile, &error)) return fail(error);
     }
     QByteArray preview;
     if (!TasteProfiles::encode(profile, &preview, &error)) {
@@ -1150,9 +1150,11 @@ int runRadioProfileExchange(const QString &verb, QStringList arguments, bool jso
     if (!exporting && !RadioProfileExchange::read(files.first(), &profile, &error)) {
         return fail(error);
     }
-    QLockFile instanceLock(IpcSocket::lockPath());
+    const auto generation = StoreGeneration::process();
+    const QString stateDir = AppPaths::stateDir(generation.profile(), true);
+    QLockFile instanceLock(IpcSocket::lockPath(stateDir));
     if (!exporting && !dryRun) {
-        if (!QDir().mkpath(AppPaths::stateDir())) {
+        if (!QDir().mkpath(stateDir)) {
             return fail(QStringLiteral("Could not prepare the muzaiten state directory"));
         }
         if (!instanceLock.tryLock(0)) {
@@ -1160,7 +1162,7 @@ int runRadioProfileExchange(const QString &verb, QStringList arguments, bool jso
         }
     }
     RadioProfileStore profiles;
-    if (!loadRadioProfilesForExchange(&profiles)) {
+    if (!loadRadioProfilesForExchange(generation, &profiles)) {
         return fail(QStringLiteral("could not load radio profiles"));
     }
     bool exists = false;
@@ -1244,8 +1246,9 @@ int runRadioWeights(QStringList arguments, bool json)
     if (verb == QLatin1String("set") && arguments.size() != 1) {
         return fail(QStringLiteral("radio-weights set needs exactly one JSON object"));
     }
+    const auto generation = StoreGeneration::process();
     RadioProfileStore profiles;
-    if (!loadRadioProfiles(&profiles)) {
+    if (!loadRadioProfiles(generation, &profiles)) {
         return fail(QStringLiteral("could not load radio profiles"));
     }
 
@@ -1435,8 +1438,9 @@ QByteArray pickerRecord(const Search::SearchRecord &r)
 // TUI appears instantly and fills progressively.
 int runPicker(const QString &fzfPath, bool fuzzy, bool refresh)
 {
-    if (!QFile::exists(SearchCli::libraryDbPath())) {
-        return fail(QStringLiteral("library database not found at %1").arg(SearchCli::libraryDbPath()));
+    const auto library = StoreGeneration::process().library();
+    if (!QFile::exists(library.path())) {
+        return fail(QStringLiteral("library database not found at %1").arg(library.path()));
     }
     const QString self = QCoreApplication::applicationFilePath();
     // From the selected NUL records ({+f}), emit each path (line 1) NUL-separated
@@ -1487,7 +1491,7 @@ int runPicker(const QString &fzfPath, bool fuzzy, bool refresh)
             fzf.waitForBytesWritten(200); // bounded: don't stall if fzf exited
         }
     };
-    const SearchCli::LoadResult load = SearchCli::streamRecords(sink, refresh);
+    const SearchCli::LoadResult load = SearchCli::streamRecords(library, sink, refresh);
     if (!load.ok) {
         fzf.closeWriteChannel();
         fzf.terminate();
@@ -1534,6 +1538,7 @@ int runSearch(QStringList arguments, bool json)
     }
 
     if (clearCache) {
+        StoreGeneration::process();
         QString path;
         const bool removed = SearchCli::clearCache(&path);
         std::fprintf(stderr, removed ? "cleared cache: %s\n" : "no cache to clear: %s\n", qPrintable(path));
@@ -1557,7 +1562,7 @@ int runSearch(QStringList arguments, bool json)
     }
 
     Search::SearchIndex index;
-    const SearchCli::LoadResult load = SearchCli::loadIndex(index, refresh);
+    const SearchCli::LoadResult load = SearchCli::loadIndex(StoreGeneration::process().library(), index, refresh);
     if (!load.ok) {
         return fail(load.error);
     }
@@ -1670,11 +1675,12 @@ int runSemanticSearch(QStringList arguments, bool json)
     if (!features.isOpen()) {
         return fail(QStringLiteral("features.sqlite unsupported or unreadable at %1").arg(featurePath));
     }
-    if (!QFileInfo::exists(SearchCli::libraryDbPath())) {
-        return fail(QStringLiteral("library database not found at %1").arg(SearchCli::libraryDbPath()));
+    const auto library = StoreGeneration::process().library();
+    if (!QFileInfo::exists(library.path())) {
+        return fail(QStringLiteral("library database not found at %1").arg(library.path()));
     }
     Database db(QStringLiteral("muzaitenctl-semantic-search-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    if (!db.open(SearchCli::libraryDbPath())) {
+    if (!db.open(library.path())) {
         return fail(db.lastError());
     }
 
@@ -1702,7 +1708,8 @@ int runSemanticSearch(QStringList arguments, bool json)
         fromCache = !queryVector.isEmpty();
     }
     if (queryVector.isEmpty() && queryVectorJson.isEmpty()) {
-        QueryEmbedding::Result embedded = QueryEmbedding::viaFeatures(queryText, semanticQueryTimeoutMs);
+        QueryEmbedding::Result embedded = QueryEmbedding::viaFeatures(queryText, StoreGeneration::process().settings(),
+            featurePath, semanticQueryTimeoutMs);
         queryVector = embedded.vector;
         queryMetadata = embedded.metadata;
         vectorError = embedded.error;
@@ -1772,12 +1779,13 @@ int runGenreReport(QStringList arguments, bool json)
         }
     }
 
-    if (!QFile::exists(SearchCli::libraryDbPath())) {
-        return fail(QStringLiteral("library database not found at %1").arg(SearchCli::libraryDbPath()));
+    const auto library = StoreGeneration::process().library();
+    if (!QFile::exists(library.path())) {
+        return fail(QStringLiteral("library database not found at %1").arg(library.path()));
     }
 
     Database db(QStringLiteral("muzaitenctl-genre-report-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    if (!db.open(SearchCli::libraryDbPath())) {
+    if (!db.open(library.path())) {
         return fail(db.lastError());
     }
 
@@ -1885,11 +1893,12 @@ int runDuplicateGroups(QStringList arguments, bool json)
     if (!features.isOpen()) {
         return fail(QStringLiteral("features.sqlite unsupported or unreadable at %1").arg(featurePath));
     }
-    if (!QFileInfo::exists(SearchCli::libraryDbPath())) {
-        return fail(QStringLiteral("library database not found at %1").arg(SearchCli::libraryDbPath()));
+    const auto library = StoreGeneration::process().library();
+    if (!QFileInfo::exists(library.path())) {
+        return fail(QStringLiteral("library database not found at %1").arg(library.path()));
     }
     Database db(QStringLiteral("muzaitenctl-duplicate-groups-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    if (!db.open(SearchCli::libraryDbPath())) {
+    if (!db.open(library.path())) {
         return fail(db.lastError());
     }
 
@@ -1968,11 +1977,12 @@ int runPinCopy(QStringList arguments, bool json)
     if (!features.pathsInGroup(groupId).contains(path)) {
         return fail(QStringLiteral("path is not a member of content group %1").arg(groupId));
     }
-    if (!QFileInfo::exists(SearchCli::libraryDbPath())) {
-        return fail(QStringLiteral("library database not found at %1").arg(SearchCli::libraryDbPath()));
+    const auto library = StoreGeneration::process().library();
+    if (!QFileInfo::exists(library.path())) {
+        return fail(QStringLiteral("library database not found at %1").arg(library.path()));
     }
     Database db(QStringLiteral("muzaitenctl-pin-copy-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    if (!db.open(SearchCli::libraryDbPath())) {
+    if (!db.open(library.path())) {
         return fail(db.lastError());
     }
     if (!db.setContentGroupPin(groupId, path)) {
@@ -2003,11 +2013,12 @@ int runUnpinCopy(QStringList arguments, bool json)
     if (!ok || groupId < 0) {
         return fail(QStringLiteral("unpin-copy needs a non-negative group id"));
     }
-    if (!QFileInfo::exists(SearchCli::libraryDbPath())) {
-        return fail(QStringLiteral("library database not found at %1").arg(SearchCli::libraryDbPath()));
+    const auto library = StoreGeneration::process().library();
+    if (!QFileInfo::exists(library.path())) {
+        return fail(QStringLiteral("library database not found at %1").arg(library.path()));
     }
     Database db(QStringLiteral("muzaitenctl-unpin-copy-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    if (!db.open(SearchCli::libraryDbPath())) {
+    if (!db.open(library.path())) {
         return fail(db.lastError());
     }
     if (!db.removeContentGroupPin(groupId)) {
@@ -2042,12 +2053,13 @@ int runRadioGenre(QStringList arguments, bool json)
     if (verb != QLatin1String("list") && arguments.size() != 1) {
         return fail(QStringLiteral("radio-genre %1 needs exactly one genre").arg(verb));
     }
-    if (!QFile::exists(SearchCli::libraryDbPath())) {
-        return fail(QStringLiteral("library database not found at %1").arg(SearchCli::libraryDbPath()));
+    const auto library = StoreGeneration::process().library();
+    if (!QFile::exists(library.path())) {
+        return fail(QStringLiteral("library database not found at %1").arg(library.path()));
     }
 
     Database db(QStringLiteral("muzaitenctl-radio-genre-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    if (!db.open(SearchCli::libraryDbPath())) {
+    if (!db.open(library.path())) {
         return fail(db.lastError());
     }
 
@@ -2113,12 +2125,13 @@ int runGenreAlias(QStringList arguments, bool json)
     if (verb == QLatin1String("set") && arguments.size() != 2) {
         return fail(QStringLiteral("genre-alias set needs exactly alias and canonical arguments"));
     }
-    if (!QFile::exists(SearchCli::libraryDbPath())) {
-        return fail(QStringLiteral("library database not found at %1").arg(SearchCli::libraryDbPath()));
+    const auto library = StoreGeneration::process().library();
+    if (!QFile::exists(library.path())) {
+        return fail(QStringLiteral("library database not found at %1").arg(library.path()));
     }
 
     Database db(QStringLiteral("muzaitenctl-genre-alias-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    if (!db.open(SearchCli::libraryDbPath())) {
+    if (!db.open(library.path())) {
         return fail(db.lastError());
     }
 
@@ -2187,7 +2200,7 @@ int runGenreAlias(QStringList arguments, bool json)
 
 } // namespace
 
-int main(int argc, char **argv)
+int main(int argc, char **argv) try
 {
     QCoreApplication app(argc, argv);
     QStringList arguments = QCoreApplication::arguments();
@@ -2431,10 +2444,12 @@ int main(int argc, char **argv)
         }
     }
 
+    const auto generation = StoreGeneration::process();
+    const QString serverPath = IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), true));
     QLocalSocket socket;
-    socket.connectToServer(IpcSocket::serverPath());
+    socket.connectToServer(serverPath);
     if (!socket.waitForConnected(connectTimeoutMs)) {
-        return fail(QStringLiteral("cannot connect to %1 (is muzaiten running?)").arg(IpcSocket::serverPath()));
+        return fail(QStringLiteral("cannot connect to %1 (is muzaiten running?)").arg(serverPath));
     }
 
     const QJsonObject request{{QStringLiteral("command"), command}, {QStringLiteral("args"), args}};
@@ -2545,4 +2560,7 @@ int main(int argc, char **argv)
     }
     printStatus(statusObject);
     return 0;
+} catch (const StoreGeneration::Refusal &refusal) {
+    const QString reason = QString::fromUtf8(refusal.what());
+    return fail(refusal.path.isEmpty() ? reason : QStringLiteral("%1 (%2)").arg(reason, refusal.path));
 }

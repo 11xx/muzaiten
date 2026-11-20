@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/StoreFile.h"
+
 #include <QObject>
 #include <QString>
 
@@ -9,7 +11,7 @@ class MpdImportWorker final : public QObject {
     Q_OBJECT
 
 public:
-    MpdImportWorker(QString databasePath,
+    MpdImportWorker(StoreFile databasePath,
                     QString configPath,
                     QString musicDirectory,
                     QString host,
@@ -28,7 +30,7 @@ signals:
     void finished(int importedTracks, QString error);
 
 private:
-    QString m_databasePath;
+    StoreFile m_databasePath;
     QString m_configPath;
     QString m_musicDirectory;
     QString m_host;

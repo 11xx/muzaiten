@@ -1,3 +1,4 @@
+#include "StoreFixtureFile.h"
 // Offline search probes. Built by default, deliberately absent from CTest.
 // Usage: bench_search --library PATH [--scale N] [--queries FILE] [--repeat R]
 //        bench_search --library PATH --cold-build [--digest-out FILE]
@@ -1195,7 +1196,7 @@ int refreshProbe(const QString &librarySqlite, const QString &cacheDir)
 {
     qputenv("MUZAITEN_CACHE_DIR", cacheDir.toUtf8());
     QThread thread;
-    auto *worker = new Search::SearchWorker(librarySqlite);
+    auto *worker = new Search::SearchWorker(StoreFixtureFile::at(librarySqlite));
     worker->moveToThread(&thread);
     QObject::connect(&thread, &QThread::finished, worker, &QObject::deleteLater);
     QElapsedTimer clock;

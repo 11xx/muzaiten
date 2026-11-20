@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/StoreFile.h"
+
 #include "core/ScanRoot.h"
 #include "core/Track.h"
 #include <QObject>
@@ -37,7 +39,7 @@ Q_DECLARE_METATYPE(ScanOutcome)
 class ScanService final : public QObject {
     Q_OBJECT
 public:
-    ScanService(QString databasePath, Database &database, PlaylistDatabase &playlists,
+    ScanService(StoreFile databasePath, Database &database, PlaylistDatabase &playlists,
                 SettingsStore &settings, QObject *parent = nullptr);
     ~ScanService() override;
     bool running() const;
@@ -70,7 +72,7 @@ private:
     void finishScan(qint64 enumerated, qint64 indexed, qint64 skipped, bool canceled);
     void finishFill(qint64 enumerated, qint64 indexed, qint64 skipped, bool canceled);
     int profile() const;
-    QString m_databasePath;
+    StoreFile m_databasePath;
     Database &m_database;
     PlaylistDatabase &m_playlists;
     SettingsStore &m_settings;

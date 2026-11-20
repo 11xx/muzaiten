@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/StoreFile.h"
+
 #include "core/Track.h"
 #include "search/RankConfig.h"
 #include "search/ResultRanker.h"
@@ -35,7 +37,7 @@ class SearchWorker;
 class PlaylistAddDialog final : public QDialog {
     Q_OBJECT
 public:
-    PlaylistAddDialog(const QString &dbPath, const QString &playlistName, QWidget *parent = nullptr);
+    PlaylistAddDialog(const StoreFile &dbPath, const QString &playlistName, QWidget *parent = nullptr);
     ~PlaylistAddDialog() override;
 
     void setRankConfig(const Search::RankConfig &config);

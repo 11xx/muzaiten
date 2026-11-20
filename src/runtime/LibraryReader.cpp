@@ -18,7 +18,7 @@ public:
     explicit ReadStores(LibraryReader::Paths storePaths)
         : paths(std::move(storePaths)), library(QUuid::createUuid().toString()),
           playlists(QUuid::createUuid().toString()),
-          history(this->paths.history, ListenHistoryStore::Access::ReadOnly),
+          history(this->paths.history.path(), ListenHistoryStore::Access::ReadOnly),
           m_featuresStamp(featureStamp(this->paths.features))
     {
     }
@@ -26,11 +26,11 @@ public:
     {
         refreshFeatures();
         if (ready) return true;
-        if (!library.openReadOnly(paths.library)) {
+        if (!library.openReadOnly(paths.library.path())) {
             error = library.lastError();
             return false;
         }
-        if (!paths.playlists.isEmpty() && !playlists.openReadOnly(paths.playlists)) {
+        if (!paths.playlists.isEmpty() && !playlists.openReadOnly(paths.playlists.path())) {
             error = playlists.lastError();
             return false;
         }

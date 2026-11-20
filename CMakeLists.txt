@@ -459,6 +459,7 @@ set(MUZAITEN_HEADERS
 
 set(MUZAITEN_CORE_SOURCES
     src/app/AppPaths.cpp
+    src/app/StoreGeneration.cpp
     src/core/AsyncResult.h
     src/core/MediaRef.cpp
     src/core/PlainText.cpp

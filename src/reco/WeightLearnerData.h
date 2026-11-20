@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/StoreFile.h"
+
 #include "reco/WeightLearner.h"
 
 #include <QVector>
@@ -29,6 +31,6 @@ struct LoadResult {
 
 bool isEarlySkip(const QString &outcome, qint64 playedMs, qint64 durationMs);
 LoadResult loadSamples(const QSqlDatabase &history);
-LoadResult loadSamplesFromPath(const QString &path);
+LoadResult loadSamplesFromFile(const StoreFile &file);
 
 } // namespace WeightLearnerData

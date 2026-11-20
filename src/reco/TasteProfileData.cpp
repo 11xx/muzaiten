@@ -11,7 +11,7 @@
 
 namespace TasteProfiles {
 
-bool fromLibrary(const QString &libraryPath, const QString &featuresPath, bool optIn,
+bool fromLibrary(const StoreFile &libraryFile, const QString &featuresPath, bool optIn,
                  bool includeDecades, TasteProfile *profile, QString *error)
 {
     if (!optIn) {
@@ -19,14 +19,14 @@ bool fromLibrary(const QString &libraryPath, const QString &featuresPath, bool o
         return false;
     }
     QVector<TrackScorer::Candidate> tracks;
-    return libraryCandidates(libraryPath, featuresPath, &tracks, error)
+    return libraryCandidates(libraryFile, featuresPath, &tracks, error)
         && aggregate(tracks, optIn, includeDecades, profile, error);
 }
 
-bool libraryCandidates(const QString &libraryPath, const QString &featuresPath,
+bool libraryCandidates(const StoreFile &libraryFile, const QString &featuresPath,
                        QVector<TrackScorer::Candidate> *candidates, QString *error)
 {
-    if (!QFileInfo(libraryPath).isFile()) {
+    if (!QFileInfo(libraryFile.path()).isFile()) {
         *error = QStringLiteral("No local library is available for taste export.");
         return false;
     }
@@ -38,7 +38,7 @@ bool libraryCandidates(const QString &libraryPath, const QString &featuresPath,
             *error = QStringLiteral("Could not read taste aggregates from the local library: %1.").arg(reason);
             return false;
         };
-        if (!library.openReadOnly(libraryPath)) {
+        if (!library.openReadOnly(libraryFile.path())) {
             return unreadable(library.lastError());
         }
         QVector<RadioCandidateRow> rows;

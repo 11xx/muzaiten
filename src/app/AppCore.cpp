@@ -17,6 +17,7 @@
 #include "features/SongIdentity.h"
 #include "fs/LinkRoot.h"
 #include "ipc/IpcServer.h"
+#include "ipc/IpcSocket.h"
 #include "mpris/MprisService.h"
 #include "playback/AudioDeviceControl.h"
 #include "playback/DirectDeviceResolver.h"
@@ -244,15 +245,10 @@ QJsonArray reasonComponentsJson(const QList<TrackScorer::Component> &components)
 
 } // namespace
 
-AppCore::AppCore(QObject *parent)
-    : AppCore(nullptr, parent)
+AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *parent)
+    : QObject(parent), m_stores(std::move(generation))
 {
-}
-
-AppCore::AppCore(PlaybackBackend *backend, QObject *parent)
-    : QObject(parent)
-{
-    const auto health = StartupStorage::inspect();
+    const auto health = StartupStorage::inspect(m_stores);
     if (!health.ok()) throw StartupStorage::Failure(health);
     for (const auto &issue : health.issues) {
         m_storageWarnings.append(QStringLiteral("%1: %2 (%3)").arg(issue.store, issue.error, issue.path));
@@ -278,7 +274,7 @@ AppCore::AppCore(PlaybackBackend *backend, QObject *parent)
         StartupStorage::fail(QStringLiteral("playlists"), playlistDatabasePath(), m_playlistDb->lastError());
     }
 
-    const QString statePath = QDir(AppPaths::stateDir()).filePath(QStringLiteral("state.sqlite"));
+    const QString statePath = m_stores.settings(false).path();
     m_state = std::make_unique<SettingsStore>(statePath);
     if (!m_state->isOpen()) StartupStorage::fail(QStringLiteral("state"), statePath, m_state->lastError());
     connect(m_state->mirror().get(), &SettingsMirror::writeFailed, this,
@@ -287,7 +283,7 @@ AppCore::AppCore(PlaybackBackend *backend, QObject *parent)
             [this](quint64, const QString &error) { emit notice(QStringLiteral("Library settings write failed: %1").arg(error), 15000); });
     m_listenHistory = std::make_unique<ListenHistoryStore>(listenHistoryPath());
     if (!m_listenHistory->isOpen()) StartupStorage::fail(QStringLiteral("history"), listenHistoryPath(), m_listenHistory->lastError());
-    m_historyWriter = new HistoryWriter(listenHistoryPath(), this);
+    m_historyWriter = new HistoryWriter(m_stores.history(false), this);
     connect(m_historyWriter, &HistoryWriter::writeFailed, this, [this](quint64, const QString &error) {
         emit notice(QStringLiteral("Listening history write failed: %1").arg(error), 15000);
     });
@@ -296,11 +292,11 @@ AppCore::AppCore(PlaybackBackend *backend, QObject *parent)
     // that happens to cross the threshold. The scan writer's own library
     // connection keeps its automatic checkpoints.
     m_walCheckpointer = std::make_unique<WalCheckpointer>();
-    if (m_walCheckpointer->watch(databasePath())) m_database->disableAutoCheckpoint();
-    if (m_walCheckpointer->watch(statePath)) m_state->disableAutoCheckpoint();
-    if (m_walCheckpointer->watch(listenHistoryPath())) m_listenHistory->disableAutoCheckpoint();
+    if (m_walCheckpointer->watch(m_stores.library(false))) m_database->disableAutoCheckpoint();
+    if (m_walCheckpointer->watch(m_stores.settings(false))) m_state->disableAutoCheckpoint();
+    if (m_walCheckpointer->watch(m_stores.history(false))) m_listenHistory->disableAutoCheckpoint();
     sweepOrphanScrobbleTokens();
-    AppPaths::writeDefaultConfigIfMissing();
+    AppPaths::writeDefaultConfigIfMissing(m_stores.profile());
     m_radioProfileStore.load(m_database->setting(QStringLiteral("radio.scoringWeights")).toUtf8());
 
     m_features = std::make_unique<FeatureStore>(featuresPath());
@@ -380,10 +376,10 @@ AppCore::AppCore(PlaybackBackend *backend, QObject *parent)
         emit notice(QStringLiteral("Playback state save failed: %1").arg(error), 15000);
     });
     connect(m_output, &OutputController::playbackResumed, this, [this] { m_playbackStateKeeper->schedule(true); });
-    m_scanService = new ScanService(databasePath(), *m_database, *m_playlistDb, *m_state, this);
-    m_importService = new ImportService(databasePath(), playlistDatabasePath(), this);
-    m_ratingSyncService = new RatingSyncService(databasePath(), *m_database, *m_player, this);
-    m_analysisService = new AnalysisService(databasePath(), featuresPath(), this);
+    m_scanService = new ScanService(m_stores.library(false), *m_database, *m_playlistDb, *m_state, this);
+    m_importService = new ImportService(m_stores.library(false), m_stores.playlists(false), this);
+    m_ratingSyncService = new RatingSyncService(m_stores.library(false), *m_database, *m_player, this);
+    m_analysisService = new AnalysisService(m_stores.library(false), m_stores.settings(false), featuresPath(), this);
     connect(m_scanService, &ScanService::notice, this, &AppCore::notice);
     connect(m_importService, &ImportService::notice, this, &AppCore::notice);
     connect(m_ratingSyncService, &RatingSyncService::notice, this, &AppCore::notice);
@@ -400,7 +396,7 @@ AppCore::AppCore(PlaybackBackend *backend, QObject *parent)
     connect(m_analysisService, &AnalysisService::statusChanged, this, [this](const AnalysisStatus &status) {
         m_analysisRunning = status.running;
     });
-    m_extensions = new ExtensionHost(ExtensionHost::defaultPaths(), *m_state, this);
+    m_extensions = new ExtensionHost(ExtensionHost::defaultPaths(m_stores.profile()), *m_state, this);
     m_player->setMediaResolver(&m_extensions->resolver());
     connect(m_player, &PlayerCore::playbackSessionEvent, m_extensions, &ExtensionHost::recordSessionEvent);
     connect(m_extensions, &ExtensionHost::notice, this, &AppCore::notice);
@@ -781,7 +777,7 @@ void AppCore::reconfigureScrobblers()
         if (token.isEmpty() && destination == ScrobbleDestinationConfig::listenBrainzId())
             token = QString::fromLocal8Bit(qgetenv("LISTENBRAINZ_TOKEN")).trimmed();
         return token;
-    }, !scrobbleOffline(), listenHistoryPath());
+    }, !scrobbleOffline(), m_stores.history(false));
     QString key = m_database->setting(QStringLiteral("lastfm.apiKey")).trimmed();
     if (key.isEmpty()) key = QString::fromLocal8Bit(qgetenv("LASTFM_API_KEY")).trimmed();
     if (key.isEmpty()) key = QString::fromStdString(LastFmCredentials::defaultApiKey()).trimmed();
@@ -793,7 +789,7 @@ void AppCore::reconfigureScrobblers()
         Q_ARG(bool, lastFm != nullptr && lastFm->enabled), Q_ARG(bool, !scrobbleOffline()),
         Q_ARG(QString, key), Q_ARG(QString, secret),
         Q_ARG(QString, m_database->setting(QStringLiteral("lastfm.sessionKey"))),
-        Q_ARG(QString, listenHistoryPath()));
+        Q_ARG(StoreFile, m_stores.history(false)));
     const Track current = m_player->currentTrack();
     if (!current.path.isEmpty()) {
         const bool playing = m_playback->state() == PlaybackBackend::State::Playing;
@@ -809,17 +805,17 @@ QThread *AppCore::lastFmThread() const { return m_lastFmThread; }
 
 QString AppCore::databasePath() const
 {
-    return QDir(AppPaths::dataDir()).filePath(QStringLiteral("library.sqlite"));
+    return m_stores.library(false).path();
 }
 
 QString AppCore::playlistDatabasePath() const
 {
-    return QDir(AppPaths::dataDir()).filePath(QStringLiteral("playlists.sqlite"));
+    return m_stores.playlists(false).path();
 }
 
 QString AppCore::featuresPath() const
 {
-    return QDir(AppPaths::dataDir()).filePath(QStringLiteral("features.sqlite"));
+    return m_stores.features(false);
 }
 
 QString AppCore::featuresBinary()
@@ -893,7 +889,7 @@ void AppCore::finishFeatureIndexMaintenance(const QString &failure)
 
 QString AppCore::listenHistoryPath() const
 {
-    return QDir(AppPaths::dataDir()).filePath(QStringLiteral("history.sqlite"));
+    return m_stores.history(false).path();
 }
 
 bool AppCore::scrobbleOffline() const
@@ -1099,7 +1095,8 @@ void AppCore::setupIpcHandler()
     m_ipc->setHandler([this](const QString &command, const QJsonObject &args) {
         return handleIpcCommand(command, args);
     });
-    if (!m_ipc->listen()) {
+    const QString stateDir = AppPaths::stateDir(m_stores.profile(), true);
+    if (!m_ipc->listen(IpcSocket::serverPath(stateDir), IpcSocket::lockPath(stateDir))) {
         qWarning("muzaiten: IPC socket unavailable: %s", qPrintable(m_ipc->lastError()));
     }
 }
@@ -1362,9 +1359,9 @@ RadioSources AppCore::radioSources() const
 RadioStorePaths AppCore::radioStorePaths() const
 {
     return RadioStorePaths{
-        databasePath(),
+        m_stores.library(false),
         featuresPath(),
-        listenHistoryPath(),
+        m_stores.history(false),
         m_features != nullptr && m_features->isOpen(),
     };
 }
@@ -2707,7 +2704,7 @@ QString AppCore::startBackfill(const QString &service)
     }
 
     const ScrobbleBackfill::LibraryIndex index = buildLibraryIndex();
-    const QString historyPath = listenHistoryPath();
+    const StoreFile history = m_stores.history(false);
     if (normalized == QLatin1String("listenbrainz")) {
         const QString token = m_database->setting(QStringLiteral("listenbrainz.token")).trimmed();
         if (token.isEmpty()) {
@@ -2726,7 +2723,7 @@ QString AppCore::startBackfill(const QString &service)
         m_backfillStatus.running = true;
         emit backfillStatusChanged();
         QMetaObject::invokeMethod(m_scrobbleBackfill, "startListenBrainzImport", Qt::QueuedConnection,
-                                  Q_ARG(QString, token), Q_ARG(QString, historyPath),
+                                  Q_ARG(QString, token), Q_ARG(StoreFile, history),
                                   Q_ARG(ScrobbleBackfill::LibraryIndex, index));
     } else {
         const QString username = m_database->setting(QStringLiteral("lastfm.username")).trimmed();
@@ -2748,7 +2745,7 @@ QString AppCore::startBackfill(const QString &service)
         emit backfillStatusChanged();
         QMetaObject::invokeMethod(m_scrobbleBackfill, "startLastFmCountSync", Qt::QueuedConnection,
                                   Q_ARG(QString, apiKey), Q_ARG(QString, username),
-                                  Q_ARG(QString, historyPath),
+                                  Q_ARG(StoreFile, history),
                                   Q_ARG(ScrobbleBackfill::LibraryIndex, index));
     }
     return QStringLiteral("started");

@@ -13,7 +13,7 @@
 #include <QUuid>
 #include <utility>
 
-ScanService::ScanService(QString databasePath, Database &database, PlaylistDatabase &playlists,
+ScanService::ScanService(StoreFile databasePath, Database &database, PlaylistDatabase &playlists,
                          SettingsStore &settings, QObject *parent)
     : QObject(parent), m_databasePath(std::move(databasePath)), m_database(database), m_playlists(playlists), m_settings(settings) {}
 ScanService::~ScanService() { Q_ASSERT(idle()); }
@@ -107,7 +107,7 @@ void ScanService::startScan(const QString &root, int rootId)
     options.delivery = std::make_shared<ScanDelivery>();
     options.loadFingerprints = [databasePath = m_databasePath, rootPath = m_root] {
         Database database(QStringLiteral("scan-fingerprints-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-        if (!database.openReadOnly(databasePath)) return std::expected<QHash<QString, TrackFingerprint>, QString>(std::unexpected(database.lastError()));
+        if (!database.openReadOnly(databasePath.path())) return std::expected<QHash<QString, TrackFingerprint>, QString>(std::unexpected(database.lastError()));
         return database.trackFingerprints(rootPath);
     };
     auto *thread = new QThread(this);

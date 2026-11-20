@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/StoreFile.h"
+
 #include "scrobble/ListenHistoryStore.h"
 
 #include <QHash>
@@ -65,12 +67,12 @@ public slots:
     // Import full ListenBrainz history: validate token -> username, then page
     // /1/user/{name}/listens downward by max_ts from the persisted cursor (or
     // now). Cheap to re-run: INSERT OR IGNORE + cross-dedup make it incremental.
-    void startListenBrainzImport(const QString &token, const QString &historyPath,
+    void startListenBrainzImport(const QString &token, const StoreFile &history,
                                  const ScrobbleBackfill::LibraryIndex &index);
     // Sync Last.fm play counts: page user.getTopTracks(period=overall) and upsert
     // playcount baselines.
     void startLastFmCountSync(const QString &apiKey, const QString &username,
-                              const QString &historyPath, const ScrobbleBackfill::LibraryIndex &index);
+                              const StoreFile &history, const ScrobbleBackfill::LibraryIndex &index);
     // Cancel the running import between requests; aborts any in-flight reply and
     // emits a failed finish. No-op when idle.
     void abort();
@@ -86,7 +88,7 @@ signals:
 private:
     enum class Job { None, ListenBrainz, LastFm };
 
-    bool beginJob(Job job, const QString &historyPath);
+    bool beginJob(Job job, const StoreFile &history);
     void endJob();
     void finishFailed(const QString &message);
 

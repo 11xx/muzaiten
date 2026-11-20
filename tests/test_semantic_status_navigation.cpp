@@ -188,6 +188,7 @@ public:
             environment.stateSettings.get(), environment.librarySettings.get(), artwork.get());
     }
     SettingsMirror *settings() { return runtime.client().environment().stateSettings.get(); }
+    QString settingsPath() { return runtime.client().environment().settingsPath.path(); }
     QString featuresPath() { return runtime.client().environment().featuresPath; }
     SemanticProcessState processState(quint64 generation = 0)
     {
@@ -567,7 +568,7 @@ private slots:
         QVERIFY(core.hasSemanticProcess(window.m_semanticStatusGeneration));
         QCOMPARE(readFixtureObject(fixture.startedPath()).value(QStringLiteral("args")).toArray(),
                  (QJsonArray{QStringLiteral("status"), QStringLiteral("--semantic-only"),
-                             QStringLiteral("--json")}));
+                             QStringLiteral("--state"), core.settingsPath(), QStringLiteral("--json")}));
         QVERIFY(!QFileInfo::exists(fixture.downloadPath()));
         QVERIFY(fixture.release());
         const QString resultName = forDownload ? QStringLiteral("semantic.model.consent")
@@ -834,6 +835,8 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "e
         QTRY_VERIFY(QFileInfo::exists(fixture.downloadPath()));
         QCOMPARE(readFixtureObject(fixture.downloadPath()).value(QStringLiteral("args")).toArray(),
                  (QJsonArray{QStringLiteral("model"), QStringLiteral("download"),
+                             QStringLiteral("--state"), core.settingsPath(),
+                             QStringLiteral("--features"), core.featuresPath(),
                              QStringLiteral("--components"), components, QStringLiteral("--progress=jsonl")}));
         QTRY_VERIFY(!core.processState().modelRunning);
         QTRY_COMPARE(window.statusBar()->currentMessage(), QStringLiteral("Semantic model is ready"));

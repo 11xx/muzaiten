@@ -5,6 +5,8 @@ demo-screens`. The target builds the application and captures each view in a
 disposable profile. Python 3 provides SQLite online backups, including committed
 WAL data, from the default XDG data, state and cache directories on every run.
 An inherited `MUZAITEN_STATE_ROOT` does not select the source profile.
+The snapshot source uses the legacy generation. A request for an experimental
+generation is refused before the tool opens the source databases.
 Unsaved state in another process cannot be copied; closing the player first
 also gives the independent database snapshots a consistent stopping point.
 The copies live beside the output directory and are removed after the run.

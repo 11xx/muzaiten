@@ -1,3 +1,4 @@
+#include "StoreFixtureFile.h"
 #include <sstream>
 #define private public
 #include "app/AppCore.h"
@@ -544,7 +545,7 @@ private slots:
         track.title = QStringLiteral("Retagged");
         QVERIFY(core.database()->upsertTrack(track));
         {
-            Search::SearchWorker worker(core.databasePath());
+            Search::SearchWorker worker(core.stores().library(false));
             worker.rebuildIndex();
             worker.clearIndex();
             QCoreApplication::processEvents();
@@ -558,7 +559,7 @@ private slots:
 
     void searchSubmissionCoalescesObsoleteQueries()
     {
-        Search::SearchWorker worker(QStringLiteral("unused"));
+        Search::SearchWorker worker(StoreFixtureFile::at(QStringLiteral("unused")));
         QSignalSpy results(&worker, &Search::SearchWorker::resultsReady);
         worker.submitQuery(1, QStringLiteral("first"), false);
         worker.submitQuery(2, QString(), false);

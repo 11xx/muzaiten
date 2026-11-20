@@ -1,6 +1,5 @@
 #include "ui/TasteProfileDialog.h"
 
-#include "app/AppPaths.h"
 #include "reco/TasteProfile.h"
 #include "reco/TrackScorer.h"
 
@@ -46,12 +45,12 @@ struct ExportPreview {
     QString errors[2];
 };
 
-ExportPreview buildExportPreview(const QString &libraryPath, const QString &featuresPath)
+ExportPreview buildExportPreview(const StoreFile &library, const QString &featuresPath)
 {
     ExportPreview preview;
     QVector<TrackScorer::Candidate> tracks;
     QString error;
-    if (!TasteProfiles::libraryCandidates(libraryPath, featuresPath, &tracks, &error)) {
+    if (!TasteProfiles::libraryCandidates(library, featuresPath, &tracks, &error)) {
         preview.errors[0] = preview.errors[1] = error;
         return preview;
     }
@@ -67,7 +66,8 @@ ExportPreview buildExportPreview(const QString &libraryPath, const QString &feat
 
 } // namespace
 
-TasteProfileDialog::TasteProfileDialog(QWidget *parent) : QDialog(parent)
+TasteProfileDialog::TasteProfileDialog(StoreFile library, QString featuresPath, QWidget *parent)
+    : QDialog(parent), m_library(std::move(library)), m_featuresPath(std::move(featuresPath))
 {
     setWindowTitle(QStringLiteral("Taste profiles"));
     auto *layout = new QVBoxLayout(this);
@@ -160,9 +160,7 @@ void TasteProfileDialog::exportProfile()
         show();
     });
     connect(decades, &QCheckBox::toggled, &preview, [&](bool) { show(); });
-    const QDir dataDirectory(AppPaths::dataDir());
-    reading.setFuture(QtConcurrent::run(buildExportPreview, dataDirectory.filePath(QStringLiteral("library.sqlite")),
-                                        dataDirectory.filePath(QStringLiteral("features.sqlite"))));
+    reading.setFuture(QtConcurrent::run(buildExportPreview, m_library, m_featuresPath));
     if (preview.exec() != QDialog::Accepted || bytes.isEmpty()) {
         return;
     }

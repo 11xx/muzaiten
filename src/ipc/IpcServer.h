@@ -39,10 +39,10 @@ public:
     // returns an empty Reply.
     Reply deferReply();
 
-    // Listens at the given path (default: IpcSocket::serverPath()), taking an
+    // Listens at the given path, taking an
     // atomic per-state lock before removing any stale socket file. False +
     // lastError() on failure; never fatal to the app.
-    bool listen(QString path = {});
+    bool listen(QString path, QString lockPath = {});
     QString serverPath() const;
     QString lastError() const;
 

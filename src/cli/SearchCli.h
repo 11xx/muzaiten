@@ -8,6 +8,7 @@
 // SearchIndex. The non-interactive `search <text>` and the interactive fzf
 // picker both build on this.
 
+#include "app/StoreFile.h"
 #include "search/SearchIndex.h"
 #include "search/SearchRecord.h"
 
@@ -16,9 +17,6 @@
 #include <functional>
 
 namespace SearchCli {
-
-// Path to the library database (AppPaths::dataDir()/library.sqlite).
-QString libraryDbPath();
 
 // Path to the on-disk search cache (shared with the GUI).
 QString cachePath();
@@ -40,12 +38,12 @@ struct LoadResult {
 
 // Populate `index` from a matching cache or a consistent database read snapshot.
 // Stale/missing/corrupt caches and forceRefresh trigger a rebuild.
-LoadResult loadIndex(Search::SearchIndex &index, bool forceRefresh);
+LoadResult loadIndex(const StoreFile &library, Search::SearchIndex &index, bool forceRefresh);
 
 // Like loadIndex, but streams each record to `sink` as it becomes available
 // instead of materializing a SearchIndex — so the fzf picker can show rows
 // immediately. From a matching cache it streams during deserialization; on a
 // miss, stale cache or forceRefresh it streams a database snapshot instead.
-LoadResult streamRecords(const std::function<void(const Search::SearchRecord &)> &sink, bool forceRefresh);
+LoadResult streamRecords(const StoreFile &library, const std::function<void(const Search::SearchRecord &)> &sink, bool forceRefresh);
 
 } // namespace SearchCli

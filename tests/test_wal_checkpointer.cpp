@@ -1,3 +1,4 @@
+#include "StoreFixtureFile.h"
 #include "db/SettingsStore.h"
 #include "db/SettingsMirror.h"
 #include "db/WalCheckpointer.h"
@@ -175,7 +176,7 @@ void TestWalCheckpointer::checkpointerRestartsTheWalOnceWritesPause()
     QVERIFY(written.has_value());
     QVERIFY(written->frames >= WalCheckpointer::kIdleCheckpointFrames);
     QVERIFY(written->frames < WalCheckpointer::kForcedCheckpointFrames);
-    QVERIFY(checkpointer.watch(path));
+    QVERIFY(checkpointer.watch(StoreFixtureFile::at(path)));
 
     // Restarted, and truncated to the restarting write's one frame.
     QTRY_VERIFY_WITH_TIMEOUT(walHeader(path)->checkpointSequence != written->checkpointSequence
@@ -202,7 +203,7 @@ void TestWalCheckpointer::checkpointerLeavesASmallWalAlone()
     QVERIFY(store.isOpen());
     QVERIFY(store.disableAutoCheckpoint());
     WalCheckpointer checkpointer(10ms);
-    QVERIFY(checkpointer.watch(path));
+    QVERIFY(checkpointer.watch(StoreFixtureFile::at(path)));
 
     for (int i = 0; i < 50; ++i) QVERIFY(store.setSetting(QStringLiteral("key.%1").arg(i), QString::number(i)));
     QVERIFY(flushSettings(store));
@@ -226,7 +227,7 @@ void TestWalCheckpointer::checkpointerCheckpointsWritesThatNeverPause()
     QVERIFY(store.isOpen());
     QVERIFY(store.disableAutoCheckpoint());
     WalCheckpointer checkpointer(10ms);
-    QVERIFY(checkpointer.watch(path));
+    QVERIFY(checkpointer.watch(StoreFixtureFile::at(path)));
     QVERIFY(store.setSetting(QStringLiteral("volume"), QStringLiteral("0")));
     QVERIFY(flushSettings(store));
     const std::optional<WalHeader> before = walHeader(path);

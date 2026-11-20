@@ -6,6 +6,8 @@
 #include <QVector>
 #include <stdexcept>
 
+class StoreGeneration;
+
 namespace StartupStorage {
 
 struct Issue {
@@ -29,7 +31,7 @@ public:
     const Report report;
 };
 
-Report inspect();
+Report inspect(const StoreGeneration &generation);
 [[noreturn]] void fail(const QString &store, const QString &path, const QString &error);
 
 } // namespace StartupStorage

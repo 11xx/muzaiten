@@ -29,6 +29,10 @@
 
 ### Changed
 
+- The desktop, CLI and feature tools bind their store profile before opening
+  databases. Requests for an unavailable store generation fail before
+  startup or offline commands can touch a store.
+
 - The desktop uses queued commands and snapshots from a headless runtime.
   PlayerCore and its playback backend share a runtime thread to preserve
   gapless ordering. Library and history work uses owned worker connections,

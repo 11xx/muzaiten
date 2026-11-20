@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app/StartupStorage.h"
+#include "app/StoreFile.h"
 #include "runtime/CoreCommands.h"
 #include "runtime/ScanService.h"
 #include "runtime/ImportService.h"
@@ -23,7 +24,8 @@ class SettingsMirror;
 struct RuntimeEnvironment {
     std::shared_ptr<SettingsMirror> stateSettings;
     std::shared_ptr<SettingsMirror> librarySettings;
-    QString libraryPath, playlistPath, historyPath, featuresPath;
+    StoreFile libraryPath, playlistPath, historyPath, settingsPath;
+    QString featuresPath, artworkPath;
     QStringList storageWarnings;
 };
 Q_DECLARE_METATYPE(RuntimeEnvironment)
@@ -36,7 +38,7 @@ public:
     explicit RuntimeHost(QObject *parent = nullptr);
     RuntimeHost(Mode mode, BackendFactory backendFactory = {}, QObject *parent = nullptr);
     ~RuntimeHost() override;
-    void start();
+    void start(const StoreGeneration &generation);
     void shutdown(std::chrono::milliseconds budget = std::chrono::milliseconds(5000));
     // Owning-thread setup and inspection for Inline tests only.
     AppCore *inlineRuntime() const;

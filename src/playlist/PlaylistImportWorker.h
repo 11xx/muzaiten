@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/StoreFile.h"
+
 // Background matcher for playlist imports. Lives on its own QThread (same
 // pattern as Search::SearchWorker): builds the search index once from the
 // library DB, then resolves a whole batch of ImportEntry rows through
@@ -26,7 +28,7 @@ struct PlaylistImportMatch {
 class PlaylistImportWorker : public QObject {
     Q_OBJECT
 public:
-    explicit PlaylistImportWorker(QString dbPath, QObject *parent = nullptr);
+    explicit PlaylistImportWorker(StoreFile dbPath, QObject *parent = nullptr);
     ~PlaylistImportWorker() override;
 
 public slots:
@@ -46,7 +48,7 @@ signals:
 private:
     bool ensureIndex(quint64 generation, const PlaylistImportCancellation &cancelled);
 
-    QString m_dbPath;
+    StoreFile m_dbPath;
     Search::SearchIndex m_index;
     bool m_indexBuilt = false;
     Database *m_db = nullptr;  // opened on the worker thread

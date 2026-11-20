@@ -19,21 +19,29 @@ def snapshot(source, destination):
             src.backup(dst)
 
 
-def copy_profile(root):
+def snapshot_sources():
+    request = os.environ.get("MUZAITEN_STORE_GENERATION", "").strip()
+    if request and request != "legacy":
+        raise RuntimeError("A non-legacy store generation requires an explicit isolated state root. "
+                           "Demo snapshots use the ordinary XDG profile.")
     home = Path.home()
     homes = {
         "data": Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share"),
         "state": Path(os.environ.get("XDG_STATE_HOME") or home / ".local/state"),
         "cache": Path(os.environ.get("XDG_CACHE_HOME") or home / ".cache"),
     }
-    for area, names in {"data": ("library.sqlite", "playlists.sqlite", "history.sqlite"),
-                        "state": ("state.sqlite",), "cache": ("artwork.sqlite",)}.items():
-        for name in names:
-            source = homes[area] / "muzaiten" / name
-            if source.is_file():
-                snapshot(source, root / area / name)
-            elif name == "library.sqlite":
-                raise RuntimeError(f"Library database not found: {source}")
+    return [(homes[area] / "muzaiten" / name, Path(area) / name)
+            for area, names in {"data": ("library.sqlite", "playlists.sqlite", "history.sqlite"),
+                                "state": ("state.sqlite",), "cache": ("artwork.sqlite",)}.items()
+            for name in names]
+
+
+def copy_profile(sources, root):
+    for source, relative in sources:
+        if source.is_file():
+            snapshot(source, root / relative)
+        elif source.name == "library.sqlite":
+            raise RuntimeError(f"Library database not found: {source}")
 
 
 def animated_png(path):
@@ -82,13 +90,14 @@ def main():
     parser.add_argument("--app", required=True)
     parser.add_argument("--output", required=True)
     args, capture_args = parser.parse_known_args()
+    sources = snapshot_sources()
     output = Path(args.output).resolve()
     output.mkdir(parents=True, exist_ok=True)
     # Keep the database copies on the output filesystem, not a RAM-backed /tmp.
     with tempfile.TemporaryDirectory(prefix=".demo-run-", dir=output.parent) as temporary:
         run = Path(temporary)
         state = run / "profile"
-        copy_profile(state)
+        copy_profile(sources, state)
         images = run / "images"
         env = dict(os.environ, QT_QPA_PLATFORM="offscreen", MUZAITEN_STATE_ROOT=str(state),
                    MUZAITEN_DEMO_SILENT_AUDIO="1")

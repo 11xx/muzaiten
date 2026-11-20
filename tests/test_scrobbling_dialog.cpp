@@ -1,3 +1,4 @@
+#include "StoreFixtureFile.h"
 #include "scrobble/ScrobbleDestination.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
@@ -68,13 +69,13 @@ private:
     {
         m_dir = std::make_unique<QTemporaryDir>();
         const LibraryReader::Paths paths{
-            m_dir->filePath(QStringLiteral("library.sqlite")), m_dir->filePath(QStringLiteral("playlists.sqlite")),
-            m_dir->filePath(QStringLiteral("history.sqlite")), m_dir->filePath(QStringLiteral("features.sqlite"))};
+            StoreFixtureFile::at(m_dir->filePath(QStringLiteral("library.sqlite"))), StoreFixtureFile::at(m_dir->filePath(QStringLiteral("playlists.sqlite"))),
+            StoreFixtureFile::at(m_dir->filePath(QStringLiteral("history.sqlite"))), m_dir->filePath(QStringLiteral("features.sqlite"))};
         {
             Database library(QUuid::createUuid().toString());
-            if (!library.open(paths.library)) return {};
+            if (!library.open(paths.library.path())) return {};
             PlaylistDatabase playlists(QUuid::createUuid().toString());
-            if (!playlists.open(paths.playlists)) return {};
+            if (!playlists.open(paths.playlists.path())) return {};
         }
         m_store = std::make_unique<ListenHistoryStore>(m_dir->filePath(QStringLiteral("history.sqlite")));
         m_destinations = ScrobbleDestinationConfig::defaults();

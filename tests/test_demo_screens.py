@@ -14,6 +14,19 @@ PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0
 
 
 class DemoRunnerTest(unittest.TestCase):
+    def test_experimental_generation_refuses_before_opening_xdg_source(self):
+        with tempfile.TemporaryDirectory(prefix="demo-test-") as temporary:
+            root = Path(temporary)
+            output = root / "output"
+            env = dict(os.environ, XDG_DATA_HOME=str(root / "data"),
+                       XDG_STATE_HOME=str(root / "state"), XDG_CACHE_HOME=str(root / "cache"),
+                       MUZAITEN_STATE_ROOT=str(root / "isolated"), MUZAITEN_STORE_GENERATION="domain-test")
+            result = subprocess.run([sys.executable, str(RUNNER), "--app", str(root / "capture"),
+                                     "--output", str(output)], env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Demo snapshots use the ordinary XDG profile", result.stderr)
+            self.assertFalse(output.exists())
+
     def test_live_wal_repeated_capture_and_optimizer_skip(self):
         with tempfile.TemporaryDirectory(prefix="demo-test-") as temporary:
             root = Path(temporary)

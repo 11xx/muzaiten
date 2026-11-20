@@ -9,7 +9,7 @@ namespace IpcSocket {
 // Local socket path for this state root: a muzaiten instance running against a
 // different state root (dev-state, agent-state, ...) gets a different socket,
 // so a ctl invocation only ever talks to the instance sharing its environment.
-QString serverPath();
-QString lockPath();
+QString serverPath(const QString &stateDir);
+QString lockPath(const QString &stateDir);
 
 } // namespace IpcSocket

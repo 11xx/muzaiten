@@ -10,7 +10,7 @@
 
 namespace Search {
 
-SearchWorker::SearchWorker(const QString &dbPath, QObject *parent, CacheWriter writer)
+SearchWorker::SearchWorker(const StoreFile &dbPath, QObject *parent, CacheWriter writer)
     : QObject(parent)
     , m_dbPath(dbPath)
     , m_cacheWriter(writer ? std::move(writer) : CacheWriter{
@@ -62,7 +62,7 @@ void SearchWorker::startBuild(bool forceRefresh)
         const QString connName = QStringLiteral("search-worker-%1")
                                      .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
         m_db = new Database(connName);
-        if (!m_db->open(m_dbPath)) {
+        if (!m_db->open(m_dbPath.path())) {
             const QString err = m_db->lastError();
             delete m_db;
             m_db = nullptr;

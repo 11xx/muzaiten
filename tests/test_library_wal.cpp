@@ -1,3 +1,4 @@
+#include "StoreFixtureFile.h"
 // The library's WAL with its writers: the window's connection, which hands its
 // checkpoints to a WalCheckpointer, and the scan writer's connection, which
 // checkpoints its own commits and brakes on a large WAL.
@@ -368,7 +369,7 @@ LibraryWalTest::ScanResult LibraryWalTest::scanWithWindowRatings(bool checkpoint
     if (checkpointer) {
         window.writeWalFrame();
         walCheckpointer = std::make_unique<WalCheckpointer>(5ms);
-        if (!walCheckpointer->watch(path) || !window.disableAutoCheckpoint()) {
+        if (!walCheckpointer->watch(StoreFixtureFile::at(path)) || !window.disableAutoCheckpoint()) {
             result.failures.append(QStringLiteral("the checkpointer could not watch the library"));
             return result;
         }
@@ -378,7 +379,7 @@ LibraryWalTest::ScanResult LibraryWalTest::scanWithWindowRatings(bool checkpoint
     options.walBrakeBytes = 8 * 1024 * 1024;
     options.walBrakeRetry = 5ms;
     {
-        ScanIngestService service(path, options);
+        ScanIngestService service(StoreFixtureFile::at(path), options);
         connect(&service, &ScanIngestService::failed, this,
                 [&](quint64, const QString &error) { result.failures.append(error); });
         connect(&service, &ScanIngestService::placeholdersCommitted, this,

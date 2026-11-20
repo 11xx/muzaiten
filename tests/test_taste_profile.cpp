@@ -1,3 +1,4 @@
+#include "StoreFixtureFile.h"
 #include "app/AppPaths.h"
 #include "core/FoldKey.h"
 #include "core/MetadataBlob.h"
@@ -490,7 +491,7 @@ void TasteProfileTest::libraryScope()
     const QByteArray before = QCryptographicHash::hash(readFile(libraryPath), QCryptographicHash::Sha256);
     TasteProfile profile;
     QString error;
-    QVERIFY2(TasteProfiles::fromLibrary(libraryPath, root + QStringLiteral("/features.sqlite"), true, false,
+    QVERIFY2(TasteProfiles::fromLibrary(StoreFixtureFile::at(libraryPath), root + QStringLiteral("/features.sqlite"), true, false,
                                         &profile, &error), qPrintable(error));
     // Library-disabled roots, rows outside every enabled root, unplayable rows
     // and "Don't learn from this" tracks stay out; "Never play on radio" stays in.
@@ -515,7 +516,7 @@ void TasteProfileTest::libraryScope()
         QSqlDatabase::removeDatabase(connection);
     }
     const QByteArray outdatedBefore = readFile(outdated);
-    QVERIFY(!TasteProfiles::fromLibrary(outdated, {}, true, false, &profile, &error));
+    QVERIFY(!TasteProfiles::fromLibrary(StoreFixtureFile::at(outdated), {}, true, false, &profile, &error));
     QVERIFY2(error.contains(QStringLiteral("schema")), qPrintable(error));
     QCOMPARE(readFile(outdated), outdatedBefore);
 }

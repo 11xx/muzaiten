@@ -1,6 +1,5 @@
 #include "ipc/IpcServer.h"
 
-#include "ipc/IpcSocket.h"
 
 #include <QJsonDocument>
 #include <QJsonParseError>
@@ -77,15 +76,9 @@ void IpcServer::answer(QLocalSocket *socket, quint64 request, const QByteArray &
     }
 }
 
-bool IpcServer::listen(QString path)
+bool IpcServer::listen(QString path, QString lockPath)
 {
-    QString lockPath;
-    if (path.isEmpty()) {
-        path = IpcSocket::serverPath();
-        lockPath = IpcSocket::lockPath();
-    } else {
-        lockPath = path + QStringLiteral(".lock");
-    }
+    if (lockPath.isEmpty()) lockPath = path + QStringLiteral(".lock");
     auto lock = std::make_unique<QLockFile>(lockPath);
     if (!lock->tryLock(0)) {
         m_lastError = QStringLiteral("another muzaiten instance already owns %1").arg(lockPath);

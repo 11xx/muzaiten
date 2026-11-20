@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/StoreFile.h"
+
 #include <QJsonObject>
 #include <QString>
 #include <QVector>
@@ -22,8 +24,8 @@ struct Result {
 // "vector"/"embedding". Used for --query-vector-json style inputs too.
 QVector<float> parseVectorJson(const QByteArray &json, QString *error);
 
-// Spawns `muzaiten-features query <text> --json` (sibling binary first,
-// then PATH) and parses its terminal JSON.
-Result viaFeatures(const QString &text, int timeoutMs, const std::function<bool()> &canceled = {});
+// Spawns the query helper with the caller's selected stores and parses its JSON.
+Result viaFeatures(const QString &text, const StoreFile &settings, const QString &featuresPath,
+                   int timeoutMs, const std::function<bool()> &canceled = {});
 
 } // namespace QueryEmbedding

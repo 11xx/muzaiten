@@ -1,3 +1,4 @@
+#include "StoreFixtureFile.h"
 #include "db/Database.h"
 #include "mpd/MpdImportWorker.h"
 
@@ -127,7 +128,7 @@ void MpdImportWorkerTest::importWaitsForAnotherLibraryWriter()
         ::close(clientFd);
     });
 
-    MpdImportWorker worker(path, QStringLiteral("/etc/mpd.conf"), QStringLiteral("/music"),
+    MpdImportWorker worker(StoreFixtureFile::at(path), QStringLiteral("/etc/mpd.conf"), QStringLiteral("/music"),
                            QStringLiteral("127.0.0.1"), port, 3000);
     QSignalSpy finished(&worker, &MpdImportWorker::finished);
     worker.run();

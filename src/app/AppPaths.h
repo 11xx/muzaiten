@@ -3,8 +3,8 @@
 #include <QString>
 
 // Resolves the application's on-disk locations following the XDG Base Directory
-// spec, with explicit, fully customizable overrides. Each accessor ensures the
-// directory exists and returns it (already suffixed with the app subdirectory).
+// spec, with explicit overrides. Directory accessors create directories when
+// requested. Profile resolution only reads the path configuration.
 //
 // Per-category precedence (highest first):
 //   1. CLI flag:  --data-dir / --state-dir / --cache-dir / --config-dir
@@ -14,27 +14,41 @@
 //                 MUZAITEN_STATE_ROOT env -> <root>/{data,state,cache,config}
 //   4. dev shortcut: --dev-state flag (qApp property muzaiten.devState) or
 //                 MUZAITEN_DEV_STATE env -> combined root = <cwd>/dev-state
-//   5. default:   $XDG_<KIND>_HOME (or the spec fallback ~/.local/share, ~/.local/state,
+//   5. config:   [paths] values in muzaiten.conf (data, state, cache)
+//   6. default:  $XDG_<KIND>_HOME (or the spec fallback ~/.local/share, ~/.local/state,
 //                 ~/.cache, ~/.config) + /muzaiten
 namespace AppPaths {
 
-QString dataDir();   // XDG_DATA_HOME  - library.sqlite
+struct Profile {
+    QString root;
+    QString data;
+    QString state;
+    QString cache;
+    QString config;
+    bool dataUsesConfig = false;
+    bool stateUsesConfig = false;
+    bool cacheUsesConfig = false;
+};
+
+// Resolve without creating anything. The ordinary profile ignores explicit
+// overrides and identifies the config/XDG profile that dark stores must avoid.
+Profile resolveProfile();
+Profile ordinaryProfile();
+Profile xdgProfile();
+void useProcessProfile(const Profile &profile);
+// Observe pending path configuration for cancellation of stale UI requests.
+QString requestedDataDir();
+QString dataDir(const Profile &profile, bool create);
+QString stateDir(const Profile &profile, bool create);
+QString cacheDir(const Profile &profile, bool create);
+
 QString stateDir();  // XDG_STATE_HOME - state.sqlite, pending-scrobble queues
 QString cacheDir();  // XDG_CACHE_HOME - artwork.sqlite, mpd-artwork/
 QString configDir(); // XDG_CONFIG_HOME - holds the config file
 
-// The same locations as dataDir() / stateDir(), resolved without creating any
-// directory (the config file is consulted only if it already exists). For
-// read-only diagnostics that must leave a fresh root untouched.
-QString dataDirWithoutCreating();
-QString stateDirWithoutCreating();
-
-// Path to the INI config file (configDir()/muzaiten.conf).
-QString configFilePath();
-
 // Writes a fully-commented template config file if none exists yet (no-op
 // otherwise). Reading uses the [paths] section as a precedence layer below
 // CLI flags / env / --state-root and above the XDG default.
-void writeDefaultConfigIfMissing();
+void writeDefaultConfigIfMissing(const Profile &profile);
 
 } // namespace AppPaths
