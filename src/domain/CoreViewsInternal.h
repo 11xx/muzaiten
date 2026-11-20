@@ -33,6 +33,8 @@ public:
     PreferredIdentifier preferred(std::string_view subject, std::span<const std::string> namespaces,
         std::span<const std::string> keys);
     std::vector<std::string> covers(std::string_view subject);
+    binding::RecordingPreview recordingBinding(const binding::RecordingBucket &bucket, std::uint64_t frontier);
+
 
     const AliasGroup &sourceGroup(std::string_view recording);
     std::optional<musicdata::Value> entity(std::string_view member);
@@ -46,7 +48,7 @@ private:
     std::vector<std::string> linkIds(RowId key);
     void observations(std::string_view subject, std::span<const std::string_view> kinds,
         const std::function<void(musicdata::Value)> &visit);
-    musicdata::Value decode(musicdata::ByteView body);
+    musicdata::Value decode(musicdata::ByteView body) { return budget.decode(body); }
 
     struct Revision;
     Revision annotation(Query &row);
@@ -54,7 +56,7 @@ private:
     using TrackBindings = std::map<std::string, std::vector<std::string>>;
     TrackBindings playTracks(const AliasGroup &recording);
     SubjectIdentifiers identifiers(const AliasGroup &group, const TrackBindings &tracks);
-    MetadataView metadata(const AliasGroup &group);
+    MetadataView metadata(const AliasGroup &group, bool catalogueOnly = false);
     std::vector<RecordingSource> sources(const AliasGroup &group, const TrackBindings &tracks);
     IdentifierLookup lookupIdentifier(std::string_view normalized, bool observationsAndCandidates);
 

@@ -18,6 +18,7 @@
 
 namespace muzaiten::domain {
 
+namespace binding { struct RecordingBucket; struct RecordingPreview; }
 namespace detail { class GenerationLease; class LocalSnapshot; class Transaction; struct PairProtocol; }
 class SourceIndex;
 class DomainCoordinator;
@@ -250,6 +251,9 @@ public:
     CoreResult<std::vector<std::string>> similarCovers(std::string_view artwork, const CoreViewOptions &options = {}) const;
     CoreResult<std::vector<CatalogueView>> catalogueViews(std::span<const std::string> subjects,
         std::span<const MetadataSource> priorities = {}, const CoreViewOptions &options = {}) const;
+
+    CoreResult<binding::RecordingPreview> previewRecordingBinding(const binding::RecordingBucket &bucket,
+        const std::function<bool()> &cancelled = {}) const;
 
 private:
     friend class DomainCoordinator;

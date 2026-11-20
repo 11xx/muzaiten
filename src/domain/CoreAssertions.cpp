@@ -232,15 +232,19 @@ std::vector<GraphHead> keyHeads(const Database &db, RevisionKey key, const Graph
     if (trust.scope == Scope::Selected && trust.origins.empty()) return {};
     const auto tables = revisionTables(key.kind);
     std::map<RowId, GraphHead> admitted;
+    const bool filterRule = key.kind == Link && !trust.ignoredLinkRule.empty();
     Query revisions(db, std::format(R"(SELECT v.rid,i.public_id,v.state,{},o.public_id,
-        EXISTS(SELECT 1 FROM principal_trust t WHERE t.origin_rid=v.origin_rid)
-        FROM {} v JOIN identity i ON i.rid=v.rid JOIN identity o ON o.rid=v.origin_rid WHERE v.k=?1)",
-        privateFields(key.kind), tables.revision), key.row);
+        EXISTS(SELECT 1 FROM principal_trust t WHERE t.origin_rid=v.origin_rid),{}
+        FROM {} v JOIN identity i ON i.rid=v.rid JOIN identity o ON o.rid=v.origin_rid {}
+        WHERE v.k=?1)", privateFields(key.kind), filterRule ? "r.body" : "NULL", tables.revision,
+        filterRule ? "JOIN record r ON r.rid=v.rid" : ""), key.row);
     while (revisions.next()) {
         budget.step();
         if (trust.scope == Scope::All
             || (trust.scope == Scope::Installation && revisions.integer(6))
             || (trust.scope == Scope::Selected && trust.origins.contains(revisions.text(5)))) {
+            if (filterRule && textMember(budget.decode(revisions.bytes(7)), "rule") == trust.ignoredLinkRule)
+                continue;
             admitted.emplace(revisions.integer(0), readHead(revisions, budget));
         }
     }
@@ -289,6 +293,11 @@ bool verifiesAuthority(std::string_view id, std::string_view identifier, std::sp
         if (std::string_view(error.what()) != "IDENTIFIER-PROFILE") throw;
         return false;
     }
+}
+
+std::optional<RowId> exactLinkKey(const Database &db, const LinkKey &key)
+{
+    return lookup(db, key);
 }
 
 LinkKey publicLinkKey(const Database &db, RowId key, GraphBudget &budget)

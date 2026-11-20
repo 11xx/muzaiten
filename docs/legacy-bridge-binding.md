@@ -119,6 +119,14 @@ acceptance applies this threshold and requires a well-formed external key. A tag
 references and original playback and playlist facts. The bridge opens synthetic
 source audio read-only and its binding actions have zero tag writes.
 
+The native Core preview is exercised against the converted recordings and
+synthetic authority import alongside the independent Python bucket model.
+Its caller supplies specific current file captures and separately attributed
+decisions. The receipt includes the frontier, qualified endpoints, source
+evidence, and exact alias proposals. The placement owner establishes current
+bucket completeness and revision ownership before applying the proposals.
+See [Recording-MBID binding preview](core-store.md#recording-mbid-binding-preview).
+
 ## Restore and host state
 
 The production codec seals the root, and the native strict reader checks the

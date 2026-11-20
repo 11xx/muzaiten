@@ -34,6 +34,7 @@ public:
     explicit GraphBudget(const std::function<bool()> &cancelled = {}) : stop(cancelled) {}
     void step(std::size_t count = 1);
     void bytes(std::size_t count);
+    musicdata::Value decode(musicdata::ByteView body);
     std::size_t byteAllowance() const { return remainingBytes; }
 
 private:
@@ -53,6 +54,8 @@ struct GraphTrust {
     explicit GraphTrust(AssertionTrust trust = {}) : scope(trust.scope), origins(trust.origins.begin(), trust.origins.end()) {}
     AssertionTrust::Scope scope;
     std::set<std::string_view> origins;
+    // Remove these acts before evaluating supersession.
+    std::string_view ignoredLinkRule;
 };
 
 std::optional<RowId> identityRow(const Database &db, std::string_view id);
@@ -64,6 +67,7 @@ std::vector<GraphHead> keyHeads(const Database &db, RevisionKey key, const Graph
 std::vector<GraphHead> storedHeads(const Database &db, RevisionKey key, GraphBudget &budget);
 musicdata::ViewLink summarize(std::span<const GraphHead> heads);
 bool verifiesAuthority(std::string_view id, std::string_view identifier, std::span<const GraphHead> heads);
+std::optional<RowId> exactLinkKey(const Database &db, const LinkKey &key);
 LinkKey publicLinkKey(const Database &db, RowId key, GraphBudget &budget);
 
 void reprojectAliases(const Database &db, const std::set<AliasSeed> &seeds, CoreInvalidation &scope,

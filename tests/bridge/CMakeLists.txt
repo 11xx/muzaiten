@@ -1,8 +1,8 @@
-add_executable(test_legacy_bridge_caller ../../src/bridge/native.cpp)
+add_executable(test_legacy_bridge_caller ../../src/bridge/native.cpp preview_caller.cpp)
 set_target_properties(test_legacy_bridge_caller PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_executable(test_legacy_bridge_caller)
-target_include_directories(test_legacy_bridge_caller PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../domain")
-target_link_libraries(test_legacy_bridge_caller PRIVATE muzaiten_domain muzaiten_runtime)
+target_include_directories(test_legacy_bridge_caller PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../domain" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_legacy_bridge_caller PRIVATE muzaiten_domain muzaiten_runtime ${MUZAITEN_SQLITE_TARGET})
 
 add_test(NAME test_legacy_bridge
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_bridge.py"

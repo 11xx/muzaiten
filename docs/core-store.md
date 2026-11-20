@@ -156,6 +156,45 @@ affecting 6,000 keys of each assertion kind read about 2.5 MB. These are
 SQLite file and WAL reads from fresh caller processes. The number of affected
 keys and members, and the filesystem's commit latency, determine write cost.
 
+## Recording-MBID binding preview
+
+The internal preview evaluates one recording-MBID bucket at a single Core
+frontier under installation trust. The caller identifies each current file
+read by its file, recording and evidence IDs. Core checks the exact held
+observation and its completed property-map capture. A changed or absent
+MBID in that capture removes the file from this bucket. Historical
+observations remain available through the ordinary identifier views.
+Unverified current observations leave the preview without actions.
+
+A qualified authority endpoint holds its own accepted, trusted,
+non-private-derived identifier link and cites trusted authority-resolution
+evidence for that exact key and subject. Explicit human selections name
+an accepted revision and its intended endpoint. The preview verifies the
+original key and active revision at the same cut. It evaluates independent
+components with this rule's revisions excluded before supersession.
+Standing negatives, competing independent components and conflicting or
+missing duration evidence leave a candidate. Destination durations use
+concrete held recordings and item-qualified catalogue observations on
+those recordings. All matching copies and qualified destinations enter
+the symmetric three-second or two-percent duration check. The shortest
+and longest durations suffice for this check.
+
+The result carries original endpoints, evidence IDs, and proposed actions
+for `org.muzaiten.recording-mbid-bucket/1`. A retraction names the exact
+owned active revision. Human and other rule support can coexist on the
+same key and retain their own revisions. A complete, enabled and approved
+evaluation can retract owned decisions when evidence disqualifies the
+bucket. An incomplete evaluation or one beyond the caller's change limit
+has no applicable actions. The preview accepts at most 128 entries
+in each of the copy, owned and human inputs, with Core's shared row and
+decode budgets for the entire read.
+
+The placement owner supplies complete membership and current read pointers,
+and identifies which revisions the rule owns and which selections are
+human. A writer must establish those facts at the commit frontier before
+applying any proposal. The preview itself is read-only and grants no tag
+writing authority.
+
 ## Personal and catalogue views
 
 `groupedAnnotations` reads both independent alias axes and keeps each head's

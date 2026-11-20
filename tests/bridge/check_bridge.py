@@ -20,6 +20,7 @@ from legacy_fixture import (CURRENT, CUSTOM_DESTINATION, EVENTS, MBID, PRIVATE_A
 TESTS = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(TESTS / "domain"), str(TESTS / "musicdata")]
 from check_assertions import Caller, group, link_view, revision
+from check_binding_preview import check as check_binding_preview
 
 
 def run(*args, data=None, refused=None):
@@ -413,6 +414,7 @@ def authority(bridge, caller, records, ids):
     store.get(witness["evidence"]["id"], ("evidence", "-", witness["evidence"]))
     assert snapshot(media) == unchanged
     print("Negative control: per-copy acceptor retained order-dependent aliases")
+    check_binding_preview(bridge, caller, records, ids, header, source_records, corrected, media, snapshot)
 
 
 def private_routes(bridge, original, by_at):

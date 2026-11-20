@@ -365,7 +365,7 @@ void CoreView::prioritizeMetadata(std::span<const MetadataSource> priorities)
     }
 }
 
-MetadataView CoreView::metadata(const AliasGroup &group)
+MetadataView CoreView::metadata(const AliasGroup &group, bool catalogueOnly)
 {
     // Intern the lineage once, even when its key is large and the observation
     // contributes many fields.
@@ -375,10 +375,12 @@ MetadataView CoreView::metadata(const AliasGroup &group)
 
     MetadataView result{group.canonical, {}, {}};
     for (const auto &memberId : group.members) {
-        observations(memberId, metadataKinds, [&](Value body) {
+        const auto kinds = std::span(metadataKinds);
+        observations(memberId, catalogueOnly ? kinds.first(1) : kinds, [&](Value body) {
             const auto id = textMember(body, "id");
             const auto at = ViewTime::read(member(body, "at"));
             auto source = observationSource(body);
+            if (catalogueOnly && std::get<CatalogueMetadataSource>(source).item.empty()) return;
             const auto [lineage, inserted] = lineages.try_emplace(source, lineages.size());
             if (inserted) {
                 const auto priority = metadataRanks.find(source);

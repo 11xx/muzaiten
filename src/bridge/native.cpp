@@ -1,3 +1,5 @@
+#include "preview_caller.h"
+
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsStore.h"
@@ -344,6 +346,7 @@ int main(int argc, char **argv)
         else if (command == "legacy-facts" && argc == 3) legacyFacts(argv[2]);
         else if (command == "legacy-ratings" && argc >= 4) legacyRatings(argv[2], argv + 3, argv + argc);
         else if (command == "scrobble-fixture" && argc == 5) scrobbleFixture(argv[2], argv[3], argv[4]);
+        else if (command == "preview" && argc == 4) recordingBindingPreview(argv[2], argv[3]);
         else if (command == "tags" && argc == 3) tags(argv[2]);
         else if (command == "authority" && argc == 3) std::cout << TypeId::forAuthorityRecord(argv[2]).format() << '\n';
         else throw std::runtime_error("Unknown bridge fixture command");

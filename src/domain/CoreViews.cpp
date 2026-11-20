@@ -85,14 +85,14 @@ std::vector<std::string> CoreView::linkIds(RowId key)
     return ids;
 }
 
-musicdata::Value CoreView::decode(ByteView body)
+musicdata::Value GraphBudget::decode(ByteView body)
 {
-    budget.step();
-    budget.bytes(body.size());
+    step();
+    bytes(body.size());
     try {
         std::size_t retained = 0;
-        auto value = decodeRecord(body, std::min<std::size_t>(budget.byteAllowance(), 16 * 1024 * 1024), &retained);
-        budget.bytes(retained);
+        auto value = decodeRecord(body, std::min<std::size_t>(byteAllowance(), 16 * 1024 * 1024), &retained);
+        bytes(retained);
         return value;
     } catch (const CodecError &error) {
         if (std::string_view(error.what()) != "RESOURCE-REFUSED") throw;

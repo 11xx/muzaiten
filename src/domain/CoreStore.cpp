@@ -10,6 +10,7 @@
 #include "domain/DomainCommands.h"
 #include "domain/CoreViewsInternal.h"
 #include "domain/SourceIndexWriter.h"
+#include "domain/binding/RecordingBinding.h"
 #include "musicdata/CodecError.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TypeId.h"
@@ -786,6 +787,14 @@ CoreResult<std::vector<CatalogueView>> CoreStore::catalogueViews(std::span<const
         page.reserve(subjects.size());
         for (const auto &subject : subjects) page.push_back(view.catalogue(subject));
         return page;
+    });
+}
+
+CoreResult<binding::RecordingPreview> CoreStore::previewRecordingBinding(const binding::RecordingBucket &bucket,
+    const std::function<bool()> &cancelled) const
+{
+    return queryView(CoreViewOptions{{}, cancelled}, [&](CoreView &view) {
+        return view.recordingBinding(bucket, readInstallation(db->sql).frontier);
     });
 }
 
