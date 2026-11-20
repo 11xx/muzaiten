@@ -1,0 +1,419 @@
+#include "domain/DomainCoordinator.h"
+#include "musicdata/TransformRecords.h"
+#include "musicdata/Twin.h"
+
+#include <QCoreApplication>
+#include <QEventLoop>
+#include <QTimer>
+#include <sqlite3.h>
+
+#include <chrono>
+#include <csignal>
+#include <iostream>
+#include <semaphore>
+#include <poll.h>
+#include <thread>
+#include <unistd.h>
+
+using namespace muzaiten::domain;
+using namespace muzaiten::musicdata;
+using namespace std::chrono_literals;
+
+namespace {
+
+template<class T>
+T take(CoreResult<T> result)
+{
+    if (!result) throw result.error();
+    if constexpr (!std::is_void_v<T>) return std::move(*result);
+}
+
+void require(bool ok, const char *message)
+{
+    if (!ok) throw std::runtime_error(message);
+}
+
+template<class T>
+T await(auto start)
+{
+    QEventLoop loop;
+    std::optional<T> value;
+    start([&](T reply) { value.emplace(std::move(reply)); loop.quit(); });
+    QTimer::singleShot(8000, &loop, &QEventLoop::quit);
+    if (!value) loop.exec();
+    require(value.has_value(), "Expected coordinator reply");
+    return std::move(*value);
+}
+
+template<class Outcome>
+Outcome submit(DomainCoordinator &owner, auto command)
+{
+    return take(await<CoreResult<Outcome>>([&](auto reply) {
+        take(owner.submit(nullptr, std::move(command), std::move(reply)));
+    }));
+}
+
+PairedCut read(DomainCoordinator &owner, DomainCoordinator::Scan scan = {})
+{
+    return take(await<CoreResult<PairedCut>>([&](auto reply) {
+        take(owner.readPair(nullptr, std::move(scan), std::move(reply)));
+    }));
+}
+
+MixedObservation input(std::string recording)
+{
+    MixedObservation observation;
+    observation.catalogue.carrier = Carrier::Mhm;
+    observation.requiredRecording = std::move(recording);
+    for (std::string line; std::getline(std::cin, line);) {
+        require(line.starts_with("c ") || line.starts_with("h "), "Expect scoped records");
+        auto &items = line.front() == 'c' ? observation.catalogue.records : observation.history;
+        const auto record = decodeRecord(buildTwinRecord(line.substr(2) + '\n'));
+        const auto *named = get<Value::Map>(&record);
+        require(named && named->size() == 1, "Expect one named record");
+        const auto &[name, body] = named->front();
+        items.push_back({recordKind(asText(name)), encodeRecord(body)});
+    }
+    return observation;
+}
+
+std::string fault;
+std::atomic_bool stallPins{false};
+std::atomic_bool failFirstPin{false};
+std::atomic_bool failSecondPin{false};
+bool refusePropagation = false;
+std::atomic_bool atSecondPin{false};
+std::atomic_bool atIntent{false};
+std::string_view pauseIntent;
+std::atomic_uint64_t scans{0}, steps{0};
+std::binary_semaphore pin(0);
+std::binary_semaphore continueIntent(0);
+
+int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
+{
+    if (refusePropagation && sqlite3_db_readonly(db, "main") == 0)
+        sqlite3_set_authorizer(db, [](void *, int action, const char *object, const char *, const char *, const char *) {
+            return action == SQLITE_INSERT && std::string_view(object) == "ops_pair_receipt" ? SQLITE_DENY : SQLITE_OK;
+        }, nullptr);
+    if (sqlite3_db_readonly(db, "main") == 1)
+        sqlite3_set_authorizer(db, [](void *, int action, const char *object, const char *, const char *, const char *) {
+            if (action != SQLITE_READ) return SQLITE_OK;
+            const std::string_view table(object);
+            return (failFirstPin && table == "core_meta") || (failSecondPin && table == "history_meta")
+                ? SQLITE_DENY : SQLITE_OK;
+        }, nullptr);
+    return sqlite3_trace_v2(db, SQLITE_TRACE_STMT | SQLITE_TRACE_PROFILE,
+        [](unsigned event, void *context, void *raw, void *) {
+            static thread_local std::string_view phase;
+            auto *connection = static_cast<sqlite3 *>(context);
+            auto *statement = static_cast<sqlite3_stmt *>(raw);
+            const std::string_view sql(sqlite3_sql(statement));
+            if (stallPins && sqlite3_db_readonly(connection, "main") == 1 && event == SQLITE_TRACE_STMT
+                && sql == "BEGIN" && std::string_view(sqlite3_db_filename(connection, "main")).ends_with("/history.sqlite")
+                && !atSecondPin.exchange(true))
+                pin.acquire();
+            if (event == SQLITE_TRACE_STMT && (!fault.empty() || !pauseIntent.empty())) {
+                if (sql.starts_with("INSERT INTO ops_pair_event")) phase = "intent";
+                if (sql.starts_with("INSERT INTO ops_pair_receipt")) phase = "history";
+                if (sql.starts_with("UPDATE ops_pair_event SET state")) phase = "complete";
+                if (sql == "ROLLBACK") phase = {};
+            }
+            if (event == SQLITE_TRACE_PROFILE) {
+                scans += static_cast<unsigned>(sqlite3_stmt_status(statement, SQLITE_STMTSTATUS_FULLSCAN_STEP, 0));
+                steps += static_cast<unsigned>(sqlite3_stmt_status(statement, SQLITE_STMTSTATUS_VM_STEP, 0));
+            }
+            if (!phase.empty() && sql == "COMMIT") {
+                const bool before = event == SQLITE_TRACE_STMT && fault == std::string(phase) + "-before";
+                const bool after = event == SQLITE_TRACE_PROFILE && sqlite3_get_autocommit(connection)
+                    && fault == std::string(phase) + "-after";
+                if (before || after) {
+                    constexpr std::string_view hit = "transaction-boundary\n";
+                    if (::write(STDOUT_FILENO, hit.data(), hit.size()) < 0) ::_exit(74);
+                    ::kill(::getpid(), SIGKILL);
+                    ::_exit(75);
+                }
+                if (phase == "intent" && event == SQLITE_TRACE_PROFILE && pauseIntent == "late") {
+                    atIntent = true;
+                    continueIntent.acquire();
+                }
+                if (event == SQLITE_TRACE_PROFILE) phase = {};
+            }
+            if (event == SQLITE_TRACE_PROFILE && sql.starts_with("INSERT INTO ops_pair_event") && pauseIntent == "early") {
+                atIntent = true;
+                continueIntent.acquire();
+            }
+            return 0;
+        }, db);
+}
+
+void print(const PairedCut &cut)
+{
+    std::cout << "cut " << cut.coreFrontier << ' ' << cut.historyFrontier << ' ' << cut.admitted << ' '
+        << cut.settled << ' ' << cut.applied << ' ' << cut.quarantined << ' ' << cut.complete() << '\n';
+    if (cut.firstQuarantine) std::cout << "quarantine " << *cut.firstQuarantine << '\n';
+}
+
+void print(const CrossStoreOutcome &result)
+{
+    std::cout << "cross " << result.sequence << ' ' << result.coreFrontier << ' ' << result.historyFrontier
+        << ' ' << result.coreChanged << ' ' << result.historyChanged << ' ' << result.replayed << '\n';
+    if (result.quarantine) std::cout << "quarantine " << *result.quarantine << '\n';
+}
+
+void race(DomainCoordinator &owner, const std::string &oldRecording, const std::string &oldListen,
+    const std::string &newRecording, const std::string &newListen)
+{
+    std::binary_semaphore finishScan(0);
+    bool pinnedFacts = false;
+    auto artist = object();
+    setMember(artist, "id", stringValue(newRecording));
+    AdmitCatalogue batch;
+    batch.records.push_back({RecordKind::Artist, encodeRecord(artist)});
+    const auto at = buildTwinRecord("{\"utc\":1234,\"anchor\":\"start\",\"precision\":\"millisecond\"}\n");
+    const auto micros = [](auto duration) {
+        return std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
+    };
+
+    QTimer timer;
+    timer.setInterval(1);
+    bool submitted = false, pinReleased = false, escaped = false;
+    unsigned committed = 0;
+    auto submittedAt = std::chrono::steady_clock::now();
+    auto releasedAt = submittedAt;
+    std::jthread driver([&] {
+        struct pollfd inputFd {STDIN_FILENO, POLLIN, 0};
+        if (::poll(&inputFd, 1, 5000) > 0) {
+            std::string line;
+            std::getline(std::cin, line);
+        }
+        finishScan.release();
+    });
+    const auto wrote = [&](auto result) {
+        take(std::move(result));
+        if (++committed == 2) {
+            std::cout << "written " << micros(releasedAt - submittedAt) << ' '
+                << micros(std::chrono::steady_clock::now() - submittedAt) << std::endl;
+        }
+    };
+    QObject::connect(&timer, &QTimer::timeout, [&] {
+        if (!submitted && atSecondPin) {
+            submitted = true;
+            submittedAt = std::chrono::steady_clock::now();
+            take(owner.submit(nullptr, CoreCommand{"post-cut-core", std::move(batch), {}}, wrote));
+            take(owner.submit(nullptr, ListenCommand{newListen, oldRecording, at, {}, {}}, wrote));
+            return;
+        }
+        if (submitted && !pinReleased && std::chrono::steady_clock::now() - submittedAt > 25ms) {
+            escaped = committed != 0;
+            releasedAt = std::chrono::steady_clock::now();
+            pinReleased = true;
+            pin.release();
+            timer.stop();
+        }
+    });
+    timer.start();
+    const auto cut = take(await<CoreResult<PairedCut>>([&](auto done) {
+        take(owner.readPair(nullptr, [&](const PairedRead &pair, const auto &stop) -> CoreResult<void> {
+            QMetaObject::invokeMethod(&owner, [&] {
+                require(!owner.readPair(nullptr, {}, {}), "Concurrent full scan should be bounded");
+            }, Qt::QueuedConnection);
+            while (!stop() && !finishScan.try_acquire_for(2ms)) {}
+            pinnedFacts = take(pair.core.find(oldRecording)).has_value() && take(pair.history.find(oldListen)).has_value()
+                && !take(pair.core.find(newRecording)) && !take(pair.history.find(newListen));
+            return {};
+        }, std::move(done)));
+    }));
+    require(pinnedFacts, "Paired scan observed a mixed or missing cut");
+    require(submitted && committed == 2 && !escaped, "Write escaped the barrier before both snapshots pinned");
+    print(cut);
+}
+
+void cancelCross(DomainCoordinator &owner, std::string mode, MixedObservation body)
+{
+    auto requester = std::make_unique<QObject>();
+    const auto result = await<bool>([&](auto done) {
+        auto request = take(owner.submit(requester.get(), CrossStoreCommand{"observation", std::move(body)}, [&, done](auto reply) {
+            if (mode == "early") done(!reply && reply.error().code == CoreErrorCode::Cancelled);
+            else done(reply.has_value() && !reply->quarantine);
+        }));
+        auto *timer = new QTimer(&owner);
+        QObject::connect(timer, &QTimer::timeout, &owner, [&, timer, request, done] {
+            if (!atIntent) return;
+            timer->stop();
+            request.cancel();
+            if (mode == "lost") {
+                requester.reset();
+                owner.close([done] { done(true); });
+            }
+            continueIntent.release();
+        });
+        timer->start(1);
+    });
+    require(result, "Cancellation crossed the durable-intent boundary incorrectly");
+}
+
+void closeWhileScanning(DomainCoordinator &owner)
+{
+    std::atomic_bool entered = false;
+    bool sawCancellation = false;
+    QTimer timer;
+    await<bool>([&](auto done) {
+        take(owner.readPair(nullptr, [&](const PairedRead &, const auto &stop) -> CoreResult<void> {
+            entered = true;
+            while (!stop()) std::this_thread::sleep_for(1ms);
+            sawCancellation = true;
+            return {};
+        }, {}));
+        QObject::connect(&timer, &QTimer::timeout, &owner, [&, done] {
+            if (!entered) return;
+            timer.stop();
+            owner.close([done] { done(true); });
+        });
+        timer.start(1);
+    });
+    require(sawCancellation, "Close released the lease before an active scan returned");
+}
+
+void retryWitness(DomainCoordinator &owner, const std::filesystem::path &root,
+    std::string_view generation, std::string listen, std::string recording)
+{
+    const auto witness = root / "data" / "generations" / generation / "history.sqlite.accepted";
+    auto saved = witness;
+    saved += ".saved";
+    std::filesystem::rename(witness, saved);
+    std::filesystem::create_directory(witness);
+    const auto at = buildTwinRecord("{\"utc\":1234,\"anchor\":\"start\",\"precision\":\"millisecond\"}\n");
+    const ListenCommand command{std::move(listen), std::move(recording), at, {}, {}};
+    const auto failed = await<CoreResult<NativeListenOutcome>>([&](auto done) {
+        take(owner.submit(nullptr, command, std::move(done)));
+    });
+    std::filesystem::remove(witness);
+    std::filesystem::rename(saved, witness);
+    require(!failed && failed.error().code == CoreErrorCode::UnsafePath, "Expected a refused witness publication");
+    const auto retry = submit<NativeListenOutcome>(owner, command);
+    require(retry.replayed && retry.id == command.id, "Native retry did not recover its original act");
+    std::cout << "retried " << retry.acceptedFrontier << '\n';
+}
+
+int run(int argc, char **argv)
+{
+    require(argc >= 4, "Expected profile, generation and operation");
+    qputenv("MUZAITEN_STATE_ROOT", argv[1]);
+    const auto generation = take(GenerationId::parse(argv[2]));
+    const auto path = take(HistoryPath::checked(AppPaths::resolveProfile(), generation));
+    const std::string_view op(argv[3]);
+    fault = qEnvironmentVariable("MZT_PAIR_FAULT").toStdString();
+    refusePropagation = op == "transient";
+    if (op == "early-cancel") pauseIntent = "early";
+    if (op == "late-cancel" || op == "lost-interest") pauseIntent = "late";
+    require(sqlite3_auto_extension(reinterpret_cast<void (*)()>(instrument)) == SQLITE_OK, "Install SQLite probe");
+
+    std::unique_ptr<DomainCoordinator> owner;
+    take(await<CoreResult<void>>([&](auto ready) {
+        owner = std::make_unique<DomainCoordinator>(path,
+            op == "init" ? DomainOpen::InitializePair : DomainOpen::ExistingPair, std::move(ready));
+    }));
+    stallPins = op == "race";
+    failFirstPin = op == "failed-first-pin";
+    failSecondPin = op == "failed-pin";
+    if (op == "cross") {
+        require(argc == 6, "Expected command ID and required recording");
+        print(submit<CrossStoreOutcome>(*owner, CrossStoreCommand{argv[4], input(argv[5])}));
+    } else if (!pauseIntent.empty()) {
+        require(argc == 5, "Expected required recording");
+        cancelCross(*owner, op == "lost-interest" ? "lost" : std::string(pauseIntent), input(argv[4]));
+    } else if (op == "trust" || op == "transient") {
+        require(argc == 7, "Expected command ID, origin and decision");
+        const auto decision = std::string_view(argv[6]) == "grant" ? UserTrust::Grant : UserTrust::Revoke;
+        const auto result = submit<CoreCommandOutcome>(*owner, CoreCommand{argv[4], SetOriginTrust{argv[5], decision}, {}});
+        std::cout << "core " << *result.acceptedFrontier << ' ' << result.replayed << '\n';
+        if (op == "transient") {
+            const auto caught = await<CoreResult<PairedCut>>([&](auto done) {
+                take(owner->readPair(nullptr, {}, std::move(done)));
+            });
+            require(!caught && caught.error().code == CoreErrorCode::Storage, "Transient drain claimed a complete cut");
+        }
+    } else if (op == "trust-twice") {
+        require(argc == 5, "Expected origin");
+        std::size_t acknowledged = 0;
+        for (const auto decision : {UserTrust::Grant, UserTrust::Revoke})
+            take(owner->submit(nullptr, CoreCommand{decision == UserTrust::Grant ? "first" : "second",
+                SetOriginTrust{argv[4], decision}, {}}, [&](auto result) {
+                take(std::move(result));
+                ++acknowledged;
+            }));
+        print(read(*owner));
+        require(acknowledged == 2, "Trust commands did not acknowledge");
+    } else if (op == "read") {
+        print(read(*owner, [&](const PairedRead &pair, const auto &) -> CoreResult<void> {
+            if (argc == 6) std::cout << "held " << take(pair.core.find(argv[4])).has_value()
+                << ' ' << take(pair.history.find(argv[5])).has_value() << '\n';
+            return {};
+        }));
+    } else if (op == "effect") {
+        require(argc == 5, "Expected sequence");
+        auto start = steps.load();
+        auto startScans = scans.load();
+        print(read(*owner, [&](const PairedRead &pair, const auto &) -> CoreResult<void> {
+            const auto event = take(pair.operation(std::stoull(argv[4])));
+            if (event) std::cout << "event " << static_cast<int>(event->disposition) << ' '
+                << event->commandId.value_or("-") << '\n';
+            for (const auto &id : take(pair.affectedListens(std::stoull(argv[4]))))
+                std::cout << "dirty " << id << '\n';
+            return {};
+        }));
+        std::cout << "read-cost " << steps - start << ' ' << scans - startScans << '\n';
+    } else if (op == "race") {
+        require(argc == 8, "Expected two recording and listen IDs");
+        race(*owner, argv[4], argv[5], argv[6], argv[7]);
+    } else if (op == "close-scanning") {
+        closeWhileScanning(*owner);
+    } else if (op == "retry-witness") {
+        require(argc == 6, "Expected listen and recording IDs");
+        retryWitness(*owner, argv[1], argv[2], argv[4], argv[5]);
+    } else if (op == "failed-first-pin" || op == "failed-pin" || op == "cancel-pin"
+        || op == "drop-pin" || op == "close-pin") {
+        auto interest = std::make_unique<QObject>();
+        bool scanRan = false;
+        if (op == "drop-pin" || op == "close-pin") {
+            auto attempt = take(owner->readPair(interest.get(), [&](const auto &, const auto &) -> CoreResult<void> {
+                scanRan = true;
+                return {};
+            }, [](auto) {}));
+            std::ignore = attempt;
+            if (op == "drop-pin") interest.reset();
+            else owner->close();
+        } else {
+            const auto failed = await<CoreResult<PairedCut>>([&](auto done) {
+                auto request = take(owner->readPair(nullptr, {}, std::move(done)));
+                if (op == "cancel-pin") request.cancel();
+            });
+            require(!failed, "Failed or cancelled pin returned a cut");
+        }
+        if (op != "close-pin") {
+            const auto later = submit<CoreCommandOutcome>(*owner, CoreCommand{"after-pin", AdmitCatalogue{}, {}});
+            require(later.acceptedFrontier.has_value(), "Failed pin stranded ordinary writes");
+        }
+        require(!scanRan, "Cancelled requester still scanned");
+    } else {
+        require(op == "init", "Unknown operation");
+    }
+    await<bool>([&](auto done) { owner->close([done] { done(true); }); });
+    std::cout << "cost " << steps << ' ' << scans << '\n';
+    return 0;
+}
+
+}
+
+int main(int argc, char **argv)
+{
+    QCoreApplication app(argc, argv);
+    try {
+        return run(argc, argv);
+    } catch (const CoreError &error) {
+        std::cerr << error.detail << '\n';
+    } catch (const std::exception &error) {
+        std::cerr << error.what() << '\n';
+    }
+    return 1;
+}
