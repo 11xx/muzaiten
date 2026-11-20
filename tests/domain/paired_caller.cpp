@@ -1,4 +1,4 @@
-#include "domain/DomainCoordinator.h"
+#include "ProcessCoordinator.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/Twin.h"
 
@@ -86,6 +86,7 @@ std::atomic_bool atSecondPin{false};
 std::atomic_bool atIntent{false};
 std::string_view pauseIntent;
 std::atomic_uint64_t scans{0}, steps{0};
+std::atomic_uint openConnections{0};
 std::binary_semaphore pin(0);
 std::binary_semaphore continueIntent(0);
 
@@ -102,8 +103,13 @@ int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
             return (failFirstPin && table == "core_meta") || (failSecondPin && table == "history_meta")
                 ? SQLITE_DENY : SQLITE_OK;
         }, nullptr);
-    return sqlite3_trace_v2(db, SQLITE_TRACE_STMT | SQLITE_TRACE_PROFILE,
+    ++openConnections;
+    return sqlite3_trace_v2(db, SQLITE_TRACE_STMT | SQLITE_TRACE_PROFILE | SQLITE_TRACE_CLOSE,
         [](unsigned event, void *context, void *raw, void *) {
+            if (event == SQLITE_TRACE_CLOSE) {
+                --openConnections;
+                return 0;
+            }
             static thread_local std::string_view phase;
             auto *connection = static_cast<sqlite3 *>(context);
             auto *statement = static_cast<sqlite3_stmt *>(raw);
@@ -308,9 +314,9 @@ int run(int argc, char **argv)
     if (op == "late-cancel" || op == "lost-interest") pauseIntent = "late";
     require(sqlite3_auto_extension(reinterpret_cast<void (*)()>(instrument)) == SQLITE_OK, "Install SQLite probe");
 
-    std::unique_ptr<DomainCoordinator> owner;
+    muzaiten::test::ProcessCoordinator owner;
     take(await<CoreResult<void>>([&](auto ready) {
-        owner = std::make_unique<DomainCoordinator>(path,
+        owner = muzaiten::test::makeProcessCoordinator(path,
             op == "init" ? DomainOpen::InitializePair : DomainOpen::ExistingPair, std::move(ready));
     }));
     stallPins = op == "race";
@@ -398,7 +404,7 @@ int run(int argc, char **argv)
     } else {
         require(op == "init", "Unknown operation");
     }
-    await<bool>([&](auto done) { owner->close([done] { done(true); }); });
+    owner.reset();
     std::cout << "cost " << steps << ' ' << scans << '\n';
     return 0;
 }
@@ -408,12 +414,17 @@ int run(int argc, char **argv)
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
+    int result = 1;
     try {
-        return run(argc, argv);
+        result = run(argc, argv);
     } catch (const CoreError &error) {
         std::cerr << error.detail << '\n';
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
     }
-    return 1;
+    if (openConnections.load() != 0) {
+        std::cerr << "Process finished while store connections were still open\n";
+        return 2;
+    }
+    return result;
 }

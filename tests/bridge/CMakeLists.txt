@@ -1,6 +1,7 @@
 add_executable(test_legacy_bridge_caller ../../src/bridge/native.cpp)
 set_target_properties(test_legacy_bridge_caller PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_executable(test_legacy_bridge_caller)
+target_include_directories(test_legacy_bridge_caller PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../domain")
 target_link_libraries(test_legacy_bridge_caller PRIVATE muzaiten_domain muzaiten_runtime)
 
 add_test(NAME test_legacy_bridge

@@ -1,4 +1,4 @@
-#include "domain/DomainCoordinator.h"
+#include "ProcessCoordinator.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/Twin.h"
 #include "musicdata/TypeId.h"
@@ -49,11 +49,11 @@ T await(Start start)
     return std::move(*value);
 }
 
-std::unique_ptr<DomainCoordinator> open(const HistoryPath &path, DomainOpen mode = DomainOpen::ExistingPair)
+muzaiten::test::ProcessCoordinator open(const HistoryPath &path, DomainOpen mode = DomainOpen::ExistingPair)
 {
-    std::unique_ptr<DomainCoordinator> owner;
+    muzaiten::test::ProcessCoordinator owner;
     take(await<CoreResult<void>>([&](auto ready) {
-        owner = std::make_unique<DomainCoordinator>(path, mode, std::move(ready));
+        owner = muzaiten::test::makeProcessCoordinator(path, mode, std::move(ready));
     }));
     return owner;
 }
@@ -295,9 +295,9 @@ int run(int argc, char **argv)
     require(sqlite3_auto_extension(reinterpret_cast<void (*)()>(instrument)) == SQLITE_OK, "Install SQLite probe");
 
     if (op == "failed-hold") {
-        std::unique_ptr<DomainCoordinator> failed;
+        muzaiten::test::ProcessCoordinator failed;
         const auto result = await<CoreResult<void>>([&](auto ready) {
-            failed = std::make_unique<DomainCoordinator>(path, DomainOpen::ExistingPair, std::move(ready));
+            failed = muzaiten::test::makeProcessCoordinator(path, DomainOpen::ExistingPair, std::move(ready));
         });
         require(!result && result.error().code == CoreErrorCode::Unopened
             && result.error().detail == "History is incomplete", "Expected second-store startup failure");
@@ -365,7 +365,6 @@ int run(int argc, char **argv)
                 << " reads " << reads << " writes " << writes << " steps " << steps << " scans " << scans << '\n';
         }
     }
-    close(*owner);
     return 0;
 }
 

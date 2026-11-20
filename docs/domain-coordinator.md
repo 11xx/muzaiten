@@ -13,6 +13,10 @@ for that generation receives `Busy` before it can open a writable
 connection. Other generation IDs have independent leases. A state
 directory override does not change the lease identity.
 
+Call `close` and wait for its completion on the frontend event loop before
+tearing down Qt in a standalone process. Error exits have the same lifetime
+requirement as successful commands.
+
 Construct the coordinator on the frontend thread and wait for its
 asynchronous ready result. One worker opens and primes Core, then the
 other opens and primes History. A failed startup closes both lanes and

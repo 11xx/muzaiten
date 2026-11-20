@@ -1,7 +1,7 @@
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsStore.h"
-#include "domain/DomainCoordinator.h"
+#include "ProcessCoordinator.h"
 #include "musicdata/DocumentTransform.h"
 #include "musicdata/RecordShape.h"
 #include "musicdata/Twin.h"
@@ -165,16 +165,16 @@ void restore(const char *root, const char *bundle)
     require(!body.requiredRecording.empty(), "Restore requires the specimen's held recording");
     const auto generation = GenerationId::mint();
     const auto path = take(HistoryPath::checked(privateProfile(root), generation));
-    std::unique_ptr<DomainCoordinator> owner;
+    muzaiten::test::ProcessCoordinator owner;
     take(await<CoreResult<void>>([&](auto ready) {
-        owner = std::make_unique<DomainCoordinator>(path, DomainOpen::InitializePair, std::move(ready));
+        owner = muzaiten::test::makeProcessCoordinator(path, DomainOpen::InitializePair, std::move(ready));
     }));
     const std::string source = body.catalogue.exportGeneration;
     const auto result = take(await<CoreResult<CrossStoreOutcome>>([&](auto reply) {
         take(owner->submit(nullptr, CrossStoreCommand{"restore:" + source, std::move(body)}, std::move(reply)));
     }));
     require(result.coreChanged && result.historyChanged && !result.quarantine, "Restore did not settle both stores");
-    await<bool>([&](auto done) { owner->close([done] { done(true); }); });
+    owner.reset();
     print({{"generation", qstr(generation.text())}, {"source_generation", qstr(source)}});
 }
 
