@@ -215,6 +215,29 @@ def listener_scope(make_pair, root):
     print("Listener merge and split moved the same-listen component into and out of the count scope")
 
 
+def out_of_order(make_pair, root):
+    earlier = link(30, A1, B, "listen-of", state="accepted", origin=ACTOR)
+    later = link(31, A1, B, "listen-of", state="retracted", origin=ACTOR,
+                 supersedes=[identity("link", 30)])
+    witness = listen(1, recording=R)
+    outcomes = []
+    for name, order in (("forward", (earlier, later)), ("reverse", (later, earlier))):
+        pair = make_pair(root / name)
+        pair.call("init")
+        pair.observe("seed", core=[row("recording"), row("recording", 2)],
+                     history=[row("history", listener=L, kind="native"), witness])
+        pair.call("trust", "grant", ACTOR, "grant")
+        for index, claim in enumerate(order):
+            pair.observe(f"claim-{index}", core=[row("recording")], history=[witness, claim])
+        binding = pair.view("binding", listen=A1)
+        assert binding["entry"] == dict(state="bound", basis="witness", reason=None, recording=R, targets=[R]), binding
+        counts = pair.view("recording-counts")
+        assert [entry["recording"] for entry in counts["recordings"]] == [R], counts
+        outcomes.append((binding, counts))
+    assert outcomes[0] == outcomes[1]
+    print("A late causal parent did not revive a retracted direct binding or its recording count")
+
+
 def schema2(pair):
     """Reopen a populated schema 2 pair, preserving the original ledger and witnesses."""
     statements = ("SELECT * FROM ops_command", "SELECT * FROM ops_pair_receipt", "SELECT * FROM history_record",
@@ -265,6 +288,7 @@ def main():
         corpus(make_pair, native, archive, root, reference)
         transitions(make_pair, root / "transitions")
         listener_scope(make_pair, root / "listener-scope")
+        out_of_order(make_pair, root / "out-of-order")
 
 
 if __name__ == "__main__":
