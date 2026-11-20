@@ -16,6 +16,8 @@ even after they go missing (missing entries stay, marked with a red `×`).
 When a scan sees the same file again, entries marked missing by that scan
 mechanism regain their match in place. An entry with no recorded scan mark,
 including an explicitly removed or unresolved match, needs manual relinking.
+If a scan cannot save availability to the playlist database, a later
+complete scan of that source reconciles the entries against the library.
 
 The item table keeps your selection, the current item, and the scroll position on
 the same items when rows refresh, reorder, sort, stream in, or come back after

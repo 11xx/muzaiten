@@ -48,6 +48,9 @@ public:
     virtual void submitMissing(const Run &run, QStringList paths, std::shared_ptr<ScanDelivery> delivery) = 0;
     virtual void submitPresent(const Run &run, QStringList paths, std::shared_ptr<ScanDelivery> delivery) = 0;
 
+    // After a complete directory scan, reconcile dependent views from committed
+    // evidence before the root stamp and finished receipt.
+    virtual void reconcileAvailability(const Run &, const std::shared_ptr<ScanDelivery> &) {}
     virtual void stampRoot(const Run &run, QString error) = 0;
     // On the owner thread, after preceding writes and their receipts settle.
     virtual void whenCommitted(std::function<void()> done) = 0;

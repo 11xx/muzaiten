@@ -7,6 +7,8 @@
 #include <QString>
 #include <QVector>
 
+#include <optional>
+
 // CRUD over playlists.sqlite — a standalone store for user playlists, kept apart
 // from the scanned library so it survives library resets/rescans. Schema is
 // versioned independently of the library (its own schema_migrations table).
@@ -22,6 +24,9 @@ public:
 
     bool open(const QString &path);
     bool openReadOnly(const QString &path);
+    // Open the selected, initialized playlist store with a read-only view of
+    // the selected library. Only playlist rows can be written here.
+    bool openForScan(const QString &path, const QString &libraryPath);
     // Starts a write transaction, waiting through the connection's busy handler
     // before the first read or write, and a savepoint inside it. Batches from
     // several connections can overlap without failing on an upgraded read lock.
@@ -50,12 +55,15 @@ public:
     bool removeItem(qint64 itemId);
     int markItemsMissing(const QStringList &paths);
     int setItemsScanMissing(const QStringList &paths, bool missing);
+    std::optional<QStringList> scanPresenceMismatches(const QString &after, const QString &before,
+                                                      bool missing, int limit) const;
+    int reconcileScanPresence(const QStringList &paths, bool missing);
     // Reassigns ordinals 0..n-1 to itemIds in the given order (full reorder).
     bool reorderItems(qint64 playlistId, const QVector<qint64> &orderedItemIds);
 
 private:
     enum class Availability { ScanMissing, ScanPresent, Removed };
-    int updateAvailability(const QStringList &paths, Availability change);
+    int updateAvailability(const QStringList &paths, Availability change, bool checkLibrary = false);
     bool migrate();
     void touchPlaylist(qint64 playlistId);
 

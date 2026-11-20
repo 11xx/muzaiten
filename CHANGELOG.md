@@ -225,6 +225,8 @@
   file that returns with unchanged size and modification time is restored
   without rereading its tags. Active queue entries and playlist matches
   marked missing by scanning regain availability in place.
+- Ordinary scans repair playlist availability after an interrupted or refused
+  playlist write, preserving duplicate entries and manual edits.
 - Rejecting an invalid history event does not report an unclean persistence
   flush at shutdown. Earlier storage failures remain visible until a write
   succeeds.

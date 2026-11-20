@@ -367,7 +367,21 @@ bool Database::open(const QString &path)
     pragma.exec(QStringLiteral("PRAGMA mmap_size=268435456"));
     pragma.exec(QStringLiteral("PRAGMA cache_size=-%1").arg(kInteractiveCacheKiB));
 
-    return migrate() && loadSettingsMirror(path);
+    if (!migrate()
+        || !execSql(pragma, QStringLiteral("SELECT 1 FROM sqlite_schema "
+                                          "WHERE type = 'index' AND name = 'idx_tracks_missing_path'"), &m_lastError)) {
+        return false;
+    }
+    const bool hasMissingPathIndex = pragma.next();
+    if (pragma.lastError().isValid()) {
+        m_lastError = pragma.lastError().text();
+        return false;
+    }
+    pragma.finish();
+    return (hasMissingPathIndex
+            || execSql(pragma, QStringLiteral("CREATE INDEX IF NOT EXISTS idx_tracks_missing_path "
+                                               "ON tracks(path) WHERE missing = 1"), &m_lastError))
+        && loadSettingsMirror(path);
 }
 
 bool Database::openReadOnly(const QString &path)

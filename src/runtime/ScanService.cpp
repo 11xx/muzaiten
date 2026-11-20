@@ -127,17 +127,19 @@ void ScanService::scanDirectory(const QString &root, int rootId)
         m_pendingRoots.clear(); m_force = false;
     });
     connect(pipeline, &ScanPipeline::finished, this,
-            [this, run, thread = QPointer<QThread>(thread)](qint64 enumerated, qint64 indexed, qint64 skipped, bool canceled) {
-        m_scan = nullptr;
+            [this, run, delivery = options.delivery, thread = QPointer<QThread>(thread)](qint64 enumerated, qint64 indexed, qint64 skipped, bool canceled) {
+        if (!canceled && m_incomplete.isEmpty()) m_store->reconcileAvailability(run, delivery);
         // A canceled producer can finish before its last submitted batch has
         // settled. Read its receipts before stamping the run and publishing it.
-        m_store->whenCommitted([this, run, thread, enumerated, indexed, skipped, canceled] {
+        m_store->whenCommitted([this, run, delivery, thread, enumerated, indexed, skipped, canceled] {
+            m_scan = nullptr;
+            const bool stopped = canceled || delivery->state().closed;
             const QString error = scanError();
             if (run.rootId > 0) {
-                m_store->stampRoot(run, !error.isEmpty() ? error : canceled ? QStringLiteral("Canceled") : m_incomplete);
+                m_store->stampRoot(run, !error.isEmpty() ? error : stopped ? QStringLiteral("Canceled") : m_incomplete);
             }
-            m_store->whenCommitted([this, run, thread, enumerated, indexed, skipped, canceled] {
-                finishScan(run, enumerated, indexed, skipped, canceled);
+            m_store->whenCommitted([this, run, thread, enumerated, indexed, skipped, stopped] {
+                finishScan(run, enumerated, indexed, skipped, stopped);
                 if (thread) thread->quit();
             });
         });

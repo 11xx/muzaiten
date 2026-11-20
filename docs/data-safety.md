@@ -51,6 +51,11 @@ unreadable subtree or unavailable source leaves unobserved tracks alone.
 An incomplete scan leaves pending background metadata reads for a complete
 scan. When a scan sees a missing file with unchanged size and modification time, it
 restores the track and its queue entries without rereading its stored tags.
+A complete scan also reconciles playlist availability for that source.
+The library and playlist updates commit independently. If a playlist update
+fails, the scan reports the error and keeps the committed library changes.
+A later complete scan uses the library's availability and each playlist
+entry's recorded scan mark to repair the difference.
 A batch the database rejects rolls back and stops its scan or background fill.
 Batches committed before it remain; later batches are not written, missing-file
 detection is skipped, and the scan is not reported complete.

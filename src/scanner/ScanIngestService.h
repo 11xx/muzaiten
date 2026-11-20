@@ -17,11 +17,9 @@
 class QThread;
 class ScanDelivery;
 
-// Commits the library writes of scans and metadata fills on its own thread,
-// over its own read-write connection to the library, so the thread that owns
-// this object only receives notifications of what was committed. The
-// connection is opened by the first write after a session begins and closed
-// when the session ends, so an idle service holds no connection or cache.
+// Commits library and playlist availability writes on its own thread. The
+// owner's thread receives commit and failure receipts. Connections open on
+// demand and close at the session's end.
 //
 // Writes run in the order they were submitted, from every producer, each in
 // its own immediate transaction: a writer on another connection (the window's
@@ -48,6 +46,7 @@ public:
     struct Options {
         qint64 walBrakeBytes = 64LL * 1024 * 1024;
         std::chrono::milliseconds walBrakeRetry{100};
+        StoreFile playlists = {};
     };
 
     explicit ScanIngestService(StoreFile databasePath, QObject *parent = nullptr);
@@ -63,6 +62,7 @@ public:
     void submitTracks(quint64 run, QVector<Track> tracks, std::shared_ptr<ScanDelivery> delivery);
     void submitMissing(quint64 run, QStringList paths, std::shared_ptr<ScanDelivery> delivery);
     void submitPresent(quint64 run, QStringList paths, std::shared_ptr<ScanDelivery> delivery);
+    void reconcileAvailability(quint64 run, QString root, std::shared_ptr<ScanDelivery> delivery);
 
     // Brackets a scan and fill run: tag batches reuse artist and album ids
     // within it, and its end closes the connection.
@@ -85,9 +85,10 @@ signals:
     void stopped();
     void placeholdersCommitted(quint64 run, qsizetype rows);
     void tracksCommitted(quint64 run, QVector<Track> tracks);
-    void missingMarked(quint64 run, QStringList paths, const std::shared_ptr<ScanDelivery> &delivery);
-    void presentMarked(quint64 run, QStringList paths, const std::shared_ptr<ScanDelivery> &delivery);
-    // The first write of the run the library rejected; its gate is closed.
+    void missingMarked(quint64 run, QStringList paths);
+    void presentMarked(quint64 run, QStringList paths);
+    void playlistsChanged();
+    // A storage failure of the run.
     void failed(quint64 run, QString error);
 
 private:

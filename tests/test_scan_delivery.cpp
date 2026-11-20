@@ -61,6 +61,7 @@ private slots:
     void returnRestoresOnlyScanMarkedOccurrences();
     void scanAndFillUseTheSelectedStore();
     void availabilityAndStampRefusalsAreReported();
+    void repairsPlaylistAvailabilityAfterRefusal();
 
 private:
     bool writeWav(const QString &path);
@@ -1151,6 +1152,154 @@ void ScanDeliveryTest::availabilityAndStampRefusalsAreReported()
     scan();
     QVERIFY(finished.last().first().value<ScanOutcome>().error.contains(QStringLiteral("stamp refused")));
     QVERIFY(fault.exec(QStringLiteral("DROP TRIGGER refuse_stamp")));
+}
+
+// The playlist write can fail after a real library commit. An ordinary retry
+// repairs both occurrences, without replaying a library receipt or a user edit.
+void ScanDeliveryTest::repairsPlaylistAvailabilityAfterRefusal()
+{
+    const QString root = m_state->filePath(QStringLiteral("Music"));
+    const QString aside = m_state->filePath(QStringLiteral("away.wav"));
+    const auto paths = writeFiles(root, 2);
+    QCOMPARE(paths.size(), 2);
+    const QString target = paths.first();
+    auto &db = *m_core->database();
+    auto &playlists = *m_core->playlistDatabase();
+
+    QSignalSpy finished(m_service, &ScanService::finished);
+    QSignalSpy missing(m_service, &ScanService::tracksMarkedMissing);
+    QSignalSpy present(m_service, &ScanService::tracksMarkedPresent);
+    QSignalSpy tags(m_service, &ScanService::tracksCommitted);
+    QStringList receipts;
+    QObject observations;
+    connect(m_service, &ScanService::playlistsChanged, &observations, [&] { receipts.append(QStringLiteral("playlist")); });
+    connect(m_service, &ScanService::finished, &observations, [&] { receipts.append(QStringLiteral("finished")); });
+    const auto scan = [&] {
+        finished.clear();
+        receipts.clear();
+        m_runtime->client()->post([root](AppCore &core) { core.scanService()->startScan(root); });
+        QTRY_VERIFY_WITH_TIMEOUT(!finished.isEmpty() && !m_service->running(), 10000);
+        QVERIFY(m_runtime->drain());
+    };
+    scan();
+    const auto outcome = [&] { return finished.first().first().value<ScanOutcome>(); };
+    const auto stored = db.trackForPath(target);
+    QVERIFY(!stored.path.isEmpty());
+    QCOMPARE(outcome().error, QString());
+    m_core->player()->appendTracks({stored, db.trackForPath(paths.last()), stored});
+    const auto *player = m_runtime->client()->player();
+    QTRY_COMPARE(player->queue().size(), 3);
+    tags.clear();
+
+    const auto playlist = playlists.createPlaylist(QStringLiteral("Repeated tracks"));
+    const PlaylistItem repeat{.trackPath = target};
+    const auto ids = playlists.appendItems(playlist, {repeat, repeat, repeat});
+    QCOMPARE(ids.size(), 3);
+
+    PlaylistDatabase editor(QStringLiteral("lease-playlist-availability"));
+    QVERIFY2(editor.open(m_core->playlistDatabasePath()), qPrintable(editor.lastError()));
+    QSqlQuery fault(QSqlDatabase::database(QStringLiteral("lease-playlist-availability")));
+    const QString refuse = QStringLiteral(
+        "CREATE TRIGGER refuse_presence BEFORE UPDATE OF scan_missing ON playlist_items "
+        "BEGIN SELECT RAISE(ABORT, 'playlist availability refused'); END");
+    const QString accept = QStringLiteral("DROP TRIGGER refuse_presence");
+    const auto statuses = [&] {
+        QVector<PlaylistItemStatus> result;
+        for (const auto &item : playlists.items(playlist)) result.append(item.status);
+        return result;
+    };
+    using Status = PlaylistItemStatus;
+    const QVector<Status> matched{Status::Matched, Status::Matched, Status::Matched};
+    const QVector<Status> allMissing{Status::Missing, Status::Missing, Status::Missing};
+    const QVector<Status> restored{Status::Matched, Status::Matched, Status::Missing};
+    const QStringList playlistThenFinished{QStringLiteral("playlist"), QStringLiteral("finished")};
+    const QStringList onlyFinished{QStringLiteral("finished")};
+
+    QVERIFY(QFile::rename(target, aside));
+    QVERIFY(fault.exec(refuse));
+    scan();
+    QVERIFY(outcome().error.contains(QStringLiteral("playlist availability refused")));
+    QVERIFY(db.trackForPath(target).missing);
+    QCOMPARE(missing.size(), 1);
+    QCOMPARE(receipts, onlyFinished);
+    QCOMPARE(statuses(), matched);
+    QTRY_VERIFY(player->queue().at(0).missing && player->queue().at(2).missing);
+
+    QVERIFY(fault.exec(accept));
+    scan();
+    QCOMPARE(outcome().error, QString());
+    QCOMPARE(statuses(), allMissing);
+    QCOMPARE(receipts, playlistThenFinished);
+    QCOMPARE(missing.size(), 1);
+
+    QVERIFY(QFile::rename(aside, target));
+    QVERIFY(fault.exec(refuse));
+    scan();
+    QVERIFY(outcome().error.contains(QStringLiteral("playlist availability refused")));
+    QVERIFY(!db.trackForPath(target).missing);
+    QCOMPARE(present.size(), 1);
+    QCOMPARE(statuses(), allMissing);
+    QCOMPARE(receipts, onlyFinished);
+    QTRY_VERIFY(!player->queue().at(0).missing && !player->queue().at(2).missing);
+
+    QVERIFY(fault.exec(accept));
+    auto item = playlists.items(playlist).at(0);
+    item.comment = QStringLiteral("Keep the comment on the recovered occurrence");
+    QVERIFY(editor.updateItem(item));
+    auto retargeted = playlists.items(playlist).at(2);
+    retargeted.trackPath = paths.last();
+    QVERIFY(editor.updateItem(retargeted));
+    scan();
+    QCOMPARE(outcome().error, QString());
+    QCOMPARE(outcome().skipped, 2);
+    QCOMPARE(statuses(), restored);
+    QCOMPARE(receipts, playlistThenFinished);
+    QCOMPARE(present.size(), 1);
+    QVERIFY(tags.isEmpty());
+    QCOMPARE(db.trackForPath(target).fileMtime, stored.fileMtime);
+    const auto recovered = playlists.items(playlist);
+    QCOMPARE(recovered.at(0).comment, item.comment);
+    QCOMPARE(recovered.at(2).trackPath, retargeted.trackPath);
+    for (qsizetype i = 0; i < ids.size(); ++i) {
+        QCOMPARE(recovered.at(i).id, ids.at(i));
+        QCOMPARE(recovered.at(i).ordinal, i);
+    }
+    scan();
+    QCOMPARE(receipts, onlyFinished);
+
+    // A newer disappearance wins over a previously refused restoration.
+    QVERIFY(QFile::rename(target, aside));
+    scan();
+    QCOMPARE(statuses(), allMissing);
+    QVERIFY(QFile::rename(aside, target));
+    QVERIFY(fault.exec(refuse));
+    scan();
+    QVERIFY(outcome().error.contains(QStringLiteral("playlist availability refused")));
+    QVERIFY(QFile::rename(target, aside));
+    QVERIFY(fault.exec(accept));
+    scan();
+    QCOMPARE(outcome().error, QString());
+    QVERIFY(db.trackForPath(target).missing);
+    QCOMPARE(statuses(), allMissing);
+    QCOMPARE(receipts, onlyFinished);
+
+    // A changed return can still refresh metadata before repairing the
+    // playlist on the retry, even though availability already committed.
+    QVERIFY(QFile::rename(aside, target));
+    QFile changed(target);
+    QVERIFY(changed.open(QIODevice::ReadWrite));
+    QVERIFY(changed.setFileTime(QFileInfo(target).lastModified().addSecs(8), QFileDevice::FileModificationTime));
+    changed.close();
+    QVERIFY(fault.exec(refuse));
+    scan();
+    QVERIFY(outcome().error.contains(QStringLiteral("playlist availability refused")));
+    QVERIFY(fault.exec(accept));
+    scan();
+    QCOMPARE(outcome().error, QString());
+    QCOMPARE(outcome().indexed, 1);
+    QCOMPARE(tags.size(), 1);
+    QCOMPARE(statuses(), restored);
+    QCOMPARE(receipts, playlistThenFinished);
 }
 
 QTEST_MAIN(ScanDeliveryTest)

@@ -10,6 +10,7 @@
 #include <QJsonValue>
 #include <QSqlError>
 #include <QSqlQuery>
+#include <QUrl>
 #include <QVariant>
 
 #include <utility>
@@ -122,6 +123,26 @@ bool PlaylistDatabase::openReadOnly(const QString &path)
         return false;
     }
     return true;
+}
+
+bool PlaylistDatabase::openForScan(const QString &path, const QString &libraryPath)
+{
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::openForScan");
+    m_db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_connectionName);
+    m_db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_URI;QSQLITE_BUSY_TIMEOUT=5000"));
+    m_db.setDatabaseName(QUrl::fromLocalFile(path).toString(QUrl::FullyEncoded) + QStringLiteral("?mode=rw"));
+    if (!m_db.open()) {
+        m_lastError = m_db.lastError().text();
+        return false;
+    }
+    SqlUtil::Query query(m_db);
+    if (query.exec(QStringLiteral("PRAGMA main.synchronous=NORMAL"))
+        && query.prepare(QStringLiteral("ATTACH DATABASE ? AS scan_library"))) {
+        query.addBindValue(QUrl::fromLocalFile(libraryPath).toString(QUrl::FullyEncoded) + QStringLiteral("?mode=ro"));
+        if (query.exec()) return true;
+    }
+    m_lastError = query.lastError().text();
+    return false;
 }
 
 bool PlaylistDatabase::beginBatch()
@@ -265,6 +286,8 @@ bool PlaylistDatabase::migrate()
         return false;
     }
     if (!query.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS idx_playlist_items_path ON playlist_items(track_path)"))
+        || !query.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS idx_playlist_items_scan_missing "
+                                      "ON playlist_items(track_path) WHERE status = 'missing' AND scan_missing = 1"))
         || !query.exec(QStringLiteral(
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(5, datetime('now'))"))) {
         m_lastError = query.lastError().text();
@@ -616,7 +639,46 @@ int PlaylistDatabase::setItemsScanMissing(const QStringList &paths, bool missing
     return updateAvailability(paths, missing ? Availability::ScanMissing : Availability::ScanPresent);
 }
 
-int PlaylistDatabase::updateAvailability(const QStringList &paths, Availability change)
+std::optional<QStringList> PlaylistDatabase::scanPresenceMismatches(const QString &after, const QString &before,
+                                                                  bool missing, int limit) const
+{
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::scanPresenceMismatches");
+    // The two directions start from different sparse indexes. Checking the
+    // other store is an exact path lookup for each candidate.
+    const auto sql = missing
+        ? QStringLiteral(
+            "SELECT path FROM scan_library.tracks INDEXED BY idx_tracks_missing_path "
+            "WHERE missing = 1 AND path > ? AND path < ? "
+            "AND EXISTS (SELECT 1 FROM main.playlist_items INDEXED BY idx_playlist_items_path "
+            "WHERE track_path = tracks.path AND status = 'matched') "
+            "ORDER BY path LIMIT ?")
+        : QStringLiteral(
+            "SELECT DISTINCT track_path FROM main.playlist_items INDEXED BY idx_playlist_items_scan_missing "
+            "WHERE status = 'missing' AND scan_missing = 1 AND track_path > ? AND track_path < ? "
+            "AND EXISTS (SELECT 1 FROM scan_library.tracks INDEXED BY idx_tracks_path "
+            "WHERE path = playlist_items.track_path AND missing = 0) "
+            "ORDER BY track_path LIMIT ?");
+    SqlUtil::Query query(m_db);
+    if (query.prepare(sql)) {
+        query.addBindValue(after);
+        query.addBindValue(before);
+        query.addBindValue(limit);
+        if (query.exec()) {
+            QStringList paths;
+            while (query.next()) paths.append(query.value(0).toString());
+            if (!query.lastError().isValid()) return paths;
+        }
+    }
+    m_lastError = query.lastError().text();
+    return std::nullopt;
+}
+
+int PlaylistDatabase::reconcileScanPresence(const QStringList &paths, bool missing)
+{
+    return updateAvailability(paths, missing ? Availability::ScanMissing : Availability::ScanPresent, true);
+}
+
+int PlaylistDatabase::updateAvailability(const QStringList &paths, Availability change, bool checkLibrary)
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::updateAvailability");
     if (paths.isEmpty()) return 0;
@@ -636,6 +698,14 @@ int PlaylistDatabase::updateAvailability(const QStringList &paths, Availability 
         update = QStringLiteral("status = 'missing', scan_missing = 0");
         predicate = QStringLiteral("(status = 'matched' OR scan_missing = 1)");
         break;
+    }
+    if (checkLibrary) {
+        // Recheck committed availability inside the playlist write. A
+        // candidate can become obsolete between discovery and application.
+        predicate += QStringLiteral(
+            " AND EXISTS (SELECT 1 FROM scan_library.tracks INDEXED BY idx_tracks_path "
+            "WHERE path = playlist_items.track_path AND missing = %1)")
+            .arg(change == Availability::ScanMissing ? 1 : 0);
     }
     constexpr qsizetype chunkSize = 500;
     int changed = 0;

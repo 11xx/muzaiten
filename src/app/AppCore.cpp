@@ -378,7 +378,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         emit notice(QStringLiteral("Playback state save failed: %1").arg(error), 15000);
     });
     connect(m_output, &OutputController::playbackResumed, this, [this] { m_playbackStateKeeper->schedule(true); });
-    m_scanService = new ScanService(std::make_unique<LegacyScanStore>(m_stores.library(false), *m_database, *m_playlistDb),
+    m_scanService = new ScanService(std::make_unique<LegacyScanStore>(m_stores.library(false), *m_database, m_stores.playlists(false)),
                                     *m_state, this);
     m_importService = new ImportService(m_stores.library(false), m_stores.playlists(false), this);
     m_ratingSyncService = new RatingSyncService(m_stores.library(false), *m_database, *m_player, this);

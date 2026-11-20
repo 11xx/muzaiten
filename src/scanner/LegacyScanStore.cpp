@@ -1,14 +1,12 @@
 #include "scanner/LegacyScanStore.h"
 
 #include "db/Database.h"
-#include "db/PlaylistDatabase.h"
-#include "scanner/ScanDelivery.h"
 #include "scanner/ScanIngestService.h"
 
 #include <QUuid>
 
-LegacyScanStore::LegacyScanStore(StoreFile library, Database &database, PlaylistDatabase &playlists)
-    : m_library(std::move(library)), m_database(database), m_playlists(playlists)
+LegacyScanStore::LegacyScanStore(StoreFile library, Database &database, StoreFile playlists)
+    : m_library(std::move(library)), m_database(database), m_playlists(std::move(playlists))
 {
 }
 
@@ -33,31 +31,20 @@ std::expected<QHash<QString, TrackFingerprint>, QString> LegacyScanStore::finger
 void LegacyScanStore::beginSession()
 {
     if (!m_ingest) {
-        m_ingest = std::make_unique<ScanIngestService>(m_library);
+        m_ingest = std::make_unique<ScanIngestService>(m_library, ScanIngestService::Options{.playlists = m_playlists});
         connect(m_ingest.get(), &ScanIngestService::stopped, this, &ScanStore::stopped);
         connect(m_ingest.get(), &ScanIngestService::placeholdersCommitted, this, &ScanStore::placeholdersCommitted);
         connect(m_ingest.get(), &ScanIngestService::tracksCommitted, this, &ScanStore::tracksCommitted);
-        connect(m_ingest.get(), &ScanIngestService::missingMarked, this, [this](quint64 run, const QStringList &paths, const std::shared_ptr<ScanDelivery> &delivery) {
-            updatePlaylistPresence(run, paths, true, *delivery);
+        connect(m_ingest.get(), &ScanIngestService::missingMarked, this, [this](quint64, const QStringList &paths) {
             if (!paths.isEmpty()) emit missingCommitted(paths);
         });
-        connect(m_ingest.get(), &ScanIngestService::presentMarked, this, [this](quint64 run, const QStringList &paths, const std::shared_ptr<ScanDelivery> &delivery) {
-            updatePlaylistPresence(run, paths, false, *delivery);
+        connect(m_ingest.get(), &ScanIngestService::presentMarked, this, [this](quint64, const QStringList &paths) {
             if (!paths.isEmpty()) emit presentCommitted(paths);
         });
+        connect(m_ingest.get(), &ScanIngestService::playlistsChanged, this, &ScanStore::playlistsChanged);
         connect(m_ingest.get(), &ScanIngestService::failed, this, &ScanStore::failed);
     }
     m_ingest->beginSession();
-}
-
-void LegacyScanStore::updatePlaylistPresence(quint64 run, const QStringList &paths, bool missing, ScanDelivery &delivery)
-{
-    const int changed = m_playlists.setItemsScanMissing(paths, missing);
-    if (changed > 0) emit playlistsChanged();
-    if (changed < 0) {
-        emit failed(run, m_playlists.lastError());
-        delivery.close(true);
-    }
 }
 
 void LegacyScanStore::endSession() { m_ingest->endSession(); }
@@ -80,6 +67,11 @@ void LegacyScanStore::submitMissing(const Run &run, QStringList paths, std::shar
 void LegacyScanStore::submitPresent(const Run &run, QStringList paths, std::shared_ptr<ScanDelivery> delivery)
 {
     m_ingest->submitPresent(run.id, std::move(paths), std::move(delivery));
+}
+
+void LegacyScanStore::reconcileAvailability(const Run &run, const std::shared_ptr<ScanDelivery> &delivery)
+{
+    m_ingest->reconcileAvailability(run.id, run.rootPath, delivery);
 }
 
 void LegacyScanStore::stampRoot(const Run &run, QString error)
