@@ -95,22 +95,29 @@ def capture(source, copy):
                 require(not os.path.lexists(wal), f"WAL without its index: {name}")
                 lock(main, PENDING_BYTE + 2, 510)
         streams["observations.json"] = open_file(stack, source / "observations.json")
-        media = source / "media"
-        private_directory(media)
-        for path in sorted(media.iterdir()):
-            streams["media/" + path.name] = open_file(stack, path)
+        directories = [source / "media"]
+        while directories:
+            directory = directories.pop()
+            private_directory(directory)
+            for path in sorted(directory.iterdir()):
+                if stat.S_ISDIR(path.lstat().st_mode):
+                    directories.append(path)
+                else:
+                    streams[path.relative_to(source).as_posix()] = open_file(stack, path)
         before = {name: signature(stream, source / name) for name, stream in streams.items()}
         require(len({(os.fstat(s.fileno()).st_dev, os.fstat(s.fileno()).st_ino)
                      for s in streams.values()}) == len(streams), "source files overlap")
         copy.mkdir(mode=0o700)
         (copy / "media").mkdir(mode=0o700)
         for name, stream in streams.items():
-            if name.endswith("-shm"):
+            if name.endswith("-shm") and "/" not in name:
                 continue
             stream.seek(0)
             data = stream.read()
             require(sha256(data).hexdigest() == before[name]["sha256"], "source changed while copying")
-            (copy / name).write_bytes(data)
+            destination = copy / name
+            destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            destination.write_bytes(data)
         after = {name: signature(stream, source / name) for name, stream in streams.items()}
         require(before == after, "source changed during capture")
     return lineage, before

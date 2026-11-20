@@ -20,6 +20,7 @@ from capture import capture, open_copies, private_directory, require
 from ratings import reconstruct, sqlite_utc
 
 ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"
+MEDIA_ROOT = Path("/synthetic-media")
 ORDER = ("recording", "file", "history", "listen", "evidence", "link", "annotation")
 
 
@@ -37,16 +38,26 @@ def typed(prefix, number):
     return prefix + "_" + "".join(ALPHABET[(number >> shift) & 31] for shift in range(125, -1, -5))
 
 
-def local_path(value):
+def local_file(value):
     uri = urlsplit(value)
     if uri.scheme:
         require(uri.scheme == "file" and not (uri.netloc or uri.query or uri.fragment),
                 f"unsupported path/URI: {value}")
         value = unquote(uri.path, errors="strict")
     path = Path(value)
-    require(path.is_absolute() and ".." not in path.parts and path.parts[1:2] == ("synthetic-media",),
+    require(path.is_absolute() and ".." not in path.parts and MEDIA_ROOT in path.parents,
             f"out-of-scope path: {value}")
-    return path.as_uri()
+    return path
+
+
+def local_path(value):
+    return local_file(value).as_uri()
+
+
+def captured_media(media, value):
+    path = media / local_file(value).relative_to(MEDIA_ROOT)
+    require(path.is_file(), f"missing captured media: {value}")
+    return path
 
 
 def rows(db, query):
@@ -175,7 +186,7 @@ def map_library(builder, library, history, observations, media, native):
     buckets = defaultdict(list)
     for track in tracks:
         if track["musicbrainz_recording_id"]:
-            tags = json.loads(invoke(native, "tags", media / Path(track["path"]).name))
+            tags = json.loads(invoke(native, "tags", captured_media(media, track["path"])))
             require(tags.get("MUSICBRAINZ_TRACKID") == track["musicbrainz_recording_id"],
                     "synthetic on-disk MBID differs from captured scan")
         builder.track(track)
@@ -198,7 +209,7 @@ def map_library(builder, library, history, observations, media, native):
         builder.lookup(uri)
         require(uri not in tags and set(tag) <= {"text", "scale", "key", "completion"},
                 "ambiguous raw observation")
-        props = json.loads(invoke(native, "tags", media / Path(path).name))
+        props = json.loads(invoke(native, "tags", captured_media(media, path)))
         require(props.get(tag["key"]) == tag["text"], "synthetic raw rating differs from captured tag")
         tags[uri] = tag
 

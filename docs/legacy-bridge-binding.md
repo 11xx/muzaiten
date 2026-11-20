@@ -29,6 +29,10 @@ schema 18 requires the preparatory release on a separately verified copy.
 The capture is specific to a closed synthetic profile. A product cutover needs
 verified exclusion for all legacy owners and its own crash and recovery gates.
 
+Tag verification reads the exact relative location of a local path or decoded
+file URI in the captured media directory. A missing source file stops the
+conversion, including when another directory contains a namesake.
+
 The lineage supplies a single assignment namespace. Absolute local paths and
 equivalent file URIs resolve through one map to an assigned recording and file.
 Conflicting duplicate keys are refused. Canonically equivalent source paths do

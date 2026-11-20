@@ -490,6 +490,32 @@ def legacy_oracles(bridge, copy):
     assert [row["path"] for row in report["saved"]["saved"][0]["tracks"]] == [uri(1), track(2)]
 
 
+def addressed_media(bridge):
+    source = bridge.root / "addressed-media"
+    seed(bridge.contract, source)
+    logical = Path("/synthetic-media/Disc B – Live/07.wav")
+    with closing(sqlite3.connect(source / "library.sqlite")) as db, db:
+        db.execute("UPDATE tracks SET path=?,parent_dir=? WHERE id=7", (logical.as_uri(), str(logical.parent)))
+    observations = source / "observations.json"
+    raw = json.loads(observations.read_text())
+    previous = next(key for key in raw if key in (track(7), uri(7)))
+    raw[str(logical)] = raw.pop(previous)
+    observations.write_text(json.dumps(raw))
+
+    # The top-level 07.wav carries the expected tag but belongs to a different location.
+    bridge.convert(source, "missing-addressed-media", refused="missing captured media")
+    folder = source / "media" / logical.parent.name
+    folder.mkdir(mode=0o700)
+    shutil.copyfile(source / "media" / "06.wav", folder / logical.name)
+    bridge.convert(source, "different-addressed-media", refused="raw rating differs")
+    raw[str(logical)]["text"] = "15"
+    observations.write_text(json.dumps(raw))
+    with closing(sqlite3.connect(source / "library.sqlite")) as db, db:
+        db.execute("UPDATE tracks SET rating_0_100=20 WHERE id=7")
+    _, _, report = bridge.convert(source, "matched-addressed-media")
+    assert list(report["ratings"][logical.as_uri()]["heads"].values()) == [15]
+
+
 def reference_parity(bridge, bundle, playlist):
     path = os.environ.get("MUZAITEN_BRIDGE_REFERENCE")
     if not path:
@@ -510,6 +536,7 @@ def main():
     with TemporaryDirectory(prefix="legacy-bridge-", dir=native.parent) as scratch:
         root = Path(scratch)
         bridge = Bridge(root, native, reader, contract)
+        addressed_media(bridge)
         source = root / "source"
         bundle, copy, report, elapsed = wal_capture(bridge, source)
         records = bridge.dump(bundle)
