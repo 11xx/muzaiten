@@ -1,3 +1,4 @@
+#include "DomainStoreFixture.h"
 #include "domain/CoreStore.h"
 #include "history_caller.h"
 #include "view_caller.h"
@@ -150,7 +151,7 @@ void benchmarkSeed(CoreStore &store, int count)
                 "\"extensions\":{\"example.benchmark\":{\"$tag\":[60000,\"" + std::string(512, 'a') + "\"]}}}}");
         }
         const auto records = batch.records();
-        take(store.accept({{Carrier::Mlb, {}, {}, {}}, records}));
+        take(DomainStoreFixture::accept(store, {{Carrier::Mlb, {}, {}, {}}, records}));
     }
     std::cout << "import_us " << std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - start).count() << '\n';
@@ -178,14 +179,14 @@ int run(int argc, char **argv)
     const auto mode = operation == "init" || operation == "bench-seed" ? CoreOpen::Initialize
         : operation.starts_with("put") || operation.starts_with("writer") || operation == "trust-user"
             ? CoreOpen::WriteExisting : CoreOpen::ReadSnapshot;
-    auto store = take(CoreStore::open(path, mode));
+    auto store = take(DomainStoreFixture::open(path, mode));
     if (operation == "init" || operation == "meta" || operation == "writer") {
         installation(take(store.installation()));
     } else if (operation == "unopened") {
         auto moved = std::move(store);
         take(store.installation());
     } else if (operation == "readonly-put") {
-        take(store.accept({{Carrier::Mlb, {}, {}, {}}, {}}));
+        take(DomainStoreFixture::accept(store, {{Carrier::Mlb, {}, {}, {}}, {}}));
     } else if (operation == "get") {
         print(take(store.find(argv[4])));
     } else if (operation == "snapshot") {
@@ -198,7 +199,7 @@ int run(int argc, char **argv)
         std::cout << (take(store.hasOwnOriginTrust(argv[4])) ? "own" : "none") << '\n';
     } else if (operation == "trust-user") {
         const auto decision = std::string_view(argv[4]) == "grant" ? UserTrust::Grant : UserTrust::Revoke;
-        print(take(store.setUserTrust(argv[5], decision)), true);
+        print(take(DomainStoreFixture::trust(store, argv[5], decision)), true);
     } else if (operation == "heads-link") {
         std::variant<EntityTarget, LiteralTarget> target = LiteralTarget{argv[7]};
         if (std::string_view(argv[6]) == "entity") target = EntityTarget{argv[7]};
@@ -258,7 +259,7 @@ int run(int argc, char **argv)
             return (operation == "put-cancel" && checkpoints > records.size())
                 || (operation == "put-publish-cancel" && publishing);
         };
-        const auto committed = take(store.accept({fixtureSource(origin, generation, playlist), records}, cancelled));
+        const auto committed = take(DomainStoreFixture::accept(store, {fixtureSource(origin, generation, playlist), records}, cancelled));
         print(committed, operation == "put-graph");
     } else {
         throw std::runtime_error("Unknown test operation");
@@ -275,7 +276,7 @@ int main(int argc, char **argv)
         return run(argc, argv);
     } catch (const CoreError &error) {
         constexpr const char *names[]{"unopened", "unsafe", "busy", "wrong-application", "unknown-schema",
-            "rejected", "cancelled", "storage", "migration-required", "wrong-owner", "unheld", "resource-refused", "unrouted"};
+            "rejected", "cancelled", "storage", "migration-required", "stale-revision", "wrong-owner", "unheld", "resource-refused", "unrouted"};
         std::cerr << names[static_cast<unsigned>(error.code)] << ' ' << error.detail << '\n';
     } catch (const std::exception &error) {
         std::cerr << "fixture " << error.what() << '\n';

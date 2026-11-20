@@ -1,6 +1,7 @@
 #include "domain/HistoryStore.h"
 
 #include "domain/CoreGraph.h"
+#include "domain/GenerationLease.h"
 #include "domain/HistoryRecords.h"
 #include "domain/HistorySchema.h"
 #include "musicdata/ReaderRules.h"
@@ -10,9 +11,7 @@
 #include <QFile>
 
 #include <algorithm>
-#include <cerrno>
 #include <set>
-#include <sys/stat.h>
 #include <thread>
 
 namespace muzaiten::domain {
@@ -135,9 +134,13 @@ std::string nativeHistory(const Database &sql, const HistoryInstallation &meta)
 }
 
 struct HistoryStore::Connection {
-    Connection(const HistoryPath &selected, bool owner)
-        : path(selected), sql(path.file, owner, !owner), thread(std::this_thread::get_id()), writable(owner) {}
+    Connection(const HistoryPath &selected, std::shared_ptr<GenerationLease> owner)
+        : path(selected), lease(std::move(owner)),
+          snapshot(lease ? nullptr : std::make_unique<LocalSnapshot>(path.core)),
+          sql(path.file, bool(lease), !lease), thread(std::this_thread::get_id()), writable(bool(lease)) {}
     HistoryPath path;
+    std::shared_ptr<GenerationLease> lease;
+    std::unique_ptr<LocalSnapshot> snapshot;
     Database sql;
     std::thread::id thread;
     bool writable;
@@ -171,30 +174,21 @@ const HistoryStore::Connection &HistoryStore::connection(bool writable) const
     return *db;
 }
 
-CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen mode)
+CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path)
+{
+    return open(path, HistoryOpen::ReadSnapshot, {}, nullptr);
+}
+
+CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen mode,
+    std::shared_ptr<GenerationLease> lease, const CoreInstallation *partner)
 {
     return storeResult([&] {
-        const auto recheck = [&] {
-            checkedResult(HistoryPath::checked(path.core.profile, path.core.generation, QFile::decodeName(path.file.c_str())));
-        };
-        recheck();
         const bool fresh = mode == HistoryOpen::InitializePair;
         const bool owner = mode != HistoryOpen::ReadSnapshot;
-        const auto pair = [&] {
-            if (fresh) {
-                const auto directory = path.file.parent_path();
-                createPrivateDirectories(directory.parent_path());
-                recheck();
-                // The new directory is the bootstrap reservation. An interrupted
-                // bootstrap leaves an incomplete generation for explicit recovery.
-                if (::mkdir(directory.c_str(), 0700) != 0)
-                    fail(errno == EEXIST ? CoreErrorCode::Busy : CoreErrorCode::Storage,
-                        "History requires a fresh generation directory");
-                auto core = checkedResult(CoreStore::open(path.core, CoreOpen::Initialize, true));
-                auto meta = checkedResult(core.installation());
-                seedDatabase(path.file, true);
-                return meta;
-            }
+        if (owner != bool(lease) || (owner && (!lease->covers(path.core) || !partner)))
+            fail(CoreErrorCode::WrongOwner, "History write requires the selected generation lease");
+        checkedResult(HistoryPath::checked(path.core.profile, path.core.generation, QFile::decodeName(path.file.c_str())));
+        if (!fresh) {
             const auto header = readDiskHeader(path.file);
             if (!header || header->empty) fail(CoreErrorCode::Unopened, "History is incomplete");
             if (header->application != historyApplicationId)
@@ -203,10 +197,10 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
                 fail(CoreErrorCode::UnknownSchema, "Unsupported History schema");
             if (!owner && privateFileExists(path.file.native() + "-journal"))
                 fail(CoreErrorCode::Busy, "History requires journal recovery by its owner");
-            auto core = checkedResult(CoreStore::open(path.core, CoreOpen::ReadSnapshot));
-            return checkedResult(core.installation());
-        }();
+        }
 
+        const auto pair = partner ? *partner : checkedResult(
+            checkedResult(CoreStore::open(path.core)).installation());
         const auto verify = [&](const Database &sql) {
             sql.exec("BEGIN");
             verifySchema(sql);
@@ -214,12 +208,13 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
         };
         if (owner && !fresh && !privateFileExists(path.file.native() + "-journal")
             && privateFileExists(path.file.native() + "-shm")) {
-            // Read-only validation also protects a foreign or unsupported
-            // effective schema that lives in a WAL ahead of its checkpoint.
+            // Check the effective schema before a writable open can checkpoint
+            // it. This private mapping closes before the owner maps the WAL.
             const Database inspection(path.file, false, true);
             verify(inspection);
         }
-        auto opened = std::make_unique<Connection>(path, owner);
+        if (fresh) seedDatabase(path.file, true);
+        auto opened = std::make_unique<Connection>(path, std::move(lease));
         const auto &sql = opened->sql;
         if (fresh) {
             initialize(sql, pair);
@@ -229,7 +224,6 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
         }
         if (owner) {
             sql.configureWal(true);
-            // Open the WAL and its index before publishing the writer handle.
             historyFrontier(sql);
         }
         return HistoryStore(std::move(opened));
@@ -288,7 +282,8 @@ CoreResult<HistoryCommit> HistoryStore::accept(const HistoryBatch &batch, const 
     return storeResult([&] { return acceptHistory(connection(true).sql, batch, cancelled); });
 }
 
-CoreResult<NativeListenOutcome> HistoryStore::append(const NativeListen &command, const std::function<bool()> &cancelled)
+CoreResult<NativeListenOutcome> HistoryStore::append(const NativeListen &command, const std::function<bool()> &cancelled,
+    std::optional<std::uint64_t> expectedFrontier)
 {
     return storeResult([&] {
         const auto &owner = connection(true);
@@ -299,11 +294,12 @@ CoreResult<NativeListenOutcome> HistoryStore::append(const NativeListen &command
         if (auto previous = previousListen(owner.sql, command.id, act)) return *previous;
 
         Transaction tx(owner.sql);
-        if (auto previous = previousListen(owner.sql, command.id, act)) return *previous;
+        const auto meta = readHistoryInstallation(owner.sql);
+        if (expectedFrontier && *expectedFrontier != meta.frontier)
+            fail(CoreErrorCode::StaleRevision, "History frontier does not match the command");
         if (findHistory(owner.sql, command.id)) fail(CoreErrorCode::Rejected, "LISTEN-ID-REUSED");
 
-        const auto core = checkedResult(CoreStore::open(owner.path.core, CoreOpen::ReadSnapshot));
-        const auto meta = readHistoryInstallation(owner.sql);
+        const auto core = checkedResult(CoreStore::open(owner.path.core));
         verifyPair(meta, checkedResult(core.installation()));
         const auto history = nativeHistory(owner.sql, meta);
         setMember(body, "id", stringValue(command.id));

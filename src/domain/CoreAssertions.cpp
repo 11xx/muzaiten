@@ -376,7 +376,6 @@ CatalogueCommit changeUserTrust(const Database &db, std::string_view origin, Use
     checkIdentity(origin, "origin");
     if (decision != UserTrust::Grant && decision != UserTrust::Revoke)
         fail(CoreErrorCode::Rejected, "Invalid Core trust decision");
-    Transaction tx(db);
     GraphBudget budget(cancelled);
     budget.step();
     auto id = identityRow(db, origin);
@@ -416,7 +415,6 @@ CatalogueCommit changeUserTrust(const Database &db, std::string_view origin, Use
     scope.trust = std::move(trustChange);
     const auto frontier = commitFrontier(db, changed);
     budget.step();
-    tx.commit();
     return {frontier, changed, std::move(scope)};
 }
 

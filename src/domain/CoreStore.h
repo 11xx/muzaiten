@@ -7,6 +7,7 @@
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -15,9 +16,15 @@
 
 namespace muzaiten::domain {
 
+namespace detail { class GenerationLease; class LocalSnapshot; }
+class DomainCoordinator;
+struct DomainStoreFixture;
+struct CoreCommand;
+struct CoreCommandOutcome;
+
 enum class CoreErrorCode {
     Unopened, UnsafePath, Busy, WrongApplication, UnknownSchema, Rejected, Cancelled, Storage,
-    MigrationRequired, WrongOwner, Unheld, ResourceRefused, Unrouted
+    MigrationRequired, StaleRevision, WrongOwner, Unheld, ResourceRefused, Unrouted
 };
 
 struct CoreError {
@@ -48,6 +55,10 @@ public:
 
 private:
     friend class CoreStore;
+    friend class DomainCoordinator;
+    friend struct DomainStoreFixture;
+    friend class detail::GenerationLease;
+    friend class detail::LocalSnapshot;
     friend class HistoryPath;
     friend class HistoryStore;
     CorePath(AppPaths::Profile selected, GenerationId identifier, std::filesystem::path path)
@@ -175,7 +186,7 @@ enum class CoreOpen { ReadSnapshot, WriteExisting, Initialize };
 // transaction for its lifetime. Cancellation callbacks must not re-enter it.
 class CoreStore {
 public:
-    static CoreResult<CoreStore> open(const CorePath &path, CoreOpen mode);
+    static CoreResult<CoreStore> open(const CorePath &path);
     ~CoreStore();
     CoreStore(CoreStore &&) noexcept;
     CoreStore &operator=(CoreStore &&) noexcept;
@@ -213,6 +224,9 @@ public:
     CoreResult<std::vector<CatalogueView>> catalogueViews(std::span<const std::string> subjects,
         std::span<const MetadataSource> priorities = {}, const CoreViewOptions &options = {}) const;
 
+private:
+    friend class DomainCoordinator;
+    friend struct DomainStoreFixture;
     // Accepts forwarded records. The caller of setUserTrust has already
     // obtained local authority to change the installation's user basis.
     CoreResult<CatalogueCommit> accept(const CatalogueBatch &batch,
@@ -220,9 +234,9 @@ public:
     CoreResult<CatalogueCommit> setUserTrust(std::string_view origin, UserTrust decision,
         const std::function<bool()> &cancelled = {});
 
-private:
-    friend class HistoryStore;
-    static CoreResult<CoreStore> open(const CorePath &path, CoreOpen mode, bool creatingPair);
+    static CoreResult<CoreStore> open(const CorePath &path, CoreOpen mode,
+        std::shared_ptr<detail::GenerationLease> lease, bool paired = false);
+    CoreResult<CoreCommandOutcome> execute(const CoreCommand &command, const std::function<bool()> &cancelled);
     template<class Call> auto queryView(const CoreViewOptions &options, Call call) const;
     struct Connection;
     explicit CoreStore(std::unique_ptr<Connection> connection);

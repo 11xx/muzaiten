@@ -4,7 +4,7 @@
 Its entry point is `domain/CoreStore.h`. The app and command-line tools
 continue to use the legacy generation. A Core catalogue is independent of
 the development conformance adapter's database. A fresh paired installation
-can be created through the [History store](history-store.md).
+is created through the [domain coordinator](domain-coordinator.md).
 
 ## Path and installation
 
@@ -17,19 +17,19 @@ category escape and aliases, and checks the database and SQLite sidecars
 before open. A writer that initializes missing directories checks the path
 again before seeding the file.
 
-Use `Initialize` to create the catalogue and its local principal state.
-`WriteExisting` and `ReadSnapshot` require a complete schema. The file
-marker is `MZCO` and the current schema version is 3. Opening checks the
+Use `CoreStore::open` to pin a read-only Core snapshot. The generation
+coordinator opens the write owner. The file marker is `MZCO` and the
+current schema version is 4. Opening checks the
 physical SQLite header before normal SQLite journal handling. The effective
 version, table definitions and installation identity are verified in one
 SQLite snapshot. A checkpointed header can still show schema 1 while a
 committed upgrade is visible in the WAL. SQLite's planner statistics are
-compatible with both schemas.
+compatible with the schema check.
 
-A writer upgrades schema 1 or 2 in one transaction. Schema 1 gains empty
-assertion tables. Both schemas gain reverse indexes for external identifier
-keys and observations derived from their retained facts. The upgrade
-preserves the installation, trust bases, record bytes, claims, track
+An owner upgrades schema 1, 2 or 3 in one transaction. Schema 1 gains empty
+assertion tables. Schemas 1 and 2 gain reverse indexes for external identifier
+keys and observations derived from their retained facts. All three gain the
+local command receipt table. The upgrade preserves the installation, trust bases, record bytes, claims, track
 ownership and frontier. A read snapshot keeps its schema until close.
 Schema 1 supports catalogue holdings and installation reads. Schema 2 also
 supports original-key heads and canonical groups. Queries that require a
@@ -37,7 +37,7 @@ newer schema return `MigrationRequired`.
 Initialization installs the schema, catalogue frontier and local identity
 in one SQLite transaction. WAL permits a writer to commit while a reader
 keeps its original snapshot. Each handle owns one thread-confined SQLite
-connection, and competing writers arbitrate through SQLite.
+connection. The Core owner holds the pair’s generation lease.
 
 The generation directory ID identifies this local store installation.
 The writer origin and active listener are separately minted portable
@@ -206,7 +206,7 @@ and observation indexes. Cancellation or exhaustion refuses the entire call.
 Explicit selected-origin policies can consider more keys than installation
 queries and remain subject to the same bounds.
 
-## Schema 3
+## Schema 4
 
 | Table | Columns and indexes |
 | --- | --- |
@@ -229,6 +229,7 @@ queries and remain subject to the same bounds.
 | `link_head`, `annotation_head` | Installed policy's head revision IDs, indexed by original key. |
 | `identifier_link`, `identifier_observation` | Reverse lookup by normalized link key or exact stated/resolution value. The original key and immutable evidence remain in their owner tables. |
 | `alias`, `alias_inert` | Membership by relation and member. Indexes identify the final canonical group and pre-dissolution component. Inert keys are indexed by pre-dissolution component. |
+| `ops_command` | Primary key `client_id`, command kind, act identity, accepted result and frontier. |
 
 Private joins use integer keys. Narrow lookups use the identity and subject
 indexes. Opening checks the fixed-size schema and installation metadata

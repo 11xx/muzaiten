@@ -893,6 +893,9 @@ target_link_libraries(muzaiten_store_paths PUBLIC Qt6::Core)
 add_library(muzaiten_domain STATIC
     src/domain/CorePath.cpp
     src/domain/CoreStore.cpp
+    src/domain/CoreCommands.cpp
+    src/domain/GenerationLease.cpp
+    src/domain/DomainCoordinator.cpp
     src/domain/Catalogue.cpp
     src/domain/CoreAssertions.cpp
     src/domain/CoreViews.cpp

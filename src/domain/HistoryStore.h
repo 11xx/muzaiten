@@ -12,6 +12,8 @@ public:
 
 private:
     friend class HistoryStore;
+    friend class DomainCoordinator;
+    friend struct DomainStoreFixture;
     HistoryPath(CorePath partner, std::filesystem::path path)
         : core(std::move(partner)), file(std::move(path)) {}
     CorePath core;
@@ -72,7 +74,7 @@ struct NativeListenOutcome {
 // Open the writer first when a process uses both modes.
 class HistoryStore {
 public:
-    static CoreResult<HistoryStore> open(const HistoryPath &path, HistoryOpen mode);
+    static CoreResult<HistoryStore> open(const HistoryPath &path);
     ~HistoryStore();
     HistoryStore(HistoryStore &&) noexcept;
     HistoryStore &operator=(HistoryStore &&) noexcept;
@@ -88,11 +90,16 @@ public:
     CoreResult<AssertionHeads> annotationHeads(const AnnotationKey &key) const;
     CoreResult<std::vector<std::string>> citations(std::string_view revision, unsigned limit) const;
 
+private:
+    friend class DomainCoordinator;
+    friend struct DomainStoreFixture;
+    static CoreResult<HistoryStore> open(const HistoryPath &path, HistoryOpen mode,
+        std::shared_ptr<detail::GenerationLease> lease, const CoreInstallation *partner);
     CoreResult<HistoryCommit> accept(const HistoryBatch &batch, const std::function<bool()> &cancelled = {});
     // The cancellation callback must not re-enter the store.
-    CoreResult<NativeListenOutcome> append(const NativeListen &command, const std::function<bool()> &cancelled = {});
+    CoreResult<NativeListenOutcome> append(const NativeListen &command, const std::function<bool()> &cancelled = {},
+        std::optional<std::uint64_t> expectedFrontier = {});
 
-private:
     struct Connection;
     explicit HistoryStore(std::unique_ptr<Connection> connection);
     const Connection &connection(bool writable = false) const;

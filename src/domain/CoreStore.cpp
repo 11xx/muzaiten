@@ -2,6 +2,8 @@
 
 #include "app/StorePathChecks.h"
 #include "domain/CoreSchema.h"
+#include "domain/GenerationLease.h"
+#include "domain/DomainCommands.h"
 #include "domain/CoreViewsInternal.h"
 #include "musicdata/CodecError.h"
 #include "musicdata/TypeId.h"
@@ -12,7 +14,6 @@
 #include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
-#include <mutex>
 #include <set>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -182,7 +183,10 @@ namespace fs = std::filesystem;
 using namespace detail;
 using musicdata::TypeId;
 
-enum class FileState { Missing, Empty, Catalogue, Assertions, Views };
+enum class FileState {
+    Missing = -1, Empty = 0, Catalogue = catalogueSchemaVersion,
+    Assertions = assertionSchemaVersion, Views = viewSchemaVersion, Commands = schemaVersion
+};
 
 FileState diskFile(const fs::path &file)
 {
@@ -195,7 +199,8 @@ FileState diskFile(const fs::path &file)
     switch (header->version) {
     case catalogueSchemaVersion: return FileState::Catalogue;
     case assertionSchemaVersion: return FileState::Assertions;
-    case schemaVersion: return FileState::Views;
+    case viewSchemaVersion: return FileState::Views;
+    case schemaVersion: return FileState::Commands;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -210,8 +215,10 @@ int verifyInstallation(const Database &db, const GenerationId &generation)
     std::set<std::string_view> definitions(std::begin(catalogueSchema), std::end(catalogueSchema));
     if (version >= assertionSchemaVersion)
         definitions.insert(std::begin(assertionSchema), std::end(assertionSchema));
-    if (version >= schemaVersion)
+    if (version >= viewSchemaVersion)
         definitions.insert(std::begin(viewSchema), std::end(viewSchema));
+    if (version >= schemaVersion)
+        definitions.insert(std::begin(commandSchema), std::end(commandSchema));
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
@@ -246,11 +253,11 @@ void installAssertions(const Database &db)
 void upgrade(const Database &db, const GenerationId &generation)
 {
     Transaction tx(db);
-    // A concurrent writer can complete the upgrade between transactions.
     const auto version = verifyInstallation(db, generation);
     if (version == catalogueSchemaVersion) installAssertions(db);
+    if (version < viewSchemaVersion) installViewIndexes(db);
     if (version < schemaVersion) {
-        installViewIndexes(db);
+        for (const auto *definition : commandSchema) db.exec(definition);
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     }
     tx.commit();
@@ -266,6 +273,7 @@ void initialize(const Database &db, const GenerationId &generation)
         for (const auto *definition : catalogueSchema) db.exec(definition);
         installAssertions(db);
         installViewIndexes(db);
+        for (const auto *definition : commandSchema) db.exec(definition);
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
         const auto listener = TypeId::mint("listener").format();
         const auto origin = TypeId::mint("origin").format();
@@ -274,10 +282,9 @@ void initialize(const Database &db, const GenerationId &generation)
         write(db, "INSERT INTO principal_trust VALUES(?1,'own-origin')", db.inserted());
         db.exec(("PRAGMA application_id=" + std::to_string(applicationId)).c_str());
     } else {
-        // A second initializer may have opened the same empty seed.
         const auto version = verifyInstallation(db, generation);
         if (version != schemaVersion)
-            fail(CoreErrorCode::UnknownSchema, "Core initialization raced an incompatible schema");
+            fail(CoreErrorCode::UnknownSchema, "Core seed has an incompatible schema");
     }
     tx.commit();
 }
@@ -308,13 +315,16 @@ std::vector<Holding> related(const Database &db, unsigned limit, const char *sql
 }
 
 struct CoreStore::Connection {
-    Connection(const std::filesystem::path &file, bool canWrite, bool readOnlyWal)
-        : sql(file, canWrite, readOnlyWal), writable(canWrite) {}
+    Connection(const CorePath &path, std::shared_ptr<GenerationLease> owner, bool readOnlyWal)
+        : lease(std::move(owner)), snapshot(lease ? nullptr : std::make_unique<LocalSnapshot>(path)),
+          sql(path.file, bool(lease), readOnlyWal), writable(bool(lease)) {}
     void requireAssertions() const
     {
         if (version == catalogueSchemaVersion)
             fail(CoreErrorCode::MigrationRequired, "Core assertion views require a schema upgrade");
     }
+    std::shared_ptr<GenerationLease> lease;
+    std::unique_ptr<LocalSnapshot> snapshot;
     detail::Database sql;
     bool writable;
     int version = schemaVersion;
@@ -325,54 +335,56 @@ CoreStore::~CoreStore() = default;
 CoreStore::CoreStore(CoreStore &&) noexcept = default;
 CoreStore &CoreStore::operator=(CoreStore &&) noexcept = default;
 
-CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode)
+CoreResult<CoreStore> CoreStore::open(const CorePath &path)
 {
-    return open(path, mode, false);
+    return open(path, CoreOpen::ReadSnapshot, {});
 }
 
-CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode, bool creatingPair)
+CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode,
+    std::shared_ptr<GenerationLease> lease, bool forcePaired)
 {
     return storeResult([&] {
+        const bool writable = mode != CoreOpen::ReadSnapshot;
+        if (writable != bool(lease) || (lease && !lease->covers(path)))
+            fail(CoreErrorCode::WrongOwner, "Core write requires the selected generation lease");
         const auto recheck = [&] {
-            const auto checked = CorePath::checked(path.profile, path.generation, QFile::decodeName(path.file.c_str()));
-            if (!checked) throw Failure{checked.error()};
+            checkedResult(CorePath::checked(path.profile, path.generation, QFile::decodeName(path.file.c_str())));
         };
         recheck();
         const auto history = path.file.parent_path() / "history.sqlite";
-        const bool paired = creatingPair || privateFileExists(history);
-        const auto state = [&] {
-            // Close a newly created seed before another connection in this
-            // process can start taking SQLite locks on its inode.
-            static std::mutex seedMutex;
-            const std::scoped_lock lock(seedMutex);
-            auto existing = diskFile(path.file);
-            if (mode == CoreOpen::Initialize && (existing == FileState::Missing || existing == FileState::Empty)
-                && databaseFootprint(history))
+        const bool paired = forcePaired || privateFileExists(history);
+        if (forcePaired && mode == CoreOpen::Initialize) {
+            // Reserve the directory before bootstrapping either partner. An
+            // interrupted bootstrap requires explicit recovery.
+            if (::mkdir(path.file.parent_path().c_str(), 0700) != 0)
+                fail(errno == EEXIST ? CoreErrorCode::Busy : CoreErrorCode::Storage,
+                    "Pair initialization requires a fresh generation directory");
+        }
+        auto state = diskFile(path.file);
+        if (mode == CoreOpen::Initialize && (state == FileState::Missing || state == FileState::Empty)) {
+            if (databaseFootprint(history))
                 fail(CoreErrorCode::Unopened, "History has no complete Core partner");
-            if (mode == CoreOpen::Initialize && existing == FileState::Missing) {
+            if (state == FileState::Missing) {
                 createPrivateDirectories(path.file.parent_path());
                 recheck();
                 seedDatabase(path.file);
-                existing = diskFile(path.file);
+                state = diskFile(path.file);
             }
-            return existing;
-        }();
+        }
         if (state == FileState::Missing || (state == FileState::Empty && mode != CoreOpen::Initialize))
             fail(CoreErrorCode::Unopened, "Core has not been initialized");
 
-        const bool writable = mode != CoreOpen::ReadSnapshot;
         const bool readOnlyWal = paired && !writable;
         if (readOnlyWal && privateFileExists(path.file.native() + "-journal"))
             fail(CoreErrorCode::Busy, "Core requires journal recovery by its owner");
-        auto connection = std::make_unique<Connection>(path.file, writable, readOnlyWal);
+        auto connection = std::make_unique<Connection>(path, std::move(lease), readOnlyWal);
         const auto &sql = connection->sql;
         if (state == FileState::Empty) {
             initialize(sql, path.generation);
         } else {
             sql.exec("BEGIN");
             connection->version = verifyInstallation(sql, path.generation);
-            if ((state == FileState::Assertions && connection->version < assertionSchemaVersion)
-                || (state == FileState::Views && connection->version < schemaVersion))
+            if (connection->version < static_cast<int>(state))
                 fail(CoreErrorCode::UnknownSchema, "Core WAL predates its checkpointed schema");
             if (writable) sql.exec("COMMIT");
         }
@@ -383,7 +395,8 @@ CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode, bool 
                 connection->version = schemaVersion;
             }
             sql.configureWal(paired);
-            if (creatingPair) pragma(sql, "SELECT frontier FROM core_meta WHERE singleton=1");
+            // The first WAL mapping in this process belongs to the owner.
+            pragma(sql, "SELECT frontier FROM core_meta WHERE singleton=1");
         }
         return CoreStore(std::move(connection));
     });
@@ -446,7 +459,23 @@ CoreResult<CatalogueCommit> CoreStore::accept(const CatalogueBatch &batch, const
 {
     return storeResult([&] {
         if (!db || !db->writable) fail(CoreErrorCode::Unopened, "Core writer is unopened");
-        return acceptCatalogue(db->sql, batch, cancelled);
+        Transaction tx(db->sql);
+        auto outcome = acceptCatalogue(db->sql, batch, cancelled);
+        tx.commit();
+        return outcome;
+    });
+}
+
+namespace detail {
+CoreCommandOutcome executeCoreCommand(const Database &, const CoreCommand &, const std::function<bool()> &);
+}
+
+CoreResult<CoreCommandOutcome> CoreStore::execute(const CoreCommand &command,
+    const std::function<bool()> &cancelled)
+{
+    return storeResult([&] {
+        if (!db || !db->writable) fail(CoreErrorCode::WrongOwner, "Core command requires the owner");
+        return detail::executeCoreCommand(db->sql, command, cancelled);
     });
 }
 
@@ -490,7 +519,7 @@ auto CoreStore::queryView(const CoreViewOptions &options, Call call) const
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
-        if (db->version < schemaVersion)
+        if (db->version < viewSchemaVersion)
             fail(CoreErrorCode::MigrationRequired, "Core grouped views require a schema upgrade");
         std::optional<Transaction> snapshot;
         if (db->writable) snapshot.emplace(db->sql, false);
@@ -590,7 +619,10 @@ CoreResult<CatalogueCommit> CoreStore::setUserTrust(std::string_view origin, Use
 {
     return storeResult([&] {
         if (!db || !db->writable) fail(CoreErrorCode::Unopened, "Core writer is unopened");
-        return changeUserTrust(db->sql, origin, decision, cancelled);
+        Transaction tx(db->sql);
+        auto outcome = changeUserTrust(db->sql, origin, decision, cancelled);
+        tx.commit();
+        return outcome;
     });
 }
 

@@ -7,7 +7,8 @@ namespace muzaiten::domain::detail {
 inline constexpr int applicationId = 0x4d5a434f; // MZCO
 inline constexpr int catalogueSchemaVersion = 1;
 inline constexpr int assertionSchemaVersion = 2;
-inline constexpr int schemaVersion = 3;
+inline constexpr int viewSchemaVersion = 3;
+inline constexpr int schemaVersion = 4;
 
 // The exact definitions are also the constant-size installation check.
 inline constexpr const char *catalogueSchema[] = {
@@ -191,6 +192,16 @@ inline constexpr const char *viewSchema[] = {
         rid INTEGER NOT NULL REFERENCES evidence,
         kind INTEGER NOT NULL CHECK(kind IN (0,1)),
         PRIMARY KEY(literal,rid,kind)
+    ) WITHOUT ROWID)",
+};
+
+inline constexpr const char *commandSchema[] = {
+    R"(CREATE TABLE ops_command(
+        client_id TEXT PRIMARY KEY NOT NULL,
+        kind TEXT NOT NULL CHECK(kind IN ('catalogue','trust','annotation')),
+        body BLOB NOT NULL,
+        result BLOB NOT NULL,
+        accepted_frontier INTEGER NOT NULL CHECK(typeof(accepted_frontier)='integer' AND accepted_frontier>=0)
     ) WITHOUT ROWID)",
 };
 

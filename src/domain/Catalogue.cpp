@@ -446,7 +446,6 @@ CatalogueCommit acceptCatalogue(const Database &db, const CatalogueBatch &batch,
         bytes += record.body.size();
         requireCatalogue(bytes <= CatalogueBatch::maxBytes, "Core batch exceeds the byte limit");
     }
-    Transaction tx(db);
     Admission admission(db, batch.source, cancelled);
     // Holds are resolved within this transaction, including forward owner
     // references. The original order breaks ties within each admission pass.
@@ -462,7 +461,6 @@ CatalogueCommit acceptCatalogue(const Database &db, const CatalogueBatch &batch,
     auto scope = admission.project();
     const auto frontier = commitFrontier(db, admission.changed());
     if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Catalogue batch cancelled");
-    tx.commit();
     return {frontier, admission.changed(), std::move(scope)};
 }
 

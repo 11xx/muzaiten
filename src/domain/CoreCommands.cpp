@@ -1,0 +1,386 @@
+#include "domain/DomainCommands.h"
+
+#include "domain/CoreViewsInternal.h"
+#include "musicdata/ReaderRules.h"
+#include "musicdata/TransformRecords.h"
+#include "musicdata/TypeId.h"
+
+#include <QCryptographicHash>
+#include <QtEndian>
+
+#include <algorithm>
+#include <map>
+#include <set>
+
+namespace muzaiten::domain::detail {
+namespace {
+
+using namespace musicdata;
+using enum RecordKind;
+
+void checkCancelled(const std::function<bool()> &cancelled)
+{
+    if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core command cancelled");
+}
+
+Value idArray(const auto &ids)
+{
+    Value::Array array;
+    array.reserve(ids.size());
+    for (const auto &id : ids) array.push_back(stringValue(id));
+    return Value{std::move(array)};
+}
+
+Value signedInteger(std::int64_t n)
+{
+    return n >= 0 ? Value{static_cast<std::uint64_t>(n)} : Value{Negative{static_cast<std::uint64_t>(-(n + 1))}};
+}
+
+void requireReachable(bool reachable)
+{
+    if (!reachable) fail(CoreErrorCode::Rejected, "WRITE-EDIT-REUSED");
+}
+
+void checkAnnotationSubject(const Database &db, std::string_view subject)
+{
+    checkCoreViewSubject(subject);
+    Query row(db, "SELECT 1 FROM identity i JOIN ext e USING(rid) WHERE i.public_id=?1", subject);
+    if (row.next()) fail(CoreErrorCode::Rejected, "ID-KIND");
+}
+
+Value annotationAct(const EditAnnotation &command, std::string_view origin)
+{
+    auto act = object();
+    setMember(act, "origin", stringValue(origin));
+    setMember(act, "at", signedInteger(command.at));
+    const auto *rating = std::get_if<RatingEdit>(&command.value);
+    setMember(act, "kind", stringValue(rating ? "rating/1" : "preference/1"));
+    bool set = false;
+    if (rating) {
+        if (rating->score) {
+            set = true;
+            setMember(act, "value", Value{std::uint64_t(*rating->score)});
+        }
+    } else if (const auto preference = std::get<PreferenceEdit>(command.value).preference) {
+        if (*preference != Preference::Like && *preference != Preference::Dislike)
+            fail(CoreErrorCode::Rejected, "Invalid preference");
+        set = true;
+        setMember(act, "value", stringValue(*preference == Preference::Like ? "like" : "dislike"));
+    }
+    setMember(act, "state", stringValue(set ? "set" : "cleared"));
+    return act;
+}
+
+struct EditGroup {
+    AliasGroup listeners, subjects;
+
+    bool reaches(std::string_view listener, std::string_view subject) const
+    {
+        return std::ranges::binary_search(listeners.members, listener)
+            && std::ranges::binary_search(subjects.members, subject);
+    }
+};
+
+EditGroup editGroup(const Database &db, const EditAnnotation &edit, GraphBudget &budget)
+{
+    checkAnnotationSubject(db, edit.subject);
+    return {readCanonical(db, AliasRelation::SameListener, edit.listener, GraphTrust{}, budget),
+        readCanonical(db, AliasRelation::SameAs, edit.subject, GraphTrust{}, budget)};
+}
+
+using EditHeads = std::map<AnnotationKey, std::vector<std::string>>;
+
+EditHeads originalHeads(const Database &db, const EditGroup &group, std::string_view kind, GraphBudget &budget)
+{
+    EditHeads result;
+    for (const auto &subject : group.subjects.members) {
+        budget.step();
+        Query keys(db, R"(SELECT k.k,i.public_id FROM identity s CROSS JOIN annotation_key k
+            JOIN identity i ON i.rid=k.listener_rid WHERE s.public_id=?1 AND k.subject_rid=s.rid AND k.kind=?2)",
+            subject, kind);
+        while (keys.next()) {
+            budget.step();
+            const auto listener = keys.text(1);
+            if (!group.reaches(listener, subject)) continue;
+            auto heads = storedHeads(db, {Annotation, keys.integer(0)}, budget);
+            if (heads.empty()) continue;
+            auto &ids = result[{std::string(listener), subject, std::string(kind)}];
+            for (auto &head : heads) ids.push_back(std::move(head.id));
+            std::ranges::sort(ids);
+        }
+    }
+    return result;
+}
+
+void citeGroup(const Database &db, const AliasGroup &group, std::string_view relation,
+    std::set<std::string> &cites, GraphBudget &budget)
+{
+    if (group.members.size() < 2) return;
+    for (const auto &id : group.members) {
+        budget.step();
+        Query keys(db, R"(SELECT k.k,t.public_id FROM identity i CROSS JOIN link_key k
+            JOIN identity t ON t.rid=k.to_rid
+            WHERE i.public_id=?1 AND k.from_rid=i.rid AND k.relation=?2 AND k.state=3)",
+            id, relation);
+        while (keys.next()) {
+            budget.step();
+            if (!std::ranges::binary_search(group.members, keys.text(1))) continue;
+            for (auto &head : storedHeads(db, {Link, keys.integer(0)}, budget))
+                cites.insert(std::move(head.id));
+        }
+    }
+}
+
+CoreCommandOutcome mintEdit(const Database &db, std::string_view id, const EditAnnotation &edit,
+    Value act, const EditGroup &group, const std::function<bool()> &cancelled)
+{
+    GraphBudget budget(cancelled);
+    const auto kind = textMember(act, "kind");
+    auto keys = originalHeads(db, group, kind, budget);
+    if (keys.empty()) {
+        Query held(db, R"(SELECT 1 FROM identity i JOIN entity e USING(rid) WHERE i.public_id=?1
+            UNION ALL SELECT 1 FROM identity i JOIN track t ON t.track_rid=i.rid WHERE i.public_id=?1)", edit.subject);
+        const auto &acting = held.next() ? edit.subject : group.subjects.canonical;
+        keys.try_emplace({edit.listener, acting, std::string(kind)});
+    }
+    if (keys.size() > CatalogueBatch::maxRecords)
+        fail(CoreErrorCode::ResourceRefused, "Annotation fanout exceeds the record limit");
+    std::set<std::string> cites;
+    citeGroup(db, group.subjects, "same-as", cites, budget);
+    citeGroup(db, group.listeners, "same-listener", cites, budget);
+
+    std::vector<std::string> ids;
+    ids.reserve(keys.size());
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        budget.step();
+        auto revision = TypeId::mint("annotation").format();
+        if (identityRow(db, revision)) fail(CoreErrorCode::Rejected, "WRITE-ID-COLLISION");
+        ids.push_back(std::move(revision));
+    }
+    std::ranges::sort(ids);
+    if (std::ranges::adjacent_find(ids) != ids.end()) fail(CoreErrorCode::Rejected, "WRITE-ID-COLLISION");
+
+    if (const auto category = registeredValueClass(Annotation, kind, ValueProfile::Muzaiten); !category.empty())
+        setMember(act, "class", stringValue(category));
+    setMember(act, "edit", stringValue(id));
+
+    const auto mintTemplate = encodeRecord(act);
+    std::size_t i = 0;
+    std::vector<Bytes> bodies;
+    std::vector<CatalogueRecord> records;
+    bodies.reserve(keys.size());
+    records.reserve(keys.size());
+    for (const auto &[key, parents] : keys) {
+        budget.step();
+        checkAnnotationSubject(db, key.subject);
+        auto body = decodeRecord(mintTemplate);
+        setMember(body, "id", stringValue(ids[i]));
+        setMember(body, "listener", stringValue(key.listener));
+        setMember(body, "subject", stringValue(key.subject));
+        setMember(body, "supersedes", idArray(parents));
+        if (i != 0) setMember(body, "cites", idArray(std::span(ids).first(1)));
+        else if (!cites.empty()) setMember(body, "cites", idArray(cites));
+        bodies.push_back(encodeRecord(body));
+        budget.bytes(bodies.back().size());
+        records.push_back({Annotation, bodies.back()});
+        ++i;
+    }
+    const auto commit = acceptCatalogue(db, {{Carrier::Mhm, {}, {}, {}}, records}, cancelled);
+    return {commit.frontier, commit.changed, false, std::move(ids)};
+}
+
+CoreCommandOutcome forwardedEdit(const Database &db, RowId editId, const EditGroup &group,
+    const Value &act, const std::function<bool()> &cancelled)
+{
+    GraphBudget budget(cancelled);
+    Query prior(db, R"(SELECT r.body,l.public_id,s.public_id,i.public_id FROM annotation a
+        JOIN record r ON r.rid=a.rid JOIN identity i ON i.rid=a.rid JOIN annotation_key k ON k.k=a.k
+        JOIN identity l ON l.rid=k.listener_rid JOIN identity s ON s.rid=k.subject_rid
+        WHERE a.edit_rid=?1 ORDER BY l.public_id,s.public_id,k.kind)", editId);
+    bool reached = false;
+    std::set<std::pair<std::string, std::string>> keys;
+    CoreCommandOutcome result{std::nullopt, false, true, {}};
+    while (prior.next()) {
+        budget.step();
+        const auto raw = prior.bytes(0);
+        budget.bytes(raw.size());
+        const auto body = decodeRecord(raw, CatalogueBatch::maxBytes);
+        for (const auto field : {"origin", "at", "kind", "state", "value"}) {
+            const auto *original = member(body, field);
+            const auto *requested = member(act, field);
+            requireReachable(original ? requested && encodeRecord(*original) == encodeRecord(*requested) : !requested);
+        }
+        requireReachable(keys.emplace(prior.text(1), prior.text(2)).second);
+        checkAnnotationSubject(db, prior.text(2));
+        reached |= group.reaches(prior.text(1), prior.text(2));
+        result.revisions.emplace_back(prior.text(3));
+    }
+    if (!result.revisions.empty()) requireReachable(reached);
+    return result;
+}
+
+class CatalogueFingerprint {
+public:
+    void add(std::uint64_t n)
+    {
+        char bytes[sizeof n];
+        qToBigEndian(n, bytes);
+        hash.addData(QByteArrayView(bytes, sizeof bytes));
+    }
+
+    void add(QByteArrayView bytes)
+    {
+        add(static_cast<std::uint64_t>(bytes.size()));
+        hash.addData(bytes);
+    }
+
+    Bytes result() const
+    {
+        const auto digest = hash.resultView();
+        return Bytes(digest.begin(), digest.end());
+    }
+
+private:
+    QCryptographicHash hash{QCryptographicHash::Sha256};
+};
+
+Bytes fingerprint(const AdmitCatalogue &batch, const std::function<bool()> &cancelled)
+{
+    CatalogueFingerprint body;
+    switch (batch.carrier) {
+    case Carrier::Mzt: body.add("mzt"); break;
+    case Carrier::Mhm: body.add("mhm"); break;
+    case Carrier::Mlb: body.add("mlb"); break;
+    default: fail(CoreErrorCode::Rejected, "Unknown catalogue source carrier");
+    }
+    switch (batch.profile) {
+    case ValueProfile::Core: body.add("core"); break;
+    case ValueProfile::Muzaiten: body.add("muzaiten"); break;
+    default: fail(CoreErrorCode::Rejected, "Unknown catalogue value profile");
+    }
+    for (const auto *part : {&batch.origin, &batch.exportGeneration, &batch.playlist})
+        body.add(QByteArrayView(*part));
+    body.add(batch.records.size());
+    for (const auto &record : batch.records) {
+        checkCancelled(cancelled);
+        if (static_cast<unsigned>(record.kind) >= static_cast<unsigned>(RecordKind::Count))
+            fail(CoreErrorCode::Rejected, "Unknown catalogue record kind");
+        const auto name = recordName(record.kind);
+        body.add(QByteArrayView(name.data(), static_cast<qsizetype>(name.size())));
+        body.add(QByteArrayView(reinterpret_cast<const char *>(record.body.data()),
+            static_cast<qsizetype>(record.body.size())));
+    }
+    return body.result();
+}
+
+Bytes encodeOutcome(const CoreCommandOutcome &outcome)
+{
+    auto body = object();
+    setMember(body, "changed", Value{outcome.changed});
+    setMember(body, "revisions", idArray(outcome.revisions));
+    return encodeRecord(body);
+}
+
+CoreCommandOutcome previousOutcome(const Query &row)
+{
+    using musicdata::get;
+    const auto body = decodeRecord(row.bytes(3), CatalogueBatch::maxBytes);
+    const auto *changed = get<bool>(member(body, "changed"));
+    const auto *ids = get<Value::Array>(member(body, "revisions"));
+    if (!changed || !ids || row.integer(2) < 0) fail(CoreErrorCode::Storage, "Invalid Core command receipt");
+    CoreCommandOutcome outcome{static_cast<std::uint64_t>(row.integer(2)), *changed, true, {}};
+    for (const auto &id : *ids) outcome.revisions.emplace_back(asText(id));
+    return outcome;
+}
+
+bool reachesReceipt(const Database &db, const EditGroup &group, const std::vector<std::string> &ids,
+    GraphBudget &budget)
+{
+    for (const auto &id : ids) {
+        budget.step();
+        Query key(db, R"(SELECT l.public_id,s.public_id FROM identity i
+            JOIN annotation a ON a.rid=i.rid JOIN annotation_key k ON k.k=a.k
+            JOIN identity l ON l.rid=k.listener_rid JOIN identity s ON s.rid=k.subject_rid
+            WHERE i.public_id=?1)", id);
+        if (!key.next()) fail(CoreErrorCode::Storage, "Core edit receipt is missing its revision");
+        if (group.reaches(key.text(0), key.text(1))) return true;
+    }
+    return false;
+}
+
+}
+
+CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &command,
+    const std::function<bool()> &cancelled)
+{
+    if (command.id.empty() || command.id.size() > 128)
+        fail(CoreErrorCode::Rejected, "Invalid Core command ID");
+    checkCancelled(cancelled);
+    const auto *edit = std::get_if<EditAnnotation>(&command.body);
+    const auto *batch = std::get_if<AdmitCatalogue>(&command.body);
+    const auto *trust = std::get_if<SetOriginTrust>(&command.body);
+    const std::string_view kind = edit ? "annotation" : batch ? "catalogue" : "trust";
+
+    auto act = object();
+    Bytes body;
+    if (edit) {
+        checkIdentity(command.id, "edit");
+        act = annotationAct(*edit, readInstallation(db).writerOrigin);
+        body = encodeRecord(act);
+    } else if (batch) {
+        body = fingerprint(*batch, cancelled);
+    } else {
+        if (trust->decision != UserTrust::Grant && trust->decision != UserTrust::Revoke)
+            fail(CoreErrorCode::Rejected, "Invalid Core trust decision");
+        setMember(act, "origin", stringValue(trust->origin));
+        setMember(act, "grant", Value{trust->decision == UserTrust::Grant});
+        body = encodeRecord(act);
+    }
+
+    GraphBudget budget(cancelled);
+    std::optional<EditGroup> group;
+    {
+        Query prior(db, "SELECT kind,body,accepted_frontier,result FROM ops_command WHERE client_id=?1", command.id);
+        if (prior.next()) {
+            if (prior.text(0) != kind || !std::ranges::equal(prior.bytes(1), body))
+                fail(CoreErrorCode::Rejected, edit ? "WRITE-EDIT-REUSED" : "CORE-COMMAND-ID-REUSED");
+            auto outcome = previousOutcome(prior);
+            if (edit)
+                requireReachable(reachesReceipt(db, editGroup(db, *edit, budget), outcome.revisions, budget));
+            return outcome;
+        }
+    }
+    if (edit) {
+        group.emplace(editGroup(db, *edit, budget));
+        if (const auto id = identityRow(db, command.id)) {
+            auto prior = forwardedEdit(db, *id, *group, act, cancelled);
+            if (!prior.revisions.empty()) return prior;
+        }
+    }
+
+    Transaction tx(db);
+    if (command.expectedFrontier && *command.expectedFrontier != readInstallation(db).frontier)
+        fail(CoreErrorCode::StaleRevision, "Core frontier does not match the command");
+    CoreCommandOutcome outcome;
+    if (edit) {
+        outcome = mintEdit(db, command.id, *edit, std::move(act), *group, cancelled);
+    } else if (batch) {
+        std::vector<CatalogueRecord> records;
+        records.reserve(batch->records.size());
+        for (const auto &record : batch->records) records.push_back({record.kind, record.body});
+        const auto commit = acceptCatalogue(db, {{batch->carrier, batch->origin, batch->exportGeneration,
+            batch->playlist, batch->profile}, records}, cancelled);
+        outcome = {commit.frontier, commit.changed, false, {}};
+    } else {
+        const auto commit = changeUserTrust(db, trust->origin, trust->decision, cancelled);
+        outcome = {commit.frontier, commit.changed, false, {}};
+    }
+    const auto result = encodeOutcome(outcome);
+    write(db, "INSERT INTO ops_command VALUES(?1,?2,?3,?4,?5)", command.id, kind, ByteView(body),
+        ByteView(result), static_cast<RowId>(*outcome.acceptedFrontier));
+    checkCancelled(cancelled);
+    tx.commit();
+    return outcome;
+}
+
+}

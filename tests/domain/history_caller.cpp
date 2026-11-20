@@ -1,3 +1,4 @@
+#include "DomainStoreFixture.h"
 #include "history_caller.h"
 
 #include "domain/HistoryStore.h"
@@ -86,7 +87,7 @@ void put(HistoryStore &store, bool cancel)
     std::vector<HistoryRecord> records;
     for (std::size_t n = 0; n < bytes.size(); ++n) records.push_back({kinds[n], bytes[n]});
     std::size_t checks = 0;
-    const auto commit = take(store.accept({Carrier::Mhm, records}, [&] {
+    const auto commit = take(DomainStoreFixture::accept(store, {Carrier::Mhm, records}, [&] {
         return cancel && ++checks > records.size() * 2;
     }));
     std::cout << "committed " << commit.frontier << ' ' << commit.changed << '\n';
@@ -112,7 +113,7 @@ void append(HistoryStore &store, std::string_view operation, const char *id, con
     Measurement observed;
     const auto start = std::chrono::steady_clock::now();
     if (operation == "history-append-bench") measure = &observed;
-    const auto outcome = store.append({id, recording, at, sourceBody}, cancelled);
+    const auto outcome = DomainStoreFixture::append(store, {id, recording, at, sourceBody}, cancelled);
     measure = nullptr;
     const auto elapsed = std::chrono::steady_clock::now() - start;
     const auto value = take(outcome);
@@ -140,10 +141,10 @@ int runHistoryFixture(const GenerationId &generation, int argc, char **argv)
         sqlite3_auto_extension(reinterpret_cast<void (*)()>(instrument));
     if (operation == "history-append-fault")
         sqlite3_auto_extension(reinterpret_cast<void (*)()>(failReceipt));
-    auto store = take(HistoryStore::open(path, mode));
+    auto store = take(DomainStoreFixture::open(path, mode));
 
     if (operation == "history-local-pin") {
-        auto reader = take(HistoryStore::open(path, HistoryOpen::ReadSnapshot));
+        auto reader = take(HistoryStore::open(path));
         bool refused = false;
         std::thread wrongThread([&] {
             const auto result = reader.installation();

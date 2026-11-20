@@ -4,6 +4,11 @@
 
 ### Added
 
+- The isolated domain coordinator gives online and offline callers one
+  exclusive generation lease. Catalogue admission, separate rating and
+  preference edits, origin trust changes and native plays commit with
+  durable single-store retry outcomes.
+
 - The isolated History store retains listens, their original timestamps,
   evidence and assertion revisions. Native plays commit with durable retry
   outcomes, and readers can page a lineage at a pinned frontier.

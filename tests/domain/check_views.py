@@ -369,11 +369,13 @@ def snapshot_control(caller, root):
         pinned.stdin.write(lines([page | {"steps": 18}]))
         pinned.stdin.flush()
         assert ready(pinned) == "pinned"
-        store.put(*changes)
+        # The writer's open read view keeps its generation lease.
+        store.put(*changes, error="busy")
         output, errors = pinned.communicate(b"\n", timeout=12)
         assert pinned.returncode == 0 and not errors, errors
         observed = [r["rating"]["value"] for r in json.loads(output)]
         assert observed == [85, 85, 85], ("query must use a single SQLite snapshot", observed)
+    store.put(*changes)
     assert [r["rating"]["value"] for r in ask(store, page)] == [12, 12, 12]
     # Also pin schema/view state on a ReadSnapshot opened before the next writer.
     cat = dict(view="catalogue-page", subjects=[A, B])
@@ -448,7 +450,7 @@ def migration(caller, old, root):
             tables = [name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")]
             assert db.execute("PRAGMA foreign_key_check").fetchall() == []
             return {table: db.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
-                    for table in tables if not table.startswith("identifier_")}
+                    for table in tables if not table.startswith("identifier_") and table != "ops_command"}
 
     prior = snapshot(2)
     ask(upgraded, request, error="migration-required")
@@ -460,7 +462,7 @@ def migration(caller, old, root):
         assert upgraded.run("writer") == meta
         output, errors = pinned.communicate(b"\n", timeout=10)
         assert pinned.returncode == 0 and not errors and output.decode().splitlines() == [f"canonical {A}", f"member {A}"]
-    assert snapshot(3) == prior
+    assert snapshot(4) == prior
     result = ask(upgraded, request)
     assert result["state"] == "unique" and result["stated"] == [EVIDENCE(1)] and result["matches"][0]["links"] == [LINK(1)]
     print("Migrated signed-base schema 2; all pre-existing table rows preserved", flush=True)

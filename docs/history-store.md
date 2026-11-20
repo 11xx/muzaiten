@@ -13,28 +13,24 @@ History schema 1 binds the local generation, listener and companion Core
 writer identity. History has its own writer origin. Each identity is
 retained across opens.
 
-`InitializePair` reserves a fresh generation directory and creates both
-stores. An existing directory, an interrupted initialization or one
-remaining store requires an explicit disposition. `WriteExisting` and
-`ReadSnapshot` check the selected pair. Writers manage SQLite WAL recovery,
-retain the sidecars, and clear checkpointed WAL frames on clean close.
-Snapshots use a read-only database connection
-and can inspect the WAL without creating sidecars or checkpointing data.
-A missing or unusable journal required for a snapshot can require a
-writer reopen.
+`DomainOpen::InitializePair` reserves a fresh generation directory and
+creates both stores. An existing directory, an interrupted initialization
+or one remaining store requires an explicit disposition. The
+[domain coordinator](domain-coordinator.md) primes both owners.
+`HistoryStore::open` checks the pair and pins a read-only snapshot.
+Writers manage WAL recovery, retain the sidecars and clear checkpointed
+frames on clean close. Snapshots can inspect the WAL using existing
+sidecars. A missing or unusable journal can require an owner reopen.
 
 Open and use each handle on its owning thread. A read snapshot pins the
-committed History frontier with its view of the facts. A writer can
-commit while an independent read snapshot still sees that earlier view.
-Open the writer before snapshots in a process that uses both. SQLite
-shares the first in-process WAL index mapping between connections. A
-reader-first mapping is read-only until its last local reader closes.
-Pair validation establishes installation identity. Coordinating Core and
-History reads at one cut belongs to the two-store read barrier.
+committed History frontier. A writer can commit while a pinned reader
+still sees that earlier view. Pair validation establishes installation
+identity. Coordinating Core and History reads at one cut requires a
+two-store read barrier.
 
 ## Scoped records and indexed reads
 
-`accept` takes History-owned record bodies from an admitted MHM or MLB
+Scoped admission takes History-owned record bodies from an admitted MHM or MLB
 passage. The ingress caller checks the whole document's closure and
 disclosure policy. History checks each record's canonical CBOR, pinned
 draft 4 shape and record semantics. The transaction limit is 8,192
@@ -69,7 +65,7 @@ Citation lookup returns original target IDs in record order.
 
 ## Native listens
 
-The client mints a `listen` ID for each observed play. Pass that ID,
+The client mints a `listen` ID for each observed play. Submit a `ListenCommand` with that ID,
 a held Core recording, canonical event time, and an optional canonical
 file or listing witness. A supplied file, listing, or connection must
 be held in Core. History records the local listener's native lineage
@@ -83,6 +79,5 @@ remaining data agrees. A failed or cancelled commit retains no act or
 command receipt.
 
 The History SQLite `ops_command` table is installation state. Portable
-record reads expose the History facts. The writer API serves the isolated
-domain layer. Command dispatch, writer leasing and recovery of operations
-that involve both stores are responsibilities of the generation coordinator.
+record reads expose the History facts. The replay compares the exact
+canonical listen body before applying an optional frontier precondition.
