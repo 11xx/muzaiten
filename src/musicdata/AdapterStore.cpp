@@ -2,12 +2,11 @@
 
 #include "AdapterDatabase.h"
 #include "AdapterIndex.h"
-#include "AdapterMerge.h"
+#include "RecordMerge.h"
 #include "RecordReferences.h"
 #include "TypeId.h"
 
 #include <algorithm>
-#include <chrono>
 
 namespace muzaiten::musicdata {
 namespace {
@@ -201,7 +200,7 @@ void Absorption::rememberAssertions()
                 auto [oldKind, previous] = decodeNamed(old, context);
                 auto [newKind, incoming] = decodeNamed(raw, context);
                 requireRule(oldKind == newKind, "ID-KIND");
-                joinAdapterAssertion(kind, previous, incoming);
+                joinImmutableRecord(kind, previous, incoming);
                 merged = encodeNamed(kind, previous);
             }
             if (merged.empty() || sameBytes(merged, old)) {
@@ -227,16 +226,8 @@ void Absorption::rememberPlaylist(std::string_view id, ByteView raw)
 
 void Absorption::claim(std::string_view id, std::string_view field, const Value &value, bool includePlaylist)
 {
-    // The attributed origin is evidence about the input. It does not become
-    // the writer of the claim, and source indexes remain in their documents.
-    const auto lineage = !origin.empty() ? origin : playlist;
-    Sha256 hash;
-    hash.addText(id);
-    hash.addText(field);
-    hash.add(valueDigest(value));
-    hash.addText(lineage);
-    hash.addIndex(static_cast<unsigned>(format));
-    const auto signature = hash.finish();
+    const MemberClaimSource source{format, origin, generation, playlist};
+    const auto signature = memberClaimSignature(id, field, value, source);
     AdapterQuery previous(db, "SELECT id FROM claims WHERE signature=?1");
     previous.bind(1, signature);
     if (previous.next()) {
@@ -250,25 +241,7 @@ void Absorption::claim(std::string_view id, std::string_view field, const Value 
     }
     const auto claimId = TypeId::mint("evidence").format();
     identity(claimId, "evidence");
-    auto payload = object();
-    setMember(payload, "member", stringValue(field));
-    setMember(payload, "value", decodeRecord(encodeRecord(value), context.options.reader.structure.recordValueBudget));
-    auto attribution = object();
-    // A generation identifies this observation but does not turn another
-    // export of the same value from an unspecified lineage into a new claim.
-    const auto label = lineage.empty() ? generation : lineage;
-    if (!label.empty())
-        setMember(attribution, "label", stringValue(label));
-    auto evidence = object();
-    setMember(evidence, "id", stringValue(claimId));
-    setMember(evidence, "subject", stringValue(id));
-    setMember(evidence, "kind", stringValue("claim/1"));
-    setMember(evidence, "value", std::move(payload));
-    setMember(evidence, "attribution", std::move(attribution));
-    setMember(evidence, "method", stringValue("import"));
-    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-    setMember(evidence, "at", Value{static_cast<std::uint64_t>(now)});
+    auto evidence = makeMemberClaim(claimId, id, field, value, source, context.options.reader.structure.recordValueBudget);
     const auto raw = encodeNamed(Evidence, evidence);
     AdapterQuery put(db, "INSERT INTO holdings VALUES(?1,?2)");
     put.bind(1, claimId);
@@ -301,9 +274,9 @@ void Absorption::shared(RecordKind kind, Value &body, std::string_view id, ByteV
             auto [oldKind, previous] = decodeNamed(old, context);
             requireRule(oldKind == kind, "ID-KIND");
             if (immutableRecord(kind)) {
-                joinAdapterAssertion(kind, previous, body);
+                joinImmutableRecord(kind, previous, body);
                 merged = encodeNamed(kind, previous);
-            } else if (joinAdapterFields(previous, body, [&](std::string_view field, const Value &value) {
+            } else if (joinEntityFields(previous, body, [&](std::string_view field, const Value &value) {
                 claim(id, field, value, includePlaylist);
             }, {})) {
                 merged = encodeNamed(kind, previous);
@@ -341,7 +314,7 @@ void Absorption::place(Value &body, std::string_view id, Passage passage)
             if (concrete(value) && !sameValue(value, member(previous, field)))
                 observation(field, *value);
         }
-        const bool changed = joinAdapterFields(previous, body, observation, passage == Passage::Join
+        const bool changed = joinEntityFields(previous, body, observation, passage == Passage::Join
             ? "recording|status|display" : "recording|status|display|source");
         // A source passage belongs to the document whose table it indexes.
         if (passage == Passage::Replace) {
@@ -489,7 +462,7 @@ ImportOutcome importAdapterDocument(const std::filesystem::path &state, const st
                 if (!sameValue(member(held, "sources"), member(header, "sources")))
                     passage = upgrade ? Passage::Replace : Passage::Keep;
                 auto [newKind, observations] = decodeNamed(encodeNamed(Header, header), context);
-                joinAdapterFields(held, observations, [&](std::string_view field, const Value &value) {
+                joinEntityFields(held, observations, [&](std::string_view field, const Value &value) {
                     absorption.claim(playlist, field, value, true);
                 }, "playlist|revision|base_revision|profile|projection|history|sources|partial|losses|origin|requires");
                 if (upgrade) {

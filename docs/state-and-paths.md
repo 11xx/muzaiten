@@ -19,6 +19,10 @@ home directory is not browsable, while preserving the other window settings.
 Stop after conditions are process-local. They are never persisted and are not
 restored after restart.
 
+The [Core catalogue store](core-store.md) is available to internal callers
+under an isolated profile. Its schema and generation paths are separate
+from the runtime files above.
+
 ## Extensions
 
 Extension manifests (`*.extension.json`) are discovered in the data directory's

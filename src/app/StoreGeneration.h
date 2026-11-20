@@ -2,19 +2,15 @@
 
 #include "app/AppPaths.h"
 #include "app/StoreFile.h"
+#include "app/StorePathChecks.h"
 
 #include <QStringList>
-#include <stdexcept>
 
 // The legacy composition point. File handles carry the selection across
 // threads; the adapters still open their connections on the calling thread.
 class StoreGeneration final {
 public:
-    class Refusal final : public std::runtime_error {
-    public:
-        Refusal(QString path, QString message);
-        const QString path;
-    };
+    using Refusal = StorePaths::Refusal;
 
     // Call at the executable's profile boundary, after parsing path overrides
     // and before any I/O. Both success and refusal are fixed for the process.

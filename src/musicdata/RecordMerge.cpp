@@ -1,4 +1,6 @@
-#include "AdapterMerge.h"
+#include "RecordMerge.h"
+
+#include <chrono>
 
 namespace muzaiten::musicdata {
 namespace {
@@ -49,12 +51,12 @@ bool immutableRecord(RecordKind kind)
     return kind == History || kind == Listen || kind == Annotation || kind == Link || kind == Evidence || kind == Ext;
 }
 
-void joinAdapterAssertion(RecordKind kind, Value &held, Value &incoming)
+void joinImmutableRecord(RecordKind kind, Value &held, Value &incoming)
 {
     joinMembers(kind, textMember(held, "id"), held, incoming, {});
 }
 
-bool joinAdapterFields(Value &held, Value &incoming, const MemberClaim &claim, std::string_view excluded)
+bool joinEntityFields(Value &held, Value &incoming, const MemberClaim &claim, std::string_view excluded)
 {
     bool changed = false;
     for (auto &[key, value] : std::get<Value::Map>(incoming.data)) {
@@ -75,6 +77,42 @@ bool joinAdapterFields(Value &held, Value &incoming, const MemberClaim &claim, s
         }
     }
     return changed;
+}
+
+Digest memberClaimSignature(std::string_view subject, std::string_view field, const Value &value,
+    const MemberClaimSource &source)
+{
+    Sha256 hash;
+    hash.addText(subject);
+    hash.addText(field);
+    hash.add(valueDigest(value));
+    hash.addText(source.lineage());
+    hash.addIndex(static_cast<unsigned>(source.carrier));
+    return hash.finish();
+}
+
+Value makeMemberClaim(std::string_view id, std::string_view subject, std::string_view field, const Value &value,
+    const MemberClaimSource &source, std::size_t valueBudget)
+{
+    auto payload = object();
+    setMember(payload, "member", stringValue(field));
+    setMember(payload, "value", decodeRecord(encodeRecord(value), valueBudget));
+    auto attribution = object();
+    // A generation labels the first observation without creating another
+    // claim for the same value exported again from an unspecified lineage.
+    const auto label = source.lineage().empty() ? source.generation : source.lineage();
+    if (!label.empty()) setMember(attribution, "label", stringValue(label));
+    auto evidence = object();
+    setMember(evidence, "id", stringValue(id));
+    setMember(evidence, "subject", stringValue(subject));
+    setMember(evidence, "kind", stringValue("claim/1"));
+    setMember(evidence, "method", stringValue("import"));
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    setMember(evidence, "at", Value{static_cast<std::uint64_t>(now)});
+    setMember(evidence, "value", std::move(payload));
+    setMember(evidence, "attribution", std::move(attribution));
+    return evidence;
 }
 
 }

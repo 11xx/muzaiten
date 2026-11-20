@@ -71,6 +71,7 @@ add_custom_command(
 )
 add_library(muzaiten_musicdata STATIC
     src/musicdata/BundleExtract.cpp
+    src/musicdata/RecordMerge.cpp
     src/musicdata/Cbor.cpp
     src/musicdata/ClaimGraph.cpp
     src/musicdata/DocumentReader.cpp
@@ -108,7 +109,6 @@ add_library(muzaiten_musicdata_adapter STATIC
     src/musicdata/AdapterExport.cpp
     src/musicdata/AdapterHistoryExport.cpp
     src/musicdata/AdapterIndex.cpp
-    src/musicdata/AdapterMerge.cpp
     src/musicdata/AdapterRequest.cpp
     src/musicdata/AdapterStore.cpp
     src/musicdata/AdapterView.cpp
@@ -180,7 +180,6 @@ set(MUZAITEN_SOURCES
     src/app/AppCore.cpp
     src/app/RadioPreparation.cpp
     src/app/StartupStorage.cpp
-    src/app/AppPaths.cpp
     src/app/DemoScreens.cpp
     src/app/MuzaitenApplication.cpp
     src/core/GenreTags.cpp
@@ -518,7 +517,6 @@ set(MUZAITEN_HEADERS
 )
 
 set(MUZAITEN_CORE_SOURCES
-    src/app/AppPaths.cpp
     src/app/StoreGeneration.cpp
     src/core/AsyncResult.h
     src/core/MediaRef.cpp
@@ -882,9 +880,24 @@ function(muzaiten_configure_executable target)
     )
 endfunction()
 
+add_library(muzaiten_store_paths STATIC src/app/AppPaths.cpp src/app/StorePathChecks.cpp)
+set_target_properties(muzaiten_store_paths PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+muzaiten_configure_library(muzaiten_store_paths)
+target_link_libraries(muzaiten_store_paths PUBLIC Qt6::Core)
+
+add_library(muzaiten_domain STATIC
+    src/domain/CorePath.cpp
+    src/domain/CoreStore.cpp
+    src/domain/Catalogue.cpp
+)
+set_target_properties(muzaiten_domain PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+muzaiten_configure_library(muzaiten_domain)
+target_link_libraries(muzaiten_domain PUBLIC muzaiten_musicdata muzaiten_store_paths
+    PRIVATE Qt6::Sql ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB)
+
 add_library(muzaiten_core STATIC ${MUZAITEN_CORE_SOURCES})
 muzaiten_configure_library(muzaiten_core)
-target_link_libraries(muzaiten_core PUBLIC Qt6::Core PRIVATE PkgConfig::ZSTD)
+target_link_libraries(muzaiten_core PUBLIC muzaiten_store_paths Qt6::Core PRIVATE PkgConfig::ZSTD)
 
 # The search fold's per-code-point tables are compiled from the hand-authored
 # tables and the Han reading data by tools/foldgen.py.
@@ -1263,4 +1276,5 @@ include(CTest)
 if(BUILD_TESTING)
     add_subdirectory(tests)
     add_subdirectory(tests/musicdata)
+    add_subdirectory(tests/domain)
 endif()

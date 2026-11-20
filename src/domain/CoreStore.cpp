@@ -1,0 +1,350 @@
+#include "domain/CoreStore.h"
+
+#include "app/StorePathChecks.h"
+#include "domain/CoreSchema.h"
+#include "domain/CoreSql.h"
+#include "musicdata/CodecError.h"
+#include "musicdata/TypeId.h"
+
+#include <QFile>
+
+#include <algorithm>
+#include <cerrno>
+#include <fcntl.h>
+#include <mutex>
+#include <set>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace muzaiten::domain {
+namespace detail {
+
+Database::Database(const std::filesystem::path &file, bool writable)
+{
+    sqlite3 *connection = nullptr;
+    int flags = writable ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY;
+#ifdef SQLITE_OPEN_NOFOLLOW
+    flags |= SQLITE_OPEN_NOFOLLOW;
+#endif
+    const int status = sqlite3_open_v2(file.c_str(), &connection, flags, nullptr);
+    handle.reset(connection);
+    check(status);
+    check(sqlite3_busy_timeout(get(), 1500));
+    exec("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON");
+}
+
+void Database::check(int status) const
+{
+    if (status == SQLITE_OK) return;
+    if ((status & 0xff) == SQLITE_BUSY || (status & 0xff) == SQLITE_LOCKED)
+        fail(CoreErrorCode::Busy, "Core is busy");
+    if (status == SQLITE_NOTADB) fail(CoreErrorCode::WrongApplication, "File is not a Core database");
+    fail(CoreErrorCode::Storage, get() ? sqlite3_errmsg(get()) : sqlite3_errstr(status));
+}
+
+CoreInstallation readInstallation(const Database &db)
+{
+    Query row(db, "SELECT local_generation,listener_id,writer_origin,frontier FROM core_meta WHERE singleton=1");
+    if (!row.next() || row.integer(3) < 0)
+        fail(CoreErrorCode::UnknownSchema, "Incomplete Core installation");
+    return {std::string(row.text(0)), std::string(row.text(1)), std::string(row.text(2)),
+        static_cast<std::uint64_t>(row.integer(3))};
+}
+}
+
+namespace {
+namespace fs = std::filesystem;
+using namespace detail;
+using musicdata::TypeId;
+
+template<class Call>
+auto result(Call call) -> CoreResult<decltype(call())>
+{
+    try {
+        return call();
+    } catch (const Failure &failure) {
+        return std::unexpected(failure.error);
+    } catch (const StorePaths::Refusal &refusal) {
+        return std::unexpected(CoreError{CoreErrorCode::UnsafePath, refusal.what()});
+    } catch (const musicdata::CodecError &error) {
+        return std::unexpected(CoreError{CoreErrorCode::Rejected, error.what()});
+    }
+}
+
+void createDirectories(const fs::path &path)
+{
+    if (::mkdir(path.c_str(), 0700) == 0 || errno == EEXIST) return;
+    if (errno == ENOENT) {
+        createDirectories(path.parent_path());
+        if (::mkdir(path.c_str(), 0700) == 0 || errno == EEXIST) return;
+    }
+    fail(CoreErrorCode::Storage, "Cannot create Core directories");
+}
+
+enum class FileState { Missing, Empty, Core };
+
+FileState diskFile(const fs::path &file)
+{
+    struct stat info {};
+    if (::lstat(file.c_str(), &info) != 0) {
+        if (errno == ENOENT) return FileState::Missing;
+        fail(CoreErrorCode::UnsafePath, "Cannot verify the Core file");
+    }
+    if (!S_ISREG(info.st_mode) || info.st_uid != geteuid()
+        || (info.st_mode & (S_IWGRP | S_IWOTH)) || info.st_nlink != 1)
+        fail(CoreErrorCode::UnsafePath, "Unsafe Core file");
+    if (info.st_size == 0) return FileState::Empty;
+
+    // Use SQLite's VFS for the physical header read so descriptor closure
+    // respects SQLite's process-wide POSIX locks on an already open inode.
+    auto *vfs = sqlite3_vfs_find(nullptr);
+    if (!vfs) fail(CoreErrorCode::Storage, "SQLite VFS unavailable");
+    auto name = file.native();
+    name.append(3, '\0');
+    const auto dispose = [](sqlite3_file *raw) {
+        if (raw->pMethods) raw->pMethods->xClose(raw);
+        sqlite3_free(raw);
+    };
+    std::unique_ptr<sqlite3_file, decltype(dispose)> raw(
+        static_cast<sqlite3_file *>(sqlite3_malloc(vfs->szOsFile)), dispose);
+    if (!raw) fail(CoreErrorCode::Storage, "Cannot allocate Core file handle");
+    raw->pMethods = nullptr;
+    int flags = SQLITE_OPEN_MAIN_DB | SQLITE_OPEN_READONLY;
+#ifdef SQLITE_OPEN_NOFOLLOW
+    flags |= SQLITE_OPEN_NOFOLLOW;
+#endif
+    if (vfs->xOpen(vfs, name.c_str(), raw.get(), flags, nullptr) != SQLITE_OK)
+        fail(CoreErrorCode::Storage, "Cannot open the Core file header");
+    std::array<unsigned char, 100> header{};
+    const auto read = raw->pMethods->xRead(raw.get(), header.data(), static_cast<int>(header.size()), 0);
+    if (read != SQLITE_OK && read != SQLITE_IOERR_SHORT_READ)
+        fail(CoreErrorCode::Storage, "Cannot read the Core file header");
+    // Reject a foreign file before SQLite can recover its journal or open WAL sidecars.
+    constexpr std::string_view magic("SQLite format 3\0", 16);
+    if (read != SQLITE_OK || !std::ranges::equal(magic, std::span(header).first(16)))
+        fail(CoreErrorCode::WrongApplication, "File is not a Core database");
+    const auto word = [&](std::size_t offset) {
+        std::uint32_t value = 0;
+        for (const auto byte : std::span(header).subspan(offset, 4)) value = (value << 8) | byte;
+        return value;
+    };
+    if (word(68) != applicationId)
+        fail(CoreErrorCode::WrongApplication, "File belongs to another SQLite application");
+    if (word(60) != schemaVersion)
+        fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
+    return FileState::Core;
+}
+
+void seedFile(const fs::path &file)
+{
+    const int fd = ::open(file.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        ::close(fd);
+    } else if (errno != EEXIST) {
+        fail(CoreErrorCode::Storage, "Cannot create Core file");
+    }
+}
+
+RowId pragma(const Database &db, const char *sql)
+{
+    Query row(db, sql);
+    if (!row.next()) fail(CoreErrorCode::Storage, "Core header unavailable");
+    return row.integer(0);
+}
+
+void verifyInstallation(const Database &db, const GenerationId &generation, RowId marker)
+{
+    if (marker != applicationId)
+        fail(CoreErrorCode::WrongApplication, "File belongs to another SQLite application");
+    if (pragma(db, "PRAGMA user_version") != schemaVersion)
+        fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
+    std::set<std::string_view> definitions(std::begin(schema), std::end(schema));
+    Query objects(db, "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL");
+    while (objects.next()) {
+        if (!definitions.erase(objects.text(0)))
+            fail(CoreErrorCode::UnknownSchema, "Unexpected Core schema object");
+    }
+    if (!definitions.empty()) fail(CoreErrorCode::UnknownSchema, "Incomplete Core schema");
+    const auto meta = readInstallation(db);
+    const auto validLocalId = [](std::string_view value, std::string_view prefix) {
+        try {
+            const auto id = TypeId::parse(value);
+            return id.prefix == prefix && id.uuid[6] >> 4 == 7 && id.uuid[8] >> 6 == 2;
+        } catch (const musicdata::CodecError &) {
+            return false;
+        }
+    };
+    if (meta.localGeneration != generation.text() || !validLocalId(meta.listener, "listener")
+        || !validLocalId(meta.writerOrigin, "origin")) {
+        fail(CoreErrorCode::UnknownSchema, "Invalid Core installation identity");
+    }
+    Query basis(db, R"(SELECT 1 FROM identity i JOIN principal_trust t ON t.origin_rid=i.rid
+        WHERE i.public_id=?1 AND t.basis='own-origin')", meta.writerOrigin);
+    if (!basis.next()) fail(CoreErrorCode::UnknownSchema, "Missing local writer basis");
+}
+
+void initialize(const Database &db, const GenerationId &generation)
+{
+    Transaction tx(db);
+    const auto marker = pragma(db, "PRAGMA application_id");
+    if (marker == 0) {
+        if (pragma(db, "PRAGMA user_version") != 0 || pragma(db, "SELECT count(*) FROM sqlite_master") != 0)
+            fail(CoreErrorCode::WrongApplication, "File belongs to another SQLite application");
+        for (const auto *definition : schema) db.exec(definition);
+        const auto listener = TypeId::mint("listener").format();
+        const auto origin = TypeId::mint("origin").format();
+        write(db, "INSERT INTO core_meta VALUES(1,?1,?2,?3,0)", generation.text(), listener, origin);
+        write(db, "INSERT INTO identity(public_id,required_kind) VALUES(?1,'listener'),(?2,'origin')", listener, origin);
+        write(db, "INSERT INTO principal_trust VALUES(?1,'own-origin')", db.inserted());
+        const auto markers = "PRAGMA application_id=" + std::to_string(applicationId)
+            + "; PRAGMA user_version=" + std::to_string(schemaVersion);
+        db.exec(markers.c_str());
+    } else {
+        verifyInstallation(db, generation, marker);
+    }
+    tx.commit();
+}
+
+Holding readHolding(const Query &row)
+{
+    const auto body = row.bytes(2);
+    Holding holding{std::nullopt, std::string(row.text(1)), {body.begin(), body.end()}, std::nullopt};
+    if (!row.null(0)) holding.id.emplace(row.text(0));
+    if (!row.null(3)) holding.release.emplace(row.text(3));
+    return holding;
+}
+
+template<class... Args>
+std::vector<Holding> related(const Database &db, unsigned limit, const char *sql, const Args &...args)
+{
+    if (limit == 0 || limit > 1000) fail(CoreErrorCode::Rejected, "Invalid Core lookup limit");
+    Query rows(db, sql, args..., static_cast<RowId>(limit));
+    std::vector<Holding> found;
+    std::size_t bytes = 0;
+    while (rows.next()) {
+        bytes += rows.bytes(2).size();
+        if (bytes > CatalogueBatch::maxBytes) fail(CoreErrorCode::Rejected, "Core lookup exceeds the byte limit");
+        found.push_back(readHolding(rows));
+    }
+    return found;
+}
+}
+
+struct CoreStore::Connection {
+    Connection(const std::filesystem::path &file, bool canWrite) : sql(file, canWrite), writable(canWrite) {}
+    detail::Database sql;
+    bool writable;
+};
+
+CoreStore::CoreStore(std::unique_ptr<Connection> connection) : db(std::move(connection)) {}
+CoreStore::~CoreStore() = default;
+CoreStore::CoreStore(CoreStore &&) noexcept = default;
+CoreStore &CoreStore::operator=(CoreStore &&) noexcept = default;
+
+CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode)
+{
+    return result([&] {
+        const auto recheck = [&] {
+            const auto checked = CorePath::checked(path.profile, path.generation, QFile::decodeName(path.file.c_str()));
+            if (!checked) throw Failure{checked.error()};
+        };
+        recheck();
+        const auto state = [&] {
+            // Close a newly created seed before another connection in this
+            // process can start taking SQLite locks on its inode.
+            static std::mutex seedMutex;
+            const std::scoped_lock lock(seedMutex);
+            auto existing = diskFile(path.file);
+            if (mode == CoreOpen::Initialize && existing == FileState::Missing) {
+                createDirectories(path.file.parent_path());
+                recheck();
+                seedFile(path.file);
+                existing = diskFile(path.file);
+            }
+            return existing;
+        }();
+        if (state == FileState::Missing || (state == FileState::Empty && mode != CoreOpen::Initialize))
+            fail(CoreErrorCode::Unopened, "Core has not been initialized");
+
+        const bool writable = mode != CoreOpen::ReadSnapshot;
+        auto connection = std::make_unique<Connection>(path.file, writable);
+        const auto &sql = connection->sql;
+        if (state == FileState::Empty) {
+            initialize(sql, path.generation);
+        } else {
+            sql.exec("BEGIN");
+            verifyInstallation(sql, path.generation, pragma(sql, "PRAGMA application_id"));
+            if (writable) sql.exec("COMMIT");
+        }
+        if (writable) {
+            Query journal(sql, "PRAGMA journal_mode=WAL");
+            if (!journal.next() || journal.text(0) != "wal")
+                fail(CoreErrorCode::Busy, "Cannot establish Core WAL mode");
+            sql.exec("PRAGMA synchronous=FULL");
+        }
+        return CoreStore(std::move(connection));
+    });
+}
+
+CoreResult<CoreInstallation> CoreStore::installation() const
+{
+    return result([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        return readInstallation(db->sql);
+    });
+}
+
+CoreResult<bool> CoreStore::hasOwnOriginTrust(std::string_view origin) const
+{
+    return result([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        Query row(db->sql, R"(SELECT 1 FROM identity i JOIN principal_trust t ON i.rid=t.origin_rid
+            WHERE i.public_id=?1 AND t.basis='own-origin')", origin);
+        return row.next();
+    });
+}
+
+CoreResult<std::optional<Holding>> CoreStore::find(std::string_view id) const
+{
+    return result([&]() -> std::optional<Holding> {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        Query row(db->sql, R"(SELECT i.public_id,COALESCE(r.kind,'track'),COALESCE(r.body,t.body),owner.public_id
+            FROM identity i LEFT JOIN record r ON r.rid=i.rid LEFT JOIN track t ON t.track_rid=i.rid
+            LEFT JOIN identity owner ON owner.rid=t.release_rid
+            WHERE i.public_id=?1 AND (r.rid IS NOT NULL OR t.track_rid IS NOT NULL))", id);
+        return row.next() ? std::optional(readHolding(row)) : std::nullopt;
+    });
+}
+
+CoreResult<std::vector<Holding>> CoreStore::evidenceFor(std::string_view subject, std::string_view kind,
+    unsigned limit) const
+{
+    return result([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        return related(db->sql, limit, R"(SELECT i.public_id,r.kind,r.body,NULL
+            FROM identity subject JOIN evidence e ON e.subject_rid=subject.rid
+            JOIN record r ON r.rid=e.rid JOIN identity i ON i.rid=r.rid
+            WHERE subject.public_id=?1 AND e.kind=?2 ORDER BY e.rid LIMIT ?3)", subject, kind);
+    });
+}
+
+CoreResult<std::vector<Holding>> CoreStore::extensionsAbout(std::string_view subject, unsigned limit) const
+{
+    return result([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        return related(db->sql, limit, R"(SELECT i.public_id,r.kind,r.body,NULL
+            FROM identity subject JOIN ext_about a ON a.target_rid=subject.rid
+            JOIN record r ON r.rid=a.ext_rid JOIN identity i ON i.rid=r.rid
+            WHERE subject.public_id=?1 ORDER BY a.ext_rid LIMIT ?2)", subject);
+    });
+}
+
+CoreResult<CatalogueCommit> CoreStore::accept(const CatalogueBatch &batch, const std::function<bool()> &cancelled)
+{
+    return result([&] {
+        if (!db || !db->writable) fail(CoreErrorCode::Unopened, "Core writer is unopened");
+        return acceptCatalogue(db->sql, batch, cancelled);
+    });
+}
+
+}
