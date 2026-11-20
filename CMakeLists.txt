@@ -95,6 +95,11 @@ target_compile_options(muzaiten_musicdata PRIVATE
 target_link_libraries(muzaiten_musicdata PRIVATE PkgConfig::ZSTD PkgConfig::GLIB)
 
 find_package(SQLite3 3.31 REQUIRED)
+if(TARGET SQLite3::SQLite3)
+    set(MUZAITEN_SQLITE_TARGET SQLite3::SQLite3)
+else()
+    set(MUZAITEN_SQLITE_TARGET SQLite::SQLite3)
+endif()
 add_library(muzaiten_musicdata_adapter STATIC
     src/musicdata/AdapterDatabase.cpp
     src/musicdata/AdapterExport.cpp
@@ -105,7 +110,7 @@ set_target_properties(muzaiten_musicdata_adapter PROPERTIES AUTOMOC OFF AUTOUIC 
 target_compile_options(muzaiten_musicdata_adapter PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
 )
-target_link_libraries(muzaiten_musicdata_adapter PUBLIC muzaiten_musicdata PRIVATE SQLite::SQLite3 PkgConfig::GLIB)
+target_link_libraries(muzaiten_musicdata_adapter PUBLIC muzaiten_musicdata PRIVATE ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB)
 
 add_executable(mdm-conform src/musicdata/AdapterCommand.cpp src/musicdata/Conform.cpp src/musicdata/TransformCommand.cpp)
 set_target_properties(mdm-conform PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
