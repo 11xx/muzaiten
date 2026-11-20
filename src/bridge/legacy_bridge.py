@@ -28,6 +28,14 @@ def twin(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def canonical_bytes(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def content_key(value):
+    return sha256(canonical_bytes(value)).hexdigest()
+
+
 def invoke(binary, *args, data=None):
     result = subprocess.run([binary, *args], input=data, capture_output=True, timeout=25)
     require(result.returncode == 0, result.stderr.decode().strip() or f"{binary.name} failed")
@@ -70,7 +78,7 @@ class Bundle:
         require(self.seed.version == 7, "expected synthetic lineage")
         self.origin = self.identity("origin", "bridge")
         self.listener = self.identity("listener", "legacy-owner")
-        self.generation = self.identity("generation", "root")
+        self.evidence_counts = defaultdict(int)
         self.records = defaultdict(list)
         self.sections = {}
         self.paths = {}
@@ -82,12 +90,17 @@ class Bundle:
         return typed(prefix, bits)
 
     def add(self, record_kind, key, **body):
+        if record_kind in ("link", "annotation"):
+            key = [key, content_key(body)]
         identifier = self.identity(record_kind, key)
         self.records[record_kind].append(dict(id=identifier, **body))
         return identifier
 
     def evidence(self, subject, kind, value, *, at=0):
-        return self.add("evidence", len(self.records["evidence"]), subject=subject, kind=kind, value=value,
+        reading = content_key([subject, kind, at, value])
+        occurrence = self.evidence_counts[reading]
+        self.evidence_counts[reading] += 1
+        return self.add("evidence", [reading, occurrence], subject=subject, kind=kind, value=value,
                         origin=self.origin, at=at, method="native-bridge", attribution={}, **{"class": "private"})
 
     def link(self, source, target, relation, state):
@@ -100,7 +113,7 @@ class Bundle:
         if value is not None:
             body["value"] = value
         if edit:
-            body["edit"] = self.identity("edit", key)
+            body["edit"] = self.identity("edit", [key, subject, at, value])
         return self.add("annotation", key, **body)
 
     def track(self, row):
@@ -137,7 +150,7 @@ class Bundle:
     def section(self, key, kind, items, **fields):
         identifier = self.identity("playlist", key)
         require(identifier not in self.sections, "duplicate section identity")
-        revision = self.identity("revision", key)
+        revision = self.identity("revision", [key, content_key([kind, fields, items])])
         section = {"playlist": identifier, "revision": revision, "kind": kind, **fields}
         self.sections[identifier] = [{"section": section}, *({'occurrence': item} for item in items)]
         return identifier
@@ -151,13 +164,21 @@ class Bundle:
         return body
 
     def document(self):
-        yield {"header": {"format": "mlb", "draft": 4, "version": 1, "profile": "private",
-                         "generation": self.generation, "origin": self.origin,
-                         "inventory": {"listeners": [self.listener], "collections": [],
-                                       "histories": sorted(row["id"] for row in self.records["history"]),
-                                       "playlists": sorted(self.sections)},
-                         "coverage": {"current_state": "partial", "causal_history": "partial"},
-                         "omissions": [{"kind": "other"}]}}
+        header = {"format": "mlb", "draft": 4, "version": 1, "profile": "private", "origin": self.origin,
+                  "inventory": {"listeners": [self.listener], "collections": [],
+                                "histories": sorted(row["id"] for row in self.records["history"]),
+                                "playlists": sorted(self.sections)},
+                  "coverage": {"current_state": "partial", "causal_history": "partial"},
+                  "omissions": [{"kind": "other"}]}
+        digest = sha256(canonical_bytes(header))
+        for record in self.body_records():
+            digest.update(b"\n")
+            digest.update(canonical_bytes(record))
+        header["generation"] = self.identity("generation", digest.hexdigest())
+        yield {"header": header}
+        yield from self.body_records()
+
+    def body_records(self):
         for kind in ORDER:
             for row in sorted(self.records[kind], key=lambda item: item["id"]):
                 yield {kind: row}
@@ -274,7 +295,7 @@ def map_state(builder, state, playlists):
 
     for category, queue, cursor, identity, source in sources:
         key = [category, queue[identity], queue.get("savedAt"), queue.get("name")]
-        items = [builder.occurrence(["queue", key, i], track["path"],
+        items = [builder.occurrence(["queue", key, i, local_path(track["path"])], track["path"],
                                     {"title": track["title"]} if "title" in track else {}, row=track)
                  for i, track in enumerate(queue["tracks"])]
         index, next_index = cursor.get("index", -1), cursor.get("playNextInsertIndex", cursor.get("index", -1) + 1)

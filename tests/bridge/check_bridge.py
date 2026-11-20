@@ -516,6 +516,43 @@ def addressed_media(bridge):
     assert list(report["ratings"][logical.as_uri()]["heads"].values()) == [15]
 
 
+def changed_cut(bridge):
+    source = bridge.root / "edited-source"
+    seed(bridge.contract, source)
+    before, _, original = bridge.convert(source, "before-edit")
+    with closing(sqlite3.connect(source / "library.sqlite")) as db, db:
+        db.execute("UPDATE tracks SET title='Revised source title' WHERE id=1")
+        db.execute("UPDATE user_track_flags SET never_radio=0 WHERE track_path=?", (track(1),))
+    with closing(sqlite3.connect(source / "playlists.sqlite")) as db, db:
+        db.execute("UPDATE playlist_items SET ordinal=99 WHERE id=11")
+    with closing(sqlite3.connect(source / "state.sqlite")) as db, db:
+        queue = json.loads(db.execute("SELECT value FROM settings WHERE key='queue.state'").fetchone()[0])
+        queue["tracks"][0]["path"] = track(3)
+        db.execute("UPDATE settings SET value=? WHERE key='queue.state'", (json.dumps(queue),))
+    after, _, changed = bridge.convert(source, "after-edit")
+    repeat, _, _ = bridge.convert(source, "same-edit")
+    assert after.read_bytes() == repeat.read_bytes() and before.read_bytes() != after.read_bytes()
+    first, second = bridge.dump(before), bridge.dump(after)
+    assert first[0]["header"]["generation"] != second[0]["header"]["generation"], "different cuts share an export ID"
+    assert original["identities"] == changed["identities"]
+    for kind in ("evidence", "link", "annotation", "listen"):
+        old = {r["id"]: r for r in bodies(first, kind)}
+        new = {r["id"]: r for r in bodies(second, kind)}
+        common = old.keys() & new.keys()
+        assert common and all(old[key] == new[key] for key in common), f"rewritten immutable {kind}"
+        if kind in ("listen", "link"):
+            assert old == new
+        if kind == "annotation":
+            assert len(old.keys() - new.keys()) == len(new.keys() - old.keys()) == 1
+    saved = [next(section for section in bodies(doc, "section") if section["kind"] == "playlist")
+             for doc in (first, second)]
+    assert saved[0]["playlist"] == saved[1]["playlist"] and saved[0]["revision"] != saved[1]["revision"]
+    old_places, new_places = ({r["id"] for r in bodies(doc, "occurrence")} for doc in (first, second))
+    assert len(old_places - new_places) == len(new_places - old_places) == 1
+    replaced = next(row for row in bodies(second, "occurrence") if row["id"] in new_places - old_places)
+    assert replaced["recording"] == changed["identities"][uri(3)]["recording"]
+
+
 def reference_parity(bridge, bundle, playlist):
     path = os.environ.get("MUZAITEN_BRIDGE_REFERENCE")
     if not path:
@@ -537,6 +574,7 @@ def main():
         root = Path(scratch)
         bridge = Bridge(root, native, reader, contract)
         addressed_media(bridge)
+        changed_cut(bridge)
         source = root / "source"
         bundle, copy, report, elapsed = wal_capture(bridge, source)
         records = bridge.dump(bundle)

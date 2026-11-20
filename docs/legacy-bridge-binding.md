@@ -39,7 +39,13 @@ Conflicting duplicate keys are refused. Canonically equivalent source paths do
 not create new entities, while distinct files do. Every playlist place, saved
 queue place, listen and playback event retains its own source identity. A
 repeated conversion of the same synthetic cut and lineage produces identical
-bundle bytes. The local destination generation has a separate identity.
+bundle bytes. Changing the admitted content produces a different export
+generation. A new reading or revision has its own identity while previously
+captured immutable facts keep their original IDs. Reordering saved playlist
+rows keeps their occurrence IDs and produces a different playlist revision.
+Queue slots lack row IDs, so their occurrence identity includes their
+position and original file coordinate. The local destination generation has
+a separate identity.
 
 ## Rating reconstruction
 
