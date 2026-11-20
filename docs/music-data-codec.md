@@ -113,7 +113,9 @@ MLB permits disconnected library holdings and resolves each section's
 outbound references through the segment and its verified ancestors. Supply
 ancestors in root-to-parent order. Each segment binds its immediate
 predecessor's generation and trailer digest. `BundleChainError` reports the
-last verified generation and digest when a chain fails. Optional
+last verified generation and digest when a chain fails. The file reader
+opens the next segment after its predecessor verifies, so a missing file
+reports that same recovery point. Optional
 `currentRevision` checks an MZT's concrete base revision. Its
 `ValueProfile::Muzaiten` mode adds the application shape and classification
 rules to core sharing admission.

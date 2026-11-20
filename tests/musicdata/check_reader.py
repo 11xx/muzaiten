@@ -20,6 +20,9 @@ class Native:
     def check(self, name, data, expected, *options, diagnostics=(), limited=False):
         path = self.directory / "input"
         path.write_bytes(data)
+        self.check_file(name, path, expected, *options, diagnostics=diagnostics, limited=limited)
+
+    def check_file(self, name, path, expected, *options, diagnostics=(), limited=False):
         result = subprocess.run([self.executable, *options, path], capture_output=True, timeout=25,
                                 preexec_fn=memory_limit if limited else None)
         if expected in ("mzt", "mhm", "mlb"):
@@ -34,7 +37,7 @@ class Native:
             assert result.returncode == 1 and not result.stdout, (name, result)
             assert json.loads(result.stderr) == expected, (name, expected, result)
         else:
-            status = 3 if expected == "RESOURCE-REFUSED" else 1
+            status = {"RESOURCE-REFUSED": 3, "FRAME-IO": 2}.get(expected, 1)
             assert result.returncode == status and not result.stdout, (name, expected, result)
             actual = result.stderr.decode().strip()
             if actual.startswith("{"):
@@ -309,6 +312,19 @@ def witnesses(native, fixture, selected=None):
               "--base", root, "--budget-bytes", str(len(fixture.helper("frames", data=root_data))))
         chain_check("chain-mandatory-base", [delta, section, one], "MLB-CHAIN")
         point = dict(generation=identity("generation"), sha256=digest(fixture, root_data))
+        missing = str(native.directory / "missing.mlb")
+        broken = dict(rule="MLB-CHAIN", cause="FRAME-IO", recovery_point=point)
+        chain_check("chain-missing-intermediate", [delta, section, one], broken, root, missing)
+        chain_check("chain-missing-root", [delta, section, one], {**broken, "recovery_point": None}, missing)
+        if selected in (None, "chain-missing-tip"):
+            native.check_file("chain-missing-tip", missing, broken, "--base", root)
+            count += 1
+        damaged = native.ancestor("damaged.mlb", root_data[:-1])
+        chain_check("chain-first-failure-before-gap", [delta, section, one], dict(
+            rule="MLB-CHAIN", cause="FRAME-TRUNCATED", recovery_point=None), damaged, missing)
+        if selected in (None, "chain-standalone-missing-input"):
+            native.check_file("chain-standalone-missing-input", missing, "FRAME-IO")
+            count += 1
         mismatch = dict(rule="MLB-CHAIN", cause="MLB-CHAIN", recovery_point=point)
         stale = {"header": {**delta["header"], "base": {
             **delta["header"]["base"], "sha256": {"$bytes": "12" * 32}}}}

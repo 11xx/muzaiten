@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <fstream>
 #include <map>
 #include <ranges>
 #include <set>
@@ -1002,30 +1003,49 @@ std::vector<ClaimDiagnostic> Segment::diagnostics() const
     return result;
 }
 
-}
-
-DocumentRead readDocument(std::istream &input, ReaderOptions options,
-    std::span<const std::reference_wrapper<std::istream>> ancestors)
+DocumentRead readSequence(std::size_t ancestorCount, ReaderOptions options, const auto &streamAt)
 try {
     StrictRead state(options.retainedBudget);
     try {
-        for (std::istream &ancestor : ancestors) {
-            Segment segment(state, options, true);
-            traverseDocument(ancestor, options.structure, &segment, &options.structure.decodedBudget);
+        for (std::size_t index = 0; ; ++index) {
+            Segment segment(state, options, ancestorCount != 0);
+            const auto carrier = traverseDocument(streamAt(index), options.structure, &segment,
+                                                   &options.structure.decodedBudget);
+            if (index == ancestorCount)
+                return {carrier, segment.diagnostics()};
             ++state.segment;
         }
-        Segment segment(state, options, !ancestors.empty());
-        const auto carrier = traverseDocument(input, options.structure, &segment);
-        return {carrier, segment.diagnostics()};
     } catch (const CodecError &error) {
-        if (std::string_view(error.what()) == "RESOURCE-REFUSED" || std::string_view(error.what()) == "FRAME-IO")
+        if (std::string_view(error.what()) == "RESOURCE-REFUSED")
             throw;
-        if (!ancestors.empty() || std::string_view(error.what()) == "MLB-CHAIN")
+        if (ancestorCount != 0 || std::string_view(error.what()) == "MLB-CHAIN")
             throw BundleChainError(error.what(), std::move(state.last));
         throw;
     }
 } catch (const std::bad_alloc &) {
     throw CodecError("RESOURCE-REFUSED");
+}
+
+}
+
+DocumentRead readDocument(std::istream &input, ReaderOptions options,
+    std::span<const std::reference_wrapper<std::istream>> ancestors)
+{
+    return readSequence(ancestors.size(), options, [&](std::size_t index) -> std::istream & {
+        return index == ancestors.size() ? input : ancestors[index].get();
+    });
+}
+
+DocumentRead readDocumentFile(const std::filesystem::path &input, ReaderOptions options,
+    std::span<const std::filesystem::path> ancestors)
+{
+    std::ifstream stream;
+    return readSequence(ancestors.size(), options, [&](std::size_t index) -> std::istream & {
+        stream = std::ifstream(index == ancestors.size() ? input : ancestors[index], std::ios::binary);
+        if (!stream)
+            throw CodecError("FRAME-IO");
+        return stream;
+    });
 }
 
 }

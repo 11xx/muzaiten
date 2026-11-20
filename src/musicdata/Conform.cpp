@@ -2,7 +2,6 @@
 #include "TypeId.h"
 
 #include <charconv>
-#include <fstream>
 #include <iostream>
 
 namespace {
@@ -48,14 +47,6 @@ std::string_view carrierName(Carrier carrier)
     return {};
 }
 
-std::ifstream file(std::string_view name)
-{
-    std::ifstream stream(std::string(name), std::ios::binary);
-    if (!stream)
-        throw std::invalid_argument("Could not open an input file");
-    return stream;
-}
-
 void hexDigest(std::ostream &stream, const std::array<std::uint8_t, 32> &digest)
 {
     constexpr std::string_view hex = "0123456789abcdef";
@@ -65,7 +56,7 @@ void hexDigest(std::ostream &stream, const std::array<std::uint8_t, 32> &digest)
 
 int run(int argc, char **argv)
 {
-    std::vector<std::ifstream> baseFiles;
+    std::vector<std::filesystem::path> baseFiles;
     std::string_view path;
     ReaderOptions options;
     for (int at = 1; at < argc; ++at) {
@@ -76,7 +67,7 @@ int run(int argc, char **argv)
             return std::string_view(argv[at]);
         };
         if (arg == "--base")
-            baseFiles.push_back(file(value()));
+            baseFiles.emplace_back(value());
         else if (arg == "--profile") {
             const auto profile = value();
             if (profile == "muzaiten")
@@ -100,11 +91,7 @@ int run(int argc, char **argv)
     }
     if (path.empty())
         throw std::invalid_argument("Expected an input file");
-    std::vector<std::reference_wrapper<std::istream>> base;
-    for (auto &ancestor : baseFiles)
-        base.emplace_back(ancestor);
-    auto stream = file(path);
-    const auto result = readDocument(stream, options, base);
+    const auto result = readDocumentFile(path, options, baseFiles);
     std::cout << "{\"format\":\"" << carrierName(result.carrier) << "\",\"diagnostics\":[";
     const char *separator = "";
     // All three strings come from closed rule names and canonical TypeIDs.

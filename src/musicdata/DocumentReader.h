@@ -4,6 +4,7 @@
 #include "CodecError.h"
 
 #include <array>
+#include <filesystem>
 #include <functional>
 
 namespace muzaiten::musicdata {
@@ -49,5 +50,9 @@ public:
 [[nodiscard]] DocumentRead readDocument(
     std::istream &input, ReaderOptions options = {},
     std::span<const std::reference_wrapper<std::istream>> ancestors = {});
+
+[[nodiscard]] DocumentRead readDocumentFile(
+    const std::filesystem::path &input, ReaderOptions options = {},
+    std::span<const std::filesystem::path> ancestors = {});
 
 }
