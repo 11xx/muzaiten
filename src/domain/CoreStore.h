@@ -1,7 +1,7 @@
 #pragma once
 
 #include "app/AppPaths.h"
-#include "musicdata/ClaimGraph.h"
+#include "domain/CoreViews.h"
 #include "musicdata/RecordShape.h"
 
 #include <expected>
@@ -102,17 +102,6 @@ struct LinkKey {
     auto operator<=>(const LinkKey &) const = default;
 };
 
-struct AnnotationKey {
-    std::string listener, subject, kind;
-    auto operator<=>(const AnnotationKey &) const = default;
-};
-
-struct AssertionTrust {
-    enum class Scope { Installation, All, Selected };
-    Scope scope = Scope::Installation;
-    std::span<const std::string> origins; // selected origins, empty selects none
-};
-
 enum class ParentIssue { CrossKey, Cycle };
 struct AssertionDiagnostic {
     ParentIssue issue;
@@ -133,7 +122,6 @@ struct LinkHeads {
 };
 
 enum class AliasRelation { SameAs, SameListener };
-enum class AliasInertReason { Negative, Conflicted, Contradicted, NoCanonical };
 struct InertAlias {
     LinkKey key;
     AliasInertReason reason;
@@ -202,6 +190,27 @@ public:
     CoreResult<AliasGroup> canonical(AliasRelation relation, std::string_view member,
         AssertionTrust trust = {}) const;
 
+    CoreResult<AnnotationView> groupedAnnotations(std::string_view listener, std::string_view subject,
+        std::string_view kind, const CoreViewOptions &options = {}) const;
+    CoreResult<PreferenceView> preferenceView(std::string_view listener, std::string_view subject,
+        const CoreViewOptions &options = {}) const;
+    CoreResult<std::vector<PersonalView>> personalViews(std::string_view listener,
+        std::span<const std::string> subjects, const ActiveRatingPolicy &selection = {},
+        const CoreViewOptions &options = {}) const;
+    CoreResult<CitationBasis> citationBasis(std::string_view revision, const CoreViewOptions &options = {}) const;
+    CoreResult<IdentifierLookup> identifierLookup(std::string_view key, const CoreViewOptions &options = {}) const;
+    CoreResult<SubjectIdentifiers> subjectIdentifiers(std::string_view subject, const CoreViewOptions &options = {}) const;
+    CoreResult<PreferredIdentifier> preferredIdentifier(std::string_view subject,
+        std::span<const std::string> namespaces, std::span<const std::string> keys = {},
+        const CoreViewOptions &options = {}) const;
+    CoreResult<MetadataView> metadataView(std::string_view subject, std::span<const MetadataSource> priorities = {},
+        const CoreViewOptions &options = {}) const;
+    CoreResult<std::vector<RecordingSource>> recordingSources(std::string_view recording,
+        const CoreViewOptions &options = {}) const;
+    CoreResult<std::vector<std::string>> similarCovers(std::string_view artwork, const CoreViewOptions &options = {}) const;
+    CoreResult<std::vector<CatalogueView>> catalogueViews(std::span<const std::string> subjects,
+        std::span<const MetadataSource> priorities = {}, const CoreViewOptions &options = {}) const;
+
     // Accepts forwarded records. The caller of setUserTrust has already
     // obtained local authority to change the installation's user basis.
     CoreResult<CatalogueCommit> accept(const CatalogueBatch &batch,
@@ -210,6 +219,7 @@ public:
         const std::function<bool()> &cancelled = {});
 
 private:
+    template<class Call> auto queryView(const CoreViewOptions &options, Call call) const;
     struct Connection;
     explicit CoreStore(std::unique_ptr<Connection> connection);
     std::unique_ptr<Connection> db;

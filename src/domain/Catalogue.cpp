@@ -1,4 +1,4 @@
-#include "domain/CoreGraph.h"
+#include "domain/CoreViewsInternal.h"
 
 #include "musicdata/RecordMerge.h"
 #include "musicdata/RecordReferences.h"
@@ -240,6 +240,7 @@ void Admission::indexEvidence(RowId rid, const Value &body)
     const auto origin = textMember(body, "origin");
     const auto originRid = origin.empty() ? std::optional<RowId>{} : intern(origin, "origin");
     write(db, "INSERT INTO evidence VALUES(?1,?2,?3,?4)", rid, subject, textMember(body, "kind"), originRid);
+    indexIdentifierEvidence(db, rid, body);
 }
 
 void Admission::indexExtension(RowId rid, const Value &body, std::optional<Digest> anonymous)
@@ -332,6 +333,7 @@ void Admission::indexRevision(RecordKind kind, RowId rid, const Value &body, boo
             from, relation, term);
         if (!row.next()) fail(CoreErrorCode::Storage, "Missing retained Core link key");
         key = row.integer(0);
+        if (inserted && relation == "identified-by") indexIdentifierLink(db, key, term);
         if (inserted) {
             write(db, "INSERT INTO link VALUES(?1,?2,?3,?4,?5,?6)", rid, key, origin, state, privateRow,
                 static_cast<RowId>(privateDerived(body)));

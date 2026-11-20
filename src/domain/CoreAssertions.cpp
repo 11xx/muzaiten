@@ -186,7 +186,7 @@ RevisionTables revisionTables(musicdata::RecordKind kind)
 
 void GraphBudget::step(std::size_t count)
 {
-    if (stop && stop()) fail(CoreErrorCode::Cancelled, "Core mutation cancelled");
+    if (stop && stop()) fail(CoreErrorCode::Cancelled, "Core graph operation cancelled");
     if (count > remainingRows) fail(CoreErrorCode::ResourceRefused, "Core graph exceeds the work limit");
     remainingRows -= count;
 }

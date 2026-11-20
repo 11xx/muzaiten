@@ -2,7 +2,7 @@
 
 #include "app/StorePathChecks.h"
 #include "domain/CoreSchema.h"
-#include "domain/CoreGraph.h"
+#include "domain/CoreViewsInternal.h"
 #include "musicdata/CodecError.h"
 #include "musicdata/TypeId.h"
 
@@ -81,7 +81,7 @@ void createDirectories(const fs::path &path)
     fail(CoreErrorCode::Storage, "Cannot create Core directories");
 }
 
-enum class FileState { Missing, Empty, Catalogue, Assertions };
+enum class FileState { Missing, Empty, Catalogue, Assertions, Views };
 
 FileState diskFile(const fs::path &file)
 {
@@ -133,7 +133,8 @@ FileState diskFile(const fs::path &file)
     // Page one in the WAL may hold a later schema than this checkpoint.
     switch (word(60)) {
     case catalogueSchemaVersion: return FileState::Catalogue;
-    case schemaVersion: return FileState::Assertions;
+    case assertionSchemaVersion: return FileState::Assertions;
+    case schemaVersion: return FileState::Views;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -160,11 +161,13 @@ int verifyInstallation(const Database &db, const GenerationId &generation)
     if (pragma(db, "PRAGMA application_id") != applicationId)
         fail(CoreErrorCode::WrongApplication, "File belongs to another SQLite application");
     const auto version = pragma(db, "PRAGMA user_version");
-    if (version != catalogueSchemaVersion && version != schemaVersion)
+    if (version < catalogueSchemaVersion || version > schemaVersion)
         fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     std::set<std::string_view> definitions(std::begin(catalogueSchema), std::end(catalogueSchema));
-    if (version == schemaVersion)
+    if (version >= assertionSchemaVersion)
         definitions.insert(std::begin(assertionSchema), std::end(assertionSchema));
+    if (version >= schemaVersion)
+        definitions.insert(std::begin(viewSchema), std::end(viewSchema));
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
@@ -194,14 +197,18 @@ int verifyInstallation(const Database &db, const GenerationId &generation)
 void installAssertions(const Database &db)
 {
     for (const auto *definition : assertionSchema) db.exec(definition);
-    db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
 }
 
 void upgrade(const Database &db, const GenerationId &generation)
 {
     Transaction tx(db);
     // A concurrent writer can complete the upgrade between transactions.
-    if (verifyInstallation(db, generation) == catalogueSchemaVersion) installAssertions(db);
+    const auto version = verifyInstallation(db, generation);
+    if (version == catalogueSchemaVersion) installAssertions(db);
+    if (version < schemaVersion) {
+        installViewIndexes(db);
+        db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
+    }
     tx.commit();
 }
 
@@ -214,6 +221,8 @@ void initialize(const Database &db, const GenerationId &generation)
             fail(CoreErrorCode::WrongApplication, "File belongs to another SQLite application");
         for (const auto *definition : catalogueSchema) db.exec(definition);
         installAssertions(db);
+        installViewIndexes(db);
+        db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
         const auto listener = TypeId::mint("listener").format();
         const auto origin = TypeId::mint("origin").format();
         write(db, "INSERT INTO core_meta VALUES(1,?1,?2,?3,0)", generation.text(), listener, origin);
@@ -221,7 +230,10 @@ void initialize(const Database &db, const GenerationId &generation)
         write(db, "INSERT INTO principal_trust VALUES(?1,'own-origin')", db.inserted());
         db.exec(("PRAGMA application_id=" + std::to_string(applicationId)).c_str());
     } else {
-        if (verifyInstallation(db, generation) == catalogueSchemaVersion) installAssertions(db);
+        // A second initializer may have opened the same empty seed.
+        const auto version = verifyInstallation(db, generation);
+        if (version != schemaVersion)
+            fail(CoreErrorCode::UnknownSchema, "Core initialization raced an incompatible schema");
     }
     tx.commit();
 }
@@ -301,13 +313,14 @@ CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode)
         } else {
             sql.exec("BEGIN");
             connection->version = verifyInstallation(sql, path.generation);
-            if (state == FileState::Assertions && connection->version < schemaVersion)
+            if ((state == FileState::Assertions && connection->version < assertionSchemaVersion)
+                || (state == FileState::Views && connection->version < schemaVersion))
                 fail(CoreErrorCode::UnknownSchema, "Core WAL predates its checkpointed schema");
             if (writable) sql.exec("COMMIT");
         }
         if (writable) {
             sql.exec("PRAGMA synchronous=FULL");
-            if (connection->version == catalogueSchemaVersion) {
+            if (connection->version < schemaVersion) {
                 upgrade(sql, path.generation);
                 connection->version = schemaVersion;
             }
@@ -415,7 +428,109 @@ CoreResult<AliasGroup> CoreStore::canonical(AliasRelation relation, std::string_
         db->requireAssertions();
         std::optional<Transaction> snapshot;
         if (db->writable) snapshot.emplace(db->sql, false);
-        return readCanonical(db->sql, relation, id, trust);
+        checkTrust(trust);
+        GraphBudget budget;
+        return readCanonical(db->sql, relation, id, GraphTrust(trust), budget);
+    });
+}
+
+template<class Call>
+auto CoreStore::queryView(const CoreViewOptions &options, Call call) const
+{
+    return result([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < schemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Core grouped views require a schema upgrade");
+        std::optional<Transaction> snapshot;
+        if (db->writable) snapshot.emplace(db->sql, false);
+        // Pin a writable handle's read transaction before the first view checkpoint.
+        if (snapshot) readInstallation(db->sql);
+        CoreView view(db->sql, options);
+        auto value = call(view);
+        view.budget.step();
+        return value;
+    });
+}
+
+CoreResult<AnnotationView> CoreStore::groupedAnnotations(std::string_view listener, std::string_view subject,
+    std::string_view kind, const CoreViewOptions &options) const
+{
+    return queryView(options, [&](CoreView &view) { return view.annotations(listener, subject, kind); });
+}
+
+CoreResult<PreferenceView> CoreStore::preferenceView(std::string_view listener, std::string_view subject,
+    const CoreViewOptions &options) const
+{
+    return queryView(options, [&](CoreView &view) { return view.preference(listener, subject); });
+}
+
+CoreResult<std::vector<PersonalView>> CoreStore::personalViews(std::string_view listener,
+    std::span<const std::string> subjects, const ActiveRatingPolicy &selection, const CoreViewOptions &options) const
+{
+    return queryView(options, [&](CoreView &view) {
+        if (subjects.size() > maxCoreViewPage)
+            fail(CoreErrorCode::ResourceRefused, "Core personal page exceeds the subject limit");
+        checkIdentity(listener, "listener");
+        checkRatingPolicy(selection);
+        std::vector<PersonalView> page;
+        page.reserve(subjects.size());
+        for (const auto &subject : subjects) page.push_back(view.personal(listener, subject, selection));
+        return page;
+    });
+}
+
+CoreResult<CitationBasis> CoreStore::citationBasis(std::string_view revision, const CoreViewOptions &options) const
+{
+    return queryView(options, [&](CoreView &view) { return view.citations(revision); });
+}
+
+CoreResult<IdentifierLookup> CoreStore::identifierLookup(std::string_view key, const CoreViewOptions &options) const
+{
+    return queryView(options, [&](CoreView &view) { return view.identifier(key); });
+}
+
+CoreResult<SubjectIdentifiers> CoreStore::subjectIdentifiers(std::string_view subject, const CoreViewOptions &options) const
+{
+    return queryView(options, [&](CoreView &view) { return view.subjectIdentifiers(subject); });
+}
+
+CoreResult<PreferredIdentifier> CoreStore::preferredIdentifier(std::string_view subject,
+    std::span<const std::string> namespaces, std::span<const std::string> keys, const CoreViewOptions &options) const
+{
+    return queryView(options, [&](CoreView &view) { return view.preferred(subject, namespaces, keys); });
+}
+
+CoreResult<MetadataView> CoreStore::metadataView(std::string_view subject, std::span<const MetadataSource> priorities,
+    const CoreViewOptions &options) const
+{
+    return queryView(options, [&](CoreView &view) {
+        view.prioritizeMetadata(priorities);
+        return view.metadataView(subject);
+    });
+}
+
+CoreResult<std::vector<RecordingSource>> CoreStore::recordingSources(std::string_view recording,
+    const CoreViewOptions &options) const
+{
+    return queryView(options, [&](CoreView &view) { return view.recordingSources(recording); });
+}
+
+CoreResult<std::vector<std::string>> CoreStore::similarCovers(std::string_view artwork, const CoreViewOptions &options) const
+{
+    return queryView(options, [&](CoreView &view) { return view.covers(artwork); });
+}
+
+CoreResult<std::vector<CatalogueView>> CoreStore::catalogueViews(std::span<const std::string> subjects,
+    std::span<const MetadataSource> priorities, const CoreViewOptions &options) const
+{
+    return queryView(options, [&](CoreView &view) {
+        if (subjects.size() > maxCoreViewPage)
+            fail(CoreErrorCode::ResourceRefused, "Core catalogue page exceeds the subject limit");
+        view.prioritizeMetadata(priorities);
+        std::vector<CatalogueView> page;
+        page.reserve(subjects.size());
+        for (const auto &subject : subjects) page.push_back(view.catalogue(subject));
+        return page;
     });
 }
 

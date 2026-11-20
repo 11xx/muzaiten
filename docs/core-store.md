@@ -18,20 +18,21 @@ again before seeding the file.
 
 Use `Initialize` to create the catalogue and its local principal state.
 `WriteExisting` and `ReadSnapshot` require a complete schema. The file
-marker is `MZCO` and the current schema version is 2. Opening checks the
+marker is `MZCO` and the current schema version is 3. Opening checks the
 physical SQLite header before normal SQLite journal handling. The effective
 version, table definitions and installation identity are verified in one
 SQLite snapshot. A checkpointed header can still show schema 1 while a
 committed upgrade is visible in the WAL. SQLite's planner statistics are
 compatible with both schemas.
 
-A writer upgrades a schema-1 catalogue in one transaction. The transaction
-installs empty assertion tables and preserves the installation identities,
-origin bases, canonical record bodies, first-held observations, track
-ownership and frontier. A snapshot opened on schema 1 reads its catalogue
-and installation throughout its lifetime. Its assertion queries return
-`MigrationRequired`. Open a writer to upgrade, then open a fresh snapshot
-for the assertion views.
+A writer upgrades schema 1 or 2 in one transaction. Schema 1 gains empty
+assertion tables. Both schemas gain reverse indexes for external identifier
+keys and observations derived from their retained facts. The upgrade
+preserves the installation, trust bases, record bytes, claims, track
+ownership and frontier. A read snapshot keeps its schema until close.
+Schema 1 supports catalogue holdings and installation reads. Schema 2 also
+supports original-key heads and canonical groups. Queries that require a
+newer schema return `MigrationRequired`.
 Initialization installs the schema, catalogue frontier and local identity
 in one SQLite transaction. WAL permits a writer to commit while a reader
 keeps its original snapshot. Each handle owns one thread-confined SQLite
@@ -154,7 +155,57 @@ affecting 6,000 keys of each assertion kind read about 2.5 MB. These are
 SQLite file and WAL reads from fresh caller processes. The number of affected
 keys and members, and the filesystem's commit latency, determine write cost.
 
-## Schema 2
+## Personal and catalogue views
+
+`groupedAnnotations` reads both independent alias axes and keeps each head's
+original listener, subject, kind, origin and full wire timestamp. Logical
+heads use coherent edits and effective parents within the group. Evidence
+for edit coherence includes trusted siblings on every original key. Foreign
+heads carry both their original and canonical listener. `preferenceView`
+returns only the categorical preference and its supporting group. `personalViews`
+takes a listener and an ordered page of subjects, returning the
+`rating-active/1` choice and reason alongside the separate like/dislike
+view. Cleared, erased, withheld and unobserved remain distinct.
+
+`citationBasis` distinguishes no declared basis from missing carried
+citations. It expands citations to siblings of a coherent edit one level
+and reports link state and any applicable inert alias reason separately
+from availability.
+
+`recordingSources` returns accepted original file and listing bindings,
+including paths through held release tracks with accepted plays-recording
+decisions. Source record IDs, private classification and link revision IDs
+travel with the binding. `similarCovers` reads direct accepted artwork pairs.
+Sources have no playback, entitlement or availability rank.
+
+`subjectIdentifiers` separates accepted links, candidates and codes stated
+in observations. `identifierLookup` groups accepted witnesses by current
+component and reports ambiguity, state and ordered supporting IDs.
+`preferredIdentifier` accepts a namespace order and optional preferred
+keys. Its external handle requires a unique match to the subject component.
+Authority verification describes the canonical member's own qualifying
+link. Resolution observations carry attribution and do not establish
+identity.
+
+`metadataView` selects each field independently. Sources compare as exact
+descriptors, including the item qualifier or its absence and private source
+type. Current observations at the best available rank can conflict.
+Concrete values and observed nulls participate, while withheld fields
+remain inspectable in the observations. Fallback uses concrete creation
+fields from the held canonical entity or the lowest held member, including
+admitted nested tracks. Observations include IDs, suppliers, origins and
+source descriptors. Selection does not change a holding.
+
+`catalogueViews` returns identifiers, metadata and applicable recording
+sources for an ordered page of subjects. Both page APIs accept at most 128
+subjects and preserve duplicate positions. Each call uses one SQLite
+snapshot and a shared work and byte budget across the results. Queries
+scope work by original keys, edit IDs, component members, relation endpoints
+and observation indexes. Cancellation or exhaustion refuses the entire call.
+Explicit selected-origin policies can consider more keys than installation
+queries and remain subject to the same bounds.
+
+## Schema 3
 
 | Table | Columns and indexes |
 | --- | --- |
@@ -175,6 +226,7 @@ keys and members, and the filesystem's commit latency, determine write cost.
 | `link_parent`, `annotation_parent` | Unique child and parent pairs with pending, effective, cross-key or cycle disposition. Reverse parent, keyed edge and keyed diagnostic indexes. |
 | `cites` | Revision and cited identity, indexed both ways. |
 | `link_head`, `annotation_head` | Installed policy's head revision IDs, indexed by original key. |
+| `identifier_link`, `identifier_observation` | Reverse lookup by normalized link key or exact stated/resolution value. The original key and immutable evidence remain in their owner tables. |
 | `alias`, `alias_inert` | Membership by relation and member. Indexes identify the final canonical group and pre-dissolution component. Inert keys are indexed by pre-dissolution component. |
 
 Private joins use integer keys. Narrow lookups use the identity and subject
@@ -185,6 +237,6 @@ The ownership boundary is a private local profile under the caller's
 control. Path checks cover filesystem aliases and hard links present at
 open. Concurrent directory replacement by another process with the same
 UID is outside this boundary. The catalogue API is for selected records
-and leaves whole-document closure, grouped annotations, cross-store
+and leaves whole-document closure, cross-store
 coordination, activation, History, export, restoration,
 provider access and legacy conversion to their own entry points.

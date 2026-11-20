@@ -209,21 +209,21 @@ void reprojectAliases(const Database &db, const std::set<AliasSeed> &seeds, Core
     }
 }
 
-AliasGroup readCanonical(const Database &db, AliasRelation relation, std::string_view id, AssertionTrust trust)
+AliasGroup readCanonical(const Database &db, AliasRelation relation, std::string_view id,
+    const GraphTrust &trust, GraphBudget &budget)
 {
-    checkTrust(trust);
+    budget.step();
     const auto name = relationName(relation);
     checkIdentity(id, relation == AliasRelation::SameListener ? "listener" : std::string_view{});
     if (relation == AliasRelation::SameAs && !coreCatalogueOwnerKind(musicdata::prefix(id)))
         fail(CoreErrorCode::WrongOwner, "Identity is outside Core catalogue alias scope");
     const auto member = identityRow(db, id);
     if (!member) return {std::string(id), {std::string(id)}, {}};
-    GraphBudget budget;
     AliasGroup result;
     if (trust.scope == Scope::Installation) {
         result = storedGroup(db, name, *member, id, budget);
     } else {
-        const auto component = buildComponent(db, {relation, *member}, GraphTrust(trust), budget);
+        const auto component = buildComponent(db, {relation, *member}, trust, budget);
         if (component.canonical) {
             result.canonical = publicId(db, component.canonical);
             for (const auto row : component.members) {

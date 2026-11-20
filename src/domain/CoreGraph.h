@@ -34,6 +34,7 @@ public:
     explicit GraphBudget(const std::function<bool()> &cancelled = {}) : stop(cancelled) {}
     void step(std::size_t count = 1);
     void bytes(std::size_t count);
+    std::size_t byteAllowance() const { return remainingBytes; }
 
 private:
     std::function<bool()> stop;
@@ -72,7 +73,8 @@ std::uint64_t commitFrontier(const Database &db, bool changed);
 
 LinkHeads readLinkHeads(const Database &db, const LinkKey &key, AssertionTrust trust);
 AssertionHeads readAnnotationHeads(const Database &db, const AnnotationKey &key, AssertionTrust trust);
-AliasGroup readCanonical(const Database &db, AliasRelation relation, std::string_view member, AssertionTrust trust);
+AliasGroup readCanonical(const Database &db, AliasRelation relation, std::string_view member,
+    const GraphTrust &trust, GraphBudget &budget);
 CatalogueCommit changeUserTrust(const Database &db, std::string_view origin, UserTrust decision,
     const std::function<bool()> &cancelled);
 

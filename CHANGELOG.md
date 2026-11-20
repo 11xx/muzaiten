@@ -4,6 +4,11 @@
 
 ### Added
 
+- The isolated Core store provides grouped ratings and preferences, citation
+  status, recording sources, identifier lookup and metadata views. It retains
+  the original assertions and observation provenance across trust changes
+  and alias splits.
+
 - Approved extensions can provide typed catalogue pages, search and item
   details to native callers. Continuations stay with the live navigation
   and account. Results preserve source credits and per-item metadata and
