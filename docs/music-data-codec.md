@@ -107,6 +107,8 @@ carries its own attribution and state.
 
 MZT closes the carried graph around its playlist and occurrence places.
 MHM checks the declared inventory and selected, context, and support tiers.
+In playback evidence, `previous` is a generic TypeID. A recording or listen
+named there must resolve to a carried record of its own kind.
 MLB permits disconnected library holdings and resolves each section's
 outbound references through the segment and its verified ancestors. Supply
 ancestors in root-to-parent order. Each segment binds its immediate

@@ -570,7 +570,7 @@ void Segment::addEvidence(const Value &body, NodeId node)
     if (kind == "audio-match/1")
         fieldRef(node, value, "other", "listing|file");
     if (kind == "playback/1")
-        fieldRef(node, value, "previous", "listen");
+        fieldRef(node, value, "previous");
     if (kind == "aggregate-count/1")
         fieldRef(node, value, "recording", "recording");
     if (kind == "interpretation/1") {

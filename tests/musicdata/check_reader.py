@@ -256,6 +256,13 @@ def witnesses(native, fixture, selected=None):
     playback = row("evidence", subject=identity("listen"), kind="playback/1", at=0, method="read",
                    value={"previous": identity("listen", 2)}, attribution={})
     check("mhm-typed-playback-reference", "mhm", [selected_history, rec, hist, heard, playback], "MHM-CLOSURE")
+    def with_previous(target):
+        return {"evidence": {**playback["evidence"], "value": {"previous": target}}}
+
+    check("mhm-playback-carried-recording", "mhm",
+          [selected_history, rec, hist, heard, with_previous(recording)])
+    check("mhm-playback-missing-recording", "mhm",
+          [selected_history, rec, hist, heard, with_previous(other)], "MHM-CLOSURE")
     check("mlb-internal-occurrence", "mlb",
           [archive_header("mlb", listeners=[listener], histories=[history]), rec, hist, heard], "MLB-CLOSURE")
     cited = row("evidence", subject=identity("listen", 2), kind="example.unknown/1",
@@ -383,7 +390,7 @@ def capacity(native, fixture):
     large = fixture.pack("mzt", fixture.seal(raw, {"header": 1, "ext": 1}))
     native.check("large-opaque-payload", large, "mzt", limited=True)
     template = fixture.record({"ext": dict(kind="example.test/1", about=[identity("playlist")], value=None)})[:-1]
-    records = b"".join(template + b"" + i.to_bytes(4, "big") for i in range(65536, 165536))
+    records = b"".join(template + b"\x1a" + i.to_bytes(4, "big") for i in range(65536, 165536))
     last = fixture.record({"ext": dict(kind="example.test/1", about=[identity("recording")], value=None)})
     late = fixture.pack("mzt", fixture.seal(start + records + last, {"header": 1, "ext": 100001}))
     native.check("semantic-failure-after-large-prefix", late, "ID-REF-UNRESOLVED", limited=True)

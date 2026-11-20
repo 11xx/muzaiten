@@ -191,7 +191,6 @@ def refine_carriers(defs):
         "listen": {"history": "history", "recording": "recording", "occurrence": "occurrence",
                    "origin": "origin"},
         "listen-source": {"connection": "connection", "listing": "listing", "file": "file"},
-        "ev-playback": {"previous": "listen"},
         "ev-aggregate-count": {"recording": "recording"},
         "ev-collection-reading": {"members": "member"},
         "ev-audio-match": {"other": "file|listing"},
