@@ -13,6 +13,9 @@
   details to native callers. Continuations stay with the live navigation
   and account. Results preserve source credits and per-item metadata and
   carry artwork descriptors for native consumers.
+- Approved extensions can supply PNG and JPEG artwork for a live catalogue
+  result. The host checks image bytes and decode limits before delivering a
+  temporary image to the native caller.
 
 - Scrobblers can move existing Last.fm sessions and ListenBrainz-compatible
   tokens to verified private storage while keeping the legacy settings copy.

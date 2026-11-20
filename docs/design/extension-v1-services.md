@@ -3,9 +3,9 @@
 This document specifies the service contract and offline exchange. The Qt host
 implements negotiated grants, bidirectional operations, private connections,
 readiness, durable work status, wakes, host-owned sign-in, connection
-credentials and typed catalogue queries in [Extensions protocol v1](../extension-protocol.md).
-Artwork byte transfer and native destination rendering have separate
-acceptance boundaries. Playback leases and report attribution use the
+credentials, typed catalogue queries and artwork byte transfer in
+[Extensions protocol v1](../extension-protocol.md). Native destination
+rendering has its own acceptance boundary. Playback leases and report attribution use the
 separate schema-3 contract.
 
 ## Negotiation and requests
@@ -94,7 +94,15 @@ The connection service migrates the host's `extensions.sqlite` from schema 1 to 
 
 A catalogue page can name artwork by a helper-owned `ref` (up to 512 UTF-8 bytes) and optional digest and dimensions. `resource.fetch` takes the connection, generation, ref and a fresh host ticket. The helper writes beneath its own cache directory and replies with the same ticket, relative path, byte size, lowercase SHA-256 and MIME type. The host opens a regular file beneath the approved root and reads, checks and decodes the same bounded snapshot. The host validates size before allocation, bounds the actual read, checks the digest against those bytes, and passes the verified bytes to the decoder. Reject expired tickets, stale generations, out-of-root files, inconsistent metadata or excess decode cost. Use a placeholder on failure and retire the ticket on every terminal outcome. The helper owns cleanup of its temporary file after the host acknowledges consumption or the ticket expires.
 
-Initial acceptance budgets are 8 MiB encoded, 32768 per dimension and 64 MiB for decoded pixels. After consuming a resource the host sends `resource.consumed` with the same connection, generation and ticket. A cold or unusable cache must leave the destination usable. Durable artwork observations and their portable IDs remain independent of a cached rendition.
+Initial acceptance budgets are 8 MiB encoded, 32768 per dimension and 64 MiB
+for decoded pixels. After verification the host sends `resource.consumed`
+with the same connection, generation and ticket. The helper removes the staged
+file and echoes the connection, generation and ticket with `released: true`.
+The native result owns its verified bytes and pixels. A cold or unusable
+application artwork cache must leave the destination usable. Durable artwork
+observations and their portable IDs remain independent of a cached rendition.
+See the [native artwork protocol](../extension-protocol.md#artwork-resources)
+for the wire fields, formats and limits.
 
 ## Playback leases and reporting
 

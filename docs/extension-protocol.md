@@ -37,7 +37,7 @@ failures are reported through the application's storage warning surface.
   "args": [],
   "protocol_versions": [1],
   "capabilities": ["actions", "media.resolve", "playback.report"],
-  "optional_capabilities": ["connections", "work.status", "auth.interaction", "secrets", "catalogue"],
+  "optional_capabilities": ["connections", "work.status", "auth.interaction", "secrets", "catalogue", "resource.fetch"],
   "secret_slots": ["credential"],
   "actions": [
     {"id": "favorites", "label": "Favorites", "placement": "extensions-menu", "input": "none"}
@@ -63,7 +63,7 @@ keeps previously approved optional capabilities and can add more. Capability
 grants govern the pipe. The process has the user's operating-system permissions.
 
 The host supports `actions`, `media.resolve`, `playback.report`, `connections`,
-`work.status`, `auth.interaction`, `secrets` and `catalogue`. The
+`work.status`, `auth.interaction`, `secrets`, `catalogue` and `resource.fetch`. The
 [service design](design/extension-v1-services.md) also covers artwork transfer
 and leases.
 
@@ -226,7 +226,59 @@ idle lifetime.
 | Date, country/language/script | 10 or 4 UTF-8 bytes per string, respectively |
 | Integer values and artwork dimensions | JSON-safe unsigned integers, dimensions at most 32768 pixels |
 | Projected result including cursor | 2 MiB accounted as typed object/array storage plus UTF-16 characters and allocation allowances |
-| Catalogue work per host | 8 pending results, 32 navigations including live cursors, 8-second wire deadlines |
+| Catalogue work per host | 8 pending results, 32 navigations including live cursors and artwork descriptors, 8-second wire deadlines |
+
+### Artwork resources
+
+`resource.fetch` grants temporary artwork delivery for descriptors issued by
+the native catalogue port. It requires a live, approved helper, the current
+connection and `resource.fetch` readiness of `ready`. Native callers present
+the exact issued descriptor and session for their current navigation. Opening
+or advancing a navigation releases its previous descriptors and outstanding
+requests. Closing the owner, retiring the connection, disabling the grant,
+losing readiness or stopping the helper retires outstanding tickets. An
+unused descriptor inherits the helper's normal idle lifetime.
+
+Both operations are host requests. All parameters and success objects include
+`connection` and `generation` for the current binding.
+
+| Method | Additional parameters | Additional success fields |
+| --- | --- | --- |
+| `resource.fetch` | `ref` from the descriptor, fresh opaque host `ticket` | Same `ticket`, relative `path`, `mime` (`image/png` or `image/jpeg`), integer `size` in bytes, lowercase 64-digit `sha256` |
+| `resource.consumed` | Same `ticket` | Same `ticket`, `released: true` |
+
+Write a complete regular file under `MUZAITEN_EXTENSION_CACHE_DIR` before
+replying to the fetch. Use a unique staged path and keep its contents stable
+until consumption or expiry. A path has at most 512 UTF-8 bytes and 16
+nonempty slash-separated components. Dot components, backslashes, control
+characters, links and mount crossings inside the root are refused. The
+transport requires Linux with `openat2` support and a cache root reached
+through real directories. The helper removes its staged file on consumption
+before replying and owns cleanup of expired or interrupted staging. A
+ticket expires at the fetch request's deadline and belongs to exactly that
+resource and connection. The host sends consumption once after successful
+verification and delivers a result after the matching release reply.
+The result carries its own encoded bytes, SHA-256, format, dimensions and
+row-major RGBA8 pixels. Staging paths stay inside the transport.
+
+The host allows two admitted jobs across extensions, including verification
+and results awaiting release. One worker runs at a time with at most one
+queued job. Canceled worker jobs keep their slots until they release their
+working storage. Each job has one eight-second deadline shared by root
+pinning, the exchange, decode and delivery. Limits are 1 MiB per JSONL
+control line, 8 MiB per encoded file, 32768 pixels per axis and 64 MiB of
+RGBA pixels per file. The host retains at most 144 MiB of encoded and decoded
+payloads across both jobs, with one bounded PNG scratch copy and decoder
+row workspace. The native caller owns results once delivered.
+
+The decoder accepts still PNG and 8-bit, single-scan Huffman grayscale or
+three-component JPEG. It checks the actual format and extent before the
+pixel allocation, enforces any descriptor digest or dimensions, and rejects
+incomplete files. PNG animation and progressive or multi-scan JPEG are
+unsupported. PNG transparency is preserved and color profile metadata is
+ignored. A native caller can use a placeholder or retry with a fresh ticket
+after a refusal. The application artwork cache and portable artwork facts
+have separate lifetimes.
 
 ### Connections and work status
 

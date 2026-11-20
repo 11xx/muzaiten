@@ -62,6 +62,7 @@ private:
     QHash<qint64, qint64> m_cancelOutstanding;
     qint64 m_nextId = 0, m_helloDeadline = 0;
     bool m_ready = false, m_stopping = false, m_failureReported = false;
+    bool m_readScheduled = false;
     bool send(const QJsonObject &message);
     void readOutput();
     void receive(const QJsonObject &message);

@@ -65,6 +65,8 @@ struct Artwork {
     QString ref;
     std::optional<QByteArray> sha256;
     std::optional<int> width, height;
+    QUuid handle;
+    bool operator==(const Artwork &) const = default;
 };
 struct Item {
     Source source;

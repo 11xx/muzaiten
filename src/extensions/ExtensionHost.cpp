@@ -1,4 +1,5 @@
 #include "extensions/ExtensionHost.h"
+#include "extensions/ExtensionArtworkWorker.h"
 #include "extensions/ExtensionAuth.h"
 #include "extensions/ExtensionCatalogueWire.h"
 #include "extensions/ExtensionManifest.h"
@@ -18,13 +19,16 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFutureWatcher>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QPointer>
 #include <QRegularExpression>
 #include <QSet>
+#include <QThreadPool>
 #include <QTimer>
 #include <QStringDecoder>
+#include <QtConcurrentRun>
 #include <algorithm>
 #include <limits>
 #include <map>
@@ -153,6 +157,21 @@ public:
         ExtensionCatalogue::Cursor cursor;
         QString wireCursor;
         std::optional<CataloguePending> pending;
+        QVector<ExtensionCatalogue::Artwork> artwork;
+    };
+    struct ArtworkPending {
+        QObject *key;
+        QPointer<QObject> owner;
+        quint64 navigation;
+        ExtensionCatalogue::Session session;
+        ExtensionCatalogue::Artwork descriptor;
+        QString ticket;
+        ExtensionArtwork::Reply done;
+        std::shared_ptr<ExtensionArtwork::Permit> permit;
+        std::shared_ptr<const ExtensionArtwork::Root> root;
+        ExtensionArtwork::Image image;
+        QTimer *timer;
+        bool worker = false;
     };
     ExtensionHost *q;
     Paths paths;
@@ -164,6 +183,8 @@ public:
     std::map<QString, Entry> entries;
     QHash<Async::RequestId, QString> requests;
     QHash<QObject *, CatalogueNavigation> catalogue;
+    QHash<Async::RequestId, ArtworkPending> artwork;
+    QThreadPool artworkWorker;
     quint64 nextNavigation = 0;
     Async::RequestId nextRequest = 0;
     QString error;
@@ -180,6 +201,7 @@ public:
               return request(id, method, params, std::move(done));
           }, [this](auto id) { cancel(id); })
     {
+        artworkWorker.setMaxThreadCount(1);
         for (auto manifest : ExtensionManifestReader::discover(paths.manifestDirs)) {
             Entry entry;
             entry.manifest = std::move(manifest);
@@ -463,7 +485,7 @@ public:
                 for (auto &known : status.readiness) {
                     if (known.capability == cap && known.connection == ref) {
                         known = value;
-                        if (cap == ExtensionCatalogue::capability) catalogueReadinessChanged(*entry);
+                        serviceReadinessChanged(*entry, cap);
                         if (cap == ExtensionSignIn::capability && !signInAvailable(*entry) && entry->signIn)
                             entry->signIn->end(ExtensionSignIn::State::Unavailable);
                         emit q->extensionsChanged();
@@ -471,7 +493,7 @@ public:
                     }
                 }
                 status.readiness.append(value);
-                if (cap == ExtensionCatalogue::capability) catalogueReadinessChanged(*entry);
+                serviceReadinessChanged(*entry, cap);
                 if (cap == ExtensionSignIn::capability && !signInAvailable(*entry) && entry->signIn)
                     entry->signIn->end(ExtensionSignIn::State::Unavailable);
             }
@@ -766,6 +788,10 @@ public:
     }
     void cancel(Async::RequestId requestId)
     {
+        if (artwork.contains(requestId)) {
+            abandonArtwork(requestId, u"canceled"_s);
+            return;
+        }
         for (auto it = catalogue.cbegin(); it != catalogue.cend(); ++it) {
             if (!it->pending || it->pending->id != requestId) continue;
             abandonCatalogue(it.key(), u"canceled"_s);
@@ -774,11 +800,11 @@ public:
         auto *entry = find(requests.value(requestId));
         if (entry && entry->process) entry->process->cancel(requestId);
     }
-    static QString catalogueReadiness(const Entry &entry)
+    static QString serviceReadiness(const Entry &entry, const QString &capability)
     {
         const ExtensionReadiness *effective = nullptr;
         for (const auto &ready : entry.manifest.status.readiness) {
-            if (ready.capability != ExtensionCatalogue::capability) continue;
+            if (ready.capability != capability) continue;
             if (ready.connection == entry.binding) { effective = &ready; break; }
             if (!ready.connection) effective = &ready;
         }
@@ -792,24 +818,24 @@ public:
         }
         Q_UNREACHABLE_RETURN(QString());
     }
-    QString catalogueAdmission(Entry *entry, const ExtensionConnectionRef &connection)
+    QString serviceAdmission(Entry *entry, const ExtensionConnectionRef &connection, const QString &capability)
     {
-        if (!entry || !entry->enabled || !entry->manifest.status.granted.contains(ExtensionCatalogue::capability))
+        if (!entry || !entry->enabled || !entry->manifest.status.granted.contains(capability))
             return u"capability_denied"_s;
         const auto approved = readApproval(settings.setting(approvalKey(entry->manifest.status.id)));
-        if (!grantFor(entry->manifest, approved).contains(ExtensionCatalogue::capability))
+        if (!grantFor(entry->manifest, approved).contains(capability))
             return u"capability_denied"_s;
         if (!backlogsLoaded || !eligible(*entry) || !live(*entry, entry->generation))
             return u"extension_unavailable"_s;
         const auto *row = currentConnection(*entry);
         if (!row || !entry->binding) {
-            const auto readiness = catalogueReadiness(*entry);
+            const auto readiness = serviceReadiness(*entry, capability);
             return readiness.isEmpty() ? u"stale_connection"_s : readiness;
         }
         if (entry->opening || entry->removing || entry->binding != connection
             || row->status.ref != connection || row->fingerprint != approved.fingerprint)
             return u"stale_connection"_s;
-        return catalogueReadiness(*entry);
+        return serviceReadiness(*entry, capability);
     }
     static Async::Result<ExtensionCatalogue::Result> catalogueFailure(Async::RequestId id, QString code)
     {
@@ -831,6 +857,7 @@ public:
         auto navigation = std::move(it.value());
         catalogue.erase(it);
         QObject::disconnect(navigation.destroyed);
+        abandonNavigationArtwork(owner, code == u"invalid_catalogue_reply"_s ? u"invalid_resource_reply"_s : code, cancelWire);
         if (!navigation.pending) return;
         auto &pending = *navigation.pending;
         const auto *entry = find(navigation.session.extension);
@@ -844,10 +871,19 @@ public:
             if (catalogue.value(owner).session.extension == entry.manifest.status.id)
                 abandonCatalogue(owner, code, cancelWire);
     }
-    void catalogueReadinessChanged(const Entry &entry)
+    void serviceReadinessChanged(const Entry &entry, const QString &capability)
     {
-        const auto code = catalogueReadiness(entry);
-        if (!code.isEmpty()) invalidateCatalogue(entry, code);
+        if (capability != ExtensionCatalogue::capability && capability != ExtensionArtwork::capability) return;
+        const auto code = serviceReadiness(entry, capability);
+        if (code.isEmpty()) return;
+        if (capability == ExtensionCatalogue::capability) {
+            invalidateCatalogue(entry, code);
+        } else {
+            for (auto request : artwork.keys()) {
+                const auto it = artwork.constFind(request);
+                if (it != artwork.cend() && it->session.extension == entry.manifest.status.id) abandonArtwork(request, code);
+            }
+        }
     }
     void deliverCatalogue(QObject *owner, quint64 generation, Async::RequestId request)
     {
@@ -858,7 +894,7 @@ public:
         it->pending.reset();
         const auto session = it->session;
         auto *entry = find(session.extension);
-        auto reason = catalogueAdmission(entry, session.connection);
+        auto reason = serviceAdmission(entry, session.connection, capability);
         if (reason.isEmpty() && (entry->generation != session.processGeneration || entry->approval.fingerprint != session.fingerprint))
             reason = u"stale_connection"_s;
         if (reason.isEmpty() && !pending.wireReply->ok()) {
@@ -871,10 +907,19 @@ public:
             decoded = Wire::decode(*pending.wireReply->value, pending.query);
             if (!decoded) reason = u"invalid_catalogue_reply"_s;
         }
-        if (!decoded || decoded->next.isEmpty()) {
+        if (decoded && entry->manifest.status.granted.contains(ExtensionArtwork::capability)) {
+            const auto issue = [&](Item &item) {
+                if (!item.artwork) return;
+                item.artwork->handle = QUuid::createUuid();
+                it->artwork.append(*item.artwork);
+            };
+            if (auto *page = std::get_if<Page>(&decoded->content)) for (auto &item : page->items) issue(item);
+            else issue(std::get<Item>(decoded->content));
+        }
+        if (!decoded || (decoded->next.isEmpty() && it->artwork.isEmpty())) {
             QObject::disconnect(it->destroyed);
             catalogue.erase(it);
-        } else {
+        } else if (!decoded->next.isEmpty()) {
             it->cursor = QUuid::createUuid();
             it->wireCursor = std::move(decoded->next);
             std::get<Page>(decoded->content).next = it->cursor;
@@ -901,7 +946,7 @@ public:
         auto wire = Wire::encode(query, connection);
         if (!wire) return reject(u"invalid_catalogue_request"_s);
         auto *entry = find(id);
-        if (const auto reason = catalogueAdmission(entry, connection); !reason.isEmpty()) return reject(reason);
+        if (const auto reason = serviceAdmission(entry, connection, capability); !reason.isEmpty()) return reject(reason);
         const Session session{id, entry->approval.fingerprint, entry->generation, connection};
         auto current = catalogue.find(&owner);
         if (!cursor.isNull() && (current == catalogue.end() || current->cursor != cursor
@@ -914,10 +959,15 @@ public:
             auto destroyed = QObject::connect(&owner, &QObject::destroyed, q, [this, key = &owner] {
                 abandonCatalogue(key, u"canceled"_s);
             });
-            current = catalogue.insert(&owner, {session, ++nextNavigation, &owner, destroyed, wire->method, wire->params, {}, {}, {}});
+            current = catalogue.insert(&owner, {session, ++nextNavigation, &owner, destroyed, wire->method, wire->params, {}, {}, {}, {}});
         } else {
+            const auto generation = current->generation;
             wire->params.insert(u"cursor"_s, std::exchange(current->wireCursor, {}));
             current->cursor = {};
+            current->artwork.clear();
+            abandonNavigationArtwork(&owner, u"stale_navigation"_s);
+            current = catalogue.find(&owner);
+            if (current == catalogue.end() || current->generation != generation) return reject(u"stale_navigation"_s);
         }
         current->pending.emplace(CataloguePending{requestId, std::move(query), std::move(done), {}});
         entry->idleSince = now();
@@ -929,6 +979,172 @@ public:
                 QTimer::singleShot(0, q, [this, key, generation, requestId] { deliverCatalogue(key, generation, requestId); });
             });
         return requestId;
+    }
+    static void postArtworkFailure(ExtensionHost *host, QPointer<QObject> owner, Async::RequestId request,
+                                   QString code, ExtensionArtwork::Reply done)
+    {
+        if (!owner || !done) return;
+        const auto status = code == u"canceled"_s ? Async::Status::Canceled
+            : (code == u"stale_connection"_s || code == u"stale_navigation"_s)
+                ? Async::Status::Superseded : Async::Status::Failed;
+        QTimer::singleShot(0, host, [owner, request, status, code = std::move(code), done = std::move(done)]() mutable {
+            if (owner) done({request, 0, status, {}, {std::move(code), u"Artwork request did not complete"_s}});
+        });
+    }
+    void abandonArtwork(Async::RequestId request, const QString &code, bool cancelWire = true)
+    {
+        auto it = artwork.find(request);
+        if (it == artwork.end() || !it->done) return;
+        it->permit->canceled = true;
+        it->timer->stop();
+        it->timer->deleteLater();
+        auto done = std::move(it->done);
+        const auto owner = it->owner;
+        const auto *entry = find(it->session.extension);
+        const bool sameProcess = entry && entry->generation == it->session.processGeneration;
+        if (!it->worker) artwork.erase(it);
+        if (cancelWire && sameProcess && entry->process) entry->process->cancel(request);
+        postArtworkFailure(q, owner, request, code, std::move(done));
+    }
+    void abandonNavigationArtwork(QObject *owner, const QString &code, bool cancelWire = true)
+    {
+        for (auto request : artwork.keys()) {
+            const auto it = artwork.constFind(request);
+            if (it != artwork.cend() && it->key == owner) abandonArtwork(request, code, cancelWire);
+        }
+    }
+    QString artworkAdmission(const ArtworkPending &pending)
+    {
+        const auto current = catalogue.constFind(pending.key);
+        if (!pending.owner || current == catalogue.cend() || current->generation != pending.navigation)
+            return u"stale_navigation"_s;
+        if (pending.permit->deadline.hasExpired()) return u"timeout"_s;
+        auto *entry = find(pending.session.extension);
+        const auto code = serviceAdmission(entry, pending.session.connection, ExtensionArtwork::capability);
+        if (!code.isEmpty()) return code;
+        if (entry->generation != pending.session.processGeneration || entry->approval.fingerprint != pending.session.fingerprint)
+            return u"stale_connection"_s;
+        return {};
+    }
+    template<class Work, class Done>
+    void runArtworkWorker(Async::RequestId request, ArtworkPending &pending, Work work, Done done)
+    {
+        using Output = std::invoke_result_t<Work>;
+        pending.worker = true;
+        auto *watch = new QFutureWatcher<Output>(q);
+        QObject::connect(watch, &QFutureWatcher<Output>::finished, q, [this, request, watch, done = std::move(done)] {
+            watch->deleteLater();
+            auto result = watch->future().takeResult();
+            auto it = artwork.find(request);
+            it->worker = false;
+            if (!it->done) {
+                artwork.erase(it);
+                if (shuttingDown) checkShutdown();
+                return;
+            }
+            auto code = artworkAdmission(*it);
+            if (!code.isEmpty()) abandonArtwork(request, code);
+            else done(request, *it, std::move(result));
+        });
+        watch->setFuture(QtConcurrent::run(&artworkWorker, std::move(work)));
+    }
+    void artworkWireRequest(Async::RequestId request, const ArtworkPending &pending, const QString &method,
+                            QJsonObject params, bool consuming)
+    {
+        auto *entry = find(pending.session.extension);
+        entry->process->request(request, method, std::move(params), static_cast<int>(pending.permit->deadline.remainingTime()),
+            [this, request, consuming](auto reply) {
+                QTimer::singleShot(0, q, [this, request, consuming, reply = std::move(reply)]() mutable {
+                    artworkWireReply(request, consuming, std::move(reply));
+                });
+            });
+    }
+    void artworkWireReply(Async::RequestId request, bool consuming, Async::Result<QJsonObject> reply)
+    {
+        auto it = artwork.find(request);
+        if (it == artwork.end() || !it->done) return;
+        auto &pending = *it;
+        auto code = artworkAdmission(pending);
+        if (code.isEmpty() && !reply.ok()) code = reply.error.code;
+        if (!code.isEmpty()) {
+            abandonArtwork(request, code);
+            return;
+        }
+        if (consuming) {
+            if (reply.value->value(u"released"_s) != QJsonValue(true)
+                || reply.value->value(u"ticket"_s).toString() != pending.ticket) {
+                abandonArtwork(request, u"invalid_consumption_reply"_s);
+                return;
+            }
+            pending.timer->stop();
+            pending.timer->deleteLater();
+            auto delivered = std::move(pending);
+            artwork.erase(it);
+            delivered.done({request, 0, Async::Status::Ok,
+                ExtensionArtwork::Result{std::move(delivered.session), delivered.descriptor.handle, std::move(delivered.image)}, {}});
+            return;
+        }
+        auto file = ExtensionArtwork::stagedFile(*reply.value, pending.ticket, code);
+        if (!file) {
+            abandonArtwork(request, code);
+            return;
+        }
+        runArtworkWorker(request, pending,
+            [root = std::move(pending.root), file = std::move(*file), descriptor = pending.descriptor, permit = pending.permit] {
+                return ExtensionArtwork::verify(*root, file, descriptor, *permit);
+            }, [this](auto id, auto &job, ExtensionArtwork::CheckedImage checked) {
+                if (!checked.error.isEmpty()) {
+                    abandonArtwork(id, checked.error);
+                    return;
+                }
+                job.image = std::move(checked.image);
+                auto params = job.session.connection.toJson();
+                params.insert(u"ticket"_s, job.ticket);
+                artworkWireRequest(id, job, u"resource.consumed"_s, std::move(params), true);
+            });
+    }
+    Async::RequestId requestArtwork(QObject &owner, const ExtensionCatalogue::Session &session,
+                                    const ExtensionCatalogue::Artwork &descriptor, ExtensionArtwork::Reply done)
+    {
+        Q_ASSERT(owner.thread() == q->thread());
+        const auto request = ++nextRequest;
+        const auto reject = [&](QString code) {
+            postArtworkFailure(q, &owner, request, std::move(code), std::move(done));
+            return request;
+        };
+        if (!done) return request;
+        auto *entry = find(session.extension);
+        const auto code = serviceAdmission(entry, session.connection, ExtensionArtwork::capability);
+        if (!code.isEmpty()) return reject(code);
+        const auto current = catalogue.constFind(&owner);
+        if (current == catalogue.cend() || current->session != session || descriptor.handle.isNull()
+            || !current->artwork.contains(descriptor))
+            return reject(u"stale_navigation"_s);
+        if (artwork.size() >= ExtensionArtwork::maxPending) return reject(u"resource_busy"_s);
+        auto *timer = new QTimer(q);
+        timer->setSingleShot(true);
+        timer->setTimerType(Qt::PreciseTimer);
+        QObject::connect(timer, &QTimer::timeout, q, [this, request] { abandonArtwork(request, u"timeout"_s); });
+        auto pending = artwork.insert(request, {&owner, &owner, current->generation, session, descriptor,
+            QUuid::createUuid().toString(QUuid::WithoutBraces), std::move(done),
+            std::make_shared<ExtensionArtwork::Permit>(), {}, {}, timer, false});
+        timer->start(ExtensionArtwork::deadlineMs);
+        entry->idleSince = now();
+        runArtworkWorker(request, *pending,
+            [path = QDir(paths.cacheRoot).filePath(session.extension), permit = pending->permit] {
+                return ExtensionArtwork::pinRoot(path, *permit);
+            }, [this](auto id, auto &job, std::shared_ptr<const ExtensionArtwork::Root> root) {
+                if (!root) {
+                    abandonArtwork(id, u"resource_cache_unavailable"_s);
+                    return;
+                }
+                job.root = std::move(root);
+                auto params = job.session.connection.toJson();
+                params.insert(u"ticket"_s, job.ticket);
+                params.insert(u"ref"_s, job.descriptor.ref);
+                artworkWireRequest(id, job, ExtensionArtwork::capability, std::move(params), false);
+            });
+        return request;
     }
     void deliver(const QString &id)
     {
@@ -1010,6 +1226,7 @@ public:
             if (entry.process && entry.process->ready() && entry.process->idle() && status.outboxBacklog == 0
                 && entry.pendingWrites == 0 && entry.delivered.isEmpty()
                 && (!entry.signIn || !entry.signIn->active())
+                && std::ranges::none_of(artwork, [&](const auto &job) { return job.done && job.session.extension == id; })
                 && (entry.activeWork == 0 || entry.activeUntil.hasExpired()) && now() - entry.idleSince >= timing.idleMs)
                 entry.process->stop();
         }
@@ -1025,7 +1242,7 @@ public:
         if (shutdownDone.empty()) return;
         bool running = false;
         for (auto &[id, entry] : entries) if (entry.process && entry.process->running()) running = true;
-        if (outboxClosed && !running && secrets.idle()) { finishShutdown(true); return; }
+        if (outboxClosed && !running && secrets.idle() && artwork.isEmpty()) { finishShutdown(true); return; }
         if (now() >= shutdownDeadline) {
             emit q->notice(QStringLiteral("Extension shutdown exceeded its budget; retained reports will recover on restart"), 12000);
             finishShutdown(false);
@@ -1060,6 +1277,7 @@ ExtensionHost::ExtensionHost(Paths paths, SettingsStore &settings, Timing timing
 ExtensionHost::~ExtensionHost()
 {
     for (const auto &navigation : std::as_const(d->catalogue)) QObject::disconnect(navigation.destroyed);
+    for (const auto &job : std::as_const(d->artwork)) job.permit->canceled = true;
     d->secrets.stop();
     for (auto &[id, entry] : d->entries) delete entry.signIn;
 }
@@ -1289,6 +1507,11 @@ Async::RequestId ExtensionHost::requestCatalogue(QObject &owner, const QString &
                                                  ExtensionCatalogue::Query query, ExtensionCatalogue::Reply done)
 {
     return d->requestCatalogue(owner, id, connection, std::move(query), std::move(done));
+}
+Async::RequestId ExtensionHost::requestArtwork(QObject &owner, const ExtensionCatalogue::Session &session,
+                                               const ExtensionCatalogue::Artwork &artwork, ExtensionArtwork::Reply done)
+{
+    return d->requestArtwork(owner, session, artwork, std::move(done));
 }
 void ExtensionHost::closeCatalogue(QObject &owner) { d->abandonCatalogue(&owner, u"canceled"_s); }
 void ExtensionHost::cancel(Async::RequestId request) { d->cancel(request); }

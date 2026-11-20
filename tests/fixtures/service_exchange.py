@@ -68,7 +68,7 @@ class ServiceExchange:
         self.leases.clear()
         self.tickets.clear()
         for path in self.resources.values():
-            path.unlink(missing_ok=True)
+            path[0].unlink(missing_ok=True)
         self.resources.clear()
         if self.held_page is not None:
             self.refuse(self.held_page, "stale_connection")
@@ -85,15 +85,20 @@ class ServiceExchange:
     def refuse(self, request, code):
         self.emit({"type": "reply", "id": request, "error": {"code": code}})
 
-    def resource(self, request, method, params, context):
+    def resource(self, request, method, params, context, deadline_ms):
+        scope = {"connection": context[0], "generation": context[1]}
+        for key, (path, expires) in list(self.resources.items()):
+            if monotonic() >= expires:
+                path.unlink(missing_ok=True)
+                del self.resources[key]
         key = (context, params["ticket"])
         if method == "resource.consumed":
-            path = self.resources.pop(key, None)
-            if path is None:
+            staging = self.resources.pop(key, None)
+            if staging is None:
                 self.refuse(request, "stale_ticket")
             else:
-                path.unlink(missing_ok=True)
-                self.reply(request, released=True)
+                staging[0].unlink(missing_ok=True)
+                self.reply(request, **scope, ticket=params["ticket"], released=True)
             return
         if params["ref"] != "cover" or key in self.resources:
             self.refuse(request, "resource_unavailable")
@@ -103,8 +108,8 @@ class ServiceExchange:
         with NamedTemporaryFile(dir=self.cache, prefix="art-", delete=False) as stream:
             stream.write(payload)
             path = Path(stream.name)
-        self.resources[key] = path
-        self.reply(request, ticket=params["ticket"], path=path.name, mime="image/png",
+        self.resources[key] = path, monotonic() + deadline_ms / 1000
+        self.reply(request, **scope, ticket=params["ticket"], path=path.name, mime="image/png",
                    size=len(payload), sha256=sha256(payload).hexdigest())
 
     def lease(self, request, method, params, context):
@@ -245,7 +250,7 @@ class ServiceExchange:
                 else:
                     self.refuse(request, "unknown_item")
         elif method.startswith("resource."):
-            self.resource(request, method, params, context)
+            self.resource(request, method, params, context, message["deadline_ms"])
         elif method in ("media.resolve", "lease.check", "lease.release"):
             self.lease(request, method, params, context)
         elif method == "auth.begin":

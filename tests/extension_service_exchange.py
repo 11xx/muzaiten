@@ -135,6 +135,20 @@ class ServiceExchange(unittest.TestCase):
                              (len(payload), hashlib.sha256(payload).hexdigest()))
             self.assertTrue(payload.startswith(b"\x89PNG\r\n\x1a\n"))
 
+    def test_artwork_consumption_unlinks_only_the_scoped_ticket_once(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result, wrong, consumed, duplicate = exchange_at(temp, [
+                request(1, "resource.fetch", ref="cover", ticket="r1"),
+                request(2, "resource.consumed", ticket="r1", generation=4),
+                request(3, "resource.consumed", ticket="r1"),
+                request(4, "resource.consumed", ticket="r1"),
+            ], ["resource.fetch"])
+            self.assertEqual({k: result["result"][k] for k in CONTEXT}, CONTEXT)
+            self.assertEqual(wrong["error"]["code"], "stale_ticket")
+            self.assertEqual(consumed["result"], {**CONTEXT, "ticket": "r1", "released": True})
+            self.assertEqual(duplicate["error"]["code"], "stale_ticket")
+            self.assertFalse((Path(temp) / "cache" / result["result"]["path"]).exists())
+
     def test_prepared_lease_belongs_to_one_occurrence_and_expires_at_handoff(self):
         grants = ["media.resolve", "lease"]
         resolve = request(1, "media.resolve", item="1", purpose="prepare-next", occurrence="occ-a",

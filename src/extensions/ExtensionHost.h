@@ -1,6 +1,6 @@
 #pragma once
 
-#include "extensions/ExtensionCatalogue.h"
+#include "extensions/ExtensionArtwork.h"
 #include "extensions/ExtensionSecrets.h"
 #include <atomic>
 
@@ -61,6 +61,9 @@ public:
     // Each runtime-thread owner has one navigation. A fresh query replaces it.
     Async::RequestId requestCatalogue(QObject &owner, const QString &id, const ExtensionConnectionRef &connection,
                                       ExtensionCatalogue::Query query, ExtensionCatalogue::Reply done);
+    // Use a descriptor issued to this owner's current catalogue result.
+    Async::RequestId requestArtwork(QObject &owner, const ExtensionCatalogue::Session &session,
+                                    const ExtensionCatalogue::Artwork &artwork, ExtensionArtwork::Reply done);
     void closeCatalogue(QObject &owner);
     void cancel(Async::RequestId request);
     MediaResolver &resolver();

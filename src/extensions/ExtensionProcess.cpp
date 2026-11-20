@@ -33,11 +33,13 @@ void forgetExpired(QHash<qint64, qint64> &retired)
 }
 QString requestError(const QString &method, const QJsonObject &error, const std::optional<ExtensionConnectionRef> &scope)
 {
-    if (method == QStringLiteral("catalogue.page") || method == QStringLiteral("catalogue.search")
-        || method == QStringLiteral("catalogue.detail")) {
+    using namespace Qt::StringLiterals;
+    const bool resource = method == "resource.fetch"_L1 || method == "resource.consumed"_L1;
+    if (resource || method == "catalogue.page"_L1 || method == "catalogue.search"_L1 || method == "catalogue.detail"_L1) {
         if ((error.contains(QStringLiteral("connection")) || error.contains(QStringLiteral("generation")))
             && ExtensionConnectionRef::read(error) != scope) return QStringLiteral("stale_connection");
         const auto code = error.value(QStringLiteral("code")).toString();
+        if (resource && (code == "resource_unavailable"_L1 || code == "stale_ticket"_L1)) return code;
         for (const auto &known : {QStringLiteral("unknown_item"), QStringLiteral("stale_cursor"),
                  QStringLiteral("stale_connection"), QStringLiteral("needs_sign_in"), QStringLiteral("upstream_unavailable"),
                  QStringLiteral("storage_unavailable"), QStringLiteral("unavailable"), QStringLiteral("canceled"),
@@ -276,6 +278,10 @@ void ExtensionProcess::readOutput()
         m_process->readAllStandardOutput();
         return;
     }
+    if (m_process->bytesAvailable() + m_input.size() > 2 * lineLimit) {
+        fail(QStringLiteral("extension_protocol_error"));
+        return;
+    }
     qsizetype consumed = 0;
     while (m_process->bytesAvailable() > 0) {
         const QByteArray chunk = m_process->read(std::min<qint64>(65536, m_process->bytesAvailable()));
@@ -298,7 +304,13 @@ void ExtensionProcess::readOutput()
         }
         if (m_input.size() >= lineLimit) { fail(QStringLiteral("extension_protocol_error")); return; }
         if (consumed >= 256 * 1024) {
-            QTimer::singleShot(0, this, &ExtensionProcess::readOutput);
+            if (!m_readScheduled) {
+                m_readScheduled = true;
+                QTimer::singleShot(0, this, [this] {
+                    m_readScheduled = false;
+                    readOutput();
+                });
+            }
             return;
         }
     }

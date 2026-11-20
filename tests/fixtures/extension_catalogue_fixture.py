@@ -3,6 +3,8 @@
 import json
 import os
 import sys
+from collections import deque
+from threading import Lock, Timer
 
 state = Path(os.environ["MUZAITEN_EXTENSION_STATE_DIR"])
 extension = sys.argv[1]
@@ -12,6 +14,170 @@ next_request = 0
 opening = None
 held = {}
 requests = 0
+cache = Path(os.environ["MUZAITEN_EXTENSION_CACHE_DIR"])
+staged = {}
+staged_lock = Lock()
+seen_tickets = deque(maxlen=128)
+held_art = {}
+
+
+def png_cover(width, height, rgb, encoded_size=None):
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    output = b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", header)
+    if width and height and width <= 32768 and width * height <= 4096 * 4096:
+        compressor = zlib.compressobj()
+        row = b"\0" + bytes(rgb) * width
+        raster = b"".join(compressor.compress(row) for _ in range(height)) + compressor.flush()
+    else:
+        raster = zlib.compress(b"\0")
+    data = png_chunk(b"IDAT", raster) + png_chunk(b"IEND", b"")
+    if encoded_size:
+        output += png_chunk(b"ruSt", bytes(encoded_size - len(output) - len(data) - 12))
+    return output + data
+
+
+def png_chunk(name, data):
+    return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+
+
+def artwork(ref):
+    color = (228, 17, 42) if account > 1 or extension.endswith(".other") else (18, 52, 86)
+    width, height, mime = 320, 200, "image/png"
+    if ref in ("jpeg", "progressive", "truncated-jpeg"):
+        mime = "image/jpeg"
+        width, height = 512, 512
+        payload = (state / ("progressive.jpg" if ref == "progressive" else "cover.jpg")).read_bytes()
+        if ref == "truncated-jpeg":
+            payload = payload[:-20] + b"\xff\xd9"
+    else:
+        width, height = {"pixels-at": (4096, 4096), "pixels-over": (4097, 4096),
+                         "dimension-over": (32769, 1), "dimension-at": (32768, 1), "zero": (0, 1)}.get(ref, (320, 200))
+        encoded = {"encoded-at": 8 * 1024 * 1024, "encoded-over": 8 * 1024 * 1024 + 1,
+                   "actual-over": 8 * 1024 * 1024 + 1}.get(ref)
+        payload = png_cover(width, height, color, encoded)
+        if ref == "truncated":
+            payload = payload[:-1]
+        if ref == "animated":
+            payload = payload[:33] + png_chunk(b"acTL", struct.pack(">II", 1, 0)) + payload[33:]
+        if ref == "discontinuous":
+            raster = payload[41:-16]
+            payload = (payload[:33] + png_chunk(b"IDAT", raster[:10]) + png_chunk(b"ruSt", b"")
+                       + png_chunk(b"IDAT", raster[10:]) + payload[-12:])
+    return payload, mime, width, height
+
+
+def expire_art(ticket):
+    with staged_lock:
+        item = staged.pop(ticket, None)
+    if item:
+        item[0].unlink(missing_ok=True)
+        if item[2] == "replace-root":
+            (cache / item[0].name).unlink(missing_ok=True)
+        aliases = {"symlink": "private-link-sentinel", "directory-link": "private-dir-sentinel",
+                   "hardlink": "private-hardlink-sentinel", "fifo": "private-fifo-sentinel"}
+        if alias := aliases.get(item[2]):
+            (cache / alias).unlink(missing_ok=True)
+
+
+def resource(request, method, params, reply_lifetime_ms):
+    ticket = params["ticket"]
+    if any(params.get(key) != value for key, value in connection.items()):
+        refuse(request, "stale_connection")
+        return
+    if method == "resource.consumed":
+        with staged_lock:
+            item = staged.get(ticket)
+        if not item or item[1] != connection:
+            record("bad-consume")
+            refuse(request, "stale_ticket")
+            return
+        record("consumed:" + item[2])
+        if item[2] == "hold-consume":
+            held_art[request] = (ticket, item[2])
+            return
+        expire_art(ticket)
+        reply = response(request, ticket="wrong" if item[2] == "wrong-consume" else ticket, released=True)
+        if item[2] == "cover":
+            send(reply, reply)
+        else:
+            send(reply)
+        return
+    if ticket in seen_tickets:
+        record("reused-ticket")
+        refuse(request, "stale_ticket")
+        return
+    seen_tickets.append(ticket)
+    ref = params["ref"]
+    record("fetch:" + ref)
+    if ref == "refused":
+        refuse(request, "resource_unavailable", message="private-resource-error-sentinel")
+        return
+    if ref.startswith("hold") and ref != "hold-consume":
+        held_art[request] = (ticket, ref)
+        return
+    with staged_lock:
+        if len(staged) >= 32:
+            refuse(request, "busy")
+            return
+    content, mime, _, _ = artwork(ref)
+    folder = cache / "images" if ref == "jpeg" else cache
+    path = folder / ("private-stage-sentinel-" + ticket)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    with staged_lock:
+        staged[ticket] = (path, connection.copy(), ref)
+    expected_ok = ref in ("cover", "jpeg", "encoded-at", "pixels-at", "dimension-at", "hold-consume", "wrong-consume")
+    expected_ok = expected_ok or len(ref.encode()) == 512
+    expiry = Timer(reply_lifetime_ms / 1000 if expected_ok else 0.5, expire_art, args=(ticket,))
+    expiry.daemon = True
+    expiry.start()
+    reply = dict(ticket=ticket, path=path.relative_to(cache).as_posix(), mime=mime,
+                 size=len(content), sha256=sha256(content).hexdigest())
+    if ref == "parent":
+        reply["path"] = "../" + path.name
+    elif ref == "absolute":
+        reply["path"] = str(path)
+    elif ref == "symlink":
+        linked = cache / "private-link-sentinel"
+        linked.symlink_to(path)
+        reply["path"] = linked.name
+    elif ref == "directory-link":
+        linked = cache / "private-dir-sentinel"
+        linked.symlink_to(cache, target_is_directory=True)
+        reply["path"] = linked.name + "/" + path.name
+    elif ref == "hardlink":
+        linked = cache / "private-hardlink-sentinel"
+        os.link(path, linked)
+        reply["path"] = linked.name
+    elif ref == "fifo":
+        fifo = cache / "private-fifo-sentinel"
+        os.mkfifo(fifo)
+        reply["path"] = fifo.name
+    elif ref == "missing":
+        path.unlink()
+    elif ref == "replace-root":
+        displaced = cache.with_name("retired-art-root")
+        cache.rename(displaced)
+        cache.mkdir()
+        (cache / path.name).write_bytes(content)
+        with staged_lock:
+            staged[ticket] = (displaced / path.name, connection.copy(), ref)
+    elif ref in ("size", "actual-over"):
+        reply["size"] -= 1
+    elif ref == "digest":
+        reply["sha256"] = "ab" * 32
+    elif ref == "uppercase":
+        reply["sha256"] = reply["sha256"].upper()
+    elif ref == "ticket":
+        reply["ticket"] = "wrong"
+    elif ref == "mime":
+        reply["mime"] = "image/jpeg"
+    elif ref == "format":
+        reply["mime"] = "image/gif"
+    if ref == "wrong-scope":
+        send({**response(request), "result": {**connection, **reply, "generation": connection["generation"] + 1}})
+    else:
+        send(response(request, **reply, ignored="private-resource-field-sentinel"))
 
 
 def track(key):
@@ -47,8 +213,8 @@ def send(*messages):
     sys.stdout.flush()
 
 
-def status(readiness, reason=None):
-    data = {"capability": "catalogue", "state": readiness, **connection}
+def status(readiness, reason=None, capability="catalogue"):
+    data = {"capability": capability, "state": readiness, **connection}
     if reason is not None:
         data["reason"] = reason
     return {"type": "notify", "name": "status", "data": data}
@@ -186,6 +352,18 @@ def catalogue(request, method, params):
         items = [{"ref": {"service": "example", "item": "track", "key": str(i)},
                   "subject_kind": "track", "fields": {"genres": ["g" * 24] * 64, "labels": ["l" * 24] * 64}}
                  for i in range(200)]
+    elif route.startswith("art-"):
+        ref = route[4:]
+        if ref in ("resource-signed-out", "resource-ready"):
+            send(status("needs-sign-in" if ref == "resource-signed-out" else "ready", capability="resource.fetch"))
+            ref = "cover"
+        if ref in ("cover", "jpeg", "expected-dimensions", "expected-digest"):
+            data, _, width, height = artwork(ref)
+            items[0]["artwork"] = {"ref": ref, "w": width + (ref == "expected-dimensions"),
+                                    "h": height, "sha256": "ab" * 32 if ref == "expected-digest" else sha256(data).hexdigest()}
+        else:
+            bounded = {"ref-at": "界" * 170 + "xx", "ref-over": "界" * 171}
+            items[0]["artwork"] = {"ref": bounded.get(ref, ref)}
     elif route == "raw-secrets":
         items[0]["provider_row"] = {"cookie": "private-raw-sentinel"}
         items[0]["stream_url"] = "https://example.invalid/private-stream-sentinel"
@@ -210,6 +388,8 @@ def catalogue(request, method, params):
 
 
 record("launched")
+for expired in cache.glob("private-stage-sentinel-*"):
+    expired.unlink()
 for line in sys.stdin:
     msg = json.loads(line)
     kind = msg["type"]
@@ -224,12 +404,28 @@ for line in sys.stdin:
         if "result" in msg:
             connection = msg["result"]
             send(status("ready"))
+            if "resource.fetch" in grants:
+                send(status("ready", capability="resource.fetch"))
+    elif kind == "cancel" and request in held_art:
+        ticket, ref = held_art.pop(request)
+        expire_art(ticket)
+        record("cancel-art:" + ref)
+        send(response(request, ticket=ticket, released=True))
+    elif kind == "notify" and msg["name"] == "connection.retired":
+        for ticket in list(staged):
+            expire_art(ticket)
     elif kind == "cancel" and request in held:
         record("cancel:" + held.pop(request))
         # The original success may have crossed the cancellation in flight.
         send(response(request, items=[track("1")], next="private-cursor-sentinel"))
     elif kind == "cancel":
         refuse(request, "canceled")
+    elif kind == "request" and msg["method"].startswith("resource."):
+        if "resource.fetch" in grants:
+            resource(request, msg["method"], msg["params"], msg["deadline_ms"])
+        else:
+            record("ungranted-request")
+            refuse(request, "capability_denied")
     elif kind == "request" and msg["method"].startswith("catalogue."):
         if "catalogue" in grants:
             catalogue(request, msg["method"], msg["params"])
