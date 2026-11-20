@@ -82,15 +82,6 @@ AssertionKey concreteAssertionKey(RecordKind kind, const Value &body)
     return {kind, {textMember(body, "listener"), textMember(body, "subject"), textMember(body, "kind")}};
 }
 
-ViewTime ViewTime::read(const Value *value)
-{
-    if (const auto *unsignedTime = get<std::uint64_t>(value))
-        return {true, *unsignedTime};
-    if (const auto *negativeTime = get<Negative>(value))
-        return {false, ~negativeTime->argument};
-    throw CodecError("VIEW-TIME");
-}
-
 ViewHoldings::ViewHoldings(AdapterDatabase &database, TransformContext &owner)
     : db(database), context(owner), version(db.schemaVersion()), byId(db, "SELECT raw FROM holdings WHERE key=?1"),
       extension(db, "SELECT 1 FROM identities i JOIN holdings h ON h.key=i.id WHERE i.id=?1 AND i.kind='ext'"),

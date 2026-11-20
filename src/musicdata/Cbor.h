@@ -38,7 +38,7 @@ struct Value {
 [[nodiscard]] std::size_t recordSize(ByteView sequence);
 [[nodiscard]] Value decodeRecord(ByteView record);
 // Admit one record against its owned value storage before allocating the tree.
-[[nodiscard]] Value decodeRecord(ByteView record, std::size_t valueBudget);
+[[nodiscard]] Value decodeRecord(ByteView record, std::size_t valueBudget, std::size_t *retainedBytes = nullptr);
 // Admit and decode one item from a sequence, returning the original byte length.
 [[nodiscard]] std::pair<Value, std::size_t> decodeNextRecord(ByteView sequence, std::size_t valueBudget);
 [[nodiscard]] Bytes encodeRecord(const Value &value);

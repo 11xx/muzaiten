@@ -29,6 +29,8 @@ public:
 
     [[nodiscard]] std::size_t position() const { return offset; }
 
+    std::size_t budgetLeft() const { return remaining.value(); }
+
     void admit(std::uint64_t count, std::size_t unit)
     {
         if (!remaining)
@@ -261,13 +263,15 @@ Value decodeRecord(ByteView record)
 
 namespace {
 
-std::pair<Value, std::size_t> decodeAdmitted(ByteView sequence, std::size_t valueBudget, bool wholeItem)
+std::pair<Value, std::size_t> decodeAdmitted(ByteView sequence, std::size_t valueBudget, bool wholeItem,
+    std::size_t *retainedBytes = nullptr)
 {
     Cursor scanner(sequence, valueBudget);
     scanner.admit(1, sizeof(Value));
     scanner.item(0);
     if (wholeItem && scanner.position() != sequence.size())
         throw CodecError("CBOR-TRAILING");
+    if (retainedBytes) *retainedBytes = valueBudget - scanner.budgetLeft();
     Cursor cursor(sequence.first(scanner.position()), {}, true);
     Value value;
     cursor.item(0, &value);
@@ -276,9 +280,9 @@ std::pair<Value, std::size_t> decodeAdmitted(ByteView sequence, std::size_t valu
 
 }
 
-Value decodeRecord(ByteView record, std::size_t valueBudget)
+Value decodeRecord(ByteView record, std::size_t valueBudget, std::size_t *retainedBytes)
 {
-    return decodeAdmitted(record, valueBudget, true).first;
+    return decodeAdmitted(record, valueBudget, true, retainedBytes).first;
 }
 
 std::pair<Value, std::size_t> decodeNextRecord(ByteView sequence, std::size_t valueBudget)

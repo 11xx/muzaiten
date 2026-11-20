@@ -3,6 +3,7 @@
 #include "AdapterDatabase.h"
 #include "ClaimGraph.h"
 #include "TransformIO.h"
+#include "ViewTime.h"
 
 #include <map>
 #include <set>
@@ -23,14 +24,6 @@ struct AssertionKey {
 
 AssertionKey concreteAssertionKey(RecordKind kind, const Value &body);
 std::string_view subjectAliasRelation(std::string_view subject);
-
-struct ViewTime {
-    bool nonnegative;
-    std::uint64_t order;
-
-    static ViewTime read(const Value *value);
-    auto operator<=>(const ViewTime &) const = default;
-};
 
 struct ViewRevision {
     AssertionKey key;
