@@ -35,8 +35,12 @@ const QString secretBackendSetting = QStringLiteral("extensions/secret-backend")
 
 ExtensionSecretBackend readSecretBackend(SettingsStore &settings)
 {
-    return settings.setting(secretBackendSetting) == QStringLiteral("session-memory")
-        ? ExtensionSecretBackend::SessionMemory : ExtensionSecretBackend::Keyring;
+    const auto saved = settings.setting(secretBackendSetting);
+    if (saved == extensionSecretBackendName(ExtensionSecretBackend::SessionMemory))
+        return ExtensionSecretBackend::SessionMemory;
+    if (saved == extensionSecretBackendName(ExtensionSecretBackend::Passphrase))
+        return ExtensionSecretBackend::Passphrase;
+    return ExtensionSecretBackend::Keyring;
 }
 
 std::optional<ExtensionSecrets::Operation> secretMethod(const QString &method)
@@ -149,7 +153,7 @@ public:
     Impl(ExtensionHost *owner, Paths p, SettingsStore &store, Timing limits)
         : q(owner), paths(std::move(p)), timing(limits), settings(store), outbox(paths.outboxPath),
           secrets({paths.profileRoot, paths.configRoot, QFileInfo(paths.outboxPath).absolutePath(),
-                   paths.dataRoot}, readSecretBackend(settings)),
+                   paths.dataRoot}, QFileInfo(paths.outboxPath).absolutePath(), readSecretBackend(settings)),
           mediaResolver([this](QString id, QString method, QJsonObject params, auto done) {
               return request(id, method, params, std::move(done));
           }, [this](auto id) { cancel(id); })
@@ -292,6 +296,7 @@ public:
             const auto text = params.value(QStringLiteral("value")).toString();
             value = text.toUtf8();
             if (value.isEmpty() || value.size() > ExtensionSecrets::maxValueBytes || secretText(value) != text) {
+                ExtensionSecrets::wipe(value);
                 reply({}, QStringLiteral("invalid_secret_request"));
                 return;
             }
@@ -304,7 +309,7 @@ public:
         secrets.request(id, entry.approval.fingerprint, ref->id, slot, operation, std::move(value), deadline,
             [incoming, permit] { return *permit && incoming->active(); },
             [this, id, ref = *ref, generation, operation, incoming, permit, reply = std::move(reply)]
-            (ExtensionSecrets::Result result, QByteArray bytes) {
+            (ExtensionSecrets::Result result, QByteArrayView bytes) {
                 if (!incoming->active()) return;
                 const auto *current = find(id);
                 if (!current || !*permit || !currentSecretBinding(*current, generation, ref)) {
@@ -316,7 +321,15 @@ public:
                 case Result::Missing: reply({}, QStringLiteral("secret_missing")); return;
                 case Result::Locked: reply({}, QStringLiteral("secret_locked")); return;
                 case Result::Denied: reply({}, QStringLiteral("secret_denied")); return;
-                case Result::Unavailable: reply({}, QStringLiteral("storage_unavailable")); return;
+                case Result::ReadOnly: reply({}, QStringLiteral("storage_read_only")); return;
+                case Result::Damaged: reply({}, QStringLiteral("storage_damaged")); return;
+                case Result::Unsupported: reply({}, QStringLiteral("storage_unsupported")); return;
+                case Result::AuthenticationFailed: reply({}, QStringLiteral("secret_locked")); return;
+                case Result::Unavailable:
+                case Result::WrongProfile:
+                case Result::InvalidPassphrase:
+                case Result::VolatileDestination:
+                case Result::Conflict: reply({}, QStringLiteral("storage_unavailable")); return;
                 case Result::Busy: reply({}, QStringLiteral("storage_busy")); return;
                 case Result::Cancelled: reply({}, QStringLiteral("canceled")); return;
                 case Result::Ok: break;
@@ -883,10 +896,32 @@ bool ExtensionHost::selectSecretBackend(ExtensionSecretBackend backend)
 {
     if (d->shuttingDown) return false;
     if (d->secrets.status().backend == backend) return true;
-    if (!d->settings.setSetting(secretBackendSetting, backend == ExtensionSecretBackend::SessionMemory
-            ? QStringLiteral("session-memory") : QStringLiteral("keyring"))) return false;
+    if (!d->settings.setSetting(secretBackendSetting, extensionSecretBackendName(backend))) return false;
     d->secrets.selectBackend(backend);
     return true;
+}
+ExtensionSecrets::VaultState ExtensionHost::secretVaultState() const { return d->secrets.vaultState(); }
+void ExtensionHost::openSecretVault(bool create, ExtensionSecrets::Value passphrase)
+{
+    if (!d->shuttingDown) d->secrets.openVault(create, std::move(passphrase));
+}
+void ExtensionHost::lockSecretVault()
+{
+    if (!d->shuttingDown) d->secrets.lockVault();
+}
+void ExtensionHost::transferSecrets(const QString &id, const ExtensionConnectionRef &connection,
+                                    ExtensionSecretBackend source, ExtensionSecretBackend destination,
+                                    bool removeVaultSource, std::shared_ptr<std::atomic_bool> cancelPermit,
+                                    ExtensionSecrets::TransferReply reply)
+{
+    auto *entry = d->find(id);
+    if (!entry || !d->currentSecretBinding(*entry, entry->generation, connection)) {
+        reply({ExtensionSecrets::Result::Cancelled, {}});
+        return;
+    }
+    if (!entry->secretBinding) entry->secretBinding = std::make_shared<std::atomic_bool>(true);
+    d->secrets.transfer(id, entry->approval.fingerprint, connection.id, entry->manifest.secretSlots,
+        source, destination, removeVaultSource, [permit = entry->secretBinding, cancelPermit] { return *permit && *cancelPermit; }, std::move(reply));
 }
 bool ExtensionHost::setEnabled(const QString &id, bool enabled, bool acknowledgeBacklog,
                                const QStringList &optionalGrants)

@@ -6,6 +6,8 @@
 #include "runtime/CoreClient.h"
 
 #include <QComboBox>
+#include <QCoreApplication>
+#include <QHBoxLayout>
 #include <QDateTime>
 #include <QDialogButtonBox>
 #include <QHeaderView>
@@ -24,19 +26,82 @@
 #include <algorithm>
 
 namespace {
+using Backend = ExtensionSecretBackend;
+using SecretResult = ExtensionSecrets::Result;
+constexpr Backend backends[] = {Backend::Keyring, Backend::SessionMemory, Backend::Passphrase};
+
+QString backendLabel(Backend backend)
+{
+    switch (backend) {
+    case Backend::Keyring: return QStringLiteral("OS keyring");
+    case Backend::SessionMemory: return QStringLiteral("Memory for this session");
+    case Backend::Passphrase: return QStringLiteral("Passphrase vault");
+    }
+    Q_UNREACHABLE();
+}
+
 QString secretStorageDescription(ExtensionSecretStatus status)
 {
-    if (status.backend == ExtensionSecretBackend::SessionMemory)
-        return QStringLiteral("Memory starts empty when Muzaiten opens. Credentials last until you quit or switch to the keyring.");
+    if (status.backend == Backend::SessionMemory)
+        return QStringLiteral("Session credentials last until you quit or change storage.");
     switch (status.health) {
     case ExtensionSecretHealth::Unchecked: return QStringLiteral("The OS keyring is checked when an extension requests a credential.");
     case ExtensionSecretHealth::Ready: return QStringLiteral("The OS keyring is available.");
     case ExtensionSecretHealth::Locked: return QStringLiteral("The OS keyring is locked. Unlock it in your desktop and retry.");
     case ExtensionSecretHealth::Denied: return QStringLiteral("The OS keyring denied access.");
-    case ExtensionSecretHealth::Unavailable: return QStringLiteral("The OS keyring is unavailable.");
+    default: return QStringLiteral("The OS keyring is unavailable.");
+    }
+}
+
+QString vaultDescription(ExtensionSecrets::VaultState vault)
+{
+    if (vault.opening) return QStringLiteral("Checking passphrase vault…");
+    switch (vault.result) {
+    case SecretResult::Ok:
+    case SecretResult::Missing:
+        if (vault.unlocked) return QStringLiteral("Passphrase vault unlocked.");
+        return QStringLiteral("Create a passphrase vault for this profile.");
+    case SecretResult::Locked: return QStringLiteral("The passphrase vault is locked.");
+    case SecretResult::Denied: return QStringLiteral("Check the passphrase vault’s file permissions.");
+    case SecretResult::VolatileDestination:
+    case SecretResult::Unavailable: return QStringLiteral("The passphrase vault is unavailable.");
+    case SecretResult::ReadOnly: return QStringLiteral("The passphrase vault is read-only.");
+    case SecretResult::Damaged: return QStringLiteral("The passphrase vault is damaged.");
+    case SecretResult::Unsupported: return QStringLiteral("This passphrase vault format or KDF is unsupported.");
+    case SecretResult::WrongProfile: return QStringLiteral("The passphrase vault belongs to a different profile.");
+    case SecretResult::AuthenticationFailed: return QStringLiteral("The passphrase did not authenticate this vault. Check the passphrase and try again.");
+    case SecretResult::InvalidPassphrase: return QStringLiteral("Enter 1 to 1,024 UTF-8 bytes of valid single-line text.");
+    case SecretResult::Conflict: return QStringLiteral("A passphrase vault already exists. Use Unlock vault.");
+    case SecretResult::Busy: return QStringLiteral("Credential storage is busy. Try again.");
+    case SecretResult::Cancelled: return QStringLiteral("The vault operation was cancelled.");
     }
     Q_UNREACHABLE();
 }
+
+QString transferOutcome(SecretResult result)
+{
+    switch (result) {
+    case SecretResult::Ok: return QStringLiteral("Destination verified");
+    case SecretResult::Missing: return QStringLiteral("No source value");
+    case SecretResult::Conflict: return QStringLiteral("Values conflict or changed during verification");
+    case SecretResult::Locked: return QStringLiteral("Storage is locked");
+    case SecretResult::Denied: return QStringLiteral("Access denied");
+    case SecretResult::ReadOnly: return QStringLiteral("Storage is read-only");
+    case SecretResult::Unsupported: return QStringLiteral("Unsupported vault");
+    case SecretResult::Damaged: return QStringLiteral("Damaged vault");
+    case SecretResult::WrongProfile: return QStringLiteral("Vault belongs to a different profile");
+    case SecretResult::VolatileDestination: return QStringLiteral("The destination keyring is for this session only");
+    case SecretResult::Busy: return QStringLiteral("Storage is busy");
+    case SecretResult::Cancelled: return QStringLiteral("Cancelled or connection changed");
+    default: return QStringLiteral("Storage unavailable or verification incomplete");
+    }
+}
+
+struct StorageView {
+    QVector<ExtensionStatus> extensions;
+    ExtensionSecretStatus storage;
+    ExtensionSecrets::VaultState vault;
+};
 }
 
 ExtensionsDialog::ExtensionsDialog(CoreClient *client, QWidget *parent)
@@ -63,13 +128,47 @@ ExtensionsDialog::ExtensionsDialog(CoreClient *client, QWidget *parent)
     auto *storage = new QFormLayout;
     m_secretBackend = new QComboBox(this);
     m_secretBackend->setObjectName(QStringLiteral("extensionSecretBackend"));
-    m_secretBackend->addItems({QStringLiteral("OS keyring"), QStringLiteral("Memory for this session")});
+    for (const auto backend : backends) m_secretBackend->addItem(backendLabel(backend));
     m_secretBackend->setEnabled(false);
     storage->addRow(QStringLiteral("Credential storage"), m_secretBackend);
     m_secretStatus = new QLabel(this);
     m_secretStatus->setObjectName(QStringLiteral("extensionSecretStatus"));
     m_secretStatus->setWordWrap(true);
     storage->addRow(m_secretStatus);
+    auto *vaultActions = new QHBoxLayout;
+    m_createVault = new QPushButton(QStringLiteral("Create vault…"), this);
+    m_unlockVault = new QPushButton(QStringLiteral("Unlock vault…"), this);
+    m_lockVault = new QPushButton(QStringLiteral("Lock vault"), this);
+    m_copyCredentials = new QPushButton(QStringLiteral("Copy credentials…"), this);
+    m_createVault->setObjectName(QStringLiteral("extensionVaultCreate"));
+    m_unlockVault->setObjectName(QStringLiteral("extensionVaultUnlock"));
+    m_lockVault->setObjectName(QStringLiteral("extensionVaultLock"));
+    m_copyCredentials->setObjectName(QStringLiteral("extensionCopyCredentials"));
+    vaultActions->addWidget(m_createVault);
+    vaultActions->addWidget(m_unlockVault);
+    vaultActions->addWidget(m_lockVault);
+    vaultActions->addWidget(m_copyCredentials);
+    vaultActions->addStretch();
+    storage->addRow(vaultActions);
+    m_vaultStatus = new QLabel(this);
+    m_vaultStatus->setObjectName(QStringLiteral("extensionVaultStatus"));
+    m_vaultStatus->setWordWrap(true);
+    storage->addRow(m_vaultStatus);
+    m_copyStatus = new QLabel(this);
+    m_copyStatus->setObjectName(QStringLiteral("extensionCopyStatus"));
+    m_copyStatus->setTextFormat(Qt::PlainText);
+    m_copyStatus->setWordWrap(true);
+    m_copyStatus->hide();
+    storage->addRow(m_copyStatus);
+    connect(m_createVault, &QPushButton::clicked, this, [this] { promptForPassphrase(true); });
+    connect(m_unlockVault, &QPushButton::clicked, this, [this] { promptForPassphrase(false); });
+    connect(m_lockVault, &QPushButton::clicked, this, [this] {
+        if (m_client) m_client->post([](AppCore &core) {
+            if (auto *host = core.extensionHost()) host->lockSecretVault();
+        });
+    });
+    connect(m_copyCredentials, &QPushButton::clicked, this, &ExtensionsDialog::copyCredentials);
+    connect(this, &QDialog::finished, this, [this] { if (m_copyPermit) *m_copyPermit = false; });
     layout->addLayout(storage);
     connect(m_secretBackend, &QComboBox::activated, this, &ExtensionsDialog::selectSecretBackend);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
@@ -108,6 +207,7 @@ ExtensionsDialog::ExtensionsDialog(CoreClient *client, QWidget *parent)
 
 ExtensionsDialog::~ExtensionsDialog()
 {
+    if (m_copyPermit) *m_copyPermit = false;
     cancelSignIn();
 }
 
@@ -124,6 +224,15 @@ void ExtensionsDialog::updateActions()
         || extension->state == ExtensionStatus::State::Refused);
     const bool enabled = extension && !blocked && extension->state != ExtensionStatus::State::Disabled
         && extension->state != ExtensionStatus::State::NeedsApproval;
+    const bool credentialConnection = enabled && extension->granted.contains(QStringLiteral("secrets"))
+        && std::ranges::any_of(extension->connections, [](const auto &row) { return row.connected && !row.retired; });
+    m_createVault->setEnabled(m_storageLoaded && !m_mutating && !m_vaultUnlocked && !m_vaultOpening);
+    m_unlockVault->setEnabled(m_createVault->isEnabled());
+    m_lockVault->setEnabled(m_vaultUnlocked || m_vaultOpening);
+    m_lockVault->setText(m_vaultOpening ? QStringLiteral("Cancel vault operation") : QStringLiteral("Lock vault"));
+    m_copyCredentials->setEnabled(m_copyPermit ? bool(*m_copyPermit)
+        : m_storageLoaded && !m_mutating && !m_vaultOpening && credentialConnection);
+    m_copyCredentials->setText(m_copyPermit ? QStringLiteral("Cancel copy") : QStringLiteral("Copy credentials…"));
     m_enable->setEnabled(extension && !m_mutating && !enabled);
     m_enable->setText(extension && extension->state == ExtensionStatus::State::NeedsApproval
         ? QStringLiteral("Approve and enable")
@@ -148,18 +257,24 @@ void ExtensionsDialog::refresh()
     const quint64 revision = ++m_revision;
     m_client->queryValue(this, [](AppCore &core) {
         const auto *host = core.extensionHost();
-        return host ? std::optional(std::pair{host->extensions(), host->secretStatus()}) : std::nullopt;
-    }, [this, revision](Async::Result<std::optional<std::pair<QVector<ExtensionStatus>, ExtensionSecretStatus>>> result) {
+        return host ? std::optional(StorageView{host->extensions(), host->secretStatus(), host->secretVaultState()})
+                    : std::nullopt;
+    }, [this, revision](Async::Result<std::optional<StorageView>> result) {
         m_refreshPending = false;
         if (revision != m_revision) { refresh(); return; }
         if (!result.ok()) { m_message->setText(result.error.message); return; }
         const QString keep = selected() ? selected()->id : QString();
         if (!*result.value) return;
-        auto &[extensions, storage] = **result.value;
+        auto &[extensions, storage, vault] = **result.value;
         m_extensions = std::move(extensions);
-        m_secretBackend->setCurrentIndex(storage.backend == ExtensionSecretBackend::Keyring ? 0 : 1);
+        m_storageLoaded = true;
+        m_vaultUnlocked = vault.unlocked;
+        m_vaultOpening = vault.opening;
+        m_secretBackend->setCurrentIndex(static_cast<int>(std::ranges::find(backends, storage.backend) - backends));
         m_secretBackend->setEnabled(true);
-        m_secretStatus->setText(secretStorageDescription(storage));
+        m_secretStatus->setText(storage.backend == Backend::Passphrase ? QString() : secretStorageDescription(storage));
+        m_secretStatus->setVisible(storage.backend != Backend::Passphrase);
+        m_vaultStatus->setText(vaultDescription(vault));
         m_table->setRowCount(static_cast<int>(m_extensions.size()));
         const qint64 now = QDateTime::currentMSecsSinceEpoch();
         int selectedRow = -1;
@@ -212,8 +327,8 @@ void ExtensionsDialog::refresh()
 
 void ExtensionsDialog::selectSecretBackend(int index)
 {
-    if (!m_client || m_mutating) return;
-    const auto backend = index == 0 ? ExtensionSecretBackend::Keyring : ExtensionSecretBackend::SessionMemory;
+    if (!m_client || m_mutating || index < 0 || index >= std::ssize(backends)) return;
+    const auto backend = backends[index];
     ++m_revision;
     m_mutating = true;
     m_secretBackend->setEnabled(false);
@@ -227,6 +342,136 @@ void ExtensionsDialog::selectSecretBackend(int index)
             QMessageBox::warning(this, QStringLiteral("Credential storage"),
                                  QStringLiteral("Could not save the credential storage choice."));
         refresh();
+    });
+}
+
+void ExtensionsDialog::promptForPassphrase(bool create)
+{
+    if (!m_client || m_mutating || m_vaultUnlocked || m_vaultOpening) return;
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("extensionVaultPrompt"));
+    dialog.setWindowTitle(create ? QStringLiteral("Create passphrase vault") : QStringLiteral("Unlock passphrase vault"));
+    auto *form = new QFormLayout(&dialog);
+    auto *instructions = new QLabel(create
+        ? QStringLiteral("Keep this passphrase somewhere safe. Credentials in the vault cannot be recovered without it.")
+        : QStringLiteral("Enter this profile’s vault passphrase."), &dialog);
+    instructions->setWordWrap(true);
+    form->addRow(instructions);
+    const auto field = [&dialog, form](const QString &label, const QString &name) {
+        auto *edit = new QLineEdit(&dialog);
+        edit->setObjectName(name);
+        edit->setEchoMode(QLineEdit::Password);
+        edit->setInputMethodHints(Qt::ImhHiddenText | Qt::ImhNoPredictiveText | Qt::ImhSensitiveData);
+        form->addRow(label, edit);
+        return edit;
+    };
+    auto *input = field(QStringLiteral("Passphrase"), QStringLiteral("extensionVaultPassphrase"));
+    auto *confirm = create ? field(QStringLiteral("Confirm passphrase"), QStringLiteral("extensionVaultConfirm")) : nullptr;
+    auto *error = new QLabel(&dialog);
+    error->setWordWrap(true);
+    form->addRow(error);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, &dialog);
+    auto *apply = buttons->addButton(create ? QStringLiteral("Create vault") : QStringLiteral("Unlock vault"),
+                                     QDialogButtonBox::AcceptRole);
+    apply->setObjectName(QStringLiteral("extensionVaultApply"));
+    form->addRow(buttons);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(&dialog, &QDialog::finished, &dialog, [input, confirm] {
+        input->setText({});
+        if (confirm) confirm->setText({});
+    });
+    connect(apply, &QPushButton::clicked, &dialog, [this, &dialog, input, confirm, error, create] {
+        auto passphrase = ExtensionSecrets::passphrase(input->text());
+        const auto repeated = confirm ? ExtensionSecrets::passphrase(confirm->text()) : passphrase;
+        if (!passphrase || !repeated) {
+            error->setText(QStringLiteral("Enter 1 to 1,024 UTF-8 bytes of valid single-line text."));
+            return;
+        }
+        if (passphrase->bytes != repeated->bytes) {
+            error->setText(QStringLiteral("Passphrases do not match."));
+            return;
+        }
+        if (!m_client) { dialog.reject(); return; }
+        m_client->post([create, passphrase = std::move(passphrase)](AppCore &core) mutable {
+            if (auto *host = core.extensionHost()) host->openSecretVault(create, std::move(passphrase));
+        });
+        dialog.accept();
+    });
+    dialog.exec();
+}
+
+void ExtensionsDialog::copyCredentials()
+{
+    if (m_copyPermit) {
+        *m_copyPermit = false;
+        updateActions();
+        return;
+    }
+    const auto *entry = selected();
+    if (!entry || !m_client || m_mutating) return;
+    const auto connection = std::ranges::find_if(entry->connections, [](const auto &row) {
+        return row.connected && !row.retired;
+    });
+    if (connection == entry->connections.end()) return;
+    const auto ref = connection->ref;
+    const auto id = entry->id;
+    const auto source = backends[m_secretBackend->currentIndex()];
+    QList<Backend> destinations;
+    QStringList labels;
+    for (const auto backend : {Backend::Keyring, Backend::Passphrase}) {
+        if (backend == source) continue;
+        destinations.append(backend);
+        labels.append(backendLabel(backend));
+    }
+    if (source == Backend::Passphrase) {
+        destinations.append(Backend::Keyring);
+        labels.append(QStringLiteral("OS keyring, then remove verified vault copies"));
+    }
+    QInputDialog prompt(this);
+    prompt.setWindowTitle(QStringLiteral("Copy credentials"));
+    prompt.setLabelText(QStringLiteral("Copy registered credentials for %1 (%2) from %3. Unlock the vault first if it is involved. "
+                                       "Source copies are kept unless you ask to remove verified vault copies.")
+        .arg(entry->name, ref.id, backendLabel(source)));
+    if (auto *label = prompt.findChild<QLabel *>()) label->setTextFormat(Qt::PlainText);
+    prompt.setComboBoxItems(labels);
+    prompt.setComboBoxEditable(false);
+    if (prompt.exec() != QDialog::Accepted || !m_client) return;
+    const auto option = labels.indexOf(prompt.textValue());
+    if (option < 0) return;
+    const auto destination = destinations.at(option);
+    const bool removeVaultSource = source == Backend::Passphrase && option == 1;
+    m_copyPermit = std::make_shared<std::atomic_bool>(true);
+    m_mutating = true;
+    ++m_revision;
+    m_secretBackend->setEnabled(false);
+    m_copyStatus->setText(QStringLiteral("Copying credentials…"));
+    m_copyStatus->show();
+    updateActions();
+    const auto complete = [dialog = QPointer<ExtensionsDialog>(this), removeVaultSource](ExtensionSecrets::TransferReport report) {
+        QMetaObject::invokeMethod(QCoreApplication::instance(), [dialog, report = std::move(report), removeVaultSource] {
+            if (!dialog) return;
+            dialog->m_copyPermit.reset();
+            dialog->m_mutating = false;
+            QStringList lines;
+            if (report.result != SecretResult::Ok) lines << transferOutcome(report.result);
+            for (const auto &row : report.entries) {
+                auto line = QStringLiteral("%1 (%2)").arg(row.slot, transferOutcome(row.result));
+                if (row.sourceRemoval)
+                    line += *row.sourceRemoval == SecretResult::Ok ? QStringLiteral(". Vault copy removed")
+                        : QStringLiteral(". Vault removal unconfirmed (%1)").arg(transferOutcome(*row.sourceRemoval));
+                lines << line;
+            }
+            if (!removeVaultSource) lines << QStringLiteral("Source copies kept.");
+            lines << QStringLiteral("Storage selection is unchanged.");
+            dialog->m_copyStatus->setText(lines.join(u'\n'));
+            dialog->updateActions();
+            dialog->refresh();
+        }, Qt::QueuedConnection);
+    };
+    m_client->post([id, ref, source, destination, removeVaultSource, complete, permit = m_copyPermit](AppCore &core) {
+        if (auto *host = core.extensionHost())
+            host->transferSecrets(id, ref, source, destination, removeVaultSource, permit, complete);
+        else complete({SecretResult::Unavailable, {}});
     });
 }
 

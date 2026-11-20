@@ -3,23 +3,61 @@
 #include "extensions/ExtensionTypes.h"
 #include <QDeadlineTimer>
 #include <QObject>
+#include <optional>
 #include <functional>
 #include <memory>
 
 class ExtensionSecrets final : public QObject {
 public:
-    enum class Operation { Get, Put, Delete };
-    enum class Result { Ok, Missing, Locked, Denied, Unavailable, Busy, Cancelled };
+    enum class Operation { Get, Put, Delete, PutIfMissing, DeleteIfEqual };
+    enum class Result {
+        Ok, Missing, Locked, Denied, Unavailable, Busy, Cancelled, ReadOnly,
+        Damaged, Unsupported, AuthenticationFailed, InvalidPassphrase, WrongProfile, Conflict, VolatileDestination
+    };
     static inline const QString capability = QStringLiteral("secrets");
     static constexpr qsizetype maxValueBytes = 16 * 1024;
+    static constexpr qsizetype maxPassphraseBytes = 1024;
+
+    struct Sensitive {
+        explicit Sensitive(QByteArray value) : bytes(std::move(value)) {}
+        ~Sensitive();
+        Sensitive(const Sensitive &) = delete;
+        Sensitive &operator=(const Sensitive &) = delete;
+        QByteArray bytes;
+    };
+    using Value = std::shared_ptr<const Sensitive>;
+    static void wipe(QByteArray &bytes);
+    static Value passphrase(QString text);
+
+    struct VaultState {
+        Result result = Result::Locked;
+        bool unlocked = false;
+        bool opening = false;
+    };
+    struct SlotTransfer {
+        QString slot;
+        Result result;
+        std::optional<Result> sourceRemoval;
+    };
+    struct TransferReport {
+        Result result = Result::Ok;
+        QList<SlotTransfer> entries;
+    };
 
     using Active = std::function<bool()>;
-    using Reply = std::function<void(Result, QByteArray)>;
+    using Reply = std::function<void(Result, QByteArrayView)>;
+    using TransferReply = std::function<void(TransferReport)>;
 
-    explicit ExtensionSecrets(QStringList profilePaths, ExtensionSecretBackend backend);
+    explicit ExtensionSecrets(QStringList profilePaths, QString stateRoot, ExtensionSecretBackend backend);
     ~ExtensionSecrets() override;
     ExtensionSecretStatus status() const;
     void selectBackend(ExtensionSecretBackend backend);
+    VaultState vaultState() const;
+    void openVault(bool create, Value passphrase);
+    void lockVault();
+    void transfer(const QString &extension, const QByteArray &fingerprint, const QString &connection,
+                  const QStringList &registeredSlots, ExtensionSecretBackend source, ExtensionSecretBackend destination,
+                  bool removeVaultSource, Active active, TransferReply reply);
     void request(const QString &extension, const QByteArray &fingerprint, const QString &connection,
                  const QString &slot, Operation operation, QByteArray value, QDeadlineTimer deadline,
                  Active active, Reply reply);

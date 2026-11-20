@@ -107,6 +107,16 @@ QJsonObject extensionStatusJson(const ExtensionStatus &status)
             {QStringLiteral("oldest_unacked_ms"), status.oldestUnackedMs}, {QStringLiteral("last_error"), status.lastError}};
 }
 
+QString extensionSecretBackendName(ExtensionSecretBackend backend)
+{
+    switch (backend) {
+    case ExtensionSecretBackend::Keyring: return QStringLiteral("keyring");
+    case ExtensionSecretBackend::SessionMemory: return QStringLiteral("session-memory");
+    case ExtensionSecretBackend::Passphrase: return QStringLiteral("passphrase");
+    }
+    Q_UNREACHABLE();
+}
+
 QJsonObject ExtensionSecretStatus::toJson() const
 {
     QString state;
@@ -116,8 +126,13 @@ QJsonObject ExtensionSecretStatus::toJson() const
     case ExtensionSecretHealth::Locked: state = QStringLiteral("locked"); break;
     case ExtensionSecretHealth::Denied: state = QStringLiteral("denied"); break;
     case ExtensionSecretHealth::Unavailable: state = QStringLiteral("unavailable"); break;
+    case ExtensionSecretHealth::ReadOnly: state = QStringLiteral("read-only"); break;
+    case ExtensionSecretHealth::Damaged: state = QStringLiteral("damaged"); break;
+    case ExtensionSecretHealth::Unsupported: state = QStringLiteral("unsupported"); break;
+    case ExtensionSecretHealth::AuthenticationFailed: state = QStringLiteral("authentication-failed"); break;
+    case ExtensionSecretHealth::WrongProfile: state = QStringLiteral("wrong-profile"); break;
     }
     const bool session = backend == ExtensionSecretBackend::SessionMemory;
-    return {{QStringLiteral("backend"), session ? QStringLiteral("session-memory") : QStringLiteral("keyring")},
+    return {{QStringLiteral("backend"), extensionSecretBackendName(backend)},
             {QStringLiteral("state"), state}, {QStringLiteral("persistent"), !session}};
 }

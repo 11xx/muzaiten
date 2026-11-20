@@ -3,6 +3,8 @@
 #include "extensions/ExtensionTypes.h"
 #include <QDialog>
 #include <QPointer>
+#include <atomic>
+#include <memory>
 
 namespace ExtensionSignIn { struct View; struct Prompt; }
 
@@ -22,6 +24,8 @@ private:
     void refresh();
     void updateActions();
     void selectSecretBackend(int index);
+    void promptForPassphrase(bool create);
+    void copyCredentials();
     void setSelectedEnabled(bool enabled, const QStringList &grants = {});
     void grantOptional();
     void changeConnection(bool remove);
@@ -40,6 +44,14 @@ private:
     QLabel *m_message = nullptr;
     QComboBox *m_secretBackend = nullptr;
     QLabel *m_secretStatus = nullptr;
+    QLabel *m_vaultStatus = nullptr;
+    QLabel *m_copyStatus = nullptr;
+    QPushButton *m_createVault = nullptr;
+    QPushButton *m_unlockVault = nullptr;
+    QPushButton *m_lockVault = nullptr;
+    QPushButton *m_copyCredentials = nullptr;
+    std::shared_ptr<std::atomic_bool> m_copyPermit;
+    bool m_storageLoaded = false, m_vaultUnlocked = false, m_vaultOpening = false;
     QPushButton *m_enable = nullptr;
     QPushButton *m_disable = nullptr;
     QPushButton *m_grant = nullptr;

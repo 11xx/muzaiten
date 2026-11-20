@@ -21,6 +21,7 @@ pkgbase = muzaiten-git
 	depends = gst-plugins-base-libs
 	depends = glib2
 	depends = libsecret
+	depends = libsodium
 	depends = zstd
 	depends = python
 	optdepends = gst-plugins-good: extra audio decoders and sinks

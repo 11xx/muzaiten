@@ -3,6 +3,7 @@
 #include <libsecret/secret.h>
 
 #include "extensions/ExtensionSecrets.h"
+#include "extensions/ExtensionSecretVault.h"
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFileInfo>
@@ -10,6 +11,8 @@
 #include <QHash>
 #include <QQueue>
 #include <QSet>
+#include <QStringDecoder>
+#include <sodium.h>
 #include <QTimer>
 #include <QtConcurrentRun>
 #include <atomic>
@@ -18,6 +21,10 @@
 namespace {
 using Operation = ExtensionSecrets::Operation;
 using Result = ExtensionSecrets::Result;
+using Backend = ExtensionSecretBackend;
+using Value = ExtensionSecrets::Value;
+QByteArrayView view(const Value &value) { return value ? QByteArrayView(value->bytes) : QByteArrayView(); }
+Value owned(QByteArray bytes) { return std::make_shared<ExtensionSecrets::Sensitive>(std::move(bytes)); }
 constexpr char service[] = "org.freedesktop.secrets";
 constexpr char servicePath[] = "/org/freedesktop/secrets";
 constexpr char serviceInterface[] = "org.freedesktop.Secret.Service";
@@ -29,17 +36,20 @@ constexpr int maxMemorySlots = 256;
 constexpr int maxUncertainSlots = 256;
 
 struct Task {
-    QByteArray key, value;
+    QByteArray key;
+    Value value;
     Operation operation;
     QDeadlineTimer deadline;
     ExtensionSecrets::Active active;
     ExtensionSecrets::Reply reply;
+    QByteArray *pinnedKeyring = nullptr;
+    bool persistentDestination = false;
     bool current() const { return !deadline.hasExpired() && active(); }
 };
 
 struct Answer {
     Result result = Result::Unavailable;
-    QByteArray value;
+    Value value;
     bool uncertain = false;
 };
 
@@ -91,6 +101,11 @@ public:
             order.owner = ownerIdentity;
             order.uncertainSlots.clear();
         }
+        if (task.pinnedKeyring) {
+            auto &pinned = *task.pinnedKeyring;
+            if (!pinned.isEmpty() && pinned != ownerIdentity) return answer;
+            pinned = ownerIdentity;
+        }
         if (order.uncertainSlots.contains(task.key)) return answer;
         if (task.operation != Operation::Get && order.uncertainSlots.size() >= maxUncertainSlots)
             return {Result::Busy, {}, false};
@@ -108,6 +123,7 @@ public:
         const char *item = nullptr;
         if (unlockedCount) g_variant_get_child(unlocked, 0, "&o", &item);
         if (item && task.operation == Operation::Delete) return remove(item);
+        if (item && task.operation == Operation::PutIfMissing) return {Result::Conflict, {}, false};
 
         // A search with no match must still distinguish a locked or inaccessible default collection.
         const char *collection = nullptr;
@@ -124,9 +140,20 @@ public:
             g_autoptr(GVariant) value = g_variant_get_variant(boxed);
             if (!g_variant_is_of_type(value, G_VARIANT_TYPE_BOOLEAN)) return answer;
             if (g_variant_get_boolean(value)) return {Result::Locked, {}, {}};
-            if (task.operation != Operation::Put) return {Result::Missing, {}, {}};
+            if (task.operation != Operation::Put && task.operation != Operation::PutIfMissing)
+                return {Result::Missing, {}, {}};
         }
         if (!task.current()) return {Result::Cancelled, {}, {}};
+        if (task.persistentDestination) {
+            g_autoptr(GVariant) sessionAlias = call(servicePath, serviceInterface, "ReadAlias",
+                g_variant_new("(s)", SECRET_COLLECTION_SESSION), "(o)");
+            if (!sessionAlias) return answer;
+            const char *session = nullptr;
+            g_variant_get(sessionAlias, "(&o)", &session);
+            if (!g_str_equal(session, "/") && (item ? QByteArray(item).startsWith(QByteArray(session) + '/')
+                                                  : g_str_equal(collection, session)))
+                return {Result::VolatileDestination, {}, false};
+        }
 
         // Libsecret negotiates and encodes the encrypted session. Wire calls pin its owner
         // and leave prompt objects unopened.
@@ -215,13 +242,15 @@ private:
         gsize size = 0;
         const auto *bytes = secret_value_get(value, &size);
         if (!bytes || size == 0 || size > ExtensionSecrets::maxValueBytes) return;
-        answer.value = QByteArray(bytes, static_cast<qsizetype>(size));
+        const QByteArrayView text(bytes, static_cast<qsizetype>(size));
+        if (!text.isValidUtf8()) return;
+        answer.value = owned(text.toByteArray());
         answer.result = Result::Ok;
     }
 
     void put(SecretService *proxy, const char *item, const char *collection)
     {
-        g_autoptr(SecretValue) value = secret_value_new(task.value.constData(), task.value.size(), "text/plain; charset=utf-8");
+        g_autoptr(SecretValue) value = secret_value_new(task.value->bytes.constData(), task.value->bytes.size(), "text/plain; charset=utf-8");
         auto *encoded = secret_service_encode_dbus_secret(proxy, value);
         if (!encoded) return;
         if (item) {
@@ -237,7 +266,7 @@ private:
                               g_variant_new_string("Muzaiten extension credential"));
         g_variant_builder_add(&properties, "{sv}", "org.freedesktop.Secret.Item.Attributes", attributes());
         g_autoptr(GVariant) reply = call(collection, collectionInterface, "CreateItem",
-            g_variant_new("(@a{sv}@(oayays)b)", g_variant_builder_end(&properties), encoded, TRUE), "(oo)", true);
+            g_variant_new("(@a{sv}@(oayays)b)", g_variant_builder_end(&properties), encoded, task.operation == Operation::Put ? TRUE : FALSE), "(oo)", true);
         if (!reply) return;
         const char *created = nullptr, *prompt = nullptr;
         g_variant_get(reply, "(&o&o)", &created, &prompt);
@@ -256,20 +285,23 @@ private:
     Answer answer;
 };
 
+QString canonicalPath(const QString &path)
+{
+    if (path.isEmpty()) return {};
+    const QFileInfo info(path);
+    // Resolve existing ancestors even before the helper creates its data directory.
+    std::error_code error;
+    const auto canonical = std::filesystem::weakly_canonical(info.filesystemAbsoluteFilePath(), error);
+    return QDir::cleanPath(error ? info.absoluteFilePath() : QFileInfo(canonical).filePath());
+}
+
 QByteArray scopeFor(const QStringList &paths)
 {
     QCryptographicHash hash(QCryptographicHash::Sha256);
     hash.addData(QByteArrayView("org.11xx.muzaiten.extension.secrets.v1"));
     for (const auto &path : paths) {
-        const QFileInfo info(path);
         hash.addData(QByteArrayView("\0", 1));
-        if (!path.isEmpty()) {
-            // Resolve existing ancestors even before the helper creates its data directory.
-            std::error_code error;
-            const auto canonical = std::filesystem::weakly_canonical(info.filesystemAbsoluteFilePath(), error);
-            const auto resolved = error ? info.absoluteFilePath() : QFileInfo(canonical).filePath();
-            hash.addData(QDir::cleanPath(resolved).toUtf8());
-        }
+        hash.addData(canonicalPath(path).toUtf8());
     }
     return hash.result();
 }
@@ -283,18 +315,153 @@ Health healthFor(Result result)
     case Result::Locked: return Health::Locked;
     case Result::Denied: return Health::Denied;
     case Result::Unavailable: return Health::Unavailable;
+    case Result::ReadOnly: return Health::ReadOnly;
+    case Result::Damaged: return Health::Damaged;
+    case Result::Unsupported: return Health::Unsupported;
+    case Result::AuthenticationFailed: return Health::AuthenticationFailed;
+    case Result::WrongProfile: return Health::WrongProfile;
+    case Result::InvalidPassphrase:
+    case Result::Conflict:
+    case Result::VolatileDestination:
     case Result::Busy:
     case Result::Cancelled: return Health::Unchecked;
     }
     Q_UNREACHABLE();
 }
+
+using Epoch = std::shared_ptr<std::atomic_bool>;
+using Memory = QHash<QByteArray, Value>;
+
+struct Stores {
+    QByteArray scope, vaultScope;
+    QString stateRoot;
+    ExtensionSecretVault::Unlocked vault;
+    std::shared_ptr<KeyringOrder> keyring;
+    Memory memory;
+
+    Answer access(Backend backend, const Task &task, GCancellable *cancel) const
+    {
+        if (!task.current()) return {Result::Cancelled, {}, false};
+        if (backend == Backend::Keyring) return KeyringCall(task, cancel, *keyring).run();
+        if (backend == Backend::SessionMemory) {
+            const auto value = memory.value(task.key);
+            return {value ? Result::Ok : Result::Missing, value, false};
+        }
+        QByteArray output;
+        const auto result = ExtensionSecretVault::access(stateRoot, vaultScope, vault, task.key, task.operation,
+            view(task.value), output, [&task] { return task.current(); });
+        return {result, output.isEmpty() ? Value{} : owned(std::move(output)), false};
+    }
+};
+
+ExtensionSecrets::SlotTransfer copySlot(const Stores &stores, Backend source, Backend destination, const QString &slot,
+                                        Task task, GCancellable *cancel, bool removeVaultSource)
+{
+    const auto failed = [&slot](Result result) { return ExtensionSecrets::SlotTransfer{slot, result, {}}; };
+    const auto original = stores.access(source, task, cancel);
+    if (original.result != Result::Ok) return failed(original.result);
+
+    task.persistentDestination = destination == Backend::Keyring;
+    const auto existing = stores.access(destination, task, cancel);
+    if (existing.result != Result::Ok && existing.result != Result::Missing) return failed(existing.result);
+    if (existing.result == Result::Ok && view(existing.value) != view(original.value)) return failed(Result::Conflict);
+
+    // A persistent destination accepts only an empty slot or an identical value.
+    // Reissue the vault operation even for an identical value so it checks durability.
+    if (existing.result == Result::Missing || destination == Backend::Passphrase) {
+        task.operation = Operation::PutIfMissing;
+        task.value = original.value;
+        const auto written = stores.access(destination, task, cancel);
+        if (written.result != Result::Ok) return failed(written.result);
+    }
+
+    task.operation = Operation::Get;
+    task.value.reset();
+    const auto verified = stores.access(destination, task, cancel);
+    if (verified.result != Result::Ok)
+        return failed(verified.result == Result::Missing ? Result::Conflict : verified.result);
+    if (view(verified.value) != view(original.value)) return failed(Result::Conflict);
+
+    auto report = failed(Result::Ok);
+    if (removeVaultSource) {
+        task.operation = Operation::DeleteIfEqual;
+        task.value = original.value;
+        report.sourceRemoval = stores.access(source, task, cancel).result;
+        return report;
+    }
+
+    task.persistentDestination = false;
+    const auto unchanged = stores.access(source, task, cancel);
+    if (unchanged.result != Result::Ok)
+        return failed(unchanged.result == Result::Missing ? Result::Conflict : unchanged.result);
+    return view(unchanged.value) == view(original.value) ? report : failed(Result::Conflict);
+}
 }
 
 class ExtensionSecrets::Impl {
 public:
-    Impl(ExtensionSecrets *owner, const QStringList &paths, ExtensionSecretBackend backend)
-        : q(owner), scope(scopeFor(paths)), status{backend, backend == ExtensionSecretBackend::SessionMemory
-                                                       ? Health::Ready : Health::Unchecked} {}
+    Impl(ExtensionSecrets *owner, const QStringList &paths, const QString &stateRoot, Backend backend)
+        : q(owner), stores{scopeFor(paths), scopeFor(paths + QStringList{stateRoot}), canonicalPath(stateRoot), {},
+                           std::make_shared<KeyringOrder>(), {}},
+          status{backend, initialHealth(backend)} {}
+
+    static Health initialHealth(Backend backend)
+    {
+        switch (backend) {
+        case Backend::SessionMemory: return Health::Ready;
+        case Backend::Passphrase: return Health::Locked;
+        case Backend::Keyring: return Health::Unchecked;
+        }
+        Q_UNREACHABLE();
+    }
+
+    void notify() { if (q->changed) q->changed(); }
+
+    void vaultResult(Result result)
+    {
+        vaultState.result = result;
+        if (status.backend != Backend::Passphrase) return;
+        // A missing file on unlock represents a locked, uncreated store.
+        status.health = !stores.vault && result == Result::Missing ? Health::Locked : healthFor(result);
+        if (status.health == Health::Unchecked)
+            status.health = stores.vault ? Health::Ready : Health::Locked;
+    }
+
+    QByteArray slotKey(const QString &extension, const QByteArray &fingerprint, const QString &connection,
+                       const QString &slot) const
+    {
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        hash.addData(stores.scope);
+        for (const auto &field : {extension.toUtf8(), fingerprint, connection.toUtf8(), slot.toUtf8()}) {
+            hash.addData(QByteArrayView("\0", 1));
+            hash.addData(field);
+        }
+        return hash.result().toHex();
+    }
+
+    template<typename Work, typename Done>
+    void launch(QDeadlineTimer deadline, Work work, Done done)
+    {
+        using Output = std::invoke_result_t<Work, GCancellable *>;
+        running = true;
+        auto *watch = new QFutureWatcher<Output>(q);
+        activeCancel = std::shared_ptr<GCancellable>(g_cancellable_new(), g_object_unref);
+        const auto cancel = activeCancel;
+        auto *timer = new QTimer(watch);
+        timer->setSingleShot(true);
+        timer->setTimerType(Qt::PreciseTimer);
+        QObject::connect(timer, &QTimer::timeout, watch, [cancel] { g_cancellable_cancel(cancel.get()); });
+        QObject::connect(watch, &QFutureWatcher<Output>::finished, q, [this, watch, done = std::move(done)] {
+            running = false;
+            activeCancel.reset();
+            watch->deleteLater();
+            auto output = watch->future().takeResult();
+            if (!stopped) done(std::move(output));
+            dispatch();
+        });
+        timer->start(static_cast<int>(qMax<qint64>(1, deadline.remainingTime())));
+        watch->setFuture(QtConcurrent::run([work = std::move(work), cancel] { return work(cancel.get()); }));
+    }
 
     void dispatch()
     {
@@ -305,117 +472,227 @@ public:
                 task.reply(Result::Cancelled, {});
                 continue;
             }
-            if (status.backend == ExtensionSecretBackend::SessionMemory) {
+            const auto backend = status.backend;
+            if (backend == Backend::SessionMemory) {
                 session(task);
                 continue;
             }
-            running = true;
-            auto *watch = new QFutureWatcher<Answer>(q);
-            activeCancel = std::shared_ptr<GCancellable>(g_cancellable_new(), g_object_unref);
-            const auto cancel = activeCancel;
-            auto *timer = new QTimer(watch);
-            timer->setSingleShot(true);
-            timer->setTimerType(Qt::PreciseTimer);
-            QObject::connect(timer, &QTimer::timeout, watch, [cancel] { g_cancellable_cancel(cancel.get()); });
-            QObject::connect(watch, &QFutureWatcher<Answer>::finished, q, [this, watch, task, epoch = selection] {
-                running = false;
-                activeCancel.reset();
-                auto answer = watch->result();
-                watch->deleteLater();
-                const bool deliver = !stopped && task.current();
-                const auto health = deliver ? healthFor(answer.result) : answer.uncertain ? Health::Unavailable : Health::Unchecked;
-                if (*epoch && !stopped && health != Health::Unchecked && health != status.health) {
-                    status.health = health;
-                    if (q->changed) q->changed();
+            if (backend == Backend::Passphrase && !stores.vault) {
+                task.reply(Result::Locked, {});
+                continue;
+            }
+
+            const Stores worker{stores.scope, stores.vaultScope, stores.stateRoot,
+                                backend == Backend::Passphrase ? stores.vault : nullptr, stores.keyring, {}};
+            launch(task.deadline, [task, backend, worker](GCancellable *cancel) {
+                return worker.access(backend, task, cancel);
+            }, [this, epoch = selection, task = Task{task.key, {}, task.operation, task.deadline, task.active, task.reply},
+                backend](const Answer &answer) {
+                const bool deliver = task.current();
+                // A lost acknowledgement blocks this slot even when the helper's request has expired.
+                const auto health = deliver ? healthFor(answer.result)
+                    : answer.uncertain ? Health::Unavailable : Health::Unchecked;
+                if (*epoch && health != Health::Unchecked && health != status.health) {
+                    if (backend == Backend::Passphrase) vaultResult(answer.result);
+                    else status.health = health;
+                    notify();
                 }
-                if (!deliver) answer = {Result::Cancelled, {}, {}};
-                task.reply(answer.result, std::move(answer.value));
-                dispatch();
+                if (deliver && task.current()) task.reply(answer.result, view(answer.value));
+                else task.reply(Result::Cancelled, {});
             });
-            timer->start(static_cast<int>(task.deadline.remainingTime()));
-            watch->setFuture(QtConcurrent::run([task = std::move(task), cancel, order = keyringOrder] {
-                return KeyringCall(task, cancel.get(), *order).run();
-            }));
             return;
         }
     }
 
     void session(const Task &task)
     {
-        const auto key = task.key;
+        auto &memory = stores.memory;
         switch (task.operation) {
         case Operation::Get: {
-            const auto found = memory.constFind(key);
-            if (found == memory.cend()) task.reply(Result::Missing, {});
-            else task.reply(Result::Ok, *found);
+            const auto value = memory.value(task.key);
+            task.reply(value ? Result::Ok : Result::Missing, view(value));
             return;
         }
         case Operation::Put:
-            if (!memory.contains(key) && memory.size() >= maxMemorySlots) task.reply(Result::Busy, {});
+            if (!memory.contains(task.key) && memory.size() >= maxMemorySlots) task.reply(Result::Busy, {});
             else {
-                memory.insert(key, task.value);
+                memory.insert(task.key, task.value);
                 task.reply(Result::Ok, {});
             }
             return;
         case Operation::Delete:
-            task.reply(memory.remove(key) ? Result::Ok : Result::Missing, {});
+            task.reply(memory.remove(task.key) ? Result::Ok : Result::Missing, {});
             return;
+        case Operation::PutIfMissing:
+        case Operation::DeleteIfEqual:
+            Q_UNREACHABLE();
         }
     }
 
+    void resetVault()
+    {
+        *vaultEpoch = false;
+        vaultEpoch = std::make_shared<std::atomic_bool>(true);
+        stores.vault.reset();
+        vaultState = {};
+        if (status.backend == Backend::Passphrase) status.health = Health::Locked;
+    }
+
     ExtensionSecrets *q;
-    const QByteArray scope;
+    Stores stores;
     ExtensionSecretStatus status;
+    VaultState vaultState;
     bool running = false, stopped = false;
-    std::shared_ptr<KeyringOrder> keyringOrder = std::make_shared<KeyringOrder>();
     std::shared_ptr<GCancellable> activeCancel;
     QQueue<Task> pending;
-    QHash<QByteArray, QByteArray> memory;
-    std::shared_ptr<std::atomic_bool> selection = std::make_shared<std::atomic_bool>(true);
+    Epoch selection = std::make_shared<std::atomic_bool>(true);
+    Epoch vaultEpoch = std::make_shared<std::atomic_bool>(true);
 };
 
-ExtensionSecrets::ExtensionSecrets(QStringList profilePaths, ExtensionSecretBackend backend)
-    : d(std::make_unique<Impl>(this, profilePaths, backend)) {}
+void ExtensionSecrets::wipe(QByteArray &bytes)
+{
+    if (!bytes.isEmpty()) sodium_memzero(bytes.data(), bytes.size());
+    bytes.clear();
+}
+
+ExtensionSecrets::Sensitive::~Sensitive() { wipe(bytes); }
+
+ExtensionSecrets::Value ExtensionSecrets::passphrase(QString text)
+{
+    QByteArray encoded;
+    if (text.size() <= maxPassphraseBytes && text.isValidUtf16() && !text.contains(QChar::Null)
+        && !text.contains(u'\n') && !text.contains(u'\r')) {
+        encoded = text.toUtf8();
+        if (encoded.size() > maxPassphraseBytes) wipe(encoded);
+    }
+    // Qt owns additional input widget and platform buffers.
+    if (!text.isEmpty()) sodium_memzero(text.data(), text.size() * sizeof(QChar));
+    return encoded.isEmpty() ? Value{} : owned(std::move(encoded));
+}
+
+ExtensionSecrets::ExtensionSecrets(QStringList profilePaths, QString stateRoot, Backend backend)
+    : d(std::make_unique<Impl>(this, profilePaths, stateRoot, backend)) {}
 ExtensionSecrets::~ExtensionSecrets() { stop(); }
 
 ExtensionSecretStatus ExtensionSecrets::status() const { return d->status; }
+ExtensionSecrets::VaultState ExtensionSecrets::vaultState() const { return d->vaultState; }
 bool ExtensionSecrets::idle() const { return !d->running && d->pending.isEmpty(); }
-void ExtensionSecrets::selectBackend(ExtensionSecretBackend backend)
+
+void ExtensionSecrets::selectBackend(Backend backend)
 {
     if (d->stopped || d->status.backend == backend) return;
     *d->selection = false;
     if (d->activeCancel) g_cancellable_cancel(d->activeCancel.get());
     d->selection = std::make_shared<std::atomic_bool>(true);
-    d->memory.clear();
-    d->status = {backend, backend == ExtensionSecretBackend::SessionMemory ? Health::Ready : Health::Unchecked};
-    if (changed) changed();
+    d->resetVault();
+    d->stores.memory.clear();
+    d->status = {backend, Impl::initialHealth(backend)};
+    d->notify();
     d->dispatch();
+}
+
+void ExtensionSecrets::openVault(bool create, Value passphrase)
+{
+    if (d->stopped || d->stores.vault || d->vaultState.opening) return;
+    if (!passphrase || !idle()) {
+        d->vaultResult(passphrase ? Result::Busy : Result::InvalidPassphrase);
+        d->notify();
+        return;
+    }
+    d->vaultState.opening = true;
+    const QDeadlineTimer deadline(8000, Qt::PreciseTimer);
+    const auto epoch = d->vaultEpoch;
+    d->launch(deadline, [root = d->stores.stateRoot, scope = d->stores.vaultScope, create, epoch, deadline,
+                         passphrase = std::move(passphrase)](GCancellable *) {
+        return ExtensionSecretVault::open(root, scope, create, view(passphrase),
+            [epoch, deadline] { return *epoch && !deadline.hasExpired(); });
+    }, [this, epoch, deadline](const ExtensionSecretVault::Opened &opened) {
+        if (!*epoch) return;
+        d->vaultState.opening = false;
+        const auto result = deadline.hasExpired() ? Result::Cancelled : opened.result;
+        if (result == Result::Ok) d->stores.vault = opened.key;
+        d->vaultState.unlocked = bool(d->stores.vault);
+        d->vaultResult(result);
+        d->notify();
+    });
+    d->notify();
+}
+
+void ExtensionSecrets::lockVault()
+{
+    if (d->stopped) return;
+    d->resetVault();
+    d->notify();
+    d->dispatch();
+}
+
+void ExtensionSecrets::transfer(const QString &extension, const QByteArray &fingerprint, const QString &connection,
+                                const QStringList &registeredSlots, Backend source, Backend destination,
+                                bool removeVaultSource, Active active, TransferReply reply)
+{
+    if (d->stopped || source != d->status.backend || source == destination || destination == Backend::SessionMemory
+        || (removeVaultSource && source != Backend::Passphrase) || !active()) {
+        reply({Result::Cancelled, {}});
+        return;
+    }
+    if (!idle()) { reply({Result::Busy, {}}); return; }
+    const bool usesVault = source == Backend::Passphrase || destination == Backend::Passphrase;
+    if (usesVault && !d->stores.vault) { reply({Result::Locked, {}}); return; }
+
+    Stores worker{d->stores.scope, d->stores.vaultScope, d->stores.stateRoot,
+                  usesVault ? d->stores.vault : nullptr, d->stores.keyring, {}};
+    QList<std::pair<QString, QByteArray>> keys;
+    for (const auto &slot : registeredSlots) {
+        auto key = d->slotKey(extension, fingerprint, connection, slot);
+        if (source == Backend::SessionMemory)
+            if (auto value = d->stores.memory.value(key)) worker.memory.insert(key, std::move(value));
+        keys.append({slot, std::move(key)});
+    }
+    const QDeadlineTimer deadline(30000, Qt::PreciseTimer);
+    auto current = [selection = d->selection, vault = d->vaultEpoch, usesVault, active = std::move(active)] {
+        return *selection && (!usesVault || *vault) && active();
+    };
+    d->launch(deadline, [keys = std::move(keys), worker = std::move(worker), current, deadline,
+                         source, destination, removeVaultSource](GCancellable *cancel) {
+        TransferReport report;
+        QByteArray keyringOwner;
+        for (const auto &[slot, key] : keys) {
+            auto slotDeadline = QDeadlineTimer(8000, Qt::PreciseTimer);
+            if (deadline < slotDeadline) slotDeadline = deadline;
+            Task task{key, {}, Operation::Get, slotDeadline, current, {}, &keyringOwner};
+            report.entries.append(copySlot(worker, source, destination, slot, std::move(task), cancel, removeVaultSource));
+        }
+        return report;
+    }, [current, reply = std::move(reply)](TransferReport report) {
+        if (!current()) report.result = Result::Cancelled;
+        reply(std::move(report));
+    });
 }
 
 void ExtensionSecrets::request(const QString &extension, const QByteArray &fingerprint, const QString &connection,
                                const QString &slot, Operation operation, QByteArray value, QDeadlineTimer deadline,
                                Active active, Reply reply)
 {
+    auto input = value.isEmpty() ? Value{} : owned(std::move(value));
     if (d->stopped || d->pending.size() + d->running >= maxPending) {
         reply(Result::Busy, {});
         return;
     }
-    QCryptographicHash hash(QCryptographicHash::Sha256);
-    hash.addData(d->scope);
-    for (const auto &field : {extension.toUtf8(), fingerprint, connection.toUtf8(), slot.toUtf8()}) {
-        hash.addData(QByteArrayView("\0", 1));
-        hash.addData(field);
-    }
-    d->pending.enqueue({hash.result().toHex(), std::move(value), operation, deadline,
-        [selection = d->selection, active = std::move(active)] { return *selection && active(); }, std::move(reply)});
+    const bool passphrase = d->status.backend == Backend::Passphrase;
+    d->pending.enqueue({d->slotKey(extension, fingerprint, connection, slot), std::move(input), operation, deadline,
+        [selection = d->selection, vault = d->vaultEpoch, passphrase, active = std::move(active)] {
+            return *selection && (!passphrase || *vault) && active();
+        }, std::move(reply)});
     d->dispatch();
 }
 
 void ExtensionSecrets::stop()
 {
+    if (d->stopped) return;
     d->stopped = true;
     *d->selection = false;
     if (d->activeCancel) g_cancellable_cancel(d->activeCancel.get());
+    d->resetVault();
     d->pending.clear();
-    d->memory.clear();
+    d->stores.memory.clear();
 }

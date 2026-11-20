@@ -1,5 +1,8 @@
 #pragma once
 
+#include "extensions/ExtensionSecrets.h"
+#include <atomic>
+
 #include "extensions/ExtensionTypes.h"
 #include <QObject>
 #include <chrono>
@@ -38,6 +41,13 @@ public:
     QString lastError() const;
     ExtensionSecretStatus secretStatus() const;
     bool selectSecretBackend(ExtensionSecretBackend backend);
+    ExtensionSecrets::VaultState secretVaultState() const;
+    void openSecretVault(bool create, ExtensionSecrets::Value passphrase);
+    void lockSecretVault();
+    void transferSecrets(const QString &id, const ExtensionConnectionRef &connection,
+                         ExtensionSecretBackend source, ExtensionSecretBackend destination,
+                         bool removeVaultSource, std::shared_ptr<std::atomic_bool> cancelPermit,
+                         ExtensionSecrets::TransferReply reply);
     bool beginSignIn(const QString &id, const ExtensionConnectionRef &connection, const QString &owner);
     ExtensionSignIn::View signInView(const QString &id, const QString &owner) const;
     void cancelSignIn(const QString &id, const QString &owner);

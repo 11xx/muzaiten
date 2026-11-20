@@ -34,7 +34,11 @@ store is `extensions.sqlite` in the state directory. It holds pending playback
 facts, session recovery checkpoints, private connection associations and durable
 work snapshots. Removing a helper preserves these records. The host stores a
 digest of the helper's opaque account reference and keeps the operational
-connection ID local to the installation.
+connection ID local to the installation. The optional passphrase vault is
+`extension-credentials/vault` in the state directory. It uses a private
+directory and file, separate from SQLite and portable exports. Its
+authenticated profile association resolves directory aliases, so moving or
+cloning a profile to a different location requires fresh credentials.
 
 Saved queue items use stable `muzaiten-ext:` media identities. Resolved
 stream URLs and their expiry are transient and are resolved again for a

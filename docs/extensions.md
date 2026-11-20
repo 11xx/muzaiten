@@ -116,8 +116,38 @@ a locked keyring, denied access and an unavailable service from provider
 readiness. Start or unlock the keyring through the desktop, then retry sign-in.
 The keyring is checked when an approved extension requests a credential.
 
-**Memory for this session** lets a helper use credentials until you quit
-Muzaiten or switch back to the keyring. The choice is saved and memory begins
-empty each time Muzaiten starts. Keyring records stay in place when you
-switch backends. The queue, undelivered reports and pending provider work
-remain available during storage and upstream outages.
+**Passphrase vault** stores encrypted credentials for this local profile.
+Select it explicitly in **Credential storage**. Choose **Create vault…** and
+confirm the passphrase, or choose **Unlock vault…** for an existing vault.
+Enter 1 to 1,024 UTF-8 bytes. The input excludes NUL, carriage return and
+line feed. Spaces and Unicode composition are significant. Keep the passphrase safe. A lost passphrase
+leaves the vault's credentials inaccessible. **Lock vault**, changing storage,
+and quitting all end the unlock. Unlock again after changing to the vault and
+after restarting. A keyring outage leaves the storage choice in place.
+
+**Memory for this session** starts empty when Muzaiten opens and lasts until
+you quit or choose another backend. A storage selection by itself leaves
+persistent copies in their original storage.
+
+To transfer credentials, select the active extension connection and choose
+**Copy credentials…** while the source backend is selected. If the vault is
+involved, unlock it first. The transfer checks each registered slot for that
+connection and reports missing values, conflicts, and verified copies
+individually. The destination must be empty or already contain the same
+value. An interrupted copy can leave verified or unconfirmed copies in both
+places. With both stores accessible, repeat the copy and check the slot
+results before switching.
+
+The copy keeps its source by default. For vault-to-keyring copies, the
+explicit removal option removes a vault slot only after reading the same
+bytes back from the keyring and checking that the vault slot is unchanged.
+Transfers refuse the keyring's designated session collection as a
+destination. Keyring sources stay in the keyring because Secret Service
+cannot conditionally remove an unchanged value. Session sources stay available
+until you change storage or quit. Retired, disabled and unapproved
+connections are outside the transfer scope.
+
+The vault is private application state. MZT, MHM and MLB exports carry no
+vault data, passphrase or reusable key. A copied profile has its own storage
+association and requires its own credentials. The queue, undelivered reports
+and pending provider work remain available during storage and upstream outages.

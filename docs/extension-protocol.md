@@ -223,18 +223,21 @@ are rejected.
 | `stale_connection` | The request lacks the current approved local connection and generation |
 | `invalid_secret_request` | Unregistered slot, out-of-bounds or malformed value, or an unexpected member |
 | `secret_missing` | The slot is absent from accessible storage. Delete returns this for an already absent slot |
-| `secret_locked` | Access requires unlocking the OS keyring |
+| `secret_locked` | Access requires unlocking the selected keyring or passphrase vault |
 | `secret_denied` | Access was refused or requires an interactive OS prompt |
 | `storage_unavailable` | The storage service, collection or usable encrypted session could not be reached |
-| `storage_busy` | The storage queue, session memory, or tracking for unacknowledged keyring mutations has reached its limit |
+| `storage_busy` | Storage is in use or a bounded queue, slot store or mutation tracker is full |
+| `storage_read_only` | The vault could be read but cannot commit changes |
+| `storage_damaged`, `storage_unsupported` | The vault did not validate or its format or KDF is unsupported |
 | `canceled`, `timeout`, `extension_unavailable` | The v1 request ended, expired or lost its session |
 
 The host scopes storage by the local profile, approved extension ID and
 fingerprint, host-issued connection ID and registered slot. Profile paths
 resolve existing directory symlinks even before helper directories exist. The generation
 authorizes the live exchange. Reopening the same approved account keeps its
-stored credentials across helper and app restarts when the OS keyring is
-selected. Replacing an account or fingerprint creates a distinct binding.
+stored credentials across helper and app restarts when a persistent backend
+is selected and accessible. Replacing an account or fingerprint creates a
+distinct binding.
 Restored portable facts require local approval and a newly established
 association.
 
@@ -253,11 +256,32 @@ before deciding whether to retry.
 
 The default backend uses Secret Service with a libsecret encrypted session.
 Helper requests use a running Secret Service and leave unlock prompts to the
-desktop. The Extensions dialog
-lets the user select session memory explicitly. This choice persists, and its
-slots start empty on each app launch. Switching storage clears session memory
-and leaves OS-keyring entries in place. [Extensions](extensions.md) describes
-the controls and storage status.
+desktop. The Extensions dialog offers a passphrase vault and session memory.
+Vault creation, unlocking, locking, backend choice and transfer are native
+actions. A helper can only access registered slots of its approved live
+connection on the selected backend. See [Extensions](extensions.md).
+
+The vault format fixes Argon2id 1.3 at two passes and 64 MiB for version 1.
+A fresh salt is generated on creation, and XChaCha20-Poly1305 authenticates
+the header, profile association and encrypted slot data with a fresh random
+nonce on each save. The worker validates the file size, format and resource
+parameters before derivation. A profile copy has a different association.
+Failed authentication leaves the original file intact. A failed key check
+can also indicate damage to the salt or key-check field.
+
+Vault saves reopen and authenticate the current file while holding an
+exclusive directory lock. A durable save syncs the replacement file,
+publishes it atomically, and syncs the containing directories. A process
+interrupted before publication can leave an encrypted temporary file.
+Other operations ignore these files. A mutation interrupted after publication
+may have committed despite a missing acknowledgement. Read before retrying.
+
+The runtime clears its owned UTF-8 passphrase buffers and decrypted storage
+buffers when their last operation finishes. The guarded key is held while the
+vault is unlocked. Lock, backend change and shutdown invalidate pending
+vault operations and drop the runtime's key reference. A worker that already
+holds the key releases it on completion. Input, rendering and transport
+libraries may hold their own transient copies.
 
 ### Native sign-in
 
@@ -447,8 +471,10 @@ submission. Status reports the resulting connection state. The runtime applies
 successful action results to the queue and surfaces failures as notices.
 
 `secret_storage` describes the profile-wide backend and last observed health.
-`backend` is `keyring` or `session-memory`, `persistent` is a boolean,
-and `state` is `unchecked`, `ready`, `locked`, `denied` or `unavailable`.
+`backend` is `keyring`, `session-memory` or `passphrase`. `persistent`
+describes the backend type. `state` is `unchecked`, `ready`, `locked`,
+`denied`, `unavailable`, `read-only`, `damaged`, `unsupported`,
+`authentication-failed` or `wrong-profile`.
 These fields carry no credential, slot name or account value.
 
 ```sh

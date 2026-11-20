@@ -25,8 +25,9 @@
   actions. Each prompt belongs to the active local connection.
 
 - Approved extensions can store credentials for the current local connection
-  in the OS keyring. The Extensions dialog shows keyring health and offers
-  explicit memory-only sign-in for the current app session.
+  in the OS keyring, a local encrypted passphrase vault or session memory.
+  The Extensions dialog manages vault creation, unlock and lock, and reports
+  verified transfers and conflicts slot by slot.
 
 - Extensions can request separately approved optional capabilities and open
   private account connections. The Extensions dialog and `muzaitenctl` show

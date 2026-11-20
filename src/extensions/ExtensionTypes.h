@@ -39,8 +39,12 @@ struct ExtensionReadiness {
 QString extensionReadinessName(ExtensionReadiness::State state);
 bool extensionPositiveInteger(const QJsonValue &value, qint64 &out);
 inline constexpr qint64 extensionSafeInteger = 9007199254740991LL;
-enum class ExtensionSecretBackend { Keyring, SessionMemory };
-enum class ExtensionSecretHealth { Unchecked, Ready, Locked, Denied, Unavailable };
+enum class ExtensionSecretBackend { Keyring, SessionMemory, Passphrase };
+QString extensionSecretBackendName(ExtensionSecretBackend backend);
+enum class ExtensionSecretHealth {
+    Unchecked, Ready, Locked, Denied, Unavailable, ReadOnly, Damaged,
+    Unsupported, AuthenticationFailed, WrongProfile
+};
 struct ExtensionSecretStatus {
     ExtensionSecretBackend backend = ExtensionSecretBackend::Keyring;
     ExtensionSecretHealth health = ExtensionSecretHealth::Unchecked;
