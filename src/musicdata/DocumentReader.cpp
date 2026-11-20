@@ -1,6 +1,7 @@
-#include "DocumentReader.h"
+#include "DocumentReadInternal.h"
 
 #include "PlaylistHistory.h"
+#include "RecordReferences.h"
 
 #include <algorithm>
 #include <bit>
@@ -18,16 +19,6 @@ using enum RecordKind;
 using NodeList = std::pmr::vector<NodeId>;
 
 constexpr std::size_t offset(RecordKind kind) { return static_cast<std::size_t>(kind); }
-
-bool entity(std::string_view kind)
-{
-    return oneOf(kind, "artist|work|release_group|release|recording|track|listing");
-}
-
-bool mhmKind(std::string_view kind)
-{
-    return entity(kind) || oneOf(kind, "connection|file|artwork|history|listen|evidence|link|annotation|ext");
-}
 
 bool imageKind(std::string_view kind) { return oneOf(kind, "catalogue-image/1|private-image/1"); }
 bool audioKind(std::string_view kind) { return oneOf(kind, "chromaprint/1|audio-match/1"); }
@@ -172,6 +163,9 @@ public:
     Segment(StrictRead &chain, const ReaderOptions &options, bool bundled);
     void record(Carrier carrier, RecordKind kind, const Value &body, ByteView raw) override;
     void finish(const Digest &trailerDigest) override;
+    void startProjection(Carrier format, const Value &header);
+    NodeId addProjectionRecord(RecordKind kind, const Value &body);
+    std::pmr::vector<Tier> historyTiers();
     std::vector<ClaimDiagnostic> diagnostics() const;
 
 private:
@@ -187,11 +181,9 @@ private:
     void addAnnotation(const Value &body, NodeId node);
     void addExtension(const Value &body, NodeId node);
     void assertion(RecordKind kind, const Value &body, NodeId node);
-    void fieldRef(NodeId from, const Value *body, std::string_view field, std::string_view expected = "*");
     void ref(NodeId from, NodeId to, bool alias = false);
     void edge(NodeId from, NodeId to, Tier threshold, Tier tier);
     void checkReferences() const;
-    void checkTiers();
     void checkSimilar() const;
     void checkCollections() const;
     void checkCausal() const;
@@ -452,6 +444,26 @@ void Segment::record(Carrier format, RecordKind kind, const Value &body, ByteVie
     add(kind, body, raw);
 }
 
+void Segment::startProjection(Carrier format, const Value &header)
+{
+    carrier = format;
+    chain.playlistCarrier = format == Carrier::Mzt;
+    if (format == Carrier::Mzt)
+        playlistNode = chain.identify(textMember(header, "playlist"), "playlist");
+    else
+        selection.read(*member(header, "selection"), [&](std::string_view id) { return chain.intern(id); });
+}
+
+NodeId Segment::addProjectionRecord(RecordKind kind, const Value &body)
+{
+    const auto id = textMember(body, "id");
+    const auto node = id.empty() ? chain.anonymous() : chain.identify(id, recordName(kind));
+    if (kind == Occurrence)
+        chain.connect(playlistNode, node);
+    addReferences(kind, body, node);
+    return node;
+}
+
 void Segment::sort(RecordKind kind, const Value &body, NodeId node, ByteView raw)
 {
     if (kind == Ext) {
@@ -502,14 +514,6 @@ void Segment::ref(NodeId from, NodeId to, bool alias)
         edge(from, to, Tier::Support, Tier::Support);
 }
 
-void Segment::fieldRef(NodeId from, const Value *body, std::string_view field, std::string_view expectedKinds)
-{
-    if (const auto *spelling = get<std::string>(member(body, field))) {
-        requireRule(expectedKinds == "*" || oneOf(prefix(*spelling), expectedKinds), "ID-KIND");
-        ref(from, chain.intern(*spelling));
-    }
-}
-
 void Segment::addRelease(const Value &body, NodeId node)
 {
     for (const auto &medium : items(member(body, "media"))) {
@@ -522,7 +526,6 @@ void Segment::addRelease(const Value &body, NodeId node)
             edge(trackNode, node, Tier::Context, Tier::Context);
             for (const auto &credit : items(member(track, "credits"))) {
                 const auto artist = chain.intern(textMember(credit, "artist"));
-                ref(node, artist);
                 edge(node, artist, Tier::Context, Tier::Context);
             }
         }
@@ -535,15 +538,11 @@ void Segment::addListen(const Value &body, NodeId node)
     witnesses.push_back({history, witnessName(textMember(body, "witness"))});
     if (carrier == Carrier::Mhm && selection.histories.contains(history))
         seeds.push_back(node);
-    ref(node, history);
     if (const auto *recording = get<std::string>(member(body, "recording"))) {
         const auto target = chain.intern(*recording);
-        ref(node, target);
         edge(node, target, Tier::Selected, Tier::Context);
     }
     const auto *source = member(body, "source");
-    for (const auto field : {"file", "listing", "connection"})
-        fieldRef(node, source, field);
     if (carrier == Carrier::Mhm && selection.histories.contains(history)) {
         for (const auto field : {"file", "listing"}) {
             if (const auto *spelling = get<std::string>(member(source, field))) {
@@ -552,8 +551,6 @@ void Segment::addListen(const Value &body, NodeId node)
             }
         }
     }
-    if (carrier == Carrier::Mlb)
-        fieldRef(node, &body, "occurrence");
 }
 
 void Segment::addEvidence(const Value &body, NodeId node)
@@ -561,35 +558,12 @@ void Segment::addEvidence(const Value &body, NodeId node)
     const auto subject = chain.intern(textMember(body, "subject"));
     const auto kind = textMember(body, "kind");
     const auto *value = member(body, "value");
-    ref(node, subject);
     edge(subject, node, Tier::Selected, Tier::Selected);
-    if (entity(prefix(chain.identity(subject))) && (kind == "claim/1" || metadataKind(kind) || audioKind(kind)))
+    if (catalogueEntity(prefix(chain.identity(subject))) && (kind == "claim/1" || metadataKind(kind) || audioKind(kind)))
         edge(subject, node, Tier::Context, Tier::Context);
     if (audioKind(kind) && selectedSources.contains(subject))
         contextSeeds.push_back(node);
-    fieldRef(node, member(body, "attribution"), "ref");
-    if (kind == "audio-match/1")
-        fieldRef(node, value, "other", "listing|file");
-    if (kind == "playback/1")
-        fieldRef(node, value, "previous");
-    if (kind == "aggregate-count/1")
-        fieldRef(node, value, "recording", "recording");
-    if (kind == "interpretation/1") {
-        for (const auto &entry : items(member(value, "inputs")))
-            fieldRef(node, &entry, "ref");
-    }
-    if (metadataKind(kind)) {
-        const auto *source = member(value, "source");
-        for (const auto field : {"file", "listing"})
-            fieldRef(node, source, field, field);
-        const auto *fields = member(value, "fields");
-        for (const auto field : {"credits", "contributors"}) {
-            for (const auto &credit : items(member(fields, field)))
-                fieldRef(node, &credit, "artist", "artist");
-        }
-    }
     if (imageKind(kind)) {
-        fieldRef(node, member(member(value, "source"), "embedded"), "file", "file");
         Image image{subject, std::nullopt};
         if (const auto *pdq = get<Bytes>(member(member(value, "signatures"), "pdq")))
             std::ranges::copy(*pdq, image.pdq.emplace().begin());
@@ -598,7 +572,6 @@ void Segment::addEvidence(const Value &body, NodeId node)
     if (carrier == Carrier::Mlb && kind == "collection-reading/1") {
         for (const auto &item : items(member(value, "members"))) {
             const auto target = chain.intern(asText(item));
-            ref(node, target);
             readings.push_back({subject, target});
         }
     }
@@ -645,9 +618,6 @@ void Segment::addLink(const Value &body, NodeId node)
     const auto from = chain.intern(textMember(body, "from"));
     const auto target = referenceRelation(relation) ? chain.intern(textMember(body, "to")) : noNode;
     const bool alias = aliasRelation(relation);
-    ref(node, from, alias);
-    if (target != noNode)
-        ref(node, target, alias);
     if (alias && carrier == Carrier::Mzt)
         aliases.emplace_back(from, target);
     if (!alias)
@@ -661,7 +631,7 @@ void Segment::addLink(const Value &body, NodeId node)
         edge(from, node, Tier::Selected, Tier::Selected);
         edge(target, node, Tier::Selected, Tier::Selected);
     } else if (relation == "same-as") {
-        if (entity(prefix(chain.identity(from)))) {
+        if (catalogueEntity(prefix(chain.identity(from)))) {
             edge(from, node, Tier::Context, Tier::Context);
             edge(target, node, Tier::Context, Tier::Context);
         }
@@ -684,11 +654,8 @@ void Segment::addAnnotation(const Value &body, NodeId node)
     observed.listeners.insert(listener);
     if (carrier == Carrier::Mhm && selection.listeners.contains(listener))
         seeds.push_back(node);
-    ref(node, subject);
-    if (entity(prefix(chain.identity(subject))))
+    if (catalogueEntity(prefix(chain.identity(subject))))
         edge(node, subject, Tier::Selected, Tier::Context);
-    if (carrier == Carrier::Mlb && textMember(body, "kind") == "membership/1")
-        fieldRef(node, member(body, "value"), "reading");
 }
 
 void Segment::addExtension(const Value &body, NodeId node)
@@ -702,13 +669,15 @@ void Segment::addExtension(const Value &body, NodeId node)
         subjectlessExtension = true;
     for (const auto &value : about) {
         const auto target = chain.intern(asText(value));
-        ref(node, target);
         edge(target, node, Tier::Context, Tier::Selected);
     }
 }
 
 void Segment::addReferences(RecordKind kind, const Value &body, NodeId node)
 {
+    recordReferences(carrier, kind, body, [&](std::string_view target, ReferenceSlot slot) {
+        ref(node, chain.intern(target), slot == ReferenceSlot::Alias);
+    });
     switch (kind) {
     case Release: addRelease(body, node); break;
     case Listen: addListen(body, node); break;
@@ -722,12 +691,6 @@ void Segment::addReferences(RecordKind kind, const Value &body, NodeId node)
         observed.listeners.insert(chain.intern(textMember(body, "listener")));
         if (carrier == Carrier::Mhm && selection.histories.contains(node))
             seeds.push_back(node);
-        fieldRef(node, &body, "connection");
-        break;
-    case Occurrence:
-    case Former:
-        for (const auto field : {"recording", "bound_to", "connection"})
-            fieldRef(node, &body, field);
         break;
     case Collection: {
         unsigned admits = 0;
@@ -735,15 +698,12 @@ void Segment::addReferences(RecordKind kind, const Value &body, NodeId node)
             admits |= admittedSubject(asText(subject));
         chain.admits.insert_or_assign(node, admits);
         observed.collections.insert(node);
-        fieldRef(node, &body, "connection");
         break;
     }
     case Member: {
         const auto collection = chain.intern(textMember(body, "collection"));
-        ref(node, collection);
         chain.memberCollection.insert_or_assign(node, collection);
         if (const auto *subject = get<std::string>(member(body, "subject"))) {
-            ref(node, chain.intern(*subject));
             const auto name = prefix(*subject);
             const auto kindSpelling = name == "artist" ? "artist"sv : name == "release" ? "release"sv : "recording"sv;
             subjects.push_back({collection, kindSpelling});
@@ -765,7 +725,7 @@ void Segment::checkReferences() const
             if (carrier == Carrier::Mzt)
                 throw CodecError("ID-REF-UNRESOLVED");
             if (carrier == Carrier::Mhm)
-                requireRule(!mhmKind(expectedKind), "MHM-CLOSURE");
+                requireRule(!historyRecordKind(expectedKind), "MHM-CLOSURE");
             else
                 requireRule(oneOf(expectedKind, "listener|origin|run|edit"), "MLB-CLOSURE");
         }
@@ -825,7 +785,7 @@ void Segment::checkSimilar() const
     }
 }
 
-void Segment::checkTiers()
+std::pmr::vector<Tier> Segment::historyTiers()
 {
     std::ranges::sort(edges, {}, &Edge::from);
     const auto outgoing = [&](NodeId node) {
@@ -851,9 +811,7 @@ void Segment::checkTiers()
                 promote(entry.to, entry.tier);
         }
     }
-    for (const auto node : carried)
-        requireRule(chain.nodes[node].kind == "track" || tiers[node] != Tier::None, "MHM-TIERS");
-    requireRule(!subjectlessExtension, "EXT-SUBJECTLESS");
+    return tiers;
 }
 
 void Segment::finish(const Digest &digest)
@@ -868,8 +826,12 @@ void Segment::finish(const Digest &digest)
                 || oneOf(chain.nodes[node].kind, "revision|version|proposal"), "CLOSURE-UNREACHABLE");
     } else {
         requireRule(expected.matches(observed), carrier == Carrier::Mhm ? "MHM-INVENTORY" : "MLB-INVENTORY");
-        if (carrier == Carrier::Mhm)
-            checkTiers();
+        if (carrier == Carrier::Mhm) {
+            const auto tiers = historyTiers();
+            for (const auto node : carried)
+                requireRule(chain.nodes[node].kind == "track" || tiers[node] != Tier::None, "MHM-TIERS");
+            requireRule(!subjectlessExtension, "EXT-SUBJECTLESS");
+        }
     }
     checkCausal();
     checkSimilar();
@@ -1003,22 +965,42 @@ std::vector<ClaimDiagnostic> Segment::diagnostics() const
     return result;
 }
 
-DocumentRead readSequence(std::size_t ancestorCount, ReaderOptions options, const auto &streamAt)
+DocumentRead readSequence(std::size_t ancestorCount, ReaderOptions options, const auto &streamAt,
+    RecordVisitor *observer = nullptr, bool bundle = false)
 try {
     StrictRead state(options.retainedBudget);
+    bundle |= ancestorCount != 0;
     try {
         for (std::size_t index = 0; ; ++index) {
-            Segment segment(state, options, ancestorCount != 0);
-            const auto carrier = traverseDocument(streamAt(index), options.structure, &segment,
+            Segment segment(state, options, bundle);
+            struct Forward final : RecordVisitor {
+                Segment &strict;
+                RecordVisitor *observer;
+                Forward(Segment &segment, RecordVisitor *capture) : strict(segment), observer(capture) {}
+                void record(Carrier carrier, RecordKind kind, const Value &body, ByteView raw) override
+                {
+                    if (kind != Trailer)
+                        strict.record(carrier, kind, body, raw);
+                    if (observer)
+                        observer->record(carrier, kind, body, raw);
+                }
+                void finish(const Digest &digest) override
+                {
+                    strict.finish(digest);
+                    if (observer)
+                        observer->finish(digest);
+                }
+            } forward(segment, observer);
+            const auto carrier = traverseDocument(streamAt(index), options.structure, &forward,
                                                    &options.structure.decodedBudget);
             if (index == ancestorCount)
                 return {carrier, segment.diagnostics()};
             ++state.segment;
         }
     } catch (const CodecError &error) {
-        if (std::string_view(error.what()) == "RESOURCE-REFUSED")
+        if (oneOf(error.what(), "RESOURCE-REFUSED|CANCELLED|TRANSFORM-IO"))
             throw;
-        if (ancestorCount != 0 || std::string_view(error.what()) == "MLB-CHAIN")
+        if (bundle || std::string_view(error.what()) == "MLB-CHAIN")
             throw BundleChainError(error.what(), std::move(state.last));
         throw;
     }
@@ -1026,6 +1008,68 @@ try {
     throw CodecError("RESOURCE-REFUSED");
 }
 
+}
+
+DocumentRead readObserved(std::size_t ancestorCount, ReaderOptions options,
+    const std::function<std::istream &(std::size_t)> &streamAt, RecordVisitor *observer, bool bundle)
+{
+    return readSequence(ancestorCount, std::move(options), streamAt, observer, bundle);
+}
+
+void selectProjectionRecords(Carrier carrier, const Value &header, const ReaderOptions &options,
+    std::span<const ByteView> records, std::span<std::uint8_t> selected, const std::function<void()> &checkpoint)
+{
+    StrictRead state(options.retainedBudget);
+    Segment segment(state, options, false);
+    segment.startProjection(carrier, header);
+    NodeList ids(&state.memory);
+    ids.reserve(records.size());
+    for (const auto raw : records) {
+        checkpoint();
+        const auto record = decodeRecord(raw, options.structure.recordValueBudget);
+        const auto &[key, body] = std::get<Value::Map>(record.data).front();
+        ids.push_back(segment.addProjectionRecord(recordKind(asText(key)), body));
+    }
+    if (carrier == Carrier::Mzt) {
+        const auto anchor = state.root(state.intern(textMember(header, "playlist")));
+        for (std::size_t i = 0; i < ids.size(); ++i)
+            selected[i] = state.root(ids[i]) == anchor;
+    } else {
+        const auto tiers = segment.historyTiers();
+        for (std::size_t i = 0; i < ids.size(); ++i)
+            selected[i] = tiers[ids[i]] != Tier::None;
+    }
+}
+
+void selectLinkHeads(const ReaderOptions &options, std::span<const ByteView> records,
+    std::span<std::uint8_t> heads, const std::function<void()> &checkpoint)
+{
+    StrictRead state(options.retainedBudget);
+    Segment segment(state, options, false);
+    std::pmr::vector<std::pair<NodeId, std::size_t>> ids(&state.memory);
+    std::pmr::vector<std::pair<NodeId, NodeId>> claims(&state.memory);
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        checkpoint();
+        const auto record = decodeRecord(records[i], options.structure.recordValueBudget);
+        const auto &body = std::get<Value::Map>(record.data).front().second;
+        const auto id = segment.addProjectionRecord(Link, body);
+        ids.emplace_back(id, i);
+        for (const auto &parent : items(member(body, "supersedes")))
+            claims.emplace_back(id, state.intern(asText(parent)));
+        heads[i] = true;
+    }
+    auto diagnostics = segment.diagnostics();
+    std::pmr::set<std::pair<NodeId, NodeId>> voidEdges(&state.memory);
+    for (const auto &row : diagnostics)
+        voidEdges.emplace(state.intern(row.id), state.intern(row.parent));
+    std::ranges::sort(ids);
+    for (const auto &[child, parent] : claims) {
+        if (!voidEdges.contains({child, parent})) {
+            const auto match = std::ranges::lower_bound(ids, parent, {}, [](const auto &pair) { return pair.first; });
+            if (match != ids.end() && match->first == parent)
+                heads[match->second] = false;
+        }
+    }
 }
 
 DocumentRead readDocument(std::istream &input, ReaderOptions options,

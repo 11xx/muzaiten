@@ -68,11 +68,16 @@ add_custom_command(
     VERBATIM
 )
 add_library(muzaiten_musicdata STATIC
+    src/musicdata/BundleExtract.cpp
     src/musicdata/Cbor.cpp
     src/musicdata/DocumentReader.cpp
     src/musicdata/DocumentStructure.cpp
+    src/musicdata/DocumentTransform.cpp
+    src/musicdata/TransformIO.cpp
+    src/musicdata/TransformRecords.cpp
     src/musicdata/Framing.cpp
     src/musicdata/RecordShape.cpp
+    src/musicdata/SharingProjection.cpp
     src/musicdata/ReaderRules.cpp
     src/musicdata/PlaylistHistory.cpp
     src/musicdata/Twin.cpp
@@ -89,7 +94,7 @@ target_compile_options(muzaiten_musicdata PRIVATE
 )
 target_link_libraries(muzaiten_musicdata PRIVATE PkgConfig::ZSTD PkgConfig::GLIB)
 
-add_executable(mdm-conform src/musicdata/Conform.cpp)
+add_executable(mdm-conform src/musicdata/Conform.cpp src/musicdata/TransformCommand.cpp)
 set_target_properties(mdm-conform PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 target_link_libraries(mdm-conform PRIVATE muzaiten_musicdata)
 

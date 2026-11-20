@@ -426,6 +426,44 @@ bool isReorderSort(const Value &value)
     return !match(rule_reorder_sort, value);
 }
 
+MemberDisposition memberDisposition(RecordKind kind, Carrier carrier, std::string_view path)
+{
+    Rule rule = records[static_cast<unsigned>(kind)].rule;
+    if (kind == RecordKind::Header) {
+        if (carrier == Carrier::Mhm)
+            rule = rule_mhm_header;
+        if (carrier == Carrier::Mlb)
+            rule = rule_mlb_header;
+    }
+    while (!path.empty()) {
+        if (nodes[rule].op == Op::Opt)
+            rule = nodes[rule].count;
+        const auto &node = nodes[rule];
+        const auto dot = path.find('.');
+        const auto name = path.substr(0, dot);
+        if (node.op == Op::Array && name == "*") {
+            rule = node.first;
+        } else if (node.op == Op::Map) {
+            const auto fields = std::span(edges).subspan(node.first, node.count);
+            const auto field = std::ranges::find(fields, name, &Edge::key);
+            if (field == fields.end())
+                break;
+            if (dot == path.npos) {
+                if (nodes[field->rule].op == Op::Opt)
+                    return MemberDisposition::Withhold;
+                if (!field->required)
+                    return MemberDisposition::Optional;
+                break;
+            }
+            rule = field->rule;
+        } else {
+            break;
+        }
+        path.remove_prefix(dot == path.npos ? path.size() : dot + 1);
+    }
+    return MemberDisposition::Required;
+}
+
 void checkRecordShape(RecordKind kind, const Value &body, Carrier carrier, ValueProfile profile)
 {
     if (kind == RecordKind::Header) {

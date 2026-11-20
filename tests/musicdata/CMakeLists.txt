@@ -21,3 +21,11 @@ add_test(NAME test_musicdata_reader
     COMMAND "${Python3_EXECUTABLE}" -BE "${CMAKE_CURRENT_SOURCE_DIR}/check_reader.py"
             "$<TARGET_FILE:mdm-conform>" "$<TARGET_FILE:test_musicdata_codec>"
             "${MUZAITEN_MUSICDATA_CONTRACT}")
+
+add_executable(test_musicdata_transform_control test_transform_control.cpp)
+set_target_properties(test_musicdata_transform_control PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+target_link_libraries(test_musicdata_transform_control PRIVATE muzaiten_musicdata)
+add_test(NAME test_musicdata_transforms
+    COMMAND "${Python3_EXECUTABLE}" -BE "${CMAKE_CURRENT_SOURCE_DIR}/check_transforms.py"
+            "$<TARGET_FILE:mdm-conform>" "$<TARGET_FILE:test_musicdata_codec>"
+            "${MUZAITEN_MUSICDATA_CONTRACT}" "$<TARGET_FILE:test_musicdata_transform_control>")

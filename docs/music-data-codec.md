@@ -140,7 +140,74 @@ single-record encoding, allocator metadata, and fixed-size digest
 contexts use separate memory. The decoded limit is optional and applies
 across the supplied chain. Product routes own serialized input limits.
 
-The receiver's trust policy, stateful absorption, views, projection and
-export are separate operations. Inventory and causal closure describe the
+The receiver's trust policy, stateful absorption, and views live outside the strict reader. Inventory and causal closure describe the
 carried facts. Claimed provider and store coverage, the classification of
 opaque data, and authenticity require information outside the document.
+
+## File transformations
+
+The `mdm-conform` build target also exposes the native transformation API
+in `musicdata/DocumentTransform.h`.
+
+~~~text
+mdm-conform dump FILE [OUT|-] [--base FILE ...]
+mdm-conform build TWIN OUT [--base FILE ...]
+mdm-conform extract BUNDLE PLAYLIST OUT [--base FILE ...]
+mdm-conform project FILE OUT [--include personal] [--include unclassified]
+mdm-conform mzt-route FILE
+~~~
+
+`dump` defaults to stdout. It stages the complete twin before writing there.
+`build` checks the supplied trailer and writes the original canonical record
+sequence, including opaque tags and maps and the complete integer range.
+Zstandard frame packing can differ. For a bundle segment, provide
+`--base` from root to immediate parent. The twin represents the final segment.
+
+`extract` selects one active playlist or queue by TypeID. The last section
+in verified chain order supplies the entire order and its history.
+An explicit retirement makes that section unavailable. The result carries
+outbound context and the accepted sources of reached recordings and tracks.
+Subjectless bundle configuration stays in the bundle. A required dependency
+without a form in MZT prevents extraction. A chain error reports the last
+verified generation and trailer digest, including when a named segment is
+missing.
+
+`project` exports public data by default, with repeatable `--include` for
+the additional personal and unclassified classes. Use `--profile muzaiten`
+to apply the application profile and check the share against both profiles.
+Explicitly admitted opaque data can contain information only its author can
+classify. A selected place with a known private-derived recording refuses
+projection. Bundle playlists can be projected after extraction.
+
+MZT shares preserve the occurrence order and IDs. They report
+`history-omitted` when selected history is discarded. The same loss appears
+in a carried losses list when unclassified values are admitted and the
+list can carry entries. `playlist-fields-withheld` reports field changes on
+the playlist header or its occurrences. MHM shares use the input selection
+and recompute the carried tiers, inventory, and coverage after redaction.
+
+File outputs stage on the destination filesystem with mode 0600. The tool
+checks the written bytes before publishing by atomic create-if-absent.
+Both a pre-existing destination and a concurrent winner keep their contents.
+An invalid document or chain exits 1, standalone I/O or destination conflict exits 2,
+resource exhaustion exits 3, and cancellation before publication exits 4.
+
+| Transform option | Default | Measured quantity |
+| --- | --- | --- |
+| `--serialized-bytes` | 2 GiB | Bytes read across original input and named ancestors |
+| `--staging-bytes` | 512 MiB | Serialized bytes written to the private stage |
+| `--output-bytes` | 512 MiB | Bytes admitted for publication |
+| `--transform-bytes` | 128 MiB | Peak allocated canonical records, transform indexes, and twin text and JSON workspace |
+| `--twin-line-bytes` | 32 MiB | Serialized bytes in one twin line, including LF |
+
+`--metrics` prints counters for these byte quantities except maximum twin-line
+length, plus the share's loss indicators and omitted record count. The
+strict reader's independent budgets also apply. The transform peak excludes
+the strict reader's separately bounded indexes, frame buffers, transient
+single-record CBOR values and encoding, and allocator overhead.
+
+`readMztForImport` applies a 1 GiB serialized limit to an application MZT
+file route. Its cancellation callback is checked as input advances and
+before returning success. A caller can select a smaller limit.
+`mzt-route FILE` exercises that policy through the file API. Each product
+ingress must call the policy on its own entry path.

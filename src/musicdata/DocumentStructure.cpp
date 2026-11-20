@@ -145,6 +145,8 @@ try {
             const auto kind = recordKind(asText(name));
             if (kind == Trailer) {
                 checkTrailer(body, counts, hash.get());
+                if (visitor)
+                    visitor->record(reader.carrier(), kind, body, raw);
                 trailer = true;
                 continue;
             }

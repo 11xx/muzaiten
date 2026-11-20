@@ -20,6 +20,8 @@ enum class RecordKind {
 [[nodiscard]] bool isKindName(std::string_view text);
 [[nodiscard]] bool isOwnedToken(std::string_view text);
 [[nodiscard]] bool isReorderSort(const Value &value);
+enum class MemberDisposition { Required, Optional, Withhold };
+MemberDisposition memberDisposition(RecordKind kind, Carrier carrier, std::string_view path);
 void checkRecordShape(RecordKind kind, const Value &body, Carrier carrier, ValueProfile profile);
 
 }

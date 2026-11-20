@@ -49,7 +49,8 @@ inline std::string_view prefix(std::string_view id)
 
 class RetainedBudget final : public std::pmr::memory_resource {
 public:
-    explicit RetainedBudget(std::size_t limit) : remaining(limit) {}
+    explicit RetainedBudget(std::size_t limit) : remaining(limit), total(limit) {}
+    std::size_t peakBytes() const { return peak; }
     void admit(std::size_t bytes) const { requireRule(bytes <= remaining, "RESOURCE-REFUSED"); }
 
 private:
@@ -58,6 +59,8 @@ private:
         admit(size);
         auto *result = std::pmr::new_delete_resource()->allocate(size, alignment);
         remaining -= size;
+        if (total - remaining > peak)
+            peak = total - remaining;
         return result;
     }
 
@@ -73,6 +76,8 @@ private:
     }
 
     std::size_t remaining;
+    std::size_t total;
+    std::size_t peak = 0;
 };
 
 class Sha256 {
@@ -96,6 +101,17 @@ bool markableMember(std::string_view kind, std::string_view path);
 bool witnessMatches(std::string_view history, std::string_view witness);
 void checkSemanticRecord(RecordKind kind, const Value &body);
 
+struct SharePolicy {
+    bool personal = false;
+    bool unclassified = false;
+    [[nodiscard]] bool admits(std::string_view classification) const;
+};
+
+[[nodiscard]] bool privateDerived(const Value &link);
+[[nodiscard]] Value withholding(std::string_view classification);
+[[nodiscard]] bool redactSharing(RecordKind kind, Value &body, Carrier carrier,
+    ValueProfile profile, SharePolicy policy);
+
 class SharingRules {
 public:
     explicit SharingRules(const Value &header, Carrier carrier);
@@ -105,8 +121,7 @@ public:
 private:
     void admit(std::string_view category) const;
     bool sharing = false;
-    bool personal = false;
-    bool unclassified = false;
+    SharePolicy policy;
 };
 
 }

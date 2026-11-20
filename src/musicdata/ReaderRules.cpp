@@ -426,6 +426,70 @@ std::string_view memberClass(std::string_view kind, std::string_view field, std:
     return oneOf(fallback, "private|personal") ? fallback : "unclassified";
 }
 
+std::string_view profileClass(RecordKind kind, const Value &body, ValueProfile profile, std::string_view core)
+{
+    return profile == ValueProfile::Muzaiten && (kind == RecordKind::Evidence
+        || kind == RecordKind::Annotation || kind == RecordKind::Ext)
+        ? category(profileClasses, textMember(body, "kind"), core) : core;
+}
+
+std::string_view privacyTable(RecordKind kind, const Value &body)
+{
+    if (kind == RecordKind::Header && textMember(body, "format") != "mzt")
+        return textMember(body, "format") == "mhm" ? "mhm-header" : "mlb-header";
+    return recordName(kind);
+}
+
+bool opaqueMember(RecordKind kind, std::string_view field)
+{
+    return field == "value" && (kind == RecordKind::Evidence || kind == RecordKind::Ext);
+}
+
+bool omittedMember(const Value &value, bool opaque = false)
+{
+    return nothing(value) || (!opaque && isWithheld(value));
+}
+
+std::string_view privacyMember(RecordKind kind, const Value &body,
+    std::string_view field, std::string_view selected)
+{
+    if (field == "value") {
+        if (kind == RecordKind::Evidence && textMember(body, "kind") == "claim/1") {
+            const auto subject = prefix(textMember(body, "subject"));
+            return memberClass(subject, text(member(member(body, "value"), "member")),
+                category(recordClasses, subject, "public"));
+        }
+        if (kind == RecordKind::Evidence || kind == RecordKind::Annotation || kind == RecordKind::Ext)
+            return selected;
+    }
+    return memberClass(privacyTable(kind, body), field, selected);
+}
+
+template<class Visit>
+void privacyPaths(RecordKind kind, const Value &body, std::string_view field, const Visit &visit)
+{
+    auto table = privacyTable(kind, body);
+    auto parent = field;
+    const auto name = textMember(body, "kind");
+    const bool claim = kind == RecordKind::Evidence && name == "claim/1" && field == "value";
+    if (claim) {
+        table = prefix(textMember(body, "subject"));
+        parent = text(member(member(body, "value"), "member"));
+    }
+    for (const auto &entry : memberClasses) {
+        const auto dot = entry.path.find('.');
+        if (entry.name == table && dot != entry.path.npos && entry.path.substr(0, dot) == parent)
+            visit(entry, entry.path.substr(dot + 1), claim);
+    }
+    if (kind == RecordKind::Evidence && !claim) {
+        for (const auto &entry : kindMembers) {
+            const auto dot = entry.path.find('.');
+            if (entry.name == name && dot != entry.path.npos && entry.path.substr(0, dot) == field)
+                visit(entry, entry.path.substr(dot + 1), false);
+        }
+    }
+}
+
 template<class Check>
 void checkPath(const Value &value, std::string_view path, bool opaque, const Check &check)
 {
@@ -592,8 +656,8 @@ SharingRules::SharingRules(const Value &header, Carrier carrier)
     for (const auto &entry : items(member(member(header, "projection"), "included"))) {
         const auto name = asText(entry);
         requireRule(oneOf(name, "public|personal|unclassified"), "PRIV-SHARING-UNDECLARED");
-        personal |= name == "personal";
-        unclassified |= name == "unclassified";
+        policy.personal |= name == "personal";
+        policy.unclassified |= name == "unclassified";
     }
     if (carrier != Carrier::Mzt) {
         const auto &coverage = *member(header, "coverage");
@@ -604,26 +668,128 @@ SharingRules::SharingRules(const Value &header, Carrier carrier)
     }
 }
 
+bool SharePolicy::admits(std::string_view classification) const
+{
+    return classification == "public" || (classification == "personal" && personal)
+        || (classification == "unclassified" && unclassified);
+}
+
+bool privateDerived(const Value &link)
+{
+    return textMember(link, "sensitivity") == "private-derived" || hasText(member(link, "private_derived"));
+}
+
+Value withholding(std::string_view classification)
+{
+    return {Tag{1835300712, std::make_unique<Value>(Value{std::string(classification)})}};
+}
+
+namespace {
+
+bool removeRecord(RecordKind kind, const Value &body)
+{
+    return kind == File || kind == Connection || (kind == Listing && textMember(body, "scope") == "account");
+}
+
+bool redactPath(Value &value, std::string_view path, MemberDisposition disposition, std::string_view classification)
+{
+    const auto dot = path.find('.');
+    const auto name = path.substr(0, dot);
+    const auto rest = dot == path.npos ? std::string_view{} : path.substr(dot + 1);
+    if (name == "*") {
+        auto *array = std::get_if<Value::Array>(&value.data);
+        return !array || std::ranges::all_of(*array, [&](Value &child) {
+            return redactPath(child, rest, disposition, classification);
+        });
+    }
+    auto *map = std::get_if<Value::Map>(&value.data);
+    if (!map)
+        return true;
+    const auto child = std::ranges::find_if(*map, [&](const auto &entry) { return asText(entry.first) == name; });
+    if (child == map->end() || omittedMember(child->second))
+        return true;
+    if (!rest.empty())
+        return redactPath(child->second, rest, disposition, classification);
+    if (disposition == MemberDisposition::Withhold)
+        child->second = withholding(classification);
+    if (disposition == MemberDisposition::Optional)
+        map->erase(child);
+    return disposition != MemberDisposition::Required;
+}
+
+}
+
+bool redactSharing(RecordKind kind, Value &body, Carrier carrier, ValueProfile profile, SharePolicy policy)
+{
+    if (removeRecord(kind, body) || (kind == Link && privateDerived(body)))
+        return false;
+    const auto core = baseClass(recordName(kind), body);
+    const auto selected = profileClass(kind, body, profile, core);
+    const auto declared = textMember(body, "class");
+    if (!policy.admits(core) || !policy.admits(selected) || (!declared.empty() && !policy.admits(declared)))
+        return false;
+
+    auto &map = std::get<Value::Map>(body.data);
+    for (auto it = map.begin(); it != map.end();) {
+        const auto field = asText(it->first);
+        auto &value = it->second;
+        if (omittedMember(value, opaqueMember(kind, field))) {
+            ++it;
+            continue;
+        }
+        // Core admission still applies when the application profile recognizes the kind.
+        const auto coreMember = privacyMember(kind, body, field, core);
+        const auto profileMember = privacyMember(kind, body, field, selected);
+        if (!policy.admits(coreMember) || !policy.admits(profileMember)) {
+            const auto denied = !policy.admits(coreMember) ? coreMember : profileMember;
+            switch (memberDisposition(kind, carrier, field)) {
+            case MemberDisposition::Withhold:
+                value = withholding(denied);
+                ++it;
+                continue;
+            case MemberDisposition::Optional:
+                // Assertion provenance and immutable fields cannot be erased to admit the record.
+                if (kind == Evidence || kind == Annotation || kind == Link || kind == Ext)
+                    return false;
+                it = map.erase(it);
+                continue;
+            case MemberDisposition::Required:
+                return false;
+            }
+        }
+        bool admitted = true;
+        privacyPaths(kind, body, field, [&](const MemberClass &entry, std::string_view path, bool claim) {
+            if (!admitted || policy.admits(entry.category))
+                return;
+            if (kind == Evidence && field == "value") {
+                const auto *nested = claim ? member(value, "value") : &value;
+                if (nested)
+                    checkPath(*nested, path, claim, [&] { admitted = false; });
+            } else {
+                admitted = redactPath(value, path, memberDisposition(kind, carrier, entry.path), entry.category);
+            }
+        });
+        if (!admitted)
+            return false;
+        ++it;
+    }
+    return true;
+}
+
 void SharingRules::admit(std::string_view classification) const
 {
     requireRule(classification != "private", "PRIV-SHARING-PRIVATE-MEMBER");
-    requireRule(classification == "public" || (classification == "personal" && personal)
-        || (classification == "unclassified" && unclassified), "PRIV-SHARING-UNDECLARED");
+    requireRule(policy.admits(classification), "PRIV-SHARING-UNDECLARED");
 }
 
 void SharingRules::check(RecordKind kind, const Value &body, ValueProfile profile) const
 {
     if (!sharing)
         return;
-    requireRule(kind != File && kind != Connection
-        && !(kind == Listing && textMember(body, "scope") == "account"), "PRIV-SHARING-RECORD-KIND");
-    requireRule(kind != Link || (textMember(body, "sensitivity") != "private-derived"
-        && !hasText(member(body, "private_derived"))), "PRIV-SHARING-PRIVATE-DERIVED");
-    const auto wireKind = recordName(kind);
-    const auto kindName = textMember(body, "kind");
-    const auto core = baseClass(wireKind, body);
-    const auto selected = profile == ValueProfile::Muzaiten && (kind == Evidence || kind == Annotation || kind == Ext)
-        ? category(profileClasses, kindName, core) : core;
+    requireRule(!removeRecord(kind, body), "PRIV-SHARING-RECORD-KIND");
+    requireRule(kind != Link || !privateDerived(body), "PRIV-SHARING-PRIVATE-DERIVED");
+    const auto core = baseClass(recordName(kind), body);
+    const auto selected = profileClass(kind, body, profile, core);
     const auto declared = textMember(body, "class");
     if (declared == "private" || core == "private" || selected == "private")
         admit("private");
@@ -632,42 +798,16 @@ void SharingRules::check(RecordKind kind, const Value &body, ValueProfile profil
     if (declared == "personal")
         admit(declared);
 
-    auto table = wireKind;
-    if (kind == Header && textMember(body, "format") != "mzt")
-        table = textMember(body, "format") == "mhm" ? "mhm-header" : "mlb-header";
     for (const auto &[key, value] : std::get<Value::Map>(body.data)) {
         const auto field = asText(key);
-        const bool opaque = field == "value" && (kind == Evidence || kind == Ext);
-        if ((!opaque && isWithheld(value)) || nothing(value))
+        if (omittedMember(value, opaqueMember(kind, field)))
             continue;
-
-        auto nestedTable = table;
-        auto nestedField = field;
-        const auto *nestedValue = &value;
-        bool claim = false;
-        if (field == "value" && kind == Evidence && kindName == "claim/1") {
-            claim = true;
-            nestedTable = prefix(textMember(body, "subject"));
-            nestedField = textMember(value, "member");
-            nestedValue = member(value, "value");
-            admit(memberClass(nestedTable, nestedField, category(recordClasses, nestedTable, "public")));
-        } else if (field == "value" && (kind == Evidence || kind == Annotation || kind == Ext)) {
-            admit(selected);
-        } else {
-            admit(memberClass(table, field, selected));
-        }
-        for (const auto &entry : memberClasses) {
-            const auto dot = entry.path.find('.');
-            if (entry.name == nestedTable && dot != entry.path.npos && entry.path.substr(0, dot) == nestedField)
-                checkPath(*nestedValue, entry.path.substr(dot + 1), claim, [&] { admit(entry.category); });
-        }
-        if (kind == Evidence && !claim) {
-            for (const auto &entry : kindMembers) {
-                const auto dot = entry.path.find('.');
-                if (entry.name == kindName && entry.path.substr(0, dot) == field)
-                    checkPath(value, entry.path.substr(dot + 1), false, [&] { admit(entry.category); });
-            }
-        }
+        admit(privacyMember(kind, body, field, selected));
+        privacyPaths(kind, body, field, [&](const MemberClass &entry, std::string_view path, bool claim) {
+            const auto *nested = claim ? member(value, "value") : &value;
+            if (nested)
+                checkPath(*nested, path, claim, [&] { admit(entry.category); });
+        });
     }
 }
 

@@ -1,0 +1,208 @@
+#include "TransformIO.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+
+namespace muzaiten::musicdata {
+namespace {
+
+void checkCancellation(const std::function<bool()> &cancelled)
+{
+    requireRule(!cancelled || !cancelled(), "CANCELLED");
+}
+
+}
+
+void TransformContext::checkpoint() const
+{
+    checkCancellation(options.cancelled);
+}
+
+TransformReport TransformContext::result()
+{
+    report.peakRetainedBytes = memory.peakBytes();
+    return report;
+}
+
+CountedInput::CountedInput(std::streambuf &input, std::uint64_t &bytes, std::uint64_t maximum,
+    const std::function<bool()> &cancellation)
+    : source(input), count(bytes), limit(maximum), cancelled(cancellation)
+{
+}
+
+CountedInput::int_type CountedInput::underflow()
+try {
+    checkCancellation(cancelled);
+    const auto remaining = limit - count;
+    if (!remaining) {
+        requireRule(traits_type::eq_int_type(source.sgetc(), traits_type::eof()), "RESOURCE-REFUSED");
+        return traits_type::eof();
+    }
+    const auto want = static_cast<std::streamsize>(std::min<std::uint64_t>(remaining, buffer.size()));
+    const auto size = source.sgetn(buffer.data(), want);
+    if (size == 0)
+        return traits_type::eof();
+    count += static_cast<std::uint64_t>(size);
+    setg(buffer.data(), buffer.data(), buffer.data() + size);
+    return traits_type::to_int_type(*gptr());
+} catch (const std::ios_base::failure &) {
+    checkCancellation(cancelled);
+    throw CodecError("FRAME-IO");
+}
+
+std::istream &TransformInput::open(const std::filesystem::path &path)
+{
+    context.checkpoint();
+    file = std::ifstream(path, std::ios::binary);
+    requireRule(bool(file), "FRAME-IO");
+    buffer.emplace(*file.rdbuf(), context.report.serializedBytes,
+        context.options.limits.serializedBytes, context.options.cancelled);
+    stream.rdbuf(&*buffer);
+    stream.exceptions(std::ios::badbit);
+    return stream;
+}
+
+DocumentRead TransformInput::read(const std::filesystem::path &path, std::span<const std::filesystem::path> bases,
+    RecordVisitor *observer, bool bundle)
+{
+    return readObserved(bases.size(), context.options.reader, [&](std::size_t index) -> std::istream & {
+        return open(index == bases.size() ? path : bases[index]);
+    }, observer, bundle);
+}
+
+OutputStage::OutputStage(const std::filesystem::path &target, TransformContext &owner)
+    : context(owner), destination(target)
+{
+    // On the target filesystem, link() is an atomic create-if-absent.
+    const auto directory = destination.empty() ? std::filesystem::temp_directory_path()
+        : destination.has_parent_path() ? destination.parent_path() : std::filesystem::path(".");
+    auto pattern = (directory / ".mdm-stage-XXXXXX").string();
+    const int fd = ::mkostemp(pattern.data(), O_CLOEXEC);
+    requireRule(fd >= 0, "TRANSFORM-IO");
+    try {
+        file = ::fdopen(fd, "w+b");
+        requireRule(file != nullptr, "TRANSFORM-IO");
+        if (destination.empty()) {
+            requireRule(::unlink(pattern.c_str()) == 0, "TRANSFORM-IO");
+        } else {
+            temporary = pattern;
+        }
+    } catch (...) {
+        if (file)
+            std::fclose(file);
+        else
+            ::close(fd);
+        ::unlink(pattern.c_str());
+        throw;
+    }
+    stream.exceptions(std::ios::badbit | std::ios::failbit);
+    staged.exceptions(std::ios::badbit);
+}
+
+OutputStage::~OutputStage()
+{
+    if (file)
+        std::fclose(file);
+    if (!temporary.empty())
+        ::unlink(temporary.c_str());
+}
+
+std::streamsize OutputStage::xsputn(const char *data, std::streamsize size)
+{
+    context.checkpoint();
+    const auto bytes = static_cast<std::uint64_t>(size);
+    const auto &limits = context.options.limits;
+    auto &written = context.report.stagedBytes;
+    requireRule(!sealed && bytes <= limits.stageBytes - written, "RESOURCE-REFUSED");
+    requireRule(std::fwrite(data, 1, static_cast<std::size_t>(size), file) == bytes, "TRANSFORM-IO");
+    written += bytes;
+    return size;
+}
+
+OutputStage::int_type OutputStage::overflow(int_type ch)
+{
+    if (!traits_type::eq_int_type(ch, traits_type::eof())) {
+        const char byte = traits_type::to_char_type(ch);
+        xsputn(&byte, 1);
+    }
+    return traits_type::not_eof(ch);
+}
+
+OutputStage::int_type OutputStage::underflow()
+{
+    context.checkpoint();
+    const auto size = std::fread(buffer.data(), 1, buffer.size(), file);
+    requireRule(!std::ferror(file), "TRANSFORM-IO");
+    if (size == 0)
+        return traits_type::eof();
+    setg(buffer.data(), buffer.data(), buffer.data() + size);
+    return traits_type::to_int_type(*gptr());
+}
+
+void OutputStage::seal()
+{
+    if (!sealed) {
+        requireRule(std::fflush(file) == 0, "TRANSFORM-IO");
+        sealed = true;
+    }
+}
+
+std::istream &OutputStage::rewind()
+{
+    seal();
+    requireRule(std::fseek(file, 0, SEEK_SET) == 0, "TRANSFORM-IO");
+    setg(nullptr, nullptr, nullptr);
+    staged.clear();
+    return staged;
+}
+
+void OutputStage::publish(std::ostream *destinationStream)
+{
+    const auto bytes = context.report.stagedBytes;
+    requireRule(bytes <= context.options.limits.outputBytes, "RESOURCE-REFUSED");
+    seal();
+    context.checkpoint();
+    if (!destinationStream)
+        requireRule(::fsync(::fileno(file)) == 0, "TRANSFORM-IO");
+    if (destinationStream) {
+        // No document or resource refusal can follow the start of stdout publication.
+        rewind();
+        std::array<char, 16384> chunk;
+        std::uint64_t left = bytes;
+        while (left != 0) {
+            const auto want = static_cast<std::size_t>(std::min<std::uint64_t>(left, chunk.size()));
+            requireRule(std::fread(chunk.data(), 1, want, file) == want, "TRANSFORM-IO");
+            destinationStream->write(chunk.data(), static_cast<std::streamsize>(want));
+            requireRule(bool(*destinationStream), "TRANSFORM-IO");
+            left -= want;
+        }
+        destinationStream->flush();
+        requireRule(bool(*destinationStream), "TRANSFORM-IO");
+    }
+    const auto closed = std::fclose(std::exchange(file, nullptr));
+    requireRule(closed == 0, "TRANSFORM-IO");
+    if (!destinationStream) {
+        context.checkpoint();
+        if (::link(temporary.c_str(), destination.c_str()) != 0)
+            throw CodecError(errno == EEXIST ? "OUTPUT-EXISTS" : "TRANSFORM-IO");
+    }
+    context.report.emittedBytes = bytes;
+}
+
+DocumentRead readMztForImport(const std::filesystem::path &input, const ReaderOptions &reader,
+    const std::function<bool()> &cancelled, std::uint64_t serializedLimit)
+{
+    TransformOptions options;
+    options.reader = reader;
+    options.cancelled = cancelled;
+    options.limits.serializedBytes = std::min(serializedLimit, mztRouteSerializedLimit);
+    TransformContext context(options);
+    auto document = TransformInput(context).read(input, {}, nullptr);
+    context.checkpoint();
+    requireRule(document.carrier == Carrier::Mzt, "MZT-ROUTE-CARRIER");
+    return document;
+}
+
+}

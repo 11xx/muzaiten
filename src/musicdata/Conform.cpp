@@ -1,5 +1,6 @@
 #include "DocumentReader.h"
 #include "TypeId.h"
+#include "TransformCommand.h"
 
 #include <charconv>
 #include <iostream>
@@ -108,6 +109,8 @@ int run(int argc, char **argv)
 
 int main(int argc, char **argv)
 try {
+    if (const auto transform = runTransformCommand(argc, argv))
+        return *transform;
     return run(argc, argv);
 } catch (const BundleChainError &error) {
     std::cerr << "{\"rule\":\"MLB-CHAIN\",\"cause\":\"" << error.cause << "\",\"recovery_point\":";
@@ -123,7 +126,11 @@ try {
 } catch (const CodecError &error) {
     const std::string_view rule(error.what());
     std::cerr << rule << '\n';
-    return rule == "RESOURCE-REFUSED" ? resourceRefusal : rule == "FRAME-IO" ? invocationError : invalid;
+    if (rule == "RESOURCE-REFUSED")
+        return resourceRefusal;
+    if (rule == "CANCELLED")
+        return 4;
+    return rule == "FRAME-IO" || rule == "TRANSFORM-IO" || rule == "OUTPUT-EXISTS" ? invocationError : invalid;
 } catch (const std::bad_alloc &) {
     std::cerr << "RESOURCE-REFUSED\n";
     return resourceRefusal;

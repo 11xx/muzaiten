@@ -23,9 +23,9 @@ struct Number {
 };
 
 struct Json {
-    using Array = std::vector<Json>;
-    using Object = std::vector<std::pair<std::string, Json>>;
-    std::variant<std::monostate, bool, Number, std::string, Array, Object> data;
+    using Array = std::pmr::vector<Json>;
+    using Object = std::pmr::vector<std::pair<std::pmr::string, Json>>;
+    std::variant<std::monostate, bool, Number, std::pmr::string, Array, Object> data;
 };
 
 bool digit(char c)
@@ -33,7 +33,7 @@ bool digit(char c)
     return c >= '0' && c <= '9';
 }
 
-void appendUtf8(std::string &out, unsigned scalar)
+void appendUtf8(std::pmr::string &out, unsigned scalar)
 {
     if (scalar < 0x80) {
         out += static_cast<char>(scalar);
@@ -54,7 +54,8 @@ void appendUtf8(std::string &out, unsigned scalar)
 
 class JsonReader {
 public:
-    explicit JsonReader(std::string_view text) : input(text) {}
+    explicit JsonReader(std::string_view text, std::pmr::memory_resource *scratch)
+        : input(text), memory(scratch) {}
 
     Json read(unsigned depth = 0)
     {
@@ -129,10 +130,10 @@ private:
         return code;
     }
 
-    std::string string()
+    std::pmr::string string()
     {
         expect('"');
-        std::string result;
+        std::pmr::string result(memory);
         while (!consume('"')) {
             const auto c = static_cast<unsigned char>(peek());
             if (c < 0x20)
@@ -178,7 +179,7 @@ private:
     {
         expect('[');
         whitespace();
-        Json::Array result;
+        Json::Array result(memory);
         if (consume(']'))
             return result;
         do {
@@ -193,8 +194,8 @@ private:
     {
         expect('{');
         whitespace();
-        Json::Object result;
-        std::unordered_set<std::string> keys;
+        Json::Object result(memory);
+        std::pmr::unordered_set<std::pmr::string> keys(memory);
         if (consume('}'))
             return result;
         do {
@@ -233,10 +234,11 @@ private:
     }
 
     std::string_view input;
+    std::pmr::memory_resource *memory;
     std::size_t at = 0;
 };
 
-void quote(std::string &out, std::string_view text)
+void quote(std::pmr::string &out, std::string_view text)
 {
     out += '"';
     for (const unsigned char c : text) {
@@ -261,13 +263,13 @@ void quote(std::string &out, std::string_view text)
     out += '"';
 }
 
-void comma(std::string &out, bool &first)
+void comma(std::pmr::string &out, bool &first)
 {
     if (!std::exchange(first, false))
         out += ',';
 }
 
-void compact(std::string &out, const Json &value)
+void compact(std::pmr::string &out, const Json &value)
 {
     std::visit([&](const auto &data) {
         using T = std::remove_cvref_t<decltype(data)>;
@@ -277,7 +279,7 @@ void compact(std::string &out, const Json &value)
             out += data ? "true" : "false";
         } else if constexpr (std::is_same_v<T, Number>) {
             out += data.decimal;
-        } else if constexpr (std::is_same_v<T, std::string>) {
+        } else if constexpr (std::is_same_v<T, std::pmr::string>) {
             quote(out, data);
         } else if constexpr (std::is_same_v<T, Json::Array>) {
             bool first = true;
@@ -323,7 +325,7 @@ Value buildObject(const Json::Object &object, unsigned depth)
     if (object.size() == 1) {
         const auto &[key, child] = object.front();
         if (key == "$bytes") {
-            const auto *hex = std::get_if<std::string>(&child.data);
+            const auto *hex = std::get_if<std::pmr::string>(&child.data);
             if (!hex || hex->size() % 2)
                 throw CodecError("TWIN-BYTES");
             Bytes bytes;
@@ -340,7 +342,7 @@ Value buildObject(const Json::Object &object, unsigned depth)
         if (key == "$withheld")
             return tagged(withheldTag, build(child, depth + 1));
         if (key == "$json") {
-            std::string raw;
+            std::pmr::string raw(object.get_allocator().resource());
             compact(raw, child);
             return tagged(jsonTag, Value{Bytes(raw.begin(), raw.end())});
         }
@@ -373,7 +375,7 @@ Value buildObject(const Json::Object &object, unsigned depth)
     for (const auto &[key, child] : object) {
         if (key.starts_with('$'))
             throw CodecError("TWIN-RESERVED");
-        result.emplace_back(Value{key}, build(child, depth + 1));
+        result.emplace_back(Value{std::string(key)}, build(child, depth + 1));
     }
     return {std::move(result)};
 }
@@ -399,33 +401,37 @@ Value build(const Json &value, unsigned depth)
             return {std::move(result)};
         } else if constexpr (std::is_same_v<T, Json::Object>) {
             return buildObject(data, depth);
+        } else if constexpr (std::is_same_v<T, std::pmr::string>) {
+            return {std::string(data)};
         } else {
             return {data};
         }
     }, value.data);
 }
 
-bool dumpCompactJson(std::string &out, const Value &value, unsigned depth)
+bool dumpCompactJson(std::pmr::string &out, const Value &value, unsigned depth)
 {
     const auto *bytes = std::get_if<Bytes>(&value.data);
     if (!bytes || bytes->empty())
         return false;
     const std::string_view raw(reinterpret_cast<const char *>(bytes->data()), bytes->size());
     try {
-        std::string encoded;
-        compact(encoded, JsonReader(raw).read(depth + 1));
+        std::pmr::string encoded(out.get_allocator().resource());
+        compact(encoded, JsonReader(raw, out.get_allocator().resource()).read(depth + 1));
         if (encoded != raw)
             return false;
         out += "{\"$json\":";
         out += raw;
         out += '}';
         return true;
-    } catch (const CodecError &) {
+    } catch (const CodecError &error) {
+        if (std::string_view(error.what()) == "RESOURCE-REFUSED")
+            throw;
         return false;
     }
 }
 
-void dump(std::string &out, const Value &value, unsigned depth)
+void dump(std::pmr::string &out, const Value &value, unsigned depth)
 {
     std::visit([&](const auto &data) {
         using T = std::remove_cvref_t<decltype(data)>;
@@ -500,20 +506,25 @@ void dump(std::string &out, const Value &value, unsigned depth)
 
 std::string dumpTwinRecord(ByteView record)
 {
-    std::string result;
+    return std::string(dumpTwinRecord(record, std::pmr::get_default_resource()));
+}
+
+std::pmr::string dumpTwinRecord(ByteView record, std::pmr::memory_resource *scratch)
+{
+    std::pmr::string result(scratch);
     dump(result, decodeRecord(record), 0);
     result += '\n';
     return result;
 }
 
-Bytes buildTwinRecord(std::string_view line)
+Bytes buildTwinRecord(std::string_view line, std::pmr::memory_resource *scratch)
 {
     if (!line.ends_with('\n'))
         throw CodecError("TWIN-LF");
     line.remove_suffix(1);
     if (line.contains('\n'))
         throw CodecError("TWIN-JSON");
-    return encodeRecord(build(JsonReader(line).read(), 0));
+    return encodeRecord(build(JsonReader(line, scratch).read(), 0));
 }
 
 }

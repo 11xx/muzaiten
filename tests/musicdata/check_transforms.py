@@ -1,0 +1,419 @@
+"""Exercise the file transformations and inspect their canonical outputs offline."""
+
+from hashlib import sha256
+import json
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tarfile
+from tempfile import TemporaryDirectory
+
+from check_reader import annotation, archive_header, digest, link, places, row
+from check_structure import Fixture, header, identity
+
+
+class Files:
+    def __init__(self, cli, fixture, root, contract):
+        self.cli = cli
+        self.fixture = fixture
+        self.root = root
+        self.contract = contract
+
+    def run(self, *args, code=0, rule=None):
+        result = subprocess.run([self.cli, *args], capture_output=True, timeout=20)
+        assert result.returncode == code, (args, result.returncode, result.stderr)
+        if code:
+            assert not result.stdout, ("refusal emitted stdout", args)
+            if rule:
+                assert result.stderr.decode().strip() == rule, (args, rule, result.stderr)
+        return result
+
+    def input(self, name, data=None):
+        file = self.root / Path(name).name
+        file.write_bytes(data if data is not None else self.contract.extractfile(name).read())
+        return file
+
+    def document(self, name, carrier, records):
+        return self.input(name, self.fixture.document(carrier, *records))
+
+    def inspect(self, file, *options):
+        return [json.loads(line) for line in self.run("dump", file, *options).stdout.splitlines()]
+
+    def bodies(self, records, kind):
+        return [record[kind] for record in records if kind in record]
+
+    def pinned(self, vector, carrier):
+        return self.input(f"vectors/valid/{vector}/doc.{carrier}")
+
+
+def twins(files):
+    count = 0
+    for entry in files.contract.getmembers():
+        if not entry.name.startswith(("vectors/valid/", "vectors/diagnostic/",
+                                      "profiles/org.muzaiten/vectors/valid/")):
+            continue
+        carrier = Path(entry.name).suffix
+        if carrier not in (".mzt", ".mhm", ".mlb"):
+            continue
+        original = files.input(entry.name)
+        profile = ["--profile", "muzaiten"] if entry.name.startswith("profiles/") else []
+        twin = files.root / "records.jsonl"
+        rebuilt = files.root / "rebuilt"
+        files.run("dump", original, twin, *profile)
+        files.run("build", twin, rebuilt, *profile)
+        hashed = sha256(files.fixture.helper("frames", data=rebuilt.read_bytes())).hexdigest()
+        manifest = entry.name.rsplit("/", 1)[0] + "/records.sha256"
+        if manifest in files.contract.getnames():
+            expected = files.contract.extractfile(manifest).read().decode().strip()
+        else:
+            original_raw = files.fixture.helper("frames", data=original.read_bytes())
+            expected = sha256(original_raw).hexdigest()
+        assert hashed == expected, entry.name
+        assert stat.S_IMODE(rebuilt.stat().st_mode) == 0o600
+        twin.unlink()
+        rebuilt.unlink()
+        count += 1
+    assert count == 125, count
+    print(f"Canonical round trips with pinned SHA-256: {count}")
+
+    # Values that a floating point JSON parser or an opaque-tag normalizer would change.
+    private = header("mzt")
+    private["header"]["extensions"] = {
+        "test.opaque": {"$map": [[0, -18446744073709551616], [
+            "$key", {"$tag": [18446744073709551615, 18446744073709551615]}],
+            [1, {"$tag": [1835300712, 17]}]]}
+    }
+    src = files.document("exact.mzt", "mzt", [private])
+    observed = files.inspect(src)[0]["header"]["extensions"]["test.opaque"]
+    assert observed == {"$map": [[0, -18446744073709551616], [1, {"$withheld": 17}],
+                                  ["$key", {"$tag": [18446744073709551615, 18446744073709551615]}]]}
+    for wrong in ('{"a":2,"a":3}\n', '1.5\n', '{}'):
+        twin = files.input("wrong.jsonl", files.run("dump", src).stdout + wrong.encode())
+        files.run("build", twin, rebuilt, code=1)
+        assert not rebuilt.exists()
+
+
+def check_extract(files):
+    playlist = identity("playlist")
+    expected_count = 0
+    for name, kind in (("bundle-extract", "recording"), ("bundle-extract-sources", None),
+                       ("bundle-extract-track-sources", None)):
+        prefix = f"conformance/bundles/{name}"
+        expected = json.load(files.contract.extractfile(f"{prefix}/scenario.json"))["expected"]
+        source = files.input(f"{prefix}/input-0.mlb")
+        out = files.root / "section.mzt"
+        files.run("extract", source, playlist, out)
+        records = files.inspect(out)
+        ids = [body["id"] for row in records for wire, body in row.items()
+               if wire == kind or (kind is None and wire in ("listing", "file"))]
+        assert sorted(ids) == expected, (name, ids, expected)
+        assert records[0]["header"]["playlist"] == playlist
+        out.unlink()
+        expected_count += 1
+
+    for name in ("bundle-configuration-order", "bundle-section-order", "bundle-chain-recovery"):
+        prefix = f"conformance/bundles/{name}"
+        base = files.input(f"{prefix}/input-0.mlb")
+        tip = files.input(f"{prefix}/input-1.mlb")
+        twin = files.root / "chain.jsonl"
+        rebuilt = files.root / "chain.mlb"
+        files.run("dump", tip, twin, "--base", base)
+        files.run("build", twin, rebuilt, "--base", base)
+        assert files.fixture.helper("frames", data=tip.read_bytes()) == files.fixture.helper(
+            "frames", data=rebuilt.read_bytes())
+        out = files.root / "section.mzt"
+        files.run("extract", rebuilt, playlist, out, "--base", base)
+        records = files.inspect(out)
+        if name == "bundle-section-order":
+            assert records[0]["header"]["name"] == "Tip"
+        if name == "bundle-configuration-order":
+            assert not files.bodies(records, "ext")
+        rebuilt.unlink()
+        twin.unlink()
+        out.unlink()
+        expected_count += 1
+
+    root = files.input("conformance/bundles/bundle-chain-recovery/input-0.mlb")
+    wrong = files.input("conformance/bundles/bundle-chain-recovery/input-1.mlb")
+    missing = files.root / "absent.mlb"
+    for operation, trail in (("extract", [playlist, out]), ("dump", [])):
+        failure = files.run(operation, missing, *trail, "--base", root, code=1)
+        assert json.loads(failure.stderr) == {
+            "rule": "MLB-CHAIN", "cause": "FRAME-IO",
+            "recovery_point": {"generation": identity("generation"),
+                               "sha256": digest(files.fixture, root.read_bytes())}}
+        failure = files.run(operation, wrong, *trail, "--base", missing, code=1)
+        assert json.loads(failure.stderr)["recovery_point"] is None
+        failure = files.run(operation, wrong, *trail, "--base", root, "--base", missing, code=1)
+        assert json.loads(failure.stderr)["recovery_point"]["generation"] == identity("generation")
+
+    retired = files.input("conformance/bundles/bundle-retired-section/input-0.mlb")
+    files.run("extract", retired, playlist, out, code=1, rule="MLB-EXTRACT")
+    assert not out.exists()
+    print(f"Pinned bundle extraction and chain scenarios: {expected_count + 1}")
+
+
+def bundle_dependencies(files):
+    playlist, recording = identity("playlist"), identity("recording")
+    first = archive_header("mlb", playlists=[playlist])
+    section = {"section": {"playlist": playlist, "kind": "queue", "revision": identity("revision")}}
+    source = files.document("root.mlb", "mlb", [first, row("recording"), section,
+                                                *places(recording, 2, 1)])
+    replacement = archive_header("mlb", 2, playlists=[playlist])
+    replacement["header"]["base"] = {
+        "generation": identity("generation"), "sha256": {"$bytes": digest(files.fixture, source.read_bytes())}}
+    changed = {"section": {**section["section"], "revision": identity("revision", 2), "name": "replacement"}}
+    unsupported = row("history", listener=identity("listener"), kind="native")
+    subject = row("evidence", subject=recording, kind="interpretation/1", at=0, method="test",
+                  attribution={}, value={"reader": {"name": "test", "version": "1"}, "basis": "recomputed",
+                                         "inputs": [{"state": "pinned", "ref": identity("history")}],
+                                         "output": None})
+    replacement["header"]["inventory"].update(listeners=[identity("listener")],
+                                                histories=[identity("history")])
+    tip = files.document("unsupported.mlb", "mlb", [replacement, unsupported, subject, changed,
+                                                      *places(recording, 4)])
+    out = files.root / "replacement.mzt"
+    files.run(tip, "--base", source)
+    files.run("extract", tip, playlist, out, "--base", source, code=1, rule="MLB-EXTRACT")
+    assert not out.exists()
+
+    replacement["header"]["inventory"].update(listeners=[], histories=[])
+    tip = files.document("replacement.mlb", "mlb", [replacement, changed, *places(recording, 4)])
+    files.run("extract", tip, playlist, out, "--base", source)
+    saved = files.inspect(out)
+    assert saved[0]["header"]["kind"] == "queue"
+    assert [body["id"] for body in files.bodies(saved, "occurrence")] == [identity("occurrence", 4)]
+    out.unlink()
+
+    replacement["header"]["base"]["sha256"] = {"$bytes": "00" * 32}
+    stale = files.document("stale.mlb", "mlb", [replacement, changed, *places(recording, 4)])
+    failure = files.run("extract", stale, playlist, out, "--base", source, code=1)
+    assert json.loads(failure.stderr)["recovery_point"] == {
+        "generation": identity("generation"), "sha256": digest(files.fixture, source.read_bytes())}
+    bad = files.input("invalid-root.mlb", source.read_bytes() + b"\x00")
+    failure = files.run("extract", tip, playlist, out, "--base", bad, "--base", stale, code=1)
+    assert json.loads(failure.stderr)["recovery_point"] is None
+    assert not out.exists()
+
+
+def nested_projection(files):
+    recording, artist, release = identity("recording"), identity("artist"), identity("release")
+    media = [{"position": 1, "tracks": [{"id": identity("track"), "position": 1, "title": "carried",
+              "credits": [{"artist": artist, "name": "credited"}],
+              "extensions": {"test.note": {"$tag": [1835300712, "opaque"]}}}]}]
+    claim = row("evidence", subject=release, kind="claim/1", attribution={"label": "private-source"},
+                method="test", at=0, value={"member": "media", "value": media})
+    public_claim = row("evidence", 2, subject=recording, kind="claim/1",
+                       attribution={"label": "private-source"}, method="test", at=0,
+                       value={"member": "title", "value": "kept"})
+    retained = link(1, identity("track"), recording, "plays-recording", state="accepted")
+    source = files.document("nested.mzt", "mzt", [header("mzt"), row("artist"),
+        row("release", media=media), row("recording"), claim, public_claim, retained, *places(recording, 1)])
+    out = files.root / "nested-share.mzt"
+    files.run("project", source, out, "--include", "personal")
+    inspected = files.inspect(out)
+    results = files.bodies(inspected, "evidence")
+    assert [e["id"] for e in results] == [identity("evidence", 2)], "immutable claim leaked"
+    assert results[0]["attribution"]["label"] == {"$withheld": "private"}
+    assert files.bodies(inspected, "release")[0]["media"][0]["tracks"][0]["extensions"] == {
+        "$withheld": "unclassified"}
+    out.unlink()
+
+
+def generic_recording(files):
+    recording, previous = identity("recording"), identity("recording", 2)
+    history, listener = identity("history"), identity("listener")
+    listen = row("listen", history=history, origin=identity("origin"), recording=recording,
+                 at={"utc": 0, "precision": "millisecond", "anchor": "start"}, witness="native-player")
+
+    def playback(target):
+        return row("evidence", subject=identity("listen"), kind="playback/1",
+                   value={"previous": target}, attribution={}, method="native", at=0)
+
+    mhm = archive_header("mhm", histories=[history], listeners=[listener])
+    records = [mhm, row("recording"), row("recording", 2),
+               row("history", listener=listener, kind="native"), listen, playback(previous)]
+    source = files.document("generic.mhm", "mhm", records)
+    out = files.root / "shared.mhm"
+    files.run("project", source, out, "--include", "personal")
+    output = files.inspect(out)
+    assert [body["id"] for body in files.bodies(output, "recording")] == [recording, previous]
+    assert files.bodies(output, "evidence")[0]["value"]["previous"] == previous
+    out.unlink()
+    mhm["header"]["coverage"]["causal_history"] = "partial"
+    causal = link(1, recording, "musicbrainz-recording:00000000-0000-0000-0000-000000000001",
+                  "identified-by", supersedes=[identity("link", 2)])
+    source = files.document("partial.mhm", "mhm", [*records, causal])
+    files.run("project", source, out, "--include", "personal")
+    assert files.inspect(out)[0]["header"]["coverage"]["causal_history"] == "partial"
+    out.unlink()
+    # MHM may carry a typed previous in a prefix without an MHM record form.
+    records.pop(2)
+    external = identity("playlist")
+    records[-1] = playback(external)
+    files.run("project", files.document("external.mhm", "mhm", records), out, "--include", "personal")
+    assert files.bodies(files.inspect(out), "evidence")[0]["value"]["previous"] == external
+    out.unlink()
+    # A concrete selected recording remains the original foreign ID.
+    derived = link(1, recording, previous, "same-as", state="accepted",
+                   sensitivity="private-derived", private_derived=recording)
+    records.append(derived)
+    source = files.document("derived.mhm", "mhm", records)
+    files.run("project", source, out, "--include", "personal", code=1, rule="PRIV-SHARING-PRIVATE-DERIVED")
+    assert not out.exists()
+
+
+def check_sharing(files):
+    private_dir = files.root
+    out = private_dir / "projected"
+    playlist = identity("playlist")
+    recording = identity("recording")
+    private = header("mzt")
+    private["header"]["sources"] = [{"locator": "source"}]
+    sample = places(recording, 3, 1)
+    sample[0]["occurrence"].update(bound_to=identity("file"), source={"source": 0, "raw": "original"},
+                                    text="opaque note")
+    sample += [row("occurrence", 2, recording=None, status="unresolved", display={"title": "unresolved"},
+                   text={"$withheld": "personal"})]
+    private_evidence = row("evidence", subject=recording, kind="provider-row/1", method="synthetic",
+                           attribution={"label": "protected attribution"}, at=0,
+                           value={"$json": {"raw": "protected evidence"}})
+    ext = {"ext": {"kind": "test.opaque/1", "about": [playlist], "value": {"$withheld": {"opaque": 19}}}}
+    file = row("file", locator="file:///synthetic-private/music")
+    src = files.document("projection.mzt", "mzt", [private, row("recording"), file, private_evidence, *sample, ext])
+    report = files.run("project", src, out, "--include", "unclassified", "--metrics")
+    records = files.inspect(out)
+    assert not files.bodies(records, "file") and not files.bodies(records, "evidence"), "private evidence leaked"
+    saved = files.bodies(records, "occurrence")
+    assert [body["id"] for body in saved] == [identity("occurrence", n) for n in (3, 1, 2)]
+    assert saved[0]["bound_to"] == {"$withheld": "private"}
+    assert saved[0]["source"] == {"source": 0, "raw": "original"}
+    assert saved[2]["recording"] is None and saved[2]["text"] == {"$withheld": "personal"}
+    assert files.bodies(records, "ext") == [ext["ext"]]
+    metrics = json.loads(report.stderr.splitlines()[-1])
+    assert metrics["serialized_bytes"] == src.stat().st_size
+    assert metrics["staged_bytes"] == metrics["emitted_bytes"] == out.stat().st_size
+    assert metrics["peak_retained_bytes"] > 0 and metrics["playlist_fields_withheld"]
+    print("Synthetic playlist share metrics", metrics)
+    out.unlink()
+
+    for vector in ("history-full", "history-control-comment", "content-hash", "unresolved-missing"):
+        src = files.pinned(vector, "mzt")
+        original = files.inspect(src)
+        result = files.run("project", src, out, "--include", "unclassified")
+        output = files.inspect(out)
+        if isinstance(original[0]["header"].get("history"), str):
+            assert b"history-omitted\n" in result.stderr
+            assert "history-omitted" in output[0]["header"]["losses"]
+        assert [b["id"] for b in files.bodies(output, "occurrence")] == [
+            b["id"] for b in files.bodies(original, "occurrence")]
+        assert not any(kind in rec for rec in output for kind in ("trace", "revision", "former", "version"))
+        out.unlink()
+
+    for suffix in ("default-empty", "personal"):
+        prefix = f"conformance/scenarios/project-history-{suffix}"
+        src = files.input(f"{prefix}/input-0.mhm")
+        before = files.inspect(src)
+        included = ["--include", "personal"] if suffix == "personal" else []
+        files.run("project", src, out, *included)
+        output = files.inspect(out)
+        scenario = json.load(files.contract.extractfile(f"{prefix}/scenario.json"))
+        bodies = {body["id"]: body for rec in output for body in rec.values() if "id" in body}
+        for check in scenario["assertions"]:
+            kind = check["kind"]
+            if kind == "header_equals":
+                assert output[0]["header"][check["member"]] == check["value"]
+            elif kind == "present_id":
+                assert check["id"] in bodies
+            elif kind == "absent_id":
+                assert check["id"] not in bodies
+            elif kind == "member_equals":
+                assert bodies[check["id"]][check["member"]] == check["value"]
+        assert output[0]["header"]["generation"] == before[0]["header"]["generation"]
+        assert output[0]["header"]["profile"] == "sharing"
+        out.unlink()
+
+    native = files.input("profiles/org.muzaiten/vectors/valid/history-native-muzaiten/doc.mhm")
+    personal = ["--profile", "muzaiten", "--include", "personal"]
+    files.run("project", native, out, *personal)
+    assert not any(b["kind"].startswith("org.muzaiten.") for b in files.bodies(files.inspect(out), "evidence"))
+    out.unlink()
+    files.run("project", native, out, *personal, "--include", "unclassified")
+    evidence = files.bodies(files.inspect(out), "evidence")       # core-only recipient
+    assert any(b["kind"] == "org.muzaiten.radio-pick/1" for b in evidence)
+    assert not any(b["kind"] == "org.muzaiten.native-row/1" for b in evidence)
+    out.unlink()
+    generic_recording(files)
+
+
+def resources(files, controls):
+    source = files.pinned("minimal", "mzt")
+    size = source.stat().st_size
+    files.run("mzt-route", source, "--serialized-bytes", str(size))
+    files.run("mzt-route", source, "--serialized-bytes", str(size - 1), code=3, rule="RESOURCE-REFUSED")
+    files.run(source)  # Strict reading has an independent serialized admission boundary.
+    source_h = files.pinned("history-minimal", "mhm")
+    files.run("mzt-route", source_h, code=1, rule="MZT-ROUTE-CARRIER")
+
+    target = files.root / "destination"
+    good = files.run("dump", source).stdout
+    invalid = files.input("late-invalid.mzt", source.read_bytes() + b"\x00")
+    files.run("dump", invalid, code=1)
+    files.run("dump", invalid, target, code=1)
+    assert not target.exists()
+    broken_trailer = json.loads(good.splitlines()[-1])
+    broken_trailer["trailer"]["sha256"]["$bytes"] = "00" * 32
+    invalid_twin = files.input("late-invalid.jsonl", b"\n".join(good.splitlines()[:-1]) +
+                               b"\n" + json.dumps(broken_trailer).encode() + b"\n")
+    files.run("build", invalid_twin, target, code=1, rule="TRAILER-DIGEST")
+    assert not target.exists()
+    for arg in ("--staging-bytes", "--output-bytes", "--twin-line-bytes", "--transform-bytes"):
+        files.run("dump", source, arg, "0", code=3, rule="RESOURCE-REFUSED")
+    files.run("project", source, target, "--output-bytes", "1", code=3, rule="RESOURCE-REFUSED")
+    assert not target.exists()
+    private = header("mzt")
+    private["header"]["extensions"] = {"test.compressible": "x" * 300_000}
+    compressed = files.document("compressed.mzt", "mzt", [private])
+    assert compressed.stat().st_size < 1024
+    files.run("project", compressed, target, "--serialized-bytes", "1024",
+              "--transform-bytes", "65536", code=3, rule="RESOURCE-REFUSED")
+    assert not target.exists()
+
+    target.write_bytes(b"existing")
+    files.run("dump", source, target, code=2, rule="OUTPUT-EXISTS")
+    files.run("project", invalid, target, code=1)
+    assert target.read_bytes() == b"existing"
+    target.unlink()
+    commands = [subprocess.Popen([files.cli, "dump", source, target], stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE) for _ in range(5)]
+    results = [(process.communicate(timeout=20), process.returncode) for process in commands]
+    assert sorted(code for _, code in results) == [0, 2, 2, 2, 2], results
+    assert target.read_bytes() == good
+    target.unlink()
+    cancelled = files.root / "cancel"
+    cancelled.mkdir()
+    subprocess.run([controls, source, cancelled], check=True, timeout=20)
+    assert not list(files.root.glob(".mdm-stage-*"))
+    print("Route boundary, late corruption, cancellation, budget and publication controls passed")
+
+
+def main():
+    cli, codec, contract, controls = sys.argv[1:5]
+    cases = sys.argv[5:] or ["twins", "extract", "share", "resources"]
+    with TemporaryDirectory() as directory, tarfile.open(contract, "r:gz") as archive:
+        files = Files(Path(cli).resolve(), Fixture(Path(codec).resolve()), Path(directory), archive)
+        if "twins" in cases:
+            twins(files)
+        if "extract" in cases:
+            check_extract(files)
+            bundle_dependencies(files)
+        if "share" in cases:
+            check_sharing(files)
+            nested_projection(files)
+        if "resources" in cases:
+            resources(files, Path(controls).resolve())
+
+
+if __name__ == "__main__":
+    main()

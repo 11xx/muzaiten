@@ -4,6 +4,11 @@
 
 ### Added
 
+- The native `mdm-conform` tool builds and dumps lossless diagnostic twins,
+  extracts one active playlist or queue from a verified Music Library Bundle
+  chain, and projects MZT and MHM files for sharing. File outputs are verified
+  before publication and protect existing destinations.
+
 - Internal Qt-free music-data encoding primitives handle TypeIDs, canonical
   CBOR records, diagnostic JSON twins, and bounded Zstandard frames for MZT,
   MHM and Music Library Bundle.
