@@ -265,7 +265,7 @@ QString copyNative(ExtensionsDialog &manager, int destination, bool accept = tru
     });
     QTest::mouseClick(button, Qt::LeftButton);
     if (!accept) return u"cancelled"_s;
-    if (!QTest::qWaitFor([status] { return status->text().contains(u"Storage selection is unchanged."_s); }, 35000))
+    if (!QTest::qWaitFor([status] { return status->text().startsWith(u"Copy results for "_s); }, 35000))
         return {};
     return status->text();
 }
@@ -698,6 +698,15 @@ private slots:
         QCOMPARE(f.run({{u"op"_s, u"replace"_s}}), u"opening"_s);
         QTRY_VERIFY(f.connection().connected && f.connection().ref.id != before.id);
         QCOMPARE(f.call(u"get"_s), u"secret_missing"_s);
+
+        // A previous transfer still identifies its own connection after an account change.
+        const auto *report = manager.findChild<QLabel *>(u"extensionCopyStatus"_s);
+        QVERIFY(report);
+        const auto receipt = report->text();
+        QVERIFY(receipt.contains(before.id));
+        QVERIFY(!receipt.contains(f.connection().ref.id));
+        QVERIFY(receipt.contains(first));
+        QVERIFY(receipt.contains(u"From Memory for this session to Passphrase vault"_s));
     }
 
     void migrateKeyring()

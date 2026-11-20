@@ -447,12 +447,14 @@ void ExtensionsDialog::copyCredentials()
     m_copyStatus->setText(QStringLiteral("Copying credentials…"));
     m_copyStatus->show();
     updateActions();
-    const auto complete = [dialog = QPointer<ExtensionsDialog>(this), removeVaultSource](ExtensionSecrets::TransferReport report) {
-        QMetaObject::invokeMethod(QCoreApplication::instance(), [dialog, report = std::move(report), removeVaultSource] {
+    const auto heading = QStringLiteral("Copy results for %1 (%2)\nFrom %3 to %4")
+        .arg(id, ref.id, backendLabel(source), backendLabel(destination));
+    const auto complete = [dialog = QPointer<ExtensionsDialog>(this), heading](ExtensionSecrets::TransferReport report) {
+        QMetaObject::invokeMethod(QCoreApplication::instance(), [dialog, report = std::move(report), heading] {
             if (!dialog) return;
             dialog->m_copyPermit.reset();
             dialog->m_mutating = false;
-            QStringList lines;
+            QStringList lines{heading};
             if (report.result != SecretResult::Ok) lines << transferOutcome(report.result);
             for (const auto &row : report.entries) {
                 auto line = QStringLiteral("%1 (%2)").arg(row.slot, transferOutcome(row.result));
@@ -461,8 +463,6 @@ void ExtensionsDialog::copyCredentials()
                         : QStringLiteral(". Vault removal unconfirmed (%1)").arg(transferOutcome(*row.sourceRemoval));
                 lines << line;
             }
-            if (!removeVaultSource) lines << QStringLiteral("Source copies kept.");
-            lines << QStringLiteral("Storage selection is unchanged.");
             dialog->m_copyStatus->setText(lines.join(u'\n'));
             dialog->updateActions();
             dialog->refresh();

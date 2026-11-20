@@ -132,11 +132,12 @@ persistent copies in their original storage.
 To transfer credentials, select the active extension connection and choose
 **Copy credentials…** while the source backend is selected. If the vault is
 involved, unlock it first. The transfer checks each registered slot for that
-connection and reports missing values, conflicts, and verified copies
-individually. The destination must be empty or already contain the same
-value. An interrupted copy can leave verified or unconfirmed copies in both
-places. With both stores accessible, repeat the copy and check the slot
-results before switching.
+connection. The result names the extension, connection ID, source backend,
+and destination backend. Each slot reports a missing value, a conflict,
+a verified copy, or the error that interrupted it. The destination must
+be empty or already contain the same value. An interrupted copy can leave
+verified or unconfirmed copies in both places. With both stores accessible,
+repeat the copy and check the slot results before switching.
 
 The copy keeps its source by default. For vault-to-keyring copies, the
 explicit removal option removes a vault slot only after reading the same
