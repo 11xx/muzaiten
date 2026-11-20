@@ -108,6 +108,7 @@ def inspect(out, music):
         elif name == "ambiguous.flac":
             assert "title" not in recording and "credits" not in recording
             assert tags["TITLE"] == ["Version A", "Version B"]
+            assert tags["ISWC"] == ["T-034.524.680-1", "T0000000010"] and not observations(rows, "work")
             assert tags["MUSICBRAINZ_ARTISTID"] == [PREFIX + "21"]
             assert tags["MUSICBRAINZ_RELEASETRACKID"] == [PREFIX + "23"]
             assert raw["track_structure"] == "unresolved" and not observations(rows, "track")
@@ -140,6 +141,8 @@ def inspect(out, music):
                 "musicbrainz-release-track:" + PREFIX + "23"]
             assert recording["title"] == "Fixture Track"
             assert recording["genres"] == ["Pop", "Jazz", "Pop"]
+            if name == "B0.opus":
+                assert observation(rows, "work")["fields"] == {"identifiers": ["iswc:T0345246801"]}
             if name == "B0.mp3":
                 rating(rows, ["87"])
                 assert tags["MYSTERY_TAG"] == ["raw-only fixture"]

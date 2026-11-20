@@ -443,11 +443,12 @@ std::expected<PreparedFileObservation, FileObservationError> prepareFileObservat
 
     const auto workTitle = single(tags, {"WORK"_L1});
     const auto workIds = codes(tags, {"MUSICBRAINZ_WORKID"_L1}, "musicbrainz-work");
-    if (workIds.size() == 1 || (workIds.empty() && !workTitle.isEmpty())) {
+    const auto iswcs = codes(tags, {"ISWC"_L1}, "iswc");
+    if (workIds.size() == 1 || (workIds.empty() && (!workTitle.isEmpty() || iswcs.size() == 1))) {
         auto &work = prepared.work.emplace(object());
         putText(work, "title", workTitle);
         auto workCodes = workIds;
-        addCodes(workCodes, tags, {"ISWC"_L1}, "iswc");
+        workCodes.insert_range(iswcs);
         putIdentifiers(work, workCodes);
         contributors(work, tags, {{"COMPOSER"_L1, "composer"}, {"LYRICIST"_L1, "lyricist"}, {"WRITER"_L1, "writer"}});
     }

@@ -275,7 +275,9 @@ observed on its independently bound slot when the name tags agree. Supply
 an artist evidence ID in that case. Multiple, invalid or unpaired artist
 codes stay in the raw archive. Contributor names and roles carry no artist
 identity by inference. Work-specific roles such as composer attach to an
-observed work coordinate.
+observed work coordinate. A single valid ISWC can identify the observed
+work even when the file supplies no work title or MusicBrainz work ID.
+Several distinct ISWCs alone remain unassigned.
 
 Recording and release-track identifiers use different namespaces. Recording
 metadata takes the title, positive duration, track ReplayGain and applicable

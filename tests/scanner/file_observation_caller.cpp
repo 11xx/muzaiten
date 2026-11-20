@@ -100,7 +100,9 @@ void writeFixtureTags(const QDir &music)
     tag(music.filePath(u"B0.mp3"_s), b0);
     b0.insert(u"RATING"_s, {u"85"_s, u"bad"_s, u"87"_s});
     b0.insert(u"FMPS_RATING"_s, {u"0.850001"_s});
-    tag(music.filePath(u"B0.opus"_s), b0);
+    auto opus = b0;
+    opus.insert(u"ISWC"_s, {u"T-034.524.680-1"_s});
+    tag(music.filePath(u"B0.opus"_s), opus);
 
     b0.insert(u"ARTIST"_s, {u"First feat. Second & First"_s});
     b0.insert(u"ARTISTS"_s, {u"First"_s, u"Second"_s, u"First"_s});
@@ -126,6 +128,7 @@ void writeFixtureTags(const QDir &music)
         {u"ALBUM"_s, {u"Anchor"_s}}, {u"TITLE"_s, {u"Version A"_s, u"Version B"_s}},
         {u"TRACKNUMBER"_s, {u"9/2"_s}}, {u"DISCNUMBER"_s, {u"1"_s}}, {u"DISC"_s, {u"2"_s}},
         {u"MUSICBRAINZ_RELEASETRACKID"_s, {releaseTrack}}, {u"MUSICBRAINZ_ARTISTID"_s, {performer}},
+        {u"ISWC"_s, {u"T-034.524.680-1"_s, u"T0000000010"_s}},
         {u"RATING"_s, {u"unrated"_s}},
     });
 }
