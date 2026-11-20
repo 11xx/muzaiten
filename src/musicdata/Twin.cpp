@@ -313,6 +313,16 @@ std::uint64_t unsignedDecimal(std::string_view raw, const char *diagnostic)
     return result;
 }
 
+Value integer(const Number &number)
+{
+    if (!number.decimal.starts_with('-'))
+        return {unsignedDecimal(number.decimal, "CBOR-INTEGER")};
+    const auto magnitude = number.decimal.substr(1);
+    if (magnitude == twoTo64)
+        return {Negative{std::numeric_limits<std::uint64_t>::max()}};
+    return {Negative{unsignedDecimal(magnitude, "CBOR-INTEGER") - 1}};
+}
+
 Value build(const Json &value, unsigned depth);
 
 Value tagged(std::uint64_t number, Value child)
@@ -387,12 +397,7 @@ Value build(const Json &value, unsigned depth)
     return std::visit([&](const auto &data) -> Value {
         using T = std::remove_cvref_t<decltype(data)>;
         if constexpr (std::is_same_v<T, Number>) {
-            if (!data.decimal.starts_with('-'))
-                return {unsignedDecimal(data.decimal, "CBOR-INTEGER")};
-            const auto magnitude = data.decimal.substr(1);
-            if (magnitude == twoTo64)
-                return {Negative{std::numeric_limits<std::uint64_t>::max()}};
-            return {Negative{unsignedDecimal(magnitude, "CBOR-INTEGER") - 1}};
+            return integer(data);
         } else if constexpr (std::is_same_v<T, Json::Array>) {
             Value::Array result;
             result.reserve(data.size());
@@ -433,6 +438,8 @@ bool dumpCompactJson(std::pmr::string &out, const Value &value, unsigned depth)
 
 void dump(std::pmr::string &out, const Value &value, unsigned depth)
 {
+    if (depth > maxJsonDepth)
+        throw CodecError("RESOURCE-REFUSED");
     std::visit([&](const auto &data) {
         using T = std::remove_cvref_t<decltype(data)>;
         if constexpr (std::is_same_v<T, std::monostate>) {
@@ -450,6 +457,8 @@ void dump(std::pmr::string &out, const Value &value, unsigned depth)
         } else if constexpr (std::is_same_v<T, std::string>) {
             quote(out, data);
         } else if constexpr (std::is_same_v<T, Bytes>) {
+            if (depth == maxJsonDepth)
+                throw CodecError("RESOURCE-REFUSED");
             out += "{\"$bytes\":\"";
             for (auto byte : data) {
                 out += hexDigits[byte >> 4];
@@ -520,7 +529,11 @@ Value requestValue(const Json &value)
             result.emplace_back(Value{std::string(key)}, requestValue(item));
         return {std::move(result)};
     }
-    throw CodecError("ADAPTER-REQUEST");
+    if (const auto *number = std::get_if<Number>(&value.data))
+        return integer(*number);
+    if (const auto *boolean = std::get_if<bool>(&value.data))
+        return {*boolean};
+    return {};
 }
 
 }
@@ -535,6 +548,13 @@ std::pmr::string dumpTwinRecord(ByteView record, std::pmr::memory_resource *scra
     std::pmr::string result(scratch);
     dump(result, decodeRecord(record), 0);
     result += '\n';
+    return result;
+}
+
+std::pmr::string dumpTwinValue(const Value &value, std::pmr::memory_resource *scratch, unsigned depth)
+{
+    std::pmr::string result(scratch);
+    dump(result, value, depth);
     return result;
 }
 

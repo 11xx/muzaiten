@@ -4,9 +4,7 @@
 #include "Twin.h"
 
 namespace muzaiten::musicdata {
-namespace {
-
-Value request(const char *path, const AdapterOptions &options)
+Value readAdapterRequest(const char *path, const AdapterOptions &options)
 {
     constexpr auto requestLimit = 1ULL << 20;
     TransformContext context(options.io);
@@ -22,6 +20,8 @@ Value request(const char *path, const AdapterOptions &options)
     requireRule(stream.eof(), "FRAME-IO");
     return parseRequestJson(json, &context.memory);
 }
+
+namespace {
 
 std::vector<std::string> requestList(const Value *value, const char *rule)
 {
@@ -42,7 +42,7 @@ std::vector<std::string> requestList(const Value *value, const char *rule)
 HistorySelection readAdapterSelection(const char *path, const AdapterOptions &options)
 {
     constexpr auto rule = "ADAPTER-SELECTION";
-    const auto body = request(path, options);
+    const auto body = readAdapterRequest(path, options);
     const auto *map = get<Value::Map>(&body);
     requireRule(map && map->size() == 2 && member(body, "histories"), rule);
     HistorySelection result{requestList(member(body, "listeners"), rule), std::nullopt};
@@ -55,7 +55,7 @@ HistorySelection readAdapterSelection(const char *path, const AdapterOptions &op
 SharingOptions readAdapterPolicy(const char *path, const AdapterOptions &options)
 {
     constexpr auto rule = "ADAPTER-SHARING-POLICY";
-    const auto body = request(path, options);
+    const auto body = readAdapterRequest(path, options);
     const auto *map = get<Value::Map>(&body);
     requireRule(map && map->size() <= 1, rule);
     SharingOptions sharing;

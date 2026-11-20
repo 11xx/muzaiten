@@ -153,6 +153,7 @@ mdm-conform export STATE_DIR PLAYLIST_ID private OUT
 mdm-conform export STATE_DIR PLAYLIST_ID sharing OUT [POLICY.json]
 mdm-conform export-history STATE_DIR SELECTION.json private OUT
 mdm-conform export-history STATE_DIR SELECTION.json sharing OUT [POLICY.json]
+mdm-conform view STATE_DIR QUERY.json
 ~~~
 
 The development adapter stores portable records in a private SQLite
@@ -303,3 +304,35 @@ file route. Its cancellation callback is checked as input advances and
 before returning success. A caller can select a smaller limit.
 `mzt-route FILE` exercises that policy through the file API. Each product
 ingress must call the policy on its own entry path.
+
+### Trusted views
+
+`view` reads a JSON request file or stdin with `-`. It supports
+`diagnostics`, `heads`, `canonical`, `annotation`, `preference`,
+`citation`, `sources` and `similar-covers`. These operations resolve
+the active holdings in one SQLite snapshot across accepted imports.
+The request may admit every origin with `"trust":{"all":true}`, or
+supply `"trust":{"origins":[...]}` with the exact origin TypeIDs.
+Omitting trust uses the model view. An explicit empty origin set
+admits no assertions. Diagnostics always describe the joined model.
+
+Exact key heads reflect effective supersession in the selected trust
+view. Annotation results include original heads, logical edit groups,
+a current value and any foreign-listener values. A rating can request
+`"selection":{"policy":"rating-active/1"}` with optional ordered
+`origins`, integer `min_at` and `max_at`, and nonnegative
+`tolerance_ms`. Categorical preferences preserve dislike, clear, erasure,
+withholding and an unobserved state. Values use the diagnostic twin's
+exact representation.
+
+Accepted aliases determine canonical groups. An authority key qualifies
+a member for canonical preference when the trusted key verifies the
+member's exact derived ID. Listen aliases also depend on the histories'
+listener groups. Citation queries qualify the held basis and expand an
+edit sibling one level. Sources list accepted listings and files for the
+recording and its playing tracks. Similar covers return direct neighbours.
+
+Requests are limited to 1 MiB. Responses are limited to 16 MiB and use
+the twin's JSON nesting limit. The adapter stages the entire JSON line
+before publishing it. A refusal or cancellation before publication
+leaves stdout empty. Reads leave committed holdings and schemas intact.

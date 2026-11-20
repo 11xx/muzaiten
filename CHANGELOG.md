@@ -12,6 +12,10 @@
   preserve portable identities and history, join compatible disclosures, and
   retain conflicting entity observations as claims.
 
+- The native music-data adapter queries committed holdings for trusted claim
+  heads, canonical alias groups, ratings, preferences, citation basis,
+  sources and direct similar covers. Views retain concurrent heads and
+  foreign attribution.
 - The native `mdm-conform` tool builds and dumps lossless diagnostic twins,
   extracts one active playlist or queue from a verified Music Library Bundle
   chain, and projects MZT and MHM files for sharing. File outputs are verified
