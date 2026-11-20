@@ -112,6 +112,9 @@ add_library(muzaiten_musicdata_adapter STATIC
     src/musicdata/AdapterRequest.cpp
     src/musicdata/AdapterStore.cpp
     src/musicdata/AdapterView.cpp
+    src/musicdata/AdapterListenView.cpp
+    src/musicdata/AdapterIdentifierView.cpp
+    src/musicdata/AdapterMetadataView.cpp
     src/musicdata/AdapterViewGraph.cpp
 )
 set_target_properties(muzaiten_musicdata_adapter PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)

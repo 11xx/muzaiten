@@ -5,6 +5,7 @@
 
 #include <glib.h>
 #include <memory_resource>
+#include <optional>
 
 namespace muzaiten::musicdata {
 
@@ -97,6 +98,11 @@ Digest linkKey(const Value &body);
 Digest linkKey(std::string_view from, std::string_view relation, std::string_view to);
 
 bool oneOf(std::string_view value, std::string_view choices);
+std::string_view identifierNamespace(std::string_view key);
+std::string normalizeIdentifierNamespace(std::string_view name);
+std::optional<std::string> normalizeIdentifier(std::string_view spelling, bool query);
+bool isMetadataField(std::string_view subject, std::string_view field);
+bool isCatalogueSource(std::string_view service, std::string_view item);
 bool aliasRelation(std::string_view relation);
 bool referenceRelation(std::string_view relation);
 bool markableMember(std::string_view kind, std::string_view path);

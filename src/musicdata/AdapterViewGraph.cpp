@@ -101,7 +101,8 @@ ViewTime ViewTime::read(const Value *value)
 
 ViewHoldings::ViewHoldings(AdapterDatabase &database, TransformContext &owner)
     : db(database), context(owner), version(db.schemaVersion()), byId(db, "SELECT raw FROM holdings WHERE key=?1"),
-      extension(db, "SELECT 1 FROM identities i JOIN holdings h ON h.key=i.id WHERE i.id=?1 AND i.kind='ext'")
+      extension(db, "SELECT 1 FROM identities i JOIN holdings h ON h.key=i.id WHERE i.id=?1 AND i.kind='ext'"),
+      trackOwner(db, "SELECT owner FROM identities WHERE id=?1 AND kind='track'")
 {
 }
 
@@ -114,6 +115,57 @@ std::optional<std::pair<RecordKind, Value>> ViewHoldings::find(std::string_view 
         result = decodeNamed(byId.bytes(0), context);
     byId.reset();
     return result;
+}
+
+std::optional<Value> ViewHoldings::findEntity(std::string_view id)
+{
+    const auto type = prefix(id);
+    if (type != "track") {
+        auto held = find(id);
+        if (held && recordName(held->first) == type)
+            return std::move(held->second);
+        return std::nullopt;
+    }
+    trackOwner.bind(1, id);
+    std::optional<std::pair<RecordKind, Value>> release;
+    if (trackOwner.next())
+        release = find(trackOwner.text(0));
+    trackOwner.reset();
+    if (!release || release->first != Release)
+        return std::nullopt;
+    const auto editableArray = [](Value *node) { return node ? std::get_if<Value::Array>(&node->data) : nullptr; };
+    if (auto *media = editableArray(editMember(release->second, "media"))) {
+        for (auto &medium : *media) {
+            if (auto *tracks = editableArray(editMember(medium, "tracks"))) {
+                for (auto &track : *tracks) {
+                    context.checkpoint();
+                    if (textMember(track, "id") == id)
+                        return std::move(track);
+                }
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+void ViewHoldings::scanAnchor(RecordKind kind, std::string_view anchor,
+    const std::function<void(const Value &)> &visit)
+{
+    requireRule(indexed(), "ADAPTER-STATE");
+    const auto role = kind == Link ? std::optional(HoldingRole::ContextDependent)
+        : kind == Evidence ? std::optional(HoldingRole::SelectedDependent) : scanRole(kind);
+    requireRule(role.has_value(), "ADAPTER-STATE");
+    AdapterQuery rows(db, "SELECT h.raw FROM holding_index x JOIN identities i ON i.id=x.key "
+        "JOIN holdings h ON h.key=x.key WHERE x.role=?1 AND x.anchor=?2 AND i.kind=?3");
+    rows.bind(1, static_cast<sqlite3_int64>(*role));
+    rows.bind(2, anchor);
+    rows.bind(3, recordName(kind));
+    while (rows.next()) {
+        context.checkpoint();
+        const auto [storedKind, body] = decodeNamed(rows.bytes(0), context);
+        requireRule(storedKind == kind, "ADAPTER-STATE");
+        visit(body);
+    }
 }
 
 bool ViewHoldings::isHeldExtension(std::string_view id)
@@ -204,46 +256,80 @@ AdapterViewGraph::AdapterViewGraph(ViewHoldings &store, TransformContext &owner,
 {
 }
 
-std::string_view AdapterViewGraph::intern(std::string_view id)
+std::string_view AdapterViewGraph::retain(std::string_view id)
 {
     const auto it = strings.find(id);
     return it != strings.end() ? std::string_view(*it) : std::string_view(*strings.emplace(id).first);
 }
 
-void AdapterViewGraph::loadAssertions(RecordKind kind, const AssertionKey *selection)
+void AdapterViewGraph::addRevision(RecordKind kind, const Value &body)
 {
-    holdings.scan(kind, [&](const Value &body) {
-        auto key = concreteAssertionKey(kind, body);
-        for (auto &field : key.fields)
-            field = intern(field);
-        const auto id = intern(textMember(body, "id"));
-        const auto edit = intern(textMember(body, "edit"));
-        const auto *value = member(body, "value");
-        const bool withheld = marked(value);
-        const auto *score = get<std::uint64_t>(value);
-        const auto index = revisions.size();
-        revisions.push_back({key, id, intern(textMember(body, "origin")), intern(textMember(body, "state")), edit,
-            intern(textMember(body, "private_derived")), ViewTime::read(member(body, "at")), privateDerived(body),
-            withheld, value && !edit.empty() && !withheld ? std::optional(valueDigest(*value)) : std::nullopt,
-            score ? std::optional(*score) : std::nullopt});
-        requireRule(byId.emplace(id, index).second, "ADAPTER-STATE");
-        keys.try_emplace(key, memory).first->second.revisions.push_back(index);
-        for (const auto &parent : items(member(body, "supersedes")))
-            namedParents.emplace_back(index, intern(asText(parent)));
-    }, selection);
+    auto key = concreteAssertionKey(kind, body);
+    for (auto &field : key.fields)
+        field = retain(field);
+    const auto id = retain(textMember(body, "id"));
+    const auto edit = retain(textMember(body, "edit"));
+    const auto *value = member(body, "value");
+    const bool withheld = marked(value);
+    const auto *score = get<std::uint64_t>(value);
+    const auto index = revisions.size();
+    revisions.push_back({key, id, retain(textMember(body, "origin")), retain(textMember(body, "state")), edit,
+        retain(textMember(body, "private_derived")), retain(textMember(body, "rule")),
+        ViewTime::read(member(body, "at")), privateDerived(body),
+        withheld, value && !edit.empty() && !withheld ? std::optional(valueDigest(*value)) : std::nullopt,
+        score ? std::optional(*score) : std::nullopt});
+    requireRule(byId.emplace(id, index).second, "ADAPTER-STATE");
+    keys.try_emplace(key, memory).first->second.revisions.push_back(index);
+    for (const auto &parent : items(member(body, "supersedes")))
+        namedParents.emplace_back(index, retain(asText(parent)));
 }
 
-void AdapterViewGraph::loadListens()
+void AdapterViewGraph::loadAssertions(RecordKind kind, const AssertionKey *selection)
 {
-    if (loadedListens)
+    holdings.scan(kind, [&](const Value &body) { addRevision(kind, body); }, selection);
+}
+
+void AdapterViewGraph::loadCatalogueComponent(std::string_view subject)
+{
+    if (!holdings.indexed()) {
+        loadAssertions(Link);
         return;
-    loadedListens = true;
-    holdings.scan(History, [&](const Value &body) {
-        histories.emplace(intern(textMember(body, "id")), intern(textMember(body, "listener")));
-    });
-    holdings.scan(Listen, [&](const Value &body) {
-        listens.emplace(intern(textMember(body, "id")), intern(textMember(body, "history")));
-    });
+    }
+    std::pmr::set<std::string_view> visited({subject}, memory);
+    ViewIds pending({subject}, memory);
+    while (!pending.empty()) {
+        const auto anchor = pending.back();
+        pending.pop_back();
+        holdings.scanAnchor(Link, anchor, [&](const Value &body) {
+            if (byId.contains(textMember(body, "id")))
+                return;
+            const auto relation = textMember(body, "relation");
+            const auto from = textMember(body, "from");
+            if (relation == "same-as") {
+                const auto to = textMember(body, "to");
+                requireRule(from == anchor || to == anchor, "ADAPTER-STATE");
+                const auto other = from == anchor ? to : from;
+                if (!visited.contains(other)) {
+                    const auto name = retain(other);
+                    visited.emplace(name);
+                    pending.push_back(name);
+                }
+            } else {
+                requireRule(relation == "identified-by" && from == anchor, "ADAPTER-STATE");
+            }
+            addRevision(Link, body);
+        });
+    }
+}
+
+void AdapterViewGraph::rememberListen(std::string_view id, std::string_view history)
+{
+    listens.emplace(retain(id), retain(history));
+}
+
+void AdapterViewGraph::rememberHistory(std::string_view id, std::string_view listener)
+{
+    histories.emplace(retain(id), retain(listener));
 }
 
 bool AdapterViewGraph::less(std::size_t a, std::size_t b) const
@@ -367,13 +453,23 @@ ViewLink AdapterViewGraph::link(const AssertionKey &key) const
     return found == keys.end() ? ViewLink{} : found->second.link;
 }
 
-std::string_view AdapterViewGraph::listenerOf(std::string_view listen) const
+std::string_view AdapterViewGraph::listenerOf(std::string_view listen)
 {
-    if (const auto entry = listens.find(listen); entry != listens.end()) {
-        if (const auto history = histories.find(entry->second); history != histories.end())
-            return history->second;
+    auto entry = listens.find(listen);
+    if (entry == listens.end()) {
+        const auto held = holdings.find(listen);
+        rememberListen(listen, held && held->first == Listen ? textMember(held->second, "history") : "");
+        entry = listens.find(listen);
     }
-    return {};
+    if (entry->second.empty())
+        return {};
+    auto history = histories.find(entry->second);
+    if (history == histories.end()) {
+        const auto held = holdings.find(entry->second);
+        rememberHistory(entry->second, held && held->first == History ? textMember(held->second, "listener") : "");
+        history = histories.find(entry->second);
+    }
+    return history->second;
 }
 
 std::string_view AdapterViewGraph::listenScope(const AssertionKey &key)
@@ -458,11 +554,8 @@ ViewAliases AdapterViewGraph::buildAliases(std::string_view relation)
 const ViewAliases &AdapterViewGraph::aliases(std::string_view relation)
 {
     auto &index = relation == "same-as" ? entities : relation == "same-listener" ? listeners : plays;
-    if (!index) {
-        if (relation == "same-listen" && linksByRelation.contains(relation))
-            loadListens();
+    if (!index)
         index.emplace(buildAliases(relation));
-    }
     return *index;
 }
 

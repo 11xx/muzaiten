@@ -90,6 +90,21 @@ bool canonicalValue(std::string_view format, std::string_view value)
     return false;
 }
 
+const Namespace *namespaceForScheme(std::string_view scheme)
+{
+    for (const auto &entry : identifierNamespaces) {
+        if (std::ranges::equal(scheme, entry.name, {}, lower))
+            return &entry;
+    }
+    return nullptr;
+}
+
+bool barcodeAlias(std::string_view scheme)
+{
+    return std::ranges::equal(scheme, std::string_view("upc"), {}, lower)
+        || std::ranges::equal(scheme, std::string_view("ean"), {}, lower);
+}
+
 struct ExternalKey {
     std::string_view scheme, value;
     explicit ExternalKey(std::string_view key)
@@ -100,19 +115,12 @@ struct ExternalKey {
         }
     }
     bool valid() const { return !scheme.empty() && !value.empty(); }
-    const Namespace *standard() const
-    {
-        for (const auto &entry : identifierNamespaces) {
-            if (std::ranges::equal(scheme, entry.name, {}, lower))
-                return &entry;
-        }
-        return nullptr;
-    }
+    const Namespace *standard() const { return namespaceForScheme(scheme); }
     bool canonical(const Namespace &entry) const
     {
         return scheme == entry.name && canonicalValue(entry.format, value);
     }
-    bool normalizable(const Namespace &entry) const
+    std::optional<std::string> normalizedValue(const Namespace &entry) const
     {
         std::string normalized;
         normalized.reserve(36);
@@ -124,10 +132,12 @@ struct ExternalKey {
             if (entry.format == "iswc" && c == '.')
                 continue;
             if (normalized.size() == 36)
-                return false;
+                return std::nullopt;
             normalized += entry.format == "uuid" ? lower(c) : entry.format == "isrc" ? upper(c) : c;
         }
-        return canonicalValue(entry.format, normalized);
+        if (!canonicalValue(entry.format, normalized))
+            return std::nullopt;
+        return normalized;
     }
 };
 
@@ -224,7 +234,7 @@ void metadata(const Value &body, const Value &value, bool catalogue)
     for (const auto &id : identifiers) {
         const ExternalKey key(asText(id));
         const auto *standard = key.standard();
-        requireRule(key.valid() && (!standard || key.canonical(*standard) || !key.normalizable(*standard)), rule);
+        requireRule(key.valid() && (!standard || key.canonical(*standard) || !key.normalizedValue(*standard)), rule);
     }
     constexpr auto script = R"(\A[A-Z][a-z]{3}\z)";
     requireRule(lexical(member(fields, "country"), R"(\A[A-Z]{2}\z)")
@@ -549,6 +559,44 @@ Digest valueDigest(const Value &value)
     Sha256 hash;
     hash.add(encodeRecord(value));
     return hash.finish();
+}
+
+std::string_view identifierNamespace(std::string_view key)
+{
+    return ExternalKey(key).scheme;
+}
+
+std::string normalizeIdentifierNamespace(std::string_view name)
+{
+    if (const auto *standard = namespaceForScheme(name))
+        return std::string(standard->name);
+    return barcodeAlias(name) ? "barcode" : std::string(name);
+}
+
+std::optional<std::string> normalizeIdentifier(std::string_view spelling, bool query)
+{
+    ExternalKey key(spelling);
+    if (!key.valid())
+        return std::nullopt;
+    if (query && barcodeAlias(key.scheme))
+        key.scheme = "barcode";
+    const auto *standard = key.standard();
+    if (!standard)
+        return std::string(spelling);
+    if (auto value = key.normalizedValue(*standard))
+        return std::string(standard->name) + ':' + *value;
+    return std::nullopt;
+}
+
+bool isMetadataField(std::string_view subject, std::string_view field)
+{
+    return metadataField(subject, field);
+}
+
+bool isCatalogueSource(std::string_view service, std::string_view item)
+{
+    return regex(service, R"(\A[a-z0-9]+(?:[.-][a-z0-9]+)*\z)")
+        && (item.empty() || regex(item, R"(\A[a-z][a-z0-9-]*\z)"));
 }
 
 bool oneOf(std::string_view value, std::string_view choices)

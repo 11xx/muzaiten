@@ -34,7 +34,7 @@ struct ViewTime {
 
 struct ViewRevision {
     AssertionKey key;
-    std::string_view id, origin, state, edit, privateEndpoint;
+    std::string_view id, origin, state, edit, privateEndpoint, rule;
     ViewTime at;
     bool privateDerived, withheld;
     std::optional<Digest> value;
@@ -61,6 +61,9 @@ class ViewHoldings {
 public:
     ViewHoldings(AdapterDatabase &db, TransformContext &context);
     std::optional<std::pair<RecordKind, Value>> find(std::string_view id);
+    std::optional<Value> findEntity(std::string_view id);
+    bool indexed() const { return version > 1; }
+    void scanAnchor(RecordKind kind, std::string_view anchor, const std::function<void(const Value &)> &visit);
     bool isHeldExtension(std::string_view id);
     void scan(RecordKind kind, const std::function<void(const Value &)> &visit,
         const AssertionKey *key = nullptr);
@@ -69,7 +72,7 @@ private:
     AdapterDatabase &db;
     TransformContext &context;
     sqlite3_int64 version;
-    AdapterQuery byId, extension;
+    AdapterQuery byId, extension, trackOwner;
 };
 
 class ViewAliases {
@@ -93,8 +96,11 @@ private:
 class AdapterViewGraph {
 public:
     AdapterViewGraph(ViewHoldings &holdings, TransformContext &context, const ViewTrust &trust);
+    void loadCatalogueComponent(std::string_view subject);
     void loadAssertions(RecordKind kind, const AssertionKey *key = nullptr);
-    void loadListens();
+    std::string_view retain(std::string_view text);
+    void rememberListen(std::string_view id, std::string_view history);
+    void rememberHistory(std::string_view id, std::string_view listener);
     void resolve(bool diagnostics = false);
 
     const ViewRevision &revision(std::size_t index) const { return revisions[index]; }
@@ -115,14 +121,14 @@ public:
 
     const ViewAliases &aliases(std::string_view relation);
     const ViewAliases &subjectAliases(std::string_view subject);
-    std::string_view listenerOf(std::string_view listen) const;
+    std::string_view listenerOf(std::string_view listen);
     bool less(std::size_t a, std::size_t b) const;
     std::size_t representative(const ViewRevisions &group) const;
     std::pmr::vector<ViewRevisions> logicalHeads(const ViewRevisions &groupRevisions,
         const ViewRevisions &keyHeads) const;
 
 private:
-    std::string_view intern(std::string_view id);
+    void addRevision(RecordKind kind, const Value &body);
     void collapseEdits(bool report);
     ViewAliases buildAliases(std::string_view relation);
     std::string_view listenScope(const AssertionKey &key);
@@ -150,7 +156,6 @@ private:
     std::pmr::set<std::string_view> coherentEdits;
     std::pmr::map<std::string_view, std::string_view> histories, listens;
     std::optional<ViewAliases> entities, listeners, plays;
-    bool loadedListens = false;
 };
 
 }

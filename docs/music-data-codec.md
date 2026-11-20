@@ -309,7 +309,9 @@ ingress must call the policy on its own entry path.
 
 `view` reads a JSON request file or stdin with `-`. It supports
 `diagnostics`, `heads`, `canonical`, `annotation`, `preference`,
-`citation`, `sources` and `similar-covers`. These operations resolve
+`citation`, `sources`, `similar-covers`, `binding`, `count`,
+`recording-counts`, `identifiers`, `identifier-lookup`,
+`preferred-identifier` and `metadata`. These operations resolve
 the active holdings in one SQLite snapshot across accepted imports.
 The request may admit every origin with `"trust":{"all":true}`, or
 supply `"trust":{"origins":[...]}` with the exact origin TypeIDs.
@@ -331,6 +333,34 @@ member's exact derived ID. Listen aliases also depend on the histories'
 listener groups. Citation queries qualify the held basis and expand an
 edit sibling one level. Sources list accepted listings and files for the
 recording and its playing tracks. Similar covers return direct neighbours.
+
+A `binding` request takes a `listen` ID and reports its own witness
+or direct link decision alongside the joined listen component's
+decision. An unheld listen refuses. Both count views take a `listener`
+ID, `histories` as an ID list or `"all"`, and `policy` as a
+qualification policy name or `"none"`. `count` partitions the listener's
+universe and accepts an optional `recording` filter. `recording-counts`
+returns the nonzero recording rows from the same component decisions.
+An ambiguous component can contribute to several recording rows.
+
+`identifiers` takes a `subject` and groups accepted heads, raw candidate
+heads, and source-stated observations separately. `identifier-lookup`
+takes an `identifier` key and reports normalized matches with their
+carried subjects, candidate claims, and observation IDs.
+`preferred-identifier` takes a `subject`, ordered `namespaces`, and
+optional ordered `prefer` keys. A preferred handle requires a unique
+match under the same trust policy. The assigned canonical TypeID and
+stored references remain usable regardless of the preferred handle.
+
+`metadata` takes a `subject` and optional ordered `sources`. A source
+descriptor names a catalogue item with `service`, optional `item`, and
+`key`, or a private source with one of `file`, `listing`, or `key`.
+The view selects available fields by source rank and observation time,
+with per-field basis and conflicts. Null and observed empty values are
+available values. Withheld and missing fields allow another observation
+or a concrete creation field to supply the value. Trusted observation
+IDs remain inspectable, including observations that supply no selected
+field.
 
 Requests are limited to 1 MiB. Responses are limited to 16 MiB and use
 the twin's JSON nesting limit. The adapter stages the entire JSON line

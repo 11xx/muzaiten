@@ -1,4 +1,5 @@
-#include "musicdata/AdapterStore.h"
+#include "musicdata/AdapterRequest.h"
+#include "musicdata/AdapterView.h"
 #include "musicdata/Twin.h"
 
 #include <csignal>
@@ -18,6 +19,14 @@ try {
         }, {});
     } else if (operation == "holdings") {
         visitAdapterState(state, {}, [](ByteView raw) { std::cout << dumpTwinRecord(raw); });
+    } else if (argc == 4 && (operation == "view-stage-budget" || operation == "view-output-budget")) {
+        AdapterOptions options;
+        const auto request = readAdapterRequest(argv[3], options);
+        if (operation == "view-stage-budget")
+            options.io.limits.stageBytes = 64;
+        else
+            options.io.limits.outputBytes = 64;
+        queryAdapterView(state, request, std::cout, options);
     } else if (argc == 4 && (operation == "cancel" || operation == "crash")) {
         AdapterOptions options;
         options.io.cancelled = [&] {
@@ -39,5 +48,6 @@ try {
     return std::cout ? 0 : 2;
 } catch (const CodecError &error) {
     std::cerr << error.what() << '\n';
-    return std::string_view(error.what()) == "CANCELLED" ? 4 : 1;
+    const std::string_view rule(error.what());
+    return rule == "CANCELLED" ? 4 : rule == "RESOURCE-REFUSED" ? 3 : 1;
 }

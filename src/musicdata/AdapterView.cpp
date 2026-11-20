@@ -1,9 +1,7 @@
 #include "AdapterView.h"
 
-#include "AdapterViewGraph.h"
+#include "AdapterViewInternal.h"
 #include "TransformRecords.h"
-#include "Twin.h"
-#include "TypeId.h"
 
 #include <algorithm>
 #include <ranges>
@@ -12,35 +10,7 @@ namespace muzaiten::musicdata {
 namespace {
 
 using enum RecordKind;
-constexpr auto requestRule = "VIEW-REQUEST";
 constexpr auto selectionRule = "VIEW-SELECTION";
-
-void checkFields(const Value &object, std::string_view allowed, const char *rule)
-{
-    const auto *map = get<Value::Map>(&object);
-    requireRule(map && std::ranges::all_of(*map, [&](const auto &field) {
-        return oneOf(asText(field.first), allowed);
-    }), rule);
-}
-
-std::string_view requireText(const Value *field, const char *rule = requestRule)
-{
-    const auto *value = get<std::string>(field);
-    requireRule(value, rule);
-    return *value;
-}
-
-std::string_view requireId(const Value *field, std::string_view kind = {}, const char *rule = requestRule)
-{
-    const auto id = requireText(field, rule);
-    try {
-        const auto parsed = TypeId::parse(id);
-        requireRule(!parsed.prefix.empty() && (kind.empty() || parsed.prefix == kind), rule);
-    } catch (const CodecError &) {
-        throw CodecError(rule);
-    }
-    return id;
-}
 
 auto originList(const Value *field, const char *rule)
 {
@@ -114,10 +84,11 @@ ActivePolicy readActivePolicy(const Value &value)
     return policy;
 }
 
-enum class ViewName { Diagnostics, Heads, Canonical, Annotation, Preference, Citation, Sources, SimilarCovers };
+enum class ViewName { Diagnostics, Heads, Canonical, Annotation, Preference, Citation, Sources, SimilarCovers, Listening, Identifier, Metadata };
 
 struct ViewRequest {
     ViewName name;
+    std::string_view operation;
     ViewTrust trust;
     std::string_view listener, subject, kind;
     AssertionKey key{};
@@ -131,13 +102,21 @@ ViewRequest readViewRequest(const Value &body)
         {"diagnostics", ViewName::Diagnostics}, {"heads", ViewName::Heads}, {"canonical", ViewName::Canonical},
         {"annotation", ViewName::Annotation}, {"preference", ViewName::Preference}, {"citation", ViewName::Citation},
         {"sources", ViewName::Sources}, {"similar-covers", ViewName::SimilarCovers},
+        {"binding", ViewName::Listening}, {"count", ViewName::Listening}, {"recording-counts", ViewName::Listening},
+        {"identifiers", ViewName::Identifier}, {"identifier-lookup", ViewName::Identifier},
+        {"preferred-identifier", ViewName::Identifier}, {"metadata", ViewName::Metadata},
     };
     const auto found = std::ranges::find(names, name, [](const auto &entry) { return entry.first; });
     requireRule(found != std::end(names), "VIEW-UNKNOWN");
     ViewRequest result{};
     result.name = found->second;
+    result.operation = name;
     result.trust = readTrust(member(body, "trust"));
     switch (result.name) {
+    case ViewName::Listening:
+    case ViewName::Identifier:
+    case ViewName::Metadata:
+        break;
     case ViewName::Diagnostics:
         checkFields(body, "view", requestRule);
         break;
@@ -182,53 +161,6 @@ ViewRequest readViewRequest(const Value &body)
     }
     return result;
 }
-
-class ViewOutput {
-public:
-    ViewOutput(std::ostream &stream, TransformContext &owner) : json(stream), context(owner) {}
-
-    void literal(std::string_view value)
-    {
-        if (!value.empty())
-            json.write(value.data(), static_cast<std::streamsize>(value.size()));
-    }
-
-    void value(const Value *data, unsigned depth)
-    {
-        if (!data) {
-            literal("null");
-            return;
-        }
-        literal(dumpTwinValue(*data, &context.memory, depth));
-    }
-
-    void text(std::string_view name)
-    {
-        const auto data = stringValue(name);
-        value(&data, 0);
-    }
-
-    void ids(const auto &ids)
-    {
-        array(ids, [&](auto id) { text(id); });
-    }
-
-    void array(const auto &entries, const auto &element)
-    {
-        literal("[");
-        std::string_view separator;
-        for (const auto &entry : entries) {
-            literal(separator);
-            element(entry);
-            separator = ",";
-        }
-        literal("]");
-    }
-
-private:
-    std::ostream &json;
-    TransformContext &context;
-};
 
 void outputHeads(ViewOutput &out, const AdapterViewGraph &graph, const auto &revisions)
 {
@@ -483,9 +415,18 @@ void outputCitation(ViewOutput &out, AdapterViewGraph &graph, ViewHoldings &hold
     out.literal("}");
 }
 
-void runView(const ViewRequest &query, ViewHoldings &holdings, ViewOutput &out, TransformContext &context)
+void runView(const ViewRequest &query, const Value &request, ViewHoldings &holdings, ViewOutput &out, TransformContext &context)
 {
     AdapterViewGraph graph(holdings, context, query.trust);
+    switch (query.name) {
+    case ViewName::Listening:
+        return outputListenView(query.operation, request, query.trust, graph, holdings, out, context);
+    case ViewName::Identifier:
+        return outputIdentifierView(query.operation, request, query.trust, graph, holdings, out, context);
+    case ViewName::Metadata:
+        return outputMetadataView(request, query.trust, graph, holdings, out, context);
+    default: break;
+    }
     if (query.name == ViewName::Heads) {
         graph.loadAssertions(query.key.record, &query.key);
         graph.resolve();
@@ -528,6 +469,9 @@ void runView(const ViewRequest &query, ViewHoldings &holdings, ViewOutput &out, 
     case ViewName::Citation: outputCitation(out, graph, holdings, cited->second, context); break;
     case ViewName::Sources: outputSources(out, graph, query.subject, context); break;
     case ViewName::SimilarCovers: outputCovers(out, graph, query.subject, context); break;
+    case ViewName::Listening:
+    case ViewName::Identifier:
+    case ViewName::Metadata:
     case ViewName::Heads: break;
     }
 }
@@ -549,7 +493,7 @@ try {
         AdapterTransaction transaction(db);
         ViewHoldings holdings(db, context);
         ViewOutput json(staged.output(), context);
-        runView(query, holdings, json, context);
+        runView(query, request, holdings, json, context);
         json.literal("\n");
         transaction.commit();
     }

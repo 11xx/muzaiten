@@ -16,6 +16,11 @@
   heads, canonical alias groups, ratings, preferences, citation basis,
   sources and direct similar covers. Views retain concurrent heads and
   foreign attribution.
+- Native music-data views report listen bindings, scoped play counts, and
+  whole-library recording counts. Identifier lookup keeps shared codes
+  ambiguous across independent subjects. Metadata selection reports source
+  lineage, per-field provenance, and conflicts. These development queries
+  read committed adapter state without changing portable records.
 - The native `mdm-conform` tool builds and dumps lossless diagnostic twins,
   extracts one active playlist or queue from a verified Music Library Bundle
   chain, and projects MZT and MHM files for sharing. File outputs are verified
