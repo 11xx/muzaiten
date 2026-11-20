@@ -2535,6 +2535,10 @@ int main(int argc, char **argv) try
                         qPrintable(count(QStringLiteral("unknown"))), wake.isDouble() ? qPrintable(QString::number(wake.toInteger())) : "none");
                 }
             }
+            const auto secrets = response.value(QStringLiteral("secret_storage")).toObject();
+            if (command == QLatin1String("extensions-status") && !secrets.isEmpty())
+                std::printf("Credential storage: %s (%s)\n", qPrintable(secrets.value(QStringLiteral("backend")).toString()),
+                            qPrintable(secrets.value(QStringLiteral("state")).toString()));
             if (values.isEmpty()) std::printf("No extensions found\n");
             if (!response.value(QStringLiteral("storage_ready")).toBool())
                 std::printf("Report storage is not ready: %s\n", qPrintable(response.value(QStringLiteral("storage_error")).toString()));

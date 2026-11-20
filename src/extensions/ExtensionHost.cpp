@@ -4,6 +4,7 @@
 #include "extensions/ExtensionMediaResolver.h"
 #include "extensions/ExtensionOutbox.h"
 #include "extensions/ExtensionProcess.h"
+#include "extensions/ExtensionSecrets.h"
 #include "app/AppPaths.h"
 #include "core/MediaRef.h"
 #include "db/SettingsStore.h"
@@ -15,12 +16,14 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QPointer>
 #include <QRegularExpression>
 #include <QSet>
 #include <QTimer>
+#include <QStringDecoder>
 #include <algorithm>
 #include <limits>
 #include <map>
@@ -28,6 +31,31 @@
 
 namespace {
 constexpr qsizetype maxConcurrentSignIns = 8;
+const QString secretBackendSetting = QStringLiteral("extensions/secret-backend");
+
+ExtensionSecretBackend readSecretBackend(SettingsStore &settings)
+{
+    return settings.setting(secretBackendSetting) == QStringLiteral("session-memory")
+        ? ExtensionSecretBackend::SessionMemory : ExtensionSecretBackend::Keyring;
+}
+
+std::optional<ExtensionSecrets::Operation> secretMethod(const QString &method)
+{
+    using Operation = ExtensionSecrets::Operation;
+    if (method == QStringLiteral("secrets.get")) return Operation::Get;
+    if (method == QStringLiteral("secrets.put")) return Operation::Put;
+    if (method == QStringLiteral("secrets.delete")) return Operation::Delete;
+    return {};
+}
+std::optional<QString> secretText(QByteArrayView bytes)
+{
+    QStringDecoder decoder(QStringDecoder::Utf8, QStringConverter::Flag::Stateless
+        | QStringConverter::Flag::ConvertInitialBom);
+    QString text = decoder.decode(bytes);
+    if (decoder.hasError()) return {};
+    return text;
+}
+
 qint64 now() { return QDateTime::currentMSecsSinceEpoch(); }
 QString approvalKey(const QString &id) { return QStringLiteral("extensions/approval/") + id; }
 struct Approval {
@@ -88,6 +116,7 @@ public:
         QVector<ExtensionStoredConnection> connections;
         std::optional<ExtensionConnectionRef> binding;
         std::shared_ptr<ExtensionProcess::Incoming> opening;
+        std::shared_ptr<std::atomic_bool> secretBinding;
         bool removing = false, allowAfterRemoval = false, waking = false, wakeFailed = false;
         int activeWork = 0;
         bool activeHoldStarted = false;
@@ -106,6 +135,7 @@ public:
     Timing timing;
     SettingsStore &settings;
     ExtensionOutbox outbox;
+    ExtensionSecrets secrets;
     ExtensionMediaResolver mediaResolver;
     std::map<QString, Entry> entries;
     QHash<Async::RequestId, QString> requests;
@@ -118,6 +148,8 @@ public:
 
     Impl(ExtensionHost *owner, Paths p, SettingsStore &store, Timing limits)
         : q(owner), paths(std::move(p)), timing(limits), settings(store), outbox(paths.outboxPath),
+          secrets({paths.profileRoot, paths.configRoot, QFileInfo(paths.outboxPath).absolutePath(),
+                   paths.dataRoot}, readSecretBackend(settings)),
           mediaResolver([this](QString id, QString method, QJsonObject params, auto done) {
               return request(id, method, params, std::move(done));
           }, [this](auto id) { cancel(id); })
@@ -133,6 +165,7 @@ public:
                 ? ExtensionStatus::State::Stopped : ExtensionStatus::State::NeedsApproval;
             entries.emplace(status.id, std::move(entry));
         }
+        secrets.changed = [this] { emit q->extensionsChanged(); };
         wakeTimer.setSingleShot(true);
         wakeTimer.setTimerType(Qt::PreciseTimer);
         QObject::connect(&wakeTimer, &QTimer::timeout, q, [this] { serviceWakes(); });
@@ -205,9 +238,15 @@ public:
         auto *entry = find(id);
         return entry && entry->signIn && entry->signIn->ownedBy(owner) ? entry->signIn : nullptr;
     }
+    static void invalidateSecretBinding(Entry &entry)
+    {
+        if (entry.secretBinding) *entry.secretBinding = false;
+        entry.secretBinding.reset();
+    }
     static void clearBinding(Entry &entry)
     {
         invalidateSignIn(entry, false);
+        invalidateSecretBinding(entry);
         entry.binding.reset();
         entry.activeWork = 0;
         entry.manifest.status.readiness.erase(
@@ -221,11 +260,85 @@ public:
         clearBinding(entry);
         if (previous && entry.process) entry.process->retireConnection(*previous);
     }
+    bool currentSecretBinding(const Entry &entry, quint64 generation, const ExtensionConnectionRef &ref) const
+    {
+        const auto *row = currentConnection(entry);
+        return !shuttingDown && live(entry, generation) && !entry.opening && !entry.removing && !entry.blocked
+            && entry.binding == ref && row && row->status.ref == ref && row->fingerprint == entry.approval.fingerprint
+            && entry.approval.enabled && entry.approval.fingerprint == entry.manifest.fingerprint
+            && entry.manifest.status.granted.contains(ExtensionSecrets::capability);
+    }
+    void requestSecret(Entry &entry, quint64 generation, ExtensionSecrets::Operation operation,
+                       const QJsonObject &params, const std::shared_ptr<ExtensionProcess::Incoming> &incoming,
+                       ExtensionProcess::IncomingReply reply)
+    {
+        if (!entry.manifest.status.granted.contains(ExtensionSecrets::capability)) {
+            reply({}, QStringLiteral("capability_denied"));
+            return;
+        }
+        const auto ref = ExtensionConnectionRef::read(params);
+        if (!ref || !currentSecretBinding(entry, generation, *ref)) {
+            reply({}, QStringLiteral("stale_connection"));
+            return;
+        }
+        const auto slot = params.value(QStringLiteral("slot")).toString();
+        const bool put = operation == ExtensionSecrets::Operation::Put;
+        if (params.size() != (put ? 4 : 3) || !entry.manifest.secretSlots.contains(slot)) {
+            reply({}, QStringLiteral("invalid_secret_request"));
+            return;
+        }
+        QByteArray value;
+        if (put) {
+            const auto text = params.value(QStringLiteral("value")).toString();
+            value = text.toUtf8();
+            if (value.isEmpty() || value.size() > ExtensionSecrets::maxValueBytes || secretText(value) != text) {
+                reply({}, QStringLiteral("invalid_secret_request"));
+                return;
+            }
+        }
+
+        if (!entry.secretBinding) entry.secretBinding = std::make_shared<std::atomic_bool>(true);
+        const auto permit = entry.secretBinding;
+        const auto id = entry.manifest.status.id;
+        const QDeadlineTimer deadline(incoming->remainingMs(), Qt::PreciseTimer);
+        secrets.request(id, entry.approval.fingerprint, ref->id, slot, operation, std::move(value), deadline,
+            [incoming, permit] { return *permit && incoming->active(); },
+            [this, id, ref = *ref, generation, operation, incoming, permit, reply = std::move(reply)]
+            (ExtensionSecrets::Result result, QByteArray bytes) {
+                if (!incoming->active()) return;
+                const auto *current = find(id);
+                if (!current || !*permit || !currentSecretBinding(*current, generation, ref)) {
+                    reply({}, QStringLiteral("stale_connection"));
+                    return;
+                }
+                using Result = ExtensionSecrets::Result;
+                switch (result) {
+                case Result::Missing: reply({}, QStringLiteral("secret_missing")); return;
+                case Result::Locked: reply({}, QStringLiteral("secret_locked")); return;
+                case Result::Denied: reply({}, QStringLiteral("secret_denied")); return;
+                case Result::Unavailable: reply({}, QStringLiteral("storage_unavailable")); return;
+                case Result::Busy: reply({}, QStringLiteral("storage_busy")); return;
+                case Result::Cancelled: reply({}, QStringLiteral("canceled")); return;
+                case Result::Ok: break;
+                }
+                auto response = ref.toJson();
+                if (operation == ExtensionSecrets::Operation::Get) {
+                    const auto text = secretText(bytes);
+                    if (!text) { reply({}, QStringLiteral("storage_unavailable")); return; }
+                    response.insert(QStringLiteral("value"), *text);
+                }
+                reply(std::move(response), {});
+            });
+    }
     void requested(const QString &id, quint64 generation, const QString &method, const QJsonObject &params,
                    const std::shared_ptr<ExtensionProcess::Incoming> &incoming, ExtensionProcess::IncomingReply reply)
     {
         auto *entry = find(id);
         if (!entry || !live(*entry, generation) || shuttingDown) { reply({}, QStringLiteral("extension_unavailable")); return; }
+        if (const auto operation = secretMethod(method)) {
+            requestSecret(*entry, generation, *operation, params, incoming, std::move(reply));
+            return;
+        }
         if (method == ExtensionSignIn::capability) {
             if (!entry->manifest.status.granted.contains(ExtensionSignIn::capability))
                 reply({}, QStringLiteral("capability_denied"));
@@ -254,6 +367,7 @@ public:
             reply({}, QStringLiteral("stale_connection")); return;
         }
         entry->opening = incoming;
+        invalidateSecretBinding(*entry);
         invalidateSignIn(*entry);
         ExtensionConnectionOperation operation;
         operation.kind = ExtensionConnectionOperation::Kind::Open;
@@ -385,6 +499,7 @@ public:
         const auto *row = currentConnection(entry);
         if (!row || row->status.ref != ref || entry.opening || entry.removing || !initialized || shuttingDown) return false;
         entry.removing = true;
+        invalidateSecretBinding(entry);
         invalidateSignIn(entry);
         ExtensionConnectionOperation operation;
         operation.kind = ExtensionConnectionOperation::Kind::Remove;
@@ -706,7 +821,7 @@ public:
         if (shutdownDone.empty()) return;
         bool running = false;
         for (auto &[id, entry] : entries) if (entry.process && entry.process->running()) running = true;
-        if (outboxClosed && !running) { finishShutdown(true); return; }
+        if (outboxClosed && !running && secrets.idle()) { finishShutdown(true); return; }
         if (now() >= shutdownDeadline) {
             emit q->notice(QStringLiteral("Extension shutdown exceeded its budget; retained reports will recover on restart"), 12000);
             finishShutdown(false);
@@ -718,6 +833,8 @@ ExtensionHost::Paths ExtensionHost::defaultPaths(const AppPaths::Profile &profil
 {
     Paths paths;
     const QString &root = profile.root;
+    paths.profileRoot = root;
+    paths.configRoot = profile.config;
     paths.dataRoot = QDir(AppPaths::dataDir(profile, true)).filePath(QStringLiteral("extensions-data"));
     paths.stateRoot = QDir(AppPaths::stateDir(profile, true)).filePath(QStringLiteral("extensions"));
     paths.cacheRoot = QDir(AppPaths::cacheDir(profile, true)).filePath(QStringLiteral("extensions"));
@@ -738,6 +855,7 @@ ExtensionHost::ExtensionHost(Paths paths, SettingsStore &settings, Timing timing
     : QObject(parent), d(std::make_unique<Impl>(this, std::move(paths), settings, timing)) {}
 ExtensionHost::~ExtensionHost()
 {
+    d->secrets.stop();
     for (auto &[id, entry] : d->entries) delete entry.signIn;
 }
 QVector<ExtensionStatus> ExtensionHost::extensions() const
@@ -760,6 +878,16 @@ QVector<ExtensionStatus> ExtensionHost::extensions() const
     return statuses;
 }
 QString ExtensionHost::lastError() const { return d->error; }
+ExtensionSecretStatus ExtensionHost::secretStatus() const { return d->secrets.status(); }
+bool ExtensionHost::selectSecretBackend(ExtensionSecretBackend backend)
+{
+    if (d->shuttingDown) return false;
+    if (d->secrets.status().backend == backend) return true;
+    if (!d->settings.setSetting(secretBackendSetting, backend == ExtensionSecretBackend::SessionMemory
+            ? QStringLiteral("session-memory") : QStringLiteral("keyring"))) return false;
+    d->secrets.selectBackend(backend);
+    return true;
+}
 bool ExtensionHost::setEnabled(const QString &id, bool enabled, bool acknowledgeBacklog,
                                const QStringList &optionalGrants)
 {
@@ -965,6 +1093,7 @@ void ExtensionHost::shutdown(std::chrono::milliseconds budget, std::function<voi
         return;
     }
     d->shuttingDown = true;
+    d->secrets.stop();
     d->maintenance.stop();
     d->wakeTimer.stop();
     if (done) d->shutdownDone.push_back(std::move(done));
@@ -984,6 +1113,7 @@ QJsonObject ExtensionHost::handleIpc(const QString &command, const QJsonObject &
         const QString id = args.value(QStringLiteral("id")).toString();
         for (const auto &status : extensions()) if (id.isEmpty() || status.id == id) values.append(extensionStatusJson(status));
         return {{QStringLiteral("ok"), true}, {QStringLiteral("extensions"), values},
+                {QStringLiteral("secret_storage"), secretStatus().toJson()},
                 {QStringLiteral("storage_ready"), d->initialized && d->backlogsLoaded}, {QStringLiteral("storage_error"), d->error}};
     }
     const QString id = args.value(QStringLiteral("id")).toString();

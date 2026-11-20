@@ -6,7 +6,7 @@
 struct ExtensionManifest {
     ExtensionStatus status;
     QString path;
-    QStringList arguments;
+    QStringList arguments, secretSlots;
     QByteArray fingerprint;
     bool valid = false;
 };

@@ -101,3 +101,23 @@ the packages does not determine a service's permission to use its API.
 
 See [state and paths](state-and-paths.md) for discovery and storage locations,
 and [the asynchronous core](async-core.md) for runtime ownership.
+
+
+## Credential storage
+
+Some extensions request the optional `secrets` capability to store
+credentials for their approved local connection. Review the capability when
+enabling the helper or through **Grant capability…**. Sign-in prompts have a
+separate permission.
+
+In **Extensions**, **Credential storage** selects the backend for this
+profile. **OS keyring** uses the desktop Secret Service. Status distinguishes
+a locked keyring, denied access and an unavailable service from provider
+readiness. Start or unlock the keyring through the desktop, then retry sign-in.
+The keyring is checked when an approved extension requests a credential.
+
+**Memory for this session** lets a helper use credentials until you quit
+Muzaiten or switch back to the keyring. The choice is saved and memory begins
+empty each time Muzaiten starts. Keyring records stay in place when you
+switch backends. The queue, undelivered reports and pending provider work
+remain available during storage and upstream outages.

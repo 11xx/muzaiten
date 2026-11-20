@@ -20,6 +20,7 @@ public:
     struct Paths {
         QStringList manifestDirs;
         QString dataRoot, stateRoot, cacheRoot, outboxPath;
+        QString profileRoot, configRoot;
     };
     struct Timing {
         int maintenanceMs = 1000;
@@ -35,6 +36,8 @@ public:
     bool setEnabled(const QString &id, bool enabled, bool acknowledgeBacklog = false,
                     const QStringList &optionalGrants = {});
     QString lastError() const;
+    ExtensionSecretStatus secretStatus() const;
+    bool selectSecretBackend(ExtensionSecretBackend backend);
     bool beginSignIn(const QString &id, const ExtensionConnectionRef &connection, const QString &owner);
     ExtensionSignIn::View signInView(const QString &id, const QString &owner) const;
     void cancelSignIn(const QString &id, const QString &owner);

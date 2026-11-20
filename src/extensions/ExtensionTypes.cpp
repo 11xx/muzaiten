@@ -106,3 +106,18 @@ QJsonObject extensionStatusJson(const ExtensionStatus &status)
             {QStringLiteral("actions"), actions}, {QStringLiteral("outbox_backlog"), status.outboxBacklog},
             {QStringLiteral("oldest_unacked_ms"), status.oldestUnackedMs}, {QStringLiteral("last_error"), status.lastError}};
 }
+
+QJsonObject ExtensionSecretStatus::toJson() const
+{
+    QString state;
+    switch (health) {
+    case ExtensionSecretHealth::Unchecked: state = QStringLiteral("unchecked"); break;
+    case ExtensionSecretHealth::Ready: state = QStringLiteral("ready"); break;
+    case ExtensionSecretHealth::Locked: state = QStringLiteral("locked"); break;
+    case ExtensionSecretHealth::Denied: state = QStringLiteral("denied"); break;
+    case ExtensionSecretHealth::Unavailable: state = QStringLiteral("unavailable"); break;
+    }
+    const bool session = backend == ExtensionSecretBackend::SessionMemory;
+    return {{QStringLiteral("backend"), session ? QStringLiteral("session-memory") : QStringLiteral("keyring")},
+            {QStringLiteral("state"), state}, {QStringLiteral("persistent"), !session}};
+}

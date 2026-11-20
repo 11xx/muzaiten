@@ -7,6 +7,7 @@
 namespace ExtensionSignIn { struct View; struct Prompt; }
 
 class CoreClient;
+class QComboBox;
 class QLabel;
 class QPushButton;
 class QTableWidget;
@@ -20,6 +21,7 @@ public:
 private:
     void refresh();
     void updateActions();
+    void selectSecretBackend(int index);
     void setSelectedEnabled(bool enabled, const QStringList &grants = {});
     void grantOptional();
     void changeConnection(bool remove);
@@ -36,6 +38,8 @@ private:
     bool m_signInQuery = false, m_signInDirty = false, m_promptWaiting = false;
     QTableWidget *m_table = nullptr;
     QLabel *m_message = nullptr;
+    QComboBox *m_secretBackend = nullptr;
+    QLabel *m_secretStatus = nullptr;
     QPushButton *m_enable = nullptr;
     QPushButton *m_disable = nullptr;
     QPushButton *m_grant = nullptr;

@@ -9,6 +9,7 @@
 #include <QDateTime>
 #include <QDialogButtonBox>
 #include <QHeaderView>
+#include <QFormLayout>
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
@@ -21,6 +22,22 @@
 #include <QUuid>
 #include <QVBoxLayout>
 #include <algorithm>
+
+namespace {
+QString secretStorageDescription(ExtensionSecretStatus status)
+{
+    if (status.backend == ExtensionSecretBackend::SessionMemory)
+        return QStringLiteral("Memory starts empty when Muzaiten opens. Credentials last until you quit or switch to the keyring.");
+    switch (status.health) {
+    case ExtensionSecretHealth::Unchecked: return QStringLiteral("The OS keyring is checked when an extension requests a credential.");
+    case ExtensionSecretHealth::Ready: return QStringLiteral("The OS keyring is available.");
+    case ExtensionSecretHealth::Locked: return QStringLiteral("The OS keyring is locked. Unlock it in your desktop and retry.");
+    case ExtensionSecretHealth::Denied: return QStringLiteral("The OS keyring denied access.");
+    case ExtensionSecretHealth::Unavailable: return QStringLiteral("The OS keyring is unavailable.");
+    }
+    Q_UNREACHABLE();
+}
+}
 
 ExtensionsDialog::ExtensionsDialog(CoreClient *client, QWidget *parent)
     : QDialog(parent), m_client(client)
@@ -43,6 +60,18 @@ ExtensionsDialog::ExtensionsDialog(CoreClient *client, QWidget *parent)
     m_message = new QLabel(QStringLiteral("Loading extensions"), this);
     m_message->setWordWrap(true);
     layout->addWidget(m_message);
+    auto *storage = new QFormLayout;
+    m_secretBackend = new QComboBox(this);
+    m_secretBackend->setObjectName(QStringLiteral("extensionSecretBackend"));
+    m_secretBackend->addItems({QStringLiteral("OS keyring"), QStringLiteral("Memory for this session")});
+    m_secretBackend->setEnabled(false);
+    storage->addRow(QStringLiteral("Credential storage"), m_secretBackend);
+    m_secretStatus = new QLabel(this);
+    m_secretStatus->setObjectName(QStringLiteral("extensionSecretStatus"));
+    m_secretStatus->setWordWrap(true);
+    storage->addRow(m_secretStatus);
+    layout->addLayout(storage);
+    connect(m_secretBackend, &QComboBox::activated, this, &ExtensionsDialog::selectSecretBackend);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
     m_enable = buttons->addButton(QStringLiteral("Enable"), QDialogButtonBox::ActionRole);
     m_disable = buttons->addButton(QStringLiteral("Disable"), QDialogButtonBox::ActionRole);
@@ -118,13 +147,19 @@ void ExtensionsDialog::refresh()
     m_refreshPending = true;
     const quint64 revision = ++m_revision;
     m_client->queryValue(this, [](AppCore &core) {
-        return core.extensionHost() ? core.extensionHost()->extensions() : QVector<ExtensionStatus>{};
-    }, [this, revision](Async::Result<QVector<ExtensionStatus>> result) {
+        const auto *host = core.extensionHost();
+        return host ? std::optional(std::pair{host->extensions(), host->secretStatus()}) : std::nullopt;
+    }, [this, revision](Async::Result<std::optional<std::pair<QVector<ExtensionStatus>, ExtensionSecretStatus>>> result) {
         m_refreshPending = false;
-        if (revision != m_revision) return;
+        if (revision != m_revision) { refresh(); return; }
         if (!result.ok()) { m_message->setText(result.error.message); return; }
         const QString keep = selected() ? selected()->id : QString();
-        m_extensions = std::move(*result.value);
+        if (!*result.value) return;
+        auto &[extensions, storage] = **result.value;
+        m_extensions = std::move(extensions);
+        m_secretBackend->setCurrentIndex(storage.backend == ExtensionSecretBackend::Keyring ? 0 : 1);
+        m_secretBackend->setEnabled(true);
+        m_secretStatus->setText(secretStorageDescription(storage));
         m_table->setRowCount(static_cast<int>(m_extensions.size()));
         const qint64 now = QDateTime::currentMSecsSinceEpoch();
         int selectedRow = -1;
@@ -172,6 +207,26 @@ void ExtensionsDialog::refresh()
             : m_extensions.isEmpty() ? QStringLiteral("No extensions are installed.")
             : QStringLiteral("Disabling keeps every undelivered report. Changed programs require approval again."));
         updateActions();
+    });
+}
+
+void ExtensionsDialog::selectSecretBackend(int index)
+{
+    if (!m_client || m_mutating) return;
+    const auto backend = index == 0 ? ExtensionSecretBackend::Keyring : ExtensionSecretBackend::SessionMemory;
+    ++m_revision;
+    m_mutating = true;
+    m_secretBackend->setEnabled(false);
+    updateActions();
+    m_client->queryValue(this, [backend](AppCore &core) {
+        auto *host = core.extensionHost();
+        return host && host->selectSecretBackend(backend);
+    }, [this](Async::Result<bool> result) {
+        m_mutating = false;
+        if (!result.ok() || !*result.value)
+            QMessageBox::warning(this, QStringLiteral("Credential storage"),
+                                 QStringLiteral("Could not save the credential storage choice."));
+        refresh();
     });
 }
 

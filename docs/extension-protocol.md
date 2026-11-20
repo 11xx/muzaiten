@@ -37,7 +37,8 @@ failures are reported through the application's storage warning surface.
   "args": [],
   "protocol_versions": [1],
   "capabilities": ["actions", "media.resolve", "playback.report"],
-  "optional_capabilities": ["connections", "work.status", "auth.interaction"],
+  "optional_capabilities": ["connections", "work.status", "auth.interaction", "secrets"],
+  "secret_slots": ["credential"],
   "actions": [
     {"id": "favorites", "label": "Favorites", "placement": "extensions-menu", "input": "none"}
   ]
@@ -62,8 +63,8 @@ keeps previously approved optional capabilities and can add more. Capability
 grants govern the pipe. The process has the user's operating-system permissions.
 
 The host supports `actions`, `media.resolve`, `playback.report`, `connections`,
-`work.status` and `auth.interaction`. The [service design](design/extension-v1-services.md)
-covers secrets, catalogue, artwork and leases.
+`work.status`, `auth.interaction` and `secrets`. The [service design](design/extension-v1-services.md)
+also covers catalogue, artwork and leases.
 
 Per-extension directories are exported as `MUZAITEN_EXTENSION_DATA_DIR`,
 `MUZAITEN_EXTENSION_STATE_DIR` and `MUZAITEN_EXTENSION_CACHE_DIR`, under the
@@ -192,6 +193,68 @@ Disablement suppresses wakes and retains their schedule. Retirement clears
 the wake and retains owed work on the retired connection. A positive unknown
 count supplies no authority for provider retries. Local playback acknowledgements
 are independent of these work snapshots.
+
+### Connection credentials
+
+Declare `secrets` in `optional_capabilities` and register 1 to 16 distinct
+`secret_slots` in the manifest. Slot identifiers match
+`[a-z0-9][a-z0-9.-]{0,63}` across the whole string. Use fixed identifiers
+such as `credential` and `refresh-token`. Slot registration and grants are
+pinned by the manifest fingerprint. The helper also needs the `connections`
+grant and a current local binding. The `auth.interaction` grant separately
+authorizes native sign-in prompts.
+
+| Helper request | Exact params | Successful result |
+| --- | --- | --- |
+| `secrets.get` | `connection`, `generation`, `slot` | `connection`, `generation`, `value` |
+| `secrets.put` | `connection`, `generation`, `slot`, `value` | `connection`, `generation` |
+| `secrets.delete` | `connection`, `generation`, `slot` | `connection`, `generation` |
+
+`value` is a JSON string containing 1 to 16,384 UTF-8 bytes. Its Unicode
+text, whitespace and embedded null characters are preserved. Send credential
+values only through dedicated secret requests and replies or the designated
+native sign-in input. The helper treats slot names as public manifest metadata.
+The host selects the namespace, collection and item. Extra request members
+are rejected.
+
+| Error code | Meaning |
+| --- | --- |
+| `capability_denied` | The process lacks the secrets grant |
+| `stale_connection` | The request lacks the current approved local connection and generation |
+| `invalid_secret_request` | Unregistered slot, out-of-bounds or malformed value, or an unexpected member |
+| `secret_missing` | The slot is absent from accessible storage. Delete returns this for an already absent slot |
+| `secret_locked` | Access requires unlocking the OS keyring |
+| `secret_denied` | Access was refused or requires an interactive OS prompt |
+| `storage_unavailable` | The storage service, collection or usable encrypted session could not be reached |
+| `storage_busy` | The storage queue or session-memory capacity is full |
+| `canceled`, `timeout`, `extension_unavailable` | The v1 request ended, expired or lost its session |
+
+The host scopes storage by the local profile, approved extension ID and
+fingerprint, host-issued connection ID and registered slot. The generation
+authorizes the live exchange. Reopening the same approved account keeps its
+stored credentials across helper and app restarts when the OS keyring is
+selected. Replacing an account or fingerprint creates a distinct binding.
+Restored portable facts require local approval and a newly established
+association.
+
+The host serializes storage operations in admission order, with at most 32
+queued or running across extensions and 256 slots in session memory. The
+normal per-helper limit and eight-second deadline include time spent queued.
+Cancellation, deadline, backend changes, disablement and binding changes
+prevent pending work from starting and suppress replies using stale
+credentials. A mutation already sent to Secret Service can finish in its
+original namespace. If its acknowledgement is lost, the host blocks further
+keyring operations against that service owner for the rest of its lifetime
+in this Muzaiten process. The client should read the slot after recovery
+before deciding whether to retry.
+
+The default backend uses Secret Service with a libsecret encrypted session.
+Helper requests use a running Secret Service and leave unlock prompts to the
+desktop. The Extensions dialog
+lets the user select session memory explicitly. This choice persists, and its
+slots start empty on each app launch. Switching storage clears session memory
+and leaves OS-keyring entries in place. [Extensions](extensions.md) describes
+the controls and storage status.
 
 ### Native sign-in
 
@@ -364,7 +427,7 @@ The runtime handles these commands, with arguments in an `args` object:
 
 | Command | Arguments | Result |
 | --- | --- | --- |
-| `extensions-list` | none | `extensions`, `storage_ready`, `storage_error` |
+| `extensions-list` | none | `extensions`, `storage_ready`, `storage_error`, `secret_storage` |
 | `extensions-status` | optional `id` | same, filtered by id |
 | `extensions-enable` | `id`, optional `grants` array | `accepted: true` after approval is accepted |
 | `extensions-disable` | `id`, optional `acknowledge_backlog: true` | retains the backlog |
@@ -379,6 +442,11 @@ generations, connected and retired flags, and work snapshots. Status omits
 helper account references. Connection and action commands acknowledge
 submission. Status reports the resulting connection state. The runtime applies
 successful action results to the queue and surfaces failures as notices.
+
+`secret_storage` describes the profile-wide backend and last observed health.
+`backend` is `keyring` or `session-memory`, `persistent` is a boolean,
+and `state` is `unchecked`, `ready`, `locked`, `denied` or `unavailable`.
+These fields carry no credential, slot name or account value.
 
 ```sh
 muzaitenctl extensions list

@@ -43,6 +43,7 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(TAGLIB REQUIRED IMPORTED_TARGET taglib)
 pkg_check_modules(ZSTD REQUIRED IMPORTED_TARGET libzstd)
 pkg_check_modules(GLIB REQUIRED IMPORTED_TARGET glib-2.0)
+pkg_check_modules(SECRET REQUIRED IMPORTED_TARGET libsecret-1)
 pkg_check_modules(Chromaprint REQUIRED IMPORTED_TARGET libchromaprint)
 # Optional: lets the native PipeWire transport follow its stream's links, so
 # a mixer move is kept for the next stream. Without it, Auto prefers the
@@ -135,6 +136,7 @@ target_link_libraries(mdm-conform PRIVATE muzaiten_musicdata_adapter)
 string(CONCAT MUZAITEN_TOOLCHAIN_ID
     "${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION}-Qt${Qt6_VERSION}"
     "-TagLib${TAGLIB_VERSION}"
+    "-libsecret${SECRET_VERSION}"
     "-zstd${ZSTD_VERSION}"
     "-Chromaprint${Chromaprint_VERSION}"
     "-GStreamer${GSTREAMER_gstreamer-1.0_VERSION}"
@@ -796,6 +798,7 @@ set(MUZAITEN_RUNTIME_SOURCES
     src/runtime/SnapshotPublisher.cpp
     src/extensions/ExtensionAuth.cpp
     src/extensions/ExtensionHost.cpp
+    src/extensions/ExtensionSecrets.cpp
     src/extensions/ExtensionManifest.cpp
     src/extensions/ExtensionMediaResolver.cpp
     src/extensions/ExtensionOutbox.cpp
@@ -965,6 +968,7 @@ target_link_libraries(muzaiten_runtime PUBLIC
     muzaiten_reco muzaiten_scanner muzaiten_scrobble muzaiten_search
     Qt6::Core Qt6::Concurrent Qt6::DBus Qt6::Network Qt6::Sql
     PkgConfig::GSTREAMER PkgConfig::TAGLIB PkgConfig::ZSTD
+    PRIVATE PkgConfig::SECRET
 )
 
 add_library(muzaiten_artwork STATIC ${MUZAITEN_ARTWORK_SOURCES})

@@ -1,4 +1,5 @@
 #include "extensions/ExtensionManifest.h"
+#include "extensions/ExtensionSecrets.h"
 
 #include <QCryptographicHash>
 #include <QDir>
@@ -85,9 +86,25 @@ ExtensionManifest read(const QString &path)
                 if (!supported.contains(token)) return fail(QStringLiteral("Unsupported required extension capability"));
             } else {
                 result.status.optionalCapabilities.append(token);
-                if (supported.contains(token)) result.status.availableOptional.append(token);
+                if (supported.contains(token) || token == ExtensionSecrets::capability)
+                    result.status.availableOptional.append(token);
             }
         }
+    }
+    const auto slotsValue = object.value(QStringLiteral("secret_slots"));
+    if (result.status.optionalCapabilities.contains(ExtensionSecrets::capability)) {
+        const auto registered = slotsValue.toArray();
+        if (!declared.contains(QStringLiteral("connections")) || registered.isEmpty() || registered.size() > 16)
+            return fail(QStringLiteral("Extension secrets require connections and one to sixteen registered slots"));
+        static const QRegularExpression slotPattern(QStringLiteral("\\A[a-z0-9][a-z0-9.-]{0,63}\\z"));
+        for (const auto &value : registered) {
+            const auto slot = value.toString();
+            if (!slotPattern.match(slot).hasMatch() || result.secretSlots.contains(slot))
+                return fail(QStringLiteral("Invalid or duplicate secret slot"));
+            result.secretSlots.append(slot);
+        }
+    } else if (!slotsValue.isUndefined()) {
+        return fail(QStringLiteral("Secret slots require the optional secrets capability"));
     }
     QSet<QString> actionIds;
     const auto actions = object.value(QStringLiteral("actions")).toArray();

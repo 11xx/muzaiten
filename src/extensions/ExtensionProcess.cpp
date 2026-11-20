@@ -33,7 +33,8 @@ void forgetExpired(QHash<qint64, qint64> &retired)
 }
 }
 ExtensionProcess::Incoming::Incoming(qint64 deadlineMs) : deadline(now() + deadlineMs) {}
-bool ExtensionProcess::Incoming::active() const { return !canceled && now() < deadline; }
+qint64 ExtensionProcess::Incoming::remainingMs() const { return std::max<qint64>(0, deadline - now()); }
+bool ExtensionProcess::Incoming::active() const { return !canceled && remainingMs() > 0; }
 
 ExtensionProcess::ExtensionProcess(ExtensionManifest manifest, QString data, QString state,
                                    QString cache, QObject *parent)

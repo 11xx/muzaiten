@@ -50,7 +50,9 @@ the helper runs as the current user without a sandbox. Repeat `--grant`
 to approve supported optional protocol capabilities. `connect` starts an
 approved helper to open its connection. `remove-connection` retires the
 association named by the ID and generation in `status`. Status also shows
-capability readiness, local report backlog and per-connection work.
+capability readiness, local report backlog, per-connection work and credential
+storage health. JSON output includes `secret_storage`. Choose the backend
+in the Extensions dialog.
 `disable` retains
 reports and needs `--acknowledge-backlog` when any remain pending. `invoke`
 submits an action and returns its request identity; an accepted request does

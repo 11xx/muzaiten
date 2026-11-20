@@ -2,9 +2,8 @@
 
 This document specifies the service contract and offline exchange. The Qt host
 implements negotiated grants, bidirectional operations, private connections,
-readiness, durable work status and wakes in [Extensions protocol v1](../extension-protocol.md).
-Host-owned sign-in interactions and secret backends still need native tests
-for cancellation, stale callbacks, restart and backend failures. Catalogue
+readiness, durable work status, wakes, host-owned sign-in and connection
+credentials in [Extensions protocol v1](../extension-protocol.md). Catalogue
 paging, search, detail and artwork resources still need caller-visible
 acceptance for stale replies, pagination and resource validation. Playback
 leases and report attribution use the separate schema-3 contract.
@@ -72,7 +71,14 @@ An extension publishes capability-specific `status` notifications with a state o
 | `work.status` | Helper notifies `work.status` with connection, generation, active count, pending count and optional next-wake time | Active work keeps the process alive within its operation deadline. Queued work with a future wake may let it exit. The host durably schedules that wake when enabled. Disabling retains the backlog and suppresses wakes. |
 | `secrets` | Helper requests `secrets.get`, `secrets.put` or `secrets.delete` with connection, generation and a slot name | The approved extension fingerprint and exact connection identify the namespace. The host distinguishes missing, locked, denied and unavailable. Secret values may travel only in the dedicated interaction or secret message and are excluded from logs, captures, status and exports. |
 
-A user explicitly selects a backend when the keyring is unavailable. An optional passphrase store uses maintained authenticated encryption and a password KDF. Changing backends verifies a new copy before deleting the old one. Memory-only sign-in lasts for the session. Sign-in and approvals belong to the local installation. Portable connection facts can preserve their identity through restore. Reassociating them with an account requires a new user grant.
+The OS keyring is the default. The user can select session memory in the
+Extensions dialog. Memory-only sign-in lasts for the application session.
+Backend selection leaves keyring records in place. The passphrase-store
+design calls for maintained authenticated encryption, a password KDF and
+verified retrieval before deleting a former copy. Sign-in and approvals belong
+to the local installation. Portable connection facts can preserve their
+identity through restore. Reassociating them with an account requires a new
+user grant.
 
 The host sends a `connection.retired` notification naming the retired connection and generation. Its cursors, tickets, leases and pending requests become stale immediately. Binding a replacement account requires a fresh `connections.open`. Durable owed work keeps the original account context. On restart, `work.status` may report a positive `pending` count even after every local event was acknowledged. Its `unknown` count is the subset awaiting evidence of an upstream result. Neither count authorizes an attempt against a different account.
 

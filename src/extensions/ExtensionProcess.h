@@ -16,8 +16,10 @@ public:
     struct Incoming {
         explicit Incoming(qint64 deadlineMs);
         bool active() const;
-        qint64 deadline;
+        qint64 remainingMs() const;
         std::atomic<bool> canceled = false;
+    private:
+        qint64 deadline;
     };
     using IncomingReply = std::function<void(QJsonObject, QString)>;
     using Reply = std::function<void(Async::Result<QJsonObject>)>;

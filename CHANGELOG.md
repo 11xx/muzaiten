@@ -20,6 +20,10 @@
   scoped native prompts, masked input, device codes and user-approved browser
   actions. Each prompt belongs to the active local connection.
 
+- Approved extensions can store credentials for the current local connection
+  in the OS keyring. The Extensions dialog shows keyring health and offers
+  explicit memory-only sign-in for the current app session.
+
 - Extensions can request separately approved optional capabilities and open
   private account connections. The Extensions dialog and `muzaitenctl` show
   grants, capability readiness, connection state and pending or unknown work.
