@@ -14,6 +14,7 @@
 #include <QTableWidget>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <algorithm>
 
 ExtensionsDialog::ExtensionsDialog(CoreClient *client, QWidget *parent)
     : QDialog(parent), m_client(client)
@@ -39,12 +40,18 @@ ExtensionsDialog::ExtensionsDialog(CoreClient *client, QWidget *parent)
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
     m_enable = buttons->addButton(QStringLiteral("Enable"), QDialogButtonBox::ActionRole);
     m_disable = buttons->addButton(QStringLiteral("Disable"), QDialogButtonBox::ActionRole);
+    m_grant = buttons->addButton(QStringLiteral("Grant capability…"), QDialogButtonBox::ActionRole);
+    m_connect = buttons->addButton(QStringLiteral("Connect"), QDialogButtonBox::ActionRole);
+    m_remove = buttons->addButton(QStringLiteral("Remove connection…"), QDialogButtonBox::ActionRole);
     m_action = buttons->addButton(QStringLiteral("Run action…"), QDialogButtonBox::ActionRole);
     auto *reload = buttons->addButton(QStringLiteral("Refresh"), QDialogButtonBox::ActionRole);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     connect(reload, &QPushButton::clicked, this, &ExtensionsDialog::refresh);
     connect(m_enable, &QPushButton::clicked, this, [this] { setSelectedEnabled(true); });
     connect(m_disable, &QPushButton::clicked, this, [this] { setSelectedEnabled(false); });
+    connect(m_grant, &QPushButton::clicked, this, &ExtensionsDialog::grantOptional);
+    connect(m_connect, &QPushButton::clicked, this, [this] { changeConnection(false); });
+    connect(m_remove, &QPushButton::clicked, this, [this] { changeConnection(true); });
     connect(m_action, &QPushButton::clicked, this, &ExtensionsDialog::invokeSelectedAction);
     connect(m_table, &QTableWidget::itemSelectionChanged, this, &ExtensionsDialog::updateActions);
     layout->addWidget(buttons);
@@ -75,6 +82,12 @@ void ExtensionsDialog::updateActions()
         ? QStringLiteral("Approve and enable")
         : blocked ? QStringLiteral("Re-enable") : QStringLiteral("Enable"));
     m_disable->setEnabled(extension && !m_mutating && extension->state != ExtensionStatus::State::Disabled);
+    m_grant->setEnabled(extension && !m_mutating && !blocked
+        && std::any_of(extension->availableOptional.cbegin(), extension->availableOptional.cend(),
+            [extension](const auto &cap) { return !extension->granted.contains(cap); }));
+    m_connect->setEnabled(enabled && !m_mutating && extension->granted.contains(QStringLiteral("connections")));
+    m_remove->setEnabled(extension && !m_mutating
+        && std::any_of(extension->connections.cbegin(), extension->connections.cend(), [](const auto &row) { return !row.retired; }));
     m_action->setEnabled(extension && !m_mutating && extensionCanInvokeActions(extension->state)
         && !extension->actions.isEmpty());
 }
@@ -99,8 +112,30 @@ void ExtensionsDialog::refresh()
             const auto &extension = m_extensions.at(row);
             const QString age = extension.oldestUnackedMs > 0
                 ? QStringLiteral("%1 s ago").arg(qMax<qint64>(0, (now - extension.oldestUnackedMs) / 1000)) : QString();
-            const QString message = extension.lastError.isEmpty() ? extension.message
+            QString message = extension.lastError.isEmpty() ? extension.message
                 : extension.message + QStringLiteral("\n") + extension.lastError;
+            QStringList details;
+            details.append(extension.granted.isEmpty() ? QStringLiteral("Granted: none")
+                : QStringLiteral("Granted: %1").arg(extension.granted.join(QStringLiteral(", "))));
+            for (const auto &status : extension.readiness) {
+                auto line = QStringLiteral("%1: %2").arg(status.capability, extensionReadinessName(status.state));
+                if (status.connection) line += QStringLiteral(" (%1)").arg(status.connection->id);
+                if (!status.reason.isEmpty()) line += QStringLiteral(" (%1)").arg(status.reason);
+                details.append(line);
+            }
+            for (const auto &row : extension.connections) {
+                const auto state = row.retired ? QStringLiteral("retired")
+                    : row.connected ? QStringLiteral("connected") : QStringLiteral("disconnected");
+                auto line = QStringLiteral("%1 (%2): %3 active, %4 pending, %5 with unknown outcome")
+                    .arg(row.ref.id, state).arg(row.work.active)
+                    .arg(row.work.pending ? QString::number(*row.work.pending) : QStringLiteral("unknown"))
+                    .arg(row.work.unknown ? QString::number(*row.work.unknown) : QStringLiteral("unknown"));
+                if (row.work.nextWakeMs > 0)
+                    line += QStringLiteral(", wake %1").arg(QDateTime::fromMSecsSinceEpoch(row.work.nextWakeMs).toString(Qt::ISODate));
+                details.append(line);
+            }
+            if (!message.isEmpty()) details.prepend(message);
+            message = details.join(QLatin1Char('\n'));
             const QStringList values{extension.name, extension.version, extensionStateName(extension.state),
                 QString::number(extension.outboxBacklog), age, message};
             for (int column = 0; column < values.size(); ++column) {
@@ -108,6 +143,7 @@ void ExtensionsDialog::refresh()
                 item->setToolTip(column == 0 ? extension.id : values.at(column));
                 m_table->setItem(row, column, item);
             }
+            m_table->resizeRowToContents(row);
             if (extension.id == keep) selectedRow = row;
         }
         if (selectedRow >= 0) m_table->selectRow(selectedRow);
@@ -118,7 +154,7 @@ void ExtensionsDialog::refresh()
     });
 }
 
-void ExtensionsDialog::setSelectedEnabled(bool enabled)
+void ExtensionsDialog::setSelectedEnabled(bool enabled, const QStringList &grants)
 {
     const auto *entry = selected();
     if (!entry || !m_client || m_mutating) return;
@@ -127,7 +163,9 @@ void ExtensionsDialog::setSelectedEnabled(bool enabled)
     if (enabled) {
         const QString changed = extension.state == ExtensionStatus::State::NeedsApproval
             ? QStringLiteral("The manifest or executable changed. Approve the current program again?\n\n") : QString();
-        if (QMessageBox::warning(this, QStringLiteral("Enable extension"), changed
+        const QString requested = grants.isEmpty() ? QString()
+            : QStringLiteral("Grant protocol capability %1?\n\n").arg(grants.join(QStringLiteral(", ")));
+        if (QMessageBox::warning(this, QStringLiteral("Enable extension"), changed + requested
             + QStringLiteral("Enable \"%1\"?\n\nProgram: %2\n\nThis runs unsandboxed code with your user permissions, including access to files and the network. Only enable programs you trust.")
                 .arg(extension.name, extension.executable), QMessageBox::Yes | QMessageBox::Cancel,
             QMessageBox::Cancel) != QMessageBox::Yes) return;
@@ -141,14 +179,60 @@ void ExtensionsDialog::setSelectedEnabled(bool enabled)
     m_mutating = true;
     ++m_revision;
     updateActions();
-    m_client->query(this, [id = extension.id, enabled, acknowledgeBacklog](AppCore &core) {
+    m_client->query(this, [id = extension.id, enabled, acknowledgeBacklog, grants](AppCore &core) {
         if (!core.extensionHost()) return QJsonObject{{QStringLiteral("error"), QStringLiteral("Extensions are unavailable.")}};
-        const bool ok = core.extensionHost()->setEnabled(id, enabled, acknowledgeBacklog);
+        const bool ok = core.extensionHost()->setEnabled(id, enabled, acknowledgeBacklog, grants);
         return QJsonObject{{QStringLiteral("ok"), ok}, {QStringLiteral("error"), core.extensionHost()->lastError()}};
     }, [this](Async::Result<QJsonObject> result) {
         m_mutating = false;
         if (!result.ok() || !result.value->value(QStringLiteral("ok")).toBool()) {
             const QString error = result.ok() ? result.value->value(QStringLiteral("error")).toString() : result.error.message;
+            QMessageBox::warning(this, QStringLiteral("Extensions"), error);
+        }
+        updateActions();
+        refresh();
+    });
+}
+
+void ExtensionsDialog::grantOptional()
+{
+    const auto *entry = selected();
+    if (!entry || m_mutating) return;
+    QStringList options;
+    for (const auto &cap : entry->availableOptional) if (!entry->granted.contains(cap)) options.append(cap);
+    if (options.isEmpty()) return;
+    bool accepted = false;
+    const auto cap = QInputDialog::getItem(this, QStringLiteral("Grant capability"), QStringLiteral("Optional capability:"),
+        options, 0, false, &accepted);
+    if (accepted) setSelectedEnabled(true, {cap});
+}
+void ExtensionsDialog::changeConnection(bool remove)
+{
+    const auto *entry = selected();
+    if (!entry || !m_client || m_mutating) return;
+    QJsonObject args{{QStringLiteral("id"), entry->id}};
+    if (remove) {
+        const auto current = std::find_if(entry->connections.cbegin(), entry->connections.cend(),
+            [](const auto &row) { return !row.retired; });
+        if (current == entry->connections.cend()) return;
+        const auto ref = current->ref;
+        if (QMessageBox::question(this, QStringLiteral("Remove connection"),
+            QStringLiteral("Remove this connection? Unresolved work stays associated with it."),
+            QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes) return;
+        args.insert(QStringLiteral("connection"), ref.id);
+        args.insert(QStringLiteral("generation"), ref.generation);
+    }
+    m_mutating = true;
+    ++m_revision;
+    updateActions();
+    m_client->query(this, [args, remove](AppCore &core) {
+        return core.extensionHost() ? core.extensionHost()->handleIpc(
+            remove ? QStringLiteral("extensions-remove-connection") : QStringLiteral("extensions-connect"), args)
+            : QJsonObject{{QStringLiteral("error"), QStringLiteral("Extensions are unavailable.")}};
+    }, [this](Async::Result<QJsonObject> result) {
+        m_mutating = false;
+        if (!result.ok() || !result.value->value(QStringLiteral("ok")).toBool()) {
+            const auto error = result.ok() ? result.value->value(QStringLiteral("error")).toString() : result.error.message;
             QMessageBox::warning(this, QStringLiteral("Extensions"), error);
         }
         updateActions();

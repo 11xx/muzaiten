@@ -34,21 +34,31 @@ public:
     {
         if (ready) return true;
         if (!QDir().mkpath(QFileInfo(path).absolutePath())) return false;
+        close();
         connection = QStringLiteral("extension-outbox-") + QUuid::createUuid().toString(QUuid::Id128);
         db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
         db.setDatabaseName(path);
         db.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=2000"));
-        if (!db.open() || !exec(QStringLiteral("PRAGMA journal_mode=WAL"))
-            || !exec(QStringLiteral("PRAGMA synchronous=FULL"))) return false;
+        if (!db.open() || !exec(QStringLiteral("PRAGMA synchronous=FULL")) || !db.transaction()) return false;
         QSqlQuery version(db);
         if (!version.exec(QStringLiteral("PRAGMA user_version")) || !version.next()
-            || version.value(0).toInt() < 0 || version.value(0).toInt() > 1) return false;
+            || version.value(0).toInt() < 0 || version.value(0).toInt() > 2) {
+            version.finish();
+            db.rollback();
+            return false;
+        }
+        const int from = version.value(0).toInt();
         version.finish();
-        if (!db.transaction()) return false;
-        const bool schema = exec(QStringLiteral("CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, extension_id TEXT NOT NULL, session TEXT NOT NULL, event_seq INTEGER NOT NULL, payload BLOB NOT NULL, created_ms INTEGER NOT NULL, acked_ms INTEGER, UNIQUE(extension_id,session,event_seq))"))
-            && exec(QStringLiteral("CREATE INDEX IF NOT EXISTS events_pending ON events(extension_id,acked_ms,seq)"))
-            && exec(QStringLiteral("CREATE TABLE IF NOT EXISTS sessions (extension_id TEXT NOT NULL, session TEXT NOT NULL, event_seq INTEGER NOT NULL, payload BLOB NOT NULL, ended INTEGER NOT NULL, PRIMARY KEY(extension_id,session))"))
-            && exec(QStringLiteral("PRAGMA user_version=1"));
+        const bool base = from != 0 || (
+            exec(QStringLiteral("CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, extension_id TEXT NOT NULL, session TEXT NOT NULL, event_seq INTEGER NOT NULL, payload BLOB NOT NULL, created_ms INTEGER NOT NULL, acked_ms INTEGER, UNIQUE(extension_id,session,event_seq))"))
+            && exec(QStringLiteral("CREATE INDEX events_pending ON events(extension_id,acked_ms,seq)"))
+            && exec(QStringLiteral("CREATE TABLE sessions (extension_id TEXT NOT NULL, session TEXT NOT NULL, event_seq INTEGER NOT NULL, payload BLOB NOT NULL, ended INTEGER NOT NULL, PRIMARY KEY(extension_id,session))")));
+        const bool schema = base && (from == 2 || (
+            exec(QStringLiteral("CREATE TABLE connections (id TEXT PRIMARY KEY NOT NULL, extension_id TEXT NOT NULL,"
+                                " fingerprint BLOB NOT NULL, account_hash BLOB NOT NULL, generation INTEGER NOT NULL,"
+                                " retired INTEGER NOT NULL DEFAULT 0, pending INTEGER, unknown INTEGER, wake_ms INTEGER)"))
+            && exec(QStringLiteral("CREATE UNIQUE INDEX connections_current ON connections(extension_id) WHERE retired=0"))
+            && exec(QStringLiteral("PRAGMA user_version=2"))));
         if (!schema) { db.rollback(); return false; }
         QSqlQuery sessions(db);
         if (!sessions.exec(QStringLiteral("SELECT extension_id,session,event_seq,payload FROM sessions WHERE ended=0"))) { db.rollback(); return false; }
@@ -71,12 +81,18 @@ public:
             if (!insert(event.extension, event.data)) { db.rollback(); return false; }
         }
         if (!db.commit()) { db.rollback(); return false; }
+        if (!exec(QStringLiteral("PRAGMA journal_mode=WAL"))) return false;
+        // The migration preserves every existing row. Normal retention resumes on schema-2 opens.
+        if (from == 2 && !pruneAcknowledged()) return false;
+        ready = true;
+        return true;
+    }
+    bool pruneAcknowledged()
+    {
         QSqlQuery prune(db);
         prune.prepare(QStringLiteral("DELETE FROM events WHERE acked_ms IS NOT NULL AND acked_ms<?"));
         prune.addBindValue(QDateTime::currentMSecsSinceEpoch() - 7LL * 24 * 60 * 60 * 1000);
-        if (!prune.exec() || !exec(QStringLiteral("DELETE FROM sessions WHERE ended=1 AND NOT EXISTS (SELECT 1 FROM events WHERE events.extension_id=sessions.extension_id AND events.session=sessions.session)"))) return false;
-        ready = true;
-        return true;
+        return prune.exec() && exec(QStringLiteral("DELETE FROM sessions WHERE ended=1 AND NOT EXISTS (SELECT 1 FROM events WHERE events.extension_id=sessions.extension_id AND events.session=sessions.session)"));
     }
     bool insert(const QString &extension, const QJsonObject &data)
     {
@@ -99,6 +115,111 @@ public:
         query.addBindValue(extension); query.addBindValue(session); query.addBindValue(eventSeq);
         query.addBindValue(payload); query.addBindValue(data.value(QStringLiteral("kind")).toString() == QStringLiteral("ended"));
         return query.exec();
+    }
+    static ExtensionStoredConnection stored(const QSqlQuery &query)
+    {
+        ExtensionStoredConnection row;
+        row.extension = query.value(0).toString();
+        row.fingerprint = query.value(1).toByteArray();
+        row.status.ref = {query.value(2).toString(), query.value(3).toLongLong()};
+        row.status.retired = query.value(4).toInt() != 0;
+        row.removed = query.value(4).toInt() == 2;
+        if (!query.isNull(5)) row.status.work.pending = query.value(5).toInt();
+        if (!query.isNull(6)) row.status.work.unknown = query.value(6).toInt();
+        row.status.work.nextWakeMs = query.value(7).toLongLong();
+        return row;
+    }
+    bool loadConnections(const QString &extension, QVector<ExtensionStoredConnection> &result)
+    {
+        QSqlQuery query(db);
+        const QString columns = QStringLiteral("SELECT extension_id,fingerprint,id,generation,retired,pending,unknown,wake_ms FROM connections");
+        if (extension.isEmpty()) query.prepare(columns);
+        else {
+            query.prepare(columns + QStringLiteral(" WHERE extension_id=?"));
+            query.addBindValue(extension);
+        }
+        if (!query.exec()) return false;
+        while (query.next()) result.append(stored(query));
+        return !query.lastError().isValid();
+    }
+    QString openConnection(const ExtensionConnectionOperation &op, QVector<ExtensionStoredConnection> &result)
+    {
+        QSqlQuery query(db);
+        query.prepare(QStringLiteral("SELECT id,generation,fingerprint,account_hash FROM connections WHERE extension_id=? AND retired=0"));
+        query.addBindValue(op.extension);
+        if (!query.exec()) return QStringLiteral("storage_unavailable");
+        QString current;
+        bool reopen = false;
+        if (query.next()) {
+            current = query.value(0).toString();
+            reopen = query.value(2).toByteArray() == op.fingerprint && query.value(3).toByteArray() == op.accountHash;
+            if (reopen && query.value(1).toLongLong() >= extensionSafeInteger) return QStringLiteral("connection_unavailable");
+        } else if (query.lastError().isValid()) return QStringLiteral("storage_unavailable");
+        query.finish();
+        if (current.isEmpty() && !op.allowAfterRemoval) {
+            query.prepare(QStringLiteral("SELECT 1 FROM connections WHERE extension_id=? AND retired=2 LIMIT 1"));
+            query.addBindValue(op.extension);
+            if (!query.exec()) return QStringLiteral("storage_unavailable");
+            if (query.next()) return QStringLiteral("connection_removed");
+            if (query.lastError().isValid()) return QStringLiteral("storage_unavailable");
+            query.finish();
+        }
+        if (reopen) {
+            query.prepare(QStringLiteral("UPDATE connections SET generation=generation+1 WHERE id=?"));
+            query.addBindValue(current);
+        } else if (!current.isEmpty()) {
+            query.prepare(QStringLiteral("UPDATE connections SET retired=1,wake_ms=NULL WHERE id=?"));
+            query.addBindValue(current);
+        }
+        if (!current.isEmpty() && !query.exec()) return QStringLiteral("storage_unavailable");
+        if (!reopen) {
+            query.prepare(QStringLiteral("INSERT INTO connections(extension_id,fingerprint,id,generation,account_hash) VALUES(?,?,?,1,?)"));
+            query.addBindValue(op.extension);
+            query.addBindValue(op.fingerprint);
+            query.addBindValue(QUuid::createUuid().toString(QUuid::Id128));
+            query.addBindValue(op.accountHash);
+            if (!query.exec()) return QStringLiteral("storage_unavailable");
+        }
+        return loadConnections(op.extension, result) ? QString() : QStringLiteral("storage_unavailable");
+    }
+    QString updateConnection(const ExtensionConnectionOperation &op, QVector<ExtensionStoredConnection> &result)
+    {
+        using Kind = ExtensionConnectionOperation::Kind;
+        QSqlQuery query(db);
+        const auto scope = QStringLiteral(" WHERE extension_id=? AND fingerprint=? AND id=? AND generation=? AND retired=0");
+        if (op.kind == Kind::Remove) {
+            query.prepare(QStringLiteral("UPDATE connections SET retired=2,wake_ms=NULL") + scope);
+        } else if (op.kind == Kind::ConsumeWake) {
+            query.prepare(QStringLiteral("UPDATE connections SET wake_ms=NULL") + scope + QStringLiteral(" AND wake_ms=?"));
+        } else {
+            query.prepare(QStringLiteral("UPDATE connections SET pending=?,unknown=?,wake_ms=?") + scope);
+            query.addBindValue(op.work.pending ? QVariant(*op.work.pending) : QVariant());
+            query.addBindValue(op.work.unknown ? QVariant(*op.work.unknown) : QVariant());
+            query.addBindValue(op.work.nextWakeMs > 0 ? QVariant(op.work.nextWakeMs) : QVariant());
+        }
+        query.addBindValue(op.extension);
+        query.addBindValue(op.fingerprint);
+        query.addBindValue(op.ref.id);
+        query.addBindValue(op.ref.generation);
+        if (op.kind == Kind::ConsumeWake) query.addBindValue(op.work.nextWakeMs);
+        if (!query.exec()) return QStringLiteral("storage_unavailable");
+        if (query.numRowsAffected() != 1) return QStringLiteral("stale_connection");
+        return loadConnections(op.extension, result) ? QString() : QStringLiteral("storage_unavailable");
+    }
+    QString connections(const ExtensionConnectionOperation &op, QVector<ExtensionStoredConnection> &result)
+    {
+        using Kind = ExtensionConnectionOperation::Kind;
+        if (!ready) return QStringLiteral("storage_unavailable");
+        if (op.kind == Kind::Load)
+            return loadConnections({}, result) ? QString() : QStringLiteral("storage_unavailable");
+        if (op.stillRequested && !op.stillRequested()) return QStringLiteral("canceled");
+        if (!db.transaction()) return QStringLiteral("storage_unavailable");
+        auto code = op.kind == Kind::Open ? openConnection(op, result) : updateConnection(op, result);
+        if (code.isEmpty() && op.stillRequested && !op.stillRequested()) code = QStringLiteral("canceled");
+        if (code.isEmpty() && db.commit()) return {};
+        db.rollback();
+        result.clear();
+        return code.isEmpty() ? QStringLiteral("storage_unavailable") : code;
     }
 };
 
@@ -200,6 +321,18 @@ void ExtensionOutbox::backlogs(std::function<void(QVector<ExtensionBacklog>, QSt
         while (ok && query.next()) values.append({query.value(0).toString(), query.value(1).toLongLong(), query.value(2).toLongLong()});
         ok = ok && !query.lastError().isValid();
         if (self) complete(self, std::move(done), std::move(values), storeError(ok));
+    }, Qt::QueuedConnection);
+}
+void ExtensionOutbox::connections(ExtensionConnectionOperation operation,
+                                  std::function<void(QVector<ExtensionStoredConnection>, QString)> done)
+{
+    if (m_closed) { complete(this, std::move(done), QVector<ExtensionStoredConnection>{}, QStringLiteral("storage_unavailable")); return; }
+    QPointer<ExtensionOutbox> self(this);
+    auto *worker = m_worker;
+    QMetaObject::invokeMethod(worker, [worker, self, operation = std::move(operation), done = std::move(done)]() mutable {
+        QVector<ExtensionStoredConnection> rows;
+        auto code = worker->connections(operation, rows);
+        if (self) complete(self, std::move(done), std::move(rows), std::move(code));
     }, Qt::QueuedConnection);
 }
 void ExtensionOutbox::shutdown(std::function<void()> done)

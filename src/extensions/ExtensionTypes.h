@@ -5,13 +5,45 @@
 #include <QJsonObject>
 #include <QMetaType>
 #include <QStringList>
+#include <optional>
 
 struct ExtensionAction {
     QString id, label, placement, input;
 };
+struct ExtensionConnectionRef {
+    QString id;
+    qint64 generation = 0;
+    bool operator==(const ExtensionConnectionRef &) const = default;
+    QJsonObject toJson() const;
+    static std::optional<ExtensionConnectionRef> read(const QJsonObject &object);
+};
+struct ExtensionWorkStatus {
+    int active = 0;
+    std::optional<int> pending, unknown;
+    qint64 nextWakeMs = 0;
+};
+struct ExtensionConnectionStatus {
+    ExtensionConnectionRef ref;
+    bool retired = false;
+    bool connected = false;
+    ExtensionWorkStatus work;
+};
+struct ExtensionReadiness {
+    enum class State { Ready, NeedsSignIn, Degraded, Unavailable };
+    QString capability;
+    State state;
+    std::optional<ExtensionConnectionRef> connection;
+    QString reason;
+    static std::optional<State> parseState(const QString &name);
+};
+QString extensionReadinessName(ExtensionReadiness::State state);
+bool extensionPositiveInteger(const QJsonValue &value, qint64 &out);
+inline constexpr qint64 extensionSafeInteger = 9007199254740991LL;
 struct ExtensionStatus {
     QString id, name, version, publisher, executable;
-    QStringList capabilities;
+    QStringList capabilities, optionalCapabilities, availableOptional, granted;
+    QVector<ExtensionReadiness> readiness;
+    QVector<ExtensionConnectionStatus> connections;
     enum class State { Disabled, NeedsApproval, Stopped, Starting, Ready, NeedsAttention, Crashed, Refused };
     State state = State::Disabled;
     QString message;

@@ -1,6 +1,13 @@
 # Extension v1 service proposal
 
-This document specifies messages for the offline service fixture. The running player's supported messages are documented in [Extensions protocol v1](../extension-protocol.md).
+This document specifies the service contract and offline exchange. The Qt host
+implements negotiated grants, bidirectional operations, private connections,
+readiness, durable work status and wakes in [Extensions protocol v1](../extension-protocol.md).
+Host-owned sign-in interactions and secret backends still need native tests
+for cancellation, stale callbacks, restart and backend failures. Catalogue
+paging, search, detail and artwork resources still need caller-visible
+acceptance for stale replies, pagination and resource validation. Playback
+leases and report attribution use the separate schema-3 contract.
 
 ## Negotiation and requests
 

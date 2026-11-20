@@ -37,14 +37,21 @@ muzaitenctl raise             # show and focus the window
 ```sh
 muzaitenctl extensions list
 muzaitenctl extensions status [id]
-muzaitenctl extensions enable <id>
+muzaitenctl extensions enable <id> [--grant <capability> ...]
+muzaitenctl extensions connect <id>
+muzaitenctl extensions remove-connection <id> <connection> <generation>
 muzaitenctl extensions disable <id> [--acknowledge-backlog]
 muzaitenctl extensions invoke <id> <action> [json-object]
 ```
 
 These commands target the running instance. `list` and `status` inspect helpers
 without starting them. `enable` approves the current manifest and executable;
-the helper runs as the current user without a sandbox. `disable` retains
+the helper runs as the current user without a sandbox. Repeat `--grant`
+to approve supported optional protocol capabilities. `connect` starts an
+approved helper to open its connection. `remove-connection` retires the
+association named by the ID and generation in `status`. Status also shows
+capability readiness, local report backlog and per-connection work.
+`disable` retains
 reports and needs `--acknowledge-backlog` when any remain pending. `invoke`
 submits an action and returns its request identity; an accepted request does
 not mean that playback or a provider-side operation completed. See

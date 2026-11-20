@@ -7,26 +7,34 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QProcessEnvironment>
+#include <QPointer>
 #include <QStringDecoder>
 #include <algorithm>
-#include <cmath>
-#include <limits>
 #include <chrono>
 
 namespace {
 constexpr qsizetype lineLimit = 1024 * 1024;
-constexpr qint64 safeInteger = 9007199254740991LL;
+constexpr int pendingLimit = 16;
+constexpr qint64 lateReplyMs = 120000;
 qint64 now() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-bool integer(const QJsonValue &value, qint64 &out)
+void remember(QHash<qint64, qint64> &retired, qint64 id)
 {
-    if (!value.isDouble()) return false;
-    const double number = value.toDouble();
-    if (!std::isfinite(number) || number <= 0 || number > static_cast<double>(safeInteger)
-        || std::floor(number) != number) return false;
-    out = static_cast<qint64>(number);
-    return true;
+    if (retired.size() >= 256) {
+        auto oldest = std::min_element(retired.begin(), retired.end());
+        retired.erase(oldest);
+    }
+    retired.insert(id, now() + lateReplyMs);
+}
+void forgetExpired(QHash<qint64, qint64> &retired)
+{
+    for (auto it = retired.begin(); it != retired.end();) {
+        if (it.value() <= now()) it = retired.erase(it); else ++it;
+    }
 }
 }
+ExtensionProcess::Incoming::Incoming(qint64 deadlineMs) : deadline(now() + deadlineMs) {}
+bool ExtensionProcess::Incoming::active() const { return !canceled && now() < deadline; }
+
 ExtensionProcess::ExtensionProcess(ExtensionManifest manifest, QString data, QString state,
                                    QString cache, QObject *parent)
     : QObject(parent), m_manifest(std::move(manifest)), m_data(std::move(data)),
@@ -37,6 +45,7 @@ ExtensionProcess::ExtensionProcess(ExtensionManifest manifest, QString data, QSt
 }
 ExtensionProcess::~ExtensionProcess()
 {
+    clearIncoming();
     if (m_process && m_process->state() != QProcess::NotRunning) {
         auto *process = m_process;
         process->setParent(nullptr);
@@ -46,7 +55,7 @@ ExtensionProcess::~ExtensionProcess()
     }
 }
 bool ExtensionProcess::running() const { return m_process && m_process->state() != QProcess::NotRunning; }
-bool ExtensionProcess::idle() const { return m_pending.isEmpty() && m_cancelOutstanding.isEmpty(); }
+bool ExtensionProcess::idle() const { return m_pending.isEmpty() && m_cancelOutstanding.isEmpty() && m_incoming.isEmpty(); }
 bool ExtensionProcess::start()
 {
     if (running()) return true;
@@ -58,7 +67,9 @@ bool ExtensionProcess::start()
     m_input.clear();
     m_tombstones.clear();
     m_cancelOutstanding.clear();
-    m_nextId = 0;
+    clearIncoming();
+    m_incomingRetired.clear();
+    m_lastIncoming = m_nextId = 0;
     m_ready = m_stopping = m_failureReported = false;
     QProcessEnvironment environment;
     const auto inherited = QProcessEnvironment::systemEnvironment();
@@ -80,7 +91,7 @@ bool ExtensionProcess::start()
               {QStringLiteral("protocol_versions"), QJsonArray{1}},
               {QStringLiteral("host"), QJsonObject{{QStringLiteral("name"), QStringLiteral("muzaiten")},
                                                   {QStringLiteral("version"), QString::fromLatin1(MUZAITEN_VERSION)}}},
-              {QStringLiteral("granted"), QJsonArray::fromStringList(m_manifest.status.capabilities)}});
+              {QStringLiteral("granted"), QJsonArray::fromStringList(m_manifest.status.granted)}});
     });
     connect(m_process, &QProcess::readyReadStandardOutput, this, &ExtensionProcess::readOutput);
     // Extension output is untrusted and can contain credentials. Drain stderr without logging it.
@@ -92,6 +103,7 @@ bool ExtensionProcess::start()
             [this](int, QProcess::ExitStatus) {
         m_ready = false;
         m_timer.stop();
+        clearIncoming();
         const auto ids = m_pending.keys();
         for (const auto id : ids) finish(id, Async::Status::Failed, {}, QStringLiteral("extension_exited"));
         if (!m_failureReported) {
@@ -117,7 +129,7 @@ bool ExtensionProcess::send(const QJsonObject &message)
 }
 void ExtensionProcess::request(Async::RequestId id, QString method, QJsonObject params, int timeoutMs, Reply done)
 {
-    if (m_pending.size() + m_cancelOutstanding.size() >= 16 || m_nextId == safeInteger || m_stopping || m_failureReported) {
+    if (m_pending.size() + m_cancelOutstanding.size() >= pendingLimit || m_nextId == extensionSafeInteger || m_stopping || m_failureReported) {
         done({id, 0, Async::Status::Failed, {}, {QStringLiteral("extension_busy"), QStringLiteral("Extension request limit reached")}});
         return;
     }
@@ -133,6 +145,10 @@ void ExtensionProcess::dispatch()
     for (const auto id : ids) {
         auto it = m_pending.find(id);
         if (it == m_pending.end() || it->sent) continue;
+        if (now() >= it->deadline) {
+            finish(id, Async::Status::Failed, {}, QStringLiteral("timeout"));
+            continue;
+        }
         const QJsonObject message{{QStringLiteral("v"), 1}, {QStringLiteral("type"), QStringLiteral("request")},
                                   {QStringLiteral("id"), id}, {QStringLiteral("method"), it->method},
                                   {QStringLiteral("params"), it->params},
@@ -147,11 +163,7 @@ void ExtensionProcess::finish(qint64 id, Async::Status status, QJsonObject value
     if (it == m_pending.end()) return;
     auto pending = std::move(it.value());
     m_pending.erase(it);
-    if (m_tombstones.size() >= 256) {
-        auto oldest = std::min_element(m_tombstones.begin(), m_tombstones.end());
-        m_tombstones.erase(oldest);
-    }
-    m_tombstones.insert(id, now() + 120000);
+    if (pending.sent) remember(m_tombstones, id);
     Async::Result<QJsonObject> result;
     result.request = pending.caller;
     result.status = status;
@@ -159,37 +171,86 @@ void ExtensionProcess::finish(qint64 id, Async::Status status, QJsonObject value
     else result.error = {std::move(code), QStringLiteral("Extension request did not complete")};
     if (pending.done) pending.done(std::move(result));
 }
+void ExtensionProcess::terminate(qint64 id, Async::Status status, const QString &code)
+{
+    const auto it = m_pending.constFind(id);
+    if (it == m_pending.cend()) return;
+    const bool sent = it->sent;
+    if (sent) m_cancelOutstanding.insert(id, now() + 2000);
+    finish(id, status, {}, code);
+    if (sent && m_ready) send({{QStringLiteral("v"), 1}, {QStringLiteral("type"), QStringLiteral("cancel")}, {QStringLiteral("id"), id}});
+}
 void ExtensionProcess::cancel(Async::RequestId request)
 {
-    const auto ids = m_pending.keys();
-    for (const auto id : ids) {
-        const auto it = m_pending.constFind(id);
-        if (it == m_pending.cend() || it->caller != request) continue;
-        const bool sent = it->sent;
-        if (sent) m_cancelOutstanding.insert(id, now() + 2000);
-        finish(id, Async::Status::Canceled, {}, QStringLiteral("canceled"));
-        if (sent) send({{QStringLiteral("v"), 1}, {QStringLiteral("type"), QStringLiteral("cancel")}, {QStringLiteral("id"), id}});
+    for (const auto id : m_pending.keys()) {
+        if (m_pending.value(id).caller != request) continue;
+        terminate(id, Async::Status::Canceled, QStringLiteral("canceled"));
         return;
+    }
+}
+void ExtensionProcess::retireConnection(const ExtensionConnectionRef &connection)
+{
+    if (!m_ready) return;
+    send({{QStringLiteral("v"), 1}, {QStringLiteral("type"), QStringLiteral("notify")},
+          {QStringLiteral("name"), QStringLiteral("connection.retired")}, {QStringLiteral("data"), connection.toJson()}});
+    for (const auto id : m_pending.keys()) {
+        if (ExtensionConnectionRef::read(m_pending.value(id).params) == connection)
+            terminate(id, Async::Status::Failed, QStringLiteral("stale_connection"));
     }
 }
 void ExtensionProcess::tick()
 {
     if (!m_ready && now() >= m_helloDeadline) { fail(QStringLiteral("extension_hello_timeout")); return; }
-    const auto ids = m_pending.keys();
-    for (const auto id : ids) {
+    for (const auto id : m_pending.keys()) {
         const auto it = m_pending.constFind(id);
-        if (it == m_pending.cend() || now() < it->deadline) continue;
-        const bool sent = it->sent;
-        if (sent) m_cancelOutstanding.insert(id, now() + 2000);
-        finish(id, Async::Status::Failed, {}, QStringLiteral("timeout"));
-        if (sent) send({{QStringLiteral("v"), 1}, {QStringLiteral("type"), QStringLiteral("cancel")}, {QStringLiteral("id"), id}});
+        if (it != m_pending.cend() && now() >= it->deadline)
+            terminate(id, Async::Status::Failed, QStringLiteral("timeout"));
     }
-    for (auto it = m_tombstones.begin(); it != m_tombstones.end();) {
-        if (it.value() <= now()) it = m_tombstones.erase(it); else ++it;
+    for (const auto id : m_incoming.keys()) {
+        const auto incoming = m_incoming.value(id);
+        if (incoming && !incoming->active()) finishIncoming(id, {}, QStringLiteral("timeout"));
     }
-    for (auto it = m_cancelOutstanding.cbegin(); it != m_cancelOutstanding.cend(); ++it) {
-        if (it.value() <= now()) { fail(QStringLiteral("extension_cancel_timeout")); return; }
+    forgetExpired(m_tombstones);
+    forgetExpired(m_incomingRetired);
+    for (const auto deadline : std::as_const(m_cancelOutstanding)) {
+        if (deadline <= now()) { fail(QStringLiteral("extension_cancel_timeout")); return; }
     }
+}
+void ExtensionProcess::clearIncoming()
+{
+    for (const auto &incoming : std::as_const(m_incoming)) incoming->canceled = true;
+    m_incoming.clear();
+}
+void ExtensionProcess::finishIncoming(qint64 id, QJsonObject value, QString code)
+{
+    const auto incoming = m_incoming.take(id);
+    if (!incoming) return;
+    if (!incoming->active() && code != QStringLiteral("canceled")) code = QStringLiteral("timeout");
+    incoming->canceled = true;
+    remember(m_incomingRetired, id);
+    QJsonObject reply{{QStringLiteral("v"), 1}, {QStringLiteral("type"), QStringLiteral("reply")}, {QStringLiteral("id"), id}};
+    if (code.isEmpty()) reply.insert(QStringLiteral("result"), value);
+    else reply.insert(QStringLiteral("error"), QJsonObject{{QStringLiteral("code"), code}});
+    send(reply);
+}
+void ExtensionProcess::receiveRequest(const QJsonObject &message)
+{
+    qint64 id = 0, deadline = 0;
+    const auto method = message.value(QStringLiteral("method")).toString();
+    const auto params = message.value(QStringLiteral("params"));
+    if (!extensionPositiveInteger(message.value(QStringLiteral("id")), id) || id <= m_lastIncoming
+        || !extensionPositiveInteger(message.value(QStringLiteral("deadline_ms")), deadline)
+        || method.isEmpty() || method.size() > 128 || !params.isObject() || m_incoming.size() >= pendingLimit) {
+        fail(QStringLiteral("extension_protocol_error"));
+        return;
+    }
+    m_lastIncoming = id;
+    auto incoming = std::make_shared<Incoming>(std::min<qint64>(deadline, 8000));
+    m_incoming.insert(id, incoming);
+    if (!requested) { finishIncoming(id, {}, QStringLiteral("unknown_method")); return; }
+    requested(method, params.toObject(), incoming, [self = QPointer(this), id, weak = std::weak_ptr(incoming)](QJsonObject data, QString code) {
+        if (self && self->m_incoming.value(id) == weak.lock()) self->finishIncoming(id, std::move(data), std::move(code));
+    });
 }
 void ExtensionProcess::readOutput()
 {
@@ -239,7 +300,7 @@ void ExtensionProcess::receive(const QJsonObject &message)
         QStringList capabilities;
         if (!message.value(QStringLiteral("capabilities")).isArray()) { fail(QStringLiteral("protocol_mismatch")); return; }
         for (const auto &v : message.value(QStringLiteral("capabilities")).toArray()) capabilities.append(v.toString());
-        auto expected = m_manifest.status.capabilities;
+        auto expected = m_manifest.status.granted;
         capabilities.sort(); expected.sort();
         if (capabilities != expected) { fail(QStringLiteral("protocol_mismatch")); return; }
         m_ready = true;
@@ -249,31 +310,56 @@ void ExtensionProcess::receive(const QJsonObject &message)
     }
     if (type == QStringLiteral("reply")) {
         qint64 id = 0;
-        if (!integer(message.value(QStringLiteral("id")), id)) { fail(QStringLiteral("extension_protocol_error")); return; }
-        if (m_tombstones.contains(id) || m_cancelOutstanding.contains(id)) { m_cancelOutstanding.remove(id); return; }
-        if (!m_pending.contains(id) || !m_pending.value(id).sent
-            || message.contains(QStringLiteral("result")) == message.contains(QStringLiteral("error"))
+        if (!extensionPositiveInteger(message.value(QStringLiteral("id")), id)) { fail(QStringLiteral("extension_protocol_error")); return; }
+        if (message.contains(QStringLiteral("result")) == message.contains(QStringLiteral("error"))
             || (message.contains(QStringLiteral("result")) && !message.value(QStringLiteral("result")).isObject())
             || (message.contains(QStringLiteral("error"))
                 && (!message.value(QStringLiteral("error")).isObject()
                     || message.value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toString().isEmpty()))) {
             fail(QStringLiteral("extension_protocol_error")); return;
         }
+        if (m_tombstones.contains(id) || m_cancelOutstanding.contains(id)) { m_cancelOutstanding.remove(id); return; }
+        const auto pending = m_pending.value(id);
+        if (!pending.sent) { fail(QStringLiteral("extension_protocol_error")); return; }
+        if (now() >= pending.deadline) {
+            finish(id, Async::Status::Failed, {}, QStringLiteral("timeout"));
+            return;
+        }
         const bool success = message.contains(QStringLiteral("result"));
+        const auto value = message.value(QStringLiteral("result")).toObject();
+        const auto scope = ExtensionConnectionRef::read(pending.params);
+        if (success && scope && ExtensionConnectionRef::read(value) != scope) {
+            finish(id, Async::Status::Failed, {}, QStringLiteral("stale_connection"));
+            return;
+        }
         finish(id, success ? Async::Status::Ok : Async::Status::Failed,
-               message.value(QStringLiteral("result")).toObject(), QStringLiteral("extension_request_failed"));
+               value, QStringLiteral("extension_request_failed"));
     } else if (type == QStringLiteral("ack")) {
         qint64 sequence = 0;
-        if (!integer(message.value(QStringLiteral("seq")), sequence)) { fail(QStringLiteral("extension_protocol_error")); return; }
+        if (!extensionPositiveInteger(message.value(QStringLiteral("seq")), sequence)) { fail(QStringLiteral("extension_protocol_error")); return; }
         if (acknowledged) acknowledged(sequence);
-    } else if (type == QStringLiteral("notify") && message.value(QStringLiteral("name")).toString() == QStringLiteral("status")) {
-        const auto data = message.value(QStringLiteral("data")).toObject();
-        const QString state = data.value(QStringLiteral("state")).toString();
-        if (state != QStringLiteral("ready") && state != QStringLiteral("needs-attention") && state != QStringLiteral("unavailable")) {
+    } else if (type == QStringLiteral("request")) {
+        receiveRequest(message);
+    } else if (type == QStringLiteral("cancel")) {
+        qint64 id = 0;
+        if (!extensionPositiveInteger(message.value(QStringLiteral("id")), id)
+            || (!m_incoming.contains(id) && !m_incomingRetired.contains(id))) {
             fail(QStringLiteral("extension_protocol_error")); return;
         }
-        // Only host-owned copy is exposed. Arbitrary extension strings may contain a resolved URL.
-        if (statusChanged) statusChanged(state, QString());
+        finishIncoming(id, {}, QStringLiteral("canceled"));
+    } else if (type == QStringLiteral("notify")) {
+        const auto name = message.value(QStringLiteral("name")).toString();
+        const auto data = message.value(QStringLiteral("data"));
+        if (!data.isObject() || (name != QStringLiteral("status") && name != QStringLiteral("work.status"))) {
+            fail(QStringLiteral("extension_protocol_error")); return;
+        }
+        if (name == QStringLiteral("status") && !data.toObject().contains(QStringLiteral("capability"))) {
+            const auto state = data.toObject().value(QStringLiteral("state")).toString();
+            if (state != QStringLiteral("ready") && state != QStringLiteral("needs-attention") && state != QStringLiteral("unavailable")) {
+                fail(QStringLiteral("extension_protocol_error")); return;
+            }
+        }
+        if (notified) notified(name, data.toObject());
     } else if (type != QStringLiteral("log")) {
         fail(QStringLiteral("extension_protocol_error"));
     }
@@ -291,6 +377,7 @@ void ExtensionProcess::fail(const QString &code)
     m_failureReported = true;
     m_ready = false;
     m_timer.stop();
+    clearIncoming();
     if (running()) m_process->kill();
     const auto ids = m_pending.keys();
     for (const auto id : ids) finish(id, Async::Status::Failed, {}, code);
@@ -317,6 +404,7 @@ void ExtensionProcess::stop()
     m_stopping = true;
     m_ready = false;
     m_timer.stop();
+    clearIncoming();
     const auto ids = m_pending.keys();
     for (const auto id : ids) finish(id, Async::Status::Canceled, {}, QStringLiteral("canceled"));
     if (running()) m_process->kill();

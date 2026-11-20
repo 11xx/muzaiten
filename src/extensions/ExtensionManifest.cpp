@@ -43,7 +43,8 @@ ExtensionManifest read(const QString &path)
     if (object.value(QStringLiteral("manifest_version")) != QJsonValue(1)
         || !object.value(QStringLiteral("protocol_versions")).toArray().contains(1))
         return fail(QStringLiteral("Unsupported extension manifest or protocol version"));
-    for (const auto &key : {QStringLiteral("args"), QStringLiteral("capabilities"), QStringLiteral("actions")}) {
+    for (const auto &key : {QStringLiteral("args"), QStringLiteral("capabilities"),
+                            QStringLiteral("optional_capabilities"), QStringLiteral("actions")}) {
         if (object.contains(key) && !object.value(key).isArray())
             return fail(QStringLiteral("Extension manifest lists must be arrays"));
     }
@@ -67,12 +68,26 @@ ExtensionManifest read(const QString &path)
             return fail(QStringLiteral("Invalid extension argument"));
         result.arguments.append(arg.toString());
     }
-    const QStringList supported{QStringLiteral("actions"), QStringLiteral("media.resolve"), QStringLiteral("playback.report")};
-    for (const auto &capability : object.value(QStringLiteral("capabilities")).toArray()) {
-        if (!capability.isString() || !supported.contains(capability.toString()))
-            return fail(QStringLiteral("Unsupported extension capability"));
-        if (!result.status.capabilities.contains(capability.toString()))
-            result.status.capabilities.append(capability.toString());
+    const QStringList supported{QStringLiteral("actions"), QStringLiteral("media.resolve"),
+        QStringLiteral("playback.report"), QStringLiteral("connections"), QStringLiteral("work.status")};
+    QSet<QString> declared;
+    for (const auto &key : {QStringLiteral("capabilities"), QStringLiteral("optional_capabilities")}) {
+        const bool required = key == QStringLiteral("capabilities");
+        const auto list = object.value(key).toArray();
+        if (list.size() > 64) return fail(QStringLiteral("Too many extension capabilities"));
+        for (const auto &capability : list) {
+            const QString token = capability.toString();
+            if (!idPattern.match(token).hasMatch() || declared.contains(token))
+                return fail(QStringLiteral("Invalid or duplicate extension capability"));
+            declared.insert(token);
+            if (required) {
+                result.status.capabilities.append(token);
+                if (!supported.contains(token)) return fail(QStringLiteral("Unsupported required extension capability"));
+            } else {
+                result.status.optionalCapabilities.append(token);
+                if (supported.contains(token)) result.status.availableOptional.append(token);
+            }
+        }
     }
     QSet<QString> actionIds;
     const auto actions = object.value(QStringLiteral("actions")).toArray();
@@ -83,7 +98,7 @@ ExtensionManifest read(const QString &path)
                           action.value(QStringLiteral("label")).toString(),
                           action.value(QStringLiteral("placement")).toString(),
                           action.value(QStringLiteral("input")).toString()};
-        if (!result.status.capabilities.contains(QStringLiteral("actions"))
+        if (!declared.contains(QStringLiteral("actions"))
             || !idPattern.match(a.id).hasMatch() || actionIds.contains(a.id)
             || a.label.isEmpty() || a.label.size() > 80 || a.label.contains(QLatin1Char('\n'))
             || a.placement != QStringLiteral("extensions-menu")

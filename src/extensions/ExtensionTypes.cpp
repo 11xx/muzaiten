@@ -1,5 +1,43 @@
 #include "extensions/ExtensionTypes.h"
 #include <QJsonArray>
+#include <QRegularExpression>
+
+bool extensionPositiveInteger(const QJsonValue &value, qint64 &out)
+{
+    out = value.toInteger(-1);
+    return out > 0 && out <= extensionSafeInteger;
+}
+QJsonObject ExtensionConnectionRef::toJson() const
+{
+    return {{QStringLiteral("connection"), id}, {QStringLiteral("generation"), generation}};
+}
+std::optional<ExtensionConnectionRef> ExtensionConnectionRef::read(const QJsonObject &object)
+{
+    const QString id = object.value(QStringLiteral("connection")).toString();
+    qint64 generation = 0;
+    static const QRegularExpression format(QStringLiteral("\\A[0-9a-f]{32}\\z"));
+    if (!format.match(id).hasMatch()
+        || !extensionPositiveInteger(object.value(QStringLiteral("generation")), generation)) return {};
+    return ExtensionConnectionRef{id, generation};
+}
+QString extensionReadinessName(ExtensionReadiness::State state)
+{
+    using State = ExtensionReadiness::State;
+    switch (state) {
+    case State::Ready: return QStringLiteral("ready");
+    case State::NeedsSignIn: return QStringLiteral("needs-sign-in");
+    case State::Degraded: return QStringLiteral("degraded");
+    case State::Unavailable: return QStringLiteral("unavailable");
+    }
+    Q_UNREACHABLE();
+}
+std::optional<ExtensionReadiness::State> ExtensionReadiness::parseState(const QString &name)
+{
+    using State = ExtensionReadiness::State;
+    for (const auto state : {State::Ready, State::NeedsSignIn, State::Degraded, State::Unavailable})
+        if (extensionReadinessName(state) == name) return state;
+    return {};
+}
 
 QString extensionStateName(ExtensionStatus::State state)
 {
@@ -37,10 +75,33 @@ QJsonObject extensionStatusJson(const ExtensionStatus &status)
     for (const auto &a : status.actions)
         actions.append(QJsonObject{{QStringLiteral("id"), a.id}, {QStringLiteral("label"), a.label},
                                    {QStringLiteral("placement"), a.placement}, {QStringLiteral("input"), a.input}});
+    QJsonArray readiness, connections;
+    for (const auto &value : status.readiness) {
+        QJsonObject row = value.connection ? value.connection->toJson() : QJsonObject{};
+        row.insert(QStringLiteral("capability"), value.capability);
+        row.insert(QStringLiteral("state"), extensionReadinessName(value.state));
+        if (!value.reason.isEmpty()) row.insert(QStringLiteral("reason"), value.reason);
+        readiness.append(row);
+    }
+    for (const auto &value : status.connections) {
+        auto row = value.ref.toJson();
+        row.insert(QStringLiteral("connected"), value.connected);
+        row.insert(QStringLiteral("retired"), value.retired);
+        row.insert(QStringLiteral("work"), QJsonObject{
+            {QStringLiteral("active"), value.work.active},
+            {QStringLiteral("pending"), value.work.pending ? QJsonValue(*value.work.pending) : QJsonValue()},
+            {QStringLiteral("unknown"), value.work.unknown ? QJsonValue(*value.work.unknown) : QJsonValue()},
+            {QStringLiteral("next_wake_ms"), value.work.nextWakeMs ? QJsonValue(value.work.nextWakeMs) : QJsonValue()}});
+        connections.append(row);
+    }
     return {{QStringLiteral("id"), status.id}, {QStringLiteral("name"), status.name},
             {QStringLiteral("version"), status.version}, {QStringLiteral("publisher"), status.publisher},
             {QStringLiteral("executable"), status.executable},
             {QStringLiteral("capabilities"), QJsonArray::fromStringList(status.capabilities)},
+            {QStringLiteral("optional_capabilities"), QJsonArray::fromStringList(status.optionalCapabilities)},
+            {QStringLiteral("available_optional"), QJsonArray::fromStringList(status.availableOptional)},
+            {QStringLiteral("granted"), QJsonArray::fromStringList(status.granted)},
+            {QStringLiteral("readiness"), readiness}, {QStringLiteral("connections"), connections},
             {QStringLiteral("state"), extensionStateName(status.state)}, {QStringLiteral("message"), status.message},
             {QStringLiteral("actions"), actions}, {QStringLiteral("outbox_backlog"), status.outboxBacklog},
             {QStringLiteral("oldest_unacked_ms"), status.oldestUnackedMs}, {QStringLiteral("last_error"), status.lastError}};

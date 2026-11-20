@@ -30,9 +30,11 @@ and explicitly supplied extension paths, excluding host discovery directories.
 Each helper receives its own data directory under `extensions-data/<id>/`,
 state directory under `extensions/<id>/`, and cache directory under
 `extensions/<id>/` in the corresponding XDG roots. The host's reporting
-outbox is `extensions.sqlite` in the state directory. It holds pending
-playback facts and session recovery checkpoints; it is not a disposable cache.
-Removing a helper does not delete its unacknowledged reporting backlog.
+store is `extensions.sqlite` in the state directory. It holds pending playback
+facts, session recovery checkpoints, private connection associations and durable
+work snapshots. Removing a helper preserves these records. The host stores a
+digest of the helper's opaque account reference and keeps the operational
+connection ID local to the installation.
 
 Saved queue items use stable `muzaiten-ext:` media identities. Resolved
 stream URLs and their expiry are transient and are resolved again for a

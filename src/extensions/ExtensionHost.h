@@ -19,11 +19,19 @@ public:
         QStringList manifestDirs;
         QString dataRoot, stateRoot, cacheRoot, outboxPath;
     };
+    struct Timing {
+        int maintenanceMs = 1000;
+        int idleMs = 600000;
+        int activeWorkMs = 300000;
+        std::function<qint64()> wakeClock;
+    };
     static Paths defaultPaths(const AppPaths::Profile &profile);
     ExtensionHost(Paths paths, SettingsStore &settings, QObject *parent = nullptr);
+    ExtensionHost(Paths paths, SettingsStore &settings, Timing timing, QObject *parent = nullptr);
     ~ExtensionHost() override;
     QVector<ExtensionStatus> extensions() const;
-    bool setEnabled(const QString &id, bool enabled, bool acknowledgeBacklog = false);
+    bool setEnabled(const QString &id, bool enabled, bool acknowledgeBacklog = false,
+                    const QStringList &optionalGrants = {});
     QString lastError() const;
     Async::RequestId invokeAction(const QString &id, const QString &action, const QJsonObject &input,
                                   std::function<void(Async::Result<ActionResult>)> done);

@@ -8,7 +8,8 @@ native C++ ABI or receive widget or database pointers.
 ## Enablement
 
 Open **Extensions → Manage extensions…** to inspect discovered helpers and
-their actions, state, last error, and reporting backlog. Extensions start
+their actions, granted capabilities, readiness, connections and reporting
+backlog. Extensions start
 disabled. Enabling one approves the current manifest and executable
 fingerprints. A changed manifest or executable needs approval again. An enabled
 helper starts on demand when one of its actions is invoked, so its actions
@@ -17,13 +18,16 @@ remain listed while it is stopped or starting.
 An enabled helper runs as the current user without a sandbox. Capability
 grants restrict the protocol operations the host accepts; they do not restrict
 the helper's operating-system permissions. Install only helpers you trust.
+Choose **Grant capability…** to approve a supported optional capability.
+The new grant takes effect on a fresh helper session.
 
 The same controls are available through the running instance:
 
 ```sh
 muzaitenctl extensions list
 muzaitenctl extensions status example.provider
-muzaitenctl extensions enable example.provider
+muzaitenctl extensions enable example.provider --grant connections --grant work.status
+muzaitenctl extensions connect example.provider
 muzaitenctl extensions invoke example.provider favorites
 muzaitenctl extensions disable example.provider
 ```
@@ -36,6 +40,25 @@ muzaitenctl extensions disable example.provider --acknowledge-backlog
 
 Acknowledgement permits disabling; it does not delete the backlog. Listing
 and status inspection do not start helpers.
+
+## Connections and work
+
+**Connect** starts an approved helper so it can open a private account
+association. Reopening the same binding keeps its local ID and advances its
+generation. **Remove connection…** retires the association and keeps its
+unresolved work visible. The CLI equivalent uses the ID and generation from
+`extensions status`.
+
+```sh
+muzaitenctl extensions remove-connection <extension-id> <connection> <generation>
+```
+
+A connected helper can report active work, pending work, unknown upstream
+outcomes and its next wake. A scheduled wake survives restart and waits while
+the extension is disabled. A missing count means the helper has supplied
+no value. These counts are independent of the host's undelivered-report
+count. Connection controls manage local associations. Sign-in flows and
+provider services have their own protocol contracts.
 
 ## Media and reporting
 

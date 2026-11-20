@@ -9,6 +9,8 @@
 #include "player/PlaybackSessionEvent.h"
 
 #include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QDeadlineTimer>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -19,12 +21,52 @@
 #include <QSet>
 #include <QTimer>
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <vector>
 
 namespace {
 qint64 now() { return QDateTime::currentMSecsSinceEpoch(); }
 QString approvalKey(const QString &id) { return QStringLiteral("extensions/approval/") + id; }
+struct Approval {
+    QByteArray fingerprint;
+    QStringList capabilities;
+    bool enabled = false;
+    bool legacy = false;
+};
+Approval readApproval(const QString &setting)
+{
+    if (setting.isEmpty()) return {};
+    const auto object = QJsonDocument::fromJson(setting.toUtf8()).object();
+    if (object.isEmpty()) return {setting.toLatin1(), {}, true, true};
+    Approval approval{object.value(QStringLiteral("fingerprint")).toString().toLatin1(), {},
+                      object.value(QStringLiteral("enabled")).toBool(), false};
+    for (const auto &capability : object.value(QStringLiteral("approved")).toArray())
+        approval.capabilities.append(capability.toString());
+    return approval;
+}
+bool saveApproval(SettingsStore &settings, const QString &id, const Approval &approval)
+{
+    const QJsonObject value{{QStringLiteral("fingerprint"), QString::fromLatin1(approval.fingerprint)},
+        {QStringLiteral("approved"), QJsonArray::fromStringList(approval.capabilities)},
+        {QStringLiteral("enabled"), approval.enabled}};
+    return settings.setSetting(approvalKey(id), QString::fromUtf8(QJsonDocument(value).toJson(QJsonDocument::Compact)));
+}
+QStringList grantFor(const ExtensionManifest &manifest, const Approval &approval)
+{
+    if (!manifest.valid || !approval.enabled || manifest.fingerprint != approval.fingerprint) return {};
+    QStringList grant = manifest.status.capabilities;
+    for (const auto &capability : manifest.status.availableOptional)
+        if (!approval.legacy && approval.capabilities.contains(capability)) grant.append(capability);
+    return grant;
+}
+bool workCount(const QJsonValue &value, int &count)
+{
+    const qint64 number = value.toInteger(-1);
+    if (number < 0 || number > std::numeric_limits<int>::max()) return false;
+    count = static_cast<int>(number);
+    return true;
+}
 QJsonObject failure(const QString &error) { return {{QStringLiteral("ok"), false}, {QStringLiteral("error"), error}}; }
 QString plainText(const QString &text)
 {
@@ -39,10 +81,18 @@ public:
     struct Entry {
         ExtensionManifest manifest;
         ExtensionProcess *process = nullptr;
+        Approval approval;
+        QVector<ExtensionStoredConnection> connections;
+        std::optional<ExtensionConnectionRef> binding;
+        std::shared_ptr<ExtensionProcess::Incoming> opening;
+        bool removing = false, allowAfterRemoval = false, waking = false, wakeFailed = false;
+        int activeWork = 0;
+        bool activeHoldStarted = false;
+        QDeadlineTimer activeUntil;
         bool enabled = false, fetching = false, ackWriting = false, blocked = false;
         bool backlogNotice = false;
         qint64 retryAt = 0, idleSince = 0, lastSent = 0, lastAck = 0, ackWanted = 0;
-        int pendingWrites = 0;
+        int pendingWrites = 0, workWrites = 0;
         quint64 generation = 0;
         QVector<qint64> crashes;
         QSet<qint64> delivered;
@@ -50,6 +100,7 @@ public:
     };
     ExtensionHost *q;
     Paths paths;
+    Timing timing;
     SettingsStore &settings;
     ExtensionOutbox outbox;
     ExtensionMediaResolver mediaResolver;
@@ -58,12 +109,12 @@ public:
     Async::RequestId nextRequest = 0;
     QString error;
     bool initialized = false, backlogsLoaded = false, shuttingDown = false, refreshPending = false, outboxClosed = false;
-    QTimer maintenance, shutdownTimer;
+    QTimer maintenance, shutdownTimer, wakeTimer;
     std::vector<std::function<void(bool)>> shutdownDone;
     qint64 shutdownDeadline = 0;
 
-    Impl(ExtensionHost *owner, Paths p, SettingsStore &store)
-        : q(owner), paths(std::move(p)), settings(store), outbox(paths.outboxPath),
+    Impl(ExtensionHost *owner, Paths p, SettingsStore &store, Timing limits)
+        : q(owner), paths(std::move(p)), timing(limits), settings(store), outbox(paths.outboxPath),
           mediaResolver([this](QString id, QString method, QJsonObject params, auto done) {
               return request(id, method, params, std::move(done));
           }, [this](auto id) { cancel(id); })
@@ -72,26 +123,302 @@ public:
             Entry entry;
             entry.manifest = std::move(manifest);
             auto &status = entry.manifest.status;
-            const QString approved = settings.setting(approvalKey(status.id));
-            entry.enabled = !approved.isEmpty() && entry.manifest.valid;
-            if (entry.enabled) status.state = approved.toLatin1() == entry.manifest.fingerprint
+            entry.approval = readApproval(settings.setting(approvalKey(status.id)));
+            entry.enabled = entry.approval.enabled && entry.manifest.valid;
+            status.granted = grantFor(entry.manifest, entry.approval);
+            if (entry.enabled) status.state = entry.approval.fingerprint == entry.manifest.fingerprint
                 ? ExtensionStatus::State::Stopped : ExtensionStatus::State::NeedsApproval;
             entries.emplace(status.id, std::move(entry));
         }
-        maintenance.setInterval(1000);
+        wakeTimer.setSingleShot(true);
+        wakeTimer.setTimerType(Qt::PreciseTimer);
+        QObject::connect(&wakeTimer, &QTimer::timeout, q, [this] { serviceWakes(); });
+        maintenance.setInterval(timing.maintenanceMs);
         QObject::connect(&maintenance, &QTimer::timeout, q, [this] { tick(); });
         maintenance.start();
         QObject::connect(&shutdownTimer, &QTimer::timeout, q, [this] { checkShutdown(); });
         outbox.initialize([this](bool ok, QString problem) {
             initialized = ok;
             if (!ok) storageFailure(problem);
-            else refresh();
+            else outbox.connections({}, [this](QVector<ExtensionStoredConnection> rows, QString code) {
+                if (!code.isEmpty()) {
+                    initialized = false;
+                    storageFailure(QStringLiteral("Extension connection storage could not be opened"));
+                    return;
+                }
+                for (auto &row : rows) getOrRecordMissing(row.extension).connections.append(std::move(row));
+                refresh();
+            });
         });
     }
     Entry *find(const QString &id)
     {
         const auto it = entries.find(id);
         return it == entries.end() ? nullptr : &it->second;
+    }
+    Entry &getOrRecordMissing(const QString &id)
+    {
+        if (auto *entry = find(id)) return *entry;
+        Entry missing;
+        missing.manifest.status.id = missing.manifest.status.name = id;
+        missing.manifest.status.state = ExtensionStatus::State::Refused;
+        missing.manifest.status.message = QStringLiteral("Extension is uninstalled; its local records are retained");
+        return entries.emplace(id, std::move(missing)).first->second;
+    }
+    static const ExtensionStoredConnection *currentConnection(const Entry &entry)
+    {
+        for (const auto &row : entry.connections) if (!row.status.retired) return &row;
+        return nullptr;
+    }
+    static bool live(const Entry &entry, quint64 generation)
+    {
+        return entry.enabled && entry.generation == generation && entry.process && entry.process->ready();
+    }
+    static void clearBinding(Entry &entry)
+    {
+        entry.binding.reset();
+        entry.activeWork = 0;
+        entry.manifest.status.readiness.erase(
+            std::remove_if(entry.manifest.status.readiness.begin(), entry.manifest.status.readiness.end(),
+                [](const auto &status) { return status.connection.has_value(); }),
+            entry.manifest.status.readiness.end());
+    }
+    static void invalidateBinding(Entry &entry)
+    {
+        const auto previous = entry.binding;
+        clearBinding(entry);
+        if (previous && entry.process) entry.process->retireConnection(*previous);
+    }
+    void requested(const QString &id, quint64 generation, const QString &method, const QJsonObject &params,
+                   const std::shared_ptr<ExtensionProcess::Incoming> &incoming, ExtensionProcess::IncomingReply reply)
+    {
+        auto *entry = find(id);
+        if (!entry || !live(*entry, generation) || shuttingDown) { reply({}, QStringLiteral("extension_unavailable")); return; }
+        if (method != QStringLiteral("connections.open")) { reply({}, QStringLiteral("unknown_method")); return; }
+        if (!entry->manifest.status.granted.contains(QStringLiteral("connections"))) {
+            reply({}, QStringLiteral("capability_denied")); return;
+        }
+        if (!initialized || !backlogsLoaded) { reply({}, QStringLiteral("storage_unavailable")); return; }
+        if (entry->opening || entry->removing) { reply({}, QStringLiteral("connection_busy")); return; }
+        const auto account = params.value(QStringLiteral("account")).toString();
+        const auto name = params.value(QStringLiteral("name")).toString();
+        if (account.isEmpty() || account.toUtf8().size() > 512 || account.contains(QChar::Null)
+            || name.isEmpty() || name.size() > 80 || name.contains(QChar::Null)) {
+            reply({}, QStringLiteral("invalid_connection")); return;
+        }
+        if ((params.contains(QStringLiteral("connection")) || params.contains(QStringLiteral("generation")))
+            && (!entry->binding || ExtensionConnectionRef::read(params) != entry->binding)) {
+            reply({}, QStringLiteral("stale_connection")); return;
+        }
+        entry->opening = incoming;
+        ExtensionConnectionOperation operation;
+        operation.kind = ExtensionConnectionOperation::Kind::Open;
+        operation.extension = id;
+        operation.fingerprint = entry->manifest.fingerprint;
+        operation.accountHash = QCryptographicHash::hash(account.toUtf8(), QCryptographicHash::Sha256);
+        operation.allowAfterRemoval = entry->allowAfterRemoval;
+        operation.stillRequested = [incoming] { return incoming->active(); };
+        outbox.connections(std::move(operation), [this, id, generation, incoming, reply = std::move(reply)](auto rows, QString code) {
+            auto *updated = find(id);
+            if (!updated) return;
+            if (updated->opening == incoming) updated->opening.reset();
+            if (code.isEmpty()) {
+                updated->connections = std::move(rows);
+                const auto *row = currentConnection(*updated);
+                const bool current = row && row->fingerprint == updated->manifest.fingerprint;
+                if (current && live(*updated, generation) && updated->binding && updated->binding != row->status.ref)
+                    invalidateBinding(*updated);
+                if (current && live(*updated, generation) && incoming->active()) {
+                    updated->allowAfterRemoval = false;
+                    updated->binding = row->status.ref;
+                    reply(row->status.ref.toJson(), {});
+                }
+                emit q->extensionsChanged();
+            } else {
+                reply({}, code);
+                if (code == QStringLiteral("storage_unavailable"))
+                    storageFailure(QStringLiteral("Extension connection could not be saved"));
+            }
+            scheduleWakes();
+        });
+    }
+    void notified(const QString &id, quint64 generation, const QString &name, const QJsonObject &data)
+    {
+        auto *entry = find(id);
+        if (!entry || !live(*entry, generation) || shuttingDown) return;
+        auto &status = entry->manifest.status;
+        const auto ref = ExtensionConnectionRef::read(data);
+        const bool scoped = data.contains(QStringLiteral("connection")) || data.contains(QStringLiteral("generation"));
+        if (scoped && (!ref || ref != entry->binding || entry->removing)) return;
+        if (name == QStringLiteral("status")) {
+            const auto stateName = data.value(QStringLiteral("state")).toString();
+            if (!data.contains(QStringLiteral("capability"))) {
+                if (scoped) return;
+                const bool ready = stateName == QStringLiteral("ready");
+                status.state = ready ? ExtensionStatus::State::Ready : ExtensionStatus::State::NeedsAttention;
+                status.message = ready ? QString() : QStringLiteral("Extension needs attention");
+            } else {
+                const auto cap = data.value(QStringLiteral("capability")).toString();
+                const auto state = ExtensionReadiness::parseState(stateName);
+                if (!state || !status.granted.contains(cap)) return;
+                auto reason = data.value(QStringLiteral("reason")).toString();
+                if (reason != QStringLiteral("storage_unavailable") && reason != QStringLiteral("upstream_unavailable")) reason.clear();
+                const ExtensionReadiness value{cap, *state, ref, reason};
+                for (auto &known : status.readiness) {
+                    if (known.capability == cap && known.connection == ref) {
+                        known = value;
+                        emit q->extensionsChanged();
+                        return;
+                    }
+                }
+                status.readiness.append(value);
+            }
+            emit q->extensionsChanged();
+            return;
+        }
+        if (!ref || !status.granted.contains(QStringLiteral("work.status"))) return;
+        ExtensionWorkStatus work;
+        int pending = 0, unknown = 0;
+        if (!workCount(data.value(QStringLiteral("active")), work.active)
+            || !workCount(data.value(QStringLiteral("pending")), pending)) return;
+        work.pending = pending;
+        if (data.contains(QStringLiteral("unknown"))) {
+            if (!workCount(data.value(QStringLiteral("unknown")), unknown) || unknown > pending) return;
+            work.unknown = unknown;
+        }
+        const auto wake = data.value(QStringLiteral("next_wake_ms"));
+        if (!wake.isUndefined() && !wake.isNull() && !extensionPositiveInteger(wake, work.nextWakeMs)) return;
+        ExtensionConnectionOperation operation;
+        operation.kind = ExtensionConnectionOperation::Kind::Work;
+        operation.extension = id;
+        operation.fingerprint = entry->manifest.fingerprint;
+        operation.ref = *ref;
+        operation.work = work;
+        // Coalesce identical durable state while it is current. Active work is process-local.
+        const auto *row = currentConnection(*entry);
+        if (row && row->status.work.pending == work.pending && row->status.work.unknown == work.unknown
+            && row->status.work.nextWakeMs == work.nextWakeMs && !entry->waking && entry->workWrites == 0) {
+            updateActive(*entry, work.active);
+            emit q->extensionsChanged();
+            return;
+        }
+        if (entry->workWrites >= 16) {
+            entry->process->stop();
+            return;
+        }
+        ++entry->workWrites;
+        outbox.connections(std::move(operation), [this, id, generation, ref, work](auto rows, QString code) {
+            auto *updated = find(id);
+            if (!updated) return;
+            --updated->workWrites;
+            if (!code.isEmpty()) {
+                if (code == QStringLiteral("storage_unavailable"))
+                    storageFailure(QStringLiteral("Extension work status could not be saved"));
+                return;
+            }
+            updated->connections = std::move(rows);
+            updated->wakeFailed = false;
+            if (live(*updated, generation) && updated->binding == ref) updateActive(*updated, work.active);
+            emit q->extensionsChanged();
+            scheduleWakes();
+        });
+    }
+    void updateActive(Entry &entry, int active)
+    {
+        // A continuous positive count cannot keep an otherwise idle helper alive indefinitely.
+        if (!entry.activeHoldStarted && active > 0) {
+            entry.activeHoldStarted = true;
+            entry.activeUntil = QDeadlineTimer(timing.activeWorkMs);
+        }
+        entry.activeWork = active;
+    }
+    bool removeConnection(Entry &entry, const ExtensionConnectionRef &ref)
+    {
+        const auto *row = currentConnection(entry);
+        if (!row || row->status.ref != ref || entry.opening || entry.removing || !initialized || shuttingDown) return false;
+        entry.removing = true;
+        ExtensionConnectionOperation operation;
+        operation.kind = ExtensionConnectionOperation::Kind::Remove;
+        const auto id = operation.extension = row->extension;
+        operation.fingerprint = row->fingerprint;
+        operation.ref = ref;
+        outbox.connections(std::move(operation), [this, id, ref](auto rows, QString code) {
+            auto *updated = find(id);
+            if (!updated) return;
+            updated->removing = false;
+            if (!code.isEmpty()) {
+                storageFailure(QStringLiteral("Extension connection could not be removed"));
+                scheduleWakes();
+                return;
+            }
+            updated->connections = std::move(rows);
+            updated->allowAfterRemoval = false;
+            if (updated->binding == ref) invalidateBinding(*updated);
+            emit q->extensionsChanged();
+            scheduleWakes();
+        });
+        scheduleWakes();
+        return true;
+    }
+    qint64 wakeNow() const { return timing.wakeClock ? timing.wakeClock() : now(); }
+    qint64 wakeAt(const Entry &entry) const
+    {
+        const auto *row = currentConnection(entry);
+        using State = ExtensionStatus::State;
+        const auto &status = entry.manifest.status;
+        if (!backlogsLoaded || shuttingDown || !entry.enabled || entry.blocked || entry.waking || entry.wakeFailed
+            || entry.removing || entry.opening || (entry.process && entry.process->running() && !entry.process->ready())
+            || status.state == State::Starting || status.state == State::NeedsApproval
+            || status.state == State::Refused || !status.granted.contains(QStringLiteral("work.status"))
+            || !status.granted.contains(QStringLiteral("connections")) || !row
+            || row->fingerprint != entry.manifest.fingerprint || row->status.work.nextWakeMs == 0) return 0;
+        if (entry.process && entry.process->ready() && entry.binding != row->status.ref) return 0;
+        return std::max(row->status.work.nextWakeMs, entry.retryAt);
+    }
+    void scheduleWakes()
+    {
+        qint64 earliest = 0;
+        for (const auto &[id, entry] : entries) {
+            const qint64 when = wakeAt(entry);
+            if (when && (!earliest || when < earliest)) earliest = when;
+        }
+        if (!earliest) { wakeTimer.stop(); return; }
+        wakeTimer.start(static_cast<int>(std::clamp<qint64>(earliest - wakeNow(), 0, std::numeric_limits<int>::max())));
+    }
+    void serviceWakes()
+    {
+        for (auto &[id, entry] : entries) {
+            const qint64 when = wakeAt(entry);
+            if (!when || when > wakeNow() || !start(entry)) continue;
+            if (entry.process->ready()) consumeWake(entry);
+        }
+        scheduleWakes();
+    }
+    void consumeWake(Entry &entry)
+    {
+        const qint64 when = wakeAt(entry);
+        if (!when || when > wakeNow() || !eligible(entry)) return;
+        const auto &row = *currentConnection(entry);
+        entry.waking = true;
+        ExtensionConnectionOperation operation;
+        operation.kind = ExtensionConnectionOperation::Kind::ConsumeWake;
+        const auto id = operation.extension = row.extension;
+        operation.fingerprint = row.fingerprint;
+        operation.ref = row.status.ref;
+        operation.work.nextWakeMs = row.status.work.nextWakeMs;
+        outbox.connections(std::move(operation), [this, id](auto rows, QString code) {
+            auto *updated = find(id);
+            if (!updated) return;
+            updated->waking = false;
+            if (code.isEmpty()) {
+                updated->connections = std::move(rows);
+                emit q->extensionsChanged();
+            } else if (code == QStringLiteral("storage_unavailable")) {
+                updated->wakeFailed = true;
+                storageFailure(QStringLiteral("Extension wake could not be saved"));
+            }
+            scheduleWakes();
+        });
     }
     void storageFailure(const QString &problem)
     {
@@ -112,23 +439,14 @@ public:
                 entry.manifest.status.oldestUnackedMs = 0;
             }
             for (const auto &value : values) {
-                auto *entry = find(value.extension);
-                if (!entry) {
-                    Entry missing;
-                    missing.manifest.status.id = value.extension;
-                    missing.manifest.status.name = value.extension;
-                    missing.manifest.status.state = ExtensionStatus::State::Refused;
-                    missing.manifest.status.message = QStringLiteral("Extension is uninstalled; retained reports await reinstallation");
-                    entries.emplace(value.extension, std::move(missing));
-                    entry = find(value.extension);
-                    emit q->notice(QStringLiteral("Reports are retained for an uninstalled extension"), 12000);
-                }
-                entry->manifest.status.outboxBacklog = value.count;
-                entry->manifest.status.oldestUnackedMs = value.oldestMs;
+                if (!find(value.extension)) emit q->notice(QStringLiteral("Reports are retained for an uninstalled extension"), 12000);
+                auto &entry = getOrRecordMissing(value.extension);
+                entry.manifest.status.outboxBacklog = value.count;
+                entry.manifest.status.oldestUnackedMs = value.oldestMs;
             }
             backlogsLoaded = true;
             emit q->extensionsChanged();
-            if (!shuttingDown) tick();
+            if (!shuttingDown) { tick(); scheduleWakes(); }
         });
     }
     bool eligible(Entry &entry)
@@ -144,7 +462,8 @@ public:
         if (entry.process && entry.process->running()) return true;
         const auto reread = ExtensionManifestReader::read(entry.manifest.path);
         if (!reread.valid || reread.fingerprint != entry.manifest.fingerprint
-            || settings.setting(approvalKey(entry.manifest.status.id)).toLatin1() != reread.fingerprint) {
+            || readApproval(settings.setting(approvalKey(entry.manifest.status.id))).fingerprint != reread.fingerprint) {
+            entry.manifest.status.granted.clear();
             entry.manifest.status.state = ExtensionStatus::State::NeedsApproval;
             entry.manifest.status.message = QStringLiteral("Manifest or executable changed; explicit approval is required");
             if (entry.manifest.status.outboxBacklog > 0)
@@ -154,6 +473,10 @@ public:
         }
         if (entry.process) { entry.process->deleteLater(); entry.process = nullptr; }
         const QString id = entry.manifest.status.id;
+        clearBinding(entry);
+        entry.activeHoldStarted = false;
+        entry.activeUntil = {};
+        entry.manifest.status.readiness.clear();
         entry.delivered.clear(); entry.acknowledgedDelivered.clear();
         entry.lastSent = entry.lastAck = entry.ackWanted = 0;
         entry.fetching = entry.ackWriting = false;
@@ -169,12 +492,17 @@ public:
             current->manifest.status.message.clear();
             current->idleSince = now();
             emit q->extensionsChanged();
+            scheduleWakes();
             deliver(id);
         };
         process->stopped = [this, id, generation](QString reason, bool crashed) {
             auto *current = find(id);
             if (!current || current->generation != generation) return;
             current->fetching = false;
+            current->opening.reset();
+            clearBinding(*current);
+            current->allowAfterRemoval = false;
+            current->manifest.status.readiness.clear();
             current->delivered.clear();
             if (crashed && !shuttingDown && current->enabled) {
                 auto &crashes = current->crashes;
@@ -189,15 +517,15 @@ public:
                 if (current->blocked) emit q->notice(QStringLiteral("An extension stopped after repeated failures"), 12000);
             } else if (!current->blocked) current->manifest.status.state = current->enabled ? ExtensionStatus::State::Stopped : ExtensionStatus::State::Disabled;
             emit q->extensionsChanged();
+            scheduleWakes();
             if (shuttingDown) checkShutdown();
         };
         process->acknowledged = [this, id, generation](qint64 seq) { acknowledge(id, generation, seq); };
-        process->statusChanged = [this, id, generation](QString state, QString) {
-            auto *current = find(id);
-            if (!current || current->generation != generation) return;
-            current->manifest.status.state = state == QStringLiteral("ready") ? ExtensionStatus::State::Ready : ExtensionStatus::State::NeedsAttention;
-            current->manifest.status.message = state == QStringLiteral("ready") ? QString() : QStringLiteral("Extension needs attention");
-            emit q->extensionsChanged();
+        process->notified = [this, id, generation](QString name, QJsonObject data) {
+            notified(id, generation, name, data);
+        };
+        process->requested = [this, id, generation](QString method, QJsonObject params, auto incoming, auto reply) {
+            requested(id, generation, method, params, incoming, std::move(reply));
         };
         emit q->extensionsChanged();
         return process->start();
@@ -208,7 +536,8 @@ public:
         const auto requestId = ++nextRequest;
         auto *entry = find(id);
         const QString capability = method == QStringLiteral("actions.invoke") ? QStringLiteral("actions") : method;
-        if (!entry || !entry->manifest.status.capabilities.contains(capability) || !start(*entry)) {
+        if (!entry || !entry->manifest.status.granted.contains(capability)
+            || (entry->binding && (entry->opening || entry->removing)) || !start(*entry)) {
             QTimer::singleShot(0, q, [requestId, done = std::move(done)]() mutable {
                 done({requestId, 0, Async::Status::Failed, {}, {QStringLiteral("extension_unavailable"), QStringLiteral("Extension is unavailable or needs approval")}});
             });
@@ -216,7 +545,13 @@ public:
         }
         requests.insert(requestId, id);
         entry->idleSince = now();
-        entry->process->request(requestId, method, params, 8000, [this, requestId, done = std::move(done)](auto result) mutable {
+        if (entry->activeWork == 0) entry->activeHoldStarted = false;
+        auto scoped = params;
+        if (entry->binding) {
+            const auto context = entry->binding->toJson();
+            for (auto it = context.begin(); it != context.end(); ++it) scoped.insert(it.key(), it.value());
+        }
+        entry->process->request(requestId, method, scoped, 8000, [this, requestId, done = std::move(done)](auto result) mutable {
             requests.remove(requestId);
             done(std::move(result));
         });
@@ -232,7 +567,7 @@ public:
         auto *entry = find(id);
         if (!initialized || !entry || !eligible(*entry) || !entry->process || !entry->process->ready()
             || entry->fetching || entry->ackWriting || entry->delivered.size() >= 256
-            || !entry->manifest.status.capabilities.contains(QStringLiteral("playback.report"))) return;
+            || !entry->manifest.status.granted.contains(QStringLiteral("playback.report"))) return;
         entry->fetching = true;
         const auto generation = entry->generation;
         outbox.pending(id, entry->lastSent, 256 - static_cast<int>(entry->delivered.size()),
@@ -247,6 +582,7 @@ public:
                     current->delivered.insert(event.sequence);
                     current->lastSent = event.sequence;
                     current->idleSince = now();
+                    if (current->activeWork == 0) current->activeHoldStarted = false;
                 }
             });
     }
@@ -276,9 +612,11 @@ public:
         const auto seq = entry->ackWanted;
         outbox.acknowledge(id, seq, [this, id, generation, seq](bool ok, QString problem) {
             auto *current = find(id);
+            if (!ok) { storageFailure(problem); }
+            else refresh();
             if (!current || current->generation != generation) return;
             current->ackWriting = false;
-            if (!ok) { storageFailure(problem); return; }
+            if (!ok) return;
             current->lastAck = seq;
             for (auto it = current->delivered.begin(); it != current->delivered.end();) {
                 if (*it <= seq) {
@@ -288,7 +626,6 @@ public:
             }
             while (current->acknowledgedDelivered.size() > 256)
                 current->acknowledgedDelivered.erase(std::min_element(current->acknowledgedDelivered.begin(), current->acknowledgedDelivered.end()));
-            refresh();
             if (current->ackWanted > seq) writeAck(id, generation); else deliver(id);
         });
     }
@@ -301,9 +638,10 @@ public:
                 entry.backlogNotice = true;
                 emit q->notice(QStringLiteral("An extension has reports pending for more than 24 hours"), 12000);
             }
-            if (status.outboxBacklog > 0 && eligible(entry)) { start(entry); deliver(id); }
+            if (status.outboxBacklog > 0 && status.granted.contains(QStringLiteral("playback.report")) && eligible(entry)) { start(entry); deliver(id); }
             if (entry.process && entry.process->ready() && entry.process->idle() && status.outboxBacklog == 0
-                && entry.pendingWrites == 0 && entry.delivered.isEmpty() && now() - entry.idleSince > 600000)
+                && entry.pendingWrites == 0 && entry.delivered.isEmpty()
+                && (entry.activeWork == 0 || entry.activeUntil.hasExpired()) && now() - entry.idleSince >= timing.idleMs)
                 entry.process->stop();
         }
     }
@@ -345,7 +683,9 @@ ExtensionHost::Paths ExtensionHost::defaultPaths(const AppPaths::Profile &profil
     return paths;
 }
 ExtensionHost::ExtensionHost(Paths paths, SettingsStore &settings, QObject *parent)
-    : QObject(parent), d(std::make_unique<Impl>(this, std::move(paths), settings)) {}
+    : ExtensionHost(std::move(paths), settings, Timing{}, parent) {}
+ExtensionHost::ExtensionHost(Paths paths, SettingsStore &settings, Timing timing, QObject *parent)
+    : QObject(parent), d(std::make_unique<Impl>(this, std::move(paths), settings, timing)) {}
 ExtensionHost::~ExtensionHost() = default;
 QVector<ExtensionStatus> ExtensionHost::extensions() const
 {
@@ -353,12 +693,20 @@ QVector<ExtensionStatus> ExtensionHost::extensions() const
     for (const auto &[id, entry] : d->entries) {
         auto status = entry.manifest.status;
         status.outboxBacklog += entry.pendingWrites;
+        if (extensionCanInvokeActions(status.state) && !status.granted.contains(QStringLiteral("actions"))) status.actions.clear();
+        for (const auto &row : entry.connections) {
+            auto connection = row.status;
+            connection.connected = entry.binding == connection.ref;
+            if (connection.connected) connection.work.active = entry.activeWork;
+            status.connections.append(std::move(connection));
+        }
         statuses.append(std::move(status));
     }
     return statuses;
 }
 QString ExtensionHost::lastError() const { return d->error; }
-bool ExtensionHost::setEnabled(const QString &id, bool enabled, bool acknowledgeBacklog)
+bool ExtensionHost::setEnabled(const QString &id, bool enabled, bool acknowledgeBacklog,
+                               const QStringList &optionalGrants)
 {
     d->error.clear();
     auto *entry = d->find(id);
@@ -373,20 +721,49 @@ bool ExtensionHost::setEnabled(const QString &id, bool enabled, bool acknowledge
         if (entry->manifest.status.message == QStringLiteral("Duplicate extension identifier")) {
             d->error = QStringLiteral("Duplicate extension identifier"); return false;
         }
-        if (entry->enabled && !entry->blocked && current.fingerprint == entry->manifest.fingerprint
-            && d->settings.setting(approvalKey(id)).toLatin1() == current.fingerprint) return true;
-        if (!d->settings.setSetting(approvalKey(id), QString::fromLatin1(current.fingerprint))) {
+        Approval approval{current.fingerprint, current.status.capabilities, true, false};
+        if (entry->approval.fingerprint == current.fingerprint)
+            for (const auto &cap : current.status.availableOptional)
+                if (entry->approval.capabilities.contains(cap)) approval.capabilities.append(cap);
+        for (const auto &cap : optionalGrants) {
+            if (!current.status.availableOptional.contains(cap)) {
+                d->error = QStringLiteral("Optional capability is unavailable for this extension"); return false;
+            }
+            if (!approval.capabilities.contains(cap)) approval.capabilities.append(cap);
+        }
+        current.status.granted = grantFor(current, approval);
+        if (entry->enabled && !entry->blocked && !entry->approval.legacy
+            && entry->manifest.status.state != ExtensionStatus::State::NeedsApproval
+            && current.fingerprint == entry->approval.fingerprint && current.status.granted == entry->manifest.status.granted) return true;
+        if (!saveApproval(d->settings, id, approval)) {
             d->error = QStringLiteral("Cannot save extension approval"); return false;
         }
+        entry->approval = std::move(approval);
         const auto backlog = entry->manifest.status.outboxBacklog;
         const auto oldest = entry->manifest.status.oldestUnackedMs;
         entry->manifest = std::move(current);
         entry->manifest.status.outboxBacklog = backlog;
         entry->manifest.status.oldestUnackedMs = oldest;
-        if (entry->process) entry->process->stop();
-        entry->blocked = false; entry->crashes.clear(); entry->retryAt = 0;
-    } else if (!d->settings.removeSetting(approvalKey(id))) {
-        d->error = QStringLiteral("Cannot save extension disablement"); return false;
+        if (entry->process) {
+            ++entry->generation;
+            entry->process->stop();
+            entry->process->deleteLater();
+            entry->process = nullptr;
+        }
+        d->clearBinding(*entry);
+        entry->opening.reset();
+        entry->allowAfterRemoval = false;
+        entry->blocked = false; entry->crashes.clear(); entry->retryAt = 0; entry->wakeFailed = false;
+    } else {
+        auto approval = entry->approval;
+        approval.enabled = false;
+        if (!saveApproval(d->settings, id, approval)) {
+            d->error = QStringLiteral("Cannot save extension disablement"); return false;
+        }
+        entry->approval = std::move(approval);
+        entry->manifest.status.granted.clear();
+        entry->manifest.status.readiness.clear();
+        d->clearBinding(*entry);
     }
     entry->enabled = enabled;
     entry->manifest.status.state = enabled ? ExtensionStatus::State::Stopped : ExtensionStatus::State::Disabled;
@@ -395,6 +772,7 @@ bool ExtensionHost::setEnabled(const QString &id, bool enabled, bool acknowledge
         emit notice(QStringLiteral("Extension disabled; pending reports are retained"), 12000);
     emit extensionsChanged();
     d->tick();
+    d->scheduleWakes();
     return true;
 }
 Async::RequestId ExtensionHost::invokeAction(const QString &id, const QString &action, const QJsonObject &input,
@@ -461,7 +839,9 @@ void ExtensionHost::recordSessionEvent(const PlaybackSessionEvent &event)
     const auto ref = MediaRef::fromUri(event.trackPath);
     if (!ref) return;
     auto *entry = d->find(ref->extensionId);
-    if (!entry || !entry->manifest.status.capabilities.contains(QStringLiteral("playback.report"))) return;
+    if (!entry || (!entry->manifest.status.capabilities.contains(QStringLiteral("playback.report"))
+        && !(entry->approval.fingerprint == entry->manifest.fingerprint
+             && entry->approval.capabilities.contains(QStringLiteral("playback.report"))))) return;
     auto data = event.toJson();
     data.insert(QStringLiteral("item"), ref->item);
     data.remove(QStringLiteral("track_path"));
@@ -477,7 +857,8 @@ void ExtensionHost::recordSessionEvent(const PlaybackSessionEvent &event)
         if (currentEntry) --currentEntry->pendingWrites;
         if (!ok) { d->storageFailure(problem); return; }
         d->refresh();
-        if (currentEntry && !d->shuttingDown && d->start(*currentEntry)) d->deliver(id);
+        if (currentEntry && currentEntry->manifest.status.granted.contains(QStringLiteral("playback.report"))
+            && !d->shuttingDown && d->start(*currentEntry)) d->deliver(id);
     });
 }
 void ExtensionHost::shutdown(std::chrono::milliseconds budget, std::function<void(bool)> done)
@@ -489,6 +870,7 @@ void ExtensionHost::shutdown(std::chrono::milliseconds budget, std::function<voi
     }
     d->shuttingDown = true;
     d->maintenance.stop();
+    d->wakeTimer.stop();
     if (done) d->shutdownDone.push_back(std::move(done));
     d->shutdownDeadline = now() + std::max<qint64>(0, budget.count());
     for (auto &[id, entry] : d->entries) if (entry.process) entry.process->stop();
@@ -507,14 +889,50 @@ QJsonObject ExtensionHost::handleIpc(const QString &command, const QJsonObject &
     }
     const QString id = args.value(QStringLiteral("id")).toString();
     if (command == QStringLiteral("extensions-enable") || command == QStringLiteral("extensions-disable")) {
-        if (!setEnabled(id, command == QStringLiteral("extensions-enable"), args.value(QStringLiteral("acknowledge_backlog")).toBool()))
+        const bool enable = command == QStringLiteral("extensions-enable");
+        QStringList grants;
+        if (args.contains(QStringLiteral("grants"))) {
+            const auto value = args.value(QStringLiteral("grants"));
+            if (!enable || !value.isArray() || value.toArray().size() > 64)
+                return failure(QStringLiteral("Extension grants must be a list of optional capabilities"));
+            for (const auto &grant : value.toArray()) {
+                if (!grant.isString() || grant.toString().isEmpty())
+                    return failure(QStringLiteral("Invalid optional extension capability"));
+                grants.append(grant.toString());
+            }
+        }
+        if (!setEnabled(id, enable, args.value(QStringLiteral("acknowledge_backlog")).toBool(), grants))
             return failure(lastError());
+        return {{QStringLiteral("ok"), true}, {QStringLiteral("accepted"), true}};
+    }
+    if (command == QStringLiteral("extensions-connect")) {
+        auto *entry = d->find(id);
+        if (!entry || !d->backlogsLoaded || entry->removing || !entry->manifest.status.granted.contains(QStringLiteral("connections")))
+            return failure(QStringLiteral("Extension connections are unavailable or need approval"));
+        if (!d->eligible(*entry)) return failure(QStringLiteral("Extension is unavailable or needs approval"));
+        if (!entry->binding && !Impl::currentConnection(*entry) && entry->process && entry->process->ready()) {
+            // A helper that was refused after removal gets a new handshake.
+            ++entry->generation;
+            entry->process->stop();
+            entry->process->deleteLater();
+            entry->process = nullptr;
+            entry->opening.reset();
+        }
+        entry->allowAfterRemoval = true;
+        if (!d->start(*entry)) { entry->allowAfterRemoval = false; return failure(QStringLiteral("Extension could not start")); }
+        return {{QStringLiteral("ok"), true}, {QStringLiteral("accepted"), true}};
+    }
+    if (command == QStringLiteral("extensions-remove-connection")) {
+        auto *entry = d->find(id);
+        const auto ref = ExtensionConnectionRef::read(args);
+        if (!entry || !ref || !d->removeConnection(*entry, *ref))
+            return failure(QStringLiteral("Extension connection is stale or unavailable"));
         return {{QStringLiteral("ok"), true}, {QStringLiteral("accepted"), true}};
     }
     if (command == QStringLiteral("extensions-invoke")) {
         const auto *entry = d->find(id);
         const QString action = args.value(QStringLiteral("action")).toString();
-        if (!entry || !entry->enabled || entry->blocked) return failure(QStringLiteral("Extension is disabled or unavailable"));
+        if (!entry || !entry->enabled || entry->blocked || !entry->manifest.status.granted.contains(QStringLiteral("actions"))) return failure(QStringLiteral("Extension is disabled or unavailable"));
         if (std::none_of(entry->manifest.status.actions.cbegin(), entry->manifest.status.actions.cend(), [&](const auto &a) { return a.id == action; }))
             return failure(QStringLiteral("Unknown extension action"));
         if (args.contains(QStringLiteral("input")) && !args.value(QStringLiteral("input")).isObject())

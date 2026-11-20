@@ -123,8 +123,10 @@ void printUsage()
         "  radio-reasons          show live radio pick explanations\n"
         "  stop-radio              stop the current radio session\n"
         "  extensions list | status [id]  inspect Extensions without starting them\n"
-        "  extensions enable <id>  approve manifest and executable; runs unsandboxed user code\n"
+        "  extensions enable <id> [--grant <capability>]  approve unsandboxed user code\n"
         "  extensions disable <id> [--acknowledge-backlog]  retain pending reports\n"
+        "  extensions connect <id>  start the approved helper to open a connection\n"
+        "  extensions remove-connection <id> <connection> <generation>  retire a connection\n"
         "  extensions invoke <id> <action> [json-object]  submit an extension action\n"
         "\n"
         "Options:\n"
@@ -2274,11 +2276,33 @@ int main(int argc, char **argv) try
                 return fail(QStringLiteral("extensions list takes no arguments; status accepts an optional id"));
             if (!arguments.isEmpty()) args.insert(QStringLiteral("id"), arguments.takeFirst());
         } else if (verb == QLatin1String("enable") || verb == QLatin1String("disable")) {
-            const bool acknowledge = arguments.removeAll(QStringLiteral("--acknowledge-backlog")) > 0;
-            if (arguments.size() != 1 || (acknowledge && verb != QLatin1String("disable")))
-                return fail(QStringLiteral("extensions enable/disable needs an id; only disable accepts --acknowledge-backlog"));
+            const bool enable = verb == QLatin1String("enable");
+            const bool acknowledge = !enable && arguments.removeAll(QStringLiteral("--acknowledge-backlog")) > 0;
+            if (arguments.isEmpty()) return fail(QStringLiteral("Extension id is required"));
             args.insert(QStringLiteral("id"), arguments.takeFirst());
             args.insert(QStringLiteral("acknowledge_backlog"), acknowledge);
+            QJsonArray grants;
+            if (enable) {
+                while (arguments.size() >= 2 && arguments.first() == QLatin1String("--grant")) {
+                    arguments.removeFirst();
+                    grants.append(arguments.takeFirst());
+                }
+                if (!grants.isEmpty()) args.insert(QStringLiteral("grants"), grants);
+            }
+            if (!arguments.isEmpty()) return fail(QStringLiteral("Invalid extension enable or disable option"));
+        } else if (verb == QLatin1String("connect")) {
+            if (arguments.size() != 1) return fail(QStringLiteral("extensions connect needs an id"));
+            args.insert(QStringLiteral("id"), arguments.first());
+        } else if (verb == QLatin1String("remove-connection")) {
+            if (arguments.size() != 3)
+                return fail(QStringLiteral("extensions remove-connection needs an id, connection and generation"));
+            bool valid = false;
+            const qint64 generation = arguments.at(2).toLongLong(&valid);
+            if (!valid || generation <= 0 || generation > 9007199254740991LL)
+                return fail(QStringLiteral("Invalid connection generation"));
+            args.insert(QStringLiteral("id"), arguments.at(0));
+            args.insert(QStringLiteral("connection"), arguments.at(1));
+            args.insert(QStringLiteral("generation"), generation);
         } else if (verb == QLatin1String("invoke")) {
             if (arguments.size() < 2 || arguments.size() > 3)
                 return fail(QStringLiteral("extensions invoke needs an id, action and optional JSON object"));
@@ -2478,11 +2502,38 @@ int main(int argc, char **argv) try
                 const auto extension = value.toObject();
                 const qint64 oldest = extension.value(QStringLiteral("oldest_unacked_ms")).toInteger();
                 const qint64 age = oldest > 0 ? std::max<qint64>(0, QDateTime::currentMSecsSinceEpoch() - oldest) / 1000 : 0;
-                std::printf("%s\t%s\tbacklog=%lld\toldest=%llds\t%s\n",
+                QStringList granted;
+                for (const auto &item : extension.value(QStringLiteral("granted")).toArray()) granted.append(item.toString());
+                std::printf("%s\t%s\tbacklog=%lld\toldest=%llds\t%s\tgranted=%s\n",
                     qPrintable(extension.value(QStringLiteral("id")).toString()),
                     qPrintable(extension.value(QStringLiteral("state")).toString()),
                     static_cast<long long>(extension.value(QStringLiteral("outbox_backlog")).toInteger()),
-                    static_cast<long long>(age), qPrintable(extension.value(QStringLiteral("last_error")).toString()));
+                    static_cast<long long>(age), qPrintable(extension.value(QStringLiteral("last_error")).toString()),
+                    qPrintable(granted.join(QLatin1Char(','))));
+                if (command != QLatin1String("extensions-status")) continue;
+                for (const auto &item : extension.value(QStringLiteral("readiness")).toArray()) {
+                    const auto status = item.toObject();
+                    std::printf("  %s\t%s\t%s\t%s\n", qPrintable(status.value(QStringLiteral("capability")).toString()),
+                        qPrintable(status.value(QStringLiteral("state")).toString()),
+                        qPrintable(status.value(QStringLiteral("connection")).toString()),
+                        qPrintable(status.value(QStringLiteral("reason")).toString()));
+                }
+                for (const auto &item : extension.value(QStringLiteral("connections")).toArray()) {
+                    const auto connection = item.toObject();
+                    const auto work = connection.value(QStringLiteral("work")).toObject();
+                    const auto count = [&work](const QString &key) {
+                        const auto field = work.value(key);
+                        return field.isDouble() ? QString::number(field.toInteger()) : QStringLiteral("unknown");
+                    };
+                    const auto wake = work.value(QStringLiteral("next_wake_ms"));
+                    const auto state = connection.value(QStringLiteral("retired")).toBool() ? "retired"
+                        : connection.value(QStringLiteral("connected")).toBool() ? "connected" : "disconnected";
+                    std::printf("  connection=%s\tgeneration=%lld\t%s\tactive=%s\tpending=%s\tunknown=%s\tnext_wake_ms=%s\n",
+                        qPrintable(connection.value(QStringLiteral("connection")).toString()),
+                        static_cast<long long>(connection.value(QStringLiteral("generation")).toInteger()), state,
+                        qPrintable(count(QStringLiteral("active"))), qPrintable(count(QStringLiteral("pending"))),
+                        qPrintable(count(QStringLiteral("unknown"))), wake.isDouble() ? qPrintable(QString::number(wake.toInteger())) : "none");
+                }
             }
             if (values.isEmpty()) std::printf("No extensions found\n");
             if (!response.value(QStringLiteral("storage_ready")).toBool())

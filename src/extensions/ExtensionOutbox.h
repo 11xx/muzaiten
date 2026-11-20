@@ -1,5 +1,7 @@
 #pragma once
 
+#include "extensions/ExtensionTypes.h"
+
 #include <QObject>
 #include <QJsonObject>
 #include <QString>
@@ -15,6 +17,22 @@ struct ExtensionOutboxEvent {
     qint64 sequence = 0;
     QJsonObject data;
 };
+struct ExtensionStoredConnection {
+    QString extension;
+    QByteArray fingerprint;
+    ExtensionConnectionStatus status;
+    bool removed = false;
+};
+struct ExtensionConnectionOperation {
+    enum class Kind { Load, Open, Remove, Work, ConsumeWake };
+    Kind kind = Kind::Load;
+    QString extension;
+    QByteArray fingerprint, accountHash;
+    ExtensionConnectionRef ref;
+    ExtensionWorkStatus work;
+    bool allowAfterRemoval = false;
+    std::function<bool()> stillRequested;
+};
 // The SQLite connection and every durable write belong to a dedicated worker.
 class ExtensionOutbox final : public QObject {
     Q_OBJECT
@@ -28,6 +46,8 @@ public:
                  std::function<void(QVector<ExtensionOutboxEvent>, QString)> done);
     void acknowledge(QString extension, qint64 sequence, Completion done);
     void backlogs(std::function<void(QVector<ExtensionBacklog>, QString)> done);
+    void connections(ExtensionConnectionOperation operation,
+                     std::function<void(QVector<ExtensionStoredConnection>, QString)> done);
     void shutdown(std::function<void()> done);
 private:
     class Worker;

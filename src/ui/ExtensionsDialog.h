@@ -16,7 +16,9 @@ public:
 private:
     void refresh();
     void updateActions();
-    void setSelectedEnabled(bool enabled);
+    void setSelectedEnabled(bool enabled, const QStringList &grants = {});
+    void grantOptional();
+    void changeConnection(bool remove);
     void invokeSelectedAction();
     const ExtensionStatus *selected() const;
     CoreClient *m_client = nullptr;
@@ -24,6 +26,9 @@ private:
     QLabel *m_message = nullptr;
     QPushButton *m_enable = nullptr;
     QPushButton *m_disable = nullptr;
+    QPushButton *m_grant = nullptr;
+    QPushButton *m_connect = nullptr;
+    QPushButton *m_remove = nullptr;
     QPushButton *m_action = nullptr;
     QVector<ExtensionStatus> m_extensions;
     quint64 m_revision = 0;

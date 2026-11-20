@@ -1,6 +1,8 @@
 #include "extensions/ExtensionOutbox.h"
 
 #include <QDateTime>
+#include <QFile>
+#include <QJsonDocument>
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QTemporaryDir>
@@ -100,6 +102,8 @@ QJsonObject sessionEvent(const QString &session, int sequence, const QString &ki
 struct Connection {
     QString name = QUuid::createUuid().toString(QUuid::Id128);
     QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), name);
+    Connection() = default;
+    explicit Connection(const QString &path) { db.setDatabaseName(path); }
     ~Connection() { db.close(); db = {}; QSqlDatabase::removeDatabase(name); }
 };
 }
@@ -113,6 +117,8 @@ private slots:
     void deliveryLimitNeverTruncatesUnacknowledgedRetention();
     void failedAckDoesNotClaimDurabilityOrClearBacklog();
     void callsAfterShutdownFailWithoutTheWorker();
+    void schemaOneMigrationPreservesBytesAndRollsBackOnRecoveryFailure();
+    void newerStoreIsRefusedWithoutChangingItsJournalMode();
 };
 
 // Claim: acknowledging A never acknowledges interleaved B events, and the
@@ -313,6 +319,138 @@ void ExtensionOutboxTest::callsAfterShutdownFailWithoutTheWorker()
     const auto backlogs = box.backlogs();
     QVERIFY(backlogs->values.isEmpty());
     QVERIFY(!backlogs->error.isEmpty());
+}
+
+// A real schema-1 store with noncanonical JSON bytes, a historical ack and
+// an open session survives migration. A failing recovery insert must roll
+// back the schema bump, leaving the exact same input available to retry.
+void ExtensionOutboxTest::schemaOneMigrationPreservesBytesAndRollsBackOnRecoveryFailure()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto path = directory.filePath(QStringLiteral("extensions.sqlite"));
+    const QByteArray finished(R"({ "session": "finished", "kind":"ended", "event_seq":1 })");
+    const QByteArray progress(R"({ "session": "open", "event_seq":4, "at_ms":222, "kind":"progress", "audible_ms":444 })");
+    {
+        Connection legacy(path);
+        QVERIFY(legacy.db.open());
+        QSqlQuery sql(legacy.db);
+        QVERIFY(sql.exec(QStringLiteral("PRAGMA user_version=1")));
+        QVERIFY(sql.exec(QStringLiteral("CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, extension_id TEXT NOT NULL, session TEXT NOT NULL,event_seq INTEGER NOT NULL,payload BLOB NOT NULL,created_ms INTEGER NOT NULL,acked_ms INTEGER,UNIQUE(extension_id,session,event_seq))")));
+        QVERIFY(sql.exec(QStringLiteral("CREATE INDEX events_pending ON events(extension_id,acked_ms,seq)")));
+        QVERIFY(sql.exec(QStringLiteral("CREATE TABLE sessions (extension_id TEXT NOT NULL, session TEXT NOT NULL,event_seq INTEGER NOT NULL,payload BLOB NOT NULL,ended INTEGER NOT NULL,PRIMARY KEY(extension_id,session))")));
+        QVERIFY(sql.prepare(QStringLiteral("INSERT INTO events VALUES (?, 'example.a', ?, ?, ?, ?, ?)")));
+        for (const bool ended : {true, false}) {
+            sql.addBindValue(ended ? 4 : 8);
+            sql.addBindValue(ended ? QStringLiteral("finished") : QStringLiteral("open"));
+            sql.addBindValue(ended ? 1 : 4);
+            sql.addBindValue(ended ? finished : progress);
+            sql.addBindValue(ended ? 111 : 222);
+            sql.addBindValue(ended ? QVariant(333) : QVariant());
+            QVERIFY(sql.exec());
+        }
+        QVERIFY(sql.exec(QStringLiteral("INSERT INTO sessions SELECT extension_id,session,event_seq,payload,(acked_ms IS NOT NULL) FROM events")));
+        QVERIFY(sql.exec(QStringLiteral("UPDATE sqlite_sequence SET seq=100 WHERE name='events'")));
+        QVERIFY(sql.exec(QStringLiteral("CREATE TRIGGER fault_recovery BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT,'synthetic fault'); END")));
+    }
+
+    Box migration(path);
+    QVERIFY(!migration.initialize()->ok);
+    {
+        Connection inspect(path);
+        QVERIFY(inspect.db.open());
+        QSqlQuery sql(inspect.db);
+        QVERIFY(sql.exec(QStringLiteral("PRAGMA journal_mode")) && sql.next());
+        QCOMPARE(sql.value(0).toString(), QStringLiteral("delete"));
+        QVERIFY(sql.exec(QStringLiteral("PRAGMA user_version")) && sql.next());
+        QCOMPARE(sql.value(0).toInt(), 1);
+        QVERIFY(sql.exec(QStringLiteral("SELECT count(*) FROM sqlite_master WHERE name LIKE 'connections%'")) && sql.next());
+        QCOMPARE(sql.value(0).toInt(), 0);
+        QVERIFY(sql.exec(QStringLiteral("SELECT seq,payload,acked_ms FROM events ORDER BY seq")) && sql.next());
+        QCOMPARE(sql.value(0).toInt(), 4);
+        QCOMPARE(sql.value(1).toByteArray(), finished);
+        QCOMPARE(sql.value(2).toInt(), 333);
+        QVERIFY(sql.next());
+        QCOMPARE(sql.value(0).toInt(), 8);
+        QCOMPARE(sql.value(1).toByteArray(), progress);
+        QVERIFY(sql.isNull(2));
+        QVERIFY(!sql.next());
+        QVERIFY(sql.exec(QStringLiteral("SELECT seq FROM sqlite_sequence WHERE name='events'")) && sql.next());
+        QCOMPARE(sql.value(0).toInt(), 100);
+        QVERIFY(sql.exec(QStringLiteral("DROP TRIGGER fault_recovery")));
+    }
+    QVERIFY(migration.initialize()->ok);
+    const auto pending = migration.pending(QStringLiteral("example.a"));
+    QCOMPARE(pending->events.size(), 2);
+    QCOMPARE(pending->events.first().sequence, qint64(8));
+    QCOMPARE(pending->events.last().sequence, qint64(101));
+    const auto terminal = pending->events.last().data;
+    QCOMPARE(terminal.value(QStringLiteral("event_seq")).toInt(), 5);
+    QCOMPARE(terminal.value(QStringLiteral("reason")).toString(), QStringLiteral("interrupted"));
+    QCOMPARE(terminal.value(QStringLiteral("audible_ms")).toInt(), 444);
+    QVERIFY(terminal.value(QStringLiteral("recovered")).toBool());
+    QVERIFY(!terminal.contains(QStringLiteral("connection")));
+    {
+        Connection inspect(path);
+        QVERIFY(inspect.db.open());
+        QSqlQuery sql(inspect.db);
+        QVERIFY(sql.exec(QStringLiteral("PRAGMA user_version")) && sql.next());
+        QCOMPARE(sql.value(0).toInt(), 2);
+        QVERIFY(sql.exec(QStringLiteral("SELECT payload,acked_ms FROM events WHERE seq=4")) && sql.next());
+        QCOMPARE(sql.value(0).toByteArray(), finished);
+        QCOMPARE(sql.value(1).toInt(), 333);
+        QVERIFY(sql.exec(QStringLiteral("SELECT payload,acked_ms FROM events WHERE seq=8")) && sql.next());
+        QCOMPARE(sql.value(0).toByteArray(), progress);
+        QVERIFY(sql.isNull(1));
+        QVERIFY(sql.exec(QStringLiteral("SELECT payload,ended FROM sessions WHERE session='finished'")) && sql.next());
+        QCOMPARE(sql.value(0).toByteArray(), finished);
+        QVERIFY(sql.value(1).toBool());
+        QVERIFY(sql.exec(QStringLiteral("SELECT payload,ended FROM sessions WHERE session='open'")) && sql.next());
+        QCOMPARE(QJsonDocument::fromJson(sql.value(0).toByteArray()).object(), terminal);
+        QVERIFY(sql.value(1).toBool());
+        QVERIFY(sql.exec(QStringLiteral("SELECT count(*) FROM connections")) && sql.next());
+        QCOMPARE(sql.value(0).toInt(), 0);
+    }
+    QVERIFY(migration.append(QStringLiteral("example.a"), sessionEvent(QStringLiteral("fresh"), 1))->ok);
+    QCOMPARE(migration.pending(QStringLiteral("example.a"))->events.last().sequence, qint64(102));
+    QVERIFY(migration.close());
+    Box again(path);
+    QVERIFY(again.initialize()->ok);
+    const auto reopened = again.pending(QStringLiteral("example.a"));
+    QCOMPARE(reopened->events.size(), 3);
+    QCOMPARE(reopened->events.at(1).data, terminal);
+}
+
+// Refusal of a newer operational schema happens before switching a real
+// database to WAL, changing bytes, or recovering sessions.
+void ExtensionOutboxTest::newerStoreIsRefusedWithoutChangingItsJournalMode()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto path = directory.filePath(QStringLiteral("extensions.sqlite"));
+    {
+        Connection newer(path);
+        QVERIFY(newer.db.open());
+        QSqlQuery sql(newer.db);
+        QVERIFY(sql.exec(QStringLiteral("PRAGMA user_version=3")));
+        QVERIFY(sql.exec(QStringLiteral("CREATE TABLE sentinel (value BLOB)")));
+        QVERIFY(sql.exec(QStringLiteral("INSERT INTO sentinel VALUES (X'000102')")));
+    }
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const auto bytes = file.readAll();
+    file.close();
+    Box box(path);
+    QVERIFY(!box.initialize()->ok);
+    QVERIFY(box.close());
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), bytes);
+    QVERIFY(!QFile::exists(path + QStringLiteral("-wal")));
+    Connection inspect(path);
+    QVERIFY(inspect.db.open());
+    QSqlQuery sql(inspect.db);
+    QVERIFY(sql.exec(QStringLiteral("PRAGMA journal_mode")) && sql.next());
+    QCOMPARE(sql.value(0).toString(), QStringLiteral("delete"));
 }
 
 QTEST_GUILESS_MAIN(ExtensionOutboxTest)

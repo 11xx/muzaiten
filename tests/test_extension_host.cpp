@@ -2,10 +2,12 @@
 #include "db/SettingsStore.h"
 #include "db/SettingsMirror.h"
 #include "extensions/ExtensionHost.h"
+#include "extensions/ExtensionManifest.h"
 #include "player/PlaybackSessionEvent.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDeadlineTimer>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -17,6 +19,7 @@
 #include <QTest>
 #include <QUuid>
 #include <QVariant>
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <optional>
@@ -36,6 +39,7 @@ class Fixture {
 public:
     QTemporaryDir directory;
     ExtensionHost::Paths paths;
+    ExtensionHost::Timing timing;
     std::unique_ptr<SettingsStore> settings;
     std::unique_ptr<ExtensionHost> host;
     Fixture()
@@ -51,28 +55,40 @@ public:
     ~Fixture()
     {
         close();
+        if (!closeSettings()) QTest::qFail("Extension settings writer did not flush and stop", __FILE__, __LINE__);
+    }
+    bool closeSettings()
+    {
+        bool ok = true;
         if (settings && settings->mirror()) {
             auto mirror = settings->mirror();
-            auto flushed = std::make_shared<bool>(false);
-            mirror->flush(QCoreApplication::instance(), [flushed](bool) { *flushed = true; });
-            if (!QTest::qWaitFor([flushed] { return *flushed; }, 5000))
-                QTest::qFail("Extension settings did not flush", __FILE__, __LINE__);
+            auto flushed = std::make_shared<std::optional<bool>>();
+            mirror->flush(QCoreApplication::instance(), [flushed](bool result) { *flushed = result; });
+            ok = QTest::qWaitFor([flushed] { return flushed->has_value(); }, 5000) && flushed->value();
             auto stopped = std::make_shared<bool>(false);
             QObject::connect(mirror.get(), &SettingsMirror::stopped, QCoreApplication::instance(), [stopped] { *stopped = true; });
             mirror->stop();
-            if (!QTest::qWaitFor([stopped] { return *stopped; }, 5000))
-                QTest::qFail("Extension settings writer did not stop", __FILE__, __LINE__);
+            ok = QTest::qWaitFor([stopped] { return *stopped; }, 5000) && ok;
         }
+        settings.reset();
+        return ok;
     }
     QString executable(const QString &id) const { return directory.filePath(QStringLiteral("bin/") + id + QStringLiteral(".py")); }
     QString extensionState(const QString &id) const { return QDir(paths.stateRoot).filePath(id); }
-    bool add(const QString &id, const QString &fault = {})
+    QString manifestPath(const QString &id) const
     {
-        if (!QFile::copy(fixturePath(), executable(id))) return false;
+        return QDir(paths.manifestDirs.first()).filePath(id + QStringLiteral(".extension.json"));
+    }
+    bool add(const QString &id, const QString &fault = {}, QJsonArray optional = {},
+             bool sessions = false, const QJsonArray &extraRequired = {})
+    {
+        const auto source = sessions
+            ? QFileInfo(fixturePath()).dir().filePath(QStringLiteral("extension_session_fixture.py")) : fixturePath();
+        if (!QFile::copy(source, executable(id))) return false;
         if (!QFile::setPermissions(executable(id), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner)) return false;
         QJsonArray arguments{QStringLiteral("--id"), id};
         if (!fault.isEmpty()) { arguments.append(QStringLiteral("--fault")); arguments.append(fault); }
-        const QJsonObject manifest{
+        QJsonObject manifest{
             {QStringLiteral("manifest_version"), 1}, {QStringLiteral("id"), id},
             {QStringLiteral("name"), QStringLiteral("Offline fixture")}, {QStringLiteral("version"), QStringLiteral("1.0")},
             {QStringLiteral("executable"), executable(id)}, {QStringLiteral("args"), arguments},
@@ -81,7 +97,11 @@ public:
             {QStringLiteral("actions"), QJsonArray{QJsonObject{
                 {QStringLiteral("id"), QStringLiteral("fixture")}, {QStringLiteral("label"), QStringLiteral("Fixture")},
                 {QStringLiteral("placement"), QStringLiteral("extensions-menu")}, {QStringLiteral("input"), QStringLiteral("none")}}}}};
-        QFile file(QDir(paths.manifestDirs.first()).filePath(id + QStringLiteral(".extension.json")));
+        if (!optional.isEmpty()) manifest.insert(QStringLiteral("optional_capabilities"), optional);
+        auto required = manifest.value(QStringLiteral("capabilities")).toArray();
+        for (const auto &cap : extraRequired) required.append(cap);
+        manifest.insert(QStringLiteral("capabilities"), required);
+        QFile file(manifestPath(id));
         if (!file.open(QIODevice::WriteOnly)) return false;
         const auto bytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
         return file.write(bytes) == bytes.size();
@@ -90,7 +110,7 @@ public:
     {
         if (!settings) settings = std::make_unique<SettingsStore>(directory.filePath(QStringLiteral("settings.sqlite")));
         if (!settings->isOpen()) return false;
-        host = std::make_unique<ExtensionHost>(paths, *settings);
+        host = std::make_unique<ExtensionHost>(paths, *settings, timing);
         return QTest::qWaitFor([this] {
             return host->handleIpc(QStringLiteral("extensions-status"), {}).value(QStringLiteral("storage_ready")).toBool();
         }, 5000);
@@ -108,6 +128,27 @@ public:
     {
         for (const auto &value : host->extensions()) if (value.id == id) return value;
         return std::nullopt;
+    }
+    QJsonObject command(const QString &verb, const QString &id, QJsonObject args = {})
+    {
+        args.insert(QStringLiteral("id"), id);
+        return host->handleIpc(QStringLiteral("extensions-") + verb, args);
+    }
+    bool accepted(const QString &verb, const QString &id, QJsonObject args = {})
+    {
+        return command(verb, id, std::move(args)).value(QStringLiteral("ok")).toBool();
+    }
+    int fixtureLines(const QString &id, const QString &fileName) const
+    {
+        QFile file(QDir(extensionState(id)).filePath(fileName));
+        return file.open(QIODevice::ReadOnly) ? static_cast<int>(file.readAll().count('\n')) : 0;
+    }
+    int launches(const QString &id) const { return fixtureLines(id, QStringLiteral("launches")); }
+    std::optional<ExtensionConnectionStatus> connection(const QString &id) const
+    {
+        if (const auto value = status(id))
+            for (const auto &row : value->connections) if (!row.retired) return row;
+        return {};
     }
     bool retained(const QString &id, qint64 expected) const
     {
@@ -171,6 +212,10 @@ private slots:
     void disableRequiresAcknowledgementAndRestartRetainsReports();
     void foreignAckBelowCommittedOwnSequenceIsRejected();
     void shutdownBudgetReportsUnclean();
+    void optionalGrantsRequireExplicitApprovalForTheFingerprint();
+    void directionalRequestsAndConnectionRetirement();
+    void durableWakeRespectsDisableAndCurrentBinding();
+    void activeWorkHasABoundedIdleHold();
 };
 
 void ExtensionHostTest::initTestCase()
@@ -306,6 +351,245 @@ void ExtensionHostTest::shutdownBudgetReportsUnclean()
     fixture.host->shutdown(std::chrono::milliseconds(0), [clean](bool result) { *clean = result; });
     QVERIFY(QTest::qWaitFor([&] { return clean->has_value(); }, 5000));
     QCOMPARE(*clean, false);
+}
+
+// A legacy fingerprint grants only required methods. The same manifest can
+// gain a supported optional method after explicit approval. An unsupported
+// optional declaration never causes refusal or appears in the handshake.
+void ExtensionHostTest::optionalGrantsRequireExplicitApprovalForTheFingerprint()
+{
+    Fixture fixture;
+    const QString id = QStringLiteral("example.sessions");
+    const QString refused = QStringLiteral("example.refused");
+    const QString duplicate = QStringLiteral("example.duplicate");
+    const QString connections = QStringLiteral("connections");
+    const QString catalogue = QStringLiteral("catalogue");
+    QVERIFY(fixture.add(id, {}, QJsonArray{connections, catalogue}, true));
+    QVERIFY(fixture.add(refused, {}, {}, true, QJsonArray{catalogue}));
+    QVERIFY(fixture.add(duplicate, {}, QJsonArray{QStringLiteral("actions")}, true));
+    fixture.settings = std::make_unique<SettingsStore>(fixture.directory.filePath(QStringLiteral("settings.sqlite")));
+    const auto manifest = ExtensionManifestReader::read(fixture.manifestPath(id));
+    QVERIFY(manifest.valid);
+    QVERIFY(fixture.settings->setSetting(QStringLiteral("extensions/approval/") + id, QString::fromLatin1(manifest.fingerprint)));
+    QVERIFY(fixture.start());
+    QVERIFY(!fixture.accepted(QStringLiteral("enable"), refused));
+    QVERIFY(!fixture.accepted(QStringLiteral("enable"), duplicate));
+    QCOMPARE(fixture.status(refused)->state, ExtensionStatus::State::Refused);
+    QCOMPARE(fixture.status(duplicate)->state, ExtensionStatus::State::Refused);
+    QCOMPARE(fixture.launches(refused), 0);
+    QCOMPARE(fixture.launches(duplicate), 0);
+
+    QCOMPARE(fixture.status(id)->granted, manifest.status.capabilities);
+    QVERIFY(!fixture.accepted(QStringLiteral("connect"), id));
+    const auto denied = fixture.invoke(id);
+    QVERIFY(QTest::qWaitFor([&] { return denied->values.size() == 1; }, 5000));
+    QVERIFY(denied->values.first().ok());
+    QCOMPARE(denied->values.first().value->message, QStringLiteral("capability_denied"));
+    QVERIFY(!fixture.connection(id));
+    QVERIFY(!fixture.accepted(QStringLiteral("enable"), id, {{QStringLiteral("grants"), QJsonArray{catalogue}}}));
+    QVERIFY(fixture.accepted(QStringLiteral("enable"), id, {{QStringLiteral("grants"), QJsonArray{connections}}}));
+    QVERIFY(fixture.status(id)->granted.contains(connections));
+    QVERIFY(!fixture.status(id)->granted.contains(catalogue));
+    QVERIFY(fixture.close());
+    QVERIFY(fixture.closeSettings());
+    QVERIFY(fixture.start());
+    QVERIFY(fixture.status(id)->granted.contains(connections));
+    QCOMPARE(fixture.launches(id), 1);
+
+    QFile executable(fixture.executable(id));
+    QVERIFY(executable.open(QIODevice::Append));
+    QCOMPARE(executable.write("\n# synthetic revision\n"), qint64(22));
+    executable.close();
+    const auto changed = fixture.invoke(id);
+    QVERIFY(QTest::qWaitFor([&] { return changed->values.size() == 1; }, 5000));
+    QVERIFY(!changed->values.first().ok());
+    QCOMPARE(fixture.launches(id), 1);
+    QVERIFY(fixture.accepted(QStringLiteral("enable"), id));
+    QVERIFY(!fixture.status(id)->granted.contains(connections));
+}
+
+// The pipe can carry action 1 and helper request 1 concurrently. The native
+// caller sees stale outcomes once, while account data stays with its owner.
+void ExtensionHostTest::directionalRequestsAndConnectionRetirement()
+{
+    Fixture fixture;
+    const QString id = QStringLiteral("example.sessions"), other = QStringLiteral("example.other");
+    const QString connections = QStringLiteral("connections"), work = QStringLiteral("work.status");
+    QVERIFY(fixture.add(id, {}, QJsonArray{connections, work}, true));
+    QVERIFY(fixture.add(other, {}, QJsonArray{connections, work}, true));
+    QVERIFY(fixture.start());
+    const QJsonObject grants{{QStringLiteral("grants"), QJsonArray{connections, work}}};
+    QVERIFY(fixture.accepted(QStringLiteral("enable"), id, grants));
+    QVERIFY(fixture.accepted(QStringLiteral("enable"), other, grants));
+    const auto action = fixture.invoke(id);
+    QVERIFY(QTest::qWaitFor([&] { return action->values.size() == 1; }, 5000));
+    QVERIFY(action->values.first().ok());
+    QCOMPARE(action->values.first().value->message, QStringLiteral("shared-id"));
+    QVERIFY(fixture.connection(id).has_value());
+    const auto first = fixture.connection(id)->ref;
+    QVERIFY(fixture.connection(id)->connected);
+    QVERIFY(!fixture.connection(id)->work.pending);
+    QVERIFY(fixture.command(QStringLiteral("status"), id).value(QStringLiteral("extensions")).toArray().first()
+        .toObject().value(QStringLiteral("connections")).toArray().first().toObject()
+        .value(QStringLiteral("work")).toObject().value(QStringLiteral("unknown")).isNull());
+
+    const auto invoke = [&](const QString &op, QJsonObject input = {}) {
+        input.insert(QStringLiteral("op"), op);
+        return fixture.invoke(id, input);
+    };
+    const auto unknown = invoke(QStringLiteral("unknown-method"));
+    QVERIFY(QTest::qWaitFor([&] { return unknown->values.size() == 1; }, 5000));
+    QVERIFY(unknown->values.first().ok());
+    QCOMPARE(unknown->values.first().value->message, QStringLiteral("unknown_method"));
+
+    QVERIFY(fixture.accepted(QStringLiteral("connect"), other));
+    QVERIFY(QTest::qWaitFor([&] { return fixture.connection(other).has_value(); }, 5000));
+    const auto foreign = invoke(QStringLiteral("foreign"), {{QStringLiteral("foreign"), fixture.connection(other)->ref.toJson()}});
+    QVERIFY(QTest::qWaitFor([&] { return foreign->values.size() == 1; }, 5000));
+    QVERIFY(foreign->values.first().ok());
+    QCOMPARE(foreign->values.first().value->message, QStringLiteral("stale_connection"));
+    QVERIFY(!fixture.connection(id)->work.pending);
+    QVERIFY(!fixture.connection(other)->work.pending);
+
+    const auto status = invoke(QStringLiteral("readiness"));
+    QVERIFY(QTest::qWaitFor([&] { return status->values.size() == 1 && fixture.status(id)->readiness.size() == 2; }, 5000));
+    const auto readiness = fixture.status(id)->readiness;
+    QCOMPARE(readiness.back().capability, work);
+    QCOMPARE(readiness.back().state, ExtensionReadiness::State::NeedsSignIn);
+    QVERIFY(readiness.back().reason.isEmpty());
+    QCOMPARE(fixture.status(id)->state, ExtensionStatus::State::NeedsAttention);
+    QVERIFY(fixture.status(id)->granted.contains(work));
+
+    fixture.session(id);
+    const qint64 scheduled = QDateTime::currentMSecsSinceEpoch() + 60000;
+    const auto owed = invoke(QStringLiteral("work"), {{QStringLiteral("work"),
+        QJsonObject{{QStringLiteral("active"), 0}, {QStringLiteral("pending"), 3}, {QStringLiteral("unknown"), 2},
+                    {QStringLiteral("next_wake_ms"), scheduled}}}});
+    QVERIFY(QTest::qWaitFor([&] {
+        return owed->values.size() == 1 && fixture.fixtureLines(id, QStringLiteral("receipts")) == 2 && fixture.retained(id, 0) && fixture.connection(id)->work.unknown == 2;
+    }, 5000));
+    const auto wrong = invoke(QStringLiteral("wrong-scope"));
+    QVERIFY(QTest::qWaitFor([&] { return wrong->values.size() == 1; }, 5000));
+    QCOMPARE(wrong->values.first().error.code, QStringLiteral("stale_connection"));
+
+    const auto reopen = invoke(QStringLiteral("reopen"));
+    QVERIFY(QTest::qWaitFor([&] {
+        return reopen->values.size() == 1 && fixture.connection(id)->ref.generation == first.generation + 1;
+    }, 5000));
+    QCOMPARE(reopen->values.first().error.code, QStringLiteral("stale_connection"));
+    QCOMPARE(fixture.connection(id)->ref.id, first.id);
+    const auto replace = invoke(QStringLiteral("replace"));
+    QVERIFY(QTest::qWaitFor([&] {
+        return replace->values.size() == 1 && fixture.connection(id)->ref.id != first.id
+            && fixture.status(id)->readiness.size() == 2;
+    }, 5000));
+    QCOMPARE(replace->values.first().error.code, QStringLiteral("stale_connection"));
+    const auto replacement = fixture.connection(id)->ref;
+    const auto rows = fixture.status(id)->connections;
+    QCOMPARE(rows.size(), 2);
+    const auto original = std::find_if(rows.cbegin(), rows.cend(), [&first](const auto &row) { return row.ref.id == first.id; });
+    QVERIFY(original != rows.cend());
+    QVERIFY(original->retired);
+    QCOMPARE(original->work.pending, 3);
+    QCOMPARE(original->work.unknown, 2);
+    QCOMPARE(original->work.nextWakeMs, 0);
+    QVERIFY(!fixture.connection(id)->work.unknown);
+    QVERIFY(!fixture.accepted(QStringLiteral("remove-connection"), id, first.toJson()));
+    QVERIFY(fixture.accepted(QStringLiteral("remove-connection"), id, replacement.toJson()));
+    QVERIFY(QTest::qWaitFor([&] {
+        const auto readiness = fixture.status(id)->readiness;
+        return !fixture.connection(id) && readiness.size() == 1 && readiness.first().reason == QStringLiteral("storage_unavailable");
+    }, 5000));
+    QCOMPARE(fixture.launches(id), 1);
+    QVERIFY(fixture.accepted(QStringLiteral("connect"), id));
+    QVERIFY(QTest::qWaitFor([&] { return fixture.connection(id).has_value(); }, 5000));
+    QVERIFY(fixture.connection(id)->ref.id != replacement.id);
+    QVERIFY(fixture.connection(id)->ref.id != first.id);
+    QCOMPARE(fixture.launches(id), 2);
+}
+
+// Host restart reloads a due wake even with no local delivery backlog. It
+// waits while disabled, launches once on enable, and binds only the same account.
+void ExtensionHostTest::durableWakeRespectsDisableAndCurrentBinding()
+{
+    Fixture fixture;
+    qint64 clock = QDateTime::currentMSecsSinceEpoch();
+    fixture.timing.wakeClock = [&clock] { return clock; };
+    const qint64 wake = clock + 60000;
+    const QString id = QStringLiteral("example.sessions"), idle = QStringLiteral("example.idle");
+    const QJsonArray capabilities{QStringLiteral("connections"), QStringLiteral("work.status")};
+    QVERIFY(fixture.add(id, {}, capabilities, true));
+    QVERIFY(fixture.add(idle, {}, capabilities, true));
+    QVERIFY(fixture.start());
+    const QJsonObject grants{{QStringLiteral("grants"), capabilities}};
+    QVERIFY(fixture.accepted(QStringLiteral("enable"), id, grants));
+    QVERIFY(fixture.accepted(QStringLiteral("enable"), idle, grants));
+    QVERIFY(fixture.accepted(QStringLiteral("connect"), id));
+    QVERIFY(QTest::qWaitFor([&] { return fixture.connection(id).has_value(); }, 5000));
+    const auto first = fixture.connection(id)->ref;
+    const auto report = fixture.invoke(id, {{QStringLiteral("op"), QStringLiteral("work")}, {QStringLiteral("work"),
+        QJsonObject{{QStringLiteral("active"), 0}, {QStringLiteral("pending"), 2}, {QStringLiteral("unknown"), 2},
+                    {QStringLiteral("next_wake_ms"), wake}}}});
+    QVERIFY(QTest::qWaitFor([&] {
+        return report->values.size() == 1 && fixture.connection(id)->work.nextWakeMs == wake;
+    }, 5000));
+    QVERIFY(fixture.accepted(QStringLiteral("disable"), id));
+    QVERIFY(fixture.close());
+    QVERIFY(fixture.closeSettings());
+    clock = wake + 1;
+    QVERIFY(fixture.start());
+    QCOMPARE(fixture.status(id)->state, ExtensionStatus::State::Disabled);
+    QVERIFY(!fixture.connection(id)->connected);
+    QCOMPARE(fixture.connection(id)->work.nextWakeMs, wake);
+    QCOMPARE(fixture.launches(id), 1);
+    QCOMPARE(fixture.launches(idle), 0);
+    QVERIFY(fixture.accepted(QStringLiteral("enable"), id));
+    QVERIFY(QTest::qWaitFor([&] {
+        const auto row = fixture.connection(id);
+        return row && row->connected && row->work.nextWakeMs == 0;
+    }, 5000));
+    QCOMPARE(fixture.connection(id)->ref.id, first.id);
+    QCOMPARE(fixture.connection(id)->ref.generation, first.generation + 1);
+    QCOMPARE(fixture.connection(id)->work.unknown, 2);
+    QCOMPARE(fixture.launches(id), 2);
+    QCOMPARE(fixture.launches(idle), 0);
+    QVERIFY(fixture.close());
+    QVERIFY(fixture.start());
+    QCOMPARE(fixture.status(id)->state, ExtensionStatus::State::Stopped);
+    QCOMPARE(fixture.launches(id), 2);
+    QCOMPARE(fixture.connection(id)->work.unknown, 2);
+    QCOMPARE(fixture.connection(id)->work.nextWakeMs, 0);
+}
+
+// A qualified active count delays idle stop. Pending/unknown alone remains
+// inspectable after the bounded lifetime and cannot hold the process open.
+void ExtensionHostTest::activeWorkHasABoundedIdleHold()
+{
+    Fixture fixture;
+    fixture.timing.maintenanceMs = 10;
+    fixture.timing.idleMs = 250;
+    fixture.timing.activeWorkMs = 700;
+    const QString id = QStringLiteral("example.sessions");
+    const QJsonArray capabilities{QStringLiteral("connections"), QStringLiteral("work.status")};
+    QVERIFY(fixture.add(id, {}, capabilities, true));
+    QVERIFY(fixture.start());
+    QVERIFY(fixture.accepted(QStringLiteral("enable"), id, {{QStringLiteral("grants"), capabilities}}));
+    QVERIFY(fixture.accepted(QStringLiteral("connect"), id));
+    QVERIFY(QTest::qWaitFor([&] { return fixture.connection(id).has_value(); }, 5000));
+    const auto report = fixture.invoke(id, {{QStringLiteral("op"), QStringLiteral("work")}, {QStringLiteral("work"),
+        QJsonObject{{QStringLiteral("active"), 1}, {QStringLiteral("pending"), 2}, {QStringLiteral("unknown"), 1}}}});
+    QVERIFY(QTest::qWaitFor([&] { return report->values.size() == 1 && fixture.connection(id)->work.active == 1; }, 5000));
+    const auto acrossIdle = QDeadlineTimer(300);
+    QVERIFY(QTest::qWaitFor([&] { return acrossIdle.hasExpired(); }, 1000));
+    QVERIFY(fixture.connection(id)->connected);
+    QCOMPARE(fixture.connection(id)->work.active, 1);
+    QVERIFY(QTest::qWaitFor([&] { return fixture.status(id)->state == ExtensionStatus::State::Stopped; }, 5000));
+    const auto after = fixture.connection(id);
+    QVERIFY(after && !after->connected);
+    QCOMPARE(after->work.active, 0);
+    QCOMPARE(after->work.pending, 2);
+    QCOMPARE(after->work.unknown, 1);
+    QCOMPARE(fixture.launches(id), 1);
 }
 
 QTEST_GUILESS_MAIN(ExtensionHostTest)

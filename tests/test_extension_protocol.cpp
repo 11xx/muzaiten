@@ -15,14 +15,17 @@ QString fixturePath()
         ? QFileInfo(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("../../tests/fixtures/extension_fixture.py"))).canonicalFilePath()
         : override;
 }
-ExtensionManifest fixtureManifest(const QString &fault)
+ExtensionManifest fixtureManifest(const QString &fault, bool bidirectional)
 {
     ExtensionManifest manifest;
     manifest.valid = true;
     manifest.status.id = QStringLiteral("example.fixture");
     manifest.status.version = QStringLiteral("1.0");
-    manifest.status.executable = fixturePath();
+    manifest.status.executable = bidirectional ? QFileInfo(fixturePath()).dir().filePath(QStringLiteral("extension_session_fixture.py"))
+                                               : fixturePath();
     manifest.status.capabilities = {QStringLiteral("actions"), QStringLiteral("media.resolve"), QStringLiteral("playback.report")};
+    if (bidirectional) manifest.status.capabilities.append(QStringLiteral("connections"));
+    manifest.status.granted = manifest.status.capabilities;
     if (!fault.isEmpty()) manifest.arguments = {QStringLiteral("--fault"), fault};
     return manifest;
 }
@@ -36,12 +39,12 @@ struct Session {
     QTemporaryDir directory;
     ExtensionProcess process;
     std::shared_ptr<Observations> observed = std::make_shared<Observations>();
-    explicit Session(const QString &fault)
-        : process(fixtureManifest(fault), directory.filePath(QStringLiteral("data")),
+    explicit Session(const QString &fault, bool bidirectional = false)
+        : process(fixtureManifest(fault, bidirectional), directory.filePath(QStringLiteral("data")),
                   directory.filePath(QStringLiteral("state")), directory.filePath(QStringLiteral("cache")))
     {
         process.becameReady = [state = observed] { ++state->ready; };
-        process.statusChanged = [state = observed](QString, QString) { ++state->status; };
+        process.notified = [state = observed](QString, QJsonObject) { ++state->status; };
         process.stopped = [state = observed](QString reason, bool crashed) {
             ++state->stops; state->stopReason = std::move(reason); state->crashed = crashed;
         };
@@ -68,6 +71,10 @@ private slots:
     void cancelHasOneTerminalResultAndLateReplyKeepsProcessUsable();
     void deadlineHasOneTerminalResultAfterCancelReply();
     void processExitFailsPendingRequest();
+    void helperRequestsRespectCancelAndDeadline_data();
+    void helperRequestsRespectCancelAndDeadline();
+    void helperDirectionRejectsRepeatedAndOverLimitIds_data();
+    void helperDirectionRejectsRepeatedAndOverLimitIds();
 };
 
 void ExtensionProtocolTest::initTestCase()
@@ -177,6 +184,63 @@ void ExtensionProtocolTest::processExitFailsPendingRequest()
     QCOMPARE(session.observed->replies.size(), 1);
     QCOMPARE(session.observed->replies.first().error.code, QStringLiteral("extension_exited"));
     QCOMPARE(session.observed->replies.first().status, Async::Status::Failed);
+}
+
+void ExtensionProtocolTest::helperRequestsRespectCancelAndDeadline_data()
+{
+    QTest::addColumn<QString>("fault");
+    QTest::newRow("helper-cancels") << QStringLiteral("reverse-cancel");
+    QTest::newRow("helper-deadline") << QStringLiteral("reverse-timeout");
+}
+
+// The helper receives one terminal result even if the host's asynchronous
+// service completes later. Late completion must leave the pipe usable.
+void ExtensionProtocolTest::helperRequestsRespectCancelAndDeadline()
+{
+    QFETCH(QString, fault);
+    Session session(fault, true);
+    ExtensionProcess::IncomingReply reply;
+    std::shared_ptr<ExtensionProcess::Incoming> incoming;
+    session.process.requested = [&](QString method, QJsonObject, auto token, auto callback) {
+        QCOMPARE(method, QStringLiteral("connections.open"));
+        if (incoming) { callback({}, QStringLiteral("connection_removed")); return; }
+        incoming = std::move(token);
+        reply = std::move(callback);
+    };
+    QVERIFY(session.process.start());
+    QVERIFY(QTest::qWaitFor([&] { return session.observed->status == 1; }, 5000));
+    QVERIFY(incoming && !incoming->active());
+    QVERIFY(reply);
+    reply({}, {});
+    // A second result for the same request makes the fixture exit. The
+    // observable pipe survives through a harmless host notification.
+    session.process.retireConnection({QStringLiteral("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 1});
+    QVERIFY(QTest::qWaitFor([&] { return session.observed->status == 2; }, 5000));
+    QVERIFY(session.process.ready());
+    QCOMPARE(session.observed->stops, 0);
+}
+void ExtensionProtocolTest::helperDirectionRejectsRepeatedAndOverLimitIds_data()
+{
+    QTest::addColumn<QString>("fault");
+    QTest::addColumn<int>("admitted");
+    QTest::newRow("repeat") << QStringLiteral("repeat-id") << 1;
+    QTest::newRow("over-limit") << QStringLiteral("too-many") << 16;
+}
+
+// A malicious helper cannot reuse a request number or fill a seventeenth
+// outstanding slot, regardless of how many host-origin requests are active.
+void ExtensionProtocolTest::helperDirectionRejectsRepeatedAndOverLimitIds()
+{
+    QFETCH(QString, fault);
+    QFETCH(int, admitted);
+    Session session(fault, true);
+    QVector<std::shared_ptr<ExtensionProcess::Incoming>> admittedRequests;
+    session.process.requested = [&](QString, QJsonObject, auto token, auto) { admittedRequests.append(std::move(token)); };
+    QVERIFY(session.process.start());
+    QVERIFY(QTest::qWaitFor([&] { return session.observed->stops == 1; }, 5000));
+    QCOMPARE(session.observed->stopReason, QStringLiteral("extension_protocol_error"));
+    QCOMPARE(admittedRequests.size(), admitted);
+    for (const auto &request : admittedRequests) QVERIFY(!request->active());
 }
 
 QTEST_GUILESS_MAIN(ExtensionProtocolTest)

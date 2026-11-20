@@ -8,6 +8,10 @@
   extracts one active playlist or queue from a verified Music Library Bundle
   chain, and projects MZT and MHM files for sharing. File outputs are verified
   before publication and protect existing destinations.
+- Extensions can request separately approved optional capabilities and open
+  private account connections. The Extensions dialog and `muzaitenctl` show
+  grants, capability readiness, connection state and pending or unknown work.
+  Scheduled wakes survive restart and wait while the helper is disabled.
 
 - Internal Qt-free music-data encoding primitives handle TypeIDs, canonical
   CBOR records, diagnostic JSON twins, and bounded Zstandard frames for MZT,

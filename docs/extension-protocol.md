@@ -1,7 +1,7 @@
 # Extensions protocol v1
 
 An extension is an independently distributed executable described by a
-`*.extension.json` manifest. The host starts one process per enabled extension
+`*.extension.json` manifest. The host starts at most one active session per enabled extension
 and communicates through UTF-8 JSONL on standard input and output. Extensions
 run as the user with the user's permissions. There is no security sandbox.
 Each extension owns its credentials, network requests, provider rules and
@@ -37,6 +37,7 @@ failures are reported through the application's storage warning surface.
   "args": [],
   "protocol_versions": [1],
   "capabilities": ["actions", "media.resolve", "playback.report"],
+  "optional_capabilities": ["connections", "work.status"],
   "actions": [
     {"id": "favorites", "label": "Favorites", "placement": "extensions-menu", "input": "none"}
   ]
@@ -49,6 +50,20 @@ world-writable. Manifests are limited to 1 MiB, arguments to 64 strings of at
 most 4096 characters, and actions to 100 entries. Action identifiers must be
 unique. Labels are plain text, at most 80 characters; UI code must escape `&`
 when constructing a QAction. Action input is `none` or `text`.
+
+The two capability lists contain distinct, disjoint tokens. An unsupported
+required capability prevents launch. Unsupported optional capabilities are
+accepted as declarations and omitted from the grant. Required capabilities
+are approved with enablement. A supported optional capability requires explicit
+approval for the installed fingerprint. An older fingerprint-only approval
+carries required capabilities. The host stores the concrete approved set and
+uses it at the next handshake. For an unchanged fingerprint, explicit enablement
+keeps previously approved optional capabilities and can add more. Capability
+grants govern the pipe. The process has the user's operating-system permissions.
+
+The host supports `actions`, `media.resolve`, `playback.report`, `connections`
+and `work.status`. See [the service design](design/extension-v1-services.md)
+for planned sign-in, secrets, catalogue, artwork and leases.
 
 Per-extension directories are exported as `MUZAITEN_EXTENSION_DATA_DIR`,
 `MUZAITEN_EXTENSION_STATE_DIR` and `MUZAITEN_EXTENSION_CACHE_DIR`, under the
@@ -69,8 +84,8 @@ Host diagnostics contain only host-owned codes, in a bounded 64 KiB
 `cache/extensions/<id>/host.log`. Arbitrary extension output may contain secrets
 or resolved URLs, so it is not copied into status, notices or host logs.
 
-The host starts an approved extension lazily for an action, resolution or
-retained report. Startup alone and read-only list/status commands do not start
+The host starts an approved extension lazily for an action, resolution,
+retained report, explicit connection request or due work wake. Startup alone and read-only list/status commands do not start
 a disabled or idle extension. An idle process with no requests or retained
 reports stops after ten minutes. Crashes back off for 1 s, then 5 s; three
 failures within 120 s block restarts for the session until explicit re-enabling.
@@ -91,9 +106,15 @@ manifest and the same granted capabilities:
 {"v":1,"type":"hello","protocol_version":1,"extension":{"id":"example.fixture","version":"1.0"},"capabilities":["actions","media.resolve","playback.report"]}
 ```
 
-The extension may send `notify` messages named `status`, with
-`data.state` equal to `ready`, `needs-attention` or `unavailable`. Only the
-state is exposed; the host supplies visible explanatory text.
+The extension may publish readiness with a `notify` named `status`. A
+capability-specific update includes a granted `data.capability` and one
+`data.state` of `ready`, `needs-sign-in`, `degraded` or `unavailable`.
+Use `connection` and `generation` together for account-specific updates.
+The host accepts the reason codes `storage_unavailable` and
+`upstream_unavailable`. It discards unrecognized reason strings. The legacy
+extension-wide form uses only the state `ready`, `needs-attention` or
+`unavailable`. A legacy status, capability readiness and the granted set
+are independent.
 
 ## Requests
 
@@ -104,16 +125,73 @@ state is exposed; the host supplies visible explanatory text.
 {"v":1,"type":"cancel","id":19}
 ```
 
-A reply has exactly one of `result` (an object) or `error`. Request identifiers
-are positive integers local to one process instance and never reused within
-that instance. The host permits sixteen outstanding requests, including sent
-requests awaiting cancellation replies. Deadlines include handshake time.
-The caller receives exactly one terminal result: success, failure, cancellation
-or timeout. A cancelled or timed-out sent request receives `cancel`; the
-extension still replies once. It has two seconds to release that in-flight
-slot before the host terminates it. A bounded set of recently retired IDs
-allows late replies and duplicate replies to be ignored. Truly unknown IDs
-remain protocol errors. Extensions cannot originate host requests in v1.
+A reply has exactly one of `result` (an object) or `error`. Each direction
+has its own strictly increasing positive integer IDs up to 9007199254740991,
+starting at 1. Both peers can have request 1 outstanding at once. Each
+direction holds up to sixteen unresolved requests, including sent requests
+awaiting cancellation replies. Host deadlines include handshake time. The host
+caps a helper-originated request deadline at eight seconds. Each caller
+receives one terminal result. Cancellation travels in the original request's
+direction. A helper has two seconds to reply to a host cancellation and release
+its in-flight slot. A bounded recent history absorbs late or duplicate terminal
+messages. Unsolicited IDs, reused request IDs and excessive in-flight requests
+are protocol errors. The host supplies failure wording and accepts only
+implemented methods authorized for the originating side.
+
+### Connections and work status
+
+With the `connections` grant, the helper can send:
+
+```json
+{"v":1,"type":"request","id":1,"method":"connections.open","params":{"account":"fixture-account","name":"Example"},"deadline_ms":2000}
+{"v":1,"type":"reply","id":1,"result":{"connection":"00112233445566778899aabbccddeeff","generation":1}}
+```
+
+`account` is a non-secret opaque helper reference of up to 512 UTF-8 bytes.
+`name` is a bounded display hint of up to 80 characters. The host persists
+a digest of the reference and keeps the raw reference and name out of
+introspection. There is one current binding per approved extension on this
+installation. Opening the same account for the same fingerprint keeps its
+host-issued connection ID and increments its generation. Opening a different
+account or opening under a new approved fingerprint creates a fresh ID and
+retires the earlier association. The optional context on `connections.open`
+must match the calling process's live binding. A different extension's context
+cannot be used. A committed binding can survive losing the process before
+it receives the reply.
+
+When a live binding is superseded or removed, the host sends
+`notify` named `connection.retired` with the old `connection` and
+`generation` in `data`. The old account context ceases to be usable for
+requests, replies and notifications. Once bound, the host includes this pair
+in account-scoped action and resolver requests. Successful scoped results
+echo the pair at the top level. Unscoped actions and resolution retain their
+legacy result shapes. Explicit removal retires the ID and needs a user
+`connect` command before a new binding can open. Process exit leaves the
+current association disconnected and eligible to reopen.
+
+With the `work.status` grant and a live binding, the helper can send:
+
+```json
+{"v":1,"type":"notify","name":"work.status","data":{"connection":"00112233445566778899aabbccddeeff","generation":1,"active":1,"pending":5,"unknown":2,"next_wake_ms":2000000000000}}
+```
+
+Counts are nonnegative 32-bit integers. `unknown` is optional and cannot
+exceed `pending`. `next_wake_ms` is optional or null and uses Unix
+milliseconds. Each snapshot supersedes the prior snapshot for that connection.
+An `active` count can extend the idle lifetime for up to five minutes from
+the first positive report in an idle period. Pending or unknown work
+alone does not hold a process open. `pending`, `unknown` and the scheduled
+wake are durable. Unknown counts are exposed as null when the helper has
+supplied no value.
+
+An enabled current connection with a due wake can start its approved helper.
+A ready process bound to that same account satisfies the wake. The host
+rechecks the fingerprint, connection, generation and wake value before
+clearing it.
+Disablement suppresses wakes and retains their schedule. Retirement clears
+the wake and retains owed work on the retired connection. A positive unknown
+count supplies no authority for provider retries. Local playback acknowledgements
+are independent of these work snapshots.
 
 ### Actions
 
@@ -194,6 +272,11 @@ with their original sequence and idempotency key. Open session checkpoints
 produce a synthetic `ended` event with `reason: interrupted`, `recovered: true`
 and the last persisted progress estimate. Acknowledged rows are eligible for
 pruning after seven days; unacknowledged rows are never automatically pruned.
+An upgrade of the operational database from schema 1 to 2 preserves every
+existing row, acknowledgement, sequence allocation and payload byte. Recovery
+of an open session may append its normal terminal event. Legacy pending events
+retain their extension and session identity with no inferred account. Opening
+a newer unsupported schema leaves the database and its journal mode untouched.
 
 Disabling with a backlog requires explicit acknowledgement and preserves all
 pending reports. Removing an extension's executable or manifest does not remove
@@ -209,17 +292,25 @@ The runtime handles these commands, with arguments in an `args` object:
 | --- | --- | --- |
 | `extensions-list` | none | `extensions`, `storage_ready`, `storage_error` |
 | `extensions-status` | optional `id` | same, filtered by id |
-| `extensions-enable` | `id` | `accepted: true` after approval is accepted |
+| `extensions-enable` | `id`, optional `grants` array | `accepted: true` after approval is accepted |
 | `extensions-disable` | `id`, optional `acknowledge_backlog: true` | retains the backlog |
+| `extensions-connect` | `id` | starts the approved helper to open a connection |
+| `extensions-remove-connection` | `id`, `connection`, `generation` | accepts retirement of the current association |
 | `extensions-invoke` | `id`, `action`, `input` object | `accepted: true`, `request` |
 
-`extensions-invoke` acknowledges submission, not completion. The runtime applies
+Status returns `capabilities` (required declarations), `optional_capabilities`,
+`available_optional` and `granted` separately. The `readiness` array
+contains capability snapshots. The `connections` array contains opaque IDs,
+generations, connected and retired flags, and work snapshots. Status omits
+helper account references. Connection and action commands acknowledge
+submission. Status reports the resulting connection state. The runtime applies
 successful action results to the queue and surfaces failures as notices.
 
 ```sh
 muzaitenctl extensions list
 muzaitenctl --json extensions status example.fixture
-muzaitenctl extensions enable example.fixture
+muzaitenctl extensions enable example.fixture --grant connections --grant work.status
+muzaitenctl extensions connect example.fixture
 muzaitenctl extensions invoke example.fixture favorites '{"text":"example"}'
 muzaitenctl extensions disable example.fixture --acknowledge-backlog
 ```
@@ -240,3 +331,7 @@ Its `--fault` argument supports `hello-timeout`, `bad-version`, `bad-json`,
 `crash-before-ack` and `hang-on-shutdown`. Fault selection is a manifest argument;
 arbitrary fixture environment variables are not passed through the host.
 The fixture durably accepts reports in its own SQLite store before sending ack.
+
+`tests/fixtures/extension_session_fixture.py` drives the Qt host's directional
+requests, connection lifecycle, readiness and work scheduling with synthetic
+references and a local subprocess.

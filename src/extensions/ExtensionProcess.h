@@ -7,10 +7,19 @@
 #include <QSet>
 #include <QTimer>
 #include <functional>
+#include <atomic>
+#include <memory>
 
 class ExtensionProcess final : public QObject {
     Q_OBJECT
 public:
+    struct Incoming {
+        explicit Incoming(qint64 deadlineMs);
+        bool active() const;
+        qint64 deadline;
+        std::atomic<bool> canceled = false;
+    };
+    using IncomingReply = std::function<void(QJsonObject, QString)>;
     using Reply = std::function<void(Async::Result<QJsonObject>)>;
     ExtensionProcess(ExtensionManifest manifest, QString data, QString state, QString cache,
                      QObject *parent = nullptr);
@@ -21,12 +30,14 @@ public:
     bool idle() const;
     void request(Async::RequestId id, QString method, QJsonObject params, int timeoutMs, Reply done);
     void cancel(Async::RequestId id);
+    void retireConnection(const ExtensionConnectionRef &connection);
     bool sendEvent(qint64 sequence, const QJsonObject &data);
     void stop();
     std::function<void()> becameReady;
     std::function<void(QString, bool)> stopped;
     std::function<void(qint64)> acknowledged;
-    std::function<void(QString, QString)> statusChanged;
+    std::function<void(QString, QJsonObject)> notified;
+    std::function<void(QString, QJsonObject, std::shared_ptr<Incoming>, IncomingReply)> requested;
 private:
     struct Pending {
         Async::RequestId caller = 0;
@@ -42,6 +53,9 @@ private:
     QTimer m_timer;
     QByteArray m_input;
     QHash<qint64, Pending> m_pending;
+    QHash<qint64, std::shared_ptr<Incoming>> m_incoming;
+    QHash<qint64, qint64> m_incomingRetired;
+    qint64 m_lastIncoming = 0;
     QHash<qint64, qint64> m_tombstones;
     QHash<qint64, qint64> m_cancelOutstanding;
     qint64 m_nextId = 0, m_helloDeadline = 0;
@@ -52,6 +66,10 @@ private:
     void tick();
     void fail(const QString &code);
     void finish(qint64 wireId, Async::Status status, QJsonObject value, QString code);
+    void terminate(qint64 id, Async::Status status, const QString &code);
+    void finishIncoming(qint64 id, QJsonObject value, QString code);
+    void clearIncoming();
+    void receiveRequest(const QJsonObject &message);
     void dispatch();
     void diagnostic(const QString &code);
 };
