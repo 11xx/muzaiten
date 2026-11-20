@@ -11,6 +11,9 @@
 namespace muzaiten::musicdata {
 
 inline constexpr auto requestRule = "VIEW-REQUEST";
+inline constexpr auto adapterResponseLimit = std::uint64_t{16} << 20;
+
+ViewTrust readTrust(const Value *value, const char *rule = "VIEW-TRUST");
 
 inline void checkFields(const Value &object, std::string_view allowed, const char *rule)
 {

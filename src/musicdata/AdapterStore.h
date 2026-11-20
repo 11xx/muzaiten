@@ -15,6 +15,8 @@ enum class ImportOutcome { Absorbed, Proposal };
 void initAdapterStore(const std::filesystem::path &state, const AdapterOptions &options = {});
 ImportOutcome importAdapterDocument(const std::filesystem::path &state, const std::filesystem::path &input,
     const AdapterOptions &options = {});
+void writeAdapterAnnotation(const std::filesystem::path &state, Value request, std::ostream &output,
+    const AdapterOptions &options = {});
 TransformReport exportAdapterPlaylist(const std::filesystem::path &state, std::string_view playlist,
     const std::filesystem::path &output, const AdapterOptions &options = {});
 

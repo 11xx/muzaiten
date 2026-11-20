@@ -464,6 +464,17 @@ MemberDisposition memberDisposition(RecordKind kind, Carrier carrier, std::strin
     return MemberDisposition::Required;
 }
 
+std::string_view registeredValueClass(RecordKind kind, std::string_view name, ValueProfile profile)
+{
+    if (profile == ValueProfile::Muzaiten) {
+        const auto record = recordName(kind);
+        for (const auto &shape : shapes)
+            if (shape.record == record && shape.kind == name)
+                return shape.classification;
+    }
+    return {};
+}
+
 void checkRecordShape(RecordKind kind, const Value &body, Carrier carrier, ValueProfile profile)
 {
     if (kind == RecordKind::Header) {

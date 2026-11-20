@@ -61,7 +61,7 @@ class ViewHoldings {
 public:
     ViewHoldings(AdapterDatabase &db, TransformContext &context);
     std::optional<std::pair<RecordKind, Value>> find(std::string_view id);
-    std::optional<Value> findEntity(std::string_view id);
+    std::optional<Value> findEntity(std::string_view id, bool acceptedTrackObservations = false);
     bool indexed() const { return version > 1; }
     void scanAnchor(RecordKind kind, std::string_view anchor, const std::function<void(const Value &)> &visit);
     bool isHeldExtension(std::string_view id);
@@ -118,6 +118,8 @@ public:
         return annotationsBySubject.equal_range({subject, kind});
     }
     std::span<const std::size_t> keyedRevisions(const AssertionKey &key) const;
+    ViewRevisions editRevisions(std::string_view edit) const;
+    std::pmr::set<std::string_view> pendingAnnotationParents() const;
 
     const ViewAliases &aliases(std::string_view relation);
     const ViewAliases &subjectAliases(std::string_view subject);

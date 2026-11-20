@@ -27,6 +27,14 @@ try {
         else
             options.io.limits.outputBytes = 64;
         queryAdapterView(state, request, std::cout, options);
+    } else if (argc == 4 && (operation == "write-stage-budget" || operation == "write-output-budget")) {
+        AdapterOptions options;
+        auto request = readAdapterRequest(argv[3], options, "value");
+        if (operation == "write-stage-budget")
+            options.io.limits.stageBytes = 64;
+        else
+            options.io.limits.outputBytes = 64;
+        writeAdapterAnnotation(state, std::move(request), std::cout, options);
     } else if (argc == 4 && (operation == "cancel" || operation == "crash")) {
         AdapterOptions options;
         options.io.cancelled = [&] {

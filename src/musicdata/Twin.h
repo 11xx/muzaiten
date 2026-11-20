@@ -16,6 +16,6 @@ namespace muzaiten::musicdata {
 std::pmr::string dumpTwinValue(const Value &value, std::pmr::memory_resource *scratch, unsigned depth);
 
 // Plain JSON values with exact integers and unique object member names.
-Value parseRequestJson(std::string_view input, std::pmr::memory_resource *scratch);
+Value parseRequestJson(std::string_view input, std::pmr::memory_resource *scratch, std::string_view twinMember = {});
 
 }

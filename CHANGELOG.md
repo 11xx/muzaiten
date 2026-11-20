@@ -21,6 +21,10 @@
   ambiguous across independent subjects. Metadata selection reports source
   lineage, per-field provenance, and conflicts. These development queries
   read committed adapter state without changing portable records.
+- The native `mdm-conform write` command commits trusted annotation edits
+  across concrete alias keys in one transaction. Client edit IDs replay
+  the same revisions across restarts and alias changes. Selected history
+  exports carry the original keys, causal parents, and citations.
 - The native `mdm-conform` tool builds and dumps lossless diagnostic twins,
   extracts one active playlist or queue from a verified Music Library Bundle
   chain, and projects MZT and MHM files for sharing. File outputs are verified

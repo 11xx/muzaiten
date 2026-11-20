@@ -5,6 +5,7 @@
 #include "TypeId.h"
 
 #include <algorithm>
+#include <limits>
 #include <ranges>
 #include <tuple>
 
@@ -117,7 +118,7 @@ std::optional<std::pair<RecordKind, Value>> ViewHoldings::find(std::string_view 
     return result;
 }
 
-std::optional<Value> ViewHoldings::findEntity(std::string_view id)
+std::optional<Value> ViewHoldings::findEntity(std::string_view id, bool acceptedTrackObservations)
 {
     const auto type = prefix(id);
     if (type != "track") {
@@ -127,23 +128,43 @@ std::optional<Value> ViewHoldings::findEntity(std::string_view id)
         return std::nullopt;
     }
     trackOwner.bind(1, id);
-    std::optional<std::pair<RecordKind, Value>> release;
-    if (trackOwner.next())
-        release = find(trackOwner.text(0));
+    const auto owner = trackOwner.next() ? std::string(trackOwner.text(0)) : std::string{};
     trackOwner.reset();
+    auto release = owner.empty() ? std::nullopt : find(owner);
     if (!release || release->first != Release)
         return std::nullopt;
-    const auto editableArray = [](Value *node) { return node ? std::get_if<Value::Array>(&node->data) : nullptr; };
-    if (auto *media = editableArray(editMember(release->second, "media"))) {
-        for (auto &medium : *media) {
-            if (auto *tracks = editableArray(editMember(medium, "tracks"))) {
-                for (auto &track : *tracks) {
-                    context.checkpoint();
-                    if (textMember(track, "id") == id)
-                        return std::move(track);
+    const auto findTrack = [&](Value &body) -> std::optional<Value> {
+        const auto array = [](Value *node) { return node ? std::get_if<Value::Array>(&node->data) : nullptr; };
+        if (auto *media = array(editMember(body, "media"))) {
+            for (auto &medium : *media) {
+                if (auto *tracks = array(editMember(medium, "tracks"))) {
+                    for (auto &track : *tracks) {
+                        context.checkpoint();
+                        if (textMember(track, "id") == id)
+                            return std::move(track);
+                    }
                 }
             }
         }
+        return std::nullopt;
+    };
+    auto track = findTrack(release->second);
+    if (track || !acceptedTrackObservations)
+        return track;
+
+    AdapterQuery sources(db, "SELECT s.raw FROM source_records s JOIN documents d ON d.number=s.document "
+        "WHERE s.kind=4 AND s.id=?1 AND d.proposal=0 ORDER BY s.document");
+    sources.bind(1, owner);
+    auto remaining = context.options.reader.structure.decodedBudget.value_or(std::numeric_limits<std::uint64_t>::max());
+    while (sources.next()) {
+        context.checkpoint();
+        const auto raw = sources.bytes(0);
+        requireRule(raw.size() <= remaining, "RESOURCE-REFUSED");
+        remaining -= raw.size();
+        auto [kind, body] = decodeNamed(raw, context);
+        requireRule(kind == Release && textMember(body, "id") == owner, "ADAPTER-STATE");
+        if ((track = findTrack(body)))
+            return track;
     }
     return std::nullopt;
 }
@@ -440,6 +461,28 @@ std::span<const std::size_t> AdapterViewGraph::keyedRevisions(const AssertionKey
 {
     const auto found = keys.find(key);
     return found == keys.end() ? std::span<const std::size_t>{} : found->second.revisions;
+}
+
+ViewRevisions AdapterViewGraph::editRevisions(std::string_view edit) const
+{
+    ViewRevisions result(memory);
+    for (std::size_t i = 0; i < revisions.size(); ++i) {
+        context.checkpoint();
+        if (revisions[i].key.record == Annotation && revisions[i].edit == edit)
+            result.push_back(i);
+    }
+    return result;
+}
+
+std::pmr::set<std::string_view> AdapterViewGraph::pendingAnnotationParents() const
+{
+    std::pmr::set<std::string_view> result(memory);
+    for (const auto &[child, parent] : namedParents) {
+        context.checkpoint();
+        if (revisions[child].key.record == Annotation && !byId.contains(parent))
+            result.emplace(parent);
+    }
+    return result;
 }
 
 std::span<const ClaimArc> AdapterViewGraph::effectiveParents(std::size_t child) const

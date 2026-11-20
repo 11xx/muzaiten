@@ -97,29 +97,33 @@ void createHoldingIndex(AdapterDatabase &db)
     )sql");
 }
 
+void upgradeHoldingIndex(AdapterDatabase &db, TransformContext &context)
+{
+    const auto version = db.schemaVersion();
+    if (version == 3)
+        return;
+    if (version == 1)
+        createHoldingIndex(db);
+    HoldingIndex index(db);
+    AdapterQuery records(db, version == 1
+        ? "SELECT h.raw FROM holdings h LEFT JOIN identities i ON i.id=h.key "
+          "WHERE typeof(h.key)='blob' OR i.kind IN ('history','listen','evidence','link','annotation','ext')"
+        : "SELECT h.raw FROM identities i JOIN holdings h ON h.key=i.id "
+          "WHERE i.kind='ext' AND i.id NOT GLOB 'ext_*'");
+    while (records.next()) {
+        context.checkpoint();
+        const auto raw = records.bytes(0);
+        index.update(decodeNamed(raw, context).first, raw, context);
+    }
+    db.execute("PRAGMA user_version=3");
+}
+
 void ensureHoldingIndex(AdapterDatabase &db, TransformContext &context)
 {
     if (db.schemaVersion() == 3)
         return;
     AdapterTransaction transaction(db, true);
-    // Another opener may have completed the backfill while this connection waited.
-    const auto version = db.schemaVersion();
-    if (version < 3) {
-        if (version == 1)
-            createHoldingIndex(db);
-        HoldingIndex index(db);
-        AdapterQuery records(db, version == 1
-            ? "SELECT h.raw FROM holdings h LEFT JOIN identities i ON i.id=h.key "
-              "WHERE typeof(h.key)='blob' OR i.kind IN ('history','listen','evidence','link','annotation','ext')"
-            : "SELECT h.raw FROM identities i JOIN holdings h ON h.key=i.id "
-              "WHERE i.kind='ext' AND i.id NOT GLOB 'ext_*'");
-        while (records.next()) {
-            context.checkpoint();
-            const auto raw = records.bytes(0);
-            index.update(decodeNamed(raw, context).first, raw, context);
-        }
-        db.execute("PRAGMA user_version=3");
-    }
+    upgradeHoldingIndex(db, context);
     transaction.commit();
 }
 

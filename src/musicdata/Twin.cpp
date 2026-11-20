@@ -511,7 +511,7 @@ void dump(std::pmr::string &out, const Value &value, unsigned depth)
     }, value.data);
 }
 
-Value requestValue(const Json &value)
+Value requestValue(const Json &value, std::string_view twinMember = {})
 {
     if (const auto *text = std::get_if<std::pmr::string>(&value.data))
         return {std::string(*text)};
@@ -526,7 +526,8 @@ Value requestValue(const Json &value)
         Value::Map result;
         result.reserve(object->size());
         for (const auto &[key, item] : *object)
-            result.emplace_back(Value{std::string(key)}, requestValue(item));
+            result.emplace_back(Value{std::string(key)}, !twinMember.empty() && key == twinMember
+                ? build(item, 0) : requestValue(item));
         return {std::move(result)};
     }
     if (const auto *number = std::get_if<Number>(&value.data))
@@ -568,9 +569,9 @@ Bytes buildTwinRecord(std::string_view line, std::pmr::memory_resource *scratch)
     return encodeRecord(build(JsonReader(line, scratch).read(), 0));
 }
 
-Value parseRequestJson(std::string_view input, std::pmr::memory_resource *scratch)
+Value parseRequestJson(std::string_view input, std::pmr::memory_resource *scratch, std::string_view twinMember)
 {
-    return requestValue(JsonReader(input, scratch).read());
+    return requestValue(JsonReader(input, scratch).read(), twinMember);
 }
 
 }

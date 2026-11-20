@@ -134,6 +134,7 @@ try {
     if (rule == "CANCELLED")
         return 4;
     return rule == "FRAME-IO" || rule == "TRANSFORM-IO" || rule == "ADAPTER-IO" || rule == "OUTPUT-EXISTS"
+        || rule == "WRITE-RESPONSE-LOST"
         ? invocationError : invalid;
 } catch (const std::bad_alloc &) {
     std::cerr << "RESOURCE-REFUSED\n";

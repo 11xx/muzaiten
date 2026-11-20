@@ -23,5 +23,6 @@ enum class RecordKind {
 enum class MemberDisposition { Required, Optional, Withhold };
 MemberDisposition memberDisposition(RecordKind kind, Carrier carrier, std::string_view path);
 void checkRecordShape(RecordKind kind, const Value &body, Carrier carrier, ValueProfile profile);
+std::string_view registeredValueClass(RecordKind kind, std::string_view name, ValueProfile profile);
 
 }

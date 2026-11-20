@@ -20,6 +20,8 @@ private:
 };
 
 void createHoldingIndex(AdapterDatabase &db);
+// The caller holds a write transaction.
+void upgradeHoldingIndex(AdapterDatabase &db, TransformContext &context);
 void ensureHoldingIndex(AdapterDatabase &db, TransformContext &context);
 ExportNames knownPrivateOrigins(AdapterDatabase &db, Carrier carrier, const TransformRecords &records,
     TransformContext &context);

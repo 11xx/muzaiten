@@ -36,7 +36,7 @@ std::optional<int> runAdapterCommand(int argc, char **argv)
         return std::nullopt;
     const std::string_view operation(argv[1]);
     if (operation != "init" && operation != "import" && operation != "export" && operation != "export-history"
-        && operation != "view")
+        && operation != "view" && operation != "write")
         return std::nullopt;
 
     struct sigaction action {};
@@ -64,10 +64,14 @@ std::optional<int> runAdapterCommand(int argc, char **argv)
         if (importAdapterDocument(argv[2], argv[3], options) == ImportOutcome::Proposal)
             std::cout << "{\"outcome\":\"proposal\"}\n" << std::flush;
         return std::cout ? 0 : 2;
-    } else if (operation == "view" && argc == 4) {
-        const auto request = std::string_view(argv[3]) == "-"
-            ? readAdapterRequest(std::cin, options) : readAdapterRequest(argv[3], options);
-        queryAdapterView(argv[2], request, std::cout, options);
+    } else if ((operation == "view" || operation == "write") && argc == 4) {
+        const auto twinMember = operation == "write" ? std::string_view("value") : std::string_view{};
+        auto request = std::string_view(argv[3]) == "-"
+            ? readAdapterRequest(std::cin, options, twinMember) : readAdapterRequest(argv[3], options, twinMember);
+        if (operation == "view")
+            queryAdapterView(argv[2], request, std::cout, options);
+        else
+            writeAdapterAnnotation(argv[2], std::move(request), std::cout, options);
     } else if ((operation == "export" || operation == "export-history")
         && (argc == 6 || argc == 7) && std::string_view(argv[5]) != "-") {
         const std::string_view profile(argv[4]);
@@ -84,7 +88,7 @@ std::optional<int> runAdapterCommand(int argc, char **argv)
         throw std::invalid_argument("Expected init STATE_DIR, import STATE_DIR FILE [--mzt-bytes N], "
             "export STATE_DIR PLAYLIST_ID private|sharing OUT [POLICY.json], "
             "export-history STATE_DIR SELECTION.json private|sharing OUT [POLICY.json], "
-            "or view STATE_DIR QUERY.json");
+            "view STATE_DIR QUERY.json, or write STATE_DIR WRITE.json");
     }
     return 0;
 }

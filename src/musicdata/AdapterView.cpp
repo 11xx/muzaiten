@@ -23,9 +23,10 @@ auto originList(const Value *field, const char *rule)
     return ordered;
 }
 
-ViewTrust readTrust(const Value *value)
+}
+
+ViewTrust readTrust(const Value *value, const char *rule)
 {
-    constexpr auto rule = "VIEW-TRUST";
     if (!value)
         return {};
     checkFields(*value, "all|origins", rule);
@@ -40,6 +41,8 @@ ViewTrust readTrust(const Value *value)
         requireRule(origins.emplace(origin).second, rule);
     return result;
 }
+
+namespace {
 
 struct ActivePolicy {
     std::map<std::string_view, std::size_t> ranks;
@@ -483,9 +486,8 @@ void queryAdapterView(const std::filesystem::path &state, const Value &request, 
 try {
     const auto query = readViewRequest(request);
     auto settings = options.io;
-    constexpr auto responseLimit = std::uint64_t{16} << 20;
-    settings.limits.stageBytes = std::min(settings.limits.stageBytes, responseLimit);
-    settings.limits.outputBytes = std::min(settings.limits.outputBytes, responseLimit);
+    settings.limits.stageBytes = std::min(settings.limits.stageBytes, adapterResponseLimit);
+    settings.limits.outputBytes = std::min(settings.limits.outputBytes, adapterResponseLimit);
     TransformContext context(settings);
     OutputStage staged({}, context);
     {

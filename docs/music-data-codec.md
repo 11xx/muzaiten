@@ -154,6 +154,7 @@ mdm-conform export STATE_DIR PLAYLIST_ID sharing OUT [POLICY.json]
 mdm-conform export-history STATE_DIR SELECTION.json private OUT
 mdm-conform export-history STATE_DIR SELECTION.json sharing OUT [POLICY.json]
 mdm-conform view STATE_DIR QUERY.json
+mdm-conform write STATE_DIR WRITE.json
 ~~~
 
 The development adapter stores portable records in a private SQLite
@@ -235,7 +236,7 @@ refuse oversized exports. Source documents and joined holdings can be
 read in one committed snapshot through `visitAdapterState` in
 `musicdata/AdapterStore.h`.
 
-Views, writes and player ingress are separate surfaces.
+These commands operate on the development adapter's private store.
 
 ## File transformations
 
@@ -366,3 +367,37 @@ Requests are limited to 1 MiB. Responses are limited to 16 MiB and use
 the twin's JSON nesting limit. The adapter stages the entire JSON line
 before publishing it. A refusal or cancellation before publication
 leaves stdout empty. Reads leave committed holdings and schemas intact.
+
+## Annotation writes
+
+`mdm-conform write STATE_DIR WRITE.json` accepts a file or `-` for stdin.
+An act names `listener`, `subject`, `kind`, `state`, `origin`, an integer
+`at` in Unix milliseconds, and an explicit `trust` policy. A set carries
+`value` in diagnostic twin form. Clear and erasure omit it. Rating zero
+is a value, and `preference/1` sets either `like` or `dislike`.
+`--profile muzaiten` selects the application value shapes and classes.
+
+The adapter mints one annotation per concrete key with trusted heads in
+the acting listener and subject groups. Each annotation supersedes only
+its own trusted heads. With no trusted heads, the act uses the acting
+listener and its concrete subject when held, or the canonical subject.
+The first revision carries the effective grouping basis, and each
+sibling cites the first revision. The JSON response names the `edit`
+and the revisions in `minted`, ordered by concrete listener and subject.
+
+Supply a client-minted `edit` to retry after a lost reply. A retry
+returns the held revisions when the body matches exactly and the
+current trust view reaches at least one of their original keys. A
+merge can make an earlier edit reachable, and a split can restrict
+which surface can retry it. With `edit` omitted, each call allocates a
+fresh UUIDv7 edit. The response repeats supplied IDs without changing
+their bits.
+
+Requests are limited to 1 MiB and the full reply to 16 MiB. The adapter
+stages the reply before committing all revisions in one transaction.
+`WRITE-RESPONSE-LOST` reports a delivery failure after the transaction
+finished. Retry with the same supplied edit to recover the response.
+Writes join the active holdings and participate in history exports
+under the same selection and closure rules as imported annotations.
+Source documents and the selected MZT source context retain their
+original streams and membership.
