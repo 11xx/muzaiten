@@ -1,4 +1,5 @@
 #include "domain/CoreStore.h"
+#include "history_caller.h"
 #include "view_caller.h"
 
 #include "musicdata/Twin.h"
@@ -163,9 +164,10 @@ int run(int argc, char **argv)
     }
     if (argc < 4) throw std::runtime_error("Expected root, generation and test operation");
     qputenv("MUZAITEN_STATE_ROOT", argv[1]);
-    const auto path = take(CorePath::checked(AppPaths::resolveProfile(), take(GenerationId::parse(argv[2])),
-        qEnvironmentVariable("I47_EXPLICIT")));
+    const auto localGeneration = take(GenerationId::parse(argv[2]));
     const std::string_view operation(argv[3]);
+    if (operation.starts_with("history-")) return runHistoryFixture(localGeneration, argc, argv);
+    const auto path = take(CorePath::checked(AppPaths::resolveProfile(), localGeneration, qEnvironmentVariable("I47_EXPLICIT")));
     if (operation == "check") return 0;
     if (operation == "view-bench") installViewBenchmark();
     if (operation == "writer-upgrade-reject")
@@ -273,7 +275,7 @@ int main(int argc, char **argv)
         return run(argc, argv);
     } catch (const CoreError &error) {
         constexpr const char *names[]{"unopened", "unsafe", "busy", "wrong-application", "unknown-schema",
-            "rejected", "cancelled", "storage", "migration-required", "wrong-owner", "unheld", "resource-refused"};
+            "rejected", "cancelled", "storage", "migration-required", "wrong-owner", "unheld", "resource-refused", "unrouted"};
         std::cerr << names[static_cast<unsigned>(error.code)] << ' ' << error.detail << '\n';
     } catch (const std::exception &error) {
         std::cerr << "fixture " << error.what() << '\n';
