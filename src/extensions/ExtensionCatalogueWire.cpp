@@ -426,7 +426,7 @@ private:
     {
         if (!value.isArray()) return false;
         const auto array = value.toArray();
-        if (array.isEmpty() || array.size() > itemCount - usedRows.size()) return false;
+        if (array.size() > itemCount - usedRows.size()) return false;
         for (const auto &entry : array) {
             const auto row = entry.toInteger(-1);
             if (row < 0 || row >= itemCount || usedRows.contains(int(row))) return false;

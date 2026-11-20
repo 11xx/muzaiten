@@ -250,7 +250,7 @@ the object use the standard layout. Each component has a `type`.
 | --- | --- |
 | `group` | `components` in display order |
 | `heading`, `text` | `text` as plain text |
-| `list`, `grid` | `rows` with zero-based positions into this reply's checked `items` array, in display order. Positions may appear once per layout. Details present the one checked subject in the native detail fields. |
+| `list`, `grid` | `rows` with zero-based positions into this reply's checked `items` array, in display order. Positions may appear once per layout. An empty array displays no collection widget. Other components remain visible. Details present the one checked subject in the native detail fields. |
 | `action` | Plain `label` and `action`. Use `open-destination` with a registered destination `id` of this helper, or `search` with a literal `query` for the active account. `invoke` with a declared action `id` is unavailable in catalogue views. Unsupported verbs or destinations appear unavailable. |
 
 Unknown components are required unless they carry `required: false`.

@@ -323,6 +323,7 @@ private slots:
         lap.restart();
         search(view, u"empty"_s);
         QTRY_VERIFY(containsText(view, u"No catalogue results."_s));
+        QVERIFY(containsText(view, u"Try another search."_s));
         QCOMPARE(fixture.traffic(amber).count(u"cancel:hold-first"_s), 1);
         QCOMPARE(fixture.traffic(amber).count(u"page:empty"_s), 1);
         QVERIFY(!results(view));

@@ -372,7 +372,7 @@ void ExtensionCatalogueView::render(QVBoxLayout *layout, const QVector<Component
             break;
         case List: case Grid:
             // Detail already presents its single exact subject as native fields.
-            if (!detail) collection(layout, component.rows, component.kind == Grid);
+            if (!detail && !component.rows.isEmpty()) collection(layout, component.rows, component.kind == Grid);
             break;
         case Action:
             action(layout, component);

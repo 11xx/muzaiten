@@ -81,7 +81,9 @@ def catalogue(request, method, params):
         send({"type": "reply", "id": request, "error": {"code": "unknown_destination", "message": "<private>"}})
         return
     if route == "empty":
-        send(result(request, items=[], next=None))
+        send(result(request, items=[], next=None, presentation={"pm_version": 1, "components": [
+            {"type": "list", "rows": []}, {"type": "grid", "rows": []},
+            {"type": "text", "text": "Try another search."}]}))
         return
     if route == "limit":
         send(result(request, items=[item("p" + str(i), f"Orchard session {i + 1}") for i in range(200)], next=None))
