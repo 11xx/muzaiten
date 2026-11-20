@@ -283,8 +283,7 @@ def authority(bridge, caller, records, ids):
     key = "musicbrainz-recording:" + MBID
     derived = run(bridge.native, "authority", key).decode().strip()
     assert derived == "recording_435n2cn7mnhjtt9pstqbkqgymp"
-    copies = [dict(id=ids[uri(n)]["recording"], key=key, duration_ms=3000 + n) for n in (1, 2, 3)]
-    witnesses = [item["id"] for item in copies]
+    witnesses = [ids[uri(n)]["recording"] for n in (1, 2, 3)]
     assert derived not in [row["id"] for row in bodies(records, "recording")]
     assert {row["state"] for row in bodies(records, "link") if row["to"] == key} == {"candidate"}
     assert not [row for row in bodies(records, "link") if row["relation"] == "same-as"]
@@ -295,8 +294,14 @@ def authority(bridge, caller, records, ids):
     picked = [row for row in records if "recording" in row and row["recording"]["id"] in witnesses]
     stated = [row for row in records if "link" in row and row["link"]["to"] == key]
     store.put(*picked, *stated, expected=(1, True))
-    for item in copies:
-        assert group(store, item["id"])["canonical"] == item["id"]
+    for subject in witnesses:
+        assert group(store, subject)["canonical"] == subject
+    def duration(subject):
+        query = {"view": "metadata", "subject": subject}
+        view = json.loads(store.run("view", data=put_json(query) + b"\n"))
+        return view["fields"].get("duration_ms")
+
+    copies = [dict(id=subject, key=key, duration_ms=duration(subject)) for subject in witnesses]
     absent = bridge.bucket(copies, accept=True)
     assert absent["aliases"] == [] and absent["reasons"] == ["no-qualified-destination"]
 
@@ -320,7 +325,13 @@ def authority(bridge, caller, records, ids):
     store.put(*source_records, expected=(2, True))
     store.put(*source_records, expected=(2, False))
     store.get(witness["evidence"]["id"], ("evidence", "-", witness["evidence"]))
-    no_trust = bridge.bucket(copies, [{"component": derived, "qualified": False}], accept=True)
+    def destination():
+        matches = json.loads(store.run("view", data=put_json({
+            "view": "identifier-lookup", "identifier": key, "details": True}) + b"\n"))
+        qualified = any(match["match"]["canonical"] == derived and match["verified"] for match in matches["matches"])
+        return [{"component": derived, "qualified": qualified, "duration_ms": duration(derived)}]
+
+    no_trust = bridge.bucket(copies, destination(), accept=True)
     assert no_trust == absent
     assert link_view(store, derived, key, relation="identified-by", domain="literal")["heads"] == []
     for subject in witnesses:
@@ -328,7 +339,17 @@ def authority(bridge, caller, records, ids):
 
     store.run("trust-user", "grant", imported)
     assert link_view(store, derived, key, relation="identified-by", domain="literal")["heads"] == [claim["link"]["id"]]
-    trusted = [{"component": derived, "qualified": True, "duration_ms": 3001}]
+    trusted = destination()
+    incompatible = bridge.bucket(copies, trusted, accept=True)
+    assert incompatible["reasons"] == ["incompatible-duration"] and not incompatible["aliases"], incompatible
+    corrected = {"evidence": {"id": "evidence_00000000000000000000000031", "subject": derived,
+                              "origin": imported, "at": 1, "method": "observed", "attribution": {},
+                              "kind": "catalogue-metadata/1",
+                              "value": {"service": "fixture", "item": "track", "key": MBID,
+                                        "fields": {"duration_ms": 3001}}}}
+    store.put(corrected)
+    trusted = destination()
+    assert trusted[0]["qualified"] and trusted[0]["duration_ms"] == 3001
     assert bridge.bucket(copies, trusted)["reasons"] == ["no-acceptance-act"]
     accepted = bridge.bucket(copies, trusted, accept=True)
     assert accepted["aliases"] == [[subject, derived] for subject in sorted(witnesses)]
@@ -344,8 +365,10 @@ def authority(bridge, caller, records, ids):
     assert drift["retractions"] == accepted["aliases"]
     independent = "recording_00000000000000000000000050"
     human_act = revision(130, *sorted([witnesses[1], independent]), local)
-    store.put({"recording": {"id": independent, "title": "Independently chosen destination"}}, human_act)
-    rival = trusted + [{"component": independent, "qualified": True, "duration_ms": 3002}]
+    store.put({"recording": {"id": independent, "title": "Independently chosen destination", "duration_ms": 3002}})
+    independent_duration = duration(independent)
+    store.put(human_act)
+    rival = trusted + [{"component": independent, "qualified": True, "duration_ms": independent_duration}]
     assert bridge.bucket(copies, rival, accept=True)["reasons"] == ["competing-destinations"]
     assert bridge.bucket(negative, trusted, accept=True)["reasons"] == ["standing-negative"]
     assert bridge.bucket(copies, [{**trusted[0], "duration_ms": None}], accept=True)["reasons"] == [

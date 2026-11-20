@@ -110,6 +110,9 @@ qualifies that member's own trusted, accepted, non-private-derived key and
 separately accepts the alias before the member can become representative. An
 untrusted claim stays untrusted. An eligible component permits a named
 acceptance act only when the complete bucket qualifies. All proposed members and the eligible destination require known durations.
+The fixture reads those durations from the reopened Core metadata view. It
+rejects the incompatible duration in the imported authority record and
+qualifies the group after a trusted catalogue observation corrects it.
 The symmetric fixture heuristic allows each pair a difference of up to the
 greater of three seconds and two percent of the shorter duration. Test
 acceptance applies this threshold and requires a well-formed external key. A tag-only bucket remains a candidate. Re-evaluation preserves independent acts, stable held
