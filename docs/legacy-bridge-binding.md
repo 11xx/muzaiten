@@ -11,9 +11,13 @@ lifetime.
 | Owner | Admitted schema | Specimen binding |
 | --- | --- | --- |
 | `Database` | Library 19 from `schema_migrations` | Local tracks, file links, rating snapshots, scan observations, pending mirrors, and track flags. |
-| `PlaylistDatabase` | Playlists 4 from `schema_migrations` | Native playlist rows and ordered occurrences, including a missing item and repeated membership. |
+| `PlaylistDatabase` | Playlists 4 or 5 from `schema_migrations` | Native playlist rows and ordered occurrences, including a missing item and repeated membership. |
 | `ListenHistoryStore` | History 8 from `meta.schemaVersion` | Completed listens, playback events, rating acts and their context. Delivery rows have a separate private preview. |
 | `SettingsStore` | State 1 from `meta.schemaVersion` | Current queue structure and cursor, saved queue snapshots and their source playlist. |
+
+The private occurrence extension retains each source playlist row. A schema 5
+row carries its `scan_missing` flag, which distinguishes a scanner-marked
+absence from a manually missing occurrence. Schema 4 supplies no such flag.
 
 The fixture supplies the exact four database files and the associated synthetic
 media. The profile lock coordinates fixture ownership. Legacy app and offline

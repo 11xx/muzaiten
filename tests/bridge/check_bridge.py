@@ -568,11 +568,29 @@ def reference_parity(bridge, bundle, playlist):
     print("Reference draft-4 reader and extractor agree with native outputs")
 
 
+def missing_provenance(bridge):
+    source = bridge.root / "scan-provenance"
+    seed(bridge.contract, source)
+    with closing(sqlite3.connect(source / "playlists.sqlite")) as db, db:
+        db.execute("ALTER TABLE playlist_items ADD COLUMN scan_missing INTEGER NOT NULL DEFAULT 0")
+        db.execute("INSERT INTO schema_migrations VALUES (5,?)", (UPDATED,))
+        db.execute("UPDATE playlist_items SET status='missing', scan_missing=1 WHERE id=11")
+    bundle, _, _ = bridge.convert(source, "scan-provenance-v5")
+    missing = {}
+    for item in bodies(bridge.dump(bundle), "occurrence"):
+        residue = item.get("extensions", {}).get("org.muzaiten.legacy-occurrence", {})
+        if "row" in residue and item["status"] == "missing":
+            row = residue["row"]
+            missing[row["id"]] = row["scan_missing"]
+    assert missing == {11: 1, 14: 0}, missing
+
+
 def main():
     native, reader, contract, caller = map(lambda arg: Path(arg).resolve(), sys.argv[1:])
     with TemporaryDirectory(prefix="legacy-bridge-", dir=native.parent) as scratch:
         root = Path(scratch)
         bridge = Bridge(root, native, reader, contract)
+        missing_provenance(bridge)
         addressed_media(bridge)
         changed_cut(bridge)
         source = root / "source"
