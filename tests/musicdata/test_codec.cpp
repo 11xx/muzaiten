@@ -117,6 +117,39 @@ void typeIds()
     rejects("TYPEID-PREFIX", [] { (void)TypeId{"Bad", {}}.format(); });
 }
 
+void writerIdentities()
+{
+    const TypeId::Entropy entropy{0x1a, 0xbc, 0xff, 1, 2, 3, 4, 5, 6, 7};
+    const auto assigned = TypeId::mint("recording", 0x010203040506, entropy);
+    require(hex(assigned.uuid) == "0102030405067abcbf01020304050607", "UUIDv7 clock and entropy bits");
+    require(TypeId::mint("recording", (std::int64_t{1} << 48) - 1, {}).uuid.front() == 255,
+            "last valid UUIDv7 millisecond");
+    rejects("UUIDV7-CLOCK", [&] { (void)TypeId::mint("recording", -1, entropy); });
+    rejects("UUIDV7-CLOCK", [&] { (void)TypeId::mint("recording", std::int64_t{1} << 48, entropy); });
+
+    constexpr std::string_view mbid = "00000000-0000-4000-8000-000000000001";
+    constexpr std::pair<std::string_view, std::string_view> examples[] = {
+        {"artist", "artist_0b2jqm7mxghay8tscg9xfqxr62"},
+        {"work", "work_0bstj59a49gtdvptb5d4hvb4kh"},
+        {"release-group", "release_group_60eq4h0hzygpca8k1csyb2t9dx"},
+        {"release", "release_3nybbj5j32hb5skt5my6htnfth"},
+        {"recording", "recording_435n2cn7mnhjtt9pstqbkqgymp"},
+        {"release-track", "track_06dd7pj8nbgy0a1tdqxmh83ymk"},
+    };
+    for (const auto &[kind, expected] : examples) {
+        const auto key = "musicbrainz-" + std::string(kind) + ":" + std::string(mbid);
+        require(TypeId::forAuthorityRecord(key).format() == expected, "authority key known answer");
+    }
+    for (const auto key : {
+             "musicbrainz-recording:00000000-0000-0000-0000-000000000000",
+             "musicbrainz-recording:00000000-0000-4000-8000-00000000000A",
+             "musicbrainz-recording:00000000000040008000000000000001",
+             "MusicBrainz-Artist:00000000-0000-4000-8000-000000000001",
+             "service/track:00000000-0000-4000-8000-000000000001", "isrc:USABC1200001", ""}) {
+        rejects("IDENTIFIER-PROFILE", [&] { (void)TypeId::forAuthorityRecord(key); });
+    }
+}
+
 void cborAndTwin()
 {
     golden("1bffffffffffffffff", "18446744073709551615\n");
@@ -401,6 +434,7 @@ int main(int argc, char **argv)
         } else {
             require(command.empty(), "unknown test command");
             typeIds();
+            writerIdentities();
             cborAndTwin();
             depthAndOpaqueJson();
             frames();

@@ -42,6 +42,7 @@ find_package(PkgConfig REQUIRED)
 
 pkg_check_modules(TAGLIB REQUIRED IMPORTED_TARGET taglib)
 pkg_check_modules(ZSTD REQUIRED IMPORTED_TARGET libzstd)
+pkg_check_modules(GLIB REQUIRED IMPORTED_TARGET glib-2.0)
 pkg_check_modules(Chromaprint REQUIRED IMPORTED_TARGET libchromaprint)
 # Optional: lets the native PipeWire transport follow its stream's links, so
 # a mixer move is kept for the next stream. Without it, Auto prefers the
@@ -67,7 +68,7 @@ target_compile_features(muzaiten_musicdata PUBLIC cxx_std_26)
 target_compile_options(muzaiten_musicdata PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
 )
-target_link_libraries(muzaiten_musicdata PRIVATE PkgConfig::ZSTD)
+target_link_libraries(muzaiten_musicdata PRIVATE PkgConfig::ZSTD PkgConfig::GLIB)
 
 # Object files carry the ABI of the compiler and the Qt headers they saw, but a
 # build tool decides what to recompile by comparing timestamps, and a package
