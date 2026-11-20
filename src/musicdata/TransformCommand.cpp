@@ -46,7 +46,9 @@ void showReport(const TransformReport &report)
 
 std::optional<int> runTransformCommand(int argc, char **argv)
 {
-    if (argc < 3)
+    // A relative file can have the same name as an operation. A transform
+    // starts with its input path, while the bare reader accepts options here.
+    if (argc < 3 || std::string_view(argv[2]).starts_with('-'))
         return std::nullopt;
     const std::string_view operation(argv[1]);
     if (!oneOf(operation, {"dump", "build", "extract", "project", "mzt-route"}))

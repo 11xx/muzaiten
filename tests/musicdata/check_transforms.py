@@ -221,6 +221,21 @@ def nested_projection(files):
     out.unlink()
 
 
+def episode_dependencies(files):
+    source_name = "vectors/valid/bundle-section-histories/doc.mlb.jsonl"
+    rows = [json.loads(line) for line in files.contract.extractfile(source_name)]
+    notes = [{"ext": {"kind": "test.episode-note/1", "about": [identity("episode", n)],
+                      "value": {"$tag": [60000, n]}}} for n in (1, 2)]
+    source = files.document("episodes.mlb", "mlb", [*rows[:2], *notes, *rows[2:-1]])
+    out = files.root / "episode-section.mzt"
+    files.run("extract", source, identity("playlist"), out)
+    extracted = files.inspect(out)
+    assert extracted[0]["header"]["history"] == "full"
+    assert len(files.bodies(extracted, "trace")) == 1
+    assert files.bodies(extracted, "ext") == [notes[0]["ext"]], "selected episode note disappeared"
+    out.unlink()
+
+
 def generic_recording(files):
     recording, previous = identity("recording"), identity("recording", 2)
     history, listener = identity("history"), identity("listener")
@@ -344,6 +359,16 @@ def check_sharing(files):
     assert any(b["kind"] == "org.muzaiten.radio-pick/1" for b in evidence)
     assert not any(b["kind"] == "org.muzaiten.native-row/1" for b in evidence)
     out.unlink()
+    alias_input = files.input("conformance/scenarios/sharing-private-derived/input-0.mzt")
+    files.run("project", alias_input, out)
+    assert [r["id"] for r in files.bodies(files.inspect(out), "recording")] == [recording]
+    out.unlink()
+    selected = files.inspect(alias_input)[:-1]
+    files.bodies(selected, "occurrence")[0]["recording"] = identity("recording", 2)
+    source = files.document("selected-private-alias.mzt", "mzt", selected)
+    files.run("project", source, out, code=1, rule="PRIV-SHARING-PRIVATE-DERIVED")
+    files.run("project", alias_input, out, "--include", "private", code=2)
+    assert not out.exists()
     generic_recording(files)
 
 
@@ -353,6 +378,10 @@ def resources(files, controls):
     files.run("mzt-route", source, "--serialized-bytes", str(size))
     files.run("mzt-route", source, "--serialized-bytes", str(size - 1), code=3, rule="RESOURCE-REFUSED")
     files.run(source)  # Strict reading has an independent serialized admission boundary.
+    same_name = files.input("dump", source.read_bytes())
+    legacy = subprocess.run([files.cli, same_name.name, "--profile", "core"], cwd=files.root,
+                            capture_output=True, timeout=20)
+    assert legacy.returncode == 0 and json.loads(legacy.stdout)["format"] == "mzt", legacy.stderr
     source_h = files.pinned("history-minimal", "mhm")
     files.run("mzt-route", source_h, code=1, rule="MZT-ROUTE-CARRIER")
 
@@ -408,6 +437,7 @@ def main():
         if "extract" in cases:
             check_extract(files)
             bundle_dependencies(files)
+            episode_dependencies(files)
         if "share" in cases:
             check_sharing(files)
             nested_projection(files)

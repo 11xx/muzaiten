@@ -234,8 +234,15 @@ void walkSection(CapturedDocument &document, const Value &section, TransformCont
     for (const auto &record : document.places) {
         context.checkpoint();
         const auto [kind, body] = decodeNamed(record.bytes, context);
-        identify(textMember(body, "id"));
-        reach(textMember(body, "id"));
+        const auto seed = [&](std::string_view id) {
+            identify(id);
+            reach(id);
+        };
+        seed(textMember(body, "id"));
+        if (kind == Trace) {
+            for (const auto &episode : items(member(body, "episodes")))
+                seed(textMember(episode, "id"));
+        }
         refs(kind, body);
     }
     std::pmr::vector<bool> chosen(records.size(), false, &context.memory);
