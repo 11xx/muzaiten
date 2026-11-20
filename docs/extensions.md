@@ -59,6 +59,29 @@ the extension is disabled. A missing count means the helper has supplied
 no value. These counts are independent of the host's undelivered-report
 count.
 
+## Catalogue destinations
+
+The **Extensions** menu lists destinations for enabled and approved helpers
+with catalogue access, including stopped helpers. Select a destination to
+browse it inside Muzaiten. If a helper is stopped, opening its catalogue
+starts it and resumes its retained account. Use **Accounts and activity…**
+to inspect that helper’s connection and work status, or to explicitly
+choose **Connect** or **Sign in…** when available. Retired accounts keep
+their own pending and unknown counts.
+
+Type a query and press **Enter** to search. **Next page** uses the current
+result’s continuation once, and **Browse** returns to the destination’s
+first page. Select a result and press **Enter** to see its exact details.
+**Back**, **Esc** or **Alt+Left** returns from details to the result and
+then from the catalogue to the preceding Muzaiten view. On restart, Muzaiten
+restores the local view and leaves the catalogue closed until you open it.
+
+Helpers can supply an optional layout made of native headings, text,
+lists, grids and navigation buttons. If the layout is unavailable, the
+standard view shows the checked catalogue result. Catalogue artwork uses a
+placeholder. Playback and queue actions remain in their usual controls and
+extension action menus.
+
 ## Sign in
 
 In **Extensions → Manage extensions…**, select an approved extension with

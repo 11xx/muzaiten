@@ -21,6 +21,7 @@
 #include "runtime/OutputController.h"
 #include "runtime/QueueSession.h"
 #include "ui/ExtensionsDialog.h"
+#include "ui/ExtensionCatalogueView.h"
 #include "extensions/ExtensionHost.h"
 #include "fs/LinkRoot.h"
 #include "player/PlayerCore.h"
@@ -115,6 +116,7 @@
 #include <QLocale>
 #include <QLoggingCategory>
 #include <QMenu>
+#include <QMenuBar>
 #include <QMessageBox>
 #include <QCloseEvent>
 #include <QProgressBar>
@@ -977,11 +979,15 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         const auto generation = ++m_extensionsGeneration;
         m_core->queryValue(this, [](AppCore &core) { return core.extensionHost()->extensions(); },
             [this, generation](Async::Result<QVector<ExtensionStatus>> result) {
-                if (result.ok() && generation == m_extensionsGeneration) m_playerBar->setExtensions(*result.value);
+                if (result.ok() && generation == m_extensionsGeneration) {
+                    m_extensions = std::move(*result.value);
+                    m_playerBar->setExtensions(m_extensions);
+                }
             });
     };
     connect(m_playerBar, &PlayerBar::extensionsMenuAboutToShow, this, refreshExtensions);
     connect(m_core, &CoreClient::extensionsChanged, this, refreshExtensions);
+    connect(m_playerBar, &PlayerBar::extensionDestinationRequested, this, &MainWindow::openCatalogue);
     connect(m_playerBar, &PlayerBar::manageExtensionsRequested, this, [this] {
         auto *dialog = new ExtensionsDialog(m_core, this);
         dialog->setAttribute(Qt::WA_DeleteOnClose); dialog->open();
@@ -2567,6 +2573,7 @@ bool showsSidebarAlbumArt(MainView view)
 
 void MainWindow::switchMainView(MainView view)
 {
+    if (m_mainView == MainView::ExtensionCatalogue && view != m_mainView) m_catalogueView->leave();
     m_mainView = view;
     m_playerBar->setExplorerOptionsVisible(view == MainView::LibraryFileExplorer || view == MainView::FreeRoamFileExplorer);
     m_playerBar->setAlbumArtVisible(!showsSidebarAlbumArt(view));
@@ -2621,6 +2628,9 @@ void MainWindow::switchMainView(MainView view)
         playlistView->reloadPlaylists();
         m_mainStack->setCurrentWidget(playlistView);
         playlistView->focusPlaylistList();
+    } else if (view == MainView::ExtensionCatalogue) {
+        if (m_panelSearch) m_panelSearch->deactivateForNonMainView();
+        m_mainStack->setCurrentWidget(m_catalogueView);
     } else {
         if (m_panelSearch != nullptr) {
             m_panelSearch->deactivateForNonMainView();
@@ -2630,6 +2640,44 @@ void MainWindow::switchMainView(MainView view)
         m_mainStack->setCurrentWidget(freeRoamFileExplorer);
     }
     saveMainWindowViewSettings();
+}
+
+void MainWindow::openCatalogue(const QString &extensionId, const QString &destinationId)
+{
+    const auto extension = std::ranges::find(m_extensions, extensionId, &ExtensionStatus::id);
+    if (extension == m_extensions.end() || !extensionCanInvokeActions(extension->state)
+        || !extension->granted.contains(ExtensionCatalogue::capability)) return;
+    const auto destination = std::ranges::find(extension->destinations, destinationId, &ExtensionDestination::id);
+    if (destination == extension->destinations.end()) return;
+    if (!m_catalogueView) {
+        m_catalogueView = new ExtensionCatalogueView(m_core, m_mainStack);
+        m_mainStack->addWidget(m_catalogueView);
+        connect(m_catalogueView, &ExtensionCatalogueView::backRequested, this, [this] {
+            switchMainView(m_preCatalogueView);
+            if (m_preCatalogueFocus && m_preCatalogueFocus->isVisible()) m_preCatalogueFocus->setFocus(Qt::OtherFocusReason);
+            m_preCatalogueFocus.clear();
+        });
+        connect(m_catalogueView, &ExtensionCatalogueView::accountsRequested, this,
+            [this](const QString &id, const QString &account) {
+                const QPointer<QWidget> focus = m_catalogueView->focusWidget();
+                auto *dialog = new ExtensionsDialog(m_core, this, id, account);
+                dialog->setAttribute(Qt::WA_DeleteOnClose);
+                connect(dialog, &QDialog::finished, this, [focus] {
+                    if (focus && focus->isVisible()) focus->setFocus(Qt::OtherFocusReason);
+                });
+                dialog->open();
+            });
+        connect(m_catalogueView, &ExtensionCatalogueView::destinationRequested, this, &MainWindow::openCatalogue);
+    }
+    if (m_mainView != MainView::ExtensionCatalogue) {
+        m_preCatalogueView = m_mainView;
+        auto *focus = QApplication::focusWidget();
+        auto *active = m_mainStack->currentWidget();
+        m_preCatalogueFocus = focus && isAncestorOf(focus) && !qobject_cast<QMenu *>(focus) && !qobject_cast<QMenuBar *>(focus)
+            ? focus : active ? active->focusWidget() : nullptr;
+        switchMainView(MainView::ExtensionCatalogue);
+    }
+    m_catalogueView->open(*extension, *destination);
 }
 
 bool MainWindow::showDemoArtist(const QString &artistName)
@@ -2833,6 +2881,7 @@ void MainWindow::revealTrackInLibrary(const Track &track)
         break;
     case MainView::Queue:
     case MainView::Playlist:
+    case MainView::ExtensionCatalogue:
         switchMainView(MainView::LibraryPanels);
         revealTrackInLibrary(track);
         break;

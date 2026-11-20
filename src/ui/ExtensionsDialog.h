@@ -17,7 +17,7 @@ class QTableWidget;
 class ExtensionsDialog final : public QDialog {
     Q_OBJECT
 public:
-    explicit ExtensionsDialog(CoreClient *client, QWidget *parent = nullptr);
+    explicit ExtensionsDialog(CoreClient *client, QWidget *parent = nullptr, QString extension = {}, QString account = {});
     ~ExtensionsDialog() override;
 
 private:
@@ -37,6 +37,7 @@ private:
     void launchSignInUrl(const QString &ticket);
     const ExtensionStatus *selected() const;
     QPointer<CoreClient> m_client;
+    QString m_requestedExtension, m_requestedAccount, m_accountExtension;
     QPointer<QDialog> m_prompt;
     QString m_signInExtension, m_signInOwner, m_promptTicket, m_signInMessage;
     bool m_signInQuery = false, m_signInDirty = false, m_promptWaiting = false;

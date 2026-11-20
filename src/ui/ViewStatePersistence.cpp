@@ -38,6 +38,7 @@ QString mainViewName(MainView view)
     case MainView::Search: return QStringLiteral("search");
     case MainView::Queue: return QStringLiteral("queue");
     case MainView::Playlist: return QStringLiteral("playlist");
+    case MainView::ExtensionCatalogue: break;
     }
     return QStringLiteral("libraryPanels");
 }
@@ -217,7 +218,9 @@ void ViewStatePersistence::saveMainWindowViewSettings(bool captureSplitterSizes)
             root.insert(QStringLiteral("centerSplitter"), SplitterPersistence::splitterSizesToJson(centerSizes));
         }
     }
-    root.insert(QStringLiteral("mainView"), mainViewName(m_window.m_mainView));
+    const auto view = m_window.m_mainView == MainView::ExtensionCatalogue
+        ? m_window.m_preCatalogueView : m_window.m_mainView;
+    root.insert(QStringLiteral("mainView"), mainViewName(view));
     root.insert(QStringLiteral("libraryExplorerDirectory"), m_window.m_libraryExplorerDirectory);
     root.insert(QStringLiteral("freeRoamDirectory"), m_window.m_freeRoamDirectory);
     if (m_window.m_panelSearch != nullptr) {

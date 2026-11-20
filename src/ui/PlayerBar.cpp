@@ -1769,18 +1769,33 @@ void PlayerBar::cycleShuffleMode()
 void PlayerBar::setExtensions(const QVector<ExtensionStatus> &extensions)
 {
     if (!m_extensionsMenu) return;
-    m_extensionsMenu->clear();
-    m_extensionsMenu->addAction(QStringLiteral("Manage extensions…"), this, &PlayerBar::manageExtensionsRequested);
-    bool separator = false;
+    QVector<ExtensionMenuEntry> entries;
     for (const auto &extension : extensions) {
         if (!extensionCanInvokeActions(extension.state)) continue;
-        for (const auto &action : extension.actions) {
-            if (action.placement != QStringLiteral("extensions-menu")) continue;
-            if (!separator) { m_extensionsMenu->addSeparator(); separator = true; }
-            QString text = QStringLiteral("%1: %2").arg(extension.name, action.label);
-            text.replace(QLatin1Char('&'), QStringLiteral("&&"));
-            m_extensionsMenu->addAction(text, this,
-                [this, id = extension.id, action] { emit extensionActionRequested(id, action); });
+        if (extension.granted.contains(QStringLiteral("catalogue"))) {
+            for (const auto &destination : extension.destinations)
+                entries.append({extension.id, extension.name, destination});
         }
+        for (const auto &action : extension.actions) {
+            if (action.placement == QStringLiteral("extensions-menu"))
+                entries.append({extension.id, extension.name, action});
+        }
+    }
+    if (entries == m_extensionMenuEntries && !m_extensionsMenu->isEmpty()) return;
+    m_extensionMenuEntries = std::move(entries);
+    m_extensionsMenu->clear();
+    m_extensionsMenu->addAction(QStringLiteral("Manage extensions…"), this, &PlayerBar::manageExtensionsRequested);
+    if (!m_extensionMenuEntries.isEmpty()) m_extensionsMenu->addSeparator();
+    for (const auto &entry : m_extensionMenuEntries) {
+        std::visit([&](const auto &value) {
+            QString text = QStringLiteral("%1: %2").arg(entry.name, value.label);
+            text.replace(QLatin1Char('&'), QStringLiteral("&&"));
+            m_extensionsMenu->addAction(text, this, [this, id = entry.extension, value] {
+                if constexpr (std::is_same_v<std::decay_t<decltype(value)>, ExtensionDestination>)
+                    emit extensionDestinationRequested(id, value.id);
+                else
+                    emit extensionActionRequested(id, value);
+            });
+        }, entry.entry);
     }
 }

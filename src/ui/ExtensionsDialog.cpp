@@ -105,8 +105,9 @@ struct StorageView {
 };
 }
 
-ExtensionsDialog::ExtensionsDialog(CoreClient *client, QWidget *parent)
-    : QDialog(parent), m_client(client)
+ExtensionsDialog::ExtensionsDialog(CoreClient *client, QWidget *parent, QString extension, QString account)
+    : QDialog(parent), m_client(client), m_requestedExtension(extension),
+      m_requestedAccount(std::move(account)), m_accountExtension(std::move(extension))
 {
     setWindowTitle(QStringLiteral("Extensions"));
     resize(900, 420);
@@ -115,6 +116,7 @@ ExtensionsDialog::ExtensionsDialog(CoreClient *client, QWidget *parent)
     trust->setWordWrap(true);
     layout->addWidget(trust);
     m_table = new QTableWidget(0, 6, this);
+    m_table->setAccessibleName(QStringLiteral("Extension account and operation status"));
     m_table->setHorizontalHeaderLabels({QStringLiteral("Extension"), QStringLiteral("Version"),
         QStringLiteral("State"), QStringLiteral("Undelivered reports"), QStringLiteral("Oldest report"), QStringLiteral("Status and error")});
     m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -264,8 +266,9 @@ void ExtensionsDialog::refresh()
         m_refreshPending = false;
         if (revision != m_revision) { refresh(); return; }
         if (!result.ok()) { m_message->setText(result.error.message); return; }
-        const QString keep = selected() ? selected()->id : QString();
         if (!*result.value) return;
+        QString keep = std::exchange(m_requestedExtension, {});
+        if (keep.isEmpty() && selected()) keep = selected()->id;
         auto &[extensions, storage, vault] = **result.value;
         m_extensions = std::move(extensions);
         m_storageLoaded = true;
@@ -301,6 +304,8 @@ void ExtensionsDialog::refresh()
                     .arg(connection.ref.id, state).arg(connection.work.active)
                     .arg(connection.work.pending ? QString::number(*connection.work.pending) : QStringLiteral("unknown"))
                     .arg(connection.work.unknown ? QString::number(*connection.work.unknown) : QStringLiteral("unknown"));
+                if (extension.id == m_accountExtension && connection.ref.id == m_requestedAccount)
+                    line.prepend(QStringLiteral("Viewed account: "));
                 if (connection.work.nextWakeMs > 0)
                     line += QStringLiteral(", wake %1").arg(QDateTime::fromMSecsSinceEpoch(connection.work.nextWakeMs).toString(Qt::ISODate));
                 details.append(line);
@@ -311,7 +316,9 @@ void ExtensionsDialog::refresh()
                 QString::number(extension.outboxBacklog), age, message};
             for (int column = 0; column < values.size(); ++column) {
                 auto *item = new QTableWidgetItem(values.at(column));
-                item->setToolTip(column == 0 ? extension.id : values.at(column));
+                const auto tooltip = column == 0 ? extension.id : values.at(column);
+                item->setToolTip(QStringLiteral("<qt>%1</qt>").arg(
+                    tooltip.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>"))));
                 m_table->setItem(row, column, item);
             }
             m_table->resizeRowToContents(row);

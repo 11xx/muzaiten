@@ -758,6 +758,7 @@ set(MUZAITEN_UI_SOURCES)
 set(MUZAITEN_UI_APP_SOURCES
     src/ui/DesktopShell.cpp
     src/ui/ExtensionsDialog.cpp
+    src/ui/ExtensionCatalogueView.cpp
     src/ui/ScrobbleCredentialsDialog.cpp
     src/ui/VaultPrompt.cpp
     src/ui/StallProbe.cpp

@@ -7,6 +7,9 @@
 - The isolated History store retains listens, their original timestamps,
   evidence and assertion revisions. Native plays commit with durable retry
   outcomes, and readers can page a lineage at a pinned frontier.
+- Browse, search and inspect an approved extension catalogue from the
+  Extensions menu. Destinations resume retained accounts on demand and
+  provide keyboard navigation and access to account and operation status.
 
 - The isolated Core store provides grouped ratings and preferences, citation
   status, recording sources, identifier lookup and metadata views. It retains

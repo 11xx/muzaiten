@@ -2,6 +2,7 @@
 
 #include "player/PlayerCore.h"
 #include "extensions/ExtensionTypes.h"
+#include <variant>
 
 #include <QElapsedTimer>
 #include <QList>
@@ -85,6 +86,7 @@ signals:
     void extensionsMenuAboutToShow();
     void manageExtensionsRequested();
     void extensionActionRequested(QString extensionId, ExtensionAction action);
+    void extensionDestinationRequested(QString extensionId, QString destination);
     void openLibraryRequested();
     void sourceDirectoriesRequested();
     void scanEnabledSourcesRequested();
@@ -213,6 +215,12 @@ private:
     class QToolButton *m_repeat = nullptr;
     class QToolButton *m_radio = nullptr;
     QMenu *m_extensionsMenu = nullptr;
+    struct ExtensionMenuEntry {
+        QString extension, name;
+        std::variant<ExtensionDestination, ExtensionAction> entry;
+        bool operator==(const ExtensionMenuEntry &) const = default;
+    };
+    QVector<ExtensionMenuEntry> m_extensionMenuEntries;
     class QMenu *m_radioMenu = nullptr;
     class QAction *m_radioAdventurousAction = nullptr;
     // Menu-bar mirrors of the radio indicator's session controls; kept in

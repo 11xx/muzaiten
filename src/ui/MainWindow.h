@@ -60,9 +60,10 @@ class QueueSnapshotStore;
 class ArtworkCache;
 class SearchView;
 class SemanticSearchDialog;
+class ExtensionCatalogueView;
 
 enum class LibrarySource { Local, Mpd };
-enum class MainView { LibraryPanels, LibraryMusicExplorer, LibraryFileExplorer, FreeRoamFileExplorer, Search, Queue, Playlist };
+enum class MainView { LibraryPanels, LibraryMusicExplorer, LibraryFileExplorer, FreeRoamFileExplorer, Search, Queue, Playlist, ExtensionCatalogue };
 enum class QueueAddMode { Append, PlayNext };
 // Outcome of the warning shown when adding to a queue that is mirroring a
 // playlist: append to both queue and playlist, append to the queue only
@@ -177,6 +178,7 @@ private:
     void installLibraryMainPanelTargets();
     void installMusicExplorerMainPanelTargets(MusicExplorerView *musicExplorer);
     void switchMainView(MainView view);
+    void openCatalogue(const QString &extensionId, const QString &destinationId);
     void toggleFileExplorerView();
     void jumpToPlayingSong();
     void revealTrackInLibrary(const Track &track);
@@ -394,6 +396,10 @@ private:
 
     ArtistSidebar *m_artistSidebar = nullptr;
     QStackedWidget *m_mainStack = nullptr;
+    ExtensionCatalogueView *m_catalogueView = nullptr;
+    QVector<ExtensionStatus> m_extensions;
+    QPointer<QWidget> m_preCatalogueFocus;
+    MainView m_preCatalogueView = MainView::LibraryPanels;
     QSplitter *m_rootSplitter = nullptr;
     QStackedWidget *m_libraryCenterStack = nullptr;
     QSplitter *m_centerSplitter = nullptr;
