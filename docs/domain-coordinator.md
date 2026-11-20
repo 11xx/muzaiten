@@ -264,4 +264,7 @@ database sizes. The driver admits synthetic listens in bounded batches,
 checks a seeded aggregate, measures fresh and repeated paired queries and
 exercises alias changes and native replay. It removes the populated
 fixture directories after each measurement. Its default sizes are
-100,000 and 1,000,000 listens.
+100,000 and 1,000,000 listens. `tests/domain/measure_count_overrides.py`
+uses the same callers to measure trusted bindings, marks and mixed
+recording keys, then adds connected and ambiguous components and checks
+an independent aggregate at each cut.
