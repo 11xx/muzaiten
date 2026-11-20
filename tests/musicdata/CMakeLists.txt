@@ -37,3 +37,7 @@ add_test(NAME test_musicdata_adapter
     COMMAND "${Python3_EXECUTABLE}" -BE "${CMAKE_CURRENT_SOURCE_DIR}/check_adapter.py"
             "$<TARGET_FILE:mdm-conform>" "$<TARGET_FILE:test_musicdata_codec>"
             "$<TARGET_FILE:test_musicdata_adapter_control>" "${MUZAITEN_MUSICDATA_CONTRACT}")
+
+add_test(NAME test_musicdata_adapter_views
+    COMMAND "${Python3_EXECUTABLE}" -BE "${CMAKE_CURRENT_SOURCE_DIR}/check_adapter_views.py"
+            "$<TARGET_FILE:mdm-conform>" "$<TARGET_FILE:test_musicdata_codec>" "${MUZAITEN_MUSICDATA_CONTRACT}")
