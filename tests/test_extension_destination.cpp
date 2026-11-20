@@ -1,7 +1,9 @@
 #include "NavigationFixture.h"
 
 #include "db/Database.h"
+#include "db/SettingsMirror.h"
 #include "extensions/ExtensionHost.h"
+#include "scanner/ArtworkCache.h"
 #include "ui/ExtensionCatalogueView.h"
 #include "ui/ExtensionsDialog.h"
 
@@ -11,6 +13,7 @@
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLabel>
@@ -18,10 +21,14 @@
 #include <QListWidget>
 #include <QMenu>
 #include <QPushButton>
+#include <QScrollBar>
+#include <QSignalSpy>
+#include <QSqlQuery>
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTimer>
 #include <algorithm>
+#include <sys/resource.h>
 
 using namespace Qt::StringLiterals;
 namespace {
@@ -29,6 +36,7 @@ const auto amber = u"fixture.amber"_s;
 const auto blue = u"fixture.blue"_s;
 const auto localPath = u"/synthetic/library/station.flac"_s;
 constexpr auto threaded = RuntimeHost::Mode::Threaded;
+const QColor red(221, 37, 62), blueCover(31, 86, 211), green(18, 154, 91);
 
 bool write(const QString &path, QByteArrayView bytes)
 {
@@ -52,7 +60,7 @@ struct Fixture {
                 {u"manifest_version"_s, 1}, {u"id"_s, id}, {u"name"_s, first ? u"Amber Studio"_s : u"Blue Studio"_s},
                 {u"version"_s, u"1"_s}, {u"protocol_versions"_s, QJsonArray{1}}, {u"executable"_s, executable},
                 {u"capabilities"_s, QJsonArray{u"connections"_s, u"work.status"_s}},
-                {u"optional_capabilities"_s, QJsonArray{u"catalogue"_s}},
+                {u"optional_capabilities"_s, QJsonArray{u"catalogue"_s, u"resource.fetch"_s}},
                 {u"args"_s, QJsonArray{id, first ? u"amber"_s : u"blue"_s}},
             };
             if (first) {
@@ -102,10 +110,12 @@ struct Fixture {
         });
     }
 
-    bool connectHelper(NavigationFixture &runtime, const QString &id)
+    bool connectHelper(NavigationFixture &runtime, const QString &id, bool artwork = false)
     {
-        return query(runtime, [id](ExtensionHost &host) {
-            return host.setEnabled(id, true, false, {u"catalogue"_s})
+        auto grants = QStringList{u"catalogue"_s};
+        if (artwork) grants.append(u"resource.fetch"_s);
+        return query(runtime, [id, grants](ExtensionHost &host) {
+            return host.setEnabled(id, true, false, grants)
                 && host.handleIpc(u"extensions-connect"_s, {{u"id"_s, id}}).value(u"ok"_s).toBool();
         }) && QTest::qWaitFor([&] {
             const auto state = status(runtime, id);
@@ -192,11 +202,77 @@ void screenshot(QWidget &window, const QString &name)
     if (!directory.isEmpty()) QVERIFY(window.grab().save(QDir(directory).filePath(name + u".png"_s)));
 }
 
+void captureTraffic(Fixture &fixture, const QString &name)
+{
+    const auto directory = qEnvironmentVariable("MUZAITEN_CATALOGUE_SHOTS");
+    if (!directory.isEmpty()) QVERIFY(write(QDir(directory).filePath(name + u".trace"_s), fixture.traffic(amber).join(u'\n').toUtf8()));
+}
+
 bool containsText(QWidget *view, const QString &text)
 {
     for (const auto *label : view->findChildren<QLabel *>())
         if (label->isVisibleTo(view) && label->text() == text && label->textFormat() == Qt::PlainText) return true;
     return false;
+}
+
+QImage rowImage(QWidget *view, int row)
+{
+    const auto *list = results(view);
+    if (!list || row >= list->count()) return {};
+    const auto *entry = list->item(row);
+    if (!entry->data(Qt::AccessibleDescriptionRole).toString().startsWith(u"Cover artwork for "_s)) return {};
+    return entry->icon().pixmap(32).toImage();
+}
+
+QColor center(const QImage &image)
+{
+    return image.isNull() ? QColor() : image.pixelColor(image.width() / 2, image.height() / 2);
+}
+
+QColor routePixel(const ExtensionArtwork::RouteImage &cover)
+{
+    constexpr int side = static_cast<int>(ExtensionArtwork::Size::Row);
+    if (cover.rgba.size() != side * side * 4) return {};
+    return center(QImage(reinterpret_cast<const uchar *>(cover.rgba.constData()), side, side, QImage::Format_RGBA8888));
+}
+
+QColor labelledCover(QWidget *view, int side)
+{
+    for (const auto *label : view->findChildren<QLabel *>())
+        if (label->isVisibleTo(view) && label->width() == side && label->height() == side
+            && label->accessibleName() == u"Cover artwork for Same title"_s)
+            return center(label->pixmap().toImage());
+    return {};
+}
+
+int cachedCovers(const QString &path)
+{
+    const auto name = QUuid::createUuid().toString();
+    int count = -1;
+    {
+        auto db = QSqlDatabase::addDatabase(u"QSQLITE"_s, name);
+        db.setDatabaseName(path);
+        db.setConnectOptions(u"QSQLITE_OPEN_READONLY"_s);
+        if (db.open()) {
+            QSqlQuery query(db);
+            if (query.exec(u"SELECT count(*) FROM artwork_blobs WHERE source=2"_s) && query.next())
+                count = query.value(0).toInt();
+        }
+    }
+    QSqlDatabase::removeDatabase(name);
+    return count;
+}
+
+bool waitForArtworkBudget(NavigationFixture &runtime, qint64 budget = 0)
+{
+    auto *cache = runtime.shell().m_artwork;
+    QSignalSpy updates(cache, &ArtworkCache::usageChanged);
+    cache->requestUsage();
+    return QTest::qWaitFor([&] {
+        if (updates.isEmpty()) return false;
+        const auto applied = qvariant_cast<ArtworkCacheUsage>(updates.last().first()).budgetBytes;
+        return budget ? applied == budget : applied > 0;
+    });
 }
 }
 
@@ -457,6 +533,334 @@ private slots:
         QTRY_VERIFY(containsText(window->findChild<ExtensionCatalogueView *>(), message));
         QCOMPARE(fixture.traffic(amber).count(u"page:orchard"_s), 0);
         QVERIFY(!fixture.traffic(amber).contains(u"unexpected-request"_s));
+    }
+
+    void artworkCache_data()
+    {
+        QTest::addColumn<QString>("mode");
+        for (const auto *mode : {"private", "unusable", "read-only", "full", "public", "ungranted", "no-staging"})
+            QTest::newRow(mode) << QString::fromLatin1(mode);
+    }
+
+    void artworkCache()
+    {
+        QFETCH(QString, mode);
+        Fixture fixture;
+        QVERIFY(fixture.install(false));
+        const auto dbPath = StoreGeneration::select().artwork();
+        if (mode == u"unusable"_s) QVERIFY(QDir().mkpath(dbPath));
+        if (mode == u"read-only"_s) {
+            NavigationFixture setup({}, threaded);
+            QVERIFY(setup.start());
+            QTRY_COMPARE(cachedCovers(dbPath), 0);
+            QVERIFY(setup.shutdown());
+            QVERIFY(QFile::setPermissions(dbPath, QFile::ReadOwner));
+        }
+        if (mode == u"no-staging"_s) {
+            const auto staging = fixture.root.filePath(u"cache/extensions/"_s + amber);
+            const auto target = fixture.root.filePath(u"staging-target"_s);
+            QVERIFY(QDir().mkpath(QFileInfo(staging).absolutePath()));
+            QVERIFY(QDir().mkpath(target));
+            QVERIFY(QFile::link(target, staging));
+        }
+        NavigationFixture runtime({}, threaded);
+        QVERIFY(runtime.start());
+        QVERIFY(fixture.storageReady(runtime));
+        QVERIFY(fixture.connectHelper(runtime, amber, mode != u"ungranted"_s));
+        if (mode == u"public"_s) {
+            const auto directory = QFileInfo(dbPath).absolutePath();
+            QVERIFY(QFile::setPermissions(directory, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner
+                                                       | QFile::ReadOther | QFile::ExeOther));
+            QVERIFY(QFile::setPermissions(dbPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ReadOther));
+        }
+        if (mode == u"full"_s)
+            QVERIFY(runtime.client()->environment().stateSettings->setSetting(u"artwork.cacheBudgetBytes"_s, u"1"_s));
+        auto window = runtime.makeWindow();
+        window->resize(1024, 720);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window.get()));
+        if (mode == u"full"_s) QVERIFY(waitForArtworkBudget(runtime, 1));
+        if (mode == u"private"_s) QVERIFY(waitForArtworkBudget(runtime));
+        QTRY_VERIFY(entry(*window, u"Amber Studio: Orchard catalogue"_s));
+        choose(*window, u"Amber Studio: Orchard catalogue"_s);
+        QTRY_VERIFY(window->findChild<ExtensionCatalogueView *>());
+        auto *view = window->findChild<ExtensionCatalogueView *>();
+        QTRY_VERIFY(results(view));
+        search(view, u"covers"_s);
+        QTRY_VERIFY(containsText(view, u"Selected edition"_s));
+        QTRY_VERIFY(results(view) && results(view)->count() == 3);
+        if (mode == u"ungranted"_s || mode == u"no-staging"_s) {
+            QTest::qWait(100);
+            QVERIFY(rowImage(view, 1).isNull());
+            QCOMPARE(fixture.traffic(amber).count(u"fetch:shared"_s), 0);
+            QCOMPARE(cachedCovers(dbPath), 0);
+            captureTraffic(fixture, u"cache-"_s + mode);
+            return;
+        }
+        QTRY_COMPARE(center(rowImage(view, 1)), red);
+        QTRY_COMPARE(center(rowImage(view, 0)), green);
+        QCOMPARE(rowImage(view, 1).pixelColor(0, 0).alpha(), 0);
+        QCOMPARE(rowImage(view, 1).pixelColor(4, 16).alpha(), 128);
+        QTRY_COMPARE(labelledCover(view, 96), red);
+        QCOMPARE(fixture.traffic(amber).count(u"removed:shared"_s), 2);
+        const bool persist = mode == u"private"_s;
+        if (persist) {
+            QTRY_COMPARE(cachedCovers(dbPath), 3);
+            QVERIFY(!(QFileInfo(dbPath).permissions() & (QFile::ReadGroup | QFile::ReadOther)));
+        }
+        search(view, u"cover-grid"_s);
+        QTRY_VERIFY(results(view) && results(view)->viewMode() == QListView::IconMode);
+        QTRY_COMPARE(center(rowImage(view, 1)), red);
+        QTRY_COMPARE(labelledCover(view, 96), red);
+        QCOMPARE(fixture.traffic(amber).count(u"fetch:shared"_s), persist ? 2 : 4);
+        QCOMPARE(cachedCovers(dbPath), persist ? 3 : mode == u"unusable"_s ? -1 : 0);
+        qInfo("Cache %s: %d shared fetches, %d extension rows", qPrintable(mode),
+              int(fixture.traffic(amber).count(u"fetch:shared"_s)), cachedCovers(dbPath));
+        if (persist) {
+            screenshot(*window, u"i54-grid-and-header"_s);
+            const auto original = fixture.status(runtime, amber).connections.first().ref;
+            window.reset();
+            QVERIFY(runtime.shutdown());
+            NavigationFixture reopened({}, threaded);
+            QVERIFY(reopened.start());
+            window = reopened.makeWindow();
+            window->resize(1024, 720);
+            window->show();
+            QVERIFY(QTest::qWaitForWindowExposed(window.get()));
+            QTRY_VERIFY(entry(*window, u"Amber Studio: Orchard catalogue"_s));
+            choose(*window, u"Amber Studio: Orchard catalogue"_s);
+            QTRY_VERIFY(window->findChild<ExtensionCatalogueView *>());
+            view = window->findChild<ExtensionCatalogueView *>();
+            QTRY_VERIFY(results(view));
+            search(view, u"covers"_s);
+            QTRY_COMPARE(center(rowImage(view, 1)), red);
+            QTRY_COMPARE(labelledCover(view, 96), red);
+            QCOMPARE(fixture.traffic(amber).count(u"fetch:shared"_s), 2);
+            const auto reopenedAccount = fixture.status(reopened, amber).connections.first().ref;
+            QCOMPARE(reopenedAccount.id, original.id);
+            QVERIFY(reopenedAccount.generation > original.generation);
+            window.reset();
+            QVERIFY(reopened.shutdown());
+        }
+        captureTraffic(fixture, u"cache-"_s + mode);
+    }
+
+    void artworkJourney()
+    {
+        Fixture fixture;
+        QVERIFY(fixture.install(false));
+        NavigationFixture runtime({}, threaded);
+        QVERIFY(runtime.start());
+        QVERIFY(fixture.storageReady(runtime));
+        QVERIFY(fixture.connectHelper(runtime, amber, true));
+        const auto first = fixture.status(runtime, amber).connections.first().ref;
+        auto window = runtime.makeWindow();
+        window->resize(1024, 720);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window.get()));
+        QTRY_VERIFY(entry(*window, u"Amber Studio: Orchard catalogue"_s));
+        choose(*window, u"Amber Studio: Orchard catalogue"_s);
+        QTRY_VERIFY(window->findChild<ExtensionCatalogueView *>());
+        auto *view = window->findChild<ExtensionCatalogueView *>();
+        QTRY_VERIFY(results(view));
+
+        QVERIFY(waitForArtworkBudget(runtime));
+        search(view, u"covers"_s);
+        QTRY_COMPARE(center(rowImage(view, 1)), red);
+        auto *list = results(view);
+        list->setCurrentRow(1);
+        press(list, Qt::Key_Return);
+        QTRY_COMPARE(labelledCover(view, 192), red);
+        QVERIFY(containsText(view, u"Exact selected edition"_s));
+        QCOMPARE(fixture.traffic(amber).count(u"detail:cover-1"_s), 1);
+        QCOMPARE(fixture.traffic(amber).count(u"removed:shared"_s), 3);
+        screenshot(*window, u"i54-exact-detail"_s);
+        window->activateWindow();
+        QTRY_VERIFY(window->isActiveWindow());
+        press(button(view, u"Back"_s), Qt::Key_Escape);
+        QTRY_COMPARE(results(view), list);
+        QCOMPARE(list->currentRow(), 1);
+        QVERIFY(list->hasFocus());
+        QCOMPARE(center(rowImage(view, 1)), red);
+
+        search(view, u"cover-bad-header"_s);
+        QTRY_VERIFY(containsText(view, u"This layout is unavailable. Showing standard catalogue details."_s));
+        QTRY_COMPARE(center(rowImage(view, 1)), red);
+        QVERIFY(!containsText(view, u"Selected edition"_s));
+        search(view, u"cover-refusals"_s);
+        QTRY_VERIFY(results(view) && results(view)->count() == 5);
+        QTRY_VERIFY(fixture.traffic(amber).contains(u"fetch:unsupported"_s));
+        QTRY_COMPARE(center(rowImage(view, 0)), green);
+        for (int row = 1; row < 5; ++row) {
+            QVERIFY(rowImage(view, row).isNull());
+            QVERIFY(results(view)->item(row)->data(Qt::AccessibleDescriptionRole).toString().startsWith(u"Artwork unavailable"_s));
+        }
+        screenshot(*window, u"i54-usable-fallback"_s);
+
+        for (int attempt = 1; attempt <= 2; ++attempt) {
+            search(view, u"mutable"_s);
+            QTRY_COMPARE(center(rowImage(view, 0)), attempt == 1 ? red : blueCover);
+            QCOMPARE(fixture.traffic(amber).count(u"fetch:mutable"_s), attempt);
+        }
+        search(view, u"late-ack"_s);
+        QTRY_COMPARE(fixture.traffic(amber).count(u"removed:late-ack"_s), 1);
+        QVERIFY(rowImage(view, 0).isNull());
+        search(view, u"replacement-cover"_s);
+        QTRY_COMPARE(center(rowImage(view, 0)), green);
+        QCOMPARE(fixture.traffic(amber).count(u"late-release-after-cancel"_s), 1);
+
+        search(view, u"empty"_s);
+        QTRY_VERIFY(containsText(view, u"No catalogue results."_s));
+        QVERIFY(!results(view));
+        search(view, u"covers"_s);
+        QTRY_COMPARE(center(rowImage(view, 1)), red);
+        const auto sameDigestFetches = fixture.traffic(amber).count(u"fetch:green"_s);
+        search(view, u"rotate"_s);
+        QTRY_VERIFY(containsText(view, u"Connection changed or disconnected. Open Accounts and activity for its status."_s));
+        QVERIFY(!results(view));
+        QTRY_COMPARE(fixture.status(runtime, amber).connections.size(), 2);
+        QVERIFY(std::ranges::any_of(fixture.status(runtime, amber).connections, [&](const auto &row) {
+            return row.retired && row.ref.id == first.id;
+        }));
+        QTRY_VERIFY(entry(*window, u"Amber Studio: Orchard catalogue"_s));
+        choose(*window, u"Amber Studio: Orchard catalogue"_s);
+        QTRY_VERIFY(results(view));
+        search(view, u"covers"_s);
+        QTRY_COMPARE(center(rowImage(view, 1)), blueCover);
+        QTRY_COMPARE(center(rowImage(view, 0)), green);
+        QCOMPARE(fixture.traffic(amber).count(u"fetch:green"_s), sameDigestFetches + 1);
+        QTRY_COMPARE(labelledCover(view, 96), blueCover);
+        screenshot(*window, u"i54-second-account"_s);
+        qInfo("Equal shared refs rendered red and blue under two local accounts of one helper");
+
+        const auto observer = QUuid::createUuid();
+        QSignalSpy pages(runtime.client(), &CoreClient::catalogueUpdated);
+        runtime.client()->openCatalogue(observer, 1, amber, u"orchard"_s);
+        QTRY_COMPARE(pages.size(), 1);
+        runtime.client()->queryCatalogue(observer, 2, ExtensionCatalogue::Search{u"artwork-off"_s, {}});
+        QTRY_VERIFY(results(view) && results(view)->count() == 3 && rowImage(view, 1).isNull());
+        runtime.client()->closeCatalogue(observer);
+
+        search(view, u"signed-out"_s);
+        QTRY_VERIFY(containsText(view, u"Sign-in required. Open Accounts and activity to connect or sign in."_s));
+        QVERIFY(!results(view));
+        QVERIFY(!fixture.traffic(amber).contains(u"unexpected-request"_s));
+        captureTraffic(fixture, u"pixels-and-navigation"_s);
+    }
+
+    void artworkOwnership()
+    {
+        using namespace ExtensionCatalogue;
+        using namespace ExtensionArtwork;
+        Fixture fixture;
+        QVERIFY(fixture.install(false));
+        NavigationFixture runtime({}, threaded);
+        QVERIFY(runtime.start());
+        QVERIFY(fixture.storageReady(runtime));
+        QVERIFY(fixture.connectHelper(runtime, amber, true));
+        auto *client = runtime.client();
+        QSignalSpy pages(client, &CoreClient::catalogueUpdated);
+        QSignalSpy images(client, &CoreClient::catalogueArtworkUpdated);
+        const auto first = QUuid::createUuid();
+        const auto second = QUuid::createUuid();
+        for (const auto &route : {first, second}) {
+            client->openCatalogue(route, 1, amber, u"orchard"_s);
+            QTRY_COMPARE(pages.size(), 1);
+            QVERIFY(qvariant_cast<Update>(pages.takeFirst().first()).reply.ok());
+            client->queryCatalogue(route, 2, ExtensionCatalogue::Search{u"covers"_s, {}});
+            QTRY_COMPARE(pages.size(), 1);
+            const auto page = qvariant_cast<Update>(pages.first().first());
+            QVERIFY(page.reply.ok());
+            if (route == first) pages.clear();
+        }
+        // The second route has the same account and a current page with a
+        // descriptor for the same ref. Its owner never issued the first handle.
+        const auto other = qvariant_cast<Update>(pages.takeFirst().first()).reply.value.value();
+        client->queryCatalogue(first, 3, ExtensionCatalogue::Search{u"covers"_s, {}});
+        QTRY_COMPARE(pages.size(), 1);
+        const auto original = qvariant_cast<Update>(pages.takeFirst().first()).reply.value.value();
+        QVERIFY(original.session == other.session);
+        const auto descriptor = std::get<Page>(original.content).items.at(1).artwork.value();
+        const auto otherDescriptor = std::get<Page>(other.content).items.at(1).artwork.value();
+        QCOMPARE(descriptor.ref, otherDescriptor.ref);
+        QVERIFY(descriptor.handle != otherDescriptor.handle);
+        client->requestCatalogueArtwork({first, descriptor.handle, 3, 1, false, Size::Row, {}});
+        QTRY_COMPARE(images.size(), 1);
+        const auto owned = qvariant_cast<RouteImage>(images.takeFirst().first());
+        QCOMPARE(routePixel(owned), red);
+        QVERIFY(owned.admission.has_value());
+        const CachedRendition cached{*owned.admission, owned.rgba};
+        client->requestCatalogueArtwork({second, descriptor.handle, 2, 2, false, Size::Row, cached});
+        QTRY_COMPARE(images.size(), 1);
+        const auto denied = qvariant_cast<RouteImage>(images.takeFirst().first());
+        QCOMPARE(denied.token, 2u);
+        QVERIFY2(denied.rgba.isEmpty(), "A cached cover crossed catalogue navigation ownership");
+        client->requestCatalogueArtwork({second, otherDescriptor.handle, 2, 3, false, Size::Row, cached});
+        QTRY_COMPARE(images.size(), 1);
+        QCOMPARE(routePixel(qvariant_cast<RouteImage>(images.takeFirst().first())), red);
+        QCOMPARE(fixture.traffic(amber).count(u"fetch:shared"_s), 1);
+        qInfo("Live cached rendition hit with the current handle and refused with the other route's handle");
+        captureTraffic(fixture, u"ownership"_s);
+    }
+
+    void artworkVisibleWindow()
+    {
+        Fixture fixture;
+        QVERIFY(fixture.install(false));
+        NavigationFixture runtime({}, threaded);
+        QVERIFY(runtime.start());
+        QVERIFY(fixture.storageReady(runtime));
+        QVERIFY(fixture.connectHelper(runtime, amber, true));
+        auto window = runtime.makeWindow();
+        window->resize(1024, 720);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window.get()));
+        QTRY_VERIFY(entry(*window, u"Amber Studio: Orchard catalogue"_s));
+        choose(*window, u"Amber Studio: Orchard catalogue"_s);
+        QTRY_VERIFY(window->findChild<ExtensionCatalogueView *>());
+        auto *view = window->findChild<ExtensionCatalogueView *>();
+        QTRY_VERIFY(results(view));
+        QElapsedTimer timer;
+        timer.start();
+        search(view, u"cover-limit"_s);
+        QTRY_VERIFY(results(view) && results(view)->count() == 200);
+        auto *list = results(view);
+        QTRY_COMPARE(center(rowImage(view, 0)), green);
+        QCOMPARE(center(rowImage(view, 1)), green);
+        QCOMPARE(center(rowImage(view, 2)), green);
+        const auto initialMs = timer.elapsed();
+        const auto fetches = [&] { return fixture.traffic(amber).filter(u"fetch:"_s).size(); };
+        const int initial = int(fetches());
+        QVERIFY(initial < 25);
+        QVERIFY(rowImage(view, 199).isNull());
+        list->setCurrentRow(199);
+        list->scrollToBottom();
+        QTRY_COMPARE(center(rowImage(view, 199)), green);
+        QCOMPARE(list->currentRow(), 199);
+        QVERIFY(list->verticalScrollBar()->value() == list->verticalScrollBar()->maximum());
+        QCOMPARE(fixture.traffic(amber).count(u"fetch:large"_s), 1);
+        QVERIFY(fetches() < 40);
+        qsizetype retainedBytes = 0;
+        for (int i = 0; i < list->count(); ++i) retainedBytes += rowImage(view, i).sizeInBytes();
+        QVERIFY(retainedBytes <= 200 * 32 * 32 * 4);
+        int stagedPeak = 0;
+        for (const auto &line : fixture.traffic(amber).filter(u"staged-count:"_s))
+            stagedPeak = std::max(stagedPeak, line.sliced(13).toInt());
+        QVERIFY(stagedPeak >= 1 && stagedPeak <= 2);
+        struct rusage usage{};
+        QVERIFY(getrusage(RUSAGE_SELF, &usage) == 0);
+        qInfo("200 rows: %d initial / %lld scroll fetches, %d peak staged, %lld row pixel bytes, %ld KiB peak RSS, %lld ms first cover",
+              initial, static_cast<long long>(fetches()), stagedPeak, static_cast<long long>(retainedBytes), usage.ru_maxrss,
+              static_cast<long long>(initialMs));
+        search(view, u"late-ack"_s);
+        QTRY_COMPARE(fixture.traffic(amber).count(u"removed:late-ack"_s), 1);
+        timer.restart();
+        search(view, u"empty"_s);
+        QTRY_VERIFY(containsText(view, u"No catalogue results."_s));
+        QTRY_COMPARE(fixture.traffic(amber).count(u"late-release-after-cancel"_s), 1);
+        QVERIFY(!results(view));
+        qInfo("Canceled late artwork and displayed empty results in %lld ms", static_cast<long long>(timer.elapsed()));
+        captureTraffic(fixture, u"visible-window"_s);
     }
 
     // Manual qualification uses the production idle timeout.
