@@ -55,6 +55,20 @@ pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET
     gobject-2.0
 )
 
+add_library(muzaiten_musicdata STATIC
+    src/musicdata/Cbor.cpp
+    src/musicdata/Framing.cpp
+    src/musicdata/Twin.cpp
+    src/musicdata/TypeId.cpp
+)
+set_target_properties(muzaiten_musicdata PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+target_include_directories(muzaiten_musicdata PUBLIC src)
+target_compile_features(muzaiten_musicdata PUBLIC cxx_std_26)
+target_compile_options(muzaiten_musicdata PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+)
+target_link_libraries(muzaiten_musicdata PRIVATE PkgConfig::ZSTD)
+
 # Object files carry the ABI of the compiler and the Qt headers they saw, but a
 # build tool decides what to recompile by comparing timestamps, and a package
 # manager restores headers with their upstream build time. Upgrade Qt or the
@@ -1179,4 +1193,5 @@ endif()
 include(CTest)
 if(BUILD_TESTING)
     add_subdirectory(tests)
+    add_subdirectory(tests/musicdata)
 endif()

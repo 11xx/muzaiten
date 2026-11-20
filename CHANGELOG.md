@@ -4,6 +4,10 @@
 
 ### Added
 
+- Internal Qt-free music-data encoding primitives handle TypeIDs, canonical
+  CBOR records, diagnostic JSON twins, and bounded Zstandard frames for MZT,
+  MHM and Music Library Bundle.
+
 - Optional Extensions run as separately shipped helper processes with a
   versioned JSONL protocol, explicit enablement, fingerprint approval, queue
   actions, media resolution and a status dialog and CLI. Provider clients own
