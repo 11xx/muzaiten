@@ -44,10 +44,9 @@ QByteArray toJson(const MetadataBlob::FullMetadata &metadata)
     return QJsonDocument(root).toJson(QJsonDocument::Compact);
 }
 
-MetadataBlob::FullMetadata fromJson(const QByteArray &json)
+MetadataBlob::FullMetadata fromJson(const QJsonObject &root)
 {
     MetadataBlob::FullMetadata metadata;
-    const QJsonObject root = QJsonDocument::fromJson(json).object();
 
     const QJsonObject tags = root.value(QString::fromLatin1(kTagsKey)).toObject();
     for (auto it = tags.constBegin(); it != tags.constEnd(); ++it) {
@@ -101,39 +100,76 @@ Encoded encode(const FullMetadata &metadata)
     return encoded;
 }
 
-FullMetadata decode(const QByteArray &blob, qint64 rawSize)
-{
-    if (blob.isEmpty()) {
-        return {};
-    }
+namespace {
 
-    // Upper bound on a single track's decoded metadata JSON. Tag metadata is
-    // only kilobytes in practice; this guards a corrupt/tampered DB blob whose
-    // frame header claims an implausible (or >INT_MAX) content size, which would
-    // otherwise let ZSTD_decompress write past an under-allocated buffer.
-    constexpr unsigned long long kMaxDecodedBytes = 64ull * 1024 * 1024;
+std::expected<QByteArray, DecodeError> decompress(const QByteArray &blob, qint64 rawSize,
+                                                 qint64 maxDecodedBytes)
+{
+    if (blob.isEmpty())
+        return std::unexpected(DecodeError::InvalidArchive);
 
     unsigned long long contentSize = ZSTD_getFrameContentSize(blob.constData(), static_cast<size_t>(blob.size()));
-    if (contentSize == ZSTD_CONTENTSIZE_ERROR) {
-        return {};
-    }
+    if (contentSize == ZSTD_CONTENTSIZE_ERROR)
+        return std::unexpected(DecodeError::InvalidArchive);
     if (contentSize == ZSTD_CONTENTSIZE_UNKNOWN) {
         contentSize = rawSize > 0 ? static_cast<unsigned long long>(rawSize) : 0;
     }
-    if (contentSize == 0 || contentSize > kMaxDecodedBytes) {
-        return {};
-    }
+    if (contentSize == 0)
+        return std::unexpected(DecodeError::InvalidArchive);
+    if (maxDecodedBytes < 0 || contentSize > static_cast<unsigned long long>(maxDecodedBytes)
+        || contentSize > static_cast<unsigned long long>(std::numeric_limits<int>::max()))
+        return std::unexpected(DecodeError::TooLarge);
 
     // Use a single value for both the allocation and the decompress capacity so
     // the two can never disagree (the source of the truncation/overflow risk).
     const int dstSize = static_cast<int>(contentSize);
     QByteArray json(dstSize, Qt::Uninitialized);
     const size_t written = ZSTD_decompress(json.data(), static_cast<size_t>(dstSize), blob.constData(), static_cast<size_t>(blob.size()));
-    if (ZSTD_isError(written)) {
-        return {};
-    }
+    if (ZSTD_isError(written))
+        return std::unexpected(DecodeError::InvalidArchive);
     json.resize(static_cast<int>(written));
-    return fromJson(json);
+    return json;
+}
+
+} // namespace
+
+FullMetadata decode(const QByteArray &blob, qint64 rawSize)
+{
+    constexpr qint64 maxDecodedBytes = 64 * 1024 * 1024;
+    const auto json = decompress(blob, rawSize, maxDecodedBytes);
+    return json ? fromJson(QJsonDocument::fromJson(*json).object()) : FullMetadata{};
+}
+
+std::expected<FullMetadata, DecodeError> decodeChecked(const QByteArray &blob, qint64 rawSize,
+                                                      qint64 maxDecodedBytes)
+{
+    if (maxDecodedBytes <= 0 || maxDecodedBytes > std::numeric_limits<int>::max()
+        || rawSize > maxDecodedBytes
+        || static_cast<size_t>(blob.size()) > ZSTD_compressBound(static_cast<size_t>(maxDecodedBytes)))
+        return std::unexpected(DecodeError::TooLarge);
+    if (rawSize < 0 || ZSTD_findFrameCompressedSize(blob.constData(), static_cast<size_t>(blob.size()))
+        != static_cast<size_t>(blob.size()))
+        return std::unexpected(DecodeError::InvalidArchive);
+    const auto json = decompress(blob, rawSize, maxDecodedBytes);
+    if (!json)
+        return std::unexpected(json.error());
+    if (rawSize > 0 && rawSize != json->size())
+        return std::unexpected(DecodeError::InvalidArchive);
+
+    const QJsonObject root = QJsonDocument::fromJson(*json).object();
+    const auto rawTags = root.value(QString::fromLatin1(kTagsKey));
+    const auto tags = rawTags.toObject();
+    if (!rawTags.isObject())
+        return std::unexpected(DecodeError::InvalidArchive);
+    for (auto it = tags.constBegin(); it != tags.constEnd(); ++it) {
+        const auto values = it.value().toArray();
+        if (it.key().isEmpty() || !it.value().isArray())
+            return std::unexpected(DecodeError::InvalidArchive);
+        for (const auto value : values)
+            if (!value.isString())
+                return std::unexpected(DecodeError::InvalidArchive);
+    }
+    return fromJson(root);
 }
 
 } // namespace MetadataBlob

@@ -245,3 +245,71 @@ UID is outside this boundary. The catalogue API is for selected records
 and leaves whole-document closure, cross-store
 coordination, activation, History, export, restoration,
 provider access and legacy conversion to their own entry points.
+
+## Completed file tag observations
+
+`prepareFileObservation` consumes a successful tag batch row from the
+scanner. Foreground tag reads and deferred fills use the same `TagReader`
+and attach its TagLib property map as `Track::fullMetadataBlob`. Enumeration
+placeholders, failed reads and rows without audio properties are ineligible.
+When the archive is unavailable, the mapper can carry the file and a positive
+measured duration. Tag fields come exclusively from the captured map.
+
+The prepared result exposes the optional release, nested release track,
+release group and work coordinates. The host supplies held UUIDv7 TypeIDs
+for these coordinates, the file and the provisional recording, along with
+the writer origin, the observation time in Unix milliseconds and a distinct
+evidence ID for each observation. A host that retries materialization reuses
+its assignments. Materialization is stateless. Admitting a batch, assigning
+a durable identity, and deciding a file, track or identifier relationship
+belong to the writer.
+
+The performer and album artist lists expose separate ordered credit slots.
+Bind each slot positionally to an independently known artist, using a null
+entry for an unresolved slot. An empty assignment leaves the entire list
+unbound. A credit list is emitted when every slot is bound. If the same
+artist is independently known in more than one slot, the host can reuse its
+artist ID. Join text is the exact separator between unambiguously aligned
+names in the captured display-credit tag. A sole valid artist code can be
+observed on its independently bound slot when the name tags agree. Supply
+an artist evidence ID in that case. Multiple, invalid or unpaired artist
+codes stay in the raw archive. Contributor names and roles carry no artist
+identity by inference. Work-specific roles such as composer attach to an
+observed work coordinate.
+
+Recording and release-track identifiers use different namespaces. Recording
+metadata takes the title, positive duration, track ReplayGain and applicable
+track tags. Release metadata takes the album title, dates, labels, release
+codes and album ReplayGain. A release coordinate needs a stated album title
+or an unambiguous release ID. A release fragment carries a single nested
+track when the tags establish both a positive disc and track position, any
+stated totals agree, and there is at most one distinct valid release ID.
+The positions describe the observed track within the release. The fragment
+provides no claim about the other discs or tracks. Assembling several file
+observations into one durable release layout is the writer's responsibility.
+The raw tags preserve the original position and total strings.
+
+Every metadata record is private `private-metadata/1` evidence with the
+assigned file as its source. The recording evidence carries
+`value.extensions["org.muzaiten.file-tags"]` with version 1:
+
+- `capture` names the `taglib-property-map` or records that it was
+  `unavailable`.
+- `tags` carries the entire captured property map when present, including
+  unknown keys, repeated and malformed values, and exact rating property
+  strings. Keys are TagLib property names. Values are ordered within each
+  property. The archive covers TagLib's text property map.
+- `credit_binding` reports `performers` and `album_artists` independently.
+  The values are `no-credit-slots`, `unusable-names`, `unbound`,
+  `bound-names-only`, or `bound-with-stated-code`.
+- `artist_identifiers` records `absent`, `raw-only`, `scoped-unbound`,
+  or `observed` for each role.
+- `track_structure` records `observed-position` or `unresolved`.
+
+The mapper refuses an invalid archive or one whose decoded JSON exceeds
+256 KiB. Credit lists with more than 128 names stay raw. Ambiguous or
+unrepresentable facts remain in the archive, including ratings with no
+single stated value. The private file record carries the path, scanner
+modification time in Unix seconds, and observed audio properties. The
+scanner opens media read-only. Ordinary sharing drops the file record and
+file evidence, preserving the portable IDs and eligible structure.

@@ -989,14 +989,14 @@ if(PIPEWIRE_FOUND)
     target_compile_definitions(muzaiten_playback PRIVATE MUZAITEN_HAVE_PIPEWIRE=1)
 endif()
 
-add_library(muzaiten_scanner STATIC ${MUZAITEN_SCANNER_SOURCES})
+add_library(muzaiten_scanner STATIC ${MUZAITEN_SCANNER_SOURCES} src/scanner/FileTagObservation.cpp)
 muzaiten_configure_library(muzaiten_scanner)
 target_link_libraries(muzaiten_scanner PUBLIC
     muzaiten_core
     muzaiten_db
     Qt6::Core
     Qt6::Sql
-    PRIVATE PkgConfig::TAGLIB
+    PRIVATE PkgConfig::TAGLIB PkgConfig::GLIB muzaiten_musicdata
 )
 
 add_library(muzaiten_ipc STATIC ${MUZAITEN_IPC_SOURCES})

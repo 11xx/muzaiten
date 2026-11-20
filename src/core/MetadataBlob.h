@@ -5,6 +5,7 @@
 #include <QString>
 #include <QStringList>
 #include <QtTypes>
+#include <expected>
 
 // Complete, format-agnostic metadata captured from an audio file: every text
 // tag (including Picard/MusicBrainz and custom tags) plus the technical audio
@@ -34,5 +35,11 @@ Encoded encode(const FullMetadata &metadata);
 // Inverse of encode(). rawSize is a hint/fallback; the zstd frame carries its
 // own content size and is preferred when available.
 FullMetadata decode(const QByteArray &blob, qint64 rawSize = 0);
+
+enum class DecodeError { InvalidArchive, TooLarge };
+
+// For consumers that need to distinguish an unreadable archive from empty tags.
+std::expected<FullMetadata, DecodeError> decodeChecked(const QByteArray &blob, qint64 rawSize,
+                                                      qint64 maxDecodedBytes);
 
 } // namespace MetadataBlob

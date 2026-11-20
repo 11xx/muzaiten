@@ -9,6 +9,7 @@
 
 #include <taglib/audioproperties.h>
 #include <taglib/fileref.h>
+#include <taglib/tfilestream.h>
 #include <taglib/tpropertymap.h>
 #include <taglib/tstring.h>
 #include <taglib/tstringlist.h>
@@ -179,7 +180,9 @@ Track TagReader::read(const QString &path, MetadataBlob::FullMetadata *fullMetad
     track.fileSize = info.size();
     track.fileMtime = info.lastModified().toSecsSinceEpoch();
 
-    TagLib::FileRef file(path.toUtf8().constData(), true);
+    const QByteArray localPath = path.toUtf8();
+    TagLib::FileStream stream(localPath.constData(), /*openReadOnly=*/true);
+    TagLib::FileRef file(&stream, /*readAudioProperties=*/true);
     if (file.isNull()) {
         track.scanError = QStringLiteral("TagLib could not open file");
         return track;

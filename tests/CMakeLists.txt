@@ -470,6 +470,17 @@ target_link_libraries(test_scan_pipeline PRIVATE muzaiten_scanner Qt6::Core Qt6:
 target_compile_features(test_scan_pipeline PRIVATE cxx_std_26)
 add_test(NAME test_scan_pipeline COMMAND test_scan_pipeline)
 
+add_executable(file_observation_caller scanner/file_observation_caller.cpp)
+set_target_properties(file_observation_caller PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+muzaiten_configure_executable(file_observation_caller)
+target_include_directories(file_observation_caller PRIVATE .)
+target_link_libraries(file_observation_caller PRIVATE
+    muzaiten_scanner muzaiten_domain PkgConfig::GLIB PkgConfig::TAGLIB)
+add_test(NAME test_file_observations
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/scanner/check_file_observations.py"
+        "$<TARGET_FILE:file_observation_caller>")
+set_tests_properties(test_file_observations PROPERTIES TIMEOUT 90)
+
 add_executable(test_scan_ingest_service
     test_scan_ingest_service.cpp
 )
