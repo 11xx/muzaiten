@@ -44,7 +44,7 @@ constexpr auto schema = R"sql(
     CREATE TABLE assertions(id TEXT PRIMARY KEY, raw BLOB NOT NULL) WITHOUT ROWID;
     CREATE TABLE claims(signature BLOB PRIMARY KEY, id TEXT NOT NULL) WITHOUT ROWID;
     PRAGMA application_id=1296321857;
-    PRAGMA user_version=2;
+    PRAGMA user_version=3;
 )sql";
 
 constexpr auto staging = R"sql(

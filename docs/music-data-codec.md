@@ -158,10 +158,12 @@ mdm-conform export-history STATE_DIR SELECTION.json sharing OUT [POLICY.json]
 The development adapter stores portable records in a private SQLite
 database in `STATE_DIR`. Initializing an existing adapter store preserves
 its contents. Use a directory owned by the current user. The database is
-separate from the player and requires SQLite 3.31 or later. Schema 2 indexes
-active holdings for history closure and privacy lookups. A schema 1 store
-backfills the index in one transaction. The index includes active holdings
-and excludes unapplied proposals.
+separate from the player and requires SQLite 3.31 or later. Schema 3 indexes
+active holdings by their stored record kinds for history closure and privacy
+lookups. An identified extension keeps its original TypeID and remains an
+extension regardless of its ID prefix. A schema 1 store builds the index in
+one transaction. A schema 2 store backfills identified extensions with other
+prefixes. Unapplied proposals stay outside the index.
 
 `import` accepts standalone MZT and MHM. It validates and stages one input
 stream, then commits its source records and holdings in one transaction.

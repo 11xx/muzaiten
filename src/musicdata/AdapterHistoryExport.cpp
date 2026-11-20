@@ -37,6 +37,7 @@ private:
         std::size_t record = missing;
         Tier reached = Tier::None;
         Tier visited = Tier::None;
+        bool inlineTrack = false;
     };
 
     void promote(std::string_view id, Tier tier);
@@ -122,15 +123,13 @@ void HistoryExport::promote(std::string_view id, Tier tier)
 
 void HistoryExport::add(std::string_view id, ByteView raw, Tier tier)
 {
-    const auto [it, fresh] = nodes.try_emplace(Name(id, &context.memory));
-    if (fresh) {
-        const auto kind = id.front() == '#' ? Ext : recordKind(prefix(id));
+    const auto it = nodes.try_emplace(Name(id, &context.memory)).first;
+    if (it->second.record == missing) {
+        const auto [kind, body] = decodeNamed(raw, context);
         it->second.record = records.size();
         records.emplace_back(kind, raw, &context.memory);
-        if (kind == Release) {
-            const auto named = decodeNamed(raw, context);
-            indexTracks(named.second, it->second.record);
-        }
+        if (kind == Release)
+            indexTracks(body, it->second.record);
     }
     promoteNode(it->first, it->second, tier);
 }
@@ -140,6 +139,7 @@ void HistoryExport::indexTracks(const Value &release, std::size_t record)
     releaseTracks(release, [&](const Value &track) {
         const auto [it, inserted] = nodes.try_emplace(Name(textMember(track, "id"), &context.memory));
         it->second.record = record;
+        it->second.inlineTrack = true;
     });
 }
 
@@ -204,7 +204,7 @@ void HistoryExport::expand(std::string_view id, Node &node)
     const auto prior = std::exchange(node.visited, node.reached);
     const auto tier = node.visited;
     const auto [kind, body] = decodeNamed(records[node.record].bytes, context);
-    if (prefix(id) == "track") {
+    if (node.inlineTrack) {
         promote(textMember(body, "id"), tier);
     } else if (prior == Tier::None) {
         recordReferences(Carrier::Mhm, kind, body, [&](std::string_view target, ReferenceSlot slot) {
@@ -224,11 +224,11 @@ void HistoryExport::expand(std::string_view id, Node &node)
         }
     }
 
-    if (tier >= Tier::Context && prior < Tier::Context && catalogueEntity(prefix(id))) {
+    if (tier >= Tier::Context && prior < Tier::Context && (node.inlineTrack || catalogueEntity(recordName(kind)))) {
         reach(id, ContextDependent, Tier::Context);
-        if (prefix(id) == "listing")
+        if (kind == Listing)
             audio(id);
-        if (kind == Release && prefix(id) == "release")
+        if (kind == Release && !node.inlineTrack)
             recordReferences(Carrier::Mhm, kind, body, [&](std::string_view target, ReferenceSlot) {
                 promote(target, Tier::Context);
             });
@@ -284,7 +284,7 @@ void HistoryExport::order()
     std::pmr::vector<std::size_t> ordered(&context.memory);
     ordered.reserve(records.size());
     for (const auto &[id, node] : nodes) {
-        if (node.record != missing && prefix(id) != "track")
+        if (node.record != missing && !node.inlineTrack)
             ordered.push_back(node.record);
     }
     std::pmr::vector<std::size_t> ranks(&context.memory);

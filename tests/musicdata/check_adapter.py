@@ -531,6 +531,45 @@ def history_identity(cli, codec, control, contract, root):
     assert run(control, "sources", state) == saved
 
 
+def extension_identity_exports(cli, codec, root):
+    fixture = Fixture(codec)
+    selection = root / "extension-selection.json"
+    selection.write_text(json.dumps({"listeners": [L1], "histories": "all"}))
+    policy = root / "extension-policy.json"
+    policy.write_text(json.dumps({"included": ["personal", "unclassified"]}))
+    notes = []
+    sources = []
+    for n, prefix in enumerate(("note", "recording", "track", "ext"), 1):
+        note = {"id": identity(prefix, n + 10), "about": [identity("history")],
+                "kind": "example.note/1", "value": n}
+        notes.append(note)
+        sources.append(put_document(fixture, root, f"extension-source-{n}", "mhm",
+                                    archive_header("mhm", n, listeners=[L1], histories=[identity("history")]),
+                                    row("history", listener=L1, kind="native"), {"ext": note}))
+
+    for version in (None, 1, 2):
+        state = root / f"extension-state-{version}"
+        run(cli, "init", state)
+        for source in sources:
+            run(cli, "import", state, source)
+        if version:
+            db = sqlite3.connect(state / "music-data.sqlite3")
+            with db:
+                if version == 1:
+                    db.execute("DROP TABLE holding_index")
+                    db.execute("DROP INDEX source_release_observations")
+                else:
+                    db.execute("DELETE FROM holding_index WHERE key IN (?, ?, ?)",
+                               [note["id"] for note in notes[:3]])
+                db.execute(f"PRAGMA user_version={version}")
+            db.close()
+        for profile in ("private", "sharing"):
+            output = root / f"extension-{version}-{profile}.mhm"
+            run(cli, "export-history", state, selection, profile, output, *([policy] if profile == "sharing" else []))
+            actual = body("ext", records(run(cli, "dump", output)))
+            assert sorted(actual, key=lambda note: note["value"]) == notes
+
+
 def main():
     cli, codec, control, contract = map(Path, sys.argv[1:])
     # State and rollback journals use the build filesystem.
@@ -539,6 +578,7 @@ def main():
         playlist_workflow(cli, codec, control, root)
         cross_playlist_private_origin(cli, codec, root)
         selected_history(cli, codec, root)
+        extension_identity_exports(cli, codec, root)
         nested_history_witnesses(cli, codec, root)
         history_claim_attribution(cli, codec, control, root)
         same_descriptor(cli, codec, root)
