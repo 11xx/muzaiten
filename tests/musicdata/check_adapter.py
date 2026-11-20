@@ -230,6 +230,21 @@ def playlist_workflow(cli, codec, control, root):
     print("Playlist CLI, cross-carrier disclosure, retry, concurrent writers, late refusal and crash rollback passed")
 
 
+def history_claim_attribution(cli, codec, control, root):
+    state = root / "history-claims"
+    run(cli, "init", state)
+    fixture = Fixture(codec)
+    for generation, title in ((1, "Held recording"), (2, "Enriched recording"), (3, "Enriched recording")):
+        path = put_document(fixture, root, f"history-claim-{generation}", "mhm", mhm(generation),
+                            recording(R1, title), annotation("note", subject=R1))
+        run(cli, "import", state, path)
+    held = records(run(control, "holdings", state))
+    assert body("recording", held) == [recording(R1, "Held recording")["recording"]]
+    claims = body("evidence", held)
+    assert len(claims) == 1 and claims[0]["attribution"] == {"label": identity("generation", 2)}
+    assert claims[0]["value"] == {"member": "title", "value": "Enriched recording"}
+
+
 def open_fifo_writer(fifo, reader):
     deadline = monotonic() + 5
     while True:
@@ -324,6 +339,7 @@ def main():
     with TemporaryDirectory(dir=cli.parent, prefix="adapter-test-") as scratch:
         root = Path(scratch)
         playlist_workflow(cli, codec, control, root)
+        history_claim_attribution(cli, codec, control, root)
         same_descriptor(cli, codec, root)
         history_identity(cli, codec, control, contract, root)
 

@@ -130,7 +130,7 @@ public:
     Absorption(AdapterDatabase &database, TransformContext &transform, std::string_view owner, const Value &header,
         Carrier carrier)
         : db(database), context(transform), playlist(owner),
-          source(textMember(header, "origin")), format(carrier) {}
+          origin(textMember(header, "origin")), generation(textMember(header, "generation")), format(carrier) {}
 
     void identity(std::string_view id, std::string_view kind, std::string_view owner = {}, ByteView meaning = {});
     void rememberAssertions();
@@ -144,7 +144,7 @@ private:
 
     AdapterDatabase &db;
     TransformContext &context;
-    const std::string_view playlist, source;
+    const std::string_view playlist, origin, generation;
     Carrier format;
 };
 
@@ -227,12 +227,12 @@ void Absorption::claim(std::string_view id, std::string_view field, const Value 
 {
     // The attributed origin is evidence about the input. It does not become
     // the writer of the claim, and source indexes remain in their documents.
-    const auto label = !source.empty() ? source : playlist;
+    const auto lineage = !origin.empty() ? origin : playlist;
     Sha256 hash;
     hash.addText(id);
     hash.addText(field);
     hash.add(valueDigest(value));
-    hash.addText(label);
+    hash.addText(lineage);
     hash.addIndex(static_cast<unsigned>(format));
     const auto signature = hash.finish();
     AdapterQuery previous(db, "SELECT id FROM claims WHERE signature=?1");
@@ -252,6 +252,9 @@ void Absorption::claim(std::string_view id, std::string_view field, const Value 
     setMember(payload, "member", stringValue(field));
     setMember(payload, "value", decodeRecord(encodeRecord(value), context.options.reader.structure.recordValueBudget));
     auto attribution = object();
+    // A generation identifies this observation but does not turn another
+    // export of the same value from an unspecified lineage into a new claim.
+    const auto label = lineage.empty() ? generation : lineage;
     if (!label.empty())
         setMember(attribution, "label", stringValue(label));
     auto evidence = object();
