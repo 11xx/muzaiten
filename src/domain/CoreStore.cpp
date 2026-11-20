@@ -2,7 +2,7 @@
 
 #include "app/StorePathChecks.h"
 #include "domain/CoreSchema.h"
-#include "domain/CoreSql.h"
+#include "domain/CoreGraph.h"
 #include "musicdata/CodecError.h"
 #include "musicdata/TypeId.h"
 
@@ -81,7 +81,7 @@ void createDirectories(const fs::path &path)
     fail(CoreErrorCode::Storage, "Cannot create Core directories");
 }
 
-enum class FileState { Missing, Empty, Core };
+enum class FileState { Missing, Empty, Catalogue, Assertions };
 
 FileState diskFile(const fs::path &file)
 {
@@ -130,9 +130,12 @@ FileState diskFile(const fs::path &file)
     };
     if (word(68) != applicationId)
         fail(CoreErrorCode::WrongApplication, "File belongs to another SQLite application");
-    if (word(60) != schemaVersion)
-        fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
-    return FileState::Core;
+    // Page one in the WAL may hold a later schema than this checkpoint.
+    switch (word(60)) {
+    case catalogueSchemaVersion: return FileState::Catalogue;
+    case schemaVersion: return FileState::Assertions;
+    default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
+    }
 }
 
 void seedFile(const fs::path &file)
@@ -152,13 +155,16 @@ RowId pragma(const Database &db, const char *sql)
     return row.integer(0);
 }
 
-void verifyInstallation(const Database &db, const GenerationId &generation, RowId marker)
+int verifyInstallation(const Database &db, const GenerationId &generation)
 {
-    if (marker != applicationId)
+    if (pragma(db, "PRAGMA application_id") != applicationId)
         fail(CoreErrorCode::WrongApplication, "File belongs to another SQLite application");
-    if (pragma(db, "PRAGMA user_version") != schemaVersion)
+    const auto version = pragma(db, "PRAGMA user_version");
+    if (version != catalogueSchemaVersion && version != schemaVersion)
         fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
-    std::set<std::string_view> definitions(std::begin(schema), std::end(schema));
+    std::set<std::string_view> definitions(std::begin(catalogueSchema), std::end(catalogueSchema));
+    if (version == schemaVersion)
+        definitions.insert(std::begin(assertionSchema), std::end(assertionSchema));
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
@@ -182,6 +188,21 @@ void verifyInstallation(const Database &db, const GenerationId &generation, RowI
     Query basis(db, R"(SELECT 1 FROM identity i JOIN principal_trust t ON t.origin_rid=i.rid
         WHERE i.public_id=?1 AND t.basis='own-origin')", meta.writerOrigin);
     if (!basis.next()) fail(CoreErrorCode::UnknownSchema, "Missing local writer basis");
+    return static_cast<int>(version);
+}
+
+void installAssertions(const Database &db)
+{
+    for (const auto *definition : assertionSchema) db.exec(definition);
+    db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
+}
+
+void upgrade(const Database &db, const GenerationId &generation)
+{
+    Transaction tx(db);
+    // A concurrent writer can complete the upgrade between transactions.
+    if (verifyInstallation(db, generation) == catalogueSchemaVersion) installAssertions(db);
+    tx.commit();
 }
 
 void initialize(const Database &db, const GenerationId &generation)
@@ -191,17 +212,16 @@ void initialize(const Database &db, const GenerationId &generation)
     if (marker == 0) {
         if (pragma(db, "PRAGMA user_version") != 0 || pragma(db, "SELECT count(*) FROM sqlite_master") != 0)
             fail(CoreErrorCode::WrongApplication, "File belongs to another SQLite application");
-        for (const auto *definition : schema) db.exec(definition);
+        for (const auto *definition : catalogueSchema) db.exec(definition);
+        installAssertions(db);
         const auto listener = TypeId::mint("listener").format();
         const auto origin = TypeId::mint("origin").format();
         write(db, "INSERT INTO core_meta VALUES(1,?1,?2,?3,0)", generation.text(), listener, origin);
         write(db, "INSERT INTO identity(public_id,required_kind) VALUES(?1,'listener'),(?2,'origin')", listener, origin);
         write(db, "INSERT INTO principal_trust VALUES(?1,'own-origin')", db.inserted());
-        const auto markers = "PRAGMA application_id=" + std::to_string(applicationId)
-            + "; PRAGMA user_version=" + std::to_string(schemaVersion);
-        db.exec(markers.c_str());
+        db.exec(("PRAGMA application_id=" + std::to_string(applicationId)).c_str());
     } else {
-        verifyInstallation(db, generation, marker);
+        if (verifyInstallation(db, generation) == catalogueSchemaVersion) installAssertions(db);
     }
     tx.commit();
 }
@@ -233,8 +253,14 @@ std::vector<Holding> related(const Database &db, unsigned limit, const char *sql
 
 struct CoreStore::Connection {
     Connection(const std::filesystem::path &file, bool canWrite) : sql(file, canWrite), writable(canWrite) {}
+    void requireAssertions() const
+    {
+        if (version == catalogueSchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Core assertion views require a schema upgrade");
+    }
     detail::Database sql;
     bool writable;
+    int version = schemaVersion;
 };
 
 CoreStore::CoreStore(std::unique_ptr<Connection> connection) : db(std::move(connection)) {}
@@ -274,14 +300,26 @@ CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode)
             initialize(sql, path.generation);
         } else {
             sql.exec("BEGIN");
-            verifyInstallation(sql, path.generation, pragma(sql, "PRAGMA application_id"));
+            connection->version = verifyInstallation(sql, path.generation);
+            if (state == FileState::Assertions && connection->version < schemaVersion)
+                fail(CoreErrorCode::UnknownSchema, "Core WAL predates its checkpointed schema");
             if (writable) sql.exec("COMMIT");
         }
         if (writable) {
-            Query journal(sql, "PRAGMA journal_mode=WAL");
-            if (!journal.next() || journal.text(0) != "wal")
-                fail(CoreErrorCode::Busy, "Cannot establish Core WAL mode");
             sql.exec("PRAGMA synchronous=FULL");
+            if (connection->version == catalogueSchemaVersion) {
+                upgrade(sql, path.generation);
+                connection->version = schemaVersion;
+            }
+            const bool wal = [&] {
+                Query setting(sql, "PRAGMA journal_mode");
+                return setting.next() && setting.text(0) == "wal";
+            }();
+            if (!wal) {
+                Query journal(sql, "PRAGMA journal_mode=WAL");
+                if (!journal.next() || journal.text(0) != "wal")
+                    fail(CoreErrorCode::Busy, "Cannot establish Core WAL mode");
+            }
         }
         return CoreStore(std::move(connection));
     });
@@ -345,6 +383,48 @@ CoreResult<CatalogueCommit> CoreStore::accept(const CatalogueBatch &batch, const
     return result([&] {
         if (!db || !db->writable) fail(CoreErrorCode::Unopened, "Core writer is unopened");
         return acceptCatalogue(db->sql, batch, cancelled);
+    });
+}
+
+CoreResult<LinkHeads> CoreStore::linkHeads(const LinkKey &key, AssertionTrust trust) const
+{
+    return result([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        db->requireAssertions();
+        std::optional<Transaction> snapshot;
+        if (db->writable) snapshot.emplace(db->sql, false);
+        return readLinkHeads(db->sql, key, trust);
+    });
+}
+
+CoreResult<AssertionHeads> CoreStore::annotationHeads(const AnnotationKey &key, AssertionTrust trust) const
+{
+    return result([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        db->requireAssertions();
+        std::optional<Transaction> snapshot;
+        if (db->writable) snapshot.emplace(db->sql, false);
+        return readAnnotationHeads(db->sql, key, trust);
+    });
+}
+
+CoreResult<AliasGroup> CoreStore::canonical(AliasRelation relation, std::string_view id, AssertionTrust trust) const
+{
+    return result([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        db->requireAssertions();
+        std::optional<Transaction> snapshot;
+        if (db->writable) snapshot.emplace(db->sql, false);
+        return readCanonical(db->sql, relation, id, trust);
+    });
+}
+
+CoreResult<CatalogueCommit> CoreStore::setUserTrust(std::string_view origin, UserTrust decision,
+    const std::function<bool()> &cancelled)
+{
+    return result([&] {
+        if (!db || !db->writable) fail(CoreErrorCode::Unopened, "Core writer is unopened");
+        return changeUserTrust(db->sql, origin, decision, cancelled);
     });
 }
 

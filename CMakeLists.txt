@@ -890,6 +890,8 @@ add_library(muzaiten_domain STATIC
     src/domain/CorePath.cpp
     src/domain/CoreStore.cpp
     src/domain/Catalogue.cpp
+    src/domain/CoreAssertions.cpp
+    src/domain/CoreAliases.cpp
 )
 set_target_properties(muzaiten_domain PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_library(muzaiten_domain)

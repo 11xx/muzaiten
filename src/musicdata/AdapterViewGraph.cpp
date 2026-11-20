@@ -27,19 +27,10 @@ std::optional<HoldingRole> scanRole(RecordKind kind)
 
 ViewLink linkState(std::span<const std::size_t> heads, const auto &revision)
 {
-    bool accepted = false, rejected = false, candidate = false, other = false;
-    for (const auto index : heads) {
-        const auto state = revision(index).state;
-        accepted |= state == "accepted";
-        other |= state != "accepted";
-        rejected |= state == "rejected";
-        candidate |= state == "candidate";
-    }
-    if (accepted)
-        return {other ? LinkState::Conflicted : LinkState::Accepted, rejected};
-    if (rejected)
-        return {LinkState::Rejected, true};
-    return {candidate ? LinkState::Candidate : LinkState::Inactive, false};
+    LinkStates states;
+    for (const auto index : heads)
+        states.add(revision(index).state);
+    return states.summary();
 }
 
 class DisjointAliases {

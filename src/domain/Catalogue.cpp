@@ -1,19 +1,24 @@
-#include "domain/CoreSql.h"
+#include "domain/CoreGraph.h"
 
 #include "musicdata/RecordMerge.h"
 #include "musicdata/RecordReferences.h"
 #include "musicdata/TypeId.h"
 
 #include <algorithm>
-#include <limits>
+#include <format>
 #include <set>
 
 namespace muzaiten::domain::detail {
+
+bool coreCatalogueOwnerKind(std::string_view kind)
+{
+    return musicdata::oneOf(kind, "artist|work|release_group|release|recording|listing|connection|file|artwork|collection|member|track");
+}
+
 namespace {
 
 using namespace musicdata;
 using enum RecordKind;
-constexpr auto entityKinds = "artist|work|release_group|release|recording|listing|connection|file|artwork|collection|member";
 constexpr std::size_t valueBudget = 16 * 1024 * 1024;
 
 bool entityKind(RecordKind kind)
@@ -49,15 +54,17 @@ std::string_view heldKind(const Query &row)
 class Admission {
 public:
     Admission(const Database &database, const CatalogueSource &provenance, const std::function<bool()> &stop)
-        : db(database), source(provenance), cancelled(stop) {}
+        : db(database), source(provenance), cancelled(stop), budget(stop) {}
 
     void add(const CatalogueRecord &record);
     bool changed() const { return dirty; }
+    CoreInvalidation project() { return reprojectGraph(db, changes, budget); }
 
 private:
     RowId intern(std::string_view id, std::string_view expected);
     RowId identify(std::string_view id, std::string_view kind);
     RowId anchor(std::string_view id) const;
+    bool heldOwner(RowId rid) const;
     void references(RecordKind kind, const Value &body);
     void save(RowId rid, std::string_view kind, ByteView raw);
     void entity(RecordKind kind, Value &body, std::string_view id, ByteView raw);
@@ -65,6 +72,7 @@ private:
     void indexTracks(RowId release, const Value &body);
     void checkMember(const Value &body) const;
     void assertion(RecordKind kind, Value &body, std::string_view id, ByteView raw);
+    void indexRevision(RecordKind kind, RowId rid, const Value &body, bool inserted);
     void indexEvidence(RowId rid, const Value &body);
     void checkCollectionReading(const Value &body) const;
     void indexExtension(RowId rid, const Value &body, std::optional<Digest> anonymous);
@@ -73,6 +81,8 @@ private:
     const Database &db;
     const CatalogueSource &source;
     const std::function<bool()> &cancelled;
+    GraphBudget budget;
+    GraphChanges changes;
     bool dirty = false;
 };
 
@@ -111,12 +121,18 @@ RowId Admission::identify(std::string_view id, std::string_view kind)
 RowId Admission::anchor(std::string_view id) const
 {
     const auto kind = prefix(id);
-    requireCatalogue(kind == "track" || oneOf(kind, entityKinds), "Unsupported Core owner kind");
+    requireCatalogue(coreCatalogueOwnerKind(kind), "Unsupported Core owner kind");
     Query row(db, R"(SELECT i.rid,e.kind,t.track_rid
         FROM identity i LEFT JOIN entity e USING(rid) LEFT JOIN track t ON t.track_rid=i.rid
         WHERE i.public_id=?1)", id);
     requireCatalogue(row.next() && heldKind(row) == kind, "Core owner is unheld");
     return row.integer(0);
+}
+
+bool Admission::heldOwner(RowId rid) const
+{
+    return Query(db, R"(SELECT 1 FROM entity WHERE rid=?1 UNION ALL
+        SELECT 1 FROM track WHERE track_rid=?1 LIMIT 1)", rid).next();
 }
 
 void Admission::references(RecordKind kind, const Value &body)
@@ -263,14 +279,109 @@ void Admission::assertion(RecordKind kind, Value &body, std::string_view id, Byt
     if (!previous.next()) {
         save(rid, name, raw);
         if (kind == Evidence) indexEvidence(rid, body);
-        else indexExtension(rid, body, std::nullopt);
+        else if (kind == Ext) indexExtension(rid, body, std::nullopt);
+        else indexRevision(kind, rid, body, true);
         return;
     }
     if (std::ranges::equal(previous.bytes(0), raw)) return;
     auto held = decodeRecord(previous.bytes(0), valueBudget);
     joinImmutableRecord(kind, held, body);
     const auto merged = encodeRecord(held);
-    if (!std::ranges::equal(previous.bytes(0), merged)) save(rid, name, merged);
+    if (!std::ranges::equal(previous.bytes(0), merged)) {
+        checkRecordShape(kind, held, source.carrier, source.profile);
+        checkSemanticRecord(kind, held);
+        save(rid, name, merged);
+        if (kind == Link || kind == Annotation) indexRevision(kind, rid, held, false);
+    }
+}
+
+void Admission::indexRevision(RecordKind kind, RowId rid, const Value &body, bool inserted)
+{
+    const auto state = textMember(body, "state");
+    const auto principal = [&](std::string_view field) -> std::optional<RowId> {
+        const auto id = textMember(body, field);
+        return id.empty() ? std::nullopt : std::optional(intern(id, field));
+    };
+    const auto participant = [&](std::string_view id, bool listener, bool mustHold) {
+        const auto type = prefix(id);
+        if (listener ? type != "listener" : !coreCatalogueOwnerKind(type))
+            fail(CoreErrorCode::WrongOwner, "Assertion endpoint belongs outside Core");
+        const auto row = intern(id, type);
+        if (mustHold && !heldOwner(row)) fail(CoreErrorCode::Unheld, "Core assertion owner is unheld");
+        return row;
+    };
+
+    const auto origin = principal("origin");
+    RowId key = 0;
+    if (kind == Link) {
+        const auto relation = textMember(body, "relation");
+        const auto term = textMember(body, "to");
+        const auto listeners = relation == "same-listener";
+        if (relation == "same-listen") fail(CoreErrorCode::WrongOwner, "Same-listen belongs to History");
+        const auto from = participant(textMember(body, "from"), listeners, !aliasRelation(relation));
+        const auto to = referenceRelation(relation)
+            ? std::optional(participant(term, listeners, !aliasRelation(relation))) : std::nullopt;
+        if (relation == "same-as" && source.carrier == Carrier::Mzt && !heldOwner(from) && !heldOwner(*to))
+            fail(CoreErrorCode::Unheld, "MZT same-as requires a held endpoint");
+        principal("run");
+        const auto privateId = textMember(body, "private_derived");
+        const auto privateRow = relation == "same-as" && !privateId.empty() ? identityRow(db, privateId) : std::nullopt;
+        write(db, R"(INSERT INTO link_key(from_rid,relation,to_term,to_rid) VALUES(?1,?2,?3,?4)
+            ON CONFLICT(from_rid,relation,to_term) DO NOTHING)", from, relation, term, to);
+        Query row(db, "SELECT k FROM link_key WHERE from_rid=?1 AND relation=?2 AND to_term=?3",
+            from, relation, term);
+        if (!row.next()) fail(CoreErrorCode::Storage, "Missing retained Core link key");
+        key = row.integer(0);
+        if (inserted) {
+            write(db, "INSERT INTO link VALUES(?1,?2,?3,?4,?5,?6)", rid, key, origin, state, privateRow,
+                static_cast<RowId>(privateDerived(body)));
+        } else {
+            write(db, "UPDATE link SET private_rid=?1,private_derived=?2 WHERE rid=?3",
+                privateRow, static_cast<RowId>(privateDerived(body)), rid);
+        }
+    } else {
+        const auto subject = participant(textMember(body, "subject"), false, true);
+        const auto listener = principal("listener");
+        const auto annotationKind = textMember(body, "kind");
+        references(kind, body);
+        write(db, R"(INSERT INTO annotation_key(listener_rid,subject_rid,kind) VALUES(?1,?2,?3)
+            ON CONFLICT(listener_rid,subject_rid,kind) DO NOTHING)", listener, subject, annotationKind);
+        Query row(db, "SELECT k FROM annotation_key WHERE listener_rid=?1 AND subject_rid=?2 AND kind=?3",
+            listener, subject, annotationKind);
+        if (!row.next()) fail(CoreErrorCode::Storage, "Missing retained Core annotation key");
+        key = row.integer(0);
+        if (inserted) {
+            write(db, "INSERT INTO annotation VALUES(?1,?2,?3,?4,?5)", rid, key, origin, state,
+                principal("edit"));
+        }
+    }
+    const RevisionKey revisionKey{kind, key};
+    budget.step();
+    changes.keys.insert(revisionKey);
+    if (!inserted) return;
+
+    changes.causal.insert(revisionKey);
+    const auto tables = revisionTables(kind);
+    const auto addParent = std::format(R"(INSERT INTO {}(child,parent,k) VALUES(?1,?2,?3)
+        ON CONFLICT(child,parent) DO NOTHING)", tables.parent);
+    for (const auto &value : items(member(body, "supersedes"))) {
+        budget.step();
+        const auto parent = intern(asText(value), recordName(kind));
+        write(db, addParent, rid, parent, key);
+    }
+    Query children(db, std::format("SELECT k FROM {} WHERE parent=?1", tables.parent), rid);
+    while (children.next()) {
+        budget.step();
+        const RevisionKey dependent{kind, children.integer(0)};
+        changes.keys.insert(dependent);
+        changes.causal.insert(dependent);
+    }
+    for (const auto &value : items(member(body, "cites"))) {
+        budget.step();
+        const auto id = asText(value);
+        requireCatalogue(oneOf(prefix(id), "link|annotation|evidence"), "ID-KIND");
+        write(db, "INSERT INTO cites VALUES(?1,?2) ON CONFLICT DO NOTHING", rid, intern(id, prefix(id)));
+    }
 }
 
 void Admission::claim(RowId subject, std::string_view id, std::string_view field, const Value &value)
@@ -310,7 +421,7 @@ void Admission::add(const CatalogueRecord &record)
     requireCatalogue(kind != Evidence || textMember(body, "kind") != "collection-reading/1"
         || source.carrier == Carrier::Mlb, "Collection readings require bundle provenance");
     const auto id = textMember(body, "id");
-    references(kind, body);
+    if (kind != Link && kind != Annotation) references(kind, body);
     if (entityKind(kind)) entity(kind, body, id, record.body);
     else assertion(kind, body, id, record.body);
 }
@@ -324,7 +435,8 @@ CatalogueCommit acceptCatalogue(const Database &db, const CatalogueBatch &batch,
     requireCatalogue(batch.records.size() <= CatalogueBatch::maxRecords, "Core batch exceeds the record count limit");
     std::size_t bytes = 0;
     for (const auto &record : batch.records) {
-        requireCatalogue((entityKind(record.kind) || record.kind == Evidence || record.kind == Ext),
+        requireCatalogue((entityKind(record.kind) || record.kind == Evidence || record.kind == Ext
+            || record.kind == Link || record.kind == Annotation),
             "Record is outside catalogue admission");
         requireCatalogue((record.kind != Collection && record.kind != Member) || batch.source.carrier == Carrier::Mlb,
             "Collection records require bundle provenance");
@@ -341,18 +453,15 @@ CatalogueCommit acceptCatalogue(const Database &db, const CatalogueBatch &batch,
     for (const auto &record : batch.records)
         if (record.kind == Member) admission.add(record);
     for (const auto &record : batch.records)
-        if (!entityKind(record.kind)) admission.add(record);
+        if (record.kind == Evidence || record.kind == Ext) admission.add(record);
+    for (const auto &record : batch.records)
+        if (record.kind == Link || record.kind == Annotation) admission.add(record);
 
-    auto frontier = readInstallation(db).frontier;
-    if (admission.changed()) {
-        if (frontier >= static_cast<std::uint64_t>(std::numeric_limits<RowId>::max()))
-            fail(CoreErrorCode::Storage, "Core mutation frontier exhausted");
-        write(db, "UPDATE core_meta SET frontier=frontier+1 WHERE singleton=1");
-        ++frontier;
-    }
+    auto scope = admission.project();
+    const auto frontier = commitFrontier(db, admission.changed());
     if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Catalogue batch cancelled");
     tx.commit();
-    return {frontier, admission.changed()};
+    return {frontier, admission.changed(), std::move(scope)};
 }
 
 }

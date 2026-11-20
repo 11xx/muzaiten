@@ -4,6 +4,7 @@
 #include "musicdata/TypeId.h"
 
 #include <QCoreApplication>
+#include <sqlite3.h>
 
 #include <chrono>
 #include <iostream>
@@ -36,6 +37,65 @@ void installation(const CoreInstallation &value)
 {
     std::cout << value.localGeneration << ' ' << value.listener << ' ' << value.writerOrigin
               << ' ' << value.frontier << std::endl;
+}
+
+void print(const AssertionHeads &heads)
+{
+    for (const auto &id : heads.ids) std::cout << "head " << id << '\n';
+    for (const auto &issue : heads.diagnostics) {
+        std::cout << (issue.issue == ParentIssue::CrossKey ? "CLAIM-CROSS-KEY" : "CLAIM-CYCLE")
+                  << ' ' << issue.child << ' ' << issue.parent << '\n';
+    }
+}
+
+void print(const AliasGroup &group)
+{
+    std::cout << "canonical " << group.canonical << '\n';
+    for (const auto &id : group.members) std::cout << "member " << id << '\n';
+    constexpr const char *reasons[]{"negative", "conflicted", "contradicted", "no-canonical"};
+    for (const auto &[key, reason] : group.inert) {
+        std::cout << "inert " << key.from << ' ' << key.relation << ' ' << std::get<EntityTarget>(key.to).id
+                  << ' ' << reasons[static_cast<unsigned>(reason)] << '\n';
+    }
+}
+
+void print(const CatalogueCommit &commit, bool scope)
+{
+    std::cout << "committed " << commit.frontier << ' ' << commit.changed << '\n';
+    if (!scope) return;
+    std::cout << "keys " << commit.invalidation.links.size() << ' ' << commit.invalidation.annotations.size() << '\n';
+    for (const auto &[relation, id] : commit.invalidation.aliases)
+        std::cout << (relation == AliasRelation::SameAs ? "same-as" : "same-listener") << ' ' << id << '\n';
+}
+
+bool publishing = false;
+
+int rejectMigration(sqlite3 *db, char **, const sqlite3_api_routines *)
+{
+    return sqlite3_set_authorizer(db, [](void *, int action, const char *pragma, const char *value,
+                                      const char *, const char *) {
+        if (action == SQLITE_PRAGMA && std::string_view(pragma) == "user_version" && value)
+            return SQLITE_DENY;
+        return SQLITE_OK;
+    }, nullptr);
+}
+
+int watchPublication(sqlite3 *db, char **, const sqlite3_api_routines *)
+{
+    return sqlite3_trace_v2(db, SQLITE_TRACE_STMT, [](unsigned, void *, void *statement, void *) {
+        const std::string_view sql(sqlite3_sql(static_cast<sqlite3_stmt *>(statement)));
+        if (sql.starts_with("UPDATE core_meta SET frontier")) publishing = true;
+        return 0;
+    }, nullptr);
+}
+
+AssertionTrust trustPolicy(int argc, char **argv, int policy, std::vector<std::string> &origins)
+{
+    if (argc == policy) return {};
+    if (std::string_view(argv[policy]) == "all") return {AssertionTrust::Scope::All, {}};
+    if (std::string_view(argv[policy]) != "selected") throw std::runtime_error("Unknown trust policy");
+    for (int n = policy + 1; n < argc; ++n) origins.emplace_back(argv[n]);
+    return {AssertionTrust::Scope::Selected, origins};
 }
 
 class BatchInput {
@@ -104,9 +164,14 @@ int run(int argc, char **argv)
         qEnvironmentVariable("I47_EXPLICIT")));
     const std::string_view operation(argv[3]);
     if (operation == "check") return 0;
+    if (operation == "writer-upgrade-reject")
+        sqlite3_auto_extension(reinterpret_cast<void (*)()>(rejectMigration));
+    if (operation.starts_with("put-publish-"))
+        sqlite3_auto_extension(reinterpret_cast<void (*)()>(watchPublication));
     const auto start = std::chrono::steady_clock::now();
     const auto mode = operation == "init" || operation == "bench-seed" ? CoreOpen::Initialize
-        : operation.starts_with("put") || operation == "writer" ? CoreOpen::WriteExisting : CoreOpen::ReadSnapshot;
+        : operation.starts_with("put") || operation.starts_with("writer") || operation == "trust-user"
+            ? CoreOpen::WriteExisting : CoreOpen::ReadSnapshot;
     auto store = take(CoreStore::open(path, mode));
     if (operation == "init" || operation == "meta" || operation == "writer") {
         installation(take(store.installation()));
@@ -125,6 +190,31 @@ int run(int argc, char **argv)
         installation(take(store.installation()));
     } else if (operation == "trust") {
         std::cout << (take(store.hasOwnOriginTrust(argv[4])) ? "own" : "none") << '\n';
+    } else if (operation == "trust-user") {
+        const auto decision = std::string_view(argv[4]) == "grant" ? UserTrust::Grant : UserTrust::Revoke;
+        print(take(store.setUserTrust(argv[5], decision)), true);
+    } else if (operation == "heads-link") {
+        std::variant<EntityTarget, LiteralTarget> target = LiteralTarget{argv[7]};
+        if (std::string_view(argv[6]) == "entity") target = EntityTarget{argv[7]};
+        std::vector<std::string> origins;
+        const auto view = take(store.linkHeads({argv[4], argv[5], std::move(target)}, trustPolicy(argc, argv, 8, origins)));
+        constexpr const char *states[]{"inactive", "candidate", "rejected", "accepted", "conflicted"};
+        std::cout << states[static_cast<unsigned>(view.state)] << ' ' << view.negative << '\n';
+        print(view.heads);
+    } else if (operation == "heads-annotation") {
+        std::vector<std::string> origins;
+        print(take(store.annotationHeads({argv[4], argv[5], argv[6]}, trustPolicy(argc, argv, 7, origins))));
+    } else if (operation == "canonical" || operation == "graph-snapshot") {
+        const auto relation = std::string_view(argv[4]) == "same-listener" ? AliasRelation::SameListener
+                                                                         : AliasRelation::SameAs;
+        std::vector<std::string> origins;
+        const auto policy = trustPolicy(argc, argv, 6, origins);
+        if (operation == "graph-snapshot") {
+            installation(take(store.installation()));
+            std::string command;
+            std::getline(std::cin, command);
+        }
+        print(take(store.canonical(relation, argv[5], policy)));
     } else if (operation == "evidence") {
         for (const auto &value : take(store.evidenceFor(argv[4], argv[5], 1000))) print(value);
     } else if (operation == "ext") {
@@ -152,14 +242,16 @@ int run(int argc, char **argv)
         std::size_t checkpoints = 0;
         const auto cancelled = [&] {
             ++checkpoints;
-            if (operation == "put-stall" && checkpoints > records.size()) {
+            if ((operation == "put-stall" && checkpoints > records.size())
+                || (operation == "put-publish-stall" && publishing)) {
                 std::cout << "uncommitted" << std::endl;
                 for (;;) ::pause();
             }
-            return operation == "put-cancel" && checkpoints > records.size();
+            return (operation == "put-cancel" && checkpoints > records.size())
+                || (operation == "put-publish-cancel" && publishing);
         };
         const auto committed = take(store.accept({fixtureSource(origin, generation, playlist), records}, cancelled));
-        std::cout << "committed " << committed.frontier << ' ' << committed.changed << '\n';
+        print(committed, operation == "put-graph");
     } else {
         throw std::runtime_error("Unknown test operation");
     }
@@ -175,7 +267,7 @@ int main(int argc, char **argv)
         return run(argc, argv);
     } catch (const CoreError &error) {
         constexpr const char *names[]{"unopened", "unsafe", "busy", "wrong-application", "unknown-schema",
-            "rejected", "cancelled", "storage"};
+            "rejected", "cancelled", "storage", "migration-required", "wrong-owner", "unheld", "resource-refused"};
         std::cerr << names[static_cast<unsigned>(error.code)] << ' ' << error.detail << '\n';
     } catch (const std::exception &error) {
         std::cerr << "fixture " << error.what() << '\n';

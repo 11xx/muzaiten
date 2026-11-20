@@ -1,17 +1,23 @@
 #pragma once
 
 #include "app/AppPaths.h"
+#include "musicdata/ClaimGraph.h"
 #include "musicdata/RecordShape.h"
 
 #include <expected>
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <span>
+#include <string>
+#include <variant>
+#include <vector>
 
 namespace muzaiten::domain {
 
 enum class CoreErrorCode {
-    Unopened, UnsafePath, Busy, WrongApplication, UnknownSchema, Rejected, Cancelled, Storage
+    Unopened, UnsafePath, Busy, WrongApplication, UnknownSchema, Rejected, Cancelled, Storage,
+    MigrationRequired, WrongOwner, Unheld, ResourceRefused
 };
 
 struct CoreError {
@@ -80,10 +86,85 @@ struct CoreInstallation {
     std::uint64_t frontier;
 };
 
+struct EntityTarget {
+    std::string id;
+    auto operator<=>(const EntityTarget &) const = default;
+};
+
+struct LiteralTarget {
+    std::string text;
+    auto operator<=>(const LiteralTarget &) const = default;
+};
+
+struct LinkKey {
+    std::string from, relation;
+    std::variant<EntityTarget, LiteralTarget> to;
+    auto operator<=>(const LinkKey &) const = default;
+};
+
+struct AnnotationKey {
+    std::string listener, subject, kind;
+    auto operator<=>(const AnnotationKey &) const = default;
+};
+
+struct AssertionTrust {
+    enum class Scope { Installation, All, Selected };
+    Scope scope = Scope::Installation;
+    std::span<const std::string> origins; // selected origins, empty selects none
+};
+
+enum class ParentIssue { CrossKey, Cycle };
+struct AssertionDiagnostic {
+    ParentIssue issue;
+    std::string child, parent;
+    auto operator<=>(const AssertionDiagnostic &) const = default;
+};
+
+struct AssertionHeads {
+    std::vector<std::string> ids;
+    std::vector<AssertionDiagnostic> diagnostics;
+};
+
+using musicdata::LinkState;
+struct LinkHeads {
+    AssertionHeads heads;
+    LinkState state = LinkState::Inactive;
+    bool negative = false;
+};
+
+enum class AliasRelation { SameAs, SameListener };
+enum class AliasInertReason { Negative, Conflicted, Contradicted, NoCanonical };
+struct InertAlias {
+    LinkKey key;
+    AliasInertReason reason;
+    auto operator<=>(const InertAlias &) const = default;
+};
+
+struct AliasGroup {
+    std::string canonical;
+    std::vector<std::string> members;
+    std::vector<InertAlias> inert;
+};
+
+struct AliasMember {
+    AliasRelation relation;
+    std::string id;
+    auto operator<=>(const AliasMember &) const = default;
+};
+
+struct CoreInvalidation {
+    std::vector<LinkKey> links;
+    std::vector<AnnotationKey> annotations;
+    std::vector<AliasMember> aliases;
+};
+
 struct CatalogueCommit {
     std::uint64_t frontier;
     bool changed;
+    CoreInvalidation invalidation;
 };
+
+enum class UserTrust { Grant, Revoke };
 
 struct Holding {
     std::optional<std::string> id;   // anonymous extensions have no portable ID
@@ -110,7 +191,16 @@ public:
         unsigned limit) const;
     CoreResult<std::vector<Holding>> extensionsAbout(std::string_view subject, unsigned limit) const;
 
+    CoreResult<LinkHeads> linkHeads(const LinkKey &key, AssertionTrust trust = {}) const;
+    CoreResult<AssertionHeads> annotationHeads(const AnnotationKey &key, AssertionTrust trust = {}) const;
+    CoreResult<AliasGroup> canonical(AliasRelation relation, std::string_view member,
+        AssertionTrust trust = {}) const;
+
+    // Accepts forwarded records. The caller of setUserTrust has already
+    // obtained local authority to change the installation's user basis.
     CoreResult<CatalogueCommit> accept(const CatalogueBatch &batch,
+        const std::function<bool()> &cancelled = {});
+    CoreResult<CatalogueCommit> setUserTrust(std::string_view origin, UserTrust decision,
         const std::function<bool()> &cancelled = {});
 
 private:

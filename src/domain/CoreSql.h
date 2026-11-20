@@ -32,10 +32,10 @@ private:
 class Query {
 public:
     template<class... Args>
-    Query(const Database &owner, const char *sql, const Args &...args) : db(owner)
+    Query(const Database &owner, std::string_view sql, const Args &...args) : db(owner)
     {
         sqlite3_stmt *prepared = nullptr;
-        const int status = sqlite3_prepare_v2(db.get(), sql, -1, &prepared, nullptr);
+        const int status = sqlite3_prepare_v2(db.get(), sql.data(), static_cast<int>(sql.size()), &prepared, nullptr);
         statement.reset(prepared);
         db.check(status);
         [[maybe_unused]] int index = 0;
@@ -89,7 +89,7 @@ private:
 };
 
 template<class... Args>
-void write(const Database &db, const char *sql, const Args &...args)
+void write(const Database &db, std::string_view sql, const Args &...args)
 {
     Query statement(db, sql, args...);
     if (statement.next()) fail(CoreErrorCode::Storage, "Unexpected result from Core write");
@@ -97,7 +97,10 @@ void write(const Database &db, const char *sql, const Args &...args)
 
 class Transaction {
 public:
-    explicit Transaction(const Database &database) : db(database) { db.exec("BEGIN IMMEDIATE"); }
+    explicit Transaction(const Database &database, bool writable = true) : db(database)
+    {
+        db.exec(writable ? "BEGIN IMMEDIATE" : "BEGIN");
+    }
     ~Transaction()
     {
         if (pending) sqlite3_exec(db.get(), "ROLLBACK", nullptr, nullptr, nullptr);

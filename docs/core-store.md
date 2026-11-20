@@ -1,4 +1,4 @@
-# Core catalogue store
+# Core store
 
 `muzaiten_domain` is the non-GUI C++26 library for the isolated Core store.
 Its entry point is `domain/CoreStore.h`. The app and command-line tools
@@ -18,11 +18,20 @@ again before seeding the file.
 
 Use `Initialize` to create the catalogue and its local principal state.
 `WriteExisting` and `ReadSnapshot` require a complete schema. The file
-marker is `MZCO` and the schema version is 1. Opening checks the physical
-SQLite header before using SQLite's normal journal handling, then checks the
-effective SQLite version and installed schema before any persistent setup.
-SQLite can maintain planner statistics for Core indexes. A store remains
-readable and writable after `ANALYZE`.
+marker is `MZCO` and the current schema version is 2. Opening checks the
+physical SQLite header before normal SQLite journal handling. The effective
+version, table definitions and installation identity are verified in one
+SQLite snapshot. A checkpointed header can still show schema 1 while a
+committed upgrade is visible in the WAL. SQLite's planner statistics are
+compatible with both schemas.
+
+A writer upgrades a schema-1 catalogue in one transaction. The transaction
+installs empty assertion tables and preserves the installation identities,
+origin bases, canonical record bodies, first-held observations, track
+ownership and frontier. A snapshot opened on schema 1 reads its catalogue
+and installation throughout its lifetime. Its assertion queries return
+`MigrationRequired`. Open a writer to upgrade, then open a fresh snapshot
+for the assertion views.
 Initialization installs the schema, catalogue frontier and local identity
 in one SQLite transaction. WAL permits a writer to commit while a reader
 keeps its original snapshot. Each handle owns one thread-confined SQLite
@@ -45,7 +54,7 @@ against the pinned MDM 1 / MZT 1 draft 4 shapes and semantic rules. The
 Muzaiten value profile is the default. The caller selects the catalogue
 passage and its source provenance.
 
-Accepted kinds are artist, work, release group, release with inline tracks,
+Accepted catalogue kinds are artist, work, release group, release with inline tracks,
 recording, listing, connection, file, artwork, collection and collection
 member, plus evidence and extensions with held catalogue subjects.
 Collections, their members, and collection readings require bundle
@@ -54,7 +63,7 @@ tracks. Typed internal references constrain the kind of a later holding.
 An unresolved reference has no body and does not establish a primary
 owner. The reference walk follows schema positions and leaves opaque
 values untouched. The API refuses History-owned data, unanchored
-extensions, ordering records, links and annotations.
+extensions and ordering records.
 
 Catalogue records keep first-held concrete fields. An absent field can be
 filled, and concrete values fill held nulls and withholding markers.
@@ -83,7 +92,65 @@ re-admission reports a committed result at the existing frontier.
 real held kind. Subject lookups require a row limit up to 1,000 and cap
 returned body bytes at 32 MiB.
 
-## Schema 1
+## Core assertions
+
+A batch can carry forwarded links and annotations alongside their
+catalogue owners. An ordinary link starts from a held catalogue entity or
+track. Registered non-alias relation targets also resolve to held catalogue
+entities or tracks. The target of `identified-by` or an unknown relation is
+an exact literal. Annotation subjects are held catalogue entities or tracks.
+An external same-as endpoint may be unheld. A same-as passage from MZT
+requires a held endpoint. Same-listener compares listener identities as
+portable IDs. Parent and citation references may arrive before their
+record. History owns assertions on histories or listens and all
+same-listen links.
+
+The store indexes each revision by its original key. An unheld parent is
+pending. A late parent updates all keys that referred to it. Cross-key and
+same-key cycle edges stay held as void claims, with ordered
+`CLAIM-CROSS-KEY` and `CLAIM-CYCLE` diagnostics. Effective retirement
+requires a directly trusted child. Original timestamps stay in canonical
+CBOR, including integers outside SQLite's signed range.
+
+`linkHeads` and `annotationHeads` read original keys and return revision
+IDs in binary TypeID order. The installation policy uses persisted heads.
+Callers can also request all origins or choose an explicit set, including
+an empty set. Each stored origin can have overlapping private trust bases.
+`setUserTrust` adds or removes the user basis after the caller establishes
+local authority. The installation's own-origin basis persists across
+policy changes. Restore authority controls predecessor bases. Forwarded
+records preserve claimed origins without granting a private basis.
+
+`canonical` reads same-as and same-listener independently. Accepted keys
+form components. An internal negative edge dissolves its accepted
+component, and retracting the negative can restore it. A candidate has
+no grouping effect. Inert keys are returned with their reasons for the
+component as it stood before dissolution. In same-as, eligible verified
+authority IDs rank first, followed by the lowest eligible public ID.
+Accepted private-derived exclusions can leave no representative. For
+same-listener the lowest listener ID represents an active component.
+Original keys and subjects remain intact across grouping changes.
+
+Mutation results identify the reprojected original keys and affected alias
+members at the committed Core frontier. Reprojection uses the union of old
+and new components. Assertion admission, policy rows and derived indexes
+participate in the same transaction. Resource and cancellation failures
+roll it back. Each graph operation budgets up to 262,144 units of graph
+work and 32 MiB of retained and returned key data. On exhaustion it returns
+`ResourceRefused`. Explicit policy queries and wide components can reach
+that bound sooner than installed-policy lookups.
+
+On a synthetic profile with 200 versus 6,000 unrelated links and the
+same number of unrelated annotations, reopening, reading one exact link
+key, and looking up a three-member component each added one 4 KiB database
+read. The narrow write and retraction each added at most seven page reads.
+An installed-policy lookup of a 2,048-member component read about 0.3 MB.
+Explicit all-origin lookup of that component read about 0.7 MB. A grant
+affecting 6,000 keys of each assertion kind read about 2.5 MB. These are
+SQLite file and WAL reads from fresh caller processes. The number of affected
+keys and members, and the filesystem's commit latency, determine write cost.
+
+## Schema 2
 
 | Table | Columns and indexes |
 | --- | --- |
@@ -98,6 +165,13 @@ returned body bytes at 32 MiB.
 | `ext` | `rid`, `kind`, nullable unique `anonymous_digest`, and an index on `(kind, rid)`. |
 | `ext_about` | Primary key `(ext_rid, target_rid)`, with a reverse index. |
 | `claim` | Digest `signature`, unique generated `evidence_rid`, `subject_rid`, `field`, exact CBOR `value`, source origin, generation, playlist, lineage and carrier. |
+| `link_key` | Unique original source, relation and exact target term. Typed targets also have an identity row. Stores installed state, negative flag and verified authority. Traversable endpoints and verified authority are indexed. |
+| `annotation_key` | Unique listener, subject and kind. Reverse index on subject, kind and listener. |
+| `link`, `annotation` | Revision, original key, origin and state. Indexed by key and by origin. Links index their private-derived fields. Annotations index their edit and revision. |
+| `link_parent`, `annotation_parent` | Unique child and parent pairs with pending, effective, cross-key or cycle disposition. Reverse parent, keyed edge and keyed diagnostic indexes. |
+| `cites` | Revision and cited identity, indexed both ways. |
+| `link_head`, `annotation_head` | Installed policy's head revision IDs, indexed by original key. |
+| `alias`, `alias_inert` | Membership by relation and member. Indexes identify the final canonical group and pre-dissolution component. Inert keys are indexed by pre-dissolution component. |
 
 Private joins use integer keys. Narrow lookups use the identity and subject
 indexes. Opening checks the fixed-size schema and installation metadata
@@ -107,6 +181,6 @@ The ownership boundary is a private local profile under the caller's
 control. Path checks cover filesystem aliases and hard links present at
 open. Concurrent directory replacement by another process with the same
 UID is outside this boundary. The catalogue API is for selected records
-and leaves whole-document closure, graph and trust-policy views,
-cross-store coordination, activation, History, export, restoration,
+and leaves whole-document closure, grouped annotations, cross-store
+coordination, activation, History, export, restoration,
 provider access and legacy conversion to their own entry points.

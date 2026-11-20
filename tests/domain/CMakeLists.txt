@@ -8,3 +8,7 @@ add_test(NAME test_domain_core
 add_test(NAME test_domain_core_parity
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/compare_core.py"
             "$<TARGET_FILE:test_domain_core_caller>" "$<TARGET_FILE:test_musicdata_codec>" "$<TARGET_FILE:mdm-conform>")
+add_test(NAME test_domain_core_assertions
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_assertions.py"
+            "$<TARGET_FILE:test_domain_core_caller>" "$<TARGET_FILE:mdm-conform>"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../musicdata/contract.tar.gz")

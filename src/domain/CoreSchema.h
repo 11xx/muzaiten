@@ -1,12 +1,15 @@
 #pragma once
 
+#include "musicdata/ClaimGraph.h"
+
 namespace muzaiten::domain::detail {
 
 inline constexpr int applicationId = 0x4d5a434f; // MZCO
-inline constexpr int schemaVersion = 1;
+inline constexpr int catalogueSchemaVersion = 1;
+inline constexpr int schemaVersion = 2;
 
 // The exact definitions are also the constant-size installation check.
-inline constexpr const char *schema[] = {
+inline constexpr const char *catalogueSchema[] = {
     R"(CREATE TABLE core_meta(
         singleton INTEGER PRIMARY KEY CHECK(singleton=1),
         local_generation TEXT NOT NULL,
@@ -77,5 +80,109 @@ inline constexpr const char *schema[] = {
         carrier INTEGER NOT NULL
     ) WITHOUT ROWID)",
 };
+
+inline constexpr const char *assertionSchema[] = {
+    R"(CREATE TABLE link_key(
+        k INTEGER PRIMARY KEY,
+        from_rid INTEGER NOT NULL REFERENCES identity,
+        relation TEXT NOT NULL,
+        to_term TEXT NOT NULL,
+        to_rid INTEGER REFERENCES identity,
+        state INTEGER NOT NULL DEFAULT 0,
+        negative INTEGER NOT NULL DEFAULT 0,
+        verifies INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(from_rid,relation,to_term)
+    ))",
+    "CREATE INDEX link_to ON link_key(to_rid,relation,k) WHERE to_rid IS NOT NULL",
+    "CREATE INDEX alias_from_active ON link_key(from_rid,relation,k) WHERE to_rid IS NOT NULL AND state>=2",
+    "CREATE INDEX alias_to_active ON link_key(to_rid,relation,k) WHERE to_rid IS NOT NULL AND state>=2",
+    "CREATE INDEX link_verified ON link_key(from_rid) WHERE verifies=1",
+    R"(CREATE TABLE annotation_key(
+        k INTEGER PRIMARY KEY,
+        listener_rid INTEGER NOT NULL REFERENCES identity,
+        subject_rid INTEGER NOT NULL REFERENCES identity,
+        kind TEXT NOT NULL,
+        UNIQUE(listener_rid,subject_rid,kind)
+    ))",
+    "CREATE INDEX annotation_subject ON annotation_key(subject_rid,kind,listener_rid)",
+    R"(CREATE TABLE link(
+        rid INTEGER PRIMARY KEY REFERENCES record,
+        k INTEGER NOT NULL REFERENCES link_key,
+        origin_rid INTEGER NOT NULL REFERENCES identity,
+        state TEXT NOT NULL,
+        private_rid INTEGER REFERENCES identity,
+        private_derived INTEGER NOT NULL
+    ))",
+    "CREATE INDEX link_revision ON link(k,rid)",
+    "CREATE INDEX link_origin ON link(origin_rid,k)",
+    R"(CREATE TABLE annotation(
+        rid INTEGER PRIMARY KEY REFERENCES record,
+        k INTEGER NOT NULL REFERENCES annotation_key,
+        origin_rid INTEGER NOT NULL REFERENCES identity,
+        state TEXT NOT NULL,
+        edit_rid INTEGER REFERENCES identity
+    ))",
+    "CREATE INDEX annotation_revision ON annotation(k,rid)",
+    "CREATE INDEX annotation_origin ON annotation(origin_rid,k)",
+    "CREATE INDEX annotation_edit ON annotation(edit_rid,rid)",
+    R"(CREATE TABLE link_parent(
+        child INTEGER NOT NULL REFERENCES link,
+        parent INTEGER NOT NULL REFERENCES identity,
+        k INTEGER NOT NULL REFERENCES link_key,
+        disposition INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(child,parent)
+    ) WITHOUT ROWID)",
+    "CREATE INDEX link_parent_reverse ON link_parent(parent,child,k)",
+    "CREATE INDEX link_parent_key ON link_parent(k,child,parent)",
+    "CREATE INDEX link_void ON link_parent(k,child,parent,disposition) WHERE disposition>=2",
+    R"(CREATE TABLE annotation_parent(
+        child INTEGER NOT NULL REFERENCES annotation,
+        parent INTEGER NOT NULL REFERENCES identity,
+        k INTEGER NOT NULL REFERENCES annotation_key,
+        disposition INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(child,parent)
+    ) WITHOUT ROWID)",
+    "CREATE INDEX annotation_parent_reverse ON annotation_parent(parent,child,k)",
+    "CREATE INDEX annotation_parent_key ON annotation_parent(k,child,parent)",
+    "CREATE INDEX annotation_void ON annotation_parent(k,child,parent,disposition) WHERE disposition>=2",
+    R"(CREATE TABLE cites(
+        revision_rid INTEGER NOT NULL REFERENCES record,
+        cited_rid INTEGER NOT NULL REFERENCES identity,
+        PRIMARY KEY(revision_rid,cited_rid)
+    ) WITHOUT ROWID)",
+    "CREATE INDEX cites_reverse ON cites(cited_rid,revision_rid)",
+    R"(CREATE TABLE link_head(
+        k INTEGER NOT NULL REFERENCES link_key,
+        rid INTEGER NOT NULL REFERENCES link,
+        PRIMARY KEY(k,rid)
+    ) WITHOUT ROWID)",
+    R"(CREATE TABLE annotation_head(
+        k INTEGER NOT NULL REFERENCES annotation_key,
+        rid INTEGER NOT NULL REFERENCES annotation,
+        PRIMARY KEY(k,rid)
+    ) WITHOUT ROWID)",
+    R"(CREATE TABLE alias(
+        relation TEXT NOT NULL,
+        member_rid INTEGER NOT NULL REFERENCES identity,
+        pre_rid INTEGER NOT NULL REFERENCES identity,
+        canon_rid INTEGER NOT NULL REFERENCES identity,
+        PRIMARY KEY(relation,member_rid)
+    ) WITHOUT ROWID)",
+    "CREATE INDEX alias_canon ON alias(relation,canon_rid,member_rid)",
+    "CREATE INDEX alias_pre ON alias(relation,pre_rid,member_rid)",
+    R"(CREATE TABLE alias_inert(
+        relation TEXT NOT NULL,
+        pre_rid INTEGER NOT NULL REFERENCES identity,
+        k INTEGER NOT NULL REFERENCES link_key,
+        reason INTEGER NOT NULL,
+        PRIMARY KEY(relation,pre_rid,k)
+    ) WITHOUT ROWID)",
+};
+
+static_assert(static_cast<int>(musicdata::LinkState::Inactive) == 0);
+static_assert(static_cast<int>(musicdata::LinkState::Candidate) == 1);
+static_assert(static_cast<int>(musicdata::LinkState::Rejected) == 2);
+static_assert(static_cast<int>(musicdata::LinkState::Accepted) == 3);
+static_assert(static_cast<int>(musicdata::LinkState::Conflicted) == 4);
 
 }

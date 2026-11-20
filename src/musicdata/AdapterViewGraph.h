@@ -41,16 +41,11 @@ struct ViewRevision {
     std::optional<std::uint64_t> score;
 };
 
-enum class LinkState { Inactive, Candidate, Rejected, Accepted, Conflicted };
 struct ViewDiagnostic {
     std::string_view rule, id, parent;
     auto operator<=>(const ViewDiagnostic &) const = default;
 };
 
-struct ViewLink {
-    LinkState state = LinkState::Inactive;
-    bool negative = false;
-};
 
 using ViewIds = std::pmr::vector<std::string_view>;
 using ViewRevisions = std::pmr::vector<std::size_t>;
