@@ -16,8 +16,8 @@
 // accessor is limited to setup/inspection on Inline's owning test thread.
 class NavigationFixture final {
 public:
-    explicit NavigationFixture(RuntimeHost::BackendFactory factory = {})
-        : m_shell(RuntimeHost::Mode::Inline, std::move(factory))
+    explicit NavigationFixture(RuntimeHost::BackendFactory factory = {}, RuntimeHost::Mode mode = RuntimeHost::Mode::Inline)
+        : m_shell(mode, std::move(factory))
     {
         m_shell.m_showWhenReady = false;
         QObject::connect(&m_shell, &DesktopShell::ready, &m_shell, [this] { m_ready = true; });

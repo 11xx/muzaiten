@@ -41,6 +41,13 @@ add_test(NAME test_extension_catalogue COMMAND test_extension_catalogue)
 set_tests_properties(test_extension_catalogue PROPERTIES
     TIMEOUT 90 ENVIRONMENT "MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 
+add_executable(test_extension_destination test_extension_destination.cpp ../resources/resources.qrc)
+target_link_libraries(test_extension_destination PRIVATE muzaiten_app muzaiten_ui_app Qt6::Test)
+target_compile_features(test_extension_destination PRIVATE cxx_std_26)
+add_test(NAME test_extension_destination COMMAND test_extension_destination journey guardedReopen startupStatus)
+set_tests_properties(test_extension_destination PROPERTIES
+    TIMEOUT 50 ENVIRONMENT "MUZAITEN_DESTINATION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_destination_fixture.py")
+
 add_executable(test_extension_sign_in test_extension_sign_in.cpp)
 target_link_libraries(test_extension_sign_in PRIVATE muzaiten_app muzaiten_ui_app Qt6::Network Qt6::Test)
 target_compile_features(test_extension_sign_in PRIVATE cxx_std_26)
