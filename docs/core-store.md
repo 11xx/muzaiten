@@ -273,7 +273,7 @@ artist ID. Join text is the exact separator between unambiguously aligned
 names in the captured display-credit tag. A sole valid artist code can be
 observed on its independently bound slot when the name tags agree. Supply
 an artist evidence ID in that case. Multiple, invalid or unpaired artist
-codes stay in the raw archive. Contributor names and roles carry no artist
+codes stay in the portable residual tags. Contributor names and roles carry no artist
 identity by inference. Work-specific roles such as composer attach to an
 observed work coordinate. A single valid ISWC can identify the observed
 work even when the file supplies no work title or MusicBrainz work ID.
@@ -289,7 +289,8 @@ stated totals agree, and there is at most one distinct valid release ID.
 The positions describe the observed track within the release. The fragment
 provides no claim about the other discs or tracks. Assembling several file
 observations into one durable release layout is the writer's responsibility.
-The raw tags preserve the original position and total strings.
+The residual tags preserve counts of discs or tracks, including the full
+position string when it also carries a total.
 
 Every metadata record is private `private-metadata/1` evidence with the
 assigned file as its source. The recording evidence carries
@@ -297,10 +298,16 @@ assigned file as its source. The recording evidence carries
 
 - `capture` names the `taglib-property-map` or records that it was
   `unavailable`.
-- `tags` carries the entire captured property map when present, including
-  unknown keys, repeated and malformed values, and exact rating property
-  strings. Keys are TagLib property names. Values are ordered within each
-  property. The archive covers TagLib's text property map.
+- `tags` contains the residual of the captured TagLib text property map.
+  A frame is one property name and its ordered values. A frame is omitted
+  when this batch fully represents it as typed metadata or release structure,
+  including credit names and joins or artist codes whose bindings produced
+  evidence. A partially represented frame keeps its property name and every
+  value in source order, including repeats and blanks. Unknown, empty,
+  malformed and unresolved frames remain. Both rating properties
+  (`RATING` and `FMPS_RATING`) retain their own exact strings when witnessed.
+  A captured map can have an empty residual. An unavailable capture has no
+  `tags` member.
 - `credit_binding` reports `performers` and `album_artists` independently.
   The values are `no-credit-slots`, `unusable-names`, `unbound`,
   `bound-names-only`, or `bound-with-stated-code`.
@@ -308,10 +315,17 @@ assigned file as its source. The recording evidence carries
   or `observed` for each role.
 - `track_structure` records `observed-position` or `unresolved`.
 
-The mapper refuses an invalid archive or one whose decoded JSON exceeds
-256 KiB. Credit lists with more than 128 names stay raw. Ambiguous or
-unrepresentable facts remain in the archive, including ratings with no
-single stated value. The private file record carries the path, scanner
-modification time in Unix seconds, and observed audio properties. The
+Valid lexical normalization counts as representation. Examples include
+registered identifier spellings, a ReplayGain sign or unit, and leading
+zeroes in a plain track position. If an identifier set loses source order
+or multiplicity, the frame remains. Competing identifier synonyms retain
+their frames. Precedence rules such as `LABEL` over `PUBLISHER` and
+`ORIGINALDATE` over `ORIGINALYEAR` leave the unused frames in the residual.
+
+The scanner's local `Track::fullMetadataBlob` retains the complete TagLib
+text property map for local provenance. The portable mapper refuses an
+invalid archive or one whose decoded JSON exceeds 256 KiB. Credit lists
+with more than 128 names stay raw. The private file record carries the path,
+scanner modification time in Unix seconds, and observed audio properties. The
 scanner opens media read-only. Ordinary sharing drops the file record and
 file evidence, preserving the portable IDs and eligible structure.

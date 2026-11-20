@@ -7,7 +7,8 @@
 - Completed local-file tag reads can produce checked private music-data
   observations with host-assigned identities. Performer and album credits,
   release positions, and stated identifiers keep their own subjects. The
-  original TagLib properties retain exact rating strings and unresolved tags.
+  private export carries unresolved TagLib properties and exact rating
+  strings alongside the typed fields. The local capture retains all properties.
 
 - The isolated runtime can resolve an occurrence and its upcoming sources
   from a Core-published snapshot of accepted bindings. Source decisions

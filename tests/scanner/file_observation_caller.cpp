@@ -231,8 +231,12 @@ void controls(const ::Track &completed, const std::string &origin)
     const auto batch = prepared->materialize(ids);
     require(batch.has_value(), "Archive-free read could not be materialized");
     const auto body = decodeRecord(batch->records.back().body);
-    const auto *fields = member(member(body, "value"), "fields");
+    const auto *value = member(body, "value");
+    const auto *fields = member(value, "fields");
     require(member(fields, "duration_ms") && !member(fields, "title"), "Unavailable archive lost duration or observed title");
+    const auto *extension = member(member(value, "extensions"), "org.muzaiten.file-tags");
+    require(asText(*member(extension, "capture")) == "unavailable" && !member(extension, "tags"),
+        "Unavailable and empty captures were conflated");
     ids.recording.evidence.clear();
     expectFailure(*prepared, ids, FileObservationError::MissingAssignment);
     ids = fixtureIds(*prepared, origin);
@@ -256,6 +260,73 @@ void controls(const ::Track &completed, const std::string &origin)
     corrupt.fullMetadataRawSize = 0;
     const auto oversized = prepareFileObservation(corrupt);
     require(!oversized && oversized.error().code == FileObservationError::TooLarge, "Oversized archive was admitted");
+}
+
+void coverageGrid(const ::Track &completed, const QDir &out, const std::string &origin)
+{
+    auto local = MetadataBlob::decode(completed.fullMetadataBlob, completed.fullMetadataRawSize);
+    require(local.tags.value(u"GENRE"_s) == QStringList{u"Pop"_s, u"Jazz"_s, u"Pop"_s}
+        && local.tags.value(u"MUSICBRAINZ_TRACKID"_s).size() == 1, "Local TagLib archive was narrowed");
+    const auto emitGrid = [&](QStringView name) {
+        auto track = completed;
+        const auto encoded = MetadataBlob::encode(local);
+        track.fullMetadataBlob = encoded.data;
+        track.fullMetadataRawSize = encoded.rawSize;
+        const auto prepared = prepareFileObservation(track);
+        require(prepared.has_value(), "Could not prepare coverage fixture");
+        const auto ids = fixtureIds(*prepared, origin);
+        const auto batch = prepared->materialize(ids);
+        require(batch.has_value(), "Could not materialize coverage fixture");
+        document(*batch, ids, out.filePath(name.toString() + u".mzt"_s).toStdString());
+    };
+
+    local.tags = {
+        {u"TITLE"_s, {u"Track"_s}}, {u"ALBUM"_s, {u"Release"_s}},
+        {u"VERSION"_s, {u"Version"_s}}, {u"COPYRIGHT"_s, {u"Rights"_s}},
+        {u"EXPLICIT"_s, {u" TRUE "_s}}, {u"LANGUAGE"_s, {u" ENG "_s}},
+        {u"RELEASECOUNTRY"_s, {u" gb "_s}}, {u"DATE"_s, {u" 2020-02 "_s}},
+        {u"ORIGINALYEAR"_s, {u"1999"_s}}, {u"PUBLISHER"_s, {u"Imprint"_s}},
+        {u"ALBUMGENRE"_s, {u"First"_s, u"Second"_s, u"First"_s}},
+        {u"CATALOGNUMBER"_s, {u"CAT-2"_s, u"CAT-1"_s}}, {u"RELEASETYPE"_s, {u"album"_s, u"compilation"_s}},
+        {u"TITLESORT"_s, {u"Track sort"_s, u"Track sort"_s}}, {u"TITLESORTEN"_s, {u"Track alt"_s}},
+        {u"ALBUMSORT"_s, {u"Release sort"_s}}, {u"ALBUMSORTEN"_s, {u"Release alt"_s}},
+        {u"DISCNUMBER"_s, {u" 02 "_s}}, {u"TRACKNUMBER"_s, {u"03"_s}}, {u"TRACK"_s, {u"3"_s}},
+        {u"DISCTOTAL"_s, {u"3"_s}}, {u"TOTALTRACKS"_s, {u"11"_s}}, {u"MEDIA"_s, {u"CD"_s}},
+        {u"UPC"_s, {u"036000291452"_s}}, {u"EAN"_s, {u"0036000291452"_s}},
+        {u"ISRC"_s, {u"US-ABC-24-00001"_s, u"USABC2400002"_s}},
+        {u"MUSICBRAINZ_WORKID"_s, {u"00000000-0000-4000-8000-000000000025"_s}},
+        {u"LYRICIST"_s, {u"Lyricist"_s}}, {u"WRITER"_s, {u"Writer"_s}},
+        {u"CONDUCTOR"_s, {u"Conductor"_s}}, {u"ARRANGER"_s, {u"Arranger"_s}},
+        {u"PRODUCER"_s, {u"Producer"_s}}, {u"ENGINEER"_s, {u"Engineer"_s}},
+        {u"MIXER"_s, {u"Mixer"_s}}, {u"MASTERING"_s, {u"Mastering"_s}}, {u"REMIXER"_s, {u"Remixer"_s}},
+    };
+    emitGrid(u"covered");
+
+    local.tags.insert(u"VERSION"_s, {});
+    local.tags.insert(u"LANGUAGE"_s, {u"bad-length"_s});
+    local.tags.insert(u"ORIGINALDATE"_s, {u"2001-06-12"_s});
+    local.tags.insert(u"LABEL"_s, {u"Label"_s});
+    local.tags.insert(u"GENRE"_s, {u"Pop"_s, u""_s, u"Pop"_s});
+    local.tags.insert(u"CATALOGNUMBER"_s, {u"CAT-2"_s, u"CAT-1"_s, u"CAT-2"_s});
+    local.tags.insert(u"RELEASETYPE"_s, {u"album"_s, u" "_s, u"album"_s});
+    local.tags.insert(u"TITLESORT"_s, {u"Track sort"_s, u""_s, u"Track sort"_s});
+    local.tags.insert(u"ISRC"_s, {u"USABC2400002"_s, u"US-ABC-24-00001"_s});
+    local.tags.insert(u"MUSICBRAINZ_TRACKID"_s, {u"00000000-0000-4000-8000-000000000020"_s});
+    local.tags.insert(u"MUSICBRAINZ_RECORDINGID"_s, {u"00000000-0000-4000-8000-000000000021"_s});
+    local.tags.insert(u"MUSICBRAINZ_RELEASEGROUPID"_s, {
+        u"00000000-0000-4000-8000-00000000002a"_s, u"00000000-0000-4000-8000-00000000002b"_s});
+    local.tags.insert(u"REPLAYGAIN_TRACK_GAIN"_s, {u"+1.0 dB"_s});
+    local.tags.insert(u"REPLAYGAIN_TRACK_PEAK"_s, {u"-0.1"_s});
+    local.tags.insert(u"DISCTOTAL"_s, {u"1"_s});
+    local.tags.insert(u"RATING"_s, {u""_s});
+    local.tags.insert(u"FMPS_RATING"_s, {});
+    local.tags.insert(u"MUSICBRAINZ_ARTISTID"_s, {});
+    local.tags.insert(u"PERFORMER"_s, {u"Guest (keys)"_s, u""_s, u"Guest (keys)"_s});
+    local.tags.insert(u"ALBUMARTISTS"_s, {u"Album artist"_s});
+    local.tags.insert(u"ALBUMARTIST"_s, {u"Album artist"_s});
+    local.tags.insert(u"ALBUM ARTIST"_s, {u"Different display"_s});
+    local.tags.insert(u"MUSICBRAINZ_ALBUMARTISTID"_s, {u"00000000-0000-4000-8000-000000000022"_s});
+    emitGrid(u"residual");
 }
 
 void measure(const ::Track &track, const FileObservationIds &ids, int repeats)
@@ -354,10 +425,23 @@ void scan(const QDir &music, const QDir &out, bool benchmark)
         if (benchmark && (filename.starts_with("B0.") || filename == "large.flac"))
             measure(track, ids, filename == "large.flac" ? 40 : 200);
 
+        const auto rematerialize = [&](const FileObservationIds &bindings, QStringView variant) {
+            const auto candidate = prepared->materialize(bindings);
+            require(candidate.has_value(), "Rebinding the same prepared capture failed");
+            document(*candidate, bindings, out.filePath(track.filename + variant.toString() + u".mzt"_s).toStdString());
+        };
+        if (filename == "H0.wav") {
+            auto bindings = ids;
+            bindings.albumArtists.clear();
+            rematerialize(bindings, u".performer");
+            bindings.performers.clear();
+            rematerialize(bindings, u".unbound");
+        }
         if (filename == "B0.flac") {
             require(prepared->releasePosition() && prepared->releasePosition()->medium == 2
                 && prepared->releasePosition()->track == 3, "Prepared positions differ");
             controls(track, origin);
+            coverageGrid(track, out, origin);
             const auto replay = prepared->materialize(ids);
             require(replay.has_value() && std::ranges::equal(batch->records, replay->records, [](const auto &left, const auto &right) {
                 return left.kind == right.kind && left.body == right.body;
@@ -367,10 +451,7 @@ void scan(const QDir &music, const QDir &out, bool benchmark)
             expectFailure(*prepared, reused, FileObservationError::ReusedEvidence);
             auto unresolved = ids;
             unresolved.performers[1].reset();
-            const auto unresolvedBatch = prepared->materialize(unresolved);
-            require(unresolvedBatch.has_value(), "Partial credit binding should preserve raw evidence");
-            const auto recording = decodeRecord(unresolvedBatch->records.back().body);
-            require(!member(member(member(recording, "value"), "fields"), "credits"), "A partial credit escaped");
+            rematerialize(unresolved, u".partial");
 
             const auto outcome = take(await<CoreResult<CoreCommandOutcome>>([&](auto reply) {
                 take(owner->submit(nullptr, CoreCommand{"synthetic-file-observation", std::move(*batch), {}},

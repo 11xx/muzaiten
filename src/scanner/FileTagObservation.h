@@ -2,7 +2,8 @@
 
 #include "domain/DomainCommands.h"
 
-#include <QString>
+#include <QMap>
+#include <QStringList>
 #include <expected>
 
 struct Track;
@@ -74,7 +75,10 @@ private:
     PreparedFileObservation() = default;
     friend std::expected<PreparedFileObservation, FileObservationError> prepareFileObservation(const Track &);
 
-    musicdata::Value file{musicdata::Value::Map{}}, archive{musicdata::Value::Map{}};
+    musicdata::Value file{musicdata::Value::Map{}};
+    bool captured = false;
+    QMap<QString, QStringList> residualTags;
+    QStringList performerFrames, albumArtistFrames;
     musicdata::Value recording{musicdata::Value::Map{}};
     std::optional<musicdata::Value> release, releaseTrack, releaseGroup, work;
     std::optional<FileReleasePosition> mediaPosition;
