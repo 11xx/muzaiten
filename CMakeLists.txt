@@ -71,6 +71,7 @@ add_custom_command(
 add_library(muzaiten_musicdata STATIC
     src/musicdata/BundleExtract.cpp
     src/musicdata/Cbor.cpp
+    src/musicdata/ClaimGraph.cpp
     src/musicdata/DocumentReader.cpp
     src/musicdata/DocumentStructure.cpp
     src/musicdata/DocumentTransform.cpp

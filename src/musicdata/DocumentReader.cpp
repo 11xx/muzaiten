@@ -1,5 +1,6 @@
 #include "DocumentReadInternal.h"
 
+#include "ClaimGraph.h"
 #include "PlaylistHistory.h"
 #include "RecordReferences.h"
 
@@ -852,11 +853,6 @@ void Segment::finish(const Digest &digest)
 
 // Index the same-key edges in both directions. Cross-key edges are reported
 // as written; the cycle test operates on distinct directed pairs.
-struct ClaimEdge {
-    NodeId from, to;
-    auto operator<=>(const ClaimEdge &) const = default;
-};
-
 std::vector<ClaimDiagnostic> Segment::diagnostics() const
 {
     struct Row { std::string_view rule; NodeId child, parent; };
@@ -864,7 +860,7 @@ std::vector<ClaimDiagnostic> Segment::diagnostics() const
     std::pmr::unordered_map<NodeId, std::size_t> byNode(memory);
     for (std::size_t i = 0; i < assertions.size(); ++i)
         byNode.emplace(assertions[i].node, i);
-    std::pmr::vector<ClaimEdge> forward(memory), reverse(memory);
+    std::pmr::vector<ClaimArc> forward(memory);
     for (std::size_t i = 0; i < assertions.size(); ++i) {
         const auto &child = assertions[i];
         for (auto at = child.parentsStart; at < child.parentsEnd; ++at) {
@@ -881,58 +877,8 @@ std::vector<ClaimDiagnostic> Segment::diagnostics() const
     std::ranges::sort(forward);
     const auto duplicate = std::ranges::unique(forward);
     forward.erase(duplicate.begin(), duplicate.end());
-    reverse.reserve(forward.size());
-    for (const auto [from, to] : forward)
-        reverse.push_back({to, from});
-    std::ranges::sort(reverse);
-    using EdgeRange = std::ranges::subrange<decltype(forward.cbegin())>;
-    const auto outgoing = [](const auto &index, NodeId node) -> EdgeRange {
-        return std::ranges::equal_range(index, node, {}, &ClaimEdge::from);
-    };
-    // Iterative Kosaraju keeps traversal depth within the retained-state budget.
     if (!forward.empty()) {
-        std::pmr::vector<bool> seen(assertions.size(), false, memory);
-        NodeList ordered(memory);
-        struct Cursor { NodeId node; EdgeRange edges; };
-        std::pmr::vector<Cursor> stack(memory);
-        const auto visit = [&](NodeId node) {
-            seen[node] = true;
-            stack.push_back({node, outgoing(std::as_const(forward), node)});
-        };
-        for (const auto edge : forward) {
-            if (seen[edge.from])
-                continue;
-            visit(edge.from);
-            while (!stack.empty()) {
-                auto &cursor = stack.back();
-                if (cursor.edges.empty()) {
-                    ordered.push_back(cursor.node);
-                    stack.pop_back();
-                } else {
-                    const auto to = cursor.edges.front().to;
-                    cursor.edges.advance(1);
-                    if (!seen[to])
-                        visit(to);
-                }
-            }
-        }
-        NodeList component(assertions.size(), noNode, memory), work(memory);
-        for (const auto start : ordered | std::views::reverse) {
-            if (component[start] != noNode)
-                continue;
-            component[start] = start;
-            work.push_back(start);
-            while (!work.empty()) {
-                const auto node = work.back();
-                work.pop_back();
-                for (const auto [from, to] : outgoing(std::as_const(reverse), node)) {
-                    if (component[to] == noNode) {
-                        component[to] = start;
-                        work.push_back(to);
-                    }
-                }
-            }
-        }
+        const auto component = claimComponents(assertions.size(), forward, memory);
         for (const auto [from, to] : forward)
             if (component[from] == component[to])
                 rows.push_back({"CLAIM-CYCLE", assertions[from].node, assertions[to].node});
