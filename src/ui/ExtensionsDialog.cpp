@@ -123,15 +123,15 @@ void ExtensionsDialog::refresh()
                 if (!status.reason.isEmpty()) line += QStringLiteral(" (%1)").arg(status.reason);
                 details.append(line);
             }
-            for (const auto &row : extension.connections) {
-                const auto state = row.retired ? QStringLiteral("retired")
-                    : row.connected ? QStringLiteral("connected") : QStringLiteral("disconnected");
+            for (const auto &connection : extension.connections) {
+                const auto state = connection.retired ? QStringLiteral("retired")
+                    : connection.connected ? QStringLiteral("connected") : QStringLiteral("disconnected");
                 auto line = QStringLiteral("%1 (%2): %3 active, %4 pending, %5 with unknown outcome")
-                    .arg(row.ref.id, state).arg(row.work.active)
-                    .arg(row.work.pending ? QString::number(*row.work.pending) : QStringLiteral("unknown"))
-                    .arg(row.work.unknown ? QString::number(*row.work.unknown) : QStringLiteral("unknown"));
-                if (row.work.nextWakeMs > 0)
-                    line += QStringLiteral(", wake %1").arg(QDateTime::fromMSecsSinceEpoch(row.work.nextWakeMs).toString(Qt::ISODate));
+                    .arg(connection.ref.id, state).arg(connection.work.active)
+                    .arg(connection.work.pending ? QString::number(*connection.work.pending) : QStringLiteral("unknown"))
+                    .arg(connection.work.unknown ? QString::number(*connection.work.unknown) : QStringLiteral("unknown"));
+                if (connection.work.nextWakeMs > 0)
+                    line += QStringLiteral(", wake %1").arg(QDateTime::fromMSecsSinceEpoch(connection.work.nextWakeMs).toString(Qt::ISODate));
                 details.append(line);
             }
             if (!message.isEmpty()) details.prepend(message);
