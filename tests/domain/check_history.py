@@ -104,6 +104,14 @@ def opening(caller, root):
             path.chmod(0o600)
     assert first.physical() == before
 
+    # Only the owner can reconstruct a missing WAL index.
+    first.db.with_name("history.sqlite-shm").unlink()
+    before = first.physical()
+    first.run("history-meta", error="storage")
+    assert first.physical() == before
+    assert first.run("history-writer").split() == installation
+    assert first.run("history-meta").split() == installation
+
     # A Core-only generation, a missing Core beside History, and a partial seed.
     core_only = History(caller, root / "core-only")
     core_only.run("init")

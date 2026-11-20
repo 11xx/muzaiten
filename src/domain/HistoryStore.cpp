@@ -212,7 +212,8 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
             verifySchema(sql);
             verifyPair(readHistoryInstallation(sql), pair);
         };
-        if (owner && !fresh && !privateFileExists(path.file.native() + "-journal")) {
+        if (owner && !fresh && !privateFileExists(path.file.native() + "-journal")
+            && privateFileExists(path.file.native() + "-shm")) {
             // Read-only validation also protects a foreign or unsupported
             // effective schema that lives in a WAL ahead of its checkpoint.
             const Database inspection(path.file, false, true);
