@@ -16,6 +16,10 @@ enum class RecordKind {
 [[nodiscard]] const Value *member(const Value &value, std::string_view key);
 [[nodiscard]] std::string_view asText(const Value &value);
 [[nodiscard]] std::string_view textMember(const Value &body, std::string_view key);
+[[nodiscard]] bool isWithheld(const Value &value);
+[[nodiscard]] bool isKindName(std::string_view text);
+[[nodiscard]] bool isOwnedToken(std::string_view text);
+[[nodiscard]] bool isReorderSort(const Value &value);
 void checkRecordShape(RecordKind kind, const Value &body, Carrier carrier, ValueProfile profile);
 
 }

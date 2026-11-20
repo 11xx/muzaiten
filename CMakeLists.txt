@@ -58,22 +58,27 @@ pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET
 
 set(MUZAITEN_MUSICDATA_CONTRACT "${CMAKE_CURRENT_SOURCE_DIR}/tests/musicdata/contract.tar.gz")
 set(MUZAITEN_MUSICDATA_SCHEMA "${CMAKE_CURRENT_BINARY_DIR}/musicdata/Shapes.inc")
+set(MUZAITEN_MUSICDATA_SEMANTICS "${CMAKE_CURRENT_BINARY_DIR}/musicdata/Semantics.inc")
 add_custom_command(
-    OUTPUT "${MUZAITEN_MUSICDATA_SCHEMA}"
+    OUTPUT "${MUZAITEN_MUSICDATA_SCHEMA}" "${MUZAITEN_MUSICDATA_SEMANTICS}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/musicdata"
     COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/musicdata_schema.py"
-        "${MUZAITEN_MUSICDATA_CONTRACT}" "${MUZAITEN_MUSICDATA_SCHEMA}"
+        "${MUZAITEN_MUSICDATA_CONTRACT}" "${MUZAITEN_MUSICDATA_SCHEMA}" "${MUZAITEN_MUSICDATA_SEMANTICS}"
     DEPENDS "${MUZAITEN_MUSICDATA_CONTRACT}" tools/musicdata_schema.py
     VERBATIM
 )
 add_library(muzaiten_musicdata STATIC
     src/musicdata/Cbor.cpp
+    src/musicdata/DocumentReader.cpp
     src/musicdata/DocumentStructure.cpp
     src/musicdata/Framing.cpp
     src/musicdata/RecordShape.cpp
+    src/musicdata/ReaderRules.cpp
+    src/musicdata/PlaylistHistory.cpp
     src/musicdata/Twin.cpp
     src/musicdata/TypeId.cpp
     "${MUZAITEN_MUSICDATA_SCHEMA}"
+    "${MUZAITEN_MUSICDATA_SEMANTICS}"
 )
 set_target_properties(muzaiten_musicdata PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 target_include_directories(muzaiten_musicdata PUBLIC src)
@@ -83,6 +88,10 @@ target_compile_options(muzaiten_musicdata PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
 )
 target_link_libraries(muzaiten_musicdata PRIVATE PkgConfig::ZSTD PkgConfig::GLIB)
+
+add_executable(mdm-conform src/musicdata/Conform.cpp)
+set_target_properties(mdm-conform PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+target_link_libraries(mdm-conform PRIVATE muzaiten_musicdata)
 
 # Object files carry the ABI of the compiler and the Qt headers they saw, but a
 # build tool decides what to recompile by comparing timestamps, and a package

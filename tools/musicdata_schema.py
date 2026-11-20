@@ -20,7 +20,7 @@ ROOTS = (
     "header mhm-header mlb-header trailer section occurrence former artist work "
     "release_group release recording listing connection file artwork collection member "
     "history listen evidence link annotation ext version revision trace baseline proposal binding "
-    "withheld id"
+    "withheld id owned-token reorder-sort"
 ).split()
 
 
@@ -294,7 +294,40 @@ def cpp(text):
     return json.dumps(text, ensure_ascii=True)
 
 
-def generate(archive, output):
+def semantic_tables(core, profile, output):
+    rows = []
+    for name, entries in (("kindClasses", core["kinds"]),
+                          ("recordClasses", core["record_classes"]),
+                          ("profileClasses", profile["kinds"])):
+        rows.append(f"constexpr Classification {name}[]{{")
+        rows.extend(f"    {{{cpp(key)}, {cpp(value)}}}," for key, value in entries.items())
+        rows.append("};")
+    rows.append("constexpr Relation relations[]{")
+    for name, entry in core["relations"].items():
+        rows.append("    {" + ", ".join(map(cpp, (name, entry["from"], entry["to"], entry["class"]))) + "},")
+    rows.append("};\nconstexpr MemberClass memberClasses[]{")
+    for category in ("private", "unclassified", "personal", "public"):
+        for kind, members in core[f"{category}_members"].items():
+            rows.extend(f"    {{{cpp(kind)}, {cpp(path)}, {cpp(category)}}}," for path in members)
+    rows.append("};\nconstexpr MemberClass kindMembers[]{")
+    for kind, members in core["kind_unclassified_members"].items():
+        rows.extend(f'    {{{cpp(kind)}, {cpp(path)}, "unclassified"}},' for path in members)
+    rows.append("};\nconstexpr Namespace identifierNamespaces[]{")
+    for name, entry in core["identifier_namespaces"].items():
+        authority = str(entry.get("authority", False)).lower()
+        rows.append("    {" + ", ".join(map(cpp, (name, entry["subject"], entry["format"]))) + f", {authority}}},")
+    rows.append("};\nconstexpr Vocabulary vocabulary[]{")
+    for kind, fields in core["evidence_vocabulary"].items():
+        for field, values in fields.items():
+            rows.append("    {{{}, {}, {}}},".format(cpp(kind), cpp(field), cpp("|".join(values))))
+    rows.append("};\nconstexpr Markable markableMembers[]{")
+    for kind, fields in core["markable"].items():
+        rows.extend(f"    {{{cpp(kind)}, {cpp(field)}}}," for field in fields)
+    rows.append("};")
+    output.write_text("\n".join(rows) + "\n")
+
+
+def generate(archive, output, semantics):
     with tarfile.open(archive, "r:gz") as source:
         definitions = {}
         for path in CDDL:
@@ -350,6 +383,7 @@ def generate(archive, output):
     text.append("};")
     text.append(f"constexpr auto kindPattern = {cpp(core['lexical_grammars']['kind'])};")
     output.write_text("\n".join(text) + "\n")
+    semantic_tables(core, profile, semantics)
 
 
 if __name__ == "__main__":

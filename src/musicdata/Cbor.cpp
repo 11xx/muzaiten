@@ -259,17 +259,31 @@ Value decodeRecord(ByteView record)
     return value;
 }
 
-Value decodeRecord(ByteView record, std::size_t valueBudget)
+namespace {
+
+std::pair<Value, std::size_t> decodeAdmitted(ByteView sequence, std::size_t valueBudget, bool wholeItem)
 {
-    Cursor scanner(record, valueBudget);
+    Cursor scanner(sequence, valueBudget);
     scanner.admit(1, sizeof(Value));
     scanner.item(0);
-    if (scanner.position() != record.size())
+    if (wholeItem && scanner.position() != sequence.size())
         throw CodecError("CBOR-TRAILING");
-    Cursor cursor(record, {}, true);
+    Cursor cursor(sequence.first(scanner.position()), {}, true);
     Value value;
     cursor.item(0, &value);
-    return value;
+    return {std::move(value), scanner.position()};
+}
+
+}
+
+Value decodeRecord(ByteView record, std::size_t valueBudget)
+{
+    return decodeAdmitted(record, valueBudget, true).first;
+}
+
+std::pair<Value, std::size_t> decodeNextRecord(ByteView sequence, std::size_t valueBudget)
+{
+    return decodeAdmitted(sequence, valueBudget, false);
 }
 
 Bytes encodeRecord(const Value &value)

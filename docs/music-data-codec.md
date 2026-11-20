@@ -93,7 +93,50 @@ discards each record after validation. `RESOURCE-REFUSED` reports local
 budget exhaustion without a document validity judgment. No serialized
 document size limit is applied at this layer.
 
-This check establishes structural integrity. Reference resolution and
-reachability, identity uniqueness, semantic sorts and history checks,
-privacy, projections, import policy and application ingress require
-subsequent validation.
+This check establishes structural integrity.
+
+## Strict reader
+
+`readDocument` validates the pinned MDM 1 draft 4 semantics while traversing
+the same original records. It resolves typed references and checks portable
+identity uniqueness, kind order and semantic sorts, occurrences and selected
+playlist history, evidence and assertion semantics, and sharing admission.
+Its result contains retained cross-key, cycle, and incoherent-edit diagnostics
+in ascending `(rule, id, parent)` order. A well-formed foreign assertion
+carries its own attribution and state.
+
+MZT closes the carried graph around its playlist and occurrence places.
+MHM checks the declared inventory and selected, context, and support tiers.
+MLB permits disconnected library holdings and resolves each section's
+outbound references through the segment and its verified ancestors. Supply
+ancestors in root-to-parent order. Each segment binds its immediate
+predecessor's generation and trailer digest. `BundleChainError` reports the
+last verified generation and digest when a chain fails. Optional
+`currentRevision` checks an MZT's concrete base revision. Its
+`ValueProfile::Muzaiten` mode adds the application shape and classification
+rules to core sharing admission.
+
+The `mdm-conform FILE` build target exposes this reader to file-based
+conformance tests. It returns a JSON result and exits 0 after verification.
+An invalid document exits 1, invocation or input I/O failure exits 2, and
+local resource refusal exits 3. `--base FILE` is repeatable. Use
+`--profile muzaiten` for the application profile or
+`--current-revision REVISION` for the optional MZT precondition.
+
+The record-value limit, cumulative decoded-byte limit, and aggregate
+semantic memory limit are independent. The CLI exposes them as
+`--value-bytes`, `--budget-bytes`, and `--retained-bytes`. The default
+128 MiB aggregate budget counts allocated graph, causal and history
+indexes and verification work buffers. The semantic reader keeps one
+preceding extension's encoded sort key and one binding tuple for the
+active playlist. Edit values and immutable member signatures are retained
+as digests. Expanded history membership indexes count against the
+aggregate limit. Frame workspace, the admitted current record, temporary
+single-record encoding, allocator metadata, and fixed-size digest
+contexts use separate memory. The decoded limit is optional and applies
+across the supplied chain. Product routes own serialized input limits.
+
+The receiver's trust policy, stateful absorption, views, projection and
+export are separate operations. Inventory and causal closure describe the
+carried facts. Claimed provider and store coverage, the classification of
+opaque data, and authenticity require information outside the document.

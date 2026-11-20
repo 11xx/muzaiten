@@ -1,6 +1,7 @@
 #include "DocumentStructure.h"
 
 #include "CodecError.h"
+#include "DocumentTraversal.h"
 #include "RecordShape.h"
 
 #include <algorithm>
@@ -30,7 +31,6 @@ constexpr RecordKind sectionOrder[]{
     Occurrence, Former, Version, Revision, Trace, Baseline, Proposal, Binding
 };
 
-using Digest = std::array<std::uint8_t, 32>;
 using Counts = std::array<std::uint64_t, static_cast<unsigned>(Count)>;
 
 void require(bool condition, const char *rule)
@@ -122,7 +122,8 @@ void checkTrailer(const Value &body, const Counts &counts, GChecksum *hash)
 
 }
 
-Carrier checkDocumentStructure(std::istream &input, StructureOptions options)
+Carrier traverseDocument(std::istream &input, StructureOptions options, RecordVisitor *visitor,
+    std::optional<std::uint64_t> *remaining)
 try {
     FrameReader reader(input, options.decodedBudget);
     Ordering ordering(reader.carrier());
@@ -135,9 +136,9 @@ try {
         auto pending = ByteView(*frame);
         while (!pending.empty()) {
             require(!trailer, "REC-AFTER-TRAILER");
-            const auto raw = pending.first(recordSize(pending));
+            const auto [record, size] = decodeNextRecord(pending, options.recordValueBudget);
+            const auto raw = pending.first(size);
             pending = pending.subspan(raw.size());
-            const auto record = decodeRecord(raw, options.recordValueBudget);
             const auto *outer = std::get_if<Value::Map>(&record.data);
             require(outer && outer->size() == 1, "REC-KIND");
             const auto &[name, body] = outer->front();
@@ -151,6 +152,8 @@ try {
                 require(counts[static_cast<unsigned>(Header)] == 0, "REC-ORDER");
             checkRecordShape(kind, body, reader.carrier(), options.profile);
             ordering.advance(kind, body);
+            if (visitor)
+                visitor->record(reader.carrier(), kind, body, raw);
             auto &count = counts[static_cast<unsigned>(kind)];
             require(count != std::numeric_limits<std::uint64_t>::max(), "RESOURCE-REFUSED");
             ++count;
@@ -158,9 +161,22 @@ try {
         }
     }
     require(trailer, "REC-NO-TRAILER");
+    if (visitor) {
+        Digest digest;
+        gsize size = digest.size();
+        g_checksum_get_digest(hash.get(), digest.data(), &size);
+        visitor->finish(digest);
+    }
+    if (remaining)
+        *remaining = reader.remainingDecodedBudget();
     return reader.carrier();
 } catch (const std::bad_alloc &) {
     throw CodecError("RESOURCE-REFUSED");
+}
+
+Carrier checkDocumentStructure(std::istream &input, StructureOptions options)
+{
+    return traverseDocument(input, options, nullptr);
 }
 
 }

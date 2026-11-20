@@ -17,3 +17,7 @@ add_test(NAME test_musicdata_structure
     COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/check_structure.py"
             "$<TARGET_FILE:test_musicdata_codec>" "${MUZAITEN_MUSICDATA_CONTRACT}"
             "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/vectors")
+add_test(NAME test_musicdata_reader
+    COMMAND "${Python3_EXECUTABLE}" -BE "${CMAKE_CURRENT_SOURCE_DIR}/check_reader.py"
+            "$<TARGET_FILE:mdm-conform>" "$<TARGET_FILE:test_musicdata_codec>"
+            "${MUZAITEN_MUSICDATA_CONTRACT}")

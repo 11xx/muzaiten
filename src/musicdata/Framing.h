@@ -19,6 +19,7 @@ public:
     FrameReader &operator=(const FrameReader &) = delete;
 
     [[nodiscard]] Carrier carrier() const { return kind; }
+    [[nodiscard]] std::optional<std::uint64_t> remainingDecodedBudget() const { return remaining; }
     // A frame contains only complete, checked records. Drain to nullopt to establish exhaustion.
     [[nodiscard]] std::optional<Bytes> nextFrame();
 

@@ -277,9 +277,11 @@ void check(Rule rule, const Value &value, Diagnostic diagnostic = schemaError)
 void checkRegisteredValue(std::string_view record, const Value &body, ValueProfile profile)
 {
     const auto name = textMember(body, "kind");
-    static const auto grammar = compileRegex(kindPattern);
-    require(regexMatches(grammar.get(), name), record == "ext" ? "EXT-RECORD" : "KIND-NAME");
+    require(isKindName(name), record == "ext" ? "EXT-RECORD" : "KIND-NAME");
+    bool profileKind = false;
     for (const auto &shape : shapes) {
+        if (!shape.classification.empty() && shape.kind == name)
+            profileKind = true;
         if (shape.record != record || shape.kind != name)
             continue;
         if (!shape.classification.empty()) {
@@ -299,6 +301,7 @@ void checkRegisteredValue(std::string_view record, const Value &body, ValueProfi
         }
         return;
     }
+    require(profile != ValueProfile::Muzaiten || !profileKind, "PROFILE-SHAPE");
 }
 
 void digestMember(const Value &body, Diagnostic error)
@@ -354,7 +357,9 @@ void checkHeader(const Value &body, Carrier carrier)
             for (const auto &omission : std::get<Value::Array>(omissions->data)) {
                 const auto kind = textMember(omission, "kind");
                 require(oneOf(kind, "class-omitted|superseded-dropped|evidence-dropped|other")
-                            && bool(member(omission, "class")) == (kind == "class-omitted"), error);
+                            && bool(member(omission, "class")) == (kind == "class-omitted")
+                            && (kind != "class-omitted" || oneOf(textMember(omission, "class"),
+                                "public|personal|private|unclassified")), error);
             }
         }
     }
@@ -398,6 +403,27 @@ std::string_view textMember(const Value &body, std::string_view key)
 {
     const auto *value = member(body, key);
     return value ? asText(*value) : std::string_view{};
+}
+
+bool isWithheld(const Value &value)
+{
+    return withheld(value);
+}
+
+bool isKindName(std::string_view text)
+{
+    static const auto grammar = compileRegex(kindPattern);
+    return regexMatches(grammar.get(), text);
+}
+
+bool isOwnedToken(std::string_view text)
+{
+    return matchesPattern(rule_owned_token, text);
+}
+
+bool isReorderSort(const Value &value)
+{
+    return !match(rule_reorder_sort, value);
 }
 
 void checkRecordShape(RecordKind kind, const Value &body, Carrier carrier, ValueProfile profile)
