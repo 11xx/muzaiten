@@ -1,0 +1,5 @@
+{"header":{"kind":"playlist","draft":3,"format":"mzt","profile":"private","version":1,"playlist":"playlist_00000000000000000000000001","revision":"revision_00000000000000000000000001"}}
+{"recording":{"id":"recording_00000000000000000000000001","title":"Example"}}
+{"occurrence":{"id":"occurrence_00000000000000000000000001","status":"resolved","display":{"title":"Example"},"recording":"recording_00000000000000000000000001"}}
+{"ext":{"kind":"future/1","about":["recording_00000000000000000000000001"],"value":[{"$withheld":17},{"$tag":[2,{"$bytes":"0001"}]},{"$tag":[3,{"$bytes":"01"}]},{"$tag":[4,[-2,27315]]},{"$tag":[5,[-1,3]]}]}}
+{"trailer":{"counts":{"ext":1,"header":1,"recording":1,"occurrence":1},"sha256":{"$bytes":"94fd413231469f518f4655a5c49165232f23db203ff88b152839a3bd6174a35f"}}}

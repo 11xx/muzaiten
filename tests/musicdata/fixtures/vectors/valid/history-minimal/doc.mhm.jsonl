@@ -1,0 +1,6 @@
+{"header":{"draft":3,"format":"mhm","profile":"private","version":1,"coverage":{"current_state":"complete","causal_history":"complete"},"inventory":{"histories":["history_00000000000000000000000001"],"listeners":["listener_00000000000000000000000001"]},"selection":{"histories":["history_00000000000000000000000001"],"listeners":["listener_00000000000000000000000001"]},"generation":"generation_00000000000000000000000001"}}
+{"recording":{"id":"recording_00000000000000000000000001","title":"Example"}}
+{"history":{"id":"history_00000000000000000000000001","kind":"native","listener":"listener_00000000000000000000000001"}}
+{"listen":{"at":{"utc":1000,"anchor":"start","precision":"second"},"id":"listen_00000000000000000000000001","origin":"origin_00000000000000000000000001","history":"history_00000000000000000000000001","witness":"native-player","recording":"recording_00000000000000000000000001"}}
+{"annotation":{"at":1,"id":"annotation_00000000000000000000000001","kind":"rating/1","state":"set","value":70,"origin":"origin_00000000000000000000000001","subject":"recording_00000000000000000000000001","listener":"listener_00000000000000000000000001","supersedes":[]}}
+{"trailer":{"counts":{"header":1,"listen":1,"history":1,"recording":1,"annotation":1},"sha256":{"$bytes":"4a5951164da2a4a491c0148a9550633a98a7d8256fdfc1faba3e9dd7f84d5ff5"}}}
