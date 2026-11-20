@@ -41,10 +41,16 @@ def main():
             output.setframerate(48000)
             output.writeframes(struct.pack("<hh", 0, 0) * 48000)
 
+    services = None
     for line in sys.stdin:
         message = json.loads(line)
         kind = message.get("type")
+        if services and services.handle(message):
+            continue
         if kind == "hello":
+            if {"catalogue", "auth.interaction"}.intersection(message["granted"]):
+                from service_exchange import ServiceExchange
+                services = ServiceExchange(message["granted"], emit, options.fault)
             if options.fault == "hello-timeout":
                 continue
             if options.fault == "bad-json":

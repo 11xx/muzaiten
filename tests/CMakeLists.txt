@@ -686,6 +686,9 @@ add_test(NAME test_playlist_import_dialog COMMAND test_playlist_import_dialog)
 set_tests_properties(test_playlist_import_dialog PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(NAME test_extension_service_exchange
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/extension_service_exchange.py
+)
 add_test(NAME test_features_pack
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_features_pack.py $<TARGET_FILE:muzaiten-features>
             --scratch ${CMAKE_CURRENT_BINARY_DIR}/test_features_pack)
