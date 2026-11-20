@@ -9,6 +9,7 @@
 #include <QFutureWatcher>
 #include <QHash>
 #include <QQueue>
+#include <QSet>
 #include <QTimer>
 #include <QtConcurrentRun>
 #include <atomic>
@@ -25,6 +26,7 @@ constexpr char collectionInterface[] = "org.freedesktop.Secret.Collection";
 constexpr char slotAttribute[] = "org.11xx.muzaiten.slot";
 constexpr int maxPending = 32;
 constexpr int maxMemorySlots = 256;
+constexpr int maxUncertainSlots = 256;
 
 struct Task {
     QByteArray key, value;
@@ -38,7 +40,13 @@ struct Task {
 struct Answer {
     Result result = Result::Unavailable;
     QByteArray value;
-    QByteArray uncertainOwner;
+    bool uncertain = false;
+};
+
+// Only the single active keyring worker accesses these slots.
+struct KeyringOrder {
+    QByteArray owner;
+    QSet<QByteArray> uncertainSlots;
 };
 
 Result dbusFailure(const GError *error)
@@ -61,8 +69,9 @@ Result dbusFailure(const GError *error)
 
 class KeyringCall {
 public:
-    KeyringCall(const Task &request, GCancellable *cancellable) : task(request), cancel(cancellable) {}
-    Answer run(const QByteArray &uncertainOwner)
+    KeyringCall(const Task &request, GCancellable *cancellable, KeyringOrder &ordering)
+        : task(request), cancel(cancellable), order(ordering) {}
+    Answer run()
     {
         if (!task.current()) return {Result::Cancelled, {}, {}};
         g_autoptr(GError) error = nullptr;
@@ -77,8 +86,14 @@ public:
         const char *owner = nullptr;
         g_variant_get(ownerReply, "(&s)", &owner);
         if (!g_dbus_is_unique_name(owner)) return answer;
-        ownerIdentity = QByteArray(g_dbus_connection_get_guid(bus)) + '/' + owner;
-        if (ownerIdentity == uncertainOwner) return answer;
+        const auto ownerIdentity = QByteArray(g_dbus_connection_get_guid(bus)) + '/' + owner;
+        if (order.owner != ownerIdentity) {
+            order.owner = ownerIdentity;
+            order.uncertainSlots.clear();
+        }
+        if (order.uncertainSlots.contains(task.key)) return answer;
+        if (task.operation != Operation::Get && order.uncertainSlots.size() >= maxUncertainSlots)
+            return {Result::Busy, {}, false};
         destination = owner;
 
         g_autoptr(GVariant) matches = call(servicePath, serviceInterface, "SearchItems",
@@ -160,8 +175,10 @@ private:
             if (answer.result == Result::Missing && interface != itemInterface) answer.result = Result::Unavailable;
             // A lost acknowledgement gives no ordering guarantee for another mutation.
             if (mutation && (!g_dbus_error_is_remote_error(error)
-                || g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NO_REPLY)))
-                answer.uncertainOwner = ownerIdentity;
+                || g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NO_REPLY))) {
+                order.uncertainSlots.insert(task.key);
+                answer.uncertain = true;
+            }
         }
         return reply;
     }
@@ -233,9 +250,9 @@ private:
 
     const Task &task;
     GCancellable *cancel;
+    KeyringOrder &order;
     GDBusConnection *bus = nullptr;
     const char *destination = nullptr;
-    QByteArray ownerIdentity;
     Answer answer;
 };
 
@@ -305,10 +322,8 @@ public:
                 activeCancel.reset();
                 auto answer = watch->result();
                 watch->deleteLater();
-                const bool uncertain = !answer.uncertainOwner.isEmpty();
-                if (uncertain) uncertainOwner = answer.uncertainOwner;
                 const bool deliver = !stopped && task.current();
-                const auto health = deliver ? healthFor(answer.result) : uncertain ? Health::Unavailable : Health::Unchecked;
+                const auto health = deliver ? healthFor(answer.result) : answer.uncertain ? Health::Unavailable : Health::Unchecked;
                 if (*epoch && !stopped && health != Health::Unchecked && health != status.health) {
                     status.health = health;
                     if (q->changed) q->changed();
@@ -318,8 +333,8 @@ public:
                 dispatch();
             });
             timer->start(static_cast<int>(task.deadline.remainingTime()));
-            watch->setFuture(QtConcurrent::run([task = std::move(task), cancel, owner = uncertainOwner] {
-                return KeyringCall(task, cancel.get()).run(owner);
+            watch->setFuture(QtConcurrent::run([task = std::move(task), cancel, order = keyringOrder] {
+                return KeyringCall(task, cancel.get(), *order).run();
             }));
             return;
         }
@@ -352,7 +367,7 @@ public:
     const QByteArray scope;
     ExtensionSecretStatus status;
     bool running = false, stopped = false;
-    QByteArray uncertainOwner;
+    std::shared_ptr<KeyringOrder> keyringOrder = std::make_shared<KeyringOrder>();
     std::shared_ptr<GCancellable> activeCancel;
     QQueue<Task> pending;
     QHash<QByteArray, QByteArray> memory;

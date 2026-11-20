@@ -226,7 +226,7 @@ are rejected.
 | `secret_locked` | Access requires unlocking the OS keyring |
 | `secret_denied` | Access was refused or requires an interactive OS prompt |
 | `storage_unavailable` | The storage service, collection or usable encrypted session could not be reached |
-| `storage_busy` | The storage queue or session-memory capacity is full |
+| `storage_busy` | The storage queue, session memory, or tracking for unacknowledged keyring mutations has reached its limit |
 | `canceled`, `timeout`, `extension_unavailable` | The v1 request ended, expired or lost its session |
 
 The host scopes storage by the local profile, approved extension ID and
@@ -245,8 +245,10 @@ Cancellation, deadline, backend changes, disablement and binding changes
 prevent pending work from starting and suppress replies using stale
 credentials. A mutation already sent to Secret Service can finish in its
 original namespace. If its acknowledgement is lost, the host blocks further
-keyring operations against that service owner for the rest of its lifetime
-in this Muzaiten process. The client should read the slot after recovery
+operations on that scoped slot until the keyring service owner changes or
+Muzaiten restarts. Other slots remain usable. If 256 distinct slots have
+unacknowledged mutations, new mutations return `storage_busy` and unaffected
+slots remain readable. The client should read the slot after recovery
 before deciding whether to retry.
 
 The default backend uses Secret Service with a libsecret encrypted session.

@@ -411,8 +411,8 @@ private slots:
         QCOMPARE(fixture.deletes, 2);
         QCOMPARE(fixture.continuationCalls, 2);
 
-        // If a mutation times out, another operation must wait for a new
-        // service owner rather than overtake a possibly successful mutation.
+        // A lost acknowledgement blocks its own slot. Other slots can still
+        // reach the same service and receive its actual result.
         fixture.mode = FaultService::HoldDelete;
         const auto timed = f.invoke({{u"op"_s, u"delete"_s}, {u"deadline"_s, 700}});
         QTRY_COMPARE(fixture.held.member(), u"Delete"_s);
@@ -420,6 +420,11 @@ private slots:
         const auto searchesAfterTimeout = fixture.searches;
         QCOMPARE(f.call(u"get"_s), u"storage_unavailable"_s);
         QCOMPARE(fixture.searches, searchesAfterTimeout);
+        fixture.mode = FaultService::Denied;
+        QCOMPARE(f.call(u"get"_s, {}, first, u"other"_s), u"secret_denied"_s);
+        QCOMPARE(fixture.searches, searchesAfterTimeout + 1);
+        QCOMPARE(f.call(u"get"_s), u"storage_unavailable"_s);
+        QCOMPARE(fixture.searches, searchesAfterTimeout + 1);
         fixture.stop();
         QCOMPARE(f.call(u"get"_s), u"storage_unavailable"_s);
 
