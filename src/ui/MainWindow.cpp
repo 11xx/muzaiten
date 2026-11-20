@@ -2650,7 +2650,7 @@ void MainWindow::openCatalogue(const QString &extensionId, const QString &destin
     const auto destination = std::ranges::find(extension->destinations, destinationId, &ExtensionDestination::id);
     if (destination == extension->destinations.end()) return;
     if (!m_catalogueView) {
-        m_catalogueView = new ExtensionCatalogueView(m_core, m_mainStack);
+        m_catalogueView = new ExtensionCatalogueView(m_core, m_artworkCache, m_mainStack);
         m_mainStack->addWidget(m_catalogueView);
         connect(m_catalogueView, &ExtensionCatalogueView::backRequested, this, [this] {
             switchMainView(m_preCatalogueView);

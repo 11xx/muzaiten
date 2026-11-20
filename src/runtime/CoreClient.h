@@ -157,6 +157,7 @@ public:
     Async::RequestId barrier(QObject *context, std::function<void()> done);
     void openCatalogue(QUuid route, quint64 serial, QString extension, QString destination);
     void queryCatalogue(QUuid route, quint64 serial, ExtensionCatalogue::Query query);
+    void requestCatalogueArtwork(ExtensionArtwork::RouteRequest request);
     void closeCatalogueDetail(QUuid route);
     void closeCatalogue(QUuid route);
     void showWindow(); void releaseWindow(); void quit();
@@ -197,6 +198,7 @@ signals:
     void ready(); void environmentReady(RuntimeEnvironment environment);
     void extensionsChanged(); void servicesChanged();
     void catalogueUpdated(ExtensionCatalogue::Update update);
+    void catalogueArtworkUpdated(ExtensionArtwork::RouteImage update);
     void snapshotChanged(PlayerSnapshot snapshot);
     void commandFinished(CommandReply reply);
     void notice(QString message, int timeoutMs);

@@ -250,6 +250,7 @@ the object use the standard layout. Each component has a `type`.
 | --- | --- |
 | `group` | `components` in display order |
 | `heading`, `text` | `text` as plain text |
+| `header` | Plain `title`, optional plain `subtitle`, and optional `subject: {"row": n}` referencing a checked item in this reply. Row `0` is the sole item in a detail reply. Optional boolean `cover` with a subject selects that item's artwork descriptor when true. |
 | `list`, `grid` | `rows` with zero-based positions into this reply's checked `items` array, in display order. Positions may appear once per layout. An empty array displays no collection widget. Other components remain visible. Details present the one checked subject in the native detail fields. |
 | `action` | Plain `label` and `action`. Use `open-destination` with a registered destination `id` of this helper, or `search` with a literal `query` for the active account. `invoke` with a declared action `id` is unavailable in catalogue views. Unsupported verbs or destinations appear unavailable. |
 
@@ -298,8 +299,9 @@ before replying and owns cleanup of expired or interrupted staging. A
 ticket expires at the fetch request's deadline and belongs to exactly that
 resource and connection. The host sends consumption once after successful
 verification and delivers a result after the matching release reply.
-The result carries its own encoded bytes, SHA-256, format, dimensions and
-row-major RGBA8 pixels. Staging paths stay inside the transport.
+The transport verifies the encoded bytes, SHA-256, format, dimensions and
+row-major RGBA8 pixels. The desktop catalogue receives small, owned
+renditions scaled on the worker. Staging paths stay inside the transport.
 
 The host allows two admitted jobs across extensions, including verification
 and results awaiting release. One worker runs at a time with at most one
@@ -316,9 +318,13 @@ three-component JPEG. It checks the actual format and extent before the
 pixel allocation, enforces any descriptor digest or dimensions, and rejects
 incomplete files. PNG animation and progressive or multi-scan JPEG are
 unsupported. PNG transparency is preserved and color profile metadata is
-ignored. A native caller can use a placeholder or retry with a fresh ticket
-after a refusal. The application artwork cache and portable artwork facts
-have separate lifetimes.
+ignored. The desktop catalogue loads artwork for the visible area with a
+small prefetch margin and displays a placeholder after a refusal. Rows,
+headers and details retain square renditions of 32, 96 and 192 pixels. A live
+navigation can share pixels for repeated descriptors. Across navigations,
+desktop cache reuse requires a descriptor SHA-256 and current authorization
+for the exact issued descriptor. The disposable application cache holds
+rendered sizes with helper and local account scope.
 
 ### Connections and work status
 

@@ -14,6 +14,7 @@ struct Image {
     QByteArray encoded, sha256, rgba;
     QString mime;
     int width = 0, height = 0;
+    QByteArray rendition;
 };
 
 struct Result {
@@ -22,4 +23,33 @@ struct Result {
     Image image;
 };
 using Reply = std::function<void(Async::Result<Result>)>;
+
+enum class Size { Row = 32, Header = 96, Detail = 192 };
+struct CacheKey {
+    QString digest;
+    Size size;
+    bool operator==(const CacheKey &) const = default;
+};
+std::optional<CacheKey> cacheKey(const ExtensionCatalogue::Session &session,
+                                 const ExtensionCatalogue::Artwork &descriptor, Size size);
+
+struct CachedRendition {
+    CacheKey key;
+    QByteArray rgba;
+};
+struct RouteRequest {
+    QUuid route, handle;
+    quint64 serial, token;
+    bool detail;
+    Size size;
+    std::optional<CachedRendition> cached;
+};
+// Token zero revokes all pixels for the route.
+struct RouteImage {
+    QUuid route;
+    quint64 token;
+    QByteArray rgba;
+    std::optional<CacheKey> admission;
+};
 }
+Q_DECLARE_METATYPE(ExtensionArtwork::RouteImage)

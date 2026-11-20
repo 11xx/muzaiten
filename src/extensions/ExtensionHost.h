@@ -67,6 +67,7 @@ public:
     void closeCatalogue(QObject &owner);
     void openCatalogueRoute(QUuid route, quint64 serial, QString extension, QString destination);
     void queryCatalogueRoute(QUuid route, quint64 serial, ExtensionCatalogue::Query query);
+    void requestCatalogueArtwork(ExtensionArtwork::RouteRequest request);
     void closeCatalogueDetail(QUuid route);
     void closeCatalogueRoute(QUuid route);
     void cancel(Async::RequestId request);
@@ -77,6 +78,7 @@ public:
 signals:
     void extensionsChanged();
     void catalogueUpdated(ExtensionCatalogue::Update update);
+    void catalogueArtworkUpdated(ExtensionArtwork::RouteImage update);
     void secretVaultChanged();
     void notice(QString message, int timeoutMs);
     // IPC invokes use this signal. The runtime applies queue-only semantics.

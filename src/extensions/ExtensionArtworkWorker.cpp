@@ -1,9 +1,11 @@
 #include "extensions/ExtensionArtworkWorker.h"
 
 #include <QCryptographicHash>
+#include <QDataStream>
 #include <QDir>
 #include <QFile>
 #include <QScopeGuard>
+#include <QSize>
 #include <QtEndian>
 #include <algorithm>
 #include <cerrno>
@@ -21,7 +23,61 @@
 using namespace Qt::StringLiterals;
 
 namespace ExtensionArtwork {
+std::optional<CacheKey> cacheKey(const ExtensionCatalogue::Session &session,
+                                 const ExtensionCatalogue::Artwork &descriptor, Size size)
+{
+    if (!descriptor.sha256) return {};
+    QByteArray identity;
+    QDataStream fields(&identity, QIODevice::WriteOnly);
+    fields.setVersion(QDataStream::Qt_6_0);
+    fields << QByteArray("extension-artwork-v1") << session.extension << session.fingerprint << session.connection.id
+           << descriptor.ref << *descriptor.sha256 << qint32(descriptor.width.value_or(0))
+           << qint32(descriptor.height.value_or(0)) << qint32(size);
+    return CacheKey{QString::fromLatin1(QCryptographicHash::hash(identity, QCryptographicHash::Sha256).toHex()), size};
+}
+
 namespace {
+QByteArray squareRendition(const Image &image, Size size, const Permit &permit)
+{
+    const int side = static_cast<int>(size);
+    const auto fit = QSize(image.width, image.height).scaled(side, side, Qt::KeepAspectRatio);
+    // A very thin source still occupies one pixel on its short axis.
+    const int width = std::max(1, fit.width()), height = std::max(1, fit.height());
+    const int left = (side - width) / 2, top = (side - height) / 2;
+    QByteArray square(qsizetype(side) * side * 4, '\0');
+    auto *output = reinterpret_cast<uchar *>(square.data());
+    const auto *source = reinterpret_cast<const uchar *>(image.rgba.constData());
+    for (int y = 0; y < height; ++y) {
+        if (!permit.active()) return {};
+        const int firstY = y * image.height / height;
+        const int endY = std::max(firstY + 1, (y + 1) * image.height / height);
+        for (int x = 0; x < width; ++x) {
+            const int firstX = x * image.width / width;
+            const int endX = std::max(firstX + 1, (x + 1) * image.width / width);
+            const int samples = (endX - firstX) * (endY - firstY);
+            quint64 red = 0, green = 0, blue = 0, alpha = 0;
+            for (int sy = firstY; sy < endY; ++sy) {
+                const auto *pixel = source + (qsizetype(sy) * image.width + firstX) * 4;
+                for (int sx = firstX; sx < endX; ++sx, pixel += 4) {
+                    const quint64 opacity = pixel[3];
+                    red += pixel[0] * opacity;
+                    green += pixel[1] * opacity;
+                    blue += pixel[2] * opacity;
+                    alpha += opacity;
+                }
+            }
+            if (!alpha) continue;
+            // Average premultiplied samples, then write straight RGBA8.
+            auto *pixel = output + ((y + top) * side + x + left) * 4;
+            pixel[0] = uchar((red + alpha / 2) / alpha);
+            pixel[1] = uchar((green + alpha / 2) / alpha);
+            pixel[2] = uchar((blue + alpha / 2) / alpha);
+            pixel[3] = uchar((alpha + quint64(samples / 2)) / quint64(samples));
+        }
+    }
+    return square;
+}
+
 class Fd {
     int fd;
 public:
@@ -277,7 +333,7 @@ std::optional<StagedFile> stagedFile(const QJsonObject &value, QStringView ticke
 }
 
 CheckedImage verify(const Root &root, const StagedFile &file, const ExtensionCatalogue::Artwork &descriptor,
-                    const Permit &permit)
+                    const Permit &permit, std::optional<Size> rendition)
 {
     Image image;
     {
@@ -318,6 +374,14 @@ CheckedImage verify(const Root &root, const StagedFile &file, const ExtensionCat
         || (!png && image.encoded.startsWith("\x89PNG\r\n\x1a\n"))) return {{}, u"resource_mime_mismatch"_s};
     QString error = u"invalid_image"_s;
     const bool decoded = png ? decodePng(image, descriptor, permit, error) : decodeJpeg(image, descriptor, permit, error);
-    return decoded ? CheckedImage{std::move(image), {}} : CheckedImage{{}, std::move(error)};
+    if (!decoded) return {{}, std::move(error)};
+    if (rendition) {
+        if (!permit.active()) return {{}, u"canceled"_s};
+        auto scaled = squareRendition(image, *rendition, permit);
+        if (scaled.isEmpty()) return {{}, u"canceled"_s};
+        image = {};
+        image.rendition = std::move(scaled);
+    }
+    return {std::move(image), {}};
 }
 }

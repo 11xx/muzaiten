@@ -451,6 +451,20 @@ private:
         return text(object.value("id"_L1), out.target, tokenBytes) && id.match(out.target).hasMatch();
     }
 
+    bool header(const QJsonObject &object, Component &out)
+    {
+        if (!text(object.value("title"_L1), out.text)) return false;
+        if (object.contains("subtitle"_L1) && !text(object.value("subtitle"_L1), out.subtitle)) return false;
+        const auto subject = object.value("subject"_L1).toObject();
+        const auto cover = object.value("cover"_L1);
+        if (object.contains("artwork"_L1) || (!cover.isUndefined() && !cover.isBool())) return false;
+        if (!object.contains("subject"_L1)) return cover.isUndefined();
+        const auto row = subject.value("row"_L1).toInteger(-1);
+        if (subject.size() != 1 || row < 0 || row >= itemCount) return false;
+        out.subject = Component::HeaderSubject{int(row), cover.toBool()};
+        return true;
+    }
+
     bool readComponent(const QJsonObject &object, Component &out, int depth, bool &omit)
     {
         using enum Component::Kind;
@@ -463,6 +477,10 @@ private:
         if (type == "heading"_L1 || type == "text"_L1) {
             out.kind = type == "heading"_L1 ? Heading : Text;
             return text(object.value("text"_L1), out.text);
+        }
+        if (type == "header"_L1) {
+            out.kind = Header;
+            return header(object, out);
         }
         if (type == "list"_L1 || type == "grid"_L1) {
             out.kind = type == "list"_L1 ? List : Grid;

@@ -102,13 +102,16 @@ struct Detail {
 using Query = std::variant<Browse, Search, Detail>;
 
 struct Component {
-    enum class Kind { Group, Heading, Text, List, Grid, Action };
+    enum class Kind { Group, Heading, Header, Text, List, Grid, Action };
     enum class Action { OpenDestination, Search, Invoke, Unavailable };
     Kind kind = Kind::Text;
     QString text, target;
     Action action = Action::Unavailable;
     QVector<int> rows;
     QVector<Component> children;
+    QString subtitle;
+    struct HeaderSubject { int row; bool cover; };
+    std::optional<HeaderSubject> subject;
 };
 struct Presentation {
     enum class Mode { Flat, Layout, Fallback };

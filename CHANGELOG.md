@@ -15,6 +15,9 @@
 - Browse, search and inspect an approved extension catalogue from the
   Extensions menu. Destinations resume retained accounts on demand and
   provide keyboard navigation and access to account and operation status.
+- Extension catalogue rows, item details and presentation headers show
+  verified artwork for the active account. Covers load around the visible
+  area and share the existing private artwork cache budget.
 
 - The isolated Core store provides grouped ratings and preferences, citation
   status, recording sources, identifier lookup and metadata views. It retains

@@ -1,16 +1,20 @@
 #include "ui/ExtensionCatalogueView.h"
 
 #include "runtime/CoreClient.h"
+#include "scanner/ArtworkCache.h"
 
 #include <QAccessible>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QLoggingCategory>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QShortcut>
 #include <QStackedWidget>
 #include <QStyle>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <algorithm>
 #include <numeric>
@@ -19,6 +23,8 @@ using namespace Qt::StringLiterals;
 using namespace ExtensionCatalogue;
 
 namespace {
+Q_LOGGING_CATEGORY(catalogueArtworkLog, "muzaiten.catalogue.artwork", QtWarningMsg)
+
 QLabel *label(QString text = {}, bool heading = false)
 {
     auto *widget = new QLabel;
@@ -91,18 +97,18 @@ QString failure(const QString &code)
     return u"The catalogue request was refused or could not be completed."_s;
 }
 
-QVBoxLayout *resultArea(QVBoxLayout *outer)
+QScrollArea *resultArea(QVBoxLayout *outer, QVBoxLayout *&layout)
 {
     auto *scroll = new QScrollArea;
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     auto *content = new QWidget;
-    auto *layout = new QVBoxLayout(content);
+    layout = new QVBoxLayout(content);
     layout->setContentsMargins(0, 0, 0, 0);
     scroll->setWidget(content);
     outer->addWidget(scroll, 1);
-    return layout;
+    return scroll;
 }
 
 void clear(QLayout *layout)
@@ -130,8 +136,8 @@ void setStatus(QLabel *status, const QString &text)
 const auto fallbackMessage = u"This layout is unavailable. Showing standard catalogue details."_s;
 }
 
-ExtensionCatalogueView::ExtensionCatalogueView(CoreClient *client, QWidget *parent)
-    : QWidget(parent), m_client(client)
+ExtensionCatalogueView::ExtensionCatalogueView(CoreClient *client, ArtworkCache *cache, QWidget *parent)
+    : QWidget(parent), m_client(client), m_cache(cache)
 {
     setObjectName(u"extensionCatalogue"_s);
     auto *outer = new QVBoxLayout(this);
@@ -168,15 +174,19 @@ ExtensionCatalogueView::ExtensionCatalogueView(CoreClient *client, QWidget *pare
     m_pageStatus = label();
     m_pageStatus->setObjectName(u"cataloguePageStatus"_s);
     page->addWidget(m_pageStatus);
-    m_results = resultArea(page);
+    auto *pageScroll = resultArea(page, m_results);
     m_stack->addWidget(m_page);
 
     auto *detail = new QVBoxLayout(m_detail = new QWidget);
     m_detailStatus = label();
     m_detailStatus->setObjectName(u"catalogueDetailStatus"_s);
     detail->addWidget(m_detailStatus);
-    m_detailResults = resultArea(detail);
+    auto *detailScroll = resultArea(detail, m_detailResults);
     m_stack->addWidget(m_detail);
+    for (auto *scroll : {pageScroll, detailScroll}) {
+        watchCovers(scroll->viewport());
+        connect(scroll->verticalScrollBar(), &QScrollBar::valueChanged, this, &ExtensionCatalogueView::queueCovers);
+    }
 
     connect(m_back, &QPushButton::clicked, this, &ExtensionCatalogueView::back);
     new QShortcut(QKeySequence(Qt::Key_Escape), this, this, &ExtensionCatalogueView::back, Qt::WidgetWithChildrenShortcut);
@@ -202,6 +212,8 @@ ExtensionCatalogueView::ExtensionCatalogueView(CoreClient *client, QWidget *pare
         requestPage(std::move(query));
     });
     connect(client, &CoreClient::catalogueUpdated, this, &ExtensionCatalogueView::accept);
+    connect(client, &CoreClient::catalogueArtworkUpdated, this, &ExtensionCatalogueView::acceptCover);
+    if (cache) connect(cache, &ArtworkCache::extensionRenditionReady, this, &ExtensionCatalogueView::sendCover);
 }
 
 ExtensionCatalogueView::~ExtensionCatalogueView() { leave(); }
@@ -234,6 +246,7 @@ void ExtensionCatalogueView::leave()
     if (m_route.isNull()) return;
     if (m_client) m_client->closeCatalogue(m_route);
     m_route = {};
+    m_session = {};
     m_ready = false;
     m_opening = false;
     clearPage();
@@ -243,13 +256,18 @@ void ExtensionCatalogueView::leave()
 
 void ExtensionCatalogueView::clearPage()
 {
+    m_pageCovers = {};
     m_next = {};
     m_items.clear();
     m_listFocus.clear();
     clear(m_results);
 }
 
-void ExtensionCatalogueView::clearDetail() { clear(m_detailResults); }
+void ExtensionCatalogueView::clearDetail()
+{
+    m_detailCovers = {};
+    clear(m_detailResults);
+}
 
 void ExtensionCatalogueView::controls()
 {
@@ -293,6 +311,7 @@ void ExtensionCatalogueView::back()
     m_stack->setCurrentWidget(m_page);
     controls();
     if (m_listFocus) m_listFocus->setFocus(Qt::OtherFocusReason);
+    queueCovers();
 }
 
 void ExtensionCatalogueView::accept(Update update)
@@ -303,6 +322,7 @@ void ExtensionCatalogueView::accept(Update update)
     if (!update.reply.ok()) {
         if (!update.serial) {
             m_ready = false;
+            m_session = {};
             clearPage();
             clearDetail();
             m_stack->setCurrentWidget(m_page);
@@ -313,11 +333,18 @@ void ExtensionCatalogueView::accept(Update update)
         return;
     }
     auto result = std::move(*update.reply.value);
+    m_session = result.session;
     m_account = result.session.connection.id;
     m_ready = true;
-    if (auto *page = std::get_if<Page>(&result.content)) displayPage(std::move(*page), result.presentation);
-    else displayDetail(std::get<Item>(result.content), result.presentation);
+    if (auto *page = std::get_if<Page>(&result.content)) {
+        m_pageCovers.serial = update.serial;
+        displayPage(std::move(*page), result.presentation);
+    } else {
+        m_detailCovers.serial = update.serial;
+        displayDetail(std::get<Item>(result.content), result.presentation);
+    }
     controls();
+    queueCovers();
 }
 
 void ExtensionCatalogueView::displayPage(Page page, const Presentation &presentation)
@@ -329,7 +356,7 @@ void ExtensionCatalogueView::displayPage(Page page, const Presentation &presenta
         ? u"1 result on this page"_s : u"%1 results on this page"_s.arg(count);
     setStatus(m_pageStatus, presentation.mode == Presentation::Mode::Fallback ? fallbackMessage : summary);
     if (presentation.mode == Presentation::Mode::Layout) {
-        render(m_results, presentation.components, false);
+        render(m_results, presentation.components);
     } else if (count) {
         QVector<int> rows(count);
         std::iota(rows.begin(), rows.end(), 0);
@@ -341,10 +368,7 @@ void ExtensionCatalogueView::displayPage(Page page, const Presentation &presenta
 void ExtensionCatalogueView::displayDetail(const Item &item, const Presentation &presentation)
 {
     setStatus(m_detailStatus, presentation.mode == Presentation::Mode::Fallback ? fallbackMessage : kind(item.kind));
-    auto *cover = label();
-    cover->setAccessibleName(u"Artwork placeholder"_s);
-    cover->setPixmap(style()->standardIcon(QStyle::SP_FileIcon).pixmap(48));
-    m_detailResults->addWidget(cover);
+    coverLabel(m_detailResults, item, ExtensionArtwork::Size::Detail, true);
     m_detailResults->addWidget(label(itemTitle(item), true));
     const auto artist = credits(item);
     const auto version = fact(item.fields.version);
@@ -352,11 +376,11 @@ void ExtensionCatalogueView::displayDetail(const Item &item, const Presentation 
     m_detailResults->addWidget(label(artist.isEmpty() ? u"Artist credit unavailable"_s : artist));
     m_detailResults->addWidget(label(version.isEmpty() ? u"Version unavailable"_s : u"Version: %1"_s.arg(version)));
     m_detailResults->addWidget(label(released.isEmpty() ? u"Release date unavailable"_s : u"Released: %1"_s.arg(released)));
-    if (presentation.mode == Presentation::Mode::Layout) render(m_detailResults, presentation.components, true);
+    if (presentation.mode == Presentation::Mode::Layout) render(m_detailResults, presentation.components, &item);
     m_detailResults->addStretch();
 }
 
-void ExtensionCatalogueView::render(QVBoxLayout *layout, const QVector<Component> &components, bool detail)
+void ExtensionCatalogueView::render(QVBoxLayout *layout, const QVector<Component> &components, const Item *detail)
 {
     using enum Component::Kind;
     for (const auto &component : components) {
@@ -370,6 +394,19 @@ void ExtensionCatalogueView::render(QVBoxLayout *layout, const QVector<Component
         case Heading: case Text:
             layout->addWidget(label(component.text, component.kind == Heading));
             break;
+        case Header: {
+            auto *header = new QHBoxLayout;
+            layout->addLayout(header);
+            if (component.subject && component.subject->cover) {
+                const auto &subject = detail ? *detail : m_items.at(component.subject->row);
+                coverLabel(header, subject, ExtensionArtwork::Size::Header, detail != nullptr);
+            }
+            auto *titles = new QVBoxLayout;
+            titles->addWidget(label(component.text, true));
+            if (!component.subtitle.isEmpty()) titles->addWidget(label(component.subtitle));
+            header->addLayout(titles, 1);
+            break;
+        }
         case List: case Grid:
             // Detail already presents its single exact subject as native fields.
             if (!detail && !component.rows.isEmpty()) collection(layout, component.rows, component.kind == Grid);
@@ -394,22 +431,160 @@ void ExtensionCatalogueView::collection(QVBoxLayout *layout, const QVector<int> 
         list->setViewMode(QListView::IconMode);
         list->setGridSize(QSize(200, 104));
     }
-    const QIcon placeholder = style()->standardIcon(QStyle::SP_FileIcon);
     for (const auto row : rows) {
         const auto &item = m_items.at(row);
         QStringList subtitle{kind(item.kind)};
         if (const auto artist = credits(item); !artist.isEmpty()) subtitle.prepend(artist);
         if (const auto version = fact(item.fields.version); !version.isEmpty()) subtitle.append(version);
-        auto *entry = new QListWidgetItem(placeholder, itemTitle(item) + u'\n' + subtitle.join(u" · "_s), list);
+        const auto title = itemTitle(item);
+        auto *entry = new QListWidgetItem(title + u'\n' + subtitle.join(u" · "_s), list);
         entry->setData(Qt::UserRole, row);
+        addCover(item, ExtensionArtwork::Size::Row, {.title = title, .list = list, .row = entry}, false);
     }
     list->setMinimumHeight(grid ? 120 : 80);
     list->setMaximumHeight(grid ? 320 : 360);
     layout->addWidget(list, 1);
     list->setCurrentRow(0);
+    watchCovers(list->viewport());
+    connect(list->verticalScrollBar(), &QScrollBar::valueChanged, this, &ExtensionCatalogueView::queueCovers);
+    connect(list->horizontalScrollBar(), &QScrollBar::valueChanged, this, &ExtensionCatalogueView::queueCovers);
     connect(list, &QListWidget::itemActivated, this, [this](QListWidgetItem *entry) {
         requestDetail(m_items.at(entry->data(Qt::UserRole).toInt()));
     });
+}
+
+bool ExtensionCatalogueView::eventFilter(QObject *object, QEvent *event)
+{
+    if (event->type() == QEvent::Show || event->type() == QEvent::Resize) queueCovers();
+    return QWidget::eventFilter(object, event);
+}
+
+void ExtensionCatalogueView::watchCovers(QWidget *widget)
+{
+    widget->installEventFilter(this);
+}
+
+void ExtensionCatalogueView::queueCovers()
+{
+    if (m_coversScheduled) return;
+    m_coversScheduled = true;
+    QTimer::singleShot(0, this, [this] {
+        m_coversScheduled = false;
+        loadCovers();
+    });
+}
+
+void ExtensionCatalogueView::loadCovers()
+{
+    using namespace ExtensionArtwork;
+    if (!m_client || m_route.isNull() || !isVisible()) return;
+    const bool detail = m_stack->currentWidget() == m_detail;
+    auto &surface = detail ? m_detailCovers : m_pageCovers;
+    if (!surface.serial) return;
+    for (qsizetype index = 0; index < surface.covers.size() && m_coverJobs.size() < maxPending; ++index) {
+        auto &cover = surface.covers[index];
+        if (cover.requested || !std::ranges::any_of(cover.targets, [](const auto &target) {
+                if (target.label) return !target.label->visibleRegion().isEmpty();
+                const auto bounds = target.list->visualItemRect(target.row);
+                return target.list->viewport()->visibleRegion().intersects(bounds.adjusted(-48, -48, 48, 48));
+            })) continue;
+        cover.requested = true;
+        const auto token = ++m_coverToken;
+        const auto key = cacheKey(m_session, cover.descriptor, cover.size);
+        m_coverJobs.insert(token, {m_route, surface.serial, detail, index, key});
+        qCDebug(catalogueArtworkLog) << "Pending catalogue renditions" << m_coverJobs.size();
+        if (key && m_cache) m_cache->lookupExtensionRendition(m_route, token, *key);
+        else sendCover(m_route, token);
+    }
+}
+
+void ExtensionCatalogueView::sendCover(QUuid route, quint64 token, QImage cached)
+{
+    using namespace ExtensionArtwork;
+    const auto job = m_coverJobs.constFind(token);
+    if (job == m_coverJobs.cend() || job->route != route) return;
+    const auto &surface = job->detail ? m_detailCovers : m_pageCovers;
+    if (route != m_route || job->serial != surface.serial || !m_client) {
+        m_coverJobs.remove(token);
+        queueCovers();
+        return;
+    }
+    const auto &cover = surface.covers.at(job->index);
+    RouteRequest request{m_route, cover.descriptor.handle, surface.serial, token, job->detail, cover.size, {}};
+    if (!cached.isNull() && job->cacheKey) {
+        const auto image = std::move(cached).convertToFormat(QImage::Format_RGBA8888);
+        request.cached.emplace(CachedRendition{*job->cacheKey,
+            QByteArray(reinterpret_cast<const char *>(image.constBits()), image.sizeInBytes())});
+    }
+    m_client->requestCatalogueArtwork(std::move(request));
+}
+
+void ExtensionCatalogueView::acceptCover(ExtensionArtwork::RouteImage update)
+{
+    if (update.token == 0) {
+        if (update.route != m_route) return;
+        for (auto *surface : {&m_pageCovers, &m_detailCovers}) {
+            surface->serial = 0;
+            for (const auto &cover : surface->covers)
+                for (const auto &target : cover.targets) setCover(target, cover.size, {});
+            surface->covers.clear();
+        }
+        return;
+    }
+    const auto job = m_coverJobs.find(update.token);
+    if (job == m_coverJobs.end() || job->route != update.route) return;
+    const auto completed = job.value();
+    m_coverJobs.erase(job);
+    queueCovers();
+    const auto &surface = completed.detail ? m_detailCovers : m_pageCovers;
+    if (update.route != m_route || completed.serial != surface.serial || update.rgba.isEmpty()) return;
+    const auto &cover = surface.covers.at(completed.index);
+    const int side = static_cast<int>(cover.size);
+    if (update.rgba.size() != side * side * 4) return;
+    auto image = QImage(reinterpret_cast<const uchar *>(update.rgba.constData()), side, side, QImage::Format_RGBA8888).copy();
+    if (m_cache && update.admission) m_cache->storeExtensionRendition(*update.admission, image);
+    const QIcon icon(QPixmap::fromImage(std::move(image)));
+    for (const auto &target : cover.targets) setCover(target, cover.size, icon);
+}
+
+void ExtensionCatalogueView::setCover(const CoverTarget &target, ExtensionArtwork::Size size, const QIcon &icon)
+{
+    const auto description = (icon.isNull() ? u"Artwork unavailable for %1"_s : u"Cover artwork for %1"_s).arg(target.title);
+    const auto image = icon.isNull() ? style()->standardIcon(QStyle::SP_FileIcon) : icon;
+    if (target.label) {
+        const int side = icon.isNull() ? 48 : static_cast<int>(size);
+        target.label->setPixmap(image.pixmap(side));
+        target.label->setAccessibleName(description);
+    } else {
+        target.row->setIcon(image);
+        target.row->setData(Qt::AccessibleDescriptionRole, description);
+    }
+}
+
+void ExtensionCatalogueView::addCover(const Item &item, ExtensionArtwork::Size size, CoverTarget target, bool detail)
+{
+    setCover(target, size, {});
+    if (!item.artwork || item.artwork->handle.isNull()) return;
+    auto &covers = (detail ? m_detailCovers : m_pageCovers).covers;
+    const auto &art = *item.artwork;
+    const auto match = std::ranges::find_if(covers, [&](const auto &cover) {
+        const auto &candidate = cover.descriptor;
+        return cover.size == size && candidate.ref == art.ref && candidate.sha256 == art.sha256
+            && candidate.width == art.width && candidate.height == art.height;
+    });
+    // Each native target keeps at most one fixed-size pixmap. A repeated
+    // descriptor in the same navigation and rendition shares its pixels.
+    if (match == covers.end()) covers.append({art, size, {std::move(target)}});
+    else match->targets.append(std::move(target));
+}
+
+void ExtensionCatalogueView::coverLabel(QLayout *layout, const Item &item, ExtensionArtwork::Size size, bool detail)
+{
+    auto *cover = label();
+    cover->setFixedSize(static_cast<int>(size), static_cast<int>(size));
+    cover->setAlignment(Qt::AlignCenter);
+    layout->addWidget(cover);
+    addCover(item, size, {.title = itemTitle(item), .label = cover}, detail);
 }
 
 void ExtensionCatalogueView::action(QVBoxLayout *layout, const Component &component)

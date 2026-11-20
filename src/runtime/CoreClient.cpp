@@ -151,6 +151,7 @@ CoreClient::CoreClient(RuntimeHost &host, QObject *parent)
     connect(&host, &RuntimeHost::scrobbleDestinationDisabled, this, &CoreClient::scrobbleDestinationDisabled);
     connect(&host, &RuntimeHost::extensionsChanged, this, &CoreClient::extensionsChanged);
     connect(&host, &RuntimeHost::catalogueUpdated, this, &CoreClient::catalogueUpdated);
+    connect(&host, &RuntimeHost::catalogueArtworkUpdated, this, &CoreClient::catalogueArtworkUpdated);
     connect(&host, &RuntimeHost::servicesChanged, this, &CoreClient::servicesChanged);
     connect(&host, &RuntimeHost::scanProgress, this, &CoreClient::scanProgress);
     connect(&host, &RuntimeHost::scanFinished, this, &CoreClient::scanFinished);
@@ -241,6 +242,18 @@ void CoreClient::queryCatalogue(QUuid route, quint64 serial, ExtensionCatalogue:
 void CoreClient::closeCatalogueDetail(QUuid route)
 {
     post([route](AppCore &core) { if (auto *host = core.extensionHost()) host->closeCatalogueDetail(route); });
+}
+void CoreClient::requestCatalogueArtwork(ExtensionArtwork::RouteRequest request)
+{
+    const auto route = request.route;
+    const auto token = request.token;
+    queryValue(this, [request = std::move(request)](AppCore &core) mutable {
+        auto *host = core.extensionHost();
+        if (host) host->requestCatalogueArtwork(std::move(request));
+        return host != nullptr;
+    }, [this, route, token](Async::Result<bool> result) {
+        if (!result.ok() || !*result.value) emit catalogueArtworkUpdated({route, token, {}, {}});
+    });
 }
 void CoreClient::closeCatalogue(QUuid route)
 {

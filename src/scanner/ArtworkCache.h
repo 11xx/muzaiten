@@ -8,6 +8,7 @@
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QString>
+#include <QUuid>
 
 #include <QtTypes>
 
@@ -15,6 +16,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <optional>
+#include <utility>
+
+namespace ExtensionArtwork { struct CacheKey; }
 
 class QThread;
 class QTimer;
@@ -91,6 +96,8 @@ public:
     // Replies carry back token+generation.
     void requestArtwork(const QString &token, const QString &directory, const QString &filePath, int pixelSize,
                         quint64 generation);
+    void lookupExtensionRendition(QUuid route, quint64 token, const ExtensionArtwork::CacheKey &key);
+    void storeExtensionRendition(const ExtensionArtwork::CacheKey &key, const QImage &image);
 
     Q_INVOKABLE void reportStatus();
     // Returns retained database pages to the allocator.
@@ -104,6 +111,7 @@ signals:
     void cacheUnavailable(QString path, QString error);
     void artworkReady(QString token, QImage image, quint64 generation);
     void artworkMissing(QString token, quint64 generation);
+    void extensionRenditionReady(QUuid route, quint64 token, QImage image);
     void usageChanged(ArtworkCacheUsage usage);
 
 private slots:
@@ -149,6 +157,7 @@ private:
     bool walOverBrake() const;
 
     QString m_dbPath;
+    std::optional<std::pair<quint64, quint64>> m_cacheFileIdentity;
     QString m_connectionName;
     QThread *m_thread = nullptr;
     QSqlDatabase m_db;
@@ -196,6 +205,8 @@ public:
     void requestUsage();
     void requestArtwork(const QString &token, const QString &directory, const QString &filePath,
                         int pixelSize, quint64 generation);
+    void lookupExtensionRendition(QUuid route, quint64 token, const ExtensionArtwork::CacheKey &key);
+    void storeExtensionRendition(const ExtensionArtwork::CacheKey &key, const QImage &image);
     Q_INVOKABLE void reportStatus();
     // Asks the worker to return retained pages to the allocator.
     Q_INVOKABLE void releaseCacheMemory();
@@ -205,6 +216,7 @@ signals:
     void cacheUnavailable(QString path, QString error);
     void artworkReady(QString token, QImage image, quint64 generation);
     void artworkMissing(QString token, quint64 generation);
+    void extensionRenditionReady(QUuid route, quint64 token, QImage image);
     void usageChanged(ArtworkCacheUsage usage);
 private:
     void attach(ArtworkCacheWorker *worker);

@@ -68,6 +68,16 @@ player bar uses `View > Album art resolution…` (`artwork.size`, 1024 px by
 default). A cover that fills its square opaquely is stored as an RGB PNG;
 letterboxed covers keep transparent bars.
 
+Extension catalogue rows, headers and details use small rendered covers in
+the same budget and retention ledger. A rendition can persist when the
+checked descriptor names its content digest and the cache path and SQLite
+files establish private ownership and access. Reuse requires the same
+approved helper fingerprint, local account, bounded resource descriptor and
+rendition size, plus a live catalogue and artwork grant. Digest-free covers
+live in the open navigation. If the disposable cache refuses storage, a
+freshly verified cover can still display from memory. The helper staging
+directory has its own transport requirements.
+
 ### Budget
 
 The cache holds PNG data up to a payload budget, set in `View > Artwork
@@ -77,7 +87,7 @@ budget computed from this library and recomputed whenever the library, the
 grid's request size or the album art resolution changes:
 
 - the number of albums in the library, times the mean PNG size of a cover at
-  the grid's current request size, measured from the cache's own covers once
+  the grid's current request size, measured from cached local covers once
   it holds 50 at that size and estimated at 1.5 bytes per pixel before then;
 - plus 25% headroom for superseded source revisions, Music Explorer drawing
   at a neighbouring ladder size, and covers larger than the mean;

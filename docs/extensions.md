@@ -76,11 +76,13 @@ first page. Select a result and press **Enter** to see its exact details.
 then from the catalogue to the preceding Muzaiten view. On restart, Muzaiten
 restores the local view and leaves the catalogue closed until you open it.
 
-Helpers can supply an optional layout made of native headings, text,
-lists, grids and navigation buttons. If the layout is unavailable, the
-standard view shows the checked catalogue result. Catalogue artwork uses a
-placeholder. Playback and queue actions remain in their usual controls and
-extension action menus.
+Helpers can supply an optional layout made of native headers, headings,
+text, lists, grids and navigation buttons. If the layout is unavailable, the
+standard view shows the checked catalogue result. With the artwork grant,
+visible results, item details and headers can show verified covers for the
+active account. Missing or refused artwork gets an accessible placeholder.
+Playback and queue actions remain in their usual controls and extension
+action menus.
 
 ## Sign in
 

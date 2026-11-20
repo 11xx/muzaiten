@@ -22,6 +22,11 @@ ArtworkCache::ArtworkCache(QString, QObject *parent) : QObject(parent) {}
 ArtworkCache::ArtworkCache(QString, ArtworkRetentionLimits, QObject *parent) : QObject(parent) {}
 ArtworkCache::~ArtworkCache() = default;
 void ArtworkCache::requestArtwork(const QString &, const QString &, const QString &, int, quint64) {}
+void ArtworkCache::lookupExtensionRendition(QUuid route, quint64 token, const ExtensionArtwork::CacheKey &)
+{
+    emit extensionRenditionReady(route, token, {});
+}
+void ArtworkCache::storeExtensionRendition(const ExtensionArtwork::CacheKey &, const QImage &) {}
 void ArtworkCache::setBudgetInputs(const ArtworkBudgetInputs &) {}
 void ArtworkCache::requestUsage() {}
 void ArtworkCache::reportStatus() {}
