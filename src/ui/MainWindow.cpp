@@ -1,4 +1,5 @@
 #include "ui/MainWindow.h"
+#include "ui/ScrobbleCredentialsDialog.h"
 
 #include "app/AppPaths.h"
 
@@ -86,6 +87,7 @@
 #include "ui/TrackTable.h"
 #include "ui/UiMetrics.h"
 
+#include <QComboBox>
 #include <QAction>
 #include <QApplication>
 #include <QCoreApplication>
@@ -712,7 +714,6 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     });
     connect(m_core, &CoreClient::lastFmAuthenticationFailed, this, [this](const QString &message) {
         statusBar()->showMessage(message, 10000);
-        QMessageBox::warning(this, QStringLiteral("Last.fm"), message);
     });
     connect(m_core, &CoreClient::backfillStatusChanged, this, &MainWindow::updateBackfillStatusDisplay);
     connect(m_core, &CoreClient::scrobbleBacklogProcessed, this,
@@ -734,10 +735,14 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
                 QString message;
                 switch (result.outcome) {
                 case ScrobbleTestResult::Outcome::Accepted:
-                    message = QStringLiteral("%1 token valid: connected as %2").arg(name, result.userName);
+                    message = result.userName.isEmpty() ? QStringLiteral("%1 accepted its credential.").arg(name)
+                        : QStringLiteral("%1 token valid: connected as %2").arg(name, result.userName);
                     break;
                 case ScrobbleTestResult::Outcome::Rejected:
                     message = QStringLiteral("%1 token is invalid.").arg(name);
+                    break;
+                case ScrobbleTestResult::Outcome::StorageUnavailable:
+                    message = QStringLiteral("%1 credential unavailable. Check the Scrobblers panel.").arg(name);
                     break;
                 case ScrobbleTestResult::Outcome::Unanswered:
                     message = QStringLiteral("%1 did not answer, so its token was not checked. %2")
@@ -751,8 +756,10 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
                 if (m_openScrobblersPanel != nullptr) {
                     m_openScrobblersPanel->adoptEnabledState(destinationId, false);
                 }
-                statusBar()->showMessage(message, 15000);
-                QMessageBox::warning(this, scrobbleDestinationName(destinationId), message);
+                if (!message.isEmpty()) {
+                    statusBar()->showMessage(message, 15000);
+                    QMessageBox::warning(this, scrobbleDestinationName(destinationId), message);
+                }
             });
     connect(m_core, &CoreClient::scrobbleSubmissionFailed, this, [this](const QString &, const QString &message) { statusBar()->showMessage(message, 10000); });
     connect(m_core, &CoreClient::snapshotChanged, this, [this](const PlayerSnapshot &snapshot) {
@@ -1124,6 +1131,8 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
                         message = service == QLatin1String("listenbrainz")
                             ? QStringLiteral("Set a ListenBrainz token first")
                             : QStringLiteral("Set Last.fm credentials first");
+                    } else if (*result.value == QLatin1String("credential-storage-unavailable")) {
+                        message = QStringLiteral("Check ListenBrainz credential storage in the Scrobblers panel");
                     } else if (*result.value == QLatin1String("unknown-service")) {
                         message = QStringLiteral("Unknown backfill service \"%1\"").arg(service);
                     }
@@ -4401,31 +4410,37 @@ void MainWindow::showListeningHistory() { showScrobblingDialog(ScrobblingDialog:
 void MainWindow::showScrobblingDialog(ScrobblingDialog::Tab tab)
 {
     ScrobblersPanel::Callbacks callbacks;
-    callbacks.readToken = [this](const QString &id) {
-        return m_librarySettings->setting(ScrobbleDestinationConfig::tokenSettingKey(id));
+    callbacks.openCredentials = [this](const ScrobbleDestination &destination) {
+        showScrobbleCredentials(*m_core, m_openScrobblersPanel, destination);
     };
-    callbacks.writeToken = [this](const QString &id, const QString &token) {
-        const QString key = ScrobbleDestinationConfig::tokenSettingKey(id);
-        if (key.isEmpty()) {
-            return;
-        }
-        m_librarySettings->setSetting(key, token);
+    callbacks.removeCredential = [this](const QString &id, std::function<void(QString)> done) {
+        const QPointer<ScrobblersPanel> panel(m_openScrobblersPanel);
+        m_core->post([panel, id, done = std::move(done)](AppCore &core) {
+            core.disconnectScrobbleCredential(id, [panel, done](auto result) {
+                if (!panel) return;
+                QMetaObject::invokeMethod(panel, [panel, done, result] {
+                    if (panel) done(result == ScrobbleSessions::Result::Ok ? QString() : scrobbleStorageOutcome(result));
+                }, Qt::QueuedConnection);
+            });
+        });
     };
-    callbacks.removeToken = [this](const QString &id) {
-        const QString key = ScrobbleDestinationConfig::tokenSettingKey(id);
-        if (key.isEmpty()) {
-            return;
-        }
-        // Blanking the value would leave a row keyed by a destination that no
-        // longer exists, holding a credential the user asked to be rid of.
-        m_librarySettings->removeSetting(key);
+    callbacks.credentialStatus = [this](const QString &id, QObject *context, std::function<void(QString)> done) {
+        m_core->post([owner = QPointer<QObject>(context), id, done = std::move(done)](AppCore &core) {
+            core.scrobbleCredentialStatus(id, [owner, done](ScrobbleSessions::Status status) {
+                if (!owner) return;
+                QMetaObject::invokeMethod(owner, [owner, done, status] {
+                    if (!owner) return;
+                    const bool legacy = status.legacyActive;
+                    const QString text = status.result == ScrobbleSessions::Result::Ok
+                        ? legacy ? QStringLiteral("Legacy copy") : QStringLiteral("Credential available")
+                        : scrobbleStorageOutcome(status.result);
+                    done(text);
+                }, Qt::QueuedConnection);
+            });
+        });
     };
-    callbacks.lastFmConfigured = [this]() {
-        return !m_librarySettings->setting(QStringLiteral("lastfm.sessionKey")).isEmpty();
-    };
-    callbacks.testDestination = [this](const QString &id, quint64 requestId, const QString &apiRoot,
-                                      const QString &token) {
-        m_core->post([id, requestId, apiRoot, token](AppCore &core) { core.listenBrainzHub()->validateToken(id, requestId, apiRoot, token); });
+    callbacks.testCredential = [this](const QString &id, quint64 requestId, const QString &apiRoot) {
+        m_core->post([id, requestId, apiRoot](AppCore &core) { core.testScrobbleCredential(id, requestId, apiRoot); });
     };
     callbacks.saveDestinations = [this](const ScrobbleDestinationSet &destinations) {
         m_core->setScrobbleDestinations(destinations);
@@ -4476,14 +4491,7 @@ void MainWindow::showScrobblingDialog(ScrobblingDialog::Tab tab)
     // window is open; the panel has to hear about it or its next save writes
     // the state back.
     m_openScrobblersPanel = scrobblers;
-    // Saved and applied together: while the two disagree, anything delivered in
-    // between goes out under credentials the destination has stopped using and
-    // is recorded as sent. Fields commit when they are left, so this is one
-    // apply per completed edit rather than one per keystroke.
-    connect(scrobblers, &ScrobblersPanel::applyRequested, this, [this]() {
-        configureListenBrainz();
-        configureLastFm();
-    });
+    connect(m_core, &CoreClient::scrobbleCredentialsChanged, scrobblers, &ScrobblersPanel::refreshCredentialStatus);
     ScrobblingDialog dialog(scrobblers, history, this);
     dialog.showTab(tab);
     // Test results come back from the worker thread; route them to the panel
@@ -4723,104 +4731,136 @@ void MainWindow::showLastFmSettings()
     layout->addWidget(buttons);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 
-    // --- refreshStatus: updates label and button label based on current DB state ---
-    const auto refreshStatus = [this, status, actionButton, state]() {
-        const QString username = m_librarySettings->setting(QStringLiteral("lastfm.username"));
-        const bool connected = !m_librarySettings->setting(QStringLiteral("lastfm.sessionKey")).isEmpty();
-        state->confirming = false;
-        state->confirmTimer->stop();
-        if (connected) {
-            const QString text = username.isEmpty()
-                ? QStringLiteral("Connected to Last.fm")
-                : QStringLiteral("Connected as %1").arg(username);
-            status->setText(text);
-            status->setStyleSheet(QStringLiteral("font-weight: 600; color: #2e9e3f;"));
-            actionButton->setText(QStringLiteral("Log out"));
-            actionButton->setEnabled(true);
-        } else {
-            status->setText(QStringLiteral("Not connected"));
-            status->setStyleSheet(QString());
-            actionButton->setText(QStringLiteral("Log in to Last.fm"));
-            actionButton->setEnabled(true);
-        }
+    auto *storage = scrobbleStorageChoices(&dialog);
+    auto *storageRow = new QHBoxLayout;
+    storageRow->addWidget(storage);
+    auto *manage = new QPushButton(QStringLiteral("Credentials…"), &dialog);
+    manage->setObjectName(QStringLiteral("lastfm.credentials"));
+    auto *rotate = new QPushButton(QStringLiteral("Authorize again"), &dialog);
+    rotate->setObjectName(QStringLiteral("lastfm.rotate"));
+    storageRow->addWidget(manage);
+    storageRow->addWidget(rotate);
+    storageRow->addStretch();
+    layout->insertLayout(2, storageRow);
+    actionButton->setObjectName(QStringLiteral("lastfm.accountAction"));
+    status->setTextFormat(Qt::PlainText);
+    status->setObjectName(QStringLiteral("lastfm.accountStatus"));
+    const auto id = ScrobbleDestinationConfig::lastFmId();
+    const auto current = std::make_shared<std::optional<ScrobbleSessions::Status>>();
+    const auto refreshing = std::make_shared<quint64>(0);
+
+    const auto refreshStatus = [this, &dialog, id, current, refreshing, status, actionButton, rotate, storage, state] {
+        const auto revision = ++*refreshing;
+        auto reply = [owner = QPointer<QDialog>(&dialog), current, refreshing, revision, status, actionButton,
+                      rotate, storage, state](ScrobbleSessions::Status view) {
+            if (!owner) return;
+            QMetaObject::invokeMethod(owner, [owner, current, refreshing, revision, status, actionButton,
+                                             rotate, storage, state, view] {
+                if (!owner || revision != *refreshing) return;
+                *current = view;
+                state->confirming = false;
+                state->confirmTimer->stop();
+                const bool owned = view.backend.has_value() || view.legacy;
+                const bool connected = view.result == ScrobbleSessions::Result::Ok;
+                status->setText(connected && !view.account.isEmpty() ? QStringLiteral("Connected as %1").arg(view.account)
+                                                                 : scrobbleStorageOutcome(view.result));
+                const bool canLogIn = !view.legacyActive
+                    && (!view.backend || view.result == ScrobbleSessions::Result::Missing);
+                actionButton->setText(canLogIn ? QStringLiteral("Log in to Last.fm") : QStringLiteral("Log out"));
+                actionButton->setEnabled(view.result != ScrobbleSessions::Result::Busy);
+                rotate->setEnabled(view.backend.has_value() && connected);
+                storage->setEnabled(!owned);
+                if (view.backend) storage->setCurrentIndex(storage->findData(static_cast<int>(*view.backend)));
+            }, Qt::QueuedConnection);
+        };
+        m_core->post([id, reply](AppCore &core) { core.scrobbleCredentialStatus(id, reply); });
     };
+    actionButton->setEnabled(false);
+    rotate->setEnabled(false);
     refreshStatus();
 
-    // --- Persist credentials from the drawer fields ---
     const auto persistCredentials = [this, apiKey, sharedSecret]() {
         m_librarySettings->setSetting(QStringLiteral("lastfm.apiKey"), apiKey->text().trimmed());
         m_librarySettings->setSetting(QStringLiteral("lastfm.sharedSecret"), sharedSecret->text().trimmed());
         configureLastFm();
     };
-
-    // --- Logout helper (shared by button click and confirm-timer path) ---
-    const auto doLogout = [this, refreshStatus]() {
-        m_core->post([](AppCore &core) { QMetaObject::invokeMethod(core.lastFmScrobbler(), "cancelAuthentication", Qt::QueuedConnection); });
-        m_librarySettings->removeSetting(QStringLiteral("lastfm.sessionKey"));
-        m_librarySettings->removeSetting(QStringLiteral("lastfm.username"));
-        setScrobbleDestinationEnabled(ScrobbleDestinationConfig::lastFmId(), false);
-        configureLastFm();
-        refreshStatus();
+    const auto login = [this, persistCredentials, actionButton, rotate, status, storage, refreshing] {
+        persistCredentials();
+        const QString key = lastFmApiKey();
+        const QString secret = lastFmSharedSecret();
+        if (key.isEmpty() || secret.isEmpty()) {
+            status->setText(QStringLiteral("Enter a Last.fm API key and shared secret first."));
+            return;
+        }
+        ++*refreshing;
+        actionButton->setEnabled(false);
+        rotate->setEnabled(false);
+        storage->setEnabled(false);
+        status->setText(QStringLiteral("Waiting for browser authorization…"));
+        m_core->post([key, secret, backend = selectedScrobbleStorage(storage)](AppCore &core) {
+            core.startLastFmAuthentication(key, secret, backend);
+        });
     };
 
-    // Confirm-timeout: revert "Click again to log out" back to "Log out"
-    connect(state->confirmTimer, &QTimer::timeout, &dialog, [actionButton, state]() {
+    connect(manage, &QPushButton::clicked, &dialog, [this, &dialog, id, refreshStatus] {
+        const auto destinations = m_core->scrobbleDestinations();
+        if (const auto *destination = destinations.find(id))
+            showScrobbleCredentials(*m_core, &dialog, *destination);
+        refreshStatus();
+    });
+    connect(rotate, &QPushButton::clicked, &dialog, login);
+    connect(state->confirmTimer, &QTimer::timeout, &dialog, [actionButton, state] {
         state->confirming = false;
         actionButton->setText(QStringLiteral("Log out"));
     });
-
-    // --- Single button handler ---
     connect(actionButton, &QPushButton::clicked, &dialog,
-            [this, &dialog, persistCredentials, doLogout, actionButton, status, state]() {
-        const bool connected = !m_librarySettings->setting(QStringLiteral("lastfm.sessionKey")).isEmpty();
-
-        if (!connected) {
-            // Login path
-            persistCredentials();
-            const QString key = lastFmApiKey();
-            const QString secret = lastFmSharedSecret();
-            if (key.isEmpty() || secret.isEmpty()) {
-                QMessageBox::warning(&dialog, QStringLiteral("Last.fm"),
-                                     QStringLiteral("Enter a Last.fm API key and shared secret first."));
-                return;
-            }
-            actionButton->setEnabled(false);
-            status->setText(QStringLiteral("Waiting for browser authorization…"));
-            status->setStyleSheet(QString());
-            m_core->post([key, secret](AppCore &core) {
-                QMetaObject::invokeMethod(core.lastFmScrobbler(), "startAuthentication", Qt::QueuedConnection,
-                    Q_ARG(QString, key), Q_ARG(QString, secret));
-            });
+            [this, &dialog, login, id, current, actionButton, status, state, refreshStatus] {
+        if (!*current) return;
+        if (!(*current)->legacyActive && (!(*current)->backend || (*current)->result == ScrobbleSessions::Result::Missing)) {
+            login();
         } else if (!state->confirming) {
-            // First logout click → enter confirm state
             state->confirming = true;
             actionButton->setText(QStringLiteral("Click again to log out"));
             state->confirmTimer->start();
         } else {
-            // Second click within window → commit logout
             state->confirmTimer->stop();
-            doLogout();
+            actionButton->setEnabled(false);
+            m_core->post([owner = QPointer<QDialog>(&dialog), id, status, actionButton, refreshStatus](AppCore &core) {
+                core.disconnectScrobbleCredential(id, [owner, status, actionButton, refreshStatus](auto result) {
+                    if (!owner) return;
+                    QMetaObject::invokeMethod(owner, [owner, status, actionButton, refreshStatus, result] {
+                        if (!owner) return;
+                        if (result == ScrobbleSessions::Result::Ok) refreshStatus();
+                        else {
+                            status->setText(scrobbleStorageOutcome(result));
+                            actionButton->setText(QStringLiteral("Log out"));
+                            actionButton->setEnabled(true);
+                        }
+                    }, Qt::QueuedConnection);
+                });
+            });
         }
     });
 
-    // Auth runs on a worker thread; exec() keeps the event loop running, so
-    // these queued signals update the open dialog live. Scoped to the dialog
-    // so the connections drop when it closes.
-    connect(m_core, &CoreClient::lastFmAuthenticationSucceeded, &dialog,
-            [refreshStatus](const QString &) {
-                refreshStatus();
-            });
+    connect(m_core, &CoreClient::scrobbleCredentialsChanged, &dialog, [id, refreshStatus](const QString &changed) {
+        if (changed.isEmpty() || changed == id) refreshStatus();
+    });
+    connect(m_core, &CoreClient::lastFmAuthenticationSucceeded, &dialog, [this, id, refreshStatus](const QString &) {
+        if (m_openScrobblersPanel) m_openScrobblersPanel->adoptEnabledState(id, true);
+        refreshStatus();
+    });
     connect(m_core, &CoreClient::lastFmAuthenticationFailed, &dialog,
-            [status, actionButton](const QString &message) {
-                status->setText(QStringLiteral("Not connected: %1").arg(message));
-                status->setStyleSheet(QString());
-                actionButton->setEnabled(true);
-                actionButton->setText(QStringLiteral("Log in to Last.fm"));
-            });
+            [status, actionButton, rotate, storage, current](const QString &message) {
+        status->setText(message);
+        const auto view = current->value_or(ScrobbleSessions::Status{});
+        actionButton->setEnabled(true);
+        rotate->setEnabled(view.backend && view.result == ScrobbleSessions::Result::Ok);
+        storage->setEnabled(!view.backend && !view.legacyActive);
+    });
 
     dialog.exec();
     persistCredentials();
-    m_core->post([](AppCore &core) { QMetaObject::invokeMethod(core.lastFmScrobbler(), "cancelAuthentication", Qt::QueuedConnection); });
+    m_core->post([](AppCore &core) { core.cancelLastFmAuthentication(); });
 }
 
 void MainWindow::presentNowPlaying(const Track &track)

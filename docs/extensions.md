@@ -121,9 +121,11 @@ Select it explicitly in **Credential storage**. Choose **Create vault…** and
 confirm the passphrase, or choose **Unlock vault…** for an existing vault.
 Enter 1 to 1,024 UTF-8 bytes. The input excludes NUL, carriage return and
 line feed. Spaces and Unicode composition are significant. Keep the passphrase safe. A lost passphrase
-leaves the vault's credentials inaccessible. **Lock vault**, changing storage,
-and quitting all end the unlock. Unlock again after changing to the vault and
-after restarting. A keyring outage leaves the storage choice in place.
+leaves the vault's credentials inaccessible. **Lock vault** and quitting end
+the unlock. Host scrobblers share the profile vault with extensions and use
+their own slots. Changing the extension backend keeps the vault’s current
+lock state and each scrobbler’s storage choice. A keyring outage leaves the
+storage choice in place.
 
 **Memory for this session** starts empty when Muzaiten opens and lasts until
 you quit or choose another backend. A storage selection by itself leaves

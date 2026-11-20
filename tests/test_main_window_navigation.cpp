@@ -815,7 +815,7 @@ private slots:
         QCOMPARE(tree->currentItem()->foreground(1).color(), QColor(120, 130, 140));
     }
 
-    void appCoreSweepsOrphanScrobbleTokenRows()
+    void appCoreRetainsLegacyRowsEvenWhenConfigurationDropsADestination()
     {
         const QString validId = QStringLiteral("77777777-7777-4777-8777-777777777777");
         const QString discardedId = QStringLiteral("88888888-8888-4888-8888-888888888888");
@@ -863,7 +863,7 @@ private slots:
         QVERIFY(loaded.find(validId) != nullptr);
         QVERIFY(loaded.find(discardedId) == nullptr);
         QCOMPARE(core.database()->setting(validKey), QStringLiteral("valid-token"));
-        QCOMPARE(core.database()->setting(discardedKey), QString());
+        QVERIFY(core.database()->setting(discardedKey) == QStringLiteral("discarded-token"));
         QCOMPARE(core.database()->setting(QStringLiteral("listenbrainz.token")), QStringLiteral("official-token"));
     }
 

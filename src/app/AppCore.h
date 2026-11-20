@@ -9,6 +9,7 @@
 #include "reco/TrackScorer.h"
 #include "scrobble/ScrobbleBackfill.h"
 #include "scrobble/ScrobbleDestination.h"
+#include "scrobble/ScrobbleSessions.h"
 
 #include <QHash>
 #include <QJsonObject>
@@ -118,11 +119,18 @@ public:
 
     // The configured scrobbling destinations, read from the library settings.
     ScrobbleDestinationSet scrobbleDestinations() const;
-    // Removes token rows whose destination id is absent from a parseable
-    // destinations document; runs once at startup, before anything reads them.
-    void sweepOrphanScrobbleTokens();
     void setScrobbleDestinations(const ScrobbleDestinationSet &destinations);
     void reconfigureScrobblers();
+    using ScrobbleCredentialReply = std::function<void(ScrobbleSessions::Status)>;
+    void scrobbleCredentialStatus(const QString &id, ScrobbleCredentialReply reply);
+    void adoptScrobbleCredential(const QString &id, ExtensionSecretBackend backend, ScrobbleSessions::Done done);
+    void storeScrobbleCredential(const QString &id, ExtensionSecretBackend backend, ScrobbleSessions::Value value,
+                                 ScrobbleSessions::Done done);
+    void disconnectScrobbleCredential(const QString &id, ScrobbleSessions::Done done);
+    void retryScrobbleCredential(const QString &id);
+    void testScrobbleCredential(const QString &id, quint64 requestId, const QString &apiRoot);
+    void startLastFmAuthentication(const QString &key, const QString &secret, ExtensionSecretBackend backend);
+    void cancelLastFmAuthentication();
 
     // Every radio start prepares its session (library-wide song identity,
     // candidate pool, affinities, embeddings) on a worker with its own
@@ -262,6 +270,10 @@ signals:
     void radioWorkersIdle();
     // Emitted on every backfill progress/finished/failed update, so the
     // Scrobblers menu (which stays open while browsing) can refresh live.
+    void scrobbleCredentialsChanged(QString id);
+    void lastFmAuthenticationSucceeded(QString username);
+    void lastFmAuthenticationFailed(QString message);
+    void lastFmAuthenticationUrlReady(QUrl url);
     void backfillStatusChanged();
     // A destination switched itself off after repeated delivery failures.
     void scrobbleDestinationDisabled(QString destinationId, QString message);
@@ -294,6 +306,9 @@ private:
     void maintainFeatureIndexes();
     void finishFeatureIndexMaintenance(const QString &failure);
     void setupMprisWiring();
+    void configureScrobbleDestination(const ScrobbleDestination &destination);
+    void invalidateScrobbleDestination(const QString &id);
+    QString startListenBrainzBackfill(bool manual);
     void setupScrobbleWiring();
     void setupIpcHandler();
     void restoreSavedPlayback();
@@ -418,6 +433,16 @@ private:
     RatingSyncService *m_ratingSyncService = nullptr;
     AnalysisService *m_analysisService = nullptr;
     ExtensionHost *m_extensions = nullptr;
+    std::unique_ptr<ScrobbleSessions> m_scrobbleSessions;
+    ScrobbleDestinationSet m_configuredScrobblers;
+    QPair<QString, QString> m_lastFmAppCredentials;
+    bool m_scrobbleUploadsAllowed = false;
+    bool m_scrobbleVaultUnlocked = false;
+    bool m_backfillCredentialPending = false;
+    quint64 m_backfillRequest = 0;
+    quint64 m_lastFmAuthAttempt = 0;
+    ScrobblePermit m_lastFmAuthPermit;
+    ExtensionSecretBackend m_lastFmAuthBackend = ExtensionSecretBackend::Keyring;
     HistoryWriter *m_historyWriter = nullptr;
     bool m_analysisRunning = false;
     bool m_shutdownStarted = false;

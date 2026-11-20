@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app/StoreFile.h"
+#include "scrobble/ScrobbleDestination.h"
 
 #include "core/Track.h"
 #include "scrobble/LastFmApi.h"
@@ -28,6 +29,8 @@ public:
     explicit LastFmScrobbler(QObject *parent = nullptr);
     ~LastFmScrobbler() override;
 
+    void setSessionPermit(ScrobblePermit permit);
+
 public slots:
     // uploadAllowed=false is the offline buffer: credentials stay configured
     // and history keeps accumulating, but nothing is sent (no scrobbles, no
@@ -46,7 +49,7 @@ public slots:
     // playing. Used when uploads are re-enabled (leaving offline mode) so the
     // service reflects what is playing now without waiting for the next track.
     void resendNowPlaying();
-    void startAuthentication(const QString &apiKey, const QString &sharedSecret);
+    void startAuthentication(const QString &apiKey, const QString &sharedSecret, quint64 attempt);
     void cancelAuthentication();
     // Drain unsent history listens in batches, respecting service limits.
     void uploadBacklog();
@@ -55,9 +58,9 @@ signals:
     void submissionFailed(QString message);
     void backlogProcessed(int sentCount, int skippedCount, int remainingCount);
     void disabledAfterFailures(QString message);
-    void authenticationUrlReady(QUrl url);
-    void authenticationSucceeded(QString username, QString sessionKey);
-    void authenticationFailed(QString message);
+    void authenticationUrlReady(quint64 attempt, QUrl url);
+    void authenticationSucceeded(quint64 attempt, QString username, QString sessionKey);
+    void authenticationFailed(quint64 attempt, QString message);
 
 private slots:
     void pollAuthSession();
@@ -71,6 +74,9 @@ private:
         Scrobble,
     };
 
+    ScrobblePermit m_sessionPermit;
+    quint64 m_authAttempt = 0;
+    quint64 m_authGeneration = 0;
     bool canUpload() const;
     void submitNowPlaying(const Track &track);
     void submitNowPlayingForTrackStart(const Track &track);

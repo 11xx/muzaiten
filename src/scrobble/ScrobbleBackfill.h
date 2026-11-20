@@ -3,6 +3,7 @@
 #include "app/StoreFile.h"
 
 #include "scrobble/ListenHistoryStore.h"
+#include "scrobble/ScrobbleDestination.h"
 
 #include <QHash>
 #include <QObject>
@@ -68,7 +69,7 @@ public slots:
     // /1/user/{name}/listens downward by max_ts from the persisted cursor (or
     // now). Cheap to re-run: INSERT OR IGNORE + cross-dedup make it incremental.
     void startListenBrainzImport(const QString &token, const StoreFile &history,
-                                 const ScrobbleBackfill::LibraryIndex &index);
+                                 const ScrobbleBackfill::LibraryIndex &index, ScrobblePermit permit = {});
     // Sync Last.fm play counts: page user.getTopTracks(period=overall) and upsert
     // playcount baselines.
     void startLastFmCountSync(const QString &apiKey, const QString &username,
@@ -120,6 +121,7 @@ private:
     Job m_job = Job::None;
     bool m_aborting = false;
 
+    ScrobblePermit m_permit;
     QString m_token;                          // ListenBrainz
     QString m_apiKey;                         // Last.fm
     QString m_username;

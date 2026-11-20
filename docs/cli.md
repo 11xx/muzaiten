@@ -186,6 +186,12 @@ range, so listens later added *behind* that range are never revisited. Run
 force the next import to re-walk full history (imported-listen dedup keeps
 re-walks safe); `reset` is refused while a backfill is running.
 
+ListenBrainz uses the session configured in **Scrobblers**. A start can return
+`checking-credentials` while opening the selected storage. Use
+`scrobble-backfill status` for the result. If the storage is locked or
+unavailable, the resume cursor and explicit cancellation marker stay intact.
+Last.fm count sync uses the saved username and application API key.
+
 ## Feature orchestration
 
 `muzaiten-features` is the native analyzer and optional-provider orchestrator

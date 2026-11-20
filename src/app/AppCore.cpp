@@ -295,7 +295,6 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     if (m_walCheckpointer->watch(m_stores.library(false))) m_database->disableAutoCheckpoint();
     if (m_walCheckpointer->watch(m_stores.settings(false))) m_state->disableAutoCheckpoint();
     if (m_walCheckpointer->watch(m_stores.history(false))) m_listenHistory->disableAutoCheckpoint();
-    sweepOrphanScrobbleTokens();
     AppPaths::writeDefaultConfigIfMissing(m_stores.profile());
     m_radioProfileStore.load(m_database->setting(QStringLiteral("radio.scoringWeights")).toUtf8());
 
@@ -397,6 +396,22 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         m_analysisRunning = status.running;
     });
     m_extensions = new ExtensionHost(ExtensionHost::defaultPaths(m_stores.profile()), *m_state, this);
+    m_scrobbleSessions = std::make_unique<ScrobbleSessions>(*m_database, m_extensions->nativeSecrets(), databasePath());
+    connect(m_extensions, &ExtensionHost::secretVaultChanged, this, [this] {
+        const bool unlocked = m_extensions->secretVaultState().unlocked;
+        if (m_scrobbleVaultUnlocked != unlocked) {
+            m_scrobbleVaultUnlocked = unlocked;
+            if (!unlocked && m_lastFmAuthPermit && m_lastFmAuthBackend == ExtensionSecretBackend::Passphrase) {
+                cancelLastFmAuthentication();
+                emit lastFmAuthenticationFailed(QStringLiteral("The passphrase vault was locked."));
+            }
+            const auto destinations = scrobbleDestinations();
+            for (const auto &item : destinations.items)
+                if (m_scrobbleSessions->status(item.id).backend == ExtensionSecretBackend::Passphrase)
+                    retryScrobbleCredential(item.id);
+        }
+        emit scrobbleCredentialsChanged({});
+    });
     m_player->setMediaResolver(&m_extensions->resolver());
     connect(m_player, &PlayerCore::playbackSessionEvent, m_extensions, &ExtensionHost::recordSessionEvent);
     connect(m_extensions, &ExtensionHost::notice, this, &AppCore::notice);
@@ -565,13 +580,41 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
 
     setupMprisWiring();
     setupScrobbleWiring();
+    connect(m_lastFmScrobbler, &LastFmScrobbler::authenticationUrlReady, this,
+            [this](quint64 attempt, const QUrl &url) {
+        if (attempt == m_lastFmAuthAttempt && m_lastFmAuthPermit && scrobbleCurrent(m_lastFmAuthPermit))
+            emit lastFmAuthenticationUrlReady(url);
+    });
+    connect(m_lastFmScrobbler, &LastFmScrobbler::authenticationFailed, this,
+            [this](quint64 attempt, const QString &message) {
+        if (attempt == m_lastFmAuthAttempt && m_lastFmAuthPermit && scrobbleCurrent(m_lastFmAuthPermit)) {
+            m_lastFmAuthPermit.reset();
+            emit lastFmAuthenticationFailed(message);
+        }
+    });
     connect(m_lastFmScrobbler, &LastFmScrobbler::authenticationSucceeded, this,
-            [this](const QString &username, const QString &sessionKey) {
-        m_database->setSetting(QStringLiteral("lastfm.username"), username);
-        m_database->setSetting(QStringLiteral("lastfm.sessionKey"), sessionKey);
-        auto destinations = scrobbleDestinations();
-        destinations.setEnabled(ScrobbleDestinationConfig::lastFmId(), true);
-        setScrobbleDestinations(destinations);
+            [this](quint64 attempt, const QString &username, const QString &sessionKey) {
+        if (attempt != m_lastFmAuthAttempt || !m_lastFmAuthPermit || !scrobbleCurrent(m_lastFmAuthPermit)) return;
+        const auto id = ScrobbleDestinationConfig::lastFmId();
+        m_scrobbleSessions->store(id, m_lastFmAuthBackend, ScrobbleSessions::secret(sessionKey),
+            [this, id, username, attempt](ScrobbleSessions::Result result) {
+            if (attempt != m_lastFmAuthAttempt) return;
+            m_lastFmAuthPermit.reset();
+            if (result != ScrobbleSessions::Result::Ok) {
+                emit lastFmAuthenticationFailed(QStringLiteral("Could not save the Last.fm session. Check its credential storage."));
+                emit scrobbleCredentialsChanged(id);
+                return;
+            }
+            m_database->setSetting(QStringLiteral("lastfm.username"), username);
+            auto destinations = scrobbleDestinations();
+            destinations.setEnabled(id, true);
+            invalidateScrobbleDestination(id);
+            if (m_configuredScrobblers.find(id) && m_configuredScrobblers.find(id)->enabled)
+                configureScrobbleDestination(*m_configuredScrobblers.find(id));
+            else setScrobbleDestinations(destinations);
+            emit scrobbleCredentialsChanged(id);
+            emit lastFmAuthenticationSucceeded(username);
+        }, m_lastFmAuthPermit, username);
     });
     connect(m_lastFmScrobbler, &LastFmScrobbler::disabledAfterFailures, this, [this](const QString &message) {
         auto destinations = scrobbleDestinations();
@@ -632,6 +675,7 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
 {
     if (m_shutdownStarted) return;
     m_shutdownStarted = true;
+    m_scrobbleSessions->invalidateAll();
     m_quitting = true;
     ++m_radioRequestId;
     ++m_radioShuffleSyncId;
@@ -737,29 +781,6 @@ ScrobbleDestinationSet AppCore::scrobbleDestinations() const
         [this](const QString &key) { return m_database->setting(key); });
 }
 
-void AppCore::sweepOrphanScrobbleTokens()
-{
-    const QString document = m_database->setting(ScrobbleDestinationConfig::documentSettingKey());
-    QJsonParseError parseError;
-    const QJsonDocument parsed = QJsonDocument::fromJson(document.toUtf8(), &parseError);
-    // Only a document that names its destinations can say which token rows
-    // have no owner. A missing or malformed document sweeps nothing: the
-    // owners of its tokens may still be recoverable by hand, and a deleted
-    // token is not.
-    const bool authoritative = parseError.error == QJsonParseError::NoError && parsed.isObject()
-        && parsed.object().value(QStringLiteral("destinations")).isArray();
-    if (!authoritative) {
-        return;
-    }
-    const ScrobbleDestinationSet loaded = ScrobbleDestinationConfig::fromJson(document);
-    const QStringList tokenKeys = m_database->settingKeys(ScrobbleDestinationConfig::customTokenSettingPrefix());
-    for (const QString &key : ScrobbleDestinationConfig::orphanTokenKeys(tokenKeys, loaded)) {
-        if (!m_database->removeSetting(key)) {
-            qWarning("AppCore: failed to remove orphan scrobble token setting: %s", qPrintable(key));
-        }
-    }
-}
-
 void AppCore::setScrobbleDestinations(const ScrobbleDestinationSet &destinations)
 {
     ScrobbleDestinationConfig::save(
@@ -768,35 +789,200 @@ void AppCore::setScrobbleDestinations(const ScrobbleDestinationSet &destinations
     reconfigureScrobblers();
 }
 
+void AppCore::invalidateScrobbleDestination(const QString &id)
+{
+    m_scrobbleSessions->invalidate(id);
+    if (id == ScrobbleDestinationConfig::listenBrainzId()
+        && m_backfillStatus.service == ListenHistoryStore::ListenBrainz && m_backfillRunning) {
+        QMetaObject::invokeMethod(m_scrobbleBackfill, "abort", Qt::QueuedConnection);
+    }
+}
+
 void AppCore::reconfigureScrobblers()
 {
-    if (m_shutdownStarted || m_listenBrainzHub == nullptr || m_lastFmScrobbler == nullptr) return;
-    const auto destinations = scrobbleDestinations();
-    m_listenBrainzHub->configure(destinations, [this](const QString &destination) {
-        QString token = m_database->setting(ScrobbleDestinationConfig::tokenSettingKey(destination));
-        if (token.isEmpty() && destination == ScrobbleDestinationConfig::listenBrainzId())
-            token = QString::fromLocal8Bit(qgetenv("LISTENBRAINZ_TOKEN")).trimmed();
-        return token;
-    }, !scrobbleOffline(), m_stores.history(false));
+    if (m_shutdownStarted || !m_listenBrainzHub || !m_lastFmScrobbler) return;
+    const auto previous = m_configuredScrobblers;
+    m_configuredScrobblers = scrobbleDestinations();
+    const bool uploadAllowed = !scrobbleOffline();
+    const bool offlineChanged = m_scrobbleUploadsAllowed != uploadAllowed;
+    m_scrobbleUploadsAllowed = uploadAllowed;
     QString key = m_database->setting(QStringLiteral("lastfm.apiKey")).trimmed();
     if (key.isEmpty()) key = QString::fromLocal8Bit(qgetenv("LASTFM_API_KEY")).trimmed();
     if (key.isEmpty()) key = QString::fromStdString(LastFmCredentials::defaultApiKey()).trimmed();
     QString secret = m_database->setting(QStringLiteral("lastfm.sharedSecret")).trimmed();
     if (secret.isEmpty()) secret = QString::fromLocal8Bit(qgetenv("LASTFM_SHARED_SECRET")).trimmed();
     if (secret.isEmpty()) secret = QString::fromStdString(LastFmCredentials::defaultSharedSecret()).trimmed();
-    const auto *lastFm = destinations.find(ScrobbleDestinationConfig::lastFmId());
-    QMetaObject::invokeMethod(m_lastFmScrobbler, "configure", Qt::QueuedConnection,
-        Q_ARG(bool, lastFm != nullptr && lastFm->enabled), Q_ARG(bool, !scrobbleOffline()),
-        Q_ARG(QString, key), Q_ARG(QString, secret),
-        Q_ARG(QString, m_database->setting(QStringLiteral("lastfm.sessionKey"))),
-        Q_ARG(StoreFile, m_stores.history(false)));
-    const Track current = m_player->currentTrack();
-    if (!current.path.isEmpty()) {
-        const bool playing = m_playback->state() == PlaybackBackend::State::Playing;
-        m_listenBrainzHub->adoptCurrentTrack(current, playing);
-        QMetaObject::invokeMethod(m_lastFmScrobbler, "adoptCurrentTrack", Qt::QueuedConnection,
-            Q_ARG(Track, current), Q_ARG(bool, playing));
+    const bool appCredentialsChanged = m_lastFmAppCredentials != qMakePair(key, secret);
+    m_lastFmAppCredentials = {key, secret};
+
+    for (const auto &old : previous.items) {
+        if (m_configuredScrobblers.find(old.id)) continue;
+        invalidateScrobbleDestination(old.id);
+        m_listenBrainzHub->removeDestination(old.id);
     }
+    for (const auto &destination : m_configuredScrobblers.items) {
+        const auto *old = previous.find(destination.id);
+        const bool applicationChanged = destination.type == ScrobbleDestination::Type::LastFm && appCredentialsChanged;
+        const bool addressChanged = old && old->apiRoot != destination.apiRoot;
+        if (applicationChanged && m_lastFmAuthPermit) cancelLastFmAuthentication();
+        if (addressChanged || applicationChanged) invalidateScrobbleDestination(destination.id);
+        if (!old || offlineChanged || applicationChanged || *old != destination) configureScrobbleDestination(destination);
+    }
+}
+
+void AppCore::configureScrobbleDestination(const ScrobbleDestination &destination)
+{
+    if (m_shutdownStarted) return;
+    const auto permit = m_scrobbleSessions->epoch(destination.id);
+    const auto configured = [this, destination, permit](ScrobbleSessions::Result result, QByteArrayView value) {
+        const auto *active = m_configuredScrobblers.find(destination.id);
+        if (!scrobbleCurrent(permit) || m_shutdownStarted || !active || *active != destination) return;
+        const auto token = result == ScrobbleSessions::Result::Ok ? QString::fromUtf8(value) : QString();
+        const auto current = m_player->currentTrack();
+        const bool playing = m_playback->state() == PlaybackBackend::State::Playing;
+        const auto history = m_stores.history(false);
+        if (destination.type == ScrobbleDestination::Type::LastFm) {
+            auto *worker = m_lastFmScrobbler;
+            QMetaObject::invokeMethod(worker,
+                [worker, permit, enabled = destination.enabled, online = m_scrobbleUploadsAllowed,
+                 credentials = m_lastFmAppCredentials, token, history, current, playing] {
+                if (!scrobbleCurrent(permit)) return;
+                worker->setSessionPermit(permit);
+                worker->configure(enabled, online, credentials.first, credentials.second, token, history);
+                if (!current.path.isEmpty()) worker->adoptCurrentTrack(current, playing);
+            }, Qt::QueuedConnection);
+        } else {
+            m_listenBrainzHub->configureDestination(destination, m_scrobbleUploadsAllowed, token, history, permit);
+            if (!current.path.isEmpty()) m_listenBrainzHub->adoptCurrentTrack(current, playing);
+        }
+    };
+    if (destination.enabled && m_scrobbleUploadsAllowed) m_scrobbleSessions->read(destination.id, configured, true);
+    else configured(ScrobbleSessions::Result::Missing, {});
+}
+
+void AppCore::scrobbleCredentialStatus(const QString &id, ScrobbleCredentialReply reply)
+{
+    if (!scrobbleDestinations().find(id)) { reply({}); return; }
+    auto status = m_scrobbleSessions->status(id);
+    m_scrobbleSessions->read(id, [this, id, status, reply = std::move(reply)](auto result, QByteArrayView) mutable {
+        using Result = ScrobbleSessions::Result;
+        if (status.backend && result != Result::Ok && result != Result::Busy && result != Result::Cancelled)
+            invalidateScrobbleDestination(id);
+        status.result = result;
+        reply(status);
+    });
+}
+
+void AppCore::adoptScrobbleCredential(const QString &id, ExtensionSecretBackend backend, ScrobbleSessions::Done done)
+{
+    using Result = ScrobbleSessions::Result;
+    if (!scrobbleDestinations().find(id)) { done(Result::Cancelled); return; }
+    m_scrobbleSessions->adopt(id, backend, [this, id, done = std::move(done)](Result result) {
+        if (result == Result::Ok) retryScrobbleCredential(id);
+        done(result);
+    });
+}
+
+void AppCore::storeScrobbleCredential(const QString &id, ExtensionSecretBackend backend, ScrobbleSessions::Value value,
+                                     ScrobbleSessions::Done done)
+{
+    using Result = ScrobbleSessions::Result;
+    if (id == ScrobbleDestinationConfig::lastFmId() || !scrobbleDestinations().find(id)) {
+        done(Result::Cancelled);
+        return;
+    }
+    m_scrobbleSessions->store(id, backend, std::move(value), [this, id, done = std::move(done)](Result result) {
+        if (result == Result::Ok) retryScrobbleCredential(id);
+        done(result);
+    });
+}
+
+void AppCore::disconnectScrobbleCredential(const QString &id, ScrobbleSessions::Done done)
+{
+    using Result = ScrobbleSessions::Result;
+    if (!scrobbleDestinations().find(id)) { done(Result::Cancelled); return; }
+    if (m_scrobbleSessions->busy(id)) { done(Result::Busy); return; }
+    if (id == ScrobbleDestinationConfig::lastFmId()) cancelLastFmAuthentication();
+    invalidateScrobbleDestination(id);
+    m_scrobbleSessions->disconnect(id, [this, id, done = std::move(done)](Result result) {
+        if (result == Result::Ok) {
+            if (id == ScrobbleDestinationConfig::lastFmId()) {
+                m_database->removeSetting(QStringLiteral("lastfm.username"));
+                auto destinations = scrobbleDestinations();
+                destinations.setEnabled(id, false);
+                setScrobbleDestinations(destinations);
+                emit scrobbleDestinationDisabled(id, {});
+            }
+            retryScrobbleCredential(id);
+        }
+        done(result);
+    });
+}
+
+void AppCore::retryScrobbleCredential(const QString &id)
+{
+    if (m_shutdownStarted) return;
+    invalidateScrobbleDestination(id);
+    if (const auto *destination = m_configuredScrobblers.find(id)) configureScrobbleDestination(*destination);
+    emit scrobbleCredentialsChanged(id);
+    if (id == ScrobbleDestinationConfig::listenBrainzId())
+        maybeAutoResumeListenBrainzBackfill();
+}
+
+void AppCore::testScrobbleCredential(const QString &id, quint64 requestId, const QString &apiRoot)
+{
+    const auto destinations = scrobbleDestinations();
+    const auto *destination = destinations.find(id);
+    if (!destination || destination->type != ScrobbleDestination::Type::ListenBrainzCompatible
+        || destination->apiRoot != apiRoot) return;
+    const auto permit = m_scrobbleSessions->epoch(id);
+    m_scrobbleSessions->read(id, [this, id, requestId, apiRoot, permit](auto result, QByteArrayView value) {
+        if (!scrobbleCurrent(permit)) return;
+        if (result == ScrobbleSessions::Result::Ok) {
+            m_listenBrainzHub->validateToken(id, requestId, apiRoot, QString::fromUtf8(value), permit);
+        } else {
+            ScrobbleTestResult report;
+            report.outcome = ScrobbleTestResult::Outcome::StorageUnavailable;
+            report.error = QStringLiteral("Check this destination’s credential storage.");
+            emit m_listenBrainzHub->tokenValidated(id, requestId, report);
+        }
+    });
+}
+
+void AppCore::startLastFmAuthentication(const QString &key, const QString &secret, ExtensionSecretBackend backend)
+{
+    const QString id = ScrobbleDestinationConfig::lastFmId();
+    const auto status = m_scrobbleSessions->status(id);
+    if (status.legacyActive) {
+        emit lastFmAuthenticationFailed(QStringLiteral("Move the existing Last.fm session into private storage first."));
+        return;
+    }
+    if (m_scrobbleSessions->busy(id)) {
+        emit lastFmAuthenticationFailed(QStringLiteral("Last.fm credential storage is busy."));
+        return;
+    }
+    cancelLastFmAuthentication();
+    m_lastFmAuthBackend = status.backend.value_or(backend);
+    m_lastFmAuthPermit = std::make_shared<std::atomic_bool>(true);
+    const auto attempt = m_lastFmAuthAttempt;
+    m_scrobbleSessions->probe(id, m_lastFmAuthBackend, [this, attempt, key, secret](auto result) {
+        if (attempt != m_lastFmAuthAttempt || !m_lastFmAuthPermit || !scrobbleCurrent(m_lastFmAuthPermit)) return;
+        if (result != ScrobbleSessions::Result::Ok && result != ScrobbleSessions::Result::Missing) {
+            m_lastFmAuthPermit.reset();
+            emit lastFmAuthenticationFailed(QStringLiteral("Last.fm credential storage is unavailable. Check Credentials."));
+            return;
+        }
+        QMetaObject::invokeMethod(m_lastFmScrobbler, "startAuthentication", Qt::QueuedConnection,
+                                  Q_ARG(QString, key), Q_ARG(QString, secret), Q_ARG(quint64, attempt));
+    });
+}
+
+void AppCore::cancelLastFmAuthentication()
+{
+    ++m_lastFmAuthAttempt;
+    if (m_lastFmAuthPermit) *m_lastFmAuthPermit = false;
+    m_lastFmAuthPermit.reset();
+    QMetaObject::invokeMethod(m_lastFmScrobbler, "cancelAuthentication", Qt::QueuedConnection);
 }
 
 ListenBrainzHub *AppCore::listenBrainzHub() const { return m_listenBrainzHub; }
@@ -2699,60 +2885,83 @@ QString AppCore::startBackfill(const QString &service)
     if (normalized != QLatin1String("listenbrainz") && normalized != QLatin1String("lastfm")) {
         return QStringLiteral("unknown-service");
     }
-    if (m_backfillRunning) {
+    if (m_backfillRunning || m_backfillCredentialPending) {
         return QStringLiteral("already-running");
     }
+    if (normalized == QLatin1String("listenbrainz")) return startListenBrainzBackfill(true);
 
     const ScrobbleBackfill::LibraryIndex index = buildLibraryIndex();
     const StoreFile history = m_stores.history(false);
-    if (normalized == QLatin1String("listenbrainz")) {
-        const QString token = m_database->setting(QStringLiteral("listenbrainz.token")).trimmed();
-        if (token.isEmpty()) {
-            return QStringLiteral("missing-credentials");
+    const QString username = m_scrobbleSessions->status(ScrobbleDestinationConfig::lastFmId()).account.trimmed();
+    // API key fallback chain for Last.fm requests.
+    QString apiKey = m_database->setting(QStringLiteral("lastfm.apiKey")).trimmed();
+    if (apiKey.isEmpty()) {
+        apiKey = QString::fromLocal8Bit(qgetenv("LASTFM_API_KEY")).trimmed();
+    }
+    if (apiKey.isEmpty()) {
+        apiKey = QString::fromStdString(LastFmCredentials::defaultApiKey()).trimmed();
+    }
+    if (username.isEmpty() || apiKey.isEmpty()) {
+        return QStringLiteral("missing-credentials");
+    }
+    m_backfillRunning = true;
+    m_backfillStatus = BackfillStatus{};
+    m_backfillStatus.service = ListenHistoryStore::LastFm;
+    m_backfillStatus.running = true;
+    emit backfillStatusChanged();
+    QMetaObject::invokeMethod(m_scrobbleBackfill, "startLastFmCountSync", Qt::QueuedConnection,
+                              Q_ARG(QString, apiKey), Q_ARG(QString, username),
+                              Q_ARG(StoreFile, history),
+                              Q_ARG(ScrobbleBackfill::LibraryIndex, index));
+    return QStringLiteral("started");
+}
+
+QString AppCore::startListenBrainzBackfill(bool manual)
+{
+    using Result = ScrobbleSessions::Result;
+    const auto id = ScrobbleDestinationConfig::listenBrainzId();
+    const auto permit = m_scrobbleSessions->epoch(id);
+    const auto request = ++m_backfillRequest;
+    const auto answer = std::make_shared<QString>(QStringLiteral("checking-credentials"));
+    m_backfillCredentialPending = true;
+    m_scrobbleSessions->read(id, [this, answer, manual, request, permit](Result result, QByteArrayView token) {
+        if (request != m_backfillRequest || m_shutdownStarted) return;
+        m_backfillCredentialPending = false;
+        if (!scrobbleCurrent(permit)) return;
+        if (result != Result::Ok) {
+            *answer = result == Result::Missing ? QStringLiteral("missing-credentials")
+                                                : QStringLiteral("credential-storage-unavailable");
+            if (manual) {
+                m_backfillStatus = BackfillStatus{};
+                m_backfillStatus.service = ListenHistoryStore::ListenBrainz;
+                m_backfillStatus.lastMessage = result == Result::Missing
+                    ? QStringLiteral("Set a ListenBrainz token first")
+                    : QStringLiteral("ListenBrainz credential storage is unavailable. Check the Scrobblers panel.");
+                emit backfillStatusChanged();
+            }
+            return;
         }
-        // A fresh, explicit start (manual or auto-resumed) means any earlier
-        // cancel no longer applies — clear it so a later interruption can
-        // auto-resume again. Auto-resume itself only gets here when the flag
-        // was already clear, so this is a no-op on that path.
-        if (m_listenHistory != nullptr && m_listenHistory->isOpen()) {
+        if (manual && m_listenHistory && m_listenHistory->isOpen())
             m_listenHistory->setMetaValue(ScrobbleBackfill::CanceledMetaKey, QString());
-        }
         m_backfillRunning = true;
         m_backfillStatus = BackfillStatus{};
         m_backfillStatus.service = ListenHistoryStore::ListenBrainz;
         m_backfillStatus.running = true;
         emit backfillStatusChanged();
-        QMetaObject::invokeMethod(m_scrobbleBackfill, "startListenBrainzImport", Qt::QueuedConnection,
-                                  Q_ARG(QString, token), Q_ARG(StoreFile, history),
-                                  Q_ARG(ScrobbleBackfill::LibraryIndex, index));
-    } else {
-        const QString username = m_database->setting(QStringLiteral("lastfm.username")).trimmed();
-        // API key fallback chain for Last.fm requests.
-        QString apiKey = m_database->setting(QStringLiteral("lastfm.apiKey")).trimmed();
-        if (apiKey.isEmpty()) {
-            apiKey = QString::fromLocal8Bit(qgetenv("LASTFM_API_KEY")).trimmed();
-        }
-        if (apiKey.isEmpty()) {
-            apiKey = QString::fromStdString(LastFmCredentials::defaultApiKey()).trimmed();
-        }
-        if (username.isEmpty() || apiKey.isEmpty()) {
-            return QStringLiteral("missing-credentials");
-        }
-        m_backfillRunning = true;
-        m_backfillStatus = BackfillStatus{};
-        m_backfillStatus.service = ListenHistoryStore::LastFm;
-        m_backfillStatus.running = true;
-        emit backfillStatusChanged();
-        QMetaObject::invokeMethod(m_scrobbleBackfill, "startLastFmCountSync", Qt::QueuedConnection,
-                                  Q_ARG(QString, apiKey), Q_ARG(QString, username),
-                                  Q_ARG(StoreFile, history),
-                                  Q_ARG(ScrobbleBackfill::LibraryIndex, index));
-    }
-    return QStringLiteral("started");
+        auto *worker = m_scrobbleBackfill;
+        QMetaObject::invokeMethod(worker,
+            [worker, token = QString::fromUtf8(token), history = m_stores.history(false), index = buildLibraryIndex(), permit] {
+                worker->startListenBrainzImport(token, history, index, permit);
+            }, Qt::QueuedConnection);
+        *answer = QStringLiteral("started");
+    });
+    return *answer;
 }
 
 void AppCore::cancelBackfill()
 {
+    ++m_backfillRequest;
+    m_backfillCredentialPending = false;
     // Write the flag first (and from the main thread's own store instance) so
     // it survives even if the app quits before the worker thread acknowledges
     // the abort. Harmless when nothing is running or the job is Last.fm — the
@@ -2786,17 +2995,16 @@ void AppCore::maybeAutoResumeListenBrainzBackfill()
 {
     if (m_shutdownStarted) return;
     if (!qApp->property("muzaiten.demoScreensDir").toString().isEmpty()) return;
-    if (m_backfillRunning || m_listenHistory == nullptr || !m_listenHistory->isOpen()) {
+    if (m_backfillRunning || m_backfillCredentialPending || m_listenHistory == nullptr || !m_listenHistory->isOpen()) {
         return;
     }
     const QString cursor = m_listenHistory->metaValue(ScrobbleBackfill::OldestTsMetaKey);
     const QString canceled = m_listenHistory->metaValue(ScrobbleBackfill::CanceledMetaKey);
-    const QString token = m_database->setting(QStringLiteral("listenbrainz.token")).trimmed();
-    if (cursor.isEmpty() || !canceled.isEmpty() || token.isEmpty()) {
+    if (cursor.isEmpty() || !canceled.isEmpty()) {
         return;
     }
     qInfo("scrobble-backfill: resuming interrupted ListenBrainz import");
-    startBackfill(QStringLiteral("listenbrainz"));
+    startListenBrainzBackfill(false);
 }
 
 QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject &args)

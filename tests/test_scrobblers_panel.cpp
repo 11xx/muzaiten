@@ -27,13 +27,13 @@ class ScrobblersPanelTest final : public QObject {
 private slots:
     void init();
     void cleanup();
-    void aTokenIsWrittenAsSoonAsItIsTyped();
+    void opensCredentialsForTheSelectedDestination();
     void anAddedServerIsWithheldUntilItHasAnAddress();
     void aServerWithoutAnAddressCannotBeEnabled();
     void aTypedUrlIsNormalizedBeforeItIsSaved();
     void enablingADestinationSavesImmediately();
     void aConfiguredDestinationKeepsItsAddress();
-    void aTokenIsHeldUntilThereIsSomewhereToSendIt();
+    void credentialsRequireAServerAddress();
     void aRejectedAddressIsNotTested();
     void externallyChangedStateIsAdopted();
     void anAddedServerIsConfiguredOnceItIsSaved();
@@ -60,7 +60,7 @@ private:
     std::unique_ptr<LibraryReader> m_reader;
     std::unique_ptr<LibraryWriter> m_writer;
     QString m_readError;
-    QHash<QString, QString> m_tokens;
+    QString m_openedCredentials;
     ScrobbleDestinationSet m_saved;
     int m_saveCount = 0;
     ScrobblersPanel::Callbacks m_callbacks;
@@ -149,20 +149,18 @@ void ScrobblersPanelTest::init()
     m_reader = std::make_unique<LibraryReader>(paths);
     m_writer = std::make_unique<LibraryWriter>(paths);
     connect(m_reader.get(), &LibraryReader::readFailed, this, [this](quint64, const QString &error) { m_readError = error; });
-    m_tokens.clear();
+    m_openedCredentials.clear();
     m_saved = {};
     m_saveCount = 0;
 
     m_callbacks = {};
-    m_callbacks.readToken = [this](const QString &id) { return m_tokens.value(id); };
-    m_callbacks.writeToken = [this](const QString &id, const QString &token) { m_tokens.insert(id, token); };
-    m_callbacks.removeToken = [this](const QString &id) { m_tokens.remove(id); };
+    m_callbacks.openCredentials = [this](const ScrobbleDestination &destination) { m_openedCredentials = destination.id; };
+    m_callbacks.credentialStatus = [](const QString &, QObject *, auto done) { done(QStringLiteral("Credential available")); };
     m_callbacks.saveDestinations = [this](const ScrobbleDestinationSet &destinations) {
         m_saved = destinations;
         ++m_saveCount;
     };
-    m_callbacks.lastFmConfigured = []() { return false; };
-    m_callbacks.testDestination = [](const QString &, quint64, const QString &, const QString &) {};
+    m_callbacks.testCredential = [](const QString &, quint64, const QString &) {};
     m_callbacks.readOffline = []() { return false; };
     m_callbacks.writeOffline = [](bool) {};
     m_callbacks.openLastFmSettings = []() {};
@@ -182,16 +180,15 @@ void ScrobblersPanelTest::cleanup()
     m_dir.reset();
 }
 
-void ScrobblersPanelTest::aTokenIsWrittenAsSoonAsItIsTyped()
+void ScrobblersPanelTest::opensCredentialsForTheSelectedDestination()
 {
     const QString id = ScrobbleDestinationConfig::listenBrainzId();
-    m_tokens.insert(id, QStringLiteral("old-token"));
-
     const auto panel = makePanel(ScrobbleDestinationConfig::defaults());
-    type(panel->findChild<QLineEdit *>(id + QStringLiteral(".token")), QStringLiteral("replacement-token"));
-
-    // Nothing was accepted, and the token is already stored.
-    QCOMPARE(m_tokens.value(id), QStringLiteral("replacement-token"));
+    auto *credentials = panel->findChild<QPushButton *>(id + QStringLiteral(".credentials"));
+    QVERIFY(credentials);
+    credentials->click();
+    QCOMPARE(m_openedCredentials, id);
+    QVERIFY(!panel->findChild<QLineEdit *>(id + QStringLiteral(".token")));
 
     // The built-in destination keeps its identity and address whatever is typed.
     const ScrobbleDestination *official = panel->destinations().find(id);
@@ -319,7 +316,7 @@ void ScrobblersPanelTest::aConfiguredDestinationKeepsItsAddress()
     QCOMPARE(kept->apiRoot, QStringLiteral("https://koito.example/1"));
 }
 
-void ScrobblersPanelTest::aTokenIsHeldUntilThereIsSomewhereToSendIt()
+void ScrobblersPanelTest::credentialsRequireAServerAddress()
 {
     const auto panel = makePanel(ScrobbleDestinationConfig::defaults());
     const QStringList existing = urlFieldNames(panel.get());
@@ -340,14 +337,12 @@ void ScrobblersPanelTest::aTokenIsHeldUntilThereIsSomewhereToSendIt()
     QCOMPARE(added.size(), 1);
     const QString id = added.first().chopped(QStringLiteral(".url").size());
 
-    // A token typed before the row has an address would otherwise be stored
-    // against an id no configuration mentions.
-    type(panel->findChild<QLineEdit *>(id + QStringLiteral(".token")), QStringLiteral("early-token"));
-    QVERIFY(!m_tokens.contains(id));
-
-    // Once there is somewhere to send, the token that was held goes with it.
+    auto *credentials = panel->findChild<QPushButton *>(id + QStringLiteral(".credentials"));
+    QVERIFY(credentials);
+    QVERIFY(!credentials->isEnabled());
     type(panel->findChild<QLineEdit *>(id + QStringLiteral(".url")), QStringLiteral("https://koito.example"));
-    QCOMPARE(m_tokens.value(id), QStringLiteral("early-token"));
+    credentials->click();
+    QCOMPARE(m_openedCredentials, id);
 }
 
 void ScrobblersPanelTest::aRejectedAddressIsNotTested()
@@ -356,7 +351,7 @@ void ScrobblersPanelTest::aRejectedAddressIsNotTested()
     const QString id = destinations.addCustom(QStringLiteral("Koito"), QStringLiteral("https://koito.example/1"), false);
 
     QStringList tested;
-    m_callbacks.testDestination = [&tested](const QString &, quint64, const QString &apiRoot, const QString &) {
+    m_callbacks.testCredential = [&tested](const QString &, quint64, const QString &apiRoot) {
         tested << apiRoot;
     };
 
@@ -409,21 +404,18 @@ void ScrobblersPanelTest::aTestResultForChangedCredentialsIsIgnored()
     const QString id = destinations.addCustom(QStringLiteral("Koito"), QStringLiteral("https://koito.example/1"), false);
 
     QList<quint64> issued;
-    m_callbacks.testDestination = [&issued](const QString &, quint64 requestId, const QString &, const QString &) {
+    m_callbacks.testCredential = [&issued](const QString &, quint64 requestId, const QString &) {
         issued << requestId;
     };
 
     const auto panel = makePanel(destinations);
-    type(panel->findChild<QLineEdit *>(id + QStringLiteral(".token")), QStringLiteral("first"));
     panel->findChild<QPushButton *>(id + QStringLiteral(".test"))->click();
     QCOMPARE(issued.size(), 1);
 
     auto *status = panel->findChild<QLabel *>(id + QStringLiteral(".status"));
     QCOMPARE(status->text(), QStringLiteral("Testing…"));
 
-    // The token changes while the request is in flight; the reply describes the
-    // token that was sent, not the one now on screen.
-    type(panel->findChild<QLineEdit *>(id + QStringLiteral(".token")), QStringLiteral("second"));
+    panel->refreshCredentialStatus(id);
     panel->reportTestResult(id, issued.last(), accepted(QStringLiteral("somebody")));
     QVERIFY(status->text() != QStringLiteral("Connected as somebody"));
 
@@ -443,12 +435,11 @@ void ScrobblersPanelTest::anEarlierTestReplyCannotClaimALaterTest()
     const QString id = destinations.addCustom(QStringLiteral("Koito"), QStringLiteral("https://koito.example/1"), false);
 
     QList<quint64> issued;
-    m_callbacks.testDestination = [&issued](const QString &, quint64 requestId, const QString &, const QString &) {
+    m_callbacks.testCredential = [&issued](const QString &, quint64 requestId, const QString &) {
         issued << requestId;
     };
 
     const auto panel = makePanel(destinations);
-    type(panel->findChild<QLineEdit *>(id + QStringLiteral(".token")), QStringLiteral("token"));
     auto *test = panel->findChild<QPushButton *>(id + QStringLiteral(".test"));
     test->click();
     test->click();
@@ -473,7 +464,7 @@ void ScrobblersPanelTest::testIdsAreNotReusedByALaterPanel()
     const QString id = destinations.addCustom(QStringLiteral("Koito"), QStringLiteral("https://koito.example/1"), false);
 
     QList<quint64> issued;
-    m_callbacks.testDestination = [&issued](const QString &, quint64 requestId, const QString &, const QString &) {
+    m_callbacks.testCredential = [&issued](const QString &, quint64 requestId, const QString &) {
         issued << requestId;
     };
 
@@ -508,7 +499,7 @@ void ScrobblersPanelTest::everyCompletedEditAsksToBeApplied()
     QVERIFY(applied > 0);
 
     applied = 0;
-    type(panel->findChild<QLineEdit *>(id + QStringLiteral(".token")), QStringLiteral("replacement"));
+    type(panel->findChild<QLineEdit *>(id + QStringLiteral(".name")), QStringLiteral("Renamed"));
     QVERIFY(applied > 0);
 
     applied = 0;
@@ -525,12 +516,11 @@ void ScrobblersPanelTest::aServerThatNeverAnsweredIsNotReportedAsARejection()
     const QString id = destinations.addCustom(QStringLiteral("Koito"), QStringLiteral("https://koito.example/1"), false);
 
     QList<quint64> issued;
-    m_callbacks.testDestination = [&issued](const QString &, quint64 requestId, const QString &, const QString &) {
+    m_callbacks.testCredential = [&issued](const QString &, quint64 requestId, const QString &) {
         issued << requestId;
     };
 
     const auto panel = makePanel(destinations);
-    type(panel->findChild<QLineEdit *>(id + QStringLiteral(".token")), QStringLiteral("token"));
     panel->findChild<QPushButton *>(id + QStringLiteral(".test"))->click();
     QCOMPARE(issued.size(), 1);
 

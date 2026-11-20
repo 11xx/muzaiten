@@ -4,6 +4,12 @@
 
 ### Added
 
+- Scrobblers can move existing Last.fm sessions and ListenBrainz-compatible
+  tokens to verified private storage while keeping the legacy settings copy.
+  New credentials use the system keyring, shared passphrase vault or explicit
+  session memory. Credentials, tests, disconnect and backfill follow each
+  destination’s storage and delivery state.
+
 - The development music-data adapter imports whole MZT and MHM documents into
   private transactional state and exports a selected playlist as private or
   sharing MZT. Selected MHM exports preserve listens, annotations and their

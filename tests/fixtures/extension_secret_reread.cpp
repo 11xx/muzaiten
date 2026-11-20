@@ -22,7 +22,13 @@ extern "C" GVariant *g_dbus_connection_call_sync(
         if (std::strcmp(alias, "session") == 0) args = g_variant_new("(s)", "default");
     }
     auto *reply = actual(connection, destination, path, interface, method, args, type, flags, timeout, cancel, error);
-    if (reply && std::strcmp(method, "CreateItem") == 0 && g_getenv("MUZAITEN_TEST_FAIL_KEYRING_REREAD"))
-        committed = true;
+    if (reply && std::strcmp(method, "CreateItem") == 0) {
+        if (g_getenv("MUZAITEN_TEST_FAIL_KEYRING_REREAD")) committed = true;
+        if (g_getenv("MUZAITEN_TEST_UNCERTAIN_KEYRING_WRITE")) {
+            g_variant_unref(reply);
+            g_set_error_literal(error, G_DBUS_ERROR, G_DBUS_ERROR_NO_REPLY, "synthetic lost create acknowledgement");
+            return nullptr;
+        }
+    }
     return reply;
 }

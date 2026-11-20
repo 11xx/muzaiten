@@ -6,6 +6,8 @@
 #include <QStringList>
 
 #include <functional>
+#include <atomic>
+#include <memory>
 
 // What testing a destination's address and credentials found.
 //
@@ -17,6 +19,7 @@ struct ScrobbleTestResult {
     enum class Outcome {
         Accepted,      // the service answered and accepted the credentials
         Rejected,      // the service answered and refused them
+        StorageUnavailable,
         Unanswered,    // no verdict arrived, so the credentials were never judged
     };
 
@@ -26,6 +29,9 @@ struct ScrobbleTestResult {
 };
 
 Q_DECLARE_METATYPE(ScrobbleTestResult)
+
+using ScrobblePermit = std::shared_ptr<std::atomic_bool>;
+inline bool scrobbleCurrent(const ScrobblePermit &permit) { return !permit || permit->load(); }
 
 // One place a listen can be delivered to. Two destinations are reserved and
 // always present: Last.fm and the official ListenBrainz service. Beyond those,
@@ -52,6 +58,7 @@ struct ScrobbleDestination {
     // The reserved destinations cannot be removed, and neither their type nor
     // their URL is editable; only custom ones are fully user-owned.
     bool isReserved() const;
+    bool operator==(const ScrobbleDestination &) const = default;
 };
 
 // A configured set of destinations. Round-trips through the library settings

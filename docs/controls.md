@@ -144,22 +144,37 @@ Both scrobbling entries open one window with two tabs, `Scrobblers` and
 - `History > Scrobblers ▸ > Manage scrobblers…` — every scrobbling
   destination in one list: Last.fm, ListenBrainz, and any number of
   ListenBrainz-compatible servers such as Koito. Each row carries its own
-  switch, name, address, token, status, pending count, and its `Test` and
-  remove buttons. The switch enables a destination in one click, and the
-  fields are edited where they are shown. ListenBrainz's token can be
-  replaced here while its built-in identity and URL stay fixed; a server
-  with no address cannot be enabled. Changes are saved and take effect as you
-  make them, so there is no OK or Cancel; a field commits when you leave it,
-  not as you type. `Test` reports one of three things: the account the token
-  connects as, a token the server refused, or no answer at all, which points
-  at the server or the network rather than the token (hover the status for the
-  detail). A destination enabled in the middle of a track announces
-  that track as playing now right away; the listen itself is delivered at the
-  end only if the destination was enabled before the track counted as
-  listened. Removing a destination confirms first and cannot be undone. The window also carries
-  offline mode and `Last.fm API settings…`, which accepts your own Last.fm
-  credentials. The Scrobblers menu holds the same two, plus history
-  backfill.
+  switch, name, address, **Credentials…**, status and pending count. An
+  address edit commits when you leave the field. A custom server keeps its
+  credential and delivery history when renamed or moved. **Test** checks the
+  saved credential at the current address and reports the account, a refusal
+  or a missing response. A storage failure is shown in the row and in
+  **Credentials…**. A server with no address cannot be enabled.
+- **Credentials…** shows whether a legacy settings copy is in use or retained.
+  To keep using the legacy credential, close the dialog. To use private
+  storage, choose **System keyring** or **Passphrase vault** and select
+  **Move to private storage**. Muzaiten verifies the destination copy before
+  using it and keeps the original settings copy. If a copy fails, the
+  previous credential stays in use. If storage is locked or unavailable
+  after a successful move, delivery waits for the private credential.
+- For a new compatible destination, select storage, enter the token and
+  choose **Save token**. The password field starts empty, including when
+  replacing a token. **Session only** keeps the credential until Muzaiten
+  exits. **Create vault…**, **Unlock vault…** and **Lock vault** manage the
+  profile’s vault. **Refresh status** checks storage. **Resume scrobbling**
+  retries the credential and resumes delivery when enabled and online.
+  **Disconnect** confirms removal of the active credential and any retained
+  settings copy for that destination. Its pending listens stay queued.
+- **Last.fm API settings…** configures Last.fm application credentials.
+  Choose storage for a new user sign-in, or use **Credentials…** to manage an
+  existing session. **Authorize again** replaces a protected user session
+  after browser authorization and verified storage. **Log out** removes the
+  user session. The API key and shared secret are application credentials.
+- A destination enabled in the middle of a track announces the current
+  track. A listen becomes due to a destination only if it was enabled before
+  the track counted as listened. Removing a custom destination confirms
+  before discarding its delivery records. The Scrobblers menu also provides
+  offline mode and history backfill.
 - `History > Listening history…` — pick one or more destinations to see and
   manage their delivery state, or pick none for a read-only overview. The
   destination popup stays open while you toggle entries, so several can be

@@ -92,13 +92,23 @@ exists only for destinations that were enabled when the listen happened, so
 adding or enabling a destination never enqueues history it did not witness; you
 can still queue specific rows yourself from Listening History.
 
+Moving an existing scrobbler credential keeps the original settings row. The
+verified private copy is authoritative after the move, including when storage
+is locked, unavailable or empty. **Disconnect** removes the active credential
+and the retained settings copy for that destination while keeping its backlog.
+Retained settings rows can also remain in SQLite pages and older backups.
+A failed copy can leave an inactive staged value. Repeating the move with the
+same value can verify and use it. If the values conflict, choose another
+persistent backend or deliberately disconnect before entering a new token.
+A superseded private slot that could not be removed stays inactive.
+
 The destructive-looking actions are deliberately narrow:
 
 - **Clear backlog** drops the undelivered records of every destination
   currently picked. The listens stay, and deliveries already completed stay
   recorded as completed.
 - **Removing a destination** deletes that destination's delivery records and its
-  stored token, and nothing else. Other destinations' backlogs are untouched,
+  active credential and its legacy settings copy. Other destinations' backlogs are untouched,
   and the listening history is kept in full. It takes effect on confirmation
   and cannot be undone, so the prompt states how many pending deliveries are
   being discarded before you confirm.

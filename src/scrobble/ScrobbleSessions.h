@@ -1,0 +1,70 @@
+#pragma once
+
+#include "extensions/ExtensionSecrets.h"
+
+#include <QHash>
+#include <QSqlDatabase>
+#include <QSet>
+#include <atomic>
+
+class Database;
+
+// Native credential authority is scoped to a destination ID. The database
+// records only the routing decision; tokens are held by the shared secret service.
+class ScrobbleSessions final : public QObject {
+public:
+    using Backend = ExtensionSecretBackend;
+    using Result = ExtensionSecrets::Result;
+    using Value = ExtensionSecrets::Value;
+    using Done = std::function<void(Result)>;
+    using Epoch = std::shared_ptr<std::atomic_bool>;
+
+    struct Status {
+        std::optional<Backend> backend;
+        bool legacy = false;
+        bool legacyActive = false;
+        Result result = Result::Missing;
+        QString account = {};
+    };
+
+    ScrobbleSessions(Database &settings, ExtensionSecrets &secrets, const QString &path);
+    ~ScrobbleSessions();
+    static Value secret(QString text);
+    static QString legacyKey(const QString &id);
+
+    Status status(const QString &id) const;
+    void read(const QString &id, ExtensionSecrets::Reply reply, bool upload = false);
+    void adopt(const QString &id, Backend backend, Done done);
+    void store(const QString &id, Backend backend, Value value, Done done, Epoch auth = {}, QString account = {});
+    void probe(const QString &id, Backend backend, Done done);
+    void disconnect(const QString &id, Done done);
+    void invalidate(const QString &id);
+    void invalidateAll();
+    Epoch epoch(const QString &id);
+    bool busy(const QString &id) const { return m_mutating.contains(id); }
+
+private:
+    struct Route {
+        std::optional<Backend> backend;
+        QString slot;
+        QString account = {};
+    };
+
+    QString legacy(const QString &id) const;
+    Route route(const QString &id) const;
+    bool publish(const QString &id, const Route &route);
+    bool startMutation(const QString &id, const Done &done);
+    void finishMutation(const QString &id, const Done &done, Result result);
+    void copy(const QString &id, Backend backend, Value input, bool adopting, Done done, Epoch auth = {}, QString account = {});
+    void request(const QString &id, const Route &route, ExtensionSecrets::HostOperation operation,
+                 Value value, ExtensionSecrets::Reply reply, Epoch auth = {});
+
+    Database &m_settings;
+    ExtensionSecrets &m_secrets;
+    QString m_connection;
+    QSqlDatabase m_database;
+    QHash<QString, Route> m_routes;
+    QHash<QString, Epoch> m_epochs;
+    QSet<QString> m_mutating;
+    bool m_ready = false;
+};

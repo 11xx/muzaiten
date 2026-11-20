@@ -110,6 +110,7 @@ void ScrobbleBackfill::endJob()
     m_history.reset();
     m_index = LibraryIndex();
     m_token.clear();
+    m_permit.reset();
     m_apiKey.clear();
     m_username.clear();
 }
@@ -180,8 +181,12 @@ void ScrobbleBackfill::abort()
 // --- ListenBrainz --------------------------------------------------------
 
 void ScrobbleBackfill::startListenBrainzImport(const QString &token, const StoreFile &history,
-                                               const LibraryIndex &index)
+                                               const LibraryIndex &index, ScrobblePermit permit)
 {
+    if (!scrobbleCurrent(permit)) {
+        emit failed(ListenHistoryStore::ListenBrainz, QStringLiteral("aborted"));
+        return;
+    }
     if (m_job != Job::None) {
         emit failed(ListenHistoryStore::ListenBrainz, QStringLiteral("backfill already running"));
         return;
@@ -195,6 +200,7 @@ void ScrobbleBackfill::startListenBrainzImport(const QString &token, const Store
         finishFailed(QStringLiteral("history store unavailable"));
         return;
     }
+    m_permit = std::move(permit);
     m_token = token.trimmed();
     m_index = index;
     // Resume from a prior interrupted run if a cursor persists; otherwise start
@@ -210,6 +216,7 @@ void ScrobbleBackfill::validateListenBrainzToken()
     QNetworkRequest request(QUrl(QStringLiteral("https://api.listenbrainz.org/1/validate-token")));
     request.setTransferTimeout(30000);
     request.setRawHeader("Accept", "application/json");
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
     request.setRawHeader("Authorization", QStringLiteral("Token %1").arg(m_token).toUtf8());
 
     m_reply = m_network->get(request);
@@ -219,7 +226,7 @@ void ScrobbleBackfill::validateListenBrainzToken()
         const bool networkOk = reply->error() == QNetworkReply::NoError;
         const QByteArray body = (networkOk && reply->isOpen()) ? reply->readAll() : QByteArray();
         reply->deleteLater();
-        if (m_aborting) {
+        if (m_aborting || !scrobbleCurrent(m_permit)) {
             finishFailed(QStringLiteral("aborted"));
             return;
         }
@@ -228,7 +235,7 @@ void ScrobbleBackfill::validateListenBrainzToken()
             return;
         }
         const BackfillParse::TokenValidation validation = BackfillParse::parseTokenValidation(body);
-        if (!validation.valid || validation.username.isEmpty()) {
+        if (!validation.valid || validation.username.isEmpty() || validation.username.contains(m_token)) {
             finishFailed(QStringLiteral("ListenBrainz token was rejected"));
             return;
         }
@@ -240,9 +247,10 @@ void ScrobbleBackfill::validateListenBrainzToken()
 void ScrobbleBackfill::requestListenBrainzListenCount()
 {
     QNetworkRequest request(
-        QUrl(QStringLiteral("https://api.listenbrainz.org/1/user/%1/listen-count").arg(m_username)));
+        QUrl(QStringLiteral("https://api.listenbrainz.org/1/user/%1/listen-count").arg(QString::fromLatin1(QUrl::toPercentEncoding(m_username)))));
     request.setTransferTimeout(30000);
     request.setRawHeader("Accept", "application/json");
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
     request.setRawHeader("Authorization", QStringLiteral("Token %1").arg(m_token).toUtf8());
 
     m_reply = m_network->get(request);
@@ -252,7 +260,7 @@ void ScrobbleBackfill::requestListenBrainzListenCount()
         const bool networkOk = reply->error() == QNetworkReply::NoError;
         const QByteArray body = (networkOk && reply->isOpen()) ? reply->readAll() : QByteArray();
         reply->deleteLater();
-        if (m_aborting) {
+        if (m_aborting || !scrobbleCurrent(m_permit)) {
             finishFailed(QStringLiteral("aborted"));
             return;
         }
@@ -271,7 +279,11 @@ void ScrobbleBackfill::requestListenBrainzListenCount()
 
 void ScrobbleBackfill::requestListenBrainzPage()
 {
-    QUrl url(QStringLiteral("https://api.listenbrainz.org/1/user/%1/listens").arg(m_username));
+    if (!scrobbleCurrent(m_permit)) {
+        finishFailed(QStringLiteral("aborted"));
+        return;
+    }
+    QUrl url(QStringLiteral("https://api.listenbrainz.org/1/user/%1/listens").arg(QString::fromLatin1(QUrl::toPercentEncoding(m_username))));
     QUrlQuery query;
     query.addQueryItem(QStringLiteral("count"), QString::number(kListensPerPage));
     if (m_lbCursor > 0) {
@@ -284,6 +296,7 @@ void ScrobbleBackfill::requestListenBrainzPage()
     // a 30 s ceiling produced spurious timeouts partway through large imports.
     request.setTransferTimeout(60000);
     request.setRawHeader("Accept", "application/json");
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
     request.setRawHeader("Authorization", QStringLiteral("Token %1").arg(m_token).toUtf8());
 
     m_reply = m_network->get(request);
@@ -299,11 +312,11 @@ void ScrobbleBackfill::handleListenBrainzPage()
     // already-closed socket spams "QIODevice::read: device not open".
     const QByteArray body = (networkOk && reply->isOpen()) ? reply->readAll() : QByteArray();
     const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    const QString errorText = reply->errorString();
+    const QString errorText = QString::number(static_cast<int>(reply->error()));
     const int nextDelay = rateLimitDelayMs(reply);
     reply->deleteLater();
 
-    if (m_aborting) {
+    if (m_aborting || !scrobbleCurrent(m_permit)) {
         finishFailed(QStringLiteral("aborted"));
         return;
     }

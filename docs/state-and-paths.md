@@ -40,6 +40,14 @@ directory and file, separate from SQLite and portable exports. Its
 authenticated profile association resolves directory aliases, so moving or
 cloning a profile to a different location requires fresh credentials.
 
+Native scrobbler sessions use this profile’s keyring, vault or process memory.
+The library’s `scrobbler_session_routes` table records the selected backend
+and slot identity for each destination. The table contains routing metadata.
+A retained legacy row has authority only while the destination has never
+been moved or disconnected. Last.fm application credentials have their own
+settings. Portable MZT, MHM and MLB files carry no scrobbler sessions or
+storage routes.
+
 Saved queue items use stable `muzaiten-ext:` media identities. Resolved
 stream URLs and their expiry are transient and are resolved again for a
 saved item. See [Extensions](extensions.md).

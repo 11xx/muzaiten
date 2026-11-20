@@ -10,7 +10,9 @@ import time
 
 
 SERVICE = "org.freedesktop.secrets"
-SENTINELS = ("synthetic-credential-fixture", "synthetic-vault-passphrase")
+SENTINELS = ("synthetic-credential-fixture", "synthetic-vault-passphrase",
+             "synthetic-scrobble-alpha-rotated", "synthetic-scrobble-beta",
+             "synthetic-scrobble-lastfm-fresh")
 ENCODED_SENTINELS = tuple(text.encode(encoding) for text in SENTINELS
                           for encoding in ("utf-8", "utf-16-le", "utf-16-be"))
 PASSWORD = b"synthetic-disposable-collection\n"
@@ -44,10 +46,17 @@ def check_result(output, result, expected):
 
 
 def child(binary, fixture, case, root, *, expected=0, **extra):
-    process = subprocess.run(
-        [binary, case], env=child_env(fixture, root, **extra),
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=85,
-    )
+    try:
+        process = subprocess.run(
+            [binary, case], env=child_env(fixture, root, **extra),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=85,
+        )
+    except subprocess.TimeoutExpired as error:
+        output = error.stdout or b""
+        if not contains_sentinel(output):
+            sys.stdout.buffer.write(output)
+            sys.stdout.buffer.flush()
+        raise RuntimeError("credential test process timed out") from None
     check_result(process.stdout, process.returncode, expected)
 
 
@@ -164,6 +173,24 @@ def inside(binary, fixture, kind, preload, root):
     if kind == "fake":
         child(binary, fixture, "keyringFaults", app)
         child(binary, fixture, "retainedAfterFaults", app)
+    elif kind in {"host-vault", "host-keyring"}:
+        from fixtures.scrobble_transport import transport
+
+        with transport(root) as proxy:
+            if kind == "host-vault":
+                if bus("NameHasOwner", SERVICE) != b"(false,)\n":
+                    raise RuntimeError("host vault test requires no Secret Service")
+                child(binary, fixture, "hostVaultWrite", app, **proxy)
+                child(binary, fixture, "hostVaultReopen", app, **proxy)
+            else:
+                keyring_run(binary, fixture, "hostKeyringWrite", app, LD_PRELOAD=preload,
+                            MUZAITEN_TEST_FAIL_KEYRING_REREAD="1", **proxy)
+                keyring_run(binary, fixture, "hostKeyringRetry", app, **proxy)
+                keyring_run(binary, fixture, "hostKeyringReopen", app, **proxy)
+                uncertain = root / "uncertain"
+                keyring_run(binary, fixture, "hostKeyringWrite", uncertain, LD_PRELOAD=preload,
+                            MUZAITEN_TEST_UNCERTAIN_KEYRING_WRITE="1", **proxy)
+                keyring_run(binary, fixture, "hostKeyringRetry", uncertain, MUZAITEN_KEYRING_BASELINE_REQUESTS="1", **proxy)
     elif kind == "vault":
         if bus("NameHasOwner", SERVICE) != b"(false,)\n":
             raise RuntimeError("vault test requires the complete absence of Secret Service")
@@ -188,7 +215,7 @@ def main():
         inside(*sys.argv[2:])
         return 0
     binary, fixture, kind, preload = sys.argv[1:]
-    if kind == "daemon" and not shutil.which("gnome-keyring-daemon", path="/usr/bin:/bin"):
+    if kind in {"daemon", "host-keyring"} and not shutil.which("gnome-keyring-daemon", path="/usr/bin:/bin"):
         print("gnome-keyring-daemon is required for the disposable persistent-keyring test")
         return 77
     with tempfile.TemporaryDirectory(prefix="muz-s-", dir=os.environ.get("MUZAITEN_SECRETS_TEST_TMPDIR")) as directory:
@@ -203,7 +230,7 @@ def main():
             <allow own="*"/></policy>
           </busconfig>""")
         # An allowlist drops desktop sockets, existing buses and keyring controls.
-        env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "QT_QPA_PLATFORM": "offscreen"}
+        env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "QT_QPA_PLATFORM": "offscreen", "PYTHONDONTWRITEBYTECODE": "1"}
         for key, subdir in {"HOME": "home", "XDG_CONFIG_HOME": "config", "XDG_CACHE_HOME": "cache",
                             "XDG_DATA_HOME": "data", "XDG_STATE_HOME": "state",
                             "XDG_RUNTIME_DIR": "runtime"}.items():

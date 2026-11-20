@@ -44,6 +44,8 @@ struct Task {
     ExtensionSecrets::Reply reply;
     QByteArray *pinnedKeyring = nullptr;
     bool persistentDestination = false;
+    std::optional<Backend> hostBackend = {};
+    bool verify = false;
     bool current() const { return !deadline.hasExpired() && active(); }
 };
 
@@ -263,7 +265,7 @@ private:
         GVariantBuilder properties;
         g_variant_builder_init(&properties, G_VARIANT_TYPE_VARDICT);
         g_variant_builder_add(&properties, "{sv}", "org.freedesktop.Secret.Item.Label",
-                              g_variant_new_string("Muzaiten extension credential"));
+                              g_variant_new_string(task.hostBackend ? "Muzaiten scrobbler credential" : "Muzaiten extension credential"));
         g_variant_builder_add(&properties, "{sv}", "org.freedesktop.Secret.Item.Attributes", attributes());
         g_autoptr(GVariant) reply = call(collection, collectionInterface, "CreateItem",
             g_variant_new("(@a{sv}@(oayays)b)", g_variant_builder_end(&properties), encoded, task.operation == Operation::Put ? TRUE : FALSE), "(oo)", true);
@@ -354,6 +356,29 @@ struct Stores {
     }
 };
 
+Answer putVerified(const Stores &stores, Backend destination, Task task, GCancellable *cancel)
+{
+    const auto expected = task.value;
+    task.operation = Operation::Get;
+    const auto existing = stores.access(destination, task, cancel);
+    if (existing.result != Result::Ok && existing.result != Result::Missing) return existing;
+    if (existing.result == Result::Ok && view(existing.value) != view(expected))
+        return {Result::Conflict, {}, false};
+    if (existing.result == Result::Missing || destination == Backend::Passphrase) {
+        task.operation = Operation::PutIfMissing;
+        const auto written = stores.access(destination, task, cancel);
+        if (written.result != Result::Ok) return written;
+    }
+
+    task.operation = Operation::Get;
+    task.value.reset();
+    const auto verified = stores.access(destination, task, cancel);
+    if (verified.result == Result::Missing
+        || (verified.result == Result::Ok && view(verified.value) != view(expected)))
+        return {Result::Conflict, {}, false};
+    return {verified.result, {}, verified.uncertain};
+}
+
 ExtensionSecrets::SlotTransfer copySlot(const Stores &stores, Backend source, Backend destination, const QString &slot,
                                         Task task, GCancellable *cancel, bool removeVaultSource)
 {
@@ -362,26 +387,12 @@ ExtensionSecrets::SlotTransfer copySlot(const Stores &stores, Backend source, Ba
     if (original.result != Result::Ok) return failed(original.result);
 
     task.persistentDestination = destination == Backend::Keyring;
-    const auto existing = stores.access(destination, task, cancel);
-    if (existing.result != Result::Ok && existing.result != Result::Missing) return failed(existing.result);
-    if (existing.result == Result::Ok && view(existing.value) != view(original.value)) return failed(Result::Conflict);
-
-    // A persistent destination accepts only an empty slot or an identical value.
-    // Reissue the vault operation even for an identical value so it checks durability.
-    if (existing.result == Result::Missing || destination == Backend::Passphrase) {
-        task.operation = Operation::PutIfMissing;
-        task.value = original.value;
-        const auto written = stores.access(destination, task, cancel);
-        if (written.result != Result::Ok) return failed(written.result);
-    }
+    task.value = original.value;
+    const auto verified = putVerified(stores, destination, task, cancel);
+    if (verified.result != Result::Ok) return failed(verified.result);
 
     task.operation = Operation::Get;
     task.value.reset();
-    const auto verified = stores.access(destination, task, cancel);
-    if (verified.result != Result::Ok)
-        return failed(verified.result == Result::Missing ? Result::Conflict : verified.result);
-    if (view(verified.value) != view(original.value)) return failed(Result::Conflict);
-
     auto report = failed(Result::Ok);
     if (removeVaultSource) {
         task.operation = Operation::DeleteIfEqual;
@@ -439,11 +450,23 @@ public:
         return hash.result().toHex();
     }
 
+    QByteArray scrobblerKey(const QString &destination, const QString &incarnation) const
+    {
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        hash.addData(QByteArrayView("org.11xx.muzaiten.host.scrobbler.v1"));
+        hash.addData(stores.scope);
+        hash.addData(destination.toUtf8());
+        hash.addData(QByteArrayView("\0", 1));
+        hash.addData(incarnation.toUtf8());
+        return hash.result().toHex();
+    }
+
     template<typename Work, typename Done>
-    void launch(QDeadlineTimer deadline, Work work, Done done)
+    void launch(QDeadlineTimer deadline, Work work, Done done, bool extensionRequest = false)
     {
         using Output = std::invoke_result_t<Work, GCancellable *>;
         running = true;
+        cancelOnExtensionSwitch = extensionRequest;
         auto *watch = new QFutureWatcher<Output>(q);
         activeCancel = std::shared_ptr<GCancellable>(g_cancellable_new(), g_object_unref);
         const auto cancel = activeCancel;
@@ -466,13 +489,13 @@ public:
     void dispatch()
     {
         if (running || stopped) return;
-        while (!pending.isEmpty()) {
+        while (!running && !pending.isEmpty()) {
             auto task = pending.dequeue();
             if (!task.current()) {
                 task.reply(Result::Cancelled, {});
                 continue;
             }
-            const auto backend = status.backend;
+            const auto backend = task.hostBackend.value_or(status.backend);
             if (backend == Backend::SessionMemory) {
                 session(task);
                 continue;
@@ -485,28 +508,32 @@ public:
             const Stores worker{stores.scope, stores.vaultScope, stores.stateRoot,
                                 backend == Backend::Passphrase ? stores.vault : nullptr, stores.keyring, {}};
             launch(task.deadline, [task, backend, worker](GCancellable *cancel) {
-                return worker.access(backend, task, cancel);
+                if (!task.verify) return worker.access(backend, task, cancel);
+                QByteArray keyringOwner;
+                auto verification = task;
+                verification.pinnedKeyring = &keyringOwner;
+                return putVerified(worker, backend, std::move(verification), cancel);
             }, [this, epoch = selection, task = Task{task.key, {}, task.operation, task.deadline, task.active, task.reply},
-                backend](const Answer &answer) {
+                backend, host = task.hostBackend.has_value()](const Answer &answer) {
                 const bool deliver = task.current();
                 // A lost acknowledgement blocks this slot even when the helper's request has expired.
                 const auto health = deliver ? healthFor(answer.result)
                     : answer.uncertain ? Health::Unavailable : Health::Unchecked;
-                if (*epoch && health != Health::Unchecked && health != status.health) {
+                if (!host && *epoch && health != Health::Unchecked && health != status.health) {
                     if (backend == Backend::Passphrase) vaultResult(answer.result);
                     else status.health = health;
                     notify();
                 }
                 if (deliver && task.current()) task.reply(answer.result, view(answer.value));
                 else task.reply(Result::Cancelled, {});
-            });
+            }, !task.hostBackend);
             return;
         }
     }
 
     void session(const Task &task)
     {
-        auto &memory = stores.memory;
+        auto &memory = task.hostBackend ? scrobblerMemory : stores.memory;
         switch (task.operation) {
         case Operation::Get: {
             const auto value = memory.value(task.key);
@@ -524,6 +551,16 @@ public:
             task.reply(memory.remove(task.key) ? Result::Ok : Result::Missing, {});
             return;
         case Operation::PutIfMissing:
+            if (const auto existing = memory.value(task.key)) {
+                task.reply(view(existing) == view(task.value) ? Result::Ok : Result::Conflict, {});
+                return;
+            }
+            if (memory.size() >= maxMemorySlots) task.reply(Result::Busy, {});
+            else {
+                memory.insert(task.key, task.value);
+                task.reply(Result::Ok, {});
+            }
+            return;
         case Operation::DeleteIfEqual:
             Q_UNREACHABLE();
         }
@@ -543,8 +580,10 @@ public:
     ExtensionSecretStatus status;
     VaultState vaultState;
     bool running = false, stopped = false;
+    bool cancelOnExtensionSwitch = false;
     std::shared_ptr<GCancellable> activeCancel;
     QQueue<Task> pending;
+    Memory scrobblerMemory;
     Epoch selection = std::make_shared<std::atomic_bool>(true);
     Epoch vaultEpoch = std::make_shared<std::atomic_bool>(true);
 };
@@ -582,11 +621,11 @@ void ExtensionSecrets::selectBackend(Backend backend)
 {
     if (d->stopped || d->status.backend == backend) return;
     *d->selection = false;
-    if (d->activeCancel) g_cancellable_cancel(d->activeCancel.get());
+    if (d->cancelOnExtensionSwitch && d->activeCancel) g_cancellable_cancel(d->activeCancel.get());
     d->selection = std::make_shared<std::atomic_bool>(true);
-    d->resetVault();
     d->stores.memory.clear();
     d->status = {backend, Impl::initialHealth(backend)};
+    if (backend == Backend::Passphrase && d->stores.vault) d->status.health = Health::Ready;
     d->notify();
     d->dispatch();
 }
@@ -614,6 +653,7 @@ void ExtensionSecrets::openVault(bool create, Value passphrase)
         d->vaultState.unlocked = bool(d->stores.vault);
         d->vaultResult(result);
         d->notify();
+        if (vaultChanged) vaultChanged();
     });
     d->notify();
 }
@@ -623,6 +663,7 @@ void ExtensionSecrets::lockVault()
     if (d->stopped) return;
     d->resetVault();
     d->notify();
+    if (vaultChanged) vaultChanged();
     d->dispatch();
 }
 
@@ -666,7 +707,7 @@ void ExtensionSecrets::transfer(const QString &extension, const QByteArray &fing
     }, [current, reply = std::move(reply)](TransferReport report) {
         if (!current()) report.result = Result::Cancelled;
         reply(std::move(report));
-    });
+    }, true);
 }
 
 void ExtensionSecrets::request(const QString &extension, const QByteArray &fingerprint, const QString &connection,
@@ -686,6 +727,25 @@ void ExtensionSecrets::request(const QString &extension, const QByteArray &finge
     d->dispatch();
 }
 
+void ExtensionSecrets::requestScrobbler(Backend backend, const QString &destination, const QString &incarnation,
+                                        HostOperation operation, Value value, Active active, Reply reply)
+{
+    if (d->stopped || d->pending.size() + d->running >= maxPending) {
+        reply(Result::Busy, {});
+        return;
+    }
+    const bool vault = backend == Backend::Passphrase;
+    Operation access = Operation::Get;
+    if (operation == HostOperation::Copy) access = Operation::PutIfMissing;
+    if (operation == HostOperation::Delete) access = Operation::Delete;
+    const bool verify = operation == HostOperation::Copy;
+    d->pending.enqueue({d->scrobblerKey(destination, incarnation), std::move(value), access,
+        QDeadlineTimer(8000, Qt::PreciseTimer),
+        [epoch = d->vaultEpoch, vault, active = std::move(active)] { return (!vault || *epoch) && active(); },
+        std::move(reply), nullptr, backend == Backend::Keyring && operation != HostOperation::Delete, backend, verify});
+    d->dispatch();
+}
+
 void ExtensionSecrets::stop()
 {
     if (d->stopped) return;
@@ -694,5 +754,6 @@ void ExtensionSecrets::stop()
     if (d->activeCancel) g_cancellable_cancel(d->activeCancel.get());
     d->resetVault();
     d->pending.clear();
+    d->scrobblerMemory.clear();
     d->stores.memory.clear();
 }

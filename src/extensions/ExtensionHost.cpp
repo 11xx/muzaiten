@@ -170,6 +170,7 @@ public:
             entries.emplace(status.id, std::move(entry));
         }
         secrets.changed = [this] { emit q->extensionsChanged(); };
+        secrets.vaultChanged = [this] { emit q->secretVaultChanged(); };
         wakeTimer.setSingleShot(true);
         wakeTimer.setTimerType(Qt::PreciseTimer);
         QObject::connect(&wakeTimer, &QTimer::timeout, q, [this] { serviceWakes(); });
@@ -891,6 +892,7 @@ QVector<ExtensionStatus> ExtensionHost::extensions() const
     return statuses;
 }
 QString ExtensionHost::lastError() const { return d->error; }
+ExtensionSecrets &ExtensionHost::nativeSecrets() { return d->secrets; }
 ExtensionSecretStatus ExtensionHost::secretStatus() const { return d->secrets.status(); }
 bool ExtensionHost::selectSecretBackend(ExtensionSecretBackend backend)
 {

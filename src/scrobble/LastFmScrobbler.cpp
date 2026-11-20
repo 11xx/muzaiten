@@ -48,7 +48,7 @@ void addCommonTrackParams(LastFmApi::Params &params, const LastFmApi::Scrobble &
 QString responseErrorText(const LastFmApi::Response &response, const QString &transportMessage)
 {
     if (response.parsed && !response.ok) {
-        return QStringLiteral("Last.fm error %1: %2").arg(response.errorCode).arg(response.errorMessage);
+        return QStringLiteral("Last.fm error %1").arg(response.errorCode);
     }
     return transportMessage.isEmpty() ? QStringLiteral("Last.fm request failed") : transportMessage;
 }
@@ -71,6 +71,14 @@ LastFmScrobbler::LastFmScrobbler(QObject *parent)
 }
 
 LastFmScrobbler::~LastFmScrobbler() = default;
+
+void LastFmScrobbler::setSessionPermit(ScrobblePermit permit)
+{
+    if (m_sessionPermit == permit) return;
+    m_sessionPermit = std::move(permit);
+    m_scrobbleSubmissionInFlight = false;
+    m_announcedNowPlayingPath.clear();
+}
 
 void LastFmScrobbler::configure(bool enabled, bool uploadAllowed, const QString &apiKey, const QString &sharedSecret, const QString &sessionKey, const StoreFile &history)
 {
@@ -147,12 +155,14 @@ void LastFmScrobbler::resendNowPlaying()
     }
 }
 
-void LastFmScrobbler::startAuthentication(const QString &apiKey, const QString &sharedSecret)
+void LastFmScrobbler::startAuthentication(const QString &apiKey, const QString &sharedSecret, quint64 attempt)
 {
+    cancelAuthentication();
+    m_authAttempt = attempt;
     const QString trimmedApiKey = apiKey.trimmed();
     const QString trimmedSecret = sharedSecret.trimmed();
     if (trimmedApiKey.isEmpty() || trimmedSecret.isEmpty()) {
-        emit authenticationFailed(QStringLiteral("Last.fm API key and shared secret are required."));
+        emit authenticationFailed(m_authAttempt, QStringLiteral("Last.fm API key and shared secret are required."));
         return;
     }
 
@@ -171,6 +181,7 @@ void LastFmScrobbler::startAuthentication(const QString &apiKey, const QString &
 
 void LastFmScrobbler::cancelAuthentication()
 {
+    ++m_authGeneration;
     m_authPollTimer->stop();
     m_authPollAttempts = 0;
     m_authRequestInFlight = false;
@@ -184,7 +195,7 @@ void LastFmScrobbler::pollAuthSession()
     }
     if (m_authPollAttempts >= maxAuthPollAttempts) {
         cancelAuthentication();
-        emit authenticationFailed(QStringLiteral("Timed out waiting for Last.fm authorization. Try logging in again."));
+        emit authenticationFailed(m_authAttempt, QStringLiteral("Timed out waiting for Last.fm authorization. Try logging in again."));
         return;
     }
 
@@ -304,10 +315,17 @@ void LastFmScrobbler::postParams(LastFmApi::Params params, RequestKind kind, con
     QNetworkRequest request(QUrl(QString::fromLatin1(apiRootUrl)));
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/x-www-form-urlencoded; charset=UTF-8"));
     request.setTransferTimeout(30000);
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
     request.setRawHeader("Accept", "application/xml");
 
     QNetworkReply *reply = m_network->post(request, LastFmApi::formBody(params));
-    connect(reply, &QNetworkReply::finished, this, [this, reply, kind, submittedIds]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, kind, submittedIds, generation = m_authGeneration,
+                                                        permit = m_sessionPermit]() {
+        const bool auth = kind == RequestKind::AuthToken || kind == RequestKind::AuthSession;
+        if (auth ? generation != m_authGeneration : !scrobbleCurrent(permit)) {
+            reply->deleteLater();
+            return;
+        }
         handleRequestFinished(reply, kind, submittedIds);
     });
 }
@@ -317,7 +335,7 @@ void LastFmScrobbler::handleRequestFinished(QNetworkReply *reply, RequestKind ki
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const QByteArray body = reply->isOpen() ? reply->readAll() : QByteArray();
     const LastFmApi::Response response = LastFmApi::parseXml(body);
-    const QString errorString = reply->errorString();
+    const QString errorString = QString::number(static_cast<int>(reply->error()));
     const QString statusText = status > 0 ? QString::number(status) : QStringLiteral("network");
     const QString transportMessage = QStringLiteral("Last.fm request failed (%1): %2").arg(statusText, errorString);
     const bool networkError = reply->error() != QNetworkReply::NoError && !response.parsed;
@@ -347,7 +365,7 @@ void LastFmScrobbler::handleRequestFinished(QNetworkReply *reply, RequestKind ki
 void LastFmScrobbler::handleAuthTokenResponse(const LastFmApi::Response &response)
 {
     if (!response.parsed || !response.ok || response.token.isEmpty()) {
-        emit authenticationFailed(responseErrorText(response, QStringLiteral("Last.fm could not create an authentication token.")));
+        emit authenticationFailed(m_authAttempt, responseErrorText(response, QStringLiteral("Last.fm could not create an authentication token.")));
         return;
     }
 
@@ -357,7 +375,7 @@ void LastFmScrobbler::handleAuthTokenResponse(const LastFmApi::Response &respons
     query.addQueryItem(QStringLiteral("api_key"), m_pendingAuthApiKey);
     query.addQueryItem(QStringLiteral("token"), m_pendingAuthToken);
     url.setQuery(query);
-    emit authenticationUrlReady(url);
+    emit authenticationUrlReady(m_authAttempt, url);
 
     // Poll auth.getSession until the user authorizes in the browser, so the
     // session is picked up automatically with no further interaction.
@@ -370,10 +388,10 @@ void LastFmScrobbler::handleAuthSessionResponse(const LastFmApi::Response &respo
     m_authRequestInFlight = false;
 
     if (response.parsed && response.ok && !response.sessionKey.isEmpty()) {
-        const QString sessionName = response.sessionName;
+        const QString sessionName = response.sessionName.contains(response.sessionKey) ? QString() : response.sessionName;
         const QString sessionKey = response.sessionKey;
         cancelAuthentication();
-        emit authenticationSucceeded(sessionName, sessionKey);
+        emit authenticationSucceeded(m_authAttempt, sessionName, sessionKey);
         return;
     }
 
@@ -386,12 +404,12 @@ void LastFmScrobbler::handleAuthSessionResponse(const LastFmApi::Response &respo
     // An expired token or any other hard failure ends the attempt.
     if (response.parsed && !response.ok && response.errorCode == errorTokenExpired) {
         cancelAuthentication();
-        emit authenticationFailed(QStringLiteral("Last.fm authorization expired before it completed. Try logging in again."));
+        emit authenticationFailed(m_authAttempt, QStringLiteral("Last.fm authorization expired before it completed. Try logging in again."));
         return;
     }
     if (response.parsed && !response.ok) {
         cancelAuthentication();
-        emit authenticationFailed(responseErrorText(response, QStringLiteral("Last.fm authentication did not complete.")));
+        emit authenticationFailed(m_authAttempt, responseErrorText(response, QStringLiteral("Last.fm authentication did not complete.")));
         return;
     }
 
@@ -469,7 +487,7 @@ void LastFmScrobbler::disableScrobbling(const QString &message)
 
 bool LastFmScrobbler::canUpload() const
 {
-    return m_enabled && m_uploadAllowed && hasCredentials();
+    return scrobbleCurrent(m_sessionPermit) && m_enabled && m_uploadAllowed && hasCredentials();
 }
 
 bool LastFmScrobbler::hasCredentials() const

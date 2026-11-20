@@ -65,6 +65,14 @@ ListenBrainzScrobbler::ListenBrainzScrobbler(QObject *parent)
 
 ListenBrainzScrobbler::~ListenBrainzScrobbler() = default;
 
+void ListenBrainzScrobbler::setSessionPermit(ScrobblePermit permit)
+{
+    if (m_sessionPermit == permit) return;
+    m_sessionPermit = std::move(permit);
+    m_listenSubmissionInFlight = false;
+    m_announcedPlayingNowPath.clear();
+}
+
 void ListenBrainzScrobbler::configure(const QString &destinationId, const QString &displayName,
                                       const QString &apiRoot, bool enabled, bool uploadAllowed,
                                       const QString &token, const StoreFile &history)
@@ -185,18 +193,23 @@ void ListenBrainzScrobbler::uploadBacklog()
 }
 
 void ListenBrainzScrobbler::validateToken(const QString &destinationId, quint64 requestId, const QString &apiRoot,
-                                          const QString &token)
+                                          const QString &token, ScrobblePermit permit)
 {
+    if (!scrobbleCurrent(permit)) return;
     QNetworkRequest request{QUrl(ListenBrainzUrl::validateTokenUrl(apiRoot))};
     request.setTransferTimeout(30000);
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
     request.setRawHeader("Accept", "application/json");
     request.setRawHeader("Authorization", QStringLiteral("Token %1").arg(token.trimmed()).toUtf8());
 
     QNetworkReply *reply = m_network->get(request);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, destinationId, requestId]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, destinationId, requestId, permit, token]() {
+        if (!scrobbleCurrent(permit)) { reply->deleteLater(); return; }
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const QJsonObject body = QJsonDocument::fromJson(reply->isOpen() ? reply->readAll() : QByteArray()).object();
-        emit tokenValidated(destinationId, requestId, testResult(status, reply->errorString(), body));
+        auto result = testResult(status, QString::number(static_cast<int>(reply->error())), body);
+        if (result.userName.contains(token)) result.userName.clear();
+        emit tokenValidated(destinationId, requestId, result);
         reply->deleteLater();
     });
 }
@@ -280,6 +293,7 @@ void ListenBrainzScrobbler::submitPayload(const QJsonObject &payload, Submission
     QNetworkRequest request{QUrl(ListenBrainzUrl::submitListensUrl(m_apiRoot))};
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     request.setTransferTimeout(30000);
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
     request.setRawHeader("Accept", "application/json");
     request.setRawHeader("Authorization", QStringLiteral("Token %1").arg(m_token).toUtf8());
 
@@ -288,7 +302,8 @@ void ListenBrainzScrobbler::submitPayload(const QJsonObject &payload, Submission
     }
 
     QNetworkReply *reply = m_network->post(request, QJsonDocument(payload).toJson(QJsonDocument::Compact));
-    connect(reply, &QNetworkReply::finished, this, [this, reply, kind, submittedIds]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, kind, submittedIds, permit = m_sessionPermit]() {
+        if (!scrobbleCurrent(permit)) { reply->deleteLater(); return; }
         handleSubmissionFinished(reply, kind, submittedIds);
     });
 }
@@ -347,13 +362,13 @@ bool ListenBrainzScrobbler::canUpload() const
 {
     // Without a resolved API root there is nowhere to send, so an unconfigured
     // destination is inert rather than falling back to some default server.
-    return m_enabled && m_uploadAllowed && !m_token.isEmpty() && !m_apiRoot.isEmpty();
+    return scrobbleCurrent(m_sessionPermit) && m_enabled && m_uploadAllowed && !m_token.isEmpty() && !m_apiRoot.isEmpty();
 }
 
 void ListenBrainzScrobbler::handleSubmissionFinished(QNetworkReply *reply, SubmissionKind kind, QList<qint64> submittedIds)
 {
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    const QString errorString = reply->errorString();
+    const QString errorString = QString::number(static_cast<int>(reply->error()));
     if (kind == SubmissionKind::Listen) {
         m_listenSubmissionInFlight = false;
     }

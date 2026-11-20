@@ -59,16 +59,7 @@ void ListenBrainzHub::configure(const ScrobbleDestinationSet &destinations,
         }
         live.insert(destination.id);
 
-        ListenBrainzScrobbler *scrobbler = m_scrobblers.value(destination.id);
-        if (scrobbler == nullptr) {
-            scrobbler = createScrobbler();
-            m_scrobblers.insert(destination.id, scrobbler);
-        }
-        QMetaObject::invokeMethod(scrobbler, "configure", Qt::QueuedConnection,
-                                  Q_ARG(QString, destination.id), Q_ARG(QString, destination.name),
-                                  Q_ARG(QString, destination.apiRoot), Q_ARG(bool, destination.enabled),
-                                  Q_ARG(bool, uploadAllowed), Q_ARG(QString, tokenFor(destination.id)),
-                                  Q_ARG(StoreFile, history));
+        configureDestination(destination, uploadAllowed, tokenFor(destination.id), history, {});
     }
 
     for (auto it = m_scrobblers.begin(); it != m_scrobblers.end();) {
@@ -81,6 +72,29 @@ void ListenBrainzHub::configure(const ScrobbleDestinationSet &destinations,
         (*it)->deleteLater();
         it = m_scrobblers.erase(it);
     }
+}
+
+void ListenBrainzHub::configureDestination(const ScrobbleDestination &destination, bool uploadAllowed,
+                                           const QString &token, const StoreFile &history, ScrobblePermit permit)
+{
+    if (m_stopping) return;
+    auto *scrobbler = m_scrobblers.value(destination.id);
+    if (!scrobbler) {
+        scrobbler = createScrobbler();
+        m_scrobblers.insert(destination.id, scrobbler);
+    }
+    QMetaObject::invokeMethod(scrobbler, [scrobbler, destination, uploadAllowed, token, history, permit] {
+        if (!scrobbleCurrent(permit)) return;
+        scrobbler->setSessionPermit(permit);
+        scrobbler->configure(destination.id, destination.name, destination.apiRoot, destination.enabled,
+                             uploadAllowed, token, history);
+    }, Qt::QueuedConnection);
+}
+
+void ListenBrainzHub::removeDestination(const QString &id)
+{
+    auto *scrobbler = m_scrobblers.take(id);
+    if (scrobbler) scrobbler->deleteLater();
 }
 
 void ListenBrainzHub::trackStarted(const Track &track)
@@ -142,10 +156,11 @@ void ListenBrainzHub::uploadBacklog(const QString &destinationId)
 }
 
 void ListenBrainzHub::validateToken(const QString &destinationId, quint64 requestId, const QString &apiRoot,
-                                    const QString &token)
+                                    const QString &token, ScrobblePermit permit)
 {
     if (m_stopping) return;
     ListenBrainzScrobbler *scrobbler = m_scrobblers.value(destinationId, m_probe);
-    QMetaObject::invokeMethod(scrobbler, "validateToken", Qt::QueuedConnection, Q_ARG(QString, destinationId),
-                              Q_ARG(quint64, requestId), Q_ARG(QString, apiRoot), Q_ARG(QString, token));
+    QMetaObject::invokeMethod(scrobbler, [scrobbler, destinationId, requestId, apiRoot, token, permit] {
+        scrobbler->validateToken(destinationId, requestId, apiRoot, token, permit);
+    }, Qt::QueuedConnection);
 }

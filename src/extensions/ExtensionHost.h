@@ -12,6 +12,7 @@
 namespace ExtensionSignIn { struct View; class Launch; }
 
 class SettingsStore;
+class AppCore;
 namespace AppPaths { struct Profile; }
 class MediaResolver;
 struct PlaybackSessionEvent;
@@ -63,10 +64,13 @@ public:
     QJsonObject handleIpc(const QString &command, const QJsonObject &args);
 signals:
     void extensionsChanged();
+    void secretVaultChanged();
     void notice(QString message, int timeoutMs);
     // IPC invokes use this signal. The runtime applies queue-only semantics.
     void actionReady(ActionResult result);
 private:
+    friend class AppCore;
+    ExtensionSecrets &nativeSecrets();
     class Impl;
     std::unique_ptr<Impl> d;
 };

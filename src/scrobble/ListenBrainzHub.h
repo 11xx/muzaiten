@@ -39,6 +39,10 @@ public:
                    const std::function<QString(const QString &destinationId)> &tokenFor,
                    bool uploadAllowed, const StoreFile &history);
 
+    void configureDestination(const ScrobbleDestination &destination, bool uploadAllowed, const QString &token,
+                              const StoreFile &history, ScrobblePermit permit);
+    void removeDestination(const QString &id);
+
     void trackStarted(const Track &track);
     void resumeTrack(const Track &track, qint64 elapsedMs, bool playing);
     // Tells every destination what is playing right now. Destinations that were
@@ -54,7 +58,7 @@ public:
     // yet, so the manager can validate before saving.
     // `requestId` is echoed back with the result, so a caller that issued more
     // than one test can tell which one an answer belongs to.
-    void validateToken(const QString &destinationId, quint64 requestId, const QString &apiRoot, const QString &token);
+    void validateToken(const QString &destinationId, quint64 requestId, const QString &apiRoot, const QString &token, ScrobblePermit permit = {});
 
 signals:
     void submissionFailed(QString destinationId, QString message);

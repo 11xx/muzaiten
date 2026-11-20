@@ -138,6 +138,7 @@ CoreClient::CoreClient(RuntimeHost &host, QObject *parent)
         else if (event == QStringLiteral("error")) emit m_backend->errorOccurred(detail);
         else if (event == QStringLiteral("stop-after")) emit m_player->stopAfterTriggered();
     });
+    connect(&host, &RuntimeHost::scrobbleCredentialsChanged, this, &CoreClient::scrobbleCredentialsChanged);
     connect(&host, &RuntimeHost::lastFmAuthenticationUrlReady, this, &CoreClient::lastFmAuthenticationUrlReady);
     connect(&host, &RuntimeHost::lastFmAuthenticationSucceeded, this, &CoreClient::lastFmAuthenticationSucceeded);
     connect(&host, &RuntimeHost::lastFmAuthenticationFailed, this, &CoreClient::lastFmAuthenticationFailed);

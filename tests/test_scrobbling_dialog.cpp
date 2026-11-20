@@ -99,12 +99,7 @@ private:
     ScrobblersPanel::Callbacks liveCallbacks()
     {
         ScrobblersPanel::Callbacks callbacks;
-        callbacks.readToken = [](const QString &) { return QString(); };
-        callbacks.writeToken = [](const QString &, const QString &) {};
-        callbacks.removeToken = [](const QString &) {};
         callbacks.saveDestinations = [](const ScrobbleDestinationSet &) {};
-        callbacks.lastFmConfigured = []() { return false; };
-        callbacks.testDestination = [](const QString &, quint64, const QString &, const QString &) {};
         callbacks.readOffline = []() { return false; };
         callbacks.writeOffline = [](bool) {};
         callbacks.openLastFmSettings = []() {};
@@ -114,12 +109,7 @@ private:
     std::unique_ptr<ScrobblingDialog> makeDialog()
     {
         ScrobblersPanel::Callbacks callbacks;
-        callbacks.readToken = [](const QString &) { return QString(); };
-        callbacks.writeToken = [](const QString &, const QString &) {};
-        callbacks.removeToken = [](const QString &) {};
         callbacks.saveDestinations = [](const ScrobbleDestinationSet &) {};
-        callbacks.lastFmConfigured = []() { return false; };
-        callbacks.testDestination = [](const QString &, quint64, const QString &, const QString &) {};
         callbacks.readOffline = []() { return false; };
         callbacks.writeOffline = [](bool) {};
         callbacks.openLastFmSettings = []() {};

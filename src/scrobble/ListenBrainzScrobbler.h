@@ -35,6 +35,8 @@ public:
 
     QString destinationId() const { return m_destinationId; }
 
+    void setSessionPermit(ScrobblePermit permit);
+
 public slots:
     // Binds this scrobbler to one destination and its credentials.
     // uploadAllowed=false is the offline buffer: credentials stay configured
@@ -62,7 +64,7 @@ public slots:
     // instance can test a destination that is not configured yet, or a URL the
     // user has typed but not saved.
     void validateToken(const QString &destinationId, quint64 requestId, const QString &apiRoot,
-                       const QString &token);
+                       const QString &token, ScrobblePermit permit = {});
 
 signals:
     // Every signal names its destination: with several configured, an
@@ -81,6 +83,7 @@ private:
         Listen,
     };
 
+    ScrobblePermit m_sessionPermit;
     bool canUpload() const;
     void submitPlayingNow(const Track &track);
     void submitPlayingNowForTrackStart(const Track &track);

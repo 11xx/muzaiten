@@ -1,0 +1,227 @@
+#include "scrobble/ScrobbleSessions.h"
+
+#include "db/Database.h"
+#include "db/SettingsMirror.h"
+#include "scrobble/ScrobbleDestination.h"
+
+#include <QSqlQuery>
+#include <QSqlError>
+#include <QUuid>
+#include <atomic>
+#include <sodium.h>
+
+namespace {
+using Backend = ScrobbleSessions::Backend;
+using Result = ScrobbleSessions::Result;
+using Operation = ExtensionSecrets::HostOperation;
+
+QString newSlot() { return QUuid::createUuid().toString(QUuid::WithoutBraces); }
+}
+
+ScrobbleSessions::ScrobbleSessions(Database &settings, ExtensionSecrets &secrets, const QString &path)
+    : m_settings(settings), m_secrets(secrets), m_connection(QStringLiteral("scrobbler-sessions-") + newSlot()),
+      m_database(QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_connection))
+{
+    m_database.setDatabaseName(path);
+    m_database.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=0"));
+    if (!m_database.open()) return;
+    // Route changes share the lifetime of the library that holds the legacy rows.
+    QSqlQuery query(m_database);
+    if (!query.exec(QStringLiteral("PRAGMA synchronous=EXTRA"))
+        || !query.exec(QStringLiteral("CREATE TABLE IF NOT EXISTS scrobbler_session_routes("
+                                      "id TEXT PRIMARY KEY, backend TEXT NOT NULL, slot TEXT NOT NULL, account TEXT NOT NULL)"))
+        || !query.exec(QStringLiteral("SELECT id, backend, slot, account FROM scrobbler_session_routes"))) return;
+
+    while (query.next()) {
+        const QString backend = query.value(1).toString();
+        std::optional<Backend> selected;
+        for (const auto candidate : {Backend::Keyring, Backend::Passphrase, Backend::SessionMemory})
+            if (extensionSecretBackendName(candidate) == backend) selected = candidate;
+        const QString slot = query.value(2).toString();
+        if ((!selected && backend != QLatin1String("disconnected"))
+            || (slot != QLatin1String("initial") && !ScrobbleDestinationConfig::isCustomId(slot))) return;
+        m_routes.insert(query.value(0).toString(), {selected, slot, query.value(3).toString()});
+    }
+    m_ready = !query.lastError().isValid();
+}
+
+ScrobbleSessions::~ScrobbleSessions()
+{
+    invalidateAll();
+    m_database = QSqlDatabase();
+    QSqlDatabase::removeDatabase(m_connection);
+}
+
+ScrobbleSessions::Value ScrobbleSessions::secret(QString text)
+{
+    auto bytes = text.toUtf8();
+    if (!text.isEmpty()) sodium_memzero(text.data(), text.size() * sizeof(QChar));
+    if (bytes.isEmpty() || bytes.size() > ExtensionSecrets::maxValueBytes || bytes.contains('\0')
+        || bytes.contains('\r') || bytes.contains('\n')) {
+        ExtensionSecrets::wipe(bytes);
+        return {};
+    }
+    return std::make_shared<ExtensionSecrets::Sensitive>(std::move(bytes));
+}
+
+QString ScrobbleSessions::legacyKey(const QString &id)
+{
+    return id == ScrobbleDestinationConfig::lastFmId() ? QStringLiteral("lastfm.sessionKey")
+                                                     : ScrobbleDestinationConfig::tokenSettingKey(id);
+}
+
+QString ScrobbleSessions::legacy(const QString &id) const
+{
+    return m_settings.setting(legacyKey(id));
+}
+
+ScrobbleSessions::Route ScrobbleSessions::route(const QString &id) const
+{
+    return m_routes.value(id, {{}, QStringLiteral("initial")});
+}
+
+bool ScrobbleSessions::publish(const QString &id, const Route &selected)
+{
+    QSqlQuery query(m_database);
+    if (!query.prepare(QStringLiteral("INSERT INTO scrobbler_session_routes VALUES(?,?,?,?) ON CONFLICT(id) "
+                                      "DO UPDATE SET backend=excluded.backend, slot=excluded.slot, account=excluded.account"))) return false;
+    query.addBindValue(id);
+    query.addBindValue(selected.backend ? extensionSecretBackendName(*selected.backend)
+                                        : QStringLiteral("disconnected"));
+    query.addBindValue(selected.slot);
+    query.addBindValue(selected.account.isNull() ? QStringLiteral("") : selected.account);
+    if (!query.exec()) return false;
+    m_routes.insert(id, selected);
+    return true;
+}
+
+ScrobbleSessions::Epoch ScrobbleSessions::epoch(const QString &id)
+{
+    auto &current = m_epochs[id];
+    if (!current) current = std::make_shared<std::atomic_bool>(true);
+    return current;
+}
+
+void ScrobbleSessions::invalidate(const QString &id)
+{
+    if (auto current = m_epochs.take(id)) *current = false;
+}
+
+void ScrobbleSessions::invalidateAll()
+{
+    for (const auto &current : std::as_const(m_epochs)) *current = false;
+    m_epochs.clear();
+}
+
+ScrobbleSessions::Status ScrobbleSessions::status(const QString &id) const
+{
+    const auto selected = route(id);
+    const bool exists = !legacy(id).isEmpty();
+    const bool legacyActive = !m_routes.contains(id);
+    const auto account = id == ScrobbleDestinationConfig::lastFmId() && legacyActive
+        ? m_settings.setting(QStringLiteral("lastfm.username")) : selected.account;
+    return {selected.backend, exists, exists && legacyActive,
+            !m_ready ? Result::Unavailable : busy(id) ? Result::Busy : Result::Missing, account};
+}
+
+void ScrobbleSessions::request(const QString &id, const Route &selected, Operation operation,
+                                Value value, ExtensionSecrets::Reply reply, Epoch auth)
+{
+    const auto current = epoch(id);
+    m_secrets.requestScrobbler(*selected.backend, id, selected.slot, operation, std::move(value),
+        [current, auth] { return current->load() && scrobbleCurrent(auth); }, std::move(reply));
+}
+
+void ScrobbleSessions::read(const QString &id, ExtensionSecrets::Reply reply, bool upload)
+{
+    if (!m_ready || legacyKey(id).isEmpty()) { reply(Result::Unavailable, {}); return; }
+    if (busy(id)) { reply(Result::Busy, {}); return; }
+    const auto selected = route(id);
+    if (selected.backend) { request(id, selected, Operation::Get, {}, std::move(reply)); return; }
+    auto value = m_routes.contains(id) ? Value{} : secret(legacy(id));
+    if (!value && upload && !m_routes.contains(id) && id == ScrobbleDestinationConfig::listenBrainzId())
+        value = secret(QString::fromLocal8Bit(qgetenv("LISTENBRAINZ_TOKEN")).trimmed());
+    reply(value ? Result::Ok : Result::Missing, value ? QByteArrayView(value->bytes) : QByteArrayView());
+}
+
+bool ScrobbleSessions::startMutation(const QString &id, const Done &done)
+{
+    if (!m_ready || legacyKey(id).isEmpty()) { done(Result::Unavailable); return false; }
+    if (busy(id)) { done(Result::Busy); return false; }
+    m_mutating.insert(id);
+    return true;
+}
+
+void ScrobbleSessions::finishMutation(const QString &id, const Done &done, Result result)
+{
+    m_mutating.remove(id);
+    done(result);
+}
+
+void ScrobbleSessions::adopt(const QString &id, Backend backend, Done done)
+{
+    if (backend == Backend::SessionMemory || m_routes.contains(id)) { done(Result::Conflict); return; }
+    const auto value = secret(legacy(id));
+    if (!value) { done(Result::Missing); return; }
+    copy(id, backend, value, true, std::move(done), {}, status(id).account);
+}
+
+void ScrobbleSessions::store(const QString &id, Backend backend, Value value, Done done, Epoch auth, QString account)
+{
+    const auto selected = route(id);
+    if (!value) { done(Result::Missing); return; }
+    if ((selected.backend && backend != selected.backend)
+        || (!m_routes.contains(id) && !legacy(id).isEmpty())) { done(Result::Conflict); return; }
+    copy(id, backend, std::move(value), false, std::move(done), std::move(auth), std::move(account));
+}
+
+void ScrobbleSessions::probe(const QString &id, Backend backend, Done done)
+{
+    if (!m_ready) { done(Result::Unavailable); return; }
+    const auto selected = route(id);
+    request(id, {backend, selected.slot}, Operation::Get, {},
+        [done = std::move(done)](Result result, QByteArrayView) { done(result); });
+}
+
+void ScrobbleSessions::copy(const QString &id, Backend backend, Value value, bool adopting, Done done, Epoch auth, QString account)
+{
+    if (!startMutation(id, done)) return;
+    const auto previous = route(id);
+    const Route next{backend, previous.backend ? newSlot() : previous.slot, std::move(account)};
+    const auto input = value;
+    request(id, next, Operation::Copy, std::move(value),
+        [this, id, next, previous, input, adopting, done = std::move(done)](Result result, QByteArrayView) {
+        if (result == Result::Ok && adopting) {
+            const auto source = secret(legacy(id));
+            if (!source || source->bytes != input->bytes || status(id).account != next.account) result = Result::Conflict;
+        }
+        if (result == Result::Ok && !publish(id, next)) result = Result::Unavailable;
+        if (result == Result::Ok && previous.backend) {
+            // A verified new route already owns delivery. Cleanup can never
+            // select the superseded slot again, even if removal is interrupted.
+            request(id, previous, Operation::Delete, {}, [](Result, QByteArrayView) {});
+        }
+        finishMutation(id, done, result);
+    }, std::move(auth));
+}
+
+void ScrobbleSessions::disconnect(const QString &id, Done done)
+{
+    if (!startMutation(id, done)) return;
+    const auto finish = [this, id, done = std::move(done)](Result result, QByteArrayView) {
+        if (result == Result::Ok || result == Result::Missing) {
+            if (!publish(id, {{}, newSlot()})) result = Result::Unavailable;
+            else if (legacy(id).isEmpty()) result = Result::Ok;
+            else if (m_settings.removeSetting(legacyKey(id))) {
+                m_settings.settingsMirror()->flush(this, [this, id, done](bool ok) {
+                    finishMutation(id, done, ok ? Result::Ok : Result::Unavailable);
+                });
+                return;
+            } else result = Result::Unavailable;
+        }
+        finishMutation(id, done, result);
+    };
+    const auto selected = route(id);
+    if (selected.backend) request(id, selected, Operation::Delete, {}, finish);
+    else finish(Result::Missing, {});
+}

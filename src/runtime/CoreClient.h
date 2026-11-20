@@ -155,6 +155,7 @@ public:
     Async::RequestId barrier(QObject *context, std::function<void()> done);
     void showWindow(); void releaseWindow(); void quit();
 signals:
+    void scrobbleCredentialsChanged(QString id);
     void lastFmAuthenticationUrlReady(QUrl url);
     void lastFmAuthenticationSucceeded(QString username);
     void lastFmAuthenticationFailed(QString message);

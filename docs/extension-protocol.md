@@ -278,8 +278,11 @@ may have committed despite a missing acknowledgement. Read before retrying.
 
 The runtime clears its owned UTF-8 passphrase buffers and decrypted storage
 buffers when their last operation finishes. The guarded key is held while the
-vault is unlocked. Lock, backend change and shutdown invalidate pending
-vault operations and drop the runtime's key reference. A worker that already
+vault is unlocked. Lock and shutdown invalidate pending vault operations and
+drop the runtime's key reference. An extension backend change invalidates
+pending extension requests and clears extension memory slots. Host scrobblers
+use the shared vault with a separate, native-only namespace and per-destination
+backend choices. A worker that already
 holds the key releases it on completion. Input, rendering and transport
 libraries may hold their own transient copies.
 

@@ -46,6 +46,7 @@ public:
     bool isStopping() const { return m_stopping; }
 
 signals:
+    void scrobbleCredentialsChanged(QString id);
     void lastFmAuthenticationUrlReady(QUrl url);
     void lastFmAuthenticationSucceeded(QString username);
     void lastFmAuthenticationFailed(QString message);

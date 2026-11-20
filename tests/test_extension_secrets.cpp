@@ -1,4 +1,9 @@
 #include "RuntimeFixture.h"
+#include "NavigationFixture.h"
+#include "db/Database.h"
+#include "scrobble/LastFmScrobbler.h"
+#include "scrobble/ListenBrainzHub.h"
+#include "scrobble/ListenHistoryStore.h"
 #include "core/MediaRef.h"
 #include "extensions/ExtensionHost.h"
 #include "extensions/ExtensionSecretVault.h"
@@ -6,6 +11,10 @@
 #include "ui/ExtensionsDialog.h"
 
 #include <QComboBox>
+#include <QDesktopServices>
+#include <QMessageBox>
+#include <QNetworkProxy>
+#include <QSslConfiguration>
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDBusObjectPath>
@@ -42,16 +51,18 @@ public:
     const QDir root{qEnvironmentVariable("MUZAITEN_STATE_ROOT")};
     ExtensionHost *host() { return runtime.core().extensionHost(); }
 
-    bool add(const QString &id, const QString &version = u"1"_s)
+    bool add(const QString &id, const QString &version = u"1"_s, const QString &probeSlot = {})
     {
         const auto dir = root.filePath(u"data/extensions"_s);
         if (!QDir().mkpath(dir)) return false;
+        QJsonArray secretSlots{slot, u"other"_s};
+        if (!probeSlot.isEmpty()) secretSlots.append(probeSlot);
         const QJsonObject manifest{
             {u"manifest_version"_s, 1}, {u"id"_s, id}, {u"name"_s, id}, {u"version"_s, version},
             {u"executable"_s, qEnvironmentVariable("MUZAITEN_SECRETS_FIXTURE")}, {u"args"_s, QJsonArray{id, version}},
             {u"protocol_versions"_s, QJsonArray{1}},
             {u"capabilities"_s, QJsonArray{u"connections"_s, u"actions"_s, u"work.status"_s, u"playback.report"_s}},
-            {u"optional_capabilities"_s, QJsonArray{u"secrets"_s}}, {u"secret_slots"_s, QJsonArray{slot, u"other"_s}},
+            {u"optional_capabilities"_s, QJsonArray{u"secrets"_s}}, {u"secret_slots"_s, secretSlots},
             {u"actions"_s, QJsonArray{QJsonObject{{u"id"_s, u"fixture"_s}, {u"label"_s, u"Fixture"_s},
                 {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"text"_s}}}}};
         QFile file(QDir(dir).filePath(id + u".extension.json"_s));
@@ -287,6 +298,194 @@ auto openProbe(const QString &root, bool create = false)
     return ExtensionSecretVault::open(root, probeScope, create, input->bytes, [] { return true; });
 }
 
+const auto officialId = ScrobbleDestinationConfig::listenBrainzId();
+const auto lastFmId = ScrobbleDestinationConfig::lastFmId();
+const auto alphaToken = u"synthetic-scrobble-alpha"_s;
+const auto betaToken = u"synthetic-scrobble-beta"_s;
+const auto lastFmToken = u"synthetic-scrobble-lastfm"_s;
+const auto officialToken = u"synthetic-scrobble-official"_s;
+const auto keyringToken = u"synthetic-scrobble-keyring"_s;
+const auto rotatedToken = u"synthetic-scrobble-alpha-rotated"_s;
+
+QString proxyEndpoint(const QString &prefix)
+{
+    return u"http://127.0.0.1:"_s + qEnvironmentVariable("MUZAITEN_SCROBBLE_PROXY") + prefix + u"/1"_s;
+}
+
+bool configureLoopbackTransport()
+{
+    bool ok = false;
+    const auto port = qEnvironmentVariableIntValue("MUZAITEN_SCROBBLE_PROXY", &ok);
+    const auto certs = QSslCertificate::fromPath(qEnvironmentVariable("MUZAITEN_SCROBBLE_CERT"));
+    if (!ok || port <= 0 || port > 65535 || certs.size() != 1) return false;
+    auto tls = QSslConfiguration::defaultConfiguration();
+    tls.setCaCertificates(certs);
+    QSslConfiguration::setDefaultConfiguration(tls);
+    QNetworkProxy::setApplicationProxy(QNetworkProxy(QNetworkProxy::HttpProxy, u"127.0.0.1"_s,
+                                                    static_cast<quint16>(port)));
+    return true;
+}
+
+int witnessed(const QString &path, const QString &credential, const QString &method = {}, const QString &query = {})
+{
+    QFile trace(qEnvironmentVariable("MUZAITEN_SCROBBLE_WITNESS"));
+    if (!trace.open(QIODevice::ReadOnly)) return 0;
+    int result = 0;
+    while (!trace.atEnd()) {
+        const auto row = QJsonDocument::fromJson(trace.readLine()).object();
+        if (row.value(u"path"_s).toString() == path && row.value(u"credential"_s).toString() == credential
+            && row.value(u"method"_s).toString() == method && row.value(u"query"_s).toString().contains(query)) ++result;
+    }
+    return result;
+}
+
+QAction *menuAction(QWidget &window, const QString &text)
+{
+    for (auto *action : window.findChildren<QAction *>())
+        if (action->text() == text) return action;
+    return nullptr;
+}
+
+using DialogCheck = std::function<void(QDialog &)>;
+void driveDialog(QObject &owner, const std::function<void()> &open, const DialogCheck &drive)
+{
+    bool exercised = false;
+    QTimer timer;
+    timer.setSingleShot(true);
+    QObject::connect(&timer, &QTimer::timeout, &owner, [&] {
+        QPointer<QDialog> widget(qobject_cast<QDialog *>(QApplication::activeModalWidget()));
+        if (!widget) return;
+        const auto close = qScopeGuard([widget] { if (widget && widget->isVisible()) widget->reject(); });
+        exercised = true;
+        drive(*widget);
+    });
+    QTimer watchdog;
+    watchdog.setSingleShot(true);
+    QObject::connect(&watchdog, &QTimer::timeout, &owner, [] {
+        QTest::qFail("An unexpected modal dialog blocked the native action", __FILE__, __LINE__);
+        if (auto *modal = qobject_cast<QDialog *>(QApplication::activeModalWidget())) {
+            qInfo("Blocked modal type: %s", modal->metaObject()->className());
+            modal->reject();
+        }
+    });
+    watchdog.start(14000);
+    timer.start(0);
+    open();
+    QVERIFY(exercised);
+}
+
+void driveCredentials(QWidget &window, const QString &id, const DialogCheck &drive)
+{
+    auto *manage = menuAction(window, u"Manage scrobblers…"_s);
+    QVERIFY(manage);
+    driveDialog(window, [manage] { manage->trigger(); }, [id, &drive](QDialog &panel) {
+        auto *credentials = panel.findChild<QPushButton *>(id + u".credentials"_s);
+        QVERIFY(credentials);
+        driveDialog(panel, [credentials] { credentials->click(); }, [&drive](QDialog &dialog) {
+            QCOMPARE(dialog.objectName(), u"scrobbleCredentialsDialog"_s);
+            drive(dialog);
+        });
+    });
+}
+
+void chooseHostStorage(QDialog &dialog, ExtensionSecretBackend backend)
+{
+    auto *choice = dialog.findChild<QComboBox *>(u"scrobbleStorageChoice"_s);
+    QVERIFY(choice);
+    const auto index = choice->findData(static_cast<int>(backend));
+    QVERIFY(index >= 0);
+    choice->setCurrentIndex(index);
+}
+
+void pressHost(QDialog &dialog, const QString &name)
+{
+    auto *button = dialog.findChild<QPushButton *>(name);
+    QVERIFY(button);
+    QTRY_VERIFY_WITH_TIMEOUT(button->isEnabled(), 10000);
+    button->click();
+}
+
+void checkHost(QDialog &dialog, const QString &name, const QString &text)
+{
+    auto *label = dialog.findChild<QLabel *>(name);
+    QVERIFY(label);
+    QTRY_VERIFY2_WITH_TIMEOUT(label->text().contains(text), qPrintable(label->text()), 10000);
+}
+
+void hostVault(QDialog &dialog, bool create, const QString &input)
+{
+    driveDialog(dialog, [&dialog, create] {
+        pressHost(dialog, create ? u"scrobbleVaultCreate"_s : u"scrobbleVaultUnlock"_s);
+    }, [input, create](QDialog &prompt) {
+        QCOMPARE(prompt.objectName(), u"scrobbleVaultPrompt"_s);
+        auto *phrase = prompt.findChild<QLineEdit *>(u"scrobbleVaultPassphrase"_s);
+        QVERIFY(phrase);
+        QCOMPARE(phrase->echoMode(), QLineEdit::Password);
+        phrase->setText(input);
+        if (create) {
+            auto *repeated = prompt.findChild<QLineEdit *>(u"scrobbleVaultConfirm"_s);
+            QVERIFY(repeated);
+            repeated->setText(input);
+        }
+        pressHost(prompt, u"scrobbleVaultApply"_s);
+    });
+}
+
+void enterHostToken(QDialog &dialog, const QString &input)
+{
+    auto *token = dialog.findChild<QLineEdit *>(u"scrobbleNewToken"_s);
+    QVERIFY(token);
+    QVERIFY(token->text().isEmpty());
+    QCOMPARE(token->echoMode(), QLineEdit::Password);
+    QTRY_VERIFY(token->isEnabled());
+    token->setText(input);
+    pressHost(dialog, u"scrobbleStore"_s);
+    QVERIFY(token->text().isEmpty());
+    checkHost(dialog, u"scrobbleCredentialResult"_s, u"Token saved."_s);
+}
+
+void adoptHost(QDialog &dialog)
+{
+    chooseHostStorage(dialog, ExtensionSecretBackend::Passphrase);
+    pressHost(dialog, u"scrobbleAdopt"_s);
+    checkHost(dialog, u"scrobbleCredentialResult"_s, u"Private copy verified."_s);
+    checkHost(dialog, u"scrobbleLegacyStatus"_s, u"retained and inactive"_s);
+}
+
+Track owedTrack()
+{
+    Track track;
+    track.path = u"/synthetic/owed.flac"_s;
+    track.title = u"Synthetic listen"_s;
+    track.artistName = u"Synthetic artist"_s;
+    track.durationMs = 180000;
+    return track;
+}
+
+void setOffline(AppCore &core, bool offline)
+{
+    core.database()->setSetting(u"scrobble.offline"_s, offline ? u"true"_s : u"false"_s);
+    core.reconfigureScrobblers();
+}
+
+ScrobbleSessions::Status hostStatus(AppCore &core, const QString &id)
+{
+    const auto observed = std::make_shared<std::optional<ScrobbleSessions::Status>>();
+    core.scrobbleCredentialStatus(id, [observed](auto status) { *observed = status; });
+    const bool completed = QTest::qWaitFor([observed] { return observed->has_value(); }, 10000);
+    if (!completed) QTest::qFail("The native credential status did not return", __FILE__, __LINE__);
+    return observed->value_or(ScrobbleSessions::Status{});
+}
+
+SecretResult coreAdopt(AppCore &core, const QString &id, ExtensionSecretBackend backend)
+{
+    const auto observed = std::make_shared<std::optional<SecretResult>>();
+    core.adoptScrobbleCredential(id, backend, [observed](auto result) { *observed = result; });
+    const bool completed = QTest::qWaitFor([observed] { return observed->has_value(); }, 10000);
+    if (!completed) QTest::qFail("The native credential copy did not return", __FILE__, __LINE__);
+    return observed->value_or(SecretResult::Unavailable);
+}
+
 }
 
 class ExtensionSecretsTest final : public QObject {
@@ -300,6 +499,262 @@ private slots:
                      && !qEnvironmentVariableIsEmpty("MUZAITEN_SECRETS_FIXTURE"),
                  "Run this test via run_extension_secrets.py");
     }
+
+    // Caller claim: the owned panel shows the legacy disposition and allows
+    // a verified vault copy. A close or failed transfer keeps the legacy route.
+    void hostVaultWrite()
+    {
+        QVERIFY(configureLoopbackTransport());
+        NavigationFixture runtime([] { return new RuntimeTest::InertPlayback; });
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        setOffline(core, true);
+        auto destinations = core.scrobbleDestinations();
+        const auto alpha = destinations.addCustom(u"Same name"_s, proxyEndpoint(u"/alpha"_s), true);
+        const auto beta = destinations.addCustom(u"Same name"_s, proxyEndpoint(u"/fail"_s), true);
+        destinations.setEnabled(lastFmId, true);
+        core.setScrobbleDestinations(destinations);
+        core.database()->setSetting(ScrobbleSessions::legacyKey(alpha), alphaToken);
+        core.database()->setSetting(ScrobbleSessions::legacyKey(lastFmId), lastFmToken);
+        core.database()->setSetting(ScrobbleSessions::legacyKey(officialId), officialToken);
+        core.database()->setSetting(u"lastfm.apiKey"_s, u"synthetic-app-key"_s);
+        core.database()->setSetting(u"lastfm.sharedSecret"_s, u"synthetic-app-secret"_s);
+        QVERIFY(core.listenHistory()->recordListen(owedTrack(), QDateTime::currentSecsSinceEpoch() - 99, {alpha, beta, lastFmId}) > 0);
+        core.listenHistory()->setMetaValue(ScrobbleBackfill::OldestTsMetaKey, u"1700000000"_s);
+        core.listenHistory()->setMetaValue(ScrobbleBackfill::CanceledMetaKey, u"1"_s);
+        auto window = runtime.makeWindow();
+        QVERIFY(window);
+        driveCredentials(*window, alpha, [](QDialog &dialog) {
+            checkHost(dialog, u"scrobbleLegacyStatus"_s, u"legacy settings copy is present"_s);
+        });
+        QVERIFY(hostStatus(core, alpha).legacyActive);
+        driveCredentials(*window, alpha, [](QDialog &dialog) {
+            pressHost(dialog, u"scrobbleAdopt"_s);
+            checkHost(dialog, u"scrobbleCredentialResult"_s, u"unavailable"_s);
+            chooseHostStorage(dialog, ExtensionSecretBackend::Passphrase);
+            pressHost(dialog, u"scrobbleAdopt"_s);
+            checkHost(dialog, u"scrobbleCredentialResult"_s, u"locked"_s);
+            hostVault(dialog, true, passphrase);
+            checkHost(dialog, u"scrobbleVaultStatus"_s, u"Vault unlocked"_s);
+            adoptHost(dialog);
+        });
+        driveCredentials(*window, officialId, adoptHost);
+        driveCredentials(*window, lastFmId, adoptHost);
+        driveCredentials(*window, beta, [](QDialog &dialog) {
+            chooseHostStorage(dialog, ExtensionSecretBackend::SessionMemory);
+            enterHostToken(dialog, betaToken);
+        });
+        QVERIFY(core.database()->setting(ScrobbleSessions::legacyKey(alpha)) == alphaToken);
+        QVERIFY(core.database()->setting(ScrobbleSessions::legacyKey(beta)).isEmpty());
+        QCOMPARE(core.listenHistory()->pendingCount(alpha), 1);
+        QCOMPARE(core.listenHistory()->pendingCount(beta), 1);
+        QCOMPARE(witnessed(u"/alpha/1/submit-listens"_s, u"alpha"_s), 0);
+    }
+
+    // Caller claim: restart, lock and account changes preserve the owed rows
+    // and send the next authenticated requests with the selected credentials.
+    void hostVaultReopen()
+    {
+        QVERIFY(configureLoopbackTransport());
+        NavigationFixture runtime([] { return new RuntimeTest::InertPlayback; });
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        const auto destinations = core.scrobbleDestinations();
+        QCOMPARE(destinations.items.size(), 4);
+        const auto alpha = destinations.items.at(2).id;
+        const auto beta = destinations.items.at(3).id;
+        auto *history = core.listenHistory();
+        const auto owed = history->unsent(alpha, 5);
+        QCOMPARE(owed.size(), 1);
+        QCOMPARE(history->pendingCount(beta), 1);
+        QCOMPARE(hostStatus(core, alpha).result, SecretResult::Locked);
+        QCOMPARE(hostStatus(core, beta).result, SecretResult::Missing);
+        QCOMPARE(core.startBackfill(officialId), u"credential-storage-unavailable"_s);
+        QCOMPARE(history->metaValue(ScrobbleBackfill::OldestTsMetaKey), u"1700000000"_s);
+        QCOMPARE(history->metaValue(ScrobbleBackfill::CanceledMetaKey), u"1"_s);
+        setOffline(core, false);
+        QCOMPARE(history->pendingCount(alpha), 1);
+        QCOMPARE(history->pendingCount(lastFmId), 1);
+        QCOMPARE(witnessed(u"/alpha/1/submit-listens"_s, u"alpha"_s), 0);
+
+        auto window = runtime.makeWindow();
+        QVERIFY(window);
+        driveCredentials(*window, alpha, [](QDialog &dialog) {
+            hostVault(dialog, false, u"wrong test passphrase"_s);
+            checkHost(dialog, u"scrobbleVaultStatus"_s, u"rejected"_s);
+            hostVault(dialog, false, passphrase);
+            checkHost(dialog, u"scrobbleVaultStatus"_s, u"Vault unlocked"_s);
+        });
+        QVERIFY(core.extensionHost()->selectSecretBackend(ExtensionSecretBackend::SessionMemory));
+        QCOMPARE(hostStatus(core, alpha).result, SecretResult::Ok);
+        QCOMPARE(history->metaValue(ScrobbleBackfill::CanceledMetaKey), u"1"_s);
+        QCOMPARE(witnessed(u"/1/validate-token"_s, u"official"_s), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(alpha), 0, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(lastFmId), 0, 10000);
+        QCOMPARE(history->unsent(beta, 5).first().id, owed.first().id);
+        QCOMPARE(witnessed(u"/alpha/1/submit-listens"_s, u"alpha"_s), 1);
+        QCOMPARE(witnessed(u"/2.0/"_s, u"lastfm"_s, u"track.scrobble"_s), 1);
+        QCOMPARE(witnessed(u"/fail/1/submit-listens"_s, u"beta"_s), 0);
+
+        auto *backfill = menuAction(*window, u"Import ListenBrainz history"_s);
+        QVERIFY(backfill);
+        backfill->trigger();
+        QTRY_COMPARE_WITH_TIMEOUT(witnessed(u"/1/user/official/listens"_s, u"official"_s, {}, u"max_ts=1700000000"_s), 1, 10000);
+        QTRY_VERIFY(!core.backfillStatus().running);
+
+        driveCredentials(*window, alpha, [](QDialog &dialog) { enterHostToken(dialog, rotatedToken); });
+        QVERIFY(core.database()->setting(ScrobbleSessions::legacyKey(alpha)) == alphaToken);
+        driveCredentials(*window, beta, [](QDialog &dialog) { enterHostToken(dialog, betaToken); });
+        QTRY_COMPARE_WITH_TIMEOUT(witnessed(u"/fail/1/submit-listens"_s, u"beta"_s), 1, 10000);
+        QCOMPARE(history->pendingCount(beta), 1);
+
+        auto *manage = menuAction(*window, u"Manage scrobblers…"_s);
+        QVERIFY(manage);
+        const auto holding = QFileInfo(qEnvironmentVariable("MUZAITEN_SCROBBLE_WITNESS")).dir();
+        auto moved = core.scrobbleDestinations();
+        for (auto &destination : moved.items)
+            if (destination.id == alpha) destination.apiRoot = proxyEndpoint(u"/hold"_s);
+        core.setScrobbleDestinations(moved);
+        QVERIFY(runtime.drain());
+        driveDialog(*window, [manage] { manage->trigger(); }, [&core, &holding, alpha](QDialog &dialog) {
+            pressHost(dialog, alpha + u".test"_s);
+            QTRY_VERIFY(holding.exists(u"scrobble-holding"_s));
+            auto *url = dialog.findChild<QLineEdit *>(alpha + u".url"_s);
+            QVERIFY(url);
+            url->setText(proxyEndpoint(u"/moved"_s));
+            emit url->editingFinished();
+            QFile release(holding.filePath(u"scrobble-release"_s));
+            QVERIFY(release.open(QIODevice::WriteOnly));
+            release.close();
+            pressHost(dialog, alpha + u".test"_s);
+            checkHost(dialog, alpha + u".status"_s, u"Connected as rotated"_s);
+            QCOMPARE(witnessed(u"/hold/1/validate-token"_s, u"rotated"_s), 1);
+            QCOMPARE(witnessed(u"/moved/1/validate-token"_s, u"rotated"_s), 1);
+            QCOMPARE(core.scrobbleDestinations().find(alpha)->apiRoot, proxyEndpoint(u"/moved"_s));
+        });
+
+        driveCredentials(*window, alpha, [](QDialog &dialog) {
+            auto *disconnect = dialog.findChild<QPushButton *>(u"scrobbleDisconnect"_s);
+            QVERIFY(disconnect);
+            QTRY_VERIFY(disconnect->isEnabled());
+            driveDialog(dialog, [disconnect] { disconnect->click(); }, [](QDialog &confirm) {
+                auto *message = qobject_cast<QMessageBox *>(&confirm);
+                QVERIFY(message);
+                message->button(QMessageBox::Yes)->click();
+            });
+            checkHost(dialog, u"scrobbleCredentialResult"_s, u"Disconnected."_s);
+        });
+        QCOMPARE(hostStatus(core, alpha).result, SecretResult::Missing);
+        QVERIFY(core.database()->setting(ScrobbleSessions::legacyKey(alpha)).isEmpty());
+        QCOMPARE(history->pendingCount(beta), 1);
+
+        auto *lastFm = menuAction(*window, u"Last.fm API settings…"_s);
+        QVERIFY(lastFm);
+        QDesktopServices::setUrlHandler(u"https"_s, this, "fakeBrowser");
+        const auto browser = qScopeGuard([] { QDesktopServices::unsetUrlHandler(u"https"_s); });
+        driveDialog(*window, [lastFm] { lastFm->trigger(); }, [this](QDialog &dialog) {
+            pressHost(dialog, u"lastfm.rotate"_s);
+            checkHost(dialog, u"lastfm.accountStatus"_s, u"Connected as fixture"_s);
+            QCOMPARE(m_browserRequests, 1);
+        });
+        QVERIFY(core.database()->setting(ScrobbleSessions::legacyKey(lastFmId)) == lastFmToken);
+        QVERIFY(history->recordListen(owedTrack(), QDateTime::currentSecsSinceEpoch() - 98, {lastFmId}) > 0);
+        QMetaObject::invokeMethod(core.lastFmScrobbler(), "uploadBacklog", Qt::QueuedConnection);
+        QTRY_COMPARE_WITH_TIMEOUT(witnessed(u"/2.0/"_s, u"lastfm-fresh"_s, u"track.scrobble"_s), 1, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(history->pendingCount(lastFmId), 0, 10000);
+        qInfo("Last.fm protected rotation delivered a real owed row through the loopback fixture");
+        driveDialog(*window, [lastFm] { lastFm->trigger(); }, [](QDialog &dialog) {
+            checkHost(dialog, u"lastfm.accountStatus"_s, u"Connected as fixture"_s);
+            pressHost(dialog, u"lastfm.accountAction"_s);
+            pressHost(dialog, u"lastfm.accountAction"_s);
+            checkHost(dialog, u"lastfm.accountStatus"_s, u"No credential"_s);
+        });
+        QVERIFY(core.database()->setting(ScrobbleSessions::legacyKey(lastFmId)).isEmpty());
+        qInfo("Last.fm logout removed both credential routes");
+        driveDialog(*window, [lastFm] { lastFm->trigger(); }, [this](QDialog &dialog) {
+            chooseHostStorage(dialog, ExtensionSecretBackend::Passphrase);
+            pressHost(dialog, u"lastfm.accountAction"_s);
+            checkHost(dialog, u"lastfm.accountStatus"_s, u"Connected as fixture"_s);
+            QCOMPARE(m_browserRequests, 2);
+        });
+
+        auto duplicate = core.scrobbleDestinations();
+        const auto newId = duplicate.addCustom(u"Same name"_s, proxyEndpoint(u"/moved"_s), true);
+        core.setScrobbleDestinations(duplicate);
+        QVERIFY(newId != alpha && newId != beta);
+        QCOMPARE(hostStatus(core, newId).result, SecretResult::Missing);
+        QCOMPARE(history->pendingCount(newId), 0);
+        QCOMPARE(history->unsent(beta, 5).first().id, owed.first().id);
+    }
+
+    void hostKeyringWrite()
+    {
+        QVERIFY(configureLoopbackTransport());
+        Fixture f;
+        QVERIFY(f.start());
+        auto &core = f.runtime.core();
+        setOffline(core, true);
+        auto destinations = core.scrobbleDestinations();
+        const auto id = destinations.addCustom(u"Fixture keyring"_s, proxyEndpoint(u"/keyring"_s), true);
+        QVERIFY(f.add(first, u"1"_s, id));
+        core.setScrobbleDestinations(destinations);
+        core.database()->setSetting(ScrobbleSessions::legacyKey(id), keyringToken);
+        const auto refused = qEnvironmentVariableIsSet("MUZAITEN_TEST_UNCERTAIN_KEYRING_WRITE")
+            ? SecretResult::Unavailable : SecretResult::Denied;
+        QCOMPARE(coreAdopt(core, id, ExtensionSecretBackend::Keyring), refused);
+        QVERIFY(hostStatus(core, id).legacyActive);
+        QVERIFY(core.listenHistory()->recordListen(owedTrack(), QDateTime::currentSecsSinceEpoch() - 97, {id}) > 0);
+        QCOMPARE(core.listenHistory()->pendingCount(id), 1);
+        QSignalSpy probe(core.listenBrainzHub(), &ListenBrainzHub::tokenValidated);
+        core.testScrobbleCredential(id, 1, proxyEndpoint(u"/keyring"_s));
+        QTRY_COMPARE(probe.size(), 1);
+        QCOMPARE(probe.first().at(2).value<ScrobbleTestResult>().userName, u"keyring"_s);
+        QCOMPARE(core.listenHistory()->pendingCount(id), 1);
+    }
+
+    void hostKeyringRetry()
+    {
+        QVERIFY(configureLoopbackTransport());
+        Fixture f;
+        QVERIFY(f.start());
+        auto &core = f.runtime.core();
+        const auto id = core.scrobbleDestinations().items.at(2).id;
+        QVERIFY(hostStatus(core, id).legacyActive);
+        core.database()->setSetting(ScrobbleSessions::legacyKey(id), u"changed legacy fixture"_s);
+        QCOMPARE(coreAdopt(core, id, ExtensionSecretBackend::Keyring), SecretResult::Conflict);
+        QVERIFY(hostStatus(core, id).legacyActive);
+        core.database()->setSetting(ScrobbleSessions::legacyKey(id), keyringToken);
+        QCOMPARE(coreAdopt(core, id, ExtensionSecretBackend::Keyring), SecretResult::Ok);
+        QVERIFY(!hostStatus(core, id).legacyActive);
+        QVERIFY(core.database()->setting(ScrobbleSessions::legacyKey(id)) == keyringToken);
+        QCOMPARE(witnessed(u"/keyring/1/submit-listens"_s, u"keyring"_s),
+                 qEnvironmentVariableIntValue("MUZAITEN_KEYRING_BASELINE_REQUESTS"));
+    }
+
+    void hostKeyringReopen()
+    {
+        QVERIFY(configureLoopbackTransport());
+        Fixture f;
+        QVERIFY(f.start());
+        auto &core = f.runtime.core();
+        const auto id = core.scrobbleDestinations().items.at(2).id;
+        QCOMPARE(hostStatus(core, id).result, SecretResult::Ok);
+        QVERIFY(f.host()->selectSecretBackend(ExtensionSecretBackend::SessionMemory));
+        QCOMPARE(hostStatus(core, id).result, SecretResult::Ok);
+        QVERIFY(f.host()->selectSecretBackend(ExtensionSecretBackend::Keyring));
+        QVERIFY(f.grant());
+        QVERIFY(f.connectHelper());
+        QTRY_VERIFY(!f.connection().ref.id.isEmpty());
+        QCOMPARE(f.call(u"get"_s, {}, first, id), u"secret_missing"_s);
+        const auto authority = hostStatus(core, id);
+        QVERIFY(authority.backend == ExtensionSecretBackend::Keyring);
+        QVERIFY(authority.legacy && !authority.legacyActive);
+        setOffline(core, false);
+        QTRY_COMPARE_WITH_TIMEOUT(core.listenHistory()->pendingCount(id), 0, 10000);
+        QCOMPARE(witnessed(u"/keyring/1/submit-listens"_s, u"keyring"_s), 1);
+    }
+
+    void fakeBrowser(const QUrl &) { ++m_browserRequests; }
 
     // Caller claim: only an approved registered slot in the live local binding
     // works, and same-slot operations observe helper request order.
@@ -686,9 +1141,7 @@ private slots:
         QVERIFY(copied.contains(u"other (No source value)"_s));
         QCOMPARE(f.call(u"get"_s, u"first"_s), u"ok"_s);
         QVERIFY(choose(manager, 2));
-        QCOMPARE(f.call(u"get"_s), u"secret_locked"_s);
-        QVERIFY(vaultAction(manager, false, passphrase));
-        QTRY_VERIFY(f.host()->secretVaultState().unlocked);
+        QVERIFY(f.host()->secretVaultState().unlocked);
         QCOMPARE(f.call(u"get"_s, u"first"_s), u"ok"_s);
         const auto before = f.connection().ref;
         QCOMPARE(f.run({{u"op"_s, u"reopen"_s}}), u"opening"_s);
@@ -725,8 +1178,7 @@ private slots:
         QVERIFY(copyNative(manager, 0).contains(u"credential (Destination verified)"_s));
         QCOMPARE(f.call(u"get"_s, u"first"_s), u"ok"_s);
         QVERIFY(choose(manager, 2));
-        QVERIFY(vaultAction(manager, false, passphrase));
-        QTRY_VERIFY(f.host()->secretVaultState().unlocked);
+        QVERIFY(f.host()->secretVaultState().unlocked);
         QCOMPARE(f.call(u"get"_s, u"first"_s), u"ok"_s);
         // One slot conflicts and the other reaches a real CreateItem before
         // the fixture refuses its verification GetSecret.
@@ -822,6 +1274,7 @@ private slots:
     }
 
 private:
+    int m_browserRequests = 0;
     void compete(QByteArrayView slot, const QString &name)
     {
         const QDir root(qEnvironmentVariable("MUZAITEN_STATE_ROOT"));

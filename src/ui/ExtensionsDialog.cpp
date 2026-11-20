@@ -1,4 +1,5 @@
 #include "ui/ExtensionsDialog.h"
+#include "ui/VaultPrompt.h"
 
 #include "app/AppCore.h"
 #include "extensions/ExtensionHost.h"
@@ -348,56 +349,7 @@ void ExtensionsDialog::selectSecretBackend(int index)
 void ExtensionsDialog::promptForPassphrase(bool create)
 {
     if (!m_client || m_mutating || m_vaultUnlocked || m_vaultOpening) return;
-    QDialog dialog(this);
-    dialog.setObjectName(QStringLiteral("extensionVaultPrompt"));
-    dialog.setWindowTitle(create ? QStringLiteral("Create passphrase vault") : QStringLiteral("Unlock passphrase vault"));
-    auto *form = new QFormLayout(&dialog);
-    auto *instructions = new QLabel(create
-        ? QStringLiteral("Keep this passphrase somewhere safe. Credentials in the vault cannot be recovered without it.")
-        : QStringLiteral("Enter this profile’s vault passphrase."), &dialog);
-    instructions->setWordWrap(true);
-    form->addRow(instructions);
-    const auto field = [&dialog, form](const QString &label, const QString &name) {
-        auto *edit = new QLineEdit(&dialog);
-        edit->setObjectName(name);
-        edit->setEchoMode(QLineEdit::Password);
-        edit->setInputMethodHints(Qt::ImhHiddenText | Qt::ImhNoPredictiveText | Qt::ImhSensitiveData);
-        form->addRow(label, edit);
-        return edit;
-    };
-    auto *input = field(QStringLiteral("Passphrase"), QStringLiteral("extensionVaultPassphrase"));
-    auto *confirm = create ? field(QStringLiteral("Confirm passphrase"), QStringLiteral("extensionVaultConfirm")) : nullptr;
-    auto *error = new QLabel(&dialog);
-    error->setWordWrap(true);
-    form->addRow(error);
-    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, &dialog);
-    auto *apply = buttons->addButton(create ? QStringLiteral("Create vault") : QStringLiteral("Unlock vault"),
-                                     QDialogButtonBox::AcceptRole);
-    apply->setObjectName(QStringLiteral("extensionVaultApply"));
-    form->addRow(buttons);
-    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    connect(&dialog, &QDialog::finished, &dialog, [input, confirm] {
-        input->setText({});
-        if (confirm) confirm->setText({});
-    });
-    connect(apply, &QPushButton::clicked, &dialog, [this, &dialog, input, confirm, error, create] {
-        auto passphrase = ExtensionSecrets::passphrase(input->text());
-        const auto repeated = confirm ? ExtensionSecrets::passphrase(confirm->text()) : passphrase;
-        if (!passphrase || !repeated) {
-            error->setText(QStringLiteral("Enter 1 to 1,024 UTF-8 bytes of valid single-line text."));
-            return;
-        }
-        if (passphrase->bytes != repeated->bytes) {
-            error->setText(QStringLiteral("Passphrases do not match."));
-            return;
-        }
-        if (!m_client) { dialog.reject(); return; }
-        m_client->post([create, passphrase = std::move(passphrase)](AppCore &core) mutable {
-            if (auto *host = core.extensionHost()) host->openSecretVault(create, std::move(passphrase));
-        });
-        dialog.accept();
-    });
-    dialog.exec();
+    openVaultPrompt(*m_client, this, create, QStringLiteral("extension"));
 }
 
 void ExtensionsDialog::copyCredentials()

@@ -46,20 +46,11 @@ public:
     // What the dialog needs from the application, kept as callbacks so it does
     // not reach into the main window or the database itself.
     struct Callbacks {
-        std::function<QString(const QString &destinationId)> readToken;
-        std::function<void(const QString &destinationId, const QString &token)> writeToken;
-        std::function<void(const QString &destinationId)> removeToken;
-        // Persist the set. Called on every change, and never applies it.
+        std::function<void(const ScrobbleDestination &)> openCredentials;
+        std::function<void(const QString &, std::function<void(QString)>)> removeCredential;
+        std::function<void(const QString &, quint64, const QString &)> testCredential;
+        std::function<void(const QString &, QObject *, std::function<void(QString)>)> credentialStatus;
         std::function<void(const ScrobbleDestinationSet &destinations)> saveDestinations;
-        // Whether Last.fm has a usable session; it authenticates through its own
-        // settings dialog rather than a token field here.
-        std::function<bool()> lastFmConfigured;
-        // Fire and forget: the result arrives back through reportTestResult.
-        // `requestId` comes back with the result, so a row can tell which of its
-        // own tests an answer belongs to.
-        std::function<void(const QString &destinationId, quint64 requestId, const QString &apiRoot,
-                           const QString &token)>
-            testDestination;
         std::function<bool()> readOffline;
         std::function<void(bool offline)> writeOffline;
         std::function<void()> openLastFmSettings;
@@ -81,7 +72,7 @@ signals:
     void applyRequested();
 
 public slots:
-    // Result of a `testDestination` call, routed back by the owner.
+    // Result of the explicit test, routed back by the owner.
     void reportTestResult(const QString &destinationId, quint64 requestId, const ScrobbleTestResult &result);
 
     // A destination's enabled state changed outside this panel, which happens
@@ -92,6 +83,7 @@ public slots:
     // Re-reads every row's pending count, which changes whenever a backlog is
     // queued, retried, or cleared elsewhere.
     void refreshPendingCounts();
+    void refreshCredentialStatus(const QString &id = {});
 
 private:
     friend class DestinationRow;

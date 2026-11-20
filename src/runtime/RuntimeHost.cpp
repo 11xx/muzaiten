@@ -231,14 +231,10 @@ void RuntimeHost::start(const StoreGeneration &generation)
             QObject::connect(&core, &AppCore::backfillStatusChanged, host, &RuntimeHost::backfillStatusChanged, Qt::QueuedConnection);
             QObject::connect(&core, &AppCore::scrobbleDestinationDisabled, host, &RuntimeHost::scrobbleDestinationDisabled, Qt::QueuedConnection);
             QObject::connect(&core, &AppCore::featureIndexMaintenanceFinished, host, &RuntimeHost::featureIndexMaintenanceFinished, Qt::QueuedConnection);
-            QObject::connect(core.lastFmScrobbler(), &LastFmScrobbler::authenticationUrlReady, host, &RuntimeHost::lastFmAuthenticationUrlReady, Qt::QueuedConnection);
-            QObject::connect(core.lastFmScrobbler(), &LastFmScrobbler::authenticationSucceeded, &core,
-                [receiver](const QString &username, const QString &) {
-                    if (receiver) QMetaObject::invokeMethod(receiver, [receiver, username] {
-                        if (receiver) emit receiver->lastFmAuthenticationSucceeded(username);
-                    }, Qt::QueuedConnection);
-                });
-            QObject::connect(core.lastFmScrobbler(), &LastFmScrobbler::authenticationFailed, host, &RuntimeHost::lastFmAuthenticationFailed, Qt::QueuedConnection);
+            QObject::connect(&core, &AppCore::lastFmAuthenticationUrlReady, host, &RuntimeHost::lastFmAuthenticationUrlReady, Qt::QueuedConnection);
+            QObject::connect(&core, &AppCore::lastFmAuthenticationSucceeded, host, &RuntimeHost::lastFmAuthenticationSucceeded, Qt::QueuedConnection);
+            QObject::connect(&core, &AppCore::lastFmAuthenticationFailed, host, &RuntimeHost::lastFmAuthenticationFailed, Qt::QueuedConnection);
+            QObject::connect(&core, &AppCore::scrobbleCredentialsChanged, host, &RuntimeHost::scrobbleCredentialsChanged, Qt::QueuedConnection);
             QObject::connect(core.listenBrainzHub(), &ListenBrainzHub::tokenValidated, host, &RuntimeHost::scrobbleTokenValidated, Qt::QueuedConnection);
             QObject::connect(core.listenBrainzHub(), &ListenBrainzHub::backlogProcessed, host, &RuntimeHost::scrobbleBacklogProcessed, Qt::QueuedConnection);
             QObject::connect(core.listenBrainzHub(), &ListenBrainzHub::submissionFailed, host, &RuntimeHost::scrobbleSubmissionFailed, Qt::QueuedConnection);

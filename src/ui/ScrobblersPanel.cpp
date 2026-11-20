@@ -127,14 +127,11 @@ public:
             refresh();
         });
 
-        m_token = new QLineEdit(compatible ? m_dialog->m_callbacks.readToken(m_destination.id) : QString(), host);
-        m_token->setEchoMode(QLineEdit::Password);
-        m_token->setPlaceholderText(QStringLiteral("user token"));
-        connect(m_token, &QLineEdit::editingFinished, this, &DestinationRow::commitToken);
-        connect(m_token, &QLineEdit::textChanged, this, [this] {
-            m_status.clear();
-            abandonOutstandingTest();
-            refresh();
+        m_credentials = new QPushButton(QStringLiteral("Credentials…"), host);
+        m_credentials->setObjectName(m_destination.id + QStringLiteral(".credentials"));
+        connect(m_credentials, &QPushButton::clicked, this, [this] {
+            if (m_dialog->m_callbacks.openCredentials && (!isCompatible() || commitUrl()) && isDeliverable())
+                m_dialog->m_callbacks.openCredentials(m_destination);
         });
 
         // A built-in destination is not the user's to rename or repoint, so it
@@ -143,13 +140,8 @@ public:
         m_fixedUrl = new QLabel(host);
         m_fixedUrl->setTextInteractionFlags(Qt::TextSelectableByMouse);
         setValueOrDash(m_fixedUrl, compatible ? m_destination.apiRoot : QString());
-        m_fixedToken = new QLabel(host);
-        setValueOrDash(m_fixedToken, {});
-        m_fixedToken->setToolTip(QStringLiteral("Last.fm signs in through Last.fm API settings"));
-        // Indented to the text inset of the fields beside them, so a fixed value
-        // and an editable one start at the same x.
         const int inset = host->style()->pixelMetric(QStyle::PM_DefaultFrameWidth) + 3;
-        for (QLabel *fixed : {m_fixedName, m_fixedUrl, m_fixedToken}) {
+        for (QLabel *fixed : {m_fixedName, m_fixedUrl}) {
             fixed->setTextFormat(Qt::PlainText);
             fixed->setIndent(inset);
         }
@@ -175,7 +167,6 @@ public:
         m_toggle->setObjectName(m_destination.id + QStringLiteral(".enabled"));
         m_name->setObjectName(m_destination.id + QStringLiteral(".name"));
         m_url->setObjectName(m_destination.id + QStringLiteral(".url"));
-        m_token->setObjectName(m_destination.id + QStringLiteral(".token"));
         m_statusLabel->setObjectName(m_destination.id + QStringLiteral(".status"));
         m_pending->setObjectName(m_destination.id + QStringLiteral(".pending"));
         m_test->setObjectName(m_destination.id + QStringLiteral(".test"));
@@ -192,7 +183,7 @@ public:
         grid->addWidget(m_toggle, gridRow, ToggleColumn);
         grid->addWidget(reserved ? static_cast<QWidget *>(m_fixedName) : m_name, gridRow, NameColumn);
         grid->addWidget(reserved ? static_cast<QWidget *>(m_fixedUrl) : m_url, gridRow, UrlColumn);
-        grid->addWidget(compatible ? static_cast<QWidget *>(m_token) : m_fixedToken, gridRow, TokenColumn);
+        grid->addWidget(m_credentials, gridRow, TokenColumn);
         grid->addLayout(status, gridRow, StatusColumn);
         grid->addWidget(m_pending, gridRow, PendingColumn);
         grid->addWidget(m_test, gridRow, TestColumn);
@@ -212,6 +203,7 @@ public:
         }
 
         refresh();
+        refreshCredentialStatus();
     }
 
     const ScrobbleDestination &destination() const { return m_destination; }
@@ -268,6 +260,22 @@ public:
         m_remove->setEnabled(m_dialog->m_pendingCountsReady);
     }
 
+    void refreshCredentialStatus(bool changed = false)
+    {
+        if (changed) {
+            abandonOutstandingTest();
+            m_status.clear();
+            m_statusDetail.clear();
+        }
+        if (!m_dialog->m_callbacks.credentialStatus || !isDeliverable()) return;
+        const auto revision = ++m_credentialRevision;
+        m_dialog->m_callbacks.credentialStatus(m_destination.id, this, [this, revision](const QString &status) {
+            if (revision != m_credentialRevision) return;
+            m_credentialStatus = status;
+            refresh();
+        });
+    }
+
     void takeOutOf(QGridLayout *grid)
     {
         // The status cell is a nested layout, not a widget, so removing the
@@ -276,8 +284,8 @@ public:
         delete m_statusLayout;
         m_statusLayout = nullptr;
 
-        const QList<QWidget *> owned{m_toggle,     m_name, m_url,        m_token,   m_fixedName, m_fixedUrl,
-                                     m_fixedToken, m_dot,  m_statusLabel, m_pending, m_test,      m_remove};
+        const QList<QWidget *> owned{m_toggle, m_name, m_url, m_credentials, m_fixedName, m_fixedUrl,
+                                     m_dot, m_statusLabel, m_pending, m_test, m_remove};
         for (QWidget *widget : owned) {
             grid->removeWidget(widget);
             widget->deleteLater();
@@ -335,11 +343,8 @@ private:
 
     QList<QWidget *> unusedWidgets() const
     {
-        if (m_destination.isReserved()) {
-            return isCompatible() ? QList<QWidget *>{m_name, m_url, m_fixedToken}
-                                  : QList<QWidget *>{m_name, m_url, m_token};
-        }
-        return {m_fixedName, m_fixedUrl, m_fixedToken};
+        return m_destination.isReserved() ? QList<QWidget *>{m_name, m_url}
+                                           : QList<QWidget *>{m_fixedName, m_fixedUrl};
     }
 
     void commitName()
@@ -414,35 +419,8 @@ private:
         // Saved with an address, so from here it is a configured destination:
         // its records exist, and clearing the address would strand them.
         m_alreadyConfigured = true;
-        if (wasUndeliverable) {
-            // Any token typed while there was nowhere to send it was held back;
-            // it has somewhere now.
-            commitToken();
-        }
+        if (wasUndeliverable) refreshCredentialStatus();
         return true;
-    }
-
-    void commitToken()
-    {
-        if (!isCompatible()) {
-            return;
-        }
-        // A destination with nowhere to send is not in the configuration, so
-        // storing a token against its id would leave one behind that only an
-        // explicit removal would clean up. It is held until there is an address
-        // to go with it.
-        if (!isDeliverable()) {
-            return;
-        }
-        const QString typed = m_token->text().trimmed();
-        if (typed == m_dialog->m_callbacks.readToken(m_destination.id)) {
-            return;
-        }
-        m_dialog->m_callbacks.writeToken(m_destination.id, typed);
-        refresh();
-        // A token the scrobblers have not been given yet is one they would
-        // deliver under, and record deliveries against, after it was replaced.
-        emit m_dialog->applyRequested();
     }
 
     void test()
@@ -450,14 +428,13 @@ private:
         if (!commitUrl() || !isDeliverable()) {
             return;
         }
-        commitToken();
         // A fresh id supersedes any test still in flight, so its answer, whether
         // it is a rejection or a transient failure, cannot land on this one.
         m_testRequestId = m_dialog->nextTestRequestId();
         m_testPending = true;
         setStatus(QStringLiteral("Testing…"), DestinationHealth::Busy);
-        m_dialog->m_callbacks.testDestination(m_destination.id, m_testRequestId, m_destination.apiRoot,
-                                              m_token->text().trimmed());
+        if (m_dialog->m_callbacks.testCredential)
+            m_dialog->m_callbacks.testCredential(m_destination.id, m_testRequestId, m_destination.apiRoot);
     }
 
     void refresh()
@@ -468,15 +445,8 @@ private:
             text = QStringLiteral("Server URL required");
             health = DestinationHealth::Bad;
         } else if (text.isEmpty()) {
-            if (!isCompatible()) {
-                const bool configured = m_dialog->m_callbacks.lastFmConfigured();
-                text = configured ? QStringLiteral("Signed in") : QStringLiteral("Not signed in");
-                health = configured ? DestinationHealth::Good : DestinationHealth::Bad;
-            } else {
-                const bool hasToken = !m_token->text().trimmed().isEmpty();
-                text = hasToken ? QStringLiteral("Token set") : QStringLiteral("No token");
-                health = hasToken ? DestinationHealth::Unknown : DestinationHealth::Bad;
-            }
+            text = m_credentialStatus.isEmpty() ? QStringLiteral("Checking credentials…") : m_credentialStatus;
+            health = DestinationHealth::Unknown;
         }
         m_dot->setHealth(health);
         m_statusLabel->setText(text);
@@ -485,6 +455,7 @@ private:
         refreshPendingCount();
 
         m_test->setEnabled(isDeliverable());
+        m_credentials->setEnabled(isDeliverable());
         // With no accept button to gate on, an entry that cannot deliver is
         // instead one that cannot be enabled: it is kept, but never sent to.
         if (!isDeliverable() && m_toggle->isChecked()) {
@@ -510,19 +481,20 @@ private:
     QHBoxLayout *m_statusLayout = nullptr;
     QString m_status;
     QString m_statusDetail;
+    QString m_credentialStatus;
+    quint64 m_credentialRevision = 0;
     DestinationHealth m_health = DestinationHealth::Unknown;
 
     ToggleSwitch *m_toggle = nullptr;
     QLineEdit *m_name = nullptr;
     QLineEdit *m_url = nullptr;
-    QLineEdit *m_token = nullptr;
     QLabel *m_fixedName = nullptr;
     QLabel *m_fixedUrl = nullptr;
-    QLabel *m_fixedToken = nullptr;
     HealthDot *m_dot = nullptr;
     QLabel *m_statusLabel = nullptr;
     QLabel *m_pending = nullptr;
     QPushButton *m_test = nullptr;
+    QPushButton *m_credentials = nullptr;
     QPushButton *m_remove = nullptr;
 };
 
@@ -545,7 +517,7 @@ ScrobblersPanel::ScrobblersPanel(ScrobbleDestinationSet destinations, LibraryRea
     const QStringList headers{{},
                               QStringLiteral("Name"),
                               QStringLiteral("Server URL"),
-                              QStringLiteral("Token"),
+                              QStringLiteral("Credentials"),
                               QStringLiteral("Status"),
                               QStringLiteral("Pending"),
                               {},
@@ -693,28 +665,35 @@ void ScrobblersPanel::removeRow(DestinationRow *row)
     }
 
     if (!m_writer) return;
-    // The destination leaves the configuration before its rows are forgotten, so
-    // closing the dialog mid-write cannot leave the destination and its token
-    // behind.
-    const QString token = m_callbacks.readToken ? m_callbacks.readToken(destination.id) : QString();
-    if (m_callbacks.removeToken) m_callbacks.removeToken(destination.id);
-    m_rows.removeAll(row);
-    row->takeOutOf(m_grid);
-    row->deleteLater();
-    save();
-    m_writer->write(this, 0, LibraryWriter::Store::History, [destination](LibraryWriter::Stores &stores, QString &error) {
-        const int changed = stores.history.forgetDestination(destination.id);
-        if (changed >= 0) return true;
-        error = stores.history.lastError(); return false;
-    }, [this, destination, token](Async::Result<bool> result) {
-        if (result.ok()) return;
-        // The rows are still there after a failed write, so put the destination
-        // and its token back rather than leaving the two out of step.
-        if (m_callbacks.writeToken) m_callbacks.writeToken(destination.id, token);
-        appendRow(destination, true);
+    const auto remove = [this, row, destination](const QString &error) {
+        if (!error.isEmpty()) {
+            QMessageBox::warning(this, QStringLiteral("Remove scrobbler"), error);
+            return;
+        }
+        if (!m_rows.removeOne(row)) return;
+        row->takeOutOf(m_grid);
+        row->deleteLater();
         save();
-        QMessageBox::warning(this, QStringLiteral("Remove scrobbler"), result.error.message);
-    });
+        m_writer->write(this, 0, LibraryWriter::Store::History,
+            [destination](LibraryWriter::Stores &stores, QString &problem) {
+                const int changed = stores.history.forgetDestination(destination.id);
+                if (changed >= 0) return true;
+                problem = stores.history.lastError();
+                return false;
+            }, [this, destination](Async::Result<bool> result) {
+                if (result.ok()) return;
+                auto disconnected = destination;
+                disconnected.enabled = false;
+                appendRow(disconnected, true);
+                save();
+                QMessageBox::warning(this, QStringLiteral("Remove scrobbler"), result.error.message);
+            });
+    };
+    if (m_callbacks.removeCredential && destination.apiRoot.size()) {
+        m_callbacks.removeCredential(destination.id, remove);
+    } else {
+        remove({});
+    }
 }
 
 quint64 ScrobblersPanel::nextTestRequestId()
@@ -732,10 +711,14 @@ void ScrobblersPanel::reportTestResult(const QString &destinationId, quint64 req
             row->testResultConsumed();
             switch (result.outcome) {
             case ScrobbleTestResult::Outcome::Accepted:
-                row->setStatus(QStringLiteral("Connected as %1").arg(result.userName), DestinationHealth::Good);
+                row->setStatus(result.userName.isEmpty() ? QStringLiteral("Credential accepted")
+                    : QStringLiteral("Connected as %1").arg(result.userName), DestinationHealth::Good);
                 break;
             case ScrobbleTestResult::Outcome::Rejected:
                 row->setStatus(QStringLiteral("Token rejected"), DestinationHealth::Bad);
+                break;
+            case ScrobbleTestResult::Outcome::StorageUnavailable:
+                row->setStatus(QStringLiteral("Credential unavailable"), DestinationHealth::Unanswered, result.error);
                 break;
             case ScrobbleTestResult::Outcome::Unanswered:
                 // The token is still whatever it was: the label says what the
@@ -758,6 +741,12 @@ void ScrobblersPanel::adoptEnabledState(const QString &destinationId, bool enabl
             return;
         }
     }
+}
+
+void ScrobblersPanel::refreshCredentialStatus(const QString &id)
+{
+    for (auto *row : std::as_const(m_rows))
+        if (id.isEmpty() || row->destination().id == id) row->refreshCredentialStatus(true);
 }
 
 void ScrobblersPanel::refreshPendingCounts()

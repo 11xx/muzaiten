@@ -758,6 +758,8 @@ set(MUZAITEN_UI_SOURCES)
 set(MUZAITEN_UI_APP_SOURCES
     src/ui/DesktopShell.cpp
     src/ui/ExtensionsDialog.cpp
+    src/ui/ScrobbleCredentialsDialog.cpp
+    src/ui/VaultPrompt.cpp
     src/ui/StallProbe.cpp
     src/ui/AsyncUiWork.h
     src/ui/AlbumArtView.cpp
@@ -808,6 +810,7 @@ set(MUZAITEN_RUNTIME_SOURCES
     src/extensions/ExtensionAuth.cpp
     src/extensions/ExtensionHost.cpp
     src/extensions/ExtensionSecrets.cpp
+    src/scrobble/ScrobbleSessions.cpp
     src/extensions/ExtensionSecretVault.cpp
     src/extensions/ExtensionManifest.cpp
     src/extensions/ExtensionMediaResolver.cpp
