@@ -21,6 +21,8 @@ target_link_libraries(test_history_writer PRIVATE muzaiten_scrobble Qt6::Core Qt
 target_compile_features(test_history_writer PRIVATE cxx_std_26)
 add_test(NAME test_history_writer COMMAND test_history_writer)
 
+add_subdirectory(legacy_parity)
+
 foreach(extension_test protocol outbox host)
     set(extension_target "test_extension_${extension_test}")
     add_executable(${extension_target} "${extension_target}.cpp")

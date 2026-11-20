@@ -1,0 +1,59 @@
+{
+  "library": [
+    {"path": "chorus-copy.wav", "title": "Chorus", "artist": "Fixture Artist", "recording": "00000000-0000-4000-8000-000000000001"},
+    null,
+    {"path": "chorus.wav", "title": "Chorus", "artist": "Fixture Artist", "recording": "00000000-0000-4000-8000-000000000001"},
+    {"path": "interlude.wav", "title": "Interlude", "artist": "Fixture Artist", "recording": "00000000-0000-4000-8000-000000000002"}
+  ],
+  "rating": {
+    "raw_tag": "87",
+    "scanned": 90,
+    "effective": 90,
+    "stars": "★★★★1/2",
+    "musicbee_source": true,
+    "has_user_rating": false
+  },
+  "playlist": {
+    "name": "Fixture playlist",
+    "item_count": 4,
+    "rows": [
+      {"occurrence": "first-chorus", "ordinal": 0, "path": "chorus.wav", "title_snapshot": "Chorus", "added_at": 1704067200, "matched": true, "missing": false},
+      {"occurrence": "interlude", "ordinal": 1, "path": "interlude.wav", "title_snapshot": "Interlude", "added_at": 1704067200, "matched": true, "missing": false},
+      {"occurrence": "second-chorus", "ordinal": 2, "path": "chorus.wav", "title_snapshot": "Chorus", "added_at": 1704067200, "matched": true, "missing": false},
+      {"occurrence": "absent", "ordinal": 3, "path": "absent.wav", "title_snapshot": "Absent song", "added_at": 1704067200, "matched": false, "missing": true}
+    ]
+  },
+  "queue": {
+    "current": {"id": "fixture-current", "paths": ["chorus-copy.wav", "chorus.wav", "interlude.wav", "chorus.wav"], "index": 1, "play_next": 3},
+    "saved": [
+      {"name": "Fixture saved queue", "paths": ["chorus.wav", "interlude.wav", "chorus.wav", "chorus-copy.wav"], "index": 2, "play_next": 4, "has_distinct_id": true, "lookup_matches": true}
+    ]
+  },
+  "history": {
+    "listen_count": 2,
+    "listens": [
+      {"occurrence": "second", "path": "chorus.wav", "listened_at": 1704153600, "owed_destinations": 0},
+      {"occurrence": "first", "path": "chorus.wav", "listened_at": 1704067200, "owed_destinations": 0}
+    ],
+    "play_count": 2,
+    "plays": [
+      {"occurrence": "second", "path": "chorus.wav", "started_at": 1704153600, "ended_at": 1704153602, "played_ms": 2000, "outcome": "completed", "session": "fixture-session"},
+      {"occurrence": "first", "path": "chorus.wav", "started_at": 1704067200, "ended_at": 1704067202, "played_ms": 2000, "outcome": "completed", "session": "fixture-session"}
+    ]
+  },
+  "flags": {
+    "per_file_after_reopen": {
+      "chorus.wav": {"never_radio": true, "no_learn": false},
+      "chorus-copy.wav": {"never_radio": false, "no_learn": true},
+      "interlude.wav": {"never_radio": false, "no_learn": false},
+      "absent.wav": {"never_radio": false, "no_learn": false}
+    },
+    "song_write_succeeded": true,
+    "after_song_write": {
+      "chorus.wav": {"never_radio": false, "no_learn": false},
+      "chorus-copy.wav": {"never_radio": false, "no_learn": true},
+      "interlude.wav": {"never_radio": false, "no_learn": false},
+      "absent.wav": {"never_radio": false, "no_learn": false}
+    }
+  }
+}
