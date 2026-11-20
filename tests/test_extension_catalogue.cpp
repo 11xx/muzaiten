@@ -1100,6 +1100,23 @@ private slots:
             const auto witness = name + u".accepted"_s;
             QVERIFY(save(witness, meta.value(u"files"_s).toObject().value(witness).toString().toUtf8()));
         }
+        {
+            QTemporaryDir outside;
+            const auto external = outside.filePath(u"library.sqlite"_s);
+            QFile file(external);
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            const QByteArray sentinel("outside the isolated profile");
+            QCOMPARE(file.write(sentinel), sentinel.size());
+            file.close();
+            const auto alias = QDir(profile.data).filePath(u"library.sqlite"_s);
+            QVERIFY(QFile::link(external, alias));
+            RuntimeFixture blocked;
+            QVERIFY(!blocked.start({}, 10000, &*generation));
+            QVERIFY(blocked.startupError().contains(u"Store path escapes the isolated state root"_s));
+            QVERIFY(blocked.shutdown());
+            QCOMPARE(readFile(external), sentinel);
+            QVERIFY(QFile::remove(alias));
+        }
         QVERIFY(f.start(false, false, &*generation));
         QVERIFY(f.connectHelper());
         auto &client = f.runtime.client();

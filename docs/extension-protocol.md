@@ -284,7 +284,8 @@ helper closes afterwards. Retry the same act with the same UUID and a
 currently authorized selection. A later observation uses a fresh UUID.
 
 The runtime binds admission only when composed with an explicitly selected,
-initialized isolated generation. The legacy product runtime has no Core
+initialized generation whose stores are contained by its isolated profile.
+The legacy product runtime has no Core
 admission owner. See [Domain command coordinator](domain-coordinator.md) for
 the transaction and retry contract.
 

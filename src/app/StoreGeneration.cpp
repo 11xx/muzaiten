@@ -89,6 +89,11 @@ StoreGeneration StoreGeneration::process(const QStringList &explicitStorePaths)
     return *selection;
 }
 
+void StoreGeneration::checkIsolatedProfile() const
+{
+    validateDarkProfile(m_profile, {});
+}
+
 StoreFile StoreGeneration::library(bool create) const
 {
     return StoreFile(child(AppPaths::dataDir(m_profile, create), libraryName));

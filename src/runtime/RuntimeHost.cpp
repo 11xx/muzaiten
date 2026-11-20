@@ -217,6 +217,14 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
     m_started = true;
     std::optional<HistoryPath> pair;
     if (catalogue) {
+        try {
+            generation.checkIsolatedProfile();
+        } catch (const StoreGeneration::Refusal &failure) {
+            const StartupStorage::Report report{{{QStringLiteral("catalogue"), failure.path,
+                QString::fromUtf8(failure.what()), true}}, QStringLiteral("initialize")};
+            QMetaObject::invokeMethod(this, [this, report] { emit startupFailed(report); }, Qt::QueuedConnection);
+            return;
+        }
         auto path = HistoryPath::checked(generation.profile(), *catalogue);
         if (!path) {
             const StartupStorage::Report report{{{QStringLiteral("catalogue"), {},

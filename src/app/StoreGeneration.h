@@ -18,6 +18,7 @@ public:
 
     // In-process fixtures with independently managed profiles.
     static StoreGeneration select();
+    void checkIsolatedProfile() const;
 
     StoreFile library(bool create = true) const;
     StoreFile playlists(bool create = true) const;
