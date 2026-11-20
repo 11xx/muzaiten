@@ -6,3 +6,10 @@ the caller's `init` operation. The catalogue contains a recording with two
 distinct title observations, a release and inline track, standalone evidence,
 and an anonymous extension with a tagged opaque value. SQLite's `ANALYZE`
 populated the planner statistics. Every identity and observation is synthetic.
+
+`core-v2.sqlite.gz` is a synthetic schema-2 catalogue produced by
+`test_domain_core_caller` at signed revision
+`a9b478f10568ae11c4a307e97d5e1c2ceaf19a3a`. It includes an accepted
+identifier, a stated code, a rating, an anonymous extension, a conflicting
+title claim and overlapping local trust bases. It exercises transactional
+view-index installation and byte-for-byte preservation of existing rows.

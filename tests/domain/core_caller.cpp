@@ -1,4 +1,5 @@
 #include "domain/CoreStore.h"
+#include "view_caller.h"
 
 #include "musicdata/Twin.h"
 #include "musicdata/TypeId.h"
@@ -166,6 +167,7 @@ int run(int argc, char **argv)
         qEnvironmentVariable("I47_EXPLICIT")));
     const std::string_view operation(argv[3]);
     if (operation == "check") return 0;
+    if (operation == "view-bench") installViewBenchmark();
     if (operation == "writer-upgrade-reject")
         sqlite3_auto_extension(reinterpret_cast<void (*)()>(rejectMigration));
     if (operation.starts_with("put-publish-"))
@@ -217,6 +219,8 @@ int run(int argc, char **argv)
             std::getline(std::cin, command);
         }
         print(take(store.canonical(relation, argv[5], policy)));
+    } else if (operation.starts_with("view") || operation.starts_with("writer-view")) {
+        runViewFixture(store, operation);
     } else if (operation == "evidence") {
         for (const auto &value : take(store.evidenceFor(argv[4], argv[5], 1000))) print(value);
     } else if (operation == "ext") {
