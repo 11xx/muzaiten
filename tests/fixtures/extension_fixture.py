@@ -33,6 +33,8 @@ def main():
     store.execute("CREATE TABLE IF NOT EXISTS accepted (session TEXT, event_seq INTEGER, payload TEXT NOT NULL, PRIMARY KEY(session,event_seq))")
     store.execute("CREATE TABLE IF NOT EXISTS receipts (seq INTEGER NOT NULL)")
     store.commit()
+    if options.fault == "inbox-read-only":
+        store.execute("PRAGMA query_only=ON")
     fixture = data / "fixture.wav"
     if not fixture.exists():
         with wave.open(str(fixture), "wb") as output:
@@ -48,9 +50,10 @@ def main():
         if services and services.handle(message):
             continue
         if kind == "hello":
-            if {"catalogue", "auth.interaction"}.intersection(message["granted"]):
+            if {"catalogue", "auth.interaction", "resource.fetch", "lease"}.intersection(message["granted"]):
                 from service_exchange import ServiceExchange
-                services = ServiceExchange(message["granted"], emit, options.fault)
+                services = ServiceExchange(message["granted"], emit, options.fault,
+                                           os.environ["MUZAITEN_EXTENSION_CACHE_DIR"], fixture)
             if options.fault == "hello-timeout":
                 continue
             if options.fault == "bad-json":
@@ -113,9 +116,15 @@ def main():
                                      (event["session"], event["event_seq"])).fetchone()
             if previous and previous[0] != payload:
                 raise ValueError("Conflicting idempotency key")
-            store.execute("INSERT OR IGNORE INTO accepted VALUES(?,?,?)", (event["session"], event["event_seq"], payload))
-            store.execute("INSERT INTO receipts VALUES(?)", (message["seq"],))
-            store.commit()
+            try:
+                with store:
+                    store.execute("INSERT OR IGNORE INTO accepted VALUES(?,?,?)",
+                                  (event["session"], event["event_seq"], payload))
+                    store.execute("INSERT INTO receipts VALUES(?)", (message["seq"],))
+            except sqlite3.OperationalError:
+                emit({"type": "notify", "name": "status",
+                      "data": {"state": "unavailable", "reason": "storage_unavailable"}})
+                break
             if options.fault == "crash-before-ack":
                 os._exit(24)
             if options.fault != "no-ack":

@@ -1,12 +1,15 @@
 """Drive the proposed service protocol over the fixture's actual JSONL pipes."""
 
 import json
+import hashlib
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 
 
 FIXTURE = Path(__file__).parent / "fixtures/extension_fixture.py"
@@ -14,20 +17,25 @@ CONTEXT = {"connection": "first-account", "generation": 3}
 
 
 def exchange(messages, grants=("catalogue", "auth.interaction"), fault=None):
+    with tempfile.TemporaryDirectory() as temp:
+        return exchange_at(temp, messages, grants, fault)
+
+
+def exchange_at(temp, messages, grants, fault=None, include_notifications=False):
     hello = {"type": "hello", "protocol_versions": [1], "granted": list(grants)}
     wire = "".join(json.dumps({"v": 1, **msg}) + "\n" for msg in [hello, *messages])
-    with tempfile.TemporaryDirectory() as temp:
-        command = [sys.executable, str(FIXTURE)]
-        if fault:
-            command.extend(["--fault", fault])
-        env = dict(os.environ, MUZAITEN_EXTENSION_DATA_DIR=temp + "/data",
-                   MUZAITEN_EXTENSION_STATE_DIR=temp + "/state", PYTHONDONTWRITEBYTECODE="1")
-        result = subprocess.run(command, input=wire, capture_output=True, text=True,
-                                env=env, timeout=5, check=True)
+    command = [sys.executable, str(FIXTURE)]
+    if fault:
+        command.extend(["--fault", fault])
+    env = dict(os.environ, MUZAITEN_EXTENSION_DATA_DIR=temp + "/data",
+               MUZAITEN_EXTENSION_STATE_DIR=temp + "/state", MUZAITEN_EXTENSION_CACHE_DIR=temp + "/cache",
+               PYTHONDONTWRITEBYTECODE="1")
+    result = subprocess.run(command, input=wire, capture_output=True, text=True,
+                            env=env, timeout=5, check=True)
     output = [json.loads(line) for line in result.stdout.splitlines()]
     if sorted(output[0]["capabilities"]) != sorted(grants):
         raise AssertionError("helper did not confirm the granted capabilities")
-    return [msg for msg in output[1:] if msg["type"] != "notify"]
+    return [msg for msg in output[1:] if include_notifications or msg["type"] != "notify"]
 
 
 def request(number, method, **params):
@@ -98,6 +106,61 @@ class ServiceExchange(unittest.TestCase):
     def test_omitted_optional_grant_sends_no_prompt(self):
         refused, = exchange([request(1, "auth.begin")], grants=["catalogue"])
         self.assertEqual(refused["error"]["code"], "capability_denied")
+
+    def test_artwork_ticket_identifies_the_bytes_delivered_on_a_cold_cache(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result, = exchange_at(temp, [request(1, "resource.fetch", ref="cover", ticket="r1")],
+                                  ["resource.fetch"])
+            descriptor = result["result"]
+            cache = (Path(temp) / "cache").resolve()
+            handle = (cache / descriptor["path"]).resolve()
+            self.assertTrue(handle.is_relative_to(cache))
+            payload = handle.read_bytes()
+            self.assertEqual((descriptor["ticket"], descriptor["mime"]), ("r1", "image/png"))
+            self.assertEqual((descriptor["size"], descriptor["sha256"]),
+                             (len(payload), hashlib.sha256(payload).hexdigest()))
+            self.assertTrue(payload.startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_prepared_lease_belongs_to_one_occurrence_and_expires_at_handoff(self):
+        grants = ["media.resolve", "lease"]
+        resolve = request(1, "media.resolve", item="1", purpose="prepare-next", occurrence="occ-a",
+                          policy={"mode": "best"})
+        def check(n, occurrence):
+            return request(n, "lease.check", lease="lease-1", occurrence=occurrence)
+        opened, wrong, valid, released, gone = exchange([
+            resolve, check(2, "occ-b"), check(3, "occ-a"),
+            request(4, "lease.release", occurrence="occ-a", lease="lease-1"), check(5, "occ-a")
+        ], grants)
+        self.assertEqual(opened["result"]["lease"], "lease-1")
+        self.assertEqual(opened["result"]["handle"]["format"]["sample_rate_hz"], 48000)
+        self.assertEqual(wrong["error"]["code"], "lease_unavailable")
+        self.assertEqual(valid["result"]["expires_at_ms"], opened["result"]["handle"]["expires_at_ms"])
+        self.assertTrue(released["result"]["released"])
+        self.assertEqual(gone["error"]["code"], "lease_unavailable")
+        _, expired = exchange([resolve, check(2, "occ-a")], grants, fault="expire-before-handoff")
+        self.assertEqual(expired["error"]["code"], "lease_unavailable")
+
+    def test_storage_refusal_withholds_ack_and_restart_accepts_identical_redelivery(self):
+        event = {"type": "event", "seq": 9, "name": "playback.session",
+                 "data": {**CONTEXT, "session": "s", "event_seq": 1, "occurrence": "occ-b",
+                          "kind": "started", "item": "1", "rendition": {"codec": "pcm"}}}
+        with tempfile.TemporaryDirectory() as temp:
+            grants = ["playback.report"]
+            first = exchange_at(temp, [event], grants, fault="inbox-read-only", include_notifications=True)
+            self.assertFalse(any(m["type"] == "ack" for m in first))
+            self.assertTrue(any(m.get("data", {}).get("reason") == "storage_unavailable" for m in first))
+            for _ in range(2):
+                ack, = exchange_at(temp, [event], grants)
+                self.assertEqual((ack["type"], ack["seq"]), ("ack", 9))
+            with closing(sqlite3.connect(Path(temp) / "state/accepted.sqlite")) as db:
+                rows = db.execute("SELECT payload FROM accepted").fetchall()
+                self.assertEqual([json.loads(row[0]) for row in rows], [event["data"]])
+
+    def test_strict_policy_refuses_a_rendition_the_track_cannot_deliver(self):
+        refused, = exchange([request(1, "media.resolve", item="1", purpose="play", occurrence="occ-a",
+                                     policy={"mode": "strict", "rendition": {"bit_depth": 24}})],
+                            ["media.resolve", "lease"])
+        self.assertEqual(refused["error"]["code"], "rendition_unavailable")
 
 
 if __name__ == "__main__":
