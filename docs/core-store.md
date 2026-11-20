@@ -21,6 +21,8 @@ Use `Initialize` to create the catalogue and its local principal state.
 marker is `MZCO` and the schema version is 1. Opening checks the physical
 SQLite header before using SQLite's normal journal handling, then checks the
 effective SQLite version and installed schema before any persistent setup.
+SQLite can maintain planner statistics for Core indexes. A store remains
+readable and writable after `ANALYZE`.
 Initialization installs the schema, catalogue frontier and local identity
 in one SQLite transaction. WAL permits a writer to commit while a reader
 keeps its original snapshot. Each handle owns one thread-confined SQLite

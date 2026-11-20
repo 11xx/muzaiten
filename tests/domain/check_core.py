@@ -137,6 +137,26 @@ def opening(caller):
         db.close()
 
 
+def maintained_store(caller):
+    """SQLite planner statistics preserve read/write access; unexpected application tables still refuse."""
+    caller.run("init")
+    caller.put(recording(title="Saved"), expected=(1, True))
+    before = caller.run("meta")
+    with sqlite3.connect(caller.file) as db:
+        db.execute("ANALYZE")
+        assert db.execute("SELECT count(*) FROM sqlite_stat1").fetchone()[0] > 0
+    db.close()
+    for op in ("meta", "writer", "init"):
+        assert caller.run(op) == before
+    caller.get(ident("recording"), ("recording", "-", recording(title="Saved")["recording"]))
+    caller.put(recording(2), expected=(2, True))
+    with sqlite3.connect(caller.file) as db:
+        db.execute("CREATE TABLE unrecognized(value)")
+    db.close()
+    for op in ("meta", "writer", "init"):
+        caller.run(op, error="unknown-schema")
+
+
 def containment(caller):
     caller.run("check")
     for invalid in ("../escape", "sub/generation", "active", ident("localgen"), caller.generation.upper()):
@@ -384,7 +404,7 @@ def transactions(caller):
     caller.get(ident("recording", 2), ("recording", "-", recording(2)["recording"]))
 
 
-CASES = (opening, containment, holdings, collections, disclosures, transactions)
+CASES = (opening, maintained_store, containment, holdings, collections, disclosures, transactions)
 
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="mzt-core-") as location:

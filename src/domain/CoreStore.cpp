@@ -159,7 +159,8 @@ void verifyInstallation(const Database &db, const GenerationId &generation, RowI
     if (pragma(db, "PRAGMA user_version") != schemaVersion)
         fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     std::set<std::string_view> definitions(std::begin(schema), std::end(schema));
-    Query objects(db, "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL");
+    Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
+        AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
         if (!definitions.erase(objects.text(0)))
             fail(CoreErrorCode::UnknownSchema, "Unexpected Core schema object");
