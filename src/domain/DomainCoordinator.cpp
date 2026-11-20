@@ -4,6 +4,7 @@
 #include "domain/CoreSql.h"
 #include "domain/GenerationLease.h"
 #include "domain/PairProtocol.h"
+#include "domain/SourceIndexWriter.h"
 
 #include <QPointer>
 #include <QTimer>
@@ -209,7 +210,8 @@ struct DomainCoordinator::Lanes {
 };
 
 DomainCoordinator::DomainCoordinator(HistoryPath path, DomainOpen mode, Ready ready)
-    : lanes(std::make_unique<Lanes>()), selected(path), opened(std::move(ready))
+    : lanes(std::make_unique<Lanes>()), selected(path),
+      publishedSources(std::make_shared<detail::PublishedSources>()), opened(std::move(ready))
 {
     start(std::move(path), mode);
 }
@@ -219,6 +221,12 @@ DomainCoordinator::~DomainCoordinator() { close(); }
 void DomainCoordinator::assertFrontend() const
 {
     Q_ASSERT(thread() == QThread::currentThread());
+}
+
+std::shared_ptr<const SourceIndex> DomainCoordinator::sourceIndex() const
+{
+    assertFrontend();
+    return phase == Phase::Ready ? publishedSources->load() : nullptr;
 }
 
 void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
@@ -258,10 +266,11 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
             if (second != Async::Status::Ok) return stop(dispatcherError(reason));
             if (!*history) return stop(std::move(history->error()));
             auto recovered = std::make_shared<CoreResult<void>>();
-            lanes->pair(this, [recovered](CoreStore *store, const PairProtocol::HistoryCall &peer) {
+            lanes->pair(this, [recovered, sources = publishedSources](CoreStore *store, const PairProtocol::HistoryCall &peer) {
                 *recovered = detail::storeResult([&] {
                     if (!store) detail::fail(CoreErrorCode::Unopened, "Core writer lane is unavailable");
                     PairProtocol::start(*store, peer);
+                    store->startSourceIndex(sources);
                 });
             }, [this, life, recovered, core](auto, auto, Async::Status recoveryStatus, const Async::Error &recoveryError) {
                 if (!life || phase != Phase::Starting) return;

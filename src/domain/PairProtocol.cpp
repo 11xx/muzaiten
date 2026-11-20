@@ -642,7 +642,7 @@ CrossStoreOutcome PairProtocol::execute(CoreStore &core, const HistoryCall &hist
         addEvent(db, commit, command.id, ByteView(request));
         recordStamp(db);
         checkCancelled(cancelled);
-        tx.commit();
+        core.commitSources(tx, commit, cancelled);
         recover(core, history);
     }
     event = eventFor(db, command.id);

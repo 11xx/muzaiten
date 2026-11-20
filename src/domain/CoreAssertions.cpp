@@ -415,7 +415,7 @@ CatalogueCommit changeUserTrust(const Database &db, std::string_view origin, Use
     scope.trust = std::move(trustChange);
     const auto frontier = commitFrontier(db, changed);
     budget.step();
-    return {frontier, changed, std::move(scope)};
+    return {frontier, changed, std::move(scope), {}};
 }
 
 }

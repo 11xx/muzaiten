@@ -1,0 +1,50 @@
+#pragma once
+
+#include "domain/CoreViews.h"
+
+#include <memory>
+#include <string_view>
+
+namespace muzaiten::domain {
+
+namespace detail { class SourceIndexWriter; }
+
+struct LocalSourceAddress {
+    std::string locator;
+    bool operator==(const LocalSourceAddress &) const = default;
+};
+
+struct ListingSourceAddress {
+    std::string service, key;
+    bool accountScoped;
+    std::optional<std::string> instance;
+    bool operator==(const ListingSourceAddress &) const = default;
+};
+
+struct IndexedSource {
+    RecordingSource accepted;
+    std::variant<LocalSourceAddress, ListingSourceAddress> address;
+    bool operator==(const IndexedSource &) const = default;
+};
+
+struct IndexedRecordingSources {
+    std::string canonical;
+    std::vector<IndexedSource> sources;
+    bool operator==(const IndexedRecordingSources &) const = default;
+};
+
+// Immutable installation-trust projection. Every alias of a recording with
+// accepted sources points to the same entry.
+class SourceIndex {
+public:
+    std::shared_ptr<const IndexedRecordingSources> find(std::string_view recording) const;
+    std::uint64_t revision() const;
+
+private:
+    friend class detail::SourceIndexWriter;
+    struct Data;
+    explicit SourceIndex(std::shared_ptr<const Data> contents) : data(std::move(contents)) {}
+    std::shared_ptr<const Data> data;
+};
+
+}

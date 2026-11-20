@@ -803,6 +803,7 @@ set(MUZAITEN_RUNTIME_SOURCES
     src/runtime/LibraryWriter.cpp
     src/runtime/OutputController.cpp
     src/runtime/PlaybackStateKeeper.cpp
+    src/runtime/PlaybackSources.cpp
     src/runtime/QueueSession.cpp
     src/runtime/RatingSyncService.cpp
     src/runtime/RuntimeHost.cpp
@@ -905,6 +906,7 @@ add_library(muzaiten_domain STATIC
     src/domain/CoreViewIndexes.cpp
     src/domain/CorePersonalViews.cpp
     src/domain/CoreCatalogueViews.cpp
+    src/domain/SourceIndex.cpp
     src/domain/CoreAliases.cpp
     src/domain/HistoryStore.cpp
     src/domain/HistoryRecords.cpp

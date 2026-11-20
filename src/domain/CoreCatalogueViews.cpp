@@ -130,6 +130,12 @@ std::vector<RecordingSource> CoreView::sources(const AliasGroup &group, const Tr
         const auto rid = identityRow(db, target);
         if (!rid) continue;
         std::ranges::sort(acts);
+        std::optional<std::string> release;
+        if (prefix(target) == "track") {
+            Query owner(db, R"(SELECT i.public_id FROM track t JOIN identity i ON i.rid=t.release_rid
+                WHERE t.track_rid=?1)", *rid);
+            if (owner.next()) release.emplace(owner.text(0));
+        }
         for (const auto relation : {"file-of", "listing-of"}) {
             const auto type = relation == std::string_view("file-of") ? "file" : "listing";
             for (const auto &key : links(*rid, relation, LinkDirection::To)) {
@@ -145,12 +151,12 @@ std::vector<RecordingSource> CoreView::sources(const AliasGroup &group, const Tr
                         file ? RecordingSourceKind::File : RecordingSourceKind::Listing,
                         file || textMember(*body, "scope") == "account", {}}).first;
                 }
-                budget.bytes(target.size());
+                budget.bytes(target.size() + (release ? release->size() : 0));
                 for (const auto &play : acts) {
                     budget.step();
                     budget.bytes(play.size());
                 }
-                source->second.bindings.push_back({target, linkIds(key.key), acts});
+                source->second.bindings.push_back({target, linkIds(key.key), acts, release});
             }
         }
     }
@@ -458,10 +464,15 @@ MetadataView CoreView::metadataView(std::string_view subject)
     return metadata(aliases(AliasRelation::SameAs, subject));
 }
 
-std::vector<RecordingSource> CoreView::recordingSources(std::string_view recording)
+const AliasGroup &CoreView::sourceGroup(std::string_view recording)
 {
     checkIdentity(recording, "recording");
-    const auto &group = aliases(AliasRelation::SameAs, recording);
+    return aliases(AliasRelation::SameAs, recording);
+}
+
+std::vector<RecordingSource> CoreView::recordingSources(std::string_view recording)
+{
+    const auto &group = sourceGroup(recording);
     return sources(group, playTracks(group));
 }
 

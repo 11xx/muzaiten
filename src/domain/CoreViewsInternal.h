@@ -34,6 +34,8 @@ public:
         std::span<const std::string> keys);
     std::vector<std::string> covers(std::string_view subject);
 
+    const AliasGroup &sourceGroup(std::string_view recording);
+    std::optional<musicdata::Value> entity(std::string_view member);
     GraphBudget budget;
 
 private:
@@ -42,7 +44,6 @@ private:
     const AliasGroup &aliases(AliasRelation relation, std::string_view member);
     std::vector<ViewLinkKey> links(RowId member, std::string_view relation, LinkDirection direction);
     std::vector<std::string> linkIds(RowId key);
-    std::optional<musicdata::Value> entity(std::string_view member);
     void observations(std::string_view subject, std::span<const std::string_view> kinds,
         const std::function<void(musicdata::Value)> &visit);
     musicdata::Value decode(musicdata::ByteView body);

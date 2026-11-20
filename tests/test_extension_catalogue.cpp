@@ -881,6 +881,27 @@ private slots:
         QCOMPARE(initial.artists, edition.artists);
         QVERIFY(initial.artists[0] != initial.artists[1] && initial.artists[0] != initial.artists[2]);
         QVERIFY(initial.subject != edition.subject && initial.listing != edition.listing);
+        // The admission and reported playability cannot serve as a recording match.
+        namespace runtime = muzaiten::runtime;
+        std::optional<Async::Result<runtime::SourceDecisions>> decisions;
+        const auto sourceAccount = f.connection();
+        QVERIFY(sourceAccount);
+        const auto connection = sourceAccount->id.toStdString();
+        const auto service = studio.expected.ref.service.toStdString();
+        const auto instance = QStringList{id, sourceAccount->id, studio.expected.ref.item, u"recording"_s}
+            .join(u'/').toStdString();
+        client.queryValue(&client, [initial, connection, service, instance](AppCore &core) {
+            const runtime::SourceWindow window{runtime::SourceOccurrence{"selected", initial.subject,
+                runtime::OccurrenceSource{initial.listing, connection, {}}, {}}, {}, {}};
+            runtime::SourceAvailability availability;
+            availability.listings[initial.listing].bound.emplace(connection, runtime::ListingRoute{
+                connection, service, true, instance});
+            return core.playbackSources(window, availability, {});
+        }, [&](auto result) { decisions = std::move(result); });
+        QVERIFY(QTest::qWaitFor([&] { return decisions.has_value(); }));
+        QVERIFY(decisions->ok());
+        const auto &selection = decisions->value->front();
+        QVERIFY(selection && selection->reason == runtime::SourceReason::Unavailable && !selection->actual);
         const auto initialCounts = observationCounts(database);
         QVERIFY(initialCounts);
         QCOMPARE((*initialCounts)[1], 7);

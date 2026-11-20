@@ -129,6 +129,39 @@ original subject, listing, evidence and artist IDs and acceptance frontier.
 Reusing the client ID for a different act is refused. A new UUID records
 new evidence for the same subject when its metadata or credits change.
 
+## Playback source snapshots
+
+Each ready isolated generation publishes a Core `SourceIndex`. The writer
+loads it from the installed-trust graph before reporting readiness. The
+projection groups accepted `file-of` and `listing-of` bindings by canonical
+recording, including bindings through accepted `plays-recording` links and
+track aliases. Entries retain concrete endpoints and link witnesses. A held
+track's owning release supplies the proof for an edition pin. A direct
+recording binding alone supplies no edition proof.
+
+The writer prepares affected recording groups inside the catalogue or trust
+transaction and publishes their new index in one operation after SQLite
+commits. A mixed operation publishes at its Core commit. A failed commit
+keeps the prior snapshot. A receipt replay or a write with an identical
+projection keeps the same snapshot and revision. Unaffected groups and
+index shards are shared between snapshots. Decisions keep their snapshot
+alive. The writer reclaims retired snapshots at subsequent commits after
+their readers release them. Reopening rebuilds the index from Core's
+retained graph, so the persistent Core schema stays at 6.
+
+`AppCore::playbackSources` resolves a current occurrence and up to two
+upcoming occurrences against one snapshot. The host supplies the
+available files, active listing routes, explicit account grants and service
+ranking from memory. It designates the eligible connection to use for each
+alternative listing. A bound original requires its exact connection.
+An eligible original wins by default. With prefer-local, an eligible file
+can take precedence. Otherwise accepted alternatives are chosen local
+first, then by service rank. Account-scoped grants are for the exact listing
+and connection and must match any held private instance. The decision keeps
+the original occurrence coordinates, chosen source and connection, binding
+witness and selection reason. Source decisions perform neither SQL nor
+provider calls. Choosing a rendition is a separate operation.
+
 ## Private operation records
 
 Core schema 5 adds `ops_pair_event`, keyed by a unique token with an

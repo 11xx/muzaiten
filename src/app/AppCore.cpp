@@ -1,4 +1,6 @@
 #include "app/AppCore.h"
+
+#include "domain/DomainCoordinator.h"
 #include "app/StartupStorage.h"
 #include <QScopedValueRollback>
 #include <QPointer>
@@ -3408,4 +3410,13 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         return QJsonObject{{QStringLiteral("radio"), QStringLiteral("stopped")}};
     }
     return error(QStringLiteral("unknown command \"%1\"").arg(command));
+}
+
+muzaiten::runtime::SourceDecisions AppCore::playbackSources(const muzaiten::runtime::SourceWindow &window,
+    const muzaiten::runtime::SourceAvailability &availability,
+    const muzaiten::runtime::SourcePreferences &preferences) const
+{
+    Q_ASSERT(thread() == QThread::currentThread());
+    const auto index = m_catalogueOwner ? m_catalogueOwner->sourceIndex() : nullptr;
+    return muzaiten::runtime::decideSources(index, window, availability, preferences);
 }

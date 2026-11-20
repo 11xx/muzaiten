@@ -7,6 +7,7 @@
 #include "domain/GenerationLease.h"
 #include "domain/DomainCommands.h"
 #include "domain/CoreViewsInternal.h"
+#include "domain/SourceIndexWriter.h"
 #include "musicdata/CodecError.h"
 #include "musicdata/TypeId.h"
 
@@ -341,6 +342,7 @@ struct CoreStore::Connection {
     std::shared_ptr<GenerationLease> lease;
     std::unique_ptr<LocalSnapshot> snapshot;
     detail::Database sql;
+    std::unique_ptr<SourceIndexWriter> sources;
     bool writable;
     int version = schemaVersion;
 };
@@ -483,13 +485,26 @@ CoreResult<CatalogueCommit> CoreStore::accept(const CatalogueBatch &batch, const
         if (!db || !db->writable) fail(CoreErrorCode::Unopened, "Core writer is unopened");
         Transaction tx(db->sql);
         auto outcome = acceptCatalogue(db->sql, batch, cancelled);
-        tx.commit();
+        commitSources(tx, outcome, cancelled);
         return outcome;
     });
 }
 
+void CoreStore::startSourceIndex(std::shared_ptr<PublishedSources> output)
+{
+    db->sources = std::make_unique<SourceIndexWriter>(db->sql, std::move(output));
+}
+
+void CoreStore::commitSources(Transaction &tx, const CatalogueCommit &change,
+    const std::function<bool()> &cancelled)
+{
+    if (db->sources) db->sources->commit(tx, change, cancelled);
+    else tx.commit();
+}
+
 namespace detail {
-CoreCommandOutcome executeCoreCommand(const Database &, const CoreCommand &, const std::function<bool()> &, bool &);
+CoreCommandOutcome executeCoreCommand(const Database &, const CoreCommand &, const std::function<bool()> &,
+    bool &, const std::function<void(Transaction &, const CatalogueCommit &)> &);
 }
 
 CoreResult<CoreCommandOutcome> CoreStore::execute(const CoreCommand &command,
@@ -497,7 +512,8 @@ CoreResult<CoreCommandOutcome> CoreStore::execute(const CoreCommand &command,
 {
     return storeResult([&] {
         if (!db || !db->writable) fail(CoreErrorCode::WrongOwner, "Core command requires the owner");
-        auto outcome = detail::executeCoreCommand(db->sql, command, cancelled, invalidated);
+        auto outcome = detail::executeCoreCommand(db->sql, command, cancelled, invalidated,
+            [&](Transaction &tx, const CatalogueCommit &commit) { commitSources(tx, commit, cancelled); });
         PairProtocol::publish(*this);
         return outcome;
     });
@@ -652,7 +668,7 @@ CoreResult<CatalogueCommit> CoreStore::setUserTrust(std::string_view origin, Use
         if (!db || !db->writable) fail(CoreErrorCode::Unopened, "Core writer is unopened");
         Transaction tx(db->sql);
         auto outcome = changeUserTrust(db->sql, origin, decision, cancelled);
-        tx.commit();
+        commitSources(tx, outcome, cancelled);
         return outcome;
     });
 }

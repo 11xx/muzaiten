@@ -4,6 +4,7 @@
 #include "domain/CoreViews.h"
 #include "musicdata/RecordShape.h"
 
+#include <atomic>
 #include <expected>
 #include <filesystem>
 #include <functional>
@@ -16,7 +17,8 @@
 
 namespace muzaiten::domain {
 
-namespace detail { class GenerationLease; class LocalSnapshot; struct PairProtocol; }
+namespace detail { class GenerationLease; class LocalSnapshot; class Transaction; struct PairProtocol; }
+class SourceIndex;
 class DomainCoordinator;
 struct DomainStoreFixture;
 struct CoreCommand;
@@ -170,6 +172,8 @@ struct CatalogueCommit {
     std::uint64_t frontier;
     bool changed;
     CoreInvalidation invalidation;
+    // Private listing instances completed by disclosure joins.
+    std::vector<std::string> changedListingInstances;
 };
 
 enum class UserTrust { Grant, Revoke };
@@ -241,6 +245,9 @@ private:
         std::shared_ptr<detail::GenerationLease> lease, bool paired = false);
     CoreResult<CoreCommandOutcome> execute(const CoreCommand &command, const std::function<bool()> &cancelled,
         bool &invalidated);
+    void startSourceIndex(std::shared_ptr<std::atomic<std::shared_ptr<const SourceIndex>>> output);
+    void commitSources(detail::Transaction &tx, const CatalogueCommit &change,
+        const std::function<bool()> &cancelled);
     template<class Call> auto queryView(const CoreViewOptions &options, Call call) const;
     struct Connection;
     explicit CoreStore(std::unique_ptr<Connection> connection);

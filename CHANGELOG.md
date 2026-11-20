@@ -4,6 +4,11 @@
 
 ### Added
 
+- The isolated runtime can resolve an occurrence and its upcoming sources
+  from a Core-published snapshot of accepted bindings. Source decisions
+  honor the original connection, edition pins, local files and service
+  preferences.
+
 - The isolated catalogue runtime admits explicitly selected results as private
   Core observations. Account-scoped subject, listing and artist IDs persist
   across restarts, and a retry returns the original observation receipt.

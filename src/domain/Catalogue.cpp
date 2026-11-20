@@ -58,6 +58,8 @@ public:
 
     void add(const CatalogueRecord &record);
     bool changed() const { return dirty; }
+    std::vector<std::string> changedListingInstances;
+
     CoreInvalidation project()
     {
         auto scope = reprojectGraph(db, changes, budget);
@@ -221,11 +223,13 @@ void Admission::entity(RecordKind kind, Value &body, std::string_view id, ByteVi
 
     if (kind == Release) trackOwners(rid, body);
     auto held = decodeRecord(row.bytes(0), valueBudget);
+    const auto instance = kind == Listing ? std::string(textMember(held, "instance")) : std::string{};
     const bool joined = joinEntityFields(held, body, [&](std::string_view field, const Value &value) {
         claim(rid, id, field, value);
     }, {});
     if (joined) {
         markWitness();
+        if (kind == Listing && textMember(held, "instance") != instance) changedListingInstances.emplace_back(id);
         if (kind == Member) checkMember(held);
         save(rid, name, encodeRecord(held));
         if (kind == Release) indexTracks(rid, held);
@@ -474,7 +478,7 @@ CatalogueCommit acceptCatalogue(const Database &db, const CatalogueBatch &batch,
     auto scope = admission.project();
     const auto frontier = commitFrontier(db, admission.changed());
     if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Catalogue batch cancelled");
-    return {frontier, admission.changed(), std::move(scope)};
+    return {frontier, admission.changed(), std::move(scope), std::move(admission.changedListingInstances)};
 }
 
 }

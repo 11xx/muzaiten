@@ -7,6 +7,7 @@
 #include "playback/PlaybackTypes.h"
 #include "reco/RadioProfile.h"
 #include "reco/TrackScorer.h"
+#include "runtime/PlaybackSources.h"
 #include "scrobble/ScrobbleBackfill.h"
 #include "scrobble/ScrobbleDestination.h"
 #include "scrobble/ScrobbleSessions.h"
@@ -14,6 +15,7 @@
 #include <QHash>
 #include <QJsonObject>
 #include <QObject>
+#include <QPointer>
 #include <QSet>
 #include <QString>
 #include <QStringList>
@@ -22,6 +24,8 @@
 #include <chrono>
 #include <memory>
 #include <optional>
+
+namespace muzaiten::domain { class DomainCoordinator; }
 
 class Database;
 class DirectDeviceResolver;
@@ -57,6 +61,11 @@ class AppCore final : public QObject {
     Q_OBJECT
 
 public:
+    // Runtime-thread lookup of one window against a single published snapshot.
+    muzaiten::runtime::SourceDecisions playbackSources(const muzaiten::runtime::SourceWindow &window,
+        const muzaiten::runtime::SourceAvailability &availability,
+        const muzaiten::runtime::SourcePreferences &preferences) const;
+
     // Runtime-thread mirror of the backfill worker's state, refreshed from its
     // progress/finished/failed signals and published to frontends and IPC.
     struct BackfillStatus {
@@ -296,6 +305,9 @@ public slots:
     void saveAdoptedSharedEndpoint(const QString &name, const QString &label);
 
 private:
+    friend class RuntimeHost;
+    QPointer<muzaiten::domain::DomainCoordinator> m_catalogueOwner;
+
     QStringList m_storageWarnings;
     // Counts the frontend shows the runtime has accepted; a release reports the
     // count at its own start so the frontend can drop one that predates its

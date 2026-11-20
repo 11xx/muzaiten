@@ -22,7 +22,6 @@
 struct RuntimeHost::State {
     QPointer<AppCore> core;
     QPointer<SnapshotPublisher> publisher;
-    QPointer<muzaiten::domain::DomainCoordinator> catalogueOwner;
     std::atomic<bool> stopping = false;
     std::atomic<bool> clean = false;
     std::atomic<bool> reported = false;
@@ -341,7 +340,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             if (pair) {
                 auto *owner = new DomainCoordinator(*pair, DomainOpen::ExistingPair, ready);
                 owner->setParent(&core);
-                state->catalogueOwner = owner;
+                core.m_catalogueOwner = owner;
                 core.extensionHost()->bindCatalogueOwner(*owner);
             } else {
                 ready({});
@@ -479,7 +478,7 @@ void RuntimeHost::shutdown(std::chrono::milliseconds budget)
             if (state->core) state->core->beginShutdown(finish, budget);
             else finish(true);
         };
-        if (state->catalogueOwner) state->catalogueOwner->close(stopCore);
+        if (state->core && state->core->m_catalogueOwner) state->core->m_catalogueOwner->close(stopCore);
         else stopCore();
     }, Qt::QueuedConnection);
     const qint64 timeout = std::max<qint64>(0, budget.count());

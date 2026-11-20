@@ -78,6 +78,10 @@ public:
     void flush(QObject *requester, std::function<void(bool)> done);
     void close(std::function<void()> done = {});
 
+    // Frontend acquisition. The returned view is immutable and can outlive
+    // the owner. Null while the generation has no ready writer.
+    std::shared_ptr<const SourceIndex> sourceIndex() const;
+
 private:
     enum class Phase { Starting, Ready, Closing, Closed };
 
@@ -94,6 +98,7 @@ private:
     struct Lanes;
     std::unique_ptr<Lanes> lanes;
     HistoryPath selected;
+    std::shared_ptr<std::atomic<std::shared_ptr<const SourceIndex>>> publishedSources;
     std::weak_ptr<detail::GenerationLease> generationLease;
     Ready opened;
     Phase phase = Phase::Starting;

@@ -416,7 +416,8 @@ bool reachesReceipt(const Database &db, const EditGroup &group, const std::vecto
 }
 
 CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &command,
-    const std::function<bool()> &cancelled, bool &invalidated)
+    const std::function<bool()> &cancelled, bool &invalidated,
+    const std::function<void(Transaction &, const CatalogueCommit &)> &commitSources)
 {
     if (command.id.empty() || command.id.size() > 128)
         fail(CoreErrorCode::Rejected, "Invalid Core command ID");
@@ -498,7 +499,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     const bool obligation = recordInvalidation(db, commit);
     recordStamp(db);
     checkCancelled(cancelled);
-    tx.commit();
+    commitSources(tx, commit);
     invalidated = obligation;
     return outcome;
 }

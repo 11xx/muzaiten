@@ -203,6 +203,8 @@ enum class RecordingSourceKind { File, Listing };
 struct SourceBinding {
     std::string target; // concrete recording or track of this source link
     std::vector<std::string> links, playsRecording;
+    std::optional<std::string> release; // owning edition of a concrete held track
+    bool operator==(const SourceBinding &) const = default;
 };
 
 struct RecordingSource {
@@ -210,6 +212,7 @@ struct RecordingSource {
     RecordingSourceKind kind;
     bool privateSource;
     std::vector<SourceBinding> bindings;
+    bool operator==(const RecordingSource &) const = default;
 };
 
 struct CatalogueView {
