@@ -4,7 +4,8 @@ namespace muzaiten::domain::detail {
 
 inline constexpr unsigned historyApplicationId = 0x4d5a4849; // MZHI
 inline constexpr unsigned initialHistorySchemaVersion = 1;
-inline constexpr unsigned historySchemaVersion = 2;
+inline constexpr unsigned pairedHistorySchemaVersion = 2;
+inline constexpr unsigned historySchemaVersion = 3;
 
 inline constexpr const char *historySchema[] = {
     R"(CREATE TABLE history_meta(

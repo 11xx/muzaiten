@@ -181,7 +181,7 @@ struct Holding {
     std::optional<std::string> release; // owning release for a held track
 };
 
-enum class CoreOpen { ReadSnapshot, WriteExisting, Initialize };
+enum class CoreOpen { ReadSnapshot, WriteExisting, Initialize, PeerSnapshot };
 
 // Thread-confined connection. A ReadSnapshot pins one committed SQLite read
 // transaction for its lifetime. Cancellation callbacks must not re-enter it.
@@ -236,6 +236,7 @@ private:
     CoreResult<CatalogueCommit> setUserTrust(std::string_view origin, UserTrust decision,
         const std::function<bool()> &cancelled = {});
 
+    friend class HistoryStore;
     static CoreResult<CoreStore> open(const CorePath &path, CoreOpen mode,
         std::shared_ptr<detail::GenerationLease> lease, bool paired = false);
     CoreResult<CoreCommandOutcome> execute(const CoreCommand &command, const std::function<bool()> &cancelled,

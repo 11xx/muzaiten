@@ -1,4 +1,5 @@
 #include "ProcessCoordinator.h"
+#include "count_caller.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/Twin.h"
 
@@ -83,12 +84,13 @@ std::atomic_bool failFirstPin{false};
 std::atomic_bool failSecondPin{false};
 bool refusePropagation = false;
 std::atomic_bool atSecondPin{false};
-std::atomic_bool atIntent{false};
+std::atomic_bool atIntent{false}, pauseDerived{false}, atDerived{false};
 std::string_view pauseIntent;
-std::atomic_uint64_t scans{0}, steps{0};
+std::atomic_uint64_t scans{0}, steps{0}, pageHits{0}, pageMisses{0};
+bool countCost = false;
 std::atomic_uint openConnections{0};
 std::binary_semaphore pin(0);
-std::binary_semaphore continueIntent(0);
+std::binary_semaphore continueIntent(0), continueDerived(0);
 
 int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
 {
@@ -122,11 +124,24 @@ int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
                 if (sql.starts_with("INSERT INTO ops_pair_event")) phase = "intent";
                 if (sql.starts_with("INSERT INTO ops_pair_receipt")) phase = "history";
                 if (sql.starts_with("UPDATE ops_pair_event SET state")) phase = "complete";
+                if (sql.starts_with("UPDATE history_count_cut SET sequence")) phase = "derived";
                 if (sql == "ROLLBACK") phase = {};
             }
             if (event == SQLITE_TRACE_PROFILE) {
                 scans += static_cast<unsigned>(sqlite3_stmt_status(statement, SQLITE_STMTSTATUS_FULLSCAN_STEP, 0));
                 steps += static_cast<unsigned>(sqlite3_stmt_status(statement, SQLITE_STMTSTATUS_VM_STEP, 0));
+                if (countCost) {
+                    int hits = 0, misses = 0, high = 0;
+                    sqlite3_db_status(connection, SQLITE_DBSTATUS_CACHE_HIT, &hits, &high, 1);
+                    sqlite3_db_status(connection, SQLITE_DBSTATUS_CACHE_MISS, &misses, &high, 1);
+                    pageHits += static_cast<unsigned>(hits);
+                    pageMisses += static_cast<unsigned>(misses);
+                }
+            }
+            if (event == SQLITE_TRACE_PROFILE && pauseDerived &&
+                sql.starts_with("UPDATE history_count_cut SET sequence")) {
+                atDerived = true;
+                continueDerived.acquire();
             }
             if (!phase.empty() && sql == "COMMIT") {
                 const bool before = event == SQLITE_TRACE_STMT && fault == std::string(phase) + "-before";
@@ -223,9 +238,18 @@ void race(DomainCoordinator &owner, const std::string &oldRecording, const std::
             QMetaObject::invokeMethod(&owner, [&] {
                 require(!owner.readPair(nullptr, {}, {}), "Concurrent full scan should be bounded");
             }, Qt::QueuedConnection);
+            const auto listener = take(pair.history.installation()).listener;
+            const CountSelection selection{listener, std::nullopt, "none", {}};
+            const auto initial = pair.count(selection, oldRecording, stop);
+            if (!initial) return std::unexpected(initial.error());
             while (!stop() && !finishScan.try_acquire_for(2ms)) {}
             pinnedFacts = take(pair.core.find(oldRecording)).has_value() && take(pair.history.find(oldListen)).has_value()
                 && !take(pair.core.find(newRecording)) && !take(pair.history.find(newListen));
+            const auto counts = pair.count(selection, oldRecording, stop);
+            if (!counts) return std::unexpected(counts.error());
+            // The pending native listen belongs to the local listener. It
+            // cannot enter the count for the snapshot that preceded it.
+            pinnedFacts &= counts->universe == initial->universe && counts->buckets.counted == initial->buckets.counted;
             return {};
         }, std::move(done)));
     }));
@@ -256,6 +280,38 @@ void cancelCross(DomainCoordinator &owner, std::string mode, MixedObservation bo
         timer->start(1);
     });
     require(result, "Cancellation crossed the durable-intent boundary incorrectly");
+}
+
+void cancelDerived(DomainCoordinator &owner, std::string listen, std::string recording)
+{
+    const auto at = buildTwinRecord("{\"utc\":1234,\"anchor\":\"start\",\"precision\":\"millisecond\"}\n");
+    const auto outcome = submit<NativeListenOutcome>(owner, ListenCommand{listen, recording, at, {}, {}});
+    require(!outcome.replayed, "Derived cancellation requires a new native listen");
+    pauseDerived = true;
+    QTimer timer;
+    const auto cancelled = await<CoreResult<PairedCut>>([&](auto done) {
+        const auto request = take(owner.readPair(nullptr, {}, std::move(done)));
+        QObject::connect(&timer, &QTimer::timeout, [&, request] {
+            if (!atDerived) return;
+            timer.stop();
+            request.cancel();
+            pauseDerived = false;
+            continueDerived.release();
+        });
+        timer.start(1);
+    });
+    require(!cancelled && cancelled.error().code == CoreErrorCode::Cancelled,
+        "Cancelled derived work claimed a current cut");
+    bool matched = false;
+    const auto cut = read(owner, [&](const PairedRead &pair, const auto &stop) -> CoreResult<void> {
+        const auto listener = take(pair.history.installation()).listener;
+        const auto current = pair.count({listener, std::nullopt, "none", {}}, recording, stop);
+        if (!current) return std::unexpected(current.error());
+        matched = current->universe == 1 && current->buckets.counted == 1;
+        return {};
+    });
+    require(matched && cut.historyFrontier == outcome.acceptedFrontier,
+        "Retried derived work lost or duplicated the committed listen");
 }
 
 void closeWhileScanning(DomainCoordinator &owner)
@@ -308,6 +364,7 @@ int run(int argc, char **argv)
     const auto generation = take(GenerationId::parse(argv[2]));
     const auto path = take(HistoryPath::checked(AppPaths::resolveProfile(), generation));
     const std::string_view op(argv[3]);
+    countCost = qEnvironmentVariableIsSet("MZT_COUNT_COST");
     fault = qEnvironmentVariable("MZT_PAIR_FAULT").toStdString();
     refusePropagation = op == "transient";
     if (op == "early-cancel") pauseIntent = "early";
@@ -315,10 +372,14 @@ int run(int argc, char **argv)
     require(sqlite3_auto_extension(reinterpret_cast<void (*)()>(instrument)) == SQLITE_OK, "Install SQLite probe");
 
     muzaiten::test::ProcessCoordinator owner;
+    const auto openStart = std::chrono::steady_clock::now();
     take(await<CoreResult<void>>([&](auto ready) {
         owner = muzaiten::test::makeProcessCoordinator(path,
             op == "init" ? DomainOpen::InitializePair : DomainOpen::ExistingPair, std::move(ready));
     }));
+    if (countCost)
+        std::cerr << "open-us " << std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - openStart).count() << '\n';
     stallPins = op == "race";
     failFirstPin = op == "failed-first-pin";
     failSecondPin = op == "failed-pin";
@@ -356,6 +417,20 @@ int run(int argc, char **argv)
                 << ' ' << take(pair.history.find(argv[5])).has_value() << '\n';
             return {};
         }));
+    } else if (op == "count-views") {
+        const auto start = steps.load(), startScans = scans.load();
+        const auto hits = pageHits.load(), misses = pageMisses.load();
+        (void) read(*owner, [&](const PairedRead &pair, const auto &stop) -> CoreResult<void> {
+            try {
+                countViews(pair, stop);
+                return {};
+            } catch (const CoreError &error) {
+                return std::unexpected(error);
+            }
+        });
+        if (countCost)
+            std::cerr << "read-vm-fullscan " << steps - start << ' ' << scans - startScans
+                << " sqlite-cache-hit-miss " << pageHits - hits << ' ' << pageMisses - misses << '\n';
     } else if (op == "effect") {
         require(argc == 5, "Expected sequence");
         auto start = steps.load();
@@ -372,6 +447,9 @@ int run(int argc, char **argv)
     } else if (op == "race") {
         require(argc == 8, "Expected two recording and listen IDs");
         race(*owner, argv[4], argv[5], argv[6], argv[7]);
+    } else if (op == "cancel-derived") {
+        require(argc == 6, "Expected new listen and recording IDs");
+        cancelDerived(*owner, argv[4], argv[5]);
     } else if (op == "close-scanning") {
         closeWhileScanning(*owner);
     } else if (op == "retry-witness") {

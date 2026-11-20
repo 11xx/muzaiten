@@ -86,7 +86,7 @@ def opening(caller, root):
     assert installation == [first.generation, core[1], installation[2], core[2], "0"]
     assert installation[2].startswith("origin_") and installation[2] != core[2]
     assert int.from_bytes(first.db.read_bytes()[68:72], "big") == 0x4D5A4849
-    assert int.from_bytes(first.db.read_bytes()[60:64], "big") == 2
+    assert int.from_bytes(first.db.read_bytes()[60:64], "big") == 3
     assert int.from_bytes(first.file.read_bytes()[68:72], "big") == 0x4D5A434F
     assert int.from_bytes(first.file.read_bytes()[60:64], "big") == 6
     assert not (first.root / "data" / "current-generation").exists()
@@ -175,7 +175,7 @@ def opening(caller, root):
         rogue.execute("PRAGMA wal_autocheckpoint=0")
         rogue.execute("PRAGMA user_version=9")
         before = first.physical()
-        assert int.from_bytes(before["history.sqlite"][60:64], "big") == 2
+        assert int.from_bytes(before["history.sqlite"][60:64], "big") == 3
         first.run("history-meta", error="unknown-schema")
         assert first.physical() == before
     print("opening: reservations, version and pairing checks, aliases, read-only reopens")

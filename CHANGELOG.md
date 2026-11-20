@@ -7,6 +7,10 @@
 - The isolated catalogue runtime admits explicitly selected results as private
   Core observations. Account-scoped subject, listing and artist IDs persist
   across restarts, and a retry returns the original observation receipt.
+- The isolated Core/History reader resolves listen binding and exposes
+  filtered and whole-library recording counts at a verified paired cut.
+  History indexes keep repetitions, reversible aliases, trust and
+  qualification distinct.
 
 - The isolated domain coordinator recovers mixed Core and History
   observations by stable operation ID, propagates Core invalidations to

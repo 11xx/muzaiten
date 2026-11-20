@@ -330,9 +330,9 @@ std::vector<Holding> related(const Database &db, unsigned limit, const char *sql
 }
 
 struct CoreStore::Connection {
-    Connection(const CorePath &path, std::shared_ptr<GenerationLease> owner, bool readOnlyWal)
+    Connection(const CorePath &path, std::shared_ptr<GenerationLease> owner, bool write, bool readOnlyWal)
         : lease(std::move(owner)), snapshot(lease ? nullptr : std::make_unique<LocalSnapshot>(path)),
-          sql(path.file, bool(lease), readOnlyWal), writable(bool(lease)) {}
+          sql(path.file, write, readOnlyWal), writable(write) {}
     void requireAssertions() const
     {
         if (version == catalogueSchemaVersion)
@@ -359,9 +359,10 @@ CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode,
     std::shared_ptr<GenerationLease> lease, bool forcePaired)
 {
     return storeResult([&] {
-        const bool writable = mode != CoreOpen::ReadSnapshot;
-        if (writable != bool(lease) || (lease && !lease->covers(path)))
-            fail(CoreErrorCode::WrongOwner, "Core write requires the selected generation lease");
+        const bool writable = mode == CoreOpen::WriteExisting || mode == CoreOpen::Initialize;
+        const bool owned = writable || mode == CoreOpen::PeerSnapshot;
+        if (owned != bool(lease) || (lease && !lease->covers(path)))
+            fail(CoreErrorCode::WrongOwner, "Core owner operation requires the selected generation lease");
         const auto recheck = [&] {
             checkedResult(CorePath::checked(path.profile, path.generation, QFile::decodeName(path.file.c_str())));
         };
@@ -392,7 +393,7 @@ CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode,
         const bool readOnlyWal = paired && !writable;
         if (readOnlyWal && privateFileExists(path.file.native() + "-journal"))
             fail(CoreErrorCode::Busy, "Core requires journal recovery by its owner");
-        auto connection = std::make_unique<Connection>(path, std::move(lease), readOnlyWal);
+        auto connection = std::make_unique<Connection>(path, std::move(lease), writable, readOnlyWal);
         const auto &sql = connection->sql;
         if (state == FileState::Empty) {
             initialize(sql, path.generation);

@@ -30,7 +30,7 @@ add_test(NAME test_domain_coordinator
         "$<TARGET_FILE:test_domain_coordinator_caller>" "$<TARGET_FILE:test_domain_core_caller>"
         "$<TARGET_FILE:test_musicdata_codec>" "$<TARGET_FILE:mdm-conform>")
 
-add_executable(test_domain_paired_caller paired_caller.cpp)
+add_executable(test_domain_paired_caller paired_caller.cpp count_caller.cpp)
 set_target_properties(test_domain_paired_caller PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_executable(test_domain_paired_caller)
 target_link_libraries(test_domain_paired_caller PRIVATE muzaiten_domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB)
@@ -38,3 +38,8 @@ add_test(NAME test_domain_paired
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_paired.py"
         "$<TARGET_FILE:test_domain_paired_caller>" "$<TARGET_FILE:test_domain_coordinator_caller>"
         "$<TARGET_FILE:test_domain_core_caller>")
+add_test(NAME test_domain_counts
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_counts.py"
+        "$<TARGET_FILE:test_domain_paired_caller>" "$<TARGET_FILE:test_domain_coordinator_caller>"
+        "$<TARGET_FILE:test_domain_core_caller>" "$<TARGET_FILE:mdm-conform>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../musicdata/contract.tar.gz")

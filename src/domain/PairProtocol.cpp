@@ -13,6 +13,7 @@
 #include <charconv>
 #include <fcntl.h>
 #include <limits>
+#include <set>
 #include <unistd.h>
 
 namespace muzaiten::domain::detail {
@@ -368,9 +369,26 @@ void dirtySubject(const Database &db, RowId seq, std::string_view id)
     }
 }
 
-void markDirty(const Database &db, const Event &event, const MixedObservation *body)
+std::set<std::string> annotationEdits(const Database &core, const CoreInvalidation &scope)
 {
-    const auto scope = decodeScope(event.effect);
+    std::set<std::string> result;
+    for (const auto &key : scope.annotations) {
+        Query rows(core, R"(SELECT DISTINCT e.public_id FROM identity l CROSS JOIN identity s
+            CROSS JOIN annotation_key k ON k.listener_rid=l.rid AND k.subject_rid=s.rid AND k.kind=?3
+            JOIN annotation a USING(k) JOIN identity e ON e.rid=a.edit_rid
+            WHERE l.public_id=?1 AND s.public_id=?2)", key.listener, key.subject, key.kind);
+        while (rows.next()) result.emplace(rows.text(0));
+    }
+    return result;
+}
+
+void markDirty(const Database &db, const Event &event, const MixedObservation *body,
+    const CoreInvalidation &scope, const std::set<std::string> &edits)
+{
+    for (const auto &edit : edits)
+        write(db, R"(INSERT OR IGNORE INTO history_count_dirty
+            SELECT k.second FROM history_count_edit e JOIN history_revision v USING(rid)
+            JOIN history_assertion_key k USING(k) WHERE e.edit=?1 AND k.third='excluded/1')", edit);
     for (const auto &link : scope.links) {
         dirtySubject(db, event.ref.seq, link.from);
         if (const auto *entity = std::get_if<EntityTarget>(&link.to)) dirtySubject(db, event.ref.seq, entity->id);
@@ -390,7 +408,7 @@ void markDirty(const Database &db, const Event &event, const MixedObservation *b
 }
 
 Receipt apply(HistoryStore &history, const Event &event, const std::optional<MixedObservation> &body,
-    std::optional<std::string> diagnostic)
+    std::optional<std::string> diagnostic, const CoreInvalidation &scope, const std::set<std::string> &edits)
 {
     const auto &db = PairProtocol::sql(history);
     const auto applied = lastReceipt(db);
@@ -407,7 +425,7 @@ Receipt apply(HistoryStore &history, const Event &event, const std::optional<Mix
         write(db, R"(INSERT INTO ops_pair_receipt VALUES(?1,?2,?3,?4,?5,?6))",
             event.ref.seq, event.ref.token, event.ref.coreFrontier, static_cast<RowId>(result.frontier),
             static_cast<RowId>(result.changed), diagnostic);
-        markDirty(db, event, accept ? &*body : nullptr);
+        markDirty(db, event, accept ? &*body : nullptr, scope, edits);
         recordStamp(db);
         tx.commit();
         return Receipt{static_cast<RowId>(result.frontier), result.changed, diagnostic};
@@ -554,7 +572,7 @@ void PairProtocol::start(CoreStore &core, const HistoryCall &history)
     history([](HistoryStore &store) { publish(store); });
 }
 
-void PairProtocol::recover(CoreStore &core, const HistoryCall &history)
+void PairProtocol::recover(CoreStore &core, const HistoryCall &history, const Stop &cancelled)
 {
     const auto &db = sql(core);
     const auto admitted = lastEvent(db);
@@ -582,10 +600,15 @@ void PairProtocol::recover(CoreStore &core, const HistoryCall &history)
                 diagnostic = required.error().detail.substr(0, maxDiagnostic);
             }
         }
+        const auto scope = decodeScope(event->effect);
+        const auto edits = annotationEdits(db, scope);
         Receipt receipt{};
-        history([&](HistoryStore &store) { receipt = apply(store, *event, body, diagnostic); });
+        history([&](HistoryStore &store) { receipt = apply(store, *event, body, diagnostic, scope, edits); });
         settle(db, event->ref, receipt);
         publish(core);
+    }
+    if (!progress(db, historyOrigin).quarantined) {
+        history([&](HistoryStore &store) { store.refreshCounts(static_cast<std::uint64_t>(admitted), cancelled); });
     }
 }
 

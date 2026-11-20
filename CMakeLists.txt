@@ -908,6 +908,8 @@ add_library(muzaiten_domain STATIC
     src/domain/CoreAliases.cpp
     src/domain/HistoryStore.cpp
     src/domain/HistoryRecords.cpp
+    src/domain/HistoryCounts.cpp
+    src/domain/HistoryCountGraph.cpp
 )
 set_target_properties(muzaiten_domain PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_library(muzaiten_domain)

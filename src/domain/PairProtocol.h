@@ -19,7 +19,7 @@ struct PairProtocol {
     static void publish(const auto &store) { witness(store, true); }
 
     static void start(CoreStore &core, const HistoryCall &history);
-    static void recover(CoreStore &core, const HistoryCall &history);
+    static void recover(CoreStore &core, const HistoryCall &history, const std::function<bool()> &cancelled = {});
     static CrossStoreOutcome execute(CoreStore &core, const HistoryCall &history,
         const CrossStoreCommand &command, const std::function<bool()> &cancelled);
     static PairedCut cut(const CoreStore &core, const HistoryStore &history);

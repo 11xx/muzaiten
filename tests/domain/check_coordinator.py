@@ -136,12 +136,12 @@ def migration(client):
         with closing(sqlite3.connect(store)) as db:
             # The earlier pair lacks the operational schema and Core's local receipts.
             objects = db.execute("SELECT type,name FROM sqlite_master WHERE sql IS NOT NULL AND "
-                                 "(name GLOB 'ops_*' OR name GLOB 'history_by_*')").fetchall()
+                                 "(name GLOB 'ops_*' OR name GLOB 'history_by_*' OR name GLOB 'history_count_*')").fetchall()
             with db:
                 for kind, name in objects:
                     if name == "ops_command" and version == 1:
                         continue
-                    db.execute(f"DROP {kind} {name}")
+                    db.execute(f"DROP {kind} IF EXISTS {name}")
                 db.execute(f"PRAGMA user_version={version}")
             db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         Path(f"{store}.accepted").unlink()

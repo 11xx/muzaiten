@@ -433,7 +433,7 @@ CoreResult<DomainRequest> DomainCoordinator::readPair(QObject *requester, Scan s
             fence->drained.set_value(detail::storeResult([&] {
                 if (!core) detail::fail(CoreErrorCode::Unopened, "Core writer lane is unavailable");
                 if (stop()) detail::fail(CoreErrorCode::Cancelled, "Paired read cancelled");
-                PairProtocol::recover(*core, peer);
+                PairProtocol::recover(*core, peer, stop);
             }));
         } catch (...) {
             fence->drained.set_exception(std::current_exception());

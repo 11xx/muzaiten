@@ -101,6 +101,8 @@ private:
     CoreResult<NativeListenOutcome> append(const NativeListen &command, const std::function<bool()> &cancelled = {},
         std::optional<std::uint64_t> expectedFrontier = {}, bool witnessed = false);
 
+    void refreshCounts(std::uint64_t sequence, const std::function<bool()> &cancelled);
+
     struct Connection;
     explicit HistoryStore(std::unique_ptr<Connection> connection);
     const Connection &connection(bool writable = false) const;

@@ -159,6 +159,10 @@ void indexRevision(const Database &sql, RecordKind kind, RowId row, const Value 
     const auto key = keyRow(sql, name, first, second, third);
     if (!key) fail(CoreErrorCode::Storage, "Missing History assertion key");
     write(sql, "INSERT INTO history_revision VALUES(?1,?2,?3)", row, *key, textMember(body, "state"));
+    if (kind == Annotation) {
+        const auto edit = textMember(body, "edit");
+        if (!edit.empty()) write(sql, "INSERT INTO history_count_edit VALUES(?1,?2)", edit, row);
+    }
     affected.insert(*key);
     for (const auto &value : items(member(body, "supersedes"))) {
         budget.step();

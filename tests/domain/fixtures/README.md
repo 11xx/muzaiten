@@ -28,3 +28,11 @@ uncompressed length followed by zlib bytes. The JSON sidecar carries the
 generation coordinate and exact acknowledgement witnesses. The native
 catalogue runtime opens a private copy of the pair, admits a checked result,
 and checks the recovered cut and old command receipt.
+
+## History schema 2 fixture
+
+`history-v2.tar.gz` contains both checkpointed stores and their accepted
+witnesses from the schema 2 paired caller. It contains a mixed observation,
+an excluded mark, a native listen and its original retry receipt, and the
+settled trust grant for the mark's origin. All facts and identities are
+synthetic.

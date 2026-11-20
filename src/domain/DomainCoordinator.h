@@ -1,6 +1,7 @@
 #pragma once
 
 #include "domain/DomainCommands.h"
+#include "domain/HistoryCounts.h"
 
 #include <QObject>
 #include <atomic>
@@ -32,6 +33,12 @@ public:
     CoreResult<std::vector<std::string>> affectedListens(std::uint64_t sequence,
         std::string_view after = {}, unsigned limit = 1000) const;
     CoreResult<std::optional<PairOperation>> operation(std::uint64_t sequence) const;
+
+    CoreResult<ListenBinding> binding(std::string_view listen, const CoreViewOptions &options = {}) const;
+    CoreResult<ListenCount> count(const CountSelection &selection, std::string_view recording = {},
+        const std::function<bool()> &cancelled = {}) const;
+    CoreResult<RecordingCounts> recordingCounts(const CountSelection &selection,
+        const std::function<bool()> &cancelled = {}) const;
 
 private:
     friend class DomainCoordinator;

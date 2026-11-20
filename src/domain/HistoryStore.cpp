@@ -2,6 +2,8 @@
 
 #include "domain/CoreGraph.h"
 #include "domain/GenerationLease.h"
+#include "domain/HistoryCountSchema.h"
+#include "domain/HistoryCountsInternal.h"
 #include "domain/HistoryRecords.h"
 #include "domain/HistorySchema.h"
 #include "domain/PairProtocol.h"
@@ -60,11 +62,14 @@ unsigned verifySchema(const Database &sql)
     if (pragma(sql, "PRAGMA application_id") != historyApplicationId)
         fail(CoreErrorCode::WrongApplication, "File belongs to another SQLite application");
     const auto version = pragma(sql, "PRAGMA user_version");
-    if (version != initialHistorySchemaVersion && version != historySchemaVersion)
+    if (version != initialHistorySchemaVersion && version != pairedHistorySchemaVersion
+        && version != historySchemaVersion)
         fail(CoreErrorCode::UnknownSchema, "Unsupported History schema");
     std::set<std::string_view> definitions(std::begin(historySchema), std::end(historySchema));
-    if (version == historySchemaVersion)
+    if (version >= pairedHistorySchemaVersion)
         definitions.insert(std::begin(historyPairSchema), std::end(historyPairSchema));
+    if (version >= historySchemaVersion)
+        definitions.insert(std::begin(historyCountSchema), std::end(historyCountSchema));
     Query objects(sql, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next())
@@ -81,6 +86,23 @@ void installPairSchema(const Database &sql)
     while (records.next())
         indexHistoryProvenance(sql, recordKind(records.text(0)),
             decodeRecord(records.bytes(1), CatalogueBatch::maxBytes));
+    sql.exec(("PRAGMA user_version=" + std::to_string(pairedHistorySchemaVersion)).c_str());
+}
+
+void installCountSchema(const Database &sql)
+{
+    for (const auto *definition : historyCountSchema) sql.exec(definition);
+    sql.exec(R"(INSERT INTO history_count_base
+        SELECT history_rid,COALESCE(recording_id,''),count(*) FROM history_listen GROUP BY 1,2)");
+    sql.exec("INSERT INTO history_count_lineage SELECT history_rid,sum(entries) FROM history_count_base GROUP BY 1");
+    Query annotations(sql, R"(SELECT r.rid,r.body FROM history_assertion_key k
+        JOIN history_revision v USING(k) JOIN history_record r USING(rid) WHERE k.kind='annotation')");
+    while (annotations.next()) {
+        const auto body = decodeRecord(annotations.bytes(1), CatalogueBatch::maxRecordBytes * 4);
+        const auto edit = textMember(body, "edit");
+        if (!edit.empty()) write(sql, "INSERT INTO history_count_edit VALUES(?1,?2)", edit, annotations.integer(0));
+    }
+    sql.exec("INSERT INTO history_count_cut VALUES(1,0,0,1)");
     sql.exec(("PRAGMA user_version=" + std::to_string(historySchemaVersion)).c_str());
 }
 
@@ -89,6 +111,7 @@ void initialize(const Database &sql, const CoreInstallation &partner)
     Transaction tx(sql);
     for (const auto *definition : historySchema) sql.exec(definition);
     installPairSchema(sql);
+    installCountSchema(sql);
     write(sql, "INSERT INTO history_meta VALUES(1,?1,?2,?3,?4,0,NULL)",
         partner.localGeneration, partner.listener, TypeId::mint("origin").format(), partner.writerOrigin);
     sql.exec(("PRAGMA application_id=" + std::to_string(historyApplicationId)).c_str());
@@ -211,7 +234,8 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
             if (!header || header->empty) fail(CoreErrorCode::Unopened, "History is incomplete");
             if (header->application != historyApplicationId)
                 fail(CoreErrorCode::WrongApplication, "File belongs to another SQLite application");
-            if (header->version != initialHistorySchemaVersion && header->version != historySchemaVersion)
+            if (header->version != initialHistorySchemaVersion && header->version != pairedHistorySchemaVersion
+                && header->version != historySchemaVersion)
                 fail(CoreErrorCode::UnknownSchema, "Unsupported History schema");
             headerVersion = header->version;
             if (!owner && privateFileExists(path.file.native() + "-journal"))
@@ -225,7 +249,7 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
             const auto version = verifySchema(sql);
             if (version < headerVersion)
                 fail(CoreErrorCode::UnknownSchema, "History WAL predates its checkpointed schema");
-            if (owner && version < historySchemaVersion && privateFileExists(path.file.native() + ".accepted"))
+            if (owner && version < pairedHistorySchemaVersion && privateFileExists(path.file.native() + ".accepted"))
                 fail(CoreErrorCode::RecoveryRequired, "History schema predates its acknowledged write witness");
             verifyPair(readHistoryInstallation(sql), pair);
             return version;
@@ -249,7 +273,8 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
                 sql.exec("PRAGMA synchronous=FULL");
                 if (version < historySchemaVersion) {
                     Transaction migration(sql);
-                    installPairSchema(sql);
+                    if (version < pairedHistorySchemaVersion) installPairSchema(sql);
+                    installCountSchema(sql);
                     migration.commit();
                 }
             }
@@ -259,6 +284,16 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
             historyFrontier(sql);
         }
         return HistoryStore(std::move(opened));
+    });
+}
+
+void HistoryStore::refreshCounts(std::uint64_t sequence, const std::function<bool()> &cancelled)
+{
+    const auto &opened = connection(true);
+    refreshHistoryCounts(opened.sql, sequence, cancelled, [&] {
+        // The paired writer fence primes Core's WAL before the History
+        // projection opens a peer snapshot, including during startup.
+        return checkedResult(CoreStore::open(opened.path.core, CoreOpen::PeerSnapshot, opened.lease));
     });
 }
 

@@ -193,8 +193,52 @@ Close waits for the reader to leave before releasing the generation.
 Offline callers that need a paired guarantee must acquire the coordinator
 lease. Independent store snapshots provide diagnostic reads.
 
-M1c consumes affected listen IDs and the paired facts to recompute
-materialized bindings and counts. B0 owns legacy bridge provenance and
-activation. M4 (i52) owns backup and restore publication and its filesystem
-checkpoint format. The paired API supplies the SQLite cut and recovery
-state for that work.
+## Listen binding and counts
+
+Inside a paired scan, use `PairedRead::binding`, `count`, and
+`recordingCounts`. The result belongs to the scan's `PairedCut`. These
+operations require a complete cut and a History count index at its exact
+History frontier and applied operation sequence. A quarantined cut remains
+available to the caller through the diagnostic scan API. A count or binding
+request at that cut returns a recovery error.
+
+`binding` distinguishes an entry's direct recording witness from the
+canonical target of a trusted link. It returns the effective same-listen
+component and the union of its canonical targets. A conflicting key can
+make even one target ambiguous. Repeated plays remain distinct by listen
+ID, including plays with the same timestamp.
+
+`CountSelection` names a listener, a set of histories or all histories, and
+a qualification policy. The universe includes histories belonging to the
+listener's canonical group. The history subset controls how many members
+contribute. The entire component still supplies recording claims, exclusions
+and qualification observations. An explicit history outside the universe
+appears in `ignoredHistories`. The `none` policy applies no qualification
+test. A named policy uses trusted `qualified/1` evidence for that name.
+
+An omitted trust selection uses the installation's Core trust facts.
+`Selected` evaluates exactly the listed origins, including an empty set.
+`All` evaluates all origins. Neither explicit view changes installation
+trust. Importing or naming an export origin grants no installation trust.
+The filtered result includes the whole universe, partitioned buckets,
+merge-rule totals, candidate edges and inert keys. The bulk result emits
+only nonzero rows, with the same five recording buckets as a filtered
+request for each canonical recording. An ambiguous component can contribute
+to several rows.
+
+History schema 3 maintains singleton counts by raw witness and lineage in
+the History fact transaction. Held lineages determine visibility. The
+local-policy component index stores adjustments to the singleton counts.
+History ingress queues affected IDs in the owning transaction. The
+coordinator consumes the paired stream and closes work over both prior
+and current accepted neighbourhoods, including a neighbourhood dissolved
+by a negative key. Membership replacement, queue consumption and the
+derived cut advance commit together. The owner can replay that work after
+an interruption. Schema 2 stores backfill derived indexes while retaining
+original facts, receipts and acknowledgement witnesses.
+
+Explicit trust and named-policy views evaluate relevant components on the
+pinned snapshots. Bulk counts fold the raw-witness aggregates once, with
+component adjustments and Core canonical identities at the same cut. A
+filtered lookup uses the requested recording's raw aliases and per-lineage
+totals. The application continues to use its legacy listening paths.
