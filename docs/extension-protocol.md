@@ -148,6 +148,17 @@ A readiness notification for the current connection takes precedence over
 helper-wide readiness. Requests and successful replies carry the exact host
 `connection` and `generation`.
 
+An extension declaring `catalogue` may add `"destinations":[{"id":"new-releases",
+"label":"New releases"}]` to its v1 manifest. Supply one to sixteen unique
+IDs using the manifest ID grammar and labels of at most 80 UTF-16 units of
+single-line plain text. Without declarations, the desktop offers
+`library` with the label **Catalogue**. Declarations are part of the
+approved fingerprint. The desktop starts a stopped helper when the user
+opens a destination with a retained account. At catalogue-triggered
+startup, `connections.open` may resume that account only. A user can
+authorize a new connection with **Connect** in the Extensions dialog.
+Desktop queries wait for `ready` scoped to the bound connection.
+
 | Method | Additional request members | Additional result members |
 | --- | --- | --- |
 | `catalogue.page` | `destination`, optional `cursor` | `items` array, `next` string or null |
@@ -227,6 +238,35 @@ idle lifetime.
 | Integer values and artwork dimensions | JSON-safe unsigned integers, dimensions at most 32768 pixels |
 | Projected result including cursor | 2 MiB accounted as typed object/array storage plus UTF-16 characters and allocation allowances |
 | Catalogue work per host | 8 pending results, 32 navigations including live cursors and artwork descriptors, 8-second wire deadlines |
+
+#### Presentation model
+
+Successful catalogue replies may include a `presentation` object with
+`pm_version: 1` and a `components` array. The presentation version is
+independent of manifest, protocol and helper versions. Replies that omit
+the object use the standard layout. Each component has a `type`.
+
+| Type | Members and meaning |
+| --- | --- |
+| `group` | `components` in display order |
+| `heading`, `text` | `text` as plain text |
+| `list`, `grid` | `rows` with zero-based positions into this reply's checked `items` array, in display order. Positions may appear once per layout. Details present the one checked subject in the native detail fields. |
+| `action` | Plain `label` and `action`. Use `open-destination` with a registered destination `id` of this helper, or `search` with a literal `query` for the active account. `invoke` with a declared action `id` is unavailable in catalogue views. Unsupported verbs or destinations appear unavailable. |
+
+Unknown components are required unless they carry `required: false`.
+An unknown optional component can supply a plain `fallback` string, or
+omit it to disappear. An unsupported version, an unknown required
+component, an invalid known component or an over-limit layout uses the
+standard layout with an explanatory host message. Item and echo checks
+apply before presentation. Text is displayed literally. There are no
+hyperlinks, scripts, URLs to fetch, input forms, or catalogue mutation
+verbs in this model.
+
+The layout permits four component levels, 64 total components, 16 action
+components and 16 KiB of accounted UTF-16 text per result. Text and action
+queries are at most 1024 UTF-8 bytes per string, and action labels are at
+most 160 UTF-8 bytes. The complete result remains subject to the wire,
+item, nesting and retained-byte limits above.
 
 ### Artwork resources
 

@@ -385,6 +385,99 @@ private:
             && optional(obj, "w"_L1, out.width, dimension) && optional(obj, "h"_L1, out.height, dimension);
     }
 };
+
+class PresentationReader {
+public:
+    explicit PresentationReader(qsizetype items) : itemCount(items) {}
+
+    bool read(const QJsonValue &value, QVector<Component> &out, int depth = 1)
+    {
+        if (!value.isArray() || depth > 4) return false;
+        const auto array = value.toArray();
+        if (array.size() > 64 - components) return false;
+        for (const auto &entry : array) {
+            if (!entry.isObject() || ++components > 64) return false;
+            const auto object = entry.toObject();
+            Component component;
+            bool omit = false;
+            if (!readComponent(object, component, depth, omit)) return false;
+            if (!omit) out.append(std::move(component));
+        }
+        return true;
+    }
+
+    qsizetype bytes() const { return components * qsizetype(sizeof(Component)) + textSize + itemCount * qsizetype(sizeof(int)); }
+
+private:
+    const qsizetype itemCount;
+    qsizetype components = 0, textSize = 0;
+    int actions = 0;
+    QSet<int> usedRows;
+
+    bool text(const QJsonValue &value, QString &out, qsizetype limit = 1024)
+    {
+        if (!value.isString()) return false;
+        out = value.toString();
+        textSize += out.size() * 2;
+        return !out.trimmed().isEmpty() && bounded(out, limit) && textSize <= 16 * 1024;
+    }
+
+    bool rows(const QJsonValue &value, QVector<int> &out)
+    {
+        if (!value.isArray()) return false;
+        const auto array = value.toArray();
+        if (array.isEmpty() || array.size() > itemCount - usedRows.size()) return false;
+        for (const auto &entry : array) {
+            const auto row = entry.toInteger(-1);
+            if (row < 0 || row >= itemCount || usedRows.contains(int(row))) return false;
+            usedRows.insert(int(row));
+            out.append(int(row));
+        }
+        return true;
+    }
+
+    bool action(const QJsonObject &object, Component &out)
+    {
+        if (++actions > 16 || !text(object.value("label"_L1), out.text, 160)) return false;
+        const auto verb = object.value("action"_L1);
+        if (!verb.isString() || !bounded(verb.toString(), tokenBytes)) return false;
+        using enum Component::Action;
+        if (verb == "open-destination"_L1) out.action = OpenDestination;
+        else if (verb == "search"_L1) out.action = Search;
+        else if (verb == "invoke"_L1) out.action = Invoke;
+        else return true;
+        if (out.action == Search) return text(object.value("query"_L1), out.target);
+        static const QRegularExpression id(uR"(\A[a-z0-9][a-z0-9.-]{0,63}\z)"_s);
+        return text(object.value("id"_L1), out.target, tokenBytes) && id.match(out.target).hasMatch();
+    }
+
+    bool readComponent(const QJsonObject &object, Component &out, int depth, bool &omit)
+    {
+        using enum Component::Kind;
+        const auto type = object.value("type"_L1);
+        if (!type.isString() || !bounded(type.toString(), tokenBytes)) return false;
+        if (type == "group"_L1) {
+            out.kind = Group;
+            return read(object.value("components"_L1), out.children, depth + 1);
+        }
+        if (type == "heading"_L1 || type == "text"_L1) {
+            out.kind = type == "heading"_L1 ? Heading : Text;
+            return text(object.value("text"_L1), out.text);
+        }
+        if (type == "list"_L1 || type == "grid"_L1) {
+            out.kind = type == "list"_L1 ? List : Grid;
+            return rows(object.value("rows"_L1), out.rows);
+        }
+        if (type == "action"_L1) {
+            out.kind = Action;
+            return action(object, out);
+        }
+        if (object.value("required"_L1) != QJsonValue(false)) return false;
+        const auto fallback = object.value("fallback"_L1);
+        omit = fallback.isUndefined() || fallback.isNull();
+        return omit || text(fallback, out.text);
+    }
+};
 }
 
 std::optional<Request> encode(const Query &query, const ExtensionConnectionRef &connection)
@@ -410,7 +503,8 @@ std::optional<Request> encode(const Query &query, const ExtensionConnectionRef &
 
 std::optional<Decoded> decode(const QJsonObject &response, const Query &query)
 {
-    if (!shallow(response, maxDepth)) return {};
+    for (auto it = response.begin(); it != response.end(); ++it)
+        if (it.key() != "presentation"_L1 && !shallow(it.value(), maxDepth - 1)) return {};
     Reader reader;
     Decoded result;
     if (const auto *detail = std::get_if<Detail>(&query)) {
@@ -424,6 +518,21 @@ std::optional<Decoded> decode(const QJsonObject &response, const Query &query)
             return {};
     }
     result.retainedBytes = reader.bytes();
+    const auto presentation = response.value("presentation"_L1);
+    if (!presentation.isUndefined()) {
+        const auto document = presentation.toObject();
+        auto &layout = result.presentation;
+        const auto *page = std::get_if<Page>(&result.content);
+        PresentationReader layoutReader(page ? page->items.size() : 1);
+        if (shallow(presentation, maxDepth - 1) && document.value("pm_version"_L1) == QJsonValue(1)
+            && layoutReader.read(document.value("components"_L1), layout.components)
+            && result.retainedBytes + layoutReader.bytes() <= resultBytes) {
+            layout.mode = Presentation::Mode::Layout;
+            result.retainedBytes += layoutReader.bytes();
+        } else {
+            layout = {Presentation::Mode::Fallback, {}};
+        }
+    }
     return result;
 }
 }

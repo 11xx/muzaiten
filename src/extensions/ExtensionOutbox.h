@@ -29,6 +29,7 @@ struct ExtensionConnectionOperation {
     QString extension;
     QByteArray fingerprint, accountHash;
     ExtensionConnectionRef ref;
+    std::optional<ExtensionConnectionRef> reopenOnly;
     ExtensionWorkStatus work;
     bool allowAfterRemoval = false;
     std::function<bool()> stillRequested;

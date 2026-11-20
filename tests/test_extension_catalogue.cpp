@@ -203,6 +203,37 @@ private slots:
     void init() { savedRoot = qgetenv("MUZAITEN_STATE_ROOT"); }
     void cleanup() { qputenv("MUZAITEN_STATE_ROOT", savedRoot); }
 
+    void presentationBounds()
+    {
+        const auto row = QJsonObject{
+            {u"ref"_s, QJsonObject{{u"service"_s, u"example"_s}, {u"item"_s, u"release"_s}, {u"key"_s, u"1"_s}}},
+            {u"subject_kind"_s, u"release"_s}, {u"fields"_s, QJsonObject{{u"title"_s, u"Test release"_s}}}};
+        const auto checked = [&](QJsonArray components) {
+            return Wire::decode({{u"items"_s, QJsonArray{row}}, {u"next"_s, QJsonValue::Null},
+                {u"presentation"_s, QJsonObject{{u"pm_version"_s, 1}, {u"components"_s, components}}}},
+                Browse{u"library"_s, {}});
+        };
+        const auto grid = QJsonObject{{u"type"_s, u"grid"_s}, {u"rows"_s, QJsonArray{0}}};
+        QJsonArray level{grid};
+        for (int i = 0; i < 3; ++i) level = {QJsonObject{{u"type"_s, u"group"_s}, {u"components"_s, level}}};
+        auto decoded = checked(level);
+        QVERIFY(decoded);
+        QCOMPARE(decoded->presentation.mode, Presentation::Mode::Layout);
+        decoded = checked({QJsonObject{{u"type"_s, u"group"_s}, {u"components"_s, level}}});
+        QVERIFY(decoded);
+        QCOMPARE(decoded->presentation.mode, Presentation::Mode::Fallback);
+        for (const QJsonArray &components : {
+            QJsonArray{grid, grid},
+            QJsonArray{QJsonObject{{u"type"_s, u"list"_s}, {u"rows"_s, QJsonArray{1}}}},
+            QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, QString(1025, u'x')}}},
+        }) {
+            decoded = checked(components);
+            QVERIFY(decoded);
+            QCOMPARE(decoded->presentation.mode, Presentation::Mode::Fallback);
+            QCOMPARE(std::get<Page>(decoded->content).items.size(), 1);
+        }
+    }
+
     // A native caller at normal AppCore startup can follow both page and
     // query continuations. The returned observations keep exact subject and
     // credit identities and distinguish missing, null, withheld and zero.

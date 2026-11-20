@@ -100,6 +100,21 @@ struct Detail {
     SubjectKind kind;
 };
 using Query = std::variant<Browse, Search, Detail>;
+
+struct Component {
+    enum class Kind { Group, Heading, Text, List, Grid, Action };
+    enum class Action { OpenDestination, Search, Invoke, Unavailable };
+    Kind kind = Kind::Text;
+    QString text, target;
+    Action action = Action::Unavailable;
+    QVector<int> rows;
+    QVector<Component> children;
+};
+struct Presentation {
+    enum class Mode { Flat, Layout, Fallback };
+    Mode mode = Mode::Flat;
+    QVector<Component> components;
+};
 struct Page {
     QVector<Item> items;
     Cursor next;
@@ -108,6 +123,15 @@ struct Result {
     Session session;
     std::variant<Page, Item> content;
     qsizetype retainedBytes = 0;
+    Presentation presentation;
 };
 using Reply = std::function<void(Async::Result<Result>)>;
+
+// A serial of zero invalidates the whole route, including results already shown.
+struct Update {
+    QUuid route;
+    quint64 serial = 0;
+    Async::Result<Result> reply;
+};
 }
+Q_DECLARE_METATYPE(ExtensionCatalogue::Update)

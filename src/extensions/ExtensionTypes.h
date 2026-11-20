@@ -9,6 +9,11 @@
 
 struct ExtensionAction {
     QString id, label, placement, input;
+    bool operator==(const ExtensionAction &) const = default;
+};
+struct ExtensionDestination {
+    QString id, label;
+    bool operator==(const ExtensionDestination &) const = default;
 };
 struct ExtensionConnectionRef {
     QString id;
@@ -59,6 +64,7 @@ struct ExtensionStatus {
     State state = State::Disabled;
     QString message;
     QVector<ExtensionAction> actions;
+    QVector<ExtensionDestination> destinations;
     qint64 outboxBacklog = 0;
     qint64 oldestUnackedMs = 0; // Unix time of the oldest retained event, zero when empty.
     QString lastError;

@@ -7,6 +7,7 @@
 #include "runtime/ImportService.h"
 #include "runtime/RatingSyncService.h"
 #include "runtime/AnalysisService.h"
+#include "extensions/ExtensionCatalogue.h"
 
 
 #include <QPointer>
@@ -83,6 +84,7 @@ signals:
     void environmentReady(RuntimeEnvironment environment);
     void playerEvent(QString event, Track track, QString detail);
     void extensionsChanged();
+    void catalogueUpdated(ExtensionCatalogue::Update update);
     void servicesChanged();
     void startupFailed(StartupStorage::Report report);
     void stopped(bool clean);

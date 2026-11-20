@@ -155,6 +155,10 @@ public:
     // runs on context's thread and is dropped when context is destroyed.
     Async::RequestId post(std::function<void(AppCore &)> work);
     Async::RequestId barrier(QObject *context, std::function<void()> done);
+    void openCatalogue(QUuid route, quint64 serial, QString extension, QString destination);
+    void queryCatalogue(QUuid route, quint64 serial, ExtensionCatalogue::Query query);
+    void closeCatalogueDetail(QUuid route);
+    void closeCatalogue(QUuid route);
     void showWindow(); void releaseWindow(); void quit();
 signals:
     void scrobbleCredentialsChanged(QString id);
@@ -192,12 +196,14 @@ signals:
     void featureIndexMaintenanceFinished();
     void ready(); void environmentReady(RuntimeEnvironment environment);
     void extensionsChanged(); void servicesChanged();
+    void catalogueUpdated(ExtensionCatalogue::Update update);
     void snapshotChanged(PlayerSnapshot snapshot);
     void commandFinished(CommandReply reply);
     void notice(QString message, int timeoutMs);
     void radioLoadingChanged(bool loading);
     void showWindowRequested(); void releaseWindowRequested(quint64 showGeneration); void quitRequested();
 private:
+    void sendCatalogue(QUuid route, quint64 serial, std::function<void(ExtensionHost &)> work);
     void acceptSnapshot(PlayerSnapshot snapshot);
     void acceptScrobbleRemoval(const QString &id, ScrobbleRemovalStatus status);
     QPointer<RuntimeHost> m_host;

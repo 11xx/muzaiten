@@ -28,6 +28,7 @@ public:
     ~ExtensionProcess() override;
     bool start();
     bool ready() const { return m_ready; }
+    bool stopping() const { return m_stopping; }
     bool running() const;
     bool idle() const;
     void request(Async::RequestId id, QString method, QJsonObject params, int timeoutMs, Reply done);

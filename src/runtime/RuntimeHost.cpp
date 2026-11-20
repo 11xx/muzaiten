@@ -248,6 +248,7 @@ void RuntimeHost::start(const StoreGeneration &generation)
                     if (receiver) emit receiver->scrobbleSubmissionFailed(ScrobbleDestinationConfig::lastFmId(), message);
                 }, Qt::QueuedConnection);
             QObject::connect(core.extensionHost(), &ExtensionHost::extensionsChanged, host, &RuntimeHost::extensionsChanged, Qt::QueuedConnection);
+            QObject::connect(core.extensionHost(), &ExtensionHost::catalogueUpdated, host, &RuntimeHost::catalogueUpdated, Qt::QueuedConnection);
             QObject::connect(core.scanService(), &ScanService::progress, host, &RuntimeHost::scanProgress, Qt::QueuedConnection);
             QObject::connect(core.scanService(), &ScanService::finished, host, &RuntimeHost::scanFinished, Qt::QueuedConnection);
             QObject::connect(core.scanService(), &ScanService::busyChanged, host, &RuntimeHost::scanBusyChanged, Qt::QueuedConnection);

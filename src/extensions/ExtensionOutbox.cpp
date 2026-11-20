@@ -148,15 +148,16 @@ public:
         query.prepare(QStringLiteral("SELECT id,generation,fingerprint,account_hash FROM connections WHERE extension_id=? AND retired=0"));
         query.addBindValue(op.extension);
         if (!query.exec()) return QStringLiteral("storage_unavailable");
-        QString current;
+        ExtensionConnectionRef current;
         bool reopen = false;
         if (query.next()) {
-            current = query.value(0).toString();
+            current = {query.value(0).toString(), query.value(1).toLongLong()};
             reopen = query.value(2).toByteArray() == op.fingerprint && query.value(3).toByteArray() == op.accountHash;
-            if (reopen && query.value(1).toLongLong() >= extensionSafeInteger) return QStringLiteral("connection_unavailable");
+            if (reopen && current.generation >= extensionSafeInteger) return QStringLiteral("connection_unavailable");
         } else if (query.lastError().isValid()) return QStringLiteral("storage_unavailable");
         query.finish();
-        if (current.isEmpty() && !op.allowAfterRemoval) {
+        if (op.reopenOnly && (!reopen || *op.reopenOnly != current)) return QStringLiteral("stale_connection");
+        if (current.id.isEmpty() && !op.allowAfterRemoval) {
             query.prepare(QStringLiteral("SELECT 1 FROM connections WHERE extension_id=? AND retired=2 LIMIT 1"));
             query.addBindValue(op.extension);
             if (!query.exec()) return QStringLiteral("storage_unavailable");
@@ -166,12 +167,12 @@ public:
         }
         if (reopen) {
             query.prepare(QStringLiteral("UPDATE connections SET generation=generation+1 WHERE id=?"));
-            query.addBindValue(current);
-        } else if (!current.isEmpty()) {
+            query.addBindValue(current.id);
+        } else if (!current.id.isEmpty()) {
             query.prepare(QStringLiteral("UPDATE connections SET retired=1,wake_ms=NULL WHERE id=?"));
-            query.addBindValue(current);
+            query.addBindValue(current.id);
         }
-        if (!current.isEmpty() && !query.exec()) return QStringLiteral("storage_unavailable");
+        if (!current.id.isEmpty() && !query.exec()) return QStringLiteral("storage_unavailable");
         if (!reopen) {
             query.prepare(QStringLiteral("INSERT INTO connections(extension_id,fingerprint,id,generation,account_hash) VALUES(?,?,?,1,?)"));
             query.addBindValue(op.extension);

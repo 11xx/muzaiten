@@ -1,4 +1,5 @@
 #include "runtime/CoreClient.h"
+#include "extensions/ExtensionHost.h"
 
 #include "app/AppCore.h"
 #include "db/SettingsMirror.h"
@@ -149,6 +150,7 @@ CoreClient::CoreClient(RuntimeHost &host, QObject *parent)
     connect(&host, &RuntimeHost::scrobbleSubmissionFailed, this, &CoreClient::scrobbleSubmissionFailed);
     connect(&host, &RuntimeHost::scrobbleDestinationDisabled, this, &CoreClient::scrobbleDestinationDisabled);
     connect(&host, &RuntimeHost::extensionsChanged, this, &CoreClient::extensionsChanged);
+    connect(&host, &RuntimeHost::catalogueUpdated, this, &CoreClient::catalogueUpdated);
     connect(&host, &RuntimeHost::servicesChanged, this, &CoreClient::servicesChanged);
     connect(&host, &RuntimeHost::scanProgress, this, &CoreClient::scanProgress);
     connect(&host, &RuntimeHost::scanFinished, this, &CoreClient::scanFinished);
@@ -211,6 +213,38 @@ Async::RequestId CoreClient::barrier(QObject *context, std::function<void()> don
 {
     return query(context, [](AppCore &) { return QJsonObject{}; },
                  [done = std::move(done)](Async::Result<QJsonObject>) { if (done) done(); });
+}
+void CoreClient::sendCatalogue(QUuid route, quint64 serial, std::function<void(ExtensionHost &)> work)
+{
+    queryValue(this, [work = std::move(work)](AppCore &core) {
+        auto *host = core.extensionHost();
+        if (host) work(*host);
+        return host != nullptr;
+    }, [this, route, serial](Async::Result<bool> result) {
+        if (result.ok() && *result.value) return;
+        emit catalogueUpdated({route, serial, {0, 0, Async::Status::Failed, {},
+            {QStringLiteral("extension_unavailable"), {}}}});
+    });
+}
+void CoreClient::openCatalogue(QUuid route, quint64 serial, QString extension, QString destination)
+{
+    sendCatalogue(route, serial, [route, serial, extension = std::move(extension), destination = std::move(destination)](ExtensionHost &host) {
+        host.openCatalogueRoute(route, serial, extension, destination);
+    });
+}
+void CoreClient::queryCatalogue(QUuid route, quint64 serial, ExtensionCatalogue::Query request)
+{
+    sendCatalogue(route, serial, [route, serial, request = std::move(request)](ExtensionHost &host) mutable {
+        host.queryCatalogueRoute(route, serial, std::move(request));
+    });
+}
+void CoreClient::closeCatalogueDetail(QUuid route)
+{
+    post([route](AppCore &core) { if (auto *host = core.extensionHost()) host->closeCatalogueDetail(route); });
+}
+void CoreClient::closeCatalogue(QUuid route)
+{
+    post([route](AppCore &core) { if (auto *host = core.extensionHost()) host->closeCatalogueRoute(route); });
 }
 void CoreClient::showWindow() { post(CoreCommand{.kind = CoreCommand::Kind::ShowWindow}); }
 void CoreClient::releaseWindow() { post(CoreCommand{.kind = CoreCommand::Kind::ReleaseWindow}); }

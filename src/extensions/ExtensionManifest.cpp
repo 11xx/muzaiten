@@ -1,5 +1,6 @@
 #include "extensions/ExtensionManifest.h"
 #include "extensions/ExtensionArtwork.h"
+#include "extensions/ExtensionCatalogue.h"
 #include "extensions/ExtensionSecrets.h"
 
 #include <QCryptographicHash>
@@ -12,6 +13,7 @@
 #include <QRegularExpression>
 #include <QSet>
 #include <QStringDecoder>
+#include <algorithm>
 
 namespace ExtensionManifestReader {
 ExtensionManifest read(const QString &path)
@@ -39,7 +41,7 @@ ExtensionManifest read(const QString &path)
         return fail(QStringLiteral("Invalid extension manifest JSON"));
     const auto object = document.object();
     const QString id = object.value(QStringLiteral("id")).toString();
-    static const QRegularExpression idPattern(QStringLiteral("^[a-z0-9][a-z0-9.-]{0,63}$"));
+    static const QRegularExpression idPattern(QStringLiteral("\\A[a-z0-9][a-z0-9.-]{0,63}\\z"));
     if (!idPattern.match(id).hasMatch()) return fail(QStringLiteral("Invalid extension identifier"));
     result.status.id = id;
     if (object.value(QStringLiteral("manifest_version")) != QJsonValue(1)
@@ -125,6 +127,32 @@ ExtensionManifest read(const QString &path)
             return fail(QStringLiteral("Invalid extension action"));
         actionIds.insert(a.id);
         result.status.actions.append(a);
+    }
+    const auto destinations = object.value(QStringLiteral("destinations"));
+    if (declared.contains(ExtensionCatalogue::capability)) {
+        const auto rows = destinations.toArray();
+        if (destinations.isUndefined())
+            result.status.destinations.append({QStringLiteral("library"), QStringLiteral("Catalogue")});
+        else if (!destinations.isArray() || rows.isEmpty() || rows.size() > 16)
+            return fail(QStringLiteral("Catalogue requires one to sixteen destinations"));
+        QSet<QString> ids;
+        for (const auto &row : rows) {
+            const auto entry = row.toObject();
+            const auto destinationId = entry.value(QStringLiteral("id")).toString();
+            const auto label = entry.value(QStringLiteral("label")).toString();
+            if (entry.size() != 2 || !idPattern.match(destinationId).hasMatch() || ids.contains(destinationId)
+                || label.trimmed().isEmpty() || label.size() > 80 || !label.isValidUtf16()
+                || std::ranges::any_of(label, [](QChar character) {
+                    return character.category() == QChar::Other_Control
+                        || character.category() == QChar::Separator_Line
+                        || character.category() == QChar::Separator_Paragraph;
+                }))
+                return fail(QStringLiteral("Invalid or duplicate catalogue destination"));
+            ids.insert(destinationId);
+            result.status.destinations.append({destinationId, label});
+        }
+    } else if (!destinations.isUndefined()) {
+        return fail(QStringLiteral("Catalogue destinations require the catalogue capability"));
     }
     QFile binary(result.status.executable);
     QCryptographicHash hash(QCryptographicHash::Sha256);

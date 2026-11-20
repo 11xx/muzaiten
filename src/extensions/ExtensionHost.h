@@ -65,6 +65,10 @@ public:
     Async::RequestId requestArtwork(QObject &owner, const ExtensionCatalogue::Session &session,
                                     const ExtensionCatalogue::Artwork &artwork, ExtensionArtwork::Reply done);
     void closeCatalogue(QObject &owner);
+    void openCatalogueRoute(QUuid route, quint64 serial, QString extension, QString destination);
+    void queryCatalogueRoute(QUuid route, quint64 serial, ExtensionCatalogue::Query query);
+    void closeCatalogueDetail(QUuid route);
+    void closeCatalogueRoute(QUuid route);
     void cancel(Async::RequestId request);
     MediaResolver &resolver();
     void recordSessionEvent(const PlaybackSessionEvent &event);
@@ -72,6 +76,7 @@ public:
     QJsonObject handleIpc(const QString &command, const QJsonObject &args);
 signals:
     void extensionsChanged();
+    void catalogueUpdated(ExtensionCatalogue::Update update);
     void secretVaultChanged();
     void notice(QString message, int timeoutMs);
     // IPC invokes use this signal. The runtime applies queue-only semantics.

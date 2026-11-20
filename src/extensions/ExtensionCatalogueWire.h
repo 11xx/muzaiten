@@ -17,6 +17,7 @@ struct Decoded {
     std::variant<Page, Item> content;
     QString next;
     qsizetype retainedBytes = 0;
+    Presentation presentation;
 };
 std::optional<Decoded> decode(const QJsonObject &response, const Query &query);
 }
