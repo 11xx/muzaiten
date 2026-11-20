@@ -64,14 +64,15 @@ def reconstruct(builder, path, track, rows, current, pending, tag):
 
     if tag:
         raw = tag["text"]
-        builder.evidence(builder.file(path), "org.muzaiten.raw-rating/1",
-                         tag)
+        builder.evidence(builder.file(path), "org.muzaiten.raw-rating/1", tag)
         known = tag["scale"] == "musicbee-compatible" and raw.isascii() and raw.isdecimal() and int(raw) <= 100
         if not known:
             reasons.append("unknown-tag-scale")
         elif not heads and not pending and scanned == min(100, ((int(raw) + 5) // 10) * 10):
             revision = builder.rating(subject, ("tag-observation", path), int(raw), 0)
             heads[revision] = int(raw)
+        elif not heads:
+            reasons.append("tag-scan-disagrees")
         elif None in heads.values():
             reasons.append("stale-tag-after-clear")
         elif heads and any(value != int(raw) for value in heads.values()):

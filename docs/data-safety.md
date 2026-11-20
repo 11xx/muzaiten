@@ -319,3 +319,9 @@ Application-owned state belongs under XDG locations:
 Any future feature that writes to the library must stay explicit, previewed,
 narrowly scoped, verified after write, and tested against disposable fixture
 files before it is enabled for a real library.
+
+## Legacy recovery specimen
+
+The [synthetic legacy bridge binding](legacy-bridge-binding.md) specifies
+the test-only capture and restore boundary and the private state that remains
+with the original installation.

@@ -12,16 +12,18 @@ def qualify(copies, anchors, *, accept=False, prior=()):
     require(len(keys) <= 1, "mixed MBID bucket")
     # Only independently verified authority or human decisions enter this
     # input. This rule's prior aliases never become independent destinations.
-    destinations = {anchor["component"] for anchor in anchors if anchor["qualified"]}
-    durations = [copy["duration_ms"] for copy in copies]
+    qualified = [anchor for anchor in anchors if anchor["qualified"]]
+    destinations = {anchor["component"] for anchor in qualified}
+    durations = [member.get("duration_ms") for member in [*copies, *qualified]]
+    known = [value for value in durations if type(value) is int and value > 0]
     reasons = []
     if len(destinations) > 1:
         reasons.append("competing-destinations")
     if not destinations:
         reasons.append("no-qualified-destination")
-    if any(value is None or value <= 0 for value in durations):
+    if len(known) != len(durations):
         reasons.append("missing-duration")
-    if any(abs(a - b) > 2000 for a, b in combinations((n for n in durations if n), 2)):
+    if any(abs(a - b) > 2000 for a, b in combinations(known, 2)):
         reasons.append("incompatible-duration")
     if any(copy.get("negative", False) for copy in copies):
         reasons.append("standing-negative")

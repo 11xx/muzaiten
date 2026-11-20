@@ -1,0 +1,151 @@
+# Synthetic legacy bridge binding
+
+`test_legacy_bridge` converts a generated legacy profile into one private MDM
+draft-4 root Music Library Bundle and opens a new isolated Core and History
+generation from that file. The bridge target is part of the test build. Its input
+contract covers synthetic stores and its output has no public compatibility
+lifetime.
+
+## Capture and identity
+
+| Owner | Admitted schema | Specimen binding |
+| --- | --- | --- |
+| `Database` | Library 19 from `schema_migrations` | Local tracks, file links, rating snapshots, scan observations, pending mirrors, and track flags. |
+| `PlaylistDatabase` | Playlists 4 from `schema_migrations` | Native playlist rows and ordered occurrences, including a missing item and repeated membership. |
+| `ListenHistoryStore` | History 8 from `meta.schemaVersion` | Completed listens, playback events, rating acts and their context. Delivery rows have a separate private preview. |
+| `SettingsStore` | State 1 from `meta.schemaVersion` | Current queue structure and cursor, saved queue snapshots and their source playlist. |
+
+The fixture supplies the exact four database files and the associated synthetic
+media. The profile lock coordinates fixture ownership. Legacy app and offline
+instance claims use `IpcSocket::lockPath`. SQLite uses separate rollback and WAL
+locks. The specimen holds the synthetic profile lock and reserves SQLite's
+Linux unix-VFS writer and checkpoint byte ranges across all four files while
+copying them. It refuses an app instance marker, another writer or checkpoint,
+a rollback journal, and a WAL without its index. It copies the main file and its
+WAL and verifies source hashes and mtimes before releasing exclusion. The copies
+rebuild their WAL indexes and undergo SQLite integrity, foreign-key and version
+checks. Any source or version refusal precedes bundle publication. Library
+schema 18 requires the preparatory release on a separately verified copy.
+The capture is specific to a closed synthetic profile. A product cutover needs
+verified exclusion for all legacy owners and its own crash and recovery gates.
+
+The lineage supplies a single assignment namespace. Absolute local paths and
+equivalent file URIs resolve through one map to an assigned recording and file.
+Conflicting duplicate keys are refused. Canonically equivalent source paths do
+not create new entities, while distinct files do. Every playlist place, saved
+queue place, listen and playback event retains its own source identity. A
+repeated conversion of the same synthetic cut and lineage produces identical
+bundle bytes. The local destination generation has a separate identity.
+
+## Rating reconstruction
+
+Traverse History rating events in their original row-ID order for each
+assigned recording. A new event can supersede its immediately preceding event
+when the preceding resulting explicit value equals the recorded old explicit
+value, including a clear. A mismatch leaves separate heads. Legacy event
+timestamps and mutable row timestamps come from different owners. Equality of
+values can explain a snapshot without identifying separate event IDs as copies
+of an act. Different event IDs survive, including identical successive
+re-ratings. Duplicate snapshots at equivalent path coordinates are refused.
+
+The legacy observer uses the production effective-rating read. Pending, failed
+and blocked mirrors overlay the explicit user value. Outside that overlay the
+legacy read prefers a scanned value. The bridge preserves that observed outcome
+as evidence and independently computes portable rating heads.
+
+| Case | Binding |
+| --- | --- |
+| 1 | A current row equal to the only terminal head is an explained snapshot. Reuse the terminal revision. |
+| 2 | A terminal clear explains an absent current row. Retain the clear revision. |
+| 3 | Absence without a clear supplies no current assertion. Retain any independently evidenced events. |
+| 4 | An eventless current row creates a snapshot revision. It has no user edit ID. |
+| 5 | A current row matching one of multiple terminal heads leaves the competing heads visible. |
+| 6 | An unexplained current value remains an independent revision. Retain the old events, current row, raw tag and pending mirror with per-subject disagreement reasons. |
+| 7 | A witnessed MusicBee-compatible raw 85 with a scan value of 90 and no explicit event, current state or pending contradiction recovers exact 85 as an observation. It creates no edit, conflict or mirror job. |
+| 8 | A separately witnessed completed explicit 90 with raw 85 keeps the explicit head and raw evidence. It requires preview resolution before a corrective mirror. |
+| 9 | Missing pending state alone leaves completion unknown. It grants no license to infer either completion or a new edit. |
+| 10 | A stale raw tag against a clear retains the raw evidence and the clear. |
+| 11 | An unknown scale retains the original key, string and scale disposition. It supplies no exact numeric revision. |
+
+Rating context is attributed to its original event revision and contains the
+old explicit and effective values, surface and radio context. Radio exclusion
+and learning suppression are separate annotations on the provisional
+recording for each file under the pinned Muzaiten profile. The file-specific
+origin of each flag remains in the library-row evidence. This bridge leaves
+effective flag behavior after grouping to the consuming port. The completion
+witness is supplied by the synthetic fixture, independently of the absence of
+a pending row. A product bridge still needs an admissible source for that
+witness. Raw MusicBee values are read from the copied media. Other decoded tag
+scales and album ratings require separate mappings.
+
+## MusicBrainz authority
+
+| Case | Binding |
+| --- | --- |
+| 12 | FLAC, MP3 and Opus copies retain assigned IDs. Complete-bucket evaluation yields the same members, decision and reasons across all six arrival orders and a batch. |
+| 13 | Two independently accepted components require reconciliation. A prior alias generated by this rule supplies no independent destination. |
+| 14 | Missing duration, pairwise difference beyond 2,000 ms or a standing negative prevents acceptance for the whole bucket. Recompute and retract only this rule's derived edges. |
+| 15 | A single path/URI assignment binds library, playlist, history and state references. |
+| 16 | Committed rows still in the WAL participate in the cut. A main-file-only copy lacks those rows. |
+
+A tag can state a candidate external key for its assigned holding. The
+authority-derived UUIDv8 is reserved for the authority's own record. A genuine
+authority response or portable import supplies that member and its provenance.
+A repeat fetch of the same canonical key reuses its ID. An installation
+qualifies that member's own trusted, accepted, non-private-derived key and
+separately accepts the alias before the member can become representative. An
+untrusted claim stays untrusted. An eligible component permits a named
+acceptance act only when the complete bucket qualifies. Durations from all proposed members and the eligible destination must
+satisfy the same pairwise rule. A tag-only bucket remains a candidate. Re-evaluation preserves independent acts, stable held
+references and original playback and playlist facts. The bridge opens synthetic
+source audio read-only and its binding actions have zero tag writes.
+
+## Restore and host state
+
+The production codec seals the root, and the native strict reader checks the
+private bytes before publication. The checked restore uses the domain
+coordinator to admit the scoped Core and History records, then reopens the
+generation and compares the original record bodies and active rating views.
+Portable origins grant no installation trust. The specimen selects its bridge
+origin explicitly when comparing rating values. Repeating into another fresh
+generation retains source generation, digest and the same scoped dispositions.
+An occupied target is refused.
+
+Playlist and queue sections retain membership, occurrence order, source
+playlist, and the matching cursor or structure fallback in the verified
+carrier beside the restored stores. Extraction exercises the actual carrier.
+M3 owns projecting these sections into active playlist and queue stores.
+The Core writer accepts the rating revisions and recording-scoped evidence.
+Evidence owned by an annotation revision, including exact event residue and
+rating context, remains in the carrier with its original subject.
+Playback evidence retains actual source fields where mapped. Duration,
+completion and shuffle for the synthetic playback row survive as original
+evidence, with completion represented by its round-trip decimal string in
+residue. Imported listens, aggregate histories, radio telemetry, legacy
+catalogue mirrors, unrelated settings, credentials and costly analysis are
+outside the specimen. Bundle coverage is partial.
+
+The presence of `scrobbler_session_routes` is determined from the library
+schema objects independently of revision 19. The private preview keys owed
+rows by permanent destination and original listen. The completed delivery
+migration makes per-destination rows authoritative, so residual flags cannot
+revive an obligation. A missing marker leaves the legacy flags eligible for
+the original migration with existing per-destination rows taking precedence.
+The preview distinguishes legacy
+fallback, a protected slot, a disconnection tombstone and a memory-only route
+which has no credential after restart. A legacy sent flag is a legacy mark.
+The fixture exercises the same installation's original encrypted vault
+namespace on a separate synthetic library and probes a different installation.
+A portable restore defers every obligation and carries no private route,
+slot, account or credential. The generation switch, rearming executable work
+and deciding when an original installation resumes delivery belong to the
+recovery and scrobbler ports. Cross-check actual transport routing and owed
+rows with the host scrobbler fixtures.
+
+The case matrix and negative controls run from
+[`check_bridge.py`](../tests/bridge/check_bridge.py). The independent
+[legacy parity observer](../tests/legacy_parity/README.md) exercises the app's
+scan, playlist, history and save paths.
+[Music-data codec](music-data-codec.md) documents the file readers and extract.
+[Domain coordinator](domain-coordinator.md) documents the restore writer's
+paired-store boundary.

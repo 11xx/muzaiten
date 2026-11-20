@@ -405,3 +405,9 @@ Writes join the active holdings and participate in history exports
 under the same selection and closure rules as imported annotations.
 Source documents and the selected MZT source context retain their
 original streams and membership.
+
+## Synthetic legacy specimen
+
+The [legacy bridge binding](legacy-bridge-binding.md) describes the four
+legacy store inputs, the fixture's private root bundle, and the scope admitted
+to a fresh Core and History generation.
