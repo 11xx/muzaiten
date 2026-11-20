@@ -17,6 +17,11 @@ void checkAnnotation(const Value &body, ValueProfile profile)
     checkSemanticRecord(Annotation, body);
 }
 
+void checkHeldSubject(ViewHoldings &holdings, std::string_view subject)
+{
+    requireRule(prefix(subject) == "ext" || !holdings.isHeldExtension(subject), "ID-KIND");
+}
+
 bool inGroup(const AssertionKey &key, const ViewAliases &listeners, const ViewAliases &subjects,
     std::string_view listener, std::string_view subject)
 {
@@ -68,6 +73,8 @@ void replay(ViewHoldings &holdings, AdapterViewGraph &graph, ViewRevisions &prio
         const auto held = holdings.find(revision.id);
         requireRule(held && held->first == Annotation && textMember(held->second, "id") == revision.id, "ADAPTER-STATE");
         const auto &body = held->second;
+        if (revision.key.fields[1] != textMember(request, "subject"))
+            checkHeldSubject(holdings, revision.key.fields[1]);
         checkAnnotation(body, context.options.reader.structure.profile);
         for (std::size_t i = 0; i < actFields.size(); ++i) {
             const auto *value = member(body, actFields[i]);
@@ -178,6 +185,8 @@ void mint(AdapterDatabase &db, ViewHoldings &holdings, AdapterViewGraph &graph, 
     std::size_t next = 0;
     out.array(keys, [&](const auto &key) {
         context.checkpoint();
+        if (key.fields[1] != subject)
+            checkHeldSubject(holdings, key.fields[1]);
         const std::string_view id = ids[next++];
         collision.bind(1, id);
         requireRule(!unavailable.contains(id) && !collision.next(), "WRITE-ID-COLLISION");
@@ -240,6 +249,7 @@ try {
         AdapterTransaction transaction(db, true);
         const auto edit = supplied ? std::string(requestedEdit) : TypeId::mint("edit").format();
         ViewHoldings holdings(db, context);
+        checkHeldSubject(holdings, subject);
         AdapterViewGraph graph(holdings, context, trust);
         graph.loadAssertions(Link);
         graph.loadAssertions(Annotation);

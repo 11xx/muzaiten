@@ -288,6 +288,44 @@ def listen_scope(store, _):
     invoke(store, request | {"subject": foreign}, code=1, rule="WRITE-EDIT-REUSED")
 
 
+def held_subject_kind(store, _):
+    """A locally minted reference must agree with the actual kind of its held target."""
+    ext = identity("ext", 1)
+    release_file(store, 1, row("recording"), annotation(1, RECORDING),
+                 *[{"ext": {"id": uid, "kind": "test.opaque/1", "about": [RECORDING], "value": None}}
+                   for uid in (ext, SECOND)])
+    before = digest(store.database)
+    invoke(store, DEFAULT | {"subject": SECOND}, code=1, rule="ID-KIND")
+    assert digest(store.database) == before
+    invoke(store, DEFAULT)
+    invoke(store, DEFAULT | {"subject": ext, "kind": "test.note/1", "edit": identity("edit", 2)})
+    selection = store.directory / "select.json"
+    selection.write_text(json.dumps({"listeners": [LISTENER], "histories": "all"}))
+    out = store.directory / "result.mhm"
+    run(store.cli, "export-history", store.state, selection, "private", out)
+    revisions = body("annotation", records(run(store.cli, "dump", out)))
+    assert {record["subject"] for record in revisions} == {RECORDING, ext}
+
+
+def projected_subject_kind(store, _):
+    """A later holding may disqualify a previously external canonical or replayed subject."""
+    release_file(store, 1, row("recording", 2),
+                 link(1, RECORDING, SECOND, "same-as", state="accepted"),
+                 link(2, SECOND, THIRD, "same-as", state="accepted"),
+                 annotation(1, SECOND, kind="test.note/1"))
+    reply = invoke(store, DEFAULT | {"subject": THIRD})
+    assert reply["minted"][0]["subject"] == RECORDING
+    release_file(store, 2, row("recording", 2), annotation(2, SECOND, kind="test.note/1"),
+                 {"ext": {"id": RECORDING, "kind": "test.opaque/1", "about": [SECOND], "value": None}})
+    before = digest(store.database)
+    # Replay, fanout to the previous rating, and canonical fallback for a fresh kind.
+    invoke(store, DEFAULT | {"subject": SECOND}, code=1, rule="ID-KIND")
+    invoke(store, DEFAULT | {"subject": SECOND, "edit": identity("edit", 2)}, code=1, rule="ID-KIND")
+    invoke(store, DEFAULT | {"subject": THIRD, "kind": "test.other/1", "edit": identity("edit", 3)},
+           code=1, rule="ID-KIND")
+    assert digest(store.database) == before
+
+
 def concrete_subject(store, _):
     """An alternate held track keeps its concrete key and a proposal supplies no heads."""
     first, other, missing = (identity("track", n) for n in (1, 2, 3))
@@ -323,5 +361,6 @@ if __name__ == "__main__":
     fixture = Fixture(codec)
     with TemporaryDirectory(prefix="mdm-adapter-write-") as path:
         root = Path(path)
-        for exercise in (fanout, exact_values, refusals, processes, listen_scope, concrete_subject):
+        for exercise in (fanout, exact_values, refusals, processes, listen_scope, concrete_subject,
+                         held_subject_kind, projected_subject_kind):
             exercise(Store(cli, fixture, root / exercise.__name__), control)

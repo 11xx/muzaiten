@@ -381,6 +381,10 @@ The adapter mints one annotation per concrete key with trusted heads in
 the acting listener and subject groups. Each annotation supersedes only
 its own trusted heads. With no trusted heads, the act uses the acting
 listener and its concrete subject when held, or the canonical subject.
+For each held subject, the TypeID prefix must match its record kind.
+This applies to the requested subject and each concrete edit key, including
+retries. An extension with a recording-prefixed ID cannot receive a rating
+as a recording. A mismatch returns `ID-KIND` and leaves the store intact.
 The first revision carries the effective grouping basis, and each
 sibling cites the first revision. The JSON response names the `edit`
 and the revisions in `minted`, ordered by concrete listener and subject.
