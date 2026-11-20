@@ -131,23 +131,25 @@ new evidence for the same subject when its metadata or credits change.
 
 ## Playback source snapshots
 
-Each ready isolated generation publishes a Core `SourceIndex`. The writer
-loads it from the installed-trust graph before reporting readiness. The
-projection groups accepted `file-of` and `listing-of` bindings by canonical
+Each ready isolated generation publishes a Core `SourceIndex`. After
+paired recovery the writer loads its committed projection in one streaming
+read before reporting readiness. The projection groups accepted
+`file-of` and `listing-of` bindings by canonical
 recording, including bindings through accepted `plays-recording` links and
 track aliases. Entries retain concrete endpoints and link witnesses. A held
 track's owning release supplies the proof for an edition pin. A direct
 recording binding alone supplies no edition proof.
 
-The writer prepares affected recording groups inside the catalogue or trust
-transaction and publishes their new index in one operation after SQLite
-commits. A mixed operation publishes at its Core commit. A failed commit
-keeps the prior snapshot. A receipt replay or a write with an identical
-projection keeps the same snapshot and revision. Unaffected groups and
-index shards are shared between snapshots. Decisions keep their snapshot
-alive. The writer reclaims retired snapshots at subsequent commits after
-their readers release them. Reopening rebuilds the index from Core's
-retained graph, so the persistent Core schema stays at 6.
+Core updates affected recording groups inside the catalogue or trust
+transaction, including internal owner writes without an attached reader.
+A mixed operation writes them in its Core intent transaction. Paired
+recovery settles History receipts and the Core ledger from that intent.
+The writer publishes the corresponding immutable snapshot after SQLite
+commits. A failed commit keeps the prior rows and snapshot. A receipt
+replay or an identical projection keeps the same rows, snapshot and
+process-local revision. Unaffected groups and index shards are shared
+between snapshots. The writer reclaims retired snapshots at subsequent
+commits after their readers release them.
 
 `AppCore::playbackSources` resolves a current occurrence and up to two
 upcoming occurrences against one snapshot. The host supplies the
@@ -183,6 +185,23 @@ generation. Documents use the registered account listing and
 `private-metadata/1` evidence records. The mapping and acceptance receipt
 are outside the document model. A schema 5 upgrade keeps the pair ledger,
 receipts and acknowledgement stamps.
+
+Core schema 7 stores one `ops_source_group` row for each canonical
+recording with accepted sources. Each row carries the group's member
+IDs, ordered source addresses and concrete binding witnesses. The
+exclusive owner backfills it from the installed-trust views in the
+schema transaction. The upgrade preserves canonical records,
+observation mappings, receipts and acknowledgement stamps. Core and
+History upgrade in separate store transactions. If the source backfill
+fails after History commits its upgrade, Core keeps its prior schema.
+Reopening retries the Core backfill with the upgraded History partner
+before the coordinator signals readiness. Startup
+checks the installed schema, the encoding and unique group membership.
+The projection's correspondence to graph facts is maintained by Core's
+write transactions under the generation lease. Recovery of externally
+modified rows requires a consistent store from an acknowledged cut.
+This operational data stays private to Core. Account grants, live
+availability and preferences come from the host at decision time.
 
 History schema 2 adds `ops_pair_receipt`, keyed by the same token with the
 sequence and Core frontier, the original History outcome and optional

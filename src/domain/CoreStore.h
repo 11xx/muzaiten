@@ -242,10 +242,12 @@ private:
 
     friend class HistoryStore;
     static CoreResult<CoreStore> open(const CorePath &path, CoreOpen mode,
-        std::shared_ptr<detail::GenerationLease> lease, bool paired = false);
+        std::shared_ptr<detail::GenerationLease> lease, bool paired = false,
+        const std::function<bool()> &cancelled = {});
     CoreResult<CoreCommandOutcome> execute(const CoreCommand &command, const std::function<bool()> &cancelled,
         bool &invalidated);
-    void startSourceIndex(std::shared_ptr<std::atomic<std::shared_ptr<const SourceIndex>>> output);
+    void startSourceIndex(std::shared_ptr<std::atomic<std::shared_ptr<const SourceIndex>>> output,
+        const GenerationId &generation, const std::function<bool()> &cancelled);
     void commitSources(detail::Transaction &tx, const CatalogueCommit &change,
         const std::function<bool()> &cancelled);
     template<class Call> auto queryView(const CoreViewOptions &options, Call call) const;

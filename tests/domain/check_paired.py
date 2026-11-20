@@ -87,6 +87,24 @@ def observation():
     return [row("history", listener=L, kind="native"), listen(1, recording=R),
             annotation(8, A1, kind="excluded/1", value={}, origin=ACTOR)]
 
+def source_crash(root):
+    source = identity("file", 1)
+    facts = [row("recording"), row("file", locator="file:///synthetic/one.flac"),
+             link(1, source, R, "file-of", state="accepted", origin=ACTOR)]
+    for fault, committed in (("intent-before", False), ("intent-after", True)):
+        pair = Pair(single, core_caller, root / fault)
+        pair.call("init")
+        pair.call("trust", "grant-source", ACTOR, "grant")
+        pair.observe(core=facts, fault=fault)
+        assert bool(state(pair.file, "SELECT canonical FROM ops_source_group")[0]) == committed
+        before = pair.call("sources", R)
+        assert (f"source {source}" in before.splitlines()) == committed
+        result = pair.observe(core=facts).splitlines()[0]
+        assert result == f"cross 2 2 1 1 1 {int(committed)}", (fault, result)
+        assert f"source {source}" in pair.call("sources", R).splitlines()
+        assert pair.cut() == "cut 2 1 2 2 2 0 1"
+    print("Core intent SIGKILL before and after COMMIT preserves complete source selection at the recovered cut")
+
 
 def crash_matrix(root):
     phases = {
@@ -360,7 +378,7 @@ def migrate(root):
             db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         Path(f"{store}.accepted").unlink()
     assert pair.cut() == "cut 2 2 0 0 0 0 1"
-    for store, previous, version in zip((pair.file, pair.history), prior, (6, 4)):
+    for store, previous, version in zip((pair.file, pair.history), prior, (7, 4)):
         with closing(sqlite3.connect(store)) as db:
             assert rows(db) == previous
             assert db.execute("PRAGMA user_version").fetchone() == (version,)
@@ -372,7 +390,7 @@ def migrate(root):
     print("Core 4 and History 1 stored facts, pair identity, trust and both command receipts survive upgrade")
 
     with closing(sqlite3.connect(pair.file)) as db:
-        db.execute("PRAGMA user_version=7")
+        db.execute("PRAGMA user_version=8")
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     before = pair.file.read_bytes()
     pair.call("read", fail="Unsupported Core schema")
@@ -382,7 +400,8 @@ def migrate(root):
 
 if __name__ == "__main__":
     paired, single, core_caller = map(Path, sys.argv[1:4])
-    cases = os.getenv("MZT_PAIR_TEST_CASES", "crashes,validation,trust,trust-crashes,recovery,snapshots,migrate").split(",")
+    cases = os.getenv("MZT_PAIR_TEST_CASES",
+                      "crashes,source-crash,validation,trust,trust-crashes,recovery,snapshots,migrate").split(",")
     with TemporaryDirectory(prefix="mzt-paired-") as directory:
         root = Path(directory)
         for case in cases:
@@ -392,6 +411,7 @@ if __name__ == "__main__":
                 assert large[0] <= small[0] + 100 and large[1] == small[1], (small, large)
                 print(f"Trust grant with 1 vs 1024 unrelated listens used {small} vs {large} (SQLite VM steps, full-scan steps)")
                 continue
-            checks = dict(crashes=crash_matrix, validation=validation, **{"trust-crashes": invalidation_crashes},
+            checks = dict(crashes=crash_matrix, validation=validation,
+                          **{"trust-crashes": invalidation_crashes, "source-crash": source_crash},
                           recovery=quarantine_and_restore, snapshots=snapshots, migrate=migrate)
             checks[case](root / case)

@@ -30,6 +30,7 @@ struct IndexedSource {
 struct IndexedRecordingSources {
     std::string canonical;
     std::vector<IndexedSource> sources;
+    std::vector<std::string> members;
     bool operator==(const IndexedRecordingSources &) const = default;
 };
 

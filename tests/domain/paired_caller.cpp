@@ -1,5 +1,6 @@
 #include "ProcessCoordinator.h"
 #include "count_caller.h"
+#include "domain/SourceIndex.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/Twin.h"
 
@@ -465,6 +466,18 @@ int run(int argc, char **argv)
         if (countCost)
             std::cerr << "read-vm-fullscan " << steps - start << ' ' << scans - startScans
                 << " sqlite-cache-hit-miss " << pageHits - hits << ' ' << pageMisses - misses << '\n';
+    } else if (op == "sources") {
+        require(argc == 5, "Expected recording ID");
+        const auto group = owner->sourceIndex()->find(argv[4]);
+        print(read(*owner, [&](const PairedRead &pair, const auto &) -> CoreResult<void> {
+            const auto expected = take(pair.core.recordingSources(argv[4]));
+            std::vector<RecordingSource> actual;
+            if (group)
+                for (const auto &source : group->sources) actual.push_back(source.accepted);
+            require(actual == expected, "Reopened source index differs from the paired Core cut");
+            for (const auto &source : actual) std::cout << "source " << source.id << '\n';
+            return {};
+        }));
     } else if (op == "effect") {
         require(argc == 5, "Expected sequence");
         auto start = steps.load();

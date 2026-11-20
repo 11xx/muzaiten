@@ -1,5 +1,6 @@
 #include "ProcessCoordinator.h"
 #include "RuntimeFixture.h"
+#include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 
@@ -141,7 +142,7 @@ d::CoreCommandOutcome write(d::DomainCoordinator &owner, std::string name, std::
 }
 
 std::atomic_bool denyCoreCommit{false}, holdHistoryReceipt{false}, atHistoryReceipt{false};
-std::atomic_uint64_t projections{0}, runtimeSql{0};
+std::atomic_uint64_t projections{0}, graphSeeds{0}, sourceLoads{0}, sourceWrites{0}, runtimeSql{0};
 std::binary_semaphore resumeReceipt{0};
 thread_local bool measuringRuntime = false, projectedForFault = false;
 
@@ -167,6 +168,11 @@ int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
         if (sql.starts_with("SELECT k,from_rid,to_rid,to_term,state")
             && sql.find("WHERE to_rid") != std::string_view::npos) {
             ++projections;
+        }
+        if (sql.starts_with("SELECT DISTINCT to_term FROM link_key")) ++graphSeeds;
+        if (sql == "SELECT canonical,body FROM ops_source_group") ++sourceLoads;
+        if (sql.starts_with("INSERT INTO ops_source_group") || sql.starts_with("DELETE FROM ops_source_group")) {
+            ++sourceWrites;
             if (denyCoreCommit) projectedForFault = true;
         }
         if (sql.starts_with("INSERT INTO ops_pair_receipt") && holdHistoryReceipt.exchange(false)) {
@@ -196,14 +202,57 @@ void compare(d::DomainCoordinator &owner, const std::string &recording)
             const auto expected = stores.core.recordingSources(recording);
             if (!expected) return std::unexpected(expected.error());
             std::vector<d::RecordingSource> actual;
-            if (const auto entry = snapshot->find(recording))
+            const auto entry = snapshot->find(recording);
+            if (entry)
                 for (const auto &source : entry->sources) actual.push_back(source.accepted);
-            if (actual != *expected)
+            const auto refused = [](std::string reason) -> d::CoreResult<void> {
                 return std::unexpected(d::CoreError{d::CoreErrorCode::Rejected,
-                    "Published sources or acceptance witnesses differ from the typed Core view"});
+                    std::move(reason)});
+            };
+            if (actual != *expected) return refused("Published sources or witnesses differ from the typed Core view");
+            if (!entry) return {};
+            const auto alias = stores.core.canonical(d::AliasRelation::SameAs, recording);
+            if (!alias) return std::unexpected(alias.error());
+            if (entry->members != alias->members || entry->canonical != alias->canonical)
+                return refused("Published source membership differs from the typed Core view");
+            for (const auto &source : entry->sources) {
+                const auto held = stores.core.find(source.accepted.id);
+                if (!held) return std::unexpected(held.error());
+                if (!*held) return refused("Published source has no holding");
+                const auto body = m::decodeRecord((*held)->body);
+                if (const auto *local = std::get_if<d::LocalSourceAddress>(&source.address)) {
+                    if (local->locator != m::textMember(body, "locator"))
+                        return refused("Published locator differs from its holding");
+                } else {
+                    const auto &listing = std::get<d::ListingSourceAddress>(source.address);
+                    const auto *instance = m::get<std::string>(m::member(body, "instance"));
+                    if (listing.service != m::textMember(body, "service") || listing.key != m::textMember(body, "key")
+                        || listing.accountScoped != (m::textMember(body, "scope") == "account")
+                        || listing.instance != (instance ? std::optional(*instance) : std::nullopt))
+                        return refused("Published listing address differs from its holding");
+                }
+            }
             return {};
         }, std::move(reply)));
     }));
+}
+
+void verifyReopen(muzaiten::test::ProcessCoordinator &owner, const d::HistoryPath &path,
+    std::initializer_list<std::string> recordings)
+{
+    const auto old = owner->sourceIndex();
+    owner.reset();
+    projections = graphSeeds = sourceLoads = sourceWrites = 0;
+    owner = open(path, d::DomainOpen::ExistingPair);
+    require(projections == 0 && graphSeeds == 0 && sourceLoads == 1 && sourceWrites == 0,
+        "Ordinary coordinator reopen rebuilt the source graph");
+    for (const auto &recording : recordings) {
+        const auto before = old->find(recording);
+        const auto after = owner->sourceIndex()->find(recording);
+        require(bool(before) == bool(after) && (!before || *before == *after),
+            "Restart changed committed source membership, addresses or witnesses");
+        compare(*owner, recording);
+    }
 }
 
 bool contains(const d::SourceIndex &index, const std::string &recording, const std::string &source)
@@ -488,8 +537,10 @@ d::CrossStoreCommand mixed(const Example &example, const std::string &origin, d:
              {"witness", text("native-player")}, {"origin", text(origin)}, {"at", std::move(at)}})}}};
 }
 
-void commitBoundary(d::DomainCoordinator &owner, const Example &e, const std::string &origin)
+void commitBoundary(muzaiten::test::ProcessCoordinator &process, const d::HistoryPath &path,
+    const Example &e, const std::string &origin)
 {
+    auto &owner = *process;
     const auto snapshot = owner.sourceIndex();
     const auto rejected = id("link");
     auto change = mixed(e, origin, link(rejected, origin, e.privateListing, "listing-of", e.alias,
@@ -532,52 +583,55 @@ void commitBoundary(d::DomainCoordinator &owner, const Example &e, const std::st
     require(owner.sourceIndex() == postCommit, "Rolled-back candidate escaped to runtime readers");
     compare(owner, e.alias);
 
-    const auto recovered = write(owner, "commit-denied", {recover});
-    require(recovered.changed && !recovered.replayed && contains(*owner.sourceIndex(), e.alias, e.privateListing),
+    verifyReopen(process, path, {e.recording, e.alias});
+    const auto recovered = write(*process, "commit-denied", {recover});
+    require(recovered.changed && !recovered.replayed && contains(*process->sourceIndex(), e.alias, e.privateListing),
         "The refused transaction's ID or source state survived retry");
 }
 
-void aliasesAndTrust(d::DomainCoordinator &owner, const Example &e, const std::string &origin)
+void aliasesAndTrust(muzaiten::test::ProcessCoordinator &owner, const d::HistoryPath &path,
+    const Example &e, const std::string &origin)
 {
     using enum m::RecordKind;
-    const auto before = owner.sourceIndex();
+    const auto before = owner->sourceIndex();
     const auto split = id("link");
-    write(owner, "split", {link(split, origin, e.alias, "same-as", e.recording, "retracted", e.sameAs)});
-    const auto separated = owner.sourceIndex();
+    write(*owner, "split", {link(split, origin, e.alias, "same-as", e.recording, "retracted", e.sameAs)});
+    const auto separated = owner->sourceIndex();
     require(separated != before && separated->revision() == before->revision() + 1
         && contains(*before, e.recording, e.privateListing)
         && !contains(*separated, e.recording, e.privateListing)
         && contains(*separated, e.alias, e.privateListing),
         "Split failed to remove the other recording's source or changed the retained revision");
-    compare(owner, e.recording);
-    compare(owner, e.alias);
-    write(owner, "rejoin", {link(id("link"), origin, e.alias, "same-as", e.recording, "accepted", split)});
-    require(owner.sourceIndex()->find(e.alias) == owner.sourceIndex()->find(e.recording)
-        && contains(*owner.sourceIndex(), e.recording, e.privateListing), "Merge did not restore the grouped index");
+    verifyReopen(owner, path, {e.recording, e.alias});
+    write(*owner, "rejoin", {link(id("link"), origin, e.alias, "same-as", e.recording, "accepted", split)});
+    require(owner->sourceIndex()->find(e.alias) == owner->sourceIndex()->find(e.recording)
+        && contains(*owner->sourceIndex(), e.recording, e.privateListing), "Merge did not restore the grouped index");
+    verifyReopen(owner, path, {e.recording, e.alias});
 
     const auto aliasTrack = id("track"), added = id("listing"), otherRelease = id("release");
     const auto bridge = id("link");
-    write(owner, "track-alias", {release(otherRelease, aliasTrack), listing(added, "beta"),
+    write(*owner, "track-alias", {release(otherRelease, aliasTrack), listing(added, "beta"),
         link(id("link"), origin, added, "listing-of", aliasTrack),
         link(bridge, origin, aliasTrack, "same-as", e.track)});
-    auto trackVersion = owner.sourceIndex();
+    auto trackVersion = owner->sourceIndex();
     require(contains(*trackVersion, e.recording, added), "Track alias did not bring its source into the group");
-    compare(owner, e.recording);
-    write(owner, "track-split", {link(id("link"), origin, aliasTrack, "same-as", e.track, "retracted", bridge)});
-    require(contains(*trackVersion, e.recording, added) && !contains(*owner.sourceIndex(), e.recording, added),
+    compare(*owner, e.recording);
+    write(*owner, "track-split", {link(id("link"), origin, aliasTrack, "same-as", e.track, "retracted", bridge)});
+    require(contains(*trackVersion, e.recording, added) && !contains(*owner->sourceIndex(), e.recording, added),
         "Track alias split did not invalidate play paths");
 
-    const auto trusted = owner.sourceIndex();
+    const auto trusted = owner->sourceIndex();
     const auto trust = [&](std::string name, d::UserTrust decision) {
-        take(submit<d::CoreCommandOutcome>(owner, d::CoreCommand{
+        take(submit<d::CoreCommandOutcome>(*owner, d::CoreCommand{
             std::move(name), d::SetOriginTrust{origin, decision}, {}}));
     };
     trust("revoke", d::UserTrust::Revoke);
-    require(!owner.sourceIndex()->find(e.recording) && trusted->find(e.recording),
+    require(!owner->sourceIndex()->find(e.recording) && trusted->find(e.recording),
         "Trust revocation still exposes sources from that origin");
-    compare(owner, e.recording);
+    verifyReopen(owner, path, {e.recording, e.alias});
     trust("grant-again", d::UserTrust::Grant);
-    require(contains(*owner.sourceIndex(), e.recording, e.privateListing), "Trust grant failed to restore sources");
+    require(contains(*owner->sourceIndex(), e.recording, e.privateListing), "Trust grant failed to restore sources");
+    verifyReopen(owner, path, {e.recording, e.alias});
 
     const auto wideRoot = id("recording"), wideFile = id("file");
     std::vector<d::CatalogueItem> rows{record(Recording, wideRoot), file(wideFile),
@@ -589,16 +643,18 @@ void aliasesAndTrust(d::DomainCoordinator &owner, const Example &e, const std::s
         rows.push_back(link(id("link"), origin, member, "same-as", wideRoot));
         members.push_back(std::move(member));
     }
-    write(owner, "wide-alias-component", std::move(rows));
-    const auto group = owner.sourceIndex()->find(wideRoot);
+    write(*owner, "wide-alias-component", std::move(rows));
+    const auto group = owner->sourceIndex()->find(wideRoot);
     require(group && std::ranges::all_of(members, [&](const auto &member) {
-        return owner.sourceIndex()->find(member) == group;
+        return owner->sourceIndex()->find(member) == group;
     }), "Wide component does not share one projected recording");
-    compare(owner, members.back());
+    verifyReopen(owner, path, {wideRoot, members.back()});
 }
 
-void listingDisclosure(d::DomainCoordinator &owner, const std::string &origin, std::string instance)
+void listingDisclosure(muzaiten::test::ProcessCoordinator &process, const d::HistoryPath &path,
+    const std::string &origin, std::string instance)
 {
+    auto &owner = *process;
     using enum m::RecordKind;
     const auto recording = id("recording"), listingId = id("listing");
     write(owner, "undisclosed-" + listingId, {record(Recording, recording),
@@ -630,6 +686,10 @@ void listingDisclosure(d::DomainCoordinator &owner, const std::string &origin, s
     write(owner, "different-" + listingId, {listing(listingId, "alpha", "different-account")});
     require(owner.sourceIndex() == snapshot && projections == 0,
         "An unaccepted member claim changed the held listing instance");
+    verifyReopen(process, path, {recording});
+    const auto reopened = process->sourceIndex();
+    expect(rt::decideSources(reopened, window, matching, {}), 0, rt::SourceReason::Original, listingId, "conn");
+    expect(rt::decideSources(reopened, window, different, {}), 0, rt::SourceReason::Unavailable, "");
 }
 
 void measureChange(d::DomainCoordinator &owner, std::string_view tier, const std::string &recording,
@@ -639,7 +699,7 @@ void measureChange(d::DomainCoordinator &owner, std::string_view tier, const std
     const auto command = std::string(tier) + "-one-source";
     auto prior = owner.sourceIndex();
     const auto heapBefore = allocated(), rssBefore = resident();
-    projections = 0;
+    projections = sourceWrites = 0;
     const auto start = Clock::now();
     write(owner, command, {file(added), link(id("link"), origin, added, "file-of", recording)});
     const auto wall = ms(Clock::now() - start);
@@ -649,13 +709,64 @@ void measureChange(d::DomainCoordinator &owner, std::string_view tier, const std
         "Old and new snapshots failed to isolate a committed change");
     require(projections > 0 && projections < 20, "Narrow update projected unrelated recordings");
     const auto calls = projections.load();
+    const auto writes = sourceWrites.load();
+    require(writes == 1, "Narrow update wrote more than one source group");
     prior.reset();
+    const auto beforeNoop = Clock::now();
     write(owner, command + "-no-op", {});
+    const auto noop = ms(Clock::now() - beforeNoop);
     const auto heapOne = allocated(), rssOne = resident();
-    require(owner.sourceIndex() == newSnapshot && projections == calls, "No-op rebuilt a source projection");
+    require(owner.sourceIndex() == newSnapshot && projections == calls && sourceWrites == writes,
+        "No-op rebuilt or rewrote a source projection");
     std::cout << tier << " one-source ms=" << wall << " inbound link reads=" << calls
+              << " source writes=" << writes << " no-op ms=" << noop << " no-op reads/writes=0/0"
               << " allocated bytes before/both/after=" << heapBefore << '/' << heapBoth << '/' << heapOne
               << " RSS bytes before/both/after=" << rssBefore << '/' << rssBoth << '/' << rssOne << '\n';
+}
+
+std::uintmax_t fileBytes(const std::filesystem::path &path)
+{
+    std::error_code error;
+    const auto size = std::filesystem::file_size(path, error);
+    if (error == std::errc::no_such_file_or_directory) return 0;
+    if (error) throw std::system_error(error);
+    return size;
+}
+
+muzaiten::test::ProcessCoordinator timedOpen(const AppPaths::Profile &profile, const d::GenerationId &generation,
+    bool migrating)
+{
+    projections = graphSeeds = sourceLoads = sourceWrites = 0;
+    const auto heap = allocated(), rss = resident();
+    const auto path = take(d::HistoryPath::checked(profile, generation));
+    const auto database = QFile::encodeName(QDir(profile.data).filePath(u"generations/"_s
+        + QString::fromStdString(generation.text()) + u"/core.sqlite"_s)).toStdString();
+    const auto wal = database + "-wal";
+    const auto dbBytes = fileBytes(database), walBytes = fileBytes(wal);
+    const auto start = Clock::now();
+    auto owner = open(path, d::DomainOpen::ExistingPair);
+    const auto elapsed = ms(Clock::now() - start);
+    std::cout << (migrating ? "migration" : "reopen") << " ms=" << elapsed
+              << " inbound link reads=" << projections << " graph walks=" << graphSeeds
+              << " source reads/writes=" << sourceLoads << '/' << sourceWrites
+              << " DB bytes before/ready=" << dbBytes << '/' << fileBytes(database)
+              << " WAL bytes before/ready=" << walBytes << '/' << fileBytes(wal)
+              << " allocated bytes before/ready=" << heap << '/' << allocated()
+              << " RSS bytes before/ready=" << rss << '/' << resident() << '\n';
+    require(sourceLoads == 1 && (migrating ? graphSeeds == 1
+        : graphSeeds == 0 && projections == 0 && sourceWrites == 0),
+        "Unexpected source hydration work at ordinary coordinator readiness");
+    return owner;
+}
+
+int inspect(int argc, char **argv)
+{
+    require(argc >= 4 && qputenv("MUZAITEN_STATE_ROOT", argv[2]), "Expected isolated profile and generation");
+    const auto generation = take(d::GenerationId::parse(argv[3]));
+    denyCoreCommit = qEnvironmentVariableIsSet("MZT_TEST_DENY_SOURCE_COMMIT");
+    auto owner = timedOpen(StoreGeneration::select().profile(), generation, std::string_view(argv[1]) == "--migrate");
+    for (int i = 4; i < argc; ++i) compare(*owner, argv[i]);
+    return 0;
 }
 
 int qualify(unsigned unrelated, unsigned alternatives)
@@ -692,19 +803,19 @@ int qualify(unsigned unrelated, unsigned alternatives)
             {"fields", object({{"title", text("Same Title")}})}})},
         {"origin", text(origin)}, {"attribution", object({{"scope", text("private")}})},
         {"method", text("manual")}, {"at", number(1)}});
-    projections = 0;
+    projections = sourceWrites = 0;
     const auto observation = write(*owner, "metadata", {evidence});
     const auto replayed = write(*owner, "metadata", {evidence});
     const auto duplicate = write(*owner, "metadata-new-receipt", {evidence});
     require(observation.changed && replayed.replayed && !duplicate.changed, "Incorrect metadata/replay receipts");
-    require(owner->sourceIndex() == current && !current->find(e.noMatch) && projections == 0,
+    require(owner->sourceIndex() == current && !current->find(e.noMatch) && projections == 0 && sourceWrites == 0,
         "Metadata without a trusted recording binding did source index work");
     current.reset();
 
-    commitBoundary(*owner, e, origin);
-    aliasesAndTrust(*owner, e, origin);
-    listingDisclosure(*owner, origin, "account-one");
-    listingDisclosure(*owner, origin, "");
+    commitBoundary(owner, path, e, origin);
+    aliasesAndTrust(owner, path, e, origin);
+    listingDisclosure(owner, path, origin, "account-one");
+    listingDisclosure(owner, path, origin, "");
     measureChange(*owner, "small", e.recording, origin);
     const auto wide = id("recording");
     std::vector<std::string> wideListings(alternatives);
@@ -715,17 +826,10 @@ int qualify(unsigned unrelated, unsigned alternatives)
     compare(*owner, wide);
 
     owner.reset();
-    projections = 0;
-    const auto coldHeap = allocated(), coldRss = resident();
-    const auto coldStart = Clock::now();
-    owner = open(path, d::DomainOpen::ExistingPair);
-    const auto coldWall = ms(Clock::now() - coldStart);
+    owner = timedOpen(dirs, generation, false);
     require(contains(*owner->sourceIndex(), e.recording, e.original)
         && contains(*owner->sourceIndex(), wide, wideListings.back()),
         "Reopened writer did not publish the existing catalogue at readiness");
-    std::cout << "reopen ms=" << coldWall << " inbound link reads=" << projections
-              << " allocated bytes before/ready=" << coldHeap << '/' << allocated()
-              << " RSS bytes before/ready=" << coldRss << '/' << resident() << '\n';
     compare(*owner, e.alias);
     owner.reset();
 
@@ -742,6 +846,9 @@ int main(int argc, char **argv)
     sqlite3_auto_extension(reinterpret_cast<void (*)()>(instrument));
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--measure") return qualify(20000, 768);
+        if (argc > 2 && (std::string_view(argv[1]) == "--migrate" || std::string_view(argv[1]) == "--reopen"))
+            return inspect(argc, argv);
+        require(argc == 1, "Unexpected source qualification arguments");
         return qualify(250, 96);
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

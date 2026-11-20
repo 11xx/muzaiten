@@ -189,7 +189,8 @@ using musicdata::TypeId;
 enum class FileState {
     Missing = -1, Empty = 0, Catalogue = catalogueSchemaVersion,
     Assertions = assertionSchemaVersion, Views = viewSchemaVersion,
-    Commands = commandSchemaVersion, Pair = pairSchemaVersion, Observation = schemaVersion
+    Commands = commandSchemaVersion, Pair = pairSchemaVersion, Observation = observationSchemaVersion,
+    Sources = schemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -206,7 +207,8 @@ FileState diskFile(const fs::path &file)
     case viewSchemaVersion: return FileState::Views;
     case commandSchemaVersion: return FileState::Commands;
     case pairSchemaVersion: return FileState::Pair;
-    case schemaVersion: return FileState::Observation;
+    case observationSchemaVersion: return FileState::Observation;
+    case schemaVersion: return FileState::Sources;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -227,8 +229,10 @@ int verifyInstallation(const Database &db, const GenerationId &generation)
         definitions.insert(std::begin(commandSchema), std::end(commandSchema));
     if (version >= pairSchemaVersion)
         definitions.insert(std::begin(corePairSchema), std::end(corePairSchema));
-    if (version >= schemaVersion)
+    if (version >= observationSchemaVersion)
         definitions.insert(std::begin(observationSchema), std::end(observationSchema));
+    if (version >= schemaVersion)
+        definitions.insert(sourceSchema);
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
@@ -260,7 +264,7 @@ void installAssertions(const Database &db)
     for (const auto *definition : assertionSchema) db.exec(definition);
 }
 
-void upgrade(const Database &db, const GenerationId &generation)
+void upgrade(const Database &db, const GenerationId &generation, const std::function<bool()> &cancelled)
 {
     Transaction tx(db);
     const auto version = verifyInstallation(db, generation);
@@ -270,8 +274,11 @@ void upgrade(const Database &db, const GenerationId &generation)
         for (const auto *definition : commandSchema) db.exec(definition);
     if (version < pairSchemaVersion)
         for (const auto *definition : corePairSchema) db.exec(definition);
-    if (version < schemaVersion) {
+    if (version < observationSchemaVersion)
         for (const auto *definition : observationSchema) db.exec(definition);
+    if (version < schemaVersion) {
+        db.exec(sourceSchema);
+        SourceIndexWriter::backfill(db, cancelled);
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     }
     tx.commit();
@@ -290,6 +297,7 @@ void initialize(const Database &db, const GenerationId &generation)
         for (const auto *definition : commandSchema) db.exec(definition);
         for (const auto *definition : corePairSchema) db.exec(definition);
         for (const auto *definition : observationSchema) db.exec(definition);
+        db.exec(sourceSchema);
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
         const auto listener = TypeId::mint("listener").format();
         const auto origin = TypeId::mint("origin").format();
@@ -333,7 +341,7 @@ std::vector<Holding> related(const Database &db, unsigned limit, const char *sql
 struct CoreStore::Connection {
     Connection(const CorePath &path, std::shared_ptr<GenerationLease> owner, bool write, bool readOnlyWal)
         : lease(std::move(owner)), snapshot(lease ? nullptr : std::make_unique<LocalSnapshot>(path)),
-          sql(path.file, write, readOnlyWal), writable(write) {}
+          sql(path.file, write, readOnlyWal), sources(sql), writable(write) {}
     void requireAssertions() const
     {
         if (version == catalogueSchemaVersion)
@@ -342,7 +350,7 @@ struct CoreStore::Connection {
     std::shared_ptr<GenerationLease> lease;
     std::unique_ptr<LocalSnapshot> snapshot;
     detail::Database sql;
-    std::unique_ptr<SourceIndexWriter> sources;
+    SourceIndexWriter sources;
     bool writable;
     int version = schemaVersion;
 };
@@ -358,7 +366,7 @@ CoreResult<CoreStore> CoreStore::open(const CorePath &path)
 }
 
 CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode,
-    std::shared_ptr<GenerationLease> lease, bool forcePaired)
+    std::shared_ptr<GenerationLease> lease, bool forcePaired, const std::function<bool()> &cancelled)
 {
     return storeResult([&] {
         const bool writable = mode == CoreOpen::WriteExisting || mode == CoreOpen::Initialize;
@@ -414,8 +422,11 @@ CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode,
         }
         if (writable) {
             sql.exec("PRAGMA synchronous=FULL");
-            if (connection->version < schemaVersion) {
-                upgrade(sql, path.generation);
+            // An existing schema-6 pair can verify both partners before
+            // backfill. Older schemas may need the pair tables to open.
+            const bool deferSources = forcePaired && connection->version == observationSchemaVersion;
+            if (connection->version < schemaVersion && !deferSources) {
+                upgrade(sql, path.generation, cancelled);
                 connection->version = schemaVersion;
             }
             sql.configureWal(paired);
@@ -490,16 +501,20 @@ CoreResult<CatalogueCommit> CoreStore::accept(const CatalogueBatch &batch, const
     });
 }
 
-void CoreStore::startSourceIndex(std::shared_ptr<PublishedSources> output)
+void CoreStore::startSourceIndex(std::shared_ptr<PublishedSources> output, const GenerationId &generation,
+    const std::function<bool()> &cancelled)
 {
-    db->sources = std::make_unique<SourceIndexWriter>(db->sql, std::move(output));
+    if (db->version < schemaVersion) {
+        upgrade(db->sql, generation, cancelled);
+        db->version = schemaVersion;
+    }
+    db->sources.publish(std::move(output), cancelled);
 }
 
 void CoreStore::commitSources(Transaction &tx, const CatalogueCommit &change,
     const std::function<bool()> &cancelled)
 {
-    if (db->sources) db->sources->commit(tx, change, cancelled);
-    else tx.commit();
+    db->sources.commit(tx, change, cancelled);
 }
 
 namespace detail {

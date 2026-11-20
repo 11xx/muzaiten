@@ -99,6 +99,7 @@ private:
     std::unique_ptr<Lanes> lanes;
     HistoryPath selected;
     std::shared_ptr<std::atomic<std::shared_ptr<const SourceIndex>>> publishedSources;
+    std::shared_ptr<std::atomic_bool> openingCancelled = std::make_shared<std::atomic_bool>(false);
     std::weak_ptr<detail::GenerationLease> generationLease;
     Ready opened;
     Phase phase = Phase::Starting;

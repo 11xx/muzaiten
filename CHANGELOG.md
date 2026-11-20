@@ -7,7 +7,8 @@
 - The isolated runtime can resolve an occurrence and its upcoming sources
   from a Core-published snapshot of accepted bindings. Source decisions
   honor the original listing, any stored connection, edition pins, local
-  files and service preferences.
+  files and service preferences. Core schema 7 keeps the accepted-source
+  projection with each write so a normal startup can load it directly.
 
 - The isolated catalogue runtime admits explicitly selected results as private
   Core observations. Account-scoped subject, listing and artist IDs persist

@@ -46,3 +46,14 @@ The fixture includes a settled trust grant, a witness-less play with an
 accepted binding, an exclusion, a candidate edge, a retracted binding and
 a disclosed recording witness. It also contains a native listen and its
 original retry receipt. Every fact and identity is synthetic.
+
+## Core 6 and History 2 pairs
+
+The `sources` pair was created by the native paired caller at `6965c6ce`.
+It holds a trusted mixed observation with a local file, a release track
+and an account listing with a literal empty instance. The `mapped` pair
+was created by the native catalogue runtime at `f1489613`. It holds
+five private i59 observation mappings from a checked synthetic result.
+The SQLite files are checkpointed and gzip-compressed. The JSON sidecar
+records the generation, database digests and acknowledgement witnesses.
+The migration checks open private copies through the native coordinator.

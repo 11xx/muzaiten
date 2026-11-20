@@ -38,6 +38,11 @@ namespace {
 
 using namespace musicdata;
 
+void checkCancelled(const std::function<bool()> &cancelled)
+{
+    if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Source index update cancelled");
+}
+
 // Work back from changed original endpoints. Alias invalidations include
 // members of both sides of any split, including the former canonical ID.
 class AffectedRecordings {
@@ -47,7 +52,7 @@ public:
 
     void target(std::string_view id)
     {
-        checkCancelled();
+        checkCancelled(cancelled);
         const auto kind = prefix(id);
         if (kind == "recording") {
             ids.emplace(id);
@@ -64,7 +69,7 @@ public:
             JOIN identity i ON i.rid=k.to_rid WHERE k.relation='plays-recording' AND k.state=?2)",
                 root, static_cast<RowId>(LinkState::Accepted));
             while (recordings.next()) {
-                checkCancelled();
+                checkCancelled(cancelled);
                 ids.emplace(recordings.text(0));
             }
         }
@@ -81,11 +86,6 @@ public:
     std::set<std::string, std::less<>> ids;
 
 private:
-    void checkCancelled() const
-    {
-        if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Source index update cancelled");
-    }
-
     const Database &db;
     std::function<bool()> cancelled;
     std::set<RowId> tracks;
@@ -131,35 +131,186 @@ void project(const Database &db, const AffectedRecordings &affected,
     }
 }
 
+template<class... Field>
+Value pack(Field... field)
+{
+    Value::Array array;
+    array.reserve(sizeof...(Field));
+    (array.emplace_back(std::move(field)), ...);
+    return {std::move(array)};
 }
 
-SourceIndexWriter::SourceIndexWriter(const Database &database, std::shared_ptr<PublishedSources> published)
-    : db(database), output(std::move(published))
+template<class Range, class Encode>
+Value::Array encodeArray(const Range &range, Encode encode)
 {
-    Transaction read(db, false);
-    AffectedRecordings affected(db, {});
+    Value::Array array;
+    array.reserve(range.size());
+    for (const auto &item : range) array.push_back(encode(item));
+    return array;
+}
+
+Value::Array strings(const std::vector<std::string> &values)
+{
+    return encodeArray(values, [](const auto &value) { return Value{value}; });
+}
+
+Value optionalString(const std::optional<std::string> &value)
+{
+    return value ? Value{*value} : Value{};
+}
+
+// A row owns one group's members and ordered sources. The concrete bindings
+// keep both sets of witness IDs and the original edition coordinate.
+Bytes encodeGroup(const IndexedRecordingSources &entry)
+{
+    auto sources = encodeArray(entry.sources, [](const IndexedSource &source) {
+        auto address = std::visit([](const auto &value) {
+            if constexpr (std::is_same_v<std::decay_t<decltype(value)>, LocalSourceAddress>)
+                return pack(value.locator);
+            else
+                return pack(value.service, value.key, value.accountScoped, optionalString(value.instance));
+        }, source.address);
+        auto bindings = encodeArray(source.accepted.bindings, [](const SourceBinding &bind) {
+            return pack(bind.target, strings(bind.links), strings(bind.playsRecording), optionalString(bind.release));
+        });
+        return pack(source.accepted.id, std::move(address), std::move(bindings));
+    });
+    return encodeRecord(pack(strings(entry.members), std::move(sources)));
+}
+
+[[noreturn]] void invalidProjection()
+{
+    fail(CoreErrorCode::Storage, "Invalid persisted source group");
+}
+
+template<class T>
+T &field(Value &value)
+{
+    if (auto *typed = std::get_if<T>(&value.data)) return *typed;
+    invalidProjection();
+}
+
+Value::Array &fields(Value &value, std::size_t size)
+{
+    auto &array = field<Value::Array>(value);
+    if (array.size() != size) invalidProjection();
+    return array;
+}
+
+std::vector<std::string> readStrings(Value &value)
+{
+    auto &array = field<Value::Array>(value);
+    std::vector<std::string> result;
+    result.reserve(array.size());
+    for (auto &item : array) result.push_back(std::move(field<std::string>(item)));
+    return result;
+}
+
+std::optional<std::string> readOptionalString(Value &value)
+{
+    if (std::holds_alternative<std::monostate>(value.data)) return {};
+    return std::move(field<std::string>(value));
+}
+
+IndexedRecordingSources decodeGroup(std::string_view canonical, ByteView bytes)
+{
+    Value value;
+    try {
+        value = decodeRecord(bytes);
+    } catch (const CodecError &) {
+        invalidProjection();
+    }
+    auto &group = fields(value, 2);
+    IndexedRecordingSources entry{std::string(canonical), {}, readStrings(group[0])};
+    if (!std::ranges::is_sorted(entry.members) || !std::ranges::binary_search(entry.members, canonical))
+        invalidProjection();
+
+    auto &sources = field<Value::Array>(group[1]);
+    if (sources.empty()) invalidProjection();
+    entry.sources.reserve(sources.size());
+    for (auto &item : sources) {
+        auto &source = fields(item, 3);
+        auto &id = field<std::string>(source[0]);
+        if (!entry.sources.empty() && entry.sources.back().accepted.id >= id) invalidProjection();
+        const bool file = prefix(id) == "file";
+        IndexedSource indexed{{std::move(id), RecordingSourceKind::File, true, {}}, LocalSourceAddress{}};
+        if (file) {
+            auto &address = fields(source[1], 1);
+            indexed.address = LocalSourceAddress{std::move(field<std::string>(address[0]))};
+        } else {
+            if (prefix(indexed.accepted.id) != "listing") invalidProjection();
+            auto &address = fields(source[1], 4);
+            indexed.accepted.kind = RecordingSourceKind::Listing;
+            indexed.accepted.privateSource = field<bool>(address[2]);
+            indexed.address = ListingSourceAddress{std::move(field<std::string>(address[0])),
+                std::move(field<std::string>(address[1])), indexed.accepted.privateSource, readOptionalString(address[3])};
+        }
+        auto &bindings = field<Value::Array>(source[2]);
+        if (bindings.empty()) invalidProjection();
+        indexed.accepted.bindings.reserve(bindings.size());
+        for (auto &binding : bindings) {
+            auto &bind = fields(binding, 4);
+            indexed.accepted.bindings.push_back({std::move(field<std::string>(bind[0])),
+                readStrings(bind[1]), readStrings(bind[2]), readOptionalString(bind[3])});
+        }
+        entry.sources.push_back(std::move(indexed));
+    }
+    return entry;
+}
+
+void persistGroup(const Database &db, const IndexedRecordingSources &entry)
+{
+    write(db, R"(INSERT INTO ops_source_group VALUES(?1,?2)
+        ON CONFLICT(canonical) DO UPDATE SET body=excluded.body WHERE body!=excluded.body)",
+        entry.canonical, ByteView(encodeGroup(entry)));
+}
+
+void eraseGroup(const Database &db, std::string_view canonical)
+{
+    write(db, "DELETE FROM ops_source_group WHERE canonical=?1", canonical);
+}
+
+}
+
+void SourceIndexWriter::backfill(const Database &db, const std::function<bool()> &cancelled)
+{
+    AffectedRecordings affected(db, cancelled);
     Query rows(db, R"(SELECT DISTINCT to_term FROM link_key
         WHERE relation IN ('file-of','listing-of') AND state=?1)", static_cast<RowId>(LinkState::Accepted));
     while (rows.next()) affected.target(rows.text(0));
+    project(db, affected, cancelled, [&](const AliasGroup &group, std::vector<IndexedSource> sources) {
+        if (!sources.empty()) persistGroup(db, {group.canonical, std::move(sources), group.members});
+    });
+    checkCancelled(cancelled);
+}
 
+void SourceIndexWriter::publish(std::shared_ptr<PublishedSources> published, const std::function<bool()> &cancelled)
+{
     using Data = SourceIndex::Data;
     auto contents = std::make_shared<Data>();
     std::array<std::shared_ptr<Data::Shard>, Data::shardCount> shards;
-    project(db, affected, {}, [&](const AliasGroup &group, std::vector<IndexedSource> sources) {
-        if (sources.empty()) return;
-        auto entry = std::make_shared<const IndexedRecordingSources>(group.canonical, std::move(sources));
-        for (const auto &member : group.members) {
+    Transaction read(db, false);
+    Query rows(db, "SELECT canonical,body FROM ops_source_group");
+    while (rows.next()) {
+        checkCancelled(cancelled);
+        auto entry = std::make_shared<const IndexedRecordingSources>(decodeGroup(rows.text(0), rows.bytes(1)));
+        for (const auto &member : entry->members) {
             auto &shard = shards[Data::shardFor(member)];
             if (!shard) shard = std::make_shared<Data::Shard>();
-            shard->emplace(member, entry);
+            if (prefix(member) != "recording" || !shard->emplace(member, entry).second) invalidProjection();
         }
-    });
+    }
     std::ranges::move(shards, contents->shards.begin());
     read.commit();
+    checkCancelled(cancelled);
+    output = std::move(published);
     output->store(std::shared_ptr<const SourceIndex>(new SourceIndex(std::move(contents))));
 }
 
-SourceIndexWriter::~SourceIndexWriter() { output->store({}); }
+SourceIndexWriter::~SourceIndexWriter()
+{
+    if (output) output->store({});
+}
 
 void SourceIndexWriter::commit(Transaction &tx, const CatalogueCommit &change,
     const std::function<bool()> &cancelled)
@@ -175,19 +326,25 @@ void SourceIndexWriter::commit(Transaction &tx, const CatalogueCommit &change,
 
     std::shared_ptr<const SourceIndex> candidate;
     if (!affected.ids.empty()) {
-        const auto old = output->load();
+        const auto old = output ? output->load() : nullptr;
         std::array<std::shared_ptr<Data::Shard>, Data::shardCount> edits;
         bool changed = false;
         project(db, affected, cancelled, [&](const AliasGroup &group, std::vector<IndexedSource> sources) {
-            Data::Entry fresh;
-            if (!sources.empty())
-                fresh = std::make_shared<const IndexedRecordingSources>(group.canonical, std::move(sources));
-            std::map<const IndexedRecordingSources *, bool> unchanged;
+            IndexedRecordingSources fresh{group.canonical, std::move(sources), group.members};
+            const auto previous = old ? old->find(group.canonical) : nullptr;
+            if (previous && *previous == fresh) return;
+
+            const bool hasSources = !fresh.sources.empty();
+            if (hasSources) persistGroup(db, fresh);
+            const Data::Entry entry = old && hasSources
+                ? std::make_shared<const IndexedRecordingSources>(std::move(fresh)) : nullptr;
             for (const auto &member : group.members) {
-                const auto prior = old->find(member);
-                auto [same, inserted] = unchanged.try_emplace(prior.get());
-                if (inserted) same->second = prior && fresh ? *prior == *fresh : !prior && !fresh;
-                if (same->second) continue;
+                checkCancelled(cancelled);
+                const auto prior = old ? old->find(member) : nullptr;
+                if ((member != group.canonical || !hasSources)
+                    && (!old || (prior && prior->canonical == member)))
+                    eraseGroup(db, member);
+                if (!old || (!prior && !entry)) continue;
                 changed = true;
                 const auto slot = Data::shardFor(member);
                 auto &edit = edits[slot];
@@ -195,7 +352,7 @@ void SourceIndexWriter::commit(Transaction &tx, const CatalogueCommit &change,
                     const auto &original = old->data->shards[slot];
                     edit = original ? std::make_shared<Data::Shard>(*original) : std::make_shared<Data::Shard>();
                 }
-                if (fresh) edit->insert_or_assign(member, fresh);
+                if (entry) edit->insert_or_assign(member, entry);
                 else edit->erase(member);
             }
         });
@@ -208,7 +365,7 @@ void SourceIndexWriter::commit(Transaction &tx, const CatalogueCommit &change,
         }
     }
 
-    if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Source index update cancelled");
+    checkCancelled(cancelled);
     // Allocate retirement capacity before the commit. Rollback leaves both
     // the published index and its reclamation list intact.
     std::list<std::shared_ptr<const SourceIndex>> replacement;

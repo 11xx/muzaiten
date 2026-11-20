@@ -50,3 +50,6 @@ muzaiten_configure_executable(test_domain_source_index)
 target_include_directories(test_domain_source_index PRIVATE ..)
 target_link_libraries(test_domain_source_index PRIVATE muzaiten_app Qt6::Test ${MUZAITEN_SQLITE_TARGET})
 add_test(NAME test_domain_source_index COMMAND test_domain_source_index)
+add_test(NAME test_domain_source_migration
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_source_migration.py"
+        "$<TARGET_FILE:test_domain_source_index>" "$<TARGET_FILE:test_domain_paired_caller>")

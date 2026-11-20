@@ -18,8 +18,10 @@ using PublishedSources = std::atomic<std::shared_ptr<const SourceIndex>>;
 // transaction and installed by the same writer after COMMIT succeeds.
 class SourceIndexWriter {
 public:
-    SourceIndexWriter(const Database &db, std::shared_ptr<PublishedSources> output);
+    explicit SourceIndexWriter(const Database &database) : db(database) {}
     ~SourceIndexWriter();
+    static void backfill(const Database &db, const std::function<bool()> &cancelled);
+    void publish(std::shared_ptr<PublishedSources> published, const std::function<bool()> &cancelled);
     void commit(Transaction &tx, const CatalogueCommit &change, const std::function<bool()> &cancelled);
 
 private:

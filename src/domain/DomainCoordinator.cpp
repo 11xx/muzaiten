@@ -241,16 +241,17 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
     const auto historyFile = path.file;
     const QPointer life(this);
     const bool fresh = mode == DomainOpen::InitializePair;
-    lanes->core.submit(this, {}, [core, pathForCore, historyFile, fresh](CoreLane &lane) {
+    const auto cancel = [flag = openingCancelled] { return flag->load(); };
+    lanes->core.submit(this, {}, [core, pathForCore, historyFile, fresh, cancel](CoreLane &lane) {
         *core = detail::storeResult([&] {
             auto lease = GenerationLease::acquire(pathForCore, fresh);
             if (!fresh && !detail::privateFileExists(historyFile))
                 detail::fail(CoreErrorCode::Unopened, "History is incomplete");
             lane.store.emplace(detail::checkedResult(CoreStore::open(pathForCore,
-                fresh ? CoreOpen::Initialize : CoreOpen::WriteExisting, lease, true)));
+                fresh ? CoreOpen::Initialize : CoreOpen::WriteExisting, lease, true, cancel)));
             return Startup{lease, detail::checkedResult(lane.store->installation())};
         });
-    }, [this, life, core, path = std::move(path), fresh](auto, auto, Async::Status status, Async::Error error) {
+    }, [this, life, core, path = std::move(path), fresh, cancel](auto, auto, Async::Status status, Async::Error error) {
         if (!life || phase != Phase::Starting) return;
         if (status != Async::Status::Ok) return stop(dispatcherError(error));
         if (!*core) return stop(std::move(core->error()));
@@ -261,16 +262,18 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
             auto result = HistoryStore::open(path, historyMode, owner, &core->value().installation);
             if (result) lane.store.emplace(std::move(*result));
             else *history = std::unexpected(std::move(result.error()));
-        }, [this, life, history, core](auto, auto, Async::Status second, Async::Error reason) {
+        }, [this, life, history, core, generation = path.core.generation, cancel]
+            (auto, auto, Async::Status second, Async::Error reason) {
             if (!life || phase != Phase::Starting) return;
             if (second != Async::Status::Ok) return stop(dispatcherError(reason));
             if (!*history) return stop(std::move(history->error()));
             auto recovered = std::make_shared<CoreResult<void>>();
-            lanes->pair(this, [recovered, sources = publishedSources](CoreStore *store, const PairProtocol::HistoryCall &peer) {
+            lanes->pair(this, [recovered, sources = publishedSources, generation, cancel]
+                (CoreStore *store, const PairProtocol::HistoryCall &peer) {
                 *recovered = detail::storeResult([&] {
                     if (!store) detail::fail(CoreErrorCode::Unopened, "Core writer lane is unavailable");
                     PairProtocol::start(*store, peer);
-                    store->startSourceIndex(sources);
+                    store->startSourceIndex(sources, generation, cancel);
                 });
             }, [this, life, recovered, core](auto, auto, Async::Status recoveryStatus, const Async::Error &recoveryError) {
                 if (!life || phase != Phase::Starting) return;
@@ -527,6 +530,7 @@ void DomainCoordinator::close(std::function<void()> done)
 void DomainCoordinator::stop(CoreError reason)
 {
     phase = Phase::Closing;
+    openingCancelled->store(true);
     if (reading) reading->store(true);
     openingError = std::move(reason);
     stoppingLanes = 3;

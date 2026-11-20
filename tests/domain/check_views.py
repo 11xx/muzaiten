@@ -304,6 +304,9 @@ def catalogue(caller, fixture, native, reference, root):
     lookup = dict(view="identifier-lookup", identifier=MB.upper())
     listed = suite.compare(dict(view="sources", recording=A))
     assert listed["sources"] == [file, listing]
+    suite.core.run("trust-user", "grant", O)
+    with closing(sqlite3.connect(suite.core.file)) as db:
+        assert db.execute("SELECT canonical FROM ops_source_group").fetchall() == [(authority,)]
     assert suite.compare(lookup)["state"] == "ambiguous"
     assert suite.compare(pref)["state"] == "ambiguous"
     assert suite.compare(pref | {"trust": TRUSTED})["handle"] == MB
@@ -349,6 +352,11 @@ def catalogue(caller, fixture, native, reference, root):
                   act(11, A, cites=[LINK(10)]),
                   link(10, listing, A, "listing-of", state="retracted", supersedes=[LINK(4)]), partial=True)
     assert suite.compare(dict(view="sources", recording=A))["sources"] == [file]
+    with closing(sqlite3.connect(suite.core.file)) as db:
+        assert db.execute("SELECT canonical FROM ops_source_group").fetchall() == [(min(A, authority),)]
+    suite.core.run("trust-user", "revoke", O)
+    with closing(sqlite3.connect(suite.core.file)) as db:
+        assert db.execute("SELECT canonical FROM ops_source_group").fetchall() == []
     print(f"Catalogue: {suite.comparisons} generated dual-oracle queries plus typed provenance", flush=True)
 
 
@@ -462,7 +470,7 @@ def migration(caller, old, root):
         assert upgraded.run("writer") == meta
         output, errors = pinned.communicate(b"\n", timeout=10)
         assert pinned.returncode == 0 and not errors and output.decode().splitlines() == [f"canonical {A}", f"member {A}"]
-    assert snapshot(6) == prior
+    assert snapshot(7) == prior
     result = ask(upgraded, request)
     assert result["state"] == "unique" and result["stated"] == [EVIDENCE(1)] and result["matches"][0]["links"] == [LINK(1)]
     print("Migrated signed-base schema 2; all pre-existing table rows preserved", flush=True)

@@ -419,7 +419,7 @@ def schema3(pair):
         with closing(sqlite3.connect(path)) as db:
             tables = db.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' "
-                "AND name NOT GLOB 'sqlite_*' AND name NOT GLOB 'history_count_*'"
+                "AND name NOT GLOB 'sqlite_*' AND name NOT GLOB 'history_count_*' AND name!='ops_source_group'"
             ).fetchall()
             return {table: db.execute(f'SELECT * FROM "{table}" ORDER BY 1').fetchall() for table, in tables}
 
@@ -442,12 +442,12 @@ def schema3(pair):
     assert pair.view("binding", listen=A5)["entry"]["recording"] == R
     assert old == [private_rows(path) for path in stores]
     assert original == [path.read_bytes() for path in witnesses]
-    for path, version in zip(stores, (6, 4), strict=True):
+    for path, version in zip(stores, (7, 4), strict=True):
         with closing(sqlite3.connect(path)) as db:
             assert db.execute("PRAGMA user_version").fetchone() == (version,)
     assert pair.single("listen", identity("listen", 90), "-", R, 1234).split()[1] == "1"
     pair.verify()
-    print("Genuine History 3 upgrade preserved Core 6, receipts, acknowledgements, trust and prior repairs")
+    print("Genuine Core 6 / History 3 upgrade preserved facts, receipts, acknowledgements, trust and prior repairs")
 
 
 def unpack_pair(make_pair, root, version):

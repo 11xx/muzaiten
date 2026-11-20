@@ -10,7 +10,8 @@ inline constexpr int assertionSchemaVersion = 2;
 inline constexpr int viewSchemaVersion = 3;
 inline constexpr int commandSchemaVersion = 4;
 inline constexpr int pairSchemaVersion = 5;
-inline constexpr int schemaVersion = 6;
+inline constexpr int observationSchemaVersion = 6;
+inline constexpr int schemaVersion = 7;
 
 // The exact definitions are also the constant-size installation check.
 inline constexpr const char *catalogueSchema[] = {
@@ -220,6 +221,11 @@ inline constexpr const char *observationSchema[] = {
         PRIMARY KEY(extension,account,service,item,opaque_key,subject_kind,record_kind)
     ) WITHOUT ROWID)",
 };
+
+inline constexpr const char *sourceSchema = R"(CREATE TABLE ops_source_group(
+    canonical TEXT PRIMARY KEY NOT NULL COLLATE BINARY REFERENCES identity(public_id),
+    body BLOB NOT NULL CHECK(typeof(body)='blob' AND length(body)>0)
+) WITHOUT ROWID)";
 
 static_assert(static_cast<int>(musicdata::LinkState::Inactive) == 0);
 static_assert(static_cast<int>(musicdata::LinkState::Candidate) == 1);
