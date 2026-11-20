@@ -46,8 +46,11 @@ leaves the prior frontier and creates no receipt.
   Revisions share an edit ID. The first carries the effective grouping
   citations and siblings cite the first. A retry requires an equal act and
   a currently reachable original key. It returns the previously accepted
-  revisions and frontier. A forwarded edit may supply the original
-  revisions without a local acceptance frontier.
+  revisions and frontier. If an import adds revisions under that edit ID,
+  each must describe the same act at a distinct original key. A conflicting
+  value or a repeated key causes `WRITE-EDIT-REUSED`. The local receipt
+  continues to identify the revisions this store minted. An edit received
+  entirely by import can be replayed without a local acceptance frontier.
 - An exact native listen retry returns the original listen and lineage
   IDs and the accepted History frontier. Equal times never identify a
   play. The recording and any source witnesses must be held in Core for a

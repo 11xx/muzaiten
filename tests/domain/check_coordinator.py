@@ -276,7 +276,38 @@ def edit_oracle(client, fixture, native, reference, root):
         "-", "1", "0", identity("annotation", 10)]
     client.edit(forwarded, FOREIGN, PEER, 33, code=1, error="WRITE-EDIT-REUSED")
     assert state(client.file, "SELECT * FROM ops_command", "SELECT frontier FROM core_meta") == [receipt_rows, frontier]
+    retry_after_import(client, stores, listener, origin)
     print(f"trusted original-key fanout, separate preference, split/reachability and replay match {len(stores)} draft-4 writer(s)")
+
+
+def retry_after_import(client, stores, listener, origin):
+    cases = [("extra key", 2, 50), ("duplicate key", 1, 50), ("different value", 2, 24)]
+    for number, (case, recording, score) in enumerate(cases, 40):
+        edit = identity("edit", number)
+        accepted = client.edit(edit, listener, RECORDING, 50).split()
+        request = dict(listener=listener, subject=RECORDING, origin=origin, edit=edit, at=50,
+                       kind="rating/1", state="set", value=50, trust={"origins": [origin]})
+        later = annotation(number, identity("recording", recording), listener=listener, origin=origin,
+                           edit=edit, at=50, value=score)
+        for store in stores:
+            invoke(store, request)
+            release_file(store, number, row("recording", recording), later, listeners=[listener])
+            if case == "extra key":
+                assert later["annotation"]["id"] in [r["id"] for r in invoke(store, request)["minted"]]
+            else:
+                refused = subprocess.run([store.cli, "write", store.state, "-"], input=json.dumps(request).encode(),
+                                         capture_output=True, timeout=25)
+                assert refused.returncode == 1 and not refused.stdout, (case, store.cli.name, refused.stdout)
+                assert refused.stderr.decode().split(":", 1)[0].strip() == "WRITE-EDIT-REUSED"
+
+        client.admit(f"later-{number}", later)
+        checks = ("SELECT * FROM ops_command ORDER BY client_id", "SELECT frontier FROM core_meta")
+        before = state(client.file, *checks)
+        if case == "extra key":
+            assert client.edit(edit, listener, RECORDING, 50).split() == [accepted[0], "1", *accepted[2:]]
+        else:
+            client.edit(edit, listener, RECORDING, 50, code=1, error="WRITE-EDIT-REUSED")
+        assert state(client.file, *checks) == before
 
 
 def measure(client):

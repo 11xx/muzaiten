@@ -189,7 +189,7 @@ CoreCommandOutcome mintEdit(const Database &db, std::string_view id, const EditA
     return {commit.frontier, commit.changed, false, std::move(ids)};
 }
 
-CoreCommandOutcome forwardedEdit(const Database &db, RowId editId, const EditGroup &group,
+CoreCommandOutcome readHeldEdit(const Database &db, RowId editId, const EditGroup &group,
     const Value &act, const std::function<bool()> &cancelled)
 {
     GraphBudget budget(cancelled);
@@ -345,15 +345,22 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             if (prior.text(0) != kind || !std::ranges::equal(prior.bytes(1), body))
                 fail(CoreErrorCode::Rejected, edit ? "WRITE-EDIT-REUSED" : "CORE-COMMAND-ID-REUSED");
             auto outcome = previousOutcome(prior);
-            if (edit)
-                requireReachable(reachesReceipt(db, editGroup(db, *edit, budget), outcome.revisions, budget));
+            if (edit) {
+                const auto current = editGroup(db, *edit, budget);
+                requireReachable(reachesReceipt(db, current, outcome.revisions, budget));
+                // Locally minted act fields are immutable. Only additional held
+                // revisions can make the original edit incoherent.
+                Query extra(db, R"(SELECT a.edit_rid FROM identity i JOIN annotation a ON a.edit_rid=i.rid
+                    WHERE i.public_id=?1 LIMIT 1 OFFSET ?2)", command.id, static_cast<RowId>(outcome.revisions.size()));
+                if (extra.next()) readHeldEdit(db, extra.integer(0), current, act, cancelled);
+            }
             return outcome;
         }
     }
     if (edit) {
         group.emplace(editGroup(db, *edit, budget));
         if (const auto id = identityRow(db, command.id)) {
-            auto prior = forwardedEdit(db, *id, *group, act, cancelled);
+            auto prior = readHeldEdit(db, *id, *group, act, cancelled);
             if (!prior.revisions.empty()) return prior;
         }
     }
