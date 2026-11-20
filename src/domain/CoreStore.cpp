@@ -161,6 +161,9 @@ void Database::configureWal(bool persistent) const
     if (persistent) {
         int setting = 1;
         check(sqlite3_file_control(get(), "main", SQLITE_FCNTL_PERSIST_WAL, &setting));
+        // Keep the sidecars available to readers, but discard checkpointed
+        // frames when the last writer closes cleanly.
+        exec("PRAGMA journal_size_limit=0");
     }
     const bool wal = [&] {
         Query setting(*this, "PRAGMA journal_mode");

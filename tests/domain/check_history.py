@@ -216,8 +216,11 @@ def native_acts(caller, root):
                         recording=R, witness="native-player")
     store.native(1, data=lines([{"at": AT | {"utc": 9999}}]), error="rejected LISTEN-ID-REUSED")
     before = store.checkpointed_rows()
+    db_before = {name: data for name, data in store.physical().items() if not name.endswith("-shm")}
+    assert db_before["history.sqlite-wal"] == b""
     assert store.native(1).split() == first
     assert store.checkpointed_rows() == before
+    assert {name: data for name, data in store.physical().items() if not name.endswith("-shm")} == db_before
     second = store.native(2).split()
     assert second == [identity("listen", 2), history, "2", "0"], "equal-time independent acts must survive"
     assert store.native(1).split() == first, "retry must carry the originally accepted frontier"

@@ -16,8 +16,9 @@ retained across opens.
 `InitializePair` reserves a fresh generation directory and creates both
 stores. An existing directory, an interrupted initialization or one
 remaining store requires an explicit disposition. `WriteExisting` and
-`ReadSnapshot` check the selected pair. Writers manage SQLite WAL recovery
-and retain the WAL sidecars. Snapshots use a read-only database connection
+`ReadSnapshot` check the selected pair. Writers manage SQLite WAL recovery,
+retain the sidecars, and clear checkpointed WAL frames on clean close.
+Snapshots use a read-only database connection
 and can inspect the WAL without creating sidecars or checkpointing data.
 A missing or unusable journal required for a snapshot can require a
 writer reopen.
