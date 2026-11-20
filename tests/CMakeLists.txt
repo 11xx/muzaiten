@@ -34,6 +34,13 @@ foreach(extension_test protocol outbox host)
         ENVIRONMENT "MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py")
 endforeach()
 
+add_executable(test_extension_catalogue test_extension_catalogue.cpp)
+target_link_libraries(test_extension_catalogue PRIVATE muzaiten_app Qt6::Test)
+target_compile_features(test_extension_catalogue PRIVATE cxx_std_26)
+add_test(NAME test_extension_catalogue COMMAND test_extension_catalogue)
+set_tests_properties(test_extension_catalogue PROPERTIES
+    TIMEOUT 90 ENVIRONMENT "MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+
 add_executable(test_extension_sign_in test_extension_sign_in.cpp)
 target_link_libraries(test_extension_sign_in PRIVATE muzaiten_app muzaiten_ui_app Qt6::Network Qt6::Test)
 target_compile_features(test_extension_sign_in PRIVATE cxx_std_26)

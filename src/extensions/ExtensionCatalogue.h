@@ -1,0 +1,111 @@
+#pragma once
+
+#include "extensions/ExtensionTypes.h"
+#include <QUuid>
+#include <functional>
+#include <variant>
+
+namespace ExtensionCatalogue {
+inline const QString capability = QStringLiteral("catalogue");
+
+enum class SubjectKind { Track, Recording, Release, ReleaseGroup, Artist, Work, Playlist, Genre, Link };
+enum class ReportedScope { Unspecified, Account, Public };
+enum class PrivacyClass { Public, Personal, Private, Unclassified };
+enum class Playability { Unknown, Playable, Unplayable };
+struct Absent {};
+struct Null {};
+template<typename T> using Fact = std::variant<Absent, Null, PrivacyClass, T>;
+
+struct Reference {
+    QString service, item, key;
+    bool operator==(const Reference &) const = default;
+};
+struct Source {
+    Reference ref;
+    ReportedScope reportedScope = ReportedScope::Unspecified;
+};
+struct Credit {
+    Source artist;
+    QString name;
+    std::optional<QString> join;
+};
+struct Role {
+    std::optional<QString> role, text;
+};
+struct Contributor {
+    QString name;
+    std::optional<Source> artist;
+    QVector<Role> roles;
+};
+struct ReplayGain {
+    QString gainDb, peak;
+};
+struct Alternate {
+    enum class Kind { Alias, Sort, Transliteration };
+    QString text;
+    Kind kind = Kind::Alias;
+    std::optional<QString> locale, script;
+};
+struct Fields {
+    Fact<QString> name, title, released, originalReleased, version, copyright, country, language, script, mediumFormat;
+    Fact<quint64> durationMs;
+    Fact<bool> explicitContent;
+    Fact<QVector<Credit>> credits;
+    Fact<QVector<Contributor>> contributors;
+    Fact<QVector<QString>> labels, genres, identifiers, catalogueNumbers, releaseTypes;
+    Fact<ReplayGain> replayGain;
+    Fact<QVector<Alternate>> alternates;
+};
+
+struct Rendition {
+    std::optional<QString> codec;
+    std::optional<quint64> bitDepth, sampleRateHz, channels, bitrateKbps;
+};
+struct Artwork {
+    QString ref;
+    std::optional<QByteArray> sha256;
+    std::optional<int> width, height;
+};
+struct Item {
+    Source source;
+    SubjectKind kind = SubjectKind::Track;
+    Fields fields;
+    Fact<QString> supplier, form;
+    Fact<QVector<Rendition>> quality;
+    Playability playable = Playability::Unknown;
+    std::optional<Artwork> artwork;
+};
+
+// Sources and descriptors in the result are scoped to this live account.
+struct Session {
+    QString extension;
+    QByteArray fingerprint;
+    quint64 processGeneration = 0;
+    ExtensionConnectionRef connection;
+    bool operator==(const Session &) const = default;
+};
+using Cursor = QUuid;
+struct Browse {
+    QString destination;
+    Cursor cursor;
+};
+struct Search {
+    QString query;
+    Cursor cursor;
+};
+struct Detail {
+    Reference ref;
+    SubjectKind kind;
+};
+using Query = std::variant<Browse, Search, Detail>;
+struct Page {
+    QVector<Item> items;
+    Cursor next;
+};
+struct Result {
+    Session session;
+    std::variant<Page, Item> content;
+    qsizetype retainedBytes = 0;
+};
+using Reply = std::function<void(Async::Result<Result>)>;
+}

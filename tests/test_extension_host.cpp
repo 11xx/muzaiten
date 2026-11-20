@@ -363,9 +363,9 @@ void ExtensionHostTest::optionalGrantsRequireExplicitApprovalForTheFingerprint()
     const QString refused = QStringLiteral("example.refused");
     const QString duplicate = QStringLiteral("example.duplicate");
     const QString connections = QStringLiteral("connections");
-    const QString catalogue = QStringLiteral("catalogue");
-    QVERIFY(fixture.add(id, {}, QJsonArray{connections, catalogue}, true));
-    QVERIFY(fixture.add(refused, {}, {}, true, QJsonArray{catalogue}));
+    const QString reserved = QStringLiteral("resource.fetch");
+    QVERIFY(fixture.add(id, {}, QJsonArray{connections, reserved}, true));
+    QVERIFY(fixture.add(refused, {}, {}, true, QJsonArray{reserved}));
     QVERIFY(fixture.add(duplicate, {}, QJsonArray{QStringLiteral("actions")}, true));
     fixture.settings = std::make_unique<SettingsStore>(fixture.directory.filePath(QStringLiteral("settings.sqlite")));
     const auto manifest = ExtensionManifestReader::read(fixture.manifestPath(id));
@@ -386,10 +386,10 @@ void ExtensionHostTest::optionalGrantsRequireExplicitApprovalForTheFingerprint()
     QVERIFY(denied->values.first().ok());
     QCOMPARE(denied->values.first().value->message, QStringLiteral("capability_denied"));
     QVERIFY(!fixture.connection(id));
-    QVERIFY(!fixture.accepted(QStringLiteral("enable"), id, {{QStringLiteral("grants"), QJsonArray{catalogue}}}));
+    QVERIFY(!fixture.accepted(QStringLiteral("enable"), id, {{QStringLiteral("grants"), QJsonArray{reserved}}}));
     QVERIFY(fixture.accepted(QStringLiteral("enable"), id, {{QStringLiteral("grants"), QJsonArray{connections}}}));
     QVERIFY(fixture.status(id)->granted.contains(connections));
-    QVERIFY(!fixture.status(id)->granted.contains(catalogue));
+    QVERIFY(!fixture.status(id)->granted.contains(reserved));
     QVERIFY(fixture.close());
     QVERIFY(fixture.closeSettings());
     QVERIFY(fixture.start());

@@ -1,0 +1,429 @@
+#include "extensions/ExtensionCatalogueWire.h"
+#include "musicdata/ReaderRules.h"
+
+#include <QDate>
+#include <QJsonArray>
+#include <QRegularExpression>
+#include <QSet>
+#include <algorithm>
+#include <type_traits>
+
+using namespace Qt::StringLiterals;
+
+namespace ExtensionCatalogue::Wire {
+namespace {
+constexpr qsizetype textBytes = 4096, tokenBytes = 64, keyBytes = 512, cursorBytes = 512;
+constexpr qsizetype listLimit = 64, pageLimit = 200, resultBytes = 2 * 1024 * 1024;
+constexpr int maxDepth = 12;
+
+bool bounded(const QString &value, qsizetype bytes)
+{
+    return value.size() <= bytes && value.isValidUtf16()
+        && !value.contains(QChar::Null) && value.toUtf8().size() <= bytes;
+}
+
+bool safeText(const QString &value, qsizetype bytes)
+{
+    return bounded(value, bytes) && !value.contains("://"_L1);
+}
+
+const QRegularExpression servicePattern(uR"(\A[a-z0-9]+(?:[.-][a-z0-9]+)*\z)"_s);
+const QRegularExpression itemPattern(uR"(\A[a-z][a-z0-9-]*\z)"_s);
+const QRegularExpression formPattern(uR"(\A[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)+\z)"_s);
+
+struct Subject {
+    QLatin1StringView name;
+    SubjectKind kind;
+    std::string_view metadata;
+};
+constexpr Subject subjects[] = {
+    {"track"_L1, SubjectKind::Track, "track"}, {"recording"_L1, SubjectKind::Recording, "recording"},
+    {"album"_L1, SubjectKind::Release, "release"}, {"release"_L1, SubjectKind::Release, "release"},
+    {"release_group"_L1, SubjectKind::ReleaseGroup, "release_group"},
+    {"artist"_L1, SubjectKind::Artist, "artist"}, {"work"_L1, SubjectKind::Work, "work"},
+    {"playlist"_L1, SubjectKind::Playlist, {}}, {"genre"_L1, SubjectKind::Genre, {}},
+    {"link"_L1, SubjectKind::Link, {}},
+};
+
+const Subject *subject(QStringView name)
+{
+    for (const auto &entry : subjects)
+        if (entry.name == name) return &entry;
+    return nullptr;
+}
+
+bool compatible(const Reference &ref, SubjectKind kind)
+{
+    if (ref.item == "release-group"_L1) return kind == SubjectKind::ReleaseGroup;
+    const auto *wellKnown = subject(ref.item);
+    return !wellKnown || wellKnown->kind == kind;
+}
+
+bool validRef(const Reference &ref)
+{
+    return safeText(ref.service, tokenBytes) && servicePattern.match(ref.service).hasMatch()
+        && safeText(ref.item, tokenBytes) && itemPattern.match(ref.item).hasMatch()
+        && !ref.key.isEmpty() && safeText(ref.key, keyBytes);
+}
+
+bool shallow(const QJsonValue &value, int remaining)
+{
+    if (!value.isArray() && !value.isObject()) return true;
+    if (remaining == 0) return false;
+    if (value.isArray()) {
+        const auto array = value.toArray();
+        return std::ranges::all_of(array, [remaining](const auto &child) { return shallow(child, remaining - 1); });
+    }
+    const auto object = value.toObject();
+    return std::ranges::all_of(object, [remaining](const auto &child) { return shallow(child, remaining - 1); });
+}
+
+std::optional<PrivacyClass> withholding(const QJsonObject &object)
+{
+    if (object.size() != 1) return {};
+    const auto category = object.value("$withheld"_L1).toString();
+    if (category == "public"_L1) return PrivacyClass::Public;
+    if (category == "personal"_L1) return PrivacyClass::Personal;
+    if (category == "private"_L1) return PrivacyClass::Private;
+    if (category == "unclassified"_L1) return PrivacyClass::Unclassified;
+    return {};
+}
+
+ReportedScope reportedScope(const QJsonValue &value)
+{
+    if (value == "public"_L1) return ReportedScope::Public;
+    if (value == "account"_L1) return ReportedScope::Account;
+    return ReportedScope::Unspecified;
+}
+
+class Reader {
+public:
+    qsizetype bytes() const { return used; }
+
+    bool items(const QJsonValue &value, QVector<Item> &out)
+    {
+        return array(value, out, [this](auto v, auto &item) { return readItem(v, item); }, pageLimit);
+    }
+
+    bool readItem(const QJsonValue &value, Item &item)
+    {
+        if (!value.isObject()) return false;
+        const auto obj = value.toObject();
+        const auto *kind = subject(obj.value("subject_kind"_L1).toString());
+        if (!kind || !readRef(obj.value("ref"_L1), item.source.ref)
+            || !compatible(item.source.ref, kind->kind)) return false;
+        item.kind = kind->kind;
+        const auto scope = obj.value("scope"_L1);
+        if (!scope.isUndefined() && !scope.isNull()
+            && (!scope.isString() || !bounded(scope.toString(), tokenBytes))) return false;
+        item.source.reportedScope = reportedScope(scope);
+        const auto playable = obj.value("playable"_L1);
+        if (playable.isBool()) item.playable = playable.toBool() ? Playability::Playable : Playability::Unplayable;
+        else if (!playable.isUndefined() && !playable.isNull()) return false;
+        return metadata(obj.value("fields"_L1), *kind, item.source.reportedScope, item.fields)
+            && fact(obj, "supplier"_L1, item.supplier, [this](auto v, auto &out) { return text(v, out) && !out.isEmpty(); })
+            && fact(obj, "form"_L1, item.form, [this](auto v, auto &out) {
+                return text(v, out, tokenBytes) && (out == "audio-track"_L1 || out == "official-video"_L1
+                    || out == "user-upload"_L1 || formPattern.match(out).hasMatch());
+            })
+            && fact(obj, "quality"_L1, item.quality, [this](auto v, auto &out) {
+                return array(v, out, [this](auto row, auto &rendition) { return readRendition(row, rendition); }, 32);
+            })
+            && optional(obj, "artwork"_L1, item.artwork, [this](auto v, auto &out) { return readArtwork(v, out); });
+    }
+
+    bool next(const QJsonValue &value, QString &out)
+    {
+        if (value.isNull()) return true;
+        out = value.toString();
+        return !out.isEmpty() && bounded(out, cursorBytes) && charge(out.size() * 2 + 32);
+    }
+
+private:
+    qsizetype used = sizeof(Result);
+    bool charge(qsizetype bytes)
+    {
+        used += bytes;
+        return used <= resultBytes;
+    }
+
+    bool text(const QJsonValue &value, QString &out, qsizetype limit = textBytes)
+    {
+        if (!value.isString()) return false;
+        out = value.toString();
+        return safeText(out, limit) && charge(out.size() * 2 + 32);
+    }
+
+    static bool number(const QJsonValue &value, quint64 &out)
+    {
+        const qint64 integer = value.toInteger(-1);
+        if (integer < 0 || integer > extensionSafeInteger) return false;
+        out = static_cast<quint64>(integer);
+        return true;
+    }
+
+    template<typename T, typename Parse>
+    bool array(const QJsonValue &value, QVector<T> &out, Parse parse, qsizetype limit = listLimit)
+    {
+        if (!value.isArray()) return false;
+        const auto values = value.toArray();
+        if (values.size() > limit || !charge(values.size() * static_cast<qsizetype>(sizeof(T)) + 32)) return false;
+        out.reserve(values.size());
+        for (const auto &child : values) {
+            T element{};
+            if (!parse(child, element)) return false;
+            out.append(std::move(element));
+        }
+        return true;
+    }
+
+    template<typename T, typename Parse>
+    static bool optional(const QJsonObject &object, QLatin1StringView key, std::optional<T> &out, Parse parse)
+    {
+        const auto value = object.value(key);
+        return value.isUndefined() || parse(value, out.emplace());
+    }
+
+    template<typename T, typename Parse>
+    static bool fact(const QJsonObject &object, QLatin1StringView key, Fact<T> &out, Parse parse)
+    {
+        const auto value = object.value(key);
+        if (value.isUndefined()) return true;
+        if (value.isNull()) { out = Null{}; return true; }
+        if (auto category = withholding(value.toObject())) { out = *category; return true; }
+        return parse(value, out.template emplace<T>());
+    }
+
+    bool readRef(const QJsonValue &value, Reference &ref, bool scoped = false)
+    {
+        const auto obj = value.toObject();
+        return obj.size() == 3 + (scoped && obj.contains("scope"_L1))
+            && text(obj.value("service"_L1), ref.service, tokenBytes) && text(obj.value("item"_L1), ref.item, tokenBytes)
+            && text(obj.value("key"_L1), ref.key, keyBytes) && validRef(ref);
+    }
+
+    bool artist(const QJsonValue &value, Source &out, ReportedScope inherited)
+    {
+        const auto scope = value.toObject().value("scope"_L1);
+        out.reportedScope = scope.isUndefined() ? inherited : reportedScope(scope);
+        return (scope.isUndefined() || scope.isNull() || (scope.isString() && bounded(scope.toString(), tokenBytes)))
+            && readRef(value, out.ref, true) && out.ref.item == "artist"_L1;
+    }
+
+    bool credit(const QJsonValue &value, Credit &out, ReportedScope inherited)
+    {
+        const auto obj = value.toObject();
+        return artist(obj.value("artist"_L1), out.artist, inherited)
+            && text(obj.value("name"_L1), out.name)
+            && optional(obj, "join"_L1, out.join, [this](auto v, auto &join) { return text(v, join); });
+    }
+
+    bool contributorRole(const QJsonValue &value, Role &out)
+    {
+        static const QSet<QString> vocabulary{
+            u"main-artist"_s, u"featured-artist"_s, u"performer"_s, u"composer"_s, u"lyricist"_s,
+            u"writer"_s, u"arranger"_s, u"conductor"_s, u"producer"_s, u"engineer"_s, u"mixer"_s,
+            u"mastering"_s, u"remixer"_s,
+        };
+        const auto obj = value.toObject();
+        return optional(obj, "role"_L1, out.role, [this](auto v, auto &role) {
+                return text(v, role, tokenBytes) && vocabulary.contains(role);
+            })
+            && optional(obj, "text"_L1, out.text, [this](auto v, auto &name) { return text(v, name); })
+            && (out.role || (out.text && !out.text->isEmpty()));
+    }
+
+    bool contributor(const QJsonValue &value, Contributor &out, ReportedScope inherited)
+    {
+        const auto obj = value.toObject();
+        return text(obj.value("name"_L1), out.name)
+            && optional(obj, "artist"_L1, out.artist, [this, inherited](auto v, auto &source) { return artist(v, source, inherited); })
+            && array(obj.value("roles"_L1), out.roles, [this](auto v, auto &role) { return contributorRole(v, role); }, 16)
+            && !out.roles.isEmpty();
+    }
+
+    bool replayGain(const QJsonValue &value, ReplayGain &out)
+    {
+        static const QRegularExpression decimal(uR"(\A-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?\z)"_s);
+        const auto obj = value.toObject();
+        return text(obj.value("gain_db"_L1), out.gainDb, tokenBytes) && decimal.match(out.gainDb).hasMatch()
+            && text(obj.value("peak"_L1), out.peak, tokenBytes) && !out.peak.startsWith(u'-') && decimal.match(out.peak).hasMatch();
+    }
+
+    bool alternate(const QJsonValue &value, Alternate &out)
+    {
+        static const QRegularExpression locale(uR"(\A[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*\z)"_s);
+        const auto obj = value.toObject();
+        const auto kind = obj.value("kind"_L1).toString();
+        if (kind == "alias"_L1) out.kind = Alternate::Kind::Alias;
+        else if (kind == "sort"_L1) out.kind = Alternate::Kind::Sort;
+        else if (kind == "transliteration"_L1) out.kind = Alternate::Kind::Transliteration;
+        else return false;
+        return text(obj.value("text"_L1), out.text) && !out.text.isEmpty()
+            && optional(obj, "locale"_L1, out.locale, [this](auto v, auto &tag) {
+                return text(v, tag, tokenBytes) && locale.match(tag).hasMatch();
+            })
+            && optional(obj, "script"_L1, out.script, [this](auto v, auto &tag) { return code(v, tag, "script"_L1); });
+    }
+
+    bool code(const QJsonValue &value, QString &out, QLatin1StringView field)
+    {
+        static const QRegularExpression country(uR"(\A[A-Z]{2}\z)"_s), language(uR"(\A[a-z]{3}\z)"_s),
+            script(uR"(\A[A-Z][a-z]{3}\z)"_s);
+        const auto &pattern = field == "country"_L1 ? country : field == "language"_L1 ? language : script;
+        return text(value, out, 4) && pattern.match(out).hasMatch();
+    }
+
+    bool date(const QJsonValue &value, QString &out)
+    {
+        static const QRegularExpression partialDate(uR"(\A[0-9]{4}(?:-[0-9]{2}(?:-[0-9]{2})?)?\z)"_s);
+        return text(value, out, 10) && partialDate.match(out).hasMatch()
+            && QDate::isValid(out.first(4).toInt(), out.size() >= 7 ? out.sliced(5, 2).toInt() : 1,
+                out.size() == 10 ? out.last(2).toInt() : 1);
+    }
+
+    bool identifiers(const QJsonValue &value, QVector<QString> &out)
+    {
+        if (!array(value, out, [this](auto v, auto &id) { return text(v, id, keyBytes); })) return false;
+        QByteArray previous;
+        for (const auto &id : out) {
+            auto spelling = id.toUtf8();
+            const auto colon = spelling.indexOf(':');
+            if (colon <= 0 || colon == spelling.size() - 1 || (!previous.isEmpty() && previous >= spelling))
+                return false;
+            // Draft 4 retains malformed standard values as observations. A
+            // standard code with a canonical spelling must use that spelling.
+            const auto canonical = muzaiten::musicdata::normalizeIdentifier(
+                std::string_view(spelling.constData(), static_cast<size_t>(spelling.size())), false);
+            if (canonical && QByteArrayView(canonical->data(), static_cast<qsizetype>(canonical->size())) != spelling)
+                return false;
+            previous = std::move(spelling);
+        }
+        return true;
+    }
+
+    bool metadata(const QJsonValue &value, const Subject &kind, ReportedScope scope, Fields &out)
+    {
+        if (!value.isObject()) return false;
+        const auto obj = value.toObject();
+        const auto accept = [&](QLatin1StringView field, auto &target, auto parse) {
+            if (obj.contains(field)) {
+                const std::string_view name(field.data(), static_cast<size_t>(field.size()));
+                const bool portable = kind.metadata.empty()
+                    ? field == "title"_L1 || field == "name"_L1
+                    : muzaiten::musicdata::isMetadataField(kind.metadata, name);
+                if (!portable) return false;
+            }
+            return fact(obj, field, target, parse);
+        };
+        const auto string = [this](auto v, auto &s) { return text(v, s); };
+        const auto strings = [this, &string](auto v, auto &list) { return array(v, list, string); };
+        const auto distinct = [&](auto v, auto &list) {
+            if (!strings(v, list)) return false;
+            QSet<QString> seen;
+            for (const auto &element : list) {
+                if (element.isEmpty() || seen.contains(element)) return false;
+                seen.insert(element);
+            }
+            return true;
+        };
+        const auto calendar = [this](auto v, auto &s) { return date(v, s); };
+        return accept("name"_L1, out.name, string) && accept("title"_L1, out.title, string)
+            && accept("released"_L1, out.released, calendar) && accept("original_released"_L1, out.originalReleased, calendar)
+            && accept("version"_L1, out.version, string) && accept("copyright"_L1, out.copyright, string)
+            && accept("duration_ms"_L1, out.durationMs, number)
+            && accept("explicit"_L1, out.explicitContent, [](auto v, bool &b) { b = v.toBool(); return v.isBool(); })
+            && accept("labels"_L1, out.labels, strings) && accept("genres"_L1, out.genres, strings)
+            && accept("identifiers"_L1, out.identifiers, [this](auto v, auto &list) { return identifiers(v, list); })
+            && accept("catalogue_numbers"_L1, out.catalogueNumbers, distinct) && accept("release_types"_L1, out.releaseTypes, distinct)
+            && accept("country"_L1, out.country, [this](auto v, auto &s) { return code(v, s, "country"_L1); })
+            && accept("language"_L1, out.language, [this](auto v, auto &s) { return code(v, s, "language"_L1); })
+            && accept("script"_L1, out.script, [this](auto v, auto &s) { return code(v, s, "script"_L1); })
+            && accept("medium_format"_L1, out.mediumFormat, [this](auto v, auto &s) { return text(v, s) && !s.isEmpty(); })
+            && accept("replaygain"_L1, out.replayGain, [this](auto v, auto &gain) { return replayGain(v, gain); })
+            && accept("credits"_L1, out.credits, [this, scope](auto v, auto &list) {
+                return array(v, list, [this, scope](auto row, auto &c) { return credit(row, c, scope); });
+            })
+            && accept("contributors"_L1, out.contributors, [this, scope](auto v, auto &list) {
+                return array(v, list, [this, scope](auto row, auto &c) { return contributor(row, c, scope); });
+            })
+            && accept("alternates"_L1, out.alternates, [this](auto v, auto &list) {
+                return array(v, list, [this](auto row, auto &a) { return alternate(row, a); });
+            });
+    }
+
+    bool readRendition(const QJsonValue &value, Rendition &out)
+    {
+        if (!value.isObject()) return false;
+        const auto obj = value.toObject();
+        return optional(obj, "codec"_L1, out.codec, [this](auto v, auto &codec) {
+                return text(v, codec, tokenBytes) && servicePattern.match(codec).hasMatch();
+            })
+            && optional(obj, "bit_depth"_L1, out.bitDepth, number)
+            && optional(obj, "sample_rate_hz"_L1, out.sampleRateHz, number)
+            && optional(obj, "channels"_L1, out.channels, number)
+            && optional(obj, "bitrate_kbps"_L1, out.bitrateKbps, number);
+    }
+
+    bool readArtwork(const QJsonValue &value, Artwork &out)
+    {
+        static const QRegularExpression digest(uR"(\A[0-9a-f]{64}\z)"_s);
+        const auto obj = value.toObject();
+        const auto dimension = [](auto v, int &pixels) {
+            quint64 size = 0;
+            if (!number(v, size) || size == 0 || size > 32768) return false;
+            pixels = static_cast<int>(size);
+            return true;
+        };
+        return text(obj.value("ref"_L1), out.ref, keyBytes) && !out.ref.isEmpty()
+            && optional(obj, "sha256"_L1, out.sha256, [this](auto v, auto &bytes) {
+                const auto hash = v.toString();
+                if (hash.size() != 64 || !digest.match(hash).hasMatch() || !charge(64)) return false;
+                bytes = QByteArray::fromHex(hash.toLatin1());
+                return true;
+            })
+            && optional(obj, "w"_L1, out.width, dimension) && optional(obj, "h"_L1, out.height, dimension);
+    }
+};
+}
+
+std::optional<Request> encode(const Query &query, const ExtensionConnectionRef &connection)
+{
+    return std::visit([&](const auto &input) -> std::optional<Request> {
+        using T = std::decay_t<decltype(input)>;
+        auto params = connection.toJson();
+        if constexpr (std::is_same_v<T, Detail>) {
+            if (!validRef(input.ref) || !compatible(input.ref, input.kind)) return {};
+            params.insert("ref"_L1, QJsonObject{{u"service"_s, input.ref.service}, {u"item"_s, input.ref.item}, {u"key"_s, input.ref.key}});
+            return Request{u"catalogue.detail"_s, std::move(params)};
+        } else if constexpr (std::is_same_v<T, Browse>) {
+            if (input.destination.isEmpty() || !safeText(input.destination, keyBytes)) return {};
+            params.insert("destination"_L1, input.destination);
+            return Request{u"catalogue.page"_s, std::move(params)};
+        } else {
+            if (!bounded(input.query, textBytes)) return {};
+            params.insert("query"_L1, input.query);
+            return Request{u"catalogue.search"_s, std::move(params)};
+        }
+    }, query);
+}
+
+std::optional<Decoded> decode(const QJsonObject &response, const Query &query)
+{
+    if (!shallow(response, maxDepth)) return {};
+    Reader reader;
+    Decoded result;
+    if (const auto *detail = std::get_if<Detail>(&query)) {
+        auto &item = result.content.emplace<Item>();
+        if (response.contains("items"_L1) || response.contains("next"_L1) || !reader.readItem(response.value("item"_L1), item)
+            || item.source.ref != detail->ref || item.kind != detail->kind) return {};
+    } else {
+        auto &page = result.content.emplace<Page>();
+        if (response.contains("item"_L1) || !reader.items(response.value("items"_L1), page.items)
+            || !reader.next(response.value("next"_L1), result.next))
+            return {};
+    }
+    result.retainedBytes = reader.bytes();
+    return result;
+}
+}

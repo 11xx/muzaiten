@@ -2,11 +2,11 @@
 
 This document specifies the service contract and offline exchange. The Qt host
 implements negotiated grants, bidirectional operations, private connections,
-readiness, durable work status, wakes, host-owned sign-in and connection
-credentials in [Extensions protocol v1](../extension-protocol.md). Catalogue
-paging, search, detail and artwork resources still need caller-visible
-acceptance for stale replies, pagination and resource validation. Playback
-leases and report attribution use the separate schema-3 contract.
+readiness, durable work status, wakes, host-owned sign-in, connection
+credentials and typed catalogue queries in [Extensions protocol v1](../extension-protocol.md).
+Artwork byte transfer and native destination rendering have separate
+acceptance boundaries. Playback leases and report attribution use the
+separate schema-3 contract.
 
 ## Negotiation and requests
 
@@ -59,7 +59,13 @@ The transfer uses the field names and value states of MDM 1 draft 4 metadata. `i
 
 Each ordered credit supplies the source's displayed name, optional join text, and an artist reference. On the wire the artist reference is a scoped service object, for example `{"service":"example","item":"artist","key":"b"}`. The host resolves it to the held artist ID before emitting the portable credit. A name alone never authorizes that resolution. Two distinct artists called “North” remain distinct; a repeated artist key identifies the same source artist on subsequent pages. If a qualified mapping is ambiguous, retain the stated source credit and present the unresolved match. Never attach the first artist returned by a name lookup. For an account-scoped key the connection participates in lookup. Import the page's admissible facts atomically before publishing a persistent catalogue result.
 
-The following fixture demonstrates two simultaneous request spaces, completion of a host-owned prompt, paged catalogue identity and cancellation. Run it via `python3 tests/extension_service_exchange.py`. The fixture uses JSONL pipes and synthetic records. Host and helper conformance will additionally require the implemented caller to refuse stale or malformed results at its own boundary.
+The offline exchange fixture exercises two simultaneous request spaces,
+a host-owned prompt, paged identity and cancellation. Run it via
+`python3 tests/extension_service_exchange.py`. The native
+`test_extension_catalogue` uses an approved separate helper and tests the
+production host's typed caller boundary, including stale and malformed results.
+Its catalogue sources remain scoped to that live account. Durable artist
+mapping and observation admission belong to Core.
 
 ## Readiness, accounts and local state
 

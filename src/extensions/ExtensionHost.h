@@ -1,5 +1,6 @@
 #pragma once
 
+#include "extensions/ExtensionCatalogue.h"
 #include "extensions/ExtensionSecrets.h"
 #include <atomic>
 
@@ -57,6 +58,10 @@ public:
     void signInLaunched(const QString &id, const QString &owner, const QString &ticket, bool opened);
     Async::RequestId invokeAction(const QString &id, const QString &action, const QJsonObject &input,
                                   std::function<void(Async::Result<ActionResult>)> done);
+    // Each runtime-thread owner has one navigation. A fresh query replaces it.
+    Async::RequestId requestCatalogue(QObject &owner, const QString &id, const ExtensionConnectionRef &connection,
+                                      ExtensionCatalogue::Query query, ExtensionCatalogue::Reply done);
+    void closeCatalogue(QObject &owner);
     void cancel(Async::RequestId request);
     MediaResolver &resolver();
     void recordSessionEvent(const PlaybackSessionEvent &event);

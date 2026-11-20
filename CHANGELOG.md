@@ -4,6 +4,11 @@
 
 ### Added
 
+- Approved extensions can provide typed catalogue pages, search and item
+  details to native callers. Continuations stay with the live navigation
+  and account. Results preserve source credits and per-item metadata and
+  carry artwork descriptors for native consumers.
+
 - Scrobblers can move existing Last.fm sessions and ListenBrainz-compatible
   tokens to verified private storage while keeping the legacy settings copy.
   New credentials use the system keyring, shared passphrase vault or explicit

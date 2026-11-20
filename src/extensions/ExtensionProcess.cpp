@@ -31,6 +31,21 @@ void forgetExpired(QHash<qint64, qint64> &retired)
         if (it.value() <= now()) it = retired.erase(it); else ++it;
     }
 }
+QString requestError(const QString &method, const QJsonObject &error, const std::optional<ExtensionConnectionRef> &scope)
+{
+    if (method == QStringLiteral("catalogue.page") || method == QStringLiteral("catalogue.search")
+        || method == QStringLiteral("catalogue.detail")) {
+        if ((error.contains(QStringLiteral("connection")) || error.contains(QStringLiteral("generation")))
+            && ExtensionConnectionRef::read(error) != scope) return QStringLiteral("stale_connection");
+        const auto code = error.value(QStringLiteral("code")).toString();
+        for (const auto &known : {QStringLiteral("unknown_item"), QStringLiteral("stale_cursor"),
+                 QStringLiteral("stale_connection"), QStringLiteral("needs_sign_in"), QStringLiteral("upstream_unavailable"),
+                 QStringLiteral("storage_unavailable"), QStringLiteral("unavailable"), QStringLiteral("canceled"),
+                 QStringLiteral("capability_denied"), QStringLiteral("busy"), QStringLiteral("unknown_destination")})
+            if (code == known) return known;
+    }
+    return QStringLiteral("extension_request_failed");
+}
 }
 ExtensionProcess::Incoming::Incoming(qint64 deadlineMs) : deadline(now() + deadlineMs) {}
 qint64 ExtensionProcess::Incoming::remainingMs() const { return std::max<qint64>(0, deadline - now()); }
@@ -334,8 +349,8 @@ void ExtensionProcess::receive(const QJsonObject &message)
             finish(id, Async::Status::Failed, {}, QStringLiteral("stale_connection"));
             return;
         }
-        finish(id, success ? Async::Status::Ok : Async::Status::Failed,
-               value, QStringLiteral("extension_request_failed"));
+        finish(id, success ? Async::Status::Ok : Async::Status::Failed, value,
+               success ? QString() : requestError(pending.method, message.value(QStringLiteral("error")).toObject(), scope));
     } else if (type == QStringLiteral("ack")) {
         qint64 sequence = 0;
         if (!extensionPositiveInteger(message.value(QStringLiteral("seq")), sequence)) { fail(QStringLiteral("extension_protocol_error")); return; }

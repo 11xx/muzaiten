@@ -37,7 +37,7 @@ failures are reported through the application's storage warning surface.
   "args": [],
   "protocol_versions": [1],
   "capabilities": ["actions", "media.resolve", "playback.report"],
-  "optional_capabilities": ["connections", "work.status", "auth.interaction", "secrets"],
+  "optional_capabilities": ["connections", "work.status", "auth.interaction", "secrets", "catalogue"],
   "secret_slots": ["credential"],
   "actions": [
     {"id": "favorites", "label": "Favorites", "placement": "extensions-menu", "input": "none"}
@@ -63,8 +63,9 @@ keeps previously approved optional capabilities and can add more. Capability
 grants govern the pipe. The process has the user's operating-system permissions.
 
 The host supports `actions`, `media.resolve`, `playback.report`, `connections`,
-`work.status`, `auth.interaction` and `secrets`. The [service design](design/extension-v1-services.md)
-also covers catalogue, artwork and leases.
+`work.status`, `auth.interaction`, `secrets` and `catalogue`. The
+[service design](design/extension-v1-services.md) also covers artwork transfer
+and leases.
 
 Per-extension directories are exported as `MUZAITEN_EXTENSION_DATA_DIR`,
 `MUZAITEN_EXTENSION_STATE_DIR` and `MUZAITEN_EXTENSION_CACHE_DIR`, under the
@@ -138,6 +139,89 @@ its in-flight slot. A bounded recent history absorbs late or duplicate terminal
 messages. Unsolicited IDs, reused request IDs and excessive in-flight requests
 are protocol errors. The host supplies failure wording and accepts only
 implemented methods authorized for the originating side.
+
+### Catalogue
+
+With the `catalogue` grant, the host can ask a live helper with a current
+`connections` binding and `catalogue` readiness of `ready` for three methods.
+A readiness notification for the current connection takes precedence over
+helper-wide readiness. Requests and successful replies carry the exact host
+`connection` and `generation`.
+
+| Method | Additional request members | Additional result members |
+| --- | --- | --- |
+| `catalogue.page` | `destination`, optional `cursor` | `items` array, `next` string or null |
+| `catalogue.search` | `query`, optional `cursor` | `items` array, `next` string or null |
+| `catalogue.detail` | `ref` | `item` matching the exact reference and expected subject kind |
+
+A null `next` ends pagination. An empty `items` array is a successful result.
+An unknown detail returns `unknown_item`. The host distinguishes
+`needs_sign_in`, `degraded`, `upstream_unavailable`, `storage_unavailable`,
+`unavailable`, request cancellation, stale context, malformed results and
+helper loss. An error can echo the connection and generation together. A
+wrong echo is stale. Only defined error codes can reach the native caller.
+The host supplies its own diagnostic wording.
+
+An item has a `ref` of exactly `{service,item,key}`, a `subject_kind` and
+a `fields` object. The service and item use the draft-4 catalogue token
+grammars. A helper can use service-specific item tokens. Standard item names
+must match their subject, and `album` maps to `release`. Portable subjects
+are `track`, `recording`, `release`, `release_group`, `artist` and `work`.
+Browse-only `playlist`, `genre` and `link` items may carry `name` and `title`.
+
+Portable fields follow the subject-specific MDM 1 draft-4 metadata shapes
+and value states. Text, explicit null, a one-member `{"$withheld":"private"}`
+marker and omission each have their own representation. Any of the four
+draft-4 privacy classes can appear in a marker. Lists preserve their source
+order, including credits and contributors. Identifiers are distinct and
+sorted by UTF-8 bytes. Well-formed standard codes use canonical spelling,
+and malformed stated values retain their spelling. Codes describe the
+source observation.
+
+Credits carry `{artist,name,join?}`, with an exact service artist reference
+in `artist`. The reference can add `scope`; omission inherits the item's
+reported scope. A contributor may carry the same kind of reference. An
+artist reference stays unresolved at this boundary. The typed result
+retains the approved helper and live account context. The helper's
+`scope` claim of `public` or `account` is descriptive. Promotion to public
+scope requires documented stable-key evidence. All sources in this host
+interface use account-local scope.
+
+Items may include `supplier`, listing `form`, `quality` as an array of
+draft-4 rendition objects and `playable` as a boolean or null. Omission or
+null for `playable` gives unknown playability. Renditions describe the
+individual item. An optional `artwork` object carries `ref`, optional
+lowercase 64-digit `sha256`, and optional positive `w` and `h`.
+The typed projection keeps the defined fields and discards unknown optional
+members, raw provider evidence, extension payloads and personal data.
+Invalid required structure, unsupported subject kinds and malformed known
+fields fail the whole result. Text containing a URL delimiter is rejected.
+Native catalogue results stay on the typed application interface. Consumers
+display supplied names, titles and join strings as plain text.
+
+The host issues its own opaque, single-use continuation for each live
+native navigation. It remembers the helper cursor against the process, grant,
+exact connection generation, owner and destination or query. Starting a
+fresh request for that owner supersedes the previous navigation. Cancel,
+owner destruction, connection or approval changes, readiness loss and
+helper stop release its state. The host rechecks ownership and binding before
+delivering a queued result. Unused continuations inherit the helper's normal
+idle lifetime.
+
+| Limit | Value |
+| --- | --- |
+| JSONL including LF | 1 MiB |
+| Result container nesting, including result object | 12 levels |
+| Items per page | 200 |
+| Credits, contributors or other metadata list entries per field | 64 |
+| Roles per contributor, renditions per item | 16 roles, 32 renditions |
+| General metadata text or query | 4096 UTF-8 bytes per string |
+| Destination, key, identifier, resource ref, helper cursor | 512 UTF-8 bytes per string |
+| Service, item, scope, form, codec, role, locale or decimal token | 64 UTF-8 bytes per string |
+| Date, country/language/script | 10 or 4 UTF-8 bytes per string, respectively |
+| Integer values and artwork dimensions | JSON-safe unsigned integers, dimensions at most 32768 pixels |
+| Projected result including cursor | 2 MiB accounted as typed object/array storage plus UTF-16 characters and allocation allowances |
+| Catalogue work per host | 8 pending results, 32 navigations including live cursors, 8-second wire deadlines |
 
 ### Connections and work status
 

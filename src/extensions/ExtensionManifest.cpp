@@ -1,4 +1,5 @@
 #include "extensions/ExtensionManifest.h"
+#include "extensions/ExtensionCatalogue.h"
 #include "extensions/ExtensionSecrets.h"
 
 #include <QCryptographicHash>
@@ -70,7 +71,8 @@ ExtensionManifest read(const QString &path)
         result.arguments.append(arg.toString());
     }
     const QStringList supported{QStringLiteral("actions"), QStringLiteral("media.resolve"),
-        QStringLiteral("playback.report"), QStringLiteral("connections"), QStringLiteral("work.status"), QStringLiteral("auth.interaction")};
+        QStringLiteral("playback.report"), QStringLiteral("connections"), QStringLiteral("work.status"),
+        QStringLiteral("auth.interaction"), ExtensionCatalogue::capability};
     QSet<QString> declared;
     for (const auto &key : {QStringLiteral("capabilities"), QStringLiteral("optional_capabilities")}) {
         const bool required = key == QStringLiteral("capabilities");
