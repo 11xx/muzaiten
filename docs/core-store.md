@@ -19,7 +19,7 @@ again before seeding the file.
 
 Use `CoreStore::open` to pin a read-only Core snapshot. The generation
 coordinator opens the write owner. The file marker is `MZCO` and the
-current schema version is 7. Opening checks the physical SQLite header
+current schema version is 8. Opening checks the physical SQLite header
 before normal SQLite journal handling. The effective
 version, table definitions and installation identity are verified in one
 SQLite snapshot. A checkpointed header can still show schema 1 while a
@@ -28,8 +28,8 @@ compatible with the schema check.
 
 The owner upgrades older schemas in one transaction. It installs the
 applicable assertion tables, identifier indexes, command receipts, pair
-tables, observation mappings and accepted-source projection. The upgrade
-preserves installation identity, trust bases, record bytes, claims, track
+tables, observation mappings, accepted-source projection and private file
+placements. The upgrade preserves installation identity, trust bases, record bytes, claims, track
 ownership, frontiers and receipts. A read snapshot keeps its schema until close.
 Schema 1 supports catalogue holdings and installation reads. Schema 2 also
 supports original-key heads and canonical groups. Queries that require a
@@ -231,6 +231,8 @@ queries and remain subject to the same bounds.
 | `alias`, `alias_inert` | Membership by relation and member. Indexes identify the final canonical group and pre-dissolution component. Inert keys are indexed by pre-dissolution component. |
 | `ops_command` | Primary key `client_id`, command kind, act identity, accepted result and frontier. |
 | `ops_observation_identity` | Binary primary key across extension, local account, service, item, opaque key, subject kind and record kind, with a unique held TypeID. |
+| `ops_file_root` | Local root ID, unique binary-collated absolute path and scan epoch. |
+| `ops_file_placement` | Primary key `(root, relative_path)`, reserved file identity, version, size, modification time, presence and pending state. Present pending rows have a partial path index. |
 
 Private joins use integer keys. Narrow lookups use the identity and subject
 indexes. Opening checks the fixed-size schema and installation metadata

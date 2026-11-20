@@ -2,6 +2,7 @@
 
 #include "app/AppPaths.h"
 #include "domain/CoreViews.h"
+#include "domain/FilePlacements.h"
 #include "musicdata/RecordShape.h"
 
 #include <atomic>
@@ -197,6 +198,11 @@ public:
     CoreStore &operator=(CoreStore &&) noexcept;
 
     CoreResult<CoreInstallation> installation() const;
+    CoreResult<std::optional<FileScanToken>> fileRoot(std::string_view absoluteRoot) const;
+    CoreResult<std::optional<FilePlacement>> filePlacement(std::int64_t root, std::string_view relativePath) const;
+    CoreResult<std::vector<FilePlacement>> filePlacements(std::int64_t root, std::string_view after,
+        unsigned limit, FilePlacementFilter filter = FilePlacementFilter::All) const;
+
     CoreResult<bool> hasOwnOriginTrust(std::string_view origin) const;
     CoreResult<std::optional<Holding>> find(std::string_view id) const;
     CoreResult<std::vector<Holding>> evidenceFor(std::string_view subject, std::string_view kind,

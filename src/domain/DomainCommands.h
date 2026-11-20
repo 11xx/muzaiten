@@ -49,7 +49,8 @@ struct CoreCommand {
     // For an annotation this is also the portable edit TypeID. Other
     // commands use an independent, opaque client ID.
     std::string id;
-    std::variant<AdmitCatalogue, SetOriginTrust, EditAnnotation, AdmitObservation> body;
+    std::variant<AdmitCatalogue, SetOriginTrust, EditAnnotation, AdmitObservation,
+        BeginFileScan, UpdateFilePlacements> body;
     std::optional<std::uint64_t> expectedFrontier;
 };
 
@@ -65,6 +66,8 @@ struct CoreCommandOutcome {
     bool changed, replayed;
     std::vector<std::string> revisions;
     std::optional<ObservationAdmission> observation = {};
+    std::optional<FileScanToken> fileScan = {};
+    std::vector<FilePlacementHandle> filePlacements = {};
 };
 
 struct ListenCommand {

@@ -1,6 +1,7 @@
 #include "domain/DomainCommands.h"
 
 #include "domain/CoreViewsInternal.h"
+#include "domain/FilePlacementsSql.h"
 #include "domain/PairProtocol.h"
 #include "extensions/CatalogueObservation.h"
 #include "musicdata/ReaderRules.h"
@@ -12,6 +13,7 @@
 #include <QtEndian>
 
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <set>
 
@@ -222,7 +224,10 @@ CoreCommandOutcome readHeldEdit(const Database &db, RowId editId, const EditGrou
     return result;
 }
 
-class CatalogueFingerprint {
+// The receipt table groups hashed command bodies under the catalogue kind.
+enum class HashedAct : std::uint8_t { Observation = 1, FileScan = 2, FilePlacements = 3 };
+
+class CommandFingerprint {
 public:
     void add(std::uint64_t n)
     {
@@ -237,10 +242,14 @@ public:
         hash.addData(bytes);
     }
 
-    Bytes result() const
+    Bytes result(std::optional<HashedAct> act = {}) const
     {
         const auto digest = hash.resultView();
-        return Bytes(digest.begin(), digest.end());
+        Bytes body;
+        body.reserve(static_cast<std::size_t>(digest.size()) + act.has_value());
+        if (act) body.push_back(static_cast<std::uint8_t>(*act));
+        body.insert(body.end(), digest.begin(), digest.end());
+        return body;
     }
 
 private:
@@ -249,7 +258,7 @@ private:
 
 Bytes fingerprint(const AdmitCatalogue &batch, const std::function<bool()> &cancelled)
 {
-    CatalogueFingerprint body;
+    CommandFingerprint body;
     switch (batch.carrier) {
     case Carrier::Mzt: body.add("mzt"); break;
     case Carrier::Mhm: body.add("mhm"); break;
@@ -279,12 +288,9 @@ Bytes fingerprint(const AdmitCatalogue &batch, const std::function<bool()> &canc
 Bytes fingerprint(const ExtensionCatalogue::PreparedObservation &observation)
 {
     const auto act = observation.encodeAct();
-    CatalogueFingerprint hash;
+    CommandFingerprint hash;
     hash.add(QByteArrayView(reinterpret_cast<const char *>(act.data()), static_cast<qsizetype>(act.size())));
-    auto result = hash.result();
-    // The version byte also distinguishes this act from legacy batch digests.
-    result.insert(result.begin(), 1);
-    return result;
+    return hash.result(HashedAct::Observation);
 }
 
 CatalogueCommit acceptBatch(const Database &db, const AdmitCatalogue &batch, const std::function<bool()> &cancelled)
@@ -360,6 +366,41 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
     return {commit.frontier, commit.changed, false, {}, std::move(result)};
 }
 
+Bytes fingerprint(const UpdateFilePlacements &command)
+{
+    CommandFingerprint body;
+    body.add(command.scan.root);
+    body.add(command.scan.epoch);
+    body.add(QByteArrayView(command.scan.generation));
+    body.add(command.files.size());
+    for (const auto &file : command.files) {
+        body.add(QByteArrayView(file.relativePath));
+        body.add(file.expectedVersion.has_value());
+        if (file.expectedVersion) body.add(*file.expectedVersion);
+        body.add(file.signature.has_value());
+        if (const auto &signature = file.signature) {
+            body.add(signature->size);
+            body.add(signature->mtimeSeconds);
+            body.add(signature->mtimeNanoseconds.has_value());
+            if (signature->mtimeNanoseconds) body.add(static_cast<std::uint64_t>(*signature->mtimeNanoseconds));
+        }
+    }
+    return body.result(HashedAct::FilePlacements);
+}
+
+Value positiveInteger(RowId number)
+{
+    return Value{static_cast<std::uint64_t>(number)};
+}
+
+RowId receiptNumber(const Value *value)
+{
+    const auto *number = musicdata::get<std::uint64_t>(value);
+    if (!number || *number == 0 || *number > static_cast<std::uint64_t>(std::numeric_limits<RowId>::max()))
+        fail(CoreErrorCode::Storage, "Invalid Core file placement receipt");
+    return static_cast<RowId>(*number);
+}
+
 Bytes encodeOutcome(const CoreCommandOutcome &outcome)
 {
     auto body = object();
@@ -372,6 +413,24 @@ Bytes encodeOutcome(const CoreCommandOutcome &outcome)
         setMember(value, "evidence", stringValue(observation->evidence));
         setMember(value, "artists", idArray(observation->artists));
         setMember(body, "observation", std::move(value));
+    }
+    if (const auto &scan = outcome.fileScan) {
+        auto value = object();
+        setMember(value, "root", positiveInteger(scan->root));
+        setMember(value, "epoch", positiveInteger(scan->epoch));
+        setMember(value, "generation", stringValue(scan->generation));
+        setMember(body, "file-scan", std::move(value));
+    }
+    if (!outcome.filePlacements.empty()) {
+        Value::Array files;
+        files.reserve(outcome.filePlacements.size());
+        for (const auto &file : outcome.filePlacements) {
+            auto value = object();
+            setMember(value, "file", stringValue(file.file));
+            setMember(value, "version", positiveInteger(file.version));
+            files.push_back(std::move(value));
+        }
+        setMember(body, "file-placements", Value{std::move(files)});
     }
     return encodeRecord(body);
 }
@@ -394,6 +453,22 @@ CoreCommandOutcome previousOutcome(const Query &row)
             fail(CoreErrorCode::Storage, "Invalid Core observation receipt");
         auto &observation = outcome.observation.emplace(std::string(subject), std::string(listing), std::string(evidence));
         for (const auto &artist : *artists) observation.artists.emplace_back(asText(artist));
+    }
+    if (const auto *value = member(body, "file-scan")) {
+        const auto generation = textMember(*value, "generation");
+        if (generation.empty()) fail(CoreErrorCode::Storage, "Invalid generation in Core file scan receipt");
+        outcome.fileScan = FileScanToken{receiptNumber(member(*value, "root")),
+            receiptNumber(member(*value, "epoch")), std::string(generation)};
+    }
+    if (const auto *value = member(body, "file-placements")) {
+        const auto *files = get<Value::Array>(value);
+        if (!files || files->empty() || files->size() > maxScanFileChanges)
+            fail(CoreErrorCode::Storage, "Invalid Core file placement receipt");
+        for (const auto &file : *files) {
+            const auto id = textMember(file, "file");
+            if (id.empty()) fail(CoreErrorCode::Storage, "Invalid file identifier in Core receipt");
+            outcome.filePlacements.push_back({std::string(id), receiptNumber(member(file, "version"))});
+        }
     }
     return outcome;
 }
@@ -426,6 +501,8 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     const auto *batch = std::get_if<AdmitCatalogue>(&command.body);
     const auto *trust = std::get_if<SetOriginTrust>(&command.body);
     const auto *observation = std::get_if<AdmitObservation>(&command.body);
+    const auto *scan = std::get_if<BeginFileScan>(&command.body);
+    const auto *placements = std::get_if<UpdateFilePlacements>(&command.body);
     const std::string_view kind = edit ? "annotation" : trust ? "trust" : "catalogue";
 
     auto act = object();
@@ -439,6 +516,12 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     } else if (observation) {
         if (!observation->selection()) fail(CoreErrorCode::Rejected, "Missing checked catalogue observation");
         body = fingerprint(*observation->selection());
+    } else if (scan) {
+        CommandFingerprint root;
+        root.add(QByteArrayView(scan->absoluteRoot));
+        body = root.result(HashedAct::FileScan);
+    } else if (placements) {
+        body = fingerprint(*placements);
     } else {
         if (trust->decision != UserTrust::Grant && trust->decision != UserTrust::Revoke)
             fail(CoreErrorCode::Rejected, "Invalid Core trust decision");
@@ -455,7 +538,8 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             if (prior.text(0) != kind || !std::ranges::equal(prior.bytes(1), body))
                 fail(CoreErrorCode::Rejected, edit ? "WRITE-EDIT-REUSED" : "CORE-COMMAND-ID-REUSED");
             auto outcome = previousOutcome(prior);
-            if (bool(outcome.observation) != bool(observation))
+            if (bool(outcome.observation) != bool(observation) || bool(outcome.fileScan) != bool(scan)
+                || outcome.filePlacements.size() != (placements ? placements->files.size() : 0))
                 fail(CoreErrorCode::Storage, "Core receipt result does not match the command");
             if (edit) {
                 const auto current = editGroup(db, *edit, budget);
@@ -489,6 +573,13 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         outcome = {commit.frontier, commit.changed, false, {}};
     } else if (observation) {
         outcome = admitObservation(db, *observation->selection(), cancelled, commit);
+    } else if (scan) {
+        outcome = {readInstallation(db).frontier, true, false, {}};
+        outcome.fileScan = beginFileScan(db, *scan);
+    } else if (placements) {
+        auto written = updateFilePlacements(db, *placements, cancelled);
+        outcome = {readInstallation(db).frontier, written.changed, false, {}};
+        outcome.filePlacements = std::move(written.handles);
     } else {
         commit = changeUserTrust(db, trust->origin, trust->decision, cancelled);
         outcome = {commit.frontier, commit.changed, false, {}};

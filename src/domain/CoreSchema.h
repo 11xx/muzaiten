@@ -11,7 +11,8 @@ inline constexpr int viewSchemaVersion = 3;
 inline constexpr int commandSchemaVersion = 4;
 inline constexpr int pairSchemaVersion = 5;
 inline constexpr int observationSchemaVersion = 6;
-inline constexpr int schemaVersion = 7;
+inline constexpr int sourceSchemaVersion = 7;
+inline constexpr int schemaVersion = 8;
 
 // The exact definitions are also the constant-size installation check.
 inline constexpr const char *catalogueSchema[] = {
@@ -220,6 +221,28 @@ inline constexpr const char *observationSchema[] = {
         public_id TEXT NOT NULL COLLATE BINARY UNIQUE REFERENCES identity(public_id),
         PRIMARY KEY(extension,account,service,item,opaque_key,subject_kind,record_kind)
     ) WITHOUT ROWID)",
+};
+
+inline constexpr const char *filePlacementSchema[] = {
+    R"(CREATE TABLE ops_file_root(
+        root INTEGER PRIMARY KEY,
+        absolute_path TEXT COLLATE BINARY NOT NULL UNIQUE,
+        epoch INTEGER NOT NULL CHECK(typeof(epoch)='integer' AND epoch>0)
+    ))",
+    R"(CREATE TABLE ops_file_placement(
+        root INTEGER NOT NULL REFERENCES ops_file_root,
+        relative_path TEXT COLLATE BINARY NOT NULL,
+        file_rid INTEGER NOT NULL UNIQUE REFERENCES identity,
+        version INTEGER NOT NULL CHECK(typeof(version)='integer' AND version>0),
+        byte_size INTEGER NOT NULL CHECK(typeof(byte_size)='integer' AND byte_size>=0),
+        mtime_seconds INTEGER NOT NULL CHECK(typeof(mtime_seconds)='integer'),
+        mtime_nanoseconds INTEGER CHECK(mtime_nanoseconds IS NULL OR
+            (typeof(mtime_nanoseconds)='integer' AND mtime_nanoseconds BETWEEN 0 AND 999999999)),
+        present INTEGER NOT NULL CHECK(present IN (0,1)),
+        pending INTEGER NOT NULL CHECK(pending IN (0,1)),
+        PRIMARY KEY(root,relative_path)
+    ) WITHOUT ROWID)",
+    "CREATE INDEX ops_file_pending ON ops_file_placement(root,relative_path) WHERE present=1 AND pending=1"
 };
 
 inline constexpr const char *sourceSchema = R"(CREATE TABLE ops_source_group(

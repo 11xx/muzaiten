@@ -378,7 +378,7 @@ def migrate(root):
             db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         Path(f"{store}.accepted").unlink()
     assert pair.cut() == "cut 2 2 0 0 0 0 1"
-    for store, previous, version in zip((pair.file, pair.history), prior, (7, 4)):
+    for store, previous, version in zip((pair.file, pair.history), prior, (8, 4)):
         with closing(sqlite3.connect(store)) as db:
             assert rows(db) == previous
             assert db.execute("PRAGMA user_version").fetchone() == (version,)
@@ -390,7 +390,7 @@ def migrate(root):
     print("Core 4 and History 1 stored facts, pair identity, trust and both command receipts survive upgrade")
 
     with closing(sqlite3.connect(pair.file)) as db:
-        db.execute("PRAGMA user_version=8")
+        db.execute("PRAGMA user_version=99")
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     before = pair.file.read_bytes()
     pair.call("read", fail="Unsupported Core schema")

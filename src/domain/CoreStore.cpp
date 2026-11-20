@@ -2,6 +2,7 @@
 
 #include "app/StorePathChecks.h"
 #include "domain/CoreSchema.h"
+#include "domain/FilePlacementsSql.h"
 #include "domain/PairProtocol.h"
 #include "domain/PairSchema.h"
 #include "domain/GenerationLease.h"
@@ -190,7 +191,7 @@ enum class FileState {
     Missing = -1, Empty = 0, Catalogue = catalogueSchemaVersion,
     Assertions = assertionSchemaVersion, Views = viewSchemaVersion,
     Commands = commandSchemaVersion, Pair = pairSchemaVersion, Observation = observationSchemaVersion,
-    Sources = schemaVersion
+    Sources = sourceSchemaVersion, FilePlacement = schemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -208,7 +209,8 @@ FileState diskFile(const fs::path &file)
     case commandSchemaVersion: return FileState::Commands;
     case pairSchemaVersion: return FileState::Pair;
     case observationSchemaVersion: return FileState::Observation;
-    case schemaVersion: return FileState::Sources;
+    case sourceSchemaVersion: return FileState::Sources;
+    case schemaVersion: return FileState::FilePlacement;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -231,8 +233,10 @@ int verifyInstallation(const Database &db, const GenerationId &generation)
         definitions.insert(std::begin(corePairSchema), std::end(corePairSchema));
     if (version >= observationSchemaVersion)
         definitions.insert(std::begin(observationSchema), std::end(observationSchema));
-    if (version >= schemaVersion)
+    if (version >= sourceSchemaVersion)
         definitions.insert(sourceSchema);
+    if (version >= schemaVersion)
+        definitions.insert(std::begin(filePlacementSchema), std::end(filePlacementSchema));
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
@@ -276,9 +280,13 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
         for (const auto *definition : corePairSchema) db.exec(definition);
     if (version < observationSchemaVersion)
         for (const auto *definition : observationSchema) db.exec(definition);
-    if (version < schemaVersion) {
+    if (version < sourceSchemaVersion) {
         db.exec(sourceSchema);
         SourceIndexWriter::backfill(db, cancelled);
+    }
+    if (version < schemaVersion) {
+        for (const auto *definition : filePlacementSchema) db.exec(definition);
+        if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     }
     tx.commit();
@@ -298,6 +306,7 @@ void initialize(const Database &db, const GenerationId &generation)
         for (const auto *definition : corePairSchema) db.exec(definition);
         for (const auto *definition : observationSchema) db.exec(definition);
         db.exec(sourceSchema);
+        for (const auto *definition : filePlacementSchema) db.exec(definition);
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
         const auto listener = TypeId::mint("listener").format();
         const auto origin = TypeId::mint("origin").format();
@@ -422,10 +431,10 @@ CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode,
         }
         if (writable) {
             sql.exec("PRAGMA synchronous=FULL");
-            // An existing schema-6 pair can verify both partners before
-            // backfill. Older schemas may need the pair tables to open.
-            const bool deferSources = forcePaired && connection->version == observationSchemaVersion;
-            if (connection->version < schemaVersion && !deferSources) {
+            // Pairs with the observation schema can verify both partners
+            // before upgrading. Older stores may need the pair tables to open.
+            const bool deferUpgrade = forcePaired && connection->version >= observationSchemaVersion;
+            if (connection->version < schemaVersion && !deferUpgrade) {
                 upgrade(sql, path.generation, cancelled);
                 connection->version = schemaVersion;
             }
@@ -442,6 +451,42 @@ CoreResult<CoreInstallation> CoreStore::installation() const
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
         return readInstallation(db->sql);
+    });
+}
+
+CoreResult<std::optional<FileScanToken>> CoreStore::fileRoot(std::string_view absoluteRoot) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < schemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "File placements require a Core schema upgrade");
+        checkScanPath(absoluteRoot, true);
+        return findFileRoot(db->sql, absoluteRoot);
+    });
+}
+
+CoreResult<std::optional<FilePlacement>> CoreStore::filePlacement(std::int64_t root, std::string_view relativePath) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < schemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "File placements require a Core schema upgrade");
+        checkScanPath(relativePath, false);
+        return readFilePlacement(db->sql, root, relativePath);
+    });
+}
+
+CoreResult<std::vector<FilePlacement>> CoreStore::filePlacements(std::int64_t root, std::string_view after,
+    unsigned limit, FilePlacementFilter filter) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < schemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "File placements require a Core schema upgrade");
+        if (limit > maxFilePlacementPage)
+            fail(CoreErrorCode::ResourceRefused, "File placement page exceeds the row limit");
+        if (!after.empty()) checkScanPath(after, false);
+        return readFilePlacements(db->sql, root, after, limit, filter);
     });
 }
 

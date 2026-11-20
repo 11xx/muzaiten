@@ -1,4 +1,5 @@
 #include "domain/DomainCoordinator.h"
+#include "domain/FilePlacementsSql.h"
 
 #include "db/AsyncStoreWorker.h"
 #include "domain/CoreSql.h"
@@ -143,6 +144,23 @@ std::size_t boundedBytes(const CoreCommand &command)
     if (std::holds_alternative<AdmitObservation>(command.body))
         // The checked helper result is capped at 2 MiB before selection.
         return 2 * 1024 * 1024;
+    if (const auto *root = std::get_if<BeginFileScan>(&command.body)) {
+        detail::checkScanPath(root->absoluteRoot, true);
+        return 1 + root->absoluteRoot.size();
+    }
+    if (const auto *placements = std::get_if<UpdateFilePlacements>(&command.body)) {
+        if (placements->files.size() > maxScanFileChanges)
+            detail::fail(CoreErrorCode::ResourceRefused, "File placement batch exceeds the row limit");
+        if (placements->files.empty())
+            detail::fail(CoreErrorCode::Rejected, "Empty file placement batch");
+        boundedCoordinate(placements->scan.generation);
+        std::size_t bytes = 1 + placements->scan.generation.size() + placements->files.size() * sizeof(ScanFileChange);
+        for (const auto &file : placements->files) {
+            detail::checkScanPath(file.relativePath, false);
+            bytes += file.relativePath.size();
+        }
+        return bytes;
+    }
     if (const auto *edit = std::get_if<EditAnnotation>(&command.body)) {
         boundedCoordinate(edit->listener);
         boundedCoordinate(edit->subject);

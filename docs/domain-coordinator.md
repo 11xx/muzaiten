@@ -203,6 +203,34 @@ modified rows requires a consistent store from an acknowledged cut.
 This operational data stays private to Core. Account grants, live
 availability and preferences come from the host at decision time.
 
+Core schema 8 holds private scan roots and file placements. A normalized
+absolute root gets a durable local coordinate. Each scan reserves an epoch
+for that root. Placement writes carry the selected generation and epoch
+and use the expected version at each relative path. A superseded scan
+cannot mark files absent. Incomplete directory walks can commit positive
+sightings. A previously populated root with no audio files is treated as
+unavailable.
+
+A placement reserves a file TypeID at its root and relative path. Its
+signature records byte size and modification time in epoch seconds with
+a nullable nanosecond fraction. A zero fraction is known when present.
+New and changed files are pending. Changes in signature or presence
+advance the placement version, which identifies the observation a tag
+fill must verify. Removing a file preserves its placement. Two selected
+roots have separate placements, even when their coverage overlaps.
+
+The root and placement keys provide exact path reads and bounded,
+ordered pages. The pending index covers present pending files. Private
+placement changes leave catalogue frontiers and portable holdings alone.
+The writer records the transaction's assigned file IDs and versions with
+its command receipt. An exact replay returns those original values
+even after the scan or placements have advanced.
+
+Schema 7 readers can still open catalogue and source snapshots. A
+placement read requires schema 8. The exclusive writer adds the tables
+and index atomically after verifying the paired stores, preserving the
+accepted-source index and the existing acknowledgement state.
+
 History schema 2 adds `ops_pair_receipt`, keyed by the same token with the
 sequence and Core frontier, the original History outcome and optional
 diagnostic. History accepts the next contiguous event. Its receipt

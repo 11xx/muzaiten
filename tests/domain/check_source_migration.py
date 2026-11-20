@@ -53,7 +53,7 @@ def state(directory, versions):
             assert db.execute("PRAGMA user_version").fetchone() == (version,)
             assert db.execute("PRAGMA foreign_key_check").fetchall() == []
             tables = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name!='ops_source_group' "
-                                "AND name NOT GLOB 'history_count_*'")
+                                "AND name NOT GLOB 'ops_file_*' AND name NOT GLOB 'history_count_*'")
             result[store] = {name: sorted(db.execute(f'SELECT * FROM "{name}"').fetchall(), key=repr)
                              for (name,) in tables}
         result[store]["witness"] = (directory / f"{store}.accepted").read_bytes()
@@ -75,9 +75,9 @@ def migrate(root, label):
         with closing(sqlite3.connect(core)) as db:
             assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='ops_source_group'").fetchone()
     inspect(root, info, "--migrate")
-    assert state(directory, (7, 4)) == before
+    assert state(directory, (8, 4)) == before
     inspect(root, info, "--reopen")
-    assert state(directory, (7, 4)) == before
+    assert state(directory, (8, 4)) == before
     with closing(sqlite3.connect(core)) as db:
         assert db.execute("SELECT canonical FROM ops_source_group").fetchall() == (
             [(paired.R,)] if label == "sources" else [])

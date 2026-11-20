@@ -898,6 +898,7 @@ add_library(muzaiten_domain STATIC
     src/domain/CorePath.cpp
     src/domain/CoreStore.cpp
     src/domain/CoreCommands.cpp
+    src/domain/FilePlacements.cpp
     src/extensions/CatalogueObservation.cpp
     src/domain/GenerationLease.cpp
     src/domain/DomainCoordinator.cpp
