@@ -1,4 +1,6 @@
 #include "extensions/ExtensionHost.h"
+
+#include "domain/DomainCoordinator.h"
 #include "extensions/ExtensionArtworkWorker.h"
 #include "extensions/ExtensionAuth.h"
 #include "extensions/ExtensionCatalogueWire.h"
@@ -205,6 +207,7 @@ public:
     QHash<QObject *, CatalogueNavigation> catalogue;
     QHash<QUuid, std::shared_ptr<CatalogueRoute>> catalogueRoutes;
     QHash<Async::RequestId, ArtworkPending> artwork;
+    QPointer<muzaiten::domain::DomainCoordinator> catalogueOwner;
     QThreadPool artworkWorker;
     quint64 nextNavigation = 0;
     Async::RequestId nextRequest = 0;
@@ -1805,6 +1808,38 @@ ExtensionHost::prepareCatalogueObservation(const ExtensionCatalogue::Observation
     case SubjectKind::Link: return std::unexpected(ObservationError{ObservationError::BrowseOnly});
     }
     Q_UNREACHABLE();
+}
+void ExtensionHost::bindCatalogueOwner(muzaiten::domain::DomainCoordinator &owner)
+{
+    Q_ASSERT(QThread::currentThread() == thread() && owner.thread() == thread());
+    Q_ASSERT(!d->catalogueOwner);
+    d->catalogueOwner = &owner;
+}
+void ExtensionHost::admitCatalogue(ExtensionCatalogue::AdmissionRequest request, ExtensionCatalogue::AdmissionReply reply)
+{
+    Q_ASSERT(QThread::currentThread() == thread());
+    using namespace ExtensionCatalogue;
+    using namespace muzaiten::domain;
+    if (!d->catalogueOwner || d->shuttingDown) {
+        reply(std::unexpected(CoreError{CoreErrorCode::Unopened, "Catalogue admission is unavailable"}));
+        return;
+    }
+    if (request.id.isNull()) {
+        reply(std::unexpected(CoreError{CoreErrorCode::Rejected, "Missing catalogue admission ID"}));
+        return;
+    }
+    auto checked = prepareCatalogueObservation(request.selection);
+    if (!checked) {
+        const auto code = checked.error().code;
+        const bool stale = code == ObservationError::StaleSelection || code == ObservationError::SubjectMismatch;
+        reply(std::unexpected(CoreError{stale ? CoreErrorCode::StaleRevision : CoreErrorCode::Rejected,
+            stale ? "Catalogue selection is stale" : "Catalogue selection cannot be admitted"}));
+        return;
+    }
+    const auto submitted = d->catalogueOwner->submit(this, CoreCommand{
+        request.id.toString(QUuid::WithoutBraces).toStdString(),
+        AdmitObservation{std::make_shared<PreparedObservation>(std::move(*checked))}, {}}, reply);
+    if (!submitted) reply(std::unexpected(submitted.error()));
 }
 void ExtensionHost::closeCatalogueDetail(QUuid route)
 {

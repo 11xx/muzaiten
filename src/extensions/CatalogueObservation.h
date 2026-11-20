@@ -18,6 +18,13 @@ struct ObservationSelection {
     Detail expected;
 };
 
+struct AdmissionRequest {
+    ObservationSelection selection;
+    QUuid id; // Reused for retries of the same explicit act.
+};
+using AdmissionResult = muzaiten::domain::CoreResult<muzaiten::domain::CoreCommandOutcome>;
+using AdmissionReply = std::function<void(AdmissionResult)>;
+
 // Durable lookup coordinate within the host profile.
 struct ObservationIdentity {
     QString extension, account;
@@ -54,7 +61,10 @@ public:
     const Item &checkedItem() const { return item; }
     const QList<ObservationIdentity> &requiredIdentities() const { return required; }
 
-    // The caller authorizes admission and checks the selection again at the write handoff.
+    // Encodes the durable act before the writer allocates IDs or timestamps it.
+    [[nodiscard]] muzaiten::musicdata::Bytes encodeAct() const;
+
+    // The host authorizes admission at the write handoff.
     [[nodiscard]] std::expected<muzaiten::domain::AdmitCatalogue, ObservationError>
     materialize(const ObservationAssignments &assignments, const ObservationFact &fact) const;
 

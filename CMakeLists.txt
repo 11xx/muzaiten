@@ -808,7 +808,6 @@ set(MUZAITEN_RUNTIME_SOURCES
     src/runtime/RuntimeHost.cpp
     src/runtime/ScanService.cpp
     src/runtime/SnapshotPublisher.cpp
-    src/extensions/CatalogueObservation.cpp
     src/extensions/ExtensionAuth.cpp
     src/extensions/ExtensionArtworkWorker.cpp
     src/extensions/ExtensionHost.cpp
@@ -832,6 +831,7 @@ set(MUZAITEN_APPLICATION_SOURCES
 set(MUZAITEN_UNASSIGNED_SOURCES ${MUZAITEN_SOURCES})
 list(REMOVE_ITEM MUZAITEN_UNASSIGNED_SOURCES
     src/app/main.cpp
+    src/extensions/CatalogueObservation.cpp
     resources/resources.qrc
     ${MUZAITEN_CORE_SOURCES}
     ${MUZAITEN_SEARCH_SOURCES}
@@ -895,6 +895,7 @@ add_library(muzaiten_domain STATIC
     src/domain/CorePath.cpp
     src/domain/CoreStore.cpp
     src/domain/CoreCommands.cpp
+    src/extensions/CatalogueObservation.cpp
     src/domain/GenerationLease.cpp
     src/domain/DomainCoordinator.cpp
     src/domain/PairProtocol.cpp
@@ -1012,7 +1013,7 @@ target_link_libraries(muzaiten_runtime PUBLIC
     muzaiten_reco muzaiten_scanner muzaiten_scrobble muzaiten_search
     Qt6::Core Qt6::Concurrent Qt6::DBus Qt6::Network Qt6::Sql
     PkgConfig::GSTREAMER PkgConfig::TAGLIB PkgConfig::ZSTD
-    PRIVATE PkgConfig::SECRET PkgConfig::SODIUM PNG::PNG JPEG::JPEG muzaiten_musicdata
+    PRIVATE PkgConfig::SECRET PkgConfig::SODIUM PNG::PNG JPEG::JPEG muzaiten_domain
 )
 
 add_library(muzaiten_artwork STATIC ${MUZAITEN_ARTWORK_SOURCES})

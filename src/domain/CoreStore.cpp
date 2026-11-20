@@ -188,7 +188,7 @@ using musicdata::TypeId;
 enum class FileState {
     Missing = -1, Empty = 0, Catalogue = catalogueSchemaVersion,
     Assertions = assertionSchemaVersion, Views = viewSchemaVersion,
-    Commands = commandSchemaVersion, Pair = schemaVersion
+    Commands = commandSchemaVersion, Pair = pairSchemaVersion, Observation = schemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -204,7 +204,8 @@ FileState diskFile(const fs::path &file)
     case assertionSchemaVersion: return FileState::Assertions;
     case viewSchemaVersion: return FileState::Views;
     case commandSchemaVersion: return FileState::Commands;
-    case schemaVersion: return FileState::Pair;
+    case pairSchemaVersion: return FileState::Pair;
+    case schemaVersion: return FileState::Observation;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -223,8 +224,10 @@ int verifyInstallation(const Database &db, const GenerationId &generation)
         definitions.insert(std::begin(viewSchema), std::end(viewSchema));
     if (version >= commandSchemaVersion)
         definitions.insert(std::begin(commandSchema), std::end(commandSchema));
-    if (version >= schemaVersion)
+    if (version >= pairSchemaVersion)
         definitions.insert(std::begin(corePairSchema), std::end(corePairSchema));
+    if (version >= schemaVersion)
+        definitions.insert(std::begin(observationSchema), std::end(observationSchema));
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
@@ -264,8 +267,10 @@ void upgrade(const Database &db, const GenerationId &generation)
     if (version < viewSchemaVersion) installViewIndexes(db);
     if (version < commandSchemaVersion)
         for (const auto *definition : commandSchema) db.exec(definition);
-    if (version < schemaVersion) {
+    if (version < pairSchemaVersion)
         for (const auto *definition : corePairSchema) db.exec(definition);
+    if (version < schemaVersion) {
+        for (const auto *definition : observationSchema) db.exec(definition);
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     }
     tx.commit();
@@ -283,6 +288,7 @@ void initialize(const Database &db, const GenerationId &generation)
         installViewIndexes(db);
         for (const auto *definition : commandSchema) db.exec(definition);
         for (const auto *definition : corePairSchema) db.exec(definition);
+        for (const auto *definition : observationSchema) db.exec(definition);
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
         const auto listener = TypeId::mint("listener").format();
         const auto origin = TypeId::mint("origin").format();
@@ -395,9 +401,12 @@ CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode,
             connection->version = verifyInstallation(sql, path.generation);
             if (connection->version < static_cast<int>(state))
                 fail(CoreErrorCode::UnknownSchema, "Core WAL predates its checkpointed schema");
-            if (writable && connection->version < schemaVersion
-                && privateFileExists(path.file.native() + ".accepted"))
-                fail(CoreErrorCode::RecoveryRequired, "Core schema predates its acknowledged write witness");
+            if (writable && connection->version < schemaVersion) {
+                if (connection->version >= pairSchemaVersion)
+                    checkWitness(sql, readInstallation(sql).writerOrigin, false);
+                else if (privateFileExists(path.file.native() + ".accepted"))
+                    fail(CoreErrorCode::RecoveryRequired, "Core schema predates its acknowledged write witness");
+            }
             if (writable) sql.exec("COMMIT");
         }
         if (writable) {

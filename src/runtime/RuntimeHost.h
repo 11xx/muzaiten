@@ -21,6 +21,7 @@ class PlaybackBackend;
 class QThread;
 class SnapshotPublisher;
 class SettingsMirror;
+namespace muzaiten::domain { class GenerationId; }
 
 struct RuntimeEnvironment {
     std::shared_ptr<SettingsMirror> stateSettings;
@@ -40,6 +41,8 @@ public:
     RuntimeHost(Mode mode, BackendFactory backendFactory = {}, QObject *parent = nullptr);
     ~RuntimeHost() override;
     void start(const StoreGeneration &generation);
+    // Compose an explicitly initialized catalogue owner for an isolated profile.
+    void start(const StoreGeneration &generation, const muzaiten::domain::GenerationId &catalogue);
     void shutdown(std::chrono::milliseconds budget = std::chrono::milliseconds(5000));
     // Owning-thread setup and inspection for Inline tests only.
     AppCore *inlineRuntime() const;
@@ -98,6 +101,7 @@ signals:
 
 private:
     friend class CoreClient;
+    void startWithCatalogue(const StoreGeneration &generation, const muzaiten::domain::GenerationId *catalogue);
     void enqueue(Async::RequestId request, CoreCommand command);
     void enqueueWork(Async::RequestId request, QObject *context,
                      std::function<QJsonObject(AppCore &)> work,

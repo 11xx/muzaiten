@@ -3,6 +3,7 @@
 #include "app/AppCore.h"
 #include "db/Database.h"
 #include "db/SettingsStore.h"
+#include "domain/DomainCoordinator.h"
 #include "extensions/ExtensionHost.h"
 #include "scrobble/LastFmScrobbler.h"
 #include "scrobble/ListenBrainzHub.h"
@@ -21,6 +22,7 @@
 struct RuntimeHost::State {
     QPointer<AppCore> core;
     QPointer<SnapshotPublisher> publisher;
+    QPointer<muzaiten::domain::DomainCoordinator> catalogueOwner;
     std::atomic<bool> stopping = false;
     std::atomic<bool> clean = false;
     std::atomic<bool> reported = false;
@@ -200,8 +202,30 @@ AppCore *RuntimeHost::inlineRuntime() const
 
 void RuntimeHost::start(const StoreGeneration &generation)
 {
+    startWithCatalogue(generation, nullptr);
+}
+
+void RuntimeHost::start(const StoreGeneration &generation, const muzaiten::domain::GenerationId &catalogue)
+{
+    startWithCatalogue(generation, &catalogue);
+}
+
+void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const muzaiten::domain::GenerationId *catalogue)
+{
+    using namespace muzaiten::domain;
     if (m_started || m_stopping) return;
     m_started = true;
+    std::optional<HistoryPath> pair;
+    if (catalogue) {
+        auto path = HistoryPath::checked(generation.profile(), *catalogue);
+        if (!path) {
+            const StartupStorage::Report report{{{QStringLiteral("catalogue"), {},
+                QString::fromStdString(path.error().detail), true}}, QStringLiteral("initialize")};
+            QMetaObject::invokeMethod(this, [this, report] { emit startupFailed(report); }, Qt::QueuedConnection);
+            return;
+        }
+        pair = std::move(*path);
+    }
     m_dispatcher = new QObject;
     if (m_mode == Mode::Threaded) {
         m_thread = new QThread;
@@ -214,7 +238,7 @@ void RuntimeHost::start(const StoreGeneration &generation)
     const auto state = m_state;
     const QPointer<QObject> dispatcher = m_dispatcher;
     const auto factory = m_backendFactory;
-    QMetaObject::invokeMethod(dispatcher, [receiver, state, dispatcher, factory, generation] {
+    QMetaObject::invokeMethod(dispatcher, [receiver, state, dispatcher, factory, generation, pair = std::move(pair)] {
         if (state->stopping || !dispatcher) return;
         try {
             state->core = new AppCore(generation, factory ? factory() : nullptr, dispatcher);
@@ -292,11 +316,28 @@ void RuntimeHost::start(const StoreGeneration &generation)
                 if (receiver) emit receiver->environmentReady(environment);
             }, Qt::QueuedConnection);
             publisher->publish();
-            QMetaObject::invokeMethod(host, [receiver] {
-                if (!receiver || receiver->m_stopping) return;
-                receiver->m_ready = true;
-                emit receiver->ready();
-            }, Qt::QueuedConnection);
+            const auto ready = [receiver](CoreResult<void> opened) {
+                if (!receiver) return;
+                QMetaObject::invokeMethod(receiver, [receiver, opened = std::move(opened)] {
+                    if (!receiver || receiver->m_stopping) return;
+                    if (!opened) {
+                        const StartupStorage::Report report{{{QStringLiteral("catalogue"), {},
+                            QString::fromStdString(opened.error().detail), true}}, QStringLiteral("initialize")};
+                        emit receiver->startupFailed(report);
+                        return;
+                    }
+                    receiver->m_ready = true;
+                    emit receiver->ready();
+                }, Qt::QueuedConnection);
+            };
+            if (pair) {
+                auto *owner = new DomainCoordinator(*pair, DomainOpen::ExistingPair, ready);
+                owner->setParent(&core);
+                state->catalogueOwner = owner;
+                core.extensionHost()->bindCatalogueOwner(*owner);
+            } else {
+                ready({});
+            }
         } catch (const StartupStorage::Failure &failure) {
             QMetaObject::invokeMethod(receiver, [receiver, report = failure.report] {
                 if (receiver) emit receiver->startupFailed(report);
@@ -426,8 +467,12 @@ void RuntimeHost::shutdown(std::chrono::milliseconds budget)
                 }, Qt::QueuedConnection);
             }
         };
-        if (state->core) state->core->beginShutdown(finish, budget);
-        else finish(true);
+        const auto stopCore = [state, finish, budget] {
+            if (state->core) state->core->beginShutdown(finish, budget);
+            else finish(true);
+        };
+        if (state->catalogueOwner) state->catalogueOwner->close(stopCore);
+        else stopCore();
     }, Qt::QueuedConnection);
     const qint64 timeout = std::max<qint64>(0, budget.count());
     QTimer::singleShot(std::chrono::milliseconds(timeout), this, [receiver, state] {

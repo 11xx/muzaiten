@@ -104,6 +104,27 @@ paired read or startup to return an error if the drain still fails.
 Another relevant change, a paired request or an owner reopen can retry.
 Missing, mismatched or rewound companions require explicit recovery.
 
+## Selected catalogue observations
+
+A native extension host hands an explicit observation act to the Core
+lane after checking the selected result's live route, helper approval,
+readiness, process and account binding. The coordinator must own the
+initialized isolated pair. Core timestamps the first acceptance and
+resolves the subject, its account listing, and every referenced artist in
+the writer transaction. It mints typed IDs for new coordinates and a
+fresh evidence ID for the act. The same transaction writes the bare
+holdings and private evidence, records any invalidation, and commits the
+original result with its acknowledgement stamp. The operation needs no
+History write to hold the observation.
+
+The client ID binds the exact scoped coordinates and projected listing,
+attribution and metadata values, including ordered credits and value
+states. Navigation, helper process generations, playability, artwork and
+the writer's timestamp do not enter the act identity. A retry returns the
+original subject, listing, evidence and artist IDs and acceptance frontier.
+Reusing the client ID for a different act is refused. A new UUID records
+new evidence for the same subject when its metadata or credits change.
+
 ## Private operation records
 
 Core schema 5 adds `ops_pair_event`, keyed by a unique token with an
@@ -114,6 +135,15 @@ origin trust change creates an event even if Core has no associated
 assertion keys. `ops_pair_progress` binds the History writer origin and
 tracks the contiguous settled sequence, number of quarantines and first
 diagnostic. Fact frontiers can stay equal across different operations.
+
+Core schema 6 adds the binary-keyed `ops_observation_identity` table. Its
+primary key comprises the approved extension, retained local account,
+service, item token, opaque key, subject kind and record kind. The table
+resolves each coordinate to one held TypeID. It stays private to the
+generation. Documents use the registered account listing and
+`private-metadata/1` evidence records. The mapping and acceptance receipt
+are outside the document model. A schema 5 upgrade keeps the pair ledger,
+receipts and acknowledgement stamps.
 
 History schema 2 adds `ops_pair_receipt`, keyed by the same token with the
 sequence and Core frontier, the original History outcome and optional

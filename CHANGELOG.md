@@ -4,6 +4,10 @@
 
 ### Added
 
+- The isolated catalogue runtime admits explicitly selected results as private
+  Core observations. Account-scoped subject, listing and artist IDs persist
+  across restarts, and a retry returns the original observation receipt.
+
 - The isolated domain coordinator recovers mixed Core and History
   observations by stable operation ID, propagates Core invalidations to
   affected listens, and opens a paired SQLite read cut. Pending operations

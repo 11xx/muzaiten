@@ -239,6 +239,30 @@ void CoreClient::queryCatalogue(QUuid route, quint64 serial, ExtensionCatalogue:
         host.queryCatalogueRoute(route, serial, std::move(request));
     });
 }
+void CoreClient::admitCatalogue(QObject &requester, ExtensionCatalogue::AdmissionRequest request,
+                               ExtensionCatalogue::AdmissionReply reply)
+{
+    using namespace muzaiten::domain;
+    Q_ASSERT(requester.thread() == thread());
+    const QPointer<QObject> interest(&requester);
+    const auto live = std::make_shared<std::atomic_bool>(true);
+    const auto closed = connect(&requester, &QObject::destroyed, this, [live] { live->store(false); });
+    const auto finish = [receiver = QPointer(this), interest, closed, reply = std::move(reply)]
+        (ExtensionCatalogue::AdmissionResult result) {
+        if (!receiver) return;
+        QMetaObject::invokeMethod(receiver, [interest, closed, reply, result = std::move(result)]() mutable {
+            QObject::disconnect(closed);
+            if (interest && reply) reply(std::move(result));
+        }, Qt::QueuedConnection);
+    };
+    query(this, [live, request = std::move(request), finish](AppCore &core) mutable {
+        if (live->load()) core.extensionHost()->admitCatalogue(std::move(request), finish);
+        return QJsonObject{};
+    }, [finish](Async::Result<QJsonObject> result) {
+        if (!result.ok())
+            finish(std::unexpected(CoreError{CoreErrorCode::Unopened, "Catalogue runtime is unavailable"}));
+    });
+}
 void CoreClient::closeCatalogueDetail(QUuid route)
 {
     post([route](AppCore &core) { if (auto *host = core.extensionHost()) host->closeCatalogueDetail(route); });

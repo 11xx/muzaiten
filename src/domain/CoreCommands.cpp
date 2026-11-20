@@ -2,11 +2,13 @@
 
 #include "domain/CoreViewsInternal.h"
 #include "domain/PairProtocol.h"
+#include "extensions/CatalogueObservation.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QtEndian>
 
 #include <algorithm>
@@ -274,11 +276,103 @@ Bytes fingerprint(const AdmitCatalogue &batch, const std::function<bool()> &canc
     return body.result();
 }
 
+Bytes fingerprint(const ExtensionCatalogue::PreparedObservation &observation)
+{
+    const auto act = observation.encodeAct();
+    CatalogueFingerprint hash;
+    hash.add(QByteArrayView(reinterpret_cast<const char *>(act.data()), static_cast<qsizetype>(act.size())));
+    auto result = hash.result();
+    // The version byte also distinguishes this act from legacy batch digests.
+    result.insert(result.begin(), 1);
+    return result;
+}
+
+CatalogueCommit acceptBatch(const Database &db, const AdmitCatalogue &batch, const std::function<bool()> &cancelled)
+{
+    std::vector<CatalogueRecord> records;
+    records.reserve(batch.records.size());
+    for (const auto &record : batch.records) records.push_back({record.kind, record.body});
+    return acceptCatalogue(db, {{batch.carrier, batch.origin, batch.exportGeneration,
+        batch.playlist, batch.profile}, records}, cancelled);
+}
+
+std::string mintUnused(const Database &db, std::string_view kind)
+{
+    for (;;) {
+        auto id = TypeId::mint(kind).format();
+        if (!identityRow(db, id)) return id;
+    }
+}
+
+struct ObservationCoordinate {
+    explicit ObservationCoordinate(const ExtensionCatalogue::ObservationIdentity &key)
+        : extension(key.extension.toStdString()), account(key.account.toStdString()),
+          service(key.ref.service.toStdString()), item(key.ref.item.toStdString()), opaqueKey(key.ref.key.toStdString()),
+          subjectKind(static_cast<RowId>(key.subjectKind)), recordKind(recordName(key.recordKind))
+    {}
+
+    std::optional<std::string> find(const Database &db) const
+    {
+        Query row(db, R"(SELECT public_id FROM ops_observation_identity
+            WHERE extension=?1 AND account=?2 AND service=?3 AND item=?4 AND opaque_key=?5
+                AND subject_kind=?6 AND record_kind=?7)", extension, account, service, item, opaqueKey, subjectKind, recordKind);
+        if (!row.next()) return {};
+        return std::string(row.text(0));
+    }
+
+    void insert(const Database &db, std::string_view id) const
+    {
+        write(db, "INSERT INTO ops_observation_identity VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            extension, account, service, item, opaqueKey, subjectKind, recordKind, id);
+    }
+
+    std::string extension, account, service, item, opaqueKey;
+    RowId subjectKind;
+    std::string_view recordKind;
+};
+
+CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue::PreparedObservation &observation,
+    const std::function<bool()> &cancelled, CatalogueCommit &commit)
+{
+    ExtensionCatalogue::ObservationAssignments assignments;
+    std::vector<std::pair<ObservationCoordinate, std::string>> fresh;
+    const auto &keys = observation.requiredIdentities();
+    for (const auto &key : keys) {
+        checkCancelled(cancelled);
+        ObservationCoordinate coordinate(key);
+        auto id = coordinate.find(db);
+        if (!id) {
+            id = mintUnused(db, coordinate.recordKind);
+            fresh.emplace_back(std::move(coordinate), *id);
+        }
+        assignments.insert(key, std::move(*id));
+    }
+    const auto evidence = mintUnused(db, "evidence");
+    const auto at = QDateTime::currentMSecsSinceEpoch();
+    const auto batch = observation.materialize(assignments, {evidence, readInstallation(db).writerOrigin, at});
+    if (!batch) fail(CoreErrorCode::Rejected, "Invalid prepared catalogue observation");
+    commit = acceptBatch(db, *batch, cancelled);
+    for (const auto &[key, id] : fresh) key.insert(db, id);
+
+    ObservationAdmission result{assignments.value(keys[0]), assignments.value(keys[1]), evidence, {}};
+    for (qsizetype index = 2; index < keys.size(); ++index)
+        result.artists.push_back(assignments.value(keys[index]));
+    return {commit.frontier, commit.changed, false, {}, std::move(result)};
+}
+
 Bytes encodeOutcome(const CoreCommandOutcome &outcome)
 {
     auto body = object();
     setMember(body, "changed", Value{outcome.changed});
     setMember(body, "revisions", idArray(outcome.revisions));
+    if (const auto &observation = outcome.observation) {
+        auto value = object();
+        setMember(value, "subject", stringValue(observation->subject));
+        setMember(value, "listing", stringValue(observation->listing));
+        setMember(value, "evidence", stringValue(observation->evidence));
+        setMember(value, "artists", idArray(observation->artists));
+        setMember(body, "observation", std::move(value));
+    }
     return encodeRecord(body);
 }
 
@@ -291,6 +385,16 @@ CoreCommandOutcome previousOutcome(const Query &row)
     if (!changed || !ids || row.integer(2) < 0) fail(CoreErrorCode::Storage, "Invalid Core command receipt");
     CoreCommandOutcome outcome{static_cast<std::uint64_t>(row.integer(2)), *changed, true, {}};
     for (const auto &id : *ids) outcome.revisions.emplace_back(asText(id));
+    if (const auto *value = member(body, "observation")) {
+        const auto subject = textMember(*value, "subject");
+        const auto listing = textMember(*value, "listing");
+        const auto evidence = textMember(*value, "evidence");
+        const auto *artists = get<Value::Array>(member(*value, "artists"));
+        if (subject.empty() || listing.empty() || evidence.empty() || !artists)
+            fail(CoreErrorCode::Storage, "Invalid Core observation receipt");
+        auto &observation = outcome.observation.emplace(std::string(subject), std::string(listing), std::string(evidence));
+        for (const auto &artist : *artists) observation.artists.emplace_back(asText(artist));
+    }
     return outcome;
 }
 
@@ -320,7 +424,8 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     const auto *edit = std::get_if<EditAnnotation>(&command.body);
     const auto *batch = std::get_if<AdmitCatalogue>(&command.body);
     const auto *trust = std::get_if<SetOriginTrust>(&command.body);
-    const std::string_view kind = edit ? "annotation" : batch ? "catalogue" : "trust";
+    const auto *observation = std::get_if<AdmitObservation>(&command.body);
+    const std::string_view kind = edit ? "annotation" : trust ? "trust" : "catalogue";
 
     auto act = object();
     Bytes body;
@@ -330,6 +435,9 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         body = encodeRecord(act);
     } else if (batch) {
         body = fingerprint(*batch, cancelled);
+    } else if (observation) {
+        if (!observation->selection()) fail(CoreErrorCode::Rejected, "Missing checked catalogue observation");
+        body = fingerprint(*observation->selection());
     } else {
         if (trust->decision != UserTrust::Grant && trust->decision != UserTrust::Revoke)
             fail(CoreErrorCode::Rejected, "Invalid Core trust decision");
@@ -346,6 +454,8 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             if (prior.text(0) != kind || !std::ranges::equal(prior.bytes(1), body))
                 fail(CoreErrorCode::Rejected, edit ? "WRITE-EDIT-REUSED" : "CORE-COMMAND-ID-REUSED");
             auto outcome = previousOutcome(prior);
+            if (bool(outcome.observation) != bool(observation))
+                fail(CoreErrorCode::Storage, "Core receipt result does not match the command");
             if (edit) {
                 const auto current = editGroup(db, *edit, budget);
                 requireReachable(reachesReceipt(db, current, outcome.revisions, budget));
@@ -374,12 +484,10 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     if (edit) {
         outcome = mintEdit(db, command.id, *edit, std::move(act), *group, cancelled, commit);
     } else if (batch) {
-        std::vector<CatalogueRecord> records;
-        records.reserve(batch->records.size());
-        for (const auto &record : batch->records) records.push_back({record.kind, record.body});
-        commit = acceptCatalogue(db, {{batch->carrier, batch->origin, batch->exportGeneration,
-            batch->playlist, batch->profile}, records}, cancelled);
+        commit = acceptBatch(db, *batch, cancelled);
         outcome = {commit.frontier, commit.changed, false, {}};
+    } else if (observation) {
+        outcome = admitObservation(db, *observation->selection(), cancelled, commit);
     } else {
         commit = changeUserTrust(db, trust->origin, trust->decision, cancelled);
         outcome = {commit.frontier, commit.changed, false, {}};

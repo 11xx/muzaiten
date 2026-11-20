@@ -2,6 +2,9 @@
 
 #include "domain/HistoryStore.h"
 
+class ExtensionHost;
+namespace ExtensionCatalogue { class PreparedObservation; }
+
 namespace muzaiten::domain {
 
 struct CatalogueItem {
@@ -14,6 +17,18 @@ struct AdmitCatalogue {
     std::string origin, exportGeneration, playlist;
     musicdata::ValueProfile profile = musicdata::ValueProfile::Muzaiten;
     std::vector<CatalogueItem> records;
+};
+
+class AdmitObservation {
+public:
+    const ExtensionCatalogue::PreparedObservation *selection() const { return checked.get(); }
+
+private:
+    friend class ::ExtensionHost;
+    explicit AdmitObservation(std::shared_ptr<const ExtensionCatalogue::PreparedObservation> selection)
+        : checked(std::move(selection)) {}
+
+    std::shared_ptr<const ExtensionCatalogue::PreparedObservation> checked;
 };
 
 struct SetOriginTrust {
@@ -31,11 +46,17 @@ struct EditAnnotation {
 };
 
 struct CoreCommand {
-    // For an annotation this is also the portable edit TypeID. Catalogue
-    // and trust commands use an independent, opaque client ID.
+    // For an annotation this is also the portable edit TypeID. Other
+    // commands use an independent, opaque client ID.
     std::string id;
-    std::variant<AdmitCatalogue, SetOriginTrust, EditAnnotation> body;
+    std::variant<AdmitCatalogue, SetOriginTrust, EditAnnotation, AdmitObservation> body;
     std::optional<std::uint64_t> expectedFrontier;
+};
+
+struct ObservationAdmission {
+    std::string subject, listing, evidence;
+    std::vector<std::string> artists;
+    bool operator==(const ObservationAdmission &) const = default;
 };
 
 struct CoreCommandOutcome {
@@ -43,6 +64,7 @@ struct CoreCommandOutcome {
     std::optional<std::uint64_t> acceptedFrontier;
     bool changed, replayed;
     std::vector<std::string> revisions;
+    std::optional<ObservationAdmission> observation = {};
 };
 
 struct ListenCommand {

@@ -139,6 +139,9 @@ std::size_t boundedBytes(const CoreCommand &command)
         // Include per-record dispatch storage and charge empty batches a slot.
         return 1 + bytes + batch->records.size() * sizeof(CatalogueItem);
     }
+    if (std::holds_alternative<AdmitObservation>(command.body))
+        // The checked helper result is capped at 2 MiB before selection.
+        return 2 * 1024 * 1024;
     if (const auto *edit = std::get_if<EditAnnotation>(&command.body)) {
         boundedCoordinate(edit->listener);
         boundedCoordinate(edit->subject);

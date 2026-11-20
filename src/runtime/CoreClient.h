@@ -7,6 +7,7 @@
 #include "runtime/AnalysisService.h"
 
 #include "runtime/RuntimeHost.h"
+#include "extensions/CatalogueObservation.h"
 
 #include <QPointer>
 #include <chrono>
@@ -157,6 +158,8 @@ public:
     Async::RequestId barrier(QObject *context, std::function<void()> done);
     void openCatalogue(QUuid route, quint64 serial, QString extension, QString destination);
     void queryCatalogue(QUuid route, quint64 serial, ExtensionCatalogue::Query query);
+    void admitCatalogue(QObject &requester, ExtensionCatalogue::AdmissionRequest request,
+                        ExtensionCatalogue::AdmissionReply reply);
     void requestCatalogueArtwork(ExtensionArtwork::RouteRequest request);
     void closeCatalogueDetail(QUuid route);
     void closeCatalogue(QUuid route);

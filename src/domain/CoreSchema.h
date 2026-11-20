@@ -9,7 +9,8 @@ inline constexpr int catalogueSchemaVersion = 1;
 inline constexpr int assertionSchemaVersion = 2;
 inline constexpr int viewSchemaVersion = 3;
 inline constexpr int commandSchemaVersion = 4;
-inline constexpr int schemaVersion = 5;
+inline constexpr int pairSchemaVersion = 5;
+inline constexpr int schemaVersion = 6;
 
 // The exact definitions are also the constant-size installation check.
 inline constexpr const char *catalogueSchema[] = {
@@ -203,6 +204,20 @@ inline constexpr const char *commandSchema[] = {
         body BLOB NOT NULL,
         result BLOB NOT NULL,
         accepted_frontier INTEGER NOT NULL CHECK(typeof(accepted_frontier)='integer' AND accepted_frontier>=0)
+    ) WITHOUT ROWID)",
+};
+
+inline constexpr const char *observationSchema[] = {
+    R"(CREATE TABLE ops_observation_identity(
+        extension TEXT NOT NULL COLLATE BINARY,
+        account TEXT NOT NULL COLLATE BINARY,
+        service TEXT NOT NULL COLLATE BINARY,
+        item TEXT NOT NULL COLLATE BINARY,
+        opaque_key TEXT NOT NULL COLLATE BINARY,
+        subject_kind INTEGER NOT NULL,
+        record_kind TEXT NOT NULL COLLATE BINARY,
+        public_id TEXT NOT NULL COLLATE BINARY UNIQUE REFERENCES identity(public_id),
+        PRIMARY KEY(extension,account,service,item,opaque_key,subject_kind,record_kind)
     ) WITHOUT ROWID)",
 };
 

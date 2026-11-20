@@ -8,7 +8,9 @@
 namespace ExtensionCatalogue {
 inline const QString capability = QStringLiteral("catalogue");
 
-enum class SubjectKind { Track, Recording, Release, ReleaseGroup, Artist, Work, Playlist, Genre, Link };
+// These values are part of the private Core observation coordinate.
+enum class SubjectKind { Track = 0, Recording = 1, Release = 2, ReleaseGroup = 3,
+                         Artist = 4, Work = 5, Playlist = 6, Genre = 7, Link = 8 };
 enum class ReportedScope { Unspecified, Account, Public };
 enum class PrivacyClass { Public, Personal, Private, Unclassified };
 enum class Playability { Unknown, Playable, Unplayable };

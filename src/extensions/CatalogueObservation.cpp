@@ -149,6 +149,22 @@ Value metadata(const Fields &fields, ArtistId artistId)
     return body;
 }
 
+Value listingDetails(const Item &item)
+{
+    auto listing = object();
+    putFact(listing, "form", item.form);
+    putFact(listing, "quality", item.quality);
+    return listing;
+}
+
+Value attribution(const Item &item)
+{
+    auto body = object();
+    setMember(body, "scope", stringValue("private"));
+    putFact(body, "label", item.supplier);
+    return body;
+}
+
 Value anchor(std::string_view id)
 {
     auto body = object();
@@ -172,7 +188,7 @@ PreparedObservation::PreparedObservation(const Session &session, const Item &sel
     : item(selected), required{{session.extension, session.connection.id, item.source.ref, item.kind, kind},
                                {session.extension, session.connection.id, item.source.ref, item.kind, RecordKind::Listing}}
 {
-    QSet<ObservationIdentity> seen;
+    QSet<ObservationIdentity> seen(required.begin(), required.end());
     const auto addArtist = [&](const Source &source) {
         auto key = artistIdentity(source);
         if (seen.contains(key)) return;
@@ -189,6 +205,30 @@ PreparedObservation::PreparedObservation(const Session &session, const Item &sel
 ObservationIdentity PreparedObservation::artistIdentity(const Source &artist) const
 {
     return {required.front().extension, required.front().account, artist.ref, SubjectKind::Artist, RecordKind::Artist};
+}
+
+Bytes PreparedObservation::encodeAct() const
+{
+    QHash<ObservationIdentity, std::string> ordinals;
+    Value::Array keys;
+    keys.reserve(static_cast<std::size_t>(required.size()));
+    for (const auto &key : required) {
+        ordinals.insert(key, std::to_string(keys.size()));
+        Value::Array parts;
+        for (const auto *text : {&key.extension, &key.account, &key.ref.service, &key.ref.item, &key.ref.key})
+            parts.push_back(value(*text));
+        parts.push_back(Value{std::uint64_t(key.subjectKind)});
+        parts.push_back(stringValue(recordName(key.recordKind)));
+        keys.push_back(Value{std::move(parts)});
+    }
+    auto act = object();
+    setMember(act, "keys", Value{std::move(keys)});
+    setMember(act, "listing", listingDetails(item));
+    setMember(act, "attribution", attribution(item));
+    setMember(act, "fields", metadata(item.fields, [&](const Source &artist) {
+        return *ordinals.constFind(artistIdentity(artist));
+    }));
+    return encodeRecord(act);
 }
 
 std::expected<AdmitCatalogue, ObservationError>
@@ -225,7 +265,8 @@ PreparedObservation::materialize(const ObservationAssignments &assignments, cons
             if (identity.recordKind != RecordKind::Listing)
                 add(identity.recordKind, anchor(resolved(identity)));
 
-        auto listing = anchor(listingId);
+        auto listing = listingDetails(item);
+        setMember(listing, "id", stringValue(listingId));
         setMember(listing, "scope", stringValue("account"));
         setMember(listing, "service", value(subject.ref.service));
         setMember(listing, "key", value(subject.ref.key));
@@ -233,8 +274,6 @@ PreparedObservation::materialize(const ObservationAssignments &assignments, cons
         const QStringList instance{subject.extension, subject.account, subject.ref.item,
                                    QString::fromUtf8(recordName(subject.recordKind))};
         setMember(listing, "instance", value(instance.join(u'/')));
-        putFact(listing, "form", item.form);
-        putFact(listing, "quality", item.quality);
         add(RecordKind::Listing, listing);
 
         auto source = object();
@@ -245,15 +284,12 @@ PreparedObservation::materialize(const ObservationAssignments &assignments, cons
             return resolved(artistIdentity(artist));
         }));
 
-        auto attribution = object();
-        setMember(attribution, "scope", stringValue("private"));
-        putFact(attribution, "label", item.supplier);
         auto evidence = anchor(fact.evidence);
         setMember(evidence, "class", stringValue("private"));
         setMember(evidence, "subject", stringValue(resolved(subject)));
         setMember(evidence, "kind", stringValue("private-metadata/1"));
         setMember(evidence, "value", std::move(observation));
-        setMember(evidence, "attribution", std::move(attribution));
+        setMember(evidence, "attribution", attribution(item));
         setMember(evidence, "method", stringValue("observed"));
         setMember(evidence, "at", fact.at >= 0 ? Value{std::uint64_t(fact.at)} : Value{Negative{std::uint64_t(-(fact.at + 1))}});
         setMember(evidence, "origin", stringValue(fact.origin));

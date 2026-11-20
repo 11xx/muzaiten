@@ -15,6 +15,8 @@ namespace ExtensionSignIn { struct View; class Launch; }
 
 class SettingsStore;
 class AppCore;
+class RuntimeHost;
+namespace muzaiten::domain { class DomainCoordinator; }
 namespace AppPaths { struct Profile; }
 class MediaResolver;
 struct PlaybackSessionEvent;
@@ -70,6 +72,7 @@ public:
     void queryCatalogueRoute(QUuid route, quint64 serial, ExtensionCatalogue::Query query);
     [[nodiscard]] ExtensionCatalogue::PrepareObservation
     prepareCatalogueObservation(const ExtensionCatalogue::ObservationSelection &selection);
+    void admitCatalogue(ExtensionCatalogue::AdmissionRequest request, ExtensionCatalogue::AdmissionReply reply);
     void requestCatalogueArtwork(ExtensionArtwork::RouteRequest request);
     void closeCatalogueDetail(QUuid route);
     void closeCatalogueRoute(QUuid route);
@@ -88,6 +91,8 @@ signals:
     void actionReady(ActionResult result);
 private:
     friend class AppCore;
+    friend class RuntimeHost;
+    void bindCatalogueOwner(muzaiten::domain::DomainCoordinator &owner);
     ExtensionSecrets &nativeSecrets();
     class Impl;
     std::unique_ptr<Impl> d;

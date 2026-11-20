@@ -239,7 +239,7 @@ idle lifetime.
 | Projected result including cursor | 2 MiB accounted as typed object/array storage plus UTF-16 characters and allocation allowances |
 | Catalogue work per host | 8 pending results, 32 navigations including live cursors and artwork descriptors, 8-second wire deadlines |
 
-#### Preparing a selected observation
+#### Admitting a selected observation
 
 Native host callers can pass an `ObservationSelection` to
 `ExtensionHost::prepareCatalogueObservation` on the runtime thread.
@@ -276,11 +276,17 @@ with the live checked item. Their temporary handles and claimed digests do
 not establish the durable source and byte evidence required for a portable
 artwork observation. Playability also remains with the checked item.
 
-The admission caller owns user or host authorization and rechecks the
-selection at the write handoff. Durable assignment lookup and allocation,
-transactional persistence with the admission receipt, and product admission
-are separate from this API. See [Domain command coordinator](domain-coordinator.md)
-for the write contract.
+An explicit native act calls `CoreClient::admitCatalogue` with the current
+selection and a caller-generated UUID. `ExtensionHost` checks the live route
+when it hands the act to the ready Core owner. A destroyed requester loses
+its reply. Work accepted by the owner can commit even if navigation or the
+helper closes afterwards. Retry the same act with the same UUID and a
+currently authorized selection. A later observation uses a fresh UUID.
+
+The runtime binds admission only when composed with an explicitly selected,
+initialized isolated generation. The legacy product runtime has no Core
+admission owner. See [Domain command coordinator](domain-coordinator.md) for
+the transaction and retry contract.
 
 #### Presentation model
 

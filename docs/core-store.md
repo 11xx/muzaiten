@@ -207,7 +207,7 @@ and observation indexes. Cancellation or exhaustion refuses the entire call.
 Explicit selected-origin policies can consider more keys than installation
 queries and remain subject to the same bounds.
 
-## Schema 4
+## Core tables
 
 | Table | Columns and indexes |
 | --- | --- |
@@ -231,10 +231,13 @@ queries and remain subject to the same bounds.
 | `identifier_link`, `identifier_observation` | Reverse lookup by normalized link key or exact stated/resolution value. The original key and immutable evidence remain in their owner tables. |
 | `alias`, `alias_inert` | Membership by relation and member. Indexes identify the final canonical group and pre-dissolution component. Inert keys are indexed by pre-dissolution component. |
 | `ops_command` | Primary key `client_id`, command kind, act identity, accepted result and frontier. |
+| `ops_observation_identity` | Binary primary key across extension, local account, service, item, opaque key, subject kind and record kind, with a unique held TypeID. |
 
 Private joins use integer keys. Narrow lookups use the identity and subject
 indexes. Opening checks the fixed-size schema and installation metadata
-without rebuilding the holdings or decoding unrelated bodies.
+without rebuilding the holdings or decoding unrelated bodies. See
+[Domain command coordinator](domain-coordinator.md#private-operation-records)
+for pair operations and acknowledgement records.
 
 The ownership boundary is a private local profile under the caller's
 control. Path checks cover filesystem aliases and hard links present at
