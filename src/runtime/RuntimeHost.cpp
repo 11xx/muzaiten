@@ -235,6 +235,7 @@ void RuntimeHost::start(const StoreGeneration &generation)
             QObject::connect(&core, &AppCore::lastFmAuthenticationSucceeded, host, &RuntimeHost::lastFmAuthenticationSucceeded, Qt::QueuedConnection);
             QObject::connect(&core, &AppCore::lastFmAuthenticationFailed, host, &RuntimeHost::lastFmAuthenticationFailed, Qt::QueuedConnection);
             QObject::connect(&core, &AppCore::scrobbleCredentialsChanged, host, &RuntimeHost::scrobbleCredentialsChanged, Qt::QueuedConnection);
+            QObject::connect(&core, &AppCore::scrobbleRemovalChanged, host, &RuntimeHost::scrobbleRemovalChanged, Qt::QueuedConnection);
             QObject::connect(core.listenBrainzHub(), &ListenBrainzHub::tokenValidated, host, &RuntimeHost::scrobbleTokenValidated, Qt::QueuedConnection);
             QObject::connect(core.listenBrainzHub(), &ListenBrainzHub::backlogProcessed, host, &RuntimeHost::scrobbleBacklogProcessed, Qt::QueuedConnection);
             QObject::connect(core.listenBrainzHub(), &ListenBrainzHub::submissionFailed, host, &RuntimeHost::scrobbleSubmissionFailed, Qt::QueuedConnection);

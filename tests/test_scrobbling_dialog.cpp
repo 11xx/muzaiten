@@ -91,7 +91,7 @@ private:
         m_writer = std::make_unique<LibraryWriter>(paths);
 
         ScrobblersPanel::Callbacks callbacks = liveCallbacks();
-        auto *scrobblers = new ScrobblersPanel(m_destinations, m_reader.get(), m_writer.get(), callbacks);
+        auto *scrobblers = new ScrobblersPanel(m_destinations, m_reader.get(), callbacks);
         auto *history = new ListeningHistoryPanel(m_reader.get(), m_writer.get(), m_destinations);
         return std::make_unique<ScrobblingDialog>(scrobblers, history);
     }
@@ -99,7 +99,6 @@ private:
     ScrobblersPanel::Callbacks liveCallbacks()
     {
         ScrobblersPanel::Callbacks callbacks;
-        callbacks.saveDestinations = [](const ScrobbleDestinationSet &) {};
         callbacks.readOffline = []() { return false; };
         callbacks.writeOffline = [](bool) {};
         callbacks.openLastFmSettings = []() {};
@@ -109,13 +108,12 @@ private:
     std::unique_ptr<ScrobblingDialog> makeDialog()
     {
         ScrobblersPanel::Callbacks callbacks;
-        callbacks.saveDestinations = [](const ScrobbleDestinationSet &) {};
         callbacks.readOffline = []() { return false; };
         callbacks.writeOffline = [](bool) {};
         callbacks.openLastFmSettings = []() {};
 
         const ScrobbleDestinationSet destinations = ScrobbleDestinationConfig::defaults();
-        return std::make_unique<ScrobblingDialog>(new ScrobblersPanel(destinations, nullptr, nullptr, callbacks),
+        return std::make_unique<ScrobblingDialog>(new ScrobblersPanel(destinations, nullptr, callbacks),
                                                   new ListeningHistoryPanel(nullptr, nullptr, destinations));
     }
 };

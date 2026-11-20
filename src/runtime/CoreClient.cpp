@@ -2,6 +2,7 @@
 
 #include "app/AppCore.h"
 #include "db/SettingsMirror.h"
+#include "runtime/LibraryWriter.h"
 #include "runtime/OutputController.h"
 #include <QMetaObject>
 
@@ -139,6 +140,7 @@ CoreClient::CoreClient(RuntimeHost &host, QObject *parent)
         else if (event == QStringLiteral("stop-after")) emit m_player->stopAfterTriggered();
     });
     connect(&host, &RuntimeHost::scrobbleCredentialsChanged, this, &CoreClient::scrobbleCredentialsChanged);
+    connect(&host, &RuntimeHost::scrobbleRemovalChanged, this, &CoreClient::acceptScrobbleRemoval);
     connect(&host, &RuntimeHost::lastFmAuthenticationUrlReady, this, &CoreClient::lastFmAuthenticationUrlReady);
     connect(&host, &RuntimeHost::lastFmAuthenticationSucceeded, this, &CoreClient::lastFmAuthenticationSucceeded);
     connect(&host, &RuntimeHost::lastFmAuthenticationFailed, this, &CoreClient::lastFmAuthenticationFailed);
@@ -261,7 +263,28 @@ ScrobbleDestinationSet CoreClient::scrobbleDestinations() const
         return settings ? settings->setting(key) : QString();
     });
 }
-void CoreClient::setScrobbleDestinations(const ScrobbleDestinationSet &destinations)
+
+void CoreClient::removeScrobbleDestination(const QString &id, LibraryWriter &writer)
 {
-    post([destinations](AppCore &core) { core.setScrobbleDestinations(destinations); });
+    using Stage = ScrobbleRemovalStatus::Stage;
+    const auto pending = m_scrobbleRemovals.constFind(id);
+    if (pending != m_scrobbleRemovals.cend() && pending->stage == Stage::Removing) return;
+    acceptScrobbleRemoval(id, {Stage::Removing});
+    // Drain accepted History-tab writes before the runtime deletes delivery rows.
+    writer.write(this, 0, LibraryWriter::Store::History,
+        [](LibraryWriter::Stores &, QString &) { return true; },
+        [this, id](Async::Result<bool> barrier) {
+            if (!barrier.ok()) {
+                acceptScrobbleRemoval(id, {Stage::HistoryQueueFailed});
+                return;
+            }
+            post([id](AppCore &core) { core.removeScrobbleDestination(id); });
+        });
+}
+
+void CoreClient::acceptScrobbleRemoval(const QString &id, ScrobbleRemovalStatus status)
+{
+    if (status.stage == ScrobbleRemovalStatus::Stage::Removed) m_scrobbleRemovals.remove(id);
+    else m_scrobbleRemovals.insert(id, status);
+    emit scrobbleRemovalChanged(id, status);
 }

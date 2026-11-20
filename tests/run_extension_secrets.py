@@ -173,6 +173,10 @@ def inside(binary, fixture, kind, preload, root):
     if kind == "fake":
         child(binary, fixture, "keyringFaults", app)
         child(binary, fixture, "retainedAfterFaults", app)
+    elif kind == "host-removal":
+        keyring_run(binary, fixture, "hostRemovalSurvivesClose", app, LD_PRELOAD=preload,
+                    MUZAITEN_TEST_KEYRING_DELETE_GATE=str(root))
+        child(binary, fixture, "hostRemovalWaitsForAcceptedHistory", root / "queued")
     elif kind in {"host-vault", "host-keyring"}:
         from fixtures.scrobble_transport import transport
 
@@ -215,7 +219,7 @@ def main():
         inside(*sys.argv[2:])
         return 0
     binary, fixture, kind, preload = sys.argv[1:]
-    if kind in {"daemon", "host-keyring"} and not shutil.which("gnome-keyring-daemon", path="/usr/bin:/bin"):
+    if kind in {"daemon", "host-keyring", "host-removal"} and not shutil.which("gnome-keyring-daemon", path="/usr/bin:/bin"):
         print("gnome-keyring-daemon is required for the disposable persistent-keyring test")
         return 77
     with tempfile.TemporaryDirectory(prefix="muz-s-", dir=os.environ.get("MUZAITEN_SECRETS_TEST_TMPDIR")) as directory:

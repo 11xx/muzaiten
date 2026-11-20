@@ -444,7 +444,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         const ScrobbleDestinationSet destinations = scrobbleDestinations();
         QStringList owed;
         for (const ScrobbleDestination &destination : destinations.items) {
-            if (destination.enabled) {
+            if (destination.enabled && !m_removingScrobblers.contains(destination.id)) {
                 owed << destination.id;
             }
         }
@@ -789,6 +789,73 @@ void AppCore::setScrobbleDestinations(const ScrobbleDestinationSet &destinations
     reconfigureScrobblers();
 }
 
+void AppCore::saveScrobbleDestination(const ScrobbleDestination &destination, bool newDestination)
+{
+    if (m_removingScrobblers.contains(destination.id)) return;
+    auto destinations = scrobbleDestinations();
+    auto found = std::ranges::find(destinations.items, destination.id, &ScrobbleDestination::id);
+    if (found == destinations.items.end()) {
+        if (!newDestination) return;
+        destinations.items.append(destination);
+    } else {
+        *found = destination;
+    }
+    setScrobbleDestinations(destinations);
+}
+
+void AppCore::removeScrobbleDestination(const QString &id)
+{
+    using Stage = ScrobbleRemovalStatus::Stage;
+    using Result = ScrobbleSessions::Result;
+    if (m_shutdownStarted || !ScrobbleDestinationConfig::isCustomId(id)
+        || !scrobbleDestinations().find(id) || m_removingScrobblers.contains(id)) return;
+
+    m_removingScrobblers.insert(id);
+    emit scrobbleRemovalChanged(id, {Stage::Removing});
+    const auto finish = [this, id](ScrobbleRemovalStatus status) {
+        m_removingScrobblers.remove(id);
+        emit scrobbleRemovalChanged(id, status);
+    };
+    disconnectScrobbleCredential(id, [this, id, finish](Result result) {
+        if (result != Result::Ok) {
+            finish({Stage::CredentialFailed, result});
+            return;
+        }
+        // The history writer orders this after already accepted local listens.
+        m_historyWriter->write([id](ListenHistoryStore &store) { return store.forgetDestination(id); },
+            [this, id, finish](Async::Result<qint64> cleaned) {
+                if (!cleaned.ok()) {
+                    finish({Stage::HistoryFailed});
+                    return;
+                }
+                auto destinations = scrobbleDestinations();
+                const auto *current = destinations.find(id);
+                if (!current) {
+                    finish({Stage::Removed});
+                    return;
+                }
+                const auto removed = *current;
+                destinations.items.removeAll(removed);
+                const auto key = ScrobbleDestinationConfig::documentSettingKey();
+                if (!m_database->setSetting(key, ScrobbleDestinationConfig::toJson(destinations))) {
+                    finish({Stage::ConfigurationFailed});
+                    return;
+                }
+                reconfigureScrobblers();
+                m_database->settingsMirror()->flush(this, [this, key, removed, finish](bool saved) {
+                    if (!saved) {
+                        auto latest = scrobbleDestinations();
+                        // Keep a retryable, disconnected row and retain other edits.
+                        latest.items.append(removed);
+                        m_database->setSetting(key, ScrobbleDestinationConfig::toJson(latest));
+                        reconfigureScrobblers();
+                    }
+                    finish({saved ? Stage::Removed : Stage::ConfigurationFailed});
+                });
+            });
+    });
+}
+
 void AppCore::invalidateScrobbleDestination(const QString &id)
 {
     m_scrobbleSessions->invalidate(id);
@@ -832,7 +899,7 @@ void AppCore::reconfigureScrobblers()
 
 void AppCore::configureScrobbleDestination(const ScrobbleDestination &destination)
 {
-    if (m_shutdownStarted) return;
+    if (m_shutdownStarted || m_removingScrobblers.contains(destination.id)) return;
     const auto permit = m_scrobbleSessions->epoch(destination.id);
     const auto configured = [this, destination, permit](ScrobbleSessions::Result result, QByteArrayView value) {
         const auto *active = m_configuredScrobblers.find(destination.id);
@@ -877,6 +944,7 @@ void AppCore::adoptScrobbleCredential(const QString &id, ExtensionSecretBackend 
 {
     using Result = ScrobbleSessions::Result;
     if (!scrobbleDestinations().find(id)) { done(Result::Cancelled); return; }
+    if (m_removingScrobblers.contains(id)) { done(Result::Busy); return; }
     m_scrobbleSessions->adopt(id, backend, [this, id, done = std::move(done)](Result result) {
         if (result == Result::Ok) retryScrobbleCredential(id);
         done(result);
@@ -891,6 +959,7 @@ void AppCore::storeScrobbleCredential(const QString &id, ExtensionSecretBackend 
         done(Result::Cancelled);
         return;
     }
+    if (m_removingScrobblers.contains(id)) { done(Result::Busy); return; }
     m_scrobbleSessions->store(id, backend, std::move(value), [this, id, done = std::move(done)](Result result) {
         if (result == Result::Ok) retryScrobbleCredential(id);
         done(result);

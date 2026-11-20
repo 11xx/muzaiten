@@ -47,7 +47,7 @@ target_compile_features(test_extension_secrets PRIVATE cxx_std_26)
 add_library(extension_secret_reread_fixture MODULE fixtures/extension_secret_reread.cpp)
 target_link_libraries(extension_secret_reread_fixture PRIVATE PkgConfig::SECRET ${CMAKE_DL_LIBS})
 add_dependencies(test_extension_secrets extension_secret_reread_fixture)
-foreach(secret_test daemon fake vault host-vault host-keyring)
+foreach(secret_test daemon fake vault host-vault host-keyring host-removal)
     add_test(NAME test_extension_secrets_${secret_test}
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_extension_secrets.py
         $<TARGET_FILE:test_extension_secrets> ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_secrets_fixture.py

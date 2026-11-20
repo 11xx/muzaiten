@@ -3,7 +3,6 @@
 #include "scrobble/ListenBrainzUrl.h"
 #include "scrobble/ListenHistoryStore.h"
 #include "runtime/LibraryReader.h"
-#include "runtime/LibraryWriter.h"
 #include "ui/ToggleSwitch.h"
 
 #include <QApplication>
@@ -20,6 +19,7 @@
 #include <QSignalBlocker>
 #include <QStyle>
 #include <QVBoxLayout>
+#include <algorithm>
 
 namespace {
 
@@ -109,7 +109,7 @@ public:
             }
             m_destination.enabled = on;
             refresh();
-            m_dialog->save();
+            m_dialog->save(this);
         });
 
         m_name = new QLineEdit(m_destination.name, host);
@@ -207,6 +207,16 @@ public:
     }
 
     const ScrobbleDestination &destination() const { return m_destination; }
+    bool isConfigured() const { return m_alreadyConfigured; }
+    bool isRemoving() const { return m_removing; }
+    void markConfigured() { m_alreadyConfigured = true; }
+
+    void setRemovalStatus(bool removing, const QString &error)
+    {
+        m_removing = removing;
+        m_removalError = error;
+        refresh();
+    }
 
     void setEnabled(bool enabled)
     {
@@ -257,7 +267,7 @@ public:
         setValueOrDash(m_pending, pending > 0 ? QString::number(pending) : QString());
         // Removal warns about the backlog it discards, so it waits for the
         // counts rather than reading an unanswered one as zero.
-        m_remove->setEnabled(m_dialog->m_pendingCountsReady);
+        m_remove->setEnabled(m_dialog->m_pendingCountsReady && !m_removing);
     }
 
     void refreshCredentialStatus(bool changed = false)
@@ -349,17 +359,19 @@ private:
 
     void commitName()
     {
+        if (m_removing) return;
         const QString typed = m_name->text().trimmed();
         if (typed == m_destination.name) {
             return;
         }
         m_destination.name = typed;
-        m_dialog->save();
+        m_dialog->save(this);
     }
 
     // Returns whether the field now holds an address this destination can use.
     bool commitUrl()
     {
+        if (m_removing) return false;
         const QString typed = m_url->text().trimmed();
         if (typed.isEmpty()) {
             if (m_alreadyConfigured) {
@@ -374,7 +386,7 @@ private:
             }
             m_destination.apiRoot.clear();
             refresh();
-            m_dialog->save();
+            m_dialog->save(this);
             return false;
         }
 
@@ -415,10 +427,7 @@ private:
         }
         m_status.clear();
         refresh();
-        m_dialog->save();
-        // Saved with an address, so from here it is a configured destination:
-        // its records exist, and clearing the address would strand them.
-        m_alreadyConfigured = true;
+        m_dialog->save(this);
         if (wasUndeliverable) refreshCredentialStatus();
         return true;
     }
@@ -440,8 +449,17 @@ private:
     void refresh()
     {
         QString text = m_status;
+        QString detail = m_statusDetail;
         DestinationHealth health = m_health;
-        if (!isDeliverable()) {
+        if (m_removing) {
+            text = QStringLiteral("Removing…");
+            detail.clear();
+            health = DestinationHealth::Busy;
+        } else if (!m_removalError.isEmpty()) {
+            text = QStringLiteral("Removal incomplete");
+            detail = m_removalError;
+            health = DestinationHealth::Bad;
+        } else if (!isDeliverable()) {
             text = QStringLiteral("Server URL required");
             health = DestinationHealth::Bad;
         } else if (text.isEmpty()) {
@@ -450,19 +468,21 @@ private:
         }
         m_dot->setHealth(health);
         m_statusLabel->setText(text);
-        m_statusLabel->setToolTip(m_statusDetail);
+        m_statusLabel->setToolTip(detail);
 
         refreshPendingCount();
 
-        m_test->setEnabled(isDeliverable());
-        m_credentials->setEnabled(isDeliverable());
+        m_name->setEnabled(!m_removing);
+        m_url->setEnabled(!m_removing);
+        m_test->setEnabled(isDeliverable() && !m_removing);
+        m_credentials->setEnabled(isDeliverable() && !m_removing);
         // With no accept button to gate on, an entry that cannot deliver is
         // instead one that cannot be enabled: it is kept, but never sent to.
         if (!isDeliverable() && m_toggle->isChecked()) {
             m_toggle->setChecked(false);   // re-enters here through the toggle
             return;
         }
-        m_toggle->setEnabled(isDeliverable());
+        m_toggle->setEnabled(isDeliverable() && !m_removing);
         m_toggle->setToolTip(isDeliverable() ? QStringLiteral("Send listens to this destination")
                                              : QStringLiteral("Give this destination a server address first"));
         m_dialog->updateNotices();
@@ -473,6 +493,8 @@ private:
     // Whether this destination is already part of the saved configuration, as
     // opposed to a row added here that has not earned an address yet.
     bool m_alreadyConfigured = false;
+    bool m_removing = false;
+    QString m_removalError;
     // The outstanding test, if any. Abandoned by an edit to what it asked about
     // and superseded by a later test, which is what keeps an answer to neither
     // from landing on the row.
@@ -498,11 +520,10 @@ private:
     QPushButton *m_remove = nullptr;
 };
 
-ScrobblersPanel::ScrobblersPanel(ScrobbleDestinationSet destinations, LibraryReader *reader, LibraryWriter *writer,
+ScrobblersPanel::ScrobblersPanel(ScrobbleDestinationSet destinations, LibraryReader *reader,
                                                        Callbacks callbacks, QWidget *parent)
     : QWidget(parent)
     , m_reader(reader)
-    , m_writer(writer)
     , m_callbacks(std::move(callbacks))
 {
     auto *layout = new QVBoxLayout(this);
@@ -624,15 +645,23 @@ ScrobbleDestinationSet ScrobblersPanel::destinations() const
     return set;
 }
 
-void ScrobblersPanel::save()
+void ScrobblersPanel::save(DestinationRow *row)
 {
-    const ScrobbleDestinationSet saved = destinations();
-    if (m_callbacks.saveDestinations) {
-        m_callbacks.saveDestinations(saved);
+    if (row->isDeliverable()) {
+        if (m_callbacks.saveDestination) m_callbacks.saveDestination(row->destination(), !row->isConfigured());
+        row->markConfigured();
     }
     updateNotices();
-    emit destinationsChanged(saved);
+    publishDestinations();
     emit applyRequested();
+}
+
+void ScrobblersPanel::publishDestinations()
+{
+    ScrobbleDestinationSet available;
+    for (const auto *row : std::as_const(m_rows))
+        if (row->isDeliverable() && !row->isRemoving()) available.items.append(row->destination());
+    emit destinationsChanged(available);
 }
 
 void ScrobblersPanel::addDestination()
@@ -664,36 +693,40 @@ void ScrobblersPanel::removeRow(DestinationRow *row)
         return;
     }
 
-    if (!m_writer) return;
-    const auto remove = [this, row, destination](const QString &error) {
-        if (!error.isEmpty()) {
-            QMessageBox::warning(this, QStringLiteral("Remove scrobbler"), error);
-            return;
-        }
-        if (!m_rows.removeOne(row)) return;
-        row->takeOutOf(m_grid);
-        row->deleteLater();
-        save();
-        m_writer->write(this, 0, LibraryWriter::Store::History,
-            [destination](LibraryWriter::Stores &stores, QString &problem) {
-                const int changed = stores.history.forgetDestination(destination.id);
-                if (changed >= 0) return true;
-                problem = stores.history.lastError();
-                return false;
-            }, [this, destination](Async::Result<bool> result) {
-                if (result.ok()) return;
-                auto disconnected = destination;
-                disconnected.enabled = false;
-                appendRow(disconnected, true);
-                save();
-                QMessageBox::warning(this, QStringLiteral("Remove scrobbler"), result.error.message);
-            });
-    };
-    if (m_callbacks.removeCredential && destination.apiRoot.size()) {
-        m_callbacks.removeCredential(destination.id, remove);
-    } else {
-        remove({});
+    if (!row->isConfigured()) {
+        discardRow(row);
+    } else if (m_callbacks.removeDestination) {
+        m_callbacks.removeDestination(destination.id);
     }
+}
+
+void ScrobblersPanel::discardRow(DestinationRow *row)
+{
+    m_rows.removeOne(row);
+    row->takeOutOf(m_grid);
+    row->deleteLater();
+    updateNotices();
+    publishDestinations();
+}
+
+void ScrobblersPanel::reportRemoval(const QString &id, bool removing, const QString &error,
+                                   const ScrobbleDestinationSet &current)
+{
+    auto found = std::ranges::find_if(m_rows, [&id](const auto *row) { return row->destination().id == id; });
+    auto *row = found == m_rows.end() ? nullptr : *found;
+    if (!removing && error.isEmpty()) {
+        if (row) discardRow(row);
+        return;
+    }
+    if (!row) {
+        const auto *destination = current.find(id);
+        if (!destination) return;
+        appendRow(*destination, true);
+        row = m_rows.last();
+    }
+    row->setRemovalStatus(removing, error);
+    if (!removing) refreshPendingCounts();
+    publishDestinations();
 }
 
 quint64 ScrobblersPanel::nextTestRequestId()

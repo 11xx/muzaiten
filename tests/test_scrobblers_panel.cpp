@@ -4,7 +4,6 @@
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "runtime/LibraryReader.h"
-#include "runtime/LibraryWriter.h"
 #include "scrobble/ScrobbleDestination.h"
 #include "ui/ScrobblersPanel.h"
 #include "ui/ToggleSwitch.h"
@@ -58,7 +57,6 @@ private:
 
     std::unique_ptr<QTemporaryDir> m_dir;
     std::unique_ptr<LibraryReader> m_reader;
-    std::unique_ptr<LibraryWriter> m_writer;
     QString m_readError;
     QString m_openedCredentials;
     ScrobbleDestinationSet m_saved;
@@ -67,7 +65,8 @@ private:
 
     std::unique_ptr<ScrobblersPanel> makePanel(const ScrobbleDestinationSet &destinations)
     {
-        auto panel = std::make_unique<ScrobblersPanel>(destinations, m_reader.get(), m_writer.get(), m_callbacks);
+        m_saved = destinations;
+        auto panel = std::make_unique<ScrobblersPanel>(destinations, m_reader.get(), m_callbacks);
         panel->show();
         const QString pendingName = ScrobbleDestinationConfig::lastFmId() + QStringLiteral(".pending");
         const bool loaded = QTest::qWaitFor([&] {
@@ -147,7 +146,6 @@ void ScrobblersPanelTest::init()
     }
     m_readError.clear();
     m_reader = std::make_unique<LibraryReader>(paths);
-    m_writer = std::make_unique<LibraryWriter>(paths);
     connect(m_reader.get(), &LibraryReader::readFailed, this, [this](quint64, const QString &error) { m_readError = error; });
     m_openedCredentials.clear();
     m_saved = {};
@@ -156,8 +154,10 @@ void ScrobblersPanelTest::init()
     m_callbacks = {};
     m_callbacks.openCredentials = [this](const ScrobbleDestination &destination) { m_openedCredentials = destination.id; };
     m_callbacks.credentialStatus = [](const QString &, QObject *, auto done) { done(QStringLiteral("Credential available")); };
-    m_callbacks.saveDestinations = [this](const ScrobbleDestinationSet &destinations) {
-        m_saved = destinations;
+    m_callbacks.saveDestination = [this](const ScrobbleDestination &destination, bool isNew) {
+        const auto it = std::ranges::find(m_saved.items, destination.id, &ScrobbleDestination::id);
+        if (it != m_saved.items.end()) *it = destination;
+        else if (isNew) m_saved.items.append(destination);
         ++m_saveCount;
     };
     m_callbacks.testCredential = [](const QString &, quint64, const QString &) {};
@@ -168,15 +168,12 @@ void ScrobblersPanelTest::init()
 
 void ScrobblersPanelTest::cleanup()
 {
-    if (m_reader && m_writer) {
+    if (m_reader) {
         QSignalSpy readerStopped(m_reader.get(), &LibraryReader::stopped);
-        QSignalSpy writerStopped(m_writer.get(), &LibraryWriter::stopped);
         m_reader->stop();
-        m_writer->stop();
-        QVERIFY(QTest::qWaitFor([&] { return !readerStopped.isEmpty() && !writerStopped.isEmpty(); }, 10000));
+        QVERIFY(QTest::qWaitFor([&] { return !readerStopped.isEmpty(); }, 10000));
     }
     m_reader.reset();
-    m_writer.reset();
     m_dir.reset();
 }
 
@@ -373,6 +370,7 @@ void ScrobblersPanelTest::externallyChangedStateIsAdopted()
 
     // Last.fm enables itself when it authenticates, which happens outside this
     // panel while the window is open. The next save must not write that back.
+    QVERIFY(m_saved.setEnabled(id, true));
     panel->adoptEnabledState(id, true);
     QVERIFY(panel->destinations().find(id)->enabled);
 

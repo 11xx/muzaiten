@@ -699,13 +699,13 @@ int ListenHistoryStore::forgetDestination(const QString &destinationId)
 {
     MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::forgetDestination");
     if (!m_db.isOpen() || destinationId.isEmpty()) {
-        return 0;
+        return -1;
     }
     SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral("DELETE FROM listen_deliveries WHERE destination_id = ?"));
     query.addBindValue(destinationId);
     if (!query.exec()) {
-        return 0;
+        return -1;
     }
     return query.numRowsAffected();
 }

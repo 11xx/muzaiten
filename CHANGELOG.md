@@ -9,6 +9,8 @@
   New credentials use the system keyring, shared passphrase vault or explicit
   session memory. Credentials, tests, disconnect and backfill follow each
   destination’s storage and delivery state.
+  Confirmed custom destination removal continues after the manager closes and
+  reports incomplete cleanup when reopened. Disconnect keeps pending listens.
 
 - The development music-data adapter imports whole MZT and MHM documents into
   private transactional state and exports a selected playlist as private or

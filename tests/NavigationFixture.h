@@ -49,6 +49,7 @@ public:
     }
     CoreClient *client() const { return m_shell.client(); }
     LibraryReader *reader() const { return m_shell.m_reader; }
+    LibraryWriter *writer() const { return m_shell.m_writer; }
     DesktopShell &shell() { return m_shell; }
     MainWindow *window() const { return m_shell.window(); }
     std::unique_ptr<MainWindow> makeWindow()

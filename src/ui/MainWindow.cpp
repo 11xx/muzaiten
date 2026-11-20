@@ -762,6 +762,9 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
                 }
             });
     connect(m_core, &CoreClient::scrobbleSubmissionFailed, this, [this](const QString &, const QString &message) { statusBar()->showMessage(message, 10000); });
+    connect(m_core, &CoreClient::scrobbleRemovalChanged, this, [this](const QString &, ScrobbleRemovalStatus status) {
+        if (status.stage == ScrobbleRemovalStatus::Stage::Removed) updateScrobbleBacklogActions();
+    });
     connect(m_core, &CoreClient::snapshotChanged, this, [this](const PlayerSnapshot &snapshot) {
         m_playbackProfile = snapshot.playbackProfile;
         m_playerBar->setVolumeControlEnabled(snapshot.playbackProfile.softwareVolume);
@@ -4413,17 +4416,11 @@ void MainWindow::showScrobblingDialog(ScrobblingDialog::Tab tab)
     callbacks.openCredentials = [this](const ScrobbleDestination &destination) {
         showScrobbleCredentials(*m_core, m_openScrobblersPanel, destination);
     };
-    callbacks.removeCredential = [this](const QString &id, std::function<void(QString)> done) {
-        const QPointer<ScrobblersPanel> panel(m_openScrobblersPanel);
-        m_core->post([panel, id, done = std::move(done)](AppCore &core) {
-            core.disconnectScrobbleCredential(id, [panel, done](auto result) {
-                if (!panel) return;
-                QMetaObject::invokeMethod(panel, [panel, done, result] {
-                    if (panel) done(result == ScrobbleSessions::Result::Ok ? QString() : scrobbleStorageOutcome(result));
-                }, Qt::QueuedConnection);
-            });
-        });
-    };
+    if (m_libraryWriter) {
+        callbacks.removeDestination = [this](const QString &id) {
+            m_core->removeScrobbleDestination(id, *m_libraryWriter);
+        };
+    }
     callbacks.credentialStatus = [this](const QString &id, QObject *context, std::function<void(QString)> done) {
         m_core->post([owner = QPointer<QObject>(context), id, done = std::move(done)](AppCore &core) {
             core.scrobbleCredentialStatus(id, [owner, done](ScrobbleSessions::Status status) {
@@ -4442,8 +4439,10 @@ void MainWindow::showScrobblingDialog(ScrobblingDialog::Tab tab)
     callbacks.testCredential = [this](const QString &id, quint64 requestId, const QString &apiRoot) {
         m_core->post([id, requestId, apiRoot](AppCore &core) { core.testScrobbleCredential(id, requestId, apiRoot); });
     };
-    callbacks.saveDestinations = [this](const ScrobbleDestinationSet &destinations) {
-        m_core->setScrobbleDestinations(destinations);
+    callbacks.saveDestination = [this](const ScrobbleDestination &destination, bool newDestination) {
+        m_core->post([destination, newDestination](AppCore &core) {
+            core.saveScrobbleDestination(destination, newDestination);
+        });
     };
     callbacks.readOffline = [this]() { return scrobbleOffline(); };
     callbacks.writeOffline = [this](bool offline) {
@@ -4454,7 +4453,7 @@ void MainWindow::showScrobblingDialog(ScrobblingDialog::Tab tab)
     callbacks.openLastFmSettings = [this]() { showLastFmSettings(); };
 
     const ScrobbleDestinationSet destinations = m_core->scrobbleDestinations();
-    auto *scrobblers = new ScrobblersPanel(destinations, m_libraryReader, m_libraryWriter, callbacks);
+    auto *scrobblers = new ScrobblersPanel(destinations, m_libraryReader, callbacks);
     auto *history = new ListeningHistoryPanel(m_libraryReader, m_libraryWriter, destinations);
 
     if (m_state != nullptr) {
@@ -4493,6 +4492,34 @@ void MainWindow::showScrobblingDialog(ScrobblingDialog::Tab tab)
     m_openScrobblersPanel = scrobblers;
     connect(m_core, &CoreClient::scrobbleCredentialsChanged, scrobblers, &ScrobblersPanel::refreshCredentialStatus);
     ScrobblingDialog dialog(scrobblers, history, this);
+    const auto reportRemoval = [this, scrobblers](const QString &id, ScrobbleRemovalStatus status) {
+        using Stage = ScrobbleRemovalStatus::Stage;
+        QString error;
+        switch (status.stage) {
+        case Stage::HistoryQueueFailed:
+            error = QStringLiteral("History storage is unavailable. The credential and delivery records were kept. "
+                                   "Try removing again.");
+            break;
+        case Stage::CredentialFailed:
+            error = QStringLiteral("Could not confirm credential removal. Delivery records were kept. %1")
+                        .arg(scrobbleStorageOutcome(status.credential));
+            break;
+        case Stage::HistoryFailed:
+            error = QStringLiteral("The credential was removed. Delivery records could not be discarded. Try removing again.");
+            break;
+        case Stage::ConfigurationFailed:
+            error = QStringLiteral("The credential and delivery records were removed. The configuration could not be saved. "
+                                   "Try removing again.");
+            break;
+        case Stage::Removing:
+        case Stage::Removed:
+            break;
+        }
+        scrobblers->reportRemoval(id, status.stage == Stage::Removing, error, m_core->scrobbleDestinations());
+    };
+    connect(m_core, &CoreClient::scrobbleRemovalChanged, scrobblers, reportRemoval);
+    const auto &removals = m_core->scrobbleRemovals();
+    for (auto it = removals.cbegin(); it != removals.cend(); ++it) reportRemoval(it.key(), it.value());
     dialog.showTab(tab);
     // Test results come back from the worker thread; route them to the panel
     // for as long as the window is open.
@@ -4520,11 +4547,11 @@ QString MainWindow::scrobbleDestinationName(const QString &destinationId) const
 
 void MainWindow::setScrobbleDestinationEnabled(const QString &destinationId, bool enabled)
 {
-    ScrobbleDestinationSet destinations = m_core->scrobbleDestinations();
-    if (!destinations.setEnabled(destinationId, enabled)) {
-        return;
-    }
-    m_core->setScrobbleDestinations(destinations);
+    m_core->post([destinationId, enabled](AppCore &core) {
+        auto destinations = core.scrobbleDestinations();
+        if (destinations.setEnabled(destinationId, enabled))
+            core.saveScrobbleDestination(*destinations.find(destinationId), false);
+    });
     if (m_openScrobblersPanel != nullptr) {
         m_openScrobblersPanel->adoptEnabledState(destinationId, enabled);
     }

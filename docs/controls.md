@@ -172,9 +172,18 @@ Both scrobbling entries open one window with two tabs, `Scrobblers` and
   user session. The API key and shared secret are application credentials.
 - A destination enabled in the middle of a track announces the current
   track. A listen becomes due to a destination only if it was enabled before
-  the track counted as listened. Removing a custom destination confirms
-  before discarding its delivery records. The Scrobblers menu also provides
-  offline mode and history backfill.
+  the track counted as listened. Confirming removal of a custom destination
+  lets accepted history queue edits finish, deletes its credential, discards
+  its delivery records and removes it from the configuration. This continues
+  if you close the Scrobblers manager while Muzaiten is running. Local
+  listening history and other destinations are kept.
+- If storage refuses credential deletion or the result cannot be confirmed,
+  the destination and its delivery records stay configured. If a later step
+  fails, the disconnected destination remains available for retry. Reopen the
+  manager and hover over **Removal incomplete** for the outcome. Unlock or
+  restore storage as needed, then confirm removal again. A retry also works
+  after an app restart if the destination is still listed.
+- The Scrobblers menu also provides offline mode and history backfill.
 - `History > Listening history…` — pick one or more destinations to see and
   manage their delivery state, or pick none for a read-only overview. The
   destination popup stays open while you toggle entries, so several can be

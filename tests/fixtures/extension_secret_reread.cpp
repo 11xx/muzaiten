@@ -1,5 +1,6 @@
 // Inject transfer faults around calls to a real disposable Secret Service.
 #include <gio/gio.h>
+#include <glib/gstdio.h>
 #include <dlfcn.h>
 #include <cstring>
 
@@ -20,6 +21,23 @@ extern "C" GVariant *g_dbus_connection_call_sync(
         const char *alias = nullptr;
         g_variant_get(args, "(&s)", &alias);
         if (std::strcmp(alias, "session") == 0) args = g_variant_new("(s)", "default");
+    }
+    const auto *gate = g_getenv("MUZAITEN_TEST_KEYRING_DELETE_GATE");
+    if (gate && std::strcmp(method, "Delete") == 0) {
+        g_autofree char *arm = g_build_filename(gate, "arm", nullptr);
+        if (g_unlink(arm) == 0) {
+            g_autofree char *held = g_build_filename(gate, "held", nullptr);
+            g_autofree char *release = g_build_filename(gate, "release", nullptr);
+            g_autofree char *refuse = g_build_filename(gate, "refuse", nullptr);
+            g_file_set_contents(held, "", 0, nullptr);
+            const auto deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+            while (!g_file_test(release, G_FILE_TEST_EXISTS) && g_get_monotonic_time() < deadline)
+                g_usleep(5000);
+            if (!g_file_test(release, G_FILE_TEST_EXISTS) || g_file_test(refuse, G_FILE_TEST_EXISTS)) {
+                g_set_error_literal(error, G_DBUS_ERROR, G_DBUS_ERROR_ACCESS_DENIED, "synthetic delete refusal");
+                return nullptr;
+            }
+        }
     }
     auto *reply = actual(connection, destination, path, interface, method, args, type, flags, timeout, cancel, error);
     if (reply && std::strcmp(method, "CreateItem") == 0) {

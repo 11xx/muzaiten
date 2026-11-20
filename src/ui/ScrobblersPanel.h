@@ -11,7 +11,6 @@
 
 class DestinationRow;
 class LibraryReader;
-class LibraryWriter;
 class QGridLayout;
 class QLabel;
 class ToggleSwitch;
@@ -47,20 +46,21 @@ public:
     // not reach into the main window or the database itself.
     struct Callbacks {
         std::function<void(const ScrobbleDestination &)> openCredentials;
-        std::function<void(const QString &, std::function<void(QString)>)> removeCredential;
+        std::function<void(const QString &)> removeDestination;
         std::function<void(const QString &, quint64, const QString &)> testCredential;
         std::function<void(const QString &, QObject *, std::function<void(QString)>)> credentialStatus;
-        std::function<void(const ScrobbleDestinationSet &destinations)> saveDestinations;
+        std::function<void(const ScrobbleDestination &destination, bool newDestination)> saveDestination;
         std::function<bool()> readOffline;
         std::function<void(bool offline)> writeOffline;
         std::function<void()> openLastFmSettings;
     };
 
-    ScrobblersPanel(ScrobbleDestinationSet destinations, LibraryReader *reader, LibraryWriter *writer, Callbacks callbacks,
+    ScrobblersPanel(ScrobbleDestinationSet destinations, LibraryReader *reader, Callbacks callbacks,
                     QWidget *parent = nullptr);
 
     // The saved set, which omits any destination still missing its address.
     ScrobbleDestinationSet destinations() const;
+    void reportRemoval(const QString &id, bool removing, const QString &error, const ScrobbleDestinationSet &current);
 
 signals:
     // The set was just saved. Anything showing destinations alongside this
@@ -91,12 +91,13 @@ private:
     void appendRow(const ScrobbleDestination &destination, bool alreadyConfigured);
     void addDestination();
     void removeRow(DestinationRow *row);
-    void save();
+    void discardRow(DestinationRow *row);
+    void save(DestinationRow *row);
+    void publishDestinations();
     quint64 nextTestRequestId();
     void updateNotices();
 
     LibraryReader *m_reader = nullptr;
-    LibraryWriter *m_writer = nullptr;
     QHash<QString, int> m_pendingCounts;
     bool m_pendingCountsReady = false;
     quint64 m_revision = 0;

@@ -120,6 +120,8 @@ public:
     // The configured scrobbling destinations, read from the library settings.
     ScrobbleDestinationSet scrobbleDestinations() const;
     void setScrobbleDestinations(const ScrobbleDestinationSet &destinations);
+    void saveScrobbleDestination(const ScrobbleDestination &destination, bool newDestination);
+    void removeScrobbleDestination(const QString &id);
     void reconfigureScrobblers();
     using ScrobbleCredentialReply = std::function<void(ScrobbleSessions::Status)>;
     void scrobbleCredentialStatus(const QString &id, ScrobbleCredentialReply reply);
@@ -271,6 +273,7 @@ signals:
     // Emitted on every backfill progress/finished/failed update, so the
     // Scrobblers menu (which stays open while browsing) can refresh live.
     void scrobbleCredentialsChanged(QString id);
+    void scrobbleRemovalChanged(QString id, ScrobbleRemovalStatus status);
     void lastFmAuthenticationSucceeded(QString username);
     void lastFmAuthenticationFailed(QString message);
     void lastFmAuthenticationUrlReady(QUrl url);
@@ -434,6 +437,7 @@ private:
     AnalysisService *m_analysisService = nullptr;
     ExtensionHost *m_extensions = nullptr;
     std::unique_ptr<ScrobbleSessions> m_scrobbleSessions;
+    QSet<QString> m_removingScrobblers;
     ScrobbleDestinationSet m_configuredScrobblers;
     QPair<QString, QString> m_lastFmAppCredentials;
     bool m_scrobbleUploadsAllowed = false;

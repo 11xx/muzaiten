@@ -16,6 +16,7 @@
 
 class AppCore;
 class CoreClient;
+class LibraryWriter;
 class RuntimeHost;
 
 class BackendClient final : public QObject {
@@ -122,7 +123,8 @@ public:
     bool radioLoading() const { return m_snapshot.radioLoading; }
     PlaybackProfile activePlaybackProfile() const { return m_snapshot.playbackProfile; }
     ScrobbleDestinationSet scrobbleDestinations() const;
-    void setScrobbleDestinations(const ScrobbleDestinationSet &destinations);
+    void removeScrobbleDestination(const QString &id, LibraryWriter &writer);
+    const QHash<QString, ScrobbleRemovalStatus> &scrobbleRemovals() const { return m_scrobbleRemovals; }
     AppCore::BackfillStatus backfillStatus() const { return m_snapshot.backfill; }
     bool scrobbleOffline() const { return m_snapshot.scrobbleOffline; }
     Async::RequestId post(CoreCommand command);
@@ -156,6 +158,7 @@ public:
     void showWindow(); void releaseWindow(); void quit();
 signals:
     void scrobbleCredentialsChanged(QString id);
+    void scrobbleRemovalChanged(QString id, ScrobbleRemovalStatus status);
     void lastFmAuthenticationUrlReady(QUrl url);
     void lastFmAuthenticationSucceeded(QString username);
     void lastFmAuthenticationFailed(QString message);
@@ -196,10 +199,12 @@ signals:
     void showWindowRequested(); void releaseWindowRequested(quint64 showGeneration); void quitRequested();
 private:
     void acceptSnapshot(PlayerSnapshot snapshot);
+    void acceptScrobbleRemoval(const QString &id, ScrobbleRemovalStatus status);
     QPointer<RuntimeHost> m_host;
     PlayerClient *m_player;
     BackendClient *m_backend;
     PlayerSnapshot m_snapshot;
+    QHash<QString, ScrobbleRemovalStatus> m_scrobbleRemovals;
     RuntimeEnvironment m_environment;
     Async::RequestId m_nextRequest = 0;
     bool m_ready = false;

@@ -68,3 +68,11 @@ private:
     QSet<QString> m_mutating;
     bool m_ready = false;
 };
+
+struct ScrobbleRemovalStatus {
+    enum class Stage { Removing, HistoryQueueFailed, CredentialFailed, HistoryFailed, ConfigurationFailed, Removed };
+    Stage stage;
+    ScrobbleSessions::Result credential = ScrobbleSessions::Result::Ok;
+};
+
+Q_DECLARE_METATYPE(ScrobbleRemovalStatus)

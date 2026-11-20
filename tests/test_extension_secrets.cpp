@@ -486,6 +486,58 @@ SecretResult coreAdopt(AppCore &core, const QString &id, ExtensionSecretBackend 
     return observed->value_or(SecretResult::Unavailable);
 }
 
+void confirmHostRemoval(QDialog &manager, const QString &id)
+{
+    auto *remove = manager.findChild<QPushButton *>(id + u".remove"_s);
+    QVERIFY(remove);
+    QTRY_VERIFY(remove->isEnabled());
+    driveDialog(manager, [remove] { remove->click(); }, [](QDialog &confirm) {
+        auto *message = qobject_cast<QMessageBox *>(&confirm);
+        QVERIFY(message);
+        message->button(QMessageBox::Yes)->click();
+    });
+}
+
+void closeManager(QDialog &dialog)
+{
+    auto *buttons = dialog.findChild<QDialogButtonBox *>();
+    QVERIFY(buttons);
+    auto *close = buttons->button(QDialogButtonBox::Close);
+    QVERIFY(close && close->isEnabled());
+    QTest::mouseClick(close, Qt::LeftButton);
+    QVERIFY(!dialog.isVisible());
+    QCOMPARE(dialog.result(), int(QDialog::Accepted));
+}
+
+void touchMarker(const QDir &gate, const QString &name)
+{
+    QFile file(gate.filePath(name));
+    QVERIFY(file.open(QIODevice::WriteOnly));
+}
+
+void verifyHostSlot(const QString &id, SecretResult expected, QByteArrayView value = {})
+{
+    const auto paths = ExtensionHost::defaultPaths(StoreGeneration::select().profile());
+    const auto statePath = QFileInfo(paths.outboxPath).absolutePath();
+    ExtensionSecrets probe({paths.profileRoot, paths.configRoot, statePath, paths.dataRoot},
+        statePath, ExtensionSecretBackend::Keyring);
+    const auto observed = std::make_shared<std::optional<std::pair<SecretResult, bool>>>();
+    probe.requestScrobbler(ExtensionSecretBackend::Keyring, id, u"initial"_s, ExtensionSecrets::HostOperation::Get,
+        {}, [] { return true; }, [observed, expectedValue = value.toByteArray()](auto result, QByteArrayView payload) {
+            observed->emplace(result, payload == expectedValue);
+        });
+    QTRY_VERIFY(observed->has_value());
+    QCOMPARE(observed->value().first, expected);
+    QVERIFY(observed->value().second);
+}
+
+QList<qint64> pendingIds(const ListenHistoryStore &history, const QString &id)
+{
+    QList<qint64> ids;
+    for (const auto &listen : history.unsent(id, 20)) ids.append(listen.id);
+    return ids;
+}
+
 }
 
 class ExtensionSecretsTest final : public QObject {
@@ -764,6 +816,192 @@ private slots:
         setOffline(core, false);
         QTRY_COMPARE_WITH_TIMEOUT(core.listenHistory()->pendingCount(id), 0, 10000);
         QCOMPARE(witnessed(u"/keyring/1/submit-listens"_s, u"keyring"_s), 1);
+    }
+
+    // Confirming removal owns the permanent ID beyond the manager's lifetime.
+    void hostRemovalSurvivesClose()
+    {
+        const QDir gate(qEnvironmentVariable("MUZAITEN_TEST_KEYRING_DELETE_GATE"));
+        QVERIFY(gate.isAbsolute());
+        auto runtime = std::make_unique<NavigationFixture>([] { return new RuntimeTest::InertPlayback; });
+        QVERIFY(runtime->start());
+        auto &core = runtime->core();
+        setOffline(core, true);
+        auto destinations = core.scrobbleDestinations();
+        const auto target = destinations.addCustom(u"Duplicate server"_s, u"https://fixture.invalid/1"_s, true);
+        const auto survivor = destinations.addCustom(u"Duplicate server"_s, u"https://fixture.invalid/1"_s, true);
+        const auto disconnected = destinations.addCustom(u"Disconnect only"_s, u"https://other.invalid/1"_s, true);
+        core.setScrobbleDestinations(destinations);
+        for (const auto &id : {target, survivor, disconnected}) {
+            core.database()->setSetting(ScrobbleSessions::legacyKey(id), keyringToken);
+            QCOMPARE(coreAdopt(core, id, ExtensionSecretBackend::Keyring), SecretResult::Ok);
+        }
+        auto *history = core.listenHistory();
+        const auto targetPending = history->recordListen(owedTrack(), 1700000010, {target});
+        const auto sharedPending = history->recordListen(owedTrack(), 1700000020, {target, survivor});
+        const auto acknowledged = history->recordListen(owedTrack(), 1700000030, {target, survivor});
+        const auto keepPending = history->recordListen(owedTrack(), 1700000040, {disconnected});
+        QVERIFY(targetPending > 0 && sharedPending > 0 && acknowledged > 0 && keepPending > 0);
+        history->markSent(target, {acknowledged});
+        history->markSent(survivor, {acknowledged});
+        auto window = runtime->makeWindow();
+        QVERIFY(window);
+        auto *manage = menuAction(*window, u"Manage scrobblers…"_s);
+        QVERIFY(manage);
+
+        touchMarker(gate, u"arm"_s);
+        driveDialog(*window, [manage] { manage->trigger(); }, [&](QDialog &dialog) {
+            confirmHostRemoval(dialog, target);
+            QTRY_VERIFY(gate.exists(u"held"_s));
+            closeManager(dialog);
+        });
+        QVERIFY(gate.exists(u"held"_s));
+        QVERIFY(!gate.exists(u"release"_s));
+        QVERIFY(core.scrobbleDestinations().find(target));
+        QCOMPARE(pendingIds(*history, target), (QList<qint64>{targetPending, sharedPending}));
+        // An application-side edit to the matching server must survive the
+        // completion of the operation accepted by the original manager.
+        auto edited = core.scrobbleDestinations();
+        QVERIFY(edited.setEnabled(survivor, false));
+        core.setScrobbleDestinations(edited);
+        touchMarker(gate, u"release"_s);
+        QTRY_VERIFY(core.database()->setting(ScrobbleSessions::legacyKey(target)).isEmpty());
+        verifyHostSlot(target, SecretResult::Missing);
+        qInfo("Confirmed through Close while delete was held; protected slot and retained legacy row are gone");
+        const bool removed = QTest::qWaitFor([&] { return !core.scrobbleDestinations().find(target); }, 2500);
+        if (!removed)
+            qInfo("After credential deletion: configured row present, target pending %d, survivor pending %d",
+                  history->pendingCount(target), history->pendingCount(survivor));
+        QVERIFY2(removed, "The accepted removal must finish after the manager closes");
+        QVERIFY(pendingIds(*history, target).isEmpty());
+        QCOMPARE(history->sentCount(target), 0);
+        QCOMPARE(pendingIds(*history, survivor), QList<qint64>{sharedPending});
+        QCOMPARE(history->sentCount(survivor), 1);
+        QCOMPARE(history->totalCount(), 4);
+        const auto retained = core.scrobbleDestinations();
+        QCOMPARE(*retained.find(survivor), *edited.find(survivor));
+        verifyHostSlot(survivor, SecretResult::Ok, keyringToken.toUtf8());
+        driveDialog(*window, [manage] { manage->trigger(); }, [&](QDialog &dialog) {
+            QVERIFY(!dialog.findChild<QPushButton *>(target + u".remove"_s));
+            QVERIFY(dialog.findChild<QPushButton *>(survivor + u".remove"_s));
+        });
+
+        QVERIFY(QFile::remove(gate.filePath(u"held"_s)));
+        QVERIFY(QFile::remove(gate.filePath(u"release"_s)));
+        touchMarker(gate, u"refuse"_s);
+        touchMarker(gate, u"arm"_s);
+        driveDialog(*window, [manage] { manage->trigger(); }, [&](QDialog &dialog) {
+            confirmHostRemoval(dialog, survivor);
+            QTRY_VERIFY(gate.exists(u"held"_s));
+            closeManager(dialog);
+        });
+        driveDialog(*window, [manage] { manage->trigger(); }, [&](QDialog &dialog) {
+            checkHost(dialog, survivor + u".status"_s, u"Removing…"_s);
+            touchMarker(gate, u"release"_s);
+            checkHost(dialog, survivor + u".status"_s, u"Removal incomplete"_s);
+        });
+        driveDialog(*window, [manage] { manage->trigger(); }, [&](QDialog &dialog) {
+            checkHost(dialog, survivor + u".status"_s, u"Removal incomplete"_s);
+            const auto *label = dialog.findChild<QLabel *>(survivor + u".status"_s);
+            QVERIFY(label && label->toolTip().contains(u"Storage access was denied"_s));
+            auto *remove = dialog.findChild<QPushButton *>(survivor + u".remove"_s);
+            QVERIFY(remove);
+            QTRY_VERIFY(remove->isEnabled());
+        });
+        QCOMPARE(pendingIds(*history, survivor), QList<qint64>{sharedPending});
+        verifyHostSlot(survivor, SecretResult::Ok, keyringToken.toUtf8());
+        QVERIFY(!core.database()->setting(ScrobbleSessions::legacyKey(survivor)).isEmpty());
+        qInfo("Reopened manager reported refused removal and retained both credential copies and the pending row");
+
+        driveCredentials(*window, disconnected, [](QDialog &dialog) {
+            auto *disconnect = dialog.findChild<QPushButton *>(u"scrobbleDisconnect"_s);
+            QVERIFY(disconnect);
+            QTRY_VERIFY(disconnect->isEnabled());
+            driveDialog(dialog, [disconnect] { disconnect->click(); }, [](QDialog &confirm) {
+                auto *message = qobject_cast<QMessageBox *>(&confirm);
+                QVERIFY(message);
+                message->button(QMessageBox::Yes)->click();
+            });
+            checkHost(dialog, u"scrobbleCredentialResult"_s, u"Disconnected."_s);
+        });
+        QCOMPARE(pendingIds(*history, disconnected), QList<qint64>{keepPending});
+        verifyHostSlot(disconnected, SecretResult::Missing);
+        window.reset();
+        QVERIFY(runtime->shutdown());
+        runtime.reset();
+
+        NavigationFixture restarted([] { return new RuntimeTest::InertPlayback; });
+        QVERIFY(restarted.start());
+        auto &restored = restarted.core();
+        const auto saved = restored.scrobbleDestinations();
+        QVERIFY(!saved.find(target));
+        QVERIFY(saved.find(survivor) && saved.find(disconnected));
+        QCOMPARE(*saved.find(survivor), *edited.find(survivor));
+        QVERIFY(restored.database()->setting(ScrobbleSessions::legacyKey(target)).isEmpty());
+        QVERIFY(restored.database()->setting(ScrobbleSessions::legacyKey(disconnected)).isEmpty());
+        QCOMPARE(hostStatus(restored, survivor).result, SecretResult::Ok);
+        QCOMPARE(hostStatus(restored, disconnected).result, SecretResult::Missing);
+        verifyHostSlot(target, SecretResult::Missing);
+        verifyHostSlot(survivor, SecretResult::Ok, keyringToken.toUtf8());
+        verifyHostSlot(disconnected, SecretResult::Missing);
+        const auto &persisted = *restored.listenHistory();
+        QVERIFY(pendingIds(persisted, target).isEmpty());
+        QCOMPARE(persisted.sentCount(target), 0);
+        QCOMPARE(pendingIds(persisted, survivor), QList<qint64>{sharedPending});
+        QCOMPARE(persisted.sentCount(survivor), 1);
+        QCOMPARE(pendingIds(persisted, disconnected), QList<qint64>{keepPending});
+        QCOMPARE(persisted.totalCount(), 4);
+        qInfo() << "Restart pending IDs: removed" << pendingIds(persisted, target)
+                << "matching survivor" << pendingIds(persisted, survivor)
+                << "disconnected" << pendingIds(persisted, disconnected);
+    }
+
+    // A history submission accepted before confirmation cannot insert a
+    // delivery row after the destination has been removed.
+    void hostRemovalWaitsForAcceptedHistory()
+    {
+        NavigationFixture runtime([] { return new RuntimeTest::InertPlayback; });
+        QVERIFY(runtime.start());
+        auto &core = runtime.core();
+        setOffline(core, true);
+        auto destinations = core.scrobbleDestinations();
+        const auto target = destinations.addCustom(u"Queued edit"_s, u"https://fixture.invalid/1"_s, false);
+        core.setScrobbleDestinations(destinations);
+        const auto listen = core.listenHistory()->recordListen(owedTrack(), 1700000010, {officialId});
+        QVERIFY(listen > 0);
+
+        const auto entered = std::make_shared<QSemaphore>();
+        const auto release = std::make_shared<QSemaphore>();
+        auto unblock = qScopeGuard([release] { release->release(); });
+        const auto queued = std::make_shared<std::optional<bool>>();
+        runtime.writer()->write(runtime.client(), 0, LibraryWriter::Store::History,
+            [entered, release, target, listen](LibraryWriter::Stores &stores, QString &) {
+                entered->release();
+                return release->tryAcquire(1, 10000) && stores.history.markOwed(target, {listen}) == 1;
+            },
+            [queued](Async::Result<bool> result) { queued->emplace(result.ok()); });
+        QTRY_VERIFY(entered->available() == 1);
+
+        auto window = runtime.makeWindow();
+        QVERIFY(window);
+        auto *manage = menuAction(*window, u"Manage scrobblers…"_s);
+        QVERIFY(manage);
+        driveDialog(*window, [manage] { manage->trigger(); }, [&](QDialog &dialog) {
+            confirmHostRemoval(dialog, target);
+            closeManager(dialog);
+        });
+        const bool removedEarly = QTest::qWaitFor([&] { return !core.scrobbleDestinations().find(target); }, 1200);
+        release->release();
+        unblock.dismiss();
+        QTRY_VERIFY(queued->has_value());
+        QVERIFY(**queued);
+        QTRY_VERIFY(!core.scrobbleDestinations().find(target));
+        const auto pending = pendingIds(*core.listenHistory(), target);
+        if (!pending.isEmpty()) qInfo() << "Removed destination reappeared in pending delivery IDs:" << pending;
+        QVERIFY2(pending.isEmpty(), "Removal must discard previously accepted delivery writes");
+        QVERIFY(!removedEarly);
+        QCOMPARE(pendingIds(*core.listenHistory(), officialId), QList<qint64>{listen});
+        qInfo("The accepted history write completed, then removal cleared only its target delivery");
     }
 
     void fakeBrowser(const QUrl &) { ++m_browserRequests; }
