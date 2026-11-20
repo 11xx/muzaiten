@@ -9,9 +9,11 @@
 generation ID as the [Core store](core-store.md). It checks both database
 paths and their SQLite sidecars. The generation contains `core.sqlite`
 and `history.sqlite`, with application markers `MZCO` and `MZHI`.
-History schema 1 binds the local generation, listener and companion Core
+History schema 2 binds the local generation, listener and companion Core
 writer identity. History has its own writer origin. Each identity is
-retained across opens.
+retained across opens. The owner upgrades schema 1 in one transaction,
+retaining existing facts, frontier and command outcomes and indexing
+History provenance for the paired invalidation protocol.
 
 `DomainOpen::InitializePair` reserves a fresh generation directory and
 creates both stores. An existing directory, an interrupted initialization

@@ -450,7 +450,7 @@ def migration(caller, old, root):
             tables = [name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")]
             assert db.execute("PRAGMA foreign_key_check").fetchall() == []
             return {table: db.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
-                    for table in tables if not table.startswith("identifier_") and table != "ops_command"}
+                    for table in tables if not table.startswith(("identifier_", "ops_"))}
 
     prior = snapshot(2)
     ask(upgraded, request, error="migration-required")
@@ -462,7 +462,7 @@ def migration(caller, old, root):
         assert upgraded.run("writer") == meta
         output, errors = pinned.communicate(b"\n", timeout=10)
         assert pinned.returncode == 0 and not errors and output.decode().splitlines() == [f"canonical {A}", f"member {A}"]
-    assert snapshot(4) == prior
+    assert snapshot(5) == prior
     result = ask(upgraded, request)
     assert result["state"] == "unique" and result["stated"] == [EVIDENCE(1)] and result["matches"][0]["links"] == [LINK(1)]
     print("Migrated signed-base schema 2; all pre-existing table rows preserved", flush=True)

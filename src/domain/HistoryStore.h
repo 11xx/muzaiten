@@ -93,12 +93,13 @@ public:
 private:
     friend class DomainCoordinator;
     friend struct DomainStoreFixture;
+    friend struct detail::PairProtocol;
     static CoreResult<HistoryStore> open(const HistoryPath &path, HistoryOpen mode,
         std::shared_ptr<detail::GenerationLease> lease, const CoreInstallation *partner);
     CoreResult<HistoryCommit> accept(const HistoryBatch &batch, const std::function<bool()> &cancelled = {});
     // The cancellation callback must not re-enter the store.
     CoreResult<NativeListenOutcome> append(const NativeListen &command, const std::function<bool()> &cancelled = {},
-        std::optional<std::uint64_t> expectedFrontier = {});
+        std::optional<std::uint64_t> expectedFrontier = {}, bool witnessed = false);
 
     struct Connection;
     explicit HistoryStore(std::unique_ptr<Connection> connection);

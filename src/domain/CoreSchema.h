@@ -8,7 +8,8 @@ inline constexpr int applicationId = 0x4d5a434f; // MZCO
 inline constexpr int catalogueSchemaVersion = 1;
 inline constexpr int assertionSchemaVersion = 2;
 inline constexpr int viewSchemaVersion = 3;
-inline constexpr int schemaVersion = 4;
+inline constexpr int commandSchemaVersion = 4;
+inline constexpr int schemaVersion = 5;
 
 // The exact definitions are also the constant-size installation check.
 inline constexpr const char *catalogueSchema[] = {

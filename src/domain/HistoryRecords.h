@@ -11,6 +11,8 @@ void checkCancelled(const Stop &cancelled);
 std::uint64_t historyFrontier(const Database &sql, bool changed = false);
 std::optional<Holding> findHistory(const Database &sql, std::string_view id);
 HistoryCommit acceptHistory(const Database &sql, const HistoryBatch &batch, const Stop &cancelled);
+HistoryCommit admitHistory(const Database &sql, const HistoryBatch &batch, const Stop &cancelled);
+void indexHistoryProvenance(const Database &sql, musicdata::RecordKind kind, const musicdata::Value &body);
 void recordNativeHistory(const Database &sql, musicdata::RecordKind kind, const musicdata::Value &body);
 ListenPage readListens(const Database &sql, std::string_view history, unsigned limit,
     const std::optional<ListenCursor> &after);

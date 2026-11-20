@@ -1,6 +1,7 @@
 #include "domain/DomainCommands.h"
 
 #include "domain/CoreViewsInternal.h"
+#include "domain/PairProtocol.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
@@ -132,7 +133,7 @@ void citeGroup(const Database &db, const AliasGroup &group, std::string_view rel
 }
 
 CoreCommandOutcome mintEdit(const Database &db, std::string_view id, const EditAnnotation &edit,
-    Value act, const EditGroup &group, const std::function<bool()> &cancelled)
+    Value act, const EditGroup &group, const std::function<bool()> &cancelled, CatalogueCommit &commit)
 {
     GraphBudget budget(cancelled);
     const auto kind = textMember(act, "kind");
@@ -185,7 +186,7 @@ CoreCommandOutcome mintEdit(const Database &db, std::string_view id, const EditA
         records.push_back({Annotation, bodies.back()});
         ++i;
     }
-    const auto commit = acceptCatalogue(db, {{Carrier::Mhm, {}, {}, {}}, records}, cancelled);
+    commit = acceptCatalogue(db, {{Carrier::Mhm, {}, {}, {}}, records}, cancelled);
     return {commit.frontier, commit.changed, false, std::move(ids)};
 }
 
@@ -311,7 +312,7 @@ bool reachesReceipt(const Database &db, const EditGroup &group, const std::vecto
 }
 
 CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &command,
-    const std::function<bool()> &cancelled)
+    const std::function<bool()> &cancelled, bool &invalidated)
 {
     if (command.id.empty() || command.id.size() > 128)
         fail(CoreErrorCode::Rejected, "Invalid Core command ID");
@@ -369,24 +370,28 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     if (command.expectedFrontier && *command.expectedFrontier != readInstallation(db).frontier)
         fail(CoreErrorCode::StaleRevision, "Core frontier does not match the command");
     CoreCommandOutcome outcome;
+    CatalogueCommit commit{};
     if (edit) {
-        outcome = mintEdit(db, command.id, *edit, std::move(act), *group, cancelled);
+        outcome = mintEdit(db, command.id, *edit, std::move(act), *group, cancelled, commit);
     } else if (batch) {
         std::vector<CatalogueRecord> records;
         records.reserve(batch->records.size());
         for (const auto &record : batch->records) records.push_back({record.kind, record.body});
-        const auto commit = acceptCatalogue(db, {{batch->carrier, batch->origin, batch->exportGeneration,
+        commit = acceptCatalogue(db, {{batch->carrier, batch->origin, batch->exportGeneration,
             batch->playlist, batch->profile}, records}, cancelled);
         outcome = {commit.frontier, commit.changed, false, {}};
     } else {
-        const auto commit = changeUserTrust(db, trust->origin, trust->decision, cancelled);
+        commit = changeUserTrust(db, trust->origin, trust->decision, cancelled);
         outcome = {commit.frontier, commit.changed, false, {}};
     }
     const auto result = encodeOutcome(outcome);
     write(db, "INSERT INTO ops_command VALUES(?1,?2,?3,?4,?5)", command.id, kind, ByteView(body),
         ByteView(result), static_cast<RowId>(*outcome.acceptedFrontier));
+    const bool obligation = recordInvalidation(db, commit);
+    recordStamp(db);
     checkCancelled(cancelled);
     tx.commit();
+    invalidated = obligation;
     return outcome;
 }
 

@@ -51,4 +51,42 @@ struct ListenCommand {
     std::optional<std::uint64_t> expectedFrontier;
 };
 
+// Two scoped passages from one admitted observation. The explicit recording
+// is a required local witness. Other cross-store references retain wire scope.
+struct MixedObservation {
+    AdmitCatalogue catalogue;
+    std::string requiredRecording;
+    std::vector<CatalogueItem> history;
+};
+
+struct CrossStoreCommand {
+    std::string id;
+    MixedObservation body;
+};
+
+struct CrossStoreOutcome {
+    std::uint64_t sequence, coreFrontier, historyFrontier;
+    bool coreChanged, historyChanged, replayed;
+    std::optional<std::string> quarantine;
+};
+
+struct PairedCut {
+    std::uint64_t coreFrontier, historyFrontier;
+    std::uint64_t admitted, settled, applied, quarantined;
+    std::optional<std::string> firstQuarantine;
+
+    bool complete() const { return admitted == settled && settled == applied && quarantined == 0; }
+};
+
+enum class PairDisposition { Pending = 0, Completed = 1, Quarantined = 2 };
+
+struct PairOperation {
+    std::optional<std::string> commandId; // absent for a Core invalidation
+    PairDisposition disposition;
+    std::uint64_t coreFrontier;
+    std::optional<std::uint64_t> historyFrontier;
+    std::optional<std::string> diagnostic;
+    CoreInvalidation invalidation;
+};
+
 }

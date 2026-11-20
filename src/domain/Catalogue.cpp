@@ -58,7 +58,12 @@ public:
 
     void add(const CatalogueRecord &record);
     bool changed() const { return dirty; }
-    CoreInvalidation project() { return reprojectGraph(db, changes, budget); }
+    CoreInvalidation project()
+    {
+        auto scope = reprojectGraph(db, changes, budget);
+        scope.holdings.assign(witnesses.begin(), witnesses.end());
+        return scope;
+    }
 
 private:
     RowId intern(std::string_view id, std::string_view expected);
@@ -83,6 +88,7 @@ private:
     const std::function<bool()> &cancelled;
     GraphBudget budget;
     GraphChanges changes;
+    std::set<std::string> witnesses;
     bool dirty = false;
 };
 
@@ -193,11 +199,16 @@ void Admission::checkMember(const Value &body) const
 
 void Admission::entity(RecordKind kind, Value &body, std::string_view id, ByteView raw)
 {
+    const auto markWitness = [&] {
+        if (kind == Recording || kind == File || kind == Listing || kind == Connection)
+            witnesses.emplace(id);
+    };
     if (kind == Member) checkMember(body);
     const auto name = recordName(kind);
     const auto rid = identify(id, name);
     Query row(db, "SELECT body FROM record WHERE rid=?1", rid);
     if (!row.next()) {
+        markWitness();
         save(rid, name, raw);
         write(db, "INSERT INTO entity VALUES(?1,?2)", rid, name);
         if (kind == Release) {
@@ -214,6 +225,7 @@ void Admission::entity(RecordKind kind, Value &body, std::string_view id, ByteVi
         claim(rid, id, field, value);
     }, {});
     if (joined) {
+        markWitness();
         if (kind == Member) checkMember(held);
         save(rid, name, encodeRecord(held));
         if (kind == Release) indexTracks(rid, held);
@@ -411,6 +423,7 @@ void Admission::claim(RowId subject, std::string_view id, std::string_view field
     write(db, "INSERT INTO claim VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
         signature, rid, subject, field, encoded, sourceOrigin, source.exportGeneration, sourcePlaylist, lineage,
         static_cast<RowId>(source.carrier));
+    if (oneOf(prefix(id), "recording|file|listing|connection")) witnesses.emplace(id);
 }
 
 void Admission::add(const CatalogueRecord &record)

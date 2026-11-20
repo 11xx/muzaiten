@@ -5,6 +5,7 @@
 #include "musicdata/CodecError.h"
 
 #include <sqlite3.h>
+#include <type_traits>
 
 namespace muzaiten::domain::detail {
 
@@ -23,7 +24,12 @@ template<class Call>
 auto storeResult(Call call) -> CoreResult<decltype(call())>
 {
     try {
-        return call();
+        if constexpr (std::is_void_v<decltype(call())>) {
+            call();
+            return {};
+        } else {
+            return call();
+        }
     } catch (const Failure &failure) {
         return std::unexpected(failure.error);
     } catch (const StorePaths::Refusal &refusal) {

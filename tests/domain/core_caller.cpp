@@ -276,7 +276,8 @@ int main(int argc, char **argv)
         return run(argc, argv);
     } catch (const CoreError &error) {
         constexpr const char *names[]{"unopened", "unsafe", "busy", "wrong-application", "unknown-schema",
-            "rejected", "cancelled", "storage", "migration-required", "stale-revision", "wrong-owner", "unheld", "resource-refused", "unrouted"};
+            "rejected", "cancelled", "storage", "migration-required", "stale-revision", "wrong-owner",
+            "unheld", "resource-refused", "unrouted", "recovery-required"};
         std::cerr << names[static_cast<unsigned>(error.code)] << ' ' << error.detail << '\n';
     } catch (const std::exception &error) {
         std::cerr << "fixture " << error.what() << '\n';

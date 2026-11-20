@@ -99,11 +99,16 @@ ListenCommand listen(std::string id, std::string recording, std::optional<std::u
         + ",\"precision\":\"millisecond\",\"anchor\":\"start\"}\n"), {}, expected};
 }
 
+void finishMeasurement();
+
 template<class T>
 T command(DomainCoordinator &owner, auto act)
 {
     return take(await<CoreResult<T>>([&](auto done) {
-        take(owner.submit(nullptr, std::move(act), std::move(done)));
+        take(owner.submit(nullptr, std::move(act), [done = std::move(done)](CoreResult<T> result) {
+            finishMeasurement();
+            done(std::move(result));
+        }));
     }));
 }
 
@@ -128,6 +133,13 @@ std::binary_semaphore resume(0);
 std::atomic_uint reads = 0, writes = 0, steps = 0, scans = 0, writerOpens = 0;
 std::mutex writersMutex;
 std::set<std::thread::id> writerThreads;
+
+void finishMeasurement()
+{
+    // Measure the acknowledged single-store operation. History propagation
+    // is independently measured by the paired caller.
+    if (control == Control::Measure) active = false;
+}
 
 bool receipt(std::string_view sql)
 {

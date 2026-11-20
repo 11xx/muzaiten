@@ -4,6 +4,12 @@
 
 ### Added
 
+- The isolated domain coordinator recovers mixed Core and History
+  observations by stable operation ID, propagates Core invalidations to
+  affected listens, and opens a paired SQLite read cut. Pending operations
+  recover on startup, and quarantined operations and stale companions
+  produce explicit incomplete or recovery outcomes.
+
 - The isolated domain coordinator gives online and offline callers one
   exclusive generation lease. Catalogue admission, separate rating and
   preference edits, origin trust changes and native plays commit with

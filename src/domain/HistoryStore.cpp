@@ -4,6 +4,8 @@
 #include "domain/GenerationLease.h"
 #include "domain/HistoryRecords.h"
 #include "domain/HistorySchema.h"
+#include "domain/PairProtocol.h"
+#include "domain/PairSchema.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
@@ -53,29 +55,43 @@ void verifyPair(const HistoryInstallation &meta, const CoreInstallation &partner
     fail(CoreErrorCode::UnknownSchema, "Invalid History writer identity");
 }
 
-void verifySchema(const Database &sql)
+unsigned verifySchema(const Database &sql)
 {
     if (pragma(sql, "PRAGMA application_id") != historyApplicationId)
         fail(CoreErrorCode::WrongApplication, "File belongs to another SQLite application");
-    if (pragma(sql, "PRAGMA user_version") != historySchemaVersion)
+    const auto version = pragma(sql, "PRAGMA user_version");
+    if (version != initialHistorySchemaVersion && version != historySchemaVersion)
         fail(CoreErrorCode::UnknownSchema, "Unsupported History schema");
     std::set<std::string_view> definitions(std::begin(historySchema), std::end(historySchema));
+    if (version == historySchemaVersion)
+        definitions.insert(std::begin(historyPairSchema), std::end(historyPairSchema));
     Query objects(sql, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next())
         if (!definitions.erase(objects.text(0)))
             fail(CoreErrorCode::UnknownSchema, "Unexpected History schema object");
     if (!definitions.empty()) fail(CoreErrorCode::UnknownSchema, "Incomplete History schema");
+    return static_cast<unsigned>(version);
+}
+
+void installPairSchema(const Database &sql)
+{
+    for (const auto *definition : historyPairSchema) sql.exec(definition);
+    Query records(sql, "SELECT kind,body FROM history_record");
+    while (records.next())
+        indexHistoryProvenance(sql, recordKind(records.text(0)),
+            decodeRecord(records.bytes(1), CatalogueBatch::maxBytes));
+    sql.exec(("PRAGMA user_version=" + std::to_string(historySchemaVersion)).c_str());
 }
 
 void initialize(const Database &sql, const CoreInstallation &partner)
 {
     Transaction tx(sql);
     for (const auto *definition : historySchema) sql.exec(definition);
+    installPairSchema(sql);
     write(sql, "INSERT INTO history_meta VALUES(1,?1,?2,?3,?4,0,NULL)",
         partner.localGeneration, partner.listener, TypeId::mint("origin").format(), partner.writerOrigin);
     sql.exec(("PRAGMA application_id=" + std::to_string(historyApplicationId)).c_str());
-    sql.exec(("PRAGMA user_version=" + std::to_string(historySchemaVersion)).c_str());
     tx.commit();
 }
 
@@ -144,6 +160,7 @@ struct HistoryStore::Connection {
     Database sql;
     std::thread::id thread;
     bool writable;
+    mutable bool nativeWitnessPending = false;
 };
 
 CoreResult<HistoryPath> HistoryPath::checked(const AppPaths::Profile &profile, const GenerationId &generation,
@@ -188,13 +205,15 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
         if (owner != bool(lease) || (owner && (!lease->covers(path.core) || !partner)))
             fail(CoreErrorCode::WrongOwner, "History write requires the selected generation lease");
         checkedResult(HistoryPath::checked(path.core.profile, path.core.generation, QFile::decodeName(path.file.c_str())));
+        unsigned headerVersion = 0;
         if (!fresh) {
             const auto header = readDiskHeader(path.file);
             if (!header || header->empty) fail(CoreErrorCode::Unopened, "History is incomplete");
             if (header->application != historyApplicationId)
                 fail(CoreErrorCode::WrongApplication, "File belongs to another SQLite application");
-            if (header->version != historySchemaVersion)
+            if (header->version != initialHistorySchemaVersion && header->version != historySchemaVersion)
                 fail(CoreErrorCode::UnknownSchema, "Unsupported History schema");
+            headerVersion = header->version;
             if (!owner && privateFileExists(path.file.native() + "-journal"))
                 fail(CoreErrorCode::Busy, "History requires journal recovery by its owner");
         }
@@ -203,8 +222,13 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
             checkedResult(CoreStore::open(path.core)).installation());
         const auto verify = [&](const Database &sql) {
             sql.exec("BEGIN");
-            verifySchema(sql);
+            const auto version = verifySchema(sql);
+            if (version < headerVersion)
+                fail(CoreErrorCode::UnknownSchema, "History WAL predates its checkpointed schema");
+            if (owner && version < historySchemaVersion && privateFileExists(path.file.native() + ".accepted"))
+                fail(CoreErrorCode::RecoveryRequired, "History schema predates its acknowledged write witness");
             verifyPair(readHistoryInstallation(sql), pair);
+            return version;
         };
         if (owner && !fresh && !privateFileExists(path.file.native() + "-journal")
             && privateFileExists(path.file.native() + "-shm")) {
@@ -219,8 +243,16 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
         if (fresh) {
             initialize(sql, pair);
         } else {
-            verify(sql);
-            if (owner) sql.exec("COMMIT");
+            const auto version = verify(sql);
+            if (owner) {
+                sql.exec("COMMIT");
+                sql.exec("PRAGMA synchronous=FULL");
+                if (version < historySchemaVersion) {
+                    Transaction migration(sql);
+                    installPairSchema(sql);
+                    migration.commit();
+                }
+            }
         }
         if (owner) {
             sql.configureWal(true);
@@ -283,7 +315,7 @@ CoreResult<HistoryCommit> HistoryStore::accept(const HistoryBatch &batch, const 
 }
 
 CoreResult<NativeListenOutcome> HistoryStore::append(const NativeListen &command, const std::function<bool()> &cancelled,
-    std::optional<std::uint64_t> expectedFrontier)
+    std::optional<std::uint64_t> expectedFrontier, bool witnessed)
 {
     return storeResult([&] {
         const auto &owner = connection(true);
@@ -291,7 +323,10 @@ CoreResult<NativeListenOutcome> HistoryStore::append(const NativeListen &command
         const auto act = encodeRecord(body);
         checkCancelled(cancelled);
         // An exact retry usually needs only this point read in History.
-        if (auto previous = previousListen(owner.sql, command.id, act)) return *previous;
+        if (auto previous = previousListen(owner.sql, command.id, act)) {
+            if (witnessed && owner.nativeWitnessPending) PairProtocol::publish(*this);
+            return *previous;
+        }
 
         Transaction tx(owner.sql);
         const auto meta = readHistoryInstallation(owner.sql);
@@ -319,10 +354,23 @@ CoreResult<NativeListenOutcome> HistoryStore::append(const NativeListen &command
         write(owner.sql, "INSERT INTO ops_command VALUES(?1,'native-listen',?2,?1,?3,?4)", command.id,
             ByteView(act), history, static_cast<RowId>(frontier));
         NativeListenOutcome outcome{std::string(command.id), history, frontier, false};
+        if (witnessed) recordStamp(owner.sql);
         checkCancelled(cancelled);
         tx.commit();
+        if (witnessed) {
+            owner.nativeWitnessPending = true;
+            PairProtocol::publish(*this);
+        }
         return outcome;
     });
+}
+
+const Database &PairProtocol::sql(const HistoryStore &store) { return store.connection().sql; }
+
+void PairProtocol::witness(const HistoryStore &store, bool advance)
+{
+    checkWitness(sql(store), readHistoryInstallation(sql(store)).writerOrigin, advance);
+    if (advance) store.connection().nativeWitnessPending = false;
 }
 
 }

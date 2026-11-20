@@ -259,6 +259,7 @@ void Admission::add(const HistoryRecord &record)
             if (assertionSubject(prefix(subject))) evidenceOwners.emplace(row, owner);
         }
     }
+    indexHistoryProvenance(sql, record.kind, value);
     changed = true;
 }
 
@@ -341,9 +342,30 @@ void recordNativeHistory(const Database &sql, RecordKind kind, const Value &body
     write(sql, "INSERT INTO history_record VALUES(?1,?2,?3)", row, recordName(kind), ByteView(raw));
     if (kind == History) indexLineage(sql, row, body);
     else indexListen(sql, row, body);
+    indexHistoryProvenance(sql, kind, body);
 }
 
-HistoryCommit acceptHistory(const Database &sql, const HistoryBatch &batch, const Stop &cancelled)
+void indexHistoryProvenance(const Database &sql, RecordKind kind, const Value &body)
+{
+    const auto origin = textMember(body, "origin");
+    if (origin.empty()) return;
+    const auto index = [&](std::string_view subject) {
+        if (!subject.empty())
+            write(sql, "INSERT INTO ops_history_provenance VALUES(?1,?2) ON CONFLICT DO NOTHING", origin, subject);
+    };
+    switch (kind) {
+    case Listen: index(textMember(body, "id")); break;
+    case Link:
+        index(textMember(body, "from"));
+        if (textMember(body, "relation") == "same-listen") index(textMember(body, "to"));
+        break;
+    case Annotation:
+    case Evidence: index(textMember(body, "subject")); break;
+    default: break;
+    }
+}
+
+HistoryCommit admitHistory(const Database &sql, const HistoryBatch &batch, const Stop &cancelled)
 {
     if (batch.carrier != Carrier::Mhm && batch.carrier != Carrier::Mlb)
         fail(CoreErrorCode::Rejected, "History passage requires a history or bundle carrier");
@@ -360,7 +382,6 @@ HistoryCommit acceptHistory(const Database &sql, const HistoryBatch &batch, cons
             fail(CoreErrorCode::ResourceRefused, "History batch exceeds the byte limit");
         remaining -= record.body.size();
     }
-    Transaction tx(sql);
     Admission admission(sql, batch, cancelled);
     for (const auto kind : {History, Listen, Link, Annotation, Evidence})
         for (const auto &record : batch.records)
@@ -368,8 +389,15 @@ HistoryCommit acceptHistory(const Database &sql, const HistoryBatch &batch, cons
     admission.finish();
     const auto frontier = historyFrontier(sql, admission.changed);
     checkCancelled(cancelled);
-    tx.commit();
     return {frontier, admission.changed};
+}
+
+HistoryCommit acceptHistory(const Database &sql, const HistoryBatch &batch, const Stop &cancelled)
+{
+    Transaction tx(sql);
+    auto outcome = admitHistory(sql, batch, cancelled);
+    tx.commit();
+    return outcome;
 }
 
 std::optional<Holding> findHistory(const Database &sql, std::string_view id)

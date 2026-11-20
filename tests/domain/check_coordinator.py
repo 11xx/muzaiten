@@ -132,19 +132,26 @@ def migration(client):
     listener, origin = client.owner("init").split()
     assert client.admit("seed", row("recording")).split() == ["1", "0", "1"]
     assert client.owner("trust", "trusted", 1, identity("origin"), "grant").split() == ["2", "0", "1"]
-    with closing(sqlite3.connect(client.file)) as db:
-        # Schema 3 has exactly this schema with the local command table absent.
-        with db:
-            db.execute("DROP TABLE ops_command")
-            db.execute("PRAGMA user_version=3")
-        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    for store, version in ((client.file, 3), (client.history, 1)):
+        with closing(sqlite3.connect(store)) as db:
+            # The earlier pair lacks the operational schema and Core's local receipts.
+            objects = db.execute("SELECT type,name FROM sqlite_master WHERE sql IS NOT NULL AND "
+                                 "(name GLOB 'ops_*' OR name GLOB 'history_by_*')").fetchall()
+            with db:
+                for kind, name in objects:
+                    if name == "ops_command" and version == 1:
+                        continue
+                    db.execute(f"DROP {kind} {name}")
+                db.execute(f"PRAGMA user_version={version}")
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        Path(f"{store}.accepted").unlink()
     queries = ("SELECT * FROM core_meta", "SELECT * FROM record ORDER BY rid",
                "SELECT * FROM principal_trust ORDER BY origin_rid,basis")
     previous = state(client.file, *queries)
     assert client.owner("open").split() == [listener, origin]
     assert state(client.file, *queries) == previous
     assert state(client.file, "PRAGMA user_version", "SELECT * FROM ops_command", "PRAGMA foreign_key_check") == [
-        [(4,)], [], []]
+        [(5,)], [], []]
     print("schema 3 upgraded under lease with original Core rows, trust, frontier and pair identities")
 
 

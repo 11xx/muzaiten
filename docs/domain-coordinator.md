@@ -71,3 +71,96 @@ each lane's fence and individual callbacks carry their command outcomes.
 `close` stops admission, drains both lanes and releases the lease before
 the close callback. A single-store result describes only that store's
 commit.
+
+## Mixed observations and restart
+
+Submit a `CrossStoreCommand` with a stable client ID and two explicitly
+scoped passages from one admitted MHM or MLB observation. The command
+requires a Core recording and a History listen of that recording. Each
+listen's lineage must be held or supplied in the History passage. Other
+references retain their wire semantics, including withholding and soft
+pointers outside the passage. The owner-specific admission rules apply to
+both passages. Extension records awaiting document ownership routing
+return `Unrouted`. The combined limit is 8,192 records and 32 MiB of
+canonical record bodies, with at most 1 MiB per record.
+
+The History lane checks admission in a transaction it rolls back.
+The Core lane then commits the catalogue facts, original Core outcome
+and replayable intent together. The History lane commits its facts,
+affected listen IDs and phase receipt together. Core completes the
+operation in a third transaction. Once the first transaction commits,
+the coordinator continues the operation after cancellation or loss of
+request interest. Reusing the client ID compares the exact scoped body,
+including record order and source coordinates. A retry returns the
+original outcomes, including a quarantine diagnostic when applicable.
+
+The owner checks the companion identities and acknowledged-write
+witnesses under the lease. It drains pending intents and invalidations
+before reporting readiness. If replay encounters a permanently invalid
+required dependency, it records a terminal quarantine with the original
+request and a bounded diagnostic. Already committed Core facts survive.
+A transient storage error leaves the operation pending and causes a
+paired read or startup to return an error if the drain still fails.
+Another relevant change, a paired request or an owner reopen can retry.
+Missing, mismatched or rewound companions require explicit recovery.
+
+## Private operation records
+
+Core schema 5 adds `ops_pair_event`, keyed by a unique token with an
+increasing generation sequence and an optional unique mixed command ID.
+The event stores the exact request, original Core phase frontier and
+outcome, original invalidation keys and terminal state. An effective
+origin trust change creates an event even if Core has no associated
+assertion keys. `ops_pair_progress` binds the History writer origin and
+tracks the contiguous settled sequence, number of quarantines and first
+diagnostic. Fact frontiers can stay equal across different operations.
+
+History schema 2 adds `ops_pair_receipt`, keyed by the same token with the
+sequence and Core frontier, the original History outcome and optional
+diagnostic. History accepts the next contiguous event. Its receipt
+watermark can be one ahead of Core settlement after an interrupted
+completion. Each History receipt owns the corresponding
+`ops_dirty_listen` keys `(sequence, listen_id)`. Reverse indexes select
+currently held listens by recording, file, listing, connection, lineage
+listener and History provenance. Original alias members provide the
+affected subjects on merges and splits, including changes in negative
+links. Origin trust changes use the History provenance index, including
+attachments to History assertions. Affected IDs are recomputation seeds.
+
+Each store owns `ops_stamp` rows keyed by a local serial. The owner
+publishes the latest committed serial and token in the private
+`core.sqlite.accepted` or `history.sqlite.accepted` file before
+acknowledging that store's write. A stamp and its facts or receipt share
+one transaction. Startup compares each witness with its corresponding
+installation and exact stamp. SQLite can be ahead of the witness after
+process death. A restored store missing a witnessed stamp needs explicit
+recovery. Keep the witnesses when diagnosing or replacing a companion.
+Store IDs in records crossing the database boundary are portable TypeIDs.
+Operational tables and witness files stay private to the generation.
+
+## Paired reads
+
+`readPair` reserves a position on both writer queues. It settles earlier
+obligations and holds new durable writes through the first table reads
+of both read-only SQLite transactions. The cut includes both fact
+frontiers and the admitted, settled, applied and quarantined operation
+positions. Check `PairedCut::complete()` before treating the cut as
+complete. Quarantined cuts remain available for diagnostics.
+
+An optional scan callback borrows `PairedRead` on the reader lane. Use
+its stores, `operation(sequence)` and `affectedListens(sequence, after, limit)`
+during that callback only. The operation exposes original Core
+invalidation coordinates as well as both phase positions. Writers resume
+while the scan holds the snapshots. The
+scan can observe its cancellation callback and return early. A slow
+scan retains WAL frames, and one scan at a time is admitted. Cancellation,
+requester destruction, pin failure and close release the admission fence.
+Close waits for the reader to leave before releasing the generation.
+Offline callers that need a paired guarantee must acquire the coordinator
+lease. Independent store snapshots provide diagnostic reads.
+
+M1c consumes affected listen IDs and the paired facts to recompute
+materialized bindings and counts. B0 owns legacy bridge provenance and
+activation. M4 (i52) owns backup and restore publication and its filesystem
+checkpoint format. The paired API supplies the SQLite cut and recovery
+state for that work.

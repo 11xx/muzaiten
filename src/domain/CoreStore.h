@@ -16,7 +16,7 @@
 
 namespace muzaiten::domain {
 
-namespace detail { class GenerationLease; class LocalSnapshot; }
+namespace detail { class GenerationLease; class LocalSnapshot; struct PairProtocol; }
 class DomainCoordinator;
 struct DomainStoreFixture;
 struct CoreCommand;
@@ -24,7 +24,7 @@ struct CoreCommandOutcome;
 
 enum class CoreErrorCode {
     Unopened, UnsafePath, Busy, WrongApplication, UnknownSchema, Rejected, Cancelled, Storage,
-    MigrationRequired, StaleRevision, WrongOwner, Unheld, ResourceRefused, Unrouted
+    MigrationRequired, StaleRevision, WrongOwner, Unheld, ResourceRefused, Unrouted, RecoveryRequired
 };
 
 struct CoreError {
@@ -163,6 +163,7 @@ struct CoreInvalidation {
     std::vector<AnnotationKey> annotations;
     std::vector<AliasMember> aliases;
     std::optional<OriginTrustChange> trust;
+    std::vector<std::string> holdings;
 };
 
 struct CatalogueCommit {
@@ -227,6 +228,7 @@ public:
 private:
     friend class DomainCoordinator;
     friend struct DomainStoreFixture;
+    friend struct detail::PairProtocol;
     // Accepts forwarded records. The caller of setUserTrust has already
     // obtained local authority to change the installation's user basis.
     CoreResult<CatalogueCommit> accept(const CatalogueBatch &batch,
@@ -236,7 +238,8 @@ private:
 
     static CoreResult<CoreStore> open(const CorePath &path, CoreOpen mode,
         std::shared_ptr<detail::GenerationLease> lease, bool paired = false);
-    CoreResult<CoreCommandOutcome> execute(const CoreCommand &command, const std::function<bool()> &cancelled);
+    CoreResult<CoreCommandOutcome> execute(const CoreCommand &command, const std::function<bool()> &cancelled,
+        bool &invalidated);
     template<class Call> auto queryView(const CoreViewOptions &options, Call call) const;
     struct Connection;
     explicit CoreStore(std::unique_ptr<Connection> connection);

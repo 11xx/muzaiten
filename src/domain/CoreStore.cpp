@@ -2,6 +2,8 @@
 
 #include "app/StorePathChecks.h"
 #include "domain/CoreSchema.h"
+#include "domain/PairProtocol.h"
+#include "domain/PairSchema.h"
 #include "domain/GenerationLease.h"
 #include "domain/DomainCommands.h"
 #include "domain/CoreViewsInternal.h"
@@ -185,7 +187,8 @@ using musicdata::TypeId;
 
 enum class FileState {
     Missing = -1, Empty = 0, Catalogue = catalogueSchemaVersion,
-    Assertions = assertionSchemaVersion, Views = viewSchemaVersion, Commands = schemaVersion
+    Assertions = assertionSchemaVersion, Views = viewSchemaVersion,
+    Commands = commandSchemaVersion, Pair = schemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -200,7 +203,8 @@ FileState diskFile(const fs::path &file)
     case catalogueSchemaVersion: return FileState::Catalogue;
     case assertionSchemaVersion: return FileState::Assertions;
     case viewSchemaVersion: return FileState::Views;
-    case schemaVersion: return FileState::Commands;
+    case commandSchemaVersion: return FileState::Commands;
+    case schemaVersion: return FileState::Pair;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -217,8 +221,10 @@ int verifyInstallation(const Database &db, const GenerationId &generation)
         definitions.insert(std::begin(assertionSchema), std::end(assertionSchema));
     if (version >= viewSchemaVersion)
         definitions.insert(std::begin(viewSchema), std::end(viewSchema));
-    if (version >= schemaVersion)
+    if (version >= commandSchemaVersion)
         definitions.insert(std::begin(commandSchema), std::end(commandSchema));
+    if (version >= schemaVersion)
+        definitions.insert(std::begin(corePairSchema), std::end(corePairSchema));
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
@@ -256,8 +262,10 @@ void upgrade(const Database &db, const GenerationId &generation)
     const auto version = verifyInstallation(db, generation);
     if (version == catalogueSchemaVersion) installAssertions(db);
     if (version < viewSchemaVersion) installViewIndexes(db);
-    if (version < schemaVersion) {
+    if (version < commandSchemaVersion)
         for (const auto *definition : commandSchema) db.exec(definition);
+    if (version < schemaVersion) {
+        for (const auto *definition : corePairSchema) db.exec(definition);
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     }
     tx.commit();
@@ -274,6 +282,7 @@ void initialize(const Database &db, const GenerationId &generation)
         installAssertions(db);
         installViewIndexes(db);
         for (const auto *definition : commandSchema) db.exec(definition);
+        for (const auto *definition : corePairSchema) db.exec(definition);
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
         const auto listener = TypeId::mint("listener").format();
         const auto origin = TypeId::mint("origin").format();
@@ -386,6 +395,9 @@ CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode,
             connection->version = verifyInstallation(sql, path.generation);
             if (connection->version < static_cast<int>(state))
                 fail(CoreErrorCode::UnknownSchema, "Core WAL predates its checkpointed schema");
+            if (writable && connection->version < schemaVersion
+                && privateFileExists(path.file.native() + ".accepted"))
+                fail(CoreErrorCode::RecoveryRequired, "Core schema predates its acknowledged write witness");
             if (writable) sql.exec("COMMIT");
         }
         if (writable) {
@@ -467,16 +479,25 @@ CoreResult<CatalogueCommit> CoreStore::accept(const CatalogueBatch &batch, const
 }
 
 namespace detail {
-CoreCommandOutcome executeCoreCommand(const Database &, const CoreCommand &, const std::function<bool()> &);
+CoreCommandOutcome executeCoreCommand(const Database &, const CoreCommand &, const std::function<bool()> &, bool &);
 }
 
 CoreResult<CoreCommandOutcome> CoreStore::execute(const CoreCommand &command,
-    const std::function<bool()> &cancelled)
+    const std::function<bool()> &cancelled, bool &invalidated)
 {
     return storeResult([&] {
         if (!db || !db->writable) fail(CoreErrorCode::WrongOwner, "Core command requires the owner");
-        return detail::executeCoreCommand(db->sql, command, cancelled);
+        auto outcome = detail::executeCoreCommand(db->sql, command, cancelled, invalidated);
+        PairProtocol::publish(*this);
+        return outcome;
     });
+}
+
+const Database &PairProtocol::sql(const CoreStore &store) { return store.db->sql; }
+
+void PairProtocol::witness(const CoreStore &store, bool advance)
+{
+    checkWitness(sql(store), readInstallation(sql(store)).writerOrigin, advance);
 }
 
 CoreResult<LinkHeads> CoreStore::linkHeads(const LinkKey &key, AssertionTrust trust) const

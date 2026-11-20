@@ -21,6 +21,25 @@ private:
     std::shared_ptr<std::atomic_bool> cancelled;
 };
 
+// Borrowed by a scan on the coordinator's reader lane. Each store is pinned
+// at the advertised cut. The references expire when the scan returns.
+class PairedRead {
+public:
+    const CoreStore &core;
+    const HistoryStore &history;
+    const PairedCut &cut;
+
+    CoreResult<std::vector<std::string>> affectedListens(std::uint64_t sequence,
+        std::string_view after = {}, unsigned limit = 1000) const;
+    CoreResult<std::optional<PairOperation>> operation(std::uint64_t sequence) const;
+
+private:
+    friend class DomainCoordinator;
+    PairedRead(const CoreStore &coreStore, const HistoryStore &historyStore, const PairedCut &position)
+        : core(coreStore), history(historyStore), cut(position) {}
+    PairedRead(const PairedRead &) = delete;
+};
+
 // Frontend-thread client for one private generation. Runtime and offline
 // callers use the same lease and commands. Open, writes and connection
 // teardown run on the two owner lanes.
@@ -29,6 +48,9 @@ public:
     using Ready = std::function<void(CoreResult<void>)>;
     using CoreReply = std::function<void(CoreResult<CoreCommandOutcome>)>;
     using ListenReply = std::function<void(CoreResult<NativeListenOutcome>)>;
+    using CrossReply = std::function<void(CoreResult<CrossStoreOutcome>)>;
+    using Scan = std::function<CoreResult<void>(const PairedRead &, const std::function<bool()> &)>;
+    using ReadReply = std::function<void(CoreResult<PairedCut>)>;
 
     DomainCoordinator(HistoryPath path, DomainOpen mode, Ready ready);
     ~DomainCoordinator() override;
@@ -37,6 +59,12 @@ public:
     // one outcome if its requester and coordinator are still alive.
     CoreResult<DomainRequest> submit(QObject *requester, CoreCommand command, CoreReply reply);
     CoreResult<DomainRequest> submit(QObject *requester, ListenCommand command, ListenReply reply);
+    CoreResult<DomainRequest> submit(QObject *requester, CrossStoreCommand command, CrossReply reply);
+
+    // Reserves both writer queues through both snapshots' first table reads.
+    // The optional scan runs off the frontend with writers free to proceed.
+    // A second scan while this one is outstanding receives Busy.
+    CoreResult<DomainRequest> readPair(QObject *requester, Scan scan, ReadReply reply);
 
     // Fences admitted work on each lane, independently. Close first stops
     // admission, then drains work and releases the generation lease.
@@ -48,19 +76,25 @@ private:
 
     template<class Outcome, class Worker, class Work>
     DomainRequest dispatch(Worker &worker, QObject *requester, Work work,
-        std::function<void(CoreResult<Outcome>)> reply, unsigned &pending, std::size_t scanBytes = 0);
+        std::function<void(CoreResult<Outcome>)> reply, unsigned &pending, std::size_t scanBytes = 0,
+        std::shared_ptr<bool> invalidated = {});
     void start(HistoryPath path, DomainOpen mode);
+    void propagate();
     void stop(CoreError reason);
     void laneStopped();
     void assertFrontend() const;
 
     struct Lanes;
     std::unique_ptr<Lanes> lanes;
+    HistoryPath selected;
+    std::weak_ptr<detail::GenerationLease> generationLease;
     Ready opened;
     Phase phase = Phase::Starting;
     unsigned stoppingLanes = 0;
     unsigned pendingCore = 0, pendingHistory = 0, pendingScans = 0;
     std::size_t pendingScanBytes = 0;
+    bool propagationQueued = false, propagationNeeded = false;
+    std::shared_ptr<std::atomic_bool> reading;
     std::vector<std::function<void()>> closeCallbacks;
     CoreError openingError{CoreErrorCode::Cancelled, "Generation owner closed during startup"};
 };

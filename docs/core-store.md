@@ -19,17 +19,18 @@ again before seeding the file.
 
 Use `CoreStore::open` to pin a read-only Core snapshot. The generation
 coordinator opens the write owner. The file marker is `MZCO` and the
-current schema version is 4. Opening checks the
+current schema version is 5. Opening checks the
 physical SQLite header before normal SQLite journal handling. The effective
 version, table definitions and installation identity are verified in one
 SQLite snapshot. A checkpointed header can still show schema 1 while a
 committed upgrade is visible in the WAL. SQLite's planner statistics are
 compatible with the schema check.
 
-An owner upgrades schema 1, 2 or 3 in one transaction. Schema 1 gains empty
+An owner upgrades schemas 1 through 4 in one transaction. Schema 1 gains empty
 assertion tables. Schemas 1 and 2 gain reverse indexes for external identifier
 keys and observations derived from their retained facts. All three gain the
-local command receipt table. The upgrade preserves the installation, trust bases, record bytes, claims, track
+local command receipt table. All four gain the private operation tables
+described by the domain coordinator. The upgrade preserves the installation, trust bases, record bytes, claims, track
 ownership and frontier. A read snapshot keeps its schema until close.
 Schema 1 supports catalogue holdings and installation reads. Schema 2 also
 supports original-key heads and canonical groups. Queries that require a

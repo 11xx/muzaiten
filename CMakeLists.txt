@@ -897,6 +897,7 @@ add_library(muzaiten_domain STATIC
     src/domain/CoreCommands.cpp
     src/domain/GenerationLease.cpp
     src/domain/DomainCoordinator.cpp
+    src/domain/PairProtocol.cpp
     src/domain/Catalogue.cpp
     src/domain/CoreAssertions.cpp
     src/domain/CoreViews.cpp
