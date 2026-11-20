@@ -18,6 +18,9 @@
 - Extension catalogue rows, item details and presentation headers show
   verified artwork for the active account. Covers load around the visible
   area and share the existing private artwork cache budget.
+- Native callers can prepare private Core observations for explicitly
+  selected live catalogue results with supplied identity assignments.
+  Browsing stays read-only, and release tracks require verified ownership.
 
 - The isolated Core store provides grouped ratings and preferences, citation
   status, recording sources, identifier lookup and metadata views. It retains

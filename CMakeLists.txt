@@ -808,6 +808,7 @@ set(MUZAITEN_RUNTIME_SOURCES
     src/runtime/RuntimeHost.cpp
     src/runtime/ScanService.cpp
     src/runtime/SnapshotPublisher.cpp
+    src/extensions/CatalogueObservation.cpp
     src/extensions/ExtensionAuth.cpp
     src/extensions/ExtensionArtworkWorker.cpp
     src/extensions/ExtensionHost.cpp

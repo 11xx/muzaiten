@@ -201,6 +201,43 @@ def track(key):
     return item
 
 
+def observation_item(edition):
+    first = edition == "studio"
+    shared = {"service": "example", "item": "performer", "key": "artist-key"}
+    homonym = {**shared, "item": "artist"}
+    overseas = {**shared, "service": "example.other"}
+    credits = [
+        {"artist": shared, "name": "North" if first else "North Quartet", "join": " feat. "},
+        {"artist": homonym, "name": "North", "join": " & " if first else ""},
+        {"artist": shared, "name": "NORTH" if first else "NQ"},
+    ]
+    fields = {
+        "title": "Same title", "version": "Studio" if first else "Deluxe",
+        "duration_ms": 0 if first else 123456, "original_released": None,
+        "copyright": {"$withheld": "personal"}, "released": "2024-02-29",
+        "credits": credits,
+        "contributors": [{"artist": overseas, "name": "North", "roles": [
+            {"role": "producer", "text": "Production"}, {"text": "Programming"}]},
+            {"name": "Studio desk", "roles": [{"role": "engineer"}]}],
+        "alternates": [{"text": "Édition", "kind": "transliteration", "locale": "fr-CA", "script": "Latn"}],
+        "language": "fra", "script": "Latn", "labels": [],
+        "replaygain": {"gain_db": "-7.10", "peak": "0.00"},
+    }
+    if first:
+        fields.update(explicit=False, identifiers=["isrc:GBABC2500001", "isrc:ambiguous"])
+    return {
+        "ref": {"service": "example", "item": "recording", "key": "private-" + edition},
+        "subject_kind": "recording", "scope": "public" if first else "account",
+        "fields": fields, "supplier": "Independent supplier" if first else None,
+        "form": "audio-track" if first else {"$withheld": "private"},
+        "quality": [{"codec": "flac", "sample_rate_hz": 96000, "bit_depth": 24,
+                     "channels": 2, "bitrate_kbps": 3500}] if first else None,
+        "playable": True, "artwork": {"ref": "cover", "sha256": "ab" * 32, "w": 320, "h": 200},
+        "portable_id": "recording_00000000000000000000000099",
+        "provider_row": {"secret": "raw-payload-sentinel"},
+    }
+
+
 def record(event):
     with (state / "checks").open("a") as out:
         out.write(event + "\n")
@@ -245,7 +282,9 @@ def catalogue(request, method, params):
         return
     if method == "catalogue.detail":
         ref = params["ref"]
-        if ref["key"] != "2" and ref["key"] != "wrong-item":
+        if ref == observation_item("deluxe")["ref"]:
+            send(response(request, item=observation_item("deluxe")))
+        elif ref["key"] != "2" and ref["key"] != "wrong-item":
             refuse(request, "unknown_item")
         elif ref["key"] == "wrong-item":
             send(response(request, item=track("2")))
@@ -313,6 +352,33 @@ def catalogue(request, method, params):
         else:
             refuse(request, "stale_cursor")
             return
+    elif route == "observations":
+        if params.get("cursor") == "observation-tail":
+            items = [observation_item("deluxe")]
+        elif "cursor" not in params:
+            studio = observation_item("studio")
+            items = [studio]
+            # Same opaque key under a different service and two item namespaces.
+            items.append({**studio, "ref": {**studio["ref"], "service": "example.other"}})
+            for token in ("album", "release"):
+                items.append({"ref": {**studio["ref"], "item": token}, "subject_kind": "release",
+                              "fields": {"title": "Same title", "version": token}})
+            items.extend([track("1"), {"ref": {**studio["ref"], "item": "link"},
+                                       "subject_kind": "link", "fields": {}}])
+            cursor = "observation-tail"
+        else:
+            refuse(request, "stale_cursor")
+            return
+    elif route == "observation-representative":
+        items = [observation_item("studio")]
+    elif route == "observation-maximum":
+        maximum = observation_item("studio")
+        maximum["fields"]["labels"] = ["l" * 4096] * 64
+        maximum["fields"]["genres"] = ["g" * 4096] * 64
+        maximum["fields"]["credits"] = [
+            {"artist": {"service": "example", "item": "performer", "key": str(i) + "/" + "a" * 509},
+             "name": "n" * 4096, "join": "j" * 4096} for i in range(57)]
+        items = [maximum]
     elif route == "new":
         items = [track("2")]
     elif route == "empty":

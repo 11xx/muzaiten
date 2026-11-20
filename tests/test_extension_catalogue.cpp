@@ -1,10 +1,15 @@
 #include "RuntimeFixture.h"
 #include "db/Database.h"
+#include "domain/DomainCoordinator.h"
 #include "extensions/ExtensionArtworkWorker.h"
 #include "extensions/ExtensionCatalogueWire.h"
 #include "extensions/ExtensionHost.h"
+#include "musicdata/TransformRecords.h"
+#include "musicdata/Twin.h"
+#include "musicdata/TypeId.h"
 
 #include <QDir>
+#include <QDirIterator>
 #include <QCryptographicHash>
 #include <QFile>
 #include <QImage>
@@ -14,6 +19,7 @@
 #include <QTemporaryDir>
 #include <algorithm>
 #include <array>
+#include <iostream>
 #include <sys/resource.h>
 
 using namespace Qt::StringLiterals;
@@ -193,6 +199,86 @@ Detail detail(QString item, QString key, SubjectKind kind)
 {
     return {{u"example"_s, std::move(item), std::move(key)}, kind};
 }
+
+struct RouteReplies {
+    explicit RouteReplies(ExtensionHost &host)
+    {
+        QObject::connect(&host, &ExtensionHost::catalogueUpdated, &receiver, [this](Update update) {
+            if (update.route == route && update.serial == serial) reply = std::move(update.reply);
+        });
+    }
+
+    bool ready() { return QTest::qWaitFor([this] { return reply.has_value(); }) && reply->ok(); }
+    quint64 next()
+    {
+        reply.reset();
+        return ++serial;
+    }
+    const Page &page() const { return std::get<Page>(reply->value->content); }
+    ObservationSelection select(std::optional<qsizetype> row) const
+    {
+        const auto &item = row ? page().items.at(*row) : std::get<Item>(reply->value->content);
+        return {route, serial, reply->request, row, {item.source.ref, item.kind}};
+    }
+
+    QObject receiver;
+    QUuid route = QUuid::createUuid();
+    quint64 serial = 0;
+    std::optional<Async::Result<Result>> reply;
+};
+
+namespace md = muzaiten::musicdata;
+namespace domain = muzaiten::domain;
+
+std::string fixtureId(std::string_view kind, std::uint8_t number)
+{
+    md::TypeId id{std::string(kind)};
+    id.uuid.back() = number;
+    return id.format();
+}
+
+void assign(const PreparedObservation &observation, ObservationAssignments &assignments)
+{
+    for (const auto &key : observation.requiredIdentities())
+        if (!assignments.contains(key))
+            assignments.insert(key, fixtureId(md::recordName(key.recordKind), static_cast<std::uint8_t>(assignments.size() + 1)));
+}
+
+void writeObservationDocuments(const std::vector<domain::CatalogueItem> &batch, const QDir &output)
+{
+    using enum md::RecordKind;
+    const md::TransformOptions options;
+    md::TransformContext context(options);
+    md::TransformRecords records(&context.memory);
+    auto occurrence = md::object();
+    for (const auto &record : batch) {
+        auto body = md::decodeRecord(record.body);
+        if (record.kind == Recording)
+            md::setMember(occurrence, "recording", md::stringValue(md::textMember(body, "id")));
+        records.emplace_back(record.kind, md::encodeNamed(record.kind, body), &context.memory);
+    }
+    std::ranges::stable_sort(records, {}, &md::TransformRecord::kind);
+    auto mlb = md::parseRequestJson(R"({"format":"mlb","version":1,"draft":4,"profile":"private",)"
+                                   R"("generation":"generation_00000000000000000000000001",)"
+                                   R"("inventory":{"listeners":[],"histories":[],"playlists":[],"collections":[]},)"
+                                   R"("coverage":{"current_state":"complete","causal_history":"complete"}})", &context.memory);
+    const auto bundle = output.filePath(u"observation.mlb"_s).toStdString();
+    md::writeCheckedDocument(md::Carrier::Mlb, mlb, records, bundle, context, true);
+    md::dumpDocumentTwin(bundle, output.filePath(u"observation.jsonl"_s).toStdString(), std::cerr);
+
+    auto mzt = md::parseRequestJson(R"({"format":"mzt","version":1,"draft":4,"profile":"private","kind":"playlist",)"
+                                   R"("playlist":"playlist_00000000000000000000000001",)"
+                                   R"("revision":"revision_00000000000000000000000001"})", &context.memory);
+    md::setMember(occurrence, "id", md::stringValue(fixtureId("occurrence", 1)));
+    md::setMember(occurrence, "status", md::stringValue("resolved"));
+    md::setMember(occurrence, "display", md::object());
+    records.emplace_back(Occurrence, md::encodeNamed(Occurrence, occurrence), &context.memory);
+    const auto source = output.filePath(u"observation.mzt"_s).toStdString();
+    md::writeCheckedDocument(md::Carrier::Mzt, mzt, records, source, context, true);
+    const auto shared = output.filePath(u"observation-sharing.mzt"_s).toStdString();
+    md::projectSharingDocument(source, shared, {true, true, true});
+    md::dumpDocumentTwin(shared, output.filePath(u"observation-sharing.jsonl"_s).toStdString(), std::cerr);
+}
 }
 
 class ExtensionCatalogueTest final : public QObject {
@@ -202,6 +288,442 @@ class ExtensionCatalogueTest final : public QObject {
 private slots:
     void init() { savedRoot = qgetenv("MUZAITEN_STATE_ROOT"); }
     void cleanup() { qputenv("MUZAITEN_STATE_ROOT", savedRoot); }
+
+    // Selections identify one issued reply and the exact subject in that reply.
+    void observationSelection()
+    {
+        Fixture f;
+        QVERIFY(f.start());
+        QVERIFY(f.connectHelper());
+        auto &host = f.host();
+        RouteReplies page(host);
+        host.openCatalogueRoute(page.route, page.next(), id, u"library"_s);
+        QVERIFY(page.ready());
+        host.queryCatalogueRoute(page.route, page.next(), ExtensionCatalogue::Search{u"observations"_s, {}});
+        QVERIFY(page.ready());
+        const auto initial = page.select(0);
+        const auto account = page.reply->value->session.connection;
+        const auto generation = page.reply->value->session.processGeneration;
+        const auto prepared = host.prepareCatalogueObservation(initial);
+        QVERIFY(prepared);
+        QCOMPARE(prepared->checkedItem().source.reportedScope, ReportedScope::Public);
+        auto forged = initial;
+        forged.row = 1;
+        auto refused = host.prepareCatalogueObservation(forged);
+        QVERIFY(!refused && refused.error().code == ObservationError::SubjectMismatch);
+        forged.row = 0;
+        forged.expected.kind = SubjectKind::Release;
+        refused = host.prepareCatalogueObservation(forged);
+        QVERIFY(!refused && refused.error().code == ObservationError::SubjectMismatch);
+        refused = host.prepareCatalogueObservation(page.select(4));
+        QVERIFY(!refused && refused.error().code == ObservationError::MissingTrackOwnership);
+        refused = host.prepareCatalogueObservation(page.select(5));
+        QVERIFY(!refused && refused.error().code == ObservationError::BrowseOnly);
+        auto secondService = host.prepareCatalogueObservation(page.select(1));
+        auto album = host.prepareCatalogueObservation(page.select(2));
+        auto release = host.prepareCatalogueObservation(page.select(3));
+        QVERIFY(secondService && album && release);
+        QCOMPARE(prepared->requiredIdentities()[0].ref.key, secondService->requiredIdentities()[0].ref.key);
+        QVERIFY(prepared->requiredIdentities()[0] != secondService->requiredIdentities()[0]);
+        QCOMPARE(album->requiredIdentities()[0].ref.key, release->requiredIdentities()[0].ref.key);
+        QVERIFY(album->requiredIdentities()[0] != release->requiredIdentities()[0]);
+        QVERIFY(album->requiredIdentities()[1] != release->requiredIdentities()[1]);
+
+        // Reuse the frontend serial to show that the actual reply is also fenced.
+        const auto cursor = page.page().next;
+        page.reply.reset();
+        host.queryCatalogueRoute(page.route, page.serial, ExtensionCatalogue::Search{u"observations"_s, cursor});
+        refused = host.prepareCatalogueObservation(initial);
+        QVERIFY(!refused && refused.error().code == ObservationError::StaleSelection);
+        QVERIFY(page.ready());
+        refused = host.prepareCatalogueObservation(initial);
+        QVERIFY(!refused && refused.error().code == ObservationError::StaleSelection);
+        const auto lastPage = page.select(0);
+        host.queryCatalogueRoute(page.route, page.next(), lastPage.expected);
+        QVERIFY(page.ready());
+        const auto openedDetail = page.select({});
+        QVERIFY(host.prepareCatalogueObservation(openedDetail));
+        QVERIFY(host.prepareCatalogueObservation(lastPage));
+        host.closeCatalogueDetail(page.route);
+        refused = host.prepareCatalogueObservation(openedDetail);
+        QVERIFY(!refused && refused.error().code == ObservationError::StaleSelection);
+
+        QObject owner;
+        Replies crash;
+        f.request(owner, ExtensionCatalogue::Search{u"die"_s, {}}, crash);
+        QVERIFY(crash.ready());
+        refused = host.prepareCatalogueObservation(lastPage);
+        QVERIFY(!refused && refused.error().code == ObservationError::StaleSelection);
+        QVERIFY(host.setEnabled(id, false));
+        QVERIFY(f.connectHelper());
+        host.openCatalogueRoute(page.route, page.next(), id, u"library"_s);
+        QVERIFY(page.ready());
+        host.queryCatalogueRoute(page.route, page.next(), ExtensionCatalogue::Search{u"observations"_s, {}});
+        QVERIFY(page.ready());
+        const auto afterRestart = page.select(0);
+        QVERIFY(page.reply->value->session.processGeneration != generation);
+        QCOMPARE(page.reply->value->session.connection.id, account.id);
+        const auto reopened = host.prepareCatalogueObservation(afterRestart);
+        QVERIFY(reopened);
+        QVERIFY(reopened->requiredIdentities() == prepared->requiredIdentities());
+
+        Replies replacement;
+        f.request(owner, ExtensionCatalogue::Search{u"switch"_s, {}}, replacement);
+        QVERIFY(replacement.ready());
+        QTRY_VERIFY(f.ready() && f.connection()->id != account.id);
+        refused = host.prepareCatalogueObservation(afterRestart);
+        QVERIFY(!refused && refused.error().code == ObservationError::StaleSelection);
+        host.openCatalogueRoute(page.route, page.next(), id, u"library"_s);
+        QVERIFY(page.ready());
+        host.queryCatalogueRoute(page.route, page.next(), ExtensionCatalogue::Search{u"observations"_s, {}});
+        QVERIFY(page.ready());
+        const auto afterSwitch = page.select(0);
+        const auto current = host.prepareCatalogueObservation(afterSwitch);
+        QVERIFY(current);
+        QCOMPARE(current->requiredIdentities()[0].ref, prepared->requiredIdentities()[0].ref);
+        QVERIFY(current->requiredIdentities()[0].account != prepared->requiredIdentities()[0].account);
+        QVERIFY(host.setEnabled(id, false));
+        refused = host.prepareCatalogueObservation(afterSwitch);
+        QVERIFY(!refused && refused.error().code == ObservationError::StaleSelection);
+    }
+
+    // Browsing leaves Core alone. An explicitly prepared batch goes through
+    // the coordinator and reopens as private evidence with all its source facts.
+    void observationAdmission()
+    {
+        using enum md::RecordKind;
+        Fixture f;
+        QVERIFY(f.start(true, true));
+        QVERIFY(f.connectHelper(true, true));
+        const auto other = id + u".other"_s;
+        QVERIFY(f.connectHelper(true, true, other));
+        auto &host = f.host();
+        QTemporaryDir stores;
+        QVERIFY(stores.isValid());
+        const AppPaths::Profile profile{stores.path(), stores.filePath(u"data"_s), stores.filePath(u"state"_s),
+                                        stores.filePath(u"cache"_s), stores.filePath(u"config"_s)};
+        const auto generation = domain::GenerationId::mint();
+        const auto corePath = domain::CorePath::checked(profile, generation);
+        const auto historyPath = domain::HistoryPath::checked(profile, generation);
+        QVERIFY(corePath && historyPath);
+        std::optional<domain::CoreResult<void>> ready;
+        domain::DomainCoordinator coordinator(*historyPath, domain::DomainOpen::InitializePair,
+            [&](auto result) { ready = std::move(result); });
+        QTRY_VERIFY(ready.has_value());
+        QVERIFY(*ready);
+        const auto installation = [&] {
+            auto snapshot = domain::CoreStore::open(*corePath);
+            return snapshot ? snapshot->installation() : std::unexpected(snapshot.error());
+        };
+        const auto starting = installation();
+        QVERIFY(starting);
+
+        RouteReplies page(host), collision(host);
+        const auto browse = [&](RouteReplies &target, const QString &helper) {
+            host.openCatalogueRoute(target.route, target.next(), helper, u"library"_s);
+            if (!target.ready()) return false;
+            host.queryCatalogueRoute(target.route, target.next(), ExtensionCatalogue::Search{u"observations"_s, {}});
+            return target.ready();
+        };
+        QVERIFY(browse(page, id) && browse(collision, other));
+        const auto firstSelection = page.select(0);
+        const auto first = host.prepareCatalogueObservation(firstSelection);
+        const auto separate = host.prepareCatalogueObservation(collision.select(0));
+        QVERIFY(first && separate && first->checkedItem().artwork);
+        QVERIFY(!first->checkedItem().artwork->handle.isNull());
+        QCOMPARE(separate->requiredIdentities()[0].ref, first->requiredIdentities()[0].ref);
+        QVERIFY(separate->requiredIdentities()[0].account != first->requiredIdentities()[0].account);
+        QVERIFY(separate->requiredIdentities()[0].extension != first->requiredIdentities()[0].extension);
+        const auto beforeRestart = page.reply->value->session;
+        QObject owner;
+        Replies restart;
+        f.request(owner, ExtensionCatalogue::Search{u"die"_s, {}}, restart);
+        QVERIFY(restart.ready());
+        QVERIFY(host.setEnabled(id, false));
+        QVERIFY(f.connectHelper(true, true));
+        QVERIFY(browse(page, id));
+        QVERIFY(page.reply->value->session.processGeneration != beforeRestart.processGeneration);
+        const auto studioSelection = page.select(0);
+        const auto studio = host.prepareCatalogueObservation(studioSelection);
+        QVERIFY(studio && studio->requiredIdentities() == first->requiredIdentities());
+
+        QCOMPARE(studio->requiredIdentities().size(), 5);
+        const auto &keys = studio->requiredIdentities();
+        QCOMPARE(keys[2].ref.item, u"performer"_s);
+        QCOMPARE(keys[3].ref.item, u"artist"_s);
+        QCOMPARE(keys[2].ref.key, keys[3].ref.key);
+        QCOMPARE(keys[4].ref.service, u"example.other"_s);
+
+        ObservationAssignments ids;
+        assign(*studio, ids);
+        const ObservationFact firstFact{fixtureId("evidence", 1), starting->writerOrigin, -125};
+        auto missing = ids;
+        missing.remove(keys[3]);
+        auto rejected = studio->materialize(missing, firstFact);
+        QVERIFY(!rejected && rejected.error().code == ObservationError::MissingAssignment);
+        QVERIFY(rejected.error().identity == keys[3]);
+        auto wrong = ids;
+        wrong.insert(keys[3], ids.value(keys[0]));
+        rejected = studio->materialize(wrong, firstFact);
+        QVERIFY(!rejected && rejected.error().code == ObservationError::InvalidAssignment);
+        wrong.insert(keys[3], ids.value(keys[2]));
+        rejected = studio->materialize(wrong, firstFact);
+        QVERIFY(!rejected && rejected.error().code == ObservationError::ConflictingAssignment);
+        const auto passive = installation();
+        QVERIFY(passive);
+        QCOMPARE(passive->frontier, starting->frontier);
+        QDirIterator darkStores(f.root.path(), {u"core.sqlite"_s}, QDir::Files, QDirIterator::Subdirectories);
+        QVERIFY(!darkStores.hasNext());
+        QVERIFY(f.runtime.core().database()->allTracksForSearch().isEmpty());
+        {
+            const auto snapshot = domain::CoreStore::open(*corePath);
+            QVERIFY(snapshot);
+            const auto absent = snapshot->find(ids.value(keys[0]));
+            QVERIFY(absent && !*absent);
+        }
+
+        auto studioBatch = studio->materialize(ids, firstFact);
+        QVERIFY(studioBatch);
+        QCOMPARE(studioBatch->records.size(), 6U);
+        const auto studioRecords = studioBatch->records;
+        const auto submit = [&](domain::AdmitCatalogue batch, std::string command, std::uint64_t frontier) {
+            QObject requester;
+            std::optional<domain::CoreResult<domain::CoreCommandOutcome>> outcome;
+            const auto request = coordinator.submit(&requester, {std::move(command), std::move(batch), frontier},
+                [&](auto result) { outcome = std::move(result); });
+            if (!request || !QTest::qWaitFor([&] { return outcome.has_value(); })) return false;
+            return *outcome && (*outcome)->changed && (*outcome)->acceptedFrontier == frontier + 1;
+        };
+        QVERIFY(host.prepareCatalogueObservation(studioSelection));
+        QVERIFY(submit(std::move(*studioBatch), "selected-studio", starting->frontier));
+
+        const auto cursor = page.page().next;
+        host.queryCatalogueRoute(page.route, page.next(), ExtensionCatalogue::Search{u"observations"_s, cursor});
+        QVERIFY(page.ready());
+        const auto deluxeSelection = page.select(0);
+        const auto deluxe = host.prepareCatalogueObservation(deluxeSelection);
+        QVERIFY(deluxe);
+        for (qsizetype i = 2; i < keys.size(); ++i)
+            QVERIFY(deluxe->requiredIdentities()[i] == keys[i]);
+        assign(*deluxe, ids);
+        const ObservationFact secondFact{fixtureId("evidence", 2), starting->writerOrigin, 150};
+        auto deluxeBatch = deluxe->materialize(ids, secondFact);
+        QVERIFY(deluxeBatch);
+        const auto deluxeRecords = deluxeBatch->records;
+        QVERIFY(host.prepareCatalogueObservation(deluxeSelection));
+        QVERIFY(submit(std::move(*deluxeBatch), "selected-deluxe", starting->frontier + 1));
+
+        const ObservationFact otherFact{fixtureId("evidence", 3), starting->writerOrigin, 175};
+        rejected = separate->materialize(ids, otherFact);
+        QVERIFY(!rejected && rejected.error().code == ObservationError::MissingAssignment);
+        assign(*separate, ids);
+        auto otherBatch = separate->materialize(ids, otherFact);
+        QVERIFY(otherBatch);
+        const auto otherRecords = otherBatch->records;
+        QVERIFY(host.prepareCatalogueObservation(collision.select(0)));
+        QVERIFY(submit(std::move(*otherBatch), "selected-other-account", starting->frontier + 2));
+        bool closed = false;
+        coordinator.close([&] { closed = true; });
+        QTRY_VERIFY(closed);
+
+        const auto snapshot = domain::CoreStore::open(*corePath);
+        QVERIFY(snapshot);
+        const auto opened = snapshot->installation();
+        QVERIFY(opened);
+        QCOMPARE(opened->frontier, starting->frontier + 3);
+        const auto otherRecording = ids.value(separate->requiredIdentities()[0]);
+        QVERIFY(otherRecording != ids.value(keys[0]));
+        for (const auto &record : otherRecords) {
+            const auto body = md::decodeRecord(record.body);
+            const auto held = snapshot->find(md::textMember(body, "id"));
+            QVERIFY(held && *held && (*held)->body == record.body);
+            if (record.kind == Listing) {
+                QCOMPARE(md::textMember(body, "scope"), "account");
+                QCOMPARE(md::textMember(body, "service"), "example");
+                QCOMPARE(md::textMember(body, "key"), "private-studio");
+                const auto instance = other + u"/"_s + separate->requiredIdentities()[0].account + u"/recording/recording"_s;
+                QCOMPARE(md::textMember(body, "instance"), instance.toStdString());
+            }
+        }
+        const auto otherEvidence = snapshot->evidenceFor(otherRecording, "private-metadata/1", 4);
+        QVERIFY(otherEvidence && otherEvidence->size() == 1);
+        QCOMPARE(otherEvidence->front().id, otherFact.evidence);
+        const domain::CoreViewOptions all{.trust = {.scope = domain::AssertionTrust::Scope::All}};
+        for (const bool second : {false, true}) {
+            const auto &records = second ? deluxeRecords : studioRecords;
+            const auto &fact = second ? secondFact : firstFact;
+            const auto &selection = second ? *deluxe : *studio;
+            const auto subject = ids.value(selection.requiredIdentities()[0]);
+            const auto listing = ids.value(selection.requiredIdentities()[1]);
+            for (const auto &record : records) {
+                const auto body = md::decodeRecord(record.body);
+                const auto held = snapshot->find(md::textMember(body, "id"));
+                QVERIFY(held && *held);
+                QVERIFY((*held)->body == record.body);
+                if (record.kind == Artist || record.kind == Recording)
+                    QCOMPARE(std::get<md::Value::Map>(body.data).size(), 1U);
+                if (record.kind == Listing) {
+                    QCOMPARE(md::textMember(body, "scope"), "account");
+                    QCOMPARE(md::textMember(body, "service"), "example");
+                    QCOMPARE(md::textMember(body, "key"), second ? "private-deluxe" : "private-studio");
+                    const auto instance = id + u"/"_s + keys[0].account + u"/recording/recording"_s;
+                    QCOMPARE(md::textMember(body, "instance"), instance.toStdString());
+                    const auto *quality = md::member(body, "quality");
+                    QVERIFY(quality);
+                    if (second) {
+                        QVERIFY(md::isWithheld(*md::member(body, "form")));
+                        QVERIFY(std::holds_alternative<std::monostate>(quality->data));
+                    } else {
+                        QCOMPARE(md::textMember(body, "form"), "audio-track");
+                        const auto &rendition = std::get<md::Value::Array>(quality->data).at(0);
+                        QCOMPARE(md::dumpTwinRecord(md::encodeRecord(rendition)),
+                                 "{\"codec\":\"flac\",\"channels\":2,\"bit_depth\":24,\"bitrate_kbps\":3500,\"sample_rate_hz\":96000}\n");
+                    }
+                }
+            }
+            const auto evidence = snapshot->evidenceFor(subject, "private-metadata/1", 4);
+            QVERIFY(evidence && evidence->size() == 1);
+            QCOMPARE(evidence->front().id, fact.evidence);
+            const auto body = md::decodeRecord(evidence->front().body);
+            QCOMPARE(md::textMember(body, "class"), "private");
+            QCOMPARE(md::textMember(body, "origin"), fact.origin);
+            QCOMPARE(md::dumpTwinRecord(md::encodeRecord(*md::member(body, "at"))), std::to_string(fact.at) + "\n");
+            const auto &attribution = *md::member(body, "attribution");
+            QCOMPARE(md::textMember(attribution, "scope"), "private");
+            if (second)
+                QVERIFY(std::holds_alternative<std::monostate>(md::member(attribution, "label")->data));
+            else
+                QCOMPARE(md::textMember(attribution, "label"), "Independent supplier");
+
+            const auto view = snapshot->metadataView(subject, {}, all);
+            QVERIFY(view && view->observations.size() == 1);
+            const auto &observation = view->observations.front();
+            QCOMPARE(observation.id, fact.evidence);
+            QCOMPARE(std::get<domain::ListingMetadataSource>(observation.source).id, listing);
+            const auto field = [&](std::string_view name) -> const md::Value * {
+                const auto it = std::ranges::find(observation.fields, name, &domain::ObservedMetadataField::name);
+                return it == observation.fields.end() ? nullptr : &it->value;
+            };
+            const auto fieldJson = [&](std::string_view name) {
+                const auto *entry = field(name);
+                return entry ? md::dumpTwinRecord(md::encodeRecord(*entry)) : std::string{};
+            };
+            QCOMPARE(fieldJson("title"), "\"Same title\"\n");
+            QCOMPARE(fieldJson("version"), second ? "\"Deluxe\"\n" : "\"Studio\"\n");
+            QCOMPARE(fieldJson("duration_ms"), second ? "123456\n" : "0\n");
+            QCOMPARE(fieldJson("explicit"), second ? "" : "false\n");
+            QCOMPARE(fieldJson("original_released"), "null\n");
+            QCOMPARE(fieldJson("copyright"), "{\"$withheld\":\"personal\"}\n");
+            QCOMPARE(fieldJson("labels"), "[]\n");
+            QCOMPARE(fieldJson("released"), "\"2024-02-29\"\n");
+            QCOMPARE(fieldJson("replaygain"), "{\"peak\":\"0.00\",\"gain_db\":\"-7.10\"}\n");
+            QCOMPARE(fieldJson("language"), "\"fra\"\n");
+            QCOMPARE(fieldJson("alternates"),
+                     "[{\"kind\":\"transliteration\",\"text\":\"Édition\",\"locale\":\"fr-CA\",\"script\":\"Latn\"}]\n");
+            const auto *creditField = field("credits");
+            QVERIFY(creditField);
+            const auto &credits = std::get<md::Value::Array>(creditField->data);
+            QCOMPARE(credits.size(), 3U);
+            QCOMPARE(md::textMember(credits[0], "artist"), ids.value(keys[2]));
+            QCOMPARE(md::textMember(credits[1], "artist"), ids.value(keys[3]));
+            QCOMPARE(md::textMember(credits[2], "artist"), ids.value(keys[2]));
+            QCOMPARE(md::textMember(credits[0], "name"), second ? "North Quartet" : "North");
+            QCOMPARE(md::textMember(credits[1], "name"), "North");
+            QCOMPARE(md::textMember(credits[0], "join"), " feat. ");
+            QVERIFY(md::member(credits[1], "join"));
+            QCOMPARE(md::textMember(credits[1], "join"), second ? "" : " & ");
+            QVERIFY(!md::member(credits[2], "join"));
+            const auto *contributorField = field("contributors");
+            QVERIFY(contributorField);
+            const auto &contributors = std::get<md::Value::Array>(contributorField->data);
+            QCOMPARE(contributors.size(), 2U);
+            QCOMPARE(md::textMember(contributors[0], "artist"), ids.value(keys[4]));
+            QCOMPARE(md::textMember(contributors[1], "name"), "Studio desk");
+            QVERIFY(!md::member(contributors[1], "artist"));
+            QCOMPARE(md::dumpTwinRecord(md::encodeRecord(*md::member(contributors[0], "roles"))),
+                     "[{\"role\":\"producer\",\"text\":\"Production\"},{\"text\":\"Programming\"}]\n");
+            const auto identifiers = snapshot->subjectIdentifiers(subject, all);
+            QVERIFY(identifiers && identifiers->accepted.empty() && identifiers->candidates.empty());
+            QCOMPARE(identifiers->stated.size(), second ? 0U : 2U);
+            if (!second) QCOMPARE(identifiers->stated.front().ids.front(), fact.evidence);
+            const auto sources = snapshot->recordingSources(subject, all);
+            QVERIFY(sources && sources->empty());
+        }
+
+        const auto output = QDir(qEnvironmentVariable("MUZAITEN_OBSERVATION_WITNESSES", stores.path()));
+        writeObservationDocuments(studioRecords, output);
+        const auto privateTwin = readFile(output.filePath(u"observation.jsonl"_s));
+        QVERIFY(privateTwin.contains("private-studio"));
+        QVERIFY(!privateTwin.contains("raw-payload-sentinel") && !privateTwin.contains("00000000000000000000000099"));
+        QVERIFY(!privateTwin.contains("\"artwork\"") && !privateTwin.contains("\"playable\""));
+        const auto sharedTwin = readFile(output.filePath(u"observation-sharing.jsonl"_s));
+        QVERIFY(sharedTwin.contains("\"profile\":\"sharing\""));
+        QVERIFY(!sharedTwin.contains("private-studio") && !sharedTwin.contains(keys[0].account.toUtf8()));
+        QVERIFY(!sharedTwin.contains("private-metadata/1") && !sharedTwin.contains("Same title"));
+        QVERIFY(!sharedTwin.contains("GBABC2500001") && !sharedTwin.contains("Independent supplier"));
+    }
+
+    void observationPreparationCost_data()
+    {
+        QTest::addColumn<bool>("maximum");
+        QTest::newRow("representative") << false;
+        QTest::newRow("maximum") << true;
+    }
+
+    void observationPreparationCost()
+    {
+        QFETCH(bool, maximum);
+        Fixture f;
+        QVERIFY(f.start());
+        QVERIFY(f.connectHelper());
+        auto &host = f.host();
+        RouteReplies page(host);
+        host.openCatalogueRoute(page.route, page.next(), id, u"library"_s);
+        QVERIFY(page.ready());
+        const auto query = maximum ? u"observation-maximum"_s : u"observation-representative"_s;
+        host.queryCatalogueRoute(page.route, page.next(), ExtensionCatalogue::Search{query, {}});
+        QVERIFY(page.ready());
+        const auto selection = page.select(0);
+        const auto charged = page.reply->value->retainedBytes;
+        if (maximum) {
+            QCOMPARE(page.page().items.size(), 1);
+            QVERIFY(charged > 2'000'000 && charged <= 2 * 1024 * 1024);
+        }
+        // Keep independent preparations of the same checked item alive to
+        // measure their incremental working set without another wire decode.
+        constexpr int repetitions = 512;
+        std::vector<PreparedObservation> retained;
+        retained.reserve(repetitions);
+        std::array<qint64, repetitions> durations;
+        rusage before{}, after{}, encoded{};
+        QVERIFY(getrusage(RUSAGE_SELF, &before) == 0);
+        for (auto &duration : durations) {
+            QElapsedTimer timer;
+            timer.start();
+            auto observation = host.prepareCatalogueObservation(selection);
+            duration = timer.nsecsElapsed();
+            QVERIFY(observation);
+            retained.push_back(std::move(*observation));
+        }
+        QVERIFY(getrusage(RUSAGE_SELF, &after) == 0);
+        const auto &prepared = retained.front();
+        QCOMPARE(prepared.requiredIdentities().size(), maximum ? 60 : 5);
+        ObservationAssignments assignments;
+        assign(prepared, assignments);
+        QElapsedTimer timer;
+        timer.start();
+        const auto batch = prepared.materialize(assignments, {fixtureId("evidence", 1), fixtureId("origin", 1), 0});
+        const auto materializeNs = timer.nsecsElapsed();
+        QVERIFY(batch);
+        QVERIFY(getrusage(RUSAGE_SELF, &encoded) == 0);
+        std::ranges::sort(durations);
+        std::size_t bytes = 0;
+        for (const auto &record : batch->records) bytes += record.body.size();
+        qInfo() << "Observation cost: checked reply charge bytes" << charged << "required IDs" << assignments.size()
+                << "prepare median/max ns" << durations[repetitions / 2] << durations.back()
+                << "materialize ns/CBOR bytes" << materializeNs << bytes
+                << "peak RSS KiB before/512 prepared/encoded" << before.ru_maxrss << after.ru_maxrss << encoded.ru_maxrss;
+    }
 
     void presentationBounds()
     {

@@ -239,6 +239,49 @@ idle lifetime.
 | Projected result including cursor | 2 MiB accounted as typed object/array storage plus UTF-16 characters and allocation allowances |
 | Catalogue work per host | 8 pending results, 32 navigations including live cursors and artwork descriptors, 8-second wire deadlines |
 
+#### Preparing a selected observation
+
+Native host callers can pass an `ObservationSelection` to
+`ExtensionHost::prepareCatalogueObservation` on the runtime thread.
+The selection names the route, serial, issued reply request ID, and exact
+subject reference and kind. A row index selects a page item. An absent
+index selects the exact detail. The host keeps the current page and detail
+for each live route and shares the page's checked data with its consumers.
+Preparation rechecks the helper's approval, process, account binding,
+capability readiness and navigation. Browsing, including helper restart,
+leaves Core untouched.
+
+A prepared observation owns the checked item and exposes its required
+identity lookups. Each lookup uses the approved extension ID, durable local
+account ID, exact service, item token and opaque key, plus subject and record
+kind. Keys stay stable across display-name changes, reconnections and
+process restarts under the same account. A caller supplies the TypeID assignments, evidence ID,
+writer origin and observation time. Missing, invalid or conflicting
+assignments refuse the whole batch.
+
+Materialization produces bare subject and artist records, an account-scoped
+listing, and `private-metadata/1` evidence sourced to that listing. The
+listing keeps the exact service and key. Its private instance carries the
+extension, local account, item token and subject kind. An observed supplier
+is carried as the private attribution label. Form and rendition states
+remain on the listing. The observation's fields preserve the stated credit
+sequence, names, join text, identifiers and value states. An omitted
+advisory leaves the value unknown. Sharing excludes the listing and the
+private evidence. The batch contains no accepted catalogue relationships.
+
+Release tracks require ownership, medium and position evidence. The helper
+result lacks those facts, so preparation returns `MissingTrackOwnership`.
+Playlists, genres and links return `BrowseOnly`. Artwork descriptors remain
+with the live checked item. Their temporary handles and claimed digests do
+not establish the durable source and byte evidence required for a portable
+artwork observation. Playability also remains with the checked item.
+
+The admission caller owns user or host authorization and rechecks the
+selection at the write handoff. Durable assignment lookup and allocation,
+transactional persistence with the admission receipt, and product admission
+are separate from this API. See [Domain command coordinator](domain-coordinator.md)
+for the write contract.
+
 #### Presentation model
 
 Successful catalogue replies may include a `presentation` object with

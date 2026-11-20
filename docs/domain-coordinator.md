@@ -39,6 +39,9 @@ leaves the prior frontier and creates no receipt.
 
 - Catalogue admission compares the kind, source coordinates and ordered
   canonical record bytes using a length-framed SHA-256 fingerprint.
+  The extension host can prepare such a batch for an explicitly selected
+  live result using caller-supplied assignments. See
+  [Preparing a selected observation](extension-protocol.md#preparing-a-selected-observation).
   Trust changes compare the origin and decision.
 - A rating or preference uses the installation writer origin and trusted
   heads. Each original key in the acting groups that has a trusted head

@@ -25,6 +25,7 @@
 #include <QPointer>
 #include <QRegularExpression>
 #include <QSet>
+#include <QThread>
 #include <QThreadPool>
 #include <QTimer>
 #include <QStringDecoder>
@@ -162,6 +163,10 @@ public:
         QVector<ExtensionCatalogue::Artwork> artwork;
     };
     struct CatalogueRoute {
+        struct Checked {
+            Async::RequestId request;
+            std::variant<ExtensionCatalogue::Page, ExtensionCatalogue::Item> content;
+        };
         QObject pageOwner, detailOwner;
         QTimer deadline;
         QString extension, destination, account;
@@ -170,6 +175,7 @@ public:
         std::optional<quint64> processGeneration;
         quint64 openingSerial = 0;
         quint64 pageSerial = 0, detailSerial = 0;
+        std::optional<Checked> page, detail;
     };
     struct ArtworkPending {
         QObject *key;
@@ -893,6 +899,11 @@ public:
     }
     void invalidateCatalogue(const Entry &entry, const QString &code, bool cancelWire = true)
     {
+        for (const auto &route : std::as_const(catalogueRoutes)) {
+            if (route->extension != entry.manifest.status.id) continue;
+            route->page.reset();
+            route->detail.reset();
+        }
         for (auto *owner : catalogue.keys())
             if (catalogue.value(owner).session.extension == entry.manifest.status.id)
                 abandonCatalogue(owner, code, cancelWire);
@@ -1127,20 +1138,51 @@ public:
         const bool detail = std::holds_alternative<Detail>(query);
         if (!detail) closeCatalogueDetail(route);
         (detail ? route.detailSerial : route.pageSerial) = serial;
+        (detail ? route.detail : route.page).reset();
         if (const auto *browse = std::get_if<Browse>(&query); browse && browse->destination != route.destination) {
             abandonCatalogue(&route.pageOwner, u"stale_navigation"_s);
             emit q->catalogueUpdated({key, serial, catalogueFailure(0, u"invalid_catalogue_request"_s)});
             return;
         }
         requestCatalogue(detail ? route.detailOwner : route.pageOwner, route.extension,
-                         route.session->connection, std::move(query), [this, key, serial](auto reply) {
+                         route.session->connection, std::move(query), [this, key, serial, detail](auto reply) {
+            const auto active = catalogueRoutes.value(key);
+            if (active && reply.ok() && active->session == reply.value->session
+                && (detail ? active->detailSerial : active->pageSerial) == serial) {
+                // Page rows share the checked reply's Qt storage.
+                (detail ? active->detail : active->page).emplace(reply.request, reply.value->content);
+            }
             emit q->catalogueUpdated({key, serial, std::move(reply)});
         });
     }
     void closeCatalogueDetail(CatalogueRoute &route)
     {
         route.detailSerial = 0;
+        route.detail.reset();
         abandonCatalogue(&route.detailOwner, u"canceled"_s);
+    }
+    std::expected<const ExtensionCatalogue::Item *, ExtensionCatalogue::ObservationError>
+    selectedCatalogueItem(const CatalogueRoute &route, const ExtensionCatalogue::ObservationSelection &selection)
+    {
+        using namespace ExtensionCatalogue;
+        const bool detail = !selection.row;
+        const auto &checked = detail ? route.detail : route.page;
+        if (!route.session || !selection.serial || (detail ? route.detailSerial : route.pageSerial) != selection.serial
+            || !checked || checked->request != selection.request)
+            return std::unexpected(ObservationError{ObservationError::StaleSelection});
+        const auto &session = *route.session;
+        auto *entry = find(session.extension);
+        if (!serviceAdmission(entry, session.connection, capability).isEmpty()
+            || entry->generation != session.processGeneration || entry->approval.fingerprint != session.fingerprint)
+            return std::unexpected(ObservationError{ObservationError::StaleSelection});
+
+        const auto *item = std::get_if<Item>(&checked->content);
+        if (const auto *page = std::get_if<Page>(&checked->content); page && selection.row
+            && *selection.row >= 0 && *selection.row < page->items.size())
+            item = &page->items.at(*selection.row);
+        if (!item || item->source.ref != selection.expected.ref || item->kind != selection.expected.kind)
+            return std::unexpected(ObservationError{ObservationError::SubjectMismatch});
+        return item;
     }
     const ExtensionCatalogue::Artwork *routeArtwork(CatalogueRoute &route, const ExtensionArtwork::RouteRequest &request)
     {
@@ -1739,6 +1781,30 @@ void ExtensionHost::openCatalogueRoute(QUuid route, quint64 serial, QString exte
 void ExtensionHost::queryCatalogueRoute(QUuid route, quint64 serial, ExtensionCatalogue::Query query)
 {
     d->queryCatalogueRoute(route, serial, std::move(query));
+}
+ExtensionCatalogue::PrepareObservation
+ExtensionHost::prepareCatalogueObservation(const ExtensionCatalogue::ObservationSelection &selection)
+{
+    Q_ASSERT(QThread::currentThread() == thread());
+    using namespace ExtensionCatalogue;
+    using muzaiten::musicdata::RecordKind;
+    const auto route = d->catalogueRoutes.value(selection.route);
+    if (!route) return std::unexpected(ObservationError{ObservationError::StaleSelection});
+    const auto item = d->selectedCatalogueItem(*route, selection);
+    if (!item) return std::unexpected(item.error());
+    const auto prepare = [&](RecordKind kind) { return PreparedObservation(*route->session, **item, kind); };
+    switch ((*item)->kind) {
+    case SubjectKind::Artist: return prepare(RecordKind::Artist);
+    case SubjectKind::Work: return prepare(RecordKind::Work);
+    case SubjectKind::ReleaseGroup: return prepare(RecordKind::ReleaseGroup);
+    case SubjectKind::Release: return prepare(RecordKind::Release);
+    case SubjectKind::Recording: return prepare(RecordKind::Recording);
+    case SubjectKind::Track: return std::unexpected(ObservationError{ObservationError::MissingTrackOwnership});
+    case SubjectKind::Playlist:
+    case SubjectKind::Genre:
+    case SubjectKind::Link: return std::unexpected(ObservationError{ObservationError::BrowseOnly});
+    }
+    Q_UNREACHABLE();
 }
 void ExtensionHost::closeCatalogueDetail(QUuid route)
 {

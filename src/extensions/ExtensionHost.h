@@ -1,5 +1,6 @@
 #pragma once
 
+#include "extensions/CatalogueObservation.h"
 #include "extensions/ExtensionArtwork.h"
 #include "extensions/ExtensionSecrets.h"
 #include <atomic>
@@ -67,6 +68,8 @@ public:
     void closeCatalogue(QObject &owner);
     void openCatalogueRoute(QUuid route, quint64 serial, QString extension, QString destination);
     void queryCatalogueRoute(QUuid route, quint64 serial, ExtensionCatalogue::Query query);
+    [[nodiscard]] ExtensionCatalogue::PrepareObservation
+    prepareCatalogueObservation(const ExtensionCatalogue::ObservationSelection &selection);
     void requestCatalogueArtwork(ExtensionArtwork::RouteRequest request);
     void closeCatalogueDetail(QUuid route);
     void closeCatalogueRoute(QUuid route);
