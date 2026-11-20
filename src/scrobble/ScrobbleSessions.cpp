@@ -197,9 +197,13 @@ void ScrobbleSessions::copy(const QString &id, Backend backend, Value value, boo
         }
         if (result == Result::Ok && !publish(id, next)) result = Result::Unavailable;
         if (result == Result::Ok && previous.backend) {
-            // A verified new route already owns delivery. Cleanup can never
-            // select the superseded slot again, even if removal is interrupted.
-            request(id, previous, Operation::Delete, {}, [](Result, QByteArrayView) {});
+            // This immutable slot belongs to the retired route. A live
+            // destination changing address cannot make it authoritative again.
+            m_secrets.requestScrobbler(*previous.backend, id, previous.slot, Operation::Delete, {},
+                [] { return true; }, [this, id, done](Result, QByteArrayView) {
+                    finishMutation(id, done, Result::Ok);
+                });
+            return;
         }
         finishMutation(id, done, result);
     }, std::move(auth));

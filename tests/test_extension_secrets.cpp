@@ -603,6 +603,18 @@ private slots:
         QTRY_VERIFY(!core.backfillStatus().running);
 
         driveCredentials(*window, alpha, [](QDialog &dialog) { enterHostToken(dialog, rotatedToken); });
+        const auto paths = ExtensionHost::defaultPaths(StoreGeneration::select().profile());
+        const auto statePath = QFileInfo(paths.outboxPath).absolutePath();
+        ExtensionSecrets retiredSlotProbe({paths.profileRoot, paths.configRoot, statePath, paths.dataRoot},
+            statePath, ExtensionSecretBackend::Passphrase);
+        retiredSlotProbe.openVault(false, ExtensionSecrets::passphrase(passphrase));
+        QTRY_VERIFY(retiredSlotProbe.vaultState().unlocked);
+        const auto retired = std::make_shared<std::optional<SecretResult>>();
+        retiredSlotProbe.requestScrobbler(ExtensionSecretBackend::Passphrase, alpha, u"initial"_s,
+            ExtensionSecrets::HostOperation::Get, {}, [] { return true; },
+            [retired](auto result, QByteArrayView) { *retired = result; });
+        QTRY_VERIFY(retired->has_value());
+        QCOMPARE(**retired, SecretResult::Missing);
         QVERIFY(core.database()->setting(ScrobbleSessions::legacyKey(alpha)) == alphaToken);
         driveCredentials(*window, beta, [](QDialog &dialog) { enterHostToken(dialog, betaToken); });
         QTRY_COMPARE_WITH_TIMEOUT(witnessed(u"/fail/1/submit-listens"_s, u"beta"_s), 1, 10000);
@@ -679,7 +691,7 @@ private slots:
         });
 
         auto duplicate = core.scrobbleDestinations();
-        const auto newId = duplicate.addCustom(u"Same name"_s, proxyEndpoint(u"/moved"_s), true);
+        const auto newId = duplicate.addCustom(u"Same name"_s, proxyEndpoint(u"/fail"_s), true);
         core.setScrobbleDestinations(duplicate);
         QVERIFY(newId != alpha && newId != beta);
         QCOMPARE(hostStatus(core, newId).result, SecretResult::Missing);
