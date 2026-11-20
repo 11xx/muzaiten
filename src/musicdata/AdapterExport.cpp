@@ -13,6 +13,7 @@ namespace {
 
 using enum RecordKind;
 using Name = std::pmr::string;
+using Names = std::pmr::set<Name, std::less<>>;
 using RowId = sqlite3_int64;
 
 Bytes mediaForPlaylist(Value &held, ByteView original, TransformContext &context)
@@ -35,7 +36,7 @@ class PlaylistExport {
 public:
     PlaylistExport(AdapterDatabase &database, TransformContext &transform, std::string_view id)
         : records(&transform.memory), db(database), context(transform), playlist(id),
-          identities(&context.memory), alternates(&context.memory) {}
+          identities(&context.memory), alternates(&context.memory), placeRecordings(&context.memory) {}
 
     void collect(RowId document, const Value &header);
     TransformRecords records;
@@ -47,6 +48,7 @@ private:
     bool resolve(RecordKind kind, const Value &body);
     void resolveAll();
     void selectConnected(const Value &header);
+    Names includePlaceOrigins();
     void order();
 
     AdapterDatabase &db;
@@ -55,6 +57,7 @@ private:
     static constexpr auto missing = static_cast<std::size_t>(-1);
     std::pmr::map<Name, std::size_t, std::less<>> identities;
     std::pmr::map<std::size_t, std::pmr::vector<std::uint8_t>> alternates;
+    Names placeRecordings;
 };
 
 void PlaylistExport::index(RecordKind kind, const Value &body, std::size_t i)
@@ -64,6 +67,11 @@ void PlaylistExport::index(RecordKind kind, const Value &body, std::size_t i)
             identities.insert_or_assign(Name(id, &context.memory), i);
     };
     put(textMember(body, "id"));
+    if (kind == Occurrence || kind == Former) {
+        const auto recording = textMember(body, "recording");
+        if (!recording.empty())
+            placeRecordings.emplace(recording);
+    }
     if (kind == Release)
         releaseTracks(body, [&](const Value &track) { put(textMember(track, "id")); });
     if (kind == Trace)
@@ -199,6 +207,26 @@ void PlaylistExport::selectConnected(const Value &header)
     });
 }
 
+Names PlaylistExport::includePlaceOrigins()
+{
+    Names flagged(&context.memory);
+    if (placeRecordings.empty())
+        return flagged;
+    AdapterQuery links(db, "SELECT raw FROM holdings WHERE key GLOB 'link_*'");
+    while (links.next()) {
+        context.checkpoint();
+        const auto raw = links.bytes(0);
+        const auto [kind, body] = decodeNamed(raw, context);
+        const auto derived = textMember(body, "private_derived");
+        if (kind == Link && placeRecordings.contains(derived)) {
+            flagged.emplace(derived);
+            if (!identities.contains(textMember(body, "id")))
+                add(kind, raw);
+        }
+    }
+    return flagged;
+}
+
 void PlaylistExport::order()
 {
     struct Key {
@@ -247,8 +275,20 @@ void PlaylistExport::collect(RowId document, const Value &header)
             ? mediaForPlaylist(body, original, context) : Bytes{};
         add(kind, selected.empty() ? raw : ByteView(selected), original);
     }
+    // A downstream projector only knows the provenance carried in this file.
+    auto requiredOrigins = includePlaceOrigins();
     resolveAll();
     selectConnected(header);
+    for (const auto &record : records) {
+        if (requiredOrigins.empty())
+            break;
+        context.checkpoint();
+        if (record.kind == Link) {
+            const auto named = decodeNamed(record.bytes, context);
+            requiredOrigins.erase(textMember(named.second, "private_derived"));
+        }
+    }
+    requireRule(requiredOrigins.empty(), "ADAPTER-PLAYLIST-CLOSURE");
     order();
 }
 

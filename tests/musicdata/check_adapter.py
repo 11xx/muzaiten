@@ -16,6 +16,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
+from check_reader import archive_header, link, row
 from check_structure import Fixture, header, identity
 
 
@@ -230,6 +231,48 @@ def playlist_workflow(cli, codec, control, root):
     print("Playlist CLI, cross-carrier disclosure, retry, concurrent writers, late refusal and crash rollback passed")
 
 
+def cross_playlist_private_origin(cli, codec, root):
+    fixture = Fixture(codec)
+    state = root / "origin-state"
+    run(cli, "init", state)
+    primary = put_document(fixture, root, "origin-first", "mzt", mzt(),
+                           recording(R1, "First"), occurrence(1))
+    other = identity("recording", 3)
+    flags = [link(1, R1, R2, "same-as", sensitivity="private-derived", private_derived=R1),
+             link(2, R2, other, "same-as", sensitivity="private-derived", private_derived=other)]
+    observation = put_document(fixture, root, "origin-second", "mzt", mzt(P2, identity("revision", 2)),
+                               recording(R2, "Second"), *flags, occurrence(2, R2))
+    for source in (primary, observation):
+        run(cli, "import", state, source)
+    private = root / "origin-first.mzt"
+    run(cli, "export", state, P1, "private", private)
+    projected = root / "origin-share.mzt"
+    run(cli, "project", private, projected, code=1, rule="PRIV-SHARING-PRIVATE-DERIVED")
+    assert not projected.exists()
+    exported = records(run(cli, "dump", private))
+    assert body("link", exported) == [flags[0]["link"]]
+    assert [r["id"] for r in body("recording", exported)] == [R1]
+    second = root / "origin-second.mzt"
+    run(cli, "export", state, P2, "private", second)
+    run(cli, "project", second, projected)
+
+    # A listen-of witness needs a listen that MZT cannot carry.
+    history = identity("history")
+    listen = row("listen", history=history, origin=identity("origin"), recording=R1,
+                 at={"utc": 0, "precision": "millisecond", "anchor": "start"}, witness="native-player")
+    witness = link(3, identity("listen"), R1, "listen-of", sensitivity="private-derived", private_derived=R1)
+    history_source = put_document(fixture, root, "origin-history", "mhm",
+                                  archive_header("mhm", listeners=[L1], histories=[history]),
+                                  recording(R1, "First"), row("history", listener=L1, kind="native"), listen, witness)
+    isolated = root / "origin-history-state"
+    run(cli, "init", isolated)
+    for source in (history_source, primary):
+        run(cli, "import", isolated, source)
+    output = root / "origin-unrepresentable.mzt"
+    run(cli, "export", isolated, P1, "private", output, code=1, rule="ADAPTER-PLAYLIST-CLOSURE")
+    assert not output.exists()
+
+
 def history_claim_attribution(cli, codec, control, root):
     state = root / "history-claims"
     run(cli, "init", state)
@@ -339,6 +382,7 @@ def main():
     with TemporaryDirectory(dir=cli.parent, prefix="adapter-test-") as scratch:
         root = Path(scratch)
         playlist_workflow(cli, codec, control, root)
+        cross_playlist_private_origin(cli, codec, root)
         history_claim_attribution(cli, codec, control, root)
         same_descriptor(cli, codec, root)
         history_identity(cli, codec, control, contract, root)

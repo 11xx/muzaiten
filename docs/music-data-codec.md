@@ -185,7 +185,10 @@ Limits on the native API can be lowered for a caller's workload.
 selected controls, and writes a verified private MZT at a new destination.
 The export follows the selected playlist's context. A disclosure that
 requires a history-only dependency stays available through the store,
-while the playlist can carry its original observation. Source documents and
+while the playlist can carry its original observation. If any active holding
+identifies a current or former occurrence's recording as private-derived,
+the export carries that provenance. Export refuses when MZT cannot carry
+the necessary witness. Source documents and
 joined holdings can be read in one committed snapshot through
 `visitAdapterState` in `musicdata/AdapterStore.h`. The file transforms below
 provide bundle extraction and standalone sharing projection. The persistent
