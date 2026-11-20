@@ -42,12 +42,16 @@ set_tests_properties(test_extension_sign_in PROPERTIES
     ENVIRONMENT "MUZAITEN_AUTH_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_auth_fixture.py")
 
 add_executable(test_extension_secrets test_extension_secrets.cpp)
-target_link_libraries(test_extension_secrets PRIVATE muzaiten_app muzaiten_ui_app Qt6::DBus Qt6::Test)
+target_link_libraries(test_extension_secrets PRIVATE muzaiten_app muzaiten_ui_app Qt6::Concurrent Qt6::DBus Qt6::Test)
 target_compile_features(test_extension_secrets PRIVATE cxx_std_26)
-foreach(secret_test daemon fake)
+add_library(extension_secret_reread_fixture MODULE fixtures/extension_secret_reread.cpp)
+target_link_libraries(extension_secret_reread_fixture PRIVATE PkgConfig::SECRET ${CMAKE_DL_LIBS})
+add_dependencies(test_extension_secrets extension_secret_reread_fixture)
+foreach(secret_test daemon fake vault)
     add_test(NAME test_extension_secrets_${secret_test}
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_extension_secrets.py
-        $<TARGET_FILE:test_extension_secrets> ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_secrets_fixture.py ${secret_test})
+        $<TARGET_FILE:test_extension_secrets> ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_secrets_fixture.py
+        ${secret_test} $<TARGET_FILE:extension_secret_reread_fixture>)
     set_tests_properties(test_extension_secrets_${secret_test} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
 endforeach()
 

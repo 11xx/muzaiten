@@ -10,7 +10,9 @@ import time
 
 
 SERVICE = "org.freedesktop.secrets"
-SENTINEL = b"synthetic-credential-fixture"
+SENTINELS = ("synthetic-credential-fixture", "synthetic-vault-passphrase")
+ENCODED_SENTINELS = tuple(text.encode(encoding) for text in SENTINELS
+                          for encoding in ("utf-8", "utf-16-le", "utf-16-be"))
 PASSWORD = b"synthetic-disposable-collection\n"
 
 
@@ -22,25 +24,42 @@ def bus(method, *args):
     ).stdout
 
 
-def child(binary, fixture, case, root):
+def child_env(fixture, root, **extra):
     address = os.environ["DBUS_SESSION_BUS_ADDRESS"].split(",", 1)[0]
-    process = subprocess.run(
-        [binary, case], env={**os.environ, "MUZAITEN_SECRETS_TEST_BUS": address, "MUZAITEN_STATE_ROOT": str(root),
-                             "MUZAITEN_SECRETS_FIXTURE": fixture},
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=75,
-    )
-    if SENTINEL in process.stdout:
-        raise RuntimeError("synthetic credential appeared in captured output")
-    sys.stdout.buffer.write(process.stdout)
+    return {**os.environ, "MUZAITEN_SECRETS_TEST_BUS": address, "MUZAITEN_STATE_ROOT": str(root),
+            "MUZAITEN_SECRETS_FIXTURE": fixture, **extra}
+
+
+def contains_sentinel(data):
+    return any(marker in data for marker in ENCODED_SENTINELS)
+
+
+def check_result(output, result, expected):
+    if contains_sentinel(output):
+        raise RuntimeError("synthetic secret appeared in captured output")
+    sys.stdout.buffer.write(output)
     sys.stdout.buffer.flush()
-    if process.returncode:
+    if result != expected:
         raise RuntimeError("test process failed")
-    for artifact in root.rglob("*"):
-        if artifact.is_file() and not artifact.is_symlink() and SENTINEL in artifact.read_bytes():
-            raise RuntimeError("synthetic credential appeared in private application storage")
 
 
-def keyring_run(binary, fixture, case, root):
+def child(binary, fixture, case, root, *, expected=0, **extra):
+    process = subprocess.run(
+        [binary, case], env=child_env(fixture, root, **extra),
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=85,
+    )
+    check_result(process.stdout, process.returncode, expected)
+
+
+def check_private_files(root):
+    artifacts = [p for p in root.rglob("*") if p.is_file() and not p.is_symlink()]
+    leaks = sum(contains_sentinel(p.read_bytes()) for p in artifacts)
+    print(f"Private artifact predicate: {len(artifacts)} files, {leaks} sentinel hits")
+    if leaks:
+        raise RuntimeError("synthetic secret appeared in private storage")
+
+
+def keyring_run(binary, fixture, case, root, **extra):
     if bus("NameHasOwner", SERVICE) != b"(false,)\n":
         raise RuntimeError("private bus already has a Secret Service owner")
     daemon = subprocess.Popen(
@@ -60,7 +79,7 @@ def keyring_run(binary, fixture, case, root):
         expected = f"(uint32 {daemon.pid},)\n".encode()
         if bus("GetConnectionUnixProcessID", SERVICE) != expected:
             raise RuntimeError("the owner on this bus is not the disposable daemon")
-        child(binary, fixture, case, root)
+        child(binary, fixture, case, root, **extra)
     finally:
         daemon.terminate()
         try:
@@ -70,7 +89,74 @@ def keyring_run(binary, fixture, case, root):
             daemon.wait(timeout=5)
 
 
-def inside(binary, fixture, kind, root):
+def competing_writes(binary, fixture, root):
+    root.mkdir(mode=0o700)
+    child(binary, fixture, "createProbe", root)
+    writers = [subprocess.Popen([binary, case], env=child_env(fixture, root),
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+               for case in ("competeFirst", "competeSecond")]
+    try:
+        deadline = time.monotonic() + 8
+        while not all((root / name).is_file() for name in ("first", "second")):
+            if time.monotonic() > deadline or any(p.poll() is not None for p in writers):
+                raise RuntimeError("competing writers did not reach their barrier")
+            time.sleep(0.02)
+        (root / "start").touch()
+        for writer in writers:
+            output, _ = writer.communicate(timeout=10)
+            check_result(output, writer.returncode, 0)
+    finally:
+        for writer in writers:
+            if writer.poll() is None:
+                writer.kill()
+                writer.wait()
+    child(binary, fixture, "killBeforePublish", root, expected=42)
+    pending = list((root / "extension-credentials").glob(".pending-*"))
+    if len(pending) != 1 or pending[0].stat().st_mode & 0o077:
+        raise RuntimeError("the interrupted write did not leave a private unpublished replacement")
+    child(binary, fixture, "checkCompetingWrites", root)
+
+
+def vault_run(binary, fixture, root, app):
+    app.mkdir(mode=0o700)
+    alias = root / "alias"
+    alias.symlink_to(app, target_is_directory=True)
+    child(binary, fixture, "vaultWrite", alias)
+    vault = app / "state/extension-credentials/vault"
+    if vault.stat().st_mode & 0o077 or vault.parent.stat().st_mode & 0o077:
+        raise RuntimeError("application vault permissions are too broad")
+    original = vault.read_bytes()
+    clone = root / "clone"
+    shutil.copytree(app, clone)
+    child(binary, fixture, "vaultRefuses", clone, MUZAITEN_VAULT_EXPECTED_STATE="wrong-profile")
+    for modified, state in (
+        (original[:12], "damaged"),
+        (original[:8] + b"\xff" * 4 + original[12:], "unsupported"),
+        (original[:16] + b"\xff" * 4 + original[20:], "unsupported"),
+        (original[:16] + b"\x00" * 4 + original[20:], "unsupported"),
+        (original[:-1] + bytes([original[-1] ^ 1]), "damaged"),
+        (original + b"\x00" * (5 * 1024 * 1024), "damaged"),
+    ):
+        vault.write_bytes(modified)
+        child(binary, fixture, "vaultRefuses", app, MUZAITEN_VAULT_EXPECTED_STATE=state)
+        if vault.read_bytes() != modified:
+            raise RuntimeError("failed unlock changed the original file")
+    target = root / "foreign"
+    vault.rename(target)
+    vault.symlink_to(target)
+    child(binary, fixture, "vaultRefuses", app, MUZAITEN_VAULT_EXPECTED_STATE="damaged")
+    if not vault.is_symlink() or target.read_bytes() != modified:
+        raise RuntimeError("the linked vault was touched")
+    vault.unlink()
+    target.rename(vault)
+    vault.write_bytes(original)
+    child(binary, fixture, "vaultReopen", app)
+    child(binary, fixture, "vaultAfterDelete", app)
+    child(binary, fixture, "sessionToVault", root / "session-copy")
+    competing_writes(binary, fixture, root / "file-probe")
+
+
+def inside(binary, fixture, kind, preload, root):
     root = Path(root)
     if os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").split(",", 1)[0] != f"unix:path={root}/session-bus":
         raise RuntimeError("refusing the credential test outside its private bus")
@@ -78,26 +164,34 @@ def inside(binary, fixture, kind, root):
     if kind == "fake":
         child(binary, fixture, "keyringFaults", app)
         child(binary, fixture, "retainedAfterFaults", app)
-        return
-    app.mkdir()
-    alias = root / "profile-alias"
-    alias.symlink_to(app, target_is_directory=True)
-    keyring_run(binary, fixture, "writeDurable", alias)
-    clone = root / "clone"
-    shutil.copytree(app, clone)
-    keyring_run(binary, fixture, "clonedProfile", clone)
-    keyring_run(binary, fixture, "reopenDurable", app)
+    elif kind == "vault":
+        if bus("NameHasOwner", SERVICE) != b"(false,)\n":
+            raise RuntimeError("vault test requires the complete absence of Secret Service")
+        vault_run(binary, fixture, root, app)
+    else:
+        app.mkdir()
+        alias = root / "profile-alias"
+        alias.symlink_to(app, target_is_directory=True)
+        keyring_run(binary, fixture, "writeDurable", alias)
+        clone = root / "clone"
+        shutil.copytree(app, clone)
+        keyring_run(binary, fixture, "clonedProfile", clone)
+        keyring_run(binary, fixture, "reopenDurable", app)
+        transfer = root / "transfer"
+        keyring_run(binary, fixture, "migrateKeyring", transfer, LD_PRELOAD=preload)
+        keyring_run(binary, fixture, "retryKeyringMigration", transfer)
+    check_private_files(root)
 
 
 def main():
     if sys.argv[1] == "--inside":
         inside(*sys.argv[2:])
         return 0
-    binary, fixture, kind = sys.argv[1:]
+    binary, fixture, kind, preload = sys.argv[1:]
     if kind == "daemon" and not shutil.which("gnome-keyring-daemon", path="/usr/bin:/bin"):
         print("gnome-keyring-daemon is required for the disposable persistent-keyring test")
         return 77
-    with tempfile.TemporaryDirectory(prefix="muz-s-") as directory:
+    with tempfile.TemporaryDirectory(prefix="muz-s-", dir=os.environ.get("MUZAITEN_SECRETS_TEST_TMPDIR")) as directory:
         root = Path(directory)
         bus_config = root / "bus.conf"
         bus_config.write_text(f"""<!DOCTYPE busconfig PUBLIC
@@ -120,7 +214,7 @@ def main():
         env["XDG_CONFIG_DIRS"] = str(root / "config")
         return subprocess.run(
             ["dbus-run-session", "--config-file=" + str(bus_config), "--",
-             sys.executable, __file__, "--inside", binary, fixture, kind, directory],
+             sys.executable, __file__, "--inside", binary, fixture, kind, preload, directory],
             env=env, timeout=220,
         ).returncode
 

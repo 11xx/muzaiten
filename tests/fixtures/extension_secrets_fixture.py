@@ -87,6 +87,10 @@ def main():
                 emit("notify", name="status", data={**binding, "capability": "connections",
                      "state": "degraded", "reason": "upstream_unavailable"})
                 result(action, "reported")
+            elif op == "arm-get":
+                secret("get", "credential", binding, action, value="first")
+                emit("notify", name="status", data={**binding, "capability": "connections",
+                     "state": "degraded", "reason": "upstream_unavailable"})
             elif op == "batch":
                 secret("put", "credential", binding, value="first")
                 secret("put", "credential", binding, value="second")

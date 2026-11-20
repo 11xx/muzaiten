@@ -1,6 +1,7 @@
 #include "RuntimeFixture.h"
 #include "core/MediaRef.h"
 #include "extensions/ExtensionHost.h"
+#include "extensions/ExtensionSecretVault.h"
 #include "player/PlaybackSessionEvent.h"
 #include "ui/ExtensionsDialog.h"
 
@@ -15,6 +16,17 @@
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QDialogButtonBox>
+#include <QInputDialog>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QSemaphore>
+#include <QThreadPool>
+#include <QtConcurrentRun>
+#include <QScopeGuard>
+#include <QTimer>
+#include <sys/resource.h>
+#include <unistd.h>
 #include <QLabel>
 
 using namespace Qt::StringLiterals;
@@ -199,9 +211,82 @@ bool choose(ExtensionsDialog &manager, int index)
     if (!combo || !QTest::qWaitFor([combo] { return combo->isEnabled(); })) return false;
     if (combo->currentIndex() == index) return false;
     combo->setFocus();
-    QTest::keyClick(combo, index == 1 ? Qt::Key_Down : Qt::Key_Up);
+    QTest::keyClick(combo, index == 2 ? Qt::Key_End : index == 0 ? Qt::Key_Home
+        : combo->currentIndex() == 0 ? Qt::Key_Down : Qt::Key_Up);
     return QTest::qWaitFor([combo, index] { return combo->isEnabled() && combo->currentIndex() == index; });
 }
+
+const auto passphrase = u"synthetic-vault-passphrase é e\u0301 🛰   "_s;
+
+bool vaultAction(ExtensionsDialog &manager, bool create, const QString &text, const QString &confirmation = {},
+                 bool accepts = true)
+{
+    auto *button = manager.findChild<QPushButton *>(create ? u"extensionVaultCreate"_s : u"extensionVaultUnlock"_s);
+    if (!button || !QTest::qWaitFor([button] { return button->isEnabled(); })) return false;
+    bool exercised = false;
+    QTimer::singleShot(0, &manager, [&] {
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if (!dialog) return;
+        const auto cancel = qScopeGuard([dialog] { if (dialog->isVisible()) dialog->reject(); });
+        auto *input = dialog->findChild<QLineEdit *>(u"extensionVaultPassphrase"_s);
+        auto *confirm = dialog->findChild<QLineEdit *>(u"extensionVaultConfirm"_s);
+        auto *apply = dialog->findChild<QPushButton *>(u"extensionVaultApply"_s);
+        if (dialog->objectName() != u"extensionVaultPrompt"_s || !input || !apply || (create && !confirm)
+            || input->echoMode() != QLineEdit::Password) return;
+        input->setText(text);
+        if (confirm) confirm->setText(confirmation);
+        QTest::mouseClick(apply, Qt::LeftButton);
+        exercised = dialog->isVisible() != accepts;
+    });
+    QTest::mouseClick(button, Qt::LeftButton);
+    return exercised;
+}
+
+bool lockVault(ExtensionsDialog &manager)
+{
+    auto *button = manager.findChild<QPushButton *>(u"extensionVaultLock"_s);
+    if (!button || !QTest::qWaitFor([button] { return button->isEnabled(); })) return false;
+    QTest::mouseClick(button, Qt::LeftButton);
+    return QTest::qWaitFor([button] { return !button->isEnabled(); });
+}
+
+QString copyNative(ExtensionsDialog &manager, int destination, bool accept = true)
+{
+    auto *button = manager.findChild<QPushButton *>(u"extensionCopyCredentials"_s);
+    auto *status = manager.findChild<QLabel *>(u"extensionCopyStatus"_s);
+    if (!button || !status || !QTest::qWaitFor([button] { return button->isEnabled(); })) return {};
+    QTimer::singleShot(0, &manager, [destination, accept] {
+        auto *dialog = qobject_cast<QInputDialog *>(QApplication::activeModalWidget());
+        if (!dialog) return;
+        auto *choices = dialog->findChild<QComboBox *>();
+        if (!choices || destination >= choices->count() || !accept) { dialog->reject(); return; }
+        choices->setCurrentIndex(destination);
+        dialog->accept();
+    });
+    QTest::mouseClick(button, Qt::LeftButton);
+    if (!accept) return u"cancelled"_s;
+    if (!QTest::qWaitFor([status] { return status->text().contains(u"Storage selection is unchanged."_s); }, 35000))
+        return {};
+    return status->text();
+}
+
+QString vaultFile(const Fixture &f)
+{
+    return f.root.filePath(u"state/extension-credentials/vault"_s);
+}
+
+using SecretResult = ExtensionSecrets::Result;
+using SecretOperation = ExtensionSecrets::Operation;
+
+const QByteArray probeScope(32, 'p');
+const QByteArray probeFirst(64, '1'), probeSecond(64, '2'), probeInterrupted(64, '3');
+
+auto openProbe(const QString &root, bool create = false)
+{
+    const auto input = ExtensionSecrets::passphrase(passphrase);
+    return ExtensionSecretVault::open(root, probeScope, create, input->bytes, [] { return true; });
+}
+
 }
 
 class ExtensionSecretsTest final : public QObject {
@@ -444,6 +529,276 @@ private slots:
         QCOMPARE(f.status().outboxBacklog, 1);
         QVERIFY(f.runtime.shutdown());
     }
+
+    // The default outage never creates a vault. Native confirmation and unlock
+    // preserve exact Unicode and v1 preserves the full credential byte range.
+    void vaultWrite()
+    {
+        Fixture f;
+        QVERIFY(f.add(first));
+        QVERIFY(f.start());
+        QVERIFY(f.grant());
+        QVERIFY(f.connectHelper());
+        QTRY_VERIFY(f.connection().connected);
+        QCOMPARE(f.call(u"put"_s, u"first"_s), u"storage_unavailable"_s);
+        QVERIFY(!QFile::exists(vaultFile(f)));
+        ExtensionsDialog manager(&f.runtime.client());
+        manager.show();
+        QVERIFY(choose(manager, 2));
+        QCOMPARE(f.call(u"get"_s), u"secret_locked"_s);
+        QVERIFY(vaultAction(manager, true, passphrase, passphrase + u" ", false));
+        QVERIFY(vaultAction(manager, true, QString(600, u'é'), QString(600, u'é'), false));
+        QVERIFY(!QFile::exists(vaultFile(f)));
+
+        QElapsedTimer timer;
+        QTimer heartbeat;
+        int ticks = 0;
+        connect(&heartbeat, &QTimer::timeout, &manager, [&] { ++ticks; });
+        heartbeat.start(2);
+        timer.start();
+        QVERIFY(vaultAction(manager, true, passphrase, passphrase));
+        QTRY_VERIFY(f.host()->secretVaultState().unlocked);
+        const auto elapsed = timer.elapsed();
+        QVERIFY(ticks > 0);
+        struct rusage usage{};
+        QVERIFY(getrusage(RUSAGE_SELF, &usage) == 0);
+        qInfo("Native vault create: %lld ms, %d UI timer ticks, process peak %ld KiB",
+              static_cast<long long>(elapsed), ticks, usage.ru_maxrss);
+        QCOMPARE(f.call(u"put"_s, u"first"_s), u"ok"_s);
+        QCOMPARE(f.call(u"get"_s, u"first"_s), u"ok"_s);
+        QCOMPARE(f.call(u"put"_s, u"second"_s, first, u"other"_s), u"ok"_s);
+        QCOMPARE(f.storage().keys(), (QStringList{u"backend"_s, u"persistent"_s, u"state"_s}));
+        const auto status = QJsonDocument(f.host()->handleIpc(u"extensions-status"_s, {})).toJson();
+        QVERIFY(!status.contains("synthetic-credential-fixture"));
+        QVERIFY(!status.contains("synthetic-vault-passphrase"));
+        QVERIFY(!status.contains("extension-credentials"));
+
+        // Hold the worker until the real v1 request has been admitted, then
+        // lock through the manager before any stale value can be delivered.
+        auto *pool = QThreadPool::globalInstance();
+        const int oldLimit = pool->maxThreadCount();
+        pool->setMaxThreadCount(1);
+        QSemaphore workerStarted, releaseWorker;
+        auto blocker = QtConcurrent::run([&] { workerStarted.release(); releaseWorker.acquire(); });
+        const auto release = qScopeGuard([&] {
+            releaseWorker.release();
+            blocker.waitForFinished();
+            pool->setMaxThreadCount(oldLimit);
+        });
+        QVERIFY(workerStarted.tryAcquire(1, 2000));
+        const auto pending = f.invoke({{u"op"_s, u"arm-get"_s}});
+        QTRY_VERIFY(std::ranges::any_of(f.status().readiness, [](const auto &status) {
+            return status.reason == u"upstream_unavailable"_s;
+        }));
+        QVERIFY(lockVault(manager));
+        releaseWorker.release();
+        QTRY_COMPARE(*pending, u"canceled"_s);
+        QCOMPARE(f.call(u"get"_s), u"secret_locked"_s);
+    }
+
+    void vaultReopen()
+    {
+        Fixture f;
+        QVERIFY(f.start());
+        QVERIFY(f.connectHelper());
+        QTRY_VERIFY(f.connection().connected);
+        ExtensionsDialog manager(&f.runtime.client());
+        manager.show();
+        QCOMPARE(f.storage().value(u"backend"_s).toString(), u"passphrase"_s);
+        QCOMPARE(f.call(u"get"_s), u"secret_locked"_s);
+        const auto fileBytes = [&f] {
+            QFile file(vaultFile(f));
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+        };
+        const auto original = fileBytes();
+        QVERIFY(!original.isEmpty());
+        QVERIFY(vaultAction(manager, false, passphrase.normalized(QString::NormalizationForm_C)));
+        QTRY_COMPARE(f.storage().value(u"state"_s).toString(), u"authentication-failed"_s);
+        QVERIFY(fileBytes() == original);
+        QCOMPARE(f.call(u"get"_s), u"secret_locked"_s);
+        QElapsedTimer timer;
+        timer.start();
+        QVERIFY(vaultAction(manager, false, passphrase));
+        QTRY_VERIFY(f.host()->secretVaultState().unlocked);
+        qInfo("Native vault unlock: %lld ms", static_cast<long long>(timer.elapsed()));
+        QCOMPARE(f.call(u"get"_s, u"first"_s), u"ok"_s);
+        QCOMPARE(f.call(u"get"_s, u"second"_s, first, u"other"_s), u"ok"_s);
+        const auto dir = QFileInfo(vaultFile(f)).absoluteFilePath();
+        const auto parent = QFileInfo(dir).absolutePath();
+        QVERIFY(QFile::setPermissions(parent, QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+        const auto restore = qScopeGuard([&] {
+            QFile::setPermissions(parent, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        });
+        QCOMPARE(f.call(u"delete"_s), u"storage_read_only"_s);
+        QCOMPARE(f.call(u"get"_s, u"first"_s), u"ok"_s);
+        QVERIFY(QFile::setPermissions(parent, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+        QCOMPARE(f.call(u"delete"_s), u"ok"_s);
+        QCOMPARE(f.call(u"get"_s), u"secret_missing"_s);
+    }
+
+    void vaultAfterDelete()
+    {
+        Fixture f;
+        QVERIFY(f.start());
+        QVERIFY(f.connectHelper());
+        QTRY_VERIFY(f.connection().connected);
+        ExtensionsDialog manager(&f.runtime.client());
+        manager.show();
+        QVERIFY(vaultAction(manager, false, passphrase));
+        QTRY_VERIFY(f.host()->secretVaultState().unlocked);
+        QCOMPARE(f.call(u"get"_s), u"secret_missing"_s);
+        QCOMPARE(f.call(u"get"_s, u"second"_s, first, u"other"_s), u"ok"_s);
+    }
+
+    void vaultRefuses()
+    {
+        Fixture f;
+        QVERIFY(f.start());
+        QVERIFY(f.connectHelper());
+        QTRY_VERIFY(f.connection().connected);
+        ExtensionsDialog manager(&f.runtime.client());
+        manager.show();
+        QVERIFY(vaultAction(manager, false, passphrase));
+        QTRY_COMPARE(f.storage().value(u"state"_s).toString(), qEnvironmentVariable("MUZAITEN_VAULT_EXPECTED_STATE"));
+        QCOMPARE(f.call(u"get"_s), u"secret_locked"_s);
+    }
+
+    void sessionToVault()
+    {
+        Fixture f;
+        QVERIFY(f.add(first));
+        QVERIFY(f.start());
+        QVERIFY(f.grant());
+        QVERIFY(f.connectHelper());
+        QTRY_VERIFY(f.connection().connected);
+        ExtensionsDialog manager(&f.runtime.client());
+        manager.show();
+        QVERIFY(choose(manager, 1));
+        QCOMPARE(f.call(u"put"_s, u"first"_s), u"ok"_s);
+        QCOMPARE(copyNative(manager, 1, false), u"cancelled"_s);
+        QCOMPARE(f.call(u"get"_s, u"first"_s), u"ok"_s);
+        QVERIFY(copyNative(manager, 1).contains(u"Storage is locked"_s));
+        QCOMPARE(f.call(u"get"_s, u"first"_s), u"ok"_s);
+        QVERIFY(vaultAction(manager, true, passphrase, passphrase));
+        QTRY_VERIFY(f.host()->secretVaultState().unlocked);
+        const auto copied = copyNative(manager, 1);
+        QVERIFY(copied.contains(u"credential (Destination verified)"_s));
+        QVERIFY(copied.contains(u"other (No source value)"_s));
+        QCOMPARE(f.call(u"get"_s, u"first"_s), u"ok"_s);
+        QVERIFY(choose(manager, 2));
+        QCOMPARE(f.call(u"get"_s), u"secret_locked"_s);
+        QVERIFY(vaultAction(manager, false, passphrase));
+        QTRY_VERIFY(f.host()->secretVaultState().unlocked);
+        QCOMPARE(f.call(u"get"_s, u"first"_s), u"ok"_s);
+        const auto before = f.connection().ref;
+        QCOMPARE(f.run({{u"op"_s, u"reopen"_s}}), u"opening"_s);
+        QTRY_VERIFY(f.connection().connected && f.connection().ref.generation > before.generation);
+        QCOMPARE(f.run({{u"op"_s, u"get"_s}, {u"context"_s, before.toJson()}}), u"stale_connection"_s);
+        QCOMPARE(f.call(u"get"_s, u"first"_s), u"ok"_s);
+        QCOMPARE(f.run({{u"op"_s, u"replace"_s}}), u"opening"_s);
+        QTRY_VERIFY(f.connection().connected && f.connection().ref.id != before.id);
+        QCOMPARE(f.call(u"get"_s), u"secret_missing"_s);
+    }
+
+    void migrateKeyring()
+    {
+        Fixture f;
+        QVERIFY(f.add(first));
+        QVERIFY(f.start());
+        QVERIFY(f.grant());
+        QVERIFY(f.connectHelper());
+        QTRY_VERIFY(f.connection().connected);
+        QCOMPARE(f.call(u"put"_s, u"first"_s), u"ok"_s);
+        ExtensionsDialog manager(&f.runtime.client());
+        manager.show();
+        QVERIFY(vaultAction(manager, true, passphrase, passphrase));
+        QTRY_VERIFY(f.host()->secretVaultState().unlocked);
+        QVERIFY(copyNative(manager, 0).contains(u"credential (Destination verified)"_s));
+        QCOMPARE(f.call(u"get"_s, u"first"_s), u"ok"_s);
+        QVERIFY(choose(manager, 2));
+        QVERIFY(vaultAction(manager, false, passphrase));
+        QTRY_VERIFY(f.host()->secretVaultState().unlocked);
+        QCOMPARE(f.call(u"get"_s, u"first"_s), u"ok"_s);
+        // One slot conflicts and the other reaches a real CreateItem before
+        // the fixture refuses its verification GetSecret.
+        QCOMPARE(f.call(u"put"_s, u"second"_s), u"ok"_s);
+        QCOMPARE(f.call(u"put"_s, u"first"_s, first, u"other"_s), u"ok"_s);
+        QVERIFY(qputenv("MUZAITEN_TEST_VOLATILE_KEYRING", "1"));
+        const auto volatileCopy = copyNative(manager, 1);
+        qunsetenv("MUZAITEN_TEST_VOLATILE_KEYRING");
+        QVERIFY(volatileCopy.contains(u"other (The destination keyring is for this session only)"_s));
+        QCOMPARE(f.call(u"get"_s, u"first"_s, first, u"other"_s), u"ok"_s);
+        QVERIFY(qputenv("MUZAITEN_TEST_FAIL_KEYRING_REREAD", "1"));
+        const auto refused = copyNative(manager, 1);
+        qunsetenv("MUZAITEN_TEST_FAIL_KEYRING_REREAD");
+        QVERIFY(refused.contains(u"credential (Values conflict"_s));
+        QVERIFY(refused.contains(u"other (Access denied)"_s));
+        QCOMPARE(f.call(u"get"_s, u"second"_s), u"ok"_s);
+        QCOMPARE(f.call(u"get"_s, u"first"_s, first, u"other"_s), u"ok"_s);
+    }
+
+    void retryKeyringMigration()
+    {
+        Fixture f;
+        QVERIFY(f.start());
+        QVERIFY(f.connectHelper());
+        QTRY_VERIFY(f.connection().connected);
+        ExtensionsDialog manager(&f.runtime.client());
+        manager.show();
+        QVERIFY(vaultAction(manager, false, passphrase));
+        QTRY_VERIFY(f.host()->secretVaultState().unlocked);
+        const auto retried = copyNative(manager, 1);
+        QVERIFY(retried.contains(u"credential (Values conflict"_s));
+        QVERIFY(retried.contains(u"other (Destination verified). Vault copy removed"_s));
+        QCOMPARE(f.call(u"get"_s, u"second"_s), u"ok"_s);
+        QCOMPARE(f.call(u"get"_s, {}, first, u"other"_s), u"secret_missing"_s);
+        QVERIFY(choose(manager, 0));
+        QCOMPARE(f.call(u"get"_s, u"first"_s), u"ok"_s);
+        QCOMPARE(f.call(u"get"_s, u"first"_s, first, u"other"_s), u"ok"_s);
+    }
+
+    void createProbe()
+    {
+        const auto opened = openProbe(qEnvironmentVariable("MUZAITEN_STATE_ROOT"), true);
+        QCOMPARE(opened.result, SecretResult::Ok);
+    }
+
+    void competeFirst() { compete(probeFirst, u"first"_s); }
+    void competeSecond() { compete(probeSecond, u"second"_s); }
+
+    void killBeforePublish()
+    {
+        const auto root = qEnvironmentVariable("MUZAITEN_STATE_ROOT");
+        const auto opened = openProbe(root);
+        QCOMPARE(opened.result, SecretResult::Ok);
+        QByteArray output;
+        int checks = 0;
+        ExtensionSecretVault::access(root, probeScope, opened.key, probeInterrupted, SecretOperation::Put,
+            "synthetic-credential-fixture-interrupted", output, [&checks] {
+                if (++checks == 2) _exit(42);
+                return true;
+            });
+        QFAIL("the fault hook did not interrupt publication");
+    }
+
+    void checkCompetingWrites()
+    {
+        const auto root = qEnvironmentVariable("MUZAITEN_STATE_ROOT");
+        const auto opened = openProbe(root);
+        QCOMPARE(opened.result, SecretResult::Ok);
+        QByteArray output;
+        QCOMPARE(ExtensionSecretVault::access(root, probeScope, opened.key, probeFirst, SecretOperation::DeleteIfEqual,
+            "synthetic-credential-fixture-stale-source", output, [] { return true; }), SecretResult::Conflict);
+        for (const auto &key : {probeFirst, probeSecond}) {
+            QCOMPARE(ExtensionSecretVault::access(root, probeScope, opened.key, key, SecretOperation::Get, {},
+                output, [] { return true; }), SecretResult::Ok);
+            QVERIFY(output == QByteArrayView("synthetic-credential-fixture-competing"));
+            ExtensionSecrets::wipe(output);
+        }
+        QCOMPARE(ExtensionSecretVault::access(root, probeScope, opened.key, probeInterrupted,
+            SecretOperation::Get, {}, output, [] { return true; }), SecretResult::Missing);
+    }
+
     // The prior process shut down after the storage and upstream failures.
     // Retired-account work and unacknowledged playback reports remain durable.
     void retainedAfterFaults()
@@ -456,6 +811,31 @@ private slots:
             return connection.retired && connection.work.pending == 5 && connection.work.unknown == 2;
         }));
     }
+
+private:
+    void compete(QByteArrayView slot, const QString &name)
+    {
+        const QDir root(qEnvironmentVariable("MUZAITEN_STATE_ROOT"));
+        ExtensionSecretVault::Opened opened{SecretResult::Busy, {}};
+        QVERIFY(QTest::qWaitFor([&] {
+            opened = openProbe(root.path());
+            return opened.result != SecretResult::Busy;
+        }));
+        QCOMPARE(opened.result, SecretResult::Ok);
+        QFile ready(root.filePath(name));
+        QVERIFY(ready.open(QIODevice::WriteOnly));
+        ready.close();
+        QVERIFY(QTest::qWaitFor([&] { return root.exists(u"start"_s); }));
+        SecretResult result = SecretResult::Busy;
+        QByteArray output;
+        QVERIFY(QTest::qWaitFor([&] {
+            result = ExtensionSecretVault::access(root.path(), probeScope, opened.key, slot, SecretOperation::Put,
+                "synthetic-credential-fixture-competing", output, [] { return true; });
+            return result != SecretResult::Busy;
+        }));
+        QCOMPARE(result, SecretResult::Ok);
+    }
+
 };
 
 QTEST_MAIN(ExtensionSecretsTest)
