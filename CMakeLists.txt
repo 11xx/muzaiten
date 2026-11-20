@@ -103,6 +103,7 @@ endif()
 add_library(muzaiten_musicdata_adapter STATIC
     src/musicdata/AdapterDatabase.cpp
     src/musicdata/AdapterExport.cpp
+    src/musicdata/AdapterIndex.cpp
     src/musicdata/AdapterMerge.cpp
     src/musicdata/AdapterStore.cpp
 )

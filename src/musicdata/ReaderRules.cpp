@@ -674,6 +674,15 @@ bool SharePolicy::admits(std::string_view classification) const
         || (classification == "unclassified" && unclassified);
 }
 
+Digest linkKey(const Value &body)
+{
+    Sha256 hash;
+    hash.addText("link");
+    for (const auto field : {"from", "relation", "to"})
+        hash.addText(textMember(body, field));
+    return hash.finish();
+}
+
 bool privateDerived(const Value &link)
 {
     return textMember(link, "sensitivity") == "private-derived" || hasText(member(link, "private_derived"));

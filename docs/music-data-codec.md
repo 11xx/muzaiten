@@ -155,7 +155,10 @@ mdm-conform export STATE_DIR PLAYLIST_ID private OUT
 The development adapter stores portable records in a private SQLite
 database in `STATE_DIR`. Initializing an existing adapter store preserves
 its contents. Use a directory owned by the current user. The database is
-separate from the player and requires SQLite 3.31 or later.
+separate from the player and requires SQLite 3.31 or later. Schema 2 indexes
+active holdings for history closure and privacy lookups. A schema 1 store
+backfills the index in one transaction. The index includes active holdings
+and excludes unapplied proposals.
 
 `import` accepts standalone MZT and MHM. It validates and stages one input
 stream, then commits its source records and holdings in one transaction.

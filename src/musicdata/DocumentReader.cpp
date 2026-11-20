@@ -121,10 +121,11 @@ private:
 
 Digest assertionKey(RecordKind kind, const Value &body)
 {
+    if (kind == Link)
+        return linkKey(body);
     Sha256 hash;
     hash.addText(recordName(kind));
-    for (const auto field : kind == Link ? std::array{"from", "relation", "to"}
-                                        : std::array{"listener", "subject", "kind"})
+    for (const auto field : {"listener", "subject", "kind"})
         hash.addText(textMember(body, field));
     return hash.finish();
 }

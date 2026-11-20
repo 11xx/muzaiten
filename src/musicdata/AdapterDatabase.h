@@ -39,7 +39,7 @@ public:
         bool initialize = false);
     void check(int status) const;
     void execute(const char *sql);
-    void checkSchema();
+    [[nodiscard]] sqlite3_int64 schemaVersion();
     [[nodiscard]] sqlite3_int64 lastInsert() const { return sqlite3_last_insert_rowid(db.get()); }
     void checkpoint() const;
 

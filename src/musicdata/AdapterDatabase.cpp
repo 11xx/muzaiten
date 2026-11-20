@@ -9,7 +9,6 @@ namespace muzaiten::musicdata {
 namespace {
 
 constexpr auto applicationId = 0x4d444d41;
-constexpr auto schemaVersion = 1;
 
 void validateDirectory(const std::filesystem::path &state)
 {
@@ -87,12 +86,13 @@ void AdapterDatabase::execute(const char *sql)
     check(sqlite3_exec(db.get(), sql, nullptr, nullptr, nullptr));
 }
 
-void AdapterDatabase::checkSchema()
+sqlite3_int64 AdapterDatabase::schemaVersion()
 {
     AdapterQuery id(*this, "PRAGMA application_id");
     AdapterQuery version(*this, "PRAGMA user_version");
     requireRule(id.next() && id.integer(0) == applicationId && version.next()
-        && version.integer(0) == schemaVersion, "ADAPTER-STATE");
+        && (version.integer(0) == 1 || version.integer(0) == 2), "ADAPTER-STATE");
+    return version.integer(0);
 }
 
 AdapterQuery::AdapterQuery(AdapterDatabase &owner, const char *sql) : db(owner)

@@ -1,6 +1,7 @@
 #include "AdapterStore.h"
 
 #include "AdapterDatabase.h"
+#include "AdapterIndex.h"
 #include "RecordReferences.h"
 #include "TransformRecords.h"
 #include "TypeId.h"
@@ -212,17 +213,20 @@ Names PlaylistExport::includePlaceOrigins()
     Names flagged(&context.memory);
     if (placeRecordings.empty())
         return flagged;
-    AdapterQuery links(db, "SELECT raw FROM holdings WHERE key GLOB 'link_*'");
-    while (links.next()) {
-        context.checkpoint();
-        const auto raw = links.bytes(0);
-        const auto [kind, body] = decodeNamed(raw, context);
-        const auto derived = textMember(body, "private_derived");
-        if (kind == Link && placeRecordings.contains(derived)) {
-            flagged.emplace(derived);
+    AdapterQuery links(db, "SELECT h.raw FROM holding_index i JOIN holdings h USING(key) "
+        "WHERE i.anchor=?1 AND i.role=?2");
+    for (const auto &recording : placeRecordings) {
+        links.bind(1, recording);
+        links.bind(2, static_cast<RowId>(HoldingRole::PrivateOrigin));
+        while (links.next()) {
+            context.checkpoint();
+            const auto raw = links.bytes(0);
+            const auto [kind, body] = decodeNamed(raw, context);
+            flagged.emplace(recording);
             if (!identities.contains(textMember(body, "id")))
                 add(kind, raw);
         }
+        links.reset();
     }
     return flagged;
 }
@@ -300,8 +304,8 @@ TransformReport exportAdapterPlaylist(const std::filesystem::path &state, std::s
     requireRule(TypeId::parse(playlist).prefix == "playlist", "ADAPTER-PLAYLIST");
     TransformContext context(options.io);
     AdapterDatabase db(state, options.io.cancelled);
+    ensureHoldingIndex(db, context);
     AdapterTransaction transaction(db);
-    db.checkSchema();
     AdapterQuery active(db, "SELECT document,header FROM playlists WHERE id=?1");
     active.bind(1, playlist);
     requireRule(active.next(), "ADAPTER-PLAYLIST");

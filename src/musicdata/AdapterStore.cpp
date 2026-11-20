@@ -1,6 +1,7 @@
 #include "AdapterStore.h"
 
 #include "AdapterDatabase.h"
+#include "AdapterIndex.h"
 #include "AdapterMerge.h"
 #include "RecordReferences.h"
 #include "TypeId.h"
@@ -43,7 +44,7 @@ constexpr auto schema = R"sql(
     CREATE TABLE assertions(id TEXT PRIMARY KEY, raw BLOB NOT NULL) WITHOUT ROWID;
     CREATE TABLE claims(signature BLOB PRIMARY KEY, id TEXT NOT NULL) WITHOUT ROWID;
     PRAGMA application_id=1296321857;
-    PRAGMA user_version=1;
+    PRAGMA user_version=2;
 )sql";
 
 constexpr auto staging = R"sql(
@@ -130,7 +131,7 @@ public:
     Absorption(AdapterDatabase &database, TransformContext &transform, std::string_view owner, const Value &header,
         Carrier carrier)
         : db(database), context(transform), playlist(owner),
-          origin(textMember(header, "origin")), generation(textMember(header, "generation")), format(carrier) {}
+          origin(textMember(header, "origin")), generation(textMember(header, "generation")), format(carrier), index(db) {}
 
     void identity(std::string_view id, std::string_view kind, std::string_view owner = {}, ByteView meaning = {});
     void rememberAssertions();
@@ -146,6 +147,7 @@ private:
     TransformContext &context;
     const std::string_view playlist, origin, generation;
     Carrier format;
+    HoldingIndex index;
 };
 
 void Absorption::identity(std::string_view id, std::string_view kind, std::string_view owner, ByteView meaning)
@@ -272,14 +274,15 @@ void Absorption::claim(std::string_view id, std::string_view field, const Value 
     put.bind(1, claimId);
     put.bind(2, raw);
     put.write();
+    index.update(Evidence, raw, context);
     AdapterQuery constrain(db, "INSERT INTO assertions VALUES(?1,?2)");
     constrain.bind(1, claimId);
     constrain.bind(2, raw);
     constrain.write();
-    AdapterQuery index(db, "INSERT INTO claims VALUES(?1,?2)");
-    index.bind(1, signature);
-    index.bind(2, claimId);
-    index.write();
+    AdapterQuery deduplicate(db, "INSERT INTO claims VALUES(?1,?2)");
+    deduplicate.bind(1, signature);
+    deduplicate.bind(2, claimId);
+    deduplicate.write();
     if (includePlaylist)
         rememberPlaylist(claimId, raw);
 }
@@ -312,8 +315,10 @@ void Absorption::shared(RecordKind kind, Value &body, std::string_view id, ByteV
     if (putRecord) {
         AdapterQuery put(db, "INSERT INTO holdings VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET raw=excluded.raw");
         bindKey(put, 1, id, raw);
-        put.bind(2, merged.empty() ? raw : ByteView(merged));
+        const auto chosen = merged.empty() ? raw : ByteView(merged);
+        put.bind(2, chosen);
         put.write();
+        index.update(kind, chosen, context);
     }
     if (includePlaylist)
         rememberPlaylist(id, raw);
@@ -413,11 +418,13 @@ void initAdapterStore(const std::filesystem::path &state, const AdapterOptions &
     requireRule(existing.next(), "ADAPTER-STATE");
     const bool empty = existing.integer(0) == 0 && existing.integer(1) == 0 && existing.integer(2) == 0;
     existing.reset();
-    if (empty)
+    if (empty) {
         db.execute(schema);
-    else
-        db.checkSchema();
+        createHoldingIndex(db);
+    }
     transaction.commit();
+    TransformContext context(options.io);
+    ensureHoldingIndex(db, context);
 }
 
 ImportOutcome importAdapterDocument(const std::filesystem::path &state, const std::filesystem::path &input,
@@ -426,7 +433,7 @@ ImportOutcome importAdapterDocument(const std::filesystem::path &state, const st
     const auto settings = boundedOptions(options);
     TransformContext context(settings.io);
     AdapterDatabase db(state, settings.io.cancelled);
-    db.checkSchema();
+    ensureHoldingIndex(db, context);
     db.execute(staging);
     TransformInput source(context);
     IncomingDocument incoming(db, source, settings);
@@ -543,7 +550,7 @@ void visitAdapterState(const std::filesystem::path &state, const AdapterSourceVi
 {
     AdapterDatabase db(state, options.io.cancelled);
     AdapterTransaction transaction(db);
-    db.checkSchema();
+    (void)db.schemaVersion();
     if (source) {
         AdapterQuery rows(db, "SELECT digest,carrier,proposal,raw FROM source_records "
             "JOIN documents ON number=document ORDER BY document,position");
