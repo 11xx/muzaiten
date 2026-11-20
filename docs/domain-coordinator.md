@@ -242,3 +242,12 @@ pinned snapshots. Bulk counts fold the raw-witness aggregates once, with
 component adjustments and Core canonical identities at the same cut. A
 filtered lookup uses the requested recording's raw aliases and per-lineage
 totals. The application continues to use its legacy listening paths.
+
+The on-demand `tests/domain/measure_counts.py` exercise takes the paired,
+coordinator and Core test callers and a private evidence directory on disk.
+It uses GNU time and strace to report process memory, SQLite preads and
+database sizes. The driver admits synthetic listens in bounded batches,
+checks a seeded aggregate, measures fresh and repeated paired queries and
+exercises alias changes and native replay. It removes the populated
+fixture directories after each measurement. Its default sizes are
+100,000 and 1,000,000 listens.
