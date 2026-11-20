@@ -48,6 +48,9 @@ explicitly choose `Library > Remove missing tracks`. Missing-file detection
 requires a complete enumeration with at least one audio file. A source that
 previously held tracks and appears empty is reported as unavailable. An
 unreadable subtree or unavailable source leaves unobserved tracks alone.
+When a scan request includes a source and one of its subdirectories, the
+scanner covers both in one pass of the outer source. Selecting only the
+subdirectory scans that root on its own.
 An incomplete scan leaves pending background metadata reads for a complete
 scan. When a scan sees a missing file with unchanged size and modification time, it
 restores the track and its queue entries without rereading its stored tags.

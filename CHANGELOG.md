@@ -229,6 +229,8 @@
 
 ### Fixed
 
+- A multi-source scan visits nested directories once regardless of the
+  order in which their roots were selected.
 - A previously populated source that appears empty leaves its tracks and
   playlist entries intact and reports the source as unavailable. A missing
   file that returns with unchanged size and modification time is restored

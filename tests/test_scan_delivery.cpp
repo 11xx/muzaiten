@@ -60,6 +60,8 @@ private slots:
     void viewsReceiveCommittedRows();
     void returnRestoresOnlyScanMarkedOccurrences();
     void scanAndFillUseTheSelectedStore();
+    void nestedRootsShareOneScanRegardlessOfOrder_data();
+    void nestedRootsShareOneScanRegardlessOfOrder();
     void availabilityAndStampRefusalsAreReported();
     void repairsPlaylistAvailabilityAfterRefusal();
 
@@ -997,6 +999,47 @@ private:
 };
 
 } // namespace
+
+void ScanDeliveryTest::nestedRootsShareOneScanRegardlessOfOrder_data()
+{
+    QTest::addColumn<QList<int>>("selection");
+    QTest::addColumn<QList<int>>("expected");
+    QTest::newRow("nested first") << QList<int>{1, 2, 0} << QList<int>{13, 11};
+    QTest::newRow("outer first") << QList<int>{0, 1, 2} << QList<int>{11, 13};
+    QTest::newRow("nested alone") << QList<int>{1} << QList<int>{12};
+}
+
+// One request scans the outermost selected roots. A nested root can still
+// be scanned explicitly, and a similarly named sibling is independent.
+void ScanDeliveryTest::nestedRootsShareOneScanRegardlessOfOrder()
+{
+    QFETCH(QList<int>, selection);
+    QFETCH(QList<int>, expected);
+    const auto outer = m_state->filePath(QStringLiteral("albums"));
+    const auto nested = outer + QStringLiteral("/edition");
+    const auto sibling = outer + QStringLiteral("-extra");
+    QVERIFY(QDir().mkpath(nested));
+    QVERIFY(QDir().mkpath(sibling));
+    const QVector<ScanRoot> configured{{.id = 11, .path = outer}, {.id = 12, .path = nested},
+                                       {.id = 13, .path = sibling}};
+    auto selected = std::make_unique<RecordingScanStore>();
+    auto &store = *selected;
+    for (int index : std::as_const(selection))
+        store.roots.append(configured[index]);
+    ScanService service(std::move(selected), *m_core->settings());
+    QSignalSpy finished(&service, &ScanService::finished);
+    const auto stop = qScopeGuard([&] {
+        service.shutdown();
+        if (!QTest::qWaitFor([&] { return service.idle(); }, 10000))
+            QTest::qFail("Scan service did not stop", __FILE__, __LINE__);
+    });
+    service.scanEnabledSourceDirectories();
+    QTRY_VERIFY_WITH_TIMEOUT(!finished.isEmpty() && !service.running(), 10000);
+    QList<int> stamped;
+    for (const auto &run : std::as_const(store.submittedRuns))
+        stamped.append(run.rootId);
+    QCOMPARE(stamped, expected);
+}
 
 // A selected store supplies all scan state and receives the real producer's
 // raw tag results, availability batches and completion. A legacy read or a

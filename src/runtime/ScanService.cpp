@@ -3,6 +3,7 @@
 #include "db/SettingsStore.h"
 #include "scanner/ScanDelivery.h"
 #include "scanner/ScanPipeline.h"
+#include <algorithm>
 #include <QDir>
 #include <QFileInfo>
 #include <QPointer>
@@ -64,16 +65,17 @@ void ScanService::scanSourceRoots(QVector<ScanRoot> roots, bool force)
 {
     if (m_stopping || m_scanThread) { emit notice(QStringLiteral("A scan is already running"), 5000); return; }
     m_pendingRoots.clear();
+    const auto covers = [](const QString &parent, const QString &path) {
+        return path.startsWith(parent) && (path.size() == parent.size()
+            || parent.endsWith(QDir::separator()) || path.at(parent.size()) == QDir::separator());
+    };
     for (auto &root : roots) {
         if (root.path.trimmed().isEmpty() || isExtensionMedia(root.path)) continue;
         root.path = QDir::cleanPath(QFileInfo(root.path).absoluteFilePath());
-        bool covered = false;
-        for (const auto &existing : std::as_const(m_pendingRoots)) {
-            const QString prefix = existing.path.endsWith(QDir::separator())
-                ? existing.path : existing.path + QDir::separator();
-            if (root.path == existing.path || root.path.startsWith(prefix)) { covered = true; break; }
-        }
-        if (!covered) m_pendingRoots.append(root);
+        if (std::ranges::any_of(m_pendingRoots, [&](const ScanRoot &existing) { return covers(existing.path, root.path); }))
+            continue;
+        m_pendingRoots.removeIf([&](const ScanRoot &existing) { return covers(root.path, existing.path); });
+        m_pendingRoots.append(root);
     }
     m_force = force;
     if (m_pendingRoots.isEmpty()) { emit notice(QStringLiteral("No scan-enabled source directories"), 5000); return; }
