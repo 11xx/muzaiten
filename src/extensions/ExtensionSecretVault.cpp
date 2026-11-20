@@ -6,6 +6,7 @@
 #include <QtEndian>
 #include <sodium.h>
 #include <cerrno>
+#include <cstring>
 #include <fcntl.h>
 #include <map>
 #include <sys/file.h>
@@ -84,6 +85,30 @@ bool sameEntry(int dir, const char *name, const struct stat &original)
         && actual.st_dev == original.st_dev && actual.st_ino == original.st_ino;
 }
 
+Result readExactly(int fd, char *target, qsizetype size)
+{
+    qsizetype offset = 0;
+    while (offset < size) {
+        const auto n = ::read(fd, target + offset, size - offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return ioError(errno);
+        if (n == 0) return Result::Damaged;
+        offset += n;
+    }
+    return Result::Ok;
+}
+
+Result headerResult(QByteArrayView header, QByteArrayView scope)
+{
+    if (header.first(magic.size()) != magic) return Result::Damaged;
+    if (qFromBigEndian<quint32>(header.data() + magic.size()) != version) return Result::Unsupported;
+    if (qFromBigEndian<quint32>(header.data() + magic.size() + 4) != ops
+        || qFromBigEndian<quint32>(header.data() + magic.size() + 8) != memory)
+        return Result::Unsupported;
+    if (header.sliced(prefixSize - saltSize - scopeSize, scopeSize) != scope) return Result::WrongProfile;
+    return Result::Ok;
+}
+
 class Store {
 public:
     Result open(const QString &path, bool create)
@@ -111,7 +136,7 @@ public:
         return sameEntry(parent.get(), directory, dirInfo) ? Result::Ok : Result::Unavailable;
     }
 
-    Result read(QByteArray &file)
+    Result read(QByteArray &file, QByteArrayView scope)
     {
         Fd source(openat(dir.get(), filename, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC));
         if (!source) return errno == ENOENT ? Result::Missing : ioError(errno);
@@ -119,15 +144,16 @@ public:
         if (!S_ISREG(oldFile.st_mode) || oldFile.st_nlink != 1) return Result::Damaged;
         if (oldFile.st_uid != geteuid() || (oldFile.st_mode & 0077) != 0) return Result::Denied;
         if (oldFile.st_size < headerSize + tagSize || oldFile.st_size > maxFile) return Result::Damaged;
+        char header[headerSize];
+        const auto headerRead = readExactly(source.get(), header, headerSize);
+        if (headerRead != Result::Ok) return headerRead;
+        const auto format = headerResult(QByteArrayView(header, headerSize), scope);
+        if (format != Result::Ok) return format;
+
         file.resize(oldFile.st_size);
-        qsizetype offset = 0;
-        while (offset < file.size()) {
-            const auto n = ::read(source.get(), file.data() + offset, file.size() - offset);
-            if (n < 0 && errno == EINTR) continue;
-            if (n < 0) return ioError(errno);
-            if (n == 0) return Result::Damaged;
-            offset += n;
-        }
+        std::memcpy(file.data(), header, headerSize);
+        const auto bodyRead = readExactly(source.get(), file.data() + headerSize, file.size() - headerSize);
+        if (bodyRead != Result::Ok) return bodyRead;
         char extra;
         ssize_t remaining;
         do { remaining = ::read(source.get(), &extra, 1); } while (remaining < 0 && errno == EINTR);
@@ -189,17 +215,6 @@ void appendNumber(QByteArray &buffer, quint32 number)
 {
     const auto big = qToBigEndian(number);
     buffer.append(reinterpret_cast<const char *>(&big), sizeof big);
-}
-
-Result headerResult(QByteArrayView file, QByteArrayView scope)
-{
-    if (file.first(magic.size()) != magic) return Result::Damaged;
-    if (qFromBigEndian<quint32>(file.data() + magic.size()) != version) return Result::Unsupported;
-    if (qFromBigEndian<quint32>(file.data() + magic.size() + 4) != ops
-        || qFromBigEndian<quint32>(file.data() + magic.size() + 8) != memory)
-        return Result::Unsupported;
-    if (file.sliced(prefixSize - saltSize - scopeSize, scopeSize) != scope) return Result::WrongProfile;
-    return Result::Ok;
 }
 
 QByteArray makePrefix(QByteArrayView scope)
@@ -291,13 +306,9 @@ Opened open(const QString &stateRoot, QByteArrayView scope, bool create, QByteAr
     const auto opened = store.open(stateRoot, create);
     if (opened != Result::Ok) return {opened, {}};
     QByteArray file;
-    const auto read = store.read(file);
+    const auto read = store.read(file, scope);
     if (create && read == Result::Ok) return {Result::Conflict, {}};
     if (read != (create ? Result::Missing : Result::Ok)) return {read, {}};
-    if (!create) {
-        const auto header = headerResult(file, scope);
-        if (header != Result::Ok) return {header, {}};
-    }
 
     static QMutex derivation;
     if (!derivation.tryLock()) return {Result::Busy, {}};
@@ -334,10 +345,8 @@ Result access(const QString &stateRoot, QByteArrayView scope, const Unlocked &ke
     const auto opened = store.open(stateRoot, false);
     if (opened != Result::Ok) return opened == Result::Missing ? Result::Damaged : opened;
     QByteArray file;
-    const auto read = store.read(file);
+    const auto read = store.read(file, scope);
     if (read != Result::Ok) return read == Result::Missing ? Result::Damaged : read;
-    const auto header = headerResult(file, scope);
-    if (header != Result::Ok) return header;
     Plaintext plain;
     Records records;
     if (!key->decrypt(file, plain) || !parse(plain.data, records)) return Result::Damaged;

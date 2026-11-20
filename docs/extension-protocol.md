@@ -264,8 +264,8 @@ connection on the selected backend. See [Extensions](extensions.md).
 The vault format fixes Argon2id 1.3 at two passes and 64 MiB for version 1.
 A fresh salt is generated on creation, and XChaCha20-Poly1305 authenticates
 the header, profile association and encrypted slot data with a fresh random
-nonce on each save. The worker validates the file size, format and resource
-parameters before derivation. A profile copy has a different association.
+nonce on each save. The worker validates the file size, header and resource
+parameters before buffering the encrypted payload or deriving a key. A profile copy has a different association.
 Failed authentication leaves the original file intact. A failed key check
 can also indicate damage to the salt or key-check field.
 
