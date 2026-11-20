@@ -408,7 +408,7 @@ void initAdapterStore(const std::filesystem::path &state, const AdapterOptions &
 {
     AdapterDatabase db(state, options.io.cancelled, true);
     AdapterTransaction transaction(db, true);
-    AdapterQuery existing(db, "SELECT (SELECT count(*) FROM sqlite_schema), application_id, user_version "
+    AdapterQuery existing(db, "SELECT (SELECT count(*) FROM main.sqlite_master), application_id, user_version "
         "FROM pragma_application_id, pragma_user_version");
     requireRule(existing.next(), "ADAPTER-STATE");
     const bool empty = existing.integer(0) == 0 && existing.integer(1) == 0 && existing.integer(2) == 0;
