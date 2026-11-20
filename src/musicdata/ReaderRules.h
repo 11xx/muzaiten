@@ -94,6 +94,7 @@ private:
 
 Digest valueDigest(const Value &value);
 Digest linkKey(const Value &body);
+Digest linkKey(std::string_view from, std::string_view relation, std::string_view to);
 
 bool oneOf(std::string_view value, std::string_view choices);
 bool aliasRelation(std::string_view relation);

@@ -676,10 +676,16 @@ bool SharePolicy::admits(std::string_view classification) const
 
 Digest linkKey(const Value &body)
 {
+    return linkKey(textMember(body, "from"), textMember(body, "relation"), textMember(body, "to"));
+}
+
+Digest linkKey(std::string_view from, std::string_view relation, std::string_view to)
+{
     Sha256 hash;
     hash.addText("link");
-    for (const auto field : {"from", "relation", "to"})
-        hash.addText(textMember(body, field));
+    hash.addText(from);
+    hash.addText(relation);
+    hash.addText(to);
     return hash.finish();
 }
 

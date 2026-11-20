@@ -110,6 +110,7 @@ add_library(muzaiten_musicdata_adapter STATIC
     src/musicdata/AdapterMerge.cpp
     src/musicdata/AdapterRequest.cpp
     src/musicdata/AdapterStore.cpp
+    src/musicdata/AdapterViewGraph.cpp
 )
 set_target_properties(muzaiten_musicdata_adapter PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 target_compile_options(muzaiten_musicdata_adapter PRIVATE
