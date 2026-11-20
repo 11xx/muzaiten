@@ -82,6 +82,20 @@ class ServiceExchange(unittest.TestCase):
         self.assertEqual(two[0]["artist"], one[1]["artist"])
         self.assertEqual(wrong_account["error"]["code"], "stale_cursor")
 
+    def test_search_and_detail_identify_the_edition_and_keep_its_renditions(self):
+        search, detail, missing = exchange([
+            request(1, "catalogue.search", query="Track 2"),
+            request(2, "catalogue.detail", ref={"service": "example", "item": "track", "key": "2"}),
+            request(3, "catalogue.detail", ref={"service": "example", "item": "album", "key": "2"}),
+        ], grants=["catalogue"])
+        item, = search["result"]["items"]
+        self.assertEqual(item, detail["result"]["item"])
+        self.assertEqual(item["subject_kind"], "track")
+        self.assertEqual(item["fields"]["identifiers"], ["example/track:2"])
+        self.assertEqual(item["quality"], [{"codec": "pcm", "bit_depth": 16,
+                                          "sample_rate_hz": 48000, "channels": 2}])
+        self.assertEqual(missing["error"]["code"], "unknown_item")
+
     def test_cancel_while_host_allocates_a_ticket_drops_the_late_answer(self):
         output = exchange([
             request(7, "auth.begin"),
@@ -161,6 +175,38 @@ class ServiceExchange(unittest.TestCase):
                                      policy={"mode": "strict", "rendition": {"bit_depth": 24}})],
                             ["media.resolve", "lease"])
         self.assertEqual(refused["error"]["code"], "rendition_unavailable")
+
+    def test_account_replacement_cannot_reuse_the_first_accounts_pages(self):
+        first = {"type": "reply", "id": 1, "result": CONTEXT}
+        replacement = {"connection": "second-account", "generation": 1}
+        second = {"type": "reply", "id": 2, "result": replacement}
+        output = exchange([first, request(1, "catalogue.page", destination="library"),
+                           {"type": "notify", "name": "connection.retired", "data": CONTEXT},
+                           second, request(2, "catalogue.page", destination="library"),
+                           request(3, "catalogue.page", destination="library", cursor="after-first", **replacement),
+                           request(4, "catalogue.page", destination="library", **replacement)],
+                          ["connections", "catalogue"])
+        opened, before, reopened, obsolete, cursor, after = output
+        self.assertEqual([(m["method"], m["id"]) for m in (opened, reopened)],
+                         [("connections.open", 1), ("connections.open", 2)])
+        self.assertNotEqual(opened["params"]["account"], reopened["params"]["account"])
+        self.assertEqual(before["result"]["connection"], CONTEXT["connection"])
+        self.assertEqual(obsolete["error"]["code"], "stale_connection")
+        self.assertEqual(cursor["error"]["code"], "stale_cursor")
+        self.assertEqual(after["result"]["connection"], replacement["connection"])
+
+    def test_acknowledged_event_can_still_have_an_unknown_upstream_outcome(self):
+        event = {"type": "event", "seq": 11, "name": "playback.session",
+                 "data": {**CONTEXT, "session": "s", "event_seq": 2, "occurrence": "occ-a",
+                          "kind": "ended", "item": "2", "rendition": {"codec": "pcm"}}}
+        grants = ["playback.report", "work.status"]
+        with tempfile.TemporaryDirectory() as temp:
+            first = exchange_at(temp, [event], grants, fault="unknown-upstream", include_notifications=True)
+            self.assertIn({"v": 1, "type": "ack", "seq": 11}, first)
+            second = exchange_at(temp, [], grants, include_notifications=True)
+            state, = [m["data"] for m in second if m.get("name") == "work.status"]
+            self.assertEqual((state["connection"], state["generation"]), ("first-account", 3))
+            self.assertEqual((state["active"], state["pending"], state["unknown"]), (0, 1, 1))
 
 
 if __name__ == "__main__":

@@ -12,10 +12,17 @@ def artist(key):
     return {"artist": {"service": "example", "item": "artist", "key": key}, "name": "North"}
 
 
-def page_item(key, credits):
+def pcm_rendition():
+    return {"codec": "pcm", "sample_rate_hz": 48000, "channels": 2, "bit_depth": 16}
+
+
+def page_item(key):
+    credits = [{**artist("a"), "join": " & "}, artist("b")] if key == "1" else [artist("b")]
     return {"ref": {"service": "example", "item": "track", "key": key},
-            "scope": "public", "form": "audio-track",
-            "fields": {"title": f"Track {key}", "credits": credits}}
+            "subject_kind": "track", "scope": "public", "form": "audio-track",
+            "quality": [pcm_rendition()],
+            "fields": {"title": f"Track {key}", "credits": credits,
+                       "identifiers": [f"example/track:{key}"]}}
 
 
 def cover_png():
@@ -43,6 +50,34 @@ class ServiceExchange:
         self.resources = {}
         self.leases = {}
         self.next_lease = 1
+        self.connection = None
+        self.open_request = None
+        self.account_number = 0
+
+    def open_account(self):
+        self.open_request = self.next_id
+        self.next_id += 1
+        self.account_number += 1
+        self.emit({"type": "request", "id": self.open_request, "method": "connections.open",
+                   "deadline_ms": 2000, "params": {"account": f"source-{self.account_number}",
+                                                   "name": "Example"}})
+
+    def retire_account(self):
+        self.connection = None
+        self.cursors.clear()
+        self.leases.clear()
+        self.tickets.clear()
+        for path in self.resources.values():
+            path.unlink(missing_ok=True)
+        self.resources.clear()
+        if self.held_page is not None:
+            self.refuse(self.held_page, "stale_connection")
+            self.held_page = None
+        for outgoing, (begin, _) in self.prompts.items():
+            self.retiring.add(outgoing)
+            self.emit({"type": "cancel", "id": outgoing})
+            self.refuse(begin, "stale_connection")
+        self.prompts.clear()
 
     def reply(self, request, **result):
         self.emit({"type": "reply", "id": request, "result": result})
@@ -82,7 +117,7 @@ class ServiceExchange:
             if params.get("item") not in ("1", "2") or params.get("purpose") not in ("play", "prepare-next"):
                 self.refuse(request, "source_unavailable")
                 return
-            fmt = {"codec": "pcm", "sample_rate_hz": 48000, "channels": 2, "bit_depth": 16}
+            fmt = pcm_rendition()
             policy = params["policy"]
             if policy["mode"] == "strict" and any(fmt.get(k) != v for k, v in policy["rendition"].items()):
                 self.refuse(request, "rendition_unavailable")
@@ -122,9 +157,9 @@ class ServiceExchange:
             cursor = "after-first" if self.next_cursor == 1 else f"after-first-{self.next_cursor}"
             self.next_cursor += 1
             self.cursors[cursor] = (context, destination)
-            item = page_item("1", [{**artist("a"), "join": " & "}, artist("b")])
+            item = page_item("1")
         elif self.cursors.get(cursor) == (context, destination):
-            item = page_item("2", [artist("b")])
+            item = page_item("2")
             cursor = None
         else:
             self.refuse(request, "stale_cursor")
@@ -134,6 +169,18 @@ class ServiceExchange:
     def handle(self, message):
         kind = message["type"]
         request = message.get("id")
+        if kind == "reply" and request is not None and request == self.open_request:
+            self.open_request = None
+            if "result" in message:
+                result = message["result"]
+                self.connection = result["connection"], result["generation"]
+            return True
+        if kind == "notify" and message.get("name") == "connection.retired":
+            data = message["data"]
+            if self.connection == (data["connection"], data["generation"]):
+                self.retire_account()
+                self.open_account()
+            return True
         if kind == "cancel" and request == self.held_page and request is not None:
             self.held_page = None
             self.refuse(request, "canceled")
@@ -164,7 +211,8 @@ class ServiceExchange:
                     self.tickets[ticket] = context, monotonic() + lifetime / 1000
                     self.reply(begin, ticket=ticket)
             return True
-        methods = {"catalogue.page": "catalogue", "auth.begin": "auth.interaction",
+        methods = {"catalogue.page": "catalogue", "catalogue.detail": "catalogue",
+                   "catalogue.search": "catalogue", "auth.begin": "auth.interaction",
                    "auth.answer": "auth.interaction", "resource.fetch": "resource.fetch",
                    "resource.consumed": "resource.fetch", "lease.check": "lease",
                    "lease.release": "lease"}
@@ -178,8 +226,24 @@ class ServiceExchange:
             return True
         params = message["params"]
         context = (params["connection"], params["generation"])
+        if "connections" in self.granted and context != self.connection:
+            self.refuse(request, "stale_connection")
+            return True
         if method == "catalogue.page":
             self.page(request, params, context)
+        elif method in ("catalogue.search", "catalogue.detail"):
+            catalogue = [page_item("1"), page_item("2")]
+            context_fields = {"connection": context[0], "generation": context[1]}
+            if method == "catalogue.search":
+                query = params["query"].casefold()
+                matches = [item for item in catalogue if query in item["fields"]["title"].casefold()]
+                self.reply(request, **context_fields, items=matches, next=None)
+            else:
+                match = next((item for item in catalogue if item["ref"] == params["ref"]), None)
+                if match:
+                    self.reply(request, **context_fields, item=match)
+                else:
+                    self.refuse(request, "unknown_item")
         elif method.startswith("resource."):
             self.resource(request, method, params, context)
         elif method in ("media.resolve", "lease.check", "lease.release"):

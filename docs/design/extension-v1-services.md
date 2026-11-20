@@ -6,6 +6,14 @@ This document specifies messages for the offline service fixture. The running pl
 
 A manifest lists the capabilities essential for startup in `capabilities` and additional capabilities in `optional_capabilities`. Both arrays contain distinct tokens and their intersection must be empty. A missing essential capability prevents startup. The host includes supported, approved capabilities from either array in `hello.granted`. The helper echoes that set once and uses only the granted methods for the lifetime of that process. An optional capability may first appear on a subsequent launch. The helper's release string identifies the executable in the handshake. The manifest format, JSONL envelope and negotiated protocol each retain version 1.
 
+| Manifest | Supported and approved by host | Expected observable result |
+| --- | --- | --- |
+| Required `catalogue`, optional `resource.fetch` | Both | Hello grants both |
+| Required `catalogue`, optional `resource.fetch` | Catalogue only | Catalogue-only hello, native placeholder for missing artwork |
+| Required `catalogue`, optional `resource.fetch` | Resource fetch only | Helper process never starts |
+| Required `catalogue`, optional `library.files` | Catalogue plus unsupported or unapproved file access | No file grant in hello, host declines file access |
+| Required `catalogue` | Catalogue | A helper echoing an extra grant fails the handshake |
+
 A request has an originator, identified by its direction on the pipe. Each originator allocates its own strictly increasing positive JSON-safe integer IDs, starting at 1. A reply or cancellation refers to the request in the corresponding direction. A helper can send request 1 while answering host request 1. Each side may have sixteen unresolved outgoing requests, counting sent requests awaiting cancellation. The existing deadline, bounded late-reply history, 1 MiB line and single terminal reply rules apply in each direction. Process exit retires both spaces.
 
 An action that requires time at a keyboard returns a ticket promptly. Waiting for user input holds the ticket until answered, cancelled, invalidated or expired. A ticket occupies no ordinary request slot. The host bounds and displays outstanding interactions. It sends the terminal outcome as a fresh request. Closing a prompt, connection replacement, timeout and process exit must each release the ticket.
@@ -22,11 +30,26 @@ A connection identifies an extension-account binding; the initial pending sign-i
 
 These methods require the `auth.interaction` grant. The offline example uses `confirm`, with outcomes `confirmed` and `cancelled`. The host owns the prompt. A real extension also needs typed URL, callback, device-code, masked-input and choice forms with the same lifecycle. The exchange is the helper's responsibility. Credentials and callback parameters stay off catalogue pages and out of diagnostics. Tickets are scoped to one process and connection generation. A stale answer returns `stale_interaction`; it cannot sign another connection in.
 
+| Interaction kind | Request data | Answer |
+| --- | --- | --- |
+| `confirm` | Bounded plain-text purpose | Confirmation or cancellation |
+| `choose` | Bounded choices with opaque IDs and plain labels | One offered ID or cancellation |
+| `open-url` | HTTPS destination and purpose | User accepted opening the browser, declined or cancelled |
+| `loopback-wait` | Expected callback path and prior request correlation | Exact correlated callback delivered privately, timeout or cancellation |
+| `device-code` | HTTPS verification URL, human code and expiry | Opened, dismissed or expired; the helper owns polling |
+| `masked-input` | Purpose and allowed credential type | Masked answer delivered privately to the approved helper or cancellation |
+
+The native sheet identifies the requesting extension and connection. A bare browser-open acknowledgement does not authenticate a user. Reusable secrets are stored only under the selected secret backend. The host bounds URLs, paths, text and choice counts at admission, handles one terminal completion per ticket and drops stale callback generations.
+
 ## Catalogue pages and credits
 
 `catalogue.page` requires the `catalogue` grant. Its parameters contain a connection, generation, destination, and optionally a cursor returned by the same destination. A result contains the connection, generation, an `items` array, and a `next` cursor or null. A page carries at most 200 items within the wire line limit. Search and detail use the same item representation. The host associates every reply with the requesting destination and navigation generation. Cancelling a search and opening a new one prevents the previous reply from replacing the new page. A cursor belongs to its connection and generation; after sign-out or a stale cursor the client starts a fresh enumeration.
 
-A provider item has a catalogue reference `{service,item,key}`, a public or account scope, and descriptive `fields`. A playable item also carries the listing form and available renditions. Public keys must be known to identify the catalogue item across accounts and instances. Unknown scope is treated as account-local. A helper must keep credentials, transient stream URLs and account-only response data out of public fields.
+A provider item has a catalogue reference `{service,item,key}`, a public or account scope, a `subject_kind`, and descriptive `fields`. A playable item also carries the listing `form` and its available renditions in `quality`. The service's item token distinguishes keys in its own catalogue. The subject kind determines which shared fields an observation may carry. Public keys must be known to identify the catalogue item across accounts and instances. Unknown scope is treated as account-local. A helper must keep credentials, transient stream URLs and account-only response data out of public fields.
+
+`catalogue.search` accepts a text `query` and returns a page. `catalogue.detail` accepts an exact `ref` and returns a single `item` or `unknown_item`. Both echo the connection and generation. The catalogue source identity includes all three reference fields. The same service's track and album may both have key `2`. An item-less observation received from a portable document remains a distinct source.
+
+The transfer uses the field names and value states of MDM 1 draft 4 metadata. `identifiers` carries the source's sorted distinct stated codes. Several ISRCs may be observed for one recording. A code by itself authorizes no match. The host retains trusted observation IDs for the identifiers view. A read or import of an authority key alone supplies no evidence that an item is the issuing authority's own record. Only qualified authority records use the derived identity. A held service item keeps its assigned identity and any retractable match. Preserve the distinction between an absent field, a known null and withheld data. Store private-source observations with a scoped private source. A raw reply can be retained only if its complete admissible bytes exclude secret-bearing fields and transient grants, otherwise omit it while retaining the admissible extracted facts.
 
 Each ordered credit supplies the source's displayed name, optional join text, and an artist reference. On the wire the artist reference is a scoped service object, for example `{"service":"example","item":"artist","key":"b"}`. The host resolves it to the held artist ID before emitting the portable credit. A name alone never authorizes that resolution. Two distinct artists called “North” remain distinct; a repeated artist key identifies the same source artist on subsequent pages. If a qualified mapping is ambiguous, retain the stated source credit and present the unresolved match. Never attach the first artist returned by a name lookup. For an account-scoped key the connection participates in lookup. Import the page's admissible facts atomically before publishing a persistent catalogue result.
 
@@ -43,6 +66,8 @@ An extension publishes capability-specific `status` notifications with a state o
 | `secrets` | Helper requests `secrets.get`, `secrets.put` or `secrets.delete` with connection, generation and a slot name | The approved extension fingerprint and exact connection identify the namespace. The host distinguishes missing, locked, denied and unavailable. Secret values may travel only in the dedicated interaction or secret message and are excluded from logs, captures, status and exports. |
 
 A user explicitly selects a backend when the keyring is unavailable. An optional passphrase store uses maintained authenticated encryption and a password KDF. Changing backends verifies a new copy before deleting the old one. Memory-only sign-in lasts for the session. Sign-in and approvals belong to the local installation. Portable connection facts can preserve their identity through restore. Reassociating them with an account requires a new user grant.
+
+The host sends a `connection.retired` notification naming the retired connection and generation. Its cursors, tickets, leases and pending requests become stale immediately. Binding a replacement account requires a fresh `connections.open`. Durable owed work keeps the original account context. On restart, `work.status` may report a positive `pending` count even after every local event was acknowledged. Its `unknown` count is the subset awaiting evidence of an upstream result. Neither count authorizes an attempt against a different account.
 
 The connection service migrates the host's `extensions.sqlite` from schema 1 to 2 by adding its account associations in one transaction. It preserves every existing event row, sequence, acknowledgement, session checkpoint and payload byte. Lease/report persistence then advances schema 2 to 3. An installation going directly from 1 to 3 applies both migrations in order. Pending legacy events with no recorded connection remain attributed to their original extension and session. An ambiguous legacy association requires reconciliation before provider delivery. An earlier binary that encounters a newer schema refuses without modifying it. The operational schema integer has no effect on the JSONL version.
 

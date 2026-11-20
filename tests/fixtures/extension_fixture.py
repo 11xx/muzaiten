@@ -33,8 +33,6 @@ def main():
     store.execute("CREATE TABLE IF NOT EXISTS accepted (session TEXT, event_seq INTEGER, payload TEXT NOT NULL, PRIMARY KEY(session,event_seq))")
     store.execute("CREATE TABLE IF NOT EXISTS receipts (seq INTEGER NOT NULL)")
     store.commit()
-    if options.fault == "inbox-read-only":
-        store.execute("PRAGMA query_only=ON")
     fixture = data / "fixture.wav"
     if not fixture.exists():
         with wave.open(str(fixture), "wb") as output:
@@ -44,13 +42,15 @@ def main():
             output.writeframes(struct.pack("<hh", 0, 0) * 48000)
 
     services = None
+    grants = set()
     for line in sys.stdin:
         message = json.loads(line)
         kind = message.get("type")
         if services and services.handle(message):
             continue
         if kind == "hello":
-            if {"catalogue", "auth.interaction", "resource.fetch", "lease"}.intersection(message["granted"]):
+            grants = set(message["granted"])
+            if {"connections", "catalogue", "auth.interaction", "resource.fetch", "lease"} & grants:
                 from service_exchange import ServiceExchange
                 services = ServiceExchange(message["granted"], emit, options.fault,
                                            os.environ["MUZAITEN_EXTENSION_CACHE_DIR"], fixture)
@@ -72,6 +72,18 @@ def main():
             emit({"type": "hello", "protocol_version": 99 if options.fault == "bad-version" else 1,
                   "extension": {"id": options.id, "version": options.version},
                   "capabilities": message["granted"]})
+            if "connections" in grants:
+                services.open_account()
+            if "work.status" in grants:
+                store.execute("CREATE TABLE IF NOT EXISTS uncertain (session TEXT, event_seq INTEGER, "
+                              "connection TEXT, generation INTEGER, PRIMARY KEY(session,event_seq))")
+                for connection, generation, count in store.execute(
+                    "SELECT connection,generation,count(*) FROM uncertain GROUP BY connection,generation"
+                ):
+                    emit({"type": "notify", "name": "work.status", "data": {"connection": connection,
+                          "generation": generation, "active": 0, "pending": count, "unknown": count}})
+            if options.fault == "inbox-read-only":
+                store.execute("PRAGMA query_only=ON")
         elif kind == "request":
             request = message["id"]
             if options.fault in ("never-reply", "slow-cancel"):
@@ -130,6 +142,10 @@ def main():
             if options.fault != "no-ack":
                 sequence = message["seq"] + (100000 if options.fault == "ack-ahead" else 0)
                 emit({"type": "ack", "seq": sequence})
+            if options.fault == "unknown-upstream" and "work.status" in grants:
+                with store:
+                    store.execute("INSERT OR IGNORE INTO uncertain VALUES(?,?,?,?)",
+                                  (event["session"], event["event_seq"], event["connection"], event["generation"]))
     if options.fault == "hang-on-shutdown":
         time.sleep(3600)
 
