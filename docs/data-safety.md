@@ -44,18 +44,21 @@ out following a rating edit or explicit sync action. A write that finishes after
 a newer edit cannot remove that edit's pending write or overwrite its UI value.
 
 Missing files are marked missing rather than deleted from the database until you
-explicitly choose `Library > Remove missing tracks`. An incomplete directory
-enumeration skips missing-file detection so an unreadable subtree is not treated
-as deleted.
+explicitly choose `Library > Remove missing tracks`. Missing-file detection
+requires a complete enumeration with at least one audio file. A source that
+previously held tracks and appears empty is reported as unavailable. An
+unreadable subtree or unavailable source leaves unobserved tracks alone.
+An incomplete scan leaves pending background metadata reads for a complete
+scan. When a scan sees a missing file with unchanged size and modification time, it
+restores the track and its queue entries without rereading its stored tags.
 A batch the database rejects rolls back and stops its scan or background fill.
 Batches committed before it remain; later batches are not written, missing-file
 detection is skipped, and the scan is not reported complete.
 Scans and background fills write the library through a writer of their own, a
 background thread with its own connection, never through the window's. It
 commits new files' placeholders in chunks of 512, tag results in the scanner's
-batches, and missing-file marks and a source directory's last-scan status each
-on their own, every one in a transaction that takes the write lock before it
-reads. A rating, flag or playlist edit made in the window during a scan waits
+batches, positive sightings of missing files in chunks of 256, and a complete
+scan's missing-file marks and last-scan status in separate transactions. A rating, flag or playlist edit made in the window during a scan waits
 at most for the chunk or batch being committed, and the scan waits for the edit
 in turn: the edit is kept and the scan goes on. A canceled or failed scan keeps
 the placeholder chunks committed before it stopped; the next scan or fill reads

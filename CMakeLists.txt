@@ -647,6 +647,8 @@ set(MUZAITEN_SCANNER_SOURCES
     src/scanner/RatingTagSyncWorker.cpp
     src/scanner/ScanDelivery.cpp
     src/scanner/ScanIngestService.cpp
+    src/scanner/LegacyScanStore.cpp
+    src/scanner/ScanStore.cpp
     src/scanner/ScanPipeline.cpp
     src/scanner/TagRating.cpp
     src/scanner/TagRatingWriter.cpp

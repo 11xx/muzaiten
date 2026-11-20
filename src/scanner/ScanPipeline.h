@@ -22,8 +22,7 @@ class ScanDelivery;
 //   enumerate (DirectoryWalker) -> diff against DB fingerprints (skip unchanged)
 //   -> parallel tag read + metadata-archive encode -> batched DB writes.
 // Lives on its own control thread and owns no database connection: the
-// receiver of enumeratedReady, batchReady and missingReady commits them (in the
-// app, ScanIngestService on its own thread and connection).
+// selected store commits the emitted batches.
 class ScanPipeline final : public QObject {
     Q_OBJECT
 
@@ -44,7 +43,7 @@ public:
         bool forceFullRescan = false;  // ignore fingerprint skip, re-read everything
         bool guessPlaceholders = false;  // fill placeholder artist/album/title from the path
         Profile profile = Profile::Balanced;
-        // When set, every enumeratedReady, batchReady and missingReady waits
+        // When set, each emitted batch waits
         // for the receiver's release of the previous one; tag reads wait for
         // the last placeholder chunk and finished for the last release. A
         // closed gate ends the run as canceled. Null emits unacknowledged.
@@ -83,7 +82,8 @@ signals:
     void batchReady(QVector<Track> tracks);
     void progress(qint64 enumerated, qint64 toProcess, qint64 processed, QString phase);
     void missingReady(QStringList paths);
-    void enumerationIncomplete();
+    void presentReady(QStringList paths);
+    void enumerationIncomplete(QString reason);
     void fingerprintsUnavailable(QString error);
     void finished(qint64 enumerated, qint64 indexed, qint64 skipped, bool canceled);
 

@@ -11,7 +11,7 @@ import stat
 
 STORES = {
     "library.sqlite": (19, "SELECT max(version) FROM schema_migrations"),
-    "playlists.sqlite": (4, "SELECT max(version) FROM schema_migrations"),
+    "playlists.sqlite": (5, "SELECT max(version) FROM schema_migrations"),
     "history.sqlite": (8, "SELECT value FROM meta WHERE key='schemaVersion'"),
     "state.sqlite": (1, "SELECT value FROM meta WHERE key='schemaVersion'"),
 }
@@ -135,7 +135,8 @@ def open_copies(stack, copy):
         actual = str(row[0]) if row else None
         if name == "library.sqlite" and actual == "18":
             raise ValueError("library schema 18 requires a preparatory release on a separately verified copy")
-        require(actual == str(expected), f"unsupported schema: {name} {actual}")
+        playlist_v4 = name == "playlists.sqlite" and actual == "4"
+        require(actual == str(expected) or playlist_v4, f"unsupported schema: {name} {actual}")
         db.row_factory = sqlite3.Row
         stores[name] = db
     return tuple(stores.values())

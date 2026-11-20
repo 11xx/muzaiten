@@ -19,8 +19,10 @@
 #include <deque>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 #include <sys/resource.h>
+#include <sys/stat.h>
 
 Q_LOGGING_CATEGORY(scanPipelineLog, "muzaiten.scan")
 
@@ -137,9 +139,10 @@ void ScanPipeline::runScan()
         return;
     }
 
-    const QFileInfo root(m_rootPath);
-    if (!root.isDir() || root.isSymLink()) {
-        emit enumerationIncomplete();
+    const auto rootPath = QFile::encodeName(QFileInfo(m_rootPath).absoluteFilePath());
+    struct stat rootBefore {};
+    if (lstat(rootPath.constData(), &rootBefore) != 0 || !S_ISDIR(rootBefore.st_mode)) {
+        emit enumerationIncomplete(QStringLiteral("Source directory is unavailable. Missing-file detection was skipped"));
         emit finished(0, 0, 0, false);
         return;
     }
@@ -154,11 +157,24 @@ void ScanPipeline::runScan()
     qint64 skipped = 0;
     {
         DirectoryWalker walker({threads.walkers, m_options.lowPriority, &m_cancel, &incomplete});
-        std::vector<DirectoryWalker::Found> found = walker.enumerate(root.absoluteFilePath().toStdString());
+        std::vector<DirectoryWalker::Found> found = walker.enumerate(rootPath.toStdString());
         enumerated = static_cast<qint64>(found.size());
 
         if (m_cancel) {
             emit finished(enumerated, 0, 0, true);
+            return;
+        }
+
+        struct stat rootAfter {};
+        if (lstat(rootPath.constData(), &rootAfter) != 0
+            || rootBefore.st_dev != rootAfter.st_dev || rootBefore.st_ino != rootAfter.st_ino) {
+            emit enumerationIncomplete(QStringLiteral("Source directory changed during enumeration. Missing-file detection was skipped"));
+            emit finished(enumerated, 0, 0, false);
+            return;
+        }
+        if (found.empty() && !m_fingerprints.isEmpty() && !incomplete) {
+            emit enumerationIncomplete(QStringLiteral("Source directory is unavailable (no audio files found). Missing-file detection was skipped"));
+            emit finished(0, 0, 0, false);
             return;
         }
 
@@ -170,6 +186,8 @@ void ScanPipeline::runScan()
         const qsizetype chunkSize = std::max(1, m_options.placeholderBatchSize);
         QVector<Track> placeholders;
         placeholders.reserve(chunkSize);
+        constexpr qsizetype presenceBatchSize = 256;
+        QStringList present;
         // Partition the enumeration: new files become directory-view placeholders now
         // and defer their tag read to the background fill ("lazy"); changed files are
         // re-read in the foreground (the fast incremental rescan); unchanged scanned
@@ -180,7 +198,7 @@ void ScanPipeline::runScan()
             if (m_cancel) {
                 break;
             }
-            const QString path = QString::fromStdString(item.path);
+            const QString path = QFile::decodeName(item.path.c_str());
             const auto it = unseen.find(path);
             if (it == unseen.end()) {
                 const QFileInfo info(path);
@@ -216,6 +234,13 @@ void ScanPipeline::runScan()
             }
             const TrackFingerprint fingerprint = it.value();
             unseen.erase(it);
+            if (fingerprint.missing) {
+                present.append(path);
+                if (present.size() == presenceBatchSize) {
+                    if (!acquireDelivery()) break;
+                    emit presentReady(std::exchange(present, {}));
+                }
+            }
             if (!fingerprint.metadataScanned) {
                 // Existing placeholder: already visible; the background fill reads it.
                 continue;
@@ -229,14 +254,16 @@ void ScanPipeline::runScan()
         if (!m_cancel && !placeholders.isEmpty() && acquireDelivery()) {
             emit enumeratedReady(placeholders);
         }
+        if (!m_cancel && !present.isEmpty() && acquireDelivery()) {
+            emit presentReady(std::move(present));
+        }
         // Barrier: tag reads, missing detection and finished never overtake a
         // placeholder chunk the receiver has not committed.
         drainDelivery();
         if (!m_cancel && !incomplete) {
-            missing.reserve(unseen.size());
             for (auto it = unseen.cbegin(); it != unseen.cend(); ++it) {
                 if (m_cancel) break;
-                missing.append(it.key());
+                if (!it->missing) missing.append(it.key());
             }
         }
     }
@@ -253,7 +280,7 @@ void ScanPipeline::runScan()
 
     if (incomplete) {
         qCWarning(scanPipelineLog) << "Directory enumeration was incomplete; missing-file detection was skipped";
-        emit enumerationIncomplete();
+        emit enumerationIncomplete(QStringLiteral("Some directories could not be read; missing-file detection was skipped"));
     }
     emit finished(enumerated, indexed, skipped, m_cancel);
 }

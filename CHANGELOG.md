@@ -220,6 +220,11 @@
 
 ### Fixed
 
+- A previously populated source that appears empty leaves its tracks and
+  playlist entries intact and reports the source as unavailable. A missing
+  file that returns with unchanged size and modification time is restored
+  without rereading its tags. Active queue entries and playlist matches
+  marked missing by scanning regain availability in place.
 - Rejecting an invalid history event does not report an unclean persistence
   flush at shutdown. Earlier storage failures remain visible until a write
   succeeds.

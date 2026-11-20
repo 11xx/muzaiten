@@ -13,6 +13,9 @@ Playlists live in their own database, separate from the scanned library,
 and each item carries a metadata snapshot plus the search query that
 produced it — so a playlist survives rescans and keeps remembering tracks
 even after they go missing (missing entries stay, marked with a red `×`).
+When a scan sees the same file again, entries marked missing by that scan
+mechanism regain their match in place. An entry with no recorded scan mark,
+including an explicitly removed or unresolved match, needs manual relinking.
 
 The item table keeps your selection, the current item, and the scroll position on
 the same items when rows refresh, reorder, sort, stream in, or come back after

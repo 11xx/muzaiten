@@ -171,6 +171,22 @@ void TestPlaylistDatabase::markItemsMissingKeepsPlaylistRows()
     QCOMPARE(items.at(0).status, PlaylistItemStatus::Missing);
     QCOMPARE(items.at(1).trackPath, QStringLiteral("/kept.flac"));
     QCOMPARE(items.at(1).status, PlaylistItemStatus::Matched);
+
+    const QStringList itemPaths{items.at(0).trackPath, items.at(1).trackPath};
+    const QStringList kept{items.at(1).trackPath};
+    QCOMPARE(db.setItemsScanMissing(kept, true), 1);
+    PlaylistItem edited = db.items(id).at(1);
+    edited.comment = QStringLiteral("Edited while missing");
+    QVERIFY(db.updateItem(edited));
+    QCOMPARE(db.setItemsScanMissing(itemPaths, false), 1);
+    QCOMPARE(db.items(id).at(1).comment, edited.comment);
+    QCOMPARE(db.items(id).at(0).status, PlaylistItemStatus::Missing);
+    QCOMPARE(db.items(id).at(1).status, PlaylistItemStatus::Matched);
+
+    QCOMPARE(db.setItemsScanMissing(kept, true), 1);
+    QCOMPARE(db.markItemsMissing(kept), 1);
+    QCOMPARE(db.setItemsScanMissing(itemPaths, false), 0);
+    QCOMPARE(db.items(id).at(1).status, PlaylistItemStatus::Missing);
 }
 
 void TestPlaylistDatabase::candidatesRoundTripAndV1Migration()

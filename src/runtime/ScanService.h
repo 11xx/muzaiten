@@ -1,6 +1,6 @@
 #pragma once
 
-#include "app/StoreFile.h"
+#include "scanner/ScanStore.h"
 
 #include "core/ScanRoot.h"
 #include "core/Track.h"
@@ -8,12 +8,9 @@
 #include <QStringList>
 #include <memory>
 
-class Database;
-class PlaylistDatabase;
 class SettingsStore;
 class QThread;
 class ScanPipeline;
-class ScanIngestService;
 
 struct ScanProgress {
     qint64 enumerated = 0;
@@ -39,8 +36,7 @@ Q_DECLARE_METATYPE(ScanOutcome)
 class ScanService final : public QObject {
     Q_OBJECT
 public:
-    ScanService(StoreFile databasePath, Database &database, PlaylistDatabase &playlists,
-                SettingsStore &settings, QObject *parent = nullptr);
+    ScanService(std::unique_ptr<ScanStore> store, SettingsStore &settings, QObject *parent = nullptr);
     ~ScanService() override;
     bool running() const;
     bool scanning() const;
@@ -59,24 +55,23 @@ signals:
     void finished(ScanOutcome value);
     void tracksCommitted(QVector<Track> tracks);
     void tracksMarkedMissing(QStringList paths);
+    void tracksMarkedPresent(QStringList paths);
     void libraryChanged();
     void playlistsChanged();
     void busyChanged(bool busy);
     void stopped();
     void notice(QString message, int timeoutMs);
 private:
-    ScanIngestService &ingest();
     void beginSession();
     void endSessionIfIdle();
     void startNext();
-    void finishScan(qint64 enumerated, qint64 indexed, qint64 skipped, bool canceled);
+    void scanDirectory(const QString &root, int rootId);
+    QString scanError() const;
+    void finishScan(const ScanStore::Run &run, qint64 enumerated, qint64 indexed, qint64 skipped, bool canceled);
     void finishFill(qint64 enumerated, qint64 indexed, qint64 skipped, bool canceled);
     int profile() const;
-    StoreFile m_databasePath;
-    Database &m_database;
-    PlaylistDatabase &m_playlists;
+    std::unique_ptr<ScanStore> m_store;
     SettingsStore &m_settings;
-    std::unique_ptr<ScanIngestService> m_ingest;
     QThread *m_scanThread = nullptr;
     QThread *m_fillThread = nullptr;
     ScanPipeline *m_scan = nullptr;
@@ -86,13 +81,13 @@ private:
     QString m_scanError;
     QString m_fillError;
     QString m_fingerprintError;
-    QString m_root;
-    int m_rootId = 0;
+    QString m_incomplete;
     quint64 m_scanRun = 0;
     quint64 m_fillRun = 0;
     bool m_force = false;
     bool m_local = true;
     bool m_session = false;
-    bool m_incomplete = false;
+    // A scan with unobserved paths cannot hand them to an automatic fill.
+    bool m_pauseFill = false;
     bool m_stopping = false;
 };

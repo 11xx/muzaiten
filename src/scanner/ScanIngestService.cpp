@@ -2,7 +2,6 @@
 
 #include "db/Database.h"
 #include "scanner/ScanDelivery.h"
-#include "scanner/ScanPipeline.h"
 
 #include <QFileInfo>
 #include <QLoggingCategory>
@@ -99,7 +98,7 @@ public:
         });
     }
 
-    void missing(quint64 run, const QStringList &paths, const std::shared_ptr<ScanDelivery> &delivery)
+    void availability(quint64 run, const QStringList &paths, bool missing, const std::shared_ptr<ScanDelivery> &delivery)
     {
         if (!admit(*delivery)) {
             return;
@@ -108,13 +107,15 @@ public:
             fail(run, *delivery, false);
             return;
         }
-        const int marked = m_database->markTracksMissing(paths);
-        if (!m_database->commitTransaction()) {
+        auto changed = m_database->setTracksMissing(paths, missing);
+        if (!changed || !m_database->commitTransaction()) {
             fail(run, *delivery, true);
             return;
         }
-        notify([run, paths, marked, ack = std::make_shared<Acknowledgement>(delivery)](ScanIngestService &service) {
-            emit service.missingMarked(run, paths, marked);
+        holdForWalBrake(*delivery);
+        notify([run, paths = std::move(*changed), missing, delivery, ack = std::make_shared<Acknowledgement>(delivery)](ScanIngestService &service) {
+            if (missing) emit service.missingMarked(run, paths, delivery);
+            else emit service.presentMarked(run, paths, delivery);
             ack->release();
         });
     }
@@ -136,13 +137,14 @@ public:
         m_error.clear();
     }
 
-    void stamp(int scanRootId, const QString &lastError)
+    void stamp(quint64 run, int scanRootId, const QString &lastError)
     {
         if (m_service.m_stopping) {
             return;
         }
         if (!open() || !m_database->setScanRootLastScanned(scanRootId, lastError)) {
-            qCWarning(scanIngestLog) << "could not record the last scan of root" << scanRootId << ":" << m_error;
+            const QString error = m_database ? m_database->lastError() : m_error;
+            notify([run, error](ScanIngestService &service) { emit service.failed(run, error); });
         }
     }
 
@@ -275,22 +277,6 @@ quint64 ScanIngestService::newRun()
     return ++m_lastRun;
 }
 
-quint64 ScanIngestService::attach(ScanPipeline *pipeline, std::shared_ptr<ScanDelivery> delivery)
-{
-    const quint64 run = newRun();
-    Worker *worker = m_worker;
-    connect(pipeline, &ScanPipeline::enumeratedReady, worker, [worker, run, delivery](const QVector<Track> &tracks) {
-        worker->placeholders(run, tracks, delivery);
-    });
-    connect(pipeline, &ScanPipeline::batchReady, worker, [worker, run, delivery](const QVector<Track> &tracks) {
-        worker->tags(run, tracks, delivery);
-    });
-    connect(pipeline, &ScanPipeline::missingReady, worker, [worker, run, delivery](const QStringList &paths) {
-        worker->missing(run, paths, delivery);
-    });
-    return run;
-}
-
 void ScanIngestService::submitPlaceholders(quint64 run, QVector<Track> tracks, std::shared_ptr<ScanDelivery> delivery)
 {
     post([run, tracks = std::move(tracks), delivery = std::move(delivery)](Worker &worker) {
@@ -308,7 +294,14 @@ void ScanIngestService::submitTracks(quint64 run, QVector<Track> tracks, std::sh
 void ScanIngestService::submitMissing(quint64 run, QStringList paths, std::shared_ptr<ScanDelivery> delivery)
 {
     post([run, paths = std::move(paths), delivery = std::move(delivery)](Worker &worker) {
-        worker.missing(run, paths, delivery);
+        worker.availability(run, paths, true, delivery);
+    });
+}
+
+void ScanIngestService::submitPresent(quint64 run, QStringList paths, std::shared_ptr<ScanDelivery> delivery)
+{
+    post([run, paths = std::move(paths), delivery = std::move(delivery)](Worker &worker) {
+        worker.availability(run, paths, false, delivery);
     });
 }
 
@@ -322,9 +315,9 @@ void ScanIngestService::endSession()
     post([](Worker &worker) { worker.endSession(); });
 }
 
-void ScanIngestService::stampScanRoot(int scanRootId, QString lastError)
+void ScanIngestService::stampScanRoot(quint64 run, int scanRootId, QString lastError)
 {
-    post([scanRootId, lastError = std::move(lastError)](Worker &worker) { worker.stamp(scanRootId, lastError); });
+    post([run, scanRootId, lastError = std::move(lastError)](Worker &worker) { worker.stamp(run, scanRootId, lastError); });
 }
 
 void ScanIngestService::whenCommitted(std::function<void()> done)

@@ -143,8 +143,8 @@ void ScanIngestServiceTest::notificationsFollowTheirCommits()
     connect(&service, &ScanIngestService::tracksCommitted, this, [&](quint64, const QVector<Track> &tracks) {
         events.append(QStringLiteral("tracks %1 visible %2").arg(tracks.size()).arg(count(QStringLiteral("metadata_scanned = 1"))));
     });
-    connect(&service, &ScanIngestService::missingMarked, this, [&](quint64, const QStringList &paths, int marked) {
-        events.append(QStringLiteral("missing %1/%2 visible %3").arg(marked).arg(paths.size()).arg(count(QStringLiteral("missing = 1"))));
+    connect(&service, &ScanIngestService::missingMarked, this, [&](quint64, const QStringList &paths) {
+        events.append(QStringLiteral("missing %1 visible %2").arg(paths.size()).arg(count(QStringLiteral("missing = 1"))));
     });
     connect(&service, &ScanIngestService::failed, this, [&](quint64, const QString &error) { events.append(error); });
 
@@ -157,7 +157,7 @@ void ScanIngestServiceTest::notificationsFollowTheirCommits()
     QVERIFY(releasedWithin(*delivery, 2, 5000));
     QVERIFY(acquire(*delivery));
     service.submitMissing(run, {placeholders(299, 1).first().path, root.path + QStringLiteral("/unknown.flac")}, delivery);
-    service.stampScanRoot(rootId, QStringLiteral("Canceled"));
+    service.stampScanRoot(run, rootId, QStringLiteral("Canceled"));
     bool barrier = false;
     service.whenCommitted([&] {
         events.append(QStringLiteral("barrier stamp %1").arg(m_fixture->scanRoots().value(0).lastError));
@@ -169,7 +169,7 @@ void ScanIngestServiceTest::notificationsFollowTheirCommits()
     QCOMPARE(events, (QStringList{
         QStringLiteral("placeholders 300 visible 300"),
         QStringLiteral("tracks 100 visible 100"),
-        QStringLiteral("missing 1/2 visible 1"),
+        QStringLiteral("missing 1 visible 1"),
         QStringLiteral("barrier stamp Canceled"),
     }));
     QCOMPARE(delivery->state().released, 3);

@@ -10,8 +10,10 @@
 #include <unordered_set>
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
 
@@ -96,7 +98,8 @@ std::vector<DirectoryWalker::Found> DirectoryWalker::enumerate(const std::string
             }
 
             if (!cancelled()) {
-                DIR *dir = opendir(dirPath.c_str());
+                const int fd = open(dirPath.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                DIR *dir = fd < 0 ? nullptr : fdopendir(fd);
                 if (dir != nullptr) {
                     for (;;) {
                         errno = 0;
@@ -114,7 +117,7 @@ std::vector<DirectoryWalker::Found> DirectoryWalker::enumerate(const std::string
                         }
 
                         std::string childPath = dirPath;
-                        childPath.push_back('/');
+                        if (childPath.back() != '/') childPath.push_back('/');
                         childPath.append(name);
 
                         unsigned char type = entry->d_type;
@@ -142,7 +145,7 @@ std::vector<DirectoryWalker::Found> DirectoryWalker::enumerate(const std::string
                                 continue;
                             }
                             struct stat st {};
-                            if (lstat(childPath.c_str(), &st) != 0) {
+                            if (lstat(childPath.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
                                 incomplete();
                                 continue;
                             }
@@ -156,6 +159,7 @@ std::vector<DirectoryWalker::Found> DirectoryWalker::enumerate(const std::string
                     }
                     closedir(dir);
                 } else {
+                    if (fd >= 0) close(fd);
                     incomplete();
                 }
             }

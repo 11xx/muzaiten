@@ -16,6 +16,7 @@
 
 #include <expected>
 #include <memory>
+#include <optional>
 
 #include "core/Album.h"
 #include "core/Artist.h"
@@ -178,6 +179,8 @@ public:
     void setGuessedPlaceholdersVisible(bool visible) { m_showGuessedPlaceholders = visible; }
     // Flags the given track paths as missing (file no longer present).
     int markTracksMissing(const QStringList &paths);
+    // Returns the exact paths whose flag changed, or nullopt on rollback.
+    std::optional<QStringList> setTracksMissing(const QStringList &paths, bool missing);
     QStringList missingTrackPaths() const;
     int removeMissingTracks();
     int missingTrackCount() const;

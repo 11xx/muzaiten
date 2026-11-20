@@ -11,4 +11,5 @@ struct TrackFingerprint {
     qint64 mtime = 0;
     qint64 size = 0;
     bool metadataScanned = true;
+    bool missing = false;
 };

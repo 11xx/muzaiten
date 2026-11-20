@@ -890,29 +890,35 @@ void PlayerCore::patchTracksFromMetadata(const QVector<Track> &tracks)
 
 void PlayerCore::markTracksMissing(const QStringList &paths)
 {
+    setTracksMissing(paths, true);
+}
+
+void PlayerCore::markTracksPresent(const QStringList &paths)
+{
+    setTracksMissing(paths, false);
+}
+
+void PlayerCore::setTracksMissing(const QStringList &paths, bool missing)
+{
     if (paths.isEmpty() || m_queue.isEmpty()) {
         return;
     }
 
-    QSet<QString> missingPaths;
-    missingPaths.reserve(paths.size());
-    for (const QString &path : paths) {
-        missingPaths.insert(path);
-    }
-    if (missingPaths.contains(m_preparedNext.injected.path)) {
+    const QSet<QString> changedPaths(paths.cbegin(), paths.cend());
+    if (missing && changedPaths.contains(m_preparedNext.injected.path)) {
         m_preparedContext.reset();
     }
     QVector<int> changedRows;
     bool currentUpdated = false;
     for (int row = 0; row < m_queue.size(); ++row) {
         Track &track = m_queue[row];
-        if (!missingPaths.contains(track.path) || track.missing) {
+        if (!changedPaths.contains(track.path) || track.missing == missing) {
             continue;
         }
-        track.missing = true;
+        track.missing = missing;
         changedRows.push_back(row);
         if (m_currentTrack.path == track.path) {
-            m_currentTrack.missing = true;
+            m_currentTrack.missing = missing;
             currentUpdated = true;
         }
     }

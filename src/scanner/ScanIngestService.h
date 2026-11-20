@@ -16,7 +16,6 @@
 
 class QThread;
 class ScanDelivery;
-class ScanPipeline;
 
 // Commits the library writes of scans and metadata fills on its own thread,
 // over its own read-write connection to the library, so the thread that owns
@@ -32,7 +31,7 @@ class ScanPipeline;
 // closed gate skips the write, a rejected write rolls back, reports `failed`
 // once and closes the gate, and the slot is released only after the commit.
 // Placeholder chunks are released on the service thread; tag batches and
-// missing marks after their notification has been delivered on the owner's
+// availability changes after their notification has been delivered on the owner's
 // thread, so a busy owner still holds at most one unapplied batch.
 //
 // While the WAL holds more than Options::walBrakeBytes that a reader keeps from
@@ -58,24 +57,19 @@ public:
     ScanIngestService(const ScanIngestService &) = delete;
     ScanIngestService &operator=(const ScanIngestService &) = delete;
 
-    // Routes the producer's placeholder chunks, tag batches and missing-path
-    // list straight to the service thread. Returns the run id its
-    // notifications carry.
-    quint64 attach(ScanPipeline *pipeline, std::shared_ptr<ScanDelivery> delivery);
-
-    // The entry points attach() uses, for producers that are not pipelines.
     // Callable from any thread; each write waits for the ones submitted before.
     quint64 newRun();
     void submitPlaceholders(quint64 run, QVector<Track> tracks, std::shared_ptr<ScanDelivery> delivery);
     void submitTracks(quint64 run, QVector<Track> tracks, std::shared_ptr<ScanDelivery> delivery);
     void submitMissing(quint64 run, QStringList paths, std::shared_ptr<ScanDelivery> delivery);
+    void submitPresent(quint64 run, QStringList paths, std::shared_ptr<ScanDelivery> delivery);
 
     // Brackets a scan and fill run: tag batches reuse artist and album ids
     // within it, and its end closes the connection.
     void beginSession();
     void endSession();
     // Records a scan root's last scan, with its error text or empty on success.
-    void stampScanRoot(int scanRootId, QString lastError);
+    void stampScanRoot(quint64 run, int scanRootId, QString lastError);
     // Calls `done` on the owner's thread once every write submitted before this
     // call has been committed, rejected or skipped.
     void whenCommitted(std::function<void()> done);
@@ -91,7 +85,8 @@ signals:
     void stopped();
     void placeholdersCommitted(quint64 run, qsizetype rows);
     void tracksCommitted(quint64 run, QVector<Track> tracks);
-    void missingMarked(quint64 run, QStringList paths, int marked);
+    void missingMarked(quint64 run, QStringList paths, const std::shared_ptr<ScanDelivery> &delivery);
+    void presentMarked(quint64 run, QStringList paths, const std::shared_ptr<ScanDelivery> &delivery);
     // The first write of the run the library rejected; its gate is closed.
     void failed(quint64 run, QString error);
 

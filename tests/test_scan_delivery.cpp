@@ -1,6 +1,7 @@
 #include <sstream>
 #include <memory>
 #include <atomic>
+#include <algorithm>
 #include <expected>
 #include <functional>
 #include <vector>
@@ -13,11 +14,12 @@
 #undef private
 #include "NavigationFixture.h"
 #include "db/Database.h"
+#include "db/PlaylistDatabase.h"
 #include "db/SettingsStore.h"
 #include "FingerprintCursorFixture.h"
 #include "player/PlayerCore.h"
-#include "scanner/ScanIngestService.h"
 #include "scanner/ScanPipeline.h"
+#include "scanner/ScanDelivery.h"
 
 #include <QApplication>
 #include <QDataStream>
@@ -56,6 +58,9 @@ private slots:
     void windowWriteDuringScanIsKeptAndScanCompletes();
     void cancelMarksNothingMissing();
     void viewsReceiveCommittedRows();
+    void returnRestoresOnlyScanMarkedOccurrences();
+    void scanAndFillUseTheSelectedStore();
+    void availabilityAndStampRefusalsAreReported();
 
 private:
     bool writeWav(const QString &path);
@@ -578,8 +583,7 @@ void ScanDeliveryTest::cancelMarksNothingMissing()
             if (first->exchange(false)) gate->tryAcquire(1, 10000);
         }, Qt::DirectConnection);
     }, Qt::DirectConnection);
-    auto &ingest = m_service->ingest();
-    connect(&ingest, &ScanIngestService::placeholdersCommitted, &observations, [this, gate, &observations] {
+    connect(m_service->m_store.get(), &ScanStore::placeholdersCommitted, &observations, [this, gate, &observations] {
         m_window->cancelScan();
         m_runtime->client()->barrier(&observations, [gate] { gate->release(); });
     });
@@ -618,19 +622,18 @@ void ScanDeliveryTest::viewsReceiveCommittedRows()
     QVERIFY(m_runtime->drain());
     QTRY_COMPARE(m_window->m_player->queue().size(), 1);
     QCOMPARE(m_window->m_player->queue().first().title, QStringLiteral("Stale queued title"));
-    ScanIngestService *ingest = &m_service->ingest();
-    QVERIFY(ingest != nullptr);
+    ScanStore *store = m_service->m_store.get();
     qsizetype committed = 0;
     QStringList seen;
     QObject observations;
-    connect(ingest, &ScanIngestService::placeholdersCommitted, &observations, [&](quint64, qsizetype rows) {
+    connect(store, &ScanStore::placeholdersCommitted, &observations, [&](quint64, qsizetype rows) {
         // Later chunks may already be committed too; this one must be.
         committed += rows;
         seen.append(QStringLiteral("placeholders %1 visible %2 refresh %3")
                         .arg(committed).arg(countTracks(QStringLiteral("metadata_scanned = 0")) >= committed)
                         .arg(m_window->m_scanController->m_refresh->isActive()));
     }, Qt::QueuedConnection);
-    connect(ingest, &ScanIngestService::tracksCommitted, &observations, [&](quint64, const QVector<Track> &tracks) {
+    connect(store, &ScanStore::tracksCommitted, &observations, [&](quint64, const QVector<Track> &tracks) {
         seen.append(QStringLiteral("tracks %1 visible %2 refresh %3")
                         .arg(tracks.size()).arg(countTracks(QStringLiteral("file_size <> -1 AND metadata_scanned = 1")))
                         .arg(m_window->m_scanController->m_refresh->isActive()));
@@ -647,6 +650,507 @@ void ScanDeliveryTest::viewsReceiveCommittedRows()
     }));
     QTRY_VERIFY(m_window->m_player->queue().first().title != QStringLiteral("Stale queued title"));
     QCOMPARE(m_window->m_player->queue().first().path, changed.first());
+}
+
+// The normal runtime retains file IDs, archived tags and separate playlist
+// and queue occurrences through an outage and same-signature reappearance.
+void ScanDeliveryTest::returnRestoresOnlyScanMarkedOccurrences()
+{
+    const QString root = m_state->filePath(QStringLiteral("Music%_"));
+    const auto topLevel = writeFiles(root, 1);
+    const QString subdirectory = root + QStringLiteral("/subdirectory");
+    const auto nested = writeFiles(subdirectory, 1);
+    QCOMPARE(topLevel.size(), 1);
+    QCOMPARE(nested.size(), 1);
+    const QString target = topLevel.first();
+    const QString other = nested.first();
+    const QString sibling = root + QStringLiteral("-sibling/no-audio.wav");
+    const QString differentCase = m_state->filePath(QStringLiteral("music%_/different-case.wav"));
+    auto &db = *m_core->database();
+    auto &playlists = *m_core->playlistDatabase();
+    QVERIFY(db.upsertTrack(knownTrack(sibling, 1)));
+    QVERIFY(db.upsertTrack(knownTrack(differentCase, 1)));
+    QVERIFY(db.saveScanRoot(ScanRoot{.path = root}));
+    const int rootId = db.scanRoots().first().id;
+
+    QSignalSpy finished(m_service, &ScanService::finished);
+    const auto scan = [&] {
+        const auto previous = finished.size();
+        m_runtime->client()->post([](AppCore &core) { core.scanService()->scanEnabledSourceDirectories(); });
+        QTRY_VERIFY_WITH_TIMEOUT(finished.size() > previous && !m_service->running(), 10000);
+        QVERIFY(m_runtime->drain());
+    };
+    qInfo("presence stage initial");
+    scan();
+    QCOMPARE(finished.size(), 2);
+    QCOMPARE(db.enumeratedOnlyCount(), 0);
+    QVERIFY(finished.last().first().value<ScanOutcome>().drained);
+    const Track stored = db.trackForPath(target);
+    QVERIFY(!stored.path.isEmpty());
+    QCOMPARE(stored.scanError, QString());
+    QVERIFY(db.setUserTrackRating(target, 90));
+    const qint64 playlist = playlists.createPlaylist(QStringLiteral("Repeated tracks"));
+    const PlaylistItem repeat{.trackPath = target, .titleSnapshot = stored.title};
+    const PlaylistItem unrelated{.trackPath = other};
+    PlaylistItem intentionallyMissing = repeat;
+    intentionallyMissing.status = PlaylistItemStatus::Missing;
+    PlaylistItem unresolved = repeat;
+    unresolved.status = PlaylistItemStatus::MultiMatch;
+    const auto ids = playlists.appendItems(playlist, {repeat, unrelated, repeat, intentionallyMissing, unresolved});
+    QCOMPARE(ids.size(), 5);
+    Track queued = db.trackForPath(target);
+    queued.title = QStringLiteral("Retained queue title");
+    m_core->player()->appendTracks({queued, db.trackForPath(other), queued});
+    auto *player = m_runtime->client()->player();
+    QTRY_COMPARE(player->queue().size(), 3);
+
+    QSqlQuery sql(libraryConnection());
+    const auto raw = [&] {
+        QSqlQuery query(libraryConnection());
+        query.prepare(QStringLiteral("SELECT t.id, m.data, t.scanned_at FROM tracks t "
+                                     "JOIN track_metadata m ON m.track_id = t.id WHERE t.path = ?"));
+        query.addBindValue(target);
+        if (!query.exec() || !query.next()) return QVariantList{};
+        return QVariantList{query.value(0), query.value(1), query.value(2)};
+    };
+    const auto original = raw();
+    QCOMPARE(original.size(), 3);
+    QVERIFY(!original.at(1).toByteArray().isEmpty());
+    QVERIFY(sql.exec(QStringLiteral("CREATE TABLE presence_changes (kind TEXT NOT NULL)")));
+    QVERIFY(sql.exec(QStringLiteral("CREATE TRIGGER measure_presence AFTER UPDATE ON tracks "
+                                    "BEGIN INSERT INTO presence_changes VALUES('track'); END")));
+    QVERIFY(sql.exec(QStringLiteral("CREATE TRIGGER measure_archive AFTER UPDATE ON track_metadata "
+                                    "BEGIN INSERT INTO presence_changes VALUES('archive'); END")));
+    const auto writes = [&] {
+        QSqlQuery query(libraryConnection());
+        if (!query.exec(QStringLiteral("SELECT kind FROM presence_changes ORDER BY rowid"))) return QStringList{};
+        QStringList rows;
+        while (query.next()) rows.append(query.value(0).toString());
+        return rows;
+    };
+    QStringList receipts;
+    QSignalSpy libraryChanges(m_service, &ScanService::libraryChanged);
+    QSignalSpy playlistChanges(m_service, &ScanService::playlistsChanged);
+    QObject observations;
+    connect(m_service, &ScanService::tracksCommitted, &observations, [&] { receipts.append(QStringLiteral("tags")); });
+    connect(m_service, &ScanService::tracksMarkedMissing, &observations, [&](const QStringList &paths) {
+        QCOMPARE(paths, QStringList{target});
+        QVERIFY(db.trackForPath(target).missing);
+        QCOMPARE(playlists.items(playlist).first().status, PlaylistItemStatus::Missing);
+        receipts.append(QStringLiteral("missing"));
+    });
+    connect(m_service, &ScanService::tracksMarkedPresent, &observations, [&](const QStringList &paths) {
+        QCOMPARE(paths, QStringList{target});
+        QVERIFY(!db.trackForPath(target).missing);
+        QCOMPARE(playlists.items(playlist).first().status, PlaylistItemStatus::Matched);
+        receipts.append(QStringLiteral("present"));
+    });
+    connect(m_service, &ScanService::finished, &observations, [&](const ScanOutcome &outcome) {
+        if (outcome.enumerationIncomplete) {
+            QVERIFY(!db.scanRoots().first().lastError.isEmpty());
+        }
+        receipts.append(QStringLiteral("finished"));
+    });
+
+    const QString away = m_state->filePath(QStringLiteral("away.wav"));
+    qInfo("presence stage nonempty missing");
+    QVERIFY(QFile::rename(target, away));
+    scan();
+    QCOMPARE(receipts, (QStringList{QStringLiteral("missing"), QStringLiteral("finished")}));
+    QCOMPARE(writes(), QStringList{QStringLiteral("track")});
+    QCOMPARE(db.missingTrackPaths(), QStringList{target});
+    QCOMPARE(libraryChanges.size(), 2);
+    QCOMPARE(playlistChanges.size(), 1);
+    QTRY_VERIFY(player->queue().at(0).missing && player->queue().at(2).missing);
+
+    qInfo("presence stage unchanged return");
+    libraryChanges.clear();
+    playlistChanges.clear();
+    const auto fingerprint = QFileInfo(away).lastModified();
+    QVERIFY(QFile::rename(away, target));
+    QCOMPARE(QFileInfo(target).lastModified(), fingerprint);
+    QCOMPARE(QFileInfo(target).size(), stored.fileSize);
+    QVERIFY(sql.exec(QStringLiteral("DELETE FROM presence_changes")));
+    receipts.clear();
+    scan();
+    QCOMPARE(receipts, (QStringList{QStringLiteral("present"), QStringLiteral("finished")}));
+    QCOMPARE(writes(), QStringList{QStringLiteral("track")});
+    QCOMPARE(raw(), original);
+    QCOMPARE(libraryChanges.size(), 2);
+    QCOMPARE(playlistChanges.size(), 1);
+    QCOMPARE(db.trackForPath(target).effectiveRating0To100, 90);
+    QCOMPARE(db.tracksForDirectory(root).size(), 1);
+    QCOMPARE(db.tracksForDirectory(subdirectory).size(), 1);
+    QTRY_VERIFY(!player->queue().at(0).missing && !player->queue().at(2).missing);
+    QCOMPARE(player->queue().at(0).title, queued.title);
+    QCOMPARE(player->queue().at(1).path, other);
+    const auto rows = playlists.items(playlist);
+    QCOMPARE(rows.size(), ids.size());
+    for (qsizetype index = 0; index < ids.size(); ++index) {
+        QCOMPARE(rows.at(index).id, ids.at(index));
+        QCOMPARE(rows.at(index).ordinal, index);
+    }
+    QCOMPARE(rows.at(0).status, PlaylistItemStatus::Matched);
+    QCOMPARE(rows.at(2).status, PlaylistItemStatus::Matched);
+    QCOMPARE(rows.at(3).status, PlaylistItemStatus::Missing);
+    QCOMPARE(rows.at(4).status, PlaylistItemStatus::MultiMatch);
+
+    qInfo("presence stage no change");
+    libraryChanges.clear();
+    playlistChanges.clear();
+    QVERIFY(sql.exec(QStringLiteral("DELETE FROM presence_changes")));
+    receipts.clear();
+    scan();
+    QCOMPARE(receipts, QStringList{QStringLiteral("finished")});
+    QVERIFY(writes().isEmpty());
+    QCOMPARE(finished.last().first().value<ScanOutcome>().skipped, 2);
+    QCOMPARE(libraryChanges.size(), 1);
+    QCOMPARE(playlistChanges.size(), 0);
+
+    qInfo("presence stage partial");
+    const auto permissions = QFile::permissions(subdirectory);
+    QVERIFY(QFile::setPermissions(subdirectory, {}));
+    const auto restore = qScopeGuard([&] { QFile::setPermissions(subdirectory, permissions); });
+    receipts.clear();
+    scan();
+    QCOMPARE(receipts, QStringList{QStringLiteral("finished")});
+    QVERIFY(finished.last().first().value<ScanOutcome>().enumerationIncomplete);
+    QVERIFY(db.missingTrackPaths().isEmpty());
+    QVERIFY(writes().isEmpty());
+    QVERIFY(QFile::setPermissions(subdirectory, permissions));
+
+    qInfo("presence stage empty");
+    const QString unmounted = m_state->filePath(QStringLiteral("unmounted"));
+    QVERIFY(QDir().rename(root, unmounted));
+    QVERIFY(QDir().mkpath(root));
+    receipts.clear();
+    scan();
+    QCOMPARE(receipts, QStringList{QStringLiteral("finished")});
+    QVERIFY(writes().isEmpty());
+    QVERIFY(finished.last().first().value<ScanOutcome>().enumerationIncomplete);
+    QVERIFY(db.scanRoots().first().lastError.contains(QStringLiteral("no audio files")));
+    QVERIFY(db.missingTrackPaths().isEmpty());
+    QCOMPARE(playlists.items(playlist).first().status, PlaylistItemStatus::Matched);
+    QVERIFY(!player->queue().first().missing);
+
+    qInfo("presence stage mount absent");
+    QVERIFY(QDir().rmdir(root));
+    scan();
+    QVERIFY(finished.last().first().value<ScanOutcome>().enumerationIncomplete);
+    QVERIFY(db.scanRoots().first().lastError.contains(QStringLiteral("unavailable")));
+    QVERIFY(writes().isEmpty());
+    QVERIFY(db.missingTrackPaths().isEmpty());
+
+    qInfo("presence stage prepare changed file");
+    QVERIFY(QDir().rename(unmounted, root));
+    QFile file(target);
+    QVERIFY(file.open(QIODevice::ReadWrite));
+    QVERIFY(file.setFileTime(fingerprint.addSecs(8), QFileDevice::FileModificationTime));
+    file.close();
+    receipts.clear();
+    libraryChanges.clear();
+    playlistChanges.clear();
+    qInfo("presence stage changed file");
+    scan();
+    QCOMPARE(receipts, (QStringList{QStringLiteral("tags"), QStringLiteral("finished")}));
+    QCOMPARE(writes().count(QStringLiteral("track")), 1);
+    QCOMPARE(writes().count(QStringLiteral("archive")), 1);
+    QCOMPARE(libraryChanges.size(), 2);
+    QCOMPARE(playlistChanges.size(), 0);
+    QCOMPARE(finished.last().first().value<ScanOutcome>().indexed, 1);
+    QCOMPARE(db.scanRoots().first().id, rootId);
+    QVERIFY(db.scanRoots().first().lastError.isEmpty());
+    qInfo("presence stage done");
+}
+
+namespace {
+
+class RecordingScanStore final : public ScanStore {
+public:
+    QVector<ScanRoot> enabledRoots() const override
+    {
+        ++rootReads;
+        return roots;
+    }
+
+    QStringList pendingPaths(const QString &directory, int limit) const override
+    {
+        pendingReads.append({directory, limit});
+        QStringList paths;
+        for (auto it = rows.cbegin(); it != rows.cend() && paths.size() < limit; ++it) {
+            if (!it->metadataScanned && !it->missing
+                && (directory.isEmpty() || QFileInfo(it.key()).absolutePath() == directory)) {
+                paths.append(it.key());
+            }
+        }
+        return paths;
+    }
+
+    int pendingCount() const override
+    {
+        ++countReads;
+        return std::count_if(rows.cbegin(), rows.cend(), [](const TrackFingerprint &row) {
+            return !row.metadataScanned && !row.missing;
+        });
+    }
+
+    std::expected<QHash<QString, TrackFingerprint>, QString> fingerprints(const QString &root) const override
+    {
+        ++fingerprintReads;
+        if (refuseRead) return std::unexpected(QStringLiteral("selected reader refused"));
+        QHash<QString, TrackFingerprint> result;
+        const QString prefix = root + QLatin1Char('/');
+        for (auto it = rows.cbegin(); it != rows.cend(); ++it) {
+            if (it.key().startsWith(prefix)) result.insert(it.key(), it.value());
+        }
+        return result;
+    }
+
+    void beginSession() override { events.append(QStringLiteral("begin")); }
+    void endSession() override { events.append(QStringLiteral("end")); }
+    void shutdown() override { stoppedState = true; emit stopped(); }
+    bool isStopped() const override { return stoppedState; }
+
+    void submitPlaceholders(const Run &run, QVector<Track> tracks, std::shared_ptr<ScanDelivery> delivery) override
+    {
+        receive(delivery, [this, run, tracks = std::move(tracks)] {
+            events.append(QStringLiteral("placeholders"));
+            submittedRuns.append(run);
+            for (const auto &track : tracks) rows.insert(track.path, {track.fileMtime, track.fileSize, false});
+            emit placeholdersCommitted(run.id, tracks.size());
+        });
+    }
+
+    void submitTracks(const Run &run, QVector<Track> tracks, std::shared_ptr<ScanDelivery> delivery) override
+    {
+        receive(delivery, [this, run, tracks = std::move(tracks)] {
+            events.append(QStringLiteral("tags"));
+            submittedRuns.append(run);
+            for (const auto &track : tracks) {
+                rows.insert(track.path, {track.fileMtime, track.fileSize, true});
+                if (!track.fullMetadataBlob.isEmpty()) ++archivedTags;
+            }
+            emit tracksCommitted(run.id, tracks);
+        });
+    }
+
+    void submitMissing(const Run &run, QStringList paths, std::shared_ptr<ScanDelivery> delivery) override
+    {
+        receive(delivery, [this, run, paths = std::move(paths)] {
+            events.append(QStringLiteral("missing"));
+            submittedRuns.append(run);
+            for (const auto &path : paths) rows[path].missing = true;
+            emit missingCommitted(paths);
+        });
+    }
+
+    void submitPresent(const Run &run, QStringList paths, std::shared_ptr<ScanDelivery> delivery) override
+    {
+        receive(delivery, [this, run, paths = std::move(paths)] {
+            events.append(QStringLiteral("present"));
+            submittedRuns.append(run);
+            presenceSizes.append(paths.size());
+            for (const auto &path : paths) rows[path].missing = false;
+            emit presentCommitted(paths);
+        });
+    }
+
+    void stampRoot(const Run &run, QString error) override
+    {
+        events.append(QStringLiteral("stamp"));
+        stamp = error;
+        submittedRuns.append(run);
+    }
+
+    void whenCommitted(std::function<void()> done) override
+    {
+        QMetaObject::invokeMethod(this, std::move(done), Qt::QueuedConnection);
+    }
+
+    QVector<ScanRoot> roots;
+    QHash<QString, TrackFingerprint> rows;
+    QStringList events;
+    QString stamp;
+    QVector<Run> submittedRuns;
+    QVector<qsizetype> presenceSizes;
+    mutable QVector<QPair<QString, int>> pendingReads;
+    mutable int rootReads = 0;
+    mutable int countReads = 0;
+    mutable std::atomic_int fingerprintReads = 0;
+    int archivedTags = 0;
+    int peakOutstanding = 0;
+    bool refuseRead = false;
+
+private:
+    void receive(std::shared_ptr<ScanDelivery> delivery, std::function<void()> commit)
+    {
+        QMetaObject::invokeMethod(this, [this, delivery = std::move(delivery), commit = std::move(commit)] {
+            const auto state = delivery->state();
+            peakOutstanding = std::max(peakOutstanding, state.emitted - state.released);
+            if (!state.closed) commit();
+            delivery->release();
+        }, Qt::QueuedConnection);
+    }
+
+    bool stoppedState = false;
+};
+
+} // namespace
+
+// A selected store supplies all scan state and receives the real producer's
+// raw tag results, availability batches and completion. A legacy read or a
+// receipt ahead of the selected writer cannot satisfy these assertions.
+void ScanDeliveryTest::scanAndFillUseTheSelectedStore()
+{
+    auto selected = std::make_unique<RecordingScanStore>();
+    auto &store = *selected;
+    ScanService service(std::move(selected), *m_core->settings());
+    const auto stop = qScopeGuard([&] {
+        service.shutdown();
+        if (!QTest::qWaitFor([&] { return service.idle(); }, 10000)) {
+            QTest::qFail("The selected scan service did not stop", __FILE__, __LINE__);
+        }
+    });
+    connect(&service, &ScanService::finished, &service, [&](const ScanOutcome &) {
+        store.events.append(QStringLiteral("finished"));
+    });
+    QSignalSpy finished(&service, &ScanService::finished);
+    const auto scan = [&] {
+        const auto previous = finished.size();
+        service.scanEnabledSourceDirectories();
+        QTRY_VERIFY_WITH_TIMEOUT(finished.size() > previous && !service.running(), 10000);
+    };
+    const QString root = m_state->filePath(QStringLiteral("routed"));
+    const auto stable = writeFiles(root, 1);
+    QCOMPARE(stable.size(), 1);
+    const QString priority = root + QStringLiteral("/return");
+    const auto returning = writeFiles(priority, 260);
+    QCOMPARE(returning.size(), 260);
+    const QString empty = m_state->filePath(QStringLiteral("new-empty"));
+    QVERIFY(QDir().mkpath(empty));
+    store.roots = {ScanRoot{.id = 42, .path = empty}};
+    scan();
+    QVERIFY(!finished.last().first().value<ScanOutcome>().enumerationIncomplete);
+    QCOMPARE(store.events, (QStringList{QStringLiteral("begin"), QStringLiteral("stamp"),
+                                        QStringLiteral("finished"), QStringLiteral("end")}));
+
+    store.roots = {ScanRoot{.id = 43, .path = root}};
+    store.events.clear();
+    service.scanEnabledSourceDirectories();
+    service.ensureDirectoryScanned(priority);
+    QTRY_VERIFY_WITH_TIMEOUT(!service.running(), 10000);
+    QCOMPARE(store.rows.size(), 261);
+    QCOMPARE(store.archivedTags, 261);
+    QCOMPARE(store.events.value(1), QStringLiteral("placeholders"));
+    QCOMPARE(store.events.value(2), QStringLiteral("stamp"));
+    QCOMPARE(store.events.value(3), QStringLiteral("finished"));
+    QCOMPARE(store.events.count(QStringLiteral("tags")), 6);
+    QVERIFY(store.pendingReads.contains({priority, 256}));
+    QVERIFY(store.pendingReads.contains({{}, 512}));
+    QVERIFY(store.pendingReads.contains({{}, 1}));
+    QVERIFY(store.countReads > 0);
+    QCOMPARE(store.submittedRuns.at(1).rootPath, root);
+    QCOMPARE(store.submittedRuns.at(1).rootId, 43);
+    QCOMPARE(store.submittedRuns.at(1).kind, ScanStore::Kind::Directory);
+    QCOMPARE(store.submittedRuns.at(3).kind, ScanStore::Kind::MetadataFill);
+    QVERIFY(finished.last().first().value<ScanOutcome>().drained);
+
+    const auto permissions = QFile::permissions(priority);
+    QVERIFY(QFile::setPermissions(priority, {}));
+    const auto restore = qScopeGuard([&] { QFile::setPermissions(priority, permissions); });
+    store.events.clear();
+    scan();
+    QVERIFY(finished.last().first().value<ScanOutcome>().enumerationIncomplete);
+    QCOMPARE(finished.last().first().value<ScanOutcome>().enumerated, 1);
+    QVERIFY(!store.events.contains(QStringLiteral("missing")));
+    QVERIFY(store.stamp.contains(QStringLiteral("could not be read")));
+    QVERIFY(QFile::setPermissions(priority, permissions));
+
+    store.events.clear();
+    const QString aside = m_state->filePath(QStringLiteral("aside"));
+    QVERIFY(QDir().rename(priority, aside));
+    scan();
+    QCOMPARE(store.events.count(QStringLiteral("missing")), 1);
+    QCOMPARE(std::count_if(store.rows.cbegin(), store.rows.cend(), [](const auto &row) { return row.missing; }), 260);
+    QVERIFY(QDir().rename(aside, priority));
+    store.events.clear();
+    scan();
+    QCOMPARE(store.events, (QStringList{QStringLiteral("begin"), QStringLiteral("present"), QStringLiteral("present"),
+                                        QStringLiteral("stamp"), QStringLiteral("finished"), QStringLiteral("end")}));
+    QCOMPARE(store.presenceSizes, (QVector<qsizetype>{256, 4}));
+    QCOMPARE(store.peakOutstanding, 1);
+    QCOMPARE(store.archivedTags, 261);
+
+    QVERIFY(QDir().rename(root, aside));
+    QVERIFY(QDir().mkpath(root));
+    store.events.clear();
+    scan();
+    QVERIFY(finished.last().first().value<ScanOutcome>().enumerationIncomplete);
+    QVERIFY(store.stamp.contains(QStringLiteral("no audio files")));
+    QCOMPARE(store.events, (QStringList{QStringLiteral("begin"), QStringLiteral("stamp"),
+                                        QStringLiteral("finished"), QStringLiteral("end")}));
+
+    store.refuseRead = true;
+    store.events.clear();
+    scan();
+    QVERIFY(finished.last().first().value<ScanOutcome>().error.contains(QStringLiteral("selected reader refused")));
+    QVERIFY(store.stamp.contains(QStringLiteral("selected reader refused")));
+    QCOMPARE(store.rootReads, 7);
+    QCOMPARE(store.fingerprintReads.load(), 7);
+    QCOMPARE(countTracks(QStringLiteral("1")), 0);
+}
+
+// A rejected availability batch retains its old state and issues no receipt.
+// A root stamp refusal also reaches the caller before completion.
+void ScanDeliveryTest::availabilityAndStampRefusalsAreReported()
+{
+    const QString root = m_state->filePath(QStringLiteral("refusals"));
+    const auto paths = writeFiles(root, 2);
+    QCOMPARE(paths.size(), 2);
+    auto &db = *m_core->database();
+    for (const auto &path : paths) QVERIFY(db.upsertTrack(knownTrack(path, QFileInfo(path).size())));
+    QVERIFY(db.saveScanRoot(ScanRoot{.path = root}));
+    const QString target = paths.first();
+    const QString aside = m_state->filePath(QStringLiteral("away.wav"));
+    QSignalSpy finished(m_service, &ScanService::finished);
+    QSignalSpy missing(m_service, &ScanService::tracksMarkedMissing);
+    QSignalSpy present(m_service, &ScanService::tracksMarkedPresent);
+    const auto scan = [&] {
+        const auto previous = finished.size();
+        m_runtime->client()->post([](AppCore &core) { core.scanService()->scanEnabledSourceDirectories(); });
+        QTRY_VERIFY_WITH_TIMEOUT(finished.size() > previous && !m_service->running(), 10000);
+    };
+
+    QSqlQuery fault(libraryConnection());
+    QVERIFY(QFile::rename(target, aside));
+    QVERIFY(fault.exec(QStringLiteral("CREATE TRIGGER refuse_absence BEFORE UPDATE OF missing ON tracks "
+                                      "WHEN NEW.missing = 1 BEGIN SELECT RAISE(ABORT, 'absence refused'); END")));
+    scan();
+    QVERIFY(finished.last().first().value<ScanOutcome>().error.contains(QStringLiteral("absence refused")));
+    QCOMPARE(missing.size(), 0);
+    QVERIFY(!db.trackForPath(target).missing);
+    QVERIFY(fault.exec(QStringLiteral("DROP TRIGGER refuse_absence")));
+
+    scan();
+    QCOMPARE(missing.size(), 1);
+    QVERIFY(db.trackForPath(target).missing);
+    QVERIFY(QFile::rename(aside, target));
+    QVERIFY(fault.exec(QStringLiteral("CREATE TRIGGER refuse_presence BEFORE UPDATE OF missing ON tracks "
+                                      "WHEN NEW.missing = 0 BEGIN SELECT RAISE(ABORT, 'presence refused'); END")));
+    scan();
+    QVERIFY(finished.last().first().value<ScanOutcome>().error.contains(QStringLiteral("presence refused")));
+    QCOMPARE(present.size(), 0);
+    QVERIFY(db.trackForPath(target).missing);
+    QVERIFY(fault.exec(QStringLiteral("DROP TRIGGER refuse_presence")));
+    scan();
+    QCOMPARE(present.size(), 1);
+    QVERIFY(!db.trackForPath(target).missing);
+
+    QVERIFY(fault.exec(QStringLiteral("CREATE TRIGGER refuse_stamp BEFORE UPDATE ON scan_roots "
+                                      "BEGIN SELECT RAISE(ABORT, 'stamp refused'); END")));
+    scan();
+    QVERIFY(finished.last().first().value<ScanOutcome>().error.contains(QStringLiteral("stamp refused")));
+    QVERIFY(fault.exec(QStringLiteral("DROP TRIGGER refuse_stamp")));
 }
 
 QTEST_MAIN(ScanDeliveryTest)

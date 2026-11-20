@@ -117,7 +117,7 @@ bool PlaylistDatabase::openReadOnly(const QString &path)
     SqlUtil::Query query(m_db);
     if (!query.exec(QStringLiteral("PRAGMA query_only=ON"))
         || !query.exec(QStringLiteral("SELECT MAX(version) FROM schema_migrations")) || !query.next()
-        || query.value(0).toInt() != currentSchemaVersion) {
+        || query.value(0).toInt() < 4 || query.value(0).toInt() > currentSchemaVersion) {
         m_lastError = QStringLiteral("Playlist schema is not current");
         return false;
     }
@@ -255,6 +255,18 @@ bool PlaylistDatabase::migrate()
     }
     if (!query.exec(QStringLiteral(
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(4, datetime('now'))"))) {
+        m_lastError = query.lastError().text();
+        return false;
+    }
+    // A scan mark can be reversed on sighting the same path. A missing
+    // occurrence without that provenance requires explicit relinking.
+    if (!SqlUtil::ensureColumn(m_db, QStringLiteral("playlist_items"), QStringLiteral("scan_missing"),
+                               QStringLiteral("scan_missing INTEGER NOT NULL DEFAULT 0"), &m_lastError)) {
+        return false;
+    }
+    if (!query.exec(QStringLiteral("CREATE INDEX IF NOT EXISTS idx_playlist_items_path ON playlist_items(track_path)"))
+        || !query.exec(QStringLiteral(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(5, datetime('now'))"))) {
         m_lastError = query.lastError().text();
         return false;
     }
@@ -529,7 +541,9 @@ bool PlaylistDatabase::updateItem(const PlaylistItem &item)
     query.prepare(QStringLiteral(
         "UPDATE playlist_items SET track_path = ?, title_snapshot = ?, artist_snapshot = ?, "
         "album_snapshot = ?, duration_ms = ?, modified_at = ?, comment = ?, query = ?, status = ?, "
-        "candidates = ?, external_id = ?, source_text = ? WHERE id = ?"));
+        "candidates = ?, external_id = ?, source_text = ?, "
+        "scan_missing = CASE WHEN track_path IS ? AND status = 'missing' AND ? = 'missing' "
+        "THEN scan_missing ELSE 0 END WHERE id = ?"));
     query.addBindValue(item.trackPath);
     query.addBindValue(item.titleSnapshot);
     query.addBindValue(item.artistSnapshot);
@@ -542,6 +556,8 @@ bool PlaylistDatabase::updateItem(const PlaylistItem &item)
     query.addBindValue(candidatesToJson(item.candidatePaths));
     query.addBindValue(item.externalId);
     query.addBindValue(item.sourceText);
+    query.addBindValue(item.trackPath);
+    query.addBindValue(statusToString(item.status));
     query.addBindValue(item.id);
     if (!query.exec()) {
         m_lastError = query.lastError().text();
@@ -592,34 +608,57 @@ bool PlaylistDatabase::removeItem(qint64 itemId)
 
 int PlaylistDatabase::markItemsMissing(const QStringList &paths)
 {
-    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::markItemsMissing");
-    if (paths.isEmpty()) {
-        return 0;
-    }
+    return updateAvailability(paths, Availability::Removed);
+}
 
-    constexpr int kChunk = 500;
+int PlaylistDatabase::setItemsScanMissing(const QStringList &paths, bool missing)
+{
+    return updateAvailability(paths, missing ? Availability::ScanMissing : Availability::ScanPresent);
+}
+
+int PlaylistDatabase::updateAvailability(const QStringList &paths, Availability change)
+{
+    MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::updateAvailability");
+    if (paths.isEmpty()) return 0;
+
+    QString update;
+    QString predicate;
+    switch (change) {
+    case Availability::ScanMissing:
+        update = QStringLiteral("status = 'missing', scan_missing = 1");
+        predicate = QStringLiteral("status = 'matched'");
+        break;
+    case Availability::ScanPresent:
+        update = QStringLiteral("status = 'matched', scan_missing = 0");
+        predicate = QStringLiteral("status = 'missing' AND scan_missing = 1");
+        break;
+    case Availability::Removed:
+        update = QStringLiteral("status = 'missing', scan_missing = 0");
+        predicate = QStringLiteral("(status = 'matched' OR scan_missing = 1)");
+        break;
+    }
+    constexpr qsizetype chunkSize = 500;
     int changed = 0;
     SqlUtil::Savepoint transaction(m_db, &m_lastError);
-    if (!transaction.active()) return 0;
-    for (qsizetype start = 0; start < paths.size(); start += kChunk) {
-        const qsizetype count = std::min<qsizetype>(kChunk, paths.size() - start);
+    if (!transaction.active()) return -1;
+    for (qsizetype start = 0; start < paths.size(); start += chunkSize) {
+        const auto count = std::min(chunkSize, paths.size() - start);
         SqlUtil::Query query(m_db);
-        query.prepare(QStringLiteral(
-            "UPDATE playlist_items "
-            "SET status = 'missing', modified_at = ? "
-            "WHERE track_path IN (%1) AND status = 'matched'")
-            .arg(QStringList(count, QStringLiteral("?")).join(QLatin1Char(','))));
-        query.addBindValue(nowSecs());
-        for (qsizetype i = 0; i < count; ++i) {
-            query.addBindValue(paths.at(start + i));
+        if (!query.prepare(QStringLiteral(
+            "UPDATE playlist_items SET %1, modified_at = ? WHERE %2 AND track_path IN (%3)")
+            .arg(update, predicate, SqlUtil::sqlPlaceholders(count)))) {
+            m_lastError = query.lastError().text();
+            return -1;
         }
+        query.addBindValue(nowSecs());
+        for (qsizetype i = 0; i < count; ++i) query.addBindValue(paths.at(start + i));
         if (!query.exec()) {
             m_lastError = query.lastError().text();
-            return 0;
+            return -1;
         }
         changed += query.numRowsAffected();
     }
-    return transaction.commit() ? changed : 0;
+    return transaction.commit() ? changed : -1;
 }
 
 bool PlaylistDatabase::reorderItems(qint64 playlistId, const QVector<qint64> &orderedItemIds)

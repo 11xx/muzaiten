@@ -1529,9 +1529,9 @@ void MainWindow::removeMissingTracks()
         auto removed = std::make_shared<int>(0);
         writeLibrary(LibraryWriter::Store::Library | LibraryWriter::Store::Playlists,
                      [paths, removed](LibraryWriter::Stores &stores, QString &error) {
+            if (stores.playlists.markItemsMissing(paths) < 0) { error = stores.playlists.lastError(); return false; }
             *removed = stores.library.removeMissingTracks();
             if (*removed < 0) { error = stores.library.lastError(); return false; }
-            if (stores.playlists.markItemsMissing(paths) < 0) { error = stores.playlists.lastError(); return false; }
             return true;
         }, [this, paths, removed] {
             m_core->post([paths](AppCore &core) {

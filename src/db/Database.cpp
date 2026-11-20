@@ -117,7 +117,7 @@ QString sqlQuote(const QString &value)
 // dominant per-row cost when building the search index over a large library).
 // Empty roots -> "0" (no track matches), matching the old EXISTS semantics when
 // scan_roots exist but none are library-enabled. Paths are SQL- and LIKE-escaped
-// (mirroring trackFingerprints) so arbitrary path characters are handled safely.
+// so arbitrary path characters are handled safely.
 // A track the scanner admitted but nothing can actually play: it could not be
 // opened, or it exposes no audio characteristics at all. It stays in the
 // library, visible with its reason, because it exists on disk and hiding it
@@ -1395,14 +1395,21 @@ std::expected<QHash<QString, TrackFingerprint>, QString> Database::trackFingerpr
     // A statement that cannot be prepared carries the useful error; exec() would
     // only report that there is no query.
     if (!query.prepare(rootPrefix.isEmpty()
-            ? QStringLiteral("SELECT path, file_mtime, file_size, metadata_scanned FROM tracks")
-            : QStringLiteral("SELECT path, file_mtime, file_size, metadata_scanned FROM tracks WHERE path = ? OR path LIKE ? ESCAPE '\\'"))) {
+            ? QStringLiteral("SELECT path, file_mtime, file_size, metadata_scanned, missing FROM tracks")
+            : QStringLiteral("SELECT path, file_mtime, file_size, metadata_scanned, missing FROM tracks "
+                             "WHERE path = ? OR (path >= ? AND path < ?)"))) {
         return std::unexpected(query.lastError().text());
     }
     if (!rootPrefix.isEmpty()) {
+        // Binary path order puts every descendant between the slash prefix
+        // and the same prefix ending in the next ASCII character.
+        QString lower = rootPrefix;
+        if (!lower.endsWith(QLatin1Char('/'))) lower += QLatin1Char('/');
+        QString upper = lower;
+        upper.back() = QLatin1Char('0');
         query.addBindValue(rootPrefix);
-        const QString likePrefix = SqlUtil::likeEscaped(rootPrefix);
-        query.addBindValue(likePrefix + QStringLiteral("/%"));
+        query.addBindValue(lower);
+        query.addBindValue(upper);
     }
     if (!query.exec()) {
         return std::unexpected(query.lastError().text());
@@ -1412,6 +1419,7 @@ std::expected<QHash<QString, TrackFingerprint>, QString> Database::trackFingerpr
         fingerprint.mtime = query.value(1).toLongLong();
         fingerprint.size = query.value(2).toLongLong();
         fingerprint.metadataScanned = query.value(3).toInt() != 0;
+        fingerprint.missing = query.value(4).toBool();
         fingerprints.insert(query.value(0).toString(), fingerprint);
     }
     if (query.lastError().isValid()) {
@@ -1422,33 +1430,40 @@ std::expected<QHash<QString, TrackFingerprint>, QString> Database::trackFingerpr
 
 int Database::markTracksMissing(const QStringList &paths)
 {
-    MUZAITEN_ASSERT_NOT_GUI("Database::markTracksMissing");
-    if (paths.isEmpty()) {
-        return 0;
-    }
-    // One UPDATE ... WHERE path IN (...) per chunk inside a single transaction,
-    // instead of a separate exec() per path. Chunked to stay well under SQLite's
-    // bound-parameter limit.
-    constexpr int kChunk = 500;
-    const bool ownTransaction = m_db.transaction();
-    int marked = 0;
-    for (qsizetype start = 0; start < paths.size(); start += kChunk) {
-        const qsizetype count = std::min<qsizetype>(kChunk, paths.size() - start);
+    const auto changed = setTracksMissing(paths, true);
+    return changed ? static_cast<int>(changed->size()) : -1;
+}
+
+std::optional<QStringList> Database::setTracksMissing(const QStringList &paths, bool missing)
+{
+    MUZAITEN_ASSERT_NOT_GUI("Database::setTracksMissing");
+    QStringList changed;
+    if (paths.isEmpty()) return changed;
+
+    SqlUtil::Savepoint transaction(m_db, &m_lastError);
+    if (!transaction.active()) return std::nullopt;
+    constexpr qsizetype chunkSize = 500;
+    const QString update = missing
+        ? QStringLiteral("UPDATE tracks SET missing=1, missing_since=datetime('now') WHERE missing=0")
+        : QStringLiteral("UPDATE tracks SET missing=0, missing_since=NULL WHERE missing=1");
+    for (qsizetype start = 0; start < paths.size(); start += chunkSize) {
+        const auto count = std::min(chunkSize, paths.size() - start);
         SqlUtil::Query query(m_db);
-        query.prepare(QStringLiteral(
-            "UPDATE tracks SET missing=1, missing_since=datetime('now') WHERE missing = 0 AND path IN (%1)")
-            .arg(SqlUtil::sqlPlaceholders(count)));
-        for (qsizetype i = 0; i < count; ++i) {
-            query.addBindValue(paths.at(start + i));
+        if (!query.prepare(update + QStringLiteral(" AND path IN (%1) RETURNING path").arg(SqlUtil::sqlPlaceholders(count)))) {
+            m_lastError = query.lastError().text();
+            return std::nullopt;
         }
+        for (qsizetype i = 0; i < count; ++i) query.addBindValue(paths.at(start + i));
         if (query.exec()) {
-            marked += query.numRowsAffected();
+            while (query.next()) changed.append(query.value(0).toString());
+        }
+        if (query.lastError().isValid()) {
+            m_lastError = query.lastError().text();
+            return std::nullopt;
         }
     }
-    if (ownTransaction) {
-        m_db.commit();
-    }
-    return marked;
+    if (!transaction.commit()) return std::nullopt;
+    return changed;
 }
 
 QStringList Database::missingTrackPaths() const

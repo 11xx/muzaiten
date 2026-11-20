@@ -46,6 +46,7 @@
 #include "runtime/OutputController.h"
 #include "runtime/PlaybackStateKeeper.h"
 #include "runtime/ScanService.h"
+#include "scanner/LegacyScanStore.h"
 #include "runtime/ImportService.h"
 #include "runtime/RatingSyncService.h"
 #include "runtime/AnalysisService.h"
@@ -377,7 +378,8 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         emit notice(QStringLiteral("Playback state save failed: %1").arg(error), 15000);
     });
     connect(m_output, &OutputController::playbackResumed, this, [this] { m_playbackStateKeeper->schedule(true); });
-    m_scanService = new ScanService(m_stores.library(false), *m_database, *m_playlistDb, *m_state, this);
+    m_scanService = new ScanService(std::make_unique<LegacyScanStore>(m_stores.library(false), *m_database, *m_playlistDb),
+                                    *m_state, this);
     m_importService = new ImportService(m_stores.library(false), m_stores.playlists(false), this);
     m_ratingSyncService = new RatingSyncService(m_stores.library(false), *m_database, *m_player, this);
     m_analysisService = new AnalysisService(m_stores.library(false), m_stores.settings(false), featuresPath(), this);
@@ -387,6 +389,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     connect(m_analysisService, &AnalysisService::notice, this, &AppCore::notice);
     connect(m_scanService, &ScanService::tracksCommitted, m_player, &PlayerCore::patchTracksFromMetadata);
     connect(m_scanService, &ScanService::tracksMarkedMissing, m_player, &PlayerCore::markTracksMissing);
+    connect(m_scanService, &ScanService::tracksMarkedPresent, m_player, &PlayerCore::markTracksPresent);
     connect(m_ratingSyncService, &RatingSyncService::ratingEvent, this, [this](const RatingChange &change) {
         recordRatingEvent(change.track, change.hadOldUserRating, change.oldUserRating0To100,
                           change.oldEffectiveRating0To100, change.newRating0To100, change.sourceSurface);

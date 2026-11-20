@@ -12,7 +12,7 @@
 // versioned independently of the library (its own schema_migrations table).
 class PlaylistDatabase final {
 public:
-    static constexpr int currentSchemaVersion = 4;
+    static constexpr int currentSchemaVersion = 5;
 
     explicit PlaylistDatabase(QString connectionName);
     ~PlaylistDatabase();
@@ -49,10 +49,13 @@ public:
     bool updateItem(const PlaylistItem &item);
     bool removeItem(qint64 itemId);
     int markItemsMissing(const QStringList &paths);
+    int setItemsScanMissing(const QStringList &paths, bool missing);
     // Reassigns ordinals 0..n-1 to itemIds in the given order (full reorder).
     bool reorderItems(qint64 playlistId, const QVector<qint64> &orderedItemIds);
 
 private:
+    enum class Availability { ScanMissing, ScanPresent, Removed };
+    int updateAvailability(const QStringList &paths, Availability change);
     bool migrate();
     void touchPlaylist(qint64 playlistId);
 
