@@ -1,0 +1,332 @@
+"""Exercise committed state through independent CLI processes and the native read boundary."""
+
+from concurrent.futures import ThreadPoolExecutor
+from errno import ENXIO
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import sqlite3
+import stat
+import subprocess
+import sys
+import tarfile
+from tempfile import TemporaryDirectory
+from time import monotonic, sleep
+
+from check_structure import Fixture, header, identity
+
+
+MZT = header("mzt")
+P1 = identity("playlist")
+P2 = identity("playlist", 2)
+R1 = identity("recording")
+R2 = identity("recording", 2)
+A1 = identity("annotation")
+L1 = identity("listener")
+O1 = identity("occurrence")
+O2 = identity("occurrence", 2)
+V1 = identity("revision")
+
+
+def run(executable, *args, code=0, rule=None):
+    result = subprocess.run([executable, *args], capture_output=True, timeout=25)
+    assert result.returncode == code, (result.returncode, result.stderr)
+    if code:
+        assert not result.stdout
+    if rule:
+        assert result.stderr.decode().strip() == rule, result.stderr
+    return result.stdout
+
+
+def records(data):
+    return [json.loads(line) for line in data.splitlines()]
+
+
+def body(kind, rows):
+    return [record[kind] for record in rows if kind in record]
+
+
+def occurrence(number, recording=R1, **fields):
+    return {"occurrence": {"id": identity("occurrence", number), "recording": recording,
+                            "status": "resolved", "display": {"title": f"Track {number}"}, **fields}}
+
+
+def recording(record_id, title):
+    return {"recording": {"id": record_id, "title": title}}
+
+
+def annotation(value, subject=P1, number=1):
+    return {"annotation": {"id": identity("annotation", number), "listener": L1, "subject": subject,
+                           "kind": "test.playlist/1", "state": "set", "value": value, "supersedes": [],
+                           "origin": identity("origin"), "at": 10}}
+
+
+def put_document(fixture, root, name, carrier, *rows):
+    path = root / name
+    path.write_bytes(fixture.document(carrier, *rows))
+    return path
+
+
+def mzt(playlist=P1, revision=V1, **fields):
+    return {"header": {**MZT["header"], "playlist": playlist, "revision": revision, **fields}}
+
+
+def mhm(number=1):
+    result = header("mhm")
+    result["header"]["generation"] = identity("generation", number)
+    for scope in ("selection", "inventory"):
+        result["header"][scope]["listeners"] = [L1]
+    return result
+
+
+def digest(path):
+    return sha256(path.read_bytes()).digest()
+
+
+def playlist_workflow(cli, codec, control, root):
+    fixture = Fixture(codec)
+    state = root / "state"
+    initialize = lambda: run(cli, "init", state)
+    with ThreadPoolExecutor(max_workers=2) as writers:
+        list(writers.map(lambda _: initialize(), range(2)))
+    assert stat.S_IMODE(state.stat().st_mode) == 0o700
+    database = state / "music-data.sqlite3"
+    assert stat.S_IMODE(database.stat().st_mode) == 0o600
+
+    import_file = lambda path, *options, **kwargs: run(cli, "import", state, path, *options, **kwargs)
+    first = mzt(ordering="top-voted", collaborative=True, voting=False, visibility="unlisted",
+                sources=[{"label": "Original source", "x": {"$tag": [900, 7]}}],
+                extensions={"test.a": {"$tag": [901, 8]}})
+    marked = annotation({"$withheld": "unclassified"})
+    p1 = put_document(fixture, root, "one", "mzt", first, recording(R1, "First title"),
+                      marked, occurrence(2, source={"source": 0, "opaque": [1, 2]}), occurrence(1, text=None))
+    p2 = put_document(fixture, root, "two", "mzt", mzt(P2, identity("revision", 2), name="Second playlist"),
+                      recording(R1, "Second title"), occurrence(3), occurrence(4))
+    import_file(p1, "--mzt-bytes", str(p1.stat().st_size - 1), code=3, rule="RESOURCE-REFUSED")
+    assert not run(control, "sources", state)
+    import_file(p1, "--mzt-bytes", str(p1.stat().st_size))
+
+    changed = put_document(fixture, root, "changed", "mzt", {**first, "header": {
+        **first["header"], "origin": identity("origin", 2)}}, recording(R1, "Refined title"),
+        marked, occurrence(2, source={"source": 0, "opaque": [1, 2]}), occurrence(1, text=None))
+    with ThreadPoolExecutor(max_workers=2) as writers:
+        list(writers.map(import_file, (p2, changed)))
+    before = digest(database)
+    initialize()
+    with ThreadPoolExecutor(max_workers=2) as writers:
+        list(writers.map(import_file, (changed, p2)))
+    assert digest(database) == before
+
+    output = root / "playlist-1"
+    second = root / "playlist-2"
+    run(cli, "export", state, P1, "private", output)
+    run(cli, "export", state, P2, "private", second)
+    out = records(run(cli, "dump", output))
+    out2 = records(run(cli, "dump", second))
+    assert out[0] == first
+    assert body("recording", out) == body("recording", out2) == [recording(R1, "First title")["recording"]]
+    assert [item["id"] for item in body("occurrence", out)] == [O2, O1]
+    assert [item["id"] for item in body("occurrence", out2)] == [identity("occurrence", 3), identity("occurrence", 4)]
+    assert [item["value"]["value"] for item in body("evidence", out)] == ["Refined title"]
+    assert [item["value"]["value"] for item in body("evidence", out2)] == ["Second title"]
+    assert body("evidence", out)[0]["attribution"]["label"] == identity("origin", 2)
+    assert body("occurrence", out)[0]["source"]["opaque"] == [1, 2]
+    assert body("occurrence", out)[1]["text"] is None
+
+    before_output = digest(output)
+    run(cli, "export", state, P1, "private", output, code=2, rule="OUTPUT-EXISTS")
+    assert digest(output) == before_output and not list(root.glob(".mdm-stage-*"))
+    run(cli, "export", state, P1, "sharing", root / "sharing", code=2)
+    run(cli, "export", state, identity("playlist", 99), "private", root / "unseen", code=1)
+    assert not (root / "unseen").exists() and not (root / "sharing").exists()
+    race = root / "export-race"
+    with ThreadPoolExecutor(max_workers=2) as writers:
+        def publish(_):
+            return subprocess.run([cli, "export", state, P1, "private", race],
+                                  capture_output=True, timeout=25).returncode
+        assert sorted(writers.map(publish, range(2))) == [0, 2]
+    assert digest(race) == before_output and not list(root.glob(".mdm-stage-*"))
+
+    repeat = put_document(fixture, root, "repeat", "mzt", mzt(
+        ordering="top-voted", origin=identity("origin", 2), updated_at=123),
+        recording(R1, "Refined title"), marked, occurrence(2), occurrence(1, text=None))
+    import_file(repeat)
+    held = records(run(control, "holdings", state))
+    assert sorted(item["value"]["value"] for item in body("evidence", held)) == ["Refined title", "Second title"]
+
+    # MHM extends an existing assertion of one exact playlist. Its serialized
+    # budget is independent of the explicitly tiny MZT cap.
+    fill = put_document(fixture, root, "fill", "mhm", mhm(), annotation("disclosed"))
+    import_file(fill, "--mzt-bytes", "0")
+    published = root / "filled"
+    run(cli, "export", state, P1, "private", published)
+    filled = records(run(cli, "dump", published))
+    assert body("annotation", filled) == [annotation("disclosed")["annotation"]]
+    assert filled[0]["header"]["updated_at"] == 123
+
+    backwards = root / "backwards"
+    run(cli, "init", backwards)
+    run(cli, "import", backwards, fill)
+    run(cli, "import", backwards, p1)
+    run(cli, "export", backwards, P1, "private", root / "reverse")
+    reverse = records(run(cli, "dump", root / "reverse"))
+    assert body("annotation", reverse) == body("annotation", filled)
+
+    more = mhm(2)
+    more["header"]["selection"]["histories"] = more["header"]["inventory"]["histories"] = [identity("history")]
+    new_history = {"history": {"id": identity("history"), "listener": L1, "kind": "native"}}
+    late_conflict = put_document(fixture, root, "conflict", "mhm", more, new_history, annotation("equivocation"))
+    run(cli, late_conflict)
+    before = digest(database)
+    original_sources = run(control, "sources", state)
+    import_file(late_conflict, code=1, rule=f"ADAPTER-IMMUTABLE {A1} value")
+    assert digest(database) == before and run(control, "sources", state) == original_sources
+
+    later = put_document(fixture, root, "later", "mhm", more, new_history, annotation("disclosed"))
+    run(control, "cancel", state, later, code=4, rule="CANCELLED")
+    assert run(control, "sources", state) == original_sources
+    with subprocess.Popen([control, "crash", state, later], stdout=subprocess.PIPE) as child:
+        try:
+            ready, _, _ = select.select([child.stdout], [], [], 10)
+            assert ready and child.stdout.readline() == b"journal open\n"
+        finally:
+            if child.poll() is None:
+                child.send_signal(signal.SIGKILL)
+    assert child.returncode == -signal.SIGKILL and run(control, "sources", state) == original_sources
+
+    data = later.read_bytes()
+    broken = root / "late-checksum"
+    broken.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    import_file(broken, code=1, rule="FRAME-CHECKSUM")
+    assert run(control, "sources", state) == original_sources
+    import_file(later)
+    import_file(later)
+    assert body("history", records(run(control, "holdings", state))) == [new_history["history"]]
+    accepted = run(control, "sources", state)
+    assert accepted.count(b'"generation":"' + identity("generation", 2).encode() + b'"') == 1
+
+    stale = put_document(fixture, root, "stale", "mzt", mzt(base_revision=identity("revision", 99)),
+                         recording(R1, "First title"), occurrence(1), occurrence(2))
+    import_file(stale, code=1, rule="PRECONDITION-STALE")
+    assert run(control, "sources", state) == accepted
+    proposal = put_document(fixture, root, "proposal", "mzt", mzt(base_revision={"$withheld": "personal"},
+                            ordering="manual"), recording(R1, "Proposal title"), occurrence(1), occurrence(2))
+    answer = b'{"outcome":"proposal"}\n'
+    assert import_file(proposal) == answer
+    received = run(control, "sources", state)
+    assert import_file(proposal) == answer and run(control, "sources", state) == received
+    proposed = records(b"\n".join(line[2:] for line in received.splitlines() if line.startswith(b"P ")))
+    assert proposed == records(run(cli, "dump", proposal))
+    run(cli, "export", state, P1, "private", root / "after-proposal")
+    assert records(run(cli, "dump", root / "after-proposal")) == filled
+
+    bundle = put_document(fixture, root, "bundle", "mlb", header("mlb"))
+    run(cli, bundle)
+    import_file(bundle, code=1, rule="ADAPTER-CARRIER")
+    assert run(control, "sources", state) == received
+    print("Playlist CLI, cross-carrier disclosure, retry, concurrent writers, late refusal and crash rollback passed")
+
+
+def open_fifo_writer(fifo, reader):
+    deadline = monotonic() + 5
+    while True:
+        try:
+            return os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as error:
+            if error.errno != ENXIO or reader.poll() is not None or monotonic() >= deadline:
+                raise
+            sleep(0.01)
+
+
+def same_descriptor(cli, codec, root):
+    fixture = Fixture(codec)
+    state = root / "descriptor-state"
+    run(cli, "init", state)
+    original = fixture.document("mzt", mzt())
+    alternate = fixture.document("mzt", mzt(P2, identity("revision", 2)))
+    fifo = root / "incoming"
+    os.mkfifo(fifo)
+    with subprocess.Popen([cli, "import", state, fifo], stderr=subprocess.PIPE) as reader:
+        try:
+            # Opening the writer pairs with the reader's single open.
+            with os.fdopen(open_fifo_writer(fifo, reader), "wb") as stream:
+                fifo.unlink()
+                fifo.write_bytes(alternate)
+                stream.write(original)
+            _, diagnostic = reader.communicate(timeout=10)
+            assert reader.returncode == 0, diagnostic
+        finally:
+            if reader.poll() is None:
+                reader.kill()
+    run(cli, "export", state, P1, "private", root / "descriptor-out")
+    run(cli, "export", state, P2, "private", root / "wrong-descriptor", code=1)
+    waiting = root / "waiting"
+    os.mkfifo(waiting)
+    with sqlite3.connect(state / "music-data.sqlite3") as locker:
+        locker.execute("BEGIN IMMEDIATE")
+        with subprocess.Popen([cli, "import", state, waiting], stderr=subprocess.PIPE) as reader:
+            try:
+                with os.fdopen(open_fifo_writer(waiting, reader), "wb") as stream:
+                    stream.write(alternate)
+                reader.send_signal(signal.SIGTERM)
+                _, diagnostic = reader.communicate(timeout=10)
+                assert reader.returncode == 4 and diagnostic == b"CANCELLED\n"
+            finally:
+                if reader.poll() is None:
+                    reader.kill()
+    run(cli, "export", state, P2, "private", root / "cancelled", code=1)
+
+
+def history_identity(cli, codec, control, contract, root):
+    state = root / "history"
+    run(cli, "init", state)
+    prefix = "conformance/scenarios/history-identity-equivalent"
+    full, orders = root / "full.mzt", root / "orders.mzt"
+    with tarfile.open(contract) as archive:
+        for index, path in enumerate((full, orders)):
+            path.write_bytes(archive.extractfile(f"{prefix}/input-{index}.mzt").read())
+    run(cli, "import", state, orders)
+    run(cli, "import", state, full)
+    run(cli, "export", state, P1, "private", root / "full-out")
+    original = records(run(cli, "dump", full))
+    observed = records(run(cli, "dump", root / "full-out"))
+    assert observed[0]["header"]["history"] == "full"
+    # All controls, including source-relative positions, come from one source.
+    assert observed[1:-1] == original[1:-1]
+    saved = run(control, "sources", state)
+
+    # Keep version and revision IDs/meaning but change the existing episode's
+    # opener to the initial revision. This is independently valid history.
+    body("trace", original)[0]["episodes"][0].pop("version")
+    body("trace", original)[0]["episodes"][0]["revision"] = 0
+    conflict = put_document(Fixture(codec), root, "episode", "mzt", *original[:-1])
+    run(cli, conflict)
+    run(cli, "import", state, conflict, code=1, rule=f"HISTORY-IDENTITY {identity('episode')}")
+    assert run(control, "sources", state) == saved
+
+    spoof_id = identity("episode")
+    spoof = {"ext": {"id": spoof_id, "kind": "test.spoof/1", "about": [R1], "value": 0}}
+    # The extension ID uses valid TypeID spelling but belongs to a held
+    # episode, which is absent from this independent document.
+    forged = put_document(Fixture(codec), root, "forged", "mzt", mzt(),
+                          recording(R1, "Example"), occurrence(1), spoof)
+    run(cli, forged)
+    run(cli, "import", state, forged, code=1, rule=f"ID-KIND {spoof_id}")
+    assert run(control, "sources", state) == saved
+
+
+def main():
+    cli, codec, control, contract = map(Path, sys.argv[1:])
+    # State and rollback journals use the build filesystem.
+    with TemporaryDirectory(dir=cli.parent, prefix="adapter-test-") as scratch:
+        root = Path(scratch)
+        playlist_workflow(cli, codec, control, root)
+        same_descriptor(cli, codec, root)
+        history_identity(cli, codec, control, contract, root)
+
+
+if __name__ == "__main__":
+    main()
