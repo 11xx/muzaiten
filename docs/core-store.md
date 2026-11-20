@@ -132,7 +132,11 @@ same-listener the lowest listener ID represents an active component.
 Original keys and subjects remain intact across grouping changes.
 
 Mutation results identify the reprojected original keys and affected alias
-members at the committed Core frontier. Reprojection uses the union of old
+members at the committed Core frontier. A change to effective installation
+trust also reports the origin and its new trust status, even if that origin
+has no revisions in Core. Adding or removing an overlapping basis reports
+a durable basis change without signalling a change to effective trust.
+Reprojection uses the union of old
 and new components. Assertion admission, policy rows and derived indexes
 participate in the same transaction. Resource and cancellation failures
 roll it back. Each graph operation budgets up to 262,144 units of graph

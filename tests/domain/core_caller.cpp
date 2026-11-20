@@ -64,6 +64,8 @@ void print(const CatalogueCommit &commit, bool scope)
     std::cout << "committed " << commit.frontier << ' ' << commit.changed << '\n';
     if (!scope) return;
     std::cout << "keys " << commit.invalidation.links.size() << ' ' << commit.invalidation.annotations.size() << '\n';
+    if (const auto &trust = commit.invalidation.trust)
+        std::cout << "trust " << trust->origin << (trust->trusted ? " trusted" : " untrusted") << '\n';
     for (const auto &[relation, id] : commit.invalidation.aliases)
         std::cout << (relation == AliasRelation::SameAs ? "same-as" : "same-listener") << ' ' << id << '\n';
 }

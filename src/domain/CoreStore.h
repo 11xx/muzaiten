@@ -152,10 +152,16 @@ struct AliasMember {
     auto operator<=>(const AliasMember &) const = default;
 };
 
+struct OriginTrustChange {
+    std::string origin;
+    bool trusted;
+};
+
 struct CoreInvalidation {
     std::vector<LinkKey> links;
     std::vector<AnnotationKey> annotations;
     std::vector<AliasMember> aliases;
+    std::optional<OriginTrustChange> trust;
 };
 
 struct CatalogueCommit {

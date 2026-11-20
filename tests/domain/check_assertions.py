@@ -159,10 +159,12 @@ def causal(store):
     assert read_annotations(store, A, "selected", FOREIGN)["heads"] == [ANN(2)]
     assert read_annotations(store, A, "selected")["heads"] == []
     assert store.run("trust", FOREIGN) == "none"
-    assert store.run("trust-user", "grant", FOREIGN).splitlines() == ["committed 4 1", "keys 0 1"]
+    assert store.run("trust-user", "grant", FOREIGN).splitlines() == [
+        "committed 4 1", "keys 0 1", f"trust {FOREIGN} trusted"]
     assert read_annotations(store, A)["heads"] == [ANN(3)]
     assert store.run("trust-user", "grant", FOREIGN).splitlines() == ["committed 4 0", "keys 0 0"]
-    assert store.run("trust-user", "revoke", FOREIGN).splitlines() == ["committed 5 1", "keys 0 1"]
+    assert store.run("trust-user", "revoke", FOREIGN).splitlines() == [
+        "committed 5 1", "keys 0 1", f"trust {FOREIGN} untrusted"]
     assert read_annotations(store, A)["heads"] == [ANN(1), ANN(3)]
     assert store.run("trust-user", "revoke", FOREIGN).splitlines() == ["committed 5 0", "keys 0 0"]
     assert store.run("trust-user", "grant", own).splitlines() == ["committed 6 1", "keys 0 0"]
@@ -215,6 +217,16 @@ def overlapping_trust(store):
     assert read_annotations(store, A)["heads"] == [ANN(1)] and store.run("trust", FOREIGN) == "none"
 
 
+def trust_without_core_revisions(store):
+    """An effective origin change remains observable with no Core keys to reproject."""
+    store.run("init")
+    assert store.run("trust-user", "grant", FOREIGN).splitlines() == [
+        "committed 1 1", "keys 0 0", f"trust {FOREIGN} trusted"]
+    assert store.run("trust-user", "grant", FOREIGN).splitlines() == ["committed 1 0", "keys 0 0"]
+    assert store.run("trust-user", "revoke", FOREIGN).splitlines() == [
+        "committed 2 1", "keys 0 0", f"trust {FOREIGN} untrusted"]
+
+
 def aliases(store):
     """A lost bridge invalidates both remnants, including a former dissolved component."""
     _, _, own, _ = store.run("init").split()
@@ -234,7 +246,8 @@ def aliases(store):
         dict(key=[A, "same-as", B], reason="contradicted"), dict(key=[A, "same-as", C], reason="negative"),
         dict(key=[B, "same-as", C], reason="contradicted")]}
     grant = store.run("trust-user", "grant", FOREIGN)
-    assert grant.splitlines() == ["committed 2 1", "keys 1 0", *["same-as " + r for r in (A, B, C)]]
+    assert grant.splitlines() == ["committed 2 1", "keys 1 0", f"trust {FOREIGN} trusted",
+                                  *["same-as " + r for r in (A, B, C)]]
     assert group(store, B) == group(store, B, "all")
 
     with subprocess.Popen(store.command("graph-snapshot", "same-as", B), stdin=subprocess.PIPE,
@@ -473,7 +486,7 @@ def check(caller, native, archive, old_binary=None, reference=None):
     with TemporaryDirectory(prefix="mzt-core-graph-") as location:
         root = Path(location)
         migration(caller, root, old_binary)
-        for test in (causal, overlapping_trust, aliases, authority):
+        for test in (causal, overlapping_trust, trust_without_core_revisions, aliases, authority):
             test(Caller(caller, root / test.__name__))
         corpus(caller, native, archive, root, reference)
 

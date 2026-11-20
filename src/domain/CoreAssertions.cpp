@@ -386,6 +386,7 @@ CatalogueCommit changeUserTrust(const Database &db, std::string_view origin, Use
     }
     GraphChanges changes;
     bool changed = false;
+    std::optional<OriginTrustChange> trustChange;
     if (id) {
         Query originKind(db, R"(SELECT i.required_kind,r.kind FROM identity i LEFT JOIN record r USING(rid)
             WHERE i.rid=?1)", *id);
@@ -400,6 +401,7 @@ CatalogueCommit changeUserTrust(const Database &db, std::string_view origin, Use
         }
         changed = sqlite3_changes(db.get()) != 0;
         if (changed && before != storedTrust(db, *id)) {
+            trustChange = OriginTrustChange{std::string(origin), !before};
             for (const auto kind : {Link, Annotation}) {
                 Query keys(db, std::format("SELECT DISTINCT k FROM {} WHERE origin_rid=?1",
                     revisionTables(kind).revision), *id);
@@ -411,6 +413,7 @@ CatalogueCommit changeUserTrust(const Database &db, std::string_view origin, Use
         }
     }
     auto scope = reprojectGraph(db, changes, budget);
+    scope.trust = std::move(trustChange);
     const auto frontier = commitFrontier(db, changed);
     budget.step();
     tx.commit();
