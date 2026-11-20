@@ -408,7 +408,6 @@ void ExtensionsDialog::showSignIn(const ExtensionSignIn::View &view, const Exten
         secret = new QLineEdit(dialog);
         secret->setEchoMode(QLineEdit::Password);
         secret->setInputMethodHints(Qt::ImhHiddenText | Qt::ImhNoPredictiveText | Qt::ImhSensitiveData);
-        secret->setMaxLength(1024);
         layout->addWidget(secret);
         action = QStringLiteral("Submit");
     } else if (std::holds_alternative<Loopback>(prompt.form)) {
@@ -432,11 +431,15 @@ void ExtensionsDialog::showSignIn(const ExtensionSignIn::View &view, const Exten
     accept->setObjectName(QStringLiteral("extensionSignInAccept"));
     accept->setAutoDefault(false);
     accept->setEnabled(!secret && !prompt.waiting);
-    if (secret) connect(secret, &QLineEdit::textChanged, accept, [accept](const QString &text) {
-        accept->setEnabled(!text.isEmpty() && text.toUtf8().size() <= 1024 && std::ranges::none_of(text, [](QChar ch) {
-            return ch.category() == QChar::Other_Control || ch.category() == QChar::Other_Format;
-        }));
-    });
+    if (secret) {
+        auto *limit = label(QStringLiteral("Enter valid text of at most 1,024 UTF-8 bytes."));
+        limit->hide();
+        connect(secret, &QLineEdit::textChanged, accept, [accept, limit](const QString &text) {
+            const bool valid = validMaskedValue(text);
+            accept->setEnabled(valid);
+            limit->setVisible(!text.isEmpty() && !valid);
+        });
+    }
     connect(accept, &QPushButton::clicked, dialog, [this, dialog, choices, secret, accept, opensUrl, ticket = prompt.ticket] {
         if (!m_client || m_prompt != dialog) return;
         if (opensUrl) {

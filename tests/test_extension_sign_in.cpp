@@ -247,7 +247,18 @@ private slots:
             auto *field = sheet(manager)->findChild<QLineEdit *>();
             QVERIFY(field);
             QCOMPARE(field->echoMode(), QLineEdit::Password);
-            QTest::keyClicks(field, u"synthetic-masked-sentinel"_s);
+            if (mode == u"masked-input"_s) {
+                field->insert(QString(1025, u'x'));
+                QVERIFY(!accept(manager)->isEnabled());
+                field->setText(QString(513, u'é'));
+                QVERIFY(!accept(manager)->isEnabled());
+                auto value = u"synthetic-masked-sentinel👩\u200d💻"_s;
+                value += QString(1024 - value.toUtf8().size(), u'x');
+                field->setText(value);
+                QVERIFY(accept(manager)->isEnabled());
+            } else {
+                QTest::keyClicks(field, u"synthetic-masked-sentinel"_s);
+            }
         }
         if (mode == u"device-code"_s) {
             const auto labels = sheet(manager)->findChildren<QLabel *>();

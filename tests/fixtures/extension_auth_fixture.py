@@ -36,6 +36,9 @@ args.add_argument("--case", required=True)
 args = args.parse_args()
 mode = args.case
 secret = "synthetic-masked-sentinel"
+if mode == "masked-input":
+    secret += "👩\u200d💻"
+    secret += "x" * (1024 - len(secret.encode()))
 code = "synthetic-code-sentinel"
 url = "https://sign-in.example.invalid/start?opaque=synthetic-url-sentinel"
 context = {}

@@ -10,6 +10,7 @@
 
 namespace ExtensionSignIn {
 inline const auto capability = QStringLiteral("auth.interaction");
+bool validMaskedValue(const QString &value);
 
 struct Confirm {};
 struct Choice { QString id, label; };

@@ -231,7 +231,7 @@ an optional browser ticket paired with its loopback ticket.
 | `open-url` | `url`, optionally `callback_ticket` for the pending loopback in this flow | `opened` |
 | `loopback-wait` | `path` (128 bytes, slash-separated nonempty segments of ASCII letters, digits, underscore and hyphen) | `callback`, `{"code":"callback-code"}`, or `denied` without details |
 | `device-code` | `url`, plain `code` (64 bytes), and required `expires_in_ms` | `opened` |
-| `masked-input` | `credential` of `password`, `token` or `one-time-code` | `submitted`, `{"value":"user-input"}` (1,024 bytes) |
+| `masked-input` | `credential` of `password`, `token` or `one-time-code` | `submitted`, `{"value":"user-input"}` with the exact entered text (1–1,024 UTF-8 bytes) |
 
 URLs are HTTPS, contain a host, exclude user information, and take up to
 4,096 bytes. The sheet shows the destination authority. Launch requires

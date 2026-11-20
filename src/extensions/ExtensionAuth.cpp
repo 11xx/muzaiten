@@ -82,6 +82,13 @@ std::optional<Form> parseForm(const QJsonObject &params)
 }
 }
 
+bool ExtensionSignIn::validMaskedValue(const QString &value)
+{
+    constexpr qsizetype byteLimit = 1024;
+    return !value.isEmpty() && value.size() <= byteLimit && value.isValidUtf16()
+        && value.toUtf8().size() <= byteLimit;
+}
+
 QUrl Launch::claim()
 {
     auto expected = Status::Pending;
@@ -340,7 +347,7 @@ void ExtensionAuth::answer(const QString &id, const QString &value)
         if (std::ranges::any_of(choice->options, [&value](const auto &option) { return option.id == value; }))
             complete(id, QStringLiteral("chosen"), {{QStringLiteral("id"), value}});
     } else if (std::holds_alternative<MaskedInput>(form)) {
-        if (!bounded({{QStringLiteral("value"), value}}, QStringLiteral("value"), 1024).isEmpty())
+        if (validMaskedValue(value))
             complete(id, QStringLiteral("submitted"), {{QStringLiteral("value"), value}});
     } else if (ticket->callback && value.isEmpty()) {
         ticket->callback->arm();
