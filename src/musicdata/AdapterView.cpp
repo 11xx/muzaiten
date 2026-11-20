@@ -536,7 +536,7 @@ void runView(const ViewRequest &query, ViewHoldings &holdings, ViewOutput &out, 
 
 void queryAdapterView(const std::filesystem::path &state, const Value &request, std::ostream &output,
     const AdapterOptions &options)
-{
+try {
     const auto query = readViewRequest(request);
     auto settings = options.io;
     constexpr auto responseLimit = std::uint64_t{16} << 20;
@@ -554,6 +554,8 @@ void queryAdapterView(const std::filesystem::path &state, const Value &request, 
         transaction.commit();
     }
     staged.publish(&output);
+} catch (const std::system_error &) {
+    throw CodecError("ADAPTER-IO");
 }
 
 }

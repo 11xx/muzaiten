@@ -4,24 +4,23 @@
 #include "Twin.h"
 
 namespace muzaiten::musicdata {
-Value readAdapterRequest(const char *path, const AdapterOptions &options)
+namespace {
+
+constexpr auto requestLimit = 1ULL << 20;
+
+Value jsonRequest(std::istream &stream, TransformContext &context)
 {
-    constexpr auto requestLimit = 1ULL << 20;
-    TransformContext context(options.io);
-    TransformInput input(context);
-    auto &stream = input.open(path);
-    input.restrictTo(requestLimit);
     std::pmr::string json(&context.memory);
     std::array<char, 8192> chunk;
     while (stream) {
+        context.checkpoint();
         stream.read(chunk.data(), chunk.size());
         json.append(chunk.data(), static_cast<std::size_t>(stream.gcount()));
     }
+    context.checkpoint();
     requireRule(stream.eof(), "FRAME-IO");
     return parseRequestJson(json, &context.memory);
 }
-
-namespace {
 
 std::vector<std::string> requestList(const Value *value, const char *rule)
 {
@@ -37,6 +36,24 @@ std::vector<std::string> requestList(const Value *value, const char *rule)
     return result;
 }
 
+}
+
+Value readAdapterRequest(const char *path, const AdapterOptions &options)
+{
+    TransformContext context(options.io);
+    TransformInput input(context);
+    auto &stream = input.open(path);
+    input.restrictTo(requestLimit);
+    return jsonRequest(stream, context);
+}
+
+Value readAdapterRequest(std::istream &input, const AdapterOptions &options)
+{
+    TransformContext context(options.io);
+    CountedInput bounded(*input.rdbuf(), context.report.serializedBytes, requestLimit, options.io.cancelled);
+    std::istream stream(&bounded);
+    stream.exceptions(std::ios::badbit);
+    return jsonRequest(stream, context);
 }
 
 HistorySelection readAdapterSelection(const char *path, const AdapterOptions &options)

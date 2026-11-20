@@ -65,7 +65,9 @@ std::optional<int> runAdapterCommand(int argc, char **argv)
             std::cout << "{\"outcome\":\"proposal\"}\n" << std::flush;
         return std::cout ? 0 : 2;
     } else if (operation == "view" && argc == 4) {
-        queryAdapterView(argv[2], readAdapterRequest(argv[3], options), std::cout, options);
+        const auto request = std::string_view(argv[3]) == "-"
+            ? readAdapterRequest(std::cin, options) : readAdapterRequest(argv[3], options);
+        queryAdapterView(argv[2], request, std::cout, options);
     } else if ((operation == "export" || operation == "export-history")
         && (argc == 6 || argc == 7) && std::string_view(argv[5]) != "-") {
         const std::string_view profile(argv[4]);

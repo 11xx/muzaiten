@@ -3,6 +3,7 @@
 from itertools import permutations
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
@@ -114,6 +115,9 @@ def values(cli, fixture, root):
         store.request(json.dumps(selection | {"selection": invalid}), code=1, rule="VIEW-SELECTION")
     store.request(json.dumps(dict(view="citation", revision=annotation_id(99))), code=1, rule="VIEW-UNHELD")
     store.request('{"view":"count"}', code=1, rule="VIEW-UNKNOWN")
+    result = subprocess.run([cli, "view", store.state, "-"], input=b'{"view":"diagnostics"}',
+                            capture_output=True, timeout=25)
+    assert (result.returncode, result.stdout, result.stderr) == (0, b'{"diagnostics":[]}\n', b"")
     store.request(" " * (1 << 20) + '{"view":"diagnostics"}', code=3, rule="RESOURCE-REFUSED")
 
 
