@@ -3,6 +3,7 @@
 from contextlib import closing
 from itertools import product
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -13,7 +14,7 @@ from tempfile import TemporaryDirectory
 tests = Path(__file__).resolve().parent
 sys.path[:0] = [str(tests), str(tests.parent / "musicdata")]
 
-from check_paired import A1, A2, A5, ACTOR, B, C, H, L, R, Pair
+from check_paired import A1, A2, A5, ACTOR, B, C, H, L, R, Pair, scoped
 from check_history import MARK, listen
 from check_reader import annotation, link, row
 from check_structure import identity
@@ -238,6 +239,164 @@ def out_of_order(make_pair, root):
     print("A late causal parent did not revive a retracted direct binding or its recording count")
 
 
+def singleton_cost(make_pair, root):
+    """Unrelated singleton overrides must leave filtered VM work bounded."""
+    request = count_requests(view="count", recording=R)
+    payload = (json.dumps(request) + "\n").encode() * 6
+
+    def run(size, distinct):
+        pair = make_pair(root / f"{size}-{distinct}")
+        pair.call("init")
+        pair.call("trust", "grant", ACTOR, "grant")
+        core = [row("recording"), row("recording", 2)]
+        history = [row("history", listener=L, kind="native"), listen(1, recording=R)]
+        for i in range(size):
+            n = 3 + i
+            target = identity("recording", n) if distinct else B
+            eid = identity("listen", n)
+            if distinct:
+                core.append(row("recording", n))
+            if i % 2:
+                history += [listen(n, recording=target), annotation(n, eid, kind="excluded/1", value={}, origin=ACTOR)]
+            else:
+                history += [listen(n), link(n, eid, target, "listen-of", state="accepted", origin=ACTOR)]
+        pair.observe("load", core=core, history=history)
+        completed = subprocess.run(pair.args("count-views"), input=payload, capture_output=True,
+                                   env={**os.environ, "MZT_COUNT_COST": "1"}, check=True, timeout=15)
+        results = [json.loads(line) for line in completed.stdout.splitlines() if line.startswith(b"{")]
+        assert len(results) == 6
+        for answer in results:
+            assert answer["universe"] == size + 1, answer
+            assert {k: v for k, v in answer["buckets"].items() if v} == {
+                "counted": 1, "excluded": size // 2, "bound_elsewhere": size // 2,
+            }, answer
+        cost = next(line for line in completed.stderr.splitlines() if line.startswith(b"read-vm-fullscan "))
+        return int(cost.split()[1])
+
+    for distinct in (False, True):
+        small, large = [run(n, distinct) for n in (16, 1024)]
+        assert large <= small + 512, ("unrelated singleton overrides increased filtered SQLite VM work",
+                                      distinct, small, large)
+        print(f"Six filtered reads, distinct targets {distinct}, 16 vs 1024 overrides: {small} vs {large} VM steps")
+
+
+def singleton_transitions(make_pair, root):
+    pair = make_pair(root)
+    pair.call("init")
+    extra, foreign = (identity("history", i) for i in (2, 3))
+    a3, a4 = (identity("listen", i) for i in (3, 4))
+    anchor = listen(1, recording=R)
+    core = [row("recording"), row("recording", 2)]
+    def edge(number, subject, target, relation, state, supersedes=()):
+        return link(number, subject, target, relation, state=state, origin=ACTOR,
+                    supersedes=[identity("link", i) for i in supersedes])
+
+    def apply(command, *records, **options):
+        return pair.observe(command, history=[anchor, *records], **options)
+
+    def check(positive, candidates, **fields):
+        result = pair.view(recording=R, **fields)
+        assert {k: v for k, v in result["buckets"].items() if v} == positive, result
+        assert (result["candidate_edges"], result["candidate_components"]) == candidates, result
+        assert sum(positive.values()) == result["universe"] == 4, result
+        return result
+
+    pair.call("trust", "grant", ACTOR, "grant")
+    pair.observe("seed", core=core, history=[
+        row("history", listener=L, kind="native"), row("history", 2, listener=L, kind="imported"),
+        row("history", 3, listener=identity("listener", 3), kind="native"),
+        anchor, listen(2, history=extra, witness="provider-row", recording=MARK),
+        listen(3, history=extra, witness="provider-row", recording=B), listen(4, recording=R),
+        listen(5, history=foreign, recording=R), edge(1, A1, A2, "same-listen", "candidate"),
+        edge(2, A1, a4, "same-listen", "candidate"),
+    ])
+    initial = dict(counted=2, unbound=1, bound_elsewhere=1)
+    check(initial, (1, 2))
+    subset = check(dict(unbound=1, bound_elsewhere=1, out_of_scope=2), (0, 0), histories=[extra, foreign])
+    assert subset["ignored_histories"] == [foreign], subset
+    assert pair.view()["candidate_edges"] == 2
+
+    bind = edge(3, A2, R, "listen-of", "accepted")
+    # The pinned scan sees the old aggregate both before and after an
+    # acknowledged ingress updates the singleton in the writer's cut.
+    result = pair.call("count-overlap", "bind", R, L, data=scoped([row("recording")], [anchor, bind]))
+    assert result.splitlines()[0] == "counts 2 2 3", result
+    current = check(dict(counted=3, bound_elsewhere=1), (2, 3))
+    assert pair.view(recording=R, trust=SELECTED) == current
+
+    to_b = edge(5, A2, B, "listen-of", "accepted")
+    apply("redirect", edge(4, A2, R, "listen-of", "retracted", [3]), to_b)
+    check(dict(counted=2, bound_elsewhere=2), (1, 2))
+    pair.core("merge-recording", edge(6, R, B, "same-as", "accepted"))
+    check(dict(counted=4), (2, 3))
+    pair.core("split-recording", edge(7, R, B, "same-as", "retracted", [6]))
+    check(dict(counted=2, bound_elsewhere=2), (1, 2))
+
+    retract = edge(8, A2, B, "listen-of", "retracted", [5])
+    apply("retract", retract, fault="derived-before")
+    check(initial, (1, 2))
+    assert apply("retract", retract).splitlines()[0].endswith(" 1")
+
+    mark = annotation(1, a4, kind="excluded/1", value={}, origin=ACTOR)
+    apply("set", mark, fault="derived-after")
+    check(dict(counted=1, excluded=1, unbound=1, bound_elsewhere=1), (0, 0))
+    assert apply("set", mark).splitlines()[0].endswith(" 1")
+    clear = annotation(2, a4, kind="excluded/1", state="cleared", origin=ACTOR)
+    del clear["annotation"]["value"]
+    apply("conflict", clear)
+    check(dict(counted=1, exclusion_conflict=1, unbound=1, bound_elsewhere=1), (0, 0))
+    resolution = annotation(3, a4, kind="excluded/1", state="cleared", origin=ACTOR,
+                            supersedes=[identity("annotation", 1)])
+    del resolution["annotation"]["value"]
+    apply("clear", resolution)
+    check(initial, (1, 2))
+
+    apply("rebind", edge(9, A2, R, "listen-of", "accepted", [4]))
+    check(dict(counted=3, bound_elsewhere=1), (2, 3))
+    apply("merge-listen", edge(10, A1, A2, "same-listen", "accepted", [1]))
+    merged = check(dict(counted=2, merged=1, bound_elsewhere=1), (1, 2))
+    assert merged["merged_by_rule"] == {"undeclared": 1}, merged
+    check(dict(counted=2, out_of_scope=2), (1, 2), histories=[H])
+    apply("split-listen", edge(11, A1, A2, "same-listen", "candidate", [10]))
+    check(dict(counted=3, bound_elsewhere=1), (2, 3))
+    pair.call("trust", "revoke", ACTOR, "revoke")
+    check(initial, (0, 0))
+    pair.call("trust", "restore", ACTOR, "grant")
+    check(dict(counted=3, bound_elsewhere=1), (2, 3))
+    apply("disclose", listen(2, history=extra, witness="provider-row", recording=B))
+    check(dict(counted=3, bound_elsewhere=1), (2, 3))
+    assert pair.view("binding", listen=A2)["entry"]["basis"] == "link"
+    apply("ambiguous-singleton", edge(12, A2, B, "listen-of", "accepted", [8]))
+    ambiguous = dict(counted=2, ambiguous_binding=1, bound_elsewhere=1)
+    check(ambiguous, (1, 2))
+    assert pair.view(recording=B)["buckets"]["ambiguous_binding"] == 1
+    pair.core("merge-ambiguous", edge(13, R, B, "same-as", "accepted", [7]))
+    check(dict(counted=4), (2, 3))
+    pair.core("split-ambiguous", edge(14, R, B, "same-as", "retracted", [13]))
+    check(ambiguous, (1, 2))
+    apply("unbind-disclosed", edge(15, A2, R, "listen-of", "retracted", [9]),
+          edge(16, A2, B, "listen-of", "retracted", [12]))
+    check(dict(counted=2, bound_elsewhere=2), (1, 2))
+    assert pair.view("binding", listen=A2)["entry"]["basis"] == "witness"
+    pair.verify()
+    print("Singleton retraction, trust, alias, conflict, candidate and group transitions preserve exact paired counts")
+
+
+def singleton_cancel(make_pair, root):
+    pair = make_pair(root)
+    pair.call("init")
+    local = pair.run("history-meta").split()[1]
+    pair.call("trust", "grant", ACTOR, "grant")
+    new = identity("listen", 90)
+    pair.observe("future-mark", history=[row("history", listener=L, kind="native"), listen(1, recording=R),
+        annotation(1, new, listener=local, kind="excluded/1", value={}, origin=ACTOR)])
+    pair.call("cancel-derived", new, R, "excluded")
+    assert pair.single("listen", new, "-", R, 1234).split()[1] == "1"
+    count = pair.view(listener=local, recording=R)
+    assert count["universe"] == 1 and count["buckets"]["excluded"] == 1, count
+    print("Cancellation before derived commit preserves one excluded native play on retry and restart")
+
+
 def schema2(pair):
     """Reopen a populated schema 2 pair, preserving the original ledger and witnesses."""
     statements = ("SELECT * FROM ops_command", "SELECT * FROM ops_pair_receipt", "SELECT * FROM history_record",
@@ -250,8 +409,58 @@ def schema2(pair):
     assert [path.read_bytes() for path in paths] == witnesses
     assert old == _history_rows(pair.history, statements)
     with closing(sqlite3.connect(pair.history)) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (3,)
+        assert db.execute("PRAGMA user_version").fetchone() == (4,)
     assert pair.single("listen", A2, "-", R, 1234).split()[1] == "1"
+
+
+def schema3(pair):
+    """Rebuild a populated schema 3 projection through the paired opener."""
+    def private_rows(path):
+        with closing(sqlite3.connect(path)) as db:
+            tables = db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT GLOB 'sqlite_*' AND name NOT GLOB 'history_count_*'"
+            ).fetchall()
+            return {table: db.execute(f'SELECT * FROM "{table}" ORDER BY 1').fetchall() for table, in tables}
+
+    stores = (pair.file, pair.history)
+    witnesses = [Path(str(path) + ".accepted") for path in stores]
+    original = [path.read_bytes() for path in witnesses]
+    old = [private_rows(path) for path in stores]
+    for path, version in zip(stores, (6, 3), strict=True):
+        with closing(sqlite3.connect(path)) as db:
+            assert db.execute("PRAGMA user_version").fetchone() == (version,)
+    filtered = pair.view(recording=R)
+    assert {k: v for k, v in filtered["buckets"].items() if v} == {
+        "counted": 2, "excluded": 1, "bound_elsewhere": 2,
+    }, filtered
+    assert (filtered["candidate_edges"], filtered["candidate_components"]) == (1, 2), filtered
+    all_rows = pair.view("recording-counts")["recordings"]
+    assert [(r["recording"], r["counted"]) for r in all_rows] == [(R, 2), (B, 2)], all_rows
+    assert pair.view("binding", listen=A2)["entry"]["basis"] == "link"
+    assert pair.view("binding", listen=identity("listen", 4))["entry"]["basis"] == "witness"
+    assert pair.view("binding", listen=A5)["entry"]["recording"] == R
+    assert old == [private_rows(path) for path in stores]
+    assert original == [path.read_bytes() for path in witnesses]
+    for path, version in zip(stores, (6, 4), strict=True):
+        with closing(sqlite3.connect(path)) as db:
+            assert db.execute("PRAGMA user_version").fetchone() == (version,)
+    assert pair.single("listen", identity("listen", 90), "-", R, 1234).split()[1] == "1"
+    pair.verify()
+    print("Genuine History 3 upgrade preserved Core 6, receipts, acknowledgements, trust and prior repairs")
+
+
+def unpack_pair(make_pair, root, version):
+    fixture = Path(__file__).parent / "fixtures" / f"history-v{version}.tar.gz"
+    with tarfile.open(fixture, "r:gz") as archived:
+        generation = archived.extractfile("generation.txt").read().decode()
+        pair = make_pair(root, generation)
+        pair.file.parent.mkdir(mode=0o700, parents=True)
+        for name in ("core.sqlite", "history.sqlite", "core.sqlite.accepted", "history.sqlite.accepted"):
+            path = pair.file.parent / name
+            path.write_bytes(archived.extractfile(name).read())
+            path.chmod(0o600)
+    return pair
 
 
 def _history_rows(path, statements):
@@ -274,21 +483,16 @@ def main():
         return
     with TemporaryDirectory(prefix="domain-counts-") as temp:
         root = Path(temp)
-        fixture = Path(__file__).parent / "fixtures" / "history-v2.tar.gz"
-        with tarfile.open(fixture, "r:gz") as archive_v2:
-            generation = archive_v2.extractfile("generation.txt").read().decode()
-            pair = make_pair(root / "schema2", generation)
-            pair.file.parent.mkdir(mode=0o700, parents=True)
-            for name in ("core.sqlite", "history.sqlite", "core.sqlite.accepted", "history.sqlite.accepted"):
-                path = pair.file.parent / name
-                path.write_bytes(archive_v2.extractfile(name).read())
-                path.chmod(0o600)
-        schema2(pair)
+        schema2(unpack_pair(make_pair, root / "schema2", 2))
         print("Genuine schema 2 original facts, receipts and witness bytes preserved")
+        schema3(unpack_pair(make_pair, root / "schema3", 3))
         corpus(make_pair, native, archive, root, reference)
         transitions(make_pair, root / "transitions")
         listener_scope(make_pair, root / "listener-scope")
         out_of_order(make_pair, root / "out-of-order")
+        singleton_transitions(make_pair, root / "singleton-transitions")
+        singleton_cancel(make_pair, root / "singleton-cancel")
+        singleton_cost(make_pair, root / "singleton-cost")
 
 
 if __name__ == "__main__":

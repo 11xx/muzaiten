@@ -25,11 +25,60 @@ void checkProjection(const Database &db, const PairedCut &cut)
         fail(CoreErrorCode::RecoveryRequired, "History count index has not reached the paired cut");
 }
 
+enum class SingletonBucket : RowId { Counted = 0, Ambiguous = 1, Unbound = 2, Excluded = 3, ExclusionConflict = 4 };
+
+void addSingletonDelta(const Database &db, RowId history, std::string_view raw, Exclusion exclusion, bool ambiguous,
+    const std::set<std::string> &targets, RowId direction)
+{
+    if (exclusion == Exclusion::None && !ambiguous
+        && (raw.empty() ? targets.empty() : targets.size() == 1 && *targets.begin() == raw)) return;
+
+    // Empty recording keys hold lineage-wide adjustments.
+    const auto add = [&](std::string_view recording, SingletonBucket bucket, RowId change) {
+        write(db, R"(INSERT INTO history_count_singleton_delta VALUES(?1,?2,?3,?4)
+            ON CONFLICT(history_rid,recording,bucket) DO UPDATE SET entries=entries+excluded.entries)",
+            history, recording, static_cast<RowId>(bucket), change);
+    };
+    add(raw, raw.empty() ? SingletonBucket::Unbound : SingletonBucket::Counted, -direction);
+    if (exclusion != Exclusion::None) {
+        add({}, exclusion == Exclusion::Excluded ? SingletonBucket::Excluded : SingletonBucket::ExclusionConflict,
+            direction);
+    } else if (targets.empty()) {
+        add({}, SingletonBucket::Unbound, direction);
+    } else {
+        for (const auto &target : targets)
+            add(target, ambiguous ? SingletonBucket::Ambiguous : SingletonBucket::Counted, direction);
+    }
+}
+
+std::set<std::string> componentTargets(const Database &db, RowId root)
+{
+    std::set<std::string> targets;
+    Query entries(db, "SELECT recording FROM history_count_target WHERE root=?1", root);
+    while (entries.next()) targets.emplace(entries.text(0));
+    return targets;
+}
+
+void retractSingleton(const Database &db, RowId root)
+{
+    Query prior(db, R"(SELECT l.history_rid,c.singleton_recording,c.exclusion,c.ambiguous
+        FROM history_count_component c JOIN history_listen l ON l.rid=c.root
+        WHERE c.root=?1 AND c.singleton_recording IS NOT NULL)", root);
+    if (prior.next())
+        addSingletonDelta(db, prior.integer(0), prior.text(1), static_cast<Exclusion>(prior.integer(2)),
+            prior.integer(3) != 0, componentTargets(db, root), -1);
+}
+
 void saveComponent(const Database &db, const PlayComponent &component, std::string_view owner, std::string_view neighbourhood)
 {
-    const auto root = component.members.front()->rid;
-    write(db, "INSERT INTO history_count_component VALUES(?1,?2,?3,?4,?5)", root, owner,
-        static_cast<RowId>(component.exclusion), static_cast<RowId>(component.ambiguous), component.rule);
+    const auto &first = *component.members.front();
+    const auto root = first.rid;
+    const bool singleton = component.members.size() == 1;
+    const auto raw = singleton ? std::optional<std::string_view>(first.recording) : std::nullopt;
+    write(db, "INSERT INTO history_count_component VALUES(?1,?2,?3,?4,?5,?6)", root, owner,
+        static_cast<RowId>(component.exclusion), static_cast<RowId>(component.ambiguous), component.rule, raw);
+    if (singleton)
+        addSingletonDelta(db, first.history, first.recording, component.exclusion, component.ambiguous, component.targets, 1);
     for (const auto *member : component.members)
         write(db, "INSERT INTO history_count_member VALUES(?1,?2,?3)", member->rid, root, neighbourhood);
     for (const auto &target : component.targets)
@@ -71,6 +120,7 @@ public:
                 if (selected) {
                     histories.insert(lineages.integer(0));
                     ordinary(lineages.integer(0), size);
+                    if (indexed()) singletons(lineages.integer(0));
                 } else {
                     result.buckets.outOfScope += size;
                 }
@@ -78,7 +128,7 @@ public:
         }
         result.ignoredHistories.assign(wantedHistories.begin(), wantedHistories.end());
 
-        if (request.trust.scope == AssertionTrust::Scope::Installation && request.policy == "none") {
+        if (indexed()) {
             materialized();
         } else {
             for (const auto &id : graph.seeds(*owner, request.policy != "none")) {
@@ -87,7 +137,18 @@ public:
                 adjust(graph.component(entry, request.policy));
             }
         }
-        if (!bulk) graph.diagnostics(*owner, request.listener, counted, result);
+        if (!bulk) {
+            if (wanted) {
+                // The remaining plays have claims only for other recordings.
+                auto &buckets = result.buckets;
+                buckets.boundElsewhere = result.universe - buckets.counted - buckets.merged - buckets.ambiguousBinding
+                    - buckets.unqualified - buckets.unknownQualification - buckets.unbound - buckets.excluded
+                    - buckets.exclusionConflict - buckets.outOfScope;
+            }
+            graph.diagnostics(*owner, request.listener, [&](std::string_view root) {
+                return counted.contains(root) || (indexed() && singletonCounted(root));
+            }, result);
+        }
     }
 
     RecordingCounts whole()
@@ -104,6 +165,11 @@ public:
     ListenCount result;
 
 private:
+    bool indexed() const
+    {
+        return request.trust.scope == AssertionTrust::Scope::Installation && request.policy == "none";
+    }
+
     static std::uint64_t amount(const Query &row, int index)
     {
         return static_cast<std::uint64_t>(row.integer(index));
@@ -134,10 +200,67 @@ private:
             for (const auto &id : wanted->members) matched += base(history, id);
             unmarked(result.buckets) += matched;
             result.buckets.unbound += unbound;
-            result.buckets.boundElsewhere += size - unbound - matched;
         } else {
             unmarked(result.buckets) += size;
         }
+    }
+
+    static void addDelta(std::uint64_t &bucket, RowId delta)
+    {
+        if (delta < 0) bucket -= static_cast<std::uint64_t>(-delta);
+        else bucket += static_cast<std::uint64_t>(delta);
+    }
+
+    static void recordingDelta(RecordingBuckets &buckets, const Query &row)
+    {
+        const auto kind = static_cast<SingletonBucket>(row.integer(0));
+        addDelta(kind == SingletonBucket::Counted ? buckets.counted : buckets.ambiguousBinding, row.integer(1));
+    }
+
+    void singletons(RowId history)
+    {
+        if (bulk) {
+            Query deltas(db, R"(SELECT bucket,entries,recording FROM history_count_singleton_delta
+                WHERE history_rid=?1 AND recording<>'')", history);
+            while (deltas.next()) {
+                checkCancelled(cancelled);
+                recordingDelta(rows[canon(deltas.text(2))], deltas);
+            }
+            return;
+        }
+
+        constexpr auto atRecording = R"(SELECT bucket,entries FROM history_count_singleton_delta
+            WHERE history_rid=?1 AND recording=?2)";
+        auto &buckets = result.buckets;
+        Query lineage(db, atRecording, history, std::string_view{});
+        while (lineage.next()) {
+            const auto kind = static_cast<SingletonBucket>(lineage.integer(0));
+            const auto delta = lineage.integer(1);
+            if (kind == SingletonBucket::Unbound) {
+                if (wanted) addDelta(buckets.unbound, delta);
+            } else {
+                addDelta(kind == SingletonBucket::Excluded ? buckets.excluded : buckets.exclusionConflict, delta);
+                if (!wanted) addDelta(buckets.counted, -delta);
+            }
+        }
+        if (wanted) {
+            for (const auto &id : wanted->members) {
+                checkCancelled(cancelled);
+                Query deltas(db, atRecording, history, id);
+                while (deltas.next()) recordingDelta(buckets, deltas);
+            }
+        }
+    }
+
+    bool singletonCounted(std::string_view root)
+    {
+        Query row(db, R"(SELECT l.history_rid FROM history_identity i JOIN history_count_component c ON c.root=i.rid
+            JOIN history_listen l ON l.rid=c.root
+            WHERE i.public_id=?1 AND c.singleton_recording IS NOT NULL AND c.exclusion=0
+                AND (?2='' OR (c.ambiguous=0 AND EXISTS(
+                    SELECT 1 FROM history_count_target t WHERE t.root=c.root AND t.recording=?2
+                ))))", root, wanted ? std::string_view(wanted->canonical) : std::string_view{});
+        return row.next() && histories.contains(row.integer(0));
     }
 
     const std::string &canon(std::string_view recording)
@@ -151,9 +274,7 @@ private:
             if (!recording.empty()) --unmarked(rows[canon(recording)]);
         } else if (wanted && recording.empty()) {
             --result.buckets.unbound;
-        } else if (wanted && canon(recording) != wanted->canonical) {
-            --result.buckets.boundElsewhere;
-        } else {
+        } else if (!wanted || canon(recording) == wanted->canonical) {
             --unmarked(result.buckets);
         }
     }
@@ -183,9 +304,7 @@ private:
             (exclusion == Exclusion::Excluded ? buckets.excluded : buckets.exclusionConflict) += size;
         } else if (wanted && targets.empty()) {
             buckets.unbound += size;
-        } else if (wanted && !targets.contains(wanted->canonical)) {
-            buckets.boundElsewhere += size;
-        } else {
+        } else if (!wanted || targets.contains(wanted->canonical)) {
             const auto previous = buckets.counted;
             add(buckets, wanted && ambiguous, qualification, size);
             if (buckets.counted != previous) {
@@ -210,7 +329,8 @@ private:
     void materialized()
     {
         Query components(db, R"(SELECT c.root,l.public_id,c.exclusion,c.ambiguous,c.rule
-            FROM history_count_component c JOIN history_listen l ON l.rid=c.root WHERE c.listener=?1)", owner->canonical);
+            FROM history_count_component c JOIN history_listen l ON l.rid=c.root
+            WHERE c.listener=?1 AND c.singleton_recording IS NULL)", owner->canonical);
         while (components.next()) {
             checkCancelled(cancelled);
             const auto root = components.integer(0);
@@ -224,11 +344,7 @@ private:
                 ++size;
             }
             if (!size) continue;
-            std::set<std::string> targets;
-            if (bulk || wanted) {
-                Query entries(db, "SELECT recording FROM history_count_target WHERE root=?1", root);
-                while (entries.next()) targets.emplace(entries.text(0));
-            }
+            const auto targets = bulk || wanted ? componentTargets(db, root) : std::set<std::string>{};
             contribute(components.text(1), size, static_cast<Exclusion>(components.integer(2)),
                 components.integer(3) != 0, 0, targets, components.text(4));
         }
@@ -241,7 +357,8 @@ private:
     const AliasGroup *owner, *wanted = nullptr;
     bool bulk;
     std::set<RowId> histories;
-    std::set<std::string> wantedHistories, counted;
+    std::set<std::string> wantedHistories;
+    std::set<std::string, std::less<>> counted;
     std::map<std::string, RecordingBuckets> rows;
 };
 
@@ -286,6 +403,7 @@ void refreshHistoryCounts(const Database &db, std::uint64_t sequence,
         HistoryCountGraph graph(core, db, {}, cancelled);
         if (rebuild) {
             seeds.insert_range(graph.seeds(false));
+            db.exec("DELETE FROM history_count_singleton_delta");
             db.exec("DELETE FROM history_count_link");
             db.exec("DELETE FROM history_count_target");
             db.exec("DELETE FROM history_count_member");
@@ -321,6 +439,7 @@ void refreshHistoryCounts(const Database &db, std::uint64_t sequence,
             }
             for (const auto root : oldRoots) {
                 checkCancelled(cancelled);
+                retractSingleton(db, root);
                 write(db, "DELETE FROM history_count_target WHERE root=?1", root);
                 write(db, "DELETE FROM history_count_member WHERE root=?1", root);
                 write(db, "DELETE FROM history_count_component WHERE root=?1", root);

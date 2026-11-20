@@ -448,14 +448,14 @@ void HistoryCountGraph::saveLinks()
 }
 
 void HistoryCountGraph::diagnostics(const AliasGroup &owner, std::string_view listener,
-    const std::set<std::string> &counted, ListenCount &result)
+    const std::function<bool(std::string_view)> &counted, ListenCount &result)
 {
     std::set<std::string> touching;
     const auto observe = [&](const LinkKey &key, const std::optional<CountInertReason> &inert, LinkState state,
         std::string_view first, std::string_view second) {
         if (inert) result.inertLinks.push_back({key, *inert});
         if (state != LinkState::Candidate || first.empty() || second.empty() || first == second ||
-            !counted.contains(std::string(first)) || !counted.contains(std::string(second))) return;
+            !counted(first) || !counted(second)) return;
         ++result.candidateEdges;
         touching.emplace(first);
         touching.emplace(second);

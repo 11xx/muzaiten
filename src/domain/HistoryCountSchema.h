@@ -2,6 +2,15 @@
 
 namespace muzaiten::domain::detail {
 
+inline constexpr auto historyCountComponentV3 = R"(CREATE TABLE history_count_component(
+        root INTEGER PRIMARY KEY REFERENCES history_listen,
+        listener TEXT NOT NULL,
+        exclusion INTEGER NOT NULL,
+        ambiguous INTEGER NOT NULL,
+        rule TEXT NOT NULL
+    ))";
+inline constexpr auto historyCountScopeV3 = "CREATE INDEX history_count_scope ON history_count_component(listener,root)";
+
 inline constexpr const char *historyCountSchema[] = {
     R"(CREATE TABLE history_count_base(
         history_rid INTEGER NOT NULL REFERENCES history_identity,
@@ -22,13 +31,6 @@ inline constexpr const char *historyCountSchema[] = {
     R"(CREATE TABLE history_count_dirty(
         listen TEXT PRIMARY KEY NOT NULL
     ) WITHOUT ROWID)",
-    R"(CREATE TABLE history_count_component(
-        root INTEGER PRIMARY KEY REFERENCES history_listen,
-        listener TEXT NOT NULL,
-        exclusion INTEGER NOT NULL,
-        ambiguous INTEGER NOT NULL,
-        rule TEXT NOT NULL
-    ))",
     R"(CREATE TABLE history_count_member(
         rid INTEGER PRIMARY KEY REFERENCES history_listen,
         root INTEGER NOT NULL REFERENCES history_count_component,
@@ -36,7 +38,6 @@ inline constexpr const char *historyCountSchema[] = {
     ))",
     "CREATE INDEX history_count_root ON history_count_member(root,rid)",
     "CREATE INDEX history_count_neighbourhood ON history_count_member(neighbourhood,rid)",
-    "CREATE INDEX history_count_scope ON history_count_component(listener,root)",
     R"(CREATE TABLE history_count_target(
         root INTEGER NOT NULL REFERENCES history_count_component,
         recording TEXT NOT NULL,
@@ -116,6 +117,33 @@ inline constexpr const char *historyCountSchema[] = {
             SELECT k.second FROM history_count_edit e JOIN history_revision v USING(rid)
                 JOIN history_assertion_key k USING(k) WHERE e.edit=new.edit AND k.third='excluded/1'
         ON CONFLICT(listen) DO NOTHING;
+    END)",
+};
+
+inline constexpr const char *historySingletonCountSchema[] = {
+    R"(CREATE TABLE history_count_component(
+        root INTEGER PRIMARY KEY REFERENCES history_listen,
+        listener TEXT NOT NULL,
+        exclusion INTEGER NOT NULL,
+        ambiguous INTEGER NOT NULL,
+        rule TEXT NOT NULL,
+        singleton_recording TEXT
+    ))",
+
+    R"(CREATE INDEX history_count_groups ON history_count_component(listener,root)
+        WHERE singleton_recording IS NULL)",
+    R"(CREATE TABLE history_count_singleton_delta(
+        history_rid INTEGER NOT NULL REFERENCES history_identity,
+        recording TEXT NOT NULL,
+        bucket INTEGER NOT NULL CHECK((recording='' AND bucket BETWEEN 2 AND 4)
+            OR (recording<>'' AND bucket IN (0,1))),
+        entries INTEGER NOT NULL,
+        PRIMARY KEY(history_rid,recording,bucket)
+    ) WITHOUT ROWID)",
+    R"(CREATE TRIGGER history_count_delta_compact AFTER UPDATE OF entries ON history_count_singleton_delta
+        WHEN new.entries=0 BEGIN
+        DELETE FROM history_count_singleton_delta
+        WHERE history_rid=new.history_rid AND recording=new.recording AND bucket=new.bucket;
     END)",
 };
 

@@ -36,7 +36,8 @@ public:
     void saveLinks();
     std::vector<std::string> seeds(bool qualifications);
     std::vector<std::string> seeds(const AliasGroup &scope, bool qualifications);
-    void diagnostics(const AliasGroup &scope, std::string_view listener, const std::set<std::string> &counted, ListenCount &result);
+    void diagnostics(const AliasGroup &scope, std::string_view listener,
+        const std::function<bool(std::string_view)> &counted, ListenCount &result);
 
 private:
     struct Link {

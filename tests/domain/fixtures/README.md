@@ -36,3 +36,13 @@ witnesses from the schema 2 paired caller. It contains a mixed observation,
 an excluded mark, a native listen and its original retry receipt, and the
 settled trust grant for the mark's origin. All facts and identities are
 synthetic.
+
+## History schema 3 fixture
+
+`history-v3.tar.gz` contains the checkpointed Core 6 and History 3 stores
+and their exact private acknowledgement witnesses from the production
+domain callers at `8c7c3de683ab5f4d72ed06101f5087fac2c3019a`.
+The fixture includes a settled trust grant, a witness-less play with an
+accepted binding, an exclusion, a candidate edge, a retracted binding and
+a disclosed recording witness. It also contains a native listen and its
+original retry receipt. Every fact and identity is synthetic.

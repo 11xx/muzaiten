@@ -226,22 +226,36 @@ only nonzero rows, with the same five recording buckets as a filtered
 request for each canonical recording. An ambiguous component can contribute
 to several rows.
 
-History schema 3 maintains singleton counts by raw witness and lineage in
-the History fact transaction. Held lineages determine visibility. The
-local-policy component index stores adjustments to the singleton counts.
+History maintains raw witness counts by recording and lineage in the
+fact transaction. Held lineages determine visibility. At installation
+trust and policy `none`, schema 4 stores the difference between each
+singleton's raw witness and its effective contribution. Recording rows
+track counted and ambiguous plays. Lineage totals track unbound plays,
+exclusions and exclusion conflicts. The index retains raw and effective
+keys so a witness, an explicit binding and a later retraction each
+contribute at the correct cut.
+
 History ingress queues affected IDs in the owning transaction. The
 coordinator consumes the paired stream and closes work over both prior
 and current accepted neighbourhoods, including a neighbourhood dissolved
-by a negative key. Membership replacement, queue consumption and the
-derived cut advance commit together. The owner can replay that work after
-an interruption. Schema 2 stores backfill derived indexes while retaining
-original facts, receipts and acknowledgement witnesses.
+by a negative key. It retracts the prior singleton contributions before
+replacing memberships. Aggregate changes, queue consumption and the
+derived cut advance commit together. The owner can replay the transaction
+after an interruption. History 2 and 3 upgrades reconstruct the projection
+at the paired fence, preserving facts, receipts and acknowledgement
+witnesses.
 
-Explicit trust and named-policy views evaluate relevant components on the
-pinned snapshots. Bulk counts fold the raw-witness aggregates once, with
-component adjustments and Core canonical identities at the same cut. A
-filtered lookup uses the requested recording's raw aliases and per-lineage
-totals. The application continues to use its legacy listening paths.
+A filtered lookup reads the requested recording's aliases and aggregate
+rows for the selected lineages. Independent overrides at other recording
+keys add no per-play work. The reader still visits the listener's
+multi-play components to apply history selection and merge rules, and
+examines same-listen keys for candidate and inert-link diagnostics. Bulk
+counts fold the selected lineages' raw-witness and singleton aggregate
+rows once, with component adjustments and Core canonical identities at
+the same cut. Explicit trust and named-policy views visit assertion or
+qualification seeds across History, then evaluate the components in
+scope on the pinned snapshots. The application uses its legacy
+listening paths.
 
 The on-demand `tests/domain/measure_counts.py` exercise takes the paired,
 coordinator and Core test callers and a private evidence directory on disk.

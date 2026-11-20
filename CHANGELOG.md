@@ -10,7 +10,8 @@
 - The isolated Core/History reader resolves listen binding and exposes
   filtered and whole-library recording counts at a verified paired cut.
   History indexes keep repetitions, reversible aliases, trust and
-  qualification distinct.
+  qualification distinct. Filtered counts use lineage and recording
+  aggregates for independent trusted bindings and exclusion marks.
 
 - The isolated domain coordinator recovers mixed Core and History
   observations by stable operation ID, propagates Core invalidations to

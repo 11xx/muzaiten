@@ -62,14 +62,19 @@ unsigned verifySchema(const Database &sql)
     if (pragma(sql, "PRAGMA application_id") != historyApplicationId)
         fail(CoreErrorCode::WrongApplication, "File belongs to another SQLite application");
     const auto version = pragma(sql, "PRAGMA user_version");
-    if (version != initialHistorySchemaVersion && version != pairedHistorySchemaVersion
-        && version != historySchemaVersion)
+    if (version < initialHistorySchemaVersion || version > historySchemaVersion)
         fail(CoreErrorCode::UnknownSchema, "Unsupported History schema");
     std::set<std::string_view> definitions(std::begin(historySchema), std::end(historySchema));
     if (version >= pairedHistorySchemaVersion)
         definitions.insert(std::begin(historyPairSchema), std::end(historyPairSchema));
-    if (version >= historySchemaVersion)
+    if (version >= componentHistorySchemaVersion)
         definitions.insert(std::begin(historyCountSchema), std::end(historyCountSchema));
+    if (version == componentHistorySchemaVersion) {
+        definitions.insert(historyCountComponentV3);
+        definitions.insert(historyCountScopeV3);
+    }
+    if (version >= historySchemaVersion)
+        definitions.insert(std::begin(historySingletonCountSchema), std::end(historySingletonCountSchema));
     Query objects(sql, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next())
@@ -91,6 +96,7 @@ void installPairSchema(const Database &sql)
 
 void installCountSchema(const Database &sql)
 {
+    for (const auto *definition : historySingletonCountSchema) sql.exec(definition);
     for (const auto *definition : historyCountSchema) sql.exec(definition);
     sql.exec(R"(INSERT INTO history_count_base
         SELECT history_rid,COALESCE(recording_id,''),count(*) FROM history_listen GROUP BY 1,2)");
@@ -103,6 +109,16 @@ void installCountSchema(const Database &sql)
         if (!edit.empty()) write(sql, "INSERT INTO history_count_edit VALUES(?1,?2)", edit, annotations.integer(0));
     }
     sql.exec("INSERT INTO history_count_cut VALUES(1,0,0,1)");
+    sql.exec(("PRAGMA user_version=" + std::to_string(historySchemaVersion)).c_str());
+}
+
+void upgradeCountSchema(const Database &sql)
+{
+    sql.exec("DELETE FROM history_count_target");
+    sql.exec("DELETE FROM history_count_member");
+    sql.exec("DROP TABLE history_count_component");
+    for (const auto *definition : historySingletonCountSchema) sql.exec(definition);
+    sql.exec("UPDATE history_count_cut SET dirty=1 WHERE singleton=1");
     sql.exec(("PRAGMA user_version=" + std::to_string(historySchemaVersion)).c_str());
 }
 
@@ -234,8 +250,7 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
             if (!header || header->empty) fail(CoreErrorCode::Unopened, "History is incomplete");
             if (header->application != historyApplicationId)
                 fail(CoreErrorCode::WrongApplication, "File belongs to another SQLite application");
-            if (header->version != initialHistorySchemaVersion && header->version != pairedHistorySchemaVersion
-                && header->version != historySchemaVersion)
+            if (header->version < initialHistorySchemaVersion || header->version > historySchemaVersion)
                 fail(CoreErrorCode::UnknownSchema, "Unsupported History schema");
             headerVersion = header->version;
             if (!owner && privateFileExists(path.file.native() + "-journal"))
@@ -274,7 +289,8 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
                 if (version < historySchemaVersion) {
                     Transaction migration(sql);
                     if (version < pairedHistorySchemaVersion) installPairSchema(sql);
-                    installCountSchema(sql);
+                    if (version < componentHistorySchemaVersion) installCountSchema(sql);
+                    else upgradeCountSchema(sql);
                     migration.commit();
                 }
             }

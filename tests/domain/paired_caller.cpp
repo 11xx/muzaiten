@@ -282,7 +282,40 @@ void cancelCross(DomainCoordinator &owner, std::string mode, MixedObservation bo
     require(result, "Cancellation crossed the durable-intent boundary incorrectly");
 }
 
-void cancelDerived(DomainCoordinator &owner, std::string listen, std::string recording)
+void countOverlap(DomainCoordinator &owner, const std::string &id, std::string_view recording,
+    std::string_view listener, MixedObservation body)
+{
+    const CountSelection selection{listener, std::nullopt, "none", {}};
+    auto written = std::make_shared<std::binary_semaphore>(0);
+    auto accepted = std::make_shared<std::optional<CoreResult<CrossStoreOutcome>>>();
+    std::uint64_t first = 0, pinned = 0, latest = 0;
+    const auto old = read(owner, [&](const PairedRead &pair, const auto &stop) -> CoreResult<void> {
+        first = take(pair.count(selection, recording, stop)).buckets.counted;
+        QMetaObject::invokeMethod(&owner, [&owner, id, body = std::move(body), written, accepted]() mutable {
+            auto submitted = owner.submit(nullptr, CrossStoreCommand{id, std::move(body)}, [written, accepted](auto result) {
+                *accepted = std::move(result);
+                written->release();
+            });
+            if (!submitted) {
+                *accepted = std::unexpected(submitted.error());
+                written->release();
+            }
+        }, Qt::QueuedConnection);
+        if (!written->try_acquire_for(5s))
+            return std::unexpected(CoreError{CoreErrorCode::Cancelled, "Timed out waiting for mixed override"});
+        pinned = take(pair.count(selection, recording, stop)).buckets.counted;
+        return {};
+    });
+    require(accepted->has_value() && !take(std::move(**accepted)).quarantine, "Mixed override did not commit during count scan");
+    const auto current = read(owner, [&](const PairedRead &pair, const auto &stop) -> CoreResult<void> {
+        latest = take(pair.count(selection, recording, stop)).buckets.counted;
+        return {};
+    });
+    require(old.historyFrontier < current.historyFrontier, "Override did not advance History");
+    std::cout << "counts " << first << ' ' << pinned << ' ' << latest << '\n';
+}
+
+void cancelDerived(DomainCoordinator &owner, std::string listen, std::string recording, bool excluded)
 {
     const auto at = buildTwinRecord("{\"utc\":1234,\"anchor\":\"start\",\"precision\":\"millisecond\"}\n");
     const auto outcome = submit<NativeListenOutcome>(owner, ListenCommand{listen, recording, at, {}, {}});
@@ -307,7 +340,8 @@ void cancelDerived(DomainCoordinator &owner, std::string listen, std::string rec
         const auto listener = take(pair.history.installation()).listener;
         const auto current = pair.count({listener, std::nullopt, "none", {}}, recording, stop);
         if (!current) return std::unexpected(current.error());
-        matched = current->universe == 1 && current->buckets.counted == 1;
+        matched = current->universe == 1 && current->buckets.counted == (excluded ? 0U : 1U)
+            && current->buckets.excluded == (excluded ? 1U : 0U);
         return {};
     });
     require(matched && cut.historyFrontier == outcome.acceptedFrontier,
@@ -447,9 +481,13 @@ int run(int argc, char **argv)
     } else if (op == "race") {
         require(argc == 8, "Expected two recording and listen IDs");
         race(*owner, argv[4], argv[5], argv[6], argv[7]);
+    } else if (op == "count-overlap") {
+        require(argc == 7, "Expected command, recording and listener IDs");
+        countOverlap(*owner, argv[4], argv[5], argv[6], input(argv[5]));
     } else if (op == "cancel-derived") {
-        require(argc == 6, "Expected new listen and recording IDs");
-        cancelDerived(*owner, argv[4], argv[5]);
+        require(argc == 6 || (argc == 7 && std::string_view(argv[6]) == "excluded"),
+            "Expected new listen and recording IDs and optional exclusion");
+        cancelDerived(*owner, argv[4], argv[5], argc == 7);
     } else if (op == "close-scanning") {
         closeWhileScanning(*owner);
     } else if (op == "retry-witness") {

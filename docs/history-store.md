@@ -11,10 +11,11 @@ paths and their SQLite sidecars. The generation contains `core.sqlite`
 and `history.sqlite`, with application markers `MZCO` and `MZHI`.
 History binds the local generation, listener and companion Core writer
 identity. History has its own writer origin. Each identity is retained
-across opens. History schema 3 includes indexed singleton counts, listen
-components and the derived paired cut. The owner upgrades supported older
-schemas transactionally and preserves existing facts, provenance, frontiers,
-command outcomes and accepted-write witnesses. Binding and count operations
+across opens. History schema 4 indexes raw witness counts, effective
+singleton adjustments, listen components and the derived paired cut.
+The owner upgrades supported older schemas transactionally and preserves
+existing facts, provenance, frontiers, command outcomes and accepted-write
+witnesses. Binding and count operations
 use the [coordinator's paired read](domain-coordinator.md#listen-binding-and-counts).
 
 `DomainOpen::InitializePair` reserves a fresh generation directory and
