@@ -337,7 +337,7 @@ def authority(bridge, caller, records, ids):
     for subject in witnesses:
         assert group(store, subject)["canonical"] == derived
 
-    damaged = [{**copies[0], "duration_ms": 6_000}, *copies[1:]]
+    damaged = [{**copies[0], "duration_ms": 7_001}, *copies[1:]]
     incomplete = [{**copies[0], "duration_ms": None}, *copies[1:]]
     negative = [{**copies[0], "negative": True}, *copies[1:]]
     drift = bridge.bucket(damaged, trusted, accept=True, prior=accepted["aliases"])
@@ -350,6 +350,14 @@ def authority(bridge, caller, records, ids):
     assert bridge.bucket(negative, trusted, accept=True)["reasons"] == ["standing-negative"]
     assert bridge.bucket(copies, [{**trusted[0], "duration_ms": None}], accept=True)["reasons"] == [
         "missing-duration"]
+    malformed = [{**item, "key": "musicbrainz-recording:unknown"} for item in copies]
+    assert bridge.bucket(malformed, trusted, accept=True)["reasons"] == ["malformed-key"]
+    long_tracks = [{**item, "duration_ms": duration} for item, duration in
+                   zip(copies, [200_000, 204_000, 201_000], strict=True)]
+    long_anchor = [{**trusted[0], "duration_ms": 200_000}]
+    assert bridge.bucket(long_tracks, long_anchor, accept=True)["aliases"] == accepted["aliases"]
+    long_tracks[1]["duration_ms"] += 1
+    assert bridge.bucket(long_tracks, long_anchor, accept=True)["reasons"] == ["incompatible-duration"]
     for bucket, reasons in ((copies, []), (damaged, ["incompatible-duration"]), (incomplete, ["missing-duration"])):
         expected = bridge.bucket(bucket, trusted, accept=True)
         assert expected["reasons"] == reasons
@@ -366,7 +374,7 @@ def authority(bridge, caller, records, ids):
     # it with the prior copies. Different orders retain different wrong links.
     def greedy(order):
         return sorted((item["id"], derived) for item in order
-                      if abs(item["duration_ms"] - order[0]["duration_ms"]) <= 2000)
+                      if abs(item["duration_ms"] - order[0]["duration_ms"]) <= 3000)
     wrong = [greedy(order) for order in permutations(damaged)]
     want = bridge.bucket(damaged, trusted, accept=True)["aliases"]
     assert want == [] and all(outcome != want for outcome in wrong) and any(order != wrong[0] for order in wrong)
