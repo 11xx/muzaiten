@@ -16,6 +16,9 @@ requests = 0
 
 def track(key):
     item = page_item(key)
+    for credit in item["fields"]["credits"]:
+        if credit["artist"]["key"] == "b":
+            credit["artist"]["item"] = "performer"
     if key == "1":
         item["fields"].update(duration_ms=0, explicit=False, version=None,
                               copyright={"$withheld": "private"},
@@ -152,6 +155,8 @@ def catalogue(request, method, params):
         items[0]["subject_kind"] = "artist"
     elif route == "portable-id":
         items[0]["fields"]["credits"][0]["artist"] = "artist_00000000000000000000000001"
+    elif route == "album-credit":
+        items[0]["fields"]["credits"][0]["artist"]["item"] = "album"
     elif route == "wrong-type":
         items[0]["fields"]["duration_ms"] = "0"
     elif route == "bad-date":

@@ -179,7 +179,10 @@ and malformed stated values retain their spelling. Codes describe the
 source observation.
 
 Credits carry `{artist,name,join?}`, with an exact service artist reference
-in `artist`. The reference can add `scope`; omission inherits the item's
+in `artist`. A service can use its own artist item token, such as `performer`.
+The host preserves that token across pages, credits and contributors. A
+standard non-artist type such as `album` is invalid in an artist credit.
+The reference can add `scope`; omission inherits the item's
 reported scope. A contributor may carry the same kind of reference. An
 artist reference stays unresolved at this boundary. The typed result
 retains the approved helper and live account context. The helper's
@@ -192,8 +195,10 @@ draft-4 rendition objects and `playable` as a boolean or null. Omission or
 null for `playable` gives unknown playability. Renditions describe the
 individual item. An optional `artwork` object carries `ref`, optional
 lowercase 64-digit `sha256`, and optional positive `w` and `h`.
-The typed projection keeps the defined fields and discards unknown optional
-members, raw provider evidence, extension payloads and personal data.
+Only the defined metadata and source fields enter the typed result.
+The helper must keep credentials, stream URLs and account-only personal
+details out of those fields. The host omits raw provider evidence,
+extension payloads and unknown optional members.
 Invalid required structure, unsupported subject kinds and malformed known
 fields fail the whole result. Text containing a URL delimiter is rejected.
 Native catalogue results stay on the typed application interface. Consumers

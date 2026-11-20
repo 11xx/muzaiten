@@ -207,7 +207,7 @@ private:
         const auto scope = value.toObject().value("scope"_L1);
         out.reportedScope = scope.isUndefined() ? inherited : reportedScope(scope);
         return (scope.isUndefined() || scope.isNull() || (scope.isString() && bounded(scope.toString(), tokenBytes)))
-            && readRef(value, out.ref, true) && out.ref.item == "artist"_L1;
+            && readRef(value, out.ref, true) && compatible(out.ref, SubjectKind::Artist);
     }
 
     bool credit(const QJsonValue &value, Credit &out, ReportedScope inherited)

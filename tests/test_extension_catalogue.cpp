@@ -175,7 +175,7 @@ private slots:
         QCOMPARE(credits[0].name, u"North"_s);
         QCOMPARE(credits[1].name, credits[0].name);
         QCOMPARE(credits[0].artist.ref, (Reference{u"example"_s, u"artist"_s, u"a"_s}));
-        QCOMPARE(credits[1].artist.ref, (Reference{u"example"_s, u"artist"_s, u"b"_s}));
+        QCOMPARE(credits[1].artist.ref, (Reference{u"example"_s, u"performer"_s, u"b"_s}));
         QCOMPARE(credits[0].artist.reportedScope, ReportedScope::Public);
         QCOMPARE(credits[1].artist.reportedScope, ReportedScope::Account);
         QCOMPARE(credits[0].join, u" & "_s);
@@ -407,7 +407,7 @@ private slots:
         QVERIFY(f.connectHelper());
         QObject owner;
         for (const auto &name : {u"wrong-subject"_s, u"portable-id"_s, u"wrong-type"_s, u"bad-date"_s,
-                 u"bad-withheld"_s, u"bad-code-order"_s, u"bad-artwork"_s, u"bad-url"_s, u"bad-cursor"_s,
+                 u"album-credit"_s, u"bad-withheld"_s, u"bad-code-order"_s, u"bad-artwork"_s, u"bad-url"_s, u"bad-cursor"_s,
                  u"bad-text-size"_s, u"bad-rendition"_s, u"deep"_s, u"item-limit"_s, u"retained-limit"_s}) {
             Replies invalid;
             f.request(owner, ExtensionCatalogue::Search{name, {}}, invalid);
