@@ -198,6 +198,7 @@ void Admission::entity(RecordKind kind, Value &body, std::string_view id, ByteVi
         claim(rid, id, field, value);
     }, {});
     if (joined) {
+        if (kind == Member) checkMember(held);
         save(rid, name, encodeRecord(held));
         if (kind == Release) indexTracks(rid, held);
     }

@@ -303,6 +303,24 @@ def collections(caller):
     caller.put(other, error="rejected Collection records require", env={"I47_MZT": "1"})
 
 
+def joined_member(caller):
+    """Filling a member subject respects the retained collection even when the incoming owner differs."""
+    caller.run("init")
+    a, b = ident("collection"), ident("collection", 2)
+    m, artist = ident("member"), ident("artist")
+    first = record("member", id=m, collection=a, display={"title": "Pending"})
+    caller.put(record("collection", id=a, meaning="saved", admits=["recording"]),
+               record("collection", id=b, meaning="saved", admits=["artist"]),
+               first, record("artist", id=artist, name="Artist"), expected=(1, True))
+    caller.put(recording(2), record("member", id=m, collection=b, subject=artist), error="rejected COLLECTION-ADMITS")
+    assert caller.run("meta").endswith(" 1")
+    caller.get(m, ("member", "-", first["member"]))
+    caller.get(ident("recording", 2), None)
+    assert decoded(caller.run("evidence", m, "claim/1")) == []
+    caller.put(recording(), record("member", id=m, collection=a, subject=ident("recording")), expected=(2, True))
+    caller.get(m, ("member", "-", first["member"] | {"subject": ident("recording")}))
+
+
 def disclosures(caller):
     r = ident("recording")
     for order in (False, True):
@@ -404,7 +422,7 @@ def transactions(caller):
     caller.get(ident("recording", 2), ("recording", "-", recording(2)["recording"]))
 
 
-CASES = (opening, maintained_store, containment, holdings, collections, disclosures, transactions)
+CASES = (opening, maintained_store, containment, holdings, collections, joined_member, disclosures, transactions)
 
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="mzt-core-") as location:

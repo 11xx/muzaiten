@@ -65,7 +65,9 @@ An export generation can label a claim whose lineage was unspecified.
 Tracks in the held release body are independently readable by ID, with
 their original release. An alternative media member can assert a track
 without turning it into a held track or freeing it for use in another
-release.
+release. A collection member's concrete subject must be admitted by its
+retained collection, including when a later observation fills the subject.
+An incompatible fill refuses the batch and preserves the prior member.
 
 Identified evidence and extensions join compatible disclosures at markable
 positions. A conflicting immutable copy refuses the batch. Byte-identical
