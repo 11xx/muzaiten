@@ -1,0 +1,102 @@
+#pragma once
+
+#include "domain/CoreStore.h"
+#include "musicdata/ViewTime.h"
+
+namespace muzaiten::domain {
+
+class HistoryPath {
+public:
+    static CoreResult<HistoryPath> checked(const AppPaths::Profile &profile, const GenerationId &generation,
+        const QString &explicitFile = {});
+
+private:
+    friend class HistoryStore;
+    HistoryPath(CorePath partner, std::filesystem::path path)
+        : core(std::move(partner)), file(std::move(path)) {}
+    CorePath core;
+    std::filesystem::path file;
+};
+
+struct HistoryInstallation {
+    std::string localGeneration, listener, writerOrigin, coreWriterOrigin;
+    std::uint64_t frontier;
+};
+
+enum class HistoryOpen { ReadSnapshot, WriteExisting, InitializePair };
+
+struct HistoryRecord {
+    musicdata::RecordKind kind;
+    musicdata::ByteView body;
+};
+
+// A scoped passage from an admitted document. Dataset closure and sharing
+// policy are checked at ingress. Cross-store references are portable IDs.
+struct HistoryBatch {
+    musicdata::Carrier carrier;
+    std::span<const HistoryRecord> records;
+    musicdata::ValueProfile profile = musicdata::ValueProfile::Muzaiten;
+};
+
+struct HistoryCommit {
+    std::uint64_t frontier;
+    bool changed;
+};
+
+struct ListenCursor {
+    std::optional<musicdata::ViewTime> utc;
+    std::string id;
+};
+
+struct ListenPage {
+    std::vector<Holding> records;
+    std::optional<ListenCursor> next;
+};
+
+struct NativeListen {
+    std::string_view id; // client-minted listen TypeID
+    std::string_view recording;
+    musicdata::ByteView at; // canonical event-time CBOR map
+    // Empty means omitted. A nonempty source is a canonical listen-source map.
+    musicdata::ByteView source = {};
+};
+
+struct NativeListenOutcome {
+    std::string id, history;
+    std::uint64_t acceptedFrontier;
+    bool replayed;
+};
+
+// Owns one thread-affine connection. ReadSnapshot pins the History frontier
+// and all reads at open. Pair validation does not fence the two stores.
+// Open the writer first when a process uses both modes.
+class HistoryStore {
+public:
+    static CoreResult<HistoryStore> open(const HistoryPath &path, HistoryOpen mode);
+    ~HistoryStore();
+    HistoryStore(HistoryStore &&) noexcept;
+    HistoryStore &operator=(HistoryStore &&) noexcept;
+
+    CoreResult<HistoryInstallation> installation() const;
+    CoreResult<std::optional<Holding>> find(std::string_view id) const;
+    CoreResult<ListenPage> listens(std::string_view history, unsigned limit,
+        const std::optional<ListenCursor> &after = {}) const;
+    CoreResult<std::vector<Holding>> evidenceFor(std::string_view subject, std::string_view kind,
+        unsigned limit) const;
+    // Model heads for the original key, before trust or alias grouping.
+    CoreResult<LinkHeads> linkHeads(const LinkKey &key) const;
+    CoreResult<AssertionHeads> annotationHeads(const AnnotationKey &key) const;
+    CoreResult<std::vector<std::string>> citations(std::string_view revision, unsigned limit) const;
+
+    CoreResult<HistoryCommit> accept(const HistoryBatch &batch, const std::function<bool()> &cancelled = {});
+    // The cancellation callback must not re-enter the store.
+    CoreResult<NativeListenOutcome> append(const NativeListen &command, const std::function<bool()> &cancelled = {});
+
+private:
+    struct Connection;
+    explicit HistoryStore(std::unique_ptr<Connection> connection);
+    const Connection &connection(bool writable = false) const;
+    std::unique_ptr<Connection> db;
+};
+
+}

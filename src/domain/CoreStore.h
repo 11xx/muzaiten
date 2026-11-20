@@ -17,7 +17,7 @@ namespace muzaiten::domain {
 
 enum class CoreErrorCode {
     Unopened, UnsafePath, Busy, WrongApplication, UnknownSchema, Rejected, Cancelled, Storage,
-    MigrationRequired, WrongOwner, Unheld, ResourceRefused
+    MigrationRequired, WrongOwner, Unheld, ResourceRefused, Unrouted
 };
 
 struct CoreError {
@@ -48,6 +48,8 @@ public:
 
 private:
     friend class CoreStore;
+    friend class HistoryPath;
+    friend class HistoryStore;
     CorePath(AppPaths::Profile selected, GenerationId identifier, std::filesystem::path path)
         : profile(std::move(selected)), generation(std::move(identifier)), file(std::move(path)) {}
     AppPaths::Profile profile;
@@ -219,6 +221,8 @@ public:
         const std::function<bool()> &cancelled = {});
 
 private:
+    friend class HistoryStore;
+    static CoreResult<CoreStore> open(const CorePath &path, CoreOpen mode, bool creatingPair);
     template<class Call> auto queryView(const CoreViewOptions &options, Call call) const;
     struct Connection;
     explicit CoreStore(std::unique_ptr<Connection> connection);

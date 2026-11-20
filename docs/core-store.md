@@ -3,7 +3,8 @@
 `muzaiten_domain` is the non-GUI C++26 library for the isolated Core store.
 Its entry point is `domain/CoreStore.h`. The app and command-line tools
 continue to use the legacy generation. A Core catalogue is independent of
-the development conformance adapter's database.
+the development conformance adapter's database. A fresh paired installation
+can be created through the [History store](history-store.md).
 
 ## Path and installation
 

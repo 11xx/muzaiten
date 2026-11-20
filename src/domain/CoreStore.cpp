@@ -7,6 +7,7 @@
 #include "musicdata/TypeId.h"
 
 #include <QFile>
+#include <QUrl>
 
 #include <algorithm>
 #include <cerrno>
@@ -19,14 +20,21 @@
 namespace muzaiten::domain {
 namespace detail {
 
-Database::Database(const std::filesystem::path &file, bool writable)
+Database::Database(const std::filesystem::path &file, bool writable, bool readOnlyWal)
 {
     sqlite3 *connection = nullptr;
     int flags = writable ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY;
 #ifdef SQLITE_OPEN_NOFOLLOW
     flags |= SQLITE_OPEN_NOFOLLOW;
 #endif
-    const int status = sqlite3_open_v2(file.c_str(), &connection, flags, nullptr);
+    std::string name = file.native();
+    if (readOnlyWal) {
+        // URI paths need escaping independently of the host path encoding.
+        const auto encoded = QUrl::toPercentEncoding(QFile::decodeName(file.c_str()), "/");
+        name = "file:" + encoded.toStdString() + "?readonly_shm=1";
+        flags |= SQLITE_OPEN_URI;
+    }
+    const int status = sqlite3_open_v2(name.c_str(), &connection, flags, nullptr);
     handle.reset(connection);
     check(status);
     check(sqlite3_busy_timeout(get(), 1500));
@@ -37,8 +45,8 @@ void Database::check(int status) const
 {
     if (status == SQLITE_OK) return;
     if ((status & 0xff) == SQLITE_BUSY || (status & 0xff) == SQLITE_LOCKED)
-        fail(CoreErrorCode::Busy, "Core is busy");
-    if (status == SQLITE_NOTADB) fail(CoreErrorCode::WrongApplication, "File is not a Core database");
+        fail(CoreErrorCode::Busy, "Domain store is busy");
+    if (status == SQLITE_NOTADB) fail(CoreErrorCode::WrongApplication, "File is not a domain database");
     fail(CoreErrorCode::Storage, get() ? sqlite3_errmsg(get()) : sqlite3_errstr(status));
 }
 
@@ -50,50 +58,49 @@ CoreInstallation readInstallation(const Database &db)
     return {std::string(row.text(0)), std::string(row.text(1)), std::string(row.text(2)),
         static_cast<std::uint64_t>(row.integer(3))};
 }
-}
 
-namespace {
 namespace fs = std::filesystem;
-using namespace detail;
-using musicdata::TypeId;
 
-template<class Call>
-auto result(Call call) -> CoreResult<decltype(call())>
-{
-    try {
-        return call();
-    } catch (const Failure &failure) {
-        return std::unexpected(failure.error);
-    } catch (const StorePaths::Refusal &refusal) {
-        return std::unexpected(CoreError{CoreErrorCode::UnsafePath, refusal.what()});
-    } catch (const musicdata::CodecError &error) {
-        return std::unexpected(CoreError{CoreErrorCode::Rejected, error.what()});
-    }
-}
-
-void createDirectories(const fs::path &path)
+void createPrivateDirectories(const fs::path &path)
 {
     if (::mkdir(path.c_str(), 0700) == 0 || errno == EEXIST) return;
     if (errno == ENOENT) {
-        createDirectories(path.parent_path());
+        createPrivateDirectories(path.parent_path());
         if (::mkdir(path.c_str(), 0700) == 0 || errno == EEXIST) return;
     }
-    fail(CoreErrorCode::Storage, "Cannot create Core directories");
+    fail(CoreErrorCode::Storage, "Cannot create domain store directories");
 }
 
-enum class FileState { Missing, Empty, Catalogue, Assertions, Views };
-
-FileState diskFile(const fs::path &file)
+static std::optional<struct stat> privateFile(const fs::path &file)
 {
     struct stat info {};
     if (::lstat(file.c_str(), &info) != 0) {
-        if (errno == ENOENT) return FileState::Missing;
-        fail(CoreErrorCode::UnsafePath, "Cannot verify the Core file");
+        if (errno == ENOENT) return std::nullopt;
+        fail(CoreErrorCode::UnsafePath, "Cannot verify domain store file");
     }
     if (!S_ISREG(info.st_mode) || info.st_uid != geteuid()
         || (info.st_mode & (S_IWGRP | S_IWOTH)) || info.st_nlink != 1)
-        fail(CoreErrorCode::UnsafePath, "Unsafe Core file");
-    if (info.st_size == 0) return FileState::Empty;
+        fail(CoreErrorCode::UnsafePath, "Unsafe domain store file");
+    return info;
+}
+
+bool privateFileExists(const fs::path &file)
+{
+    return privateFile(file).has_value();
+}
+
+bool databaseFootprint(const fs::path &file)
+{
+    for (const auto *suffix : {"", "-journal", "-wal", "-shm", ".lock"})
+        if (privateFileExists(file.native() + suffix)) return true;
+    return false;
+}
+
+std::optional<DiskHeader> readDiskHeader(const fs::path &file)
+{
+    const auto info = privateFile(file);
+    if (!info) return std::nullopt;
+    if (info->st_size == 0) return DiskHeader{0, 0, true};
 
     // Use SQLite's VFS for the physical header read so descriptor closure
     // respects SQLite's process-wide POSIX locks on an already open inode.
@@ -107,53 +114,87 @@ FileState diskFile(const fs::path &file)
     };
     std::unique_ptr<sqlite3_file, decltype(dispose)> raw(
         static_cast<sqlite3_file *>(sqlite3_malloc(vfs->szOsFile)), dispose);
-    if (!raw) fail(CoreErrorCode::Storage, "Cannot allocate Core file handle");
+    if (!raw) fail(CoreErrorCode::Storage, "Cannot allocate domain store file handle");
     raw->pMethods = nullptr;
     int flags = SQLITE_OPEN_MAIN_DB | SQLITE_OPEN_READONLY;
 #ifdef SQLITE_OPEN_NOFOLLOW
     flags |= SQLITE_OPEN_NOFOLLOW;
 #endif
     if (vfs->xOpen(vfs, name.c_str(), raw.get(), flags, nullptr) != SQLITE_OK)
-        fail(CoreErrorCode::Storage, "Cannot open the Core file header");
+        fail(CoreErrorCode::Storage, "Cannot open the domain store file header");
     std::array<unsigned char, 100> header{};
     const auto read = raw->pMethods->xRead(raw.get(), header.data(), static_cast<int>(header.size()), 0);
     if (read != SQLITE_OK && read != SQLITE_IOERR_SHORT_READ)
-        fail(CoreErrorCode::Storage, "Cannot read the Core file header");
+        fail(CoreErrorCode::Storage, "Cannot read the domain store file header");
     // Reject a foreign file before SQLite can recover its journal or open WAL sidecars.
     constexpr std::string_view magic("SQLite format 3\0", 16);
     if (read != SQLITE_OK || !std::ranges::equal(magic, std::span(header).first(16)))
-        fail(CoreErrorCode::WrongApplication, "File is not a Core database");
+        fail(CoreErrorCode::WrongApplication, "File is not a domain database");
     const auto word = [&](std::size_t offset) {
         std::uint32_t value = 0;
         for (const auto byte : std::span(header).subspan(offset, 4)) value = (value << 8) | byte;
         return value;
     };
-    if (word(68) != applicationId)
-        fail(CoreErrorCode::WrongApplication, "File belongs to another SQLite application");
-    // Page one in the WAL may hold a later schema than this checkpoint.
-    switch (word(60)) {
-    case catalogueSchemaVersion: return FileState::Catalogue;
-    case assertionSchemaVersion: return FileState::Assertions;
-    case schemaVersion: return FileState::Views;
-    default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
-    }
+    return DiskHeader{word(68), word(60)};
 }
 
-void seedFile(const fs::path &file)
+void seedDatabase(const fs::path &file, bool exclusive)
 {
     const int fd = ::open(file.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd >= 0) {
         ::close(fd);
-    } else if (errno != EEXIST) {
-        fail(CoreErrorCode::Storage, "Cannot create Core file");
+    } else if (errno != EEXIST || exclusive) {
+        fail(CoreErrorCode::Storage, "Cannot create domain store file");
     }
 }
 
 RowId pragma(const Database &db, const char *sql)
 {
     Query row(db, sql);
-    if (!row.next()) fail(CoreErrorCode::Storage, "Core header unavailable");
+    if (!row.next()) fail(CoreErrorCode::Storage, "Domain store header unavailable");
     return row.integer(0);
+}
+
+void Database::configureWal(bool persistent) const
+{
+    exec("PRAGMA synchronous=FULL");
+    if (persistent) {
+        int setting = 1;
+        check(sqlite3_file_control(get(), "main", SQLITE_FCNTL_PERSIST_WAL, &setting));
+    }
+    const bool wal = [&] {
+        Query setting(*this, "PRAGMA journal_mode");
+        return setting.next() && setting.text(0) == "wal";
+    }();
+    if (!wal) {
+        Query journal(*this, "PRAGMA journal_mode=WAL");
+        if (!journal.next() || journal.text(0) != "wal")
+            fail(CoreErrorCode::Busy, "Cannot establish domain store WAL mode");
+    }
+}
+}
+
+namespace {
+namespace fs = std::filesystem;
+using namespace detail;
+using musicdata::TypeId;
+
+enum class FileState { Missing, Empty, Catalogue, Assertions, Views };
+
+FileState diskFile(const fs::path &file)
+{
+    const auto header = readDiskHeader(file);
+    if (!header) return FileState::Missing;
+    if (header->empty) return FileState::Empty;
+    if (header->application != applicationId)
+        fail(CoreErrorCode::WrongApplication, "File belongs to another SQLite application");
+    // Page one in the WAL may hold a later schema than this checkpoint.
+    switch (header->version) {
+    case catalogueSchemaVersion: return FileState::Catalogue;
+    case assertionSchemaVersion: return FileState::Assertions;
+    case schemaVersion: return FileState::Views;
+    default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
+    }
 }
 
 int verifyInstallation(const Database &db, const GenerationId &generation)
@@ -264,7 +305,8 @@ std::vector<Holding> related(const Database &db, unsigned limit, const char *sql
 }
 
 struct CoreStore::Connection {
-    Connection(const std::filesystem::path &file, bool canWrite) : sql(file, canWrite), writable(canWrite) {}
+    Connection(const std::filesystem::path &file, bool canWrite, bool readOnlyWal)
+        : sql(file, canWrite, readOnlyWal), writable(canWrite) {}
     void requireAssertions() const
     {
         if (version == catalogueSchemaVersion)
@@ -282,22 +324,32 @@ CoreStore &CoreStore::operator=(CoreStore &&) noexcept = default;
 
 CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode)
 {
-    return result([&] {
+    return open(path, mode, false);
+}
+
+CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode, bool creatingPair)
+{
+    return storeResult([&] {
         const auto recheck = [&] {
             const auto checked = CorePath::checked(path.profile, path.generation, QFile::decodeName(path.file.c_str()));
             if (!checked) throw Failure{checked.error()};
         };
         recheck();
+        const auto history = path.file.parent_path() / "history.sqlite";
+        const bool paired = creatingPair || privateFileExists(history);
         const auto state = [&] {
             // Close a newly created seed before another connection in this
             // process can start taking SQLite locks on its inode.
             static std::mutex seedMutex;
             const std::scoped_lock lock(seedMutex);
             auto existing = diskFile(path.file);
+            if (mode == CoreOpen::Initialize && (existing == FileState::Missing || existing == FileState::Empty)
+                && databaseFootprint(history))
+                fail(CoreErrorCode::Unopened, "History has no complete Core partner");
             if (mode == CoreOpen::Initialize && existing == FileState::Missing) {
-                createDirectories(path.file.parent_path());
+                createPrivateDirectories(path.file.parent_path());
                 recheck();
-                seedFile(path.file);
+                seedDatabase(path.file);
                 existing = diskFile(path.file);
             }
             return existing;
@@ -306,7 +358,10 @@ CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode)
             fail(CoreErrorCode::Unopened, "Core has not been initialized");
 
         const bool writable = mode != CoreOpen::ReadSnapshot;
-        auto connection = std::make_unique<Connection>(path.file, writable);
+        const bool readOnlyWal = paired && !writable;
+        if (readOnlyWal && privateFileExists(path.file.native() + "-journal"))
+            fail(CoreErrorCode::Busy, "Core requires journal recovery by its owner");
+        auto connection = std::make_unique<Connection>(path.file, writable, readOnlyWal);
         const auto &sql = connection->sql;
         if (state == FileState::Empty) {
             initialize(sql, path.generation);
@@ -324,15 +379,8 @@ CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode)
                 upgrade(sql, path.generation);
                 connection->version = schemaVersion;
             }
-            const bool wal = [&] {
-                Query setting(sql, "PRAGMA journal_mode");
-                return setting.next() && setting.text(0) == "wal";
-            }();
-            if (!wal) {
-                Query journal(sql, "PRAGMA journal_mode=WAL");
-                if (!journal.next() || journal.text(0) != "wal")
-                    fail(CoreErrorCode::Busy, "Cannot establish Core WAL mode");
-            }
+            sql.configureWal(paired);
+            if (creatingPair) pragma(sql, "SELECT frontier FROM core_meta WHERE singleton=1");
         }
         return CoreStore(std::move(connection));
     });
@@ -340,7 +388,7 @@ CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode)
 
 CoreResult<CoreInstallation> CoreStore::installation() const
 {
-    return result([&] {
+    return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
         return readInstallation(db->sql);
     });
@@ -348,7 +396,7 @@ CoreResult<CoreInstallation> CoreStore::installation() const
 
 CoreResult<bool> CoreStore::hasOwnOriginTrust(std::string_view origin) const
 {
-    return result([&] {
+    return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
         Query row(db->sql, R"(SELECT 1 FROM identity i JOIN principal_trust t ON i.rid=t.origin_rid
             WHERE i.public_id=?1 AND t.basis='own-origin')", origin);
@@ -358,7 +406,7 @@ CoreResult<bool> CoreStore::hasOwnOriginTrust(std::string_view origin) const
 
 CoreResult<std::optional<Holding>> CoreStore::find(std::string_view id) const
 {
-    return result([&]() -> std::optional<Holding> {
+    return storeResult([&]() -> std::optional<Holding> {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
         Query row(db->sql, R"(SELECT i.public_id,COALESCE(r.kind,'track'),COALESCE(r.body,t.body),owner.public_id
             FROM identity i LEFT JOIN record r ON r.rid=i.rid LEFT JOIN track t ON t.track_rid=i.rid
@@ -371,7 +419,7 @@ CoreResult<std::optional<Holding>> CoreStore::find(std::string_view id) const
 CoreResult<std::vector<Holding>> CoreStore::evidenceFor(std::string_view subject, std::string_view kind,
     unsigned limit) const
 {
-    return result([&] {
+    return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
         return related(db->sql, limit, R"(SELECT i.public_id,r.kind,r.body,NULL
             FROM identity subject JOIN evidence e ON e.subject_rid=subject.rid
@@ -382,7 +430,7 @@ CoreResult<std::vector<Holding>> CoreStore::evidenceFor(std::string_view subject
 
 CoreResult<std::vector<Holding>> CoreStore::extensionsAbout(std::string_view subject, unsigned limit) const
 {
-    return result([&] {
+    return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
         return related(db->sql, limit, R"(SELECT i.public_id,r.kind,r.body,NULL
             FROM identity subject JOIN ext_about a ON a.target_rid=subject.rid
@@ -393,7 +441,7 @@ CoreResult<std::vector<Holding>> CoreStore::extensionsAbout(std::string_view sub
 
 CoreResult<CatalogueCommit> CoreStore::accept(const CatalogueBatch &batch, const std::function<bool()> &cancelled)
 {
-    return result([&] {
+    return storeResult([&] {
         if (!db || !db->writable) fail(CoreErrorCode::Unopened, "Core writer is unopened");
         return acceptCatalogue(db->sql, batch, cancelled);
     });
@@ -401,7 +449,7 @@ CoreResult<CatalogueCommit> CoreStore::accept(const CatalogueBatch &batch, const
 
 CoreResult<LinkHeads> CoreStore::linkHeads(const LinkKey &key, AssertionTrust trust) const
 {
-    return result([&] {
+    return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
         db->requireAssertions();
         std::optional<Transaction> snapshot;
@@ -412,7 +460,7 @@ CoreResult<LinkHeads> CoreStore::linkHeads(const LinkKey &key, AssertionTrust tr
 
 CoreResult<AssertionHeads> CoreStore::annotationHeads(const AnnotationKey &key, AssertionTrust trust) const
 {
-    return result([&] {
+    return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
         db->requireAssertions();
         std::optional<Transaction> snapshot;
@@ -423,7 +471,7 @@ CoreResult<AssertionHeads> CoreStore::annotationHeads(const AnnotationKey &key, 
 
 CoreResult<AliasGroup> CoreStore::canonical(AliasRelation relation, std::string_view id, AssertionTrust trust) const
 {
-    return result([&] {
+    return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
         db->requireAssertions();
         std::optional<Transaction> snapshot;
@@ -437,7 +485,7 @@ CoreResult<AliasGroup> CoreStore::canonical(AliasRelation relation, std::string_
 template<class Call>
 auto CoreStore::queryView(const CoreViewOptions &options, Call call) const
 {
-    return result([&] {
+    return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
         if (db->version < schemaVersion)
             fail(CoreErrorCode::MigrationRequired, "Core grouped views require a schema upgrade");
@@ -537,7 +585,7 @@ CoreResult<std::vector<CatalogueView>> CoreStore::catalogueViews(std::span<const
 CoreResult<CatalogueCommit> CoreStore::setUserTrust(std::string_view origin, UserTrust decision,
     const std::function<bool()> &cancelled)
 {
-    return result([&] {
+    return storeResult([&] {
         if (!db || !db->writable) fail(CoreErrorCode::Unopened, "Core writer is unopened");
         return changeUserTrust(db->sql, origin, decision, cancelled);
     });

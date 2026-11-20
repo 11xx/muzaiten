@@ -4,6 +4,10 @@
 
 ### Added
 
+- The isolated History store retains listens, their original timestamps,
+  evidence and assertion revisions. Native plays commit with durable retry
+  outcomes, and readers can page a lineage at a pinned frontier.
+
 - The isolated Core store provides grouped ratings and preferences, citation
   status, recording sources, identifier lookup and metadata views. It retains
   the original assertions and observation provenance across trust changes

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "domain/CoreStore.h"
+#include "app/StorePathChecks.h"
+#include "musicdata/CodecError.h"
 
 #include <sqlite3.h>
 
@@ -17,17 +19,52 @@ struct Failure {
 
 using RowId = sqlite3_int64;
 
+template<class Call>
+auto storeResult(Call call) -> CoreResult<decltype(call())>
+{
+    try {
+        return call();
+    } catch (const Failure &failure) {
+        return std::unexpected(failure.error);
+    } catch (const StorePaths::Refusal &refusal) {
+        return std::unexpected(CoreError{CoreErrorCode::UnsafePath, refusal.what()});
+    } catch (const musicdata::CodecError &error) {
+        return std::unexpected(CoreError{CoreErrorCode::Rejected, error.what()});
+    }
+}
+
+template<class T>
+T checkedResult(CoreResult<T> result)
+{
+    if (!result) throw Failure{std::move(result.error())};
+    return std::move(*result);
+}
+
+struct DiskHeader {
+    unsigned application, version;
+    bool empty = false;
+};
+
+std::optional<DiskHeader> readDiskHeader(const std::filesystem::path &file);
+bool privateFileExists(const std::filesystem::path &file);
+bool databaseFootprint(const std::filesystem::path &file);
+void createPrivateDirectories(const std::filesystem::path &path);
+void seedDatabase(const std::filesystem::path &file, bool exclusive = false);
+
 class Database {
 public:
-    explicit Database(const std::filesystem::path &file, bool writable);
+    explicit Database(const std::filesystem::path &file, bool writable, bool readOnlyWal = false);
     void check(int status) const;
     void exec(const char *sql) const { check(sqlite3_exec(handle.get(), sql, nullptr, nullptr, nullptr)); }
     RowId inserted() const { return sqlite3_last_insert_rowid(handle.get()); }
     sqlite3 *get() const { return handle.get(); }
+    void configureWal(bool persistent) const;
 
 private:
     std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> handle{nullptr, sqlite3_close_v2};
 };
+
+RowId pragma(const Database &db, const char *sql);
 
 class Query {
 public:
@@ -78,7 +115,8 @@ private:
         const void *data = value.empty() ? static_cast<const void *>("") : value.data();
         db.check(sqlite3_bind_blob64(statement.get(), index, data, value.size(), SQLITE_TRANSIENT));
     }
-    void bind(int index, std::optional<RowId> value)
+    template<class T>
+    void bind(int index, const std::optional<T> &value)
     {
         if (value) bind(index, *value);
         else db.check(sqlite3_bind_null(statement.get(), index));
@@ -92,7 +130,7 @@ template<class... Args>
 void write(const Database &db, std::string_view sql, const Args &...args)
 {
     Query statement(db, sql, args...);
-    if (statement.next()) fail(CoreErrorCode::Storage, "Unexpected result from Core write");
+    if (statement.next()) fail(CoreErrorCode::Storage, "Unexpected result from domain store write");
 }
 
 class Transaction {
