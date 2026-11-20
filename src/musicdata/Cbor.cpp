@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <compare>
 #include <limits>
+#include <optional>
 #include <type_traits>
 
 namespace muzaiten::musicdata {
@@ -23,9 +24,19 @@ std::string_view textView(ByteView bytes)
 
 class Cursor {
 public:
-    explicit Cursor(ByteView bytes) : input(bytes) {}
+    explicit Cursor(ByteView bytes, std::optional<std::size_t> budget = {}, bool reserveContainers = false)
+        : input(bytes), remaining(budget), admitted(reserveContainers) {}
 
     [[nodiscard]] std::size_t position() const { return offset; }
+
+    void admit(std::uint64_t count, std::size_t unit)
+    {
+        if (!remaining)
+            return;
+        if (count > *remaining / unit)
+            throw CodecError("RESOURCE-REFUSED");
+        *remaining -= static_cast<std::size_t>(count) * unit;
+    }
 
     ByteView take(std::uint64_t size)
     {
@@ -84,6 +95,7 @@ public:
             break;
         case 2: {
             const auto bytes = take(arg);
+            admit(arg, sizeof(std::uint8_t));
             if (out)
                 out->data = Bytes(bytes.begin(), bytes.end());
             break;
@@ -92,6 +104,8 @@ public:
             const auto text = textView(take(arg));
             if (!validUtf8(text))
                 throw CodecError("CBOR-UTF8");
+            if (!text.empty())
+                admit(arg + 1, sizeof(char));
             if (out)
                 out->data = std::string(text);
             break;
@@ -99,7 +113,10 @@ public:
         case 4: {
             if (arg > input.size() - offset)
                 throw CodecError("CBOR-TRUNCATED");
+            admit(arg, sizeof(Value));
             auto *array = out ? &out->data.emplace<Value::Array>() : nullptr;
+            if (array && admitted)
+                array->reserve(static_cast<std::size_t>(arg));
             for (std::uint64_t i = 0; i < arg; ++i)
                 item(depth + 1, array ? &array->emplace_back() : nullptr);
             break;
@@ -108,6 +125,7 @@ public:
             map(arg, depth, out);
             break;
         case 6: {
+            admit(1, sizeof(Value));
             auto child = out ? std::make_unique<Value>() : nullptr;
             item(depth + 1, child.get());
             if (out)
@@ -122,7 +140,10 @@ private:
     {
         if (count > (input.size() - offset) / 2)
             throw CodecError("CBOR-TRUNCATED");
+        admit(count, sizeof(Value::Map::value_type));
         auto *pairs = out ? &out->data.emplace<Value::Map>() : nullptr;
+        if (pairs && admitted)
+            pairs->reserve(static_cast<std::size_t>(count));
         ByteView previous;
         for (std::uint64_t i = 0; i < count; ++i) {
             auto *pair = pairs ? &pairs->emplace_back() : nullptr;
@@ -140,6 +161,8 @@ private:
     }
 
     ByteView input;
+    std::optional<std::size_t> remaining;
+    bool admitted;
     std::size_t offset = 0;
 };
 
@@ -233,6 +256,19 @@ Value decodeRecord(ByteView record)
     cursor.item(0, &value);
     if (cursor.position() != record.size())
         throw CodecError("CBOR-TRAILING");
+    return value;
+}
+
+Value decodeRecord(ByteView record, std::size_t valueBudget)
+{
+    Cursor scanner(record, valueBudget);
+    scanner.admit(1, sizeof(Value));
+    scanner.item(0);
+    if (scanner.position() != record.size())
+        throw CodecError("CBOR-TRAILING");
+    Cursor cursor(record, {}, true);
+    Value value;
+    cursor.item(0, &value);
     return value;
 }
 

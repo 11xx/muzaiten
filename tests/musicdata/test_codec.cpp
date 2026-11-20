@@ -1,10 +1,12 @@
 #include "musicdata/Cbor.h"
 #include "musicdata/CodecError.h"
+#include "musicdata/DocumentStructure.h"
 #include "musicdata/Framing.h"
 #include "musicdata/Twin.h"
 #include "musicdata/TypeId.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <iostream>
 #include <iterator>
@@ -416,6 +418,44 @@ void outputRecords()
     std::cout << all;
 }
 
+constexpr std::string_view carrierNames[]{"mzt", "mhm", "mlb"};
+
+void packRecords(std::string_view name)
+{
+    const auto carrier = std::ranges::find(carrierNames, name);
+    require(carrier != std::end(carrierNames), "unknown carrier");
+    FrameWriter writer(std::cout, static_cast<Carrier>(carrier - std::begin(carrierNames)));
+    const auto data = readInput();
+    auto pending = view(data);
+    while (!pending.empty()) {
+        const auto raw = pending.first(recordSize(pending));
+        writer.writeRecord(raw);
+        pending = pending.subspan(raw.size());
+    }
+    writer.finish();
+}
+
+std::uint64_t budget(std::string_view amount)
+{
+    std::uint64_t number{};
+    const auto [end, error] = std::from_chars(amount.begin(), amount.end(), number);
+    require(error == std::errc{} && end == amount.end(), "invalid test budget");
+    return number;
+}
+
+void checkStructure(int argc, char **argv)
+{
+    StructureOptions options;
+    if (argc > 2 && std::string_view(argv[2]) == "muzaiten")
+        options.profile = ValueProfile::Muzaiten;
+    if (argc > 3 && std::string_view(argv[3]) != "-")
+        options.decodedBudget = budget(argv[3]);
+    if (argc > 4)
+        options.recordValueBudget = static_cast<std::size_t>(budget(argv[4]));
+    const auto carrier = checkDocumentStructure(std::cin, options);
+    std::cout << carrierNames[static_cast<unsigned>(carrier)] << '\n';
+}
+
 }
 
 int main(int argc, char **argv)
@@ -431,6 +471,11 @@ int main(int argc, char **argv)
             std::cout << binary(buildTwinRecord(readInput()));
         } else if (command == "frames") {
             outputRecords();
+        } else if (command == "structure") {
+            checkStructure(argc, argv);
+        } else if (command == "pack") {
+            require(argc == 3, "pack requires a carrier name");
+            packRecords(argv[2]);
         } else {
             require(command.empty(), "unknown test command");
             typeIds();

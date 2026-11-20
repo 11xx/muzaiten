@@ -1,0 +1,21 @@
+#pragma once
+
+#include "DocumentStructure.h"
+
+namespace muzaiten::musicdata {
+
+enum class RecordKind {
+    Header, Artist, Work, ReleaseGroup, Release, Recording, Listing, Connection, File,
+    Artwork, Collection, Member, History, Listen, Evidence, Link, Annotation, Ext,
+    Section, Occurrence, Former, Version, Revision, Trace, Baseline, Proposal, Binding,
+    Trailer, Count
+};
+
+[[nodiscard]] std::string_view recordName(RecordKind kind);
+[[nodiscard]] RecordKind recordKind(std::string_view name);
+[[nodiscard]] const Value *member(const Value &value, std::string_view key);
+[[nodiscard]] std::string_view asText(const Value &value);
+[[nodiscard]] std::string_view textMember(const Value &body, std::string_view key);
+void checkRecordShape(RecordKind kind, const Value &body, Carrier carrier, ValueProfile profile);
+
+}

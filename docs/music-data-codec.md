@@ -62,8 +62,35 @@ compression level 3. Call `finish` to emit pending records, then flush and
 check the underlying stream before publishing the result. Compression can
 vary while the canonical record sequence stays byte-identical.
 
-The transport check ends at the first header's carrier discriminator and
-the framing and record structure rules. Draft acceptance, record schemas,
-trailer counts and SHA-256, references, and other document semantics belong
-to document validation. The codec exposes an internal library and test
-surface.
+## Carrier structure
+
+`checkDocumentStructure` takes an input stream at the carrier label and
+returns its carrier after reaching EOF. It accepts MZT 1, MHM 1 and Music
+Library Bundle 1 at draft 4. It checks the closed CDDL record shapes,
+TypeID spelling and typed prefixes, extension-map namespaces, required
+capabilities, kind order and bundle section order. Each bundle section starts
+its own order for occurrence and history records. The trailer must give the
+exact positive counts and SHA-256 of the original record bytes from the
+header through the record preceding the trailer. The whole-stream digests
+in fixture `records.sha256` files include the trailer.
+
+The checker uses the core value shapes by default. Callers can select
+`ValueProfile::Muzaiten` to enforce the separately pinned application
+value shapes. Fields declared opaque by the selected schema accept
+canonical CBOR without interpreting payload members or tag numbers.
+The build compiles the pinned CDDL and registry into C++ tables. Reading
+requires the native library and its framing and hash libraries.
+
+The optional `decodedBudget` counts cumulative decoded frame bytes.
+`recordValueBudget` defaults to 16 MiB and admits each record before any
+value tree is allocated. It accounts for value slots, array elements,
+map pairs, tag children and copied string payloads. The decoded frame,
+decoder workspace and allocator metadata use separate memory. The reader
+discards each record after validation. `RESOURCE-REFUSED` reports local
+budget exhaustion without a document validity judgment. No serialized
+document size limit is applied at this layer.
+
+This check establishes structural integrity. Reference resolution and
+reachability, identity uniqueness, semantic sorts and history checks,
+privacy, projections, import policy and application ingress require
+subsequent validation.

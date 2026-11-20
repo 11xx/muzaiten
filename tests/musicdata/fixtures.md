@@ -37,6 +37,13 @@ separate checksums. The pin test verifies the actual member bytes and source
 revision offline. The [codec guide](../../docs/music-data-codec.md) lists the
 implemented operations.
 
+`test_musicdata_structure` runs the native document checker against the
+valid and diagnostic carrier vectors under each profile. It tests framing,
+trailer integrity, typed record rejections and prior-draft refusals, and
+reports the semantic rejection cases that still pass a structural scan.
+Synthetic carriers test exhaustion, resource refusal, opaque payloads and
+section-local ordering.
+
 From Muzaiten's root, with `upstream` set to a local music-data checkout,
 reproduce the archive using:
 

@@ -13,3 +13,7 @@ add_test(NAME test_musicdata_contract_pin
 add_test(NAME test_musicdata_vectors
     COMMAND "${Python3_EXECUTABLE}" -E "${CMAKE_CURRENT_SOURCE_DIR}/check_vectors.py"
             "$<TARGET_FILE:test_musicdata_codec>" "${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+add_test(NAME test_musicdata_structure
+    COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/check_structure.py"
+            "$<TARGET_FILE:test_musicdata_codec>" "${MUZAITEN_MUSICDATA_CONTRACT}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/vectors")

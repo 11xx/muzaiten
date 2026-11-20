@@ -37,6 +37,8 @@ struct Value {
 // Validate one item at the start of a sequence without materializing its values.
 [[nodiscard]] std::size_t recordSize(ByteView sequence);
 [[nodiscard]] Value decodeRecord(ByteView record);
+// Admit one record against its owned value storage before allocating the tree.
+[[nodiscard]] Value decodeRecord(ByteView record, std::size_t valueBudget);
 [[nodiscard]] Bytes encodeRecord(const Value &value);
 
 // Inspect the carrier discriminator in a previously validated whole record.

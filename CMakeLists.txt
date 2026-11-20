@@ -56,14 +56,28 @@ pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET
     gobject-2.0
 )
 
+set(MUZAITEN_MUSICDATA_CONTRACT "${CMAKE_CURRENT_SOURCE_DIR}/tests/musicdata/contract.tar.gz")
+set(MUZAITEN_MUSICDATA_SCHEMA "${CMAKE_CURRENT_BINARY_DIR}/musicdata/Shapes.inc")
+add_custom_command(
+    OUTPUT "${MUZAITEN_MUSICDATA_SCHEMA}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/musicdata"
+    COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/musicdata_schema.py"
+        "${MUZAITEN_MUSICDATA_CONTRACT}" "${MUZAITEN_MUSICDATA_SCHEMA}"
+    DEPENDS "${MUZAITEN_MUSICDATA_CONTRACT}" tools/musicdata_schema.py
+    VERBATIM
+)
 add_library(muzaiten_musicdata STATIC
     src/musicdata/Cbor.cpp
+    src/musicdata/DocumentStructure.cpp
     src/musicdata/Framing.cpp
+    src/musicdata/RecordShape.cpp
     src/musicdata/Twin.cpp
     src/musicdata/TypeId.cpp
+    "${MUZAITEN_MUSICDATA_SCHEMA}"
 )
 set_target_properties(muzaiten_musicdata PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 target_include_directories(muzaiten_musicdata PUBLIC src)
+target_include_directories(muzaiten_musicdata PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/musicdata")
 target_compile_features(muzaiten_musicdata PUBLIC cxx_std_26)
 target_compile_options(muzaiten_musicdata PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
