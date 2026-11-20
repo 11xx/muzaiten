@@ -31,6 +31,7 @@ struct TransformReport {
 struct SharingOptions {
     bool includePersonal = false;
     bool includeUnclassified = false;
+    bool includePublic = false;
 };
 
 // File outputs are newly created atomically. An empty dump destination uses

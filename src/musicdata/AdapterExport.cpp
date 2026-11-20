@@ -39,7 +39,7 @@ public:
         : records(&transform.memory), db(database), context(transform), playlist(id),
           identities(&context.memory), alternates(&context.memory), placeRecordings(&context.memory) {}
 
-    void collect(RowId document, const Value &header);
+    void collect(RowId document, const Value &header, bool sharing);
     TransformRecords records;
 
 private:
@@ -255,7 +255,7 @@ void PlaylistExport::order()
     sortExtensions(records, context);
 }
 
-void PlaylistExport::collect(RowId document, const Value &header)
+void PlaylistExport::collect(RowId document, const Value &header, bool sharing)
 {
     AdapterQuery rows(db, "SELECT s.kind,coalesce(p.raw,s.raw),s.raw FROM source_records s "
         "LEFT JOIN places p ON p.playlist=?1 AND p.id=s.id AND s.kind=?2 "
@@ -263,7 +263,7 @@ void PlaylistExport::collect(RowId document, const Value &header)
     rows.bind(1, playlist);
     rows.bind(2, static_cast<RowId>(Occurrence));
     rows.bind(3, document);
-    rows.bind(4, static_cast<RowId>(Binding));
+    rows.bind(4, static_cast<RowId>(sharing ? Occurrence : Binding));
     while (rows.next()) {
         context.checkpoint();
         add(static_cast<RecordKind>(rows.integer(0)), rows.bytes(1), rows.bytes(2));
@@ -280,7 +280,7 @@ void PlaylistExport::collect(RowId document, const Value &header)
         add(kind, selected.empty() ? raw : ByteView(selected), original);
     }
     // A downstream projector only knows the provenance carried in this file.
-    auto requiredOrigins = includePlaceOrigins();
+    auto requiredOrigins = sharing ? Names(&context.memory) : includePlaceOrigins();
     resolveAll();
     selectConnected(header);
     for (const auto &record : records) {
@@ -301,6 +301,12 @@ void PlaylistExport::collect(RowId document, const Value &header)
 TransformReport exportAdapterPlaylist(const std::filesystem::path &state, std::string_view playlist,
     const std::filesystem::path &output, const AdapterOptions &options)
 {
+    return exportAdapterPlaylist(state, playlist, output, std::nullopt, options);
+}
+
+TransformReport exportAdapterPlaylist(const std::filesystem::path &state, std::string_view playlist,
+    const std::filesystem::path &output, std::optional<SharingOptions> sharing, const AdapterOptions &options)
+{
     requireRule(TypeId::parse(playlist).prefix == "playlist", "ADAPTER-PLAYLIST");
     TransformContext context(options.io);
     AdapterDatabase db(state, options.io.cancelled);
@@ -313,10 +319,17 @@ TransformReport exportAdapterPlaylist(const std::filesystem::path &state, std::s
     setMember(header, "profile", stringValue("private"));
     eraseMember(header, "projection");
     PlaylistExport selected(db, context, playlist);
-    selected.collect(active.integer(0), header);
+    selected.collect(active.integer(0), header, sharing.has_value());
     active.reset();
+    auto known = sharing ? knownPrivateOrigins(db, Carrier::Mzt, selected.records, context) : Names(&context.memory);
     transaction.commit();
-    writeCheckedDocument(Carrier::Mzt, header, selected.records, output, context, true);
+    if (sharing) {
+        const auto places = std::ranges::count(selected.records, Occurrence, &TransformRecord::kind);
+        projectSharingRecords(Carrier::Mzt, header, selected.records, *sharing, known, context);
+        requireRule(places == std::ranges::count(selected.records, Occurrence, &TransformRecord::kind),
+            "ADAPTER-PLAYLIST-CLOSURE");
+    }
+    writeCheckedDocument(Carrier::Mzt, header, selected.records, output, context, sharing.has_value());
     return context.result();
 }
 

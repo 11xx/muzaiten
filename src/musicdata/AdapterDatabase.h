@@ -25,6 +25,7 @@ public:
     void write();
     void reset();
     [[nodiscard]] sqlite3_int64 integer(int index) const { return sqlite3_column_int64(statement, index); }
+    [[nodiscard]] bool isBlob(int index) const { return sqlite3_column_type(statement, index) == SQLITE_BLOB; }
     [[nodiscard]] std::string_view text(int index) const;
     [[nodiscard]] ByteView bytes(int index) const;
 

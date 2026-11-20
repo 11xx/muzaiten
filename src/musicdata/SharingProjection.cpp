@@ -1,17 +1,16 @@
 #include "DocumentTransform.h"
 
 #include "RecordReferences.h"
-#include "TransformRecords.h"
+#include "SharingProjection.h"
 
 #include <algorithm>
-#include <set>
 #include <unordered_map>
 
 namespace muzaiten::musicdata {
 namespace {
 
 using enum RecordKind;
-using Names = std::pmr::set<std::pmr::string, std::less<>>;
+using Names = ExportNames;
 using IdentityIndex = std::pmr::unordered_map<std::string_view, std::size_t>;
 constexpr auto missing = static_cast<std::size_t>(-1);
 
@@ -19,21 +18,6 @@ void addName(Names &names, std::string_view id, TransformContext &context)
 {
     if (!id.empty())
         names.emplace(std::pmr::string(id, &context.memory));
-}
-
-Value scope(const Names &listeners, const Names &histories)
-{
-    const auto values = [](const Names &names) {
-        Value::Array result;
-        result.reserve(names.size());
-        for (const auto &name : names)
-            result.push_back(stringValue(name));
-        return Value{std::move(result)};
-    };
-    auto result = object();
-    setMember(result, "listeners", values(listeners));
-    setMember(result, "histories", values(histories));
-    return result;
 }
 
 Names derivedIdentities(const TransformRecords &records, TransformContext &context)
@@ -56,12 +40,12 @@ bool containsName(const Value *list, std::string_view id)
     return std::ranges::binary_search(values, id, {}, asText);
 }
 
-void admitRecords(CapturedDocument &document, Value &header, Carrier carrier, SharePolicy policy,
+void admitRecords(TransformRecords &records, Value &header, Carrier carrier, SharePolicy policy,
     const Names &derived, TransformContext &context)
 {
     const auto *selection = member(member(header, "selection"), "histories");
     const auto profile = context.options.reader.structure.profile;
-    std::erase_if(document.shared, [&](TransformRecord &record) {
+    std::erase_if(records, [&](TransformRecord &record) {
         context.checkpoint();
         auto [kind, body] = decodeNamed(record.bytes, context);
         const auto omit = [&] {
@@ -81,6 +65,8 @@ void admitRecords(CapturedDocument &document, Value &header, Carrier carrier, Sh
         if (derived.contains(textMember(body, "id")))
             return omit();
         bool usesDerived = false;
+        if (kind == Release)
+            releaseTracks(body, [&](const Value &track) { usesDerived |= derived.contains(textMember(track, "id")); });
         recordReferences(carrier, kind, body, [&](std::string_view id, ReferenceSlot) {
             usesDerived |= derived.contains(id);
         });
@@ -103,7 +89,8 @@ void admitRecords(CapturedDocument &document, Value &header, Carrier carrier, Sh
 // at least one carried endpoint; MHM does not follow either endpoint.
 class ProjectionClosure {
 public:
-    ProjectionClosure(Carrier format, const Value &header, const TransformRecords &records, TransformContext &owner)
+    ProjectionClosure(Carrier format, const Value &header, const TransformRecords &records, TransformContext &owner,
+        bool strict = false)
         : context(owner), carrier(format), playlist(textMember(header, "playlist")),
           names(&owner.memory), identities(&owner.memory), entries(records.size(), &owner.memory),
           edges(&owner.memory), queue(&owner.memory)
@@ -118,13 +105,16 @@ public:
         for (std::size_t i = 0; i < records.size(); ++i) {
             context.checkpoint();
             const auto [kind, body] = decodeNamed(records[i].bytes, context);
+            const auto required = [&](std::string_view id) {
+                const auto target = index(id);
+                if (target == missing)
+                    discard(i);
+                else
+                    addDependency(target, i, false);
+            };
             recordReferences(carrier, kind, body, [&](std::string_view id, ReferenceSlot slot) {
-                if (slot == ReferenceSlot::Required && mustCarry(id)) {
-                    const auto target = index(id);
-                    if (target == missing)
-                        discard(i);
-                    else
-                        addDependency(target, i, false);
+                if (slot != ReferenceSlot::Alias && (strict || slot == ReferenceSlot::Required) && mustCarry(id)) {
+                    required(id);
                 } else if (slot == ReferenceSlot::Alias && carrier == Carrier::Mzt) {
                     entries[i].alias = true;
                     if (id == playlist) {
@@ -135,6 +125,11 @@ public:
                     }
                 }
             });
+            if (kind == Link && textMember(body, "relation") == "similar-cover")
+                for (const auto &cite : items(member(body, "cites")))
+                    required(asText(cite));
+            if (strict && kind == Ext && items(member(body, "about")).empty())
+                discard(i);
             if (entries[i].alias && entries[i].endpoints == 0)
                 discard(i);
         }
@@ -225,11 +220,11 @@ private:
     std::pmr::vector<std::size_t> queue;
 };
 
-void prune(CapturedDocument &document, const Value &header, Carrier carrier, TransformContext &context)
+void prune(TransformRecords &records, const Value &header, Carrier carrier, TransformContext &context,
+    bool strict = false)
 {
-    auto &records = document.shared;
     {
-        const ProjectionClosure closure(carrier, header, records, context);
+        const ProjectionClosure closure(carrier, header, records, context, strict);
         std::size_t index = 0;
         std::erase_if(records, [&](TransformRecord &record) {
             context.checkpoint();
@@ -237,6 +232,8 @@ void prune(CapturedDocument &document, const Value &header, Carrier carrier, Tra
                 ++context.report.omittedRecords;
                 return true;
             }
+            if (strict)
+                return false;
             auto [kind, body] = decodeNamed(record.bytes, context);
             closure.redactMissing(kind, body);
             auto encoded = encodeNamed(kind, body);
@@ -261,7 +258,8 @@ void prune(CapturedDocument &document, const Value &header, Carrier carrier, Tra
     });
 }
 
-void historyHeader(Value &header, const TransformRecords &records, SharePolicy policy, TransformContext &context)
+void historyHeader(Value &header, const TransformRecords &records, std::optional<SharePolicy> policy,
+    bool incomplete, TransformContext &context)
 {
     Names listeners(&context.memory), histories(&context.memory), ids(&context.memory), causalIds(&context.memory);
     for (const auto &record : records) {
@@ -281,31 +279,41 @@ void historyHeader(Value &header, const TransformRecords &records, SharePolicy p
                 for (const auto &id : items(member(body, field)))
                     addName(causalIds, asText(id), context);
     }
-    const auto *source = member(header, "selection");
-    Names selectedListeners(&context.memory), selectedHistories(&context.memory);
-    for (const auto &id : listeners)
-        if (containsName(member(source, "listeners"), id))
-            addName(selectedListeners, id, context);
-    for (const auto &id : histories)
-        if (containsName(member(source, "histories"), id))
-            addName(selectedHistories, id, context);
-    setMember(header, "inventory", scope(listeners, histories));
-    setMember(header, "selection", scope(selectedListeners, selectedHistories));
+    if (policy) {
+        const auto *source = member(header, "selection");
+        Names selectedListeners(&context.memory), selectedHistories(&context.memory);
+        for (const auto &id : listeners)
+            if (containsName(member(source, "listeners"), id))
+                addName(selectedListeners, id, context);
+        for (const auto &id : histories)
+            if (containsName(member(source, "histories"), id))
+                addName(selectedHistories, id, context);
+        setMember(header, "selection", historyScope(selectedListeners, selectedHistories));
+    }
+    setMember(header, "inventory", historyScope(listeners, histories));
     auto coverage = object();
-    setMember(coverage, "current_state", stringValue("partial"));
+    setMember(coverage, "current_state", stringValue(policy || incomplete ? "partial" : "complete"));
     setMember(coverage, "causal_history", stringValue(
         std::ranges::includes(ids, causalIds) ? "complete" : "partial"));
     setMember(header, "coverage", std::move(coverage));
     Value::Array omissions;
     for (std::string_view label : {"personal", "private", "unclassified"}) {
-        if (!policy.admits(label)) {
+        if (policy && !policy->admits(label)) {
             auto entry = object();
             setMember(entry, "kind", stringValue("class-omitted"));
             setMember(entry, "class", stringValue(label));
             omissions.push_back(std::move(entry));
         }
     }
-    setMember(header, "omissions", Value{std::move(omissions)});
+    if (incomplete) {
+        auto entry = object();
+        setMember(entry, "kind", stringValue("other"));
+        omissions.push_back(std::move(entry));
+    }
+    if (!omissions.empty())
+        setMember(header, "omissions", Value{std::move(omissions)});
+    if (!policy)
+        return;
     for (const auto &[field, category] : {std::pair{"previous", "personal"}, {"frontier", "private"}}) {
         if (auto *value = editMember(header, field); value && !marked(value)
             && !std::holds_alternative<std::monostate>(value->data))
@@ -330,6 +338,64 @@ void playlistHeader(Value &header, SharePolicy policy, TransformContext &context
 
 }
 
+Value historyScope(const ExportNames &listeners, const ExportNames &histories)
+{
+    const auto values = [](const ExportNames &names) {
+        Value::Array result;
+        result.reserve(names.size());
+        for (const auto &name : names)
+            result.push_back(stringValue(name));
+        return Value{std::move(result)};
+    };
+    auto result = object();
+    setMember(result, "listeners", values(listeners));
+    setMember(result, "histories", values(histories));
+    return result;
+}
+
+void describePrivateHistory(Value &header, TransformRecords &records, TransformContext &context)
+{
+    const auto before = records.size();
+    prune(records, header, Carrier::Mhm, context, true);
+    historyHeader(header, records, std::nullopt, records.size() != before, context);
+}
+
+void projectSharingRecords(Carrier carrier, Value &header, TransformRecords &records, SharingOptions sharing,
+    const ExportNames &knownDerived, TransformContext &context)
+{
+    auto derived = derivedIdentities(records, context);
+    derived.insert(knownDerived.begin(), knownDerived.end());
+    const SharePolicy policy{sharing.includePersonal, sharing.includeUnclassified};
+    setMember(header, "profile", stringValue("sharing"));
+    Value::Array included;
+    if (policy.personal)
+        included.push_back(stringValue("personal"));
+    if (sharing.includePublic)
+        included.push_back(stringValue("public"));
+    if (policy.unclassified)
+        included.push_back(stringValue("unclassified"));
+    auto projection = object();
+    setMember(projection, "included", Value{std::move(included)});
+    setMember(header, "projection", std::move(projection));
+    if (carrier == Carrier::Mzt)
+        playlistHeader(header, policy, context);
+    const auto beforeRedaction = valueDigest(header);
+    requireRule(redactSharing(Header, header, carrier, context.options.reader.structure.profile, policy),
+        "PRIV-SHARING-HEADER");
+    if (carrier == Carrier::Mzt)
+        context.report.playlistFieldsWithheld = beforeRedaction != valueDigest(header);
+
+    admitRecords(records, header, carrier, policy, derived, context);
+    prune(records, header, carrier, context);
+    if (carrier == Carrier::Mhm) {
+        const bool incomplete = std::ranges::any_of(items(member(header, "omissions")), [](const Value &entry) {
+            return textMember(entry, "kind") == "other";
+        });
+        historyHeader(header, records, policy, incomplete, context);
+    }
+    sortExtensions(records, context);
+}
+
 TransformReport projectSharingDocument(const std::filesystem::path &input, const std::filesystem::path &destination,
     SharingOptions sharing, const TransformOptions &options)
 try {
@@ -338,30 +404,7 @@ try {
     const auto source = TransformInput(context).read(input, {}, &document);
     requireRule(source.carrier != Carrier::Mlb, "SHARE-EXTRACT-FIRST");
     auto [kind, header] = decodeNamed(document.header, context);
-    const auto derived = derivedIdentities(document.shared, context);
-    const SharePolicy policy{sharing.includePersonal, sharing.includeUnclassified};
-    setMember(header, "profile", stringValue("sharing"));
-    Value::Array included;
-    if (policy.personal)
-        included.push_back(stringValue("personal"));
-    if (policy.unclassified)
-        included.push_back(stringValue("unclassified"));
-    auto projection = object();
-    setMember(projection, "included", Value{std::move(included)});
-    setMember(header, "projection", std::move(projection));
-    if (source.carrier == Carrier::Mzt)
-        playlistHeader(header, policy, context);
-    const auto beforeRedaction = valueDigest(header);
-    requireRule(redactSharing(Header, header, source.carrier, options.reader.structure.profile, policy),
-        "PRIV-SHARING-HEADER");
-    if (source.carrier == Carrier::Mzt)
-        context.report.playlistFieldsWithheld = beforeRedaction != valueDigest(header);
-
-    admitRecords(document, header, source.carrier, policy, derived, context);
-    prune(document, header, source.carrier, context);
-    if (source.carrier == Carrier::Mhm)
-        historyHeader(header, document.shared, policy, context);
-    sortExtensions(document.shared, context);
+    projectSharingRecords(source.carrier, header, document.shared, sharing, ExportNames(&context.memory), context);
     writeCheckedDocument(source.carrier, header, document.shared, destination, context, true);
     return context.result();
 } catch (const std::bad_alloc &) {

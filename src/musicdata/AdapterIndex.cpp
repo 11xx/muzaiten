@@ -86,12 +86,14 @@ void HoldingIndex::update(RecordKind kind, ByteView raw, TransformContext &conte
 
 void createHoldingIndex(AdapterDatabase &db)
 {
+    static_assert(static_cast<int>(RecordKind::Release) == 4);
     db.execute(R"sql(
         CREATE TABLE holding_index(
             anchor NOT NULL, role INTEGER NOT NULL, key NOT NULL REFERENCES holdings(key),
-            PRIMARY KEY(anchor,role,key)
+            PRIMARY KEY(role,anchor,key)
         ) WITHOUT ROWID;
         CREATE INDEX holding_index_key ON holding_index(key);
+        CREATE INDEX source_release_observations ON source_records(id,document) WHERE kind=4;
     )sql");
 }
 
@@ -115,6 +117,38 @@ void ensureHoldingIndex(AdapterDatabase &db, TransformContext &context)
         db.execute("PRAGMA user_version=2");
     }
     transaction.commit();
+}
+
+ExportNames knownPrivateOrigins(AdapterDatabase &db, Carrier carrier, const TransformRecords &records,
+    TransformContext &context)
+{
+    ExportNames derived(&context.memory);
+    const auto privateOrigin = static_cast<sqlite3_int64>(HoldingRole::PrivateOrigin);
+    AdapterQuery any(db, "SELECT 1 FROM holding_index WHERE role=?1 LIMIT 1");
+    any.bind(1, privateOrigin);
+    if (!any.next())
+        return derived;
+    any.reset();
+    AdapterQuery found(db, "SELECT 1 FROM holding_index WHERE anchor=?1 AND role=?2 LIMIT 1");
+    ExportNames visited(&context.memory);
+    const auto check = [&](std::string_view id) {
+        if (!id.empty() && visited.emplace(id).second) {
+            found.bind(1, id);
+            found.bind(2, privateOrigin);
+            if (found.next())
+                derived.emplace(id);
+            found.reset();
+        }
+    };
+    for (const auto &record : records) {
+        context.checkpoint();
+        const auto [kind, body] = decodeNamed(record.bytes, context);
+        check(textMember(body, "id"));
+        if (kind == RecordKind::Release)
+            releaseTracks(body, [&](const Value &track) { check(textMember(track, "id")); });
+        recordReferences(carrier, kind, body, [&](std::string_view id, ReferenceSlot) { check(id); });
+    }
+    return derived;
 }
 
 }

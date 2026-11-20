@@ -103,8 +103,10 @@ endif()
 add_library(muzaiten_musicdata_adapter STATIC
     src/musicdata/AdapterDatabase.cpp
     src/musicdata/AdapterExport.cpp
+    src/musicdata/AdapterHistoryExport.cpp
     src/musicdata/AdapterIndex.cpp
     src/musicdata/AdapterMerge.cpp
+    src/musicdata/AdapterRequest.cpp
     src/musicdata/AdapterStore.cpp
 )
 set_target_properties(muzaiten_musicdata_adapter PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)

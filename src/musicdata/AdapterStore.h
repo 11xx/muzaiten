@@ -18,6 +18,19 @@ ImportOutcome importAdapterDocument(const std::filesystem::path &state, const st
 TransformReport exportAdapterPlaylist(const std::filesystem::path &state, std::string_view playlist,
     const std::filesystem::path &output, const AdapterOptions &options = {});
 
+TransformReport exportAdapterPlaylist(const std::filesystem::path &state, std::string_view playlist,
+    const std::filesystem::path &output, std::optional<SharingOptions> sharing, const AdapterOptions &options);
+
+struct HistorySelection {
+    std::vector<std::string> listeners;
+    // An absent list requests all held histories belonging to those exact listeners.
+    std::optional<std::vector<std::string>> histories;
+};
+
+TransformReport exportAdapterHistory(const std::filesystem::path &state, const HistorySelection &selection,
+    const std::filesystem::path &output, std::optional<SharingOptions> sharing = {},
+    const AdapterOptions &options = {});
+
 struct AdapterDocument {
     std::array<std::uint8_t, 32> digest;
     Carrier carrier;

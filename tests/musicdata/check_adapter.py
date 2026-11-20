@@ -140,9 +140,13 @@ def playlist_workflow(cli, codec, control, root):
     before_output = digest(output)
     run(cli, "export", state, P1, "private", output, code=2, rule="OUTPUT-EXISTS")
     assert digest(output) == before_output and not list(root.glob(".mdm-stage-*"))
-    run(cli, "export", state, P1, "sharing", root / "sharing", code=2)
+    shared = root / "sharing"
+    run(cli, "export", state, P1, "sharing", shared)
+    shared_records = records(run(cli, "dump", shared))
+    assert shared_records[0]["header"]["profile"] == "sharing"
+    assert [item["id"] for item in body("occurrence", shared_records)] == [O2, O1]
     run(cli, "export", state, identity("playlist", 99), "private", root / "unseen", code=1)
-    assert not (root / "unseen").exists() and not (root / "sharing").exists()
+    assert not (root / "unseen").exists()
     race = root / "export-race"
     with ThreadPoolExecutor(max_workers=2) as writers:
         def publish(_):
@@ -249,12 +253,17 @@ def cross_playlist_private_origin(cli, codec, root):
     projected = root / "origin-share.mzt"
     run(cli, "project", private, projected, code=1, rule="PRIV-SHARING-PRIVATE-DERIVED")
     assert not projected.exists()
+    run(cli, "export", state, P1, "sharing", projected, code=1, rule="PRIV-SHARING-PRIVATE-DERIVED")
+    assert not projected.exists()
     exported = records(run(cli, "dump", private))
     assert body("link", exported) == [flags[0]["link"]]
     assert [r["id"] for r in body("recording", exported)] == [R1]
     second = root / "origin-second.mzt"
     run(cli, "export", state, P2, "private", second)
     run(cli, "project", second, projected)
+    native_share = root / "origin-second-share.mzt"
+    run(cli, "export", state, P2, "sharing", native_share)
+    assert records(run(cli, "dump", native_share)) == records(run(cli, "dump", projected))
 
     # A listen-of witness needs a listen that MZT cannot carry.
     history = identity("history")
@@ -271,6 +280,152 @@ def cross_playlist_private_origin(cli, codec, root):
     output = root / "origin-unrepresentable.mzt"
     run(cli, "export", isolated, P1, "private", output, code=1, rule="ADAPTER-PLAYLIST-CLOSURE")
     assert not output.exists()
+    run(cli, "export", isolated, P1, "sharing", output, code=1, rule="PRIV-SHARING-PRIVATE-DERIVED")
+    assert not output.exists()
+
+
+def selected_history(cli, codec, root):
+    fixture = Fixture(codec)
+    state = root / "history-selection-state"
+    run(cli, "init", state)
+    h1, h2, h3 = (identity("history", n) for n in (1, 2, 3))
+    l2, l3 = (identity("listener", n) for n in (2, 3))
+
+    def listen(number, history):
+        return row("listen", number, history=history, origin=identity("origin"), recording=R1,
+                   at={"utc": 0, "precision": "millisecond", "anchor": "start"}, witness="native-player")
+
+    def source(number, owner, history, plays):
+        return put_document(fixture, root, f"history-selection-{number}", "mhm",
+                            archive_header("mhm", number, listeners=[owner], histories=[history]),
+                            recording(R1, "Same recording"), row("history", number, listener=owner, kind="native"),
+                            *plays)
+
+    early = source(1, L1, h1, [listen(1, h1), listen(2, h1)])
+    unrelated = source(2, l2, h2, [listen(3, h2)])
+    ratings = put_document(fixture, root, "history-selection-ratings", "mhm",
+                           archive_header("mhm", 4, listeners=[L1, l2, l3], histories=[]),
+                           recording(R2, "Never played"),
+                           link(1, L1, l2, "same-listener"), link(2, l2, l3, "same-listener"),
+                           row("annotation", listener=L1, subject=R2, kind="rating/1", value=71,
+                               state="set", supersedes=[], origin=identity("origin"), at=0))
+    for item in (early, unrelated, ratings):
+        run(cli, "import", state, item)
+
+    request = root / "history-request.json"
+    request.write_text(json.dumps({"listeners": [L1], "histories": "all"}))
+    policy = root / "history-policy.json"
+    policy.write_text('{"included":["personal"]}')
+    database = state / "music-data.sqlite3"
+
+    def export(name, *options, profile="private"):
+        out = root / name
+        run(cli, "export-history", state, request, profile, out, *options)
+        return records(run(cli, "dump", out))
+
+    private = export("history-private")
+    assert private[0]["header"]["selection"] == {"listeners": [L1], "histories": [h1]}
+    assert private[0]["header"]["inventory"] == {"listeners": [L1, l2], "histories": [h1]}
+    assert [entry["id"] for entry in body("listen", private)] == [identity("listen", 1), identity("listen", 2)]
+    assert [entry["id"] for entry in body("link", private)] == [identity("link")]
+    assert [entry["value"] for entry in body("annotation", private)] == [71]
+
+    empty = export("history-empty", profile="sharing")
+    assert empty[0]["header"]["selection"] == {"listeners": [], "histories": []}
+    assert len(empty) == 2
+    full = export("history-personal", policy, profile="sharing")
+    assert body("listen", full) == body("listen", private)
+    assert body("annotation", full) == body("annotation", private)
+
+    # Hold a reserved write lock so the real importer can be in flight
+    # while a fresh exporter still sees the previously committed snapshot.
+    new = source(3, L1, h3, [listen(4, h3), listen(5, h3)])
+    with ThreadPoolExecutor(max_workers=2) as workers, sqlite3.connect(database) as lock:
+        lock.execute("BEGIN IMMEDIATE")
+        writer = workers.submit(run, cli, "import", state, new)
+        old = export("history-before-commit")
+        assert old[0]["header"]["selection"]["histories"] == [h1]
+        assert len(body("listen", old)) == 2 and not writer.done()
+        lock.rollback()
+        for i in range(6):
+            result = export(f"history-concurrent-{i}")
+            selected = result[0]["header"]["selection"]["histories"]
+            assert selected in ([h1], [h1, h3])
+            assert len(body("listen", result)) == (2 if selected == [h1] else 4)
+        writer.result()
+        updated = export("history-after-commit")
+        assert updated[0]["header"]["selection"]["histories"] == [h1, h3]
+        assert len(body("listen", updated)) == 4
+
+    request.write_text(json.dumps({"listeners": [L1], "histories": [h2]}))
+    exact = export("history-exact")
+    assert exact[0]["header"]["selection"]["histories"] == [h2]
+    assert [entry["id"] for entry in body("listen", exact)] == [identity("listen", 3)]
+
+    # Unknown request members, duplicate identities, and denied classes
+    # must never expand a request or publish a destination.
+    out = root / "history-refused"
+    before = digest(database)
+    for data in ('{"listeners":[],"listeners":[],"histories":"all"}',
+                 json.dumps({"listeners": [L1, L1], "histories": "all"}),
+                 '{"listeners":[],"histories":"All"}',
+                 '{"listeners":[],"histories":"all","extra":[]}'):
+        request.write_text(data)
+        run(cli, "export-history", state, request, "private", out, code=1)
+        assert not out.exists()
+    request.write_text('{"listeners":[],"histories":"all"}')
+    policy.write_text('{"included":["personal","private"]}')
+    run(cli, "export-history", state, request, "sharing", out, policy, code=1, rule="ADAPTER-SHARING-POLICY")
+    assert not out.exists()
+    policy.write_bytes(b" " * (2**20 + 1))
+    run(cli, "export-history", state, request, "sharing", out, policy, code=3, rule="RESOURCE-REFUSED")
+    assert not out.exists()
+    out.write_bytes(b"present")
+    run(cli, "export-history", state, request, "private", out, code=2, rule="OUTPUT-EXISTS")
+    assert out.read_bytes() == b"present"
+    assert digest(database) == before
+    assert not list(root.glob(".mdm-stage-*"))
+
+
+def nested_history_witnesses(cli, codec, root):
+    fixture = Fixture(codec)
+    state = root / "track-witness-state"
+    run(cli, "init", state)
+    for number in (1, 2):
+        artist = identity("artist", number)
+        track = identity("track", number)
+        release = row("release", media=[{"position": 1, "tracks": [
+            {"id": track, "position": 1, "credits": [{"artist": artist, "name": "Artist"}]}
+        ]}])
+        owner = identity("listener", number)
+        note = row("annotation", number, listener=owner, subject=track, kind="comment/1", value="Track note",
+                   state="set", supersedes=[], origin=identity("origin"), at=0)
+        source = put_document(fixture, root, f"track-witness-{number}", "mhm",
+                              archive_header("mhm", number, listeners=[owner], histories=[]),
+                              row("artist", number), release, note)
+        run(cli, "import", state, source)
+
+    request = root / "track-witness-request"
+    out = root / "track-witness-actual"
+
+    def export(listeners):
+        request.write_text(json.dumps({"listeners": listeners, "histories": []}))
+        run(cli, "export-history", state, request, "private", out)
+        actual = records(run(cli, "dump", out))
+        out.unlink()
+        return actual
+
+    second = export([identity("listener", 2)])
+    assert second[0]["header"]["coverage"]["current_state"] == "complete"
+    assert [note["subject"] for note in body("annotation", second)] == [identity("track", 2)]
+    assert [credit["id"] for credit in body("artist", second)] == [identity("artist", 2)]
+
+    # Each observation puts a different track in the same position. An MHM
+    # carrier cannot assert a new layout to fit both identities.
+    incompatible = export([L1, identity("listener", 2)])
+    assert incompatible[0]["header"]["coverage"]["current_state"] == "partial"
+    assert incompatible[0]["header"]["omissions"] == [{"kind": "other"}]
+    assert len(body("annotation", incompatible)) == 1
 
 
 def history_claim_attribution(cli, codec, control, root):
@@ -383,6 +538,8 @@ def main():
         root = Path(scratch)
         playlist_workflow(cli, codec, control, root)
         cross_playlist_private_origin(cli, codec, root)
+        selected_history(cli, codec, root)
+        nested_history_witnesses(cli, codec, root)
         history_claim_attribution(cli, codec, control, root)
         same_descriptor(cli, codec, root)
         history_identity(cli, codec, control, contract, root)

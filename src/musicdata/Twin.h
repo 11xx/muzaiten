@@ -12,4 +12,7 @@ namespace muzaiten::musicdata {
     std::pmr::memory_resource *scratch = std::pmr::get_default_resource());
 [[nodiscard]] std::pmr::string dumpTwinRecord(ByteView record, std::pmr::memory_resource *scratch);
 
+// Plain JSON strings, arrays and objects with unique member names.
+Value parseRequestJson(std::string_view input, std::pmr::memory_resource *scratch);
+
 }

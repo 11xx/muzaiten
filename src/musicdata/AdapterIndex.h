@@ -1,7 +1,7 @@
 #pragma once
 
 #include "AdapterDatabase.h"
-#include "TransformRecords.h"
+#include "SharingProjection.h"
 
 namespace muzaiten::musicdata {
 
@@ -21,5 +21,7 @@ private:
 
 void createHoldingIndex(AdapterDatabase &db);
 void ensureHoldingIndex(AdapterDatabase &db, TransformContext &context);
+ExportNames knownPrivateOrigins(AdapterDatabase &db, Carrier carrier, const TransformRecords &records,
+    TransformContext &context);
 
 }

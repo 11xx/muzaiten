@@ -150,6 +150,9 @@ opaque data, and authenticity require information outside the document.
 mdm-conform init STATE_DIR
 mdm-conform import STATE_DIR FILE [--mzt-bytes N]
 mdm-conform export STATE_DIR PLAYLIST_ID private OUT
+mdm-conform export STATE_DIR PLAYLIST_ID sharing OUT [POLICY.json]
+mdm-conform export-history STATE_DIR SELECTION.json private OUT
+mdm-conform export-history STATE_DIR SELECTION.json sharing OUT [POLICY.json]
 ~~~
 
 The development adapter stores portable records in a private SQLite
@@ -184,19 +187,52 @@ Both carriers share the 512 MiB decoded-data budget, the strict reader's
 128 MiB retained-state budget and its 16 MiB per-record value budget.
 Limits on the native API can be lowered for a caller's workload.
 
-`export` selects exactly the named playlist, keeps its saved order and
-selected controls, and writes a verified private MZT at a new destination.
-The export follows the selected playlist's context. A disclosure that
-requires a history-only dependency stays available through the store,
-while the playlist can carry its original observation. If any active holding
-identifies a current or former occurrence's recording as private-derived,
-the export carries that provenance. Export refuses when MZT cannot carry
-the necessary witness. Source documents and
-joined holdings can be read in one committed snapshot through
-`visitAdapterState` in `musicdata/AdapterStore.h`. The file transforms below
-provide bundle extraction and standalone sharing projection. The persistent
-adapter surface covers private MZT export and whole-document absorption.
-Selected MHM export, views, writes and player ingress are separate surfaces.
+`export` selects one playlist and preserves its current occurrence IDs
+and order. Private MZT includes the selected history controls and carries
+known private-derived provenance for current and former occurrences. A
+private export refuses if MZT cannot represent a necessary witness. A
+disclosure with a history-only dependency stays available in the store,
+while the playlist can carry its original observation. Sharing MZT
+projects the current order and omits former places and order history.
+
+`export-history` writes an MHM generation with a fresh UUIDv7. A selection
+file has two members, `listeners` and `histories`. Each takes an array of
+distinct TypeIDs of the named kind. `histories` also accepts `"all"`, which
+resolves to histories held for the exact listeners in the request. Listener
+aliases do not expand that scope. Private MHM includes the selected
+listens and listener annotations, their catalogue context, and the bare
+support required to interpret them. Support includes held revisions of
+each carried link's exact key. Inventory describes the carried records.
+Current-state coverage describes the store's selection and context.
+Missing causal parents or citations make causal coverage partial.
+If a required dependency cannot be carried, the dependent is omitted
+and current-state coverage is partial with an `other` omission.
+
+Sharing admits public members by default. A policy is an object with an
+optional `included` array of distinct classes. Add `"personal"` and
+`"unclassified"` independently. `"public"` is always admitted. Account
+locators and private records stay private under either admission. Sharing
+checks private-derived provenance across the committed store and refuses
+when a carried current occurrence or selected listen would expose a known
+private-derived recording. Default history sharing can produce an empty
+document with partial current-state coverage.
+
+Append `--profile muzaiten` to an import or export to select the pinned
+Muzaiten value profile. Core is the default. An app-profile share is
+checked under both profiles before publication. Selection and policy
+files each have a 1 MiB input limit.
+
+An export resolves selection, holdings and provenance in one committed
+SQLite read transaction. It releases the snapshot before verification
+and atomic create-if-absent publication. History selection uses indexed
+roots and edges. Nested track resolution can consult accepted source
+observations of its owning release within the decoded-data budget. The
+native APIs use retained-state, decoded-value and output budgets to
+refuse oversized exports. Source documents and joined holdings can be
+read in one committed snapshot through `visitAdapterState` in
+`musicdata/AdapterStore.h`.
+
+Views, writes and player ingress are separate surfaces.
 
 ## File transformations
 
