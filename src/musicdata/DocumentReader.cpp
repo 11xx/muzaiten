@@ -287,12 +287,15 @@ public:
 
     void meaning(NodeId node, const Digest &digest) override
     {
+        if (observer)
+            observer->historyMeaning(identity(node), digest);
         if (playlistCarrier)
             return;
         const auto [it, inserted] = meanings.try_emplace(node, digest);
         requireRule(inserted || it->second == digest, "HISTORY-IDENTITY");
     }
 
+    RecordVisitor *observer = nullptr;
     void remember(RecordKind kind, const Value &body, NodeId node);
     void expectCausal(const CausalConstraint &constraint);
 
@@ -457,9 +460,13 @@ void Segment::startProjection(Carrier format, const Value &header)
 NodeId Segment::addProjectionRecord(RecordKind kind, const Value &body)
 {
     const auto id = textMember(body, "id");
-    const auto node = id.empty() ? chain.anonymous() : chain.identify(id, recordName(kind));
-    if (kind == Occurrence)
+    const auto node = id.empty() ? chain.anonymous() : chain.identify(id, kind == Former ? "occurrence"sv : recordName(kind));
+    if (kind == Occurrence || kind == Former || kind == Revision || kind == Version || kind == Proposal)
         chain.connect(playlistNode, node);
+    if (kind == Trace) {
+        for (const auto &episode : items(member(body, "episodes")))
+            chain.connect(playlistNode, chain.identify(textMember(episode, "id"), "episode"));
+    }
     addReferences(kind, body, node);
     return node;
 }
@@ -969,6 +976,7 @@ DocumentRead readSequence(std::size_t ancestorCount, ReaderOptions options, cons
     RecordVisitor *observer = nullptr, bool bundle = false)
 try {
     StrictRead state(options.retainedBudget);
+    state.observer = observer;
     bundle |= ancestorCount != 0;
     try {
         for (std::size_t index = 0; ; ++index) {
@@ -977,6 +985,11 @@ try {
                 Segment &strict;
                 RecordVisitor *observer;
                 Forward(Segment &segment, RecordVisitor *capture) : strict(segment), observer(capture) {}
+                void begin(Carrier carrier) override
+                {
+                    if (observer)
+                        observer->begin(carrier);
+                }
                 void record(Carrier carrier, RecordKind kind, const Value &body, ByteView raw) override
                 {
                     if (kind != Trailer)

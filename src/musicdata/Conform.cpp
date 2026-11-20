@@ -1,3 +1,4 @@
+#include "AdapterCommand.h"
 #include "DocumentReader.h"
 #include "TypeId.h"
 #include "TransformCommand.h"
@@ -109,6 +110,8 @@ int run(int argc, char **argv)
 
 int main(int argc, char **argv)
 try {
+    if (const auto adapter = runAdapterCommand(argc, argv))
+        return *adapter;
     if (const auto transform = runTransformCommand(argc, argv))
         return *transform;
     return run(argc, argv);
@@ -130,7 +133,8 @@ try {
         return resourceRefusal;
     if (rule == "CANCELLED")
         return 4;
-    return rule == "FRAME-IO" || rule == "TRANSFORM-IO" || rule == "OUTPUT-EXISTS" ? invocationError : invalid;
+    return rule == "FRAME-IO" || rule == "TRANSFORM-IO" || rule == "ADAPTER-IO" || rule == "OUTPUT-EXISTS"
+        ? invocationError : invalid;
 } catch (const std::bad_alloc &) {
     std::cerr << "RESOURCE-REFUSED\n";
     return resourceRefusal;

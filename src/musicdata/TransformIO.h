@@ -25,6 +25,7 @@ class CountedInput final : public std::streambuf {
 public:
     CountedInput(std::streambuf &source, std::uint64_t &bytes, std::uint64_t limit,
         const std::function<bool()> &cancelled);
+    void restrictTo(std::uint64_t maximum);
 private:
     int_type underflow() override;
 
@@ -39,6 +40,7 @@ class TransformInput {
 public:
     explicit TransformInput(TransformContext &owner) : context(owner) {}
     std::istream &open(const std::filesystem::path &path);
+    void restrictTo(std::uint64_t maximum) { buffer->restrictTo(maximum); }
     DocumentRead read(const std::filesystem::path &path, std::span<const std::filesystem::path> bases,
         RecordVisitor *observer, bool bundle = false);
 private:

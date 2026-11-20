@@ -4,6 +4,11 @@
 
 ### Added
 
+- The development music-data adapter imports whole MZT and MHM documents into
+  private transactional state and exports a selected playlist as private MZT.
+  Imports preserve portable identities and history, join compatible
+  disclosures, and retain conflicting entity observations as claims.
+
 - The native `mdm-conform` tool builds and dumps lossless diagnostic twins,
   extracts one active playlist or queue from a verified Music Library Bundle
   chain, and projects MZT and MHM files for sharing. File outputs are verified

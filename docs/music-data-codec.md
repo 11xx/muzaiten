@@ -144,6 +144,54 @@ The receiver's trust policy, stateful absorption, and views live outside the str
 carried facts. Claimed provider and store coverage, the classification of
 opaque data, and authenticity require information outside the document.
 
+## Private conformance store
+
+~~~text
+mdm-conform init STATE_DIR
+mdm-conform import STATE_DIR FILE [--mzt-bytes N]
+mdm-conform export STATE_DIR PLAYLIST_ID private OUT
+~~~
+
+The development adapter stores portable records in a private SQLite
+database in `STATE_DIR`. Initializing an existing adapter store preserves
+its contents. Use a directory owned by the current user. The database is
+separate from the player and requires SQLite 3.31 or later.
+
+`import` accepts standalone MZT and MHM. It validates and stages one input
+stream, then commits its source records and holdings in one transaction.
+Imports retain foreign IDs and original records, including the source header
+and trailer. Repeating an accepted source returns its committed outcome.
+Entity values keep the first concrete statement and retain attributed
+claims. Compatible copies of immutable records join disclosures. A
+conflicting immutable copy refuses the entire input. Playlist control
+identities compare resolved orders and references within their playlist.
+
+A concrete base must match the selected revision when the playlist is
+already held. Changed orders with valid history or a known revision can be
+retained as proposals. The adapter reports `{"outcome":"proposal"}` and
+keeps the selected order and settings. A conflicting order with an unseen
+history-free revision requires an explicit application operation. Playlist
+sources, control indexes and occurrence order travel together. Refused
+imports, cancelled operations before commit and interrupted transactions
+preserve the previous committed state.
+
+MZT imports admit up to 1 GiB serialized input. `--mzt-bytes` can lower
+that ceiling. MHM uses the adapter's separate 2 GiB serialized default.
+Both carriers share the 512 MiB decoded-data budget, the strict reader's
+128 MiB retained-state budget and its 16 MiB per-record value budget.
+Limits on the native API can be lowered for a caller's workload.
+
+`export` selects exactly the named playlist, keeps its saved order and
+selected controls, and writes a verified private MZT at a new destination.
+The export follows the selected playlist's context. A disclosure that
+requires a history-only dependency stays available through the store,
+while the playlist can carry its original observation. Source documents and
+joined holdings can be read in one committed snapshot through
+`visitAdapterState` in `musicdata/AdapterStore.h`. The file transforms below
+provide bundle extraction and standalone sharing projection. The persistent
+adapter surface covers private MZT export and whole-document absorption.
+Selected MHM export, views, writes and player ingress are separate surfaces.
+
 ## File transformations
 
 The `mdm-conform` build target also exposes the native transformation API

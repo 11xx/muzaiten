@@ -32,6 +32,12 @@ CountedInput::CountedInput(std::streambuf &input, std::uint64_t &bytes, std::uin
 {
 }
 
+void CountedInput::restrictTo(std::uint64_t maximum)
+{
+    limit = std::min(limit, maximum);
+    requireRule(count <= limit, "RESOURCE-REFUSED");
+}
+
 CountedInput::int_type CountedInput::underflow()
 try {
     checkCancellation(cancelled);
@@ -40,7 +46,9 @@ try {
         requireRule(traits_type::eq_int_type(source.sgetc(), traits_type::eof()), "RESOURCE-REFUSED");
         return traits_type::eof();
     }
-    const auto want = static_cast<std::streamsize>(std::min<std::uint64_t>(remaining, buffer.size()));
+    // Give a standalone route its label before buffering any frame bytes.
+    const auto chunk = count == 0 ? carrierLabelBytes : buffer.size();
+    const auto want = static_cast<std::streamsize>(std::min<std::uint64_t>(remaining, chunk));
     const auto size = source.sgetn(buffer.data(), want);
     if (size == 0)
         return traits_type::eof();
@@ -55,7 +63,10 @@ try {
 std::istream &TransformInput::open(const std::filesystem::path &path)
 {
     context.checkpoint();
-    file = std::ifstream(path, std::ios::binary);
+    if (file.is_open())
+        file.close();
+    file.rdbuf()->pubsetbuf(nullptr, 0);
+    file.open(path, std::ios::binary);
     requireRule(bool(file), "FRAME-IO");
     buffer.emplace(*file.rdbuf(), context.report.serializedBytes,
         context.options.limits.serializedBytes, context.options.cancelled);

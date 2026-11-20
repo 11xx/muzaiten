@@ -126,6 +126,8 @@ Carrier traverseDocument(std::istream &input, StructureOptions options, RecordVi
     std::optional<std::uint64_t> *remaining)
 try {
     FrameReader reader(input, options.decodedBudget);
+    if (visitor)
+        visitor->begin(reader.carrier());
     Ordering ordering(reader.carrier());
     Counts counts{};
     std::unique_ptr<GChecksum, decltype(&g_checksum_free)> hash(g_checksum_new(G_CHECKSUM_SHA256),

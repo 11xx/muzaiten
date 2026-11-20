@@ -94,9 +94,22 @@ target_compile_options(muzaiten_musicdata PRIVATE
 )
 target_link_libraries(muzaiten_musicdata PRIVATE PkgConfig::ZSTD PkgConfig::GLIB)
 
-add_executable(mdm-conform src/musicdata/Conform.cpp src/musicdata/TransformCommand.cpp)
+find_package(SQLite3 3.31 REQUIRED)
+add_library(muzaiten_musicdata_adapter STATIC
+    src/musicdata/AdapterDatabase.cpp
+    src/musicdata/AdapterExport.cpp
+    src/musicdata/AdapterMerge.cpp
+    src/musicdata/AdapterStore.cpp
+)
+set_target_properties(muzaiten_musicdata_adapter PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+target_compile_options(muzaiten_musicdata_adapter PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+)
+target_link_libraries(muzaiten_musicdata_adapter PUBLIC muzaiten_musicdata PRIVATE SQLite::SQLite3 PkgConfig::GLIB)
+
+add_executable(mdm-conform src/musicdata/AdapterCommand.cpp src/musicdata/Conform.cpp src/musicdata/TransformCommand.cpp)
 set_target_properties(mdm-conform PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
-target_link_libraries(mdm-conform PRIVATE muzaiten_musicdata)
+target_link_libraries(mdm-conform PRIVATE muzaiten_musicdata_adapter)
 
 # Object files carry the ABI of the compiler and the Qt headers they saw, but a
 # build tool decides what to recompile by comparing timestamps, and a package

@@ -22,7 +22,7 @@ constexpr std::array<std::uint8_t, 4> frameMagic{0x28, 0xb5, 0x2f, 0xfd};
 struct Label {
     Carrier kind;
     std::string_view name;
-    std::array<std::uint8_t, 12> bytes;
+    std::array<std::uint8_t, carrierLabelBytes> bytes;
 };
 
 constexpr Label labels[]{
@@ -75,7 +75,7 @@ void writeExact(std::ostream &output, ByteView bytes)
 
 Carrier readLabel(std::istream &input)
 {
-    std::array<std::uint8_t, 12> raw;
+    std::array<std::uint8_t, carrierLabelBytes> raw;
     readExact(input, raw);
     for (const auto &label : labels) {
         if (raw == label.bytes)

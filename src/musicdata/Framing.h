@@ -9,6 +9,7 @@ namespace muzaiten::musicdata {
 
 enum class Carrier { Mzt, Mhm, Mlb };
 
+inline constexpr std::size_t carrierLabelBytes = 12;
 inline constexpr std::size_t maxFrameBytes = 4 * 1024 * 1024;
 inline constexpr std::size_t maxWindowBytes = 8 * 1024 * 1024;
 
