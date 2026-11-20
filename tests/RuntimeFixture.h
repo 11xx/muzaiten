@@ -59,11 +59,14 @@ public:
     RuntimeFixture &operator=(const RuntimeFixture &) = delete;
 
     bool start(int timeoutMs = 10000) { return start({}, timeoutMs); }
-    bool start(std::function<void(AppCore &)> setup, int timeoutMs = 10000)
+    bool start(std::function<void(AppCore &)> setup, int timeoutMs = 10000,
+               const muzaiten::domain::GenerationId *catalogue = nullptr)
     {
         if (m_started) return m_client.isReady();
         m_started = true;
-        m_host.start(StoreGeneration::select());
+        const auto generation = StoreGeneration::select();
+        if (catalogue) m_host.start(generation, *catalogue);
+        else m_host.start(generation);
         if (setup) m_client.post(std::move(setup));
         if (!QTest::qWaitFor([this] { return m_client.isReady() || !m_startupError.isEmpty(); }, timeoutMs)) return false;
         return m_client.isReady() && drain(timeoutMs);

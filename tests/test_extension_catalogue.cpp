@@ -4,23 +4,29 @@
 #include "extensions/ExtensionArtworkWorker.h"
 #include "extensions/ExtensionCatalogueWire.h"
 #include "extensions/ExtensionHost.h"
+#include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/Twin.h"
 #include "musicdata/TypeId.h"
 
 #include <QDir>
 #include <QDirIterator>
+#include <QEventLoop>
 #include <QCryptographicHash>
 #include <QFile>
 #include <QImage>
 #include <QImageWriter>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QProcess>
+#include <QScopeGuard>
 #include <QTemporaryDir>
+#include <QTimer>
 #include <algorithm>
 #include <array>
 #include <iostream>
 #include <sys/resource.h>
+#include <sqlite3.h>
 
 using namespace Qt::StringLiterals;
 using namespace ExtensionCatalogue;
@@ -54,7 +60,7 @@ public:
     QTemporaryDir root;
     RuntimeFixture runtime;
 
-    bool start(bool artwork = false, bool second = false)
+    bool start(bool artwork = false, bool second = false, const muzaiten::domain::GenerationId *catalogue = nullptr)
     {
         const QDir files(qEnvironmentVariable("MUZAITEN_CATALOGUE_FIXTURES"));
         const auto e0 = readFile(files.filePath(u"service_exchange.py"_s));
@@ -97,7 +103,7 @@ public:
             if (!progressive.write(cover)) return false;
         }
         qputenv("MUZAITEN_STATE_ROOT", root.path().toUtf8());
-        return runtime.start() && QTest::qWaitFor([this] {
+        return runtime.start({}, 10000, catalogue) && QTest::qWaitFor([this] {
             return statusJson().value(u"storage_ready"_s).toBool();
         });
     }
@@ -201,9 +207,10 @@ Detail detail(QString item, QString key, SubjectKind kind)
 }
 
 struct RouteReplies {
-    explicit RouteReplies(ExtensionHost &host)
+    template<class Host>
+    explicit RouteReplies(Host &host)
     {
-        QObject::connect(&host, &ExtensionHost::catalogueUpdated, &receiver, [this](Update update) {
+        QObject::connect(&host, &Host::catalogueUpdated, &receiver, [this](Update update) {
             if (update.route == route && update.serial == serial) reply = std::move(update.reply);
         });
     }
@@ -230,6 +237,94 @@ struct RouteReplies {
 namespace md = muzaiten::musicdata;
 namespace domain = muzaiten::domain;
 
+std::atomic_bool refuseObservationReceipt{false};
+std::atomic_uint64_t observationLookupCount{0}, observationLookupSteps{0}, observationFullscans{0};
+
+int instrumentObservations(sqlite3 *db, char **, const sqlite3_api_routines *)
+{
+    const int auth = sqlite3_set_authorizer(db, [](void *, int action, const char *table, const char *,
+                                                   const char *, const char *) {
+        if (action == SQLITE_INSERT && std::string_view(table) == "ops_command"
+            && refuseObservationReceipt.exchange(false)) return SQLITE_DENY;
+        return SQLITE_OK;
+    }, nullptr);
+    if (auth != SQLITE_OK) return auth;
+    return sqlite3_trace_v2(db, SQLITE_TRACE_PROFILE, [](unsigned, void *, void *statement, void *) {
+        auto *sql = static_cast<sqlite3_stmt *>(statement);
+        if (std::string_view(sqlite3_sql(sql)).starts_with("SELECT public_id FROM ops_observation_identity")) {
+            ++observationLookupCount;
+            observationLookupSteps += static_cast<unsigned>(sqlite3_stmt_status(sql, SQLITE_STMTSTATUS_VM_STEP, 0));
+            observationFullscans += static_cast<unsigned>(sqlite3_stmt_status(sql, SQLITE_STMTSTATUS_FULLSCAN_STEP, 0));
+        }
+        return 0;
+    }, nullptr);
+}
+
+bool browseObservations(CoreClient &caller, RouteReplies &route)
+{
+    caller.openCatalogue(route.route, route.next(), id, u"library"_s);
+    if (!route.ready()) return false;
+    caller.queryCatalogue(route.route, route.next(), ExtensionCatalogue::Search{u"observation-admission"_s, {}});
+    return route.ready();
+}
+
+int replayInNewProcess(const QStringList &arguments)
+{
+    const auto generation = domain::GenerationId::parse(arguments[2].toStdString());
+    const QUuid act(arguments[3]);
+    if (!generation || act.isNull()) return 1;
+    RuntimeHost runtime(RuntimeHost::Mode::Threaded, [] { return new RuntimeTest::InertPlayback; });
+    CoreClient client(runtime);
+    std::optional<bool> stopped;
+    QObject::connect(&runtime, &RuntimeHost::stopped, &client, [&](bool clean) { stopped = clean; });
+    const auto close = qScopeGuard([&] {
+        if (!stopped) {
+            runtime.shutdown();
+            (void)QTest::qWaitFor([&] { return stopped.has_value(); });
+        }
+    });
+    runtime.start(StoreGeneration::select(), *generation);
+    if (!QTest::qWaitFor([&] { return client.isReady(); })) return 2;
+    RouteReplies route(client);
+    if (!browseObservations(client, route)) return 3;
+    std::optional<AdmissionResult> result;
+    client.admitCatalogue(route.receiver, {route.select(0), act},
+        [&](auto reply) { result = std::move(reply); });
+    if (!QTest::qWaitFor([&] { return result.has_value(); }) || !*result || !(*result)->replayed
+        || (*result)->acceptedFrontier != 1U || !(*result)->observation)
+        return 4;
+    const auto &observation = *(*result)->observation;
+    if (observation.subject != arguments[4].toStdString() || observation.listing != arguments[5].toStdString()
+        || observation.evidence != arguments[6].toStdString() || observation.artists.size() != 3)
+        return 5;
+    for (qsizetype index = 0; index < 3; ++index)
+        if (observation.artists[static_cast<std::size_t>(index)] != arguments[7 + index].toStdString()) return 6;
+    runtime.shutdown();
+    return QTest::qWaitFor([&] { return stopped.has_value(); }) && *stopped ? 0 : 7;
+}
+
+using ObservationCounts = std::array<sqlite3_int64, 7>;
+
+std::optional<ObservationCounts> observationCounts(const QString &file)
+{
+    sqlite3 *connection = nullptr;
+    const int opened = sqlite3_open_v2(QFile::encodeName(file).constData(), &connection, SQLITE_OPEN_READONLY, nullptr);
+    const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(connection, sqlite3_close);
+    if (opened != SQLITE_OK) return {};
+    sqlite3_stmt *query = nullptr;
+    const int prepared = sqlite3_prepare_v2(db.get(), R"(SELECT frontier,
+        (SELECT count(*) FROM ops_observation_identity), (SELECT count(*) FROM identity),
+        (SELECT count(*) FROM record WHERE kind='recording'), (SELECT count(*) FROM evidence),
+        (SELECT count(*) FROM ops_command),
+        (SELECT count(*) FROM ops_pair_event) FROM core_meta)", -1, &query, nullptr);
+    const std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> statement(query, sqlite3_finalize);
+    if (prepared != SQLITE_OK || sqlite3_step(statement.get()) != SQLITE_ROW) return {};
+    ObservationCounts result{};
+    for (std::size_t i = 0; i < result.size(); ++i)
+        result[i] = sqlite3_column_int64(statement.get(), static_cast<int>(i));
+    return result;
+}
+
 std::string fixtureId(std::string_view kind, std::uint8_t number)
 {
     md::TypeId id{std::string(kind)};
@@ -249,15 +344,18 @@ void writeObservationDocuments(const std::vector<domain::CatalogueItem> &batch, 
     using enum md::RecordKind;
     const md::TransformOptions options;
     md::TransformContext context(options);
-    md::TransformRecords records(&context.memory);
+    using Order = std::pair<md::RecordKind, std::string>;
+    std::vector<std::pair<Order, md::Bytes>> ordered;
     auto occurrence = md::object();
     for (const auto &record : batch) {
         auto body = md::decodeRecord(record.body);
-        if (record.kind == Recording)
-            md::setMember(occurrence, "recording", md::stringValue(md::textMember(body, "id")));
-        records.emplace_back(record.kind, md::encodeNamed(record.kind, body), &context.memory);
+        const auto id = md::textMember(body, "id");
+        if (record.kind == Recording) md::setMember(occurrence, "recording", md::stringValue(id));
+        ordered.emplace_back(Order{record.kind, std::string(id)}, md::encodeNamed(record.kind, body));
     }
-    std::ranges::stable_sort(records, {}, &md::TransformRecord::kind);
+    std::ranges::sort(ordered, {}, [](const auto &record) { return record.first; });
+    md::TransformRecords records(&context.memory);
+    for (const auto &[key, body] : ordered) records.emplace_back(key.first, body, &context.memory);
     auto mlb = md::parseRequestJson(R"({"format":"mlb","version":1,"draft":4,"profile":"private",)"
                                    R"("generation":"generation_00000000000000000000000001",)"
                                    R"("inventory":{"listeners":[],"histories":[],"playlists":[],"collections":[]},)"
@@ -472,6 +570,11 @@ private slots:
         const auto passive = installation();
         QVERIFY(passive);
         QCOMPARE(passive->frontier, starting->frontier);
+        std::optional<AdmissionResult> darkReply;
+        f.runtime.client().admitCatalogue(owner, {studioSelection, QUuid::createUuid()},
+            [&](auto result) { darkReply = std::move(result); });
+        QTRY_VERIFY(darkReply.has_value());
+        QVERIFY(!*darkReply && darkReply->error().code == domain::CoreErrorCode::Unopened);
         QDirIterator darkStores(f.root.path(), {u"core.sqlite"_s}, QDir::Files, QDirIterator::Subdirectories);
         QVERIFY(!darkStores.hasNext());
         QVERIFY(f.runtime.core().database()->allTracksForSearch().isEmpty());
@@ -661,6 +764,390 @@ private slots:
         QVERIFY(!sharedTwin.contains("private-studio") && !sharedTwin.contains(keys[0].account.toUtf8()));
         QVERIFY(!sharedTwin.contains("private-metadata/1") && !sharedTwin.contains("Same title"));
         QVERIFY(!sharedTwin.contains("GBABC2500001") && !sharedTwin.contains("Independent supplier"));
+    }
+
+    // The runtime commits an explicit act at the live route boundary. Browsing,
+    // stale acts and an aborted Core transaction leave the generation unchanged.
+    void durableObservationAdmission()
+    {
+        const auto instrument = reinterpret_cast<void (*)()>(instrumentObservations);
+        QCOMPARE(sqlite3_auto_extension(instrument), SQLITE_OK);
+        const auto uninstall = qScopeGuard([instrument] { sqlite3_cancel_auto_extension(instrument); });
+        using Code = domain::CoreErrorCode;
+        Fixture f;
+        const auto generation = domain::GenerationId::mint();
+        qputenv("MUZAITEN_STATE_ROOT", f.root.path().toUtf8());
+        const auto profile = AppPaths::resolveProfile();
+        const auto path = domain::HistoryPath::checked(profile, generation);
+        const auto corePath = domain::CorePath::checked(profile, generation);
+        QVERIFY(path && corePath);
+        const auto database = QDir(profile.data).filePath(u"generations/"_s + QString::fromStdString(generation.text())
+            + u"/core.sqlite"_s);
+        {
+            std::optional<domain::CoreResult<void>> ready;
+            domain::DomainCoordinator seed(*path, domain::DomainOpen::InitializePair,
+                [&](auto result) { ready = std::move(result); });
+            QTRY_VERIFY(ready && *ready);
+            bool closed = false;
+            seed.close([&] { closed = true; });
+            QTRY_VERIFY(closed);
+        }
+        QVERIFY(f.start(true, false, &generation));
+        QVERIFY(f.connectHelper(true, true));
+        auto &client = f.runtime.client();
+        RouteReplies first(client), second(client);
+        const auto open = [](CoreClient &caller, RouteReplies &route) {
+            caller.openCatalogue(route.route, route.next(), id, u"library"_s);
+            return route.ready();
+        };
+        const auto search = [](CoreClient &caller, RouteReplies &route, QString query) {
+            caller.queryCatalogue(route.route, route.next(), ExtensionCatalogue::Search{std::move(query), {}});
+            return route.ready();
+        };
+        QObject requester;
+        const auto invoke = [&](CoreClient &caller, const ObservationSelection &selection, QUuid act = QUuid::createUuid(),
+                                qint64 *elapsed = nullptr) -> AdmissionResult {
+            std::optional<AdmissionResult> result;
+            QObject context;
+            QElapsedTimer timer;
+            QEventLoop loop;
+            QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+            timer.start();
+            caller.admitCatalogue(context, {selection, act}, [&](auto reply) {
+                if (elapsed) *elapsed = timer.nsecsElapsed();
+                result = std::move(reply);
+                loop.quit();
+            });
+            loop.exec();
+            if (!result) return std::unexpected(domain::CoreError{Code::Cancelled, "Admission callback timed out"});
+            return std::move(*result);
+        };
+        const auto empty = observationCounts(database);
+        QVERIFY(empty);
+        QVERIFY(open(client, first) && open(client, second));
+        QVERIFY(search(client, first, u"observation-admission"_s) && search(client, second, u"observation-admission"_s));
+        const auto studio = first.select(0);
+        const auto deluxe = second.select(2);
+        const auto crossService = second.select(1);
+        QCOMPARE(observationCounts(database), empty);
+        {
+            QObject closing;
+            client.admitCatalogue(closing, {studio, QUuid::createUuid()}, [](auto) {
+                QFAIL("A closed requester received an admission reply");
+            });
+        }
+        QVERIFY(f.runtime.drain());
+        QCOMPARE(observationCounts(database), empty);
+        auto stale = studio;
+        ++stale.request;
+        auto rejected = invoke(client, stale);
+        QVERIFY(!rejected && rejected.error().code == Code::StaleRevision);
+        rejected = invoke(client, studio, {});
+        QVERIFY(!rejected && rejected.error().code == Code::Rejected);
+        const auto studioAct = QUuid::createUuid();
+        const auto witnessBeforeFault = readFile(database + u".accepted"_s);
+        QVERIFY(!witnessBeforeFault.isEmpty());
+        refuseObservationReceipt = true;
+        rejected = invoke(client, studio, studioAct);
+        QVERIFY(!rejected && rejected.error().code == Code::Storage && !refuseObservationReceipt);
+        QCOMPARE(observationCounts(database), empty);
+        QCOMPARE(readFile(database + u".accepted"_s), witnessBeforeFault);
+
+        // Both windows reach the same writer with a previously unassigned artist.
+        const auto deluxeAct = QUuid::createUuid();
+        std::optional<AdmissionResult> one, two;
+        QElapsedTimer coldTimer;
+        QEventLoop windowReplies;
+        QTimer::singleShot(5000, &windowReplies, &QEventLoop::quit);
+        coldTimer.start();
+        qint64 coldNs = 0;
+        client.admitCatalogue(first.receiver, {studio, studioAct}, [&](auto result) {
+            coldNs = coldTimer.nsecsElapsed();
+            one = std::move(result);
+            if (two) windowReplies.quit();
+        });
+        client.admitCatalogue(second.receiver, {deluxe, deluxeAct}, [&](auto result) {
+            two = std::move(result);
+            if (one) windowReplies.quit();
+        });
+        windowReplies.exec();
+        QVERIFY(one && two);
+        QVERIFY(*one && *two && (*one)->observation && (*two)->observation);
+        const auto initial = *(*one)->observation;
+        const auto edition = *(*two)->observation;
+        QCOMPARE((*one)->acceptedFrontier, 1U);
+        QCOMPARE((*two)->acceptedFrontier, 2U);
+        QCOMPARE(initial.artists.size(), 3U);
+        QCOMPARE(initial.artists, edition.artists);
+        QVERIFY(initial.artists[0] != initial.artists[1] && initial.artists[0] != initial.artists[2]);
+        QVERIFY(initial.subject != edition.subject && initial.listing != edition.listing);
+        const auto initialCounts = observationCounts(database);
+        QVERIFY(initialCounts);
+        QCOMPARE((*initialCounts)[1], 7);
+        QCOMPARE((*initialCounts)[3], 2);
+        QCOMPARE((*initialCounts)[4], 2);
+        const auto lookups = observationLookupCount.load();
+        const auto replay = invoke(client, second.select(0), studioAct);
+        QVERIFY(replay && replay->replayed && replay->observation == initial && replay->acceptedFrontier == 1U);
+        QCOMPARE(observationLookupCount.load(), lookups);
+        QCOMPARE(observationCounts(database), initialCounts);
+
+        const auto otherService = invoke(client, crossService);
+        QVERIFY(otherService && otherService->observation);
+        QVERIFY(otherService->observation->subject != initial.subject);
+        QVERIFY(otherService->observation->listing != initial.listing);
+        QCOMPARE(otherService->observation->artists, initial.artists);
+
+        QVERIFY(search(client, first, u"observation-updated"_s));
+        const auto updated = first.select(0);
+        rejected = invoke(client, updated, studioAct);
+        QVERIFY(!rejected && rejected.error().detail == "CORE-COMMAND-ID-REUSED");
+        const auto updatedAct = QUuid::createUuid();
+        auto lost = std::make_unique<QObject>();
+        bool delivered = false;
+        client.admitCatalogue(*lost, {updated, updatedAct}, [&](auto) { delivered = true; });
+        client.post([&](AppCore &core) {
+            lost.reset();
+            core.extensionHost()->closeCatalogueRoute(first.route);
+        });
+        QVERIFY(f.runtime.drain());
+        QVERIFY(!lost && !delivered);
+        rejected = invoke(client, updated, updatedAct);
+        QVERIFY(!rejected && rejected.error().code == Code::StaleRevision);
+        QVERIFY(open(client, first) && search(client, first, u"observation-updated"_s));
+        const auto updatedReplay = invoke(client, first.select(0), updatedAct);
+        QVERIFY(updatedReplay && updatedReplay->replayed && updatedReplay->observation);
+        QCOMPARE(updatedReplay->acceptedFrontier, 4U);
+        const auto later = *updatedReplay->observation;
+        QCOMPARE(later.subject, initial.subject);
+        QCOMPARE(later.listing, initial.listing);
+        QCOMPARE(later.artists, initial.artists);
+        QVERIFY(later.evidence != initial.evidence);
+        const auto updatedCounts = observationCounts(database);
+        QVERIFY(updatedCounts);
+        QCOMPARE((*updatedCounts)[1], 9);
+        QCOMPARE((*updatedCounts)[3], 3);
+        QCOMPARE((*updatedCounts)[4], 4);
+
+        QVERIFY(!search(client, first, u"observation-too-large"_s));
+        QVERIFY(first.reply.has_value());
+        QCOMPARE(observationCounts(database), updatedCounts);
+        auto &host = f.host();
+        const auto account = f.connection();
+        QVERIFY(account);
+        QVERIFY(host.setEnabled(id, false));
+        rejected = invoke(client, deluxe, deluxeAct);
+        QVERIFY(!rejected && rejected.error().code == Code::StaleRevision);
+        QVERIFY(f.connectHelper(true, true));
+        QVERIFY(browseObservations(client, first));
+        const auto beforeDisconnect = first.select(0);
+        Replies crash;
+        f.request(requester, ExtensionCatalogue::Search{u"die"_s, {}}, crash);
+        QVERIFY(crash.ready());
+        rejected = invoke(client, beforeDisconnect, studioAct);
+        QVERIFY(!rejected && rejected.error().code == Code::StaleRevision);
+        QCOMPARE(observationCounts(database), updatedCounts);
+        QVERIFY(host.setEnabled(id, false));
+        QVERIFY(f.connectHelper(true, true));
+        QCOMPARE(f.connection()->id, account->id);
+        QVERIFY(f.runtime.shutdown());
+        QProcess process;
+        QStringList arguments{u"--replay-observation"_s, QString::fromStdString(generation.text()),
+                              studioAct.toString(), QString::fromStdString(initial.subject),
+                              QString::fromStdString(initial.listing), QString::fromStdString(initial.evidence)};
+        for (const auto &artist : initial.artists) arguments.append(QString::fromStdString(artist));
+        process.start(QCoreApplication::applicationFilePath(), arguments);
+        QVERIFY(process.waitForFinished(20000));
+        QCOMPARE(process.exitStatus(), QProcess::NormalExit);
+        QCOMPARE(process.exitCode(), 0);
+        QCOMPARE(observationCounts(database), updatedCounts);
+
+        RuntimeFixture restarted;
+        QVERIFY(restarted.start({}, 10000, &generation));
+        auto &current = restarted.client();
+        RouteReplies reopened(current);
+        QVERIFY(open(current, reopened) && search(current, reopened, u"observation-admission"_s));
+        QCOMPARE(reopened.reply->value->session.connection.id, account->id);
+        const auto afterRestart = invoke(current, reopened.select(0), studioAct);
+        QVERIFY(afterRestart && afterRestart->replayed && afterRestart->observation == initial);
+        QCOMPARE(observationCounts(database), updatedCounts);
+
+        if (qEnvironmentVariableIsSet("MUZAITEN_ADMISSION_MEASURE")) {
+            const auto narrow = [&](qsizetype expectedRecords) {
+                const auto steps = observationLookupSteps.load();
+                const auto count = observationLookupCount.load();
+                qint64 warmNs = 0;
+                const auto result = invoke(current, reopened.select(0), QUuid::createUuid(), &warmNs);
+                const auto state = observationCounts(database);
+                if (!result || !result->observation || !state || (*state)[1] != expectedRecords
+                    || result->observation->subject != initial.subject)
+                    return std::uint64_t(0);
+                qInfo().nospace() << "observation keys=" << expectedRecords << " cold first commit ns=" << coldNs
+                    << " warm new observation ns=" << warmNs << " lookup statements=" << observationLookupCount.load() - count
+                    << " lookup VM steps=" << observationLookupSteps.load() - steps;
+                return observationLookupSteps.load() - steps;
+            };
+            const auto small = narrow(9);
+            QVERIFY(small > 0);
+            RouteReplies growth(current);
+            QVERIFY(open(current, growth) && search(current, growth, u"observation-growth"_s));
+            QCOMPARE(growth.page().items.size(), 128);
+            for (qsizetype row = 0; row < growth.page().items.size(); ++row)
+                QVERIFY(invoke(current, growth.select(row)));
+            QCOMPARE(narrow(265), small);
+            QCOMPARE(observationFullscans.load(), 0U);
+        }
+
+        auto &newHost = *restarted.core().extensionHost();
+        QVERIFY(newHost.handleIpc(u"extensions-connect"_s, {{u"id"_s, id}}).value(u"ok"_s).toBool());
+        const auto priorAccount = reopened.reply->value->session.connection;
+        Replies replacement;
+        newHost.requestCatalogue(requester, id, priorAccount, ExtensionCatalogue::Search{u"switch"_s, {}}, replacement.receive());
+        QVERIFY(replacement.ready());
+        const auto replacementReady = [&] {
+            for (const auto &extension : newHost.extensions()) {
+                if (extension.id != id) continue;
+                return std::ranges::any_of(extension.readiness, [&](const auto &service) {
+                    return service.capability == capability && service.state == ExtensionReadiness::State::Ready
+                        && service.connection && service.connection->id != priorAccount.id;
+                });
+            }
+            return false;
+        };
+        QTRY_VERIFY(replacementReady());
+        QVERIFY(browseObservations(current, reopened));
+        QVERIFY(reopened.reply->value->session.connection.id != priorAccount.id);
+        rejected = invoke(current, reopened.select(0), studioAct);
+        QVERIFY(!rejected && rejected.error().detail == "CORE-COMMAND-ID-REUSED");
+        const auto replaced = invoke(current, reopened.select(0));
+        QVERIFY(replaced && replaced->observation);
+        QVERIFY(replaced->observation->subject != initial.subject && replaced->observation->listing != initial.listing);
+        QCOMPARE(replaced->observation->artists.size(), initial.artists.size());
+        for (const auto &artist : replaced->observation->artists)
+            QVERIFY(std::ranges::find(initial.artists, artist) == initial.artists.end());
+        QVERIFY(restarted.shutdown());
+
+        std::optional<domain::CoreResult<void>> ready;
+        domain::DomainCoordinator reader(*path, domain::DomainOpen::ExistingPair,
+            [&](auto result) { ready = std::move(result); });
+        QTRY_VERIFY(ready && *ready);
+        std::optional<domain::CoreResult<domain::PairedCut>> cut;
+        QVERIFY(reader.readPair(&requester, {}, [&](auto result) { cut = std::move(result); }));
+        QTRY_VERIFY(cut && *cut);
+        QCOMPARE((*cut)->coreFrontier, *replaced->acceptedFrontier);
+        QCOMPARE((*cut)->historyFrontier, 0U);
+        QVERIFY((*cut)->complete());
+        const auto snapshot = domain::CoreStore::open(*corePath);
+        QVERIFY(snapshot);
+        const auto oldEvidence = snapshot->find(initial.evidence);
+        const auto newEvidence = snapshot->find(later.evidence);
+        QVERIFY(oldEvidence && *oldEvidence && newEvidence && *newEvidence);
+        const auto before = md::decodeRecord((*oldEvidence)->body);
+        const auto after = md::decodeRecord((*newEvidence)->body);
+        const auto *beforeFields = md::member(md::member(before, "value"), "fields");
+        const auto *afterFields = md::member(md::member(after, "value"), "fields");
+        QVERIFY(beforeFields && afterFields);
+        QCOMPARE(md::textMember(*beforeFields, "title"), "Same title");
+        QCOMPARE(md::textMember(*afterFields, "title"), "Corrected title");
+        const auto *originalDuration = md::get<std::uint64_t>(md::member(*beforeFields, "duration_ms"));
+        const auto *correctedDuration = md::get<std::uint64_t>(md::member(*afterFields, "duration_ms"));
+        QVERIFY(originalDuration && correctedDuration);
+        QCOMPARE(*originalDuration, 0U);
+        QCOMPARE(*correctedDuration, (1ULL << 53) - 1);
+        QCOMPARE(md::textMember(md::items(md::member(*afterFields, "credits")).front(), "name"), "Updated credit");
+        const auto sources = snapshot->recordingSources(initial.subject);
+        QVERIFY(sources && sources->empty());
+        const auto identifiers = snapshot->subjectIdentifiers(initial.subject);
+        QVERIFY(identifiers && identifiers->accepted.empty() && identifiers->candidates.empty());
+        const auto witnessRoot = qEnvironmentVariable("MUZAITEN_ADMISSION_WITNESSES", f.root.path());
+        std::vector<domain::CatalogueItem> records;
+        for (const auto &recordId : {initial.subject, initial.listing, initial.evidence, later.evidence,
+                                    initial.artists[0], initial.artists[1], initial.artists[2]}) {
+            const auto record = snapshot->find(recordId);
+            QVERIFY(record && *record);
+            records.push_back({md::recordKind((*record)->kind), (*record)->body});
+        }
+        const QDir witness(witnessRoot);
+        writeObservationDocuments(records, witness);
+        const auto sharing = readFile(witness.filePath(u"observation-sharing.jsonl"_s));
+        QVERIFY(sharing.contains("\"profile\":\"sharing\""));
+        QVERIFY(!sharing.contains("private-studio") && !sharing.contains("Updated credit"));
+        QVERIFY(!sharing.contains("private-metadata/1") && !sharing.contains(account->id.toUtf8()));
+        QVERIFY(!sharing.contains("Act|") && !sharing.contains("ops_observation_identity"));
+    }
+
+    // A witnessed Core 5 pair recovers its pending work and accepts an observation on the same generation.
+    void observationAdmissionAfterUpgrade()
+    {
+        Fixture f;
+        qputenv("MUZAITEN_STATE_ROOT", f.root.path().toUtf8());
+        const auto profile = AppPaths::resolveProfile();
+        const QDir fixtures(QDir(qEnvironmentVariable("MUZAITEN_CATALOGUE_FIXTURES"))
+                                .filePath(u"../domain/fixtures"_s));
+        const auto meta = QJsonDocument::fromJson(readFile(fixtures.filePath(u"pair-r5-v5.json"_s))).object();
+        const auto generation = domain::GenerationId::parse(meta.value(u"generation"_s).toString().toStdString());
+        QVERIFY(generation);
+        const auto root = QDir(profile.data).filePath(u"generations/"_s + QString::fromStdString(generation->text()));
+        QVERIFY(QDir().mkpath(root));
+        const QDir target(root);
+        const auto save = [&](const QString &name, const QByteArray &payload) {
+            QFile file(target.filePath(name));
+            return !payload.isEmpty() && file.open(QIODevice::WriteOnly)
+                && file.setPermissions(QFile::ReadOwner | QFile::WriteOwner) && file.write(payload) == payload.size();
+        };
+        for (const auto &name : {u"core.sqlite"_s, u"history.sqlite"_s}) {
+            QVERIFY(save(name, qUncompress(readFile(fixtures.filePath(name + u".r5-v5.qz"_s)))));
+            const auto witness = name + u".accepted"_s;
+            QVERIFY(save(witness, meta.value(u"files"_s).toObject().value(witness).toString().toUtf8()));
+        }
+        QVERIFY(f.start(false, false, &*generation));
+        QVERIFY(f.connectHelper());
+        auto &client = f.runtime.client();
+        RouteReplies route(client);
+        QVERIFY(browseObservations(client, route));
+        std::optional<AdmissionResult> accepted;
+        client.admitCatalogue(route.receiver, {route.select(0), QUuid::createUuid()},
+            [&](auto result) { accepted = std::move(result); });
+        QTRY_VERIFY(accepted && *accepted && (*accepted)->observation);
+        QCOMPARE((*accepted)->acceptedFrontier, 5U);
+        const auto recording = (*accepted)->observation->subject;
+        QVERIFY(f.runtime.shutdown());
+
+        const auto path = domain::HistoryPath::checked(profile, *generation);
+        QVERIFY(path);
+        std::optional<domain::CoreResult<void>> ready;
+        domain::DomainCoordinator owner(*path, domain::DomainOpen::ExistingPair,
+            [&](auto result) { ready = std::move(result); });
+        QTRY_VERIFY(ready && *ready);
+        const auto origin = fixtureId("origin", 5);
+        std::optional<domain::CoreResult<domain::CoreCommandOutcome>> receipt;
+        QVERIFY(owner.submit(&route.receiver, domain::CoreCommand{"old-grant",
+            domain::SetOriginTrust{origin, domain::UserTrust::Grant}, {}},
+            [&](auto result) { receipt = std::move(result); }));
+        QTRY_VERIFY(receipt && *receipt);
+        QVERIFY((*receipt)->replayed);
+        QCOMPARE((*receipt)->acceptedFrontier, 2U);
+
+        std::optional<domain::CoreResult<domain::PairedCut>> cut;
+        QVERIFY(owner.readPair(&route.receiver, [recording](const domain::PairedRead &pair, const auto &)
+                -> domain::CoreResult<void> {
+            const auto old = pair.operation(1);
+            const auto quarantine = pair.operation(3);
+            const auto recovered = pair.operation(4);
+            const auto found = pair.core.find(recording);
+            if (!old || !*old || (*old)->disposition != domain::PairDisposition::Completed
+                || !quarantine || !*quarantine || (*quarantine)->disposition != domain::PairDisposition::Quarantined
+                || !recovered || !*recovered || (*recovered)->disposition != domain::PairDisposition::Completed
+                || !found || !*found)
+                return std::unexpected(domain::CoreError{domain::CoreErrorCode::Storage, "Missing migrated result"});
+            return {};
+        }, [&](auto result) { cut = std::move(result); }));
+        QTRY_VERIFY(cut && *cut);
+        QCOMPARE((*cut)->coreFrontier, 5U);
+        QCOMPARE((*cut)->historyFrontier, 3U);
+        QCOMPARE((*cut)->admitted, (*cut)->settled);
+        QCOMPARE((*cut)->applied, (*cut)->settled);
+        QCOMPARE((*cut)->quarantined, 1U);
     }
 
     void observationPreparationCost_data()
@@ -1460,5 +1947,15 @@ private slots:
     }
 };
 
-QTEST_MAIN(ExtensionCatalogueTest)
+int main(int argc, char **argv)
+{
+    QApplication app(argc, argv);
+    app.setAttribute(Qt::AA_Use96Dpi);
+    QTEST_SET_MAIN_SOURCE_PATH
+    const auto arguments = app.arguments();
+    if (arguments.size() == 10 && arguments[1] == u"--replay-observation"_s)
+        return replayInNewProcess(arguments);
+    ExtensionCatalogueTest test;
+    return QTest::qExec(&test, argc, argv);
+}
 #include "test_extension_catalogue.moc"

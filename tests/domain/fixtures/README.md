@@ -13,3 +13,18 @@ populated the planner statistics. Every identity and observation is synthetic.
 identifier, a stated code, a rating, an anonymous extension, a conflicting
 title claim and overlapping local trust bases. It exercises transactional
 view-index installation and byte-for-byte preservation of existing rows.
+
+## Core 5 and History 2 pair
+
+The R5 pair fixture was written by the native paired and single-store owners
+at revision `16476e9d73621f5ad719761c7942a76c19e73497`. It holds synthetic
+recordings and listens, a local trust command receipt, a completed observation,
+a quarantined observation and an interrupted Core intent with its History
+phase pending. The quarantine fixture removes the required recording holding
+after the intent is durable and lets the owner settle the operation.
+
+The two SQLite files use Qt's compressed byte layout, a four-byte big-endian
+uncompressed length followed by zlib bytes. The JSON sidecar carries the
+generation coordinate and exact acknowledgement witnesses. The native
+catalogue runtime opens a private copy of the pair, admits a checked result,
+and checks the recovered cut and old command receipt.

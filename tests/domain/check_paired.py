@@ -368,6 +368,14 @@ def migrate(root):
     pair.verify()
     print("Core 4 and History 1 stored facts, pair identity, trust and both command receipts survive upgrade")
 
+    with closing(sqlite3.connect(pair.file)) as db:
+        db.execute("PRAGMA user_version=7")
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    before = pair.file.read_bytes()
+    pair.call("read", fail="Unsupported Core schema")
+    assert pair.file.read_bytes() == before
+    print("A future Core schema is refused without rewriting the file")
+
 
 if __name__ == "__main__":
     paired, single, core_caller = map(Path, sys.argv[1:4])

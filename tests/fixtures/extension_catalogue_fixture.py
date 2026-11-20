@@ -369,6 +369,23 @@ def catalogue(request, method, params):
         else:
             refuse(request, "stale_cursor")
             return
+    elif route in ("observation-admission", "observation-updated", "observation-too-large", "observation-growth"):
+        studio = observation_item("studio")
+        studio["fields"]["credits"][0]["artist"]["key"] = "Act|É/one"
+        studio["fields"]["credits"][1]["artist"] = {"service": "example", "item": "performer", "key": "act|É/one"}
+        studio["fields"]["credits"][2]["artist"]["key"] = "Act|É/one"
+        studio["fields"]["contributors"][0]["artist"]["key"] = "Act|É/one"
+        if route in ("observation-updated", "observation-too-large"):
+            studio["fields"]["duration_ms"] = (1 << 53) - (route == "observation-updated")
+            studio["fields"]["title"] = "Corrected title"
+            studio["fields"]["credits"][0]["name"] = "Updated credit"
+        items = [studio]
+        if route == "observation-admission":
+            items += [{**studio, "ref": {**studio["ref"], "service": "example.other"}}, observation_item("deluxe")]
+            items[2]["fields"]["credits"] = studio["fields"]["credits"]
+            items[2]["fields"]["contributors"] = studio["fields"]["contributors"]
+        elif route == "observation-growth":
+            items = [{**studio, "ref": {**studio["ref"], "key": f"growth-{i}"}} for i in range(128)]
     elif route == "observation-representative":
         items = [observation_item("studio")]
     elif route == "observation-maximum":
