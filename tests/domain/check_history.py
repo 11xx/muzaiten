@@ -45,8 +45,9 @@ class History(Caller):
     def native(self, number, verb="history-append", recording=R, data=COMMAND, **kwargs):
         return self.run(verb, identity("listen", number), recording, data=data, **kwargs)
 
-    def checkpointed_rows(self):
-        with closing(sqlite3.connect(self.db.as_uri() + "?immutable=1", uri=True)) as db:
+    def committed_rows(self):
+        with closing(sqlite3.connect(self.db.as_uri() + "?mode=ro", uri=True)) as db:
+            db.execute("BEGIN")
             objects = db.execute("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")
             return {table: db.execute(f"SELECT * FROM {table}").fetchall() for table, in objects}
 
@@ -194,10 +195,10 @@ def native_acts(caller, root):
     assert store.run("history-meta") == initial
     assert store.run("history-get", identity("listen", 1)) == "missing"
     assert store.physical() == crashed
-    # A killed process can leave WAL frames. A new writer closes cleanly and
-    # the checkpoint still has no lineage or receipt from any failed act.
+    # A sole owner can checkpoint any frames left by the failed act.
     store.run("history-writer")
-    rows = store.checkpointed_rows()
+    assert store.db.with_name("history.sqlite-wal").read_bytes() == b""
+    rows = store.committed_rows()
     assert not any(rows[name] for name in ("history_identity", "history_record", "history_listen",
                                           "history_lineage", "ops_command"))
     with subprocess.Popen(store.command("history-snapshot", identity("listen", 1)), stdin=subprocess.PIPE,
@@ -215,22 +216,27 @@ def native_acts(caller, root):
     assert body == dict(id=first[0], history=history, origin=initial.split()[2], at=AT,
                         recording=R, witness="native-player")
     store.native(1, data=lines([{"at": AT | {"utc": 9999}}]), error="rejected LISTEN-ID-REUSED")
-    before = store.checkpointed_rows()
+    before = store.committed_rows()
     db_before = {name: data for name, data in store.physical().items() if not name.endswith("-shm")}
     assert db_before["history.sqlite-wal"] == b""
     assert store.native(1).split() == first
-    assert store.checkpointed_rows() == before
+    assert store.committed_rows() == before
     assert {name: data for name, data in store.physical().items() if not name.endswith("-shm")} == db_before
     second = store.native(2).split()
     assert second == [identity("listen", 2), history, "2", "0"], "equal-time independent acts must survive"
     assert store.native(1).split() == first, "retry must carry the originally accepted frontier"
-    with ThreadPoolExecutor(2) as pool:
-        race = [reply.split() for reply in pool.map(store.native, (3, 3))]
-    assert sorted(result[-1] for result in race) == ["0", "1"]
-    assert all(result[:3] == [identity("listen", 3), history, "3"] for result in race)
-    page = store.run("history-page", history, "10").splitlines()
-    assert [get_payload(line)["id"] for line in page] == [identity("listen", n) for n in range(1, 4)]
-    rows = store.checkpointed_rows()
+    # A reader at frontier 2 keeps the third play in the WAL during the retry race.
+    with closing(sqlite3.connect(store.db.as_uri() + "?mode=ro", uri=True)) as pinned:
+        pinned.execute("BEGIN")
+        assert pinned.execute("SELECT count(*) FROM history_listen").fetchone() == (2,)
+        with ThreadPoolExecutor(2) as pool:
+            race = [reply.split() for reply in pool.map(store.native, (3, 3))]
+        assert sorted(result[-1] for result in race) == ["0", "1"]
+        assert all(result[:3] == [identity("listen", 3), history, "3"] for result in race)
+        page = store.run("history-page", history, "10").splitlines()
+        assert [get_payload(line)["id"] for line in page] == [identity("listen", n) for n in range(1, 4)]
+        rows = store.committed_rows()
+        assert pinned.execute("SELECT count(*) FROM history_listen").fetchone() == (2,)
     assert len(rows["ops_command"]) == len(rows["history_listen"]) == 3
     assert len(rows["history_record"]) == 4 and len(rows["history_lineage"]) == 1
     assert {name: data for name, data in store.physical().items() if name.startswith("core.sqlite")} == core_bytes
@@ -327,7 +333,7 @@ def imported(caller, fixture, native, archive, root, reference):
     assert heads[:3] == ["head " + identity("annotation", n) for n in (12, 13, 14)]
     assert [line.split()[0] for line in heads[3:]] == ["CLAIM-CROSS-KEY", "CLAIM-CYCLE", "CLAIM-CYCLE"]
 
-    before = store.checkpointed_rows()
+    before = store.committed_rows()
     valid = listen(101, recording=R)
     store.batch(valid, annotation(22, R), error="wrong-owner")
     store.batch(valid, evidence(22, R, "example.fact/1", {}), error="wrong-owner")
@@ -338,7 +344,7 @@ def imported(caller, fixture, native, archive, root, reference):
     store.batch(valid, listen(102, witness="provider-row"), error="rejected LISTEN-WITNESS")
     store.batch(valid, cmd="history-put-cancel", error="cancelled")
     store.native(1, error="rejected LISTEN-ID-REUSED")
-    assert store.checkpointed_rows() == before and store.run("history-get", valid["listen"]["id"]) == "missing"
+    assert store.committed_rows() == before and store.run("history-get", valid["listen"]["id"]) == "missing"
 
     # An admitted slice can precede its lineage; the later held kind must agree.
     future = identity("history", 2)
