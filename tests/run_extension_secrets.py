@@ -79,7 +79,10 @@ def inside(binary, fixture, kind, root):
         child(binary, fixture, "keyringFaults", app)
         child(binary, fixture, "retainedAfterFaults", app)
         return
-    keyring_run(binary, fixture, "writeDurable", app)
+    app.mkdir()
+    alias = root / "profile-alias"
+    alias.symlink_to(app, target_is_directory=True)
+    keyring_run(binary, fixture, "writeDurable", alias)
     clone = root / "clone"
     shutil.copytree(app, clone)
     keyring_run(binary, fixture, "clonedProfile", clone)

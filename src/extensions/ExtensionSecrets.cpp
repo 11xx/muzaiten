@@ -12,6 +12,7 @@
 #include <QTimer>
 #include <QtConcurrentRun>
 #include <atomic>
+#include <filesystem>
 
 namespace {
 using Operation = ExtensionSecrets::Operation;
@@ -244,9 +245,14 @@ QByteArray scopeFor(const QStringList &paths)
     hash.addData(QByteArrayView("org.11xx.muzaiten.extension.secrets.v1"));
     for (const auto &path : paths) {
         const QFileInfo info(path);
-        const auto canonical = info.canonicalFilePath();
         hash.addData(QByteArrayView("\0", 1));
-        if (!path.isEmpty()) hash.addData(QDir::cleanPath(canonical.isEmpty() ? info.absoluteFilePath() : canonical).toUtf8());
+        if (!path.isEmpty()) {
+            // Resolve existing ancestors even before the helper creates its data directory.
+            std::error_code error;
+            const auto canonical = std::filesystem::weakly_canonical(info.filesystemAbsoluteFilePath(), error);
+            const auto resolved = error ? info.absoluteFilePath() : QFileInfo(canonical).filePath();
+            hash.addData(QDir::cleanPath(resolved).toUtf8());
+        }
     }
     return hash.result();
 }

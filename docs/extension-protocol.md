@@ -230,7 +230,8 @@ are rejected.
 | `canceled`, `timeout`, `extension_unavailable` | The v1 request ended, expired or lost its session |
 
 The host scopes storage by the local profile, approved extension ID and
-fingerprint, host-issued connection ID and registered slot. The generation
+fingerprint, host-issued connection ID and registered slot. Profile paths
+resolve existing directory symlinks even before helper directories exist. The generation
 authorizes the live exchange. Reopening the same approved account keeps its
 stored credentials across helper and app restarts when the OS keyring is
 selected. Replacing an account or fingerprint creates a distinct binding.
