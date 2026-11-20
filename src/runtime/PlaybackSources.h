@@ -29,7 +29,7 @@ struct ListingRoute {
 };
 
 struct ListingAvailability {
-    // The host's eligible route for an alternative with no bound connection.
+    // The host's eligible route when the occurrence specifies no connection.
     std::optional<ListingRoute> preferred;
     // Active and entitled routes only, keyed by their connection.
     std::map<std::string, ListingRoute, std::less<>> bound;

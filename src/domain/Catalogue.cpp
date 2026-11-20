@@ -223,13 +223,14 @@ void Admission::entity(RecordKind kind, Value &body, std::string_view id, ByteVi
 
     if (kind == Release) trackOwners(rid, body);
     auto held = decodeRecord(row.bytes(0), valueBudget);
-    const auto instance = kind == Listing ? std::string(textMember(held, "instance")) : std::string{};
+    const bool hadInstance = kind == Listing && get<std::string>(member(held, "instance"));
     const bool joined = joinEntityFields(held, body, [&](std::string_view field, const Value &value) {
         claim(rid, id, field, value);
     }, {});
     if (joined) {
         markWitness();
-        if (kind == Listing && textMember(held, "instance") != instance) changedListingInstances.emplace_back(id);
+        if (kind == Listing && !hadInstance && get<std::string>(member(held, "instance")))
+            changedListingInstances.emplace_back(id);
         if (kind == Member) checkMember(held);
         save(rid, name, encodeRecord(held));
         if (kind == Release) indexTracks(rid, held);

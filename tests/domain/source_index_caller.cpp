@@ -404,6 +404,25 @@ void runtimeChoices(const StoreGeneration &profile, const d::GenerationId &gener
     expect(first.decisions, 1, Original, e.privateListing, "conn-private");
     expect(first.decisions, 2, Unavailable, "");
 
+    auto withoutConnection = window;
+    withoutConnection[0]->original->connection.reset();
+    withoutConnection[1]->original->connection.reset();
+    const auto preferredRoutes = lookup(caller, withoutConnection, available, normal).decisions;
+    require(preferredRoutes[0] && preferredRoutes[0]->reason == Original,
+        "An eligible original public listing lost priority when its occurrence carried no connection");
+    const auto &publicResult = expect(preferredRoutes, 0, Original, e.original, "conn-original");
+    require(publicResult.original == withoutConnection[0]->original,
+        "Choosing a connection changed the occurrence's original binding");
+    expect(preferredRoutes, 1, Original, e.privateListing, "conn-private");
+
+    auto otherAccount = available;
+    allow(otherAccount, e.privateListing, route("other-account", "alpha", "account-two"));
+    expect(lookup(caller, withoutConnection, otherAccount, normal).decisions, 1, LocalAlternative, e.local);
+    auto denied = route("ungranted", "alpha", "account-one");
+    denied.accountMatched = false;
+    allow(otherAccount, e.privateListing, std::move(denied));
+    expect(lookup(caller, withoutConnection, otherAccount, normal).decisions, 1, LocalAlternative, e.local);
+
     auto preferLocal = normal;
     preferLocal.preferLocal = true;
     expect(lookup(caller, window, available, preferLocal).decisions, 0, PreferLocal, e.local);
@@ -578,11 +597,11 @@ void aliasesAndTrust(d::DomainCoordinator &owner, const Example &e, const std::s
     compare(owner, members.back());
 }
 
-void listingDisclosure(d::DomainCoordinator &owner, const std::string &origin)
+void listingDisclosure(d::DomainCoordinator &owner, const std::string &origin, std::string instance)
 {
     using enum m::RecordKind;
     const auto recording = id("recording"), listingId = id("listing");
-    write(owner, "undisclosed-instance", {record(Recording, recording),
+    write(owner, "undisclosed-" + listingId, {record(Recording, recording),
         record(Listing, listingId, {{"service", text("alpha")}, {"key", text(listingId)}, {"scope", text("account")}}),
         link(id("link"), origin, listingId, "listing-of", recording)});
     const auto prior = owner.sourceIndex();
@@ -590,16 +609,25 @@ void listingDisclosure(d::DomainCoordinator &owner, const std::string &origin)
     require(held && !std::get<d::ListingSourceAddress>(held->sources.front().address).instance,
         "An unobserved private instance should be absent");
 
-    write(owner, "disclosed-instance", {listing(listingId, "alpha", "account-one")});
+    write(owner, "disclosed-" + listingId, {record(Listing, listingId, {{"service", text("alpha")},
+        {"key", text(listingId)}, {"scope", text("account")}, {"instance", text(instance)}})});
     const auto snapshot = owner.sourceIndex();
     const auto disclosed = snapshot->find(recording);
     require(snapshot->revision() == prior->revision() + 1 && disclosed
-        && std::get<d::ListingSourceAddress>(disclosed->sources.front().address).instance == "account-one"
+        && std::get<d::ListingSourceAddress>(disclosed->sources.front().address).instance == instance
         && !std::get<d::ListingSourceAddress>(held->sources.front().address).instance,
         "Completing a listing instance left stale private coordinates in the source index");
 
+    const rt::SourceWindow window{rt::SourceOccurrence{"play", recording,
+        rt::OccurrenceSource{listingId, "conn", {}}, {}}};
+    rt::SourceAvailability matching, different;
+    allow(matching, listingId, route("conn", "alpha", instance));
+    allow(different, listingId, route("conn", "alpha", "other-instance"));
+    expect(rt::decideSources(snapshot, window, matching, {}), 0, rt::SourceReason::Original, listingId, "conn");
+    expect(rt::decideSources(snapshot, window, different, {}), 0, rt::SourceReason::Unavailable, "");
+
     projections = 0;
-    write(owner, "different-instance-claim", {listing(listingId, "alpha", "different-account")});
+    write(owner, "different-" + listingId, {listing(listingId, "alpha", "different-account")});
     require(owner.sourceIndex() == snapshot && projections == 0,
         "An unaccepted member claim changed the held listing instance");
 }
@@ -675,7 +703,8 @@ int qualify(unsigned unrelated, unsigned alternatives)
 
     commitBoundary(*owner, e, origin);
     aliasesAndTrust(*owner, e, origin);
-    listingDisclosure(*owner, origin);
+    listingDisclosure(*owner, origin, "account-one");
+    listingDisclosure(*owner, origin, "");
     measureChange(*owner, "small", e.recording, origin);
     const auto wide = id("recording");
     std::vector<std::string> wideListings(alternatives);

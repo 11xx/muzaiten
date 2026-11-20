@@ -106,10 +106,10 @@ std::vector<IndexedSource> indexedSources(CoreView &view, std::string_view recor
         if (source.accepted.kind == RecordingSourceKind::File) {
             source.address = LocalSourceAddress{std::string(textMember(*held, "locator"))};
         } else {
-            const auto instance = textMember(*held, "instance");
+            const auto *instance = get<std::string>(member(*held, "instance"));
             source.address = ListingSourceAddress{std::string(textMember(*held, "service")),
                 std::string(textMember(*held, "key")), source.accepted.privateSource,
-                instance.empty() ? std::nullopt : std::optional(std::string(instance))};
+                instance ? std::optional(*instance) : std::nullopt};
         }
 
         result.push_back(std::move(source));

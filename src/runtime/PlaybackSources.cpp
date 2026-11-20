@@ -53,7 +53,6 @@ Choice eligible(const IndexedSource &source, const SourceOccurrence &occurrence,
             return {&source, nullptr, *binding};
         return {};
     }
-    if (original && !original->connection) return {};
     const auto &address = std::get<ListingSourceAddress>(source.address);
     const auto *route = eligibleRoute(source, address, availability, original ? original->connection : std::nullopt);
     if (!route) return {};
