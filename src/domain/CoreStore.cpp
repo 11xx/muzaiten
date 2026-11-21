@@ -957,6 +957,50 @@ CoreResult<std::string> CoreStore::resolvePlaylistRecording(std::string_view rec
     });
 }
 
+CoreResult<std::string> CoreStore::observedRecordingForPath(std::string_view path) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        checkScanPath(path, true);
+        for (auto slash = path.rfind('/'); slash != path.npos; slash = slash ? path.rfind('/', slash - 1) : path.npos) {
+            Query row(db->sql, R"(SELECT c.recording FROM ops_file_root r
+                JOIN ops_file_placement p ON p.root=r.root JOIN ops_file_capture c ON c.file_rid=p.file_rid
+                WHERE r.absolute_path=?1 AND p.relative_path=?2)", path.substr(0, slash ? slash : 1),
+                path.substr(slash + 1));
+            if (row.next()) return std::string(row.text(0));
+        }
+        return std::string();
+    });
+}
+
+CoreResult<void> CoreStore::visitBridgedLocalFiles(
+    const std::function<void(std::string_view, std::string_view, std::string_view, const musicdata::Value &)> &visit) const
+{
+    return storeResult([&] {
+        using namespace musicdata;
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        visitSourceGroups(db->sql, [&](IndexedRecordingSources group) {
+            for (const auto &source : group.sources) {
+                const auto *address = std::get_if<LocalSourceAddress>(&source.address);
+                if (!address || address->managedPresent.has_value()) continue;
+                for (const auto &binding : source.accepted.bindings) {
+                    if (binding.release) continue;
+                    Query rows(db->sql, R"(SELECT r.body FROM identity i
+                        JOIN evidence e ON e.subject_rid=i.rid JOIN record r ON r.rid=e.rid
+                        WHERE i.public_id=?1 AND e.kind='org.muzaiten.library-row/1')", binding.target);
+                    while (rows.next()) {
+                        const auto body = decodeRecord(rows.bytes(0));
+                        const auto *value = member(body, "value");
+                        if (!value || textMember(*value, "table") != "library.tracks") continue;
+                        if (const auto *columns = member(*value, "columns"))
+                            visit(source.accepted.id, address->locator, binding.target, *columns);
+                    }
+                }
+            }
+        }, {});
+    });
+}
+
 CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<std::string>> &enabledRoots,
     const std::function<void(LocalCatalogueFile)> &visit, const std::function<bool()> &cancelled) const
 {

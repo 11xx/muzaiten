@@ -4,6 +4,7 @@
 
 #include "core/Track.h"
 #include "reco/TasteProfile.h"
+#include "reco/SelectedRadioLibrary.h"
 #include "reco/TrackScorer.h"
 
 #include <QHash>
@@ -21,6 +22,7 @@ class FeatureStore;
 class ListenHistoryStore;
 class QRandomGenerator;
 class RadioSession;
+namespace muzaiten::domain { class HistoryPath; class HistoryStore; }
 
 // The library, analysis and listening-history reads that turn a radio request
 // into a session's inputs. Borrows its stores, so every call runs on the thread
@@ -29,9 +31,21 @@ class RadioSession;
 class RadioSources final {
 public:
     RadioSources(const Database *library, const FeatureStore *features, const ListenHistoryStore *history);
+    RadioSources(const Database *library, const FeatureStore *features,
+        std::shared_ptr<const muzaiten::domain::HistoryPath> selected);
 
     const Database *library() const { return m_library; }
     const FeatureStore *features() const { return m_features; }
+
+    bool isOpen() const;
+    QString error() const;
+    qint64 revision() const;
+    Track trackForPath(const QString &path) const;
+    QVector<Track> randomTracks(int count, const QSet<QString> &excludePaths) const;
+    QVector<Track> tracksForArtist(const QString &artist) const;
+    QVector<QPair<QString, int>> genreCountsForArtist(const QString &artist) const;
+    QSet<QString> flaggedPaths(Database::TrackFlag flag) const;
+    bool trackFlag(const QString &path, Database::TrackFlag flag) const;
 
     QStringList foldedGenresForTrack(const QString &path, const QHash<QString, QString> &genreAliases,
                                      const QSet<QString> &ignoredRadioGenres) const;
@@ -60,6 +74,13 @@ public:
     Track resolvePick(const QString &path, const QSet<QString> &blockedPaths) const;
 
 private:
+    struct Selected;
+    const SelectedRadioLibrary::Files &localFiles() const;
+    QVector<RadioCandidateRow> localCandidateRows(int limit, const QStringList &paths = {},
+        const QStringList &genres = {}) const;
+    QHash<QString, TrackScorer::Affinity> localAffinities(const QHash<QString, QString> &keys,
+        const QSet<QString> &noLearn) const;
+    std::shared_ptr<Selected> m_selected;
     const Database *m_library = nullptr;
     const FeatureStore *m_features = nullptr;
     const ListenHistoryStore *m_history = nullptr;
@@ -72,6 +93,7 @@ struct RadioStorePaths {
     QString features;
     StoreFile history;
     bool featuresOpen = false;
+    std::shared_ptr<const muzaiten::domain::HistoryPath> selected = {};
 };
 
 // Read-only connections that one start preparation opens and closes on its
@@ -96,6 +118,7 @@ private:
     std::unique_ptr<Database> m_library;
     std::unique_ptr<FeatureStore> m_features;
     std::unique_ptr<ListenHistoryStore> m_history;
+    std::optional<RadioSources> m_selected;
     qint64 m_libraryRevision = -1;
     bool m_inTransaction = false;
     QString m_error;

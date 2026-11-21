@@ -52,6 +52,32 @@ current library before they are queued. Resuming a saved session at startup and 
 Radio shuffle session are prepared the same way: a start or Stop made in the
 meantime wins over the resumed session.
 
+### Isolated catalogue generations
+
+A selected catalogue generation supplies local files, ratings and listening
+history to the radio worker. It uses the configured library roots, the
+installation's captured tags and the analysis store's content groups.
+Restored bridge files need an accepted local source and installation-trusted
+bridge records. A file can start playback when its local copy is available.
+If a copy is blocked or missing, radio can choose another accepted local
+source. Service listings stay outside radio and library shuffle.
+
+`Never play on radio` and `Don't learn from this` are stored against the
+recording observed on each file. Accepting a recording link preserves the
+flags on each copy. The track menu applies a flag to the copies grouped by
+content, MusicBrainz recording ID and folded tags. Content pins select a
+preferred file when it is still eligible. Changes to flags and pins
+invalidate an in-flight radio library snapshot.
+
+Radio takes its rating from the active user rating or the file's captured tag.
+Rediscovery uses an active user rating of 70 or higher as one signal
+that a track is loved. Like and dislike annotations remain independent of radio ratings.
+History matches by file or accepted recording and applies the learning
+exclusion before pooling across copies. Forgotten behavior is filtered at the
+recorded cutoff. Overlapping service playcounts contribute their maximum.
+Pick and queue-removal events train the offline weight learner, while
+listens, play outcomes and playcount baselines supply radio affinity.
+
 ## Anchor for new sessions
 
 `Radio > Anchor for new sessions` sets how far a new session may travel from

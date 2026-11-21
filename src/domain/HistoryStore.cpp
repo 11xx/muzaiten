@@ -517,6 +517,41 @@ CoreResult<std::uint64_t> HistoryStore::importedListenCount() const
     });
 }
 
+CoreResult<void> HistoryStore::visitRadioListens(
+    const std::function<void(const musicdata::Value &, std::string_view)> &visit) const
+{
+    return storeResult([&] {
+        Query rows(connection().sql, R"(SELECT r.body,h.kind FROM history_listen l
+            JOIN history_lineage h ON h.rid=l.history_rid JOIN history_record r ON r.rid=l.rid
+            WHERE h.kind IN ('native','imported','bridge'))");
+        while (rows.next()) visit(musicdata::decodeRecord(rows.bytes(0)), rows.text(1));
+    });
+}
+
+CoreResult<void> HistoryStore::visitRadioEvidence(std::string_view kind,
+    const std::function<void(const musicdata::Value &)> &visit) const
+{
+    return storeResult([&] {
+        Query rows(connection().sql, R"(SELECT r.body FROM history_evidence e
+            JOIN history_record r ON r.rid=e.rid WHERE e.kind=?1)", kind);
+        while (rows.next()) visit(musicdata::decodeRecord(rows.bytes(0)));
+    });
+}
+
+CoreResult<void> HistoryStore::visitRuntimeRecords(std::string_view kind,
+    const std::function<void(QByteArrayView)> &visit) const
+{
+    return storeResult([&] {
+        const auto &sql = connection().sql;
+        if (pragma(sql, "PRAGMA user_version") < historySchemaVersion) return;
+        Query rows(sql, "SELECT body FROM history_runtime WHERE kind=?1 ORDER BY sequence", kind);
+        while (rows.next()) {
+            const auto body = rows.bytes(0);
+            visit(QByteArrayView(reinterpret_cast<const char *>(body.data()), body.size()));
+        }
+    });
+}
+
 CoreResult<std::vector<HistoryRuntimeRecord>> HistoryStore::recentRuntimeRecords(std::string_view kind, unsigned limit) const
 {
     return storeResult([&] {

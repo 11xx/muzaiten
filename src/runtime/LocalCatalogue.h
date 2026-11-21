@@ -45,7 +45,7 @@ std::pair<Track, MetadataBlob::FullMetadata> projectLocalFile(const muzaiten::do
 BrowseIndex makeBrowseIndex(muzaiten::domain::CoreStore &core, muzaiten::domain::LocalCatalogueRevision revision,
     std::optional<std::vector<std::string>> roots, bool showPlaceholders, const std::function<bool()> &cancelled);
 Track projectBrowseFile(const muzaiten::domain::LocalDirectoryFile &file, const BrowseFile &source, const Album &album);
-void applyLocalRating(muzaiten::domain::CoreStore &core, Track &track, const QString &recording,
+void applyLocalRating(const muzaiten::domain::CoreStore &core, Track &track, const QString &recording,
     const std::function<bool()> &cancelled);
 
 } // namespace LocalCatalogue

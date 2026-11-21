@@ -979,12 +979,14 @@ add_test(NAME test_local_file_explorer COMMAND test_local_file_explorer
 add_test(NAME test_core_playlist_parity COMMAND test_local_file_explorer corePlaylistParity)
 add_test(NAME test_core_queue_parity COMMAND test_local_file_explorer coreQueueParity)
 add_test(NAME test_core_history_parity COMMAND test_local_file_explorer coreHistoryParity)
+add_test(NAME test_core_flags_parity COMMAND test_local_file_explorer coreFlagsParity)
+add_test(NAME test_core_radio_parity COMMAND test_local_file_explorer coreRadioParity)
 add_test(NAME test_core_history_desktop COMMAND test_local_file_explorer coreHistoryDesktop)
 set_tests_properties(test_core_history_desktop PROPERTIES TIMEOUT 50)
 add_test(NAME test_core_queue_desktop COMMAND test_local_file_explorer coreQueueDesktop)
 set_tests_properties(test_core_queue_desktop PROPERTIES TIMEOUT 50)
 set_tests_properties(test_local_file_explorer PROPERTIES TIMEOUT 90)
-set_tests_properties(test_core_playlist_parity test_core_queue_parity test_core_history_parity PROPERTIES TIMEOUT 40
+set_tests_properties(test_core_playlist_parity test_core_queue_parity test_core_history_parity test_core_flags_parity test_core_radio_parity PROPERTIES TIMEOUT 40
     ENVIRONMENT "MUZAITEN_PARITY_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/legacy_parity/expected.json")
 
 

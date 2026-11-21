@@ -223,6 +223,8 @@ set(MUZAITEN_SOURCES
     src/reco/ReasonText.cpp
     src/reco/GenreCuration.cpp
     src/reco/TasteProfile.cpp
+    src/reco/RadioHistory.cpp
+    src/reco/SelectedRadioLibrary.cpp
     src/reco/TasteProfileData.cpp
     src/reco/TrackScorer.cpp
     src/reco/WeightLearner.cpp
@@ -595,6 +597,8 @@ set(MUZAITEN_RECO_SOURCES
     src/reco/RadioSession.cpp
     src/reco/ReasonText.cpp
     src/reco/TasteProfile.cpp
+    src/reco/RadioHistory.cpp
+    src/reco/SelectedRadioLibrary.cpp
     src/reco/TasteProfileData.cpp
     src/reco/TrackScorer.cpp
     src/reco/WeightLearner.cpp
@@ -987,7 +991,7 @@ target_link_libraries(muzaiten_features PUBLIC muzaiten_core Qt6::Core Qt6::Sql 
 
 add_library(muzaiten_reco STATIC ${MUZAITEN_RECO_SOURCES})
 muzaiten_configure_library(muzaiten_reco)
-target_link_libraries(muzaiten_reco PUBLIC muzaiten_core Qt6::Core PRIVATE muzaiten_db muzaiten_features Qt6::Sql)
+target_link_libraries(muzaiten_reco PUBLIC muzaiten_core Qt6::Core PRIVATE muzaiten_catalogue_search muzaiten_db muzaiten_domain muzaiten_features Qt6::Sql PkgConfig::GLIB)
 
 add_library(muzaiten_scrobble STATIC ${MUZAITEN_SCROBBLE_SOURCES})
 muzaiten_configure_library(muzaiten_scrobble)

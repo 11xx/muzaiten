@@ -32,7 +32,7 @@ struct Store {
     bool writable = true;
 };
 
-QString inspectStore(const Store &store)
+QString inspectStore(const Store &store, bool legacyStores)
 {
     const QFileInfo file(store.path);
     QFileInfo parent(file.absolutePath());
@@ -76,7 +76,9 @@ QString inspectStore(const Store &store)
                     {QStringLiteral("artwork"), {QStringLiteral("artwork_blobs"), QStringLiteral("cache_key, data")}},
                     {QStringLiteral("features"), {QStringLiteral("files"), QStringLiteral("path, status")}},
                 };
-                const auto probe = probes.value(store.name);
+                const auto probe = !legacyStores && store.name == QStringLiteral("library")
+                    ? QPair{QStringLiteral("app_settings"), QStringLiteral("key, value")}
+                    : probes.value(store.name);
                 if (error.isEmpty() && !tables.isEmpty()) {
                     if (!tables.contains(probe.first)) error = QStringLiteral("Unrecognized database schema");
                     else if (!query.exec(QStringLiteral("SELECT %1 FROM %2 LIMIT 0").arg(probe.second, probe.first))) error = query.lastError().text();
@@ -143,7 +145,7 @@ Report inspect(const StoreGeneration &generation, bool legacyStores)
     Report report;
     for (const auto &store : stores) {
         if (!legacyStores && (store.name == QStringLiteral("playlists") || store.name == QStringLiteral("history"))) continue;
-        const QString error = inspectStore(store);
+        const QString error = inspectStore(store, legacyStores);
         if (!error.isEmpty()) report.issues.append({store.name, store.path, error, store.required});
     }
     return report;

@@ -6,6 +6,12 @@ continue to use the legacy generation. A Core catalogue is independent of
 the development conformance adapter's database. A fresh paired installation
 is created through the [domain coordinator](domain-coordinator.md).
 
+Selected desktop generations use Core, History and Features for radio inputs.
+The local radio annotation command commits boolean flags and pins in one
+Core transaction and advances the catalogue revision. A flag is keyed by
+the file's own observed recording. A pin is keyed by the file ID. The
+command supersedes heads on the original listener and subject key.
+
 ## Path and installation
 
 `CorePath::checked` takes a selected isolated profile and a locally minted

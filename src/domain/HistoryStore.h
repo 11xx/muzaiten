@@ -105,6 +105,12 @@ public:
     CoreResult<std::uint64_t> nativeListenCount() const;
     CoreResult<std::uint64_t> importedListenCount() const;
     CoreResult<std::vector<HistoryRuntimeRecord>> recentRuntimeRecords(std::string_view kind, unsigned limit) const;
+    CoreResult<void> visitRadioListens(
+        const std::function<void(const musicdata::Value &listen, std::string_view lineage)> &visit) const;
+    CoreResult<void> visitRadioEvidence(std::string_view kind,
+        const std::function<void(const musicdata::Value &evidence)> &visit) const;
+    CoreResult<void> visitRuntimeRecords(std::string_view kind,
+        const std::function<void(QByteArrayView body)> &visit) const;
     CoreResult<std::vector<Holding>> evidenceFor(std::string_view subject, std::string_view kind,
         unsigned limit) const;
     // Model heads for the original key, before trust or alias grouping.

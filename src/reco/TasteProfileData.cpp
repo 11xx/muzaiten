@@ -5,6 +5,7 @@
 #include "db/Database.h"
 #include "features/FeatureStore.h"
 #include "reco/TrackScorer.h"
+#include "reco/SelectedRadioLibrary.h"
 
 #include <QFileInfo>
 #include <QUuid>
@@ -12,19 +13,19 @@
 namespace TasteProfiles {
 
 bool fromLibrary(const StoreFile &libraryFile, const QString &featuresPath, bool optIn,
-                 bool includeDecades, TasteProfile *profile, QString *error)
+                 bool includeDecades, TasteProfile *profile, QString *error, const muzaiten::domain::CorePath *selected)
 {
     if (!optIn) {
         *error = QStringLiteral("Taste export requires explicit opt-in on every invocation: --opt-in.");
         return false;
     }
     QVector<TrackScorer::Candidate> tracks;
-    return libraryCandidates(libraryFile, featuresPath, &tracks, error)
+    return libraryCandidates(libraryFile, featuresPath, &tracks, error, selected)
         && aggregate(tracks, optIn, includeDecades, profile, error);
 }
 
 bool libraryCandidates(const StoreFile &libraryFile, const QString &featuresPath,
-                       QVector<TrackScorer::Candidate> *candidates, QString *error)
+                       QVector<TrackScorer::Candidate> *candidates, QString *error, const muzaiten::domain::CorePath *selected)
 {
     if (!QFileInfo(libraryFile.path()).isFile()) {
         *error = QStringLiteral("No local library is available for taste export.");
@@ -42,15 +43,23 @@ bool libraryCandidates(const StoreFile &libraryFile, const QString &featuresPath
             return unreadable(library.lastError());
         }
         QVector<RadioCandidateRow> rows;
-        QString reason;
-        if (!library.libraryRadioRows(&rows, &reason)) {
-            return unreadable(reason);
+        QSet<QString> noLearn;
+        if (selected) {
+            auto core = SelectedRadioLibrary::CoreStore::open(*selected);
+            if (!core) return unreadable(QString::fromStdString(core.error().detail));
+            auto files = SelectedRadioLibrary::read(*core, library);
+            if (!files) return unreadable(QString::fromStdString(files.error().detail));
+            for (const auto &file : *files) {
+                if (!SelectedRadioLibrary::flag(*core, file.track, SelectedRadioLibrary::RadioAnnotation::NoLearn))
+                    rows.push_back(SelectedRadioLibrary::candidateRow(file));
+            }
+        } else {
+            QString reason;
+            if (!library.libraryRadioRows(&rows, &reason)) return unreadable(reason);
+            noLearn = library.flaggedPaths(Database::TrackFlag::NoLearn);
         }
-        const QHash<QString, QString> aliases = library.genreAliases();
-        const QSet<QString> ignored = library.ignoredRadioGenres();
-        // "Don't learn from this" keeps a track out of every taste signal;
-        // "Never play on radio" does not, since the file describes the library.
-        const QSet<QString> noLearn = library.flaggedPaths(Database::TrackFlag::NoLearn);
+        const auto aliases = library.genreAliases();
+        const auto ignored = library.ignoredRadioGenres();
         tracks.reserve(rows.size());
         for (const RadioCandidateRow &row : rows) {
             if (noLearn.contains(row.path)) {

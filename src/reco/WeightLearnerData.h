@@ -9,6 +9,7 @@
 #include <QtTypes>
 
 class QSqlDatabase;
+namespace muzaiten::domain { class HistoryStore; }
 
 namespace WeightLearnerData {
 
@@ -31,6 +32,7 @@ struct LoadResult {
 
 bool isEarlySkip(const QString &outcome, qint64 playedMs, qint64 durationMs);
 LoadResult loadSamples(const QSqlDatabase &history);
+LoadResult loadSamples(const muzaiten::domain::HistoryStore &history);
 LoadResult loadSamplesFromFile(const StoreFile &file);
 
 } // namespace WeightLearnerData

@@ -21,6 +21,8 @@ struct TasteProfile {
     QMap<QString, double> decades;
 };
 
+namespace muzaiten::domain { class CorePath; }
+
 namespace TasteProfiles {
 
 // Bounds an exchange profile both as received and in its normalized form.
@@ -43,12 +45,14 @@ bool write(const QString &path, const QByteArray &preview, bool replace, QString
 bool aggregate(const QVector<TrackScorer::Candidate> &tracks, bool optIn, bool includeDecades,
                TasteProfile *profile, QString *error);
 bool fromLibrary(const StoreFile &library, const QString &featuresPath, bool optIn,
-                 bool includeDecades, TasteProfile *profile, QString *error);
+                 bool includeDecades, TasteProfile *profile, QString *error,
+                 const muzaiten::domain::CorePath *selected = nullptr);
 // The tracks fromLibrary() aggregates: playable library-root tracks not kept
 // out of learning, with canonical genres and feature scalars. Opens its own
 // read-only connections, so it may run on any thread.
 bool libraryCandidates(const StoreFile &library, const QString &featuresPath,
-                       QVector<TrackScorer::Candidate> *tracks, QString *error);
+                       QVector<TrackScorer::Candidate> *tracks, QString *error,
+                       const muzaiten::domain::CorePath *selected = nullptr);
 // Merge alias-canonicalized labels, drop invalid labels and normalize retained shares.
 TasteProfile withAliases(const TasteProfile &profile, const QHash<QString, QString> &aliases);
 double similarity(const TasteProfile &profile, const TrackScorer::Candidate &candidate);

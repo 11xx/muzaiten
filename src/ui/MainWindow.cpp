@@ -1081,7 +1081,7 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     connect(m_playerBar, &PlayerBar::linkRootsRequested, this, &MainWindow::configureLinkRoots);
     connect(m_playerBar, &PlayerBar::radioCustomizationRequested, this, &MainWindow::showRadioCustomization);
     connect(m_playerBar, &PlayerBar::tasteProfilesRequested, this, [this]() {
-        TasteProfileDialog dialog(databasePath(), m_core->environment().featuresPath, this);
+        TasteProfileDialog dialog(databasePath(), m_core->environment().featuresPath, this, m_core->environment().localCatalogue);
         connect(&dialog, &TasteProfileDialog::startRequested, this, [this](const QString &name) {
             CoreCommand command;
             command.kind = CoreCommand::Kind::StartTasteRadio;
@@ -2602,19 +2602,11 @@ PlaylistView *MainWindow::ensurePlaylistView()
         Track track; track.path = path; showTrackProperties(track);
     });
     connect(m_playlistView, &PlaylistView::trackFlagChanged, this, [this](const QString &path, const QString &flag, bool on) {
-        if (m_libraryReader->readsLocalCatalogue()) {
-            statusBar()->showMessage(QStringLiteral("Taste controls require the Core preferences service"), 5000);
-            return;
-        }
         Track track;
         track.path = path;
         applyTrackFlag(track, flag, on);
     });
-    connect(m_playlistView, &PlaylistView::startRadioRequested, this, [this](const QStringList &paths) {
-        if (m_libraryReader->readsLocalCatalogue())
-            statusBar()->showMessage(QStringLiteral("Radio requires the Core radio service"), 5000);
-        else startRadioFromSeeds(paths);
-    });
+    connect(m_playlistView, &PlaylistView::startRadioRequested, this, &MainWindow::startRadioFromSeeds);
     connect(m_playlistView, &PlaylistView::addSongRequested, this, &MainWindow::openPlaylistAddModal);
     connect(m_playlistView, &PlaylistView::importRequested, this, &MainWindow::openPlaylistImportDialog);
     connect(m_playlistView, &PlaylistView::importNewRequested, this, &MainWindow::importAsNewPlaylist);
@@ -5359,10 +5351,6 @@ void MainWindow::clearPlayNextPriority()
 
 void MainWindow::startRadioFromTracks(const QVector<Track> &tracks)
 {
-    if (std::ranges::any_of(tracks, [](const Track &track) { return track.localFile || track.localCatalogue; })) {
-        statusBar()->showMessage(QStringLiteral("Radio requires the Core radio service"), 5000);
-        return;
-    }
     QStringList paths;
     for (const auto &track : tracks) {
         if (!track.path.isEmpty()) paths.push_back(track.path);
@@ -5376,7 +5364,12 @@ void MainWindow::startRadioFromSeeds(const QStringList &paths)
     const QString missingMessage = paths.size() == 1
         ? QStringLiteral("Start Radio: that track is not in the library")
         : QStringLiteral("Start Radio: none of these tracks are in the library");
-    m_core->post([paths, missingMessage](AppCore &core) {
+    const bool selected = bool(m_core->environment().localCatalogue);
+    m_core->post([paths, missingMessage, selected](AppCore &core) {
+        if (selected) {
+            if (!core.startRadio(paths)) emit core.notice(missingMessage, 4000);
+            return;
+        }
         QStringList seeds;
         for (const auto &path : paths) {
             const auto track = core.database()->trackForPath(path);
@@ -5397,8 +5390,15 @@ void MainWindow::startRadioFromSeed(const QString &path)
 
 void MainWindow::startArtistRadio(const QString &artist)
 {
-    if (browsingLocalCatalogue()) {
-        statusBar()->showMessage(QStringLiteral("Artist radio requires the Core radio service"), 5000);
+    if (browsingLocalCatalogue() && artist.startsWith(QLatin1String("core-"))) {
+        readArtistTracks(artist, {}, [this](const QVector<Track> &tracks) {
+            if (!tracks.isEmpty()) {
+                CoreCommand command;
+                command.kind = CoreCommand::Kind::StartArtistRadio;
+                command.text = tracks.first().albumArtistName;
+                m_core->post(command);
+            }
+        });
         return;
     }
     if (artist.trimmed().isEmpty()) return;
@@ -5407,10 +5407,6 @@ void MainWindow::startArtistRadio(const QString &artist)
 
 void MainWindow::applyTrackFlag(const Track &track, const QString &flag, bool on)
 {
-    if (track.localFile || track.localCatalogue) {
-        statusBar()->showMessage(QStringLiteral("Taste controls require the Core preferences service"), 5000);
-        return;
-    }
     if (track.path.isEmpty()) return;
     const QString path = track.path;
     m_trackFlagWrites[path] = ++m_flagWriteEpoch;
@@ -5560,10 +5556,6 @@ void MainWindow::addArtistToQueue(const QString &artist)
 
 void MainWindow::startRadioFromAlbum(const QString &title)
 {
-    if (browsingLocalCatalogue()) {
-        statusBar()->showMessage(QStringLiteral("Album radio requires the Core radio service"), 5000);
-        return;
-    }
     readArtistTracks(m_currentArtist, {title}, [this](QVector<Track> tracks) { if (!tracks.isEmpty()) startRadioFromSeed(tracks.first().path); });
 }
 
@@ -6288,19 +6280,19 @@ void MainWindow::loadTrackAnnotationsForPaths(const QStringList &paths, QObject 
     if (paths.isEmpty() || context == nullptr) return;
     const quint64 generation = ++m_annotationGenerations[context];
     const quint64 writeEpoch = m_flagWriteEpoch;
-    m_core->queryValue(context, [paths](AppCore &core) {
-        // Flagged tracks are few, so one read of each set answers a whole
-        // search or playlist instead of a lookup per row on the runtime thread.
-        Database *database = core.database();
-        const QSet<QString> neverRadio = database ? database->flaggedPaths(Database::TrackFlag::NeverRadio) : QSet<QString>();
-        const QSet<QString> noLearn = database ? database->flaggedPaths(Database::TrackFlag::NoLearn) : QSet<QString>();
+    const auto selected = m_core->environment().selectedHistory;
+    m_core->queryValue(context, [paths, selected](AppCore &core) {
+        const auto sources = selected ? RadioSources(core.database(), nullptr, selected)
+                                      : RadioSources(core.database(), nullptr, nullptr);
+        const auto neverRadio = sources.flaggedPaths(Database::TrackFlag::NeverRadio);
+        const auto noLearn = sources.flaggedPaths(Database::TrackFlag::NoLearn);
         QJsonObject result;
         for (const auto &path : paths) {
-            QJsonObject flags;
-            flags.insert(QStringLiteral("never_radio"), neverRadio.contains(path));
-            flags.insert(QStringLiteral("no_learn"), noLearn.contains(path));
-            flags.insert(QStringLiteral("reason"), core.radioPickReason(path));
-            result.insert(path, flags);
+            result.insert(path, QJsonObject{
+                {QStringLiteral("never_radio"), neverRadio.contains(path)},
+                {QStringLiteral("no_learn"), noLearn.contains(path)},
+                {QStringLiteral("reason"), core.radioPickReason(path)},
+            });
         }
         return result;
     }, [this, context, generation, writeEpoch](Async::Result<QJsonObject> result) {

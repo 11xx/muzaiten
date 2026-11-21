@@ -1,6 +1,10 @@
 #include "reco/WeightLearnerData.h"
 
 #include "reco/TrackScorer.h"
+#include "reco/RadioHistory.h"
+
+#include <QMap>
+#include <QSet>
 
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -168,6 +172,65 @@ LoadResult loadSamples(const QSqlDatabase &history)
             ++result.removalSamples;
         }
     }
+    return result;
+}
+
+LoadResult loadSamples(const muzaiten::domain::HistoryStore &history)
+{
+    LoadResult result;
+    QHash<QString, QMap<qint64, bool>> plays;
+    QHash<QString, QSet<qint64>> removals;
+    const auto played = RadioHistory::visitPlays(history, [&](const RadioHistory::Play &event) {
+        if (event.source != QLatin1String("radio") || event.path.isEmpty()) return;
+        auto &byStart = plays[event.path];
+        if (!byStart.contains(event.started))
+            byStart.insert(event.started, isEarlySkip(event.outcome, event.playedMs, event.durationMs));
+    });
+    const auto removed = RadioHistory::visitRuntime(history, "org.muzaiten.queue-removal/1", [&](const QJsonObject &row) {
+        if (!row.value(QStringLiteral("was_radio_pick")).toBool() || !row.value(QStringLiteral("was_unheard")).toBool()) return;
+        const auto path = row.value(QStringLiteral("track")).toObject().value(QStringLiteral("path")).toString();
+        if (!path.isEmpty()) removals[path].insert(row.value(QStringLiteral("occurred_at")).toInteger());
+    });
+    for (const auto *read : {&played, &removed}) {
+        if (!*read) {
+            result.error = QString::fromStdString(read->error().detail);
+            return result;
+        }
+    }
+    QList<QJsonObject> picks;
+    const auto picked = RadioHistory::visitRuntime(history, "org.muzaiten.radio-pick/1", [&](const QJsonObject &row) {
+        picks.push_back(row);
+    });
+    if (!picked) {
+        result.error = QString::fromStdString(picked.error().detail);
+        return result;
+    }
+    const auto stamp = [](const QJsonObject &row) { return row.value(QStringLiteral("occurred_at")).toInteger(); };
+    std::stable_sort(picks.begin(), picks.end(), [&](const auto &a, const auto &b) { return stamp(a) < stamp(b); });
+    QVector<QJsonObject> unheard;
+    const auto sample = [&](const QJsonObject &row, bool early, double weight) {
+        return appendSample(
+            QString::fromUtf8(QJsonDocument(row.value(QStringLiteral("weights")).toObject()).toJson(QJsonDocument::Compact)),
+            QString::fromUtf8(QJsonDocument(row.value(QStringLiteral("components")).toArray()).toJson(QJsonDocument::Compact)),
+            early, weight, result);
+    };
+    for (const auto &pick : picks) {
+        const auto path = pick.value(QStringLiteral("track")).toObject().value(QStringLiteral("path")).toString();
+        if (path.isEmpty()) continue;
+        const auto lower = stamp(pick);
+        const auto inWindow = [&](qint64 at) {
+            return at >= lower && static_cast<quint64>(at) - static_cast<quint64>(lower) <= kJoinWindowSecs;
+        };
+        const auto &byStart = std::as_const(plays)[path];
+        const auto play = byStart.lowerBound(lower);
+        if (play != byStart.cend() && inWindow(play.key())) {
+            if (sample(pick, play.value(), 1.0)) ++result.playSamples;
+        } else if (std::ranges::any_of(std::as_const(removals)[path], inWindow)) {
+            unheard.push_back(pick);
+        }
+    }
+    for (const auto &pick : unheard)
+        if (sample(pick, true, kRemovalWeight)) ++result.removalSamples;
     return result;
 }
 

@@ -1,0 +1,193 @@
+#include "reco/SelectedRadioLibrary.h"
+
+#include "core/GenreTags.h"
+#include "db/AsyncStoreWorker.h"
+#include "musicdata/ReaderRules.h"
+#include "runtime/LocalCatalogue.h"
+#include "scanner/LibraryScanner.h"
+
+#include <QFileInfo>
+#include <QUrl>
+#include <algorithm>
+#include <utility>
+
+namespace SelectedRadioLibrary {
+using namespace muzaiten::domain;
+using namespace muzaiten::musicdata;
+
+namespace {
+QString display(std::string_view value)
+{
+    return QString::fromUtf8(value.data(), value.size());
+}
+
+template<class T = int>
+T integer(const Value &body, std::string_view key, T missing = 0)
+{
+    if (const auto *value = get<std::uint64_t>(member(body, key)))
+        return std::in_range<T>(*value) ? static_cast<T>(*value) : missing;
+    return missing;
+}
+
+Track bridgeTrack(const Value &columns, const QString &path, std::string_view file)
+{
+    const auto text = [&](std::string_view key) { return display(textMember(columns, key)); };
+    Track track;
+    track.path = path;
+    track.filename = QFileInfo(path).fileName();
+    track.parentDir = QFileInfo(path).absolutePath();
+    track.title = text("title");
+    track.artistName = text("artist_name");
+    track.albumArtistName = text("album_artist_name");
+    track.albumTitle = text("album_title");
+    track.date = text("date");
+    track.originalDate = text("original_date");
+    track.musicBrainz.recordingId = text("musicbrainz_recording_id");
+    track.musicBrainz.releaseGroupId = text("musicbrainz_release_group_id");
+    track.musicBrainz.releaseId = text("musicbrainz_release_id");
+    track.musicBrainz.trackId = text("musicbrainz_track_id");
+    track.codec = text("codec");
+    track.scanError = text("scan_error");
+    track.trackNumber = integer(columns, "track_number");
+    track.discNumber = integer(columns, "disc_number");
+    track.durationMs = integer<qint64>(columns, "duration_ms");
+    track.fileSize = integer<qint64>(columns, "file_size");
+    track.fileMtime = integer<qint64>(columns, "file_mtime");
+    track.sampleRateHz = integer(columns, "sample_rate_hz");
+    track.bitrateKbps = integer(columns, "bitrate_kbps");
+    track.channels = integer(columns, "channels");
+    track.bitDepth = integer(columns, "bit_depth");
+    track.rating0To100 = integer(columns, "rating_0_100", Rating::unset);
+    track.effectiveRating0To100 = track.rating0To100;
+    track.localFile = LocalFileIdentity{display(file)};
+    return track;
+}
+
+void setIdentity(Track &track, std::string_view observed, const LocalCatalogueFile::Membership *binding)
+{
+    LocalCatalogueIdentity identity;
+    identity.observedRecording = display(observed);
+    identity.recording = binding ? display(binding->recording) : identity.observedRecording;
+    identity.canonicalRecording = binding ? display(binding->canonicalRecording) : identity.recording;
+    if (binding && binding->source.release) {
+        identity.release = display(*binding->source.release);
+        identity.slot = display(binding->source.target);
+        identity.albumKey = identity.release;
+    } else {
+        identity.albumKey = track.localFile->id;
+    }
+    if (binding) {
+        for (const auto &link : binding->source.links) identity.sourceLinks.push_back(display(link));
+        for (const auto &link : binding->source.playsRecording) identity.playLinks.push_back(display(link));
+    }
+    track.localCatalogue = std::move(identity);
+}
+
+QStringList stringList(const Value *value)
+{
+    QStringList result;
+    for (const auto &item : items(value)) result.push_back(display(asText(item)));
+    return result;
+}
+}
+
+CoreResult<Files> read(const CoreStore &core, const Database &config)
+try {
+    Files files;
+    const auto roots = LocalCatalogue::configuredLocalRoots(config, {});
+    std::optional<CoreError> failure;
+    const auto fresh = core.visitLocalCatalogue(roots, [&](LocalCatalogueFile file) {
+        if (failure) return;
+        const auto path = LocalCatalogue::representablePath(file.path);
+        if (path.isEmpty() || !LibraryScanner::isSupportedAudioFile(path)) return;
+        const auto result = core.visitLocalFile(file.path, {file.file, file.placementVersion},
+            [&](const LocalDirectoryFile &capture) {
+                if (capture.pending || capture.archive.empty() || capture.recording.empty()) return;
+                auto [track, metadata] = LocalCatalogue::projectLocalFile(capture, path);
+                if (!track.scanError.isEmpty()) return;
+                const auto *binding = file.memberships.size() == 1 ? &file.memberships.front() : nullptr;
+                setIdentity(track, capture.recording, binding);
+                QStringList genres = GenreTags::fromMetadata(metadata);
+                for (auto &genre : genres) genre = GenreTags::folded(genre);
+                QStringList media;
+                for (auto it = metadata.tags.cbegin(); it != metadata.tags.cend(); ++it)
+                    if (it.key().compare(QStringLiteral("MEDIA"), Qt::CaseInsensitive) == 0) media.append(it.value());
+                files.insert(path, {std::move(track), std::move(genres), std::move(media)});
+            });
+        if (!result) failure = result.error();
+    }, {});
+    if (!fresh) return std::unexpected(fresh.error());
+    if (failure) return std::unexpected(*failure);
+
+    const auto bridged = core.visitBridgedLocalFiles([&](std::string_view file, std::string_view locator,
+        std::string_view recording, const Value &columns) {
+        const auto url = QUrl::fromEncoded(QByteArrayView(locator.data(), locator.size()).toByteArray(), QUrl::StrictMode);
+        if (!url.isLocalFile() || !url.host().isEmpty()) return;
+        const auto path = url.toLocalFile();
+        if (files.contains(path) || path != display(textMember(columns, "path"))
+            || !LibraryScanner::isSupportedAudioFile(path) || integer(columns, "missing") != 0
+            || integer(columns, "metadata_scanned") != 1) return;
+        const auto native = QFile::encodeName(path).toStdString();
+        if (roots && std::ranges::none_of(*roots, [&](const auto &root) {
+            return native.starts_with(root == "/" ? root : root + '/');
+        })) return;
+        auto track = bridgeTrack(columns, path, file);
+        if (!track.scanError.isEmpty()) return;
+        setIdentity(track, recording, nullptr);
+        if (const auto canonical = core.canonical(AliasRelation::SameAs, recording))
+            track.localCatalogue->canonicalRecording = display(canonical->canonical);
+        MetadataBlob::FullMetadata metadata;
+        metadata.tags.insert(QStringLiteral("GENRE"), stringList(member(columns, "genre_tags")));
+        auto genres = GenreTags::fromMetadata(metadata);
+        for (auto &genre : genres) genre = GenreTags::folded(genre);
+        files.insert(path, {std::move(track), std::move(genres), stringList(member(columns, "media_tags"))});
+    });
+    if (!bridged) return std::unexpected(bridged.error());
+
+    for (auto &file : files) {
+        LocalCatalogue::applyLocalRating(core, file.track, file.track.localCatalogue->observedRecording, {});
+        if (!file.track.hasUserRating) file.track.effectiveRating0To100 = file.track.rating0To100;
+    }
+    return files;
+} catch (const AsyncStoreRejection &failure) {
+    return std::unexpected(CoreError{CoreErrorCode::Storage, failure.what()});
+}
+
+bool flag(const CoreStore &core, const Track &track, RadioAnnotation key)
+{
+    if (!track.localFile || !track.localCatalogue) return false;
+    const auto installation = core.installation();
+    if (!installation) return false;
+    const auto subject = key == RadioAnnotation::ContentPin ? track.localFile->id : track.localCatalogue->observedRecording;
+    const auto exact = [&](const std::string &listener) -> std::optional<bool> {
+        const auto heads = core.annotationHeads({listener, subject.toStdString(), std::string(radioAnnotationKind(key))});
+        if (!heads || heads->ids.empty()) return std::nullopt;
+        for (const auto &id : heads->ids) {
+            const auto held = core.find(id);
+            if (!held || !*held) continue;
+            const auto body = decodeRecord((*held)->body);
+            const auto *value = get<bool>(member(body, "value"));
+            if (textMember(body, "state") == "set" && value && *value) return true;
+        }
+        return false;
+    };
+    if (const auto own = exact(installation->listener)) return *own;
+    const auto listeners = core.canonical(AliasRelation::SameListener, installation->listener);
+    if (listeners) {
+        for (const auto &listener : listeners->members)
+            if (listener != installation->listener && exact(listener).value_or(false)) return true;
+    }
+    return false;
+}
+
+RadioCandidateRow candidateRow(const File &file)
+{
+    const auto &track = file.track;
+    const auto date = track.originalDate.isEmpty() ? track.date : track.originalDate;
+    return {track.path, track.artistName, track.title, track.albumArtistName, track.albumTitle,
+        track.musicBrainz.recordingId, track.musicBrainz.releaseGroupId, file.foldedGenres,
+        date.size() >= 4 ? QStringView(date).left(4).toInt() : 0,
+        track.effectiveRating0To100, track.hasUserRating};
+}
+
+}

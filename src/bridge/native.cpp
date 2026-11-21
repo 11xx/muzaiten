@@ -1,13 +1,16 @@
 #include "preview_caller.h"
 
+#include "app/RadioPreparation.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsStore.h"
 #include "ProcessCoordinator.h"
 #include "musicdata/DocumentTransform.h"
 #include "musicdata/RecordShape.h"
+#include "musicdata/TransformRecords.h"
 #include "musicdata/Twin.h"
 #include "musicdata/TypeId.h"
+#include "reco/RadioHistory.h"
 #include "scrobble/ListenHistoryStore.h"
 #include "scrobble/ScrobbleDestination.h"
 #include "scrobble/ScrobbleSessions.h"
@@ -27,6 +30,7 @@
 #include <taglib/tfilestream.h>
 #include <taglib/tpropertymap.h>
 
+#include <algorithm>
 #include <iostream>
 #include <map>
 #include <sstream>
@@ -247,6 +251,86 @@ void reopen(const char *root, const char *generationValue, const char *bundle)
     }
 }
 
+void radioProjection(const char *root, const char *generationValue, const char *bundle, const char *legacyLibrary)
+{
+    std::ostringstream checked;
+    dumpDocumentTwin(bundle, {}, checked);
+    std::istringstream lines(std::move(checked).str());
+    std::string line;
+    require(bool(std::getline(lines, line)), "Empty bundle");
+    const auto header = parse(line);
+    const auto *inventory = member(header.body, "inventory");
+    require(inventory, "Absent inventory");
+    const auto *listeners = member(*inventory, "listeners");
+    require(listeners, "Absent listener inventory");
+    const auto &ids = std::get<Value::Array>(listeners->data);
+    require(ids.size() == 1, "Expected one bridge listener");
+
+    const auto profile = privateProfile(root);
+    const auto generation = take(GenerationId::parse(generationValue));
+    const auto path = take(HistoryPath::checked(profile, generation));
+    muzaiten::test::ProcessCoordinator owner;
+    take(await<CoreResult<void>>([&](auto ready) {
+        owner = muzaiten::test::makeProcessCoordinator(path, DomainOpen::ExistingPair, std::move(ready));
+    }));
+    const auto submitted = [&](CoreCommand command) {
+        take(await<CoreResult<CoreCommandOutcome>>([&](auto reply) {
+            take(owner->submit(nullptr, std::move(command), std::move(reply)));
+        }));
+    };
+    submitted({"radio-trust", SetOriginTrust{std::string(textMember(header.body, "origin")), UserTrust::Grant}, {}});
+    const auto installation = take(take(CoreStore::open(path.corePath())).installation());
+    const auto bridgeListener = std::string(asText(ids.front()));
+    auto alias = object();
+    setMember(alias, "id", stringValue(TypeId::mint("link").format()));
+    setMember(alias, "from", stringValue(std::min(installation.listener, bridgeListener)));
+    setMember(alias, "to", stringValue(std::max(installation.listener, bridgeListener)));
+    setMember(alias, "relation", stringValue("same-listener"));
+    setMember(alias, "state", stringValue("accepted"));
+    setMember(alias, "origin", stringValue(installation.writerOrigin));
+    setMember(alias, "at", Value{std::uint64_t{0}});
+    setMember(alias, "supersedes", Value{Value::Array{}});
+    AdmitCatalogue grant;
+    grant.origin = installation.writerOrigin;
+    grant.records.push_back({RecordKind::Link, encodeRecord(alias)});
+    submitted({"radio-listener", std::move(grant), {}});
+    owner.reset();
+
+    Database config(QStringLiteral("bridge-radio-fixture"));
+    require(config.open(profile.data + QStringLiteral("/library.sqlite")), "Could not open bridge fixture configuration");
+    RadioSources radio(&config, nullptr, std::make_shared<const HistoryPath>(path));
+    const auto keys = radio.resolvedSongKeys();
+    Database legacy(QStringLiteral("bridge-radio-oracle"));
+    require(legacy.openReadOnly(QString::fromUtf8(legacyLibrary)), "Could not read the legacy radio oracle");
+    const RadioSources oracle(&legacy, nullptr, nullptr);
+    require(keys == oracle.resolvedSongKeys(), "Restored SongIdentity keys differ from the legacy oracle");
+    const auto candidatePaths = [](const RadioSources &source, const QHash<QString, QString> &songs) {
+        QStringList result;
+        for (const auto &candidate : source.fallbackPool(100, {}, {}, songs)) result.push_back(candidate.path);
+        result.sort();
+        return result;
+    };
+    require(candidatePaths(radio, keys) == candidatePaths(oracle, keys),
+        "Restored radio eligibility differs from the legacy oracle");
+    const auto stats = radio.affinities(keys);
+    require(radio.isOpen(), "Could not read restored radio inputs");
+    QJsonObject files;
+    for (auto occurrence = keys.cbegin(); occurrence != keys.cend(); ++occurrence) {
+        const auto track = radio.trackForPath(occurrence.key());
+        require(track.localFile && track.localCatalogue, "Restored copy lost its file identity");
+        const auto affinity = stats.value(track.path);
+        files[track.path] = QJsonObject{
+            {"file", track.localFile->id}, {"observed", track.localCatalogue->observedRecording},
+            {"radio", radio.trackFlag(track.path, Database::TrackFlag::NeverRadio)},
+            {"learn", radio.trackFlag(track.path, Database::TrackFlag::NoLearn)},
+            {"plays", affinity.playEvents}, {"listens", affinity.listenCount}};
+    }
+    const auto history = take(HistoryStore::open(path));
+    int bridgePlays = 0;
+    take(RadioHistory::visitPlays(history, [&](const RadioHistory::Play &) { ++bridgePlays; }));
+    print({{"files", files}, {"bridge_plays", bridgePlays}});
+}
+
 void tags(const char *path)
 {
     TagLib::FileStream stream(path, true);
@@ -257,6 +341,11 @@ void tags(const char *path)
     for (const auto *key : {"RATING", "MUSICBRAINZ_TRACKID"}) {
         const auto values = properties.value(key);
         if (!values.isEmpty()) output[qstr(key)] = qstr(values.front().to8Bit(true));
+    }
+    for (const auto *key : {"GENRE", "MEDIA"}) {
+        QJsonArray values;
+        for (const auto &value : properties.value(key)) values.append(qstr(value.to8Bit(true)));
+        if (!values.isEmpty()) output[qstr(key)] = values;
     }
     print(output);
 }
@@ -372,6 +461,7 @@ int main(int argc, char **argv)
         else if (command == "legacy-ratings" && argc >= 4) legacyRatings(argv[2], argv + 3, argv + argc);
         else if (command == "scrobble-fixture" && argc == 5) scrobbleFixture(argv[2], argv[3], argv[4]);
         else if (command == "preview" && argc == 4) recordingBindingPreview(argv[2], argv[3]);
+        else if (command == "radio-projection" && argc == 6) radioProjection(argv[2], argv[3], argv[4], argv[5]);
         else if (command == "tags" && argc == 3) tags(argv[2]);
         else if (command == "authority" && argc == 3) std::cout << TypeId::forAuthorityRecord(argv[2]).format() << '\n';
         else throw std::runtime_error("Unknown bridge fixture command");

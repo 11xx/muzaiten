@@ -402,6 +402,11 @@
 
 ### Radio
 
+- Selected catalogue generations supply local radio and shuffle candidates,
+  per-copy taste flags and pins, ratings, and listening affinity from their
+  Core and History stores. Taste export and weight learning can use the same
+  selected generation.
+
 - With a radio batch size of 1, each pick is chosen once, while the previous
   track plays, and that pick is the one that plays when the track ends or Next
   is pressed. Radio previously chose a second pick at that moment and played

@@ -387,7 +387,7 @@ Track projectBrowseFile(const LocalDirectoryFile &file, const BrowseFile &source
     return std::move(projected.first);
 }
 
-void applyLocalRating(CoreStore &core, Track &track, const QString &recording, const std::function<bool()> &cancelled)
+void applyLocalRating(const CoreStore &core, Track &track, const QString &recording, const std::function<bool()> &cancelled)
 {
     if (recording.isEmpty()) return;
     const auto installation = requireRead(core.installation());

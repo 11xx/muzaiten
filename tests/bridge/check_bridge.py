@@ -148,6 +148,15 @@ def ratings(bridge, bundle, records, copy, report):
     bridge.restore(bundle, "restored", refused="restore target already exists")
     assert snapshot(bridge.root / "restored") == before
 
+    radio_receipt, _ = bridge.restore(bundle, "radio-restored")
+    radio = json.loads(run(bridge.native, "radio-projection", bridge.root / "radio-restored",
+                           radio_receipt["generation"], bundle, copy / "library.sqlite"))
+    first, second = radio["files"][track(1)], radio["files"][track(2)]
+    assert first["radio"] and not first["learn"] and first["listens"] == 3, radio
+    assert not second["radio"] and second["learn"] and second["listens"] == 0, radio
+    assert first["file"] == ids[uri(1)]["file"] and second["file"] == ids[uri(2)]["file"], radio
+    assert radio["bridge_plays"] == 1 and first["plays"] == second["plays"] == 0, radio
+
     # Reproduce independent table mapping on actual draft-4 records, then let
     # the same coordinator and reader compute the result.
     wrong = [record for record in records if next(iter(record)) != "trailer"]

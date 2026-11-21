@@ -60,6 +60,7 @@
 
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QEventLoop>
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -375,7 +376,14 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         return m_output->playbackStartPlan(track);
     });
     m_player->setPathResolver([this, coreMode = bool(scanner)](const Track &track) {
-        if (coreMode) return m_queueSession->corePlaybackPath(track);
+        if (coreMode) {
+            // Bridge files have a held identity and no scanner placement.
+            if (track.localFile && track.localFile->placementVersion == 0) {
+                const auto held = radioSources().trackForPath(track.path);
+                return held.localFile == track.localFile && QFileInfo(track.path).isFile() ? track.path : QString{};
+            }
+            return m_queueSession->corePlaybackPath(track);
+        }
         if (track.path.isEmpty() || (track.localFile && track.sampleRateHz <= 0 && track.channels <= 0)) {
             return QString();
         }
@@ -384,7 +392,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         return resolution.preferredPath;
     });
     m_player->setRandomTrackProvider([this](int count, const QSet<QString> &excludePaths) {
-        return m_database ? m_database->randomTracks(count, excludePaths) : QVector<Track>{};
+        return radioSources().randomTracks(count, excludePaths);
     });
 
     m_queueSession = new QueueSession(*m_player, *m_database, *m_playlistDb, *m_state, this, !scanner);
@@ -465,7 +473,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         if (!result.message.isEmpty()) emit notice(result.message, 7000);
     });
     m_mpris = new MprisService(this, false);
-    m_mpris->setDatabase(m_database.get());
+    if (!scanner) m_mpris->setDatabase(m_database.get());
 
     m_listenTracker = new ListenTracker(this);
     connect(m_listenTracker, &ListenTracker::listenReached, this, [this](const Track &track, qint64 startedAtSecs) {
@@ -1678,6 +1686,15 @@ QStringList AppCore::pathsForSongKeyOfTrack(const QString &trackPath) const
         return {};
     }
 
+    if (m_selectedHistory) {
+        const auto keys = radioSources().resolvedSongKeys();
+        const auto selected = keys.constFind(trackPath);
+        if (selected == keys.cend()) return {};
+        auto paths = keys.keys(selected.value());
+        paths.sort();
+        return paths;
+    }
+
     QHash<QString, SongIdentity::TrackIdentity> identities;
     QStringList pendingPaths{trackPath};
     QStringList pendingMbids;
@@ -1747,6 +1764,7 @@ QStringList AppCore::pathsForSongKeyOfTrack(const QString &trackPath) const
 
 RadioSources AppCore::radioSources() const
 {
+    if (m_selectedHistory) return RadioSources(m_database.get(), m_features.get(), m_selectedHistory);
     return RadioSources(m_database.get(), m_features.get(), m_listenHistory.get());
 }
 
@@ -1757,12 +1775,13 @@ RadioStorePaths AppCore::radioStorePaths() const
         featuresPath(),
         legacyHistoryFile(),
         m_features != nullptr && m_features->isOpen(),
+        m_selectedHistory,
     };
 }
 
 qint64 AppCore::liveLibraryRevision() const
 {
-    return m_database == nullptr ? -1 : m_database->searchContentState().revision;
+    return radioSources().revision();
 }
 
 bool AppCore::radioPreparationOutdated(qint64 snapshotRevision, int attempt) const
@@ -2093,16 +2112,17 @@ void AppCore::prepareRestoredRadioSession(const RestoredRadioRequest &request, q
 void AppCore::finishRestoredRadioSession(const RestoredRadioRequest &request, RestoredRadio restored)
 {
     // The snapshot may predate the removal of the anchors the session needs.
+    const auto sources = radioSources();
     if (restored.session && request.kind == QLatin1String("seeded")) {
         for (const QString &path : std::as_const(restored.seedPaths)) {
-            if (m_database->trackForPath(path).path.isEmpty()) {
+            if (sources.trackForPath(path).path.isEmpty()) {
                 restored.session.reset();
                 restored.discardReason = QStringLiteral("stale seeded session; an anchor is no longer in the library");
                 break;
             }
         }
     } else if (restored.session && request.kind == QLatin1String("artist")
-               && m_database->tracksForArtist(restored.artistName).isEmpty()) {
+               && sources.tracksForArtist(restored.artistName).isEmpty()) {
         restored.session.reset();
         restored.discardReason = QStringLiteral("stale artist session; artist is no longer in the library");
     }
@@ -2170,15 +2190,13 @@ QVector<Track> AppCore::proposeRadioPicks(int count, const QSet<QString> &exclud
     if (!m_radioSession) {
         return {};
     }
-    const QSet<QString> neverRadioPaths = m_database != nullptr
-        ? m_database->flaggedPaths(Database::TrackFlag::NeverRadio)
-        : QSet<QString>{};
-    QSet<QString> blockedPaths = neverRadioPaths;
+    const auto sources = radioSources();
+    QSet<QString> blockedPaths = sources.flaggedPaths(Database::TrackFlag::NeverRadio);
     blockedPaths.unite(excludePaths);
     auto proposed = std::make_unique<RadioSession>(*m_radioSession);
     const quint64 generationBefore = proposed->mutationGeneration();
-    QVector<Track> picks = proposed->nextTracks(count, excludePaths, [this, blockedPaths](const QString &path) {
-        return resolveRadioPick(path, blockedPaths);
+    QVector<Track> picks = proposed->nextTracks(count, excludePaths, [&sources, &blockedPaths](const QString &path) {
+        return sources.resolvePick(path, blockedPaths);
     });
     if (!picks.isEmpty()) {
         m_radioProposal = RadioProposal{std::move(proposed), picks, m_radioSessionRevision, markPicksAsRadio};
@@ -2204,7 +2222,7 @@ bool AppCore::commitRadioPicks(const Track &pick)
     const bool current = proposal.has_value() && m_radioSession
         && proposal->sessionRevision == m_radioSessionRevision
         && std::ranges::any_of(proposal->picks, [&pick](const Track &track) { return track.path == pick.path; })
-        && (m_database == nullptr || !m_database->trackFlag(pick.path, Database::TrackFlag::NeverRadio));
+        && (m_database == nullptr || !radioSources().trackFlag(pick.path, Database::TrackFlag::NeverRadio));
     if (!current) {
         return false;
     }
@@ -2247,7 +2265,7 @@ void AppCore::syncRadioShuffleSession()
 
     const QString currentPath = m_player->currentTrack().path;
     m_radioShuffleAwaitingInitialTrack =
-        currentPath.isEmpty() || m_database->trackForPath(currentPath).path.isEmpty();
+        currentPath.isEmpty() || radioSources().trackForPath(currentPath).path.isEmpty();
     prepareRadioShuffleSession(currentPath, ++m_radioShuffleSyncId, 0);
 }
 
@@ -2320,13 +2338,15 @@ bool AppCore::startRadio(const QStringList &requestedSeedPaths)
     QVector<Track> seedTracks;
     QSet<QString> seenRequestedPaths;
     QSet<QString> seenResolvedPaths;
+    const auto sources = radioSources();
     for (const QString &requestedPath : requestedSeedPaths) {
         if (requestedPath.isEmpty() || seenRequestedPaths.contains(requestedPath)) {
             continue;
         }
         seenRequestedPaths.insert(requestedPath);
-        const Track seed = m_database->trackForPath(requestedPath);
-        if (seed.path.isEmpty()) {
+        const Track seed = sources.trackForPath(requestedPath);
+        if (seed.path.isEmpty() || (m_selectedHistory && seed.missing)) {
+            if (m_selectedHistory) continue;
             return false;
         }
         if (seenResolvedPaths.contains(seed.path)) {
@@ -2412,8 +2432,10 @@ void AppCore::prepareRadioOnWorker(Prepare prepare, Finish finish)
             return;
         }
         prepared->libraryRevision = stores.libraryRevision();
-        prepared->result = prepare(stores.sources());
-        prepared->storesOpen = true;
+        const auto sources = stores.sources();
+        prepared->result = prepare(sources);
+        prepared->storesOpen = sources.isOpen();
+        prepared->error = sources.error();
     }, [this, prepared, finish] {
         if (m_radioPreparationFinishedHook) m_radioPreparationFinishedHook();
         finish(std::move(*prepared));
@@ -2496,8 +2518,9 @@ void AppCore::finishSeededRadioStart(SeededRadioInputs inputs)
 {
     // The snapshot may predate a seed's removal; the pool needs no such check,
     // since resolveRadioPick drops a candidate that has left the library.
-    const bool seedsLive = std::ranges::all_of(inputs.seedPaths, [this](const QString &path) {
-        return !m_database->trackForPath(path).path.isEmpty();
+    const auto sources = radioSources();
+    const bool seedsLive = std::ranges::all_of(inputs.seedPaths, [&sources](const QString &path) {
+        return !sources.trackForPath(path).path.isEmpty();
     });
     if (inputs.seedsMissing || !seedsLive) {
         stopRadio();
@@ -2562,7 +2585,7 @@ bool AppCore::startArtistRadio(const QString &artistName, RadioStartHooks hooks)
         return false;
     }
     const QString trimmedArtist = artistName.trimmed();
-    if (trimmedArtist.isEmpty() || m_database->tracksForArtist(trimmedArtist).isEmpty()) {
+    if (trimmedArtist.isEmpty() || radioSources().tracksForArtist(trimmedArtist).isEmpty()) {
         return false;
     }
     prepareRadioStart<ArtistRadioInputs>(
@@ -2572,7 +2595,7 @@ bool AppCore::startArtistRadio(const QString &artistName, RadioStartHooks hooks)
             // library; the pool may keep tracks removed after the snapshot, as
             // resolveRadioPick drops them at pick time.
             if (!inputs.representative.path.isEmpty()) {
-                inputs.representative = m_database->trackForPath(inputs.representative.path);
+                inputs.representative = radioSources().trackForPath(inputs.representative.path);
             }
             return !inputs.representative.path.isEmpty();
         },
@@ -2696,10 +2719,12 @@ bool AppCore::startPoolRadio(const QString &mode, const TasteProfile *taste, con
             if (start.session == nullptr) {
                 return false;
             }
-            const QSet<QString> neverRadioPaths = m_database->flaggedPaths(Database::TrackFlag::NeverRadio);
+            const auto sources = radioSources();
+            QSet<QString> blocked = sources.flaggedPaths(Database::TrackFlag::NeverRadio);
             QVector<Track> livePicks;
             for (const Track &pick : std::as_const(start.picks)) {
-                Track live = resolveRadioPick(pick.path, neverRadioPaths);
+                Track live = m_selectedHistory ? sources.bestCopyForPick(pick, blocked) : resolveRadioPick(pick.path, blocked);
+                if (m_selectedHistory && !live.path.isEmpty()) blocked.insert(live.path);
                 if (!live.path.isEmpty()) {
                     livePicks.push_back(std::move(live));
                 }
@@ -2825,7 +2850,7 @@ bool AppCore::trackFlag(const QString &trackPath, const QString &flag) const
     if (!parsed.has_value()) {
         return false;
     }
-    return m_database->trackFlag(trackPath, parsed.value());
+    return radioSources().trackFlag(trackPath, *parsed);
 }
 
 bool AppCore::setTrackFlagForSong(const QString &trackPath, const QString &flag, bool on)
@@ -2842,6 +2867,33 @@ bool AppCore::setTrackFlagForSong(const QString &trackPath, const QString &flag,
     if (paths.isEmpty()) {
         return false;
     }
+    if (m_selectedHistory) {
+        using namespace muzaiten::domain;
+        if (!m_catalogueOwner || m_shutdownStarted) return false;
+        const auto key = *parsed == Database::TrackFlag::NeverRadio ? RadioAnnotation::NeverRadio : RadioAnnotation::NoLearn;
+        EditRadioAnnotations edit{key, QDateTime::currentMSecsSinceEpoch(), {}};
+        const auto sources = radioSources();
+        QSet<QString> subjects;
+        for (const auto &path : paths) {
+            const auto track = sources.trackForPath(path);
+            if (!track.localCatalogue) return false;
+            const auto &recording = track.localCatalogue->observedRecording;
+            if (!subjects.contains(recording)) {
+                subjects.insert(recording);
+                edit.values.emplace_back(recording.toStdString(), on);
+            }
+        }
+        QEventLoop loop;
+        bool committed = false;
+        QObject::connect(m_catalogueOwner, &QObject::destroyed, &loop, &QEventLoop::quit);
+        const auto command = CoreCommand{QUuid::createUuid().toString().toStdString(), std::move(edit), {}};
+        const auto sent = m_catalogueOwner->submit(&loop, command, [&](CoreResult<CoreCommandOutcome> outcome) {
+            committed = outcome.has_value();
+            loop.quit();
+        });
+        if (sent) loop.exec();
+        return committed;
+    }
     for (const QString &path : paths) {
         if (!m_database->setTrackFlag(path, parsed.value(), on)) {
             return false;
@@ -2855,12 +2907,8 @@ int AppCore::forgetTrackBehaviorForSong(const QString &trackPath, bool includeIm
     const QStringList paths = pathsForSongKeyOfTrack(trackPath);
     if (paths.isEmpty()) return 0;
     if (m_selectedHistory) {
-        QString recording;
-        const auto core = muzaiten::domain::CoreStore::open(m_selectedHistory->corePath());
-        if (core) {
-            const auto selected = core->ratingSelection(QFile::encodeName(trackPath).toStdString());
-            if (selected && *selected) recording = QString::fromStdString((*selected)->recording);
-        }
+        const auto track = radioSources().trackForPath(trackPath);
+        const auto recording = track.localCatalogue ? track.localCatalogue->observedRecording : QString{};
         return recordSelectedHistoryEvent("org.muzaiten.forget-behavior/1", {
             {QStringLiteral("occurred_at"), QDateTime::currentSecsSinceEpoch()},
             {QStringLiteral("paths"), QJsonArray::fromStringList(paths)},
@@ -3005,10 +3053,8 @@ void AppCore::appendRadioBatch(int count)
             return;
         }
 
-        const QSet<QString> neverRadioPaths = m_database != nullptr
-            ? m_database->flaggedPaths(Database::TrackFlag::NeverRadio)
-            : QSet<QString>{};
-        QSet<QString> blockedPaths = neverRadioPaths;
+        const auto sources = radioSources();
+        auto blockedPaths = sources.flaggedPaths(Database::TrackFlag::NeverRadio);
         blockedPaths.unite(exclude);
         QStringList orderedPendingPaths;
         const QVector<Track> &liveQueue = m_player->queue();
@@ -3022,7 +3068,8 @@ void AppCore::appendRadioBatch(int count)
         QVector<Track> picks;
         picks.reserve(candidatePicks->size());
         for (const Track &candidate : *candidatePicks) {
-            const Track resolved = resolveRadioPick(candidate.path, blockedPaths);
+            const Track resolved = m_selectedHistory ? sources.bestCopyForPick(candidate, blockedPaths)
+                                                      : resolveRadioPick(candidate.path, blockedPaths);
             if (resolved.path.isEmpty()) {
                 continue;
             }

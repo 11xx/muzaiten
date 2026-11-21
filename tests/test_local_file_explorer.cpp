@@ -16,6 +16,10 @@
 #include "ui/ListeningHistoryPanel.h"
 #include "runtime/LocalCatalogue.h"
 #include "reco/RadioSession.h"
+#include "app/RadioPreparation.h"
+#include "reco/WeightLearnerData.h"
+#include "reco/RadioMix.h"
+#include "features/FeatureStore.h"
 #include "scanner/TagReader.h"
 #include "ui/AlbumGrid.h"
 #include "ui/ArtistSidebar.h"
@@ -48,6 +52,7 @@
 #include <QLabel>
 #include <QMenu>
 #include <QScopeGuard>
+#include <QRandomGenerator>
 #include <QShortcut>
 #include <QSemaphore>
 #include <QStatusBar>
@@ -68,6 +73,7 @@
 #include <ranges>
 #include <sqlite3.h>
 #include <sys/resource.h>
+#include <tuple>
 #include <taglib/fileref.h>
 #include <taglib/tpropertymap.h>
 #include <unistd.h>
@@ -384,6 +390,8 @@ CatalogueTrace catalogueTrace;
 std::atomic<int> playlistStatements = 0;
 QByteArray legacyHistoryFile;
 std::atomic<int> legacyHistoryStatements = 0;
+std::atomic_bool traceLegacyRadio = false;
+std::atomic<int> legacyRadioStatements = 0;
 
 int traceDirectory(unsigned event, void *context, void *statement, void *)
 {
@@ -397,6 +405,9 @@ int traceDirectory(unsigned event, void *context, void *statement, void *)
         && QByteArrayView(sqlite3_db_filename(db, "main")) == QByteArrayView(legacyHistoryFile))
         ++legacyHistoryStatements;
     const QByteArrayView query(sqlite3_sql(sql));
+    if (event == SQLITE_TRACE_STMT && traceLegacyRadio
+        && QByteArrayView(sqlite3_db_filename(db, "main")).endsWith("/library.sqlite")
+        && query.contains("tracks")) qInfo().noquote() << "Legacy radio SQL" << query;
     const bool media = query.startsWith("SELECT p.relative_path,i.public_id") && query.contains("i.public_id=?1");
     if (media && event == SQLITE_TRACE_STMT && catalogueTrace.pause) {
         char *expanded = sqlite3_expanded_sql(sql);
@@ -443,6 +454,18 @@ int traceDirectory(unsigned event, void *context, void *statement, void *)
 
 int installTrace(sqlite3 *db, char **, const sqlite3_api_routines *)
 {
+    if (traceLegacyRadio) {
+        sqlite3_set_authorizer(db, [](void *context, int operation, const char *table, const char *, const char *, const char *) {
+            auto *connection = static_cast<sqlite3 *>(context);
+            if (operation == SQLITE_READ && table
+                && QByteArrayView(sqlite3_db_filename(connection, "main")).endsWith("/library.sqlite")) {
+                const QByteArrayView name(table);
+                if (name == "tracks" || name == "user_track_flags" || name == "user_track_ratings" || name == "content_group_pins")
+                    ++legacyRadioStatements;
+            }
+            return SQLITE_OK;
+        }, db);
+    }
     sqlite3_trace_v2(db, SQLITE_TRACE_STMT | SQLITE_TRACE_PROFILE | SQLITE_TRACE_ROW, traceDirectory, db);
     return SQLITE_OK;
 }
@@ -464,6 +487,8 @@ private slots:
     void coreQueueParity();
     void coreQueueDesktop();
     void coreHistoryParity();
+    void coreFlagsParity();
+    void coreRadioParity();
     void coreHistoryDesktop();
 };
 
@@ -2164,6 +2189,497 @@ void LocalFileExplorerTest::coreQueueParity()
     SettingsStore legacy(stores.settings(false).path());
     for (const auto &key : {u"queue.state"_s, u"queue.cursor"_s, u"queue.snapshots"_s})
         QCOMPARE(legacy.setting(key, u"absent"_s), u"absent"_s);
+}
+
+namespace {
+template<class T, class Command>
+bool submitRadioFixture(domain::DomainCoordinator &owner, Command command)
+{
+    std::optional<domain::CoreResult<T>> result;
+    QObject context;
+    const auto sent = owner.submit(&context, std::move(command), [&](auto value) { result = std::move(value); });
+    if (!sent || !QTest::qWaitFor([&] { return result.has_value(); }, 10000)) return false;
+    if (!*result) qWarning("%s", result->error().detail.c_str());
+    return result->has_value();
+}
+
+domain::CoreCommand radioFixtureCommand(auto body)
+{
+    return {QUuid::createUuid().toString().toStdString(), std::move(body), {}};
+}
+
+std::string pathRecording(const domain::HistoryPath &pair, const QString &path)
+{
+    const auto core = domain::CoreStore::open(pair.corePath());
+    return core ? core->observedRecordingForPath(QFile::encodeName(path).toStdString()).value_or("") : "";
+}
+
+template<class Work>
+auto radioQuery(NavigationFixture &desktop, Work work)
+{
+    using T = std::invoke_result_t<Work, AppCore &>;
+    QObject context;
+    std::optional<Async::Result<T>> result;
+    desktop.client()->queryValue(&context, std::move(work), [&](auto value) { result = std::move(value); });
+    if (!QTest::qWaitFor([&] { return result.has_value(); }, 10000) || !result->ok())
+        throw std::runtime_error("Selected radio caller did not return a value");
+    return std::move(*result->value);
+}
+
+bool seedRadioFixture(const domain::HistoryPath &pair, const std::function<bool(domain::DomainCoordinator &)> &seed)
+{
+    std::optional<domain::CoreResult<void>> ready;
+    domain::DomainCoordinator owner(pair, domain::DomainOpen::ExistingPair, [&](auto result) { ready = std::move(result); });
+    if (!QTest::qWaitFor([&] { return ready.has_value(); }, 10000) || !*ready) return false;
+    const bool seeded = seed(owner);
+    bool closed = false;
+    owner.close([&] { closed = true; });
+    return QTest::qWaitFor([&] { return closed; }, 10000) && seeded;
+}
+
+bool runtimeRadioFixture(domain::DomainCoordinator &owner, const char *kind, const QJsonObject &body)
+{
+    return submitRadioFixture<void>(owner, domain::HistoryRuntimeRecord{
+        md::TypeId::mint("evidence").format(), kind, QJsonDocument(body).toJson(QJsonDocument::Compact)});
+}
+}
+
+void LocalFileExplorerTest::coreFlagsParity()
+{
+    QFile reference(qEnvironmentVariable("MUZAITEN_PARITY_FIXTURE"));
+    QVERIFY(reference.open(QIODevice::ReadOnly));
+    const auto expected = QJsonDocument::fromJson(reference.readAll()).object().value("flags").toObject();
+
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    const auto pair = domain::HistoryPath::checked(stores.profile(), generation);
+    QVERIFY(pair && initializePair(stores.profile(), generation));
+    const QDir music(media.path());
+    const auto a = music.filePath(u"chorus.wav"_s);
+    const auto b = music.filePath(u"chorus-copy.wav"_s);
+    QVERIFY(taggedAudio(a, nullptr, "Chorus"));
+    QVERIFY(taggedAudio(b, nullptr, "Chorus"));
+    QVERIFY(taggedAudio(music.filePath(u"interlude.wav"_s), nullptr, "Interlude"));
+    const auto factory = [] { return new RuntimeTest::InertPlayback; };
+    {
+        NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
+        QVERIFY(desktop.start({}, 10000, &generation));
+        QVERIFY(awaitScan(desktop, media.path()));
+        QVERIFY(desktop.shutdown());
+    }
+    const auto aRecording = pathRecording(*pair, a);
+    const auto bRecording = pathRecording(*pair, b);
+    QVERIFY(!aRecording.empty() && !bRecording.empty() && aRecording != bRecording);
+    using domain::RadioAnnotation;
+    QVERIFY(seedRadioFixture(*pair, [&](auto &owner) {
+        return submitRadioFixture<domain::CoreCommandOutcome>(owner, radioFixtureCommand(
+            domain::EditRadioAnnotations{RadioAnnotation::NeverRadio, 1, {{aRecording, true}}}))
+            && submitRadioFixture<domain::CoreCommandOutcome>(owner, radioFixtureCommand(
+                domain::EditRadioAnnotations{RadioAnnotation::NoLearn, 1, {{bRecording, true}}}));
+    }));
+    const auto from = QString::fromStdString(std::min(aRecording, bRecording));
+    const auto to = QString::fromStdString(std::max(aRecording, bRecording));
+    QVERIFY(seedEditions(stores.profile(), generation, media.path(), {}, FixtureArtistAlias{mintId("link"), from, to, {}}));
+    {
+        auto core = domain::CoreStore::open(pair->corePath());
+        QVERIFY(core);
+        const auto alias = core->canonical(domain::AliasRelation::SameAs, aRecording);
+        QVERIFY(alias && alias->members.size() == 2);
+        // The ordinary alias-expanded view exposes the flagged copy's
+        // revision through the unflagged copy, so it is a faulty flag reader.
+        const auto installation = core->installation();
+        QVERIFY(installation);
+        const auto expanded = core->groupedAnnotations(installation->listener, aRecording, "org.muzaiten.no-learn/1");
+        QVERIFY(expanded && !expanded->heads.empty());
+    }
+
+    legacyHistoryFile = QFile::encodeName(stores.history(false).path());
+    legacyHistoryStatements = 0;
+    legacyRadioStatements = 0;
+    traceLegacyRadio = true;
+    sqlite3_auto_extension(instrument);
+    const QScopeGuard tracing([] {
+        sqlite3_cancel_auto_extension(instrument);
+        traceLegacyRadio = false;
+        legacyHistoryFile.clear();
+    });
+    NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
+    QVERIFY(desktop.start({}, 10000, &generation));
+    const auto flags = [&] {
+        return radioQuery(desktop, [music](AppCore &core) {
+            QJsonObject files;
+            for (const auto *file : {"chorus.wav", "chorus-copy.wav", "interlude.wav", "absent.wav"}) {
+                const auto path = music.filePath(QString::fromLatin1(file));
+                files.insert(QString::fromLatin1(file), QJsonObject{
+                    {"never_radio", core.trackFlag(path, u"never_radio"_s)},
+                    {"no_learn", core.trackFlag(path, u"no_learn"_s)}});
+            }
+            return files;
+        });
+    };
+    const auto revision = [&] {
+        const auto core = domain::CoreStore::open(pair->corePath());
+        const auto current = core ? core->localCatalogueRevision()
+                                  : domain::CoreResult<domain::LocalCatalogueRevision>(std::unexpected(core.error()));
+        return current ? current->revision : -1;
+    };
+    const auto beforeRevision = revision();
+    QVERIFY(beforeRevision >= 0);
+    const auto before = flags();
+    const auto updated = radioQuery(desktop, [b](AppCore &core) { return core.setTrackFlagForSong(b, u"never_radio"_s, false); });
+    QCOMPARE((QJsonObject{{"per_file_after_reopen", before}, {"song_write_succeeded", updated},
+        {"after_song_write", flags()}}), expected);
+    QCOMPARE(revision(), beforeRevision + 1);
+    QVERIFY(desktop.shutdown());
+    QVERIFY(!QFileInfo::exists(stores.history(false).path()));
+    QCOMPARE(legacyHistoryStatements.load(), 0);
+    QCOMPARE(legacyRadioStatements.load(), 0);
+}
+
+void LocalFileExplorerTest::coreRadioParity()
+{
+    QTemporaryDir state, media, oracle;
+    QVERIFY(state.isValid() && media.isValid() && oracle.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    const auto pair = domain::HistoryPath::checked(stores.profile(), generation);
+    QVERIFY(pair && initializePair(stores.profile(), generation));
+    const auto a = media.filePath(u"chorus.wav"_s);
+    const auto b = media.filePath(u"chorus-copy.wav"_s);
+    const auto c = media.filePath(u"interlude.wav"_s);
+    const auto seed = media.filePath(u"seed.wav"_s);
+    const auto extra = media.filePath(u"extra.wav"_s);
+    const auto closer = media.filePath(u"closer.wav"_s);
+    const QStringList paths{a, b, c, seed, extra, closer};
+    QVERIFY(taggedAudio(a, nullptr, "Chorus"));
+    QVERIFY(taggedAudio(b, nullptr, "Chorus"));
+    QVERIFY(taggedAudio(c, nullptr, "Interlude"));
+    QVERIFY(taggedAudio(seed, nullptr, "Seed"));
+    QVERIFY(taggedAudio(extra, nullptr, "Extra"));
+    QVERIFY(taggedAudio(closer, nullptr, "Closer"));
+    for (const auto &path : paths) {
+        TagLib::FileRef tagged(QFile::encodeName(path).constData(), false);
+        QVERIFY(!tagged.isNull());
+        auto properties = tagged.file()->properties();
+        properties.insert("GENRE", TagLib::String("Rock"));
+        const auto artist = path == a || path == b ? "Chorus artist" : QFileInfo(path).baseName().toStdString();
+        properties.replace("ARTIST", TagLib::String(artist));
+        QVERIFY(tagged.file()->setProperties(properties).isEmpty() && tagged.file()->save());
+    }
+    const auto factory = [] { return new RuntimeTest::InertPlayback; };
+    {
+        NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
+        QVERIFY(desktop.start({}, 10000, &generation));
+        QVERIFY(awaitScan(desktop, media.path()));
+        QVERIFY(desktop.shutdown());
+    }
+
+    const auto aRecording = pathRecording(*pair, a);
+    const auto bRecording = pathRecording(*pair, b);
+    const auto cRecording = pathRecording(*pair, c);
+    QVERIFY(!aRecording.empty() && !bRecording.empty() && !cRecording.empty());
+    const auto from = QString::fromStdString(std::min(aRecording, cRecording));
+    const auto to = QString::fromStdString(std::max(aRecording, cRecording));
+    QVERIFY(seedEditions(stores.profile(), generation, media.path(), {}, FixtureArtistAlias{mintId("link"), from, to, {}}));
+
+    std::string aFile;
+    {
+        const auto snapshot = domain::CoreStore::open(pair->corePath());
+        QVERIFY(snapshot);
+        QVERIFY(snapshot->visitLocalCatalogue({}, [&](domain::LocalCatalogueFile file) {
+            if (file.path == QFile::encodeName(a).toStdString()) aFile = file.file;
+        }, {}));
+    }
+    QVERIFY(!aFile.empty());
+
+    const auto featuresFile = stores.features();
+    sqlite3 *analysis = nullptr;
+    QCOMPARE(sqlite3_open(QFile::encodeName(featuresFile).constData(), &analysis), SQLITE_OK);
+    {
+        const QScopeGuard close([&] { sqlite3_close(analysis); });
+        const auto sql = QByteArray::fromStdString(
+            "CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);"
+            "INSERT INTO meta VALUES('schema_version','3');"
+            "CREATE TABLE files(path TEXT PRIMARY KEY, content_group_id INTEGER, status TEXT NOT NULL DEFAULT 'ok');"
+            "CREATE TABLE features(content_group_id INTEGER PRIMARY KEY,tempo_bpm REAL,loudness_lufs REAL,"
+            "energy REAL,spectral_centroid_mean_hz REAL);");
+        QCOMPARE(sqlite3_exec(analysis, sql.constData(), nullptr, nullptr, nullptr), SQLITE_OK);
+        sqlite3_stmt *insert = nullptr;
+        QCOMPARE(sqlite3_prepare_v2(analysis, "INSERT INTO files(path,content_group_id) VALUES(?1,7)", -1, &insert, nullptr), SQLITE_OK);
+        const QScopeGuard finalize([&] { sqlite3_finalize(insert); });
+        for (const auto &path : {a, b}) {
+            const auto encoded = QFile::encodeName(path);
+            sqlite3_bind_text(insert, 1, encoded.constData(), -1, SQLITE_TRANSIENT);
+            QCOMPARE(sqlite3_step(insert), SQLITE_DONE);
+            sqlite3_reset(insert);
+        }
+    }
+    const FeatureStore features(featuresFile);
+    QVERIFY(features.isOpen());
+
+    const auto weights = QJsonDocument::fromJson(TrackScorer::weightsToJson(TrackScorer::defaultWeights())).object();
+    constexpr qint64 first = 1704067200;
+    using domain::RadioAnnotation;
+    const auto remote = mintId("listing");
+    QVERIFY(seedRadioFixture(*pair, [&](auto &owner) {
+        const auto core = domain::CoreStore::open(pair->corePath());
+        const auto installation = core->installation();
+        const auto write = [&](auto body) {
+            return submitRadioFixture<domain::CoreCommandOutcome>(owner, radioFixtureCommand(std::move(body)));
+        };
+        const auto event = [&](const char *kind, const QJsonObject &body) { return runtimeRadioFixture(owner, kind, body); };
+        const auto play = [&](const QString &path, qint64 start, qint64 played) {
+            return event("play-event/1", {{"track", QJsonObject{{"path", path}}}, {"source", "radio"},
+                {"outcome", "skipped"}, {"started_at", start}, {"played_ms", played}, {"duration_ms", 1000}});
+        };
+        const auto picked = [&](const QString &path) {
+            return event("org.muzaiten.radio-pick/1", {{"track", QJsonObject{{"path", path}}},
+                {"occurred_at", first}, {"weights", weights},
+                {"components", QJsonArray{QJsonObject{{"name", "genre"}, {"value", 1.0}}}}});
+        };
+        domain::AdmitCatalogue listing;
+        listing.origin = installation->writerOrigin;
+        const auto encode = [](const QJsonObject &body) {
+            return md::buildTwinRecord((QJsonDocument(body).toJson(QJsonDocument::Compact) + '\n').toStdString());
+        };
+        const auto append = [&](std::vector<domain::CatalogueItem> &records, md::RecordKind kind, const QJsonObject &body) {
+            records.push_back({kind, encode(body)});
+        };
+        append(listing.records, md::RecordKind::Listing, {{"id", remote}, {"service", "fixture"},
+            {"key", "remote"}, {"scope", "public"}});
+        append(listing.records, md::RecordKind::Link, {{"id", mintId("link")}, {"from", remote},
+            {"to", QString::fromStdString(cRecording)}, {"relation", "listing-of"}, {"state", "accepted"},
+            {"at", 0}, {"origin", QString::fromStdString(installation->writerOrigin)}, {"supersedes", QJsonArray{}}});
+        const auto history = domain::HistoryStore::open(*pair);
+        if (!history) return false;
+        const auto installationHistory = history->installation();
+        if (!installationHistory) return false;
+        const auto lineage = mintId("history");
+        std::vector<domain::CatalogueItem> observations;
+        append(observations, md::RecordKind::History, {{"id", lineage}, {"kind", "imported"},
+            {"listener", QString::fromStdString(installationHistory->listener)}});
+        for (const auto at : {first - 1, first + 2}) {
+            append(observations, md::RecordKind::Listen, {{"id", mintId("listen")}, {"history", lineage},
+                {"origin", QString::fromStdString(installationHistory->writerOrigin)}, {"witness", "provider-row"},
+                {"recording", QString::fromStdString(cRecording)},
+                {"at", QJsonObject{{"utc", at * 1000}, {"precision", "second"}, {"anchor", "start"}}}});
+        }
+        for (const auto &[service, count] : {std::pair{"lastfm", 9}, std::pair{"listenbrainz", 6}}) {
+            append(observations, md::RecordKind::Evidence, {{"id", mintId("evidence")}, {"subject", lineage},
+                {"kind", "aggregate-count/1"}, {"class", "private"}, {"at", first * 1000},
+                {"method", "provider-backfill"}, {"attribution", QJsonObject{}},
+                {"value", QJsonObject{{"source", service}, {"artist", "Fixture"}, {"title", "Chorus"}, {"count", count},
+                    {"synced_at", first * 1000}, {"recording", QString::fromStdString(cRecording)}}}});
+        }
+        QObject request;
+        std::optional<domain::CoreResult<domain::HistoryCommit>> imported;
+        const auto sent = owner.appendHistoryObservations(&request, std::move(observations),
+            [&](auto result) { imported = std::move(result); });
+        if (!sent || !QTest::qWaitFor([&] { return imported.has_value(); }, 10000)) return false;
+        if (!*imported) {
+            qWarning("%s", imported->error().detail.c_str());
+            return false;
+        }
+        return write(std::move(listing))
+            && submitRadioFixture<domain::NativeListenOutcome>(owner,
+                domain::ListenCommand{md::TypeId::mint("listen").format(), aRecording,
+                    encode({{"utc", (first + 3) * 1000}, {"precision", "second"}, {"anchor", "start"}}),
+                    encode({{"file", QString::fromStdString(aFile)}}), {}})
+            && write(domain::EditRadioAnnotations{RadioAnnotation::ContentPin, 1, {{aFile, true}}})
+            && write(domain::EditRadioAnnotations{RadioAnnotation::NeverRadio, 1, {{pathRecording(*pair, seed), true}}})
+            && write(domain::EditRadioAnnotations{RadioAnnotation::NoLearn, 1, {{bRecording, true}}})
+            && submitRadioFixture<domain::CoreCommandOutcome>(owner, domain::CoreCommand{md::TypeId::mint("edit").format(),
+                domain::EditAnnotation{installation->listener, aRecording, 1, domain::PreferenceEdit{domain::Preference::Dislike}}, {}})
+            && submitRadioFixture<domain::CoreCommandOutcome>(owner, domain::CoreCommand{md::TypeId::mint("edit").format(),
+                domain::EditAnnotation{installation->listener, aRecording, 1, domain::RatingEdit{70}}, {}})
+            && submitRadioFixture<domain::CoreCommandOutcome>(owner, domain::CoreCommand{md::TypeId::mint("edit").format(),
+                domain::EditAnnotation{installation->listener, bRecording, 1, domain::PreferenceEdit{domain::Preference::Like}}, {}})
+            && submitRadioFixture<domain::CoreCommandOutcome>(owner, domain::CoreCommand{md::TypeId::mint("edit").format(),
+                domain::EditAnnotation{installation->listener, bRecording, 1, domain::RatingEdit{60}}, {}})
+            && picked(a) && picked(c)
+            && play(a, first - 1, 100) && play(a, first, 100) && play(a, first + 1, 500) && play(b, first, 100)
+            && event("org.muzaiten.forget-behavior/1", {{"paths", QJsonArray{a}}, {"occurred_at", first - 1},
+                {"recording", QString::fromStdString(aRecording)}, {"include_imported", true}})
+            && event("org.muzaiten.queue-removal/1", {{"track", QJsonObject{{"path", c}}},
+                {"occurred_at", first + 5}, {"was_radio_pick", true}, {"was_unheard", true}});
+    }));
+
+    // Independent legacy stores use the same scanned metadata and history.
+    Database legacy(u"legacy-radio-oracle"_s);
+    QVERIFY(legacy.open(oracle.filePath(u"library.sqlite"_s)));
+    ListenHistoryStore oldHistory(oracle.filePath(u"history.sqlite"_s));
+    QVERIFY(oldHistory.isOpen());
+    TagReader tags;
+    for (const auto &path : paths) {
+        MetadataBlob::FullMetadata metadata;
+        auto track = tags.read(path, &metadata);
+        const auto archive = MetadataBlob::encode(metadata);
+        track.fullMetadataBlob = archive.data;
+        track.fullMetadataRawSize = archive.rawSize;
+        QVERIFY(legacy.upsertTrack(track));
+    }
+    QVERIFY(legacy.setTrackFlag(b, Database::TrackFlag::NoLearn, true));
+    QVERIFY(legacy.setTrackFlag(seed, Database::TrackFlag::NeverRadio, true));
+    QVERIFY(legacy.setContentGroupPin(7, a));
+    QVERIFY(oldHistory.recordListen(legacy.trackForPath(a), first + 3, {}) > 0);
+    for (const auto &path : {a, c}) {
+        QVERIFY(oldHistory.recordListen(legacy.trackForPath(path), first + 2, {}) > 0);
+        QVERIFY(oldHistory.upsertPlaycountBaseline({u"lastfm"_s, u"Fixture"_s, QFileInfo(path).fileName(),
+            {}, path, 9, first}));
+    }
+    QVERIFY(legacy.setUserTrackRating(a, 70));
+    QVERIFY(legacy.setUserTrackRating(b, 60));
+    QVERIFY(legacy.setUserTrackRating(c, 70)); // Installation-trusted rating follows the accepted recording.
+    for (const auto &[path, at, played] : {std::tuple{a, first, qint64(100)},
+        std::tuple{a, first + 1, qint64(500)}, std::tuple{b, first, qint64(100)}}) {
+        const ListenHistoryStore::PlayEvent event{.startedAtSecs = at, .endedAtSecs = at + 1,
+            .playedMs = played, .durationMs = 1000, .outcome = u"skipped"_s, .source = u"radio"_s,
+            .track = legacy.trackForPath(path), .sessionId = u"radio-parity"_s};
+        QVERIFY(oldHistory.recordPlayEvent(event) > 0);
+    }
+    const RadioSources legacySources(&legacy, &features, &oldHistory);
+    auto legacyInputs = prepareSeededRadio(legacySources, {seed});
+    QVERIFY(!legacyInputs.pool.isEmpty());
+    const auto expectedKeys = legacySources.resolvedSongKeys();
+
+    legacyHistoryFile = QFile::encodeName(stores.history(false).path());
+    legacyHistoryStatements = 0;
+    legacyRadioStatements = 0;
+    traceLegacyRadio = true;
+    sqlite3_auto_extension(instrument);
+    const QScopeGuard tracing([] {
+        sqlite3_cancel_auto_extension(instrument);
+        traceLegacyRadio = false;
+        legacyHistoryFile.clear();
+    });
+    {
+        const auto selected = std::make_shared<const domain::HistoryPath>(*pair);
+        const RadioWorkerStores worker({stores.library(false), stores.features(false), {}, true, selected});
+        QVERIFY2(worker.isOpen(), qPrintable(worker.error()));
+        const auto sources = worker.sources();
+        const auto keys = sources.resolvedSongKeys();
+        QCOMPARE(keys, expectedKeys);
+        QCOMPARE(keys.value(a), keys.value(b));
+        QVERIFY(keys.value(a) != keys.value(c)); // An alias-canonical song key merges these distinct fold keys.
+        QCOMPARE(keys.size(), paths.size());
+        QVERIFY(!keys.contains(remote));
+        {
+            const auto held = domain::CoreStore::open(pair->corePath());
+            QVERIFY(held);
+            const auto accepted = held->recordingSources(cRecording);
+            QVERIFY(accepted && std::ranges::any_of(*accepted, [&](const auto &source) {
+                return source.kind == domain::RecordingSourceKind::Listing && source.id == remote.toStdString();
+            }));
+        }
+        auto inputs = prepareSeededRadio(sources, {seed});
+        QVERIFY2(sources.isOpen(), qPrintable(sources.error()));
+        QCOMPARE(inputs.genreIdf, legacyInputs.genreIdf);
+        QCOMPARE(inputs.affinities.size(), legacyInputs.affinities.size());
+        QCOMPARE(inputs.affinities.value(a).playEvents, 2);
+        QCOMPARE(inputs.affinities.value(a).skipped, 1);
+        QVERIFY(!inputs.affinities.contains(b));
+        QCOMPARE(inputs.affinities.value(c).skipped, 0); // Queue removal is a learner label only.
+        for (const auto &path : {a, c}) {
+            const auto actual = inputs.affinities.value(path);
+            const auto expected = legacyInputs.affinities.value(path);
+            QCOMPARE(actual.playEvents, expected.playEvents);
+            QCOMPARE(actual.skipped, expected.skipped);
+            QCOMPARE(actual.listenCount, path == a ? 2 : 1);
+            QCOMPARE(actual.listenCount, expected.listenCount);
+            QCOMPARE(actual.baselineMax, 9); // A sum yields 15.
+            QCOMPARE(actual.baselineMax, expected.baselineMax);
+        }
+
+        const auto orderByPath = [](auto &pool) { std::ranges::sort(pool, {}, &TrackScorer::Candidate::path); };
+        orderByPath(inputs.pool);
+        orderByPath(legacyInputs.pool);
+        QCOMPARE(inputs.pool.size(), legacyInputs.pool.size());
+        for (qsizetype i = 0; i < inputs.pool.size(); ++i) {
+            const auto &actual = inputs.pool[i];
+            const auto &expected = legacyInputs.pool[i];
+            QCOMPARE(actual.path, expected.path);
+            QCOMPARE(actual.songKey, expected.songKey);
+            QCOMPARE(actual.effectiveRating0To100, expected.effectiveRating0To100);
+            QCOMPARE(actual.hasUserRating, expected.hasUserRating);
+            QCOMPARE(actual.genresFolded, expected.genresFolded);
+        }
+        const auto rated = [&](const QString &path) {
+            return std::ranges::find(inputs.pool, path, &TrackScorer::Candidate::path);
+        };
+        QVERIFY(rated(a) != inputs.pool.end() && rated(b) != inputs.pool.end());
+        const TrackScorer::Affinity oldPlay{.lastPlayedAtSecs = first};
+        constexpr qint64 later = first + 200 * 86400;
+        QVERIFY(RadioMix::isRediscoveryCandidate(*rated(a), oldPlay, later, 180));
+        QVERIFY(!RadioMix::isRediscoveryCandidate(*rated(b), oldPlay, later, 180));
+        QCOMPARE(inputs.anchors.size(), 1);
+        QCOMPARE(legacyInputs.anchors.size(), 1);
+        QRandomGenerator newRng(14), oldRng(14);
+        RadioSession newSession(inputs.pool, inputs.affinities, inputs.genreIdf, inputs.anchors.front(), 0, first + 10, &newRng);
+        RadioSession oldSession(legacyInputs.pool, legacyInputs.affinities, legacyInputs.genreIdf,
+            legacyInputs.anchors.front(), 0, first + 10, &oldRng);
+        const auto newPicks = newSession.nextTracks(2, {seed}, [&](const QString &path) { return sources.resolvePick(path, {seed}); });
+        const auto oldPicks = oldSession.nextTracks(2, {seed}, [&](const QString &path) { return legacySources.resolvePick(path, {seed}); });
+        QVERIFY(!newPicks.isEmpty());
+        QCOMPARE(newPicks.size(), oldPicks.size());
+        for (qsizetype i = 0; i < newPicks.size(); ++i) {
+            QCOMPARE(newPicks[i].path, oldPicks[i].path);
+            QCOMPARE(newSession.reasonFor(newPicks[i].path), oldSession.reasonFor(oldPicks[i].path));
+            QVERIFY(newPicks[i].localFile && newPicks[i].localCatalogue);
+        }
+        QCOMPARE(sources.resolvePick(b, {}).path, a);
+        QCOMPARE(sources.resolvePick(a, {a}).path, b);
+        QCOMPARE(sources.resolvePick(a, {a, b}).path, c);
+        QVERIFY(sources.resolvePick(a, {a, b, c}).path.isEmpty());
+        QVERIFY(sources.resolvePick(remote, {}).path.isEmpty());
+        QVERIFY(sources.resolvePick(u"muzaiten-ext:fixture/remote"_s, {}).path.isEmpty());
+
+        QVector<TrackScorer::Candidate> taste;
+        QString error;
+        QVERIFY2(TasteProfiles::libraryCandidates(stores.library(false), stores.features(false), &taste, &error,
+            &pair->corePath()), qPrintable(error));
+        QVERIFY(std::ranges::none_of(taste, [&](const auto &candidate) { return candidate.path == b; }));
+        QVERIFY(std::ranges::any_of(taste, [&](const auto &candidate) { return candidate.path == seed; }));
+        TasteProfile profile;
+        QVERIFY2(TasteProfiles::fromLibrary(stores.library(false), stores.features(false), true, false, &profile,
+            &error, &pair->corePath()), qPrintable(error));
+        QCOMPARE(profile.genres.value(u"rock"_s), 1.0);
+        QVERIFY2(TasteProfiles::importProfile(u"Fixture"_s, profile, false, false, &error), qPrintable(error));
+        const auto history = domain::HistoryStore::open(*pair);
+        QVERIFY(history);
+        const auto learned = WeightLearnerData::loadSamples(*history);
+        QVERIFY2(learned.error.isEmpty(), qPrintable(learned.error));
+        QCOMPARE(learned.playSamples, 1);
+        QCOMPARE(learned.removalSamples, 1);
+        QVERIFY(learned.samples[0].earlySkip);
+        QCOMPARE(learned.samples[1].weight, WeightLearnerData::kRemovalWeight);
+    }
+
+    NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
+    QVERIFY(desktop.start({}, 10000, &generation));
+    QVERIFY(radioQuery(desktop, [seed](AppCore &core) { return core.startRadio(seed); }));
+    QVERIFY(QTest::qWaitFor([&] {
+        return radioQuery(desktop, [](AppCore &core) { return core.player()->radioActive(); });
+    }, 10000));
+    QVERIFY((radioQuery(desktop, [](AppCore &core) {
+        const auto queue = core.player()->queue();
+        return queue.size() > 1 && std::ranges::all_of(queue, [](const Track &track) {
+            return track.localFile && track.localCatalogue;
+        });
+    })));
+    QCOMPARE(radioQuery(desktop, [](AppCore &core) {
+        return core.startTasteRadio(u"Fixture"_s);
+    }), AppCore::TasteRadioStart::Started);
+    QVERIFY(QTest::qWaitFor([&] {
+        return radioQuery(desktop, [](AppCore &core) { return core.activeTasteSeedName() == u"Fixture"_s; });
+    }, 10000));
+    QVERIFY(desktop.shutdown());
+    QVERIFY(!QFileInfo::exists(stores.history(false).path()));
+    QCOMPARE(legacyHistoryStatements.load(), 0);
+    QCOMPARE(legacyRadioStatements.load(), 0);
 }
 
 void LocalFileExplorerTest::coreHistoryParity()

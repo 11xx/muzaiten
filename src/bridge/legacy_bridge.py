@@ -116,7 +116,7 @@ class Bundle:
             body["edit"] = self.identity("edit", [key, subject, at, value])
         return self.add("annotation", key, **body)
 
-    def track(self, row):
+    def track(self, row, captured):
         path = row["path"]
         uri = local_path(path)
         require(uri not in self.paths, f"ambiguous path/URI assignment: {path}")
@@ -128,7 +128,7 @@ class Bundle:
         self.paths[uri] = {"recording": recording, "file": file}
         self.link(file, recording, "file-of", "accepted")
         self.evidence(recording, "org.muzaiten.library-row/1",
-                      {"table": "library.tracks", "columns": dict(row)})
+                      {"table": "library.tracks", "columns": dict(row) | captured})
         if row["rating_0_100"] is not None:
             self.evidence(recording, "org.muzaiten.tag-rating/1",
                           {"rating": row["rating_0_100"], "source": row["rating_source"]})
@@ -205,12 +205,16 @@ def map_library(builder, library, history, observations, media, native):
     tracks = rows(library, "SELECT * FROM tracks ORDER BY path")
     require(bool(tracks), "synthetic library is empty")
     buckets = defaultdict(list)
+    releases = {row["id"]: row["musicbrainz_release_group_id"] for row in
+                rows(library, "SELECT id,musicbrainz_release_group_id FROM albums")}
     for track in tracks:
+        path = media / local_file(track["path"]).relative_to(MEDIA_ROOT)
+        tags = json.loads(invoke(native, "tags", path)) if path.is_file() and not track["scan_error"] else {}
         if track["musicbrainz_recording_id"]:
-            tags = json.loads(invoke(native, "tags", captured_media(media, track["path"])))
             require(tags.get("MUSICBRAINZ_TRACKID") == track["musicbrainz_recording_id"],
                     "synthetic on-disk MBID differs from captured scan")
-        builder.track(track)
+        builder.track(track, {"genre_tags": tags.get("GENRE", []), "media_tags": tags.get("MEDIA", []),
+                              "musicbrainz_release_group_id": releases.get(track["album_id"])})
         if track["musicbrainz_recording_id"]:
             key = "musicbrainz-recording:" + track["musicbrainz_recording_id"]
             buckets[key].append({"id": builder.subject(track["path"]), "key": key,
@@ -247,6 +251,13 @@ def map_library(builder, library, history, observations, media, native):
                             at=sqlite_utc(flag["updated_at"]), **{"class": "personal"})
             builder.evidence(builder.subject(uri), "org.muzaiten.library-row/1",
                              {"table": "library.user_track_flags", "columns": dict(flag)})
+    for row in rows(library, "SELECT * FROM content_group_pins ORDER BY content_group_id"):
+        subject = builder.file(row["pinned_path"])
+        builder.add("annotation", ["content-pin", row["content_group_id"]], listener=builder.listener,
+                    subject=subject, kind="org.muzaiten.content-pin/1", state="set", value=True,
+                    origin=builder.origin, supersedes=[], at=sqlite_utc(row["updated_at"]), **{"class": "personal"})
+        builder.evidence(subject, "org.muzaiten.library-row/1",
+                         {"table": "library.content_group_pins", "columns": dict(row)})
     return report, candidates
 
 
