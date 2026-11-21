@@ -362,12 +362,27 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     setMember(comparable, "duration", Value{static_cast<std::uint64_t>(track.durationMs)});
     const auto comparison = encodeRecord(comparable);
     const auto installation = readInstallation(db);
+    std::int64_t at = QDateTime::currentMSecsSinceEpoch();
+    if (held) at = std::max(at, static_cast<std::int64_t>(old.integer(7)) + 1);
+    scanner::FileObservationIds ids;
+    ids.file = target.handle.file;
+    ids.origin = installation.writerOrigin;
+    ids.at = at;
     const auto &signature = target.signature;
     const auto version = settle(db, file.rid, target.handle.version);
     write(db, "DELETE FROM ops_file_failure WHERE file_rid=?1", file.rid);
     if (held && std::ranges::equal(old.bytes(4), bytes(track.fullMetadataBlob))
         && old.integer(5) == track.fullMetadataRawSize && std::ranges::equal(old.bytes(6), comparison)) {
         commit.frontier = installation.frontier;
+        if (prepared->releasePosition() && !old.null(2)) {
+            AdmitCatalogue batch;
+            batch.origin = ids.origin;
+            const auto revisions = observeSlot(db, batch, file.rid, ids, old.text(2));
+            if (!revisions.empty()) {
+                commit = acceptBatch(db, batch, cancelled);
+                keepSlotRevisions(db, file.rid, revisions);
+            }
+        }
         write(db, R"(UPDATE ops_file_capture SET version=?2,byte_size=?3,mtime_seconds=?4,mtime_nanoseconds=?5
             WHERE file_rid=?1)", file.rid, version, signature.size, signature.mtimeSeconds, *signature.mtimeNanoseconds);
         commit.changedLocalFiles.push_back(target.handle.file);
@@ -376,12 +391,6 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
 
     const auto &position = prepared->releasePosition();
     const auto exact = !held && position ? exactSlot(db, file.rid, file.path, *position) : std::nullopt;
-    std::int64_t at = QDateTime::currentMSecsSinceEpoch();
-    if (held) at = std::max(at, static_cast<std::int64_t>(old.integer(7)) + 1);
-    scanner::FileObservationIds ids;
-    ids.file = target.handle.file;
-    ids.origin = installation.writerOrigin;
-    ids.at = at;
     if (exact) setMember(assignments, "recording", stringValue(exact->recording));
     ids.recording = *subject(db, assignments, "recording", "recording", true);
     const auto slotKey = position ? "/" + std::to_string(position->medium) + "/" + std::to_string(position->track) : "";
@@ -415,17 +424,13 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
         bindSource(db, *batch, ids, ids.releaseTrack->subject, "plays-recording", ids.recording.subject);
     }
     auto evidenceBySubject = object();
-    std::vector<CatalogueRecord> records;
-    records.reserve(batch->records.size());
     for (const auto &record : batch->records) {
-        records.push_back({record.kind, record.body});
         if (record.kind == RecordKind::Evidence) {
             const auto body = decodeRecord(record.body);
             setMember(evidenceBySubject, textMember(body, "subject"), stringValue(textMember(body, "id")));
         }
     }
-    commit = acceptCatalogue(db, {{batch->carrier, batch->origin, batch->exportGeneration,
-        batch->playlist, batch->profile}, records}, cancelled);
+    commit = acceptBatch(db, *batch, cancelled);
     keepSlotRevisions(db, file.rid, slotRevisions);
     // Missing or ambiguous position metadata does not retract an accepted
     // binding. A new witnessed position supplies the next local slot.

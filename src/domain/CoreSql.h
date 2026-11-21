@@ -7,6 +7,8 @@
 #include <sqlite3.h>
 #include <type_traits>
 
+namespace muzaiten::domain { struct AdmitCatalogue; }
+
 namespace muzaiten::domain::detail {
 
 struct Failure {
@@ -164,6 +166,8 @@ private:
 };
 
 CoreInstallation readInstallation(const Database &db);
+CatalogueCommit acceptBatch(const Database &db, const AdmitCatalogue &batch,
+    const std::function<bool()> &cancelled);
 CatalogueCommit acceptCatalogue(const Database &db, const CatalogueBatch &batch,
     const std::function<bool()> &cancelled);
 

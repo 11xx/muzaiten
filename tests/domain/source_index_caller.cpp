@@ -1321,9 +1321,11 @@ void creditAndSlotCorrections(const StoreGeneration &profile, const d::HistoryPa
         ScanRuntime run(profile, generation);
         expect(lookup(run.caller, localWindow(initial, moved), {}, {}).decisions, 0, rt::SourceReason::Unavailable, "");
         retagCredits(a, "", {"Ash", "Cedar", "Beech"}, "Ash & Cedar & Beech", 400000000);
-        retag(b, "After independent withdrawal", "3", beforeCode);
+        const auto prior = capture(core, root.path(), "independent.flac");
         stamp(b, 400000000);
-        require(run.scan(root.path()).indexed == 2, "Known edits did not reach the foreground scanner");
+        require(run.scan(root.path()).indexed == 2, "Both files must receive a verified tag read");
+        require(capture(core, root.path(), "independent.flac").capture.evidence == prior.capture.evidence,
+            "Identical tags created new file evidence while settling a deferred slot");
         require(take(take(d::CoreStore::open(core)).linkHeads(slotKey(independent))).state == m::LinkState::Inactive,
             "A resolved deferral left an obsolete scanner acceptance");
         const auto inserted = capture(core, root.path(), "change.flac");

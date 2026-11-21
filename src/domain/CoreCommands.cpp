@@ -295,15 +295,6 @@ Bytes fingerprint(const ExtensionCatalogue::PreparedObservation &observation)
     return hash.result(HashedAct::Observation);
 }
 
-CatalogueCommit acceptBatch(const Database &db, const AdmitCatalogue &batch, const std::function<bool()> &cancelled)
-{
-    std::vector<CatalogueRecord> records;
-    records.reserve(batch.records.size());
-    for (const auto &record : batch.records) records.push_back({record.kind, record.body});
-    return acceptCatalogue(db, {{batch.carrier, batch.origin, batch.exportGeneration,
-        batch.playlist, batch.profile}, records}, cancelled);
-}
-
 std::string mintUnused(const Database &db, std::string_view kind)
 {
     for (;;) {

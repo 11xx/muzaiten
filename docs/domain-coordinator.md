@@ -258,8 +258,9 @@ Historical evidence remains attached to its original subject.
 The writer records the revision it owns for each scanner-asserted
 file/track binding. A different affirmative position can retract a
 scanner-owned acceptance in the capture transaction. Independent accepted
-heads defer the withdrawal. A subsequent affirmative return can
-supersede the scanner's own retraction. Uncertain layout leaves earlier
+heads defer the withdrawal. Each verified read with an affirmative
+position rechecks deferred bindings, including when it reuses the existing
+tag evidence. A subsequent affirmative return can supersede the scanner's own retraction. Uncertain layout leaves earlier
 assertions intact. Native source views and private carriers resolve
 these same heads.
 

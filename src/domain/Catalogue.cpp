@@ -1,4 +1,5 @@
 #include "domain/CoreViewsInternal.h"
+#include "domain/DomainCommands.h"
 
 #include "musicdata/RecordMerge.h"
 #include "musicdata/RecordReferences.h"
@@ -446,6 +447,15 @@ void Admission::add(const CatalogueRecord &record)
     else assertion(kind, body, id, record.body);
 }
 
+}
+
+CatalogueCommit acceptBatch(const Database &db, const AdmitCatalogue &batch, const std::function<bool()> &cancelled)
+{
+    std::vector<CatalogueRecord> records;
+    records.reserve(batch.records.size());
+    for (const auto &record : batch.records) records.push_back({record.kind, record.body});
+    return acceptCatalogue(db, {{batch.carrier, batch.origin, batch.exportGeneration,
+        batch.playlist, batch.profile}, records}, cancelled);
 }
 
 CatalogueCommit acceptCatalogue(const Database &db, const CatalogueBatch &batch,
