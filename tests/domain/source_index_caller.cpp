@@ -1277,6 +1277,10 @@ int scanFileRatings(const QString &directory)
         run.scan(directory);
         run.stop();
     }
+    {
+        ScanRuntime restarted(profile, generation);
+        restarted.stop();
+    }
     const auto reader = take(d::CoreStore::open(corePath));
     const auto install = take(reader.installation());
     const auto token = take(reader.fileRoot(directory.toStdString()));

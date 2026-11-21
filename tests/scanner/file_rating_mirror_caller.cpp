@@ -108,6 +108,15 @@ int check(int argc, char **argv)
     require(witness.has_value(), "Expected a native source file");
     Track track;
     MetadataBlob::FullMetadata archive;
+    if (mode == "legacy-archive") {
+        track = TagReader().read(QString::fromStdString(native), &archive);
+        require(track.scanError.isEmpty(), "The legacy reader refused the rating fixture");
+        const auto archiveBytes = MetadataBlob::encode(archive);
+        const auto reopened = MetadataBlob::decodeChecked(archiveBytes.data, archiveBytes.rawSize, 256 * 1024);
+        require(reopened.has_value(), "The historical property map could not be reopened");
+        write(rating(observeFileRating(*reopened), track.rating0To100));
+        return 0;
+    }
     const Cost beforeScan;
     require(TagReader().readObserved(native, witness->signature, track, archive) == witness,
         "TagReader refused the selected test source");

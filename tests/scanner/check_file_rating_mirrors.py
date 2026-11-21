@@ -163,6 +163,8 @@ def check(root, caller, core):
         observed = invoke("observe", source)
         assert (observed["exact"], observed["legacy"]) == (85, 90), observed
         assert observed["fields"] == rating_fields("85", "0.85")
+        historical = invoke("legacy-archive", source)
+        assert historical == dict(status="unsupported", exact=None, legacy=90, fields=observed["fields"]), historical
 
     for name, score, raw, fmps in [("zero", 0, "0", "0.00"), ("low", 1, None, "0.010"),
                                    ("odd", 87, "87", None), ("high", 99, "99", None),
