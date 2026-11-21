@@ -134,9 +134,10 @@ def migration(client):
     assert client.owner("trust", "trusted", 1, identity("origin"), "grant").split() == ["2", "0", "1"]
     for store, version in ((client.file, 3), (client.history, 1)):
         with closing(sqlite3.connect(store)) as db:
-            # The earlier pair lacks the operational schema and Core's local receipts.
+            # Keep only the schema objects present in Core 3 and History 1.
             objects = db.execute("SELECT type,name FROM sqlite_master WHERE sql IS NOT NULL AND "
-                                 "(name GLOB 'ops_*' OR name GLOB 'history_by_*' OR name GLOB 'history_count_*' OR name IN ('playlist','occurrence','playlist_history'))").fetchall()
+                                 "(name GLOB 'ops_*' OR name GLOB 'history_by_*' OR name GLOB 'history_count_*' "
+                                 "OR name GLOB 'history_runtime*' OR name IN ('playlist','occurrence','playlist_history'))").fetchall()
             with db:
                 for kind, name in objects:
                     if name == "ops_command" and version == 1:
@@ -152,7 +153,9 @@ def migration(client):
     assert state(client.file, *queries) == previous
     assert state(client.file, "PRAGMA user_version", "SELECT * FROM ops_command", "PRAGMA foreign_key_check") == [
         [(15,)], [], []]
-    print("schema 3 upgraded under lease with original Core rows, trust, frontier and pair identities")
+    assert state(client.history, "PRAGMA user_version", "SELECT * FROM history_runtime", "PRAGMA foreign_key_check") == [
+        [(5,)], [], []]
+    print("Core 3 and History 1 upgraded under lease with original Core rows, trust, frontier and pair identities")
 
 
 def crash_and_replay(client):

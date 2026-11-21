@@ -92,12 +92,18 @@ public:
         m_shell.m_writer->flush(client(), [done, ok](bool success) { *ok = success; *done = true; });
         return QTest::qWaitFor([done] { return *done; }, timeoutMs) && *ok && drain(timeoutMs);
     }
+    // Flush the legacy History writer when available.
     bool flushHistory(int timeoutMs = 10000)
     {
         auto done = std::make_shared<bool>(false);
         auto ok = std::make_shared<bool>(false);
         client()->post([done, ok](AppCore &value) {
-            value.historyWriter()->flush(&value, [done, ok](bool success) { *ok = success; *done = true; });
+            auto *writer = value.historyWriter();
+            if (!writer) {
+                *done = true;
+                return;
+            }
+            writer->flush(&value, [done, ok](bool success) { *ok = success; *done = true; });
         });
         return QTest::qWaitFor([done] { return *done; }, timeoutMs) && *ok && drain(timeoutMs);
     }

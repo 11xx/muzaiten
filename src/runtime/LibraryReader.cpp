@@ -7,14 +7,13 @@
 #include "db/SqlUtil.h"
 #include "domain/CoreStore.h"
 #include "domain/HistoryStore.h"
-#include "musicdata/ReaderRules.h"
-#include <QJsonDocument>
 #include "features/FeatureStore.h"
 #include "musicdata/ReaderRules.h"
 #include "scrobble/ListenHistoryStore.h"
 
 #include <QFileInfo>
 #include <QHash>
+#include <QJsonDocument>
 #include <QMap>
 #include <QSet>
 #include <QUuid>

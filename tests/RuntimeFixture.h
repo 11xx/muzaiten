@@ -87,12 +87,18 @@ public:
         m_client.barrier(&m_client, [done] { *done = true; });
         return QTest::qWaitFor([done] { return *done; }, timeoutMs);
     }
+    // Flush the legacy History writer when available.
     bool flushHistory(int timeoutMs = 10000)
     {
         struct Completion { bool done = false; bool ok = false; };
         auto result = std::make_shared<Completion>();
         m_client.post([result](AppCore &core) {
-            core.historyWriter()->flush(&core, [result](bool ok) { result->ok = ok; result->done = true; });
+            auto *writer = core.historyWriter();
+            if (!writer) {
+                result->done = true;
+                return;
+            }
+            writer->flush(&core, [result](bool ok) { result->ok = ok; result->done = true; });
         });
         return QTest::qWaitFor([result] { return result->done; }, timeoutMs) && result->ok && drain(timeoutMs);
     }

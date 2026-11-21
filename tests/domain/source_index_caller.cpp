@@ -23,7 +23,6 @@
 #include <QPixmap>
 #include <QTableWidget>
 #include "scanner/CoreRatingMirror.h"
-#include "scrobble/ListenHistoryStore.h"
 
 #include <QApplication>
 #include <QEventLoop>
@@ -1709,7 +1708,8 @@ int qualifyRatingIntents()
                 app.ratingSyncService()->applyAlbumRating(u"Synthetic artist"_s, u"Same Title"_s, 100);
                 return !app.database()->trackRatingSnapshot(first).hasUserRating
                     && app.database()->tracksWithPendingRatingWrites().isEmpty()
-                    && app.listenHistory()->ratingEvents().isEmpty();
+                    && app.listenHistory() == nullptr
+                    && app.listenHistoryPath().isEmpty();
             }, std::move(reply));
         });
         require(legacyClean.ok() && *legacyClean.value, "Isolated rating actions entered the legacy writer");
