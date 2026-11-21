@@ -226,6 +226,8 @@ scanner loads one selected root from a pinned snapshot and submits
 bounded changes through acknowledged delivery. An unchanged scan
 reserves an epoch without rewriting its file placements. Private
 placement changes leave catalogue frontiers and portable holdings alone.
+The local binding preview also pins the private write stamp so placement
+commands can invalidate a plan at the same catalogue frontier.
 The writer records the transaction's assigned file IDs and versions with
 its command receipt. An exact replay returns those original values
 even after the scan or placements have advanced.

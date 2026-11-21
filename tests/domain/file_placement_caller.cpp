@@ -1,4 +1,7 @@
 #include "ProcessCoordinator.h"
+#include "domain/binding/LocalFileBinding.h"
+#include "musicdata/Twin.h"
+#include "musicdata/TypeId.h"
 #include "scanner/ScanDelivery.h"
 #include "scanner/ScanPipeline.h"
 
@@ -10,6 +13,7 @@
 #include <QJsonObject>
 #include <QPointer>
 #include <QTimer>
+#include <QUrl>
 #include <sqlite3.h>
 
 #include <csignal>
@@ -20,6 +24,8 @@
 #include <sys/resource.h>
 
 namespace d = muzaiten::domain;
+namespace binding = d::binding;
+namespace md = muzaiten::musicdata;
 
 namespace {
 
@@ -167,18 +173,29 @@ ScanPipeline::PlacementMap loadPlacements(const d::CorePath &core, const std::st
     return result;
 }
 
-void scan(d::DomainCoordinator &owner, const d::CorePath &core, const std::string &root,
-    const std::string &id, bool cancel)
+struct ScanResult {
+    std::optional<binding::PlacementWalk> walk;
+    std::uint64_t frontier;
+    qint64 found = 0;
+    bool incomplete = false, canceled = false;
+};
+
+ScanResult scan(d::DomainCoordinator &owner, const d::CorePath &core, const std::string &root,
+    const std::string &id, bool cancel, bool quiet = false)
 {
     auto sourceSnapshot = owner.sourceIndex();
     QElapsedTimer timer;
     timer.start();
-    const auto token = *submit(owner, {id, d::BeginFileScan{root}, {}}).fileScan;
+    const auto opened = submit(owner, {id, d::BeginFileScan{root}, {}});
+    const auto token = *opened.fileScan;
+    ScanResult scanResult{{}, *opened.acceptedFrontier};
     auto delivery = std::make_shared<ScanDelivery>();
     ScanPipeline::Options options;
     options.walkerThreads = 2;
     options.lowPriority = false;
     options.delivery = delivery;
+    if (quiet) options.observePlacements = ScanPipeline::Options::ObservePlacements{token,
+        [&](auto walk) { scanResult.walk.emplace(std::move(walk)); }};
     options.loadFilePlacements = [&]() -> std::expected<ScanPipeline::PlacementMap, QString> {
         try {
             return loadPlacements(core, root, token);
@@ -207,7 +224,8 @@ void scan(d::DomainCoordinator &owner, const d::CorePath &core, const std::strin
                 delivery->close(true);
                 return;
             }
-            validDelivery &= !result->replayed;
+            validDelivery &= !result->replayed && result->acceptedFrontier.has_value();
+            if (result->acceptedFrontier) scanResult.frontier = *result->acceptedFrontier;
             if (cancel) pipeline.cancel();
             delivery->release();
         });
@@ -243,6 +261,10 @@ void scan(d::DomainCoordinator &owner, const d::CorePath &core, const std::strin
     require(!delivery->state().inFlight && delivery->state().emitted == delivery->state().released,
         "Finished overtook a placement receipt");
     require(owner.sourceIndex() == sourceSnapshot, "Private scan republished accepted catalogue sources");
+    scanResult.found = found;
+    scanResult.incomplete = incomplete;
+    scanResult.canceled = canceled;
+    if (quiet) return scanResult;
     struct rusage usage {};
     getrusage(RUSAGE_SELF, &usage);
     print(QJsonObject{{"peakRssKiB", qint64(usage.ru_maxrss)}, {"root", qint64(token.root)}, {"epoch", qint64(token.epoch)}, {"found", found}, {"skipped", skipped},
@@ -250,12 +272,316 @@ void scan(d::DomainCoordinator &owner, const d::CorePath &core, const std::strin
         {"positives", qint64(positives)}, {"missing", qint64(missing)}, {"reads", reads.load()},
         {"writes", writes.load()}, {"receipts", receipts.load()}, {"sourceWrites", sourceWrites.load()},
         {"us", timer.nsecsElapsed() / 1000}});
+    return scanResult;
 }
 
 QJsonArray row(const d::FilePlacement &file)
 {
     return {QFile::decodeName(file.relativePath.c_str()), handle(file.handle), signature(file.signature),
         file.present, file.pending};
+}
+
+const char *statusName(binding::LocalBindingStatus status)
+{
+    using enum binding::LocalBindingStatus;
+    switch (status) {
+    case Qualified: return "qualified";
+    case Disabled: return "disabled";
+    case Incomplete: return "incomplete";
+    case Stale: return "stale";
+    case Cancelled: return "cancelled";
+    case ChangeLimit: return "change-limit";
+    case ReadLimit: return "read-limit";
+    case SourceUnverified: return "source-unverified";
+    case SourceStillPresent: return "source-still-present";
+    case NoCandidate: return "no-candidate";
+    case InsufficientContent: return "insufficient-content";
+    case ConflictingEvidence: return "conflicting-evidence";
+    case Ambiguous: return "ambiguous";
+    case AlreadyBound: return "already-bound";
+    case RestoreProvenanceUnknown: return "restore-provenance-unknown";
+    }
+    throw std::runtime_error("Unknown local binding status");
+}
+
+QJsonObject preview(const binding::LocalBindingPreview &plan)
+{
+    QJsonArray candidates, heads, fields;
+    for (const auto &candidate : plan.candidates) {
+        candidates.append(QJsonObject{{"root", QString::fromStdString(candidate.root)},
+            {"epoch", qint64(candidate.scan.epoch)}, {"placement", row(candidate.placement)}});
+    }
+    for (const auto &head : plan.sourceHeads) heads.append(QString::fromStdString(head));
+    for (auto field : plan.corroboratedFields)
+        fields.append(QString::fromUtf8(field.data(), static_cast<qsizetype>(field.size())));
+    QJsonObject value{{"status", statusName(plan.status)}, {"rule", QString::fromUtf8(plan.rule.data(), static_cast<qsizetype>(plan.rule.size()))},
+        {"from", QString::fromStdString(plan.formerFile)}, {"frontier", qint64(plan.frontier)},
+        {"candidates", candidates}, {"heads", heads}, {"fields", fields}, {"bytes", qint64(plan.bytesRead)}};
+    if (plan.target) {
+        value.insert("target", QString::fromStdString(plan.target->subject));
+        value.insert("recording", QString::fromStdString(plan.target->recording));
+        if (plan.target->edition) value.insert("edition", QString::fromStdString(*plan.target->edition));
+    }
+    if (plan.addition) value.insert("add", QString::fromStdString(plan.addition->from));
+    if (plan.witness) {
+        value.insert("basis", plan.witness->basis == binding::ContentBasis::WholeFileSha256
+            ? "whole-file-sha256/1" : "wave-stereo-pcm16le-sha256/1");
+        value.insert("sha256", QString::fromStdString(plan.witness->sha256));
+        value.insert("rate", int(plan.witness->sampleRate));
+        value.insert("frames", qint64(plan.witness->frames));
+    }
+    return value;
+}
+
+std::string mint(std::string_view prefix)
+{
+    return md::TypeId::mint(prefix).format();
+}
+
+void append(d::AdmitCatalogue &batch, md::RecordKind kind, QJsonObject fields)
+{
+    const std::string twin = QJsonDocument(std::move(fields)).toJson(QJsonDocument::Compact).toStdString() + '\n';
+    batch.records.push_back({kind, md::buildTwinRecord(twin)});
+}
+
+QString localUri(const std::string &filename)
+{
+    return QUrl::fromLocalFile(QFile::decodeName(filename.c_str())).toString(QUrl::FullyEncoded);
+}
+
+std::string admitBinding(d::DomainCoordinator &owner, const d::CorePath &core, const d::FilePlacement &file,
+    const std::string &filename, const std::string &target, const std::string &recording, bool bind,
+    const std::string &edition = {})
+{
+    const auto verified = take(d::CoreStore::open(core));
+    const auto origin = QString::fromStdString(take(verified.installation()).writerOrigin);
+    d::AdmitCatalogue batch;
+    const auto q = [](const std::string &text) { return QString::fromStdString(text); };
+    if (!take(verified.find(recording)))
+        append(batch, md::RecordKind::Recording, {{"id", q(recording)}, {"title", "Fixture"}, {"duration_ms", 1000}});
+    if (!edition.empty()) {
+        append(batch, md::RecordKind::Release, {{"id", q(edition)}, {"title", "Fixture Edition"},
+            {"media", QJsonArray{QJsonObject{{"position", 1},
+                {"tracks", QJsonArray{QJsonObject{{"id", q(target)}, {"position", 1}, {"title", "Fixture"}}}}}}}});
+        append(batch, md::RecordKind::Link, {{"id", q(mint("link"))}, {"from", q(target)},
+            {"relation", "plays-recording"}, {"to", q(recording)}, {"state", "accepted"}, {"origin", origin}, {"at", 0}, {"supersedes", QJsonArray{}}});
+    }
+    if (!take(verified.find(file.handle.file)))
+        append(batch, md::RecordKind::File, {{"id", q(file.handle.file)}, {"locator", localUri(filename)},
+            {"size", qint64(file.signature.size)}, {"mtime", qint64(file.signature.mtimeSeconds)}});
+    const auto revision = mint("link");
+    if (bind)
+        append(batch, md::RecordKind::Link, {{"id", q(revision)}, {"from", q(file.handle.file)},
+            {"relation", "file-of"}, {"to", q(target)}, {"state", "accepted"}, {"origin", origin}, {"at", 0}, {"supersedes", QJsonArray{}}});
+    submit(owner, {"admit-" + revision, std::move(batch), {}});
+    return revision;
+}
+
+binding::LocalBindingCut seal(const d::CorePath &core, const ScanResult &a, const ScanResult *b = nullptr)
+{
+    auto snapshot = take(d::CoreStore::open(core));
+    std::vector<binding::PlacementWalk> walks;
+    if (a.walk) walks.push_back(*a.walk);
+    if (b && b->walk) walks.push_back(*b->walk);
+    return take(binding::LocalBindingCut::seal(snapshot, b ? b->frontier : a.frontier, std::move(walks)));
+}
+
+void bindingScenario(d::DomainCoordinator &owner, const d::HistoryPath &historyPath, const d::CorePath &core,
+    const std::filesystem::path &area, std::string_view scenario)
+{
+    namespace fs = std::filesystem;
+    const auto origin = (area / "root").native();
+    const auto targetRoot = scenario == "cross-root" || scenario == "unavailable" || scenario == "replacement" || scenario == "empty"
+        ? (area / "other").native() : origin;
+    const auto oldPath = fs::path(origin) / "old.wav";
+    const auto newPath = fs::path(targetRoot) / "new.wav";
+    if (scenario == "wide") {
+        fs::create_directory(area / "offline");
+        for (unsigned rootIndex = 0; rootIndex < 12; ++rootIndex) {
+            const auto outside = area / ("outside-" + std::to_string(rootIndex));
+            fs::create_directory(outside);
+            for (unsigned trackIndex = 0; trackIndex < 96; ++trackIndex)
+                fs::create_hard_link(oldPath, outside / (std::to_string(trackIndex) + ".wav"));
+            scan(owner, core, outside.native(), outside.filename().native(), false, true);
+            fs::rename(outside, area / "offline" / outside.filename());
+        }
+    }
+    const auto start = scan(owner, core, origin, "initial", false, true);
+    require(start.walk.has_value(), "Initial placement scan did not finish");
+    const auto initial = take(d::CoreStore::open(core));
+    const auto original = *take(initial.filePlacement(start.walk->scan().root, "old.wav"));
+    const auto kept = *take(initial.filePlacement(start.walk->scan().root, "keep.wav"));
+    const auto recording = mint("recording");
+    const auto unrelated = mint("recording");
+    const auto edition = mint("release");
+    const auto track = mint("track");
+    const binding::LocalBindingTarget target{recording, track, edition};
+    const auto originalHead = admitBinding(owner, core, original, oldPath.native(), track, recording, true, edition);
+    const auto otherHead = admitBinding(owner, core, kept, (fs::path(origin) / "keep.wav").native(),
+        unrelated, unrelated, true);
+
+    const auto listened = mint("listen");
+    take(await<d::CoreResult<d::NativeListenOutcome>>([&](auto reply) {
+        const auto source = QJsonDocument(QJsonObject{{"file", QString::fromStdString(original.handle.file)}});
+        take(owner.submit(nullptr, d::ListenCommand{listened, recording,
+            md::buildTwinRecord("{\"utc\":1234,\"precision\":\"millisecond\",\"anchor\":\"start\"}\n"),
+            md::buildTwinRecord(source.toJson(QJsonDocument::Compact).toStdString() + '\n'), {}}, std::move(reply)));
+    }));
+    const auto beforeHistory = take(d::HistoryStore::open(historyPath));
+    const auto listen = take(beforeHistory.find(listened));
+    require(listen.has_value(), "Listen was not held");
+    const auto listening = md::decodeRecord(listen->body);
+    const auto *listeningSource = md::member(listening, "source");
+    require(listeningSource && md::textMember(*listeningSource, "file") == original.handle.file,
+        "Listen lost its original file");
+    const auto heldScan = scan(owner, core, origin, "held", false, true);
+    const auto heldCut = seal(core, heldScan);
+    const auto held = take(binding::LocalBindingReader::hold(take(d::CoreStore::open(core)),
+        heldCut, origin, "old.wav", target));
+    const d::LinkKey former{original.handle.file, "file-of", d::EntityTarget{track}};
+    const auto restore = take(binding::LocalBindingReader::restore(core, heldCut, former, target, &held, {true, 1}));
+
+    if (scenario.starts_with("restore-")) {
+        std::optional<ScanResult> second;
+        if (scenario == "restore-changed" || scenario == "restore-wrong-edition")
+            fs::rename(area / "staged.wav", oldPath);
+        else if (scenario == "restore-absent")
+            fs::rename(oldPath, area / "away.wav");
+        else if (scenario == "restore-relinked")
+            admitBinding(owner, core, original, oldPath.native(), unrelated, unrelated, true);
+        else if (scenario == "restore-cross-root") {
+            fs::rename(origin, area / "detached");
+            fs::copy_file(area / "detached" / "old.wav", area / "other" / "old.wav");
+        }
+        auto refresh = scan(owner, core, origin, "after-restore-change", false, true);
+        if (scenario == "restore-ambiguous")
+            second.emplace(scan(owner, core, area.native(), "overlapping-root", false, true));
+        else if (scenario == "restore-cross-root")
+            second.emplace(scan(owner, core, (area / "other").native(), "other-root", false, true));
+        const auto selected = seal(core, refresh, second ? &*second : nullptr);
+        const auto after = take(binding::LocalBindingReader::restore(core, selected, former, target, &held, {true, 1}));
+        const auto snapshot = take(d::CoreStore::open(core));
+        const auto retained = take(snapshot.linkHeads({kept.handle.file, "file-of", d::EntityTarget{unrelated}}));
+        require(retained.state == d::LinkState::Accepted && retained.heads.ids == std::vector{otherHead},
+            "Restore preview changed an independent acceptance");
+        print(QJsonObject{{"restore", preview(restore)}, {"after", preview(after)}});
+        return;
+    }
+
+    if (scenario == "unchanged") {
+        require(heldScan.walk && heldScan.walk->changes().empty(), "Unchanged pass emitted placement changes");
+        print(QJsonObject{{"move", preview(take(binding::LocalBindingReader::move(core, heldCut, held, {true, 1})))},
+            {"restore", preview(restore)}, {"walkChanges", qint64(heldScan.walk->changes().size())}});
+        return;
+    }
+
+    fs::rename(oldPath, newPath);
+    if (scenario == "retag" || scenario == "fields" || scenario == "stereo" || scenario == "read-limit"
+        || scenario == "insufficient")
+        fs::rename(area / "staged.wav", newPath);
+    if (scenario == "ambiguous") fs::copy_file(newPath, fs::path(targetRoot) / "also.wav");
+    if (scenario == "change-overflow") {
+        for (unsigned i = 0; i < 64; ++i)
+            fs::create_hard_link(newPath, fs::path(targetRoot) / ("copy-" + std::to_string(i) + ".wav"));
+    }
+    if (scenario == "empty") fs::rename(fs::path(origin) / "keep.wav", area / "away.wav");
+    if (scenario == "partial") fs::permissions(fs::path(origin) / "locked", fs::perms::none);
+    if (scenario == "unavailable" || scenario == "replacement") fs::rename(origin, area / "detached");
+    if (scenario == "replacement") {
+        fs::create_directory(origin);
+        fs::copy_file(area / "detached" / "keep.wav", fs::path(origin) / "keep.wav");
+    }
+    auto fromRun = scan(owner, core, origin, "former", scenario == "cancel", true);
+    if (scenario == "partial") fs::permissions(fs::path(origin) / "locked", fs::perms::owner_all);
+    std::optional<ScanResult> toRun;
+    if (targetRoot != origin) toRun.emplace(scan(owner, core, targetRoot, "destination", false, true));
+    const auto cut = seal(core, fromRun, toRun ? &*toRun : nullptr);
+    QElapsedTimer time;
+    time.start();
+    const auto previousReads = reads.load();
+    const auto previousSteps = narrowSteps.load();
+    const auto plan = take(binding::LocalBindingReader::move(core, cut, held, {true, 1}));
+    const auto elapsed = time.nsecsElapsed() / 1000;
+    const auto placementReads = reads.load() - previousReads;
+    const auto placementSteps = narrowSteps.load() - previousSteps;
+    const auto disabled = take(binding::LocalBindingReader::move(core, cut, held, {false, 1}));
+    const auto changeLimit = take(binding::LocalBindingReader::move(core, cut, held, {true, 0}));
+    unsigned checkpoints = 0;
+    const auto cancelled = take(binding::LocalBindingReader::move(core, cut, held, {true, 1},
+        [&] { return ++checkpoints == 4; }));
+    const QJsonObject walkOutcome{{"complete", fromRun.walk.has_value()}, {"incomplete", fromRun.incomplete},
+        {"canceled", fromRun.canceled}, {"found", fromRun.found}};
+    QJsonObject more;
+    if (scenario == "unavailable") {
+        fs::rename(area / "detached", origin);
+        fromRun = scan(owner, core, origin, "recovered", false, true);
+        const auto recovered = seal(core, *toRun, &fromRun);
+        more.insert("recovered", preview(take(binding::LocalBindingReader::move(core, recovered, held, {true, 1}))));
+    }
+    if (scenario == "rename") {
+        fs::copy_file(newPath, oldPath);
+        more.insert("reappeared", preview(take(binding::LocalBindingReader::move(core, cut, held, {true, 1}))));
+        fs::remove(oldPath);
+        auto latest = take(d::CoreStore::open(core));
+        const auto stamp = take(latest.committedWriteStamp());
+        scan(owner, core, origin, "advanced-unchanged", false, true);
+        more.insert("staleEpoch", preview(take(binding::LocalBindingReader::move(core, cut, held, {true, 1}))));
+        const auto mtime = fs::last_write_time(newPath);
+        fs::last_write_time(newPath, mtime + std::chrono::nanoseconds(1));
+        scan(owner, core, origin, "advanced", false, true);
+        fs::last_write_time(newPath, mtime);
+        auto advanced = take(d::CoreStore::open(core));
+        require(take(advanced.installation()).frontier == cut.frontier()
+            && take(advanced.committedWriteStamp()) != stamp, "Stale control did not advance the private write cut");
+        more.insert("stale", preview(take(binding::LocalBindingReader::move(core, cut, held, {true, 1}))));
+        more.insert("staleRestore", preview(take(binding::LocalBindingReader::restore(core, cut, former,
+            target, &held, {true, 1}))));
+    }
+    if (scenario == "relinked") {
+        auto current = take(d::CoreStore::open(core));
+        const auto copy = *take(current.filePlacement(fromRun.walk->scan().root, "new.wav"));
+        admitBinding(owner, core, copy, newPath.native(), unrelated, unrelated, true);
+        const auto selected = take(d::CoreStore::open(core));
+        const auto refreshed = take(binding::LocalBindingCut::seal(selected,
+            take(selected.installation()).frontier, {*fromRun.walk}));
+        more.insert("relinked", preview(take(binding::LocalBindingReader::move(core, refreshed, held, {true, 1}))));
+    }
+    const auto after = take(d::CoreStore::open(core));
+    const auto old = take(after.filePlacement(start.walk->scan().root, "old.wav"));
+    require(old && old->handle.file == original.handle.file, "Former assigned file ID changed");
+    const auto heads = take(after.linkHeads(former));
+    require(heads.state == d::LinkState::Accepted && heads.heads.ids == std::vector{originalHead},
+        "Former acceptance changed during preview");
+    const auto independent = take(after.linkHeads({kept.handle.file, "file-of", d::EntityTarget{unrelated}}));
+    require(independent.state == d::LinkState::Accepted && independent.heads.ids == std::vector{otherHead},
+        "Unrelated acceptance changed during preview");
+    const auto afterHistory = take(d::HistoryStore::open(historyPath));
+    require(take(afterHistory.find(listened))->body == listen->body, "Listen history changed during preview");
+    struct rusage usage {};
+    getrusage(RUSAGE_SELF, &usage);
+    print(QJsonObject{{"move", preview(plan)}, {"restore", preview(restore)}, {"extra", more},
+        {"disabled", preview(disabled)}, {"limit", preview(changeLimit)}, {"cancelled", preview(cancelled)},
+        {"walk", walkOutcome}, {"old", row(*old)}, {"oldBefore", row(original)},
+        {"placementReads", placementReads}, {"placementSteps", placementSteps}, {"microseconds", elapsed},
+        {"peakRssKiB", qint64(usage.ru_maxrss)}});
+}
+
+void restoredScenario(d::DomainCoordinator &owner, const d::CorePath &core, const std::string &root,
+    const std::string &file, const std::string &recording)
+{
+    const auto scanResult = scan(owner, core, root, "restored-walk", false, true);
+    const auto cut = seal(core, scanResult);
+    const auto old = take(d::CoreStore::open(core));
+    const auto stamp = take(old.committedWriteStamp());
+    const auto previous = take(old.find(file));
+    const binding::LocalBindingTarget target{recording, recording, {}};
+    const d::LinkKey former{file, "file-of", d::EntityTarget{recording}};
+    require(take(old.linkHeads(former)).state != d::LinkState::Accepted, "B0 acquired installation trust");
+    const auto plan = take(binding::LocalBindingReader::restore(core, cut, former, target, nullptr, {true, 1}));
+    const auto after = take(d::CoreStore::open(core));
+    require(take(after.committedWriteStamp()) == stamp && take(after.find(file))->body == previous->body,
+        "Preview modified restored store");
+    print(preview(plan));
 }
 
 int run(int argc, char **argv)
@@ -302,9 +628,18 @@ int run(int argc, char **argv)
     muzaiten::test::ProcessCoordinator owner;
     take(await<d::CoreResult<void>>([&](auto reply) {
         owner = muzaiten::test::makeProcessCoordinator(path,
-            operation == "init" ? d::DomainOpen::InitializePair : d::DomainOpen::ExistingPair, std::move(reply));
+            operation == "init" || operation == "binding-scenario"
+                ? d::DomainOpen::InitializePair : d::DomainOpen::ExistingPair, std::move(reply));
     }));
     if (operation == "open" || operation == "init") return 0;
+    if (operation == "binding-scenario" && argc == 6) {
+        bindingScenario(*owner, path, core, argv[4], argv[5]);
+        return 0;
+    }
+    if (operation == "binding-restore" && argc == 7) {
+        restoredScenario(*owner, core, argv[4], argv[5], argv[6]);
+        return 0;
+    }
     require(argc >= 6, "Expected a root and command identity");
     if (operation == "scan" || operation == "cancel-scan") {
         scan(*owner, core, argv[4], argv[5], operation == "cancel-scan");

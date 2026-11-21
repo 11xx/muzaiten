@@ -3,6 +3,7 @@
 #include "core/ScanFile.h"
 #include "core/Track.h"
 #include "core/TrackFingerprint.h"
+#include "domain/binding/PlacementWalk.h"
 #include "scanner/DirectoryWalker.h"
 #include "domain/FilePlacements.h"
 
@@ -64,6 +65,13 @@ public:
         // producer opens one snapshot of the selected root and uses paths
         // relative to it. Requires a delivery gate.
         std::function<std::expected<PlacementMap, QString>()> loadFilePlacements;
+        struct ObservePlacements {
+            muzaiten::domain::FileScanToken token;
+            std::function<void(muzaiten::domain::binding::PlacementWalk)> completed;
+        };
+        // The receiver commits each batch for this token before releasing it.
+        // The callback runs on the producer thread after complete delivery.
+        std::optional<ObservePlacements> observePlacements;
     };
 
     // fingerprints is path -> {mtime,size,metadataScanned} of known tracks under
@@ -114,7 +122,8 @@ private:
     void runScan();
     void runFill();
     qint64 deliverFilePlacements(std::string_view root, std::vector<DirectoryWalker::Found> &found,
-        PlacementMap &unseen, bool incomplete, std::vector<std::string> &foreground);
+        PlacementMap &unseen, bool incomplete, std::vector<std::string> &foreground,
+        muzaiten::domain::binding::PlacementWalk *walk);
     qint64 processFileReads(FileReadList &files);
     FileReadLoader m_fileReads;
     qint64 processPaths(const std::vector<std::string> &paths, qint64 enumerated, const QString &phase);

@@ -610,8 +610,58 @@ def missing_provenance(bridge):
     assert missing == {11: 1, 14: 0}, missing
 
 
+def restored_file_binding(bridge, bundle, records, report, receipt, placement, copy):
+    former = report["identities"][uri(1)]
+    media = copy / "media"
+    before = snapshot(media)
+    carried = next(row for row in bodies(records, "file") if row["id"] == former["file"])
+    assert carried["locator"] == uri(1) and carried["size"] == (media / "01.flac").stat().st_size
+    affirmations = [row for row in bodies(records, "link") if row["from"] == former["file"]
+                    and row["to"] == former["recording"] and row["relation"] == "file-of"]
+    assert len(affirmations) == 1 and affirmations[0]["state"] == "accepted"
+
+    def preview(name, generation, selected):
+        result = json.loads(run(placement, bridge.root / name, generation, "binding-restore",
+                                selected, former["file"], former["recording"]))
+        assert result["status"] == "restore-provenance-unknown" and "add" not in result, result
+        assert result["bytes"] == 0 and result["heads"] == [affirmations[0]["id"]], result
+        assert result["from"] == former["file"] and result["recording"] == former["recording"], result
+        return result
+
+    original = preview("restored", receipt["generation"], media)
+    assert not original["candidates"], original
+    run(bridge.native, "reopen", bridge.root / "restored", receipt["generation"],
+        bridge.root / "restored" / "specimen.mlb")
+    assert receipt["bundle_sha256"] == sha256(bundle.read_bytes()).hexdigest()
+    assert receipt["source_generation"] == records[0]["header"]["generation"]
+
+    # Give the foreign carrier a spelling and a second-resolution signature
+    # that agree with a genuinely present observation in a selected root.
+    # A portable locator and an exact accepted assertion still lack local
+    # placement provenance in the fresh generation.
+    forged = bridge.root / "readdressed.mlb"
+    present = media / "01.flac"
+    portable = []
+    for item in records:
+        if "trailer" in item:
+            continue
+        if "file" in item and item["file"]["id"] == former["file"]:
+            item = {"file": dict(carried, locator=present.as_uri(),
+                                mtime=present.stat().st_mtime_ns // 1_000_000_000)}
+        portable.append(item)
+    forged.write_bytes(run(bridge.native, "seal", data=b"\n".join(map(put_json, portable)) + b"\n"))
+    restored, _ = bridge.restore(forged, "readdressed")
+    same_locator = preview("readdressed", restored["generation"], media)
+    assert len(same_locator["candidates"]) == 1 and same_locator["candidates"][0]["placement"][0] == "01.flac"
+    assert same_locator["candidates"][0]["placement"][1][0] != former["file"], same_locator
+    assert same_locator["candidates"][0]["placement"][2][0:2] == [
+        carried["size"], present.stat().st_mtime_ns // 1_000_000_000]
+    assert snapshot(media) == before
+    print("B0 restored file ID and exact carrier affirmation retained; matching foreign locator stayed a candidate")
+
+
 def main():
-    native, reader, contract, caller = map(lambda arg: Path(arg).resolve(), sys.argv[1:])
+    native, reader, contract, caller, placement = map(lambda arg: Path(arg).resolve(), sys.argv[1:])
     with TemporaryDirectory(prefix="legacy-bridge-", dir=native.parent) as scratch:
         root = Path(scratch)
         bridge = Bridge(root, native, reader, contract)
@@ -628,6 +678,7 @@ def main():
         playlist = sections(bridge, bundle, records, report["identities"])
         by_at = history(records, report["identities"])
         restored, receipt = ratings(bridge, bundle, records, copy, report)
+        restored_file_binding(bridge, bundle, records, report, receipt, placement, copy)
         assert len(report["identities"]) == len({x["recording"] for x in report["identities"].values()}) == 11
         refused_sources(bridge)
         authority(bridge, caller, records, report["identities"])

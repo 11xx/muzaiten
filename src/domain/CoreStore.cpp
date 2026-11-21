@@ -666,6 +666,40 @@ CoreResult<LinkHeads> CoreStore::linkHeads(const LinkKey &key, AssertionTrust tr
     });
 }
 
+CoreResult<std::string> CoreStore::committedWriteStamp() const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        Query row(db->sql, "SELECT token FROM ops_stamp ORDER BY serial DESC LIMIT 1");
+        if (!row.next()) fail(CoreErrorCode::RecoveryRequired, "Core lacks a committed write stamp");
+        return std::string(row.text(0));
+    });
+}
+
+CoreResult<std::vector<std::pair<LinkKey, LinkHeads>>> CoreStore::fileBindingHeads(std::string_view file) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        db->requireAssertions();
+        checkIdentity(file, "file");
+        std::optional<Transaction> snapshot;
+        if (db->writable) snapshot.emplace(db->sql, false);
+        std::vector<std::pair<LinkKey, LinkHeads>> result;
+        const auto rid = identityRow(db->sql, file);
+        if (!rid) return result;
+        Query targets(db->sql, R"(SELECT i.public_id FROM link_key k JOIN identity i ON i.rid=k.to_rid
+            WHERE k.from_rid=?1 AND k.relation='file-of'
+            ORDER BY k.to_term LIMIT 33)", *rid);
+        while (targets.next()) {
+            if (result.size() == 32) fail(CoreErrorCode::ResourceRefused, "Too many file binding targets");
+            LinkKey key{std::string(file), "file-of", EntityTarget{std::string(targets.text(0))}};
+            auto heads = readLinkHeads(db->sql, key, {});
+            result.emplace_back(std::move(key), std::move(heads));
+        }
+        return result;
+    });
+}
+
 CoreResult<AssertionHeads> CoreStore::annotationHeads(const AnnotationKey &key, AssertionTrust trust) const
 {
     return storeResult([&] {

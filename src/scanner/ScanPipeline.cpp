@@ -219,8 +219,14 @@ void ScanPipeline::runScan()
         }
 
         if (m_options.loadFilePlacements) {
+            using namespace muzaiten::domain::binding;
+            const auto &observer = m_options.observePlacements;
+            auto observed = observer && observer->completed && !incomplete
+                ? std::optional(PlacementWalk(observer->token, walkRoot,
+                    {rootBefore.st_dev, rootBefore.st_ino})) : std::nullopt;
             std::vector<std::string> foreground;
-            skipped = deliverFilePlacements(walkRoot, found, placements, incomplete, foreground);
+            skipped = deliverFilePlacements(walkRoot, found, placements, incomplete, foreground,
+                observed ? &*observed : nullptr);
             qint64 indexed = 0;
             emit progress(enumerated, static_cast<qint64>(foreground.size()), 0, QStringLiteral("reading"));
             constexpr std::size_t page = 128;
@@ -237,6 +243,10 @@ void ScanPipeline::runScan()
                 indexed += processFileReads(*reads);
                 emit progress(enumerated, static_cast<qint64>(foreground.size()),
                     static_cast<qint64>(last), QStringLiteral("reading"));
+            }
+            if (observed && !m_cancel) {
+                std::ranges::sort(observed->observed, {}, &ScanFileChange::relativePath);
+                observer->completed(std::move(*observed));
             }
             if (incomplete) {
                 emit enumerationIncomplete(QStringLiteral("Some directories could not be read; missing-file detection was skipped"));
@@ -355,7 +365,7 @@ void ScanPipeline::runScan()
 
 qint64 ScanPipeline::deliverFilePlacements(std::string_view root,
     std::vector<DirectoryWalker::Found> &found, PlacementMap &unseen, bool incomplete,
-    std::vector<std::string> &foreground)
+    std::vector<std::string> &foreground, muzaiten::domain::binding::PlacementWalk *walk)
 {
     ScanFileChanges batch;
     const auto deliver = [&] {
@@ -365,6 +375,12 @@ qint64 ScanPipeline::deliverFilePlacements(std::string_view root,
         return true;
     };
     const auto append = [&](ScanFileChange change) {
+        if (walk && !walk->overflow) {
+            if (walk->observed.size() < muzaiten::domain::binding::maxLocalBindingChanges)
+                walk->observed.push_back(change);
+            else
+                walk->overflow = true;
+        }
         if (batch.empty()) batch.reserve(maxScanFileChanges);
         batch.push_back(std::move(change));
         return batch.size() < maxScanFileChanges || deliver();

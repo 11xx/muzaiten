@@ -1,0 +1,607 @@
+#include "domain/binding/LocalFileBinding.h"
+
+#include "domain/CoreSql.h"
+#include "musicdata/Cbor.h"
+#include "scanner/TagReader.h"
+
+#include <QCryptographicHash>
+#include <QFile>
+#include <QUrl>
+#include <QtEndian>
+
+#include <algorithm>
+#include <cerrno>
+#include <fcntl.h>
+#include <limits>
+#include <ranges>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
+
+namespace muzaiten::domain::binding {
+namespace {
+
+using Status = LocalBindingStatus;
+using detail::fail;
+using detail::storeResult;
+
+using detail::checkedResult;
+
+class Fd {
+public:
+    explicit Fd(int fd = -1) : value(fd) {}
+    ~Fd() { if (value >= 0) close(value); }
+    Fd(Fd &&other) noexcept : value(std::exchange(other.value, -1)) {}
+    Fd &operator=(Fd &&other) noexcept
+    {
+        std::swap(value, other.value);
+        return *this;
+    }
+    int get() const { return value; }
+    explicit operator bool() const { return value >= 0; }
+
+private:
+    int value;
+};
+
+constexpr int rootFlags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+
+Fd openWithin(Fd parent, std::string_view path, int leafFlags, int *error = nullptr)
+{
+    for (;;) {
+        const auto slash = path.find('/');
+        const auto name = std::string(path.substr(0, slash));
+        const auto flags = slash == path.npos ? leafFlags : rootFlags;
+        Fd child(openat(parent.get(), name.c_str(), flags));
+        if (!child && error) *error = errno;
+        if (!child || slash == path.npos) return child;
+        parent = std::move(child);
+        path.remove_prefix(slash + 1);
+    }
+}
+
+Fd openRoot(const PlacementWalk &walk)
+{
+    Fd root(open("/", rootFlags));
+    if (root && walk.root() != "/") root = openWithin(std::move(root), std::string_view(walk.root()).substr(1), rootFlags);
+    struct stat observed {};
+    if (!root || fstat(root.get(), &observed) != 0
+        || walk.identity() != RootIdentity{observed.st_dev, observed.st_ino}) return Fd();
+    return root;
+}
+
+bool precise(const ScanFileSignature &expected, const struct stat &observed)
+{
+    return S_ISREG(observed.st_mode) && expected.mtimeNanoseconds
+        && expected.size == observed.st_size && expected.mtimeSeconds == observed.st_mtim.tv_sec
+        && *expected.mtimeNanoseconds == observed.st_mtim.tv_nsec;
+}
+
+bool sameVersion(const struct stat &before, const struct stat &after)
+{
+    return before.st_dev == after.st_dev && before.st_ino == after.st_ino
+        && before.st_ctim.tv_sec == after.st_ctim.tv_sec && before.st_ctim.tv_nsec == after.st_ctim.tv_nsec;
+}
+
+class ReadBudget {
+public:
+    ReadBudget(std::uint64_t &readBytes, const std::function<bool()> &cancelled)
+        : count(readBytes), stopped(cancelled) {}
+
+    void checkpoint() const
+    {
+        if (stopped && stopped()) fail(CoreErrorCode::Cancelled, "Local binding read cancelled");
+    }
+
+    bool read(int fd, std::uint64_t offset, std::span<char> bytes)
+    {
+        while (!bytes.empty()) {
+            checkpoint();
+            if (bytes.size() > maxLocalBindingBytes - count)
+                fail(CoreErrorCode::ResourceRefused, "Local binding byte budget exceeded");
+            const auto size = pread(fd, bytes.data(), bytes.size(), static_cast<off_t>(offset));
+            if (size < 0 && errno == EINTR) continue;
+            if (size <= 0) return false;
+            const auto consumed = static_cast<std::size_t>(size);
+            offset += consumed;
+            count += consumed;
+            bytes = bytes.subspan(consumed);
+        }
+        return true;
+    }
+
+private:
+    std::uint64_t &count;
+    const std::function<bool()> &stopped;
+};
+
+std::optional<std::string> sha256(int fd, std::uint64_t offset, std::uint64_t size, ReadBudget &budget)
+{
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    std::array<char, 64 * 1024> buffer;
+    while (size > 0) {
+        const auto length = std::min<std::uint64_t>(buffer.size(), size);
+        if (!budget.read(fd, offset, std::span(buffer).first(length))) return {};
+        hash.addData(QByteArrayView(buffer.data(), static_cast<qsizetype>(length)));
+        offset += length;
+        size -= length;
+    }
+    return hash.result().toHex().toStdString();
+}
+
+// Ordinary RIFF PCM carries decoded samples directly. Require one complete
+// format and data chunk with the standard stereo channel order and exact size.
+std::optional<ContentMatch> wavePcm(int fd, std::uint64_t size, ReadBudget &budget)
+{
+    std::array<char, 12> header;
+    if (size < header.size() || !budget.read(fd, 0, header)) return {};
+    if (std::string_view(header.data(), 4) != "RIFF" || std::string_view(header.data() + 8, 4) != "WAVE"
+        || std::uint64_t(qFromLittleEndian<std::uint32_t>(header.data() + 4)) + 8 != size) return {};
+
+    std::uint32_t rate = 0, payload = 0;
+    std::uint64_t start = 0, offset = header.size();
+    for (unsigned chunks = 0; offset < size; ++chunks) {
+        std::array<char, 8> chunk;
+        if (chunks >= 64 || size - offset < chunk.size() || !budget.read(fd, offset, chunk)) return {};
+        const std::string_view name(chunk.data(), 4);
+        const auto length = qFromLittleEndian<std::uint32_t>(chunk.data() + 4);
+        offset += chunk.size();
+        const auto padded = std::uint64_t(length) + (length % 2);
+        if (padded > size - offset) return {};
+        if (name == "fmt ") {
+            std::array<char, 16> format;
+            if (rate || length != format.size() || !budget.read(fd, offset, format)) return {};
+            const auto field = [&](unsigned at) { return qFromLittleEndian<std::uint16_t>(format.data() + at); };
+            rate = qFromLittleEndian<std::uint32_t>(format.data() + 4);
+            if (field(0) != 1 || field(2) != 2 || field(12) != 4 || field(14) != 16
+                || rate < 8000 || rate > 192000
+                || qFromLittleEndian<std::uint32_t>(format.data() + 8) != 4 * rate) return {};
+        } else if (name == "data") {
+            if (start || !rate || length == 0 || length % 4) return {};
+            start = offset;
+            payload = length;
+        } else if (name == "LIST") {
+            std::array<char, 4> list;
+            if (length < list.size() || !budget.read(fd, offset, list)
+                || std::string_view(list.data(), list.size()) != "INFO") return {};
+        } else if (name != "JUNK" && name != "PAD " && name != "id3 " && name != "ID3 " && name != "bext") {
+            return {};
+        }
+        offset += padded;
+    }
+    if (!start || !rate) return {};
+    auto hash = sha256(fd, start, payload, budget);
+    if (!hash) return {};
+    return ContentMatch{ContentBasis::WaveStereoPcm16Sha256, std::move(*hash), rate, payload / 4};
+}
+
+constexpr std::array<std::string_view, 9> descriptorNames{
+    "title", "performer", "album", "date", "track", "disc", "recording-mbid", "release-mbid", "track-mbid"
+};
+
+struct ReadMedia {
+    ContentMatch whole;
+    std::optional<ContentMatch> pcm;
+    std::array<std::string, descriptorNames.size()> fields;
+    std::int64_t duration;
+};
+
+std::optional<ReadMedia> readMedia(const PlacementWalk &walk, const FilePlacement &file, ReadBudget &budget,
+    bool needPcm = true, std::string_view knownWhole = {})
+{
+    auto root = openRoot(walk);
+    if (!root) return {};
+    auto media = openWithin(std::move(root), file.relativePath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    struct stat before {}, after {}, located {};
+    if (!media || fstat(media.get(), &before) != 0 || !precise(file.signature, before) || before.st_size == 0)
+        return {};
+    const auto size = static_cast<std::uint64_t>(before.st_size);
+    auto whole = sha256(media.get(), 0, size, budget);
+    if (!whole) return {};
+    auto pcm = needPcm && *whole != knownWhole ? wavePcm(media.get(), size, budget) : std::nullopt;
+    budget.checkpoint();
+    const auto track = TagReader().read(QStringLiteral("/proc/self/fd/%1").arg(media.get()));
+    budget.checkpoint();
+    auto verifyRoot = openRoot(walk);
+    if (!verifyRoot) return {};
+    // Reopen the locator with O_PATH so checking it cannot open another stream.
+    auto locator = openWithin(std::move(verifyRoot), file.relativePath, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (fstat(media.get(), &after) != 0 || !precise(file.signature, after) || !sameVersion(before, after)
+        || !locator || fstat(locator.get(), &located) != 0 || !precise(file.signature, located)
+        || !sameVersion(after, located)) return {};
+    return ReadMedia{{ContentBasis::WholeFileSha256, std::move(*whole)}, std::move(pcm),
+        {track.title.toStdString(), track.artistName.toStdString(), track.albumTitle.toStdString(),
+            track.date.toStdString(), track.trackNumber > 0 ? std::to_string(track.trackNumber) : "",
+            track.discNumber > 0 ? std::to_string(track.discNumber) : "",
+            track.musicBrainz.recordingId.toStdString(), track.musicBrainz.releaseId.toStdString(),
+            track.musicBrainz.trackId.toStdString()},
+        track.scanError.isEmpty() ? track.durationMs : 0};
+}
+
+bool absent(const PlacementWalk &walk, const std::string &path)
+{
+    auto root = openRoot(walk);
+    if (!root) return false;
+    int error = 0;
+    return !openWithin(std::move(root), path, O_PATH | O_NOFOLLOW | O_CLOEXEC, &error) && error == ENOENT;
+}
+
+bool different(std::int64_t a, std::int64_t b)
+{
+    return a > 0 && b > 0 && std::max(a, b) - std::min(a, b) > std::max(std::int64_t(3000), std::min(a, b) / 50);
+}
+
+bool targetsSubject(const LinkKey &key, const std::string &subject)
+{
+    const auto *target = std::get_if<EntityTarget>(&key.to);
+    return target && target->id == subject;
+}
+
+std::vector<std::string> sourceHeads(const CoreStore &core, const std::string &file,
+    const LocalBindingTarget &target)
+{
+    auto held = checkedResult(core.find(file));
+    auto recording = checkedResult(core.find(target.recording));
+    if (!held || held->kind != "file" || !recording || recording->kind != "recording") return {};
+    if (target.subject != target.recording) {
+        auto track = checkedResult(core.find(target.subject));
+        if (!track || track->kind != "track" || !target.edition || track->release != target.edition) return {};
+        const auto plays = checkedResult(core.linkHeads({target.subject, "plays-recording", EntityTarget{target.recording}}));
+        if (plays.state != LinkState::Accepted || plays.negative) return {};
+    } else if (target.edition) {
+        return {};
+    }
+
+    std::vector<std::string> found;
+    for (auto &[key, heads] : checkedResult(core.fileBindingHeads(file))) {
+        if (heads.state == LinkState::Conflicted || heads.negative) return {};
+        if (heads.state != LinkState::Accepted) continue;
+        if (!targetsSubject(key, target.subject)) return {};
+        for (auto &id : heads.heads.ids) {
+            const auto revision = checkedResult(core.find(id));
+            if (!revision) continue;
+            const auto body = musicdata::decodeRecord(revision->body);
+            const auto rule = musicdata::textMember(body, "rule");
+            if (musicdata::textMember(body, "state") == "accepted"
+                && rule != localMoveRule && rule != restoredBindingRule) found.push_back(std::move(id));
+        }
+    }
+    return found;
+}
+
+void propose(const CoreStore &core, LocalBindingPreview &result, const LocalBindingCoordinate &candidate)
+{
+    const auto &target = result.target->subject;
+    bool supported = false;
+    for (const auto &[key, heads] : checkedResult(core.fileBindingHeads(candidate.placement.handle.file))) {
+        if (heads.state == LinkState::Conflicted || heads.negative
+            || (heads.state == LinkState::Accepted && !targetsSubject(key, target))) {
+            result.status = Status::ConflictingEvidence;
+            return;
+        }
+        supported |= heads.state == LinkState::Accepted;
+    }
+    if (supported) {
+        result.status = Status::AlreadyBound;
+        return;
+    }
+    result.status = Status::Qualified;
+    result.addition = LinkKey{candidate.placement.handle.file, "file-of", EntityTarget{target}};
+}
+
+const PlacementWalk *rootIn(std::span<const PlacementWalk> walks, std::string_view root)
+{
+    const auto item = std::ranges::find(walks, root, &PlacementWalk::root);
+    return item == walks.end() ? nullptr : &*item;
+}
+
+std::optional<Status> unusable(const CoreStore &core, const CoreInstallation &current,
+    std::string_view generation, std::uint64_t frontier, std::string_view stamp,
+    std::span<const PlacementWalk> walks, LocalBindingPolicy policy,
+    const std::function<bool()> &cancelled)
+{
+    if (cancelled && cancelled()) return Status::Cancelled;
+    if (!policy.enabled) return Status::Disabled;
+    if (!policy.changeLimit) return Status::ChangeLimit;
+    if (current.localGeneration != generation || current.frontier != frontier
+        || checkedResult(core.committedWriteStamp()) != stamp) return Status::Stale;
+    if (walks.empty()) return Status::Incomplete;
+    if (std::ranges::any_of(walks, &PlacementWalk::overLimit)) return Status::ReadLimit;
+    if (std::ranges::any_of(walks, [](const auto &walk) { return !openRoot(walk); })) return Status::Incomplete;
+    return {};
+}
+
+}
+
+struct HeldLocalSource::RootDirectory {
+    explicit RootDirectory(Fd fd) : descriptor(std::move(fd)) {}
+    Fd descriptor;
+};
+
+CoreResult<LocalBindingCut> LocalBindingCut::seal(const CoreStore &core, std::uint64_t acceptedFrontier,
+    std::vector<PlacementWalk> walks)
+{
+    return storeResult([&] {
+        LocalBindingCut result;
+        const auto installation = checkedResult(core.installation());
+        if (installation.frontier != acceptedFrontier)
+            fail(CoreErrorCode::StaleRevision, "Local binding cut does not match the last placement acknowledgement");
+        result.cut = installation.frontier;
+        result.generation = installation.localGeneration;
+        result.stamp = checkedResult(core.committedWriteStamp());
+        if (walks.size() > maxLocalBindingChanges)
+            fail(CoreErrorCode::ResourceRefused, "Too many local binding roots");
+        std::ranges::sort(walks, {}, &PlacementWalk::root);
+        std::size_t total = 0;
+        for (const auto &walk : walks) {
+            if (!result.walks.empty() && result.walks.back().root() == walk.root())
+                fail(CoreErrorCode::Rejected, "Duplicate local binding root");
+            if (checkedResult(core.fileRoot(walk.root())) != walk.scan())
+                fail(CoreErrorCode::StaleRevision, "Local binding root scan is obsolete");
+            total += walk.changes().size();
+            if (total > maxLocalBindingChanges)
+                fail(CoreErrorCode::ResourceRefused, "Too many local binding changes");
+            for (const auto &change : walk.changes()) {
+                const auto row = checkedResult(core.filePlacement(walk.scan().root, change.relativePath));
+                const auto prior = change.expectedVersion.value_or(0);
+                if (!row || prior == std::numeric_limits<std::int64_t>::max()
+                    || row->handle.version != prior + 1 || row->present != change.signature.has_value()
+                    || (change.signature && row->signature != *change.signature))
+                    fail(CoreErrorCode::StaleRevision, "Local binding walk does not match committed placements");
+            }
+            result.walks.push_back(walk);
+        }
+        return result;
+    });
+}
+
+CoreResult<HeldLocalSource> LocalBindingReader::hold(const CoreStore &core, const LocalBindingCut &cut,
+    std::string_view root, std::string_view path, const LocalBindingTarget &target,
+    const std::function<bool()> &cancelled)
+{
+    return storeResult([&] {
+        const auto *walk = rootIn(cut.walks, root);
+        if (!walk || checkedResult(core.committedWriteStamp()) != cut.stamp)
+            fail(CoreErrorCode::StaleRevision, "No current completed walk contains the source root");
+        auto directory = openRoot(*walk);
+        if (!directory) fail(CoreErrorCode::Unheld, "The placed source root is unavailable");
+        const auto file = checkedResult(core.filePlacement(walk->scan().root, path));
+        if (!file || !file->present) fail(CoreErrorCode::Unheld, "No placed local source");
+        auto heads = sourceHeads(core, file->handle.file, target);
+        if (heads.empty()) fail(CoreErrorCode::Unheld, "No independent accepted source binding");
+        std::uint64_t bytes = 0;
+        ReadBudget budget(bytes, cancelled);
+        auto observed = readMedia(*walk, *file, budget);
+        const auto recording = checkedResult(core.find(target.recording));
+        const auto body = musicdata::decodeRecord(recording->body);
+        const auto title = musicdata::textMember(body, "title");
+        const auto *duration = musicdata::member(body, "duration_ms");
+        const auto *milliseconds = duration ? std::get_if<std::uint64_t>(&duration->data) : nullptr;
+        if (!observed || observed->duration <= 0 || !milliseconds || !*milliseconds
+            || *milliseconds > std::uint64_t(std::numeric_limits<std::int64_t>::max())
+            || different(observed->duration, static_cast<std::int64_t>(*milliseconds))
+            || (!title.empty() && !observed->fields[0].empty() && title != observed->fields[0]))
+            fail(CoreErrorCode::Unheld, "Cannot read the placed source version");
+        HeldLocalSource source({walk->scan(), walk->root(), *file}, walk->identity(), target);
+        // Keep the observed inode allocated for this in-process source proof.
+        source.rootDirectory = std::make_shared<HeldLocalSource::RootDirectory>(std::move(directory));
+        source.sourceHeads = std::move(heads);
+        source.wholeFile = std::move(observed->whole);
+        source.pcm = std::move(observed->pcm);
+        source.fields = std::move(observed->fields);
+        source.duration = observed->duration;
+        return source;
+    });
+}
+
+CoreResult<LocalBindingPreview> LocalBindingReader::move(const CorePath &path, const LocalBindingCut &cut,
+    const HeldLocalSource &source, LocalBindingPolicy policy, const std::function<bool()> &cancelled)
+{
+    return storeResult([&] {
+        auto core = checkedResult(CoreStore::open(path));
+        const auto current = checkedResult(core.installation());
+        LocalBindingPreview result;
+        result.frontier = current.frontier;
+        result.rule = localMoveRule;
+        result.formerFile = source.former.placement.handle.file;
+        result.former = source.former;
+        result.target = source.target;
+
+        if (const auto error = unusable(core, current, cut.generation, cut.cut, cut.stamp, cut.walks, policy, cancelled)) {
+            result.status = *error;
+            return result;
+        }
+        const auto &old = source.former;
+        const auto *walk = rootIn(cut.walks, old.root);
+        if (!walk || walk->identity() != source.originalRoot || walk->scan().generation != old.scan.generation
+            || walk->scan().root != old.scan.root || walk->scan().epoch <= old.scan.epoch) return result;
+        const auto held = checkedResult(core.filePlacement(old.scan.root, old.placement.relativePath));
+        if (!held || held->handle.file != old.placement.handle.file
+            || held->signature != old.placement.signature) {
+            result.status = Status::Stale;
+            return result;
+        }
+        if (held->present || !absent(*walk, old.placement.relativePath)) {
+            result.status = Status::SourceStillPresent;
+            return result;
+        }
+        const auto gone = std::ranges::find(walk->changes(), old.placement.relativePath, &ScanFileChange::relativePath);
+        if (gone == walk->changes().end() || gone->signature || gone->expectedVersion != old.placement.handle.version)
+            return result;
+        result.sourceHeads = sourceHeads(core, old.placement.handle.file, source.target);
+        if (result.sourceHeads.empty() || result.sourceHeads != source.sourceHeads) {
+            result.status = Status::SourceUnverified;
+            return result;
+        }
+
+        ReadBudget budget(result.bytesRead, cancelled);
+        std::optional<std::size_t> winner;
+        bool disagree = false;
+        try {
+            for (const auto &candidateRoot : cut.walks) {
+                auto changes = candidateRoot.changes() | std::views::filter([](const auto &change) {
+                    return change.signature.has_value();
+                });
+                for (const auto &change : changes) {
+                    budget.checkpoint();
+                    auto file = checkedResult(core.filePlacement(candidateRoot.scan().root, change.relativePath));
+                    if (!file) fail(CoreErrorCode::StaleRevision, "Local binding candidate changed");
+                    const auto media = readMedia(candidateRoot, *file, budget,
+                        source.pcm.has_value(), source.wholeFile.sha256);
+                    if (!media) {
+                        result.witness.reset();
+                        result.corroboratedFields.clear();
+                        result.status = Status::Incomplete;
+                        return result;
+                    }
+                    std::optional<ContentMatch> witness;
+                    if (source.wholeFile == media->whole) witness = media->whole;
+                    else if (source.pcm && source.pcm == media->pcm) witness = media->pcm;
+
+                    const bool sameDescription = std::ranges::all_of(std::views::iota(0u, 5u), [&](auto i) {
+                        return !source.fields[i].empty() && source.fields[i] == media->fields[i];
+                    });
+                    const bool conflict = different(source.duration, media->duration)
+                        || std::ranges::any_of(std::views::iota(std::size_t(0), source.fields.size()), [&](auto i) {
+                            return !source.fields[i].empty() && !media->fields[i].empty() && source.fields[i] != media->fields[i];
+                        });
+                    const bool comparable = source.pcm && media->pcm;
+                    const bool possible = witness || (!comparable
+                        && (file->signature == old.placement.signature || (sameDescription && !conflict)));
+                    if (!possible) {
+                        disagree |= comparable && (file->signature == old.placement.signature || sameDescription);
+                        continue;
+                    }
+                    result.candidates.push_back({candidateRoot.scan(), candidateRoot.root(), std::move(*file)});
+                    if (witness && !conflict && media->duration > 0 && !change.expectedVersion) {
+                        winner = result.candidates.size() - 1;
+                        result.witness = std::move(witness);
+                        result.corroboratedFields.clear();
+                        for (std::size_t i = 0; i < descriptorNames.size(); ++i) {
+                            if (!source.fields[i].empty() && source.fields[i] == media->fields[i])
+                                result.corroboratedFields.push_back(descriptorNames[i]);
+                        }
+                    } else {
+                        disagree |= conflict;
+                    }
+                }
+            }
+            budget.checkpoint();
+        } catch (const detail::Failure &error) {
+            if (error.error.code == CoreErrorCode::ResourceRefused) result.status = Status::ReadLimit;
+            else if (error.error.code == CoreErrorCode::Cancelled) result.status = Status::Cancelled;
+            else throw;
+            result.witness.reset();
+            result.corroboratedFields.clear();
+            return result;
+        }
+
+        if (result.candidates.size() > 1) result.status = Status::Ambiguous;
+        else if (disagree) result.status = Status::ConflictingEvidence;
+        else if (winner && absent(*walk, old.placement.relativePath))
+            propose(core, result, result.candidates[*winner]);
+        else if (winner) result.status = Status::SourceStillPresent;
+        else result.status = result.candidates.empty() ? Status::NoCandidate : Status::InsufficientContent;
+        if (!result.addition && result.status != Status::AlreadyBound) {
+            result.witness.reset();
+            result.corroboratedFields.clear();
+        }
+        return result;
+    });
+}
+
+CoreResult<LocalBindingPreview> LocalBindingReader::restore(const CorePath &path, const LocalBindingCut &cut,
+    const LinkKey &former, const LocalBindingTarget &target, const HeldLocalSource *local,
+    LocalBindingPolicy policy, const std::function<bool()> &cancelled)
+{
+    return storeResult([&] {
+        auto core = checkedResult(CoreStore::open(path));
+        const auto current = checkedResult(core.installation());
+        LocalBindingPreview result;
+        result.frontier = current.frontier;
+        result.rule = restoredBindingRule;
+        result.formerFile = former.from;
+        result.target = target;
+        if (const auto error = unusable(core, current, cut.generation, cut.cut, cut.stamp, cut.walks, policy, cancelled)) {
+            result.status = *error;
+            return result;
+        }
+        const auto record = checkedResult(core.find(former.from));
+        if (!record || record->kind != "file" || former.relation != "file-of"
+            || !targetsSubject(former, target.subject)) {
+            result.status = Status::SourceUnverified;
+            return result;
+        }
+        const auto body = musicdata::decodeRecord(record->body);
+        const auto locator = musicdata::textMember(body, "locator");
+        const auto url = QUrl::fromEncoded(QByteArrayView(locator.data(), static_cast<qsizetype>(locator.size())).toByteArray(), QUrl::StrictMode);
+        if (!url.isLocalFile() || !url.host().isEmpty() || url.hasQuery() || url.hasFragment()) {
+            result.status = Status::SourceUnverified;
+            return result;
+        }
+        const auto carried = checkedResult(core.linkHeads(former, {AssertionTrust::Scope::All, {}}));
+        if (carried.state != LinkState::Accepted || carried.negative) {
+            result.status = Status::SourceUnverified;
+            return result;
+        }
+        result.sourceHeads = carried.heads.ids;
+        const auto localPath = url.toLocalFile();
+        if (QUrl::fromLocalFile(localPath).toEncoded() != QByteArrayView(locator.data(), static_cast<qsizetype>(locator.size()))) {
+            result.status = Status::SourceUnverified;
+            return result;
+        }
+        const auto absolute = QFile::encodeName(localPath).toStdString();
+        for (const auto &walk : cut.walks) {
+            const auto prefix = walk.root() == "/" ? walk.root() : walk.root() + '/';
+            if (!absolute.starts_with(prefix) || absolute.size() <= prefix.size()) continue;
+            const auto file = core.filePlacement(walk.scan().root, std::string_view(absolute).substr(prefix.size()));
+            if (file && *file && (*file)->present)
+                result.candidates.push_back({walk.scan(), walk.root(), **file});
+            else if (!file && file.error().code != CoreErrorCode::Rejected)
+                throw detail::Failure{file.error()};
+        }
+        if (!local || local->former.scan.generation != current.localGeneration
+            || local->former.placement.handle.file != former.from) {
+            result.status = result.candidates.size() > 1 ? Status::Ambiguous : Status::RestoreProvenanceUnknown;
+            return result;
+        }
+        result.former = local->former;
+        const auto *walk = rootIn(cut.walks, local->former.root);
+        if (!walk) return result;
+        result.sourceHeads = sourceHeads(core, former.from, target);
+        if (result.sourceHeads.empty() || result.sourceHeads != local->sourceHeads
+            || target.recording != local->target.recording || target.subject != local->target.subject
+            || target.edition != local->target.edition) {
+            result.status = Status::SourceUnverified;
+            return result;
+        }
+        if (result.candidates.size() != 1) {
+            result.status = result.candidates.empty() ? Status::NoCandidate : Status::Ambiguous;
+            return result;
+        }
+        const auto &candidate = result.candidates.front();
+        if (walk->identity() != local->originalRoot || candidate.scan.root != local->former.scan.root
+            || candidate.placement.handle != local->former.placement.handle
+            || candidate.placement.signature != local->former.placement.signature) {
+            result.status = Status::Stale;
+            return result;
+        }
+        ReadBudget budget(result.bytesRead, cancelled);
+        try {
+            auto media = readMedia(*walk, candidate.placement, budget, false);
+            if (media && media->whole == local->wholeFile) {
+                result.status = Status::AlreadyBound;
+                result.witness = std::move(media->whole);
+            } else {
+                result.status = Status::ConflictingEvidence;
+            }
+        } catch (const detail::Failure &error) {
+            if (error.error.code == CoreErrorCode::ResourceRefused) result.status = Status::ReadLimit;
+            else if (error.error.code == CoreErrorCode::Cancelled) result.status = Status::Cancelled;
+            else throw;
+        }
+        return result;
+    });
+}
+
+}

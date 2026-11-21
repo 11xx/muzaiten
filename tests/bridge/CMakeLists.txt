@@ -7,5 +7,5 @@ target_link_libraries(test_legacy_bridge_caller PRIVATE muzaiten_domain muzaiten
 add_test(NAME test_legacy_bridge
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_bridge.py"
         "$<TARGET_FILE:test_legacy_bridge_caller>" "$<TARGET_FILE:mdm-conform>"
-        "${MUZAITEN_MUSICDATA_CONTRACT}" "$<TARGET_FILE:test_domain_core_caller>")
+        "${MUZAITEN_MUSICDATA_CONTRACT}" "$<TARGET_FILE:test_domain_core_caller>" "$<TARGET_FILE:test_domain_file_placement_caller>")
 set_tests_properties(test_legacy_bridge PROPERTIES TIMEOUT 90)

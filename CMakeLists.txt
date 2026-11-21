@@ -994,7 +994,8 @@ if(PIPEWIRE_FOUND)
     target_compile_definitions(muzaiten_playback PRIVATE MUZAITEN_HAVE_PIPEWIRE=1)
 endif()
 
-add_library(muzaiten_scanner STATIC ${MUZAITEN_SCANNER_SOURCES})
+add_library(muzaiten_scanner STATIC ${MUZAITEN_SCANNER_SOURCES}
+    src/domain/binding/LocalFileBinding.cpp)
 muzaiten_configure_library(muzaiten_scanner)
 target_link_libraries(muzaiten_scanner PUBLIC
     muzaiten_core

@@ -227,6 +227,9 @@ public:
     CoreResult<std::vector<Holding>> extensionsAbout(std::string_view subject, unsigned limit) const;
 
     CoreResult<LinkHeads> linkHeads(const LinkKey &key, AssertionTrust trust = {}) const;
+    CoreResult<std::vector<std::pair<LinkKey, LinkHeads>>> fileBindingHeads(std::string_view file) const;
+    // Includes committed private writer operations that leave the catalogue frontier unchanged.
+    CoreResult<std::string> committedWriteStamp() const;
     CoreResult<AssertionHeads> annotationHeads(const AnnotationKey &key, AssertionTrust trust = {}) const;
     CoreResult<AliasGroup> canonical(AliasRelation relation, std::string_view member,
         AssertionTrust trust = {}) const;

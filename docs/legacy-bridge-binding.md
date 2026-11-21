@@ -127,6 +127,50 @@ evidence, and exact alias proposals. The placement owner establishes current
 bucket completeness and revision ownership before applying the proposals.
 See [Recording-MBID binding preview](core-store.md#recording-mbid-binding-preview).
 
+## Local move and restored binding previews
+
+`org.muzaiten.local-move/1` takes a checked former local source and completed
+placement walks of the relevant selected roots. The former source identifies an
+exact file version, an independently accepted `file-of` endpoint and a held
+recording with a compatible duration. A track endpoint also identifies its held
+edition and has an accepted `plays-recording` link to that recording.
+
+A move requires that the old locator was retired by an acknowledged, complete
+walk of the original root, and is still absent. The old and current roots are
+checked by device and inode. A new locator must have its own file ID. The
+preview examines the positive placement deltas from the relevant walks and
+requires one surviving candidate. Precise size and nanosecond mtime connect a
+read to its placement version. Title, performer, edition label, date, track and
+disc, duration and stated recording, release and track identifiers can reveal
+disagreements. Identical descriptors or signatures leave a candidate when
+exact content evidence is missing.
+
+The content witnesses are private SHA-256 of the whole file, or SHA-256 of one
+complete stereo 16-bit little-endian PCM stream in standard RIFF/WAVE at its
+native rate and left/right order. The PCM witness includes its rate and frame
+count. That comparison tolerates a metadata edit while preserving channel and
+sample identity. The feature index's mono digest and approximate fingerprints
+provide no qualification. Reads use the native pathname relative to a checked
+root, reject symlinks and verify the opened file and locator again. The preview
+examines up to 64 changed placement coordinates and streams up to 32 MiB for
+proof. An unchanged enumeration produces no move candidates.
+
+`org.muzaiten.restored-binding/1` can confirm an unchanged local source when its
+in-process proof and original binding are still current in the selected
+generation. It can display a locator candidate from a private carrier, including
+the exact carried file and link IDs. A B0 bundle records portable provenance.
+Its locator and second-resolution signature cannot establish the local
+installation's placement, and the preview does not open the carried URL.
+
+Both previews read a committed Core cut and check the private writer stamp as
+well as the catalogue frontier. A new placement transaction can stale a plan
+without advancing the catalogue frontier. A cancelled, partial or unavailable
+walk supplies no completion proof. Preview results leave existing file IDs,
+acceptances and listening references in place. The scanner writer must
+establish the authoritative capture set, rule revision ownership and
+commit-time preconditions before applying a plan. Local file reads and previews
+do not write tags or queue reports.
+
 ## Restore and host state
 
 The production codec seals the root, and the native strict reader checks the
