@@ -3,6 +3,15 @@
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "cli/SearchCli.h"
+#include "mpris/MprisService.h"
+#include "ipc/IpcSocket.h"
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusObjectPath>
+#include <QDBusVariant>
+#include <QDBusArgument>
+#include <QLocalSocket>
+#include <QProcess>
 #include "search/SearchSource.h"
 #include "search/SearchWorker.h"
 #include "domain/DomainCoordinator.h"
@@ -489,6 +498,8 @@ private slots:
     void coreHistoryParity();
     void coreFlagsParity();
     void coreRadioParity();
+    void portableControls();
+    void remoteMetadataRedaction();
     void coreHistoryDesktop();
 };
 
@@ -2337,6 +2348,266 @@ void LocalFileExplorerTest::coreFlagsParity()
     QVERIFY(!QFileInfo::exists(stores.history(false).path()));
     QCOMPARE(legacyHistoryStatements.load(), 0);
     QCOMPARE(legacyRadioStatements.load(), 0);
+}
+
+void LocalFileExplorerTest::remoteMetadataRedaction()
+{
+    MprisService service(nullptr, false);
+    Track track;
+    track.path = u"https://user:credential@example.invalid/media?lease=private-token"_s;
+    track.parentDir = track.filename = track.path;
+    service.setTrack(track);
+    QVERIFY(!service.metadata().contains(u"xesam:url"_s));
+    QVERIFY(!service.metadata().contains(u"xesam:title"_s));
+    QVERIFY(!service.currentTrackJson().contains(u"credential"_s));
+    QVERIFY(!service.currentTrackJson().contains(u"private-token"_s));
+
+    QTemporaryDir state;
+    QVERIFY(state.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    NavigationFixture desktop([] { return new RuntimeTest::InertPlayback; }, RuntimeHost::Mode::Threaded);
+    QVERIFY(desktop.start());
+    const auto ipc = radioQuery(desktop, [track](AppCore &core) {
+        core.player()->resetQueue({track});
+        core.player()->presentTrack(core.player()->queue().front());
+        return QJsonObject{{u"queue"_s, core.handleIpcCommand(u"queue"_s, {})},
+                           {u"status"_s, core.handleIpcCommand(u"status"_s, {})}};
+    });
+    QCOMPARE(ipc.value(u"queue"_s).toObject().value(u"tracks"_s).toArray().size(), 1);
+    QVERIFY(ipc.value(u"status"_s).toObject().value(u"file"_s).isObject());
+    const auto payload = QJsonDocument(ipc).toJson();
+    QVERIFY(!payload.contains("credential") && !payload.contains("private-token"));
+    QVERIFY(desktop.shutdown());
+
+    track.path = u"muzaiten-ext:fixture/https%3A%2F%2Fexample.invalid%2Fprivate-token"_s;
+    service.setTrack(track);
+    QVERIFY(!service.metadata().contains(u"xesam:url"_s));
+    QVERIFY(!service.currentTrackJson().contains(u"private-token"_s));
+
+    track.path = u"muzaiten-ext:fixture/opaque-item"_s;
+    service.setTrack(track);
+    QCOMPARE(service.metadata().value(u"xesam:url"_s).toString(), track.path);
+    QVERIFY(!service.currentTrackJson().contains(u"private-token"_s));
+}
+
+void LocalFileExplorerTest::portableControls()
+{
+    QTemporaryDir state, media, legacy;
+    QVERIFY(state.isValid() && media.isValid() && legacy.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    QVERIFY(initializePair(stores.profile(), generation));
+    const auto a = media.filePath(u"first.wav"_s);
+    const auto b = media.filePath(u"second.wav"_s);
+    QVERIFY(taggedAudio(a, nullptr, "Portable first"));
+    QVERIFY(taggedAudio(b, nullptr, "Portable second"));
+    const auto c = media.filePath(u"third.wav"_s);
+    const auto d = media.filePath(u"fourth.wav"_s);
+    QVERIFY(taggedAudio(c, nullptr, "Radio candidate one"));
+    QVERIFY(taggedAudio(d, nullptr, "Radio candidate two"));
+    QVERIFY(retagAudio(c, "Candidate artist A", "Candidate album A"));
+    QVERIFY(retagAudio(d, "Candidate artist B", "Candidate album B"));
+    QStringList fixturePaths{a, b, c, d};
+    for (int i = 0; i < 3; ++i) {
+        const auto path = media.filePath(u"fixture-%1.wav"_s.arg(i));
+        const auto title = u"Taste fixture %1"_s.arg(i).toUtf8();
+        QVERIFY(taggedAudio(path, nullptr, title.constData()));
+        fixturePaths.append(path);
+    }
+    for (const auto &path : fixturePaths) {
+        TagLib::FileRef file(QFile::encodeName(path).constData(), false);
+        QVERIFY(!file.isNull());
+        auto tags = file.file()->properties();
+        tags.insert("GENRE", TagLib::StringList{TagLib::String("Synth rock")});
+        tags.insert("COMPOSER", TagLib::StringList{TagLib::String("Fixture composer")});
+        QVERIFY(file.file()->setProperties(tags).isEmpty() && file.file()->save());
+    }
+    {
+        NavigationFixture desktop([] { return new RuntimeTest::InertPlayback; }, RuntimeHost::Mode::Threaded);
+        QVERIFY(desktop.start({}, 10000, &generation));
+        QVERIFY(awaitScan(desktop, media.path()));
+        QVERIFY(desktop.shutdown());
+    }
+    const auto features = stores.features();
+    sqlite3 *analysis = nullptr;
+    QCOMPARE(sqlite3_open(QFile::encodeName(features).constData(), &analysis), SQLITE_OK);
+    {
+        const QScopeGuard close([&] { sqlite3_close(analysis); });
+        const auto schema = QByteArray("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);"
+            "INSERT INTO meta VALUES('schema_version','5');"
+            "CREATE TABLE files(path TEXT PRIMARY KEY,content_group_id INTEGER,status TEXT);");
+        QCOMPARE(sqlite3_exec(analysis, schema.constData(), nullptr, nullptr, nullptr), SQLITE_OK);
+        for (const auto &path : {a, b, media.filePath(u"missing.wav"_s)}) {
+            auto *sql = sqlite3_mprintf("INSERT INTO files VALUES(%Q,7,'ok')", QFile::encodeName(path).constData());
+            const auto result = sqlite3_exec(analysis, sql, nullptr, nullptr, nullptr);
+            sqlite3_free(sql);
+            QCOMPARE(result, SQLITE_OK);
+        }
+    }
+
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert(u"MUZAITEN_STORE_GENERATION"_s, QString::fromStdString(generation.text()));
+    const QDir testDirectory(QCoreApplication::applicationDirPath());
+    const auto guard = testDirectory.filePath(u"libtest_portable_sql_guard.so"_s);
+    QVERIFY(QFileInfo(guard).isFile());
+    environment.insert(u"LD_PRELOAD"_s, guard);
+    const auto build = testDirectory.absoluteFilePath(u".."_s);
+    const auto app = qEnvironmentVariable("MUZAITEN_PORTABLE_APP", QDir(build).filePath(u"muzaiten"_s));
+    const auto ctl = qEnvironmentVariable("MUZAITEN_PORTABLE_CTL", QDir(build).filePath(u"muzaitenctl"_s));
+    struct Result { int code; QByteArray output, error; };
+    const auto run = [&](QStringList args) {
+        QProcess process;
+        process.setProcessEnvironment(environment);
+        process.start(ctl, args);
+        if (!process.waitForFinished(10000)) return Result{-1, {}, process.errorString().toUtf8()};
+        return Result{process.exitCode(), process.readAllStandardOutput(), process.readAllStandardError()};
+    };
+
+    const auto selectedId = environment.value(u"MUZAITEN_STORE_GENERATION"_s);
+    environment.remove(u"MUZAITEN_STORE_GENERATION"_s);
+    const auto legacyRead = run({u"search"_s, u"--refresh"_s, u"Portable first"_s});
+    QCOMPARE(legacyRead.code, 87);
+    QVERIFY(legacyRead.error.contains("legacy storage: tracks"));
+    environment.insert(u"MUZAITEN_STORE_GENERATION"_s, selectedId);
+
+    const auto search = run({u"search"_s, u"Portable first"_s, u"--json"_s});
+    QVERIFY2(search.code == 0, search.error.constData());
+    const auto results = QJsonDocument::fromJson(search.output).array();
+    QCOMPARE(results.size(), 1);
+    const auto portable = results.first().toObject().value(u"portable"_s).toObject();
+    const auto recording = portable.value(u"recording_id"_s).toString();
+    const auto file = portable.value(u"file_id"_s).toString();
+    QVERIFY(recording.startsWith(u"recording_"_s));
+    QVERIFY(file.startsWith(u"file_"_s));
+    const auto absent = QString::fromStdString(domain::GenerationId::mint().text());
+    environment.insert(u"MUZAITEN_STORE_GENERATION"_s, absent);
+    const auto missing = run({u"search"_s, u"Portable first"_s});
+    QVERIFY(missing.code != 0 && missing.error.contains("unavailable"));
+    const auto escape = QDir(stores.profile().data).filePath(u"generations/"_s + absent);
+    QVERIFY(QFile::link(media.path(), escape));
+    const auto escaped = run({u"search"_s, u"Portable first"_s});
+    QVERIFY(escaped.code != 0 && escaped.error.contains("escapes the isolated state root"));
+    QVERIFY(QFile::remove(escape));
+    environment.insert(u"MUZAITEN_STORE_GENERATION"_s, selectedId);
+
+    const auto genres = run({u"genre-report"_s, u"--json"_s});
+    QVERIFY2(genres.code == 0, genres.error.constData());
+    QVERIFY(genres.output.contains("synth rock"));
+    const auto taste = run({u"radio-taste"_s, u"export"_s, state.filePath(u"taste.json"_s), u"--opt-in"_s, u"--dry-run"_s});
+    QVERIFY2(taste.code == 0, taste.error.constData());
+    const auto learn = run({u"radio-learn"_s, u"--dry-run"_s});
+    QVERIFY(learn.code != 0);
+    QVERIFY2(learn.error.contains("not enough listening data yet (have 0"), learn.error.constData());
+    auto groups = run({u"duplicate-groups"_s, u"--json"_s});
+    QVERIFY2(groups.code == 0 && groups.output.contains(a.toUtf8()), groups.error.constData());
+    const auto invalidPin = run({u"pin-copy"_s, u"7"_s, media.filePath(u"missing.wav"_s)});
+    QVERIFY(invalidPin.code != 0 && invalidPin.error.contains("not a Core file"));
+    const auto pin = run({u"pin-copy"_s, u"7"_s, b, u"--json"_s});
+    QVERIFY2(pin.code == 0, pin.error.constData());
+    groups = run({u"duplicate-groups"_s, u"--json"_s});
+    QCOMPARE(QJsonDocument::fromJson(groups.output).array().first().toObject().value(u"pin"_s).toString(), b);
+    QCOMPARE(run({u"unpin-copy"_s, u"7"_s}).code, 0);
+    groups = run({u"duplicate-groups"_s, u"--json"_s});
+    QVERIFY(QJsonDocument::fromJson(groups.output).array().first().toObject().value(u"pin"_s).toString().isEmpty());
+
+    QProcess player;
+    player.setProcessEnvironment(environment);
+    player.start(app, QStringList{});
+    QVERIFY(player.waitForStarted());
+    const QScopeGuard shutDown([&] {
+        if (player.state() == QProcess::NotRunning) return;
+        player.terminate();
+        if (!player.waitForFinished(6000)) { player.kill(); player.waitForFinished(); }
+    });
+    const auto ipc = [&](QStringList args) { return QJsonDocument::fromJson(run(args << u"--json"_s).output).object(); };
+    QJsonObject status;
+    const bool answered = QTest::qWaitFor([&] {
+        status = ipc({u"status"_s});
+        return status.value(u"ok"_s).toBool() || player.state() == QProcess::NotRunning;
+    }, 10000);
+    QVERIFY2(answered && status.value(u"ok"_s).toBool(), player.readAllStandardError().constData());
+    QCOMPARE(status.value(u"generation"_s).toString(), QString::fromStdString(generation.text()));
+    {
+        QLocalSocket socket;
+        socket.connectToServer(IpcSocket::serverPath(AppPaths::stateDir(stores.profile(), false)));
+        QVERIFY(socket.waitForConnected(1000));
+        socket.write("{\"command\":\"search\",\"args\":{\"query\":\"Portable first\"}}\n");
+        QVERIFY(socket.waitForBytesWritten(1000));
+        while (!socket.canReadLine() && socket.waitForReadyRead(1000)) {}
+        const auto live = QJsonDocument::fromJson(socket.readLine()).object().value(u"results"_s).toArray();
+        QCOMPARE(live.size(), 1);
+        QCOMPARE(live.first().toObject().value(u"portable"_s).toObject().value(u"file_id"_s).toString(), file);
+    }
+    QVERIFY(ipc({u"enqueue"_s, u"--recording"_s, recording}).value(u"ok"_s).toBool());
+    QVERIFY(ipc({u"enqueue"_s, a}).value(u"ok"_s).toBool());
+    const auto queue = ipc({u"queue"_s});
+    const auto tracks = queue.value(u"tracks"_s).toArray();
+    QCOMPARE(tracks.size(), 2);
+    const auto first = tracks.at(0).toObject().value(u"portable"_s).toObject();
+    const auto second = tracks.at(1).toObject().value(u"portable"_s).toObject();
+    QCOMPARE(first.value(u"file_id"_s).toString(), file);
+    QCOMPARE(second.value(u"recording_id"_s).toString(), recording);
+    QVERIFY(first.value(u"occurrence_id"_s) != second.value(u"occurrence_id"_s));
+    const auto revision = queue.value(u"revision"_s).toInteger();
+    const auto jump = [&](const QJsonObject &row, qint64 expected) {
+        return ipc({u"jump"_s, row.value(u"occurrence_id"_s).toString(), u"--revision"_s, QString::number(expected)});
+    };
+    QVERIFY(!jump(second, revision - 1).value(u"ok"_s).toBool());
+    QVERIFY(!ipc({u"jump"_s, u"occurrence_00000000000000000000000000"_s}).value(u"ok"_s).toBool());
+    QVERIFY(jump(first, revision).value(u"ok"_s).toBool());
+    const auto dbus = [](const QString &interface, const QString &property) {
+        auto message = QDBusMessage::createMethodCall(u"org.mpris.MediaPlayer2.muzaiten"_s,
+            u"/org/mpris/MediaPlayer2"_s, u"org.freedesktop.DBus.Properties"_s, u"Get"_s);
+        message.setArguments({interface, property});
+        const auto response = QDBusConnection::sessionBus().call(message, QDBus::Block, 2000);
+        return response.arguments().value(0).value<QDBusVariant>().variant();
+    };
+    const auto trackId = [&] {
+        const auto metadata = dbus(u"org.mpris.MediaPlayer2.Player"_s, u"Metadata"_s);
+        return qdbus_cast<QVariantMap>(metadata).value(u"mpris:trackid"_s).value<QDBusObjectPath>().path();
+    };
+    const auto id1 = trackId();
+    QVERIFY(!id1.isEmpty());
+    QVERIFY(ipc({u"play-file"_s, u"--occurrence"_s, second.value(u"occurrence_id"_s).toString()})
+        .value(u"ok"_s).toBool());
+    const auto id2 = trackId();
+    QVERIFY(!id2.isEmpty() && id2 != id1);
+    const auto current = QJsonDocument::fromJson(dbus(u"org.muzaiten.Player"_s, u"CurrentTrackJson"_s).toString().toUtf8()).object();
+    QCOMPARE(current.value(u"portable"_s).toObject().value(u"occurrence_id"_s), second.value(u"occurrence_id"_s));
+    QCOMPARE(current.value(u"track"_s).toObject().value(u"composer"_s).toString(), u"Fixture composer"_s);
+
+    const auto rating = ipc({u"rate"_s, u"raw"_s, u"67"_s, u"--recording"_s, recording}).value(u"ratingEdit"_s).toObject();
+    QCOMPARE(rating.value(u"value"_s).toInt(), 67);
+    QCOMPARE(rating.value(u"recording"_s).toString(), recording);
+    QVERIFY(rating.value(u"id"_s).toString().startsWith(u"edit_"_s));
+    for (const auto &value : {u"like"_s, u"dislike"_s, u"clear"_s}) {
+        const auto choice = ipc({u"prefer"_s, value, u"--occurrence"_s, second.value(u"occurrence_id"_s).toString()});
+        const auto receipt = choice.value(u"preferenceEdit"_s).toObject();
+        QCOMPARE(receipt.value(u"subject"_s).toString(), recording);
+        QCOMPARE(receipt.value(u"value"_s), value == u"clear"_s ? QJsonValue(QJsonValue::Null) : QJsonValue(value));
+    }
+    QVERIFY(ipc({u"play-file"_s, u"--file"_s, file}).value(u"ok"_s).toBool());
+    QCOMPARE(ipc({u"start-radio"_s, u"--recording"_s, recording}).value(u"radio"_s).toString(), u"started"_s);
+    QJsonArray picks;
+    QTRY_VERIFY_WITH_TIMEOUT((picks = ipc({u"radio-reasons"_s}).value(u"picks"_s).toArray()).size() > 0, 5000);
+    const auto picked = picks.first().toObject().value(u"portable"_s).toObject();
+    QVERIFY(picked.contains(u"recording_id"_s) && picked.contains(u"file_id"_s) && picked.contains(u"occurrence_id"_s));
+    QVERIFY(!QFileInfo::exists(stores.history(false).path()));
+
+    player.terminate();
+    QVERIFY(player.waitForFinished(6000));
+    environment.insert(u"MUZAITEN_STATE_ROOT"_s, legacy.path());
+    environment.remove(u"MUZAITEN_STORE_GENERATION"_s);
+    environment.remove(u"LD_PRELOAD"_s);
+    player.setProcessEnvironment(environment);
+    player.start(app, QStringList{});
+    QVERIFY(player.waitForStarted());
+    QTRY_VERIFY_WITH_TIMEOUT((status = ipc({u"status"_s})).value(u"ok"_s).toBool(), 5000);
+    QVERIFY(!status.contains(u"generation"_s));
+    const auto refused = ipc({u"prefer"_s, u"like"_s});
+    QVERIFY(!refused.value(u"ok"_s).toBool());
+    QCOMPARE(refused.value(u"error"_s).toString(), u"Portable annotations require a Core generation"_s);
 }
 
 void LocalFileExplorerTest::coreRadioParity()

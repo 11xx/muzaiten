@@ -2759,6 +2759,49 @@ void MainWindow::openCatalogue(const QString &extensionId, const QString &destin
                 dialog->open();
             });
         connect(m_catalogueView, &ExtensionCatalogueView::destinationRequested, this, &MainWindow::openCatalogue);
+        connect(m_catalogueView, &ExtensionCatalogueView::actionRequested, this,
+            [this](ExtensionCatalogue::ActionSelection selection, const QString &title,
+                   const QVector<ExtensionActionField> &fields) {
+                const auto submit = [this, selection](QJsonObject input) {
+                    m_core->post([owner = QPointer<MainWindow>(this), selection, input = std::move(input)](AppCore &core) {
+                        core.submitCatalogueAction(selection, input, [owner](QJsonObject reply) {
+                            if (!owner) return;
+                            QMetaObject::invokeMethod(owner, [owner, reply = std::move(reply)] {
+                                if (!owner) return;
+                                const auto error = reply.value(QStringLiteral("error")).toString();
+                                const auto message = reply.value(QStringLiteral("message")).toString();
+                                owner->statusBar()->showMessage(error.isEmpty()
+                                    ? (message.isEmpty() ? QStringLiteral("Catalogue action completed.") : message) : error, 7000);
+                            }, Qt::QueuedConnection);
+                        });
+                    });
+                };
+                if (fields.isEmpty()) return submit({});
+                auto *dialog = new QDialog(this);
+                dialog->setAttribute(Qt::WA_DeleteOnClose);
+                dialog->setWindowTitle(title);
+                auto *form = new QFormLayout(dialog);
+                QVector<QLineEdit *> edits;
+                for (const auto &field : fields) {
+                    auto *description = new QLabel(field.label, dialog);
+                    description->setTextFormat(Qt::PlainText);
+                    auto *edit = new QLineEdit(dialog);
+                    edit->setMaxLength(1024);
+                    description->setBuddy(edit);
+                    form->addRow(description, edit);
+                    edits.append(edit);
+                }
+                auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dialog);
+                form->addRow(buttons);
+                connect(buttons, &QDialogButtonBox::accepted, dialog, &QDialog::accept);
+                connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+                connect(dialog, &QDialog::accepted, this, [submit, fields, edits] {
+                    QJsonObject input;
+                    for (qsizetype i = 0; i < fields.size(); ++i) input.insert(fields[i].id, edits[i]->text());
+                    submit(std::move(input));
+                });
+                dialog->open();
+            });
     }
     if (m_mainView != MainView::ExtensionCatalogue) {
         m_preCatalogueView = m_mainView;

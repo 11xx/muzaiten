@@ -60,7 +60,7 @@ public:
     QTemporaryDir root;
     RuntimeFixture runtime;
 
-    bool start(bool artwork = false, bool second = false, const muzaiten::domain::GenerationId *catalogue = nullptr)
+    bool start(bool artwork = false, bool second = false, const muzaiten::domain::GenerationId *catalogue = nullptr, bool nativeActions = false)
     {
         const QDir files(qEnvironmentVariable("MUZAITEN_CATALOGUE_FIXTURES"));
         const auto e0 = readFile(files.filePath(u"service_exchange.py"_s));
@@ -77,11 +77,26 @@ public:
         for (const auto &extension : extensions) {
             auto optional = QJsonArray{capability};
             if (artwork) optional.append(ExtensionArtwork::capability);
-            const QJsonObject manifest{
+            QJsonObject manifest{
                 {u"manifest_version"_s, 1}, {u"id"_s, extension}, {u"name"_s, u"Synthetic Catalogue"_s}, {u"version"_s, u"1"_s},
                 {u"executable"_s, executable.fileName()}, {u"args"_s, QJsonArray{extension}}, {u"protocol_versions"_s, QJsonArray{1}},
                 {u"capabilities"_s, QJsonArray{u"connections"_s}}, {u"optional_capabilities"_s, optional},
             };
+            if (nativeActions) {
+                manifest.insert(u"capabilities"_s, QJsonArray{u"connections"_s, u"media.resolve"_s});
+                optional.append(u"actions"_s);
+                manifest.insert(u"optional_capabilities"_s, optional);
+                const auto action = [](const QString &name) {
+                    return QJsonObject{{u"id"_s, name}, {u"label"_s, name}, {u"placement"_s, u"extensions-menu"_s},
+                        {u"input"_s, u"none"_s}};
+                };
+                auto message = action(u"catalogue-message"_s);
+                message.insert(u"catalogue"_s, QJsonObject{{u"outcome"_s, u"message"_s},
+                    {u"fields"_s, QJsonArray{QJsonObject{{u"id"_s, u"text"_s}, {u"label"_s, u"Text"_s}, {u"kind"_s, u"text"_s}}}}});
+                auto enqueue = action(u"catalogue-enqueue"_s);
+                enqueue.insert(u"catalogue"_s, QJsonObject{{u"outcome"_s, u"enqueue"_s}});
+                manifest.insert(u"actions"_s, QJsonArray{message, enqueue, action(u"legacy"_s)});
+            }
             const auto bytes = QJsonDocument(manifest).toJson();
             QFile file(QDir(manifests).filePath(extension + u".extension.json"_s));
             if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size()) return false;
@@ -1250,6 +1265,142 @@ private slots:
                 << "peak RSS KiB before/512 prepared/encoded" << before.ru_maxrss << after.ru_maxrss << encoded.ru_maxrss;
     }
 
+    void nativeActions()
+    {
+        Fixture f;
+        const auto generation = domain::GenerationId::mint();
+        qputenv("MUZAITEN_STATE_ROOT", f.root.path().toUtf8());
+        const auto path = domain::HistoryPath::checked(AppPaths::resolveProfile(), generation);
+        QVERIFY(path);
+        {
+            std::optional<domain::CoreResult<void>> ready;
+            domain::DomainCoordinator seed(*path, domain::DomainOpen::InitializePair,
+                [&](auto result) { ready = std::move(result); });
+            QTRY_VERIFY(ready && *ready);
+            bool closed = false;
+            seed.close([&] { closed = true; });
+            QTRY_VERIFY(closed);
+        }
+        QVERIFY(f.start(true, false, &generation, true));
+        QVERIFY(f.connectHelper(true, true));
+        auto &core = f.runtime.core();
+        auto &client = f.runtime.client();
+        RouteReplies route(client);
+        const auto search = [&] {
+            client.queryCatalogue(route.route, route.next(), ExtensionCatalogue::Search{u"native-actions"_s, {}});
+            return route.ready();
+        };
+        client.openCatalogue(route.route, route.next(), id, u"library"_s);
+        QVERIFY(route.ready() && search());
+        QCOMPARE(route.reply->value->presentation.components.size(), 9);
+        const auto invokes = [&] {
+            return std::ranges::count_if(f.checks(), [](const auto &line) { return line.startsWith(u"invoke:"_s); });
+        };
+        const auto frontier = [&]() -> qulonglong {
+            const auto core = domain::CoreStore::open(path->corePath());
+            if (!core) return 0;
+            const auto installation = core->installation();
+            return installation ? installation->frontier : 0;
+        };
+        const auto count = frontier();
+        QVERIFY(search());
+        const auto item = route.page().items.first();
+        QVERIFY(item.artwork);
+        const auto key = ExtensionArtwork::cacheKey(route.reply->value->session, *item.artwork, ExtensionArtwork::Size::Row);
+        QVERIFY(key);
+        std::optional<ExtensionArtwork::RouteImage> image;
+        connect(&f.host(), &ExtensionHost::catalogueArtworkUpdated, &route.receiver,
+            [&](ExtensionArtwork::RouteImage pixels) { image = std::move(pixels); });
+        f.host().requestCatalogueArtwork({route.route, item.artwork->handle, route.serial, 1, false,
+            ExtensionArtwork::Size::Row, ExtensionArtwork::CachedRendition{*key, QByteArray(32 * 32 * 4, 'x')}});
+        QVERIFY(image && image->rgba.size() == 32 * 32 * 4);
+        (void)f.statusJson();
+        QCOMPARE(invokes(), 0);
+        QCOMPARE(frontier(), count);
+        QVERIFY(core.player()->queue().isEmpty());
+
+        const auto select = [&](int index) {
+            const auto subject = route.select(0);
+            return ActionSelection{route.route, subject.serial, false, route.reply->value->session, index,
+                subject.expected.ref, core.player()->queueRevision()};
+        };
+        const auto submit = [&](ActionSelection selection, const QJsonObject &input = {}) {
+            const auto reply = std::make_shared<std::optional<QJsonObject>>();
+            core.submitCatalogueAction(selection, input, [reply](auto result) { *reply = std::move(result); });
+            if (!QTest::qWaitFor([reply] { return reply->has_value(); }))
+                return QJsonObject{{u"error"_s, u"Action did not return a receipt"_s}};
+            return **reply;
+        };
+        const auto denied = [&](ActionSelection action, const QJsonObject &input = {}) {
+            return submit(action, input).contains(u"error"_s);
+        };
+
+        QVERIFY(denied(select(6), {{u"text"_s, u"withheld grant"_s}}));
+        QCOMPARE(invokes(), 0);
+        QVERIFY(f.host().setEnabled(id, true, false, {u"actions"_s}));
+        QVERIFY(f.connectHelper(true, true));
+        client.openCatalogue(route.route, route.next(), id, u"library"_s);
+        QVERIFY(route.ready() && search());
+
+        QVERIFY(denied(select(4))); // The visible subject has not been admitted to Core.
+        QVERIFY(denied(select(8))); // An action-only declaration has no native outcome.
+        QVERIFY(denied(select(9)));
+        auto wrongSubject = select(1);
+        wrongSubject.subject.key = u"another-subject"_s;
+        QVERIFY(denied(wrongSubject));
+        auto staleRevision = select(1);
+        --staleRevision.revision;
+        QVERIFY(denied(staleRevision));
+        const auto oldPage = select(6);
+        QVERIFY(search());
+        QVERIFY(denied(oldPage, {{u"text"_s, u"hello"_s}}));
+        QVERIFY(denied(select(6), {{u"password"_s, u"example"_s}}));
+        QVERIFY(denied(select(6), {{u"text"_s, QString(1025, u'a')}}));
+        QCOMPARE(invokes(), 0);
+        QVERIFY(denied(select(6), {{u"text"_s, u"wrong-outcome"_s}}));
+        QVERIFY(denied(select(6), {{u"text"_s, u"wrong-subject"_s}}));
+        const auto message = submit(select(6), {{u"text"_s, u"hello"_s}});
+        QVERIFY2(!message.contains(u"error"_s), qPrintable(message.value(u"error"_s).toString()));
+        QCOMPARE(message.value(u"message"_s).toString(), u"Native reply"_s);
+        QVERIFY(core.player()->queue().isEmpty());
+
+        std::optional<AdmissionResult> admission;
+        f.host().admitCatalogue({route.select(0), QUuid::createUuid()}, [&](auto result) { admission = std::move(result); });
+        QTRY_VERIFY(admission && *admission);
+        const auto recording = QString::fromStdString((*admission)->observation->subject);
+        QCOMPARE(submit(select(4)).value(u"ratingEdit"_s).toObject().value(u"value"_s).toInt(), 73);
+        const auto preference = submit(select(5)).value(u"preferenceEdit"_s).toObject();
+        QCOMPARE(preference.value(u"subject"_s).toString(), recording);
+        QCOMPARE(preference.value(u"value"_s).toString(), u"dislike"_s);
+
+        for (const int index : {1, 7, 2}) {
+            const auto before = core.player()->queue().size();
+            QVERIFY(submit(select(index)).contains(u"revision"_s));
+            QCOMPARE(core.player()->queue().size(), before + 1);
+        }
+        QVERIFY(submit(select(3)).contains(u"revision"_s));
+        QCOMPARE(core.player()->queue().size(), 1);
+        std::optional<Async::Result<ActionResult>> legacy;
+        f.host().invokeAction(id, u"legacy"_s, {}, [&](auto result) { legacy = std::move(result); });
+        QTRY_VERIFY(legacy && legacy->ok());
+        QCOMPARE(legacy->value->message, u"Legacy reply"_s);
+
+        // Capture the approval coordinates before the input sheet opens.
+        const auto prompting = select(6);
+        const auto previous = f.connection();
+        QVERIFY(previous);
+        const auto before = invokes();
+        QObject owner;
+        Replies switching;
+        f.request(owner, ExtensionCatalogue::Search{u"switch"_s, {}}, switching);
+        QTRY_VERIFY(f.connection() && f.connection()->id != previous->id);
+        QVERIFY(denied(prompting, {{u"text"_s, u"accepted after replacement"_s}}));
+        QCOMPARE(invokes(), before);
+        QVERIFY(f.host().setEnabled(id, false));
+        QVERIFY(denied(prompting, {{u"text"_s, u"accepted after disable"_s}}));
+        QCOMPARE(invokes(), before);
+    }
+
     void presentationBounds()
     {
         const auto row = QJsonObject{
@@ -1260,6 +1411,8 @@ private slots:
                 {u"presentation"_s, QJsonObject{{u"pm_version"_s, 1}, {u"components"_s, components}}}},
                 Browse{u"library"_s, {}});
         };
+        QVERIFY(!Wire::invocation(QJsonObject{{u"outcome"_s, u"message"_s}, {u"fields"_s,
+            QJsonArray{QJsonObject{{u"id"_s, u"password"_s}, {u"label"_s, u"Password"_s}, {u"kind"_s, u"secret"_s}}}}}));
         const auto grid = QJsonObject{{u"type"_s, u"grid"_s}, {u"rows"_s, QJsonArray{0}}};
         QJsonArray level{grid};
         for (int i = 0; i < 3; ++i) level = {QJsonObject{{u"type"_s, u"group"_s}, {u"components"_s, level}}};

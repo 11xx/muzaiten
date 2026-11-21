@@ -11,7 +11,7 @@ public:
     int run();
 
 private:
-    bool raiseRunningInstance(const QString &stateDir);
+    bool raiseRunningInstance(const QString &stateDir, const QString &generationId);
     void configureCommandLine();
     void configureLogging(bool verbose);
 };

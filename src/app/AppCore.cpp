@@ -24,6 +24,9 @@
 #include "ipc/IpcServer.h"
 #include "ipc/IpcSocket.h"
 #include "mpris/MprisService.h"
+#include "core/TrackJson.h"
+#include "search/SearchIndex.h"
+#include "search/SearchSource.h"
 #include "playback/AudioDeviceControl.h"
 #include "playback/DirectDeviceResolver.h"
 #include "playback/GStreamerPlaybackBackend.h"
@@ -46,6 +49,8 @@
 #include "scrobble/PlayEventRecorder.h"
 #include "scrobble/ScrobbleBackfill.h"
 #include "runtime/QueueSession.h"
+#include "runtime/LocalCatalogue.h"
+#include <QScopeGuard>
 #include "runtime/OutputController.h"
 #include "runtime/PlaybackStateKeeper.h"
 #include "runtime/ScanService.h"
@@ -55,6 +60,7 @@
 #include "runtime/RatingSyncService.h"
 #include "runtime/AnalysisService.h"
 #include "extensions/ExtensionHost.h"
+#include "extensions/CatalogueObservation.h"
 #include "scrobble/HistoryWriter.h"
 #include "db/SettingsMirror.h"
 
@@ -223,13 +229,16 @@ QSet<QString> stringSetFromJson(const QJsonValue &value)
 
 QJsonObject trackJson(const Track &track, int index = -1)
 {
+    const auto path = TrackJson::publicPath(track.path);
     QJsonObject json{
-        {QStringLiteral("path"), track.path},
-        {QStringLiteral("title"), track.title.isEmpty() ? track.filename : track.title},
+        {QStringLiteral("path"), path},
+        {QStringLiteral("title"), track.title.isEmpty() && !path.isEmpty() ? track.filename : track.title},
         {QStringLiteral("artist"), track.artistName},
         {QStringLiteral("album"), track.albumTitle},
         {QStringLiteral("duration"), std::round(static_cast<double>(track.durationMs) / 10.0) / 100.0},
     };
+    const auto portable = TrackJson::portable(track);
+    if (!portable.isEmpty()) json.insert(QStringLiteral("portable"), portable);
     if (index >= 0) {
         json.insert(QStringLiteral("index"), index);
     }
@@ -712,8 +721,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         restoreQueueSession();
     }
     updateMprisCapabilities();
-    m_mpris->registerService();
-    setupIpcHandler();
+    if (!selected) publishExternalControls();
 
     // Eagerly resume an interrupted ListenBrainz backfill, but not immediately:
     // give startup I/O (library/db opens, scan resume, tray/mpris wiring) a
@@ -1354,15 +1362,30 @@ void AppCore::setupMprisWiring()
     connect(m_player, &PlayerCore::radioShufflePercentChanged, this, [this](int percent) {
         m_state->setSetting(QStringLiteral("playback.radioShufflePercent"), QString::number(percent));
     });
-    connect(m_player, &PlayerCore::currentTrackChanged, this, [this](const Track &track, bool) {
-        m_mpris->setTrack(track);
+    const auto publishMprisTrack = [this](const Track &track) {
+        using namespace muzaiten::domain;
+        MetadataBlob::FullMetadata metadata;
+        if (m_selectedHistory && track.localFile) {
+            const auto core = CoreStore::open(m_selectedHistory->corePath());
+            if (core) {
+                const auto capture = core->currentFileCapture(track.localFile->id.toStdString());
+                if (capture && *capture && (*capture)->version == track.localFile->placementVersion) {
+                    const auto &archive = (*capture)->archive;
+                    const auto bytes = QByteArray::fromRawData(reinterpret_cast<const char *>(archive.data()), archive.size());
+                    auto tags = MetadataBlob::decodeChecked(bytes, (*capture)->archiveSize, 256 * 1024);
+                    if (tags) metadata = std::move(*tags);
+                }
+            }
+        }
+        m_mpris->setTrack(track, std::move(metadata));
+    };
+    connect(m_player, &PlayerCore::currentTrackChanged, this, [this, publishMprisTrack](const Track &track, bool) {
+        publishMprisTrack(track);
         m_mpris->setDurationMs(track.durationMs);
         m_mpris->setPositionMs(0);
         updateMprisCapabilities();
     });
-    connect(m_player, &PlayerCore::currentTrackUpdated, this, [this](const Track &track) {
-        m_mpris->setTrack(track);
-    });
+    connect(m_player, &PlayerCore::currentTrackUpdated, this, publishMprisTrack);
     connect(m_player, &PlayerCore::playbackCleared, this, [this]() {
         m_mpris->setTrack({});
     });
@@ -1444,6 +1467,12 @@ void AppCore::setupScrobbleWiring()
             reconcileRadioPendingState();
         }
     });
+}
+
+void AppCore::publishExternalControls()
+{
+    m_mpris->registerService();
+    setupIpcHandler();
 }
 
 void AppCore::setupIpcHandler()
@@ -1647,6 +1676,9 @@ void AppCore::resumeScrobblers(const Track &track, qint64 elapsedMs, bool playin
 QJsonObject AppCore::ipcStatus() const
 {
     QJsonObject status = QJsonDocument::fromJson(m_mpris->currentTrackJson().toUtf8()).object();
+    if (m_selectedHistory)
+        status.insert(QStringLiteral("generation"), QString::fromStdString(m_selectedHistory->corePath().generationId().text()));
+    status.insert(QStringLiteral("queue_revision"), static_cast<qint64>(m_player->queueRevision()));
     status.insert(QStringLiteral("radio"),
                   (m_player != nullptr && m_player->radioActive()) ? QStringLiteral("active")
                                                                    : QStringLiteral("inactive"));
@@ -3286,6 +3318,230 @@ void AppCore::maybeAutoResumeListenBrainzBackfill()
     startListenBrainzBackfill(false);
 }
 
+void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selection, QJsonObject input,
+    std::function<void(QJsonObject)> reply)
+{
+    using namespace ExtensionCatalogue;
+    using enum Component::Action;
+    const auto reject = [reply](const QString &message) { reply({{QStringLiteral("error"), message}}); };
+    const auto checked = m_extensions->checkedCatalogueAction(selection);
+    if (m_shutdownStarted || !checked) return reject(QStringLiteral("Catalogue action is stale or unavailable."));
+    if (const auto error = queuePrecondition({{QStringLiteral("revision"), static_cast<qint64>(selection.revision)}});
+        !error.isEmpty()) return reject(error);
+    if (checked->component.action != Invoke && !input.isEmpty())
+        return reject(QStringLiteral("Unexpected catalogue action input."));
+    if (checked->component.action == Rate || checked->component.action == Prefer) {
+        if (!m_selectedHistory || checked->item.kind != SubjectKind::Recording)
+            return reject(QStringLiteral("Catalogue annotations need an accepted Core recording."));
+        const auto core = muzaiten::domain::CoreStore::open(m_selectedHistory->corePath());
+        if (!core) return reject(QStringLiteral("Core recordings are unavailable."));
+        const auto recording = core->observationIdentity({selection.session.extension, selection.session.connection.id,
+            selection.subject, checked->item.kind, muzaiten::musicdata::RecordKind::Recording});
+        if (!recording || !*recording) return reject(QStringLiteral("Unknown Core recording."));
+        return editPortableAnnotation({}, QString::fromStdString(**recording), checked->component.preference,
+                                      checked->component.rating, reply);
+    }
+
+    const auto enqueue = [this, selection, reply, reject,
+                           item = checked->item](QueuePlacement placement) {
+        if (m_shutdownStarted || selection.revision != m_player->queueRevision())
+            return reject(QStringLiteral("Queue changed before the catalogue action completed."));
+        Track track;
+        track.path = MediaRef{selection.session.extension, item.source.ref.key}.toUri();
+        if (track.path.isEmpty()) return reject(QStringLiteral("Catalogue item has no playable source."));
+        if (const auto *title = std::get_if<QString>(&item.fields.title)) track.title = *title;
+        if (track.title.isEmpty()) {
+            if (const auto *name = std::get_if<QString>(&item.fields.name)) track.title = *name;
+        }
+        if (const auto *credits = std::get_if<QVector<Credit>>(&item.fields.credits)) {
+            for (const auto &credit : *credits) track.artistName += credit.name + credit.join.value_or(QString());
+        }
+        if (const auto *duration = std::get_if<quint64>(&item.fields.durationMs))
+            track.durationMs = static_cast<qint64>(*duration);
+        if (placement != QueuePlacement::Replace) {
+            m_queueSession->markQueueAsSpontaneous();
+            m_queueSession->setPlaylistMirrorSuppressed(true);
+        }
+        const auto receipt = submitQueueTracks({track}, placement);
+        m_queueSession->setPlaylistMirrorSuppressed(false);
+        reply(receipt);
+    };
+
+    if (checked->component.action == Invoke) {
+        m_extensions->invokeCatalogueAction(std::move(selection), std::move(input), [enqueue, reply](QJsonObject result) {
+            const auto queue = result.value(QStringLiteral("queue"));
+            if (queue == QLatin1String("enqueue")) return enqueue(QueuePlacement::Append);
+            if (queue == QLatin1String("play-next")) return enqueue(QueuePlacement::Next);
+            if (queue == QLatin1String("play-now")) return enqueue(QueuePlacement::Replace);
+            reply(std::move(result));
+        });
+        return;
+    }
+    const auto action = checked->component.action;
+    enqueue(action == Enqueue ? QueuePlacement::Append : action == PlayNext ? QueuePlacement::Next : QueuePlacement::Replace);
+}
+
+Track AppCore::ipcPathTrack(const RadioSources &sources, const QString &input) const
+{
+    if (input.isEmpty() || TrackJson::publicPath(input) != input || isExtensionMedia(input)) return {};
+    const QFileInfo info(input);
+    if (!info.isFile()) return {};
+    const auto path = info.absoluteFilePath();
+    auto track = sources.trackForPath(path);
+    if (m_selectedHistory) return track;
+    if (track.path.isEmpty()) {
+        track.path = path;
+        track.parentDir = info.absolutePath();
+        track.filename = info.fileName();
+        track.title = info.completeBaseName();
+    }
+    return track;
+}
+
+QString AppCore::queuePrecondition(const QJsonObject &args) const
+{
+    const auto expected = args.value(QStringLiteral("revision"));
+    if (expected.isUndefined()) return {};
+    const auto revision = expected.toInteger(-1);
+    if (revision < 0 || static_cast<quint64>(revision) != m_player->queueRevision())
+        return QStringLiteral("Queue revision is stale or invalid");
+    return {};
+}
+
+QVector<Track> AppCore::portableTracks(const QString &kind, const QString &id) const
+{
+    using namespace muzaiten::domain;
+    using muzaiten::musicdata::textMember;
+    if (!m_selectedHistory || id.isEmpty() || id.size() > 128) return {};
+    if (kind == QLatin1String("occurrence")) {
+        const auto &queue = m_player->queue();
+        const auto row = std::ranges::find(queue, id, &Track::queueOccurrenceId);
+        return row == queue.end() || row->path.isEmpty() ? QVector<Track>{} : QVector<Track>{*row};
+    }
+    const auto core = CoreStore::open(m_selectedHistory->corePath());
+    if (!core) return {};
+    const auto files = SelectedRadioLibrary::read(*core, *m_database);
+    if (!files) return {};
+    const auto recordingMatch = [](const Track &track, const QString &recording) {
+        return track.localCatalogue && (track.localCatalogue->recording == recording
+            || track.localCatalogue->canonicalRecording == recording
+            || track.localCatalogue->observedRecording == recording);
+    };
+    if (kind == QLatin1String("file") || kind == QLatin1String("recording")) {
+        for (const auto &file : *files) {
+            const auto &track = file.track;
+            if (!QFileInfo(track.path).isFile()) continue;
+            if (kind == QLatin1String("file") ? (track.localFile && track.localFile->id == id) : recordingMatch(track, id))
+                return {track};
+        }
+        return {};
+    }
+    if (kind != QLatin1String("playlist")) return {};
+    const auto rows = core->playlistOccurrences(id.toStdString());
+    if (!rows || rows->empty() || rows->size() > 5000) return {};
+    QVector<Track> tracks;
+    tracks.reserve(static_cast<qsizetype>(rows->size()));
+    const auto roots = LocalCatalogue::configuredLocalRoots(*m_database, {});
+    for (const auto &row : *rows) {
+        const auto recording = textMember(row.body, "recording");
+        if (textMember(row.body, "status") != "resolved" || recording.empty()) return {};
+        Track track;
+        const auto canonical = core->resolvePlaylistRecording(recording, textMember(row.body, "bound_to"),
+            roots, [&](const LocalDirectoryFile &capture) {
+                const auto path = LocalCatalogue::representablePath(capture.path);
+                const auto file = files->constFind(path);
+                if (file != files->cend() && QFileInfo(path).isFile()) track = file->track;
+            }, {});
+        if (!canonical || track.path.isEmpty()) return {};
+        tracks.push_back(std::move(track));
+    }
+    return tracks;
+}
+
+QJsonObject AppCore::submitQueueTracks(const QVector<Track> &tracks, QueuePlacement placement, bool play)
+{
+    const bool replace = placement == QueuePlacement::Replace;
+    const bool next = placement == QueuePlacement::Next;
+    const bool start = replace || placement == QueuePlacement::Play || play;
+    int startIndex = replace ? 0 : static_cast<int>(m_player->queue().size());
+    if (next && m_player->queueIndex() >= 0) {
+        const int nextIndex = m_player->playNextInsertIndex();
+        startIndex = nextIndex > m_player->queueIndex() && nextIndex <= m_player->queue().size()
+            ? nextIndex : m_player->queueIndex() + 1;
+    }
+    if (start) {
+        m_output->invalidatePendingTransport();
+        m_playbackStateKeeper->invalidateResume();
+    }
+    if (replace) {
+        m_queueSession->snapshotCurrentQueueAsPrevious();
+        stopRadio();
+        m_queueSession->markQueueAsSpontaneous();
+        m_player->resetQueue(tracks);
+    } else if (placement == QueuePlacement::Play && tracks.size() == 1) {
+        m_player->appendAndPlay(tracks.front());
+    } else if (next) {
+        m_player->playTracksNext(tracks);
+    } else {
+        m_player->appendTracks(tracks);
+    }
+    if (start && !(placement == QueuePlacement::Play && tracks.size() == 1))
+        m_player->playAt(startIndex, true, false, /*explicitJump=*/true);
+    return {{QStringLiteral("status"), ipcStatus()},
+            {QStringLiteral("revision"), static_cast<qint64>(m_player->queueRevision())}};
+}
+
+void AppCore::editPortableAnnotation(const Track &track, QString recording, const QString &preference,
+    int rating, AnnotationReply reply, std::function<bool()> stillCurrent)
+{
+    using namespace muzaiten::domain;
+    const auto reject = [reply](const QString &why) { reply({{QStringLiteral("error"), why}}); };
+    if (!m_catalogueOwner || !m_selectedHistory) return reject(QStringLiteral("Core annotations are unavailable"));
+    if (preference.isEmpty() && recording.isEmpty() && track.localFile) {
+        m_ratingSyncService->applyIsolatedRating(track, rating, [this, reply, reject](RatingEditAck result) {
+            if (!result.error.isEmpty()) return reject(result.error);
+            reply({{QStringLiteral("status"), ipcStatus()}, {QStringLiteral("ratingEdit"), QJsonObject{
+                {QStringLiteral("id"), result.edit}, {QStringLiteral("file"), result.file},
+                {QStringLiteral("recording"), result.recording},
+                {QStringLiteral("value"), result.rating < 0 ? QJsonValue(QJsonValue::Null) : QJsonValue(result.rating)}}}});
+        }, QStringLiteral("ipc"), std::move(stillCurrent));
+        return;
+    }
+
+    if (recording.isEmpty() && track.localCatalogue) recording = track.localCatalogue->recording;
+    if (recording.isEmpty()) return reject(QStringLiteral("Select an accepted Core recording"));
+    const auto core = CoreStore::open(m_selectedHistory->corePath());
+    if (!core) return reject(QStringLiteral("Core recordings are unavailable"));
+    const auto installation = core->installation();
+    const auto held = core->find(recording.toStdString());
+    if (!installation || !held || !*held || (*held)->kind != "recording")
+        return reject(QStringLiteral("Unknown Core recording"));
+
+    const bool isRating = preference.isEmpty();
+    const auto id = muzaiten::musicdata::TypeId::mint("edit").format();
+    const auto at = QDateTime::currentMSecsSinceEpoch();
+    EditAnnotation edit{installation->listener, recording.toStdString(), at, RatingEdit{
+        rating < 0 ? std::nullopt : std::optional(static_cast<unsigned>(rating))}};
+    if (!isRating) {
+        PreferenceEdit value;
+        if (preference == QLatin1String("like")) value.preference = Preference::Like;
+        if (preference == QLatin1String("dislike")) value.preference = Preference::Dislike;
+        edit.value = value;
+    }
+    const auto result = m_catalogueOwner->submit(this, CoreCommand{id, std::move(edit), {}},
+        [this, reply, reject, recording, id, isRating, rating, preference](CoreResult<CoreCommandOutcome> saved) {
+            if (!saved) return reject(QString::fromStdString(saved.error().detail));
+            const auto value = isRating ? (rating < 0 ? QJsonValue(QJsonValue::Null) : QJsonValue(rating))
+                : (preference == QLatin1String("clear") ? QJsonValue(QJsonValue::Null) : QJsonValue(preference));
+            const QJsonObject receipt{{QStringLiteral("id"), QString::fromStdString(id)},
+                {isRating ? QStringLiteral("recording") : QStringLiteral("subject"), recording},
+                {QStringLiteral("value"), value}};
+            reply({{QStringLiteral("status"), ipcStatus()},
+                {isRating ? QStringLiteral("ratingEdit") : QStringLiteral("preferenceEdit"), receipt}});
+        });
+    if (!result) reject(QString::fromStdString(result.error().detail));
+}
+
 QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject &args)
 {
     const auto error = [](const QString &message) {
@@ -3295,6 +3551,10 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         return QJsonObject{{QStringLiteral("status"), ipcStatus()}};
     };
 
+    if (args.contains(QStringLiteral("store_generation"))
+        && (!m_selectedHistory || args.value(QStringLiteral("store_generation")).toString()
+            != QString::fromStdString(m_selectedHistory->corePath().generationId().text())))
+        return error(QStringLiteral("The running instance has a different store generation"));
     if (m_shutdownStarted && command != QStringLiteral("status"))
         return error(QStringLiteral("Runtime is shutting down"));
     if (command.startsWith(QStringLiteral("extensions-"))) {
@@ -3375,10 +3635,20 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
             tracks.append(trackJson(m_player->queue().at(i), i));
         }
         return QJsonObject{{QStringLiteral("index"), m_player->queueIndex()},
+                           {QStringLiteral("revision"), static_cast<qint64>(m_player->queueRevision())},
                            {QStringLiteral("tracks"), tracks}};
     }
     if (command == QLatin1String("queue-jump")) {
-        const int index = args.value(QStringLiteral("index")).toInt(-1);
+        if (const auto stale = queuePrecondition(args); !stale.isEmpty()) return error(stale);
+        const auto &queue = m_player->queue();
+        int index = args.value(QStringLiteral("index")).toInt(-1);
+        if (args.contains(QStringLiteral("occurrence"))) {
+            const auto occurrence = args.value(QStringLiteral("occurrence")).toString();
+            const auto row = std::ranges::find(queue, occurrence, &Track::queueOccurrenceId);
+            if (args.contains(QStringLiteral("index")) || occurrence.isEmpty() || row == queue.end())
+                return error(QStringLiteral("Unknown or ambiguous queue occurrence"));
+            index = static_cast<int>(row - queue.begin());
+        }
         if (index < 0 || index >= m_player->queue().size()) {
             return error(QStringLiteral("queue-jump needs \"index\" in 0..%1").arg(m_player->queue().size() - 1));
         }
@@ -3394,97 +3664,108 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         }
         const int limit = std::clamp(args.value(QStringLiteral("limit")).toInt(50), 1, 500);
         QJsonArray results;
-        for (const Track &track : m_database->searchTracksLike(text, limit)) {
-            results.append(trackJson(track));
+        if (m_selectedHistory) {
+            if (!m_database->beginTransaction()) return error(QStringLiteral("Search snapshot is unavailable"));
+            const auto rollback = qScopeGuard([this] { m_database->rollbackTransaction(); });
+            try {
+                const Search::SelectedSearchSource source(*m_database, m_selectedHistory->corePath());
+                Search::SearchIndex index;
+                index.append(source.read([] { return false; }));
+                for (const auto &match : index.match(Search::SearchQuery::parse(text), false)) {
+                    if (results.size() == limit) break;
+                    results.append(trackJson(Search::trackFromRecord(match.rec)));
+                }
+            } catch (const std::exception &) {
+                return error(QStringLiteral("Core search is unavailable"));
+            }
+        } else {
+            for (const Track &track : m_database->searchTracksLike(text, limit)) results.append(trackJson(track));
         }
         return QJsonObject{{QStringLiteral("results"), results}};
     }
-    if (command == QLatin1String("play-file")) {
-        const QString path = QFileInfo(args.value(QStringLiteral("path")).toString()).absoluteFilePath();
-        if (path.isEmpty() || !QFileInfo::exists(path)) {
-            return error(QStringLiteral("play-file needs an existing \"path\""));
+    const auto portableTarget = [&]() -> std::pair<QString, QString> {
+        std::pair<QString, QString> result;
+        for (const auto &key : {QStringLiteral("recording"), QStringLiteral("file"),
+                                QStringLiteral("occurrence"), QStringLiteral("playlist")}) {
+            if (!args.contains(key)) continue;
+            if (!result.first.isEmpty()) return {QStringLiteral("ambiguous"), {}};
+            result = {key, args.value(key).toString()};
         }
-        Track track = m_database->trackForPath(path);
-        if (track.path.isEmpty()) {
-            const QFileInfo info(path);
-            track.path = path;
-            track.parentDir = info.absolutePath();
-            track.filename = info.fileName();
-            track.title = info.completeBaseName();
-        }
-        m_output->invalidatePendingTransport();
-        m_playbackStateKeeper->invalidateResume();
-        m_player->appendAndPlay(track);
-        return status();
-    }
-    if (command == QLatin1String("enqueue")) {
-        const QJsonArray pathsJson = args.value(QStringLiteral("paths")).toArray();
-        if (pathsJson.isEmpty()) {
-            return error(QStringLiteral("enqueue needs a non-empty \"paths\" array"));
-        }
+        return result;
+    };
+    if (command == QLatin1String("play-file") || command == QLatin1String("enqueue")) {
+        if (const auto stale = queuePrecondition(args); !stale.isEmpty()) return error(stale);
+        const bool enqueue = command == QLatin1String("enqueue");
+        const auto [kind, id] = portableTarget();
         QVector<Track> tracks;
-        tracks.reserve(static_cast<int>(pathsJson.size()));
-        for (const QJsonValue &value : pathsJson) {
-            const QString path = QFileInfo(value.toString()).absoluteFilePath();
-            if (path.isEmpty() || !QFileInfo::exists(path)) {
-                continue;
+        if (!kind.isEmpty()) {
+            if (args.contains(QStringLiteral("path")) || args.contains(QStringLiteral("paths")))
+                return error(QStringLiteral("Use one portable target or local paths"));
+            if (!enqueue && m_selectedHistory && kind == QLatin1String("occurrence"))
+                return handleIpcCommand(QStringLiteral("queue-jump"), args);
+            tracks = portableTracks(kind, id);
+            if (tracks.isEmpty()) return error(QStringLiteral("Portable playback target is unavailable"));
+        } else if (enqueue) {
+            const auto paths = args.value(QStringLiteral("paths")).toArray();
+            if (paths.isEmpty()) return error(QStringLiteral("enqueue needs a non-empty paths array"));
+            const auto sources = radioSources();
+            for (const auto &path : paths) {
+                auto track = ipcPathTrack(sources, path.toString());
+                if (!track.path.isEmpty()) tracks.push_back(std::move(track));
             }
-            Track track = m_database->trackForPath(path);
-            if (track.path.isEmpty()) {
-                const QFileInfo info(path);
-                track.path = path;
-                track.parentDir = info.absolutePath();
-                track.filename = info.fileName();
-                track.title = info.completeBaseName();
-            }
-            tracks.push_back(track);
+        } else {
+            auto track = ipcPathTrack(radioSources(), args.value(QStringLiteral("path")).toString());
+            if (!track.path.isEmpty()) tracks.push_back(std::move(track));
         }
         if (tracks.isEmpty()) {
-            return error(QStringLiteral("enqueue: none of the given paths exist"));
+            if (m_selectedHistory) return error(QStringLiteral("No playable Core file at the supplied paths"));
+            return error(enqueue ? QStringLiteral("enqueue: none of the given paths exist")
+                                 : QStringLiteral("play-file needs an existing path"));
         }
-        const bool play = args.value(QStringLiteral("play")).toBool();
-        const bool next = args.value(QStringLiteral("next")).toBool();
-        const int startIndex = next ? m_player->queueIndex() + 1 : static_cast<int>(m_player->queue().size());
-        if (next) {
-            m_player->playTracksNext(tracks);
-        } else {
-            m_player->appendTracks(tracks);
-        }
-        if (play) {
-            m_output->invalidatePendingTransport();
-            m_playbackStateKeeper->invalidateResume();
-            m_player->playAt(startIndex, true, false, /*explicitJump=*/true);
-        }
-        QJsonObject reply = status();
-        reply.insert(QStringLiteral("enqueued"), static_cast<int>(tracks.size()));
+        const auto placement = !enqueue ? QueuePlacement::Play
+            : args.value(QStringLiteral("next")).toBool() ? QueuePlacement::Next : QueuePlacement::Append;
+        auto reply = submitQueueTracks(tracks, placement, args.value(QStringLiteral("play")).toBool() && enqueue);
+        if (enqueue) reply.insert(QStringLiteral("enqueued"), static_cast<int>(tracks.size()));
         return reply;
     }
-    if (command == QLatin1String("rate")) {
-        if (m_player->currentTrack().path.isEmpty()) {
-            return error(QStringLiteral("no current track to rate"));
-        }
+    if (command == QLatin1String("rate") || command == QLatin1String("prefer")) {
+        if (const auto stale = queuePrecondition(args); !stale.isEmpty()) return error(stale);
+        const bool prefer = command == QLatin1String("prefer");
+        const auto preference = args.value(QStringLiteral("preference")).toString();
+        if (prefer && preference != QLatin1String("like") && preference != QLatin1String("dislike")
+            && preference != QLatin1String("clear")) return error(QStringLiteral("prefer needs like, dislike, or clear"));
+        const auto [kind, id] = portableTarget();
+        if (!m_selectedHistory && (prefer || !kind.isEmpty()))
+            return error(QStringLiteral("Portable annotations require a Core generation"));
         int rating = -1;
-        if (!args.value(QStringLiteral("clear")).toBool()) {
+        if (!prefer && !args.value(QStringLiteral("clear")).toBool()) {
             rating = args.contains(QStringLiteral("rating"))
                 ? args.value(QStringLiteral("rating")).toInt(-1)
                 : args.value(QStringLiteral("rating0To100")).toInt(-1);
-            if (rating < 0 || rating > 100) {
-                return error(QStringLiteral("rate needs \"rating\" in 0..100 or \"clear\": true"));
-            }
+            if (rating < 0 || rating > 100) return error(QStringLiteral("rate needs a rating in 0..100 or clear"));
         }
-        const Track rated = m_player->currentTrack();
-        if (m_coreScanStore) {
+        Track rated;
+        QString recording;
+        if (kind.isEmpty()) {
+            rated = m_player->currentTrack();
+            if (rated.path.isEmpty()) return error(QStringLiteral("No current track to annotate"));
+        } else if (kind == QLatin1String("recording") && !id.isEmpty() && id.size() <= 128) {
+            recording = id;
+        } else if (kind == QLatin1String("file") || kind == QLatin1String("occurrence")) {
+            const auto tracks = portableTracks(kind, id);
+            if (tracks.isEmpty()) return error(QStringLiteral("Unknown portable annotation target"));
+            rated = tracks.front();
+        } else {
+            return error(QStringLiteral("Invalid portable annotation target"));
+        }
+        if (m_selectedHistory) {
             auto reply = m_ipc->deferReply();
-            m_ratingSyncService->applyIsolatedRating(rated, rating, [status, error, reply = std::move(reply)](RatingEditAck result) {
-                if (!reply) return;
-                if (!result.error.isEmpty()) return reply(error(result.error));
-                auto message = status();
-                message.insert(QStringLiteral("ratingEdit"), QJsonObject{
-                    {QStringLiteral("id"), result.edit}, {QStringLiteral("file"), result.file},
-                    {QStringLiteral("recording"), result.recording},
-                    {QStringLiteral("value"), result.rating < 0 ? QJsonValue(QJsonValue::Null) : QJsonValue(result.rating)}});
-                reply(message);
-            }, QStringLiteral("ipc"));
+            const auto revision = args.value(QStringLiteral("revision")).toInteger(-1);
+            std::function<bool()> stillCurrent;
+            if (revision >= 0)
+                stillCurrent = [this, revision] { return m_player->queueRevision() == static_cast<quint64>(revision); };
+            editPortableAnnotation(rated, recording, prefer ? preference : QString(), rating,
+                [reply = std::move(reply)](QJsonObject outcome) { if (reply) reply(outcome); }, std::move(stillCurrent));
             return {};
         }
         const auto oldRating = m_database->trackRatingSnapshot(rated.path);
@@ -3572,10 +3853,18 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         return reply.refused(unavailable);
     }
     if (command == QLatin1String("start-radio")) {
-        const QString path = QFileInfo(args.value(QStringLiteral("path")).toString()).absoluteFilePath();
-        if (path.isEmpty()) {
-            return error(QStringLiteral("start-radio needs a \"path\""));
+        if (const auto stale = queuePrecondition(args); !stale.isEmpty()) return error(stale);
+        const auto [kind, id] = portableTarget();
+        QString path;
+        if (kind.isEmpty()) {
+            const auto input = args.value(QStringLiteral("path")).toString();
+            if (!input.isEmpty() && TrackJson::publicPath(input) == input && !isExtensionMedia(input))
+                path = QFileInfo(input).absoluteFilePath();
+        } else if (!args.contains(QStringLiteral("path")) && (kind == QLatin1String("file") || kind == QLatin1String("recording"))) {
+            const auto tracks = portableTracks(kind, id);
+            if (!tracks.isEmpty()) path = tracks.front().path;
         }
+        if (path.isEmpty()) return error(QStringLiteral("start-radio needs a library path or playable portable key"));
         const bool started = startRadio(path);
         return QJsonObject{{QStringLiteral("radio"),
                             started ? QStringLiteral("started") : QStringLiteral("unknown-track")}};
@@ -3600,23 +3889,27 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
     if (command == QLatin1String("radio-reasons")) {
         QJsonArray picks;
         if (m_radioSession) {
-            QHash<QString, Track> queuedTracks;
+            QHash<QString, const Track *> queuedTracks;
+            QSet<QString> repeatedPaths;
             for (const Track &track : m_player->queue()) {
-                if (!track.path.isEmpty() && !queuedTracks.contains(track.path)) {
-                    queuedTracks.insert(track.path, track);
-                }
+                if (track.path.isEmpty()) continue;
+                if (queuedTracks.contains(track.path)) repeatedPaths.insert(track.path);
+                else queuedTracks.insert(track.path, &track);
             }
             for (const RadioSession::PickReason &reason : m_radioSession->pickReasons()) {
                 QJsonObject pick{
-                    {QStringLiteral("path"), reason.path},
+                    {QStringLiteral("path"), TrackJson::publicPath(reason.path)},
                     {QStringLiteral("components"), reasonComponentsJson(reason.components)},
                     {QStringLiteral("sentence"), ReasonText::sentence(reason.components)},
                     {QStringLiteral("breakdown"), ReasonText::breakdown(reason.components)},
                 };
-                const auto queued = queuedTracks.constFind(reason.path);
-                if (queued != queuedTracks.constEnd()) {
-                    pick.insert(QStringLiteral("artist"), queued->artistName);
-                    pick.insert(QStringLiteral("title"), queued->title.isEmpty() ? queued->filename : queued->title);
+                if (const auto *queued = queuedTracks.value(reason.path)) {
+                    const auto display = trackJson(*queued);
+                    auto keys = display.value(QStringLiteral("portable")).toObject();
+                    if (repeatedPaths.contains(reason.path)) keys.remove(QStringLiteral("occurrence_id"));
+                    if (!keys.isEmpty()) pick.insert(QStringLiteral("portable"), keys);
+                    pick.insert(QStringLiteral("artist"), display.value(QStringLiteral("artist")));
+                    pick.insert(QStringLiteral("title"), display.value(QStringLiteral("title")));
                 }
                 picks.append(pick);
             }

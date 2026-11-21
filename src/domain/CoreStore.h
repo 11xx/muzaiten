@@ -19,6 +19,8 @@
 #include <variant>
 #include <vector>
 
+namespace ExtensionCatalogue { struct ObservationIdentity; }
+
 namespace muzaiten::domain {
 
 namespace binding { class LocalBindingRestore; struct RecordingBucket; struct RecordingPreview; }
@@ -337,6 +339,7 @@ public:
     CoreResult<RatingMirrorClaim> ratingMirrorClaim(std::int64_t intent, std::string_view attempt) const;
 
     CoreResult<bool> hasOwnOriginTrust(std::string_view origin) const;
+    CoreResult<std::optional<std::string>> observationIdentity(const ExtensionCatalogue::ObservationIdentity &key) const;
     CoreResult<std::optional<Holding>> find(std::string_view id) const;
     CoreResult<std::vector<Holding>> evidenceFor(std::string_view subject, std::string_view kind,
         unsigned limit) const;

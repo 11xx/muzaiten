@@ -25,13 +25,6 @@ using namespace detail;
 using namespace musicdata;
 namespace fs = std::filesystem;
 
-void checkFiles(const fs::path &file, const fs::path &root)
-{
-    StorePaths::checkDatabase(QFile::decodeName(file.c_str()), root, true);
-    for (const auto *suffix : {"", "-wal", "-shm", "-journal", ".lock"})
-        privateFileExists(file.native() + suffix);
-}
-
 HistoryInstallation readHistoryInstallation(const Database &sql)
 {
     Query row(sql, R"(SELECT local_generation,listener_id,writer_origin,core_writer_origin,frontier
@@ -214,21 +207,6 @@ struct HistoryStore::Connection {
     bool writable;
     mutable std::optional<WriteWitness> nativeWitnessPending;
 };
-
-CoreResult<HistoryPath> HistoryPath::checked(const AppPaths::Profile &profile, const GenerationId &generation,
-    const QString &explicitFile)
-{
-    return storeResult([&] {
-        auto core = checkedResult(CorePath::checked(profile, generation));
-        const auto file = core.file.parent_path() / "history.sqlite";
-        if (!explicitFile.isEmpty() && explicitFile != QFile::decodeName(file.c_str()))
-            fail(CoreErrorCode::UnsafePath, "Explicit History path differs from the selected generation");
-        const auto root = StorePaths::absolute(profile.data);
-        checkFiles(core.file, root);
-        checkFiles(file, root);
-        return HistoryPath(std::move(core), file);
-    });
-}
 
 HistoryStore::HistoryStore(std::unique_ptr<Connection> connection) : db(std::move(connection)) {}
 HistoryStore::~HistoryStore() = default;

@@ -4,6 +4,7 @@
 #include "ui/DesktopShell.h"
 #include "runtime/CoreClient.h"
 #include "app/StartupStorage.h"
+#include "domain/CoreStore.h"
 #include "app/StoreGeneration.h"
 #include "app/DemoScreens.h"
 #include "core/Track.h"
@@ -115,26 +116,33 @@ MuzaitenApplication::MuzaitenApplication(int &argc, char **argv)
 // and stay fully isolated, but launching a second copy against the same state
 // just raises the running one's window — two processes sharing one set of
 // sqlite stores would corrupt each other's view of the world.
-bool MuzaitenApplication::raiseRunningInstance(const QString &stateDir)
+bool MuzaitenApplication::raiseRunningInstance(const QString &stateDir, const QString &generationId)
 {
     QLocalSocket socket;
     socket.connectToServer(IpcSocket::serverPath(stateDir));
     if (!socket.waitForConnected(500)) {
         return false;  // no live instance (stale sockets refuse the connect)
     }
-    socket.write(QJsonDocument(QJsonObject{{QStringLiteral("command"), QStringLiteral("raise")}})
-                     .toJson(QJsonDocument::Compact) + '\n');
-    // Flush the command to the kernel before the socket is destroyed; we don't
-    // care about (and used to needlessly block up to 2s on) the server's reply.
+    QJsonObject request{{QStringLiteral("command"), QStringLiteral("raise")}};
+    if (!generationId.isEmpty())
+        request.insert(QStringLiteral("args"), QJsonObject{{QStringLiteral("store_generation"), generationId}});
+    socket.write(QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
     socket.waitForBytesWritten(1000);
+    if (!generationId.isEmpty()) {
+        if (!socket.canReadLine()) socket.waitForReadyRead(1000);
+        const auto response = QJsonDocument::fromJson(socket.readLine()).object();
+        if (response.value(QStringLiteral("status")).toObject().value(QStringLiteral("generation")) != generationId)
+            throw StoreGeneration::Refusal(stateDir, QStringLiteral("The running instance has a different store generation"));
+    }
     return true;
 }
 
 int MuzaitenApplication::run() try
 {
     const auto generation = StoreGeneration::process();
+    const auto core = generation.selectedCore();
     if (property("muzaiten.checkStorage").toBool()) {
-        const auto health = StartupStorage::inspect(generation);
+        const auto health = StartupStorage::inspect(generation, !generation.selectedHistory());
         QTextStream(stdout) << QJsonDocument(health.json()).toJson(QJsonDocument::Compact) << '\n';
         return health.ok() ? 0 : 2;
     }
@@ -148,7 +156,8 @@ int MuzaitenApplication::run() try
             return 2;
         }
         qputenv("MUZAITEN_DEMO_SILENT_AUDIO", "1");
-    } else if (raiseRunningInstance(AppPaths::stateDir(generation.profile(), true))) {
+    } else if (raiseRunningInstance(AppPaths::stateDir(generation.profile(), true),
+                       core ? QString::fromStdString(core->generationId().text()) : QString())) {
         qInfo("muzaiten is already running against this state root; raised its window instead.");
         return 0;
     }

@@ -7,8 +7,18 @@
 #include <QStringList>
 #include <optional>
 
+struct ExtensionActionField {
+    QString id, label;
+    bool operator==(const ExtensionActionField &) const = default;
+};
+struct CatalogueInvocation {
+    QString outcome;
+    QVector<ExtensionActionField> fields;
+    bool operator==(const CatalogueInvocation &) const = default;
+};
 struct ExtensionAction {
     QString id, label, placement, input;
+    std::optional<CatalogueInvocation> catalogue = {};
     bool operator==(const ExtensionAction &) const = default;
 };
 struct ExtensionDestination {

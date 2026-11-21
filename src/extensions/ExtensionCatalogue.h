@@ -105,7 +105,7 @@ using Query = std::variant<Browse, Search, Detail>;
 
 struct Component {
     enum class Kind { Group, Heading, Header, Text, List, Grid, Action };
-    enum class Action { OpenDestination, Search, Invoke, Unavailable };
+    enum class Action { OpenDestination, Search, Enqueue, PlayNext, PlayNow, Rate, Prefer, Invoke, Unavailable };
     Kind kind = Kind::Text;
     QString text, target;
     Action action = Action::Unavailable;
@@ -114,6 +114,10 @@ struct Component {
     QString subtitle;
     struct HeaderSubject { int row; bool cover; };
     std::optional<HeaderSubject> subject;
+    int actionIndex = 0;
+    int actionRow = -1;
+    int rating = -1;
+    QString preference;
 };
 struct Presentation {
     enum class Mode { Flat, Layout, Fallback };
@@ -131,6 +135,23 @@ struct Result {
     Presentation presentation;
 };
 using Reply = std::function<void(Async::Result<Result>)>;
+
+struct ActionSelection {
+    QUuid route;
+    quint64 serial;
+    bool detail;
+    Session session;
+    int index;
+    Reference subject;
+    quint64 revision;
+};
+
+struct CheckedAction {
+    Component component;
+    Item item;
+    std::optional<CatalogueInvocation> invocation;
+};
+using ActionReply = std::function<void(QJsonObject)>;
 
 // A serial of zero invalidates the whole route, including results already shown.
 struct Update {

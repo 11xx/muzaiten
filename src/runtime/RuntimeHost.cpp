@@ -217,7 +217,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
     using namespace muzaiten::domain;
     if (m_started || m_stopping) return;
     m_started = true;
-    std::optional<HistoryPath> pair;
+    auto pair = generation.selectedHistory();
     if (catalogue) {
         try {
             generation.checkIsolatedProfile();
@@ -234,7 +234,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             QMetaObject::invokeMethod(this, [this, report] { emit startupFailed(report); }, Qt::QueuedConnection);
             return;
         }
-        pair = std::move(*path);
+        pair = std::make_shared<const HistoryPath>(std::move(*path));
     }
     m_dispatcher = new QObject;
     if (m_mode == Mode::Threaded) {
@@ -251,7 +251,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
     QMetaObject::invokeMethod(dispatcher, [receiver, state, dispatcher, factory, generation, pair = std::move(pair)] {
         if (state->stopping || !dispatcher) return;
         try {
-            state->waitingForCatalogue = pair.has_value();
+            state->waitingForCatalogue = bool(pair);
             state->core = new AppCore(generation, factory ? factory() : nullptr, dispatcher,
                 pair ? &*pair : nullptr);
             auto &core = *state->core;
@@ -339,6 +339,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                         state->core->reconfigureScrobblers();
                         QTimer::singleShot(20000, state->core.data(), &AppCore::maybeAutoResumeListenBrainzBackfill);
                         state->core->restoreQueueSession();
+                        state->core->publishExternalControls();
                         state->core->m_coreScanStore->settleBindings(0, true, [] {});
                         state->core->scanService()->pumpMetadataFill();
                         state->core->ratingSyncService()->startCoreRatingWorker();

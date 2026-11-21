@@ -42,7 +42,7 @@ public:
     QString loopStatus() const;
     bool shuffle() const;
 
-    void setTrack(const Track &track);
+    void setTrack(const Track &track, MetadataBlob::FullMetadata metadata = {});
     void setPlaybackState(PlaybackBackend::State state);
     void setPositionMs(qint64 positionMs);
     void setDurationMs(qint64 durationMs);

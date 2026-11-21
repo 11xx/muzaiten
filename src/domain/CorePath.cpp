@@ -1,4 +1,4 @@
-#include "domain/CoreStore.h"
+#include "domain/HistoryStore.h"
 
 #include "app/StorePathChecks.h"
 #include "musicdata/CodecError.h"
@@ -89,6 +89,31 @@ CoreResult<CorePath> CorePath::checked(const AppPaths::Profile &profile, const G
     } catch (const StorePaths::Refusal &error) {
         return std::unexpected(CoreError{CoreErrorCode::UnsafePath, error.what()});
     }
+}
+
+CoreResult<HistoryPath> HistoryPath::checked(const AppPaths::Profile &profile, const GenerationId &generation,
+    const QString &explicitFile)
+{
+    auto core = CorePath::checked(profile, generation);
+    if (!core) return std::unexpected(core.error());
+    const auto file = core->file.parent_path() / "history.sqlite";
+    if (!explicitFile.isEmpty() && explicitFile != displayPath(file))
+        return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Explicit History path differs from the selected generation"});
+    try {
+        StorePaths::checkDatabase(displayPath(file), StorePaths::absolute(profile.data), true);
+        for (const auto &database : {core->file, file}) {
+            for (const auto *suffix : {"", "-wal", "-shm", "-journal", ".lock"})
+                StorePaths::privateFile(database.native() + suffix);
+        }
+        return HistoryPath(std::move(*core), file);
+    } catch (const StorePaths::Refusal &error) {
+        return std::unexpected(CoreError{CoreErrorCode::UnsafePath, error.what()});
+    }
+}
+
+bool HistoryPath::storesExist() const
+{
+    return StorePaths::privateFile(core.file).has_value() && StorePaths::privateFile(file).has_value();
 }
 
 }

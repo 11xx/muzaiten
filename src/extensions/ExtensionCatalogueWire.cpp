@@ -441,14 +441,39 @@ private:
         if (++actions > 16 || !text(object.value("label"_L1), out.text, 160)) return false;
         const auto verb = object.value("action"_L1);
         if (!verb.isString() || !bounded(verb.toString(), tokenBytes)) return false;
+        if (object.contains("fields"_L1) || object.contains("input"_L1)) return false;
+        out.actionIndex = actions;
         using enum Component::Action;
         if (verb == "open-destination"_L1) out.action = OpenDestination;
         else if (verb == "search"_L1) out.action = Search;
+        else if (verb == "enqueue"_L1) out.action = Enqueue;
+        else if (verb == "play-next"_L1) out.action = PlayNext;
+        else if (verb == "play-now"_L1) out.action = PlayNow;
+        else if (verb == "rate"_L1) out.action = Rate;
+        else if (verb == "prefer"_L1) out.action = Prefer;
         else if (verb == "invoke"_L1) out.action = Invoke;
         else return true;
         if (out.action == Search) return text(object.value("query"_L1), out.target);
-        static const QRegularExpression id(uR"(\A[a-z0-9][a-z0-9.-]{0,63}\z)"_s);
-        return text(object.value("id"_L1), out.target, tokenBytes) && id.match(out.target).hasMatch();
+        if (out.action == OpenDestination || out.action == Invoke) {
+            static const QRegularExpression id(uR"(\A[a-z0-9][a-z0-9.-]{0,63}\z)"_s);
+            if (!text(object.value("id"_L1), out.target, tokenBytes) || !id.match(out.target).hasMatch()) return false;
+        }
+        if (out.action == OpenDestination || (out.action == Invoke && !object.contains("subject"_L1))) return true;
+        const auto subject = object.value("subject"_L1).toObject();
+        const auto row = subject.value("row"_L1).toInteger(-1);
+        if (subject.size() != 1 || row < 0 || row >= itemCount) return false;
+        out.actionRow = int(row);
+        if (out.action == Rate) {
+            const auto rating = object.value("value"_L1);
+            const auto score = rating.toInteger(-1);
+            if (!rating.isNull() && (score < 0 || score > 100)) return false;
+            out.rating = int(score);
+        }
+        if (out.action == Prefer) {
+            out.preference = object.value("value"_L1).toString();
+            if (out.preference != "like"_L1 && out.preference != "dislike"_L1 && out.preference != "clear"_L1) return false;
+        }
+        return true;
     }
 
     bool header(const QJsonObject &object, Component &out)
@@ -496,6 +521,41 @@ private:
         return omit || text(fallback, out.text);
     }
 };
+}
+
+std::optional<CatalogueInvocation> invocation(const QJsonValue &value)
+{
+    if (!value.isObject()) return {};
+    const auto object = value.toObject();
+    CatalogueInvocation result;
+    result.outcome = object.value("outcome"_L1).toString();
+    if (result.outcome != "message"_L1 && result.outcome != "enqueue"_L1
+        && result.outcome != "play-next"_L1 && result.outcome != "play-now"_L1) return {};
+    const auto fields = object.value("fields"_L1);
+    if (object.size() != (fields.isUndefined() ? 1 : 2)
+        || (!fields.isUndefined() && !fields.isArray()) || fields.toArray().size() > 8) return {};
+    static const QRegularExpression id(uR"(\A[a-z0-9][a-z0-9.-]{0,63}\z)"_s);
+    QSet<QString> used;
+    for (const auto &entry : fields.toArray()) {
+        const auto field = entry.toObject();
+        const auto name = field.value("id"_L1).toString();
+        const auto label = field.value("label"_L1).toString();
+        if (field.size() != 3 || field.value("kind"_L1) != "text"_L1 || !id.match(name).hasMatch()
+            || used.contains(name) || label.trimmed().isEmpty() || !bounded(label, 160)
+            || label.contains(u'\n') || label.contains(u'\r')) return {};
+        used.insert(name);
+        result.fields.append({name, label});
+    }
+    return result;
+}
+
+bool validActionInput(const CatalogueInvocation &form, const QJsonObject &input)
+{
+    return input.size() == form.fields.size() && std::ranges::all_of(form.fields, [&](const auto &field) {
+        const auto value = input.value(field.id);
+        const auto text = value.toString();
+        return value.isString() && bounded(text, 1024) && !text.contains(u'\n') && !text.contains(u'\r');
+    });
 }
 
 std::optional<Request> encode(const Query &query, const ExtensionConnectionRef &connection)

@@ -15,6 +15,7 @@
 #include "domain/PairSchema.h"
 #include "domain/GenerationLease.h"
 #include "domain/DomainCommands.h"
+#include "extensions/CatalogueObservation.h"
 #include "domain/CoreViewsInternal.h"
 #include "domain/SourceIndexWriter.h"
 #include "domain/binding/RecordingBinding.h"
@@ -89,22 +90,19 @@ void createPrivateDirectories(const fs::path &path)
     fail(CoreErrorCode::Storage, "Cannot create domain store directories");
 }
 
-static std::optional<struct stat> privateFile(const fs::path &file)
+
+static std::optional<struct stat> checkedPrivateFile(const fs::path &file)
 {
-    struct stat info {};
-    if (::lstat(file.c_str(), &info) != 0) {
-        if (errno == ENOENT) return std::nullopt;
-        fail(CoreErrorCode::UnsafePath, "Cannot verify domain store file");
+    try {
+        return StorePaths::privateFile(file);
+    } catch (const StorePaths::Refusal &error) {
+        fail(CoreErrorCode::UnsafePath, error.what());
     }
-    if (!S_ISREG(info.st_mode) || info.st_uid != geteuid()
-        || (info.st_mode & (S_IWGRP | S_IWOTH)) || info.st_nlink != 1)
-        fail(CoreErrorCode::UnsafePath, "Unsafe domain store file");
-    return info;
 }
 
 bool privateFileExists(const fs::path &file)
 {
-    return privateFile(file).has_value();
+    return checkedPrivateFile(file).has_value();
 }
 
 bool databaseFootprint(const fs::path &file)
@@ -116,7 +114,7 @@ bool databaseFootprint(const fs::path &file)
 
 std::optional<DiskHeader> readDiskHeader(const fs::path &file)
 {
-    const auto info = privateFile(file);
+    const auto info = checkedPrivateFile(file);
     if (!info) return std::nullopt;
     if (info->st_size == 0) return DiskHeader{0, 0, true};
 
@@ -1494,6 +1492,19 @@ CoreResult<bool> CoreStore::hasOwnOriginTrust(std::string_view origin) const
         Query row(db->sql, R"(SELECT 1 FROM identity i JOIN principal_trust t ON i.rid=t.origin_rid
             WHERE i.public_id=?1 AND t.basis='own-origin')", origin);
         return row.next();
+    });
+}
+
+CoreResult<std::optional<std::string>> CoreStore::observationIdentity(const ExtensionCatalogue::ObservationIdentity &key) const
+{
+    return storeResult([&]() -> std::optional<std::string> {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        Query row(db->sql, R"(SELECT public_id FROM ops_observation_identity
+            WHERE extension=?1 AND account=?2 AND service=?3 AND item=?4 AND opaque_key=?5
+                AND subject_kind=?6 AND record_kind=?7)", key.extension.toStdString(), key.account.toStdString(),
+            key.ref.service.toStdString(), key.ref.item.toStdString(), key.ref.key.toStdString(),
+            static_cast<RowId>(key.subjectKind), recordName(key.recordKind));
+        return row.next() ? std::optional(std::string(row.text(0))) : std::nullopt;
     });
 }
 

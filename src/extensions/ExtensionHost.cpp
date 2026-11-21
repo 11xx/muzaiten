@@ -168,6 +168,7 @@ public:
         struct Checked {
             Async::RequestId request;
             std::variant<ExtensionCatalogue::Page, ExtensionCatalogue::Item> content;
+            ExtensionCatalogue::Presentation presentation;
         };
         QObject pageOwner, detailOwner;
         QTimer deadline;
@@ -1153,7 +1154,7 @@ public:
             if (active && reply.ok() && active->session == reply.value->session
                 && (detail ? active->detailSerial : active->pageSerial) == serial) {
                 // Page rows share the checked reply's Qt storage.
-                (detail ? active->detail : active->page).emplace(reply.request, reply.value->content);
+                (detail ? active->detail : active->page).emplace(reply.request, reply.value->content, reply.value->presentation);
             }
             emit q->catalogueUpdated({key, serial, std::move(reply)});
         });
@@ -1841,6 +1842,96 @@ void ExtensionHost::admitCatalogue(ExtensionCatalogue::AdmissionRequest request,
         AdmitObservation{std::make_shared<PreparedObservation>(std::move(*checked))}, {}}, reply);
     if (!submitted) reply(std::unexpected(submitted.error()));
 }
+std::optional<ExtensionCatalogue::CheckedAction>
+ExtensionHost::checkedCatalogueAction(const ExtensionCatalogue::ActionSelection &selection)
+{
+    using namespace ExtensionCatalogue;
+    using enum Component::Action;
+    const auto route = d->catalogueRoutes.value(selection.route);
+    if (!route || !route->session || *route->session != selection.session || !selection.serial
+        || selection.detail != (route->detailSerial != 0)
+        || (selection.detail ? route->detailSerial : route->pageSerial) != selection.serial) return {};
+    const auto &checked = selection.detail ? route->detail : route->page;
+    auto *entry = d->find(selection.session.extension);
+    if (!checked || !d->serviceAdmission(entry, selection.session.connection, capability).isEmpty()
+        || entry->generation != selection.session.processGeneration
+        || entry->approval.fingerprint != selection.session.fingerprint) return {};
+
+    const auto find = [&](const auto &self, const QVector<Component> &components) -> const Component * {
+        for (const auto &component : components) {
+            if (component.kind == Component::Kind::Action && component.actionIndex == selection.index) return &component;
+            if (const auto *child = self(self, component.children)) return child;
+        }
+        return nullptr;
+    };
+    const auto *component = find(find, checked->presentation.components);
+    if (!component || component->action == Unavailable || component->action == Search
+        || component->action == OpenDestination) return {};
+    Item subject;
+    if (component->actionRow >= 0) {
+        const Item *item = std::get_if<Item>(&checked->content);
+        if (const auto *page = std::get_if<Page>(&checked->content); page && component->actionRow < page->items.size())
+            item = &page->items.at(component->actionRow);
+        if (!item || item->source.ref != selection.subject) return {};
+        subject = *item;
+    } else if (selection.subject != Reference{}) {
+        return {};
+    }
+
+    const auto granted = [&](const QString &name) {
+        const auto approval = readApproval(d->settings.setting(approvalKey(selection.session.extension)));
+        return entry->manifest.status.granted.contains(name) && grantFor(entry->manifest, approval).contains(name);
+    };
+    std::optional<CatalogueInvocation> invoke;
+    if (component->action == Invoke) {
+        const auto &actions = entry->manifest.status.actions;
+        const auto declared = std::ranges::find(actions, component->target, &ExtensionAction::id);
+        if (declared == actions.end() || !declared->catalogue || !granted(u"actions"_s)) return {};
+        invoke = declared->catalogue;
+    }
+    const bool queue = component->action == Enqueue || component->action == PlayNow || component->action == PlayNext
+        || (invoke && invoke->outcome != u"message"_s);
+    if (queue && (!granted(u"media.resolve"_s) || component->actionRow < 0
+        || subject.playable != Playability::Playable || (subject.kind != SubjectKind::Track && subject.kind != SubjectKind::Recording)))
+        return {};
+    return CheckedAction{*component, std::move(subject), std::move(invoke)};
+}
+
+void ExtensionHost::invokeCatalogueAction(ExtensionCatalogue::ActionSelection selection, QJsonObject input,
+    ExtensionCatalogue::ActionReply reply)
+{
+    const auto checked = checkedCatalogueAction(selection);
+    if (!checked || !checked->invocation || !ExtensionCatalogue::Wire::validActionInput(*checked->invocation, input))
+        return reply({{u"error"_s, u"Catalogue action or input is unavailable."_s}});
+    const auto &ref = selection.subject;
+    QJsonObject binding{{u"action"_s, checked->component.target},
+                        {u"route_serial"_s, static_cast<qint64>(selection.serial)}};
+    if (!ref.key.isEmpty())
+        binding.insert(u"subject"_s, QJsonObject{{u"service"_s, ref.service}, {u"item"_s, ref.item}, {u"key"_s, ref.key}});
+    auto params = selection.session.connection.toJson();
+    for (auto it = binding.begin(); it != binding.end(); ++it) params.insert(it.key(), it.value());
+    params.insert(u"input"_s, std::move(input));
+    params.insert(u"outcome"_s, checked->invocation->outcome);
+    d->request(selection.session.extension, u"actions.invoke"_s, params,
+        [this, selection, binding, expected = checked->invocation->outcome, reply](Async::Result<QJsonObject> result) {
+            if (!checkedCatalogueAction(selection))
+                return reply({{u"error"_s, u"Catalogue action is stale or unavailable."_s}});
+            if (!result.ok()) return reply({{u"error"_s, u"Catalogue action did not complete."_s}});
+            const auto &response = *result.value;
+            if (response.value(u"binding"_s).toObject() != binding || response.value(u"kind"_s) != expected)
+                return reply({{u"error"_s, u"Extension returned a mismatched catalogue action outcome."_s}});
+            if (expected == u"message"_s) {
+                const auto message = response.value(u"text"_s);
+                if (!message.isString() || message.toString().toUtf8().size() > 1024 || response.size() != 5)
+                    return reply({{u"error"_s, u"Extension returned an invalid catalogue action message."_s}});
+                return reply({{u"message"_s, plainText(message.toString())}});
+            }
+            if (response.size() != 4)
+                return reply({{u"error"_s, u"Extension returned an invalid catalogue queue outcome."_s}});
+            reply({{u"queue"_s, expected}});
+        });
+}
+
 void ExtensionHost::closeCatalogueDetail(QUuid route)
 {
     if (const auto active = d->catalogueRoutes.value(route)) d->closeCatalogueDetail(*active);

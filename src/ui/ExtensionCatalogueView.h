@@ -29,6 +29,8 @@ signals:
     void backRequested();
     void accountsRequested(QString extension, QString account);
     void destinationRequested(QString extension, QString destination);
+    void actionRequested(ExtensionCatalogue::ActionSelection selection, QString label,
+                         QVector<ExtensionActionField> fields);
 
 private:
     struct CoverTarget {
@@ -76,7 +78,8 @@ private:
     void render(QVBoxLayout *layout, const QVector<ExtensionCatalogue::Component> &components,
                 const ExtensionCatalogue::Item *detail = nullptr);
     void collection(QVBoxLayout *layout, const QVector<int> &rows, bool grid);
-    void action(QVBoxLayout *layout, const ExtensionCatalogue::Component &component);
+    void action(QVBoxLayout *layout, const ExtensionCatalogue::Component &component,
+                const ExtensionCatalogue::Item *detail);
     void clearPage();
     void clearDetail();
 
@@ -91,6 +94,7 @@ private:
     bool m_coversScheduled = false;
     QString m_extension, m_destination, m_account;
     QVector<ExtensionDestination> m_destinations;
+    QVector<ExtensionAction> m_actions;
     bool m_ready = false, m_opening = false;
     QPointer<QWidget> m_listFocus;
     ExtensionCatalogue::Query m_pageQuery;

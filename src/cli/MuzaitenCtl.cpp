@@ -7,6 +7,11 @@
 
 #include "cli/SearchCli.h"
 #include "app/StoreGeneration.h"
+#include "core/TrackJson.h"
+#include "domain/DomainCoordinator.h"
+#include "reco/SelectedRadioLibrary.h"
+#include <QEventLoop>
+#include <QSet>
 #include "core/GenreTags.h"
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
@@ -56,6 +61,8 @@
 
 namespace {
 
+using namespace muzaiten::domain;
+
 constexpr int connectTimeoutMs = 2000;
 constexpr int replyTimeoutMs = 5000;
 constexpr int semanticQueryTimeoutMs = 10 * 60 * 1000;
@@ -77,7 +84,10 @@ void printUsage()
         "  rate raw <0-100>        rate on the raw 0-100 scale\n"
         "  rate clear              remove the user rating\n"
         "  queue                   list the queue (current row marked with >)\n"
-        "  queue <index> | jump <index>  play the given queue row\n"
+        "  queue <index|occurrence> | jump <index|occurrence> [--revision N]\n"
+        "  prefer <like|dislike|clear> [--recording ID | --occurrence ID]\n"
+        "  rate also takes --recording ID, --file ID, or --occurrence ID, and --revision N\n"
+        "  play-file, enqueue and start-radio take --recording ID or --file ID\n"
         "  search [opts] [text]    fold-aware library search (TSV; works offline)\n"
         "  search --cache-info    resolve the search cache and report its decision as JSON\n"
         "                            with no text on a terminal: fzf picker; piped: full dump\n"
@@ -372,18 +382,25 @@ struct DuplicateMember {
 };
 
 QVector<DuplicateMember> duplicateMembers(Database &db, const FeatureStore &features,
-                                          qint64 groupId, const QString &pinnedPath)
+                                          qint64 groupId, const QString &pinnedPath, const SelectedRadioLibrary::Files *selected = nullptr)
 {
     QVector<DuplicateMember> members;
     const QStringList paths = features.pathsInGroup(groupId);
     members.reserve(paths.size());
     for (const QString &path : paths) {
-        Track track = db.trackForPath(path);
-        if (track.path.isEmpty()) {
-            continue;
+        Track track;
+        QStringList mediaTags;
+        if (selected) {
+            const auto file = selected->constFind(path);
+            if (file == selected->cend()) continue;
+            track = file->track;
+            mediaTags = file->media;
+        } else {
+            track = db.trackForPath(path);
+            if (track.path.isEmpty()) continue;
+            db.enrichTrackForStatus(track);
+            mediaTags = mediaTagsForPath(db, path);
         }
-        db.enrichTrackForStatus(track);
-        const QStringList mediaTags = mediaTagsForPath(db, path);
         const QualityRank::Copy copy = qualityCopyForTrack(track, mediaTags);
         members.push_back({track, mediaTags, QualityRank::score(copy), path == pinnedPath});
     }
@@ -766,7 +783,7 @@ bool loadRadioProfiles(const StoreGeneration &generation, RadioProfileStore *pro
     if (QFile::exists(libraryPath)) {
         Database db(QStringLiteral("muzaitenctl-radio-profiles-%1")
                         .arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-        if (!db.open(libraryPath)) {
+        if (!(generation.selectedCore() ? db.openReadOnly(libraryPath) : db.open(libraryPath))) {
             return false;
         }
         legacyWeights = db.setting(QString::fromLatin1(kRadioScoringWeightsKey)).toUtf8();
@@ -946,8 +963,9 @@ int runRadioLearn(QStringList arguments, bool json)
     }
 
     const auto generation = StoreGeneration::process();
-    const auto history = generation.history();
-    if (!QFileInfo::exists(history.path())) {
+    const auto selected = generation.selectedHistory();
+    const auto history = generation.history(!selected);
+    if (!selected && !QFileInfo::exists(history.path())) {
         return fail(QStringLiteral("history database not found at %1").arg(history.path()));
     }
 
@@ -962,7 +980,14 @@ int runRadioLearn(QStringList arguments, bool json)
         return fail(activeError);
     }
 
-    const WeightLearnerData::LoadResult load = WeightLearnerData::loadSamplesFromFile(history);
+    WeightLearnerData::LoadResult load;
+    if (selected) {
+        const auto snapshot = HistoryStore::open(*selected);
+        if (!snapshot) return fail(QString::fromStdString(snapshot.error().detail));
+        load = WeightLearnerData::loadSamples(*snapshot);
+    } else {
+        load = WeightLearnerData::loadSamplesFromFile(history);
+    }
     if (!load.error.isEmpty()) {
         return fail(load.error);
     }
@@ -1086,7 +1111,7 @@ int runRadioTaste(QStringList arguments)
         }
         const auto generation = StoreGeneration::process();
         if (!TasteProfiles::fromLibrary(generation.library(), generation.features(), optIn,
-                                       decades, &profile, &error)) {
+                                       decades, &profile, &error, generation.selectedCore().get())) {
             return fail(error);
         }
     } else {
@@ -1440,7 +1465,8 @@ QByteArray pickerRecord(const Search::SearchRecord &r)
 // TUI appears instantly and fills progressively.
 int runPicker(const QString &fzfPath, bool fuzzy, bool refresh)
 {
-    const auto library = StoreGeneration::process().library();
+    const auto generation = StoreGeneration::process();
+    const auto library = generation.library();
     if (!QFile::exists(library.path())) {
         return fail(QStringLiteral("library database not found at %1").arg(library.path()));
     }
@@ -1493,7 +1519,7 @@ int runPicker(const QString &fzfPath, bool fuzzy, bool refresh)
             fzf.waitForBytesWritten(200); // bounded: don't stall if fzf exited
         }
     };
-    const SearchCli::LoadResult load = SearchCli::streamRecords(library, sink, refresh);
+    const SearchCli::LoadResult load = SearchCli::streamRecords(library, sink, refresh, generation.selectedCore());
     if (!load.ok) {
         fzf.closeWriteChannel();
         fzf.terminate();
@@ -1540,9 +1566,9 @@ int runSearch(QStringList arguments, bool json)
     }
 
     if (clearCache) {
-        StoreGeneration::process();
+        const auto generation = StoreGeneration::process();
         QString path;
-        const bool removed = SearchCli::clearCache(&path);
+        const bool removed = SearchCli::clearCache(&path, generation.selectedCore());
         std::fprintf(stderr, removed ? "cleared cache: %s\n" : "no cache to clear: %s\n", qPrintable(path));
         return 0;
     }
@@ -1564,7 +1590,8 @@ int runSearch(QStringList arguments, bool json)
     }
 
     Search::SearchIndex index;
-    const SearchCli::LoadResult load = SearchCli::loadIndex(StoreGeneration::process().library(), index, refresh);
+    const auto generation = StoreGeneration::process();
+    const SearchCli::LoadResult load = SearchCli::loadIndex(generation.library(), index, refresh, generation.selectedCore());
     if (!load.ok) {
         return fail(load.error);
     }
@@ -1603,15 +1630,18 @@ int runSearch(QStringList arguments, bool json)
     if (json) {
         QJsonArray array;
         for (const Search::SearchRecord *r : records) {
-            array.append(QJsonObject{
-                {QStringLiteral("path"), r->path},
+            QJsonObject row{
+                {QStringLiteral("path"), TrackJson::publicPath(r->path)},
                 {QStringLiteral("title"), r->title},
                 {QStringLiteral("artist"), r->artistName},
                 {QStringLiteral("album"), r->albumTitle},
                 {QStringLiteral("date"), r->date},
                 {QStringLiteral("duration"), std::round(static_cast<double>(r->durationMs) / 10.0) / 100.0},
                 {QStringLiteral("rating"), r->rating0To100},
-            });
+            };
+            const auto portable = TrackJson::portable(Search::trackFromRecord(*r));
+            if (!portable.isEmpty()) row.insert(QStringLiteral("portable"), portable);
+            array.append(row);
         }
         out << QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact)) << '\n';
         return 0;
@@ -1781,18 +1811,46 @@ int runGenreReport(QStringList arguments, bool json)
         }
     }
 
-    const auto library = StoreGeneration::process().library();
+    const auto generation = StoreGeneration::process();
+    const auto selected = generation.selectedCore();
+    const auto library = generation.library();
     if (!QFile::exists(library.path())) {
         return fail(QStringLiteral("library database not found at %1").arg(library.path()));
     }
 
     Database db(QStringLiteral("muzaitenctl-genre-report-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    if (!db.open(library.path())) {
+    if (!(selected ? db.openReadOnly(library.path()) : db.open(library.path()))) {
         return fail(db.lastError());
     }
 
     int taggedTrackTotal = 0;
-    const QVector<GenreCuration::ReportRow> rows = GenreCuration::buildReportRows(db, &taggedTrackTotal);
+    QVector<GenreCuration::ReportRow> rows;
+    if (selected) {
+        const auto core = CoreStore::open(*selected);
+        if (!core) return fail(QString::fromStdString(core.error().detail));
+        const auto files = SelectedRadioLibrary::read(*core, db);
+        if (!files) return fail(QString::fromStdString(files.error().detail));
+        QHash<QString, int> counts;
+        QHash<QString, QSet<QString>> artists;
+        for (const auto &file : *files) {
+            const QSet<QString> genres(file.foldedGenres.begin(), file.foldedGenres.end());
+            if (!genres.isEmpty()) ++taggedTrackTotal;
+            for (const auto &genre : genres) {
+                ++counts[genre];
+                if (!file.track.artistName.isEmpty()) artists[genre].insert(file.track.artistName);
+            }
+        }
+        rows = GenreCuration::buildReportRows(db, counts, taggedTrackTotal, [&](const QString &genre) {
+            auto sample = artists.value(genre).values();
+            std::ranges::sort(sample, [](const QString &left, const QString &right) {
+                const int order = left.compare(right, Qt::CaseInsensitive);
+                return order ? order < 0 : left < right;
+            });
+            return sample.mid(0, 3);
+        });
+    } else {
+        rows = GenreCuration::buildReportRows(db, &taggedTrackTotal);
+    }
     if (json) {
         QTextStream out(stdout);
         out.setEncoding(QStringConverter::Utf8);
@@ -1895,23 +1953,45 @@ int runDuplicateGroups(QStringList arguments, bool json)
     if (!features.isOpen()) {
         return fail(QStringLiteral("features.sqlite unsupported or unreadable at %1").arg(featurePath));
     }
-    const auto library = StoreGeneration::process().library();
+    const auto generation = StoreGeneration::process();
+    const auto selected = generation.selectedCore();
+    const auto library = generation.library();
     if (!QFileInfo::exists(library.path())) {
         return fail(QStringLiteral("library database not found at %1").arg(library.path()));
     }
     Database db(QStringLiteral("muzaitenctl-duplicate-groups-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    if (!db.open(library.path())) {
+    if (!(selected ? db.openReadOnly(library.path()) : db.open(library.path()))) {
         return fail(db.lastError());
     }
 
     QTextStream out(stdout);
     out.setEncoding(QStringConverter::Utf8);
-    const QHash<qint64, QString> pins = db.contentGroupPins();
+    std::optional<CoreStore> core;
+    SelectedRadioLibrary::Files files;
+    QHash<qint64, QString> pins;
+    if (selected) {
+        auto snapshot = CoreStore::open(*selected);
+        if (!snapshot) return fail(QString::fromStdString(snapshot.error().detail));
+        core = std::move(*snapshot);
+        auto read = SelectedRadioLibrary::read(*core, db);
+        if (!read) return fail(QString::fromStdString(read.error().detail));
+        files = std::move(*read);
+    } else {
+        pins = db.contentGroupPins();
+    }
     QJsonArray groupsJson;
     int printed = 0;
     for (qint64 groupId : features.contentGroupIds(minSize)) {
-        const QString pinnedPath = pins.value(groupId);
-        const QVector<DuplicateMember> members = duplicateMembers(db, features, groupId, pinnedPath);
+        QString pinnedPath = pins.value(groupId);
+        if (core) {
+            for (const auto &path : features.pathsInGroup(groupId)) {
+                const auto file = files.constFind(path);
+                if (file != files.cend() && (pinnedPath.isEmpty() || path < pinnedPath)
+                    && SelectedRadioLibrary::flag(*core, file->track, RadioAnnotation::ContentPin))
+                    pinnedPath = path;
+            }
+        }
+        const auto members = duplicateMembers(db, features, groupId, pinnedPath, core ? &files : nullptr);
         if (members.size() < minSize) {
             continue;
         }
@@ -1957,6 +2037,47 @@ int runDuplicateGroups(QStringList arguments, bool json)
     return 0;
 }
 
+QString editCoreContentPin(const StoreGeneration &generation, const FeatureStore &features,
+    qint64 groupId, const QString &path)
+{
+    Database config(QStringLiteral("muzaitenctl-core-pin-") + QUuid::createUuid().toString());
+    if (!config.openReadOnly(generation.library(false).path())) return config.lastError();
+    QEventLoop loop;
+    QString error;
+    DomainCoordinator owner(*generation.selectedHistory(), DomainOpen::ExistingPair, [&](CoreResult<void> opened) {
+        const auto finish = [&](QString message) {
+            error = std::move(message);
+            owner.close([&] { loop.quit(); });
+        };
+        if (!opened) return finish(QString::fromStdString(opened.error().detail));
+        const auto core = CoreStore::open(*generation.selectedCore());
+        if (!core) return finish(QString::fromStdString(core.error().detail));
+        const auto files = SelectedRadioLibrary::read(*core, config);
+        if (!files) return finish(QString::fromStdString(files.error().detail));
+        const auto installation = core->installation();
+        if (!installation) return finish(QString::fromStdString(installation.error().detail));
+        EditRadioAnnotations edit{RadioAnnotation::ContentPin, QDateTime::currentMSecsSinceEpoch(), {}};
+        bool matched = path.isEmpty();
+        for (const auto &member : features.pathsInGroup(groupId)) {
+            const auto file = files->constFind(member);
+            if (file == files->cend() || !file->track.localFile) continue;
+            const bool chosen = member == path;
+            matched |= chosen;
+            edit.values.emplace_back(file->track.localFile->id.toStdString(), chosen);
+        }
+        if (!matched) return finish(QStringLiteral("The path is not a Core file in the content group"));
+        if (edit.values.empty()) return finish({});
+        const auto commandId = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+        const auto sent = owner.submit(&loop, CoreCommand{commandId, std::move(edit), installation->frontier},
+            [finish](CoreResult<CoreCommandOutcome> saved) {
+                finish(saved ? QString() : QString::fromStdString(saved.error().detail));
+            });
+        if (!sent) finish(QString::fromStdString(sent.error().detail));
+    });
+    loop.exec();
+    return error;
+}
+
 int runPinCopy(QStringList arguments, bool json)
 {
     if (arguments.size() != 2) {
@@ -1968,7 +2089,8 @@ int runPinCopy(QStringList arguments, bool json)
         return fail(QStringLiteral("pin-copy needs a non-negative group id"));
     }
     const QString path = arguments.at(1);
-    const QString featurePath = featuresDbPath();
+    const auto generation = StoreGeneration::process();
+    const QString featurePath = generation.features();
     if (!QFileInfo::exists(featurePath)) {
         return fail(QStringLiteral("features.sqlite not found at %1").arg(featurePath));
     }
@@ -1979,16 +2101,21 @@ int runPinCopy(QStringList arguments, bool json)
     if (!features.pathsInGroup(groupId).contains(path)) {
         return fail(QStringLiteral("path is not a member of content group %1").arg(groupId));
     }
-    const auto library = StoreGeneration::process().library();
-    if (!QFileInfo::exists(library.path())) {
-        return fail(QStringLiteral("library database not found at %1").arg(library.path()));
-    }
-    Database db(QStringLiteral("muzaitenctl-pin-copy-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    if (!db.open(library.path())) {
-        return fail(db.lastError());
-    }
-    if (!db.setContentGroupPin(groupId, path)) {
-        return fail(db.lastError());
+    if (generation.selectedCore()) {
+        const auto error = editCoreContentPin(generation, features, groupId, path);
+        if (!error.isEmpty()) return fail(error);
+    } else {
+        const auto library = generation.library();
+        if (!QFileInfo::exists(library.path())) {
+            return fail(QStringLiteral("library database not found at %1").arg(library.path()));
+        }
+        Database db(QStringLiteral("muzaitenctl-pin-copy-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        if (!db.open(library.path())) {
+            return fail(db.lastError());
+        }
+        if (!db.setContentGroupPin(groupId, path)) {
+            return fail(db.lastError());
+        }
     }
 
     QTextStream out(stdout);
@@ -2015,16 +2142,24 @@ int runUnpinCopy(QStringList arguments, bool json)
     if (!ok || groupId < 0) {
         return fail(QStringLiteral("unpin-copy needs a non-negative group id"));
     }
-    const auto library = StoreGeneration::process().library();
-    if (!QFileInfo::exists(library.path())) {
-        return fail(QStringLiteral("library database not found at %1").arg(library.path()));
-    }
-    Database db(QStringLiteral("muzaitenctl-unpin-copy-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    if (!db.open(library.path())) {
-        return fail(db.lastError());
-    }
-    if (!db.removeContentGroupPin(groupId)) {
-        return fail(db.lastError());
+    const auto generation = StoreGeneration::process();
+    if (generation.selectedCore()) {
+        FeatureStore features(generation.features(false));
+        if (!features.isOpen()) return fail(QStringLiteral("Analysis features are unavailable"));
+        const auto error = editCoreContentPin(generation, features, groupId, {});
+        if (!error.isEmpty()) return fail(error);
+    } else {
+        const auto library = generation.library();
+        if (!QFileInfo::exists(library.path())) {
+            return fail(QStringLiteral("library database not found at %1").arg(library.path()));
+        }
+        Database db(QStringLiteral("muzaitenctl-unpin-copy-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        if (!db.open(library.path())) {
+            return fail(db.lastError());
+        }
+        if (!db.removeContentGroupPin(groupId)) {
+            return fail(db.lastError());
+        }
     }
 
     QTextStream out(stdout);
@@ -2202,6 +2337,40 @@ int runGenreAlias(QStringList arguments, bool json)
 
 } // namespace
 
+namespace {
+
+bool takeRevision(QStringList &arguments, QJsonObject &args)
+{
+    const auto index = arguments.indexOf(QStringLiteral("--revision"));
+    if (index < 0) return true;
+    arguments.removeAt(index);
+    if (index >= arguments.size()) return false;
+    bool ok = false;
+    const auto revision = arguments.takeAt(index).toLongLong(&ok);
+    if (!ok || revision < 0 || revision > 9007199254740991LL || arguments.contains(QStringLiteral("--revision")))
+        return false;
+    args.insert(QStringLiteral("revision"), revision);
+    return true;
+}
+
+bool takeTarget(QStringList &arguments, QJsonObject &args, const QStringList &allowed)
+{
+    for (qsizetype pos = 0; pos < arguments.size(); ++pos) {
+        const auto option = arguments[pos];
+        if (!option.startsWith(QStringLiteral("--")) || !allowed.contains(option.mid(2))) continue;
+        const auto key = option.mid(2);
+        for (const auto &other : allowed) if (args.contains(other)) return false;
+        if (pos + 1 == arguments.size() || arguments[pos + 1].isEmpty()
+            || arguments[pos + 1].startsWith(QStringLiteral("--"))) return false;
+        arguments.removeAt(pos);
+        args.insert(key, arguments.takeAt(pos));
+        --pos;
+    }
+    return true;
+}
+
+}
+
 int main(int argc, char **argv) try
 {
     QCoreApplication app(argc, argv);
@@ -2323,14 +2492,24 @@ int main(int argc, char **argv) try
 
     if (command == QLatin1String("jump")
         || (command == QLatin1String("queue") && !arguments.isEmpty())) {
-        bool ok = false;
-        const int index = arguments.first().toInt(&ok);
-        if (!ok || index < 0) {
-            return fail(QStringLiteral("queue jump needs a row index"));
-        }
+        if (!takeRevision(arguments, args) || arguments.size() != 1)
+            return fail(QStringLiteral("queue jump needs one row index or occurrence ID and an optional revision"));
         command = QStringLiteral("queue-jump");
-        args.insert(QStringLiteral("index"), index);
+        const auto target = arguments.first();
+        if (target.startsWith(QStringLiteral("occurrence_"))) {
+            args.insert(QStringLiteral("occurrence"), target);
+        } else {
+            bool ok = false;
+            const int index = target.toInt(&ok);
+            if (!ok || index < 0) return fail(QStringLiteral("queue jump needs a row index or occurrence ID"));
+            args.insert(QStringLiteral("index"), index);
+        }
     } else if (command == QLatin1String("enqueue")) {
+        if (!takeTarget(arguments, args, {QStringLiteral("recording"), QStringLiteral("file"),
+                                          QStringLiteral("playlist"), QStringLiteral("occurrence")})
+            || !takeRevision(arguments, args)) return fail(QStringLiteral("Invalid enqueue target or revision"));
+        const bool portable = args.contains(QStringLiteral("recording")) || args.contains(QStringLiteral("file"))
+            || args.contains(QStringLiteral("playlist")) || args.contains(QStringLiteral("occurrence"));
         QJsonArray paths;
         bool play = false;
         bool next = false;
@@ -2349,6 +2528,8 @@ int main(int argc, char **argv) try
                 paths.append(QFileInfo(word).absoluteFilePath());
             }
         }
+        if (portable && (stdin0 || !paths.isEmpty()))
+            return fail(QStringLiteral("Use a portable enqueue target or paths"));
         if (stdin0) {
             QFile in;
             if (in.open(stdin, QIODevice::ReadOnly)) {
@@ -2360,10 +2541,8 @@ int main(int argc, char **argv) try
                 }
             }
         }
-        if (paths.isEmpty()) {
-            return fail(QStringLiteral("enqueue needs at least one path"));
-        }
-        args.insert(QStringLiteral("paths"), paths);
+        if (!portable && paths.isEmpty()) return fail(QStringLiteral("enqueue needs paths or a portable target"));
+        if (!portable) args.insert(QStringLiteral("paths"), paths);
         if (play) {
             args.insert(QStringLiteral("play"), true);
         }
@@ -2396,12 +2575,15 @@ int main(int argc, char **argv) try
             return fail(QStringLiteral("start-taste-radio needs one local taste seed name."));
         }
         args.insert(QStringLiteral("name"), arguments.first());
-    } else if (command == QLatin1String("start-radio")) {
-        if (arguments.isEmpty()) {
-            return fail(QStringLiteral("start-radio needs a library track path"));
-        }
-        // Resolve against the client's cwd; the server has its own.
-        args.insert(QStringLiteral("path"), QFileInfo(arguments.first()).absoluteFilePath());
+    } else if (command == QLatin1String("start-radio") || command == QLatin1String("play-file")) {
+        QStringList targets{QStringLiteral("recording"), QStringLiteral("file")};
+        if (command == QLatin1String("play-file")) targets << QStringLiteral("occurrence") << QStringLiteral("playlist");
+        if (!takeTarget(arguments, args, targets))
+            return fail(QStringLiteral("Invalid portable playback target"));
+        const bool portable = !args.isEmpty();
+        if (!takeRevision(arguments, args) || (portable ? !arguments.isEmpty() : arguments.size() != 1))
+            return fail(QStringLiteral("Use one library path or portable playback target"));
+        if (!portable) args.insert(QStringLiteral("path"), QFileInfo(arguments.first()).absoluteFilePath());
     } else if (command == QLatin1String("start-artist-radio")) {
         if (arguments.isEmpty()) {
             return fail(QStringLiteral("start-artist-radio needs an artist name"));
@@ -2416,12 +2598,6 @@ int main(int argc, char **argv) try
         if (!arguments.isEmpty()) {
             return fail(QStringLiteral("radio-reasons does not take arguments"));
         }
-    } else if (command == QLatin1String("play-file")) {
-        if (arguments.isEmpty()) {
-            return fail(QStringLiteral("play-file needs a path"));
-        }
-        // Resolve against the client's cwd; the server has its own.
-        args.insert(QStringLiteral("path"), QFileInfo(arguments.first()).absoluteFilePath());
     } else if (command == QLatin1String("seek")) {
         double seconds = 0.0;
         bool relative = false;
@@ -2441,34 +2617,48 @@ int main(int argc, char **argv) try
         }
         const bool relative = value.startsWith(QLatin1Char('+')) || value.startsWith(QLatin1Char('-'));
         args.insert(relative ? QStringLiteral("delta_percent") : QStringLiteral("percent"), percent);
-    } else if (command == QLatin1String("rate")) {
-        if (arguments.isEmpty()) {
-            return fail(QStringLiteral("rate needs a value: 0-5 stars, \"raw <0-100>\", or \"clear\""));
-        }
-        QString value = arguments.takeFirst();
-        if (value == QLatin1String("clear")) {
-            args.insert(QStringLiteral("clear"), true);
+    } else if (command == QLatin1String("prefer") || command == QLatin1String("rate")) {
+        if (!takeRevision(arguments, args)
+            || !takeTarget(arguments, args, {QStringLiteral("recording"), QStringLiteral("file"), QStringLiteral("occurrence")}))
+            return fail(QStringLiteral("Invalid annotation target or revision"));
+        const bool prefer = command == QLatin1String("prefer");
+        if (prefer) {
+            if (arguments.size() != 1 || (arguments.first() != QLatin1String("like")
+                && arguments.first() != QLatin1String("dislike") && arguments.first() != QLatin1String("clear")))
+                return fail(QStringLiteral("prefer needs like, dislike, or clear"));
+            args.insert(QStringLiteral("preference"), arguments.takeFirst());
         } else {
-            bool raw = false;
-            if (value == QLatin1String("raw")) {
-                raw = true;
-                if (arguments.isEmpty()) {
-                    return fail(QStringLiteral("rate raw needs a 0-100 value"));
+            if (arguments.isEmpty()) {
+                return fail(QStringLiteral("rate needs a value: 0-5 stars, \"raw <0-100>\", or \"clear\""));
+            }
+            QString value = arguments.takeFirst();
+            if (value == QLatin1String("clear")) {
+                args.insert(QStringLiteral("clear"), true);
+            } else {
+                bool raw = false;
+                if (value == QLatin1String("raw")) {
+                    raw = true;
+                    if (arguments.isEmpty()) {
+                        return fail(QStringLiteral("rate raw needs a 0-100 value"));
+                    }
+                    value = arguments.takeFirst();
                 }
-                value = arguments.takeFirst();
+                bool ok = false;
+                const double number = value.toDouble(&ok);
+                const double max = raw ? 100.0 : 5.0;
+                if (!ok || number < 0.0 || number > max) {
+                    return fail(QStringLiteral("rate value \"%1\" must be 0-%2").arg(value).arg(max));
+                }
+                args.insert(QStringLiteral("rating"),
+                            static_cast<int>(std::lround(raw ? number : number * 20.0)));
             }
-            bool ok = false;
-            const double number = value.toDouble(&ok);
-            const double max = raw ? 100.0 : 5.0;
-            if (!ok || number < 0.0 || number > max) {
-                return fail(QStringLiteral("rate value \"%1\" must be 0-%2").arg(value).arg(max));
-            }
-            args.insert(QStringLiteral("rating"),
-                        static_cast<int>(std::lround(raw ? number : number * 20.0)));
         }
+        if (!arguments.isEmpty()) return fail(QStringLiteral("Unexpected annotation argument"));
     }
 
     const auto generation = StoreGeneration::process();
+    if (const auto core = generation.selectedCore())
+        args.insert(QStringLiteral("store_generation"), QString::fromStdString(core->generationId().text()));
     const QString serverPath = IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), true));
     QLocalSocket socket;
     socket.connectToServer(serverPath);

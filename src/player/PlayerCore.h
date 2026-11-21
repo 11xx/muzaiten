@@ -86,6 +86,7 @@ public:
     void setMediaResolver(MediaResolver *resolver);
     quint64 playbackSessionGeneration() const { return m_playbackSessionGeneration; }
     QString currentOccurrenceId() const;
+    quint64 queueRevision() const { return m_queueRevision; }
     void finishPlaybackSession(PlaybackSessionEvent::EndReason reason);
     void seekTo(qint64 positionMs);
 
@@ -352,7 +353,7 @@ private:
     std::optional<DecisionContext> m_preparedContext;
     quint64 m_prepareNextGeneration = 0;
     // Counts structural queue changes (queueChanged / queueReset).
-    quint64 m_queueRevision = 0;
+    quint64 m_queueRevision = 1;
     QRandomGenerator m_random{QRandomGenerator::global()->generate()};
     // Queue rows already played in the current shuffle cycle (includes current).
     QSet<int> m_shuffleVisited;

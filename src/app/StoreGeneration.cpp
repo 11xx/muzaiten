@@ -1,4 +1,5 @@
 #include "app/StoreGeneration.h"
+#include "domain/HistoryStore.h"
 
 #include <QDir>
 #include <QFileInfo>
@@ -58,25 +59,38 @@ void validateDarkProfile(const AppPaths::Profile &profile, const QStringList &ex
 
 StoreGeneration StoreGeneration::select()
 {
-    return select({});
+    return select({}, DomainSelection::Enabled);
 }
 
-StoreGeneration StoreGeneration::select(const QStringList &explicitStorePaths)
+StoreGeneration StoreGeneration::select(const QStringList &explicitStorePaths, DomainSelection domain)
 {
     auto profile = AppPaths::resolveProfile();
     const auto request = qEnvironmentVariable("MUZAITEN_STORE_GENERATION").trimmed();
     if (!request.isEmpty() && request != QLatin1String("legacy")) {
         validateDarkProfile(profile, explicitStorePaths);
+        using namespace muzaiten::domain;
+        const auto id = GenerationId::parse(request.toStdString());
+        if (id && domain == DomainSelection::Enabled) {
+            auto path = HistoryPath::checked(profile, *id);
+            if (!path) throw Refusal(profile.root, QString::fromStdString(path.error().detail));
+            if (path->storesExist()) {
+                StorePaths::contained(QDir(profile.cache).filePath(QStringLiteral("search-index-%1.cache").arg(request)),
+                                      StorePaths::isolatedRoot(profile));
+                StoreGeneration selection(std::move(profile));
+                selection.m_selected = std::make_shared<const HistoryPath>(std::move(*path));
+                return selection;
+            }
+        }
         throw Refusal(profile.root, QStringLiteral("Store generation '%1' is unavailable in this build").arg(request));
     }
     return StoreGeneration(std::move(profile));
 }
 
-StoreGeneration StoreGeneration::process(const QStringList &explicitStorePaths)
+StoreGeneration StoreGeneration::process(const QStringList &explicitStorePaths, DomainSelection domain)
 {
-    static const auto selection = [&explicitStorePaths]() -> std::expected<StoreGeneration, Refusal> {
+    static const auto selection = [&explicitStorePaths, domain]() -> std::expected<StoreGeneration, Refusal> {
         try {
-            return select(explicitStorePaths);
+            return select(explicitStorePaths, domain);
         } catch (const Refusal &failure) {
             return std::unexpected(failure);
         }
@@ -93,6 +107,12 @@ StoreGeneration StoreGeneration::process(const QStringList &explicitStorePaths)
 void StoreGeneration::checkIsolatedProfile() const
 {
     validateDarkProfile(m_profile, {});
+}
+
+std::shared_ptr<const muzaiten::domain::CorePath> StoreGeneration::selectedCore() const
+{
+    return m_selected ? std::shared_ptr<const muzaiten::domain::CorePath>(m_selected, &m_selected->corePath())
+                      : nullptr;
 }
 
 StoreFile StoreGeneration::library(bool create) const

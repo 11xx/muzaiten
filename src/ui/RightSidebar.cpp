@@ -275,6 +275,15 @@ void RightSidebar::setTrackInfo(const Track &track)
     const quint64 revision = ++m_trackInfoRevision;
     m_trackInfoPanel->setTrack(track);
     if (m_reader == nullptr || track.path.isEmpty()) return;
+    if (m_reader->readsLocalCatalogue()) {
+        if (track.localFile) {
+            m_reader->localFileDetails(this, track, [this, revision](auto result) {
+                if (revision == m_trackInfoRevision && result.ok() && *result.value)
+                    m_trackInfoPanel->setTrack((*result.value)->first);
+            });
+        }
+        return;
+    }
     m_reader->read(this, revision, [track](LibraryReader::Stores &stores) mutable {
         Track rich = track;
         stores.library.enrichTrackForStatus(rich);

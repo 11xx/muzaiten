@@ -4,6 +4,8 @@
 #include <QFile>
 
 #include <algorithm>
+#include <cerrno>
+#include <unistd.h>
 
 namespace StorePaths {
 namespace fs = std::filesystem;
@@ -90,6 +92,20 @@ fs::path checkDatabaseFile(const QString &path, const fs::path &root, bool noAli
     throw Refusal(path, QStringLiteral("Cannot verify an isolated store file"));
 }
 
+}
+
+std::optional<struct stat> privateFile(const fs::path &path)
+{
+    struct stat info {};
+    const auto name = QFile::decodeName(path.c_str());
+    if (::lstat(path.c_str(), &info) != 0) {
+        if (errno == ENOENT) return std::nullopt;
+        throw Refusal(name, QStringLiteral("Cannot verify domain store file"));
+    }
+    if (!S_ISREG(info.st_mode) || info.st_uid != geteuid()
+        || (info.st_mode & (S_IWGRP | S_IWOTH)) || info.st_nlink != 1)
+        throw Refusal(name, QStringLiteral("Unsafe domain store file"));
+    return info;
 }
 
 void checkDatabase(const QString &db, const fs::path &root, bool noAliases)

@@ -911,13 +911,13 @@ add_library(muzaiten_version STATIC "${CMAKE_CURRENT_BINARY_DIR}/generated/Versi
 set_target_properties(muzaiten_version PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 target_include_directories(muzaiten_version PRIVATE src)
 
-add_library(muzaiten_store_paths STATIC src/app/AppPaths.cpp src/app/StorePathChecks.cpp)
+add_library(muzaiten_store_paths STATIC
+    src/app/AppPaths.cpp src/app/StorePathChecks.cpp src/domain/CorePath.cpp)
 set_target_properties(muzaiten_store_paths PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_library(muzaiten_store_paths)
-target_link_libraries(muzaiten_store_paths PUBLIC Qt6::Core)
+target_link_libraries(muzaiten_store_paths PUBLIC Qt6::Core PRIVATE muzaiten_musicdata)
 
 add_library(muzaiten_domain STATIC
-    src/domain/CorePath.cpp
     src/domain/CoreStore.cpp
     src/domain/CoreCommands.cpp
     src/domain/CorePlaylists.cpp

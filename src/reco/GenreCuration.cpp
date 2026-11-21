@@ -79,6 +79,12 @@ QVector<ReportRow> buildReportRows(Database &db, int *taggedTrackTotal)
         *taggedTrackTotal = total;
     }
 
+    return buildReportRows(db, counts, total, [&db](const QString &genre) { return db.sampleArtistsForGenre(genre, 3); });
+}
+
+QVector<ReportRow> buildReportRows(const Database &db, const QHash<QString, int> &counts, int total,
+    const std::function<QStringList(const QString &)> &sampleArtists)
+{
     const QHash<QString, QString> aliases = db.genreAliases();
     const QSet<QString> ignored = db.ignoredRadioGenres();
     QHash<QString, int> canonicalDf;
@@ -121,7 +127,7 @@ QVector<ReportRow> buildReportRows(Database &db, int *taggedTrackTotal)
 
         const int dfForIdf = stoplisted ? row.df : canonicalDf.value(row.canonical, row.df);
         row.idf = std::log(std::max(2.0, static_cast<double>(total) / std::max(1, dfForIdf)));
-        row.sampleArtists = db.sampleArtistsForGenre(row.genre, 3);
+        row.sampleArtists = sampleArtists(row.genre);
 
         const QString key = punctuationFoldKey(row.genre);
         const QStringList nearDups = nearDupGroups.value(key);

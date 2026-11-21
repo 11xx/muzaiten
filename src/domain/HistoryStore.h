@@ -11,6 +11,7 @@ class HistoryPath {
 public:
     static CoreResult<HistoryPath> checked(const AppPaths::Profile &profile, const GenerationId &generation,
         const QString &explicitFile = {});
+    bool storesExist() const;
     const CorePath &corePath() const { return core; }
 
 private:

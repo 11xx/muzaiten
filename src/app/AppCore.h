@@ -27,6 +27,7 @@
 #include <optional>
 
 namespace muzaiten::domain { class HistoryPath; class DomainCoordinator; }
+namespace ExtensionCatalogue { struct ActionSelection; }
 class CoreScanStore;
 
 class Database;
@@ -231,6 +232,8 @@ public:
     void setRadioAdventurous(bool on);
 
     QString databasePath() const;
+    void submitCatalogueAction(ExtensionCatalogue::ActionSelection selection, QJsonObject input,
+                               std::function<void(QJsonObject)> reply);
     const StoreGeneration &stores() const { return m_stores; }
     QString playlistDatabasePath() const;
     QString featuresPath() const;
@@ -330,12 +333,21 @@ private:
     void invalidateScrobbleDestination(const QString &id);
     QString startListenBrainzBackfill(bool manual);
     void setupScrobbleWiring();
+    void publishExternalControls();
     void setupIpcHandler();
     void restoreQueueSession();
     void restoreSavedPlayback();
     void restorePlaybackModes();
     void updateMprisCapabilities();
     void notifyScrobblersTrackStarted(const Track &track);
+    enum class QueuePlacement { Append, Next, Play, Replace };
+    QJsonObject submitQueueTracks(const QVector<Track> &tracks, QueuePlacement placement, bool play = false);
+    QVector<Track> portableTracks(const QString &kind, const QString &id) const;
+    Track ipcPathTrack(const RadioSources &sources, const QString &path) const;
+    QString queuePrecondition(const QJsonObject &args) const;
+    using AnnotationReply = std::function<void(QJsonObject)>;
+    void editPortableAnnotation(const Track &track, QString recording, const QString &preference,
+                                int rating, AnnotationReply reply, std::function<bool()> stillCurrent = {});
     QJsonObject handleIpcCommand(const QString &command, const QJsonObject &args);
     QJsonObject ipcStatus() const;
     // Build the scrobbler-backfill match index from the library DB (folded

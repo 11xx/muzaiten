@@ -40,7 +40,8 @@ public:
     void bindCoreOwner(muzaiten::domain::DomainCoordinator &owner);
     void startCoreRatingWorker();
     void selectTrackForRating(QString path, std::function<void(Track, QString)> reply);
-    void applyIsolatedRating(const Track &track, int rating, std::function<void(RatingEditAck)> reply, QString surface = {});
+    void applyIsolatedRating(const Track &track, int rating, std::function<void(RatingEditAck)> reply,
+                             QString surface = {}, std::function<bool()> stillCurrent = {});
     bool isolated() const { return m_isolated; }
     using ReviewReply = std::function<void(std::vector<muzaiten::domain::RatingReviewRow>, QString)>;
     void review(std::optional<std::int64_t> before, ReviewReply reply);

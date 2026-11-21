@@ -71,7 +71,8 @@ void RatingSyncService::selectTrackForRating(QString path, std::function<void(Tr
     if (!read) reply({}, QString::fromStdString(read.error().detail));
 }
 
-void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std::function<void(RatingEditAck)> reply, QString surface)
+void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std::function<void(RatingEditAck)> reply,
+    QString surface, std::function<bool()> stillCurrent)
 {
     using namespace muzaiten::domain;
     const auto reject = [reply](QString error) { reply({std::move(error), {}, {}, {}, -1}); };
@@ -113,13 +114,17 @@ void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std:
         }
         *selected = std::move(*selection);
         return {};
-    }, [this, selected, previous, reply, reject, id, at, rating, track, surface = std::move(surface)](CoreResult<PairedCut> result) {
+    }, [this, selected, previous, reply, reject, id, at, rating, track, surface = std::move(surface), stillCurrent = std::move(stillCurrent)](CoreResult<PairedCut> result) {
         if (!result) {
             reject(QString::fromStdString(result.error().detail));
             return;
         }
         if (!*selected || !m_coreOwner || m_stopping) {
             reject(QStringLiteral("The selected file has no current accepted Core recording"));
+            return;
+        }
+        if (stillCurrent && !stillCurrent()) {
+            reject(QStringLiteral("Queue changed before the rating could be committed"));
             return;
         }
         const RatingEdit value{rating < 0 ? std::nullopt : std::optional(static_cast<unsigned>(rating))};

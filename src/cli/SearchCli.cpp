@@ -62,7 +62,7 @@ LoadResult loadIndex(const StoreFile &library, Search::SearchIndex &index, bool 
         return result;
     }
     Database db(QStringLiteral("search-load-") + QUuid::createUuid().toString());
-    if (!db.open(path) || !db.beginTransaction()) {
+    if (!(core ? db.openReadOnly(path) : db.open(path)) || !db.beginTransaction()) {
         result.error = db.lastError();
         return result;
     }

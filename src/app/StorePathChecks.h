@@ -4,6 +4,8 @@
 
 #include <filesystem>
 #include <stdexcept>
+#include <optional>
+#include <sys/stat.h>
 
 namespace StorePaths {
 
@@ -18,6 +20,7 @@ std::filesystem::path resolvedPath(const QString &path);
 bool within(const std::filesystem::path &path, const std::filesystem::path &root);
 std::filesystem::path isolatedRoot(const AppPaths::Profile &profile);
 std::filesystem::path contained(const QString &path, const std::filesystem::path &root);
+std::optional<struct stat> privateFile(const std::filesystem::path &path);
 void checkDatabase(const QString &path, const std::filesystem::path &root, bool noAliases = false);
 
 }

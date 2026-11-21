@@ -32,6 +32,50 @@ muzaitenctl play-file <path>  # append a file and play it
 muzaitenctl raise             # show and focus the window
 ```
 
+`queue --json` returns the queue's `revision` and a `portable` object on
+rows with an occurrence or other portable identity. The same keys appear
+in `status --json` for the current track and in `radio-reasons --json` for
+matching queue rows. A jump accepts a row index or an occurrence ID.
+Pass the revision from the queue reply to refuse a jump if the queue changed.
+
+```sh
+muzaitenctl jump <index-or-occurrence-id> [--revision <revision>]
+muzaitenctl queue <index-or-occurrence-id> [--revision <revision>]
+```
+
+### Isolated Core and History
+
+For an explicitly isolated profile with an existing Core and History pair,
+set `MUZAITEN_STATE_ROOT` and `MUZAITEN_STORE_GENERATION=localgen_…` to the
+same values for the app and CLI. The generation must belong to that state
+root. An ordinary profile uses legacy storage. `status --json` reports the
+selected `generation`.
+
+```sh
+muzaitenctl enqueue --recording <recording-id>
+muzaitenctl play-file --file <file-id>
+muzaitenctl start-radio --recording <recording-id>
+muzaitenctl rate raw 80 --recording <recording-id>
+muzaitenctl rate clear --occurrence <occurrence-id> --revision <revision>
+muzaitenctl prefer dislike --occurrence <occurrence-id>
+muzaitenctl prefer clear --recording <recording-id>
+```
+
+`enqueue` and `play-file` also take `--playlist` or `--occurrence`.
+`start-radio` accepts a file ID as well as a recording ID. `rate` and `prefer`
+use the current track when no subject is supplied. `prefer` accepts `like`,
+`dislike`, and `clear`. Preferences are stored independently of radio scoring.
+Successful annotation replies include a `ratingEdit` or `preferenceEdit`
+receipt with an edit ID, the subject, and its value. Clearing returns a
+null value.
+
+Offline search, genre reports, taste exports and radio learning use the
+selected catalogue and History. Selected search JSON includes portable
+recording, file, release and slot IDs when available. Duplicate groups
+combine the analysis store's group membership with files from the selected
+catalogue. `pin-copy` and `unpin-copy` edit the selected Core store and require
+exclusive write access to that pair.
+
 ## Extensions
 
 ```sh

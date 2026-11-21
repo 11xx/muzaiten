@@ -223,6 +223,7 @@ void ExtensionCatalogueView::open(const ExtensionStatus &extension, const Extens
     m_extension = extension.id;
     m_destination = destination.id;
     m_destinations = extension.destinations;
+    m_actions = extension.actions;
     m_account.clear();
     m_title->setText(u"%1: %2"_s.arg(extension.name, destination.label));
     m_search->clear();
@@ -412,7 +413,7 @@ void ExtensionCatalogueView::render(QVBoxLayout *layout, const QVector<Component
             if (!detail && !component.rows.isEmpty()) collection(layout, component.rows, component.kind == Grid);
             break;
         case Action:
-            action(layout, component);
+            action(layout, component, detail);
             break;
         }
     }
@@ -587,7 +588,7 @@ void ExtensionCatalogueView::coverLabel(QLayout *layout, const Item &item, Exten
     addCover(item, size, {.title = itemTitle(item), .label = cover}, detail);
 }
 
-void ExtensionCatalogueView::action(QVBoxLayout *layout, const Component &component)
+void ExtensionCatalogueView::action(QVBoxLayout *layout, const Component &component, const Item *detail)
 {
     using enum Component::Action;
     auto text = component.text;
@@ -603,6 +604,28 @@ void ExtensionCatalogueView::action(QVBoxLayout *layout, const Component &compon
         return destination.id == target;
     })) {
         connect(button, &QPushButton::clicked, this, [this, target] { emit destinationRequested(m_extension, target); });
+    } else if (component.action != Unavailable && component.action != OpenDestination) {
+        QVector<ExtensionActionField> fields;
+        if (component.action == Invoke) {
+            const auto declaration = std::ranges::find(m_actions, target, &ExtensionAction::id);
+            if (declaration == m_actions.end() || !declaration->catalogue) {
+                button->setEnabled(false);
+                button->setToolTip(u"This action is unavailable in the catalogue."_s);
+                return;
+            }
+            fields = declaration->catalogue->fields;
+        }
+        const auto subject = component.actionRow < 0 ? Reference{}
+            : (detail ? detail->source.ref : m_items.at(component.actionRow).source.ref);
+        const auto serial = detail ? m_detailCovers.serial : m_pageCovers.serial;
+        ActionSelection selection{m_route, serial, detail != nullptr, m_session, component.actionIndex, subject, 0};
+        connect(button, &QPushButton::clicked, this,
+            [this, selection, label = component.text, fields]() mutable {
+                if (!m_client || !m_ready || m_route != selection.route || m_session != selection.session
+                    || selection.detail != (m_stack->currentWidget() == m_detail)) return;
+                selection.revision = m_client->snapshot().queue.revision;
+                emit actionRequested(selection, label, fields);
+            });
     } else {
         button->setEnabled(false);
         button->setToolTip(u"This action is unavailable in the catalogue."_s);

@@ -74,6 +74,9 @@ public:
     prepareCatalogueObservation(const ExtensionCatalogue::ObservationSelection &selection);
     void admitCatalogue(ExtensionCatalogue::AdmissionRequest request, ExtensionCatalogue::AdmissionReply reply);
     void requestCatalogueArtwork(ExtensionArtwork::RouteRequest request);
+    std::optional<ExtensionCatalogue::CheckedAction> checkedCatalogueAction(const ExtensionCatalogue::ActionSelection &selection);
+    void invokeCatalogueAction(ExtensionCatalogue::ActionSelection selection, QJsonObject input,
+                               ExtensionCatalogue::ActionReply reply);
     void closeCatalogueDetail(QUuid route);
     void closeCatalogueRoute(QUuid route);
     void cancel(Async::RequestId request);

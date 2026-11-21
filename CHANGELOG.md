@@ -4,6 +4,19 @@
 
 ### Added
 
+- The app and CLI accept an existing Core and History pair under an explicit
+  isolated state root. Portable recording, file and occurrence IDs are
+  available in status, queue and search replies. Queue jumps can require the
+  revision seen by the caller. MPRIS distinguishes repeated queue occurrences
+  and exposes opaque service references in place of stream URLs.
+- In isolated Core profiles, `muzaitenctl` can target portable keys for
+  playback and annotations. Offline search, genre, taste, learning and
+  duplicate-copy commands use the selected stores.
+- Native catalogue layouts support explicit queue, playback, rating,
+  preference and declared invocation buttons. Input prompts accept bounded
+  plain text. Actions require the active page, account and approved subject.
+
+
 - Explicitly selected isolated Core generations store completed listens, play
   events and record-only playback telemetry in their paired History store.
   The Listening History panel uses portable listen IDs for per-destination

@@ -13,7 +13,7 @@ SnapshotPublisher::SnapshotPublisher(AppCore &core, QObject *parent)
 {
     auto *player = core.player();
     auto *backend = core.backend();
-    const auto structureChanged = [this] { ++m_queueRevision; ++m_contentRevision; publish(); };
+    const auto structureChanged = [this] { ++m_contentRevision; publish(); };
     connect(player, &PlayerCore::queueChanged, this, structureChanged);
     connect(player, &PlayerCore::queueReset, this, [this, structureChanged] { ++m_queueResetSerial; structureChanged(); });
     connect(player, &PlayerCore::queueTracksChanged, this, [this] { ++m_contentRevision; publish(); });
@@ -64,6 +64,11 @@ SnapshotPublisher::SnapshotPublisher(AppCore &core, QObject *parent)
     }
 }
 
+Async::Revision SnapshotPublisher::queueRevision() const
+{
+    return m_core.player()->queueRevision();
+}
+
 PlayerSnapshot SnapshotPublisher::snapshot() const
 {
     const auto *player = m_core.player();
@@ -71,7 +76,7 @@ PlayerSnapshot SnapshotPublisher::snapshot() const
     const auto *session = m_core.queueSession();
     PlayerSnapshot result;
     result.revision = m_revision;
-    result.queue.revision = m_queueRevision;
+    result.queue.revision = queueRevision();
     result.queue.contentRevision = m_contentRevision;
     result.queue.resetSerial = m_queueResetSerial;
     result.queue.tracks = player->queue();
@@ -134,14 +139,14 @@ PlayerSnapshot SnapshotPublisher::snapshot() const
 bool SnapshotPublisher::accepts(const RowRef &row) const
 {
     const auto &queue = m_core.player()->queue();
-    return row.queueRevision == m_queueRevision && row.row >= 0 && row.row < queue.size()
+    return row.queueRevision == queueRevision() && row.row >= 0 && row.row < queue.size()
         && queue.at(row.row).path == row.path
         && (row.occurrenceId.isEmpty() || queue.at(row.row).queueOccurrenceId == row.occurrenceId);
 }
 
 bool SnapshotPublisher::accepts(const QVector<RowRef> &rows, Async::Revision revision) const
 {
-    if (revision != m_queueRevision) return false;
+    if (revision != queueRevision()) return false;
     for (const auto &row : rows) if (!accepts(row)) return false;
     return true;
 }

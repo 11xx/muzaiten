@@ -2,7 +2,7 @@
 
 #include "core/Version.h"
 #include "db/Database.h"
-#include "core/MediaRef.h"
+#include "core/TrackJson.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -35,7 +35,9 @@ QString titleForTrack(const Track &track)
     if (!track.title.trimmed().isEmpty()) {
         return track.title.trimmed();
     }
-    return track.filename.trimmed().isEmpty() ? QFileInfo(track.path).fileName() : track.filename.trimmed();
+    const auto path = TrackJson::publicPath(track.path);
+    if (path.isEmpty() || isExtensionMedia(path)) return {};
+    return track.filename.trimmed().isEmpty() ? QFileInfo(path).fileName() : track.filename.trimmed();
 }
 
 QString artistForTrack(const Track &track)
@@ -443,30 +445,30 @@ bool MprisService::canSeek() const
     return m_durationMs > 0;
 }
 
-void MprisService::setTrack(const Track &track)
+void MprisService::setTrack(const Track &track, MetadataBlob::FullMetadata captured)
 {
     m_track = track;
-    m_currentMeta = {};
-    if (m_database != nullptr && !m_track.path.isEmpty() && !isExtensionMedia(m_track.path)) {
+    m_currentMeta = std::move(captured);
+    if (m_database != nullptr && !TrackJson::publicPath(track.path).isEmpty() && !isExtensionMedia(track.path)) {
         // The queue/album loaders build a light Track; pull the full scanned
         // record so the rich sections (audio, MusicBrainz, sort names, blob
         // tags) are actually populated for the now-playing track.
         m_database->enrichTrackForStatus(m_track);
         m_currentMeta = m_database->fullMetadata(m_track.path);
-        // recording/track/release ids come from columns; the rest of the MB set
-        // lives only in the scanned blob.
-        if (m_track.musicBrainz.artistId.isEmpty()) {
-            m_track.musicBrainz.artistId = metaFirst(m_currentMeta, QStringLiteral("MUSICBRAINZ_ARTISTID"));
-        }
-        if (m_track.musicBrainz.albumArtistId.isEmpty()) {
-            m_track.musicBrainz.albumArtistId = metaFirst(m_currentMeta, QStringLiteral("MUSICBRAINZ_ALBUMARTISTID"));
-        }
-        if (m_track.musicBrainz.releaseGroupId.isEmpty()) {
-            m_track.musicBrainz.releaseGroupId = metaFirst(m_currentMeta, QStringLiteral("MUSICBRAINZ_RELEASEGROUPID"));
-        }
-        if (m_track.musicBrainz.workId.isEmpty()) {
-            m_track.musicBrainz.workId = metaFirst(m_currentMeta, QStringLiteral("MUSICBRAINZ_WORKID"));
-        }
+    }
+    // recording/track/release ids come from columns; the rest of the MB set
+    // lives only in the scanned blob.
+    if (m_track.musicBrainz.artistId.isEmpty()) {
+        m_track.musicBrainz.artistId = metaFirst(m_currentMeta, QStringLiteral("MUSICBRAINZ_ARTISTID"));
+    }
+    if (m_track.musicBrainz.albumArtistId.isEmpty()) {
+        m_track.musicBrainz.albumArtistId = metaFirst(m_currentMeta, QStringLiteral("MUSICBRAINZ_ALBUMARTISTID"));
+    }
+    if (m_track.musicBrainz.releaseGroupId.isEmpty()) {
+        m_track.musicBrainz.releaseGroupId = metaFirst(m_currentMeta, QStringLiteral("MUSICBRAINZ_RELEASEGROUPID"));
+    }
+    if (m_track.musicBrainz.workId.isEmpty()) {
+        m_track.musicBrainz.workId = metaFirst(m_currentMeta, QStringLiteral("MUSICBRAINZ_WORKID"));
     }
     // Reset unconditionally: when the track is cleared ({} on queue-clear /
     // end-of-queue) or switched to one whose duration is not yet known, keeping
@@ -606,8 +608,8 @@ QVariantMap MprisService::buildMetadata(const Track &track) const
     if (track.durationMs > 0 || m_durationMs > 0) {
         map.insert(QStringLiteral("mpris:length"), msToUsec(track.durationMs > 0 ? track.durationMs : m_durationMs));
     }
-    if (!track.path.isEmpty()) {
-        map.insert(QStringLiteral("xesam:url"), (isExtensionMedia(track.path) ? track.path : QUrl::fromLocalFile(track.path).toString()));
+    if (const auto path = TrackJson::publicPath(track.path); !path.isEmpty()) {
+        map.insert(QStringLiteral("xesam:url"), isExtensionMedia(path) ? path : QUrl::fromLocalFile(path).toString());
     }
     const QString title = titleForTrack(track);
     if (!title.isEmpty()) {
@@ -741,10 +743,15 @@ QString MprisService::buildCurrentTrackJson(const Track &track) const
     insertPositive(library, QStringLiteral("play_count"), track.playCount);
 
     QJsonObject file;
-    insertString(file, QStringLiteral("path"), track.path);
-    insertString(file, QStringLiteral("url"), track.path.isEmpty() ? QString() : (isExtensionMedia(track.path) ? track.path : QUrl::fromLocalFile(track.path).toString()));
-    insertString(file, QStringLiteral("parent_dir"), track.parentDir);
-    insertString(file, QStringLiteral("name"), track.filename);
+    const auto path = TrackJson::publicPath(track.path);
+    if (!path.isEmpty()) {
+        insertString(file, QStringLiteral("path"), path);
+        insertString(file, QStringLiteral("url"), isExtensionMedia(path) ? path : QUrl::fromLocalFile(path).toString());
+        if (!isExtensionMedia(path)) {
+            insertString(file, QStringLiteral("parent_dir"), track.parentDir);
+            insertString(file, QStringLiteral("name"), track.filename);
+        }
+    }
     insertPositive(file, QStringLiteral("size"), track.fileSize);
     insertPositive(file, QStringLiteral("mtime"), track.fileMtime);
 
@@ -755,6 +762,8 @@ QString MprisService::buildCurrentTrackJson(const Track &track) const
     root.insert(QStringLiteral("audio"), audio);
     root.insert(QStringLiteral("library"), library);
     root.insert(QStringLiteral("file"), file);
+    const auto portable = TrackJson::portable(track);
+    if (!portable.isEmpty()) root.insert(QStringLiteral("portable"), portable);
     return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
 }
 
@@ -763,7 +772,12 @@ QString MprisService::trackObjectPath(const Track &track) const
     if (track.path.isEmpty()) {
         return QStringLiteral("/org/mpris/MediaPlayer2/TrackList/NoTrack");
     }
-    const QByteArray hash = QCryptographicHash::hash(track.path.toUtf8(), QCryptographicHash::Sha1).toHex();
+    QString key = track.queueOccurrenceId;
+    if (key.isEmpty() && track.localCatalogue) key = track.localCatalogue->recording;
+    if (key.isEmpty() && track.localFile) key = track.localFile->id;
+    if (key.isEmpty()) key = TrackJson::publicPath(track.path);
+    if (key.isEmpty()) return QStringLiteral("/org/mpris/MediaPlayer2/TrackList/NoTrack");
+    const QByteArray hash = QCryptographicHash::hash(key.toUtf8(), QCryptographicHash::Sha1).toHex();
     return QStringLiteral("/org/mpris/MediaPlayer2/TrackList/%1").arg(QString::fromLatin1(hash));
 }
 

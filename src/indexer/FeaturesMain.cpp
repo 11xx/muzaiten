@@ -3681,7 +3681,7 @@ ProviderOptions parseProviderOptions(QStringList arguments, bool queryCommand)
     if (queryCommand && options.text.trimmed().isEmpty()) {
         failWithCode(2, QStringLiteral("query needs non-empty text"));
     }
-    const auto generation = StoreGeneration::process({options.featuresPath, statePath});
+    const auto generation = StoreGeneration::process({options.featuresPath, statePath}, StoreGeneration::DomainSelection::Unavailable);
     if (options.featuresPath.isEmpty()) options.featuresPath = generation.features();
     options.statePath = statePath.isEmpty() ? generation.settings() : generation.inputFile(statePath);
     return options;
@@ -3957,7 +3957,7 @@ RefreshOptions parseRefresh(QStringList arguments)
     if (options.json && options.progress) {
         failWithCode(2, QStringLiteral("refresh accepts only one of --json and --progress=jsonl"));
     }
-    const auto generation = StoreGeneration::process({options.featuresPath, libraryPath, statePath});
+    const auto generation = StoreGeneration::process({options.featuresPath, libraryPath, statePath}, StoreGeneration::DomainSelection::Unavailable);
     if (options.featuresPath.isEmpty()) options.featuresPath = generation.features();
     options.libraryPath = libraryPath.isEmpty() ? generation.library() : generation.inputFile(libraryPath);
     options.statePath = statePath.isEmpty() ? generation.settings() : generation.inputFile(statePath);
@@ -3999,7 +3999,7 @@ StatusOptions parseStatus(QStringList arguments, bool semanticOnlyAllowed)
         failWithCode(2, QStringLiteral("status --semantic-only does not read a feature store; omit --features"));
     }
     // Diagnostics only read, so resolving their defaults creates no directory.
-    const auto generation = StoreGeneration::process({options.featuresPath, statePath});
+    const auto generation = StoreGeneration::process({options.featuresPath, statePath}, StoreGeneration::DomainSelection::Unavailable);
     if (options.featuresPath.isEmpty() && !options.semanticOnly) {
         options.featuresPath = generation.features(false);
     }

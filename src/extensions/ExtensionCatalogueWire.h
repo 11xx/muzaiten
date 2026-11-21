@@ -11,6 +11,9 @@ struct Request {
     QString method;
     QJsonObject params;
 };
+std::optional<CatalogueInvocation> invocation(const QJsonValue &value);
+bool validActionInput(const CatalogueInvocation &form, const QJsonObject &input);
+
 std::optional<Request> encode(const Query &query, const ExtensionConnectionRef &connection);
 
 struct Decoded {

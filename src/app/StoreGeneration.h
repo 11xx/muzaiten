@@ -6,7 +6,11 @@
 
 #include <QStringList>
 
-// The legacy composition point. File handles carry the selection across
+#include <memory>
+
+namespace muzaiten::domain { class CorePath; class HistoryPath; }
+
+// File handles and checked domain paths carry the selection across
 // threads; the adapters still open their connections on the calling thread.
 class StoreGeneration final {
 public:
@@ -14,11 +18,16 @@ public:
 
     // Call at the executable's profile boundary, after parsing path overrides
     // and before any I/O. Both success and refusal are fixed for the process.
-    static StoreGeneration process(const QStringList &explicitStorePaths = {});
+    enum class DomainSelection { Enabled, Unavailable };
+    static StoreGeneration process(const QStringList &explicitStorePaths = {},
+                                   DomainSelection domain = DomainSelection::Enabled);
 
     // In-process fixtures with independently managed profiles.
     static StoreGeneration select();
     void checkIsolatedProfile() const;
+
+    std::shared_ptr<const muzaiten::domain::CorePath> selectedCore() const;
+    std::shared_ptr<const muzaiten::domain::HistoryPath> selectedHistory() const { return m_selected; }
 
     StoreFile library(bool create = true) const;
     StoreFile playlists(bool create = true) const;
@@ -32,7 +41,8 @@ public:
     const AppPaths::Profile &profile() const { return m_profile; }
 
 private:
-    static StoreGeneration select(const QStringList &explicitStorePaths);
+    static StoreGeneration select(const QStringList &explicitStorePaths, DomainSelection domain);
     explicit StoreGeneration(AppPaths::Profile profile) : m_profile(std::move(profile)) {}
     AppPaths::Profile m_profile;
+    std::shared_ptr<const muzaiten::domain::HistoryPath> m_selected;
 };

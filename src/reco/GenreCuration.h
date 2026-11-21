@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include <QVector>
 #include <QString>
 #include <QStringList>
@@ -29,5 +31,7 @@ struct ReportRow {
 AliasValidation validateAlias(const QString &alias, const QString &canonical);
 QString canonicalGenreInput(Database &db, const QString &genre, QString *error = nullptr);
 QVector<ReportRow> buildReportRows(Database &db, int *taggedTrackTotal = nullptr);
+QVector<ReportRow> buildReportRows(const Database &db, const QHash<QString, int> &counts, int total,
+    const std::function<QStringList(const QString &)> &sampleArtists);
 
 } // namespace GenreCuration

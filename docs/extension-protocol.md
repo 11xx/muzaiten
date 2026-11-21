@@ -302,7 +302,7 @@ the object use the standard layout. Each component has a `type`.
 | `heading`, `text` | `text` as plain text |
 | `header` | Plain `title`, optional plain `subtitle`, and optional `subject: {"row": n}` referencing a checked item in this reply. Row `0` is the sole item in a detail reply. Optional boolean `cover` with a subject selects that item's artwork descriptor when true. |
 | `list`, `grid` | `rows` with zero-based positions into this reply's checked `items` array, in display order. Positions may appear once per layout. An empty array displays no collection widget. Other components remain visible. Details present the one checked subject in the native detail fields. |
-| `action` | Plain `label` and `action`. Use `open-destination` with a registered destination `id` of this helper, or `search` with a literal `query` for the active account. `invoke` with a declared action `id` is unavailable in catalogue views. Unsupported verbs or destinations appear unavailable. |
+| `action` | Plain `label` and a typed `action`: `open-destination`, `search`, `enqueue`, `play-next`, `play-now`, `rate`, `prefer`, or `invoke`. See [Native action declarations](extensions.md#native-action-declarations) for subject, value and outcome fields. Unsupported verbs or destinations appear unavailable. |
 
 Unknown components are required unless they carry `required: false`.
 An unknown optional component can supply a plain `fallback` string, or
@@ -402,7 +402,8 @@ When a live binding is superseded or removed, the host sends
 `generation` in `data`. The old account context ceases to be usable for
 requests, replies and notifications. Once bound, the host includes this pair
 in account-scoped action and resolver requests. Successful scoped results
-echo the pair at the top level. Unscoped actions and resolution retain their
+echo the pair at the top level. Native catalogue invocation adds an
+[action binding](extensions.md#native-action-declarations). Unscoped actions and resolution retain their
 legacy result shapes. Explicit removal retires the ID and needs a user
 `connect` command before a new binding can open. Process exit leaves the
 current association disconnected and eligible to reopen.

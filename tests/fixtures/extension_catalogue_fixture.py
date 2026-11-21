@@ -455,7 +455,19 @@ def catalogue(request, method, params):
         items[0]["quality"][0]["extensions"] = {"private": "private-rendition-sentinel"}
         items[0]["portable_id"] = "track_00000000000000000000000001"
         # Explicit unsupported scope cannot smuggle arbitrary objects.
+    if route == "native-actions":
+        items = [observation_item("studio")]
     result = response(request, items=items, next=cursor)
+    if route == "native-actions":
+        subject = {"row": 0}
+        components = [{"type": "action", "action": action, "label": action, "subject": subject}
+                      for action in ("enqueue", "play-next", "play-now", "rate", "prefer")]
+        components[3]["value"] = 73
+        components[4]["value"] = "dislike"
+        components.extend({"type": "action", "action": "invoke", "label": action, "id": action,
+                           "subject": subject}
+                          for action in ("catalogue-message", "catalogue-enqueue", "legacy", "undeclared"))
+        result["result"]["presentation"] = {"pm_version": 1, "components": components}
     if route == "wrong-echo":
         result["result"]["connection"] = "0123456789abcdef0123456789abcdef"
     if route == "wrong-generation":
@@ -509,6 +521,26 @@ for line in sys.stdin:
         else:
             record("ungranted-request")
             refuse(request, "capability_denied")
+    elif kind == "request" and msg["method"] == "media.resolve":
+        refuse(request, "unknown_item")
+    elif kind == "request" and msg["method"] == "actions.invoke":
+        record("invoke:" + msg["params"]["action"])
+        params = msg["params"]
+        if params.get("action") == "legacy":
+            send(response(request, kind="message", text="Legacy reply"))
+        elif any(params.get(key) != value for key, value in connection.items()):
+            refuse(request, "stale_connection")
+        else:
+            binding = {key: params[key] for key in ("action", "route_serial", "subject") if key in params}
+            outcome = params["outcome"]
+            if params["input"].get("text") == "wrong-outcome":
+                outcome = "play-now"
+            if params["input"].get("text") == "wrong-subject":
+                binding["subject"] = {**binding["subject"], "key": "another-subject"}
+            result = {"kind": outcome, "binding": binding}
+            if outcome == "message":
+                result["text"] = "Native reply"
+            send(response(request, **result))
     elif kind == "request" and msg["method"].startswith("catalogue."):
         if "catalogue" in grants:
             catalogue(request, msg["method"], msg["params"])

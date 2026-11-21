@@ -81,8 +81,41 @@ text, lists, grids and navigation buttons. If the layout is unavailable, the
 standard view shows the checked catalogue result. With the artwork grant,
 visible results, item details and headers can show verified covers for the
 active account. Missing or refused artwork gets an accessible placeholder.
-Playback and queue actions remain in their usual controls and extension
-action menus.
+Catalogue buttons can open a destination, search, enqueue, play next,
+play now, rate or set a preference. Queue actions require a playable
+subject and the approved media capability. Rating and preference buttons
+require a recording held in the selected Core catalogue for that account.
+A queue change can invalidate an action awaiting input. Changing the
+page or replacing, retiring or disabling the connection invalidates the
+action even if its input dialog is still open.
+
+A catalogue action is submitted by clicking its button and accepting any
+text prompt. Browsing, refreshing, displaying cached results, and checking
+account status are read operations.
+
+#### Native action declarations
+
+Use an `action` component with `action`, `label`, and an optional
+`subject: {"row": N}` referring to a checked item on the same page.
+A detail uses row zero. `enqueue`, `play-next`, `play-now`, `rate`, and
+`prefer` require a subject. `rate` takes a `value` from 0 to 100 or JSON
+null to clear. `prefer` takes `like`, `dislike`, or `clear` as its value.
+`open-destination` takes a destination `id`. `search` takes a `query`.
+
+`invoke` takes the `id` of a manifest action with a `catalogue`
+declaration. The declaration fixes the `outcome` to `message`, `enqueue`,
+`play-next`, or `play-now`. An optional `fields` array declares up to eight
+plain-text inputs with `id`, `label` and `kind: "text"`. Each input is
+single-line and limited to 1024 UTF-8 bytes. Secret fields are refused.
+A queue outcome requires a subject.
+
+A native `actions.invoke` request carries `action`, `connection`,
+`generation`, `route_serial`, optional `subject`, `input`, and `outcome`.
+Echo the `connection` and `generation` at the top level. Return a `kind`
+equal to the declared outcome and a `binding` object echoing the action,
+route serial and subject from the request. A message outcome also returns `text`. A queue outcome
+uses the already checked subject. Invocation through the Extensions menu
+or `muzaitenctl extensions invoke` uses the v1 action contract.
 
 ## Sign in
 

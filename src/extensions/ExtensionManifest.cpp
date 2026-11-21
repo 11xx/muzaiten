@@ -1,6 +1,6 @@
 #include "extensions/ExtensionManifest.h"
 #include "extensions/ExtensionArtwork.h"
-#include "extensions/ExtensionCatalogue.h"
+#include "extensions/ExtensionCatalogueWire.h"
 #include "extensions/ExtensionSecrets.h"
 
 #include <QCryptographicHash>
@@ -125,6 +125,11 @@ ExtensionManifest read(const QString &path)
             || a.placement != QStringLiteral("extensions-menu")
             || (a.input != QStringLiteral("none") && a.input != QStringLiteral("text")))
             return fail(QStringLiteral("Invalid extension action"));
+        if (const auto catalogue = action.value(QStringLiteral("catalogue")); !catalogue.isUndefined()) {
+            a.catalogue = ExtensionCatalogue::Wire::invocation(catalogue);
+            if (!declared.contains(ExtensionCatalogue::capability) || !a.catalogue)
+                return fail(QStringLiteral("Invalid native catalogue action declaration"));
+        }
         actionIds.insert(a.id);
         result.status.actions.append(a);
     }

@@ -425,7 +425,7 @@ QJsonObject run(QStringList arguments)
             fail(2, QStringLiteral("Unknown pack option: %1.").arg(option));
         }
     }
-    const auto generation = StoreGeneration::process({featuresPath});
+    const auto generation = StoreGeneration::process({featuresPath}, StoreGeneration::DomainSelection::Unavailable);
     // Validate all input before even opening the store. Rejections cannot migrate it.
     const QList<QJsonObject> incoming = operation == QLatin1String("import") ? readPack(path) : QList<QJsonObject>{};
     if (featuresPath.isEmpty()) {
