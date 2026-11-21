@@ -177,13 +177,45 @@ struct PlaylistCommand {
         RemovePlaylistOccurrences, ReorderPlaylistOccurrences, RestorePlaylistOccurrences> body;
 };
 
+struct QueueOccurrenceInput {
+    std::string id;
+    PlaylistOccurrenceInput value;
+};
+
+struct ReplaceCurrentQueue {
+    QueueMetadata metadata;
+    std::vector<QueueOccurrenceInput> occurrences;
+};
+struct UpdateQueueCursor {
+    std::string key;
+    std::int64_t index, playNextIndex;
+};
+struct SaveNamedQueue {
+    QueueMetadata metadata;
+    std::vector<QueueOccurrenceInput> occurrences;
+};
+struct PushQueueBacklog {
+    QueueMetadata metadata;
+    std::vector<QueueOccurrenceInput> occurrences;
+    bool radio = false;
+    // Negative means unlimited.
+    std::int64_t limit = -1;
+};
+struct RemoveQueueSnapshots { std::vector<std::string> keys; };
+struct TrimQueueBacklogs { std::int64_t regularLimit, radioLimit; };
+
+struct QueueCommand {
+    std::variant<ReplaceCurrentQueue, UpdateQueueCursor, SaveNamedQueue,
+        PushQueueBacklog, RemoveQueueSnapshots, TrimQueueBacklogs> body;
+};
+
 struct CoreCommand {
     // For an annotation this is also the portable edit TypeID. Other
     // commands use an independent, opaque client ID.
     std::string id;
     std::variant<AdmitCatalogue, SetOriginTrust, EditAnnotation, AdmitObservation,
         BeginFileScan, UpdateFilePlacements, CompleteFileCapture, DeferFileCapture, FinishFileScan, ApplyFileBindings, StageFileBindingRestore,
-        EditLocalRating, ChangeRatingIntent, ResolveRatingDifference, SplitRatingBinding, PlaylistCommand> body;
+        EditLocalRating, ChangeRatingIntent, ResolveRatingDifference, SplitRatingBinding, PlaylistCommand, QueueCommand> body;
     std::optional<std::uint64_t> expectedFrontier;
 };
 
@@ -214,6 +246,8 @@ struct CoreCommandOutcome {
     std::optional<std::string> playlistId = {};
     std::vector<std::string> occurrenceIds = {};
     bool playlistChanged = false; // live notification, excluded from receipts
+    bool queueSnapshotsChanged = false;
+    bool queueChanged = false; // live notification, excluded from receipts
     bool catalogueChanged = false; // live notification, excluded from receipts
 };
 

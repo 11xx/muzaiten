@@ -1,4 +1,5 @@
 #include "domain/CoreStore.h"
+#include "domain/CorePlaylists.h"
 
 #include "app/StorePathChecks.h"
 #include "core/ScanReadWitness.h"
@@ -205,7 +206,7 @@ enum class FileState {
     Commands = commandSchemaVersion, Pair = pairSchemaVersion, Observation = observationSchemaVersion,
     Sources = sourceSchemaVersion, FilePlacement = placementSchemaVersion, FileCapture = captureSchemaVersion,
     ScannerSource = scannerSourceSchemaVersion, FileBinding = bindingSchemaVersion, RatingIntent = ratingIntentSchemaVersion,
-    CatalogueRevision = catalogueRevisionSchemaVersion, Playlist = playlistSchemaVersion
+    CatalogueRevision = catalogueRevisionSchemaVersion, Playlist = playlistSchemaVersion, Queue = queueSchemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -231,6 +232,7 @@ FileState diskFile(const fs::path &file)
     case ratingIntentSchemaVersion: return FileState::RatingIntent;
     case catalogueRevisionSchemaVersion: return FileState::CatalogueRevision;
     case playlistSchemaVersion: return FileState::Playlist;
+    case queueSchemaVersion: return FileState::Queue;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -269,6 +271,8 @@ int verifyInstallation(const Database &db, const GenerationId &generation)
         definitions.insert(catalogueRevisionSchema);
     if (version >= playlistSchemaVersion)
         definitions.insert(std::begin(playlistSchema), std::end(playlistSchema));
+    if (version >= queueSchemaVersion)
+        definitions.insert(std::begin(queueSchema), std::end(queueSchema));
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
@@ -346,8 +350,10 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
     if (version < ratingIntentSchemaVersion)
         for (const auto *definition : ratingIntentSchema) db.exec(definition);
     if (version < catalogueRevisionSchemaVersion) installCatalogueRevision(db);
-    if (version < playlistSchemaVersion) {
+    if (version < playlistSchemaVersion)
         for (const auto *definition : playlistSchema) db.exec(definition);
+    if (version < queueSchemaVersion) {
+        for (const auto *definition : queueSchema) db.exec(definition);
         if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     }
@@ -376,6 +382,7 @@ void initialize(const Database &db, const GenerationId &generation)
         for (const auto *definition : ratingIntentSchema) db.exec(definition);
         installCatalogueRevision(db);
         for (const auto *definition : playlistSchema) db.exec(definition);
+        for (const auto *definition : queueSchema) db.exec(definition);
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
         const auto listener = TypeId::mint("listener").format();
         const auto origin = TypeId::mint("origin").format();
@@ -805,6 +812,38 @@ CoreResult<void> CoreStore::visitLocalFile(std::string_view path, const FilePlac
     });
 }
 
+CoreResult<std::optional<CoreQueueDocument>> CoreStore::currentQueue() const
+{
+    return storeResult([&]() -> std::optional<CoreQueueDocument> {
+        if (!db || db->version < queueSchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Queue store is unavailable");
+        auto documents = readQueues(db->sql, "current", {});
+        if (documents.empty()) return std::nullopt;
+        return std::move(documents.front());
+    });
+}
+
+CoreResult<std::vector<CoreQueueDocument>> CoreStore::savedQueues() const
+{
+    return storeResult([&] {
+        if (!db || db->version < queueSchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Queue store is unavailable");
+        return readQueues(db->sql, {}, {});
+    });
+}
+
+CoreResult<std::optional<CoreQueueDocument>> CoreStore::queueDocument(std::string_view keyOrId) const
+{
+    return storeResult([&]() -> std::optional<CoreQueueDocument> {
+        if (!db || db->version < queueSchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Queue store is unavailable");
+        if (keyOrId.empty()) return std::nullopt;
+        auto documents = readQueues(db->sql, {}, keyOrId);
+        if (documents.empty()) return std::nullopt;
+        return std::move(documents.front());
+    });
+}
+
 CoreResult<std::vector<CorePlaylist>> CoreStore::playlists() const
 {
     return storeResult([&] {
@@ -842,7 +881,7 @@ CoreResult<std::vector<CorePlaylistOccurrence>> CoreStore::playlistOccurrences(s
         checkIdentity(id, "playlist");
         Query rows(db->sql, R"(SELECT o.occurrence_rid,o.place,o.body
             FROM identity i JOIN playlist p ON p.playlist_rid=i.rid JOIN occurrence o ON o.playlist_rid=p.playlist_rid
-            WHERE i.public_id=?1 AND p.retired=0 AND o.current=1 ORDER BY o.place)", id);
+            WHERE i.public_id=?1 AND p.kind='playlist' AND p.retired=0 AND o.current=1 ORDER BY o.place)", id);
         std::vector<CorePlaylistOccurrence> result;
         while (rows.next()) result.push_back({rows.integer(0), rows.integer(1), musicdata::decodeRecord(rows.bytes(2))});
         return result;

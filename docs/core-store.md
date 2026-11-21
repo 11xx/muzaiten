@@ -19,7 +19,7 @@ again before seeding the file.
 
 Use `CoreStore::open` to pin a read-only Core snapshot. The generation
 coordinator opens the write owner. The file marker is `MZCO` and the
-current schema version is 14. Opening checks the physical SQLite header
+current schema version is 15. Opening checks the physical SQLite header
 before normal SQLite journal handling. The effective
 version, table definitions and installation identity are verified in one
 SQLite snapshot. A checkpointed header can still show schema 1 while a
@@ -642,3 +642,36 @@ source scope and live file witnesses to choose a playable file. Active
 listener ratings come from the same Core snapshot. The saved display and
 recording survive loss of the file. An unresolved or explicitly missing
 occurrence stores a null recording and retains its display and notes.
+
+
+## Queue documents
+
+An explicitly selected Core generation stores the current queue, named saves,
+and the automatic and radio rings as draft-4 documents with `kind=queue`.
+They use the same occurrence and order-history tables as playlists. Queue
+documents have separate IDs and are absent from playlist results. Each
+saved copy has its own occurrence IDs. Editing the current queue preserves
+the IDs of surviving rows, including repeated recordings. Removed rows become
+former occurrences.
+
+`ops_queue_doc` holds the queue's role, lookup key, cursor, play-next boundary,
+source playlist and name, and ring order. At most one current document is
+active. Ring eviction retires saved documents in its own ring. Cursor-only
+commands update this table without writing occurrences or history. Core
+advances the command frontier, and queue writes leave the catalogue revision
+intact. Schema 15 adds the queue metadata and indexes while retaining
+existing Core and History rows and their accepted witnesses.
+
+Occurrences carry display snapshots and optional original file or listing
+bindings. Stream URLs and credentials cannot be stored in occurrence bodies.
+Local playback selects a source through the accepted recording's alias group
+in the SourceIndex. It honours the original file when eligible, checks the
+live file witness, and can use an eligible local alternative within a pinned
+release. An unavailable occurrence keeps its display and binding. Playback
+skips it until a source is available.
+
+The isolated desktop reads and writes Core queue documents. Adding tracks to
+a playlist-sourced queue also appends to that Core playlist unless the
+operation is temporary. Detaching keeps the current rows and clears the
+playlist link. Default profiles use the legacy queue settings and playlist
+database.

@@ -19,7 +19,30 @@ inline constexpr int bindingSchemaVersion = 11;
 inline constexpr int ratingIntentSchemaVersion = 12;
 inline constexpr int catalogueRevisionSchemaVersion = 13;
 inline constexpr int playlistSchemaVersion = 14;
-inline constexpr int schemaVersion = playlistSchemaVersion;
+inline constexpr int queueSchemaVersion = 15;
+inline constexpr int schemaVersion = queueSchemaVersion;
+
+inline constexpr const char *queueSchema[] = {
+    R"(CREATE TABLE ops_queue_doc(
+        playlist_rid INTEGER PRIMARY KEY REFERENCES playlist,
+        role TEXT NOT NULL CHECK(role IN ('current','saved','auto','radio')),
+        retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0,1)),
+        queue_key TEXT NOT NULL,
+        name TEXT NOT NULL,
+        current_index INTEGER NOT NULL,
+        play_next_index INTEGER NOT NULL,
+        source_kind TEXT NOT NULL CHECK(source_kind IN ('queue','album','playlist')),
+        source_playlist TEXT REFERENCES identity(public_id),
+        source_name TEXT NOT NULL,
+        saved_at INTEGER NOT NULL,
+        ring_seq INTEGER NOT NULL,
+        radio_session TEXT NOT NULL
+    ))",
+    "CREATE UNIQUE INDEX ops_queue_current ON ops_queue_doc(role) WHERE role='current' AND retired=0",
+    "CREATE UNIQUE INDEX ops_queue_key ON ops_queue_doc(queue_key) WHERE retired=0",
+    "CREATE UNIQUE INDEX ops_queue_name ON ops_queue_doc(name) WHERE role='saved' AND retired=0",
+    "CREATE INDEX ops_queue_ring ON ops_queue_doc(role,ring_seq DESC) WHERE retired=0",
+};
 
 inline constexpr const char *playlistSchema[] = {
     R"(CREATE TABLE playlist(

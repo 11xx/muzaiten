@@ -138,6 +138,10 @@ std::size_t catalogueBytes(const AdmitCatalogue &batch)
 std::size_t boundedBytes(const CoreCommand &command)
 {
     boundedCoordinate(command.id);
+    if (const auto *queue = std::get_if<QueueCommand>(&command.body)) {
+        detail::queueFingerprint(*queue, command.expectedFrontier);
+        return 0;
+    }
     if (const auto *playlist = std::get_if<PlaylistCommand>(&command.body))
         return 1 + detail::playlistFingerprint(*playlist, command.expectedFrontier).size();
     if (const auto *batch = std::get_if<AdmitCatalogue>(&command.body)) {
@@ -443,6 +447,13 @@ void DomainCoordinator::notifyBindingEvidence()
     if (bindingReceiver && bindingObserver) bindingObserver();
 }
 
+void DomainCoordinator::observeQueueChanges(QObject *receiver, std::function<void(bool)> observe)
+{
+    assertFrontend();
+    queueReceiver = receiver;
+    queueObserver = std::move(observe);
+}
+
 void DomainCoordinator::observePlaylistChanges(QObject *receiver, std::function<void()> observe)
 {
     assertFrontend();
@@ -483,6 +494,7 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreComm
         if (result && !result->replayed) {
             if (affectsBindings && result->changed) notifyBindingEvidence();
             if (result->catalogueChanged) notifyCatalogueChange();
+            if (result->queueChanged && queueReceiver && queueObserver) queueObserver(result->queueSnapshotsChanged);
             if (result->playlistChanged && playlistReceiver && playlistObserver) playlistObserver();
         }
         if (reply) reply(std::move(result));

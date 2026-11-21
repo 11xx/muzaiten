@@ -181,13 +181,115 @@ void exercise()
     require(!take(retired.playlistHistory(id)).empty(), "Retirement lost playlist history");
 }
 
+void exerciseQueues()
+{
+    // Queue commands own their history and frontier without invalidating
+    // catalogue readers. Ring eviction, cursor writes and lookup are public.
+    QTemporaryDir scratch;
+    require(scratch.isValid(), "Private queue test root missing");
+    qputenv("MUZAITEN_STATE_ROOT", scratch.path().toUtf8());
+    const auto pair = take(HistoryPath::checked(AppPaths::resolveProfile(), GenerationId::mint()));
+    const auto &path = pair.corePath();
+    auto owner = muzaiten::test::ProcessCoordinator{};
+    take(await<void>([&](auto ready) { owner = muzaiten::test::makeProcessCoordinator(pair, DomainOpen::InitializePair, ready); }));
+    unsigned changes = 0;
+    owner->observeQueueChanges(owner.get(), [&](bool) { ++changes; });
+    const auto catalogue = take(take(CoreStore::open(path)).localCatalogueRevision());
+    const auto frontier = take(take(CoreStore::open(path)).installation()).frontier;
+    const auto recording = TypeId::mint("recording").format();
+    const auto repeat = TypeId::mint("occurrence").format();
+    const std::vector<QueueOccurrenceInput> inputs{{repeat, occurrence("First", "resolved", recording)},
+        {repeat, occurrence("First", "resolved", recording)}, {{}, occurrence("Held", "missing", {})},
+        {{}, occurrence("Pending", "unresolved", {})}};
+    QueueMetadata cursor{.key = "queue:current", .currentIndex = 1, .playNextIndex = 3};
+    const CoreCommand replace{"current", QueueCommand{ReplaceCurrentQueue{cursor, inputs}}, frontier};
+    const auto current = take(submit(*owner, replace));
+    require(current.occurrenceIds.size() == 4 && current.occurrenceIds[0] == repeat
+        && current.occurrenceIds[1] != repeat, "Repeated tracks must have distinct occurrences");
+    require(take(submit(*owner, replace)).replayed && changes == 1, "Queue replay notified twice");
+    const auto stale = submit(*owner, {"stale", QueueCommand{UpdateQueueCursor{"queue:current", 0, 1}}, frontier});
+    require(!stale && stale.error().code == CoreErrorCode::StaleRevision, "Queue command ignored its frontier");
+    take(submit(*owner, {"cursor", QueueCommand{UpdateQueueCursor{"queue:current", 2, 4}}, current.acceptedFrontier}));
+
+    QueueMetadata snapshot{.key = "queue:named-one", .name = "Named", .currentIndex = 1, .playNextIndex = 2};
+    const auto saved = take(submit(*owner, {"named-one", QueueCommand{SaveNamedQueue{snapshot, inputs}}, {}}));
+    snapshot.key = "queue:named-two";
+    const auto named = take(submit(*owner, {"named-two", QueueCommand{SaveNamedQueue{snapshot, inputs}}, {}}));
+    require(named.playlistId != saved.playlistId && named.playlistId != current.playlistId
+        && named.occurrenceIds.front() != repeat, "Saved copies must own their document and occurrences");
+    for (const auto &key : {"auto-first", "auto-last", "radio-first", "radio-last"}) {
+        snapshot.key = key;
+        take(submit(*owner, {key, QueueCommand{PushQueueBacklog{snapshot, inputs,
+            std::string_view(key).starts_with("radio"), 1}}, {}}));
+    }
+
+    for (auto scheme : {"http", "https"}) {
+        auto bad = decodeRecord(inputs.front().value.body);
+        auto extensions = object();
+        setMember(extensions, "org.muzaiten", stringValue(std::string(scheme) + "://example.invalid/leased"));
+        setMember(bad, "extensions", std::move(extensions));
+        const auto rejected = submit(*owner, {scheme, QueueCommand{ReplaceCurrentQueue{
+            QueueMetadata{.key = "queue:rejected"}, {{{}, {encodeRecord(bad)}}}}}, {}});
+        require(!rejected && rejected.error().code == CoreErrorCode::Rejected
+            && rejected.error().detail == "Stream URLs cannot be saved in queues", "Queue persisted a stream URL");
+    }
+
+    {
+        const auto reader = take(CoreStore::open(path));
+        const auto live = take(reader.currentQueue());
+        require(live && live->id == current.playlistId && live->metadata.currentIndex == 2
+            && live->metadata.playNextIndex == 4 && live->occurrences.size() == 4, "Current queue did not survive ring eviction");
+        require(textMember(live->occurrences[0].body, "id") == repeat
+            && take(reader.playlistHistory(live->id)).size() == 1, "Cursor update rewrote queue history");
+        require(textMember(live->occurrences[2].body, "status") == "missing"
+            && textMember(*member(live->occurrences[2].body, "display"), "title") == "Held"
+            && textMember(live->occurrences[3].body, "status") == "unresolved", "Missing and unresolved snapshots changed");
+        require(take(reader.playlists()).empty() && !take(reader.playlist(live->id)), "Queue leaked into playlists");
+        require(take(reader.savedQueues()).size() == 3 && !take(reader.queueDocument("auto-first"))
+            && !take(reader.queueDocument("radio-first")) && !take(reader.queueDocument("queue:named-one")),
+            "Queue ring or named replacement retained a superseded document");
+        require(take(reader.queueDocument("queue:named-two"))->id == named.playlistId,
+            "Saved queue lookup did not use its key");
+        require(take(reader.localCatalogueRevision()) == catalogue, "Queue commands advanced the catalogue revision");
+    }
+    take(submit(*owner, {"trim", QueueCommand{TrimQueueBacklogs{0, -1}}, {}}));
+    take(submit(*owner, {"remove", QueueCommand{RemoveQueueSnapshots{{*named.playlistId, *current.playlistId}}}, {}}));
+    cursor.currentIndex = 0;
+    cursor.playNextIndex = 1;
+    const auto updated = take(submit(*owner, {"replace", QueueCommand{ReplaceCurrentQueue{cursor, {inputs.front()}}}, {}}));
+    require(updated.occurrenceIds == std::vector<std::string>{repeat}, "Replacement changed a surviving occurrence ID");
+    const auto reader = take(CoreStore::open(path));
+    require(take(reader.currentQueue())->id == current.playlistId && take(reader.savedQueues()).size() == 1,
+        "Trim or removal touched the wrong queue");
+    const auto coreFile = std::filesystem::path(path.profilePaths().data.toStdString()) / "generations"
+        / path.generationId().text() / "core.sqlite";
+    detail::Database sql(coreFile, false, true);
+    detail::Query former(sql, R"(SELECT count(*) FROM occurrence o JOIN identity i ON i.rid=o.playlist_rid
+        WHERE o.current=0 AND i.public_id=?1)", *current.playlistId);
+    require(former.next() && former.integer(0) == 3, "Removed current occurrences did not become former rows");
+}
+
+void seedPlaylist(const char *root, const char *generation)
+{
+    qputenv("MUZAITEN_STATE_ROOT", root);
+    const auto id = take(GenerationId::parse(generation));
+    const auto pair = take(HistoryPath::checked(AppPaths::resolveProfile(), id));
+    muzaiten::test::ProcessCoordinator owner;
+    take(await<void>([&](auto ready) { owner = muzaiten::test::makeProcessCoordinator(pair, DomainOpen::ExistingPair, ready); }));
+    take(submit(*owner, {"schema14-fixture", PlaylistCommand{CreatePlaylist{
+        .name = "Schema 14 fixture", .description = "Held during upgrade",
+        .occurrences = {occurrence("Missing at migration", "missing", {})}}}, {}}));
+}
+
 } // namespace
 
 int main(int argc, char **argv)
 {
     QCoreApplication application(argc, argv);
     try {
-        exercise();
+        if (argc == 4 && std::string_view(argv[1]) == "--seed-playlist") seedPlaylist(argv[2], argv[3]);
+        else if (argc == 2 && std::string_view(argv[1]) == "--queues") exerciseQueues();
+        else exercise();
     } catch (const CoreError &error) {
         std::cerr << error.detail << '\n';
         return 1;

@@ -223,6 +223,21 @@ struct CorePlaylistOccurrence {
     musicdata::Value body;
 };
 
+struct QueueMetadata {
+    std::string key, name;
+    std::int64_t currentIndex = -1, playNextIndex = -1;
+    std::string sourceKind = "queue", sourcePlaylist, sourceName;
+    std::int64_t savedAt = 0;
+    std::string radioSession;
+};
+
+struct CoreQueueDocument {
+    std::string id, role;
+    QueueMetadata metadata;
+    std::int64_t ringSequence;
+    std::vector<CorePlaylistOccurrence> occurrences;
+};
+
 struct LocalDirectoryVisitor {
     std::function<void(std::string_view)> directory;
     std::function<void(const LocalDirectoryFile &)> file;
@@ -328,6 +343,9 @@ public:
     // Includes committed private writer operations that leave the catalogue frontier unchanged.
     CoreResult<std::string> committedWriteStamp() const;
     CoreResult<LocalCatalogueRevision> localCatalogueRevision() const;
+    CoreResult<std::optional<CoreQueueDocument>> currentQueue() const;
+    CoreResult<std::vector<CoreQueueDocument>> savedQueues() const;
+    CoreResult<std::optional<CoreQueueDocument>> queueDocument(std::string_view keyOrId) const;
     CoreResult<std::vector<CorePlaylist>> playlists() const;
     CoreResult<std::optional<CorePlaylist>> playlist(std::string_view id) const;
     CoreResult<std::vector<CorePlaylistOccurrence>> playlistOccurrences(std::string_view id) const;
