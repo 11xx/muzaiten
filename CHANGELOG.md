@@ -19,6 +19,11 @@
   Core placements and their captured tags. Copies and colliding edition
   names keep distinct file identities through selection and activation.
 
+- The artist sidebar, album grid, track table and Music Explorer can
+  browse an explicitly selected isolated Core library. Same-name artists
+  and editions keep distinct selection identities. A release counts its
+  slots once and lists the available local copies for individual selection.
+
 - The isolated scanner applies named, reversible identifier, recording,
   move and local restoration decisions. Verified moves and restorations
   can supply a playable source for the original recording and edition

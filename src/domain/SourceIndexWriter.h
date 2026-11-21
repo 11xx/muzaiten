@@ -3,6 +3,7 @@
 #include "domain/SourceIndex.h"
 
 #include <atomic>
+#include <functional>
 #include <list>
 
 namespace muzaiten::domain {
@@ -16,6 +17,9 @@ using PublishedSources = std::atomic<std::shared_ptr<const SourceIndex>>;
 
 // Core writer lane only. A candidate is assembled in the uncommitted write
 // transaction and installed by the same writer after COMMIT succeeds.
+void visitSourceGroups(const Database &db, const std::function<void(IndexedRecordingSources)> &visit,
+    const std::function<bool()> &cancelled);
+
 class SourceIndexWriter {
 public:
     explicit SourceIndexWriter(const Database &database) : db(database) {}

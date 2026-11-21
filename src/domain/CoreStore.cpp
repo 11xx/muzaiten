@@ -19,6 +19,7 @@
 #include "domain/binding/RecordingBinding.h"
 #include "musicdata/CodecError.h"
 #include "musicdata/ReaderRules.h"
+#include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 
 #include <QFile>
@@ -786,6 +787,100 @@ CoreResult<void> CoreStore::visitLocalFile(std::string_view path, const FilePlac
     });
 }
 
+CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<std::string>> &enabledRoots,
+    const std::function<void(LocalCatalogueFile)> &visit, const std::function<bool()> &cancelled) const
+{
+    return storeResult([&] {
+        using namespace musicdata;
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < scannerSourceSchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Local catalogue browsing requires a Core schema upgrade");
+        DirectoryReadCancellation cancel(db->sql, cancelled);
+        const auto &sql = db->sql;
+        const auto inScope = [&](std::string_view path) {
+            return !enabledRoots || std::ranges::any_of(*enabledRoots, [&](const auto &root) {
+                return path.starts_with(directoryPrefix(root));
+            });
+        };
+        std::map<std::string, std::vector<LocalCatalogueFile::Membership>, std::less<>> memberships;
+        std::size_t bytes = 0;
+        const auto charge = [&](std::size_t size) {
+            bytes += size;
+            if (bytes > 96 * 1024 * 1024)
+                fail(CoreErrorCode::ResourceRefused, "Local source memberships exceed the browse memory limit");
+        };
+        visitSourceGroups(sql, [&](IndexedRecordingSources group) {
+            for (auto &source : group.sources) {
+                const auto *address = std::get_if<LocalSourceAddress>(&source.address);
+                if (!address || address->managedPresent != true || !inScope(address->locator)) continue;
+                for (auto &binding : source.accepted.bindings) {
+                    charge(sizeof(LocalCatalogueFile::Membership) + group.canonical.size() + source.accepted.id.size()
+                        + binding.target.size() + binding.release.value_or("").size());
+                    for (const auto &link : binding.links) charge(sizeof(std::string) + link.size());
+                    for (const auto &link : binding.playsRecording) charge(sizeof(std::string) + link.size());
+                    std::string recording = binding.target;
+                    if (binding.release) {
+                        if (binding.playsRecording.empty())
+                            fail(CoreErrorCode::Storage, "Accepted slot lacks its recording witness");
+                        Query play(sql, R"(SELECT k.to_term FROM identity i JOIN link l ON l.rid=i.rid
+                            JOIN link_key k ON k.k=l.k WHERE i.public_id=?1)", binding.playsRecording.front());
+                        if (!play.next()) fail(CoreErrorCode::Storage, "Accepted recording witness is missing");
+                        recording = play.text(0);
+                    }
+                    memberships[source.accepted.id].push_back({group.canonical, std::move(recording), std::move(binding)});
+                }
+            }
+        }, cancelled);
+        const auto captureJoin = directoryFileSql(db->version).captureJoin;
+        Query rows(sql, R"(SELECT r.absolute_path,p.relative_path,i.public_id,p.version,p.mtime_seconds,
+            c.recording,c.evidence,c.subject_evidence FROM ops_file_root r
+            CROSS JOIN ops_file_placement p ON p.root=r.root
+            JOIN identity i ON i.rid=p.file_rid LEFT JOIN ops_file_capture c ON )" + captureJoin
+            + " WHERE " + std::string(availableRoot) + " AND " + std::string(eligiblePlacement));
+        const auto fields = [&](std::string_view evidence) {
+            Query record(sql, R"(SELECT r.body FROM identity i JOIN record r ON r.rid=i.rid
+                WHERE i.public_id=?1)", evidence);
+            if (!record.next()) return Value{};
+            auto body = decodeRecord(record.bytes(0));
+            if (auto *value = editMember(body, "value"))
+                if (auto *result = editMember(*value, "fields")) return std::move(*result);
+            return Value{};
+        };
+        while (rows.next()) {
+            cancel.check();
+            auto path = nativeFilePath(rows.text(0), rows.text(1));
+            if (!inScope(path)) continue;
+            LocalCatalogueFile file{std::move(path), std::string(rows.text(2)), std::string(rows.text(5)),
+                rows.integer(3), rows.integer(4), {}, {}, {}, {}};
+            if (!rows.null(7)) {
+                const auto evidence = decodeRecord(rows.bytes(7));
+                const auto *references = get<Value::Map>(&evidence);
+                if (!references) fail(CoreErrorCode::Storage, "Invalid current file evidence references");
+                for (const auto &[subject, reference] : *references) {
+                    if (!asText(subject).starts_with("release_")) continue;
+                    file.observedRelease = asText(subject);
+                    file.releaseFields = fields(asText(reference));
+                    break;
+                }
+                if (items(member(file.releaseFields, "credits")).empty())
+                    file.performerFields = fields(rows.text(6));
+                if (auto node = memberships.extract(file.file)) file.memberships = std::move(node.mapped());
+            }
+            visit(std::move(file));
+        }
+    });
+}
+
+CoreResult<std::string> CoreStore::localArtistCanonical(std::string_view artist) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        Query row(db->sql, R"(SELECT c.public_id FROM identity i JOIN alias a ON a.member_rid=i.rid
+            JOIN identity c ON c.rid=a.canon_rid WHERE i.public_id=?1 AND a.relation='same-as')", artist);
+        return std::string(row.next() ? row.text(0) : artist);
+    });
+}
+
 CoreResult<std::vector<PendingFileRead>> CoreStore::pendingFileReads(std::string_view directory, unsigned limit) const
 {
     return storeResult([&] {
@@ -1355,6 +1450,15 @@ auto CoreStore::queryView(const CoreViewOptions &options, Call call) const
         auto value = call(view);
         view.budget.step();
         return value;
+    });
+}
+
+CoreResult<LocalEdition> CoreStore::localEdition(std::string_view release, const CoreViewOptions &options) const
+{
+    return queryView(options, [&](CoreView &view) {
+        auto layout = view.entity(release);
+        if (!layout) fail(CoreErrorCode::Storage, "Accepted release is missing");
+        return LocalEdition{std::move(*layout), view.exactCatalogueMetadata(release)};
     });
 }
 

@@ -63,6 +63,7 @@ signals:
     void scrobbleDestinationDisabled(QString destinationId, QString message);
     void scanProgress(ScanProgress value);
     void scanFinished(ScanOutcome value);
+    void localCatalogueChanged();
     void scanBusyChanged(bool busy);
     void libraryChanged();
     void playlistsChanged();

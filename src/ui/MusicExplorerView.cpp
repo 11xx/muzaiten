@@ -183,7 +183,8 @@ public:
     void setAlbum(const Album &album)
     {
         m_album = album;
-        setToolTip(QStringLiteral("%1 tracks").arg(album.trackCount));
+        const auto count = QStringLiteral("%1 tracks").arg(album.trackCount);
+        setToolTip(album.browseDetail.isEmpty() ? count : count + u'\n' + album.browseDetail);
         update();
     }
 
@@ -490,7 +491,7 @@ void MusicExplorerView::setArtworkCache(ArtworkCache *cache)
             bool ok = false;
             const int row = token.mid(QStringLiteral("musicExplorer:").size()).toInt(&ok) - kAlbumBatchTokenBase;
             if (!ok || row < 0 || row >= m_albums.size()) return;
-            const QString title = m_albums.at(row).title;
+            const QString title = m_albums.at(row).selectionKey();
             m_artByTitle.insert(title, image);
             if (row < m_cards.size() && m_cards.at(row) != nullptr) {
                 m_cards.at(row)->setArtwork(image);
@@ -522,7 +523,7 @@ void MusicExplorerView::setAlbums(const QVector<Album> &albums)
         return;
     }
     const QString currentTitle = m_currentAlbumRow >= 0 && m_currentAlbumRow < m_albums.size()
-        ? m_albums.at(m_currentAlbumRow).title
+        ? m_albums.at(m_currentAlbumRow).selectionKey()
         : QString();
     m_sourceAlbums = albums;
     applySortedAlbums(m_sourceAlbums);
@@ -533,13 +534,13 @@ void MusicExplorerView::setAlbums(const QVector<Album> &albums)
     QSet<QString> retainedTitles;
     retainedTitles.reserve(m_albums.size());
     for (const Album &album : m_albums) {
-        retainedTitles.insert(album.title);
+        retainedTitles.insert(album.selectionKey());
     }
     for (auto it = m_artByTitle.begin(); it != m_artByTitle.end();) {
         it = retainedTitles.contains(it.key()) ? std::next(it) : m_artByTitle.erase(it);
     }
     ++m_artworkGeneration;
-    const int current = rowForTitle(currentTitle);
+    const int current = rowForKey(currentTitle);
     if (current >= 0) {
         m_currentAlbumRow = current;
     } else if (m_currentAlbumRow >= m_albums.size()) {
@@ -547,9 +548,9 @@ void MusicExplorerView::setAlbums(const QVector<Album> &albums)
     } else if (m_currentAlbumRow < 0 && !m_albums.isEmpty()) {
         m_currentAlbumRow = 0;
     }
-    const int expanded = rowForTitle(m_expandedAlbumTitle);
+    const int expanded = rowForKey(m_expandedAlbumKey);
     m_expandedAlbumRow = expanded;
-    if (expanded < 0) m_expandedAlbumTitle.clear();
+    if (expanded < 0) m_expandedAlbumKey.clear();
     rebuildLayout();
 }
 
@@ -652,14 +653,24 @@ void MusicExplorerView::activateCurrentAlbum()
 
 QString MusicExplorerView::currentAlbumTitle() const
 {
+    return m_currentAlbumRow >= 0 && m_currentAlbumRow < m_albums.size() ? m_albums.at(m_currentAlbumRow).title : QString();
+}
+
+QString MusicExplorerView::expandedAlbumTitle() const
+{
+    return m_expandedAlbumRow >= 0 && m_expandedAlbumRow < m_albums.size() ? m_albums.at(m_expandedAlbumRow).title : QString();
+}
+
+QString MusicExplorerView::currentAlbumKey() const
+{
     return m_currentAlbumRow >= 0 && m_currentAlbumRow < m_albums.size()
-        ? m_albums.at(m_currentAlbumRow).title
+        ? m_albums.at(m_currentAlbumRow).selectionKey()
         : QString();
 }
 
 QStringList MusicExplorerView::albumTitlesForAction() const
 {
-    const QString title = currentAlbumTitle();
+    const QString title = currentAlbumKey();
     return title.isEmpty() ? QStringList{} : QStringList{title};
 }
 
@@ -684,7 +695,7 @@ void MusicExplorerView::playNextCurrentAlbum()
 
 void MusicExplorerView::selectAlbumTitle(const QString &albumTitle, bool focusTracks)
 {
-    const int row = rowForTitle(albumTitle);
+    const int row = rowForKey(albumTitle);
     if (row < 0) return;
     setCurrentRowInternal(row, true);
     setExpandedAlbumRow(row, focusTracks);
@@ -692,10 +703,21 @@ void MusicExplorerView::selectAlbumTitle(const QString &albumTitle, bool focusTr
 
 bool MusicExplorerView::selectTrackByPath(const QString &path)
 {
-    if (m_expandedAlbumTitle.isEmpty()) {
+    if (m_expandedAlbumKey.isEmpty()) {
         return false;
     }
     if (!m_inlineTrackTable->selectTrackByPath(path)) {
+        return false;
+    }
+    m_inlineTrackTable->setFocus(Qt::OtherFocusReason);
+    return true;
+}
+bool MusicExplorerView::selectTrackByKey(const QString &key)
+{
+    if (m_expandedAlbumKey.isEmpty()) {
+        return false;
+    }
+    if (!m_inlineTrackTable->selectTrackByKey(key)) {
         return false;
     }
     m_inlineTrackTable->setFocus(Qt::OtherFocusReason);
@@ -722,7 +744,7 @@ void MusicExplorerView::setCurrentTrackRow(int row, int scrollDirection)
     if (m_inlineTrackTable == nullptr) {
         return;
     }
-    if (m_expandedAlbumTitle.isEmpty()) {
+    if (m_expandedAlbumKey.isEmpty()) {
         expandCurrentAlbum(false);
     }
     m_inlineTrackTable->setCurrentRow(row, scrollDirection);
@@ -900,21 +922,21 @@ void MusicExplorerView::keyPressEvent(QKeyEvent *event)
         }
         if (event->key() == Qt::Key_Space) {
             if (m_currentAlbumRow >= 0 && m_currentAlbumRow < m_albums.size()) {
-                emit albumAddToQueueRequested(m_albums.at(m_currentAlbumRow).title);
+                emit albumAddToQueueRequested(m_albums.at(m_currentAlbumRow).selectionKey());
             }
             event->accept();
             return;
         }
         if (event->key() == Qt::Key_A) {
             if (m_currentAlbumRow >= 0 && m_currentAlbumRow < m_albums.size()) {
-                emit albumAddToPlaylistRequested(QStringList{m_albums.at(m_currentAlbumRow).title});
+                emit albumAddToPlaylistRequested(QStringList{m_albums.at(m_currentAlbumRow).selectionKey()});
             }
             event->accept();
             return;
         }
     } else if (event->modifiers() == Qt::AltModifier && event->key() == Qt::Key_Space) {
         if (m_currentAlbumRow >= 0 && m_currentAlbumRow < m_albums.size()) {
-            emit albumPlayNextRequested(m_albums.at(m_currentAlbumRow).title);
+            emit albumPlayNextRequested(m_albums.at(m_currentAlbumRow).selectionKey());
         }
         event->accept();
         return;
@@ -930,7 +952,7 @@ void MusicExplorerView::rebuildLayout()
     m_rebuildQueued = false;
     m_rebuildingLayout = true;
     const bool blockUpdates = isVisible();
-    const QString expandedTitle = m_expandedAlbumTitle;
+    const QString expandedTitle = m_expandedAlbumKey;
     // Preserve keyboard focus across the teardown: clearContent() reparents and
     // hides the inline track table, which otherwise drops focus (and repaints)
     // when it was the focused widget.
@@ -959,7 +981,7 @@ void MusicExplorerView::rebuildLayout()
             auto *card = new AlbumCard(this, albumRow, rowWidget);
             card->setAlbum(m_albums.at(albumRow));
             card->setMetrics(m_effectiveCellWidth, m_effectiveCellHeight, m_effectiveArtSize, m_starSize, m_textAlignment);
-            const QImage art = m_artByTitle.value(m_albums.at(albumRow).title);
+            const QImage art = m_artByTitle.value(m_albums.at(albumRow).selectionKey());
             if (!art.isNull()) card->setArtwork(art);
             grid->addWidget(card, 0, column, Qt::AlignTop | Qt::AlignLeft);
             m_cards[albumRow] = card;
@@ -972,7 +994,7 @@ void MusicExplorerView::rebuildLayout()
         }
 
         if (!expandedTitle.isEmpty()) {
-            const int expanded = rowForTitle(expandedTitle);
+            const int expanded = rowForKey(expandedTitle);
             if (expanded >= first && expanded < first + m_columnCount) {
                 m_expandedPanel = new ExpandedPanel(m_content);
                 m_expandedPanel->setUpdatesEnabled(false);
@@ -981,7 +1003,7 @@ void MusicExplorerView::rebuildLayout()
                 m_inlineTrackTable->show();
                 m_rows->addWidget(m_expandedPanel);
                 m_expandedAlbumRow = expanded;
-                m_expandedAlbumTitle = expandedTitle;
+                m_expandedAlbumKey = expandedTitle;
                 refreshExpandedTracks();
                 refreshExpandedPanelBackdrop();
                 if (isVisible()) {
@@ -1071,7 +1093,7 @@ void MusicExplorerView::clearContent()
     m_inlineTrackTable->setParent(this);
     m_inlineTrackTable->hide();
     m_expandedPanel = nullptr;
-    m_inlineTracksTitle.clear();
+    m_inlineTracksKey.clear();
     m_cards.clear();
     m_gridRows.clear();
     while (QLayoutItem *item = m_rows->takeAt(0)) {
@@ -1169,7 +1191,7 @@ bool MusicExplorerView::placeExpandedPanelAtRow(int row)
     }
 
     m_expandedAlbumRow = row;
-    m_expandedAlbumTitle = m_albums.at(row).title;
+    m_expandedAlbumKey = m_albums.at(row).selectionKey();
     refreshExpandedTracks();
     refreshExpandedPanelBackdrop();
     m_rows->activate();
@@ -1206,8 +1228,8 @@ bool MusicExplorerView::removeExpandedPanelInPlace()
     m_expandedPanel->deleteLater();
     m_expandedPanel = nullptr;
     m_expandedAlbumRow = -1;
-    m_expandedAlbumTitle.clear();
-    m_inlineTracksTitle.clear();
+    m_expandedAlbumKey.clear();
+    m_inlineTracksKey.clear();
     setFocus(Qt::OtherFocusReason);
     m_rows->activate();
     updateCardSelection();
@@ -1224,7 +1246,7 @@ void MusicExplorerView::setExpandedAlbumRow(int row, bool focusTracks)
     if (row < 0 || row >= m_albums.size()) return;
     if (!placeExpandedPanelAtRow(row)) {
         m_expandedAlbumRow = row;
-        m_expandedAlbumTitle = m_albums.at(row).title;
+        m_expandedAlbumKey = m_albums.at(row).selectionKey();
         rebuildLayout();
     }
     if (focusTracks) {
@@ -1235,15 +1257,15 @@ void MusicExplorerView::setExpandedAlbumRow(int row, bool focusTracks)
 
 void MusicExplorerView::clearExpandedAlbum()
 {
-    if (m_expandedAlbumTitle.isEmpty() && m_expandedAlbumRow < 0) {
+    if (m_expandedAlbumKey.isEmpty() && m_expandedAlbumRow < 0) {
         return;
     }
     if (removeExpandedPanelInPlace()) {
         return;
     }
     m_expandedAlbumRow = -1;
-    m_expandedAlbumTitle.clear();
-    m_inlineTracksTitle.clear();
+    m_expandedAlbumKey.clear();
+    m_inlineTracksKey.clear();
     m_inlineTrackTable->setParent(this);
     m_inlineTrackTable->hide();
     setFocus(Qt::OtherFocusReason);
@@ -1252,28 +1274,28 @@ void MusicExplorerView::clearExpandedAlbum()
 
 void MusicExplorerView::refreshExpandedTracks()
 {
-    if (m_inlineTrackTable == nullptr || m_expandedAlbumTitle.isEmpty()) return;
+    if (m_inlineTrackTable == nullptr || m_expandedAlbumKey.isEmpty()) return;
     const int row = m_expandedAlbumRow >= 0 && m_expandedAlbumRow < m_albums.size()
         ? m_expandedAlbumRow
-        : rowForTitle(m_expandedAlbumTitle);
+        : rowForKey(m_expandedAlbumKey);
     const quint64 revision = ++m_tracksRevision;
     if (!m_trackProvider || row < 0) {
         m_inlineTrackTable->setTracks({});
-        m_inlineTracksTitle.clear();
+        m_inlineTracksKey.clear();
         return;
     }
-    const QString title = m_expandedAlbumTitle;
-    if (m_inlineTracksTitle != title) {
+    const QString title = m_expandedAlbumKey;
+    if (m_inlineTracksKey != title) {
         // The table still lists the previously expanded album. Clear it before
         // its read starts, so a row cannot activate the wrong album's track.
         m_inlineTrackTable->setTracks({});
-        m_inlineTracksTitle.clear();
+        m_inlineTracksKey.clear();
     }
     const QPointer<MusicExplorerView> guard(this);
     m_trackProvider(m_albums.at(row), this, [guard, revision, title](QVector<Track> tracks) {
-        if (!guard || guard->m_tracksRevision != revision || guard->m_expandedAlbumTitle != title) return;
+        if (!guard || guard->m_tracksRevision != revision || guard->m_expandedAlbumKey != title) return;
         guard->m_inlineTrackTable->setTracks(tracks);
-        guard->m_inlineTracksTitle = title;
+        guard->m_inlineTracksKey = title;
     });
 }
 
@@ -1292,21 +1314,21 @@ void MusicExplorerView::showAlbumContextMenu(int row, const QPoint &globalPos)
     const Album album = m_albums.at(row);
     QMenu menu(this);
     QAction *playNow = menu.addAction(QStringLiteral("Play album"));
-    connect(playNow, &QAction::triggered, this, [this, album]() { emit albumPlayReplaceRequested(QStringList{album.title}); });
+    connect(playNow, &QAction::triggered, this, [this, album]() { emit albumPlayReplaceRequested(QStringList{album.selectionKey()}); });
     QAction *playNext = menu.addAction(QStringLiteral("Play next"));
-    connect(playNext, &QAction::triggered, this, [this, album]() { emit albumPlayNextRequested(album.title); });
+    connect(playNext, &QAction::triggered, this, [this, album]() { emit albumPlayNextRequested(album.selectionKey()); });
     QAction *addQueue = menu.addAction(QStringLiteral("Add to queue"));
-    connect(addQueue, &QAction::triggered, this, [this, album]() { emit albumAddToQueueRequested(album.title); });
+    connect(addQueue, &QAction::triggered, this, [this, album]() { emit albumAddToQueueRequested(album.selectionKey()); });
     if (m_queueIsPlaylistSourced) {
         QAction *playNextTemp = menu.addAction(QStringLiteral("Play next (don't save to playlist)"));
-        connect(playNextTemp, &QAction::triggered, this, [this, album]() { emit albumPlayNextTemporaryRequested(album.title); });
+        connect(playNextTemp, &QAction::triggered, this, [this, album]() { emit albumPlayNextTemporaryRequested(album.selectionKey()); });
         QAction *addQueueTemp = menu.addAction(QStringLiteral("Add to queue (don't save to playlist)"));
-        connect(addQueueTemp, &QAction::triggered, this, [this, album]() { emit albumAddToQueueTemporaryRequested(album.title); });
+        connect(addQueueTemp, &QAction::triggered, this, [this, album]() { emit albumAddToQueueTemporaryRequested(album.selectionKey()); });
     }
     QAction *addPlaylist = menu.addAction(QStringLiteral("Add album to playlist…"));
-    connect(addPlaylist, &QAction::triggered, this, [this, album]() { emit albumAddToPlaylistRequested(QStringList{album.title}); });
+    connect(addPlaylist, &QAction::triggered, this, [this, album]() { emit albumAddToPlaylistRequested(QStringList{album.selectionKey()}); });
     QAction *startRadio = menu.addAction(QStringLiteral("Start radio from album"));
-    connect(startRadio, &QAction::triggered, this, [this, album]() { emit albumStartRadioRequested(album.title); });
+    connect(startRadio, &QAction::triggered, this, [this, album]() { emit albumStartRadioRequested(album.selectionKey()); });
     menu.exec(globalPos);
 }
 
@@ -1376,17 +1398,17 @@ void MusicExplorerView::appendAlbumViewActions(QMenu &menu)
 
 void MusicExplorerView::applyAlbumViewSettingsChanged(bool resort)
 {
-    const QString currentTitle = currentAlbumTitle();
-    const QString expandedTitle = m_expandedAlbumTitle;
+    const QString currentTitle = currentAlbumKey();
+    const QString expandedTitle = m_expandedAlbumKey;
     if (resort) {
         applySortedAlbums(m_sourceAlbums);
-        m_currentAlbumRow = rowForTitle(currentTitle);
+        m_currentAlbumRow = rowForKey(currentTitle);
         if (m_currentAlbumRow < 0 && !m_albums.isEmpty()) {
             m_currentAlbumRow = 0;
         }
-        m_expandedAlbumRow = rowForTitle(expandedTitle);
+        m_expandedAlbumRow = rowForKey(expandedTitle);
         if (m_expandedAlbumRow < 0) {
-            m_expandedAlbumTitle.clear();
+            m_expandedAlbumKey.clear();
         }
     }
     rebuildLayout();
@@ -1450,11 +1472,11 @@ int MusicExplorerView::columnCountForWidth(int width) const
     return std::max(1, (std::max(1, width) + m_spacing) / std::max(1, m_cellWidth + m_spacing));
 }
 
-int MusicExplorerView::rowForTitle(const QString &albumTitle) const
+int MusicExplorerView::rowForKey(const QString &albumTitle) const
 {
     if (albumTitle.isEmpty()) return -1;
     for (int row = 0; row < m_albums.size(); ++row) {
-        if (m_albums.at(row).title == albumTitle) return row;
+        if (m_albums.at(row).selectionKey() == albumTitle) return row;
     }
     return -1;
 }
@@ -1504,7 +1526,7 @@ void MusicExplorerView::updateExpandedPanelGeometry()
 
 void MusicExplorerView::refreshExpandedPanelBackdrop()
 {
-    const QColor tint = artTintForAlbum(m_expandedAlbumTitle);
+    const QColor tint = artTintForAlbum(m_expandedAlbumKey);
     if (m_expandedPanel != nullptr) {
         m_expandedPanel->setTint(tint);
     }

@@ -548,7 +548,7 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     m_trackTable = new TrackTable(m_centerSplitter);
     m_trackTable->setMinimumHeight(kPanelMinimumHeight);
     m_trackTable->setTrackFlagResolver([this](const Track &track, const QString &flag) {
-        return cachedTrackFlag(track.path, flag);
+        return !track.localCatalogue && cachedTrackFlag(track.path, flag);
     });
     m_centerSplitter->setStretchFactor(0, 55);
     m_centerSplitter->setStretchFactor(1, 45);
@@ -563,7 +563,7 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         return m_pickReasons.value(path);
     });
     m_rightSidebar->setTrackFlagResolver([this](const Track &track, const QString &flag) {
-        return cachedTrackFlag(track.path, flag);
+        return !track.localCatalogue && cachedTrackFlag(track.path, flag);
     });
 
     m_rootSplitter->addWidget(m_artistSidebar);
@@ -690,6 +690,23 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     connect(m_artworkCache, &ArtworkCache::usageChanged, this, [this](const ArtworkCacheUsage &usage) {
         m_artworkUsage = usage;
     });
+    if (m_libraryReader->readsLocalCatalogue()) {
+        m_catalogueRefresh = new QTimer(this);
+        m_catalogueRefresh->setSingleShot(true);
+        m_catalogueRefresh->setInterval(120);
+        connect(m_catalogueRefresh, &QTimer::timeout, this, [this] {
+            if (browsingLocalCatalogue()) refreshArtists();
+        });
+        connect(m_core, &CoreClient::localCatalogueChanged, this, [this] {
+            if (!browsingLocalCatalogue()) return;
+            ++m_catalogueEpoch;
+            for (auto *context : {m_artistRequests, m_albumRequests, m_trackRequests})
+                m_libraryReader->supersede(context, ++m_readRevisions[context]);
+            if (m_musicExplorerView)
+                m_libraryReader->supersede(m_musicExplorerView, ++m_readRevisions[m_musicExplorerView]);
+            m_catalogueRefresh->start();
+        });
+    }
     m_artworkBudgetTimer = new QTimer(this);
     m_artworkBudgetTimer->setSingleShot(true);
     m_artworkBudgetTimer->setInterval(1000);
@@ -1295,6 +1312,7 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     connect(m_trackTable, &TrackTable::propertiesRequested, this, &MainWindow::showTrackProperties);
     connect(m_trackTable, &TrackTable::addToPlaylistRequested, this, &MainWindow::openAddToPlaylistDialog);
     connect(m_trackTable, &TrackTable::startRadioRequested, this, [this](const QVector<Track> &tracks) {
+        if (std::ranges::any_of(tracks, [](const Track &track) { return track.localCatalogue.has_value(); })) return;
         QStringList paths;
         for (const Track &track : tracks) {
             if (!track.path.isEmpty()) {
@@ -1568,22 +1586,53 @@ void MainWindow::loadExistingLibrary()
 }
 
 
+bool MainWindow::browsingLocalCatalogue() const
+{
+    return m_libraryReader->readsLocalCatalogue() && m_librarySource == LibrarySource::Local;
+}
+
+void MainWindow::readLocalCatalogue(QObject *context, LibraryReader::CatalogueQuery query,
+    std::function<void(LibraryReader::CatalogueRows)> done)
+{
+    if (m_librarySourcesChanging) return;
+    query.showPlaceholders = guessedPlaceholdersEnabled();
+    const auto revision = context ? ++m_readRevisions[context] : 1;
+    const auto epoch = m_catalogueEpoch;
+    auto *request = context ? context : new QObject(this);
+    m_libraryReader->localCatalogue(request, revision, std::move(query),
+        [this, request, ephemeral = !context, epoch, done = std::move(done)](auto result) mutable {
+            if (ephemeral) request->deleteLater();
+            if (epoch != m_catalogueEpoch || !browsingLocalCatalogue()) return;
+            if (result.ok()) done(std::move(*result.value));
+            else if (result.status == Async::Status::Failed) showStorageError(result.error.message);
+        });
+}
+
 void MainWindow::refreshArtists()
 {
+    if (browsingLocalCatalogue()) {
+        if (m_catalogueRefresh) m_catalogueRefresh->stop();
+        if (m_mainView != MainView::LibraryPanels && m_mainView != MainView::LibraryMusicExplorer) return;
+    }
     const auto source = m_librarySource;
     const bool guessed = guessedPlaceholdersEnabled();
-    readLibrary(m_artistRequests, [source, guessed](LibraryReader::Stores &stores) {
-        stores.library.setGuessedPlaceholdersVisible(guessed);
-        return source == LibrarySource::Mpd ? stores.library.mpdAlbumArtists() : stores.library.albumArtists();
-    }, [this, source](QVector<Artist> artists) {
+    const auto loaded = [this, source](QVector<Artist> artists) {
         if (source != m_librarySource) return;
-        const QString sidebarArtistBefore = m_artistSidebar->currentArtistName();
+        const QString sidebarArtistBefore = m_artistSidebar->currentArtistKey();
         m_artistSidebar->setArtists(artists);
+        if (browsingLocalCatalogue() && m_currentArtist.isEmpty() && !m_coreArtist.isEmpty()
+            && m_artistSidebar->selectArtist(m_coreArtist, false)) {
+            restoreCurrentSourceSelection();
+        }
         noteLibraryAlbumCount(artists);
         if (m_panelSearch) m_panelSearch->refreshPanel(MainPanelId::Artists);
         const bool preserveCursor = !sidebarArtistBefore.isEmpty() && sidebarArtistBefore != m_currentArtist
-            && m_artistSidebar->currentArtistName() == sidebarArtistBefore;
-        if (!m_currentArtist.isEmpty() && (preserveCursor || m_artistSidebar->selectArtist(m_currentArtist, false))) {
+            && m_artistSidebar->currentArtistKey() == sidebarArtistBefore;
+        const bool currentPresent = !browsingLocalCatalogue() || std::ranges::any_of(artists, [this](const Artist &artist) {
+            return artist.selectionKey() == m_currentArtist;
+        });
+        if (currentPresent && !m_currentArtist.isEmpty()
+            && (preserveCursor || m_artistSidebar->selectArtist(m_currentArtist, false))) {
             showArtist(m_currentArtist, true, false);
             return;
         }
@@ -1594,16 +1643,31 @@ void MainWindow::refreshArtists()
         m_loadedPanelAlbumFilter.clear();
         m_loadedPanelSource = source;
         if (!artists.isEmpty()) {
-            m_artistSidebar->selectArtist(artists.first().name);
-            showArtist(artists.first().name, true, true);
+            const auto key = artists.first().selectionKey();
+            m_artistSidebar->selectArtist(key);
+            showArtist(key, true, true);
         } else {
             m_visibleAlbums.clear();
             m_albumGrid->setAlbums({});
             m_trackTable->setTracks({});
-            rememberCurrentSourceSelection();
+            if (browsingLocalCatalogue()) {
+                if (m_musicExplorerView) m_musicExplorerView->setAlbums({});
+            } else {
+                rememberCurrentSourceSelection();
+            }
         }
-    });
+    };
+    if (browsingLocalCatalogue()) {
+        readLocalCatalogue(m_artistRequests, {LibraryReader::CatalogueQuery::Page::Artists},
+            [loaded](auto rows) { loaded(std::move(rows.artists)); });
+    } else {
+        readLibrary(m_artistRequests, [source, guessed](LibraryReader::Stores &stores) {
+            stores.library.setGuessedPlaceholdersVisible(guessed);
+            return source == LibrarySource::Mpd ? stores.library.mpdAlbumArtists() : stores.library.albumArtists();
+        }, loaded);
+    }
 }
+
 
 
 void MainWindow::selectArtist(const QString &artistName)
@@ -1636,6 +1700,12 @@ void MainWindow::showArtist(const QString &artistName, bool forceReload, bool cl
         return;
     }
 
+    if (artistChanged && browsingLocalCatalogue()) {
+        m_visibleAlbums.clear();
+        m_albumGrid->setAlbums({});
+        m_trackTable->setTracks({});
+        if (m_musicExplorerView) m_musicExplorerView->setAlbums({});
+    }
     m_currentArtist = artistName;
     m_selectedAlbumTitles = nextAlbumFilters;
     m_selectedAlbumTitle = m_selectedAlbumTitles.size() == 1 ? m_selectedAlbumTitles.first() : QString();
@@ -1729,33 +1799,42 @@ void MainWindow::refreshAlbumGrid(bool freshLoad)
     const QString artist = m_currentArtist;
     const QString musicDir = mpdMusicDirectory();
     const bool guessed = guessedPlaceholdersEnabled();
-    readLibrary(m_albumRequests, [source, artist, musicDir, guessed](LibraryReader::Stores &stores) {
-        stores.library.setGuessedPlaceholdersVisible(guessed);
-        return source == LibrarySource::Mpd ? stores.library.mpdAlbumsForArtist(artist, musicDir) : stores.library.albumsForArtist(artist);
-    }, [this, source, artist, freshLoad](QVector<Album> albums) {
+    const auto loaded = [this, source, artist, freshLoad](QVector<Album> albums) {
         if (source != m_librarySource || artist != m_currentArtist) return;
+        const bool sameSummaries = browsingLocalCatalogue() && m_visibleAlbums == albums;
         m_visibleAlbums = albums;
+        m_albumGrid->setSelectedAlbumTitle(m_selectedAlbumTitle);
         m_albumGrid->setAlbums(albums, freshLoad);
         if (m_musicExplorerView) {
             m_musicExplorerView->setAlbums(albums);
+            if (sameSummaries) m_musicExplorerView->refreshExpandedTracks();
             const bool revealHere = m_pendingRevealMusicExplorer
                 && !m_pendingRevealPath.isEmpty()
                 && m_pendingRevealArtist == artist
                 && !m_pendingRevealAlbum.isEmpty()
                 && std::ranges::any_of(albums, [this](const Album &album) {
-                       return album.title == m_pendingRevealAlbum;
+                       return album.selectionKey() == m_pendingRevealAlbum;
                    });
             if (revealHere) {
                 m_musicExplorerView->selectAlbumTitle(m_pendingRevealAlbum, true);
-                if (m_musicExplorerView->selectTrackByPath(m_pendingRevealPath)) {
+                if (m_musicExplorerView->selectTrackByKey(m_pendingRevealTrackKey.isEmpty() ? m_pendingRevealPath : m_pendingRevealTrackKey)) {
                     m_pendingRevealPath.clear();
                 }
             }
         }
-        m_albumGrid->setSelectedAlbumTitle(m_selectedAlbumTitle);
         if (m_panelSearch) m_panelSearch->refreshPanel(MainPanelId::Albums);
-    });
+    };
+    if (browsingLocalCatalogue()) {
+        readLocalCatalogue(m_albumRequests, {LibraryReader::CatalogueQuery::Page::Albums, artist},
+            [loaded](auto rows) { loaded(std::move(rows.albums)); });
+    } else {
+        readLibrary(m_albumRequests, [source, artist, musicDir, guessed](LibraryReader::Stores &stores) {
+            stores.library.setGuessedPlaceholdersVisible(guessed);
+            return source == LibrarySource::Mpd ? stores.library.mpdAlbumsForArtist(artist, musicDir) : stores.library.albumsForArtist(artist);
+        }, loaded);
+    }
 }
+
 
 
 void MainWindow::refreshTrackTable()
@@ -1766,34 +1845,58 @@ void MainWindow::refreshTrackTable()
     const QStringList albums = m_selectedAlbumTitles;
     const QString musicDir = mpdMusicDirectory();
     const bool guessed = guessedPlaceholdersEnabled();
-    readLibrary(m_trackRequests, [source, artist, albums, musicDir, guessed](LibraryReader::Stores &stores) {
-        stores.library.setGuessedPlaceholdersVisible(guessed);
-        return source == LibrarySource::Mpd ? stores.library.mpdTracksForArtist(artist, musicDir, albums) : stores.library.tracksForArtist(artist, albums);
-    }, [this, source, artist, albums](QVector<Track> tracks) {
+    if (browsingLocalCatalogue()
+        && (m_loadedPanelArtist != artist || m_loadedPanelAlbumFilter != albumFilterKey(albums))) {
+        m_trackTable->setTracks({});
+    }
+    const auto loaded = [this, source, artist, albums](QVector<Track> tracks) {
         if (source != m_librarySource || artist != m_currentArtist || albums != m_selectedAlbumTitles) return;
-        loadTrackAnnotations(tracks, m_trackRequests);
+        if (!browsingLocalCatalogue()) loadTrackAnnotations(tracks, m_trackRequests);
         m_trackTable->setTracks(tracks);
         const bool revealHere = !m_pendingRevealMusicExplorer
             && !m_pendingRevealPath.isEmpty()
             && m_pendingRevealArtist == artist
             && (m_pendingRevealAlbum.isEmpty() || albums.contains(m_pendingRevealAlbum));
-        if (revealHere && m_trackTable->selectTrackByPath(m_pendingRevealPath)) {
+        if (revealHere && m_trackTable->selectTrackByKey(m_pendingRevealTrackKey.isEmpty() ? m_pendingRevealPath : m_pendingRevealTrackKey)) {
             m_pendingRevealPath.clear();
         }
         if (m_panelSearch) m_panelSearch->refreshPanel(MainPanelId::Tracks);
-        if (m_musicExplorerView) m_musicExplorerView->refreshExpandedTracks();
-    });
+        if (m_musicExplorerView && !browsingLocalCatalogue()) m_musicExplorerView->refreshExpandedTracks();
+    };
+    if (browsingLocalCatalogue()) {
+        readLocalCatalogue(m_trackRequests, {LibraryReader::CatalogueQuery::Page::Tracks, artist, albums},
+            [loaded](auto rows) { loaded(std::move(rows.tracks)); });
+    } else {
+        readLibrary(m_trackRequests, [source, artist, albums, musicDir, guessed](LibraryReader::Stores &stores) {
+            stores.library.setGuessedPlaceholdersVisible(guessed);
+            return source == LibrarySource::Mpd ? stores.library.mpdTracksForArtist(artist, musicDir, albums) : stores.library.tracksForArtist(artist, albums);
+        }, loaded);
+    }
 }
 
+void MainWindow::applyTrackRating(const Track &track, int rating, const QString &source)
+{
+    if (track.localCatalogue) {
+        statusBar()->showMessage(QStringLiteral("Rating edits require the Core rating service"), 5000);
+        return;
+    }
+    m_ratingSyncController->applyTrackRating(track, rating, source);
+}
 
-void MainWindow::applyTrackRating(const Track &t, int r, const QString &s) { m_ratingSyncController->applyTrackRating(t, r, s); }
 void MainWindow::startRatingTagSync(const QVector<Track> &t, int s) { m_ratingSyncController->startRatingTagSync(t, s); }
 void MainWindow::schedulePendingRatingTagSync() { m_ratingSyncController->schedulePendingRatingTagSync(); }
 void MainWindow::syncCurrentTrackRatingTags() { m_ratingSyncController->syncCurrentTrackRatingTags(); }
 void MainWindow::syncCurrentArtistRatingTags() { m_ratingSyncController->syncCurrentArtistRatingTags(); }
 void MainWindow::syncAllSavedRatingTags() { m_ratingSyncController->syncAllSavedRatingTags(); }
 void MainWindow::retryPendingRatingTags() { m_ratingSyncController->retryPendingRatingTags(); }
-void MainWindow::applyAlbumRating(const QString &a, const QString &t, int r) { m_ratingSyncController->applyAlbumRating(a, t, r); }
+void MainWindow::applyAlbumRating(const QString &artist, const QString &album, int rating)
+{
+    if (browsingLocalCatalogue()) {
+        statusBar()->showMessage(QStringLiteral("Rating edits require the Core rating service"), 5000);
+        return;
+    }
+    m_ratingSyncController->applyAlbumRating(artist, album, rating);
+}
 
 void MainWindow::loadViewSettings() { m_viewStatePersistence->loadViewSettings(); }
 void MainWindow::saveTrackTableViewSettings() { m_viewStatePersistence->saveTrackTableViewSettings(); }
@@ -1941,7 +2044,7 @@ QueueScreen *MainWindow::ensureQueueScreen()
         return m_pickReasons.value(path);
     });
     m_queueScreen->setTrackFlagResolver([this](const Track &track, const QString &flag) {
-        return cachedTrackFlag(track.path, flag);
+        return !track.localCatalogue && cachedTrackFlag(track.path, flag);
     });
     m_queueScreen->applyViewSettingsJson(m_state->setting(QStringLiteral("queueScreen.view")));
     m_queueScreen->setKeyBindingProfileName(m_state->setting(QStringLiteral("queueScreen.keyBindingProfile"),
@@ -2001,7 +2104,7 @@ SearchView *MainWindow::ensureSearchView()
     m_searchView->setRankConfig(Search::RankConfig::fromJsonString(m_librarySettings->setting(QStringLiteral("search.ranking"))));
     m_searchView->setQueueIsPlaylistSourced(queueIsPlaylistSourced());
     m_searchView->setTrackFlagResolver([this](const Track &track, const QString &flag) {
-        return cachedTrackFlag(track.path, flag);
+        return !track.localCatalogue && cachedTrackFlag(track.path, flag);
     });
     connect(m_searchView, &SearchView::resultPathsLoaded, this, [this](const QStringList &paths) {
         loadTrackAnnotationsForPaths(paths, m_searchView);
@@ -2236,7 +2339,7 @@ MusicExplorerView *MainWindow::ensureMusicExplorerView()
     m_musicExplorerView->setArtworkCache(m_artworkCache);
     m_musicExplorerView->setQueueIsPlaylistSourced(queueIsPlaylistSourced());
     m_musicExplorerView->setTrackFlagResolver([this](const Track &track, const QString &flag) {
-        return cachedTrackFlag(track.path, flag);
+        return !track.localCatalogue && cachedTrackFlag(track.path, flag);
     });
     m_musicExplorerView->applyAlbumGridViewSettingsJson(m_albumGrid->viewSettingsJson());
     m_musicExplorerView->applyTrackTableViewSettingsJson(m_state->setting(QStringLiteral("trackTable.view")));
@@ -2245,21 +2348,29 @@ MusicExplorerView *MainWindow::ensureMusicExplorerView()
         const QString title = album.title;
         const bool mpd = m_librarySource == LibrarySource::Mpd;
         const QString musicDir = mpdMusicDirectory();
-        readLibrary(context, [artist, title, mpd, musicDir](LibraryReader::Stores &stores) {
-            return mpd ? stores.library.mpdTracksForArtist(artist, musicDir, title) : stores.library.tracksForArtist(artist, title);
-        }, [this, album, artist, context, done = std::move(done)](QVector<Track> tracks) mutable {
-            loadTrackAnnotations(tracks, context);
+        const auto key = album.selectionKey();
+        const auto artistKey = album.browseId.isEmpty() ? artist : m_currentArtist;
+        auto loaded = [this, key, artistKey, context, done = std::move(done)](QVector<Track> tracks) mutable {
+            if (!browsingLocalCatalogue()) loadTrackAnnotations(tracks, context);
             done(std::move(tracks));
             const bool revealHere = m_pendingRevealMusicExplorer
                 && !m_pendingRevealPath.isEmpty()
                 && m_musicExplorerView != nullptr
-                && m_musicExplorerView->expandedAlbumTitle() == album.title
-                && m_pendingRevealArtist == artist
-                && (m_pendingRevealAlbum.isEmpty() || m_pendingRevealAlbum == album.title);
-            if (revealHere && m_musicExplorerView->selectTrackByPath(m_pendingRevealPath)) {
+                && m_musicExplorerView->expandedAlbumKey() == key
+                && m_pendingRevealArtist == artistKey
+                && (m_pendingRevealAlbum.isEmpty() || m_pendingRevealAlbum == key);
+            if (revealHere && m_musicExplorerView->selectTrackByKey(m_pendingRevealTrackKey.isEmpty() ? m_pendingRevealPath : m_pendingRevealTrackKey)) {
                 m_pendingRevealPath.clear();
             }
-        });
+        };
+        if (browsingLocalCatalogue()) {
+            readLocalCatalogue(context, {LibraryReader::CatalogueQuery::Page::Tracks, artistKey, {key}},
+                [loaded](auto rows) mutable { loaded(std::move(rows.tracks)); });
+        } else {
+            readLibrary(context, [artist, title, mpd, musicDir](LibraryReader::Stores &stores) {
+                return mpd ? stores.library.mpdTracksForArtist(artist, musicDir, title) : stores.library.tracksForArtist(artist, title);
+            }, loaded);
+        }
     });
 
     connect(m_musicExplorerView, &MusicExplorerView::albumPlayNextRequested, this, &MainWindow::playNextAlbum);
@@ -2289,6 +2400,7 @@ MusicExplorerView *MainWindow::ensureMusicExplorerView()
     connect(m_musicExplorerView, &MusicExplorerView::findFileRequested, this, &MainWindow::findTrackFile);
     connect(m_musicExplorerView, &MusicExplorerView::propertiesRequested, this, &MainWindow::showTrackProperties);
     connect(m_musicExplorerView, &MusicExplorerView::startRadioRequested, this, [this](const QVector<Track> &tracks) {
+        if (std::ranges::any_of(tracks, [](const Track &track) { return track.localCatalogue.has_value(); })) return;
         QStringList paths;
         for (const Track &track : tracks) {
             if (!track.path.isEmpty()) {
@@ -2572,7 +2684,19 @@ bool showsSidebarAlbumArt(MainView view)
 void MainWindow::switchMainView(MainView view)
 {
     if (m_mainView == MainView::ExtensionCatalogue && view != m_mainView) m_catalogueView->leave();
+    const bool wasBrowsing = showsSidebarAlbumArt(m_mainView);
     m_mainView = view;
+    if (browsingLocalCatalogue() && wasBrowsing != showsSidebarAlbumArt(view)) {
+        if (wasBrowsing) {
+            ++m_catalogueEpoch;
+            for (auto *context : {m_artistRequests, m_albumRequests, m_trackRequests})
+                m_libraryReader->supersede(context, ++m_readRevisions[context]);
+            if (m_musicExplorerView)
+                m_libraryReader->supersede(m_musicExplorerView, ++m_readRevisions[m_musicExplorerView]);
+        } else {
+            refreshArtists();
+        }
+    }
     m_playerBar->setExplorerOptionsVisible(view == MainView::LibraryFileExplorer || view == MainView::FreeRoamFileExplorer);
     m_playerBar->setAlbumArtVisible(!showsSidebarAlbumArt(view));
     m_playerBar->setPlaylistViewActionsActive(view == MainView::Playlist);
@@ -2685,7 +2809,7 @@ bool MainWindow::showDemoArtist(const QString &artistName)
         if (m_artistSidebar->rowCount() == 0) return true;
         m_artistSidebar->setCurrentRow(0);
     }
-    showArtist(m_artistSidebar->currentArtistName(), /*forceReload=*/true, /*clearAlbumSelectionOnArtistChange=*/true);
+    showArtist(m_artistSidebar->currentArtistKey(), /*forceReload=*/true, /*clearAlbumSelectionOnArtistChange=*/true);
     return true;
 }
 
@@ -2756,7 +2880,7 @@ void MainWindow::showDemoPlaylist(const QString &name, const QString &trackQuery
 
 void MainWindow::showDemoLibraryTrack(const QString &query)
 {
-    const QString album = m_albumGrid->currentAlbumTitle();
+    const QString album = m_albumGrid->currentAlbumKey();
     m_selectedAlbumTitles = album.isEmpty() ? QStringList() : QStringList{album};
     m_selectedAlbumTitle = album;
     showArtist(m_currentArtist, true, false);
@@ -2810,6 +2934,24 @@ void MainWindow::revealTrackInLibrary(const Track &track)
     }
 
     if (track.path.isEmpty()) {
+        return;
+    }
+
+    if (browsingLocalCatalogue() && (m_mainView == MainView::LibraryPanels || m_mainView == MainView::LibraryMusicExplorer)) {
+        if (!track.localCatalogue || !m_artistSidebar->selectArtist(track.localCatalogue->artistKey)) {
+            statusBar()->showMessage(QStringLiteral("The track has no current Core catalogue selection"), 5000);
+            return;
+        }
+        const auto &identity = *track.localCatalogue;
+        m_pendingRevealPath = track.path;
+        m_pendingRevealTrackKey = track.selectionKey();
+        m_pendingRevealArtist = identity.artistKey;
+        m_pendingRevealAlbum = identity.albumKey;
+        m_pendingRevealMusicExplorer = m_mainView == MainView::LibraryMusicExplorer;
+        m_selectedAlbumTitles = {identity.albumKey};
+        showArtist(identity.artistKey, true, false);
+        if (!m_pendingRevealMusicExplorer && m_panelSearch)
+            m_panelSearch->setActivePanel(MainPanelId::Tracks, true);
         return;
     }
 
@@ -2889,6 +3031,7 @@ void MainWindow::revealTrackInLibrary(const Track &track)
 void MainWindow::clearPendingReveal()
 {
     m_pendingRevealPath.clear();
+    m_pendingRevealTrackKey.clear();
     m_pendingRevealArtist.clear();
     m_pendingRevealAlbum.clear();
     m_pendingRevealMusicExplorer = false;
@@ -3244,11 +3387,25 @@ PlaylistMirrorChoice MainWindow::promptPlaylistMirror(int trackCount)
 
 void MainWindow::enqueueTracksFromMenu(const QVector<Track> &tracks, QueueAddMode mode, bool temporary)
 {
+    validateCatalogueTracks(tracks, [this, mode, temporary](QVector<Track> current) {
+        if (std::ranges::any_of(current, [](const Track &track) {
+            return track.localCatalogue && track.sampleRateHz <= 0 && track.channels <= 0;
+        })) {
+            statusBar()->showMessage(QStringLiteral("Read the selected files' metadata before queuing them"), 5000);
+            return;
+        }
+        enqueueValidatedTracks(current, mode, temporary);
+    });
+}
+
+void MainWindow::enqueueValidatedTracks(const QVector<Track> &tracks, QueueAddMode mode, bool temporary)
+{
     if (tracks.isEmpty()) {
         return;
     }
-    bool suppressMirror = temporary;
-    if (!temporary && queueIsPlaylistSourced()) {
+    const bool coreRows = std::ranges::any_of(tracks, [](const Track &track) { return track.localCatalogue.has_value(); });
+    bool suppressMirror = temporary || coreRows;
+    if (!suppressMirror && queueIsPlaylistSourced()) {
         switch (promptPlaylistMirror(static_cast<int>(tracks.size()))) {
         case PlaylistMirrorChoice::Cancel:
             return;
@@ -3355,6 +3512,8 @@ void MainWindow::loadExplorerState()
     m_librarySource = root.value(QStringLiteral("source")).toString() == QStringLiteral("mpd") ? LibrarySource::Mpd : LibrarySource::Local;
     m_localArtist = root.value(QStringLiteral("localArtist")).toString(root.value(QStringLiteral("artist")).toString());
     m_localAlbumTitle = root.value(QStringLiteral("localAlbum")).toString(root.value(QStringLiteral("album")).toString());
+    m_coreArtist = root.value(QStringLiteral("coreArtist")).toString();
+    m_coreAlbums = root.value(QStringLiteral("coreAlbums")).toString();
     m_mpdArtist = root.value(QStringLiteral("mpdArtist")).toString();
     m_mpdAlbumTitle = root.value(QStringLiteral("mpdAlbum")).toString();
     restoreCurrentSourceSelection();
@@ -3367,6 +3526,10 @@ void MainWindow::saveExplorerState()
     root.insert(QStringLiteral("source"), m_librarySource == LibrarySource::Mpd ? QStringLiteral("mpd") : QStringLiteral("local"));
     root.insert(QStringLiteral("localArtist"), m_localArtist);
     root.insert(QStringLiteral("localAlbum"), m_localAlbumTitle);
+    if (m_libraryReader->readsLocalCatalogue()) {
+        root.insert(QStringLiteral("coreArtist"), m_coreArtist);
+        root.insert(QStringLiteral("coreAlbums"), m_coreAlbums);
+    }
     root.insert(QStringLiteral("mpdArtist"), m_mpdArtist);
     root.insert(QStringLiteral("mpdAlbum"), m_mpdAlbumTitle);
     m_state->setSetting(QStringLiteral("libraryExplorer.state"), QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact)));
@@ -3414,6 +3577,11 @@ void MainWindow::rememberCurrentSourceSelection()
     if (m_librarySource == LibrarySource::Mpd) {
         m_mpdArtist = m_currentArtist;
         m_mpdAlbumTitle = albumFilterKey(m_selectedAlbumTitles);
+    } else if (browsingLocalCatalogue()) {
+        if (!m_currentArtist.isEmpty()) {
+            m_coreArtist = m_currentArtist;
+            m_coreAlbums = albumFilterKey(m_selectedAlbumTitles);
+        }
     } else {
         m_localArtist = m_currentArtist;
         m_localAlbumTitle = albumFilterKey(m_selectedAlbumTitles);
@@ -3425,6 +3593,9 @@ void MainWindow::restoreCurrentSourceSelection()
     if (m_librarySource == LibrarySource::Mpd) {
         m_currentArtist = m_mpdArtist;
         m_selectedAlbumTitles = normalizedAlbumTitles(m_mpdAlbumTitle.split(QChar(kAlbumFilterSeparator)));
+    } else if (browsingLocalCatalogue()) {
+        m_currentArtist = m_coreArtist;
+        m_selectedAlbumTitles = normalizedAlbumTitles(m_coreAlbums.split(QChar(kAlbumFilterSeparator)));
     } else {
         m_currentArtist = m_localArtist;
         m_selectedAlbumTitles = normalizedAlbumTitles(m_localAlbumTitle.split(QChar(kAlbumFilterSeparator)));
@@ -3685,6 +3856,13 @@ void MainWindow::configureSourceDirectories()
         auto *context = new QObject(this);
         m_librarySourcesChanging = m_libraryReader->readsLocalCatalogue();
         if (m_librarySourcesChanging) {
+            if (browsingLocalCatalogue()) {
+                ++m_catalogueEpoch;
+                m_visibleAlbums.clear();
+                m_albumGrid->setAlbums({});
+                m_trackTable->setTracks({});
+                if (m_musicExplorerView) m_musicExplorerView->setAlbums({});
+            }
             m_libraryReader->supersede(m_directoryRequests, ++m_readRevisions[m_directoryRequests]);
             if (m_libraryFileExplorer) m_libraryFileExplorer->setLibraryEntries({}, {});
         }
@@ -3708,7 +3886,10 @@ void MainWindow::configureSourceDirectories()
                 context->deleteLater();
                 const bool refresh = std::exchange(m_librarySourcesChanging, false);
                 if (!result.ok() || !*result.value) {
-                    if (refresh) refreshLibraryFileExplorer();
+                    if (refresh) {
+                        refreshArtists();
+                        refreshLibraryFileExplorer();
+                    }
                     if (result.status == Async::Status::Failed) showStorageError(result.error.message);
                     return;
                 }
@@ -3770,18 +3951,29 @@ void MainWindow::findTrackFile(const Track &track)
 
 void MainWindow::withCurrentLocalFile(const Track &track, std::function<void(Track, MetadataBlob::FullMetadata)> use)
 {
-    auto *context = new QObject(this);
-    m_libraryReader->localFileDetails(context, track, [this, context, use = std::move(use)](auto result) {
-        context->deleteLater();
-        if (result.status == Async::Status::Failed) showStorageError(result.error.message);
-        if (!result.ok()) return;
-        if (!*result.value) {
-            statusBar()->showMessage(QStringLiteral("This library file is no longer available"), 5000);
-            return;
-        }
-        auto &[file, metadata] = **result.value;
-        use(std::move(file), std::move(metadata));
-    });
+    auto read = [this, use = std::move(use)](const Track &selected) mutable {
+        auto *context = new QObject(this);
+        m_libraryReader->localFileDetails(context, selected,
+            [this, context, identity = selected.localCatalogue, use = std::move(use)](auto result) {
+                context->deleteLater();
+                if (result.status == Async::Status::Failed) showStorageError(result.error.message);
+                if (!result.ok()) return;
+                if (!*result.value) {
+                    statusBar()->showMessage(QStringLiteral("This library file is no longer available"), 5000);
+                    return;
+                }
+                auto &[file, metadata] = **result.value;
+                file.localCatalogue = identity;
+                use(std::move(file), std::move(metadata));
+            });
+    };
+    if (track.localCatalogue) {
+        validateCatalogueTracks({track}, [read = std::move(read)](const QVector<Track> &current) mutable {
+            if (!current.isEmpty()) read(current.first());
+        });
+    } else {
+        read(track);
+    }
 }
 
 void MainWindow::showTrackProperties(const Track &track)
@@ -3966,6 +4158,12 @@ void MainWindow::configureKeybindings()
 
 void MainWindow::jumpToTrackInfoArtist(const QString &artistName)
 {
+    if (browsingLocalCatalogue()) {
+        const auto &track = m_player->currentTrack();
+        if (track.localCatalogue && m_artistSidebar->selectArtist(track.localCatalogue->artistKey))
+            selectArtist(track.localCatalogue->artistKey);
+        return;
+    }
     if (artistName.isEmpty()) {
         return;
     }
@@ -3976,6 +4174,10 @@ void MainWindow::jumpToTrackInfoArtist(const QString &artistName)
 
 void MainWindow::jumpToTrackInfoAlbum(const QString &artistName, const QString &albumTitle)
 {
+    if (browsingLocalCatalogue()) {
+        revealTrackInLibrary(m_player->currentTrack());
+        return;
+    }
     if (artistName.isEmpty()) {
         return;
     }
@@ -4450,6 +4652,17 @@ void MainWindow::importMpdLibraryMetadata()
 void MainWindow::onLibrarySourceChanged(int index)
 {
     rememberCurrentSourceSelection();
+    if (m_libraryReader->readsLocalCatalogue()) {
+        ++m_catalogueEpoch;
+        clearPendingReveal();
+        m_visibleAlbums.clear();
+        m_artistSidebar->setArtists({});
+        m_albumGrid->setAlbums({});
+        m_trackTable->setTracks({});
+        if (m_musicExplorerView) m_musicExplorerView->setAlbums({});
+        for (auto *context : {m_artistRequests, m_albumRequests, m_trackRequests})
+            m_libraryReader->supersede(context, ++m_readRevisions[context]);
+    }
     m_librarySource = (index == 1) ? LibrarySource::Mpd : LibrarySource::Local;
     const bool local = m_librarySource == LibrarySource::Local;
     m_core->post([local](AppCore &core) { core.scanService()->setLocalSource(local); core.ratingSyncService()->setLocalSource(local); });
@@ -5063,6 +5276,19 @@ void MainWindow::onPlayerIndexChanged(int index, bool userInitiated)
 
 void MainWindow::appendAndPlayTrack(const Track &track)
 {
+    if (track.localCatalogue) {
+        validateCatalogueTracks({track}, [this](QVector<Track> current) {
+            if (current.isEmpty()) return;
+            const auto &file = current.first();
+            if (file.sampleRateHz <= 0 && file.channels <= 0) {
+                ensureDirectoryScanned(file.parentDir);
+                statusBar()->showMessage(QStringLiteral("Reading this library file's metadata"), 5000);
+                return;
+            }
+            m_player->appendAndPlay(file);
+        });
+        return;
+    }
     if (track.localFile) {
         withCurrentLocalFile(track, [this](Track file, auto) {
             if (file.sampleRateHz <= 0 && file.channels <= 0) {
@@ -5177,12 +5403,20 @@ void MainWindow::startRadioFromSeed(const QString &path)
 
 void MainWindow::startArtistRadio(const QString &artist)
 {
+    if (browsingLocalCatalogue()) {
+        statusBar()->showMessage(QStringLiteral("Artist radio requires the Core radio service"), 5000);
+        return;
+    }
     if (artist.trimmed().isEmpty()) return;
     CoreCommand command; command.kind = CoreCommand::Kind::StartArtistRadio; command.text = artist.trimmed(); m_core->post(command);
 }
 
 void MainWindow::applyTrackFlag(const Track &track, const QString &flag, bool on)
 {
+    if (track.localCatalogue) {
+        statusBar()->showMessage(QStringLiteral("Taste controls require the Core preferences service"), 5000);
+        return;
+    }
     if (track.path.isEmpty()) return;
     const QString path = track.path;
     m_trackFlagWrites[path] = ++m_flagWriteEpoch;
@@ -5305,8 +5539,10 @@ void MainWindow::playAlbumsReplacingQueue(const QStringList &albums)
 {
     const auto artist = m_currentArtist;
     readArtistTracks(artist, albums, [this, artist, albums](QVector<Track> tracks) {
-        const QString name = albums.size() == 1 ? QStringLiteral("%1 - %2").arg(artist, albums.first())
-            : QStringLiteral("%1 albums by %2").arg(albums.size()).arg(artist);
+        const bool exact = !tracks.isEmpty() && tracks.first().localCatalogue;
+        const QString displayArtist = exact ? tracks.first().albumArtistName : artist;
+        const QString name = albums.size() == 1 ? QStringLiteral("%1 - %2").arg(displayArtist, exact ? tracks.first().albumTitle : albums.first())
+            : QStringLiteral("%1 albums by %2").arg(albums.size()).arg(displayArtist);
         replaceQueueWithTracks(tracks, 0, QStringLiteral("album"), 0, name);
     });
 }
@@ -5314,7 +5550,10 @@ void MainWindow::playAlbumsReplacingQueue(const QStringList &albums)
 
 void MainWindow::playArtistReplacingQueue(const QString &artist)
 {
-    readArtistTracks(artist, {}, [this, artist](QVector<Track> tracks) { replaceQueueWithTracks(tracks, 0, QStringLiteral("artist"), 0, artist); });
+    readArtistTracks(artist, {}, [this, artist](QVector<Track> tracks) {
+        const auto name = !tracks.isEmpty() && tracks.first().localCatalogue ? tracks.first().albumArtistName : artist;
+        replaceQueueWithTracks(tracks, 0, QStringLiteral("artist"), 0, name);
+    });
 }
 
 
@@ -5326,6 +5565,10 @@ void MainWindow::addArtistToQueue(const QString &artist)
 
 void MainWindow::startRadioFromAlbum(const QString &title)
 {
+    if (browsingLocalCatalogue()) {
+        statusBar()->showMessage(QStringLiteral("Album radio requires the Core radio service"), 5000);
+        return;
+    }
     readArtistTracks(m_currentArtist, {title}, [this](QVector<Track> tracks) { if (!tracks.isEmpty()) startRadioFromSeed(tracks.first().path); });
 }
 
@@ -5843,6 +6086,10 @@ void MainWindow::openSemanticSearchDialog()
 
 void MainWindow::openAddToPlaylistDialog(const QVector<Track> &tracks)
 {
+    if (std::ranges::any_of(tracks, [](const Track &track) { return track.localCatalogue.has_value(); })) {
+        statusBar()->showMessage(QStringLiteral("Adding Core catalogue tracks to playlists requires the Core playlist service"), 5000);
+        return;
+    }
     if (tracks.isEmpty()) return;
     readLibrary([](LibraryReader::Stores &stores) { return stores.playlists.playlists(); }, [this, tracks](QVector<Playlist> playlists) {
         QStringList names;
@@ -5913,8 +6160,27 @@ void MainWindow::loadTrackAnnotationsForPaths(const QStringList &paths, QObject 
         }
     });
 }
+void MainWindow::validateCatalogueTracks(const QVector<Track> &tracks, std::function<void(QVector<Track>)> done)
+{
+    if (std::ranges::none_of(tracks, [](const Track &track) { return track.localCatalogue.has_value(); })) {
+        done(tracks);
+        return;
+    }
+    if (!browsingLocalCatalogue()) return;
+    readLocalCatalogue(nullptr, {LibraryReader::CatalogueQuery::Page::Tracks, {}, {}, false, tracks},
+        [this, done = std::move(done), count = tracks.size()](auto rows) {
+            if (rows.tracks.size() == count) done(std::move(rows.tracks));
+            else statusBar()->showMessage(QStringLiteral("The selected Core catalogue files have changed"), 5000);
+        });
+}
+
 void MainWindow::readArtistTracks(const QString &artist, const QStringList &albums, std::function<void(QVector<Track>)> done)
 {
+    if (browsingLocalCatalogue()) {
+        readLocalCatalogue(nullptr, {LibraryReader::CatalogueQuery::Page::Tracks, artist, albums, true},
+            [done = std::move(done)](auto rows) { done(std::move(rows.tracks)); });
+        return;
+    }
     const auto source = m_librarySource;
     const auto musicDir = mpdMusicDirectory();
     const bool guessed = guessedPlaceholdersEnabled();

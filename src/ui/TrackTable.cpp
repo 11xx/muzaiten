@@ -136,8 +136,10 @@ public:
 
         const Track &track = m_tracks.at(index.row());
         if (role == TrackIdentityRole) {
-            return track.path.isEmpty() ? QVariant() : track.path;
+            return track.selectionKey().isEmpty() ? QVariant() : track.selectionKey();
         }
+        if (role == Qt::ToolTipRole && track.localCatalogue)
+            return track.path;
         if (role == TrackRole) {
             return QVariant::fromValue(track);
         }
@@ -205,8 +207,14 @@ public:
             : MusicSort::SortDirection::Descending;
 
         beginResetModel();
-        std::stable_sort(m_tracks.begin(), m_tracks.end(),
-                         MusicSort::makeComparator<Track>(field, dir, /*reverseGroups=*/false));
+        const auto compare = MusicSort::makeComparator<Track>(field, dir, /*reverseGroups=*/false);
+        const bool byMedium = field == MusicSort::SortField::TrackNumber
+            && std::ranges::all_of(m_tracks, [](const Track &track) { return track.localCatalogue.has_value(); });
+        std::stable_sort(m_tracks.begin(), m_tracks.end(), [&](const Track &a, const Track &b) {
+            if (byMedium && a.discNumber != b.discNumber)
+                return order == Qt::AscendingOrder ? a.discNumber < b.discNumber : a.discNumber > b.discNumber;
+            return compare(a, b);
+        });
         m_hoverRatings.fill(StarRating::unset, m_tracks.size());
         endResetModel();
     }
@@ -230,7 +238,7 @@ public:
     void updateRating(const QString &path, int effectiveRating, bool hasUserRating)
     {
         for (int row = 0; row < m_tracks.size(); ++row) {
-            if (m_tracks[row].path != path) {
+            if (m_tracks[row].path != path || m_tracks[row].localCatalogue) {
                 continue;
             }
             m_tracks[row].effectiveRating0To100 = effectiveRating;
@@ -585,6 +593,20 @@ bool TrackTable::selectTrackByPath(const QString &path)
     }
     return false;
 }
+bool TrackTable::selectTrackByKey(const QString &key)
+{
+    if (key.isEmpty() || model() == nullptr) {
+        return false;
+    }
+    for (int row = 0; row < model()->rowCount(); ++row) {
+        const Track track = model()->index(row, 0).data(TrackRole).value<Track>();
+        if (track.selectionKey() == key) {
+            setCurrentNavigationRow(row);
+            return true;
+        }
+    }
+    return false;
+}
 
 int TrackTable::sortColumn() const
 {
@@ -693,8 +715,8 @@ void TrackTable::setTracks(const QVector<Track> &tracks)
     QSet<QString> availablePaths;
     availablePaths.reserve(tracks.size());
     for (const Track &track : tracks) {
-        if (!track.path.isEmpty()) {
-            availablePaths.insert(track.path);
+        if (!track.selectionKey().isEmpty()) {
+            availablePaths.insert(track.selectionKey());
         }
     }
     for (auto it = m_markedTrackPaths.begin(); it != m_markedTrackPaths.end();) {
@@ -809,7 +831,7 @@ void TrackTable::markAllTracks()
     for (int row = 0; row < model()->rowCount(); ++row) {
         const Track track = model()->index(row, 0).data(TrackRole).value<Track>();
         if (!track.path.isEmpty()) {
-            m_markedTrackPaths.insert(track.path);
+            m_markedTrackPaths.insert(track.selectionKey());
         }
     }
     reselectMarkedRows();
@@ -1144,7 +1166,7 @@ QVector<Track> TrackTable::tracksForActionRow(int row) const
     tracks.reserve(m_markedTrackPaths.size());
     for (int currentRow = 0; currentRow < model()->rowCount(); ++currentRow) {
         const Track track = model()->index(currentRow, 0).data(TrackRole).value<Track>();
-        if (!track.path.isEmpty() && m_markedTrackPaths.contains(track.path)) {
+        if (!track.path.isEmpty() && m_markedTrackPaths.contains(track.selectionKey())) {
             tracks.push_back(track);
         }
     }
@@ -1155,7 +1177,8 @@ QString TrackTable::singleVisibleArtistForContextMenu() const
 {
     QString artistName;
     for (const Track &track : allTracksForContextMenu()) {
-        const QString candidate = (track.albumArtistName.trimmed().isEmpty()
+        const QString candidate = track.localCatalogue ? track.localCatalogue->artistKey
+            : (track.albumArtistName.trimmed().isEmpty()
                                        ? track.artistName
                                        : track.albumArtistName)
                                       .trimmed();
@@ -1195,7 +1218,7 @@ void TrackTable::reselectMarkedRows()
     }
     for (int row = 0; row < model()->rowCount(); ++row) {
         const Track track = model()->index(row, 0).data(TrackRole).value<Track>();
-        if (!track.path.isEmpty() && m_markedTrackPaths.contains(track.path)) {
+        if (!track.path.isEmpty() && m_markedTrackPaths.contains(track.selectionKey())) {
             selectionModel()->select(model()->index(row, 0), QItemSelectionModel::Select | QItemSelectionModel::Rows);
         }
     }
@@ -1211,9 +1234,9 @@ void TrackTable::setCurrentTrackMarked(bool marked)
         return;
     }
     if (marked) {
-        m_markedTrackPaths.insert(track.path);
+        m_markedTrackPaths.insert(track.selectionKey());
     } else {
-        m_markedTrackPaths.remove(track.path);
+        m_markedTrackPaths.remove(track.selectionKey());
     }
     reselectMarkedRows();
     if (!marked && selectionModel() != nullptr) {

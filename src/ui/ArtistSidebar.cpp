@@ -57,7 +57,7 @@ public:
         }
 
         const QRect textRect = option.rect.adjusted(6, 0, -6, 0);
-        const QString name = index.data(Qt::UserRole).toString();
+        const QString name = index.data(Qt::DisplayRole).toString();
         const QVariant countValue = index.data(Qt::UserRole + 1);
         const bool showCount = index.data(Qt::UserRole + 2).toBool();
 
@@ -167,7 +167,8 @@ void ArtistSidebar::setArtists(const QVector<Artist> &artists)
     for (const Artist &artist : artists) {
         auto *item = new QStandardItem(artist.name);
         item->setEditable(false);
-        item->setData(artist.name, Qt::UserRole);
+        item->setData(artist.selectionKey(), Qt::UserRole);
+        item->setToolTip(artist.browseDetail);
         item->setData(artist.albumCount, Qt::UserRole + 1);
         item->setData(m_showAlbumCount, Qt::UserRole + 2);
         m_model->appendRow(item);
@@ -245,7 +246,13 @@ int ArtistSidebar::currentRow() const
 QString ArtistSidebar::currentArtistName() const
 {
     const QModelIndex index = m_view != nullptr ? m_view->currentIndex() : QModelIndex();
-    return index.isValid() ? index.data(Qt::UserRole).toString() : QString();
+    return index.isValid() ? index.data(Qt::DisplayRole).toString() : QString();
+}
+
+QString ArtistSidebar::currentArtistKey() const
+{
+    const QModelIndex index = m_view->currentIndex();
+    return index.data(Qt::UserRole).toString();
 }
 
 void ArtistSidebar::setCurrentRow(int row)
@@ -332,7 +339,7 @@ QVector<Search::MatchDocument> ArtistSidebar::searchDocuments() const
     docs.reserve(m_model->rowCount());
     for (int row = 0; row < m_model->rowCount(); ++row) {
         const QModelIndex index = m_model->index(row, 0);
-        const QString name = index.data(Qt::UserRole).toString();
+        const QString name = index.data(Qt::DisplayRole).toString();
         docs.push_back({
             row,
             {

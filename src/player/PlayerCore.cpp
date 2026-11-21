@@ -866,12 +866,12 @@ void PlayerCore::patchTracksFromMetadata(const QVector<Track> &tracks)
     for (int row = 0; row < m_queue.size(); ++row) {
         Track &queuedTrack = m_queue[row];
         const auto it = byPath.constFind(queuedTrack.path);
-        if (it == byPath.cend()) {
+        if (it == byPath.cend() || queuedTrack.localCatalogue) {
             continue;
         }
         queuedTrack = it.value();
         changedRows.push_back(row);
-        if (m_currentTrack.path == queuedTrack.path) {
+        if (!m_currentTrack.localCatalogue && m_currentTrack.path == queuedTrack.path) {
             m_currentTrack = queuedTrack;
             currentTrackChangedAny = true;
         }

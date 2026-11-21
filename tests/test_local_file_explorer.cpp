@@ -2,18 +2,29 @@
 #include "core/ScanReadWitness.h"
 #include "db/Database.h"
 #include "domain/DomainCoordinator.h"
+#include "musicdata/Twin.h"
+#include "musicdata/TypeId.h"
 #include "scanner/TagReader.h"
+#include "ui/AlbumGrid.h"
+#include "ui/ArtistSidebar.h"
 #include "ui/FileExplorerView.h"
+#include "ui/MusicExplorerView.h"
 #include "ui/TrackPropertiesDialog.h"
 
 #include <QDataStream>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QListView>
 #include <QMenu>
 #include <QScopeGuard>
+#include <QShortcut>
 #include <QSemaphore>
 #include <QStatusBar>
+#include <QTabBar>
 #include <QTextBrowser>
 #include <QTemporaryDir>
 #include <QToolButton>
@@ -34,7 +45,8 @@ namespace domain = muzaiten::domain;
 
 namespace {
 
-bool taggedAudio(const QString &path, const char *release, const char *title = "Shared title")
+bool taggedAudio(const QString &path, const char *release, const char *title = "Shared title", const char *position = "2/4",
+    const char *medium = "1/2")
 {
     if (!QDir().mkpath(QFileInfo(path).absolutePath())) return false;
     {
@@ -61,10 +73,21 @@ bool taggedAudio(const QString &path, const char *release, const char *title = "
     tags.insert("ARTIST", TagLib::StringList{TagLib::String("Exact performer"), TagLib::String("Guest performer")});
     tags.insert("ALBUMARTIST", TagLib::String("Exact album artist"));
     tags.insert("ALBUM", TagLib::String("Colliding edition"));
-    tags.insert("TRACKNUMBER", TagLib::String("2/4"));
-    tags.insert("DISCNUMBER", TagLib::String("1/2"));
+    tags.insert("TRACKNUMBER", TagLib::String(position));
+    tags.insert("DISCNUMBER", TagLib::String(medium));
     tags.insert("MUSICBRAINZ_ALBUMID", TagLib::String(release));
     tags.insert("MUSICBRAINZ_TRACKID", TagLib::String("3c10733f-d445-476a-8958-6e98212c4c10"));
+    return file.file()->setProperties(tags).isEmpty() && file.file()->save();
+}
+
+bool retagAudio(const QString &path, const char *performer, const char *release = nullptr)
+{
+    const auto native = QFile::encodeName(path);
+    TagLib::FileRef file(native.constData(), false);
+    if (file.isNull()) return false;
+    auto tags = file.file()->properties();
+    tags.replace("ARTIST", TagLib::StringList{TagLib::String(performer)});
+    if (release) tags.replace("ALBUM", TagLib::StringList{TagLib::String(release)});
     return file.file()->setProperties(tags).isEmpty() && file.file()->save();
 }
 
@@ -158,6 +181,153 @@ bool awaitScan(NavigationFixture &desktop, const QString &root, bool freezeFill 
     return false;
 }
 
+namespace md = muzaiten::musicdata;
+
+QString mintId(std::string_view kind)
+{
+    return QString::fromStdString(md::TypeId::mint(kind).format());
+}
+
+struct EditionFixture {
+    QString artist = mintId("artist");
+    QString release = mintId("release");
+    QString slot1 = mintId("track");
+    QString slot2 = mintId("track");
+    QString recording1 = mintId("recording");
+    QString recording2 = mintId("recording");
+    QStringList firstCopies;
+    QString second;
+};
+
+struct FixtureArtistAlias {
+    QString id, from, to, parent;
+};
+
+bool seedEditions(const AppPaths::Profile &profile, const domain::GenerationId &generation, const QString &root,
+    const QList<EditionFixture> &editions, const std::optional<FixtureArtistAlias> &alias = {})
+{
+    const auto path = domain::HistoryPath::checked(profile, generation);
+    if (!path) return false;
+    std::optional<domain::CoreResult<void>> ready;
+    domain::DomainCoordinator owner(*path, domain::DomainOpen::ExistingPair, [&](auto result) { ready = std::move(result); });
+    if (!QTest::qWaitFor([&] { return ready.has_value(); }, 10000) || !*ready) return false;
+    const QScopeGuard close([&] {
+        bool closed = false;
+        owner.close([&] { closed = true; });
+        if (!QTest::qWaitFor([&] { return closed; }, 10000)) qFatal("Fixture writer did not stop");
+    });
+    auto core = domain::CoreStore::open(path->corePath());
+    if (!core) return false;
+    const auto installation = core->installation();
+    if (!installation) return false;
+    const auto origin = QString::fromStdString(installation->writerOrigin);
+    const auto submit = [&](auto body) -> domain::CoreResult<domain::CoreCommandOutcome> {
+        std::optional<domain::CoreResult<domain::CoreCommandOutcome>> reply;
+        QObject request;
+        auto accepted = owner.submit(&request,
+            domain::CoreCommand{QUuid::createUuid().toString().toStdString(), std::move(body), {}},
+            [&](auto result) { reply = std::move(result); });
+        if (!accepted) return std::unexpected(accepted.error());
+        if (!QTest::qWaitFor([&] { return reply.has_value(); }, 10000))
+            return std::unexpected(domain::CoreError{domain::CoreErrorCode::Busy, "Fixture command timed out"});
+        if (!*reply) qWarning("%s", reply->error().detail.c_str());
+        return std::move(*reply);
+    };
+    domain::AdmitCatalogue batch;
+    batch.origin = installation->writerOrigin;
+    const auto append = [&](md::RecordKind kind, const QJsonObject &body) {
+        auto json = QJsonDocument(body).toJson(QJsonDocument::Compact);
+        json.append('\n');
+        batch.records.push_back({kind, md::buildTwinRecord(json.toStdString())});
+    };
+    if (alias) {
+        const bool retract = !alias->parent.isEmpty();
+        const auto parents = retract ? QJsonArray{alias->parent} : QJsonArray{};
+        append(md::RecordKind::Link, {{"id", alias->id}, {"from", alias->from}, {"relation", "same-as"},
+            {"to", alias->to}, {"state", retract ? "retracted" : "accepted"}, {"origin", origin},
+            {"at", 0}, {"supersedes", parents}});
+        return submit(std::move(batch)).has_value();
+    }
+    const auto begin = submit(domain::BeginFileScan{QFile::encodeName(root).toStdString()});
+    if (!begin || !begin->fileScan) return false;
+    domain::UpdateFilePlacements placements{*begin->fileScan, {}};
+    const QDir folder(root);
+    for (const auto &edition : editions) {
+        auto files = edition.firstCopies;
+        if (!edition.second.isEmpty()) files.push_back(edition.second);
+        for (const auto &file : files) {
+            const auto witness = scanPathWitness(QFile::encodeName(file).toStdString());
+            if (!witness) return false;
+            placements.files.push_back({QFile::encodeName(folder.relativeFilePath(file)).toStdString(), {}, witness->signature});
+        }
+    }
+    const auto placed = submit(std::move(placements));
+    if (!placed) return false;
+    const auto link = [&](const QString &from, const QString &relation, const QString &to) {
+        append(md::RecordKind::Link, {{"id", mintId("link")}, {"from", from}, {"relation", relation},
+            {"to", to}, {"state", "accepted"}, {"origin", origin}, {"at", 0}, {"supersedes", QJsonArray{}}});
+    };
+    qsizetype index = 0;
+    QSet<QString> artists;
+    for (const auto &edition : editions) {
+        if (!artists.contains(edition.artist)) {
+            artists.insert(edition.artist);
+            append(md::RecordKind::Artist, {{"id", edition.artist}, {"name", "Colliding artist"}});
+        }
+        append(md::RecordKind::Recording, {{"id", edition.recording1}, {"title", "Same opening"}});
+        QJsonArray media{QJsonObject{{"position", 1}, {"tracks", QJsonArray{
+            QJsonObject{{"id", edition.slot1}, {"position", 1}, {"title", "Same opening"}}}}}};
+        if (!edition.second.isEmpty()) {
+            append(md::RecordKind::Recording, {{"id", edition.recording2}, {"title", "Second medium"}});
+            media.append(QJsonObject{{"position", 2}, {"tracks", QJsonArray{
+                QJsonObject{{"id", edition.slot2}, {"position", 1}, {"title", "Second medium"}}}}});
+        }
+        append(md::RecordKind::Release, {{"id", edition.release}, {"title", "Colliding edition"}, {"media", media}});
+        const QJsonArray credits{QJsonObject{{"artist", edition.artist}, {"name", "Colliding artist"}}};
+        append(md::RecordKind::Evidence, {{"id", mintId("evidence")}, {"subject", edition.release},
+            {"kind", "catalogue-metadata/1"}, {"origin", origin}, {"at", 0},
+            {"method", "observed"}, {"attribution", QJsonObject{}},
+            {"value", QJsonObject{{"service", "fixture"}, {"item", "album"}, {"key", edition.release},
+                {"fields", QJsonObject{{"credits", credits}}}}}});
+        link(edition.slot1, u"plays-recording"_s, edition.recording1);
+        if (!edition.second.isEmpty()) link(edition.slot2, u"plays-recording"_s, edition.recording2);
+        auto files = edition.firstCopies;
+        if (!edition.second.isEmpty()) files.push_back(edition.second);
+        for (qsizetype i = 0; i < files.size(); ++i) {
+            const auto &file = files.at(i);
+            const auto id = QString::fromStdString(placed->filePlacements.at(static_cast<std::size_t>(index++)).file);
+            const auto witness = scanPathWitness(QFile::encodeName(file).toStdString());
+            if (!witness) return false;
+            append(md::RecordKind::File, {{"id", id}, {"locator", file},
+                {"size", static_cast<qint64>(witness->signature.size)}, {"mtime", static_cast<qint64>(witness->signature.mtimeSeconds)}});
+            link(id, u"file-of"_s, i < edition.firstCopies.size() ? edition.slot1 : edition.slot2);
+        }
+    }
+    return submit(std::move(batch)).has_value();
+}
+
+bool triggerShortcut(QWidget *window, const QString &key)
+{
+    for (auto *shortcut : window->findChildren<QShortcut *>()) {
+        if (shortcut->key() != QKeySequence(key) || !shortcut->isEnabled()) continue;
+        shortcut->activated();
+        return true;
+    }
+    return false;
+}
+
+Track panelTrack(const TrackTable *table, int row)
+{
+    return table->model()->index(row, 0).data(Qt::UserRole + 1).value<Track>();
+}
+
+int albumRow(const AlbumGrid *grid, const QString &release)
+{
+    for (int row = 0; row < grid->rowCount(); ++row)
+        if (grid->model()->index(row, 0).data(Qt::ToolTipRole).toString().endsWith(release)) return row;
+    return -1;
+}
+
 struct DirectoryTrace {
     enum Pause { None, Slow, Current };
     std::atomic<Pause> pause = None;
@@ -168,6 +338,16 @@ struct DirectoryTrace {
 };
 DirectoryTrace trace;
 
+struct CatalogueTrace {
+    std::atomic<bool> measure = false;
+    std::atomic<int> sql = 0, vm = 0, enumerations = 0, mediaRows = 0;
+    std::atomic<qint64> bytes = 0;
+    std::atomic<bool> pause = false;
+    QByteArray pausedFile;
+    QSemaphore entered, release;
+};
+CatalogueTrace catalogueTrace;
+
 int traceDirectory(unsigned event, void *context, void *statement, void *)
 {
     auto *sql = static_cast<sqlite3_stmt *>(statement);
@@ -175,6 +355,26 @@ int traceDirectory(unsigned event, void *context, void *statement, void *)
     if (trace.measure && event == SQLITE_TRACE_PROFILE
         && QByteArrayView(sqlite3_db_filename(db, "main")).endsWith("/core.sqlite")) ++trace.allStatements;
     const QByteArrayView query(sqlite3_sql(sql));
+    const bool media = query.startsWith("SELECT p.relative_path,i.public_id") && query.contains("i.public_id=?1");
+    if (media && event == SQLITE_TRACE_STMT && catalogueTrace.pause) {
+        char *expanded = sqlite3_expanded_sql(sql);
+        const bool paused = QByteArrayView(expanded).contains(catalogueTrace.pausedFile) && catalogueTrace.pause.exchange(false);
+        sqlite3_free(expanded);
+        if (paused) {
+            catalogueTrace.entered.release();
+            (void)catalogueTrace.release.tryAcquire(1, 10000);
+        }
+    }
+    if (catalogueTrace.measure && QByteArrayView(sqlite3_db_filename(db, "main")).endsWith("/core.sqlite")) {
+        if (event == SQLITE_TRACE_PROFILE) {
+            ++catalogueTrace.sql;
+            catalogueTrace.vm += sqlite3_stmt_status(sql, SQLITE_STMTSTATUS_VM_STEP, 0);
+            if (query.startsWith("SELECT r.absolute_path,p.relative_path,i.public_id")) ++catalogueTrace.enumerations;
+        } else if (media && event == SQLITE_TRACE_ROW) {
+            ++catalogueTrace.mediaRows;
+            catalogueTrace.bytes += sqlite3_column_bytes(sql, 0) + sqlite3_column_bytes(sql, 1) + sqlite3_column_bytes(sql, 7);
+        }
+    }
     if (!query.startsWith("SELECT p.relative_path,i.public_id")) return 0;
     if (event == SQLITE_TRACE_STMT && trace.pause != DirectoryTrace::None) {
         char *expanded = sqlite3_expanded_sql(sql);
@@ -214,6 +414,7 @@ class LocalFileExplorerTest final : public QObject {
 private slots:
     void selectedDesktopJourney();
     void measuredNarrowAndWideReads();
+    void selectedCataloguePanels();
 };
 
 void LocalFileExplorerTest::selectedDesktopJourney()
@@ -731,6 +932,335 @@ void LocalFileExplorerTest::measuredNarrowAndWideReads()
     QCOMPARE(chosen.path, widePath + u"/04096.wav"_s);
     QVERIFY(chosen.localFile && !chosen.localFile->id.isEmpty());
     QVERIFY(desktop.shutdown());
+}
+
+void LocalFileExplorerTest::selectedCataloguePanels()
+{
+    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
+    const QScopeGuard restore([previous] { qputenv("MUZAITEN_STATE_ROOT", previous); });
+    QTemporaryDir state;
+    QTemporaryDir media;
+    QVERIFY(state.isValid() && media.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    const auto profile = StoreGeneration::select().profile();
+    const auto generation = domain::GenerationId::mint();
+    QVERIFY(initializePair(profile, generation));
+
+    const auto root = media.filePath(u"Catalogue"_s);
+    constexpr auto foreign = "f22ea1d5-1d91-4eda-a5c5-ba0573f2d9c4";
+    EditionFixture first, second, independent;
+    second.artist = first.artist;
+    first.firstCopies = {root + u"/edition-a/opening.wav"_s, root + u"/edition-a/other-copy.wav"_s};
+    first.second = root + u"/edition-a/second-medium.wav"_s;
+    second.firstCopies = {root + u"/edition-b/opening.wav"_s};
+    independent.firstCopies = {root + u"/third-artist/opening.wav"_s};
+    for (const auto &file : first.firstCopies + second.firstCopies + independent.firstCopies)
+        QVERIFY(taggedAudio(file, foreign, "Same opening", "1/1", "1/2"));
+    QVERIFY(taggedAudio(first.second, foreign, "Second medium", "1/1", "2/2"));
+    QVERIFY(seedEditions(profile, generation, root, {first, second, independent}));
+
+    QCOMPARE(sqlite3_auto_extension(instrument), SQLITE_OK);
+    const QScopeGuard untrace([] { sqlite3_cancel_auto_extension(instrument); });
+    const auto narrow = [&](MusicExplorerView *explorer, const char *label) {
+        catalogueTrace.sql = 0;
+        catalogueTrace.vm = 0;
+        catalogueTrace.enumerations = 0;
+        catalogueTrace.mediaRows = 0;
+        catalogueTrace.bytes = 0;
+        catalogueTrace.measure = true;
+        const QScopeGuard stop([] { catalogueTrace.measure = false; });
+        QElapsedTimer clock;
+        clock.start();
+        explorer->selectAlbumTitle(first.release, false);
+        QTRY_COMPARE(explorer->trackRowCount(), 3);
+        struct rusage use {};
+        getrusage(RUSAGE_SELF, &use);
+        qInfo("%s: Core SQL %d, VM steps %d, member rows %d, path/id/archive bytes %lld, elapsed ms %lld, peak RSS KiB %ld",
+            label, catalogueTrace.sql.load(), catalogueTrace.vm.load(), catalogueTrace.mediaRows.load(),
+            static_cast<long long>(catalogueTrace.bytes.load()), static_cast<long long>(clock.elapsed()), use.ru_maxrss);
+        QCOMPARE(catalogueTrace.enumerations.load(), 0);
+        QCOMPARE(catalogueTrace.mediaRows.load(), 3);
+    };
+    LocalFileIdentity selectedCopy;
+    {
+        NavigationFixture desktop({}, RuntimeHost::Mode::Threaded);
+        QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+        desktop.client()->post([&](AppCore &core) {
+            QVERIFY(core.database()->saveScanRoot(scanRoot(root)));
+            QVERIFY(core.database()->upsertTrack(decoy(first.firstCopies.first())));
+            const auto source = core.database()->upsertMediaSource(u"mpd"_s, u"fixture"_s, root, {});
+            QVERIFY(source > 0);
+            MpdTrack mpd;
+            mpd.uri = u"edition-a/opening.wav"_s;
+            mpd.artistName = u"MPD performer"_s;
+            mpd.albumArtistName = u"MPD artist"_s;
+            mpd.albumTitle = u"MPD release"_s;
+            mpd.title = u"MPD row"_s;
+            QVERIFY(core.database()->upsertMpdTrack(source, mpd));
+        });
+        QVERIFY(desktop.drain());
+        desktop.showWindow();
+        auto *window = desktop.window();
+        window->resize(1160, 760);
+        window->activateWindow();
+        auto *sidebar = window->findChild<ArtistSidebar *>();
+        auto *grid = window->findChild<AlbumGrid *>();
+        auto *tracks = window->findChild<TrackTable *>();
+        QVERIFY(sidebar && grid && tracks);
+        QVERIFY(awaitScan(desktop, root));
+        QTRY_COMPARE_WITH_TIMEOUT(sidebar->rowCount(), 2, 10000);
+        auto *artists = qobject_cast<QListView *>(sidebar->navigationWidget());
+        QVERIFY(artists);
+        for (int row = 0; row < sidebar->rowCount(); ++row)
+            QCOMPARE(artists->model()->index(row, 0).data().toString(), u"Colliding artist"_s);
+        for (int row = 0; row < sidebar->rowCount(); ++row) {
+            sidebar->setCurrentRow(row);
+            if (sidebar->currentArtistKey().endsWith(first.artist)) break;
+        }
+        QVERIFY(sidebar->currentArtistKey().endsWith(first.artist));
+        sidebar->activateCurrentArtist();
+        QTRY_COMPARE(grid->rowCount(), 2);
+        QCOMPARE(grid->rowCount(), 2);
+        const int a = albumRow(grid, first.release);
+        const int b = albumRow(grid, second.release);
+        QVERIFY(a >= 0 && b >= 0 && a != b);
+        QCOMPARE(grid->model()->index(a, 0).data().toString(), u"Colliding edition"_s);
+        QCOMPARE(grid->model()->index(b, 0).data().toString(), u"Colliding edition"_s);
+        QVERIFY(grid->model()->index(a, 0).data(Qt::ToolTipRole).toString().startsWith(u"2 tracks"_s));
+
+        QVERIFY(Search::firstPanelMatchRow(sidebar->searchDocuments(), u"Colliding artist"_s) >= 0);
+        QVERIFY(Search::firstPanelMatchRow(grid->searchDocuments(), u"Colliding edition"_s) >= 0);
+        grid->setCurrentRow(a);
+        grid->markCurrentAlbum();
+        grid->setCurrentRow(b);
+        grid->markCurrentAlbum();
+        const auto marked = grid->albumTitlesForAction();
+        QCOMPARE(marked.size(), 2);
+        QVERIFY(marked.contains(first.release) && marked.contains(second.release));
+        grid->unmarkAllAlbums();
+
+        grid->setCurrentRow(a);
+        const auto secondRect = grid->visualRect(grid->model()->index(b, 0));
+        QVERIFY(secondRect.isValid());
+        bool choseContextAction = false;
+        QTimer::singleShot(0, grid, [&] {
+            auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (!menu) return;
+            for (auto *action : menu->actions()) {
+                if (action->text() != u"Add to queue") continue;
+                action->trigger();
+                choseContextAction = true;
+                break;
+            }
+            menu->close();
+        });
+        grid->customContextMenuRequested(secondRect.center());
+        QVERIFY(choseContextAction);
+        QTRY_COMPARE(desktop.client()->player()->queue().size(), 1);
+        const auto editionB = desktop.client()->player()->queue().first();
+        QCOMPARE(editionB.path, second.firstCopies.first());
+        QVERIFY(editionB.localCatalogue);
+        QCOMPARE(editionB.localCatalogue->release, second.release);
+        QCOMPARE(editionB.localCatalogue->slot, second.slot1);
+        QCOMPARE(editionB.localCatalogue->recording, second.recording1);
+        QCOMPARE(editionB.musicBrainz.releaseId, QString::fromLatin1(foreign));
+
+        grid->setCurrentRow(a);
+        grid->addCurrentAlbumToQueue();
+        QTRY_COMPARE(desktop.client()->player()->queue().size(), 3);
+        QCOMPARE(desktop.client()->player()->queue().at(1).localCatalogue->slot, first.slot1);
+        QCOMPARE(desktop.client()->player()->queue().at(2).localCatalogue->slot, first.slot2);
+
+        grid->setCurrentRow(a);
+        grid->activateCurrentAlbum();
+        QTRY_COMPARE(tracks->rowCount(), 3);
+        int copyRow = -1;
+        for (int row = 0; row < tracks->rowCount(); ++row) {
+            const auto track = panelTrack(tracks, row);
+            QVERIFY(track.localCatalogue && track.localFile);
+            QCOMPARE(track.localCatalogue->release, first.release);
+            QCOMPARE(track.albumArtistName, u"Colliding artist"_s);
+            QVERIFY(track.artistName.contains(u"Guest performer"_s));
+            if (track.path == first.firstCopies.at(1)) copyRow = row;
+        }
+        QVERIFY(copyRow >= 0);
+        tracks->setCurrentRow(copyRow);
+        tracks->activateCurrentTrack();
+        QTRY_COMPARE(desktop.client()->player()->currentTrack().path, first.firstCopies.at(1));
+        QCOMPARE(desktop.client()->player()->currentTrack().localCatalogue->recording, first.recording1);
+        selectedCopy = *desktop.client()->player()->currentTrack().localFile;
+        QVERIFY(saveShot(window, u"05-core-catalogue-panels"_s));
+
+        QVERIFY(triggerShortcut(window, u"2"_s));
+        QTRY_VERIFY(window->findChild<MusicExplorerView *>());
+        auto *explorer = window->findChild<MusicExplorerView *>();
+        QTRY_COMPARE(explorer->rowCount(), 2);
+        explorer->selectAlbumTitle(second.release, false);
+        QTRY_COMPARE(explorer->trackRowCount(), 1);
+        QCOMPARE(panelTrack(explorer->trackNavigationWidget(), 0).localCatalogue->release, second.release);
+        QVERIFY(triggerShortcut(window, u"o"_s));
+        QTRY_COMPARE(explorer->expandedAlbumKey(), first.release);
+        QTRY_COMPARE(explorer->trackRowCount(), 3);
+        QTRY_COMPARE(panelTrack(explorer->trackNavigationWidget(), explorer->currentTrackRow()).path, first.firstCopies.at(1));
+        QCOMPARE(panelTrack(explorer->trackNavigationWidget(), 0).localCatalogue->release, first.release);
+        QVERIFY(saveShot(window, u"06-core-music-explorer"_s));
+
+        // Block an in-flight read for A, then expand the equal-titled B.
+        // The GUI remains live and B's row owns the reply.
+        catalogueTrace.pausedFile = selectedCopy.id.toUtf8();
+        catalogueTrace.pause = true;
+        const QScopeGuard resume([] {
+            if (!catalogueTrace.pause.exchange(false)) catalogueTrace.release.release();
+        });
+        explorer->refreshExpandedTracks();
+        QTRY_VERIFY(catalogueTrace.entered.available() == 1);
+        catalogueTrace.entered.acquire();
+        explorer->selectAlbumTitle(second.release, false);
+        QCOMPARE(explorer->trackRowCount(), 0);
+        bool uiAwake = false;
+        QElapsedTimer pause;
+        pause.start();
+        QTimer::singleShot(0, window, [&] { uiAwake = true; });
+        QTRY_VERIFY(uiAwake);
+        qInfo() << "Catalogue UI processed a timer while the reader was paused in" << pause.elapsed() << "ms";
+        QVERIFY(retagAudio(second.firstCopies.first(), "Concurrent performer"));
+        QVERIFY(awaitScan(desktop, root));
+        catalogueTrace.release.release();
+        QTRY_COMPARE(explorer->trackRowCount(), 1);
+        QCOMPARE(panelTrack(explorer->trackNavigationWidget(), 0).localCatalogue->release, second.release);
+        QCOMPARE(panelTrack(explorer->trackNavigationWidget(), 0).artistName, u"Concurrent performer"_s);
+
+        narrow(explorer, "Catalogue narrow");
+
+        explorer->selectAlbumTitle(first.release, false);
+        QTRY_COMPARE(explorer->trackRowCount(), 3);
+        auto *expanded = explorer->trackNavigationWidget();
+        Track oldCopy;
+        for (int row = 0; row < expanded->rowCount(); ++row) {
+            const auto track = panelTrack(expanded, row);
+            if (track.path == first.firstCopies.at(1)) oldCopy = track;
+        }
+        QVERIFY(oldCopy.localFile && oldCopy.localCatalogue);
+        QVERIFY(retagAudio(oldCopy.path, "Retagged performer", "Candidate title"));
+        desktop.client()->player()->clearAll();
+        QTRY_VERIFY(desktop.client()->player()->queue().isEmpty());
+        expanded->trackActivated(oldCopy);
+        QTRY_VERIFY(window->statusBar()->currentMessage().contains(u"files have changed"_s));
+        QVERIFY(desktop.client()->player()->queue().isEmpty());
+        QVERIFY(awaitScan(desktop, root));
+        QTRY_VERIFY([&] {
+            for (int row = 0; row < expanded->rowCount(); ++row) {
+                const auto current = panelTrack(expanded, row);
+                if (current.path == oldCopy.path && current.artistName == u"Retagged performer"
+                    && current.localFile && current.localCatalogue) {
+                    return current.localFile->id == oldCopy.localFile->id
+                        && current.localCatalogue->release == first.release
+                        && current.localCatalogue->slot == first.slot1;
+                }
+            }
+            return false;
+        }());
+        QCOMPARE(explorer->expandedAlbumTitle(), u"Colliding edition"_s);
+
+        const auto offline = media.filePath(u"Offline"_s);
+        QVERIFY(QDir().rename(root, offline));
+        (void)awaitScan(desktop, root);
+        QTRY_COMPARE_WITH_TIMEOUT(sidebar->rowCount(), 0, 10000);
+        QTRY_COMPARE(explorer->rowCount(), 0);
+        QVERIFY(QDir().rename(offline, root));
+        QVERIFY(awaitScan(desktop, root));
+        QTRY_COMPARE_WITH_TIMEOUT(sidebar->rowCount(), 2, 10000);
+        auto *tabs = sidebar->findChild<QTabBar *>();
+        QVERIFY(tabs);
+        tabs->setCurrentIndex(1);
+        QTRY_COMPARE(sidebar->rowCount(), 1);
+        QCOMPARE(sidebar->currentArtistName(), u"MPD artist"_s);
+        QTRY_COMPARE(grid->currentAlbumTitle(), u"MPD release"_s);
+        tabs->setCurrentIndex(0);
+        QTRY_COMPARE(sidebar->rowCount(), 2);
+        QVERIFY(sidebar->currentArtistKey().endsWith(first.artist));
+        QVERIFY(desktop.shutdown());
+    }
+    {
+        QElapsedTimer restart;
+        restart.start();
+        catalogueTrace.sql = 0;
+        catalogueTrace.vm = 0;
+        catalogueTrace.enumerations = 0;
+        catalogueTrace.measure = true;
+        const QScopeGuard stop([] { catalogueTrace.measure = false; });
+        NavigationFixture desktop({}, RuntimeHost::Mode::Threaded);
+        QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+        desktop.showWindow();
+        auto *sidebar = desktop.window()->findChild<ArtistSidebar *>();
+        auto *grid = desktop.window()->findChild<AlbumGrid *>();
+        QTRY_COMPARE(sidebar->rowCount(), 2);
+        QVERIFY(sidebar->currentArtistKey().endsWith(first.artist));
+        QTRY_COMPARE(grid->rowCount(), 2);
+        catalogueTrace.measure = false;
+        qInfo() << "Catalogue restart to visible albums" << restart.elapsed() << "ms, Core SQL"
+                << catalogueTrace.sql.load() << "VM steps" << catalogueTrace.vm.load()
+                << "placement enumerations" << catalogueTrace.enumerations.load();
+        QObject context;
+        std::optional<Async::Result<LibraryReader::CatalogueRows>> reopened;
+        desktop.reader()->localCatalogue(&context, 1,
+            {LibraryReader::CatalogueQuery::Page::Tracks, sidebar->currentArtistKey(), {first.release}},
+            [&](auto result) { reopened = std::move(result); });
+        QTRY_VERIFY(reopened && reopened->ok());
+        const auto found = std::ranges::find(reopened->value->tracks, first.firstCopies.at(1), &Track::path);
+        QVERIFY(found != reopened->value->tracks.end());
+        QCOMPARE(found->localFile->id, selectedCopy.id);
+        QCOMPARE(found->localCatalogue->slot, first.slot1);
+        QVERIFY(desktop.shutdown());
+    }
+    const auto alias = mintId("link");
+    const auto [from, to] = std::minmax(first.artist, independent.artist);
+    QVERIFY(seedEditions(profile, generation, {}, {}, FixtureArtistAlias{alias, from, to, {}}));
+    const auto expectArtists = [&](int artists, int largestAlbumCount, bool measureGrowth) {
+        NavigationFixture desktop({}, RuntimeHost::Mode::Threaded);
+        QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+        desktop.showWindow();
+        auto *sidebar = desktop.window()->findChild<ArtistSidebar *>();
+        auto *list = qobject_cast<QListView *>(sidebar->navigationWidget());
+        QTRY_VERIFY(sidebar->currentArtistKey().startsWith(u"core-artist/"));
+        QTRY_COMPARE(sidebar->rowCount(), artists);
+        int largest = 0;
+        for (int row = 0; row < artists; ++row)
+            largest = std::max(largest, list->model()->index(row, 0).data(Qt::UserRole + 1).toInt());
+        QCOMPARE(largest, largestAlbumCount);
+        if (measureGrowth) {
+            QVERIFY(sidebar->selectArtist(u"core-artist/"_s + first.artist));
+            sidebar->activateCurrentArtist();
+            QVERIFY(triggerShortcut(desktop.window(), u"2"_s));
+            auto *explorer = desktop.window()->findChild<MusicExplorerView *>();
+            QVERIFY(explorer);
+            QTRY_COMPARE(explorer->rowCount(), 2);
+            explorer->selectAlbumTitle(second.release, false);
+            QTRY_COMPARE(explorer->trackRowCount(), 1);
+            narrow(explorer, "Catalogue narrow before unrelated placements");
+            const auto unrelated = media.filePath(u"Unrelated"_s);
+            QVERIFY(QDir().mkpath(unrelated));
+            for (int i = 0; i < 1024; ++i)
+                QVERIFY(QFile::copy(second.firstCopies.first(), QDir(unrelated).filePath(QString::number(i) + u".wav"_s)));
+            desktop.client()->post([unrelated](AppCore &core) {
+                core.database()->saveScanRoot(scanRoot(unrelated));
+            });
+            QVERIFY(desktop.drain());
+            QVERIFY(awaitScan(desktop, unrelated, true));
+            QTRY_COMPARE_WITH_TIMEOUT(sidebar->rowCount(), 1026, 10000);
+            QVERIFY(sidebar->selectArtist(u"core-artist/"_s + first.artist));
+            sidebar->activateCurrentArtist();
+            QTRY_COMPARE(explorer->rowCount(), 2);
+            explorer->selectAlbumTitle(second.release, false);
+            QTRY_COMPARE(explorer->trackRowCount(), 1);
+            narrow(explorer, "Catalogue narrow after 1024 unrelated placements");
+        }
+        QVERIFY(desktop.shutdown());
+    };
+    expectArtists(1, 3, false);
+    QVERIFY(seedEditions(profile, generation, {}, {},
+        FixtureArtistAlias{mintId("link"), from, to, alias}));
+    expectArtists(2, 2, true);
 }
 
 QTEST_MAIN(LocalFileExplorerTest)

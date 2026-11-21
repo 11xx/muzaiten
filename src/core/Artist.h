@@ -7,5 +7,9 @@ struct Artist {
     QString name;
     QString sortName;
     int albumCount = 0;
+    QString browseId = {};
+    QString browseDetail = {};
+
+    QString selectionKey() const { return browseId.isEmpty() ? name : browseId; }
 };
 

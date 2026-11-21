@@ -29,6 +29,7 @@ public:
     IdentifierLookup identifier(std::string_view key);
     SubjectIdentifiers subjectIdentifiers(std::string_view subject);
     MetadataView metadataView(std::string_view subject);
+    MetadataView exactCatalogueMetadata(std::string_view subject);
     std::vector<RecordingSource> recordingSources(std::string_view recording);
     std::vector<RecordingSource> ratingFiles(std::string_view recording);
     PreferredIdentifier preferred(std::string_view subject, std::span<const std::string> namespaces,

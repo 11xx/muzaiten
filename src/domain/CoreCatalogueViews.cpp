@@ -469,6 +469,11 @@ MetadataView CoreView::metadataView(std::string_view subject)
     return metadata(aliases(AliasRelation::SameAs, subject));
 }
 
+MetadataView CoreView::exactCatalogueMetadata(std::string_view subject)
+{
+    return metadata({std::string(subject), {std::string(subject)}, {}}, true);
+}
+
 const AliasGroup &CoreView::sourceGroup(std::string_view recording)
 {
     checkIdentity(recording, "recording");

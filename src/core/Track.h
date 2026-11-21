@@ -7,6 +7,7 @@
 
 #include <QByteArray>
 #include <QString>
+#include <QStringList>
 #include <QtTypes>
 #include <QMetaType>
 #include <QVector>
@@ -18,6 +19,21 @@ struct LocalFileIdentity {
     ScanReadWitness observed{};
 
     bool operator==(const LocalFileIdentity &) const = default;
+};
+
+struct LocalCatalogueIdentity {
+    QString artistKey;
+    QString albumKey;
+    QStringList albumArtists;
+    QString release;
+    QString slot;
+    QString recording;          // Original recording on the accepted plays-recording edge.
+    QString canonicalRecording;
+    QString observedRecording;
+    QStringList sourceLinks;
+    QStringList playLinks;
+
+    bool operator==(const LocalCatalogueIdentity &) const = default;
 };
 
 struct Track {
@@ -62,6 +78,14 @@ struct Track {
     QString codec;  // lower-cased codec, e.g. "flac", "vorbis", "alac"; falls
                     // back to the file extension when it already names the codec
     std::optional<LocalFileIdentity> localFile;
+    std::optional<LocalCatalogueIdentity> localCatalogue;
+
+    QString selectionKey() const
+    {
+        if (localCatalogue && localFile)
+            return localCatalogue->albumKey + QChar(u'|') + localCatalogue->slot + QChar(u'|') + localFile->id;
+        return path;
+    }
 };
 
 // DSD (Direct Stream Digital) source formats: the .dsf and .dsdiff (.dff)

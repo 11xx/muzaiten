@@ -19,5 +19,9 @@ struct Album {
     bool hasUserRating = false;
     qint64 addedMtime = 0; // MAX(file_mtime) across tracks: proxy for "recently added"
 
+    QString browseId = {};
+    QString browseDetail = {};
+
+    QString selectionKey() const { return browseId.isEmpty() ? title : browseId; }
     bool operator==(const Album &) const = default;
 };

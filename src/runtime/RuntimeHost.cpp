@@ -355,6 +355,11 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             if (pair) {
                 auto *owner = new DomainCoordinator(*pair, DomainOpen::ExistingPair, ready);
                 owner->setParent(&core);
+                owner->observeCatalogueChanges(&core, [receiver] {
+                    if (receiver) QMetaObject::invokeMethod(receiver, [receiver] {
+                        if (receiver) emit receiver->localCatalogueChanged();
+                    }, Qt::QueuedConnection);
+                });
                 core.m_catalogueOwner = owner;
                 core.ratingSyncService()->bindCoreOwner(*owner);
                 core.extensionHost()->bindCatalogueOwner(*owner);

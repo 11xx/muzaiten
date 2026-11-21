@@ -45,6 +45,7 @@ public:
     // Selects and scrolls to the row whose track has this path. Returns false
     // when the path is not in the current rows.
     bool selectTrackByPath(const QString &path);
+    bool selectTrackByKey(const QString &key);
     int rowCount() const;
     int currentRow() const;
     void setCurrentRow(int row);

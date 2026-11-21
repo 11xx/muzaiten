@@ -50,6 +50,7 @@ public:
     void collapseExpandedAlbum();
     void activateCurrentAlbum();
     QString currentAlbumTitle() const;
+    QString currentAlbumKey() const;
     QStringList albumTitlesForAction() const;
     void addCurrentAlbumToQueue();
     void addCurrentAlbumToPlaylist();
@@ -58,11 +59,13 @@ public:
     // Selects the row in the expanded album's tracklist. Returns false when no
     // album is expanded or the path is not among its rows.
     bool selectTrackByPath(const QString &path);
+    bool selectTrackByKey(const QString &key);
     int trackRowCount() const;
     int currentTrackRow() const;
     void setCurrentTrackRow(int row);
     void setCurrentTrackRow(int row, int scrollDirection);
-    QString expandedAlbumTitle() const { return m_expandedAlbumTitle; }
+    QString expandedAlbumTitle() const;
+    QString expandedAlbumKey() const { return m_expandedAlbumKey; }
     int expandedPanelCountForTests() const;
     int pointerXForTests() const;
     int columnCountForTests() const { return m_columnCount; }
@@ -133,7 +136,7 @@ private:
     void applyAlbumViewSettingsChanged(bool resort);
     bool handleInlineTrackKey(QKeyEvent *event);
     int columnCountForWidth(int width) const;
-    int rowForTitle(const QString &albumTitle) const;
+    int rowForKey(const QString &albumTitle) const;
     QRect cardGeometryInContent(int row) const;
     QColor artTintForAlbum(const QString &albumTitle) const;
     int availableGridWidth() const;
@@ -152,12 +155,12 @@ private:
     std::function<void(const Album &, QObject *, std::function<void(QVector<Track>)>)> m_trackProvider;
     quint64 m_tracksRevision = 0;
     // The album whose tracks the inline table currently lists.
-    QString m_inlineTracksTitle;
+    QString m_inlineTracksKey;
     int m_currentAlbumRow = -1;
     int m_expandedAlbumRow = -1;
     int m_columnCount = 1;
     int m_artworkGeneration = 0;
-    QString m_expandedAlbumTitle;
+    QString m_expandedAlbumKey;
     bool m_queueIsPlaylistSourced = false;
     bool m_rebuildQueued = false;
     bool m_rebuildingLayout = false;

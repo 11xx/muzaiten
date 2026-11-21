@@ -3,6 +3,7 @@
 #include "app/AppPaths.h"
 #include "core/FileRatingObservation.h"
 #include "domain/CoreViews.h"
+#include "domain/SourceIndex.h"
 #include "domain/FilePlacements.h"
 #include "domain/RatingIntents.h"
 #include "musicdata/RecordShape.h"
@@ -212,6 +213,26 @@ struct LocalDirectoryVisitor {
     std::function<void(const LocalDirectoryFile &)> file;
 };
 
+struct LocalCatalogueFile {
+    std::string path, file, observedRecording;
+    std::int64_t placementVersion = 0;
+    std::int64_t modified = 0;
+    std::string observedRelease;
+    musicdata::Value releaseFields;
+    musicdata::Value performerFields;
+
+    struct Membership {
+        std::string canonicalRecording, recording;
+        SourceBinding source;
+    };
+    std::vector<Membership> memberships;
+};
+
+struct LocalEdition {
+    musicdata::Value layout;
+    MetadataView metadata;
+};
+
 // Thread-confined connection. A ReadSnapshot pins one committed SQLite read
 // transaction for its lifetime. Cancellation callbacks must not re-enter it.
 class CoreStore {
@@ -237,6 +258,11 @@ public:
         const LocalDirectoryVisitor &visit, const std::function<bool()> &cancelled = {}) const;
     CoreResult<void> visitLocalFile(std::string_view path, const FilePlacementHandle &file,
         const std::function<void(const LocalDirectoryFile &)> &visit) const;
+
+    CoreResult<void> visitLocalCatalogue(const std::optional<std::vector<std::string>> &enabledRoots,
+        const std::function<void(LocalCatalogueFile)> &visit, const std::function<bool()> &cancelled) const;
+    CoreResult<LocalEdition> localEdition(std::string_view release, const CoreViewOptions &options) const;
+    CoreResult<std::string> localArtistCanonical(std::string_view artist) const;
 
     struct CurrentFileCapture {
         std::int64_t version;

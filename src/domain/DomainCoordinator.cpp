@@ -440,6 +440,19 @@ void DomainCoordinator::notifyBindingEvidence()
     if (bindingReceiver && bindingObserver) bindingObserver();
 }
 
+void DomainCoordinator::observeCatalogueChanges(QObject *receiver, std::function<void()> observe)
+{
+    assertFrontend();
+    Q_ASSERT(receiver && receiver->thread() == thread());
+    catalogueReceiver = receiver;
+    catalogueObserver = std::move(observe);
+}
+
+void DomainCoordinator::notifyCatalogueChange()
+{
+    if (catalogueReceiver && catalogueObserver) catalogueObserver();
+}
+
 CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreCommand command, CoreReply reply)
 {
     assertFrontend();
@@ -455,9 +468,18 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreComm
     const bool affectsBindings = std::holds_alternative<AdmitCatalogue>(command.body)
         || std::holds_alternative<SetOriginTrust>(command.body) || std::holds_alternative<AdmitObservation>(command.body)
         || std::holds_alternative<SplitRatingBinding>(command.body);
-    if (affectsBindings) {
-        reply = [this, reply = std::move(reply)](CoreResult<CoreCommandOutcome> result) {
-            if (result && result->changed && !result->replayed) notifyBindingEvidence();
+    const bool affectsBrowse = affectsBindings
+        || std::holds_alternative<UpdateFilePlacements>(command.body)
+        || std::holds_alternative<CompleteFileCapture>(command.body)
+        || std::holds_alternative<DeferFileCapture>(command.body)
+        || std::holds_alternative<FinishFileScan>(command.body)
+        || std::holds_alternative<ApplyFileBindings>(command.body);
+    if (affectsBrowse) {
+        reply = [this, reply = std::move(reply), affectsBindings](CoreResult<CoreCommandOutcome> result) {
+            if (result && result->changed && !result->replayed) {
+                if (affectsBindings) notifyBindingEvidence();
+                notifyCatalogueChange();
+            }
             if (reply) reply(std::move(result));
         };
     }
@@ -607,8 +629,10 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CrossSto
         --pendingHistory;
         --pendingScans;
         pendingScanBytes -= bytes;
-        if (status == Async::Status::Ok && *result && (*result)->coreChanged && !(*result)->replayed)
+        if (status == Async::Status::Ok && *result && (*result)->coreChanged && !(*result)->replayed) {
             notifyBindingEvidence();
+            notifyCatalogueChange();
+        }
         if (interest && reply) {
             if (status == Async::Status::Ok) reply(std::move(*result));
             else reply(std::unexpected(dispatcherError(error)));

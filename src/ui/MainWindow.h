@@ -122,6 +122,10 @@ private:
                     showStorageError(result.error.message);
             });
     }
+    bool browsingLocalCatalogue() const;
+    void readLocalCatalogue(QObject *context, LibraryReader::CatalogueQuery query,
+        std::function<void(LibraryReader::CatalogueRows)> done);
+    void validateCatalogueTracks(const QVector<Track> &tracks, std::function<void(QVector<Track>)> done);
     void writeLibrary(LibraryWriter::StoreMask stores,
                       std::function<bool(LibraryWriter::Stores &, QString &)> work, std::function<void()> done = {});
     void showStorageError(const QString &message);
@@ -299,6 +303,7 @@ private:
     void playNextTracks(const QVector<Track> &tracks);
     void addTracksToQueue(const QVector<Track> &tracks);
     void enqueueTracksFromUi(const QVector<Track> &tracks, QueueAddMode mode);
+    void enqueueValidatedTracks(const QVector<Track> &tracks, QueueAddMode mode, bool temporary);
     void enqueueTracksFromMenu(const QVector<Track> &tracks, QueueAddMode mode, bool temporary);
     bool queueIsPlaylistSourced() const;
     void unlinkQueueFromPlaylist();
@@ -442,6 +447,8 @@ private:
     QObject *m_bulkAnnotationRequests = nullptr;
     QHash<QObject *, Async::Revision> m_readRevisions;
     quint64 m_extensionsGeneration = 0;
+    quint64 m_catalogueEpoch = 0;
+    QTimer *m_catalogueRefresh = nullptr;
     QHash<QObject *, quint64> m_annotationGenerations;
     quint64 m_flagWriteEpoch = 0;
     QHash<QString, quint64> m_trackFlagWrites;
@@ -456,12 +463,15 @@ private:
     // A reveal whose artist rows are still loading. Applied when the matching
     // artist and album finish loading, cleared by the next user selection.
     QString m_pendingRevealPath;
+    QString m_pendingRevealTrackKey;
     QString m_pendingRevealArtist;
     QString m_pendingRevealAlbum;
     bool m_pendingRevealMusicExplorer = false;
     QString m_loadedPanelArtist;
     QString m_loadedPanelAlbumFilter;
     QString m_localArtist;
+    QString m_coreArtist;
+    QString m_coreAlbums;
     QString m_localAlbumTitle;
     QString m_mpdArtist;
     QString m_mpdAlbumTitle;

@@ -93,9 +93,11 @@ public:
     std::shared_ptr<const SourceIndex> sourceIndex() const;
 
     void observeBindingEvidence(QObject *receiver, std::function<void()> observe);
+    void observeCatalogueChanges(QObject *receiver, std::function<void()> observe);
 
 private:
     void notifyBindingEvidence();
+    void notifyCatalogueChange();
     enum class Phase { Starting, Ready, Closing, Closed };
 
     template<class Outcome, class Worker, class Work>
@@ -117,6 +119,8 @@ private:
     Ready opened;
     QPointer<QObject> bindingReceiver;
     std::function<void()> bindingObserver;
+    QPointer<QObject> catalogueReceiver;
+    std::function<void()> catalogueObserver;
     Phase phase = Phase::Starting;
     unsigned stoppingLanes = 0;
     unsigned pendingCore = 0, pendingHistory = 0, pendingScans = 0;

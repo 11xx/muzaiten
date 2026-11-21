@@ -344,22 +344,30 @@ void SourceIndexWriter::backfill(const Database &db, const std::function<bool()>
     checkCancelled(cancelled);
 }
 
+void visitSourceGroups(const Database &db, const std::function<void(IndexedRecordingSources)> &visit,
+    const std::function<bool()> &cancelled)
+{
+    Query rows(db, "SELECT canonical,body FROM ops_source_group");
+    while (rows.next()) {
+        checkCancelled(cancelled);
+        visit(decodeGroup(rows.text(0), rows.bytes(1)));
+    }
+}
+
 void SourceIndexWriter::publish(std::shared_ptr<PublishedSources> published, const std::function<bool()> &cancelled)
 {
     using Data = SourceIndex::Data;
     auto contents = std::make_shared<Data>();
     std::array<std::shared_ptr<Data::Shard>, Data::shardCount> shards;
     Transaction read(db, false);
-    Query rows(db, "SELECT canonical,body FROM ops_source_group");
-    while (rows.next()) {
-        checkCancelled(cancelled);
-        auto entry = std::make_shared<const IndexedRecordingSources>(decodeGroup(rows.text(0), rows.bytes(1)));
+    visitSourceGroups(db, [&](IndexedRecordingSources group) {
+        auto entry = std::make_shared<const IndexedRecordingSources>(std::move(group));
         for (const auto &member : entry->members) {
             auto &shard = shards[Data::shardFor(member)];
             if (!shard) shard = std::make_shared<Data::Shard>();
             if (prefix(member) != "recording" || !shard->emplace(member, entry).second) invalidProjection();
         }
-    }
+    }, cancelled);
     std::ranges::move(shards, contents->shards.begin());
     auto unavailable = std::make_shared<std::set<std::int64_t>>();
     Query roots(db, "SELECT root FROM ops_file_root_unavailable");

@@ -47,6 +47,7 @@ enum Roles {
     LoadingRole = Qt::UserRole + 12,
     AlbumYearRole = Qt::UserRole + 13,
     RememberedOutlineRole = Qt::UserRole + 14,
+    AlbumKeyRole = Qt::UserRole + 15,
 };
 
 QString alignmentToString(Qt::Alignment alignment)
@@ -162,7 +163,7 @@ void AlbumGrid::setArtworkCache(ArtworkCache *cache)
 
 void AlbumGrid::setAlbums(const QVector<Album> &albums, bool freshLoad)
 {
-    const QString previousCurrentTitle = currentAlbumTitle();
+    const QString previousCurrentTitle = currentAlbumKey();
 
     m_populateTimer->stop();
     m_artworkTimer->stop();
@@ -205,7 +206,7 @@ void AlbumGrid::setAlbums(const QVector<Album> &albums, bool freshLoad)
         QStandardItem *item = itemModel->item(i);
         // Reset stale art when a reused row now shows a different album, so a
         // previous artist's cover never lingers as another album's art.
-        const bool albumChanged = item->data(AlbumTitleRole) != m_pendingAlbums[i].title
+        const bool albumChanged = item->data(AlbumKeyRole) != m_pendingAlbums[i].selectionKey()
             || item->data(AlbumArtistRole) != m_pendingAlbums[i].albumArtistName;
         populateItemFromAlbum(item, m_pendingAlbums[i]);
         if (albumChanged) {
@@ -232,7 +233,7 @@ void AlbumGrid::setAlbums(const QVector<Album> &albums, bool freshLoad)
         const QString targetTitle = !m_selectedAlbumTitle.isEmpty() ? m_selectedAlbumTitle : previousCurrentTitle;
         if (!targetTitle.isEmpty()) {
             for (int row = 0; row < itemModel->rowCount(); ++row) {
-                if (itemModel->index(row, 0).data(AlbumTitleRole).toString() == targetTitle) {
+                if (itemModel->index(row, 0).data(AlbumKeyRole).toString() == targetTitle) {
                     targetRow = row;
                     break;
                 }
@@ -241,12 +242,7 @@ void AlbumGrid::setAlbums(const QVector<Album> &albums, bool freshLoad)
         setCurrentRowInternal(targetRow, false);
     }
     QSet<QString> availableTitles;
-    for (int row = 0; row < itemModel->rowCount(); ++row) {
-        const QString title = itemModel->index(row, 0).data(AlbumTitleRole).toString();
-        if (!title.isEmpty()) {
-            availableTitles.insert(title);
-        }
-    }
+    for (const auto &album : albums) availableTitles.insert(album.selectionKey());
     for (auto it = m_markedAlbumTitles.begin(); it != m_markedAlbumTitles.end();) {
         if (!availableTitles.contains(*it)) {
             it = m_markedAlbumTitles.erase(it);
@@ -281,10 +277,11 @@ void AlbumGrid::populateItemFromAlbum(QStandardItem *item, const Album &album)
     }
     item->setText(label);
     item->setData(album.title, AlbumTitleRole);
+    item->setData(album.selectionKey(), AlbumKeyRole);
     item->setData(album.albumArtistName, AlbumArtistRole);
     item->setData(album.effectiveRating0To100, RatingRole);
     item->setData(StarRating::unset, HoverRatingRole);
-    item->setData(!album.title.isEmpty() && album.title == m_selectedAlbumTitle, SelectedRole);
+    item->setData(!album.selectionKey().isEmpty() && album.selectionKey() == m_selectedAlbumTitle, SelectedRole);
     item->setData(album.hasUserRating, HasUserRatingRole);
     item->setData(album.representativeDir, RepresentativeDirRole);
     item->setData(m_artworkGeneration, ArtworkGenerationRole);
@@ -293,7 +290,8 @@ void AlbumGrid::populateItemFromAlbum(QStandardItem *item, const Album &album)
     item->setData(false, RememberedOutlineRole);
     item->setData(m_effectiveArtSize, ArtSizeRole);
     item->setData(QSize(m_effectiveCellWidth, m_effectiveCellHeight), Qt::SizeHintRole);
-    item->setToolTip(QStringLiteral("%1 tracks").arg(album.trackCount));
+    const auto count = QStringLiteral("%1 tracks").arg(album.trackCount);
+    item->setToolTip(album.browseDetail.isEmpty() ? count : count + u'\n' + album.browseDetail);
 }
 
 void AlbumGrid::appendNextAlbumBatch()
@@ -422,7 +420,7 @@ void AlbumGrid::moveCurrentByGrid(int horizontal, int vertical)
 
 void AlbumGrid::activateCurrentAlbum()
 {
-    const QString title = currentAlbumTitle();
+    const QString title = currentAlbumKey();
     if (!title.isEmpty()) {
         m_rememberedOutlineVisible = false;
         refreshRememberedOutline();
@@ -460,7 +458,7 @@ void AlbumGrid::markAllAlbums()
         return;
     }
     for (int row = 0; row < model()->rowCount(); ++row) {
-        const QString title = model()->index(row, 0).data(AlbumTitleRole).toString();
+        const QString title = model()->index(row, 0).data(AlbumKeyRole).toString();
         if (!title.isEmpty()) {
             m_markedAlbumTitles.insert(title);
         }
@@ -490,8 +488,12 @@ void AlbumGrid::unmarkAllAlbums()
 
 QString AlbumGrid::currentAlbumTitle() const
 {
-    const QModelIndex index = currentIndex();
-    return index.isValid() ? index.data(AlbumTitleRole).toString() : QString();
+    return currentIndex().data(AlbumTitleRole).toString();
+}
+
+QString AlbumGrid::currentAlbumKey() const
+{
+    return currentIndex().data(AlbumKeyRole).toString();
 }
 
 QStringList AlbumGrid::albumTitlesForAction() const
@@ -500,13 +502,13 @@ QStringList AlbumGrid::albumTitlesForAction() const
         return {};
     }
     if (m_markedAlbumTitles.isEmpty()) {
-        const QString title = currentAlbumTitle();
+        const QString title = currentAlbumKey();
         return title.isEmpty() ? QStringList() : QStringList{title};
     }
 
     QStringList titles;
     for (int row = 0; row < model()->rowCount(); ++row) {
-        const QString title = model()->index(row, 0).data(AlbumTitleRole).toString();
+        const QString title = model()->index(row, 0).data(AlbumKeyRole).toString();
         if (!title.isEmpty() && m_markedAlbumTitles.contains(title)) {
             titles.push_back(title);
         }
@@ -711,7 +713,7 @@ void AlbumGrid::mouseReleaseEvent(QMouseEvent *event)
     }
 
     const int rating = StarRating::ratingFromPosition(ratingRectForIndex(index), event->pos());
-    const QString title = index.data(AlbumTitleRole).toString();
+    const QString title = index.data(AlbumKeyRole).toString();
     if (rating >= 0) {
         emit albumRatingChanged(index.data(AlbumArtistRole).toString(), title, rating);
         event->accept();
@@ -911,7 +913,7 @@ void AlbumGrid::showContextMenu(const QPoint &pos)
 
     const QModelIndex index = indexAt(pos);
     if (index.isValid()) {
-        const QString albumTitle = index.data(AlbumTitleRole).toString();
+        const QString albumTitle = index.data(AlbumKeyRole).toString();
         const bool useMarkedSelection = !m_markedAlbumTitles.isEmpty();
         QStringList selectionTitles = useMarkedSelection
             ? albumTitlesForAction()
@@ -961,7 +963,7 @@ void AlbumGrid::showContextMenu(const QPoint &pos)
         menu.addSeparator();
         QAction *clear = menu.addAction(QStringLiteral("Clear album rating override"));
         connect(clear, &QAction::triggered, this, [this, index]() {
-            emit albumRatingChanged(index.data(AlbumArtistRole).toString(), index.data(AlbumTitleRole).toString(), StarRating::unset);
+            emit albumRatingChanged(index.data(AlbumArtistRole).toString(), index.data(AlbumKeyRole).toString(), StarRating::unset);
         });
     }
 
@@ -1069,7 +1071,7 @@ void AlbumGrid::applySettingsToItems()
     }
     for (int row = 0; row < itemModel->rowCount(); ++row) {
         QStandardItem *item = itemModel->item(row);
-        const QString title = item->data(AlbumTitleRole).toString();
+        const QString title = item->data(AlbumKeyRole).toString();
         item->setData(!title.isEmpty() && title == m_selectedAlbumTitle, SelectedRole);
         item->setData(static_cast<int>(m_textAlignment), TextAlignmentRole);
         item->setData(m_effectiveArtSize, ArtSizeRole);
@@ -1093,7 +1095,7 @@ void AlbumGrid::reselectMarkedAlbums()
     }
     for (int row = 0; row < model()->rowCount(); ++row) {
         const QModelIndex index = model()->index(row, 0);
-        const QString title = index.data(AlbumTitleRole).toString();
+        const QString title = index.data(AlbumKeyRole).toString();
         if (!title.isEmpty() && m_markedAlbumTitles.contains(title)) {
             selectionModel()->select(index, QItemSelectionModel::Select | QItemSelectionModel::Rows);
         }
@@ -1115,7 +1117,7 @@ void AlbumGrid::applyMarkedAlbumSelection()
     }
     for (int row = 0; row < model()->rowCount(); ++row) {
         const QModelIndex index = model()->index(row, 0);
-        const QString title = index.data(AlbumTitleRole).toString();
+        const QString title = index.data(AlbumKeyRole).toString();
         if (!title.isEmpty() && m_markedAlbumTitles.contains(title)) {
             selectionModel()->select(index, QItemSelectionModel::Select | QItemSelectionModel::Rows);
         }
@@ -1125,7 +1127,7 @@ void AlbumGrid::applyMarkedAlbumSelection()
 
 void AlbumGrid::setCurrentAlbumMarked(bool marked)
 {
-    const QString title = currentAlbumTitle();
+    const QString title = currentAlbumKey();
     if (title.isEmpty()) {
         return;
     }
@@ -1172,7 +1174,7 @@ void AlbumGrid::updateRubberBandSelection()
     for (int row = 0; row < model()->rowCount(); ++row) {
         const QModelIndex index = model()->index(row, 0);
         if (visualRect(index).intersects(rect)) {
-            const QString title = index.data(AlbumTitleRole).toString();
+            const QString title = index.data(AlbumKeyRole).toString();
             if (!title.isEmpty()) {
                 touchedTitles.insert(title);
                 lastTouchedRow = row;
@@ -1285,7 +1287,7 @@ QString AlbumGrid::titleForRow(int row) const
     if (model() == nullptr || row < 0 || row >= model()->rowCount()) {
         return {};
     }
-    return model()->index(row, 0).data(AlbumTitleRole).toString();
+    return model()->index(row, 0).data(AlbumKeyRole).toString();
 }
 
 void AlbumGrid::loadNextAlbumArtwork()

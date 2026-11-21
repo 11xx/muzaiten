@@ -4,6 +4,8 @@
 
 #include "core/AsyncResult.h"
 #include "core/Track.h"
+#include "core/Album.h"
+#include "core/Artist.h"
 #include "core/Playlist.h"
 #include "core/MetadataBlob.h"
 
@@ -57,6 +59,25 @@ public:
     void localDirectory(QObject *context, Async::Revision revision, QString directory,
         std::function<void(Async::Result<DirectoryRows>)> done);
     void localFileDetails(QObject *context, Track track, std::function<void(Async::Result<LocalFileDetails>)> done);
+
+    struct CatalogueQuery {
+        enum class Page { Artists, Albums, Tracks };
+        Page page;
+        QString artist = {};
+        QStringList albums = {};
+        bool oneFilePerSlot = false;
+        QVector<Track> selectedFiles = {};
+        bool showPlaceholders = true;
+    };
+
+    struct CatalogueRows {
+        QVector<Artist> artists;
+        QVector<Album> albums;
+        QVector<Track> tracks;
+    };
+
+    void localCatalogue(QObject *context, Async::Revision revision, CatalogueQuery query,
+        std::function<void(Async::Result<CatalogueRows>)> done);
 
     // A context's revision is its caller-owned model/query generation. Issuing
     // a different revision supersedes its earlier outstanding requests.

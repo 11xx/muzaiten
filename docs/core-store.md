@@ -386,6 +386,39 @@ its captured tags across the change in placement version. Browse metadata
 comes from that file's capture. File tags and coincident display names carry no binding or
 rating authority.
 
+## Isolated catalogue panels
+
+The artist sidebar, album grid, track table and Music Explorer use the
+selected Core generation for local browsing. The sidebar follows accepted
+artist aliases for album credits. Edition rows retain the original held
+release and slot IDs. The source projection supplies the accepted
+file-to-slot and slot-to-recording evidence. A file with no unambiguous
+slot stays selectable through its own observation. The displayed title,
+performer credit and stated external identifiers carry no binding authority.
+
+The track table lists available copies separately so a listener can pick
+one. A grouped queue action chooses one available copy per slot in medium
+and track order. The read worker checks the source scope and current native
+file observation before dispatch. Offline placements cannot satisfy an
+action. Selection, narrowing, marks and expansion use Core identities,
+including when the visible labels match.
+
+The read worker keeps an in-memory projection of artists, editions and file
+coordinates for one selected generation, committed Core stamp and enabled
+source scope. Enumeration reads the persisted accepted-source projection and
+current observation fields without opening audio files or decompressing tag
+archives. A warm release lookup hydrates only its source rows. A committed
+catalogue or placement change schedules a refresh and supersedes older UI
+requests. The projection is reconstructed from a current Core snapshot
+after restart or a scope change. It has no durable schema.
+
+The catalogue dispatches exact files to the active player. Durable queue and
+playlist identity, release rating edits, preference writes and radio depend
+on their Core services. Track stars can display the rating observed in the
+selected file. Browse panels never read legacy local ratings or use a
+legacy album-title update for a Core edition. MPD, the default legacy
+library and the separate Library Explorer keep their own read routes.
+
 ## Completed file tag observations
 
 `prepareFileObservation` consumes a successful tag batch row from the

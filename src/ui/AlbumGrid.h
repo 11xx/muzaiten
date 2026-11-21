@@ -57,6 +57,7 @@ public:
     void unmarkCurrentAlbum();
     void unmarkAllAlbums();
     QString currentAlbumTitle() const;
+    QString currentAlbumKey() const;
     QStringList albumTitlesForAction() const;
     // True only when the current narrowing is a keyboard-made multi-album
     // selection — the one case meant to survive focusing the track list and

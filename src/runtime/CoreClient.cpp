@@ -155,6 +155,7 @@ CoreClient::CoreClient(RuntimeHost &host, QObject *parent)
     connect(&host, &RuntimeHost::servicesChanged, this, &CoreClient::servicesChanged);
     connect(&host, &RuntimeHost::scanProgress, this, &CoreClient::scanProgress);
     connect(&host, &RuntimeHost::scanFinished, this, &CoreClient::scanFinished);
+    connect(&host, &RuntimeHost::localCatalogueChanged, this, &CoreClient::localCatalogueChanged);
     connect(&host, &RuntimeHost::scanBusyChanged, this, &CoreClient::scanBusyChanged);
     connect(&host, &RuntimeHost::libraryChanged, this, &CoreClient::libraryChanged);
     connect(&host, &RuntimeHost::playlistsChanged, this, &CoreClient::playlistsChanged);
