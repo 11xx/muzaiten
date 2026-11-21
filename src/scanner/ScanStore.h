@@ -26,6 +26,7 @@ public:
         Kind kind;
         QString rootPath;
         int rootId;
+        QString priorityDirectory;
     };
 
     using QObject::QObject;
@@ -36,10 +37,15 @@ public:
     // Called on the producer thread. Open any thread-local reader there.
     virtual std::expected<QHash<QString, TrackFingerprint>, QString> fingerprints(const QString &root) const = 0;
 
+    virtual bool ownsFilePlacements() const { return false; }
+    virtual qint64 committedCaptures(quint64) const { return 0; }
+    virtual qint64 deferredCaptures(quint64) const { return 0; }
+    virtual void cancelRun(quint64) {}
     virtual void beginSession() = 0;
     virtual void endSession() = 0;
     Run attach(ScanPipeline *pipeline, Kind kind, const QString &rootPath, int rootId,
-               const std::shared_ptr<ScanDelivery> &delivery);
+               const std::shared_ptr<ScanDelivery> &delivery, const QString &priorityDirectory = {});
+    virtual void configurePipeline(ScanPipeline *, const Run &, const std::shared_ptr<ScanDelivery> &) {}
 
     // Submissions run on the producer thread and enqueue work on the selected
     // store. A refusal emits failed and closes the gate before releasing its slot.

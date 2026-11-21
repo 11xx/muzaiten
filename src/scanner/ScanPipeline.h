@@ -4,6 +4,7 @@
 #include "core/Track.h"
 #include "core/TrackFingerprint.h"
 #include "scanner/DirectoryWalker.h"
+#include "domain/FilePlacements.h"
 
 #include <QHash>
 #include <QObject>
@@ -77,6 +78,12 @@ public:
     ScanPipeline(QString rootHint, QStringList fillPaths,
                  Options options, QObject *parent = nullptr);
 
+    using FileReadList = std::vector<muzaiten::domain::PendingFileRead>;
+    using PlacementLoader = std::function<std::expected<PlacementMap, QString>()>;
+    using FileReadLoader = std::function<std::expected<FileReadList, QString>(const std::vector<std::string> &)>;
+    void selectFilePlacements(PlacementLoader placements, FileReadLoader foreground);
+    void selectFileFill(FileReadLoader fill);
+
     int scanRootId() const { return m_scanRootId; }
 
 public slots:
@@ -90,7 +97,10 @@ signals:
     // chunk waits for the previous one's release, like batchReady.
     void enumeratedReady(QVector<Track> placeholders);
     void batchReady(QVector<Track> tracks);
+    void fileScanStarted();
     void filePlacementsReady(ScanFileChanges changes);
+    void fileReadReady(muzaiten::domain::PendingFileRead file, std::optional<ScanReadWitness> witness,
+        std::shared_ptr<const Track> track);
     void progress(qint64 enumerated, qint64 toProcess, qint64 processed, QString phase);
     void missingReady(QStringList paths);
     void presentReady(QStringList paths);
@@ -104,7 +114,9 @@ private:
     void runScan();
     void runFill();
     qint64 deliverFilePlacements(std::string_view root, std::vector<DirectoryWalker::Found> &found,
-        PlacementMap &unseen, bool incomplete);
+        PlacementMap &unseen, bool incomplete, std::vector<std::string> &foreground);
+    qint64 processFileReads(FileReadList &files);
+    FileReadLoader m_fileReads;
     qint64 processPaths(const std::vector<std::string> &paths, qint64 enumerated, const QString &phase);
     bool acquireDelivery();
     bool drainDelivery();

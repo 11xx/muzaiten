@@ -89,6 +89,30 @@ anything missing. The status bar and the source directory's last-scan status
 show the error, and the rest of that scan run is not started; the next scan
 starts normally.
 
+## Isolated Core scans
+
+The paired isolated runtime takes its enabled source list from the selected
+profile. It records scan epochs, completion status, placement signatures and
+tag captures in Core. Directory scans read metadata for changed files.
+Background fill reads new files and resumes pending captures when the owner
+opens. A directory priority request limits the first selection to that
+directory. An explicit force scan reads files even when their size and
+modification time match the stored signature.
+
+A capture must identify the native file opened for reading and the current
+placement version. Unrepresentable paths and unsuccessful reads keep earlier
+captures usable and wait for another explicit scan. The full TagLib property
+map and the current evidence reference describe the last successful read.
+They preserve a field removal independently of historical metadata evidence
+and user ratings.
+
+Each file's assignments, private observations, accepted local bindings and
+receipt commit together. Unverified release fragments have their own edition
+and track identities. A pre-established accepted file and track binding can
+name an exact slot in an existing layout. Source selection uses the committed
+binding and placement presence. The ordinary profile uses the library scanner
+described above.
+
 ## Listening history and scrobbling
 
 Local listening history is permanent and independent of every scrobbling

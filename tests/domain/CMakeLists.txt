@@ -48,8 +48,9 @@ add_executable(test_domain_source_index source_index_caller.cpp)
 set_target_properties(test_domain_source_index PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_executable(test_domain_source_index)
 target_include_directories(test_domain_source_index PRIVATE ..)
-target_link_libraries(test_domain_source_index PRIVATE muzaiten_app Qt6::Test ${MUZAITEN_SQLITE_TARGET})
+target_link_libraries(test_domain_source_index PRIVATE muzaiten_app Qt6::Test ${MUZAITEN_SQLITE_TARGET} PkgConfig::TAGLIB)
 add_test(NAME test_domain_source_index COMMAND test_domain_source_index)
+add_test(NAME test_domain_core_scanner COMMAND test_domain_source_index --core-scan)
 add_test(NAME test_domain_source_migration
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_source_migration.py"
         "$<TARGET_FILE:test_domain_source_index>" "$<TARGET_FILE:test_domain_paired_caller>")

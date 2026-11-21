@@ -46,6 +46,7 @@
 #include "runtime/OutputController.h"
 #include "runtime/PlaybackStateKeeper.h"
 #include "runtime/ScanService.h"
+#include "scanner/CoreScanStore.h"
 #include "scanner/LegacyScanStore.h"
 #include "runtime/ImportService.h"
 #include "runtime/RatingSyncService.h"
@@ -248,7 +249,8 @@ QJsonArray reasonComponentsJson(const QList<TrackScorer::Component> &components)
 
 } // namespace
 
-AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *parent)
+AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *parent,
+    const muzaiten::domain::CorePath *scanner)
     : QObject(parent), m_stores(std::move(generation))
 {
     const auto health = StartupStorage::inspect(m_stores);
@@ -378,8 +380,15 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         emit notice(QStringLiteral("Playback state save failed: %1").arg(error), 15000);
     });
     connect(m_output, &OutputController::playbackResumed, this, [this] { m_playbackStateKeeper->schedule(true); });
-    m_scanService = new ScanService(std::make_unique<LegacyScanStore>(m_stores.library(false), *m_database, m_stores.playlists(false)),
-                                    *m_state, this);
+    std::unique_ptr<ScanStore> scanStore;
+    if (scanner) {
+        auto core = std::make_unique<CoreScanStore>(*scanner, *m_database);
+        m_coreScanStore = core.get();
+        scanStore = std::move(core);
+    } else {
+        scanStore = std::make_unique<LegacyScanStore>(m_stores.library(false), *m_database, m_stores.playlists(false));
+    }
+    m_scanService = new ScanService(std::move(scanStore), *m_state, this);
     m_importService = new ImportService(m_stores.library(false), m_stores.playlists(false), this);
     m_ratingSyncService = new RatingSyncService(m_stores.library(false), *m_database, *m_player, this);
     m_analysisService = new AnalysisService(m_stores.library(false), m_stores.settings(false), featuresPath(), this);

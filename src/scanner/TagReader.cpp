@@ -1,10 +1,14 @@
 #include "scanner/TagReader.h"
 #include "core/MediaRef.h"
+#include "core/ScanReadWitness.h"
 
 #include "core/Rating.h"
 #include "scanner/TagRating.h"
 
 #include <QFileInfo>
+
+#include <fcntl.h>
+#include <unistd.h>
 #include <QStringList>
 
 #include <taglib/audioproperties.h>
@@ -151,6 +155,11 @@ int readBitsPerSample(const TagLib::AudioProperties *audio)
 // attribute warnings (which fire synchronously on this thread) to the file.
 thread_local QString g_currentScanFile;
 
+struct ActiveScanFile {
+    explicit ActiveScanFile(const QString &path) { g_currentScanFile = path; }
+    ~ActiveScanFile() { g_currentScanFile.clear(); }
+};
+
 } // namespace
 
 QString TagReader::currentScanFile()
@@ -166,22 +175,63 @@ Track TagReader::read(const QString &path, MetadataBlob::FullMetadata *fullMetad
         track.scanError = QStringLiteral("Extension media has no local file tags");
         return track;
     }
-    g_currentScanFile = path;
-    struct ScanFileGuard {
-        ~ScanFileGuard() { g_currentScanFile.clear(); }
-    } scanFileGuard;
+    const ActiveScanFile active(path);
+    const QByteArray localPath = path.toUtf8();
+    TagLib::FileStream stream(localPath.constData(), /*openReadOnly=*/true);
+    return readStream(path, stream, fullMetadata);
+}
 
+std::optional<ScanReadWitness> TagReader::readObserved(const std::string &nativePath,
+    const ScanFileSignature &expected, Track &track, MetadataBlob::FullMetadata &metadata) const
+{
+    const QByteArray native(nativePath.data(), static_cast<qsizetype>(nativePath.size()));
+    const auto path = QString::fromUtf8(native);
+    if (path.toUtf8() != native || isExtensionMedia(path)) return {};
+    const auto selected = scanPathWitness(nativePath);
+    if (!selected || selected->signature != expected) return {};
+    const int fd = open(native.constData(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return {};
+    struct Close {
+        int fd;
+        ~Close() { close(fd); }
+    } closeFile{fd};
+    const auto statOpened = [fd]() {
+        struct stat info {};
+        return fstat(fd, &info) == 0 ? scanReadWitness(info) : std::nullopt;
+    };
+    const auto before = statOpened();
+    if (before != selected) return {};
+
+    // TagLib selects a parser from the original name, while the stream opens
+    // the pinned descriptor. Neither rename nor replacement redirects it.
+    class NamedStream final : public TagLib::FileStream {
+    public:
+        NamedStream(const QByteArray &descriptorPath, const QByteArray &name)
+            : TagLib::FileStream(descriptorPath.constData(), true), nativeName(name) {}
+        TagLib::FileName name() const override { return nativeName.constData(); }
+    private:
+        const QByteArray &nativeName;
+    };
+    {
+        const ActiveScanFile active(path);
+        NamedStream stream(QByteArrayLiteral("/proc/self/fd/") + QByteArray::number(fd), native);
+        track = readStream(path, stream, &metadata, &before->signature);
+    }
+    if (!track.scanError.isEmpty() || statOpened() != before || scanPathWitness(nativePath) != before) return {};
+    return before;
+}
+
+Track TagReader::readStream(const QString &path, TagLib::IOStream &stream, MetadataBlob::FullMetadata *fullMetadata,
+    const ScanFileSignature *signature) const
+{
     QFileInfo info(path);
 
     Track track;
     track.path = info.absoluteFilePath();
     track.parentDir = info.absolutePath();
     track.filename = info.fileName();
-    track.fileSize = info.size();
-    track.fileMtime = info.lastModified().toSecsSinceEpoch();
-
-    const QByteArray localPath = path.toUtf8();
-    TagLib::FileStream stream(localPath.constData(), /*openReadOnly=*/true);
+    track.fileSize = signature ? signature->size : info.size();
+    track.fileMtime = signature ? signature->mtimeSeconds : info.lastModified().toSecsSinceEpoch();
     TagLib::FileRef file(&stream, /*readAudioProperties=*/true);
     if (file.isNull()) {
         track.scanError = QStringLiteral("TagLib could not open file");

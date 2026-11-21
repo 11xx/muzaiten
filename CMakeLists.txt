@@ -647,6 +647,7 @@ set(MUZAITEN_SCANNER_SOURCES
     src/scanner/RatingTagSyncWorker.cpp
     src/scanner/ScanDelivery.cpp
     src/scanner/ScanIngestService.cpp
+    src/scanner/CoreScanStore.cpp
     src/scanner/LegacyScanStore.cpp
     src/scanner/ScanStore.cpp
     src/scanner/ScanPipeline.cpp
@@ -999,7 +1000,7 @@ target_link_libraries(muzaiten_scanner PUBLIC
     muzaiten_db
     Qt6::Core
     Qt6::Sql
-    PRIVATE PkgConfig::TAGLIB PkgConfig::GLIB muzaiten_musicdata
+    PRIVATE PkgConfig::TAGLIB PkgConfig::GLIB muzaiten_domain muzaiten_musicdata
 )
 
 add_library(muzaiten_ipc STATIC ${MUZAITEN_IPC_SOURCES})

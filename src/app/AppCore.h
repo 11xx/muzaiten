@@ -25,7 +25,8 @@
 #include <memory>
 #include <optional>
 
-namespace muzaiten::domain { class DomainCoordinator; }
+namespace muzaiten::domain { class CorePath; class DomainCoordinator; }
+class CoreScanStore;
 
 class Database;
 class DirectDeviceResolver;
@@ -80,7 +81,8 @@ public:
     };
 
     // An injected backend is owned by the player and supplies its device policy.
-    AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *parent);
+    AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *parent,
+        const muzaiten::domain::CorePath *scanner = nullptr);
     ~AppCore() override;
 
     PlayerCore          *player() const;
@@ -444,6 +446,7 @@ private:
     OutputController *m_output = nullptr;
     PlaybackStateKeeper *m_playbackStateKeeper = nullptr;
     ScanService *m_scanService = nullptr;
+    CoreScanStore *m_coreScanStore = nullptr;
     ImportService *m_importService = nullptr;
     RatingSyncService *m_ratingSyncService = nullptr;
     AnalysisService *m_analysisService = nullptr;

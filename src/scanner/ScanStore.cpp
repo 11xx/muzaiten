@@ -3,9 +3,10 @@
 #include "scanner/ScanPipeline.h"
 
 ScanStore::Run ScanStore::attach(ScanPipeline *pipeline, Kind kind, const QString &rootPath, int rootId,
-                                const std::shared_ptr<ScanDelivery> &delivery)
+                                const std::shared_ptr<ScanDelivery> &delivery, const QString &priorityDirectory)
 {
-    const Run run{++m_lastRun, kind, rootPath, rootId};
+    const Run run{++m_lastRun, kind, rootPath, rootId, priorityDirectory};
+    configurePipeline(pipeline, run, delivery);
     connect(pipeline, &ScanPipeline::enumeratedReady, this, [this, run, delivery](QVector<Track> tracks) {
         submitPlaceholders(run, std::move(tracks), delivery);
     }, Qt::DirectConnection);

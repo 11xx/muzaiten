@@ -51,7 +51,11 @@ int ScanService::profile() const
 }
 void ScanService::beginSession()
 {
-    if (!m_session) { m_store->beginSession(); m_session = true; }
+    if (!m_session) {
+        m_store->beginSession();
+        m_deferredInSession = 0;
+        m_session = true;
+    }
 }
 void ScanService::endSessionIfIdle()
 {
@@ -103,13 +107,17 @@ void ScanService::scanDirectory(const QString &root, int rootId)
     m_incomplete.clear();
     m_scanError.clear(); m_fillError.clear(); m_fingerprintError.clear();
     beginSession();
-    if (m_fill) m_fill->cancel();
+    if (m_fill) {
+        m_fill->cancel();
+        m_store->cancelRun(m_fillRun);
+    }
     ScanPipeline::Options options;
     options.forceFullRescan = m_force;
     options.profile = static_cast<ScanPipeline::Profile>(profile());
     options.guessPlaceholders = m_settings.setting(QStringLiteral("scan.guessedPlaceholders"), QStringLiteral("1")) != QStringLiteral("0");
     options.delivery = std::make_shared<ScanDelivery>();
-    options.loadFingerprints = [store = m_store.get(), rootPath] { return store->fingerprints(rootPath); };
+    if (!m_store->ownsFilePlacements())
+        options.loadFingerprints = [store = m_store.get(), rootPath] { return store->fingerprints(rootPath); };
     auto *thread = new QThread(this);
     auto *pipeline = new ScanPipeline(rootPath, rootId, {}, options);
     m_scanThread = thread; m_scan = pipeline;
@@ -137,11 +145,13 @@ void ScanService::scanDirectory(const QString &root, int rootId)
             m_scan = nullptr;
             const bool stopped = canceled || delivery->state().closed;
             const QString error = scanError();
-            if (run.rootId > 0) {
+            if (run.rootId > 0 || m_store->ownsFilePlacements()) {
                 m_store->stampRoot(run, !error.isEmpty() ? error : stopped ? QStringLiteral("Canceled") : m_incomplete);
             }
             m_store->whenCommitted([this, run, thread, enumerated, indexed, skipped, stopped] {
-                finishScan(run, enumerated, indexed, skipped, stopped);
+                if (stopped && m_store->ownsFilePlacements()) m_pauseFill = true;
+                const auto committed = m_store->ownsFilePlacements() ? m_store->committedCaptures(run.id) : indexed;
+                finishScan(run, enumerated, committed, skipped, stopped);
                 if (thread) thread->quit();
             });
         });
@@ -168,7 +178,9 @@ QString ScanService::scanError() const
 void ScanService::finishScan(const ScanStore::Run &run, qint64 enumerated, qint64 indexed, qint64 skipped, bool canceled)
 {
     const QString error = scanError();
-    emit finished({enumerated, indexed, skipped, canceled, false, !m_incomplete.isEmpty(), error});
+    const auto deferred = m_store->deferredCaptures(run.id);
+    m_deferredInSession += deferred;
+    emit finished({enumerated, indexed, skipped, canceled, false, !m_incomplete.isEmpty(), error, false, deferred});
     emit libraryChanged();
     if (!error.isEmpty()) { emit notice(error, 10000); return; }
     if (!m_incomplete.isEmpty() && !canceled) {
@@ -189,19 +201,27 @@ void ScanService::finishScan(const ScanStore::Run &run, qint64 enumerated, qint6
 void ScanService::setLocalSource(bool local)
 {
     m_local = local;
-    if (!local && m_fill) m_fill->cancel();
+    if (!local && m_fill) {
+        m_fill->cancel();
+        m_store->cancelRun(m_fillRun);
+    }
     if (local) pumpMetadataFill();
 }
 void ScanService::ensureDirectoryScanned(const QString &directory)
 {
     if (directory.isEmpty() || !m_local) return;
-    m_priorityDirectory = directory;
+    m_priorityDirectory = m_store->ownsFilePlacements()
+        ? QDir::cleanPath(QFileInfo(directory).absoluteFilePath()) : directory;
     pumpMetadataFill();
 }
 void ScanService::pumpMetadataFill()
 {
     if (m_stopping || running() || !m_local) { endSessionIfIdle(); return; }
     if (m_pauseFill || !m_fillError.isEmpty()) { endSessionIfIdle(); return; }
+    if (m_store->ownsFilePlacements()) {
+        startFill({}, m_priorityDirectory);
+        return;
+    }
     QStringList paths;
     if (!m_priorityDirectory.isEmpty()) {
         paths = m_store->pendingPaths(m_priorityDirectory, 256);
@@ -214,6 +234,16 @@ void ScanService::pumpMetadataFill()
 void ScanService::startMetadataFill(const QStringList &paths)
 {
     if (m_stopping || running() || paths.isEmpty()) return;
+    if (m_store->ownsFilePlacements()) {
+        m_fillError.clear();
+        m_pauseFill = false;
+    }
+    startFill(paths, {});
+}
+
+void ScanService::startFill(const QStringList &paths, const QString &priorityDirectory)
+{
+    if (m_stopping || running()) return;
     beginSession();
     ScanPipeline::Options options;
     options.lowPriority = true;
@@ -221,11 +251,15 @@ void ScanService::startMetadataFill(const QStringList &paths)
     options.profile = static_cast<ScanPipeline::Profile>(profile());
     options.delivery = std::make_shared<ScanDelivery>();
     auto *thread = new QThread(this);
-    auto *pipeline = new ScanPipeline(QFileInfo(paths.first()).absolutePath(), paths, options);
+    const auto hint = paths.isEmpty() ? priorityDirectory : QFileInfo(paths.first()).absolutePath();
+    auto *pipeline = new ScanPipeline(hint, paths, options);
     m_fillThread = thread; m_fill = pipeline;
     pipeline->moveToThread(thread);
     connect(thread, &QThread::started, pipeline, &ScanPipeline::run);
-    m_fillRun = m_store->attach(pipeline, ScanStore::Kind::MetadataFill, {}, 0, options.delivery).id;
+    m_fillRun = m_store->attach(pipeline, ScanStore::Kind::MetadataFill, {}, 0, options.delivery, priorityDirectory).id;
+    connect(pipeline, &ScanPipeline::fingerprintsUnavailable, this, [this](const QString &error) {
+        m_fillError = error;
+    });
     connect(pipeline, &ScanPipeline::progress, this, [this](qint64 enumerated, qint64 total, qint64 processed, const QString &phase) {
         ScanProgress value{enumerated, total, processed, 0, phase, true};
         // One indexed count per batch gives the fill's live backlog without
@@ -234,10 +268,15 @@ void ScanService::startMetadataFill(const QStringList &paths)
             value.remaining = m_store->pendingCount();
         emit progress(value);
     });
-    connect(pipeline, &ScanPipeline::finished, this, [this, thread = QPointer<QThread>(thread)](qint64 a, qint64 b, qint64 c, bool canceled) {
+    connect(pipeline, &ScanPipeline::finished, this, [this, priorityDirectory, thread = QPointer<QThread>(thread)](qint64 a, qint64 b, qint64 c, bool canceled) {
         m_fill = nullptr;
-        m_store->whenCommitted([this, thread, a, b, c, canceled] {
-            finishFill(a, b, c, canceled);
+        m_store->whenCommitted([this, priorityDirectory, thread, a, b, c, canceled] {
+            const bool isolated = m_store->ownsFilePlacements();
+            const bool priorityChanged = m_priorityDirectory != priorityDirectory;
+            m_continueFill = !isolated || (m_fillError.isEmpty() && !m_pauseFill
+                && (a > 0 || priorityChanged || canceled));
+            if (isolated && !m_continueFill && !priorityChanged) m_priorityDirectory.clear();
+            finishFill(a, isolated ? m_store->committedCaptures(m_fillRun) : b, c, canceled);
             if (thread) thread->quit();
         });
     });
@@ -245,23 +284,36 @@ void ScanService::startMetadataFill(const QStringList &paths)
     connect(thread, &QThread::finished, thread, &QObject::deleteLater);
     connect(thread, &QThread::finished, this, [this] {
         m_fillThread = nullptr; m_fill = nullptr;
-        if (m_stopping) endSessionIfIdle(); else pumpMetadataFill();
+        if (m_stopping || !m_continueFill) endSessionIfIdle(); else pumpMetadataFill();
     });
     thread->start();
 }
 void ScanService::finishFill(qint64 enumerated, qint64 indexed, qint64 skipped, bool canceled)
 {
     const QString error = m_fillError.isEmpty() ? QString() : QStringLiteral("Metadata fill stopped: %1").arg(m_fillError);
-    const bool drained = error.isEmpty() && m_store->pendingPaths({}, 1).isEmpty();
-    emit finished({enumerated,indexed,skipped,canceled,true,false,error,drained});
+    const bool drained = error.isEmpty() && (m_store->ownsFilePlacements()
+        ? !canceled && enumerated == 0 : m_store->pendingPaths({}, 1).isEmpty());
+    const auto deferred = m_store->deferredCaptures(m_fillRun);
+    m_deferredInSession += deferred;
+    emit finished({enumerated, indexed, skipped, canceled, true, false, error, drained, deferred});
     emit libraryChanged();
     if (!error.isEmpty()) emit notice(error, 10000);
+    else if (drained && m_deferredInSession > 0)
+        emit notice(QStringLiteral("%1 files await a metadata retry on the next scan").arg(m_deferredInSession), 10000);
     else if (drained) emit notice(QStringLiteral("Library metadata complete"), 4000);
 }
 void ScanService::cancel()
 {
     m_pendingRoots.clear(); m_force = false;
-    if (m_scan) m_scan->cancel();
+    if (m_scan) {
+        m_scan->cancel();
+        m_store->cancelRun(m_scanRun);
+    }
+    if (m_store->ownsFilePlacements() && m_fill) {
+        m_pauseFill = true;
+        m_fill->cancel();
+        m_store->cancelRun(m_fillRun);
+    }
 }
 void ScanService::shutdown()
 {

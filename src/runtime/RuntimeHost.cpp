@@ -11,6 +11,7 @@
 #include "runtime/OutputController.h"
 #include "runtime/PlaybackStateKeeper.h"
 #include "runtime/SnapshotPublisher.h"
+#include "scanner/CoreScanStore.h"
 
 #include <QMetaObject>
 #include <QThread>
@@ -23,6 +24,7 @@ struct RuntimeHost::State {
     QPointer<AppCore> core;
     QPointer<SnapshotPublisher> publisher;
     std::atomic<bool> stopping = false;
+    bool waitingForCatalogue = false;
     std::atomic<bool> clean = false;
     std::atomic<bool> reported = false;
 };
@@ -248,7 +250,9 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
     QMetaObject::invokeMethod(dispatcher, [receiver, state, dispatcher, factory, generation, pair = std::move(pair)] {
         if (state->stopping || !dispatcher) return;
         try {
-            state->core = new AppCore(generation, factory ? factory() : nullptr, dispatcher);
+            state->waitingForCatalogue = pair.has_value();
+            state->core = new AppCore(generation, factory ? factory() : nullptr, dispatcher,
+                pair ? &pair->corePath() : nullptr);
             auto &core = *state->core;
             state->publisher = new SnapshotPublisher(core, dispatcher);
             auto *publisher = state->publisher.data();
@@ -323,7 +327,12 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 if (receiver) emit receiver->environmentReady(environment);
             }, Qt::QueuedConnection);
             publisher->publish();
-            const auto ready = [receiver](CoreResult<void> opened) {
+            const auto ready = [receiver, state](CoreResult<void> opened) {
+                if (opened) {
+                    state->waitingForCatalogue = false;
+                    if (!state->stopping && state->core && state->core->m_coreScanStore)
+                        state->core->scanService()->pumpMetadataFill();
+                }
                 if (!receiver) return;
                 QMetaObject::invokeMethod(receiver, [receiver, opened = std::move(opened)] {
                     if (!receiver || receiver->m_stopping) return;
@@ -342,6 +351,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 owner->setParent(&core);
                 core.m_catalogueOwner = owner;
                 core.extensionHost()->bindCatalogueOwner(*owner);
+                core.m_coreScanStore->bind(*owner);
             } else {
                 ready({});
             }
@@ -383,7 +393,7 @@ void RuntimeHost::enqueue(Async::RequestId request, CoreCommand command)
         return;
     }
     QMetaObject::invokeMethod(m_dispatcher, [state, receiver, request, command = std::move(command)] {
-        if (state->stopping || !state->core || !state->publisher) {
+        if (state->stopping || state->waitingForCatalogue || !state->core || !state->publisher) {
             deliverCommand(receiver, {request, 0, Async::Status::Canceled,
                 {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}});
             return;
@@ -419,7 +429,7 @@ void RuntimeHost::enqueueWork(Async::RequestId request, QObject *context,
         return;
     }
     QMetaObject::invokeMethod(m_dispatcher, [state, receiver, request, work = std::move(work), finish] {
-        if (state->stopping || !state->core || !state->publisher) {
+        if (state->stopping || state->waitingForCatalogue || !state->core || !state->publisher) {
             finish({request, 0, Async::Status::Canceled, {},
                 {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}});
             return;
@@ -474,12 +484,13 @@ void RuntimeHost::shutdown(std::chrono::milliseconds budget)
                 }, Qt::QueuedConnection);
             }
         };
-        const auto stopCore = [state, finish, budget] {
-            if (state->core) state->core->beginShutdown(finish, budget);
-            else finish(true);
+        const auto stopOwner = [state, finish](bool clean) {
+            if (state->core && state->core->m_catalogueOwner)
+                state->core->m_catalogueOwner->close([finish, clean] { finish(clean); });
+            else finish(clean);
         };
-        if (state->core && state->core->m_catalogueOwner) state->core->m_catalogueOwner->close(stopCore);
-        else stopCore();
+        if (state->core) state->core->beginShutdown(stopOwner, budget);
+        else stopOwner(true);
     }, Qt::QueuedConnection);
     const qint64 timeout = std::max<qint64>(0, budget.count());
     QTimer::singleShot(std::chrono::milliseconds(timeout), this, [receiver, state] {

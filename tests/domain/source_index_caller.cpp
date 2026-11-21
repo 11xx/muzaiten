@@ -1,22 +1,37 @@
 #include "ProcessCoordinator.h"
 #include "RuntimeFixture.h"
 #include "musicdata/ReaderRules.h"
+#include "musicdata/RecordReferences.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
+#include "core/MetadataBlob.h"
+#include "core/ScanReadWitness.h"
+#include "db/Database.h"
+#include "scanner/TagReader.h"
 
 #include <QApplication>
 #include <QEventLoop>
+#include <QFile>
+#include <QProcess>
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTimer>
 #include <sqlite3.h>
+#include <taglib/fileref.h>
+#include <taglib/tpropertymap.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <csignal>
+#include <cstdio>
 #include <fstream>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <iostream>
 #include <semaphore>
+#include <sstream>
 #include <stdexcept>
 
 #ifdef __GLIBC__
@@ -143,8 +158,10 @@ d::CoreCommandOutcome write(d::DomainCoordinator &owner, std::string name, std::
 
 std::atomic_bool denyCoreCommit{false}, holdHistoryReceipt{false}, atHistoryReceipt{false};
 std::atomic_uint64_t projections{0}, graphSeeds{0}, sourceLoads{0}, sourceWrites{0}, runtimeSql{0};
+std::atomic_uint64_t placementWrites{0}, capturesWritten{0}, legacyScanWrites{0};
 std::binary_semaphore resumeReceipt{0};
-thread_local bool measuringRuntime = false, projectedForFault = false;
+std::atomic_bool dropCaptureAck{false};
+thread_local bool measuringRuntime = false, projectedForFault = false, captureInTransaction = false;
 
 int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
 {
@@ -161,10 +178,28 @@ int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
             }, nullptr);
         if (status != SQLITE_OK) return status;
     }
-    return sqlite3_trace_v2(db, SQLITE_TRACE_STMT, [](unsigned, void *, void *statement, void *) {
+    return sqlite3_trace_v2(db, SQLITE_TRACE_STMT | SQLITE_TRACE_PROFILE, [](unsigned event, void *, void *statement, void *) {
         if (measuringRuntime) ++runtimeSql;
         const auto *statementSql = sqlite3_sql(static_cast<sqlite3_stmt *>(statement));
         const std::string_view sql(statementSql ? statementSql : "");
+        if (event == SQLITE_TRACE_PROFILE) {
+            if (captureInTransaction && sql == "COMMIT" && dropCaptureAck) {
+                std::cout << "Capture committed before acknowledgement" << std::endl;
+                std::raise(SIGKILL);
+            }
+            return 0;
+        }
+        if (sql.starts_with("BEGIN")) captureInTransaction = false;
+        if (sql.starts_with("INSERT INTO ops_file_placement") || sql.starts_with("UPDATE ops_file_placement"))
+            ++placementWrites;
+        if (sql.starts_with("INSERT INTO ops_file_capture") || sql.starts_with("UPDATE ops_file_capture")) {
+            ++capturesWritten;
+            captureInTransaction = true;
+            if (denyCoreCommit) projectedForFault = true;
+        }
+        if (sql.starts_with("UPDATE tracks SET missing") || sql.starts_with("UPDATE scan_roots SET last_scanned_at")
+            || sql.starts_with("INSERT INTO tracks("))
+            ++legacyScanWrites;
         if (sql.starts_with("SELECT k,from_rid,to_rid,to_term,state")
             && sql.find("WHERE to_rid") != std::string_view::npos) {
             ++projections;
@@ -769,6 +804,620 @@ int inspect(int argc, char **argv)
     return 0;
 }
 
+QString media(const QDir &dir, const QString &name)
+{
+    const auto path = dir.filePath(name);
+    QProcess ffmpeg;
+    ffmpeg.start(u"ffmpeg"_s, {u"-v"_s, u"error"_s, u"-f"_s, u"lavfi"_s,
+        u"-i"_s, u"sine=frequency=440:sample_rate=48000"_s,
+        u"-t"_s, u"0.15"_s, u"-threads"_s, u"1"_s, u"-c:a"_s, u"flac"_s, path});
+    require(ffmpeg.waitForFinished(10000) && ffmpeg.exitCode() == 0, "Could not create private audio");
+    return path;
+}
+
+const QByteArray beforeCode("00000000-0000-4000-8000-000000000020");
+const QByteArray afterCode("00000000-0000-4000-8000-000000000021");
+
+void retag(const QString &path, const char *title, const char *position, const QByteArray &code, bool genre = true)
+{
+    const auto native = path.toUtf8();
+    TagLib::FileRef file(native.constData(), false);
+    require(!file.isNull(), "Could not open private audio for retag");
+    TagLib::PropertyMap props;
+    props.insert("TITLE", TagLib::String(title, TagLib::String::UTF8));
+    props.insert("ALBUM", {TagLib::String("Synthetic Album")});
+    props.insert("ARTIST", {TagLib::String("Synthetic Performer")});
+    props.insert("ALBUMARTIST", {TagLib::String("Synthetic Album Artist")});
+    props.insert("TRACKNUMBER", {TagLib::String(position)});
+    props.insert("DISCNUMBER", {TagLib::String("1")});
+    props.insert("MUSICBRAINZ_TRACKID", TagLib::String(code.constData(), TagLib::String::UTF8));
+    props.insert("WORK", {TagLib::String("Synthetic Work")});
+    props.insert("MUSICBRAINZ_WORKID", {TagLib::String("00000000-0000-4000-8000-000000000023")});
+    props.insert("MUSICBRAINZ_RELEASEGROUPID", {TagLib::String("00000000-0000-4000-8000-000000000024")});
+    props.insert(genre ? "GENRE" : "OTHER", {TagLib::String("Jazz")});
+    require(file.file()->setProperties(props).isEmpty() && file.file()->save(), "Could not write private fixture tags");
+}
+
+void stamp(const QString &path, long nanoseconds)
+{
+    const auto name = path.toUtf8();
+    const timespec times[]{{0, UTIME_OMIT}, {1770012345, nanoseconds}};
+    require(utimensat(AT_FDCWD, name.constData(), times, 0) == 0, "Could not stamp private fixture");
+}
+
+struct ScanRuntime {
+    RuntimeHost host{RuntimeHost::Mode::Threaded, [] { return new RuntimeTest::InertPlayback; }};
+    CoreClient caller{host};
+    std::optional<bool> stopped;
+    QVector<ScanOutcome> outcomes;
+    QStringList committedPaths;
+    QString failure;
+
+    ScanRuntime(const StoreGeneration &profile, const d::GenerationId &generation)
+    {
+        QObject::connect(&host, &RuntimeHost::stopped, &caller, [&](bool clean) { stopped = clean; });
+        QObject::connect(&host, &RuntimeHost::scanFinished, &caller, [&](ScanOutcome outcome) { outcomes.push_back(outcome); });
+        QObject::connect(&host, &RuntimeHost::tracksCommitted, &caller, [&](const QVector<Track> &tracks) {
+            for (const auto &track : tracks) committedPaths.push_back(track.path);
+        });
+        QObject::connect(&host, &RuntimeHost::startupFailed, &caller, [&](const auto &) { failure = u"Runtime startup failed"_s; });
+        host.start(profile, generation);
+        require(QTest::qWaitFor([&] { return caller.isReady() || !failure.isEmpty(); }, 20000)
+            && caller.isReady(), "Threaded scan runtime did not become ready");
+        waitIdle();
+    }
+    ~ScanRuntime()
+    {
+        if (!stopped) {
+            host.shutdown();
+            (void)QTest::qWaitFor([&] { return stopped.has_value(); }, 8000);
+        }
+    }
+    void waitIdle()
+    {
+        for (int i = 0; i < 600; ++i) {
+            const auto idle = await<Async::Result<bool>>([&](auto reply) {
+                caller.queryValue(&caller, [](AppCore &core) { return core.scanService()->idle(); }, std::move(reply));
+            });
+            require(idle.ok(), "Runtime scan state request failed");
+            if (*idle.value) return;
+            QTest::qWait(10);
+        }
+        throw std::runtime_error("Runtime scanner did not drain");
+    }
+    void stop()
+    {
+        host.shutdown();
+        require(QTest::qWaitFor([&] { return stopped.has_value(); }, 10000) && *stopped,
+            "Isolated scan runtime did not stop cleanly");
+    }
+    ScanOutcome scan(const QString &root, bool force = false, bool cancel = false, bool enabled = false,
+        const QString &priority = {})
+    {
+        outcomes.clear();
+        committedPaths.clear();
+        caller.post([root, force, cancel, enabled, priority](AppCore &core) {
+            if (enabled) {
+                ScanRoot configured;
+                configured.path = root;
+                configured.name = u"Fixture source"_s;
+                if (!core.database()->saveScanRoot(configured)) return;
+                core.scanService()->scanEnabledSourceDirectories(force);
+            } else if (force) {
+                ScanRoot configured;
+                configured.path = root;
+                core.scanService()->scanSourceRoots({configured}, true);
+            } else {
+                core.scanService()->startScan(root);
+            }
+            if (!priority.isEmpty()) core.scanService()->ensureDirectoryScanned(priority);
+            if (cancel) core.scanService()->cancel();
+        });
+        require(QTest::qWaitFor([&] {
+            return std::ranges::any_of(outcomes, [](const auto &result) { return !result.background; });
+        }, 10000), "Ordinary scan post never emitted a foreground receipt");
+        const auto found = std::ranges::find_if(outcomes, [](const auto &result) { return !result.background; });
+        const auto outcome = *found;
+        require(outcome.error.isEmpty(), outcome.error.toStdString());
+        waitIdle();
+        return outcome;
+    }
+};
+
+struct Captured {
+    d::FilePlacement placement;
+    d::CoreStore::CurrentFileCapture capture;
+    std::string edition;
+    MetadataBlob::FullMetadata metadata;
+};
+
+Captured capture(const d::CorePath &corePath, const QString &root, std::string_view name)
+{
+    auto reader = take(d::CoreStore::open(corePath));
+    const auto token = take(reader.fileRoot(root.toStdString()));
+    require(token.has_value(), "Core has no scanner root");
+    auto placement = take(reader.filePlacement(token->root, name));
+    require(placement.has_value(), "Core has no native placement");
+    auto file = take(reader.currentFileCapture(placement->handle.file));
+    require(file && file->track, "Core has no successful release-track capture");
+    auto held = take(reader.find(*file->track));
+    require(held && held->release, "Captured track has no held edition");
+    const auto bytes = QByteArray::fromRawData(reinterpret_cast<const char *>(file->archive.data()),
+        static_cast<qsizetype>(file->archive.size()));
+    auto archive = MetadataBlob::decodeChecked(bytes, file->archiveSize, 262144);
+    require(archive.has_value(), "Local archive no longer decodes");
+    return {std::move(*placement), std::move(*file), *held->release, std::move(*archive)};
+}
+
+std::string capturedSubject(const Captured &file, std::string_view kind)
+{
+    const auto found = std::ranges::find_if(file.capture.subjectEvidence, [&](const auto &entry) {
+        return m::prefix(entry.first) == kind;
+    });
+    require(found != file.capture.subjectEvidence.end(), "Assigned subject missing from current capture");
+    return found->first;
+}
+
+std::string capturedCredit(const d::CorePath &path, const Captured &file, const std::string &subject)
+{
+    const auto reader = take(d::CoreStore::open(path));
+    const auto found = std::ranges::find(file.capture.subjectEvidence, subject, &std::pair<std::string, std::string>::first);
+    require(found != file.capture.subjectEvidence.end(), "Current subject evidence is missing");
+    const auto evidence = take(reader.find(found->second));
+    require(evidence.has_value(), "Current subject evidence is not held");
+    const auto body = m::decodeRecord(evidence->body);
+    const auto *observation = m::member(body, "value");
+    require(observation != nullptr, "Missing captured metadata");
+    const auto *fields = m::member(*observation, "fields");
+    require(fields != nullptr, "Missing captured fields");
+    const auto &credits = m::items(m::member(*fields, "credits"));
+    require(credits.size() == 1, "Synthetic credit not bound to its own subject");
+    return std::string(m::textMember(credits.front(), "artist"));
+}
+
+rt::SourceWindow localWindow(const Captured &a, const Captured &b)
+{
+    return {rt::SourceOccurrence{"local-a", a.capture.recording,
+                rt::OccurrenceSource{a.placement.handle.file, {}, a.capture.track}, a.edition},
+        rt::SourceOccurrence{"local-a-copy", a.capture.recording,
+                rt::OccurrenceSource{a.placement.handle.file, {}, a.capture.track}, a.edition},
+        rt::SourceOccurrence{"local-b", b.capture.recording,
+                rt::OccurrenceSource{b.placement.handle.file, {}, b.capture.track}, b.edition}};
+}
+
+void captureRetry(d::DomainCoordinator &owner, const d::CorePath &path, const QString &root,
+    const QString &target, const Captured &first)
+{
+    const auto scan = take(submit<d::CoreCommandOutcome>(owner, d::CoreCommand{
+        "read-guard-root", d::BeginFileScan{root.toStdString()}, {}}));
+    const auto relative = QFileInfo(target).fileName().toStdString();
+    const auto trigger = take(submit<d::CoreCommandOutcome>(owner, d::CoreCommand{"read-guard-mark",
+        d::UpdateFilePlacements{*scan.fileScan, {{relative, first.placement.handle.version, first.placement.signature, true}}}, {}}));
+    auto track = std::make_shared<Track>();
+    MetadataBlob::FullMetadata full;
+    auto witness = TagReader{}.readObserved(target.toStdString(), first.placement.signature, *track, full);
+    require(witness.has_value(), "Could not obtain actual read witness");
+    const auto archive = MetadataBlob::encode(full);
+    track->fullMetadataBlob = archive.data;
+    track->fullMetadataRawSize = archive.rawSize;
+    const d::FileCaptureTarget selected{*scan.fileScan, relative, trigger.filePlacements.front(), witness->signature};
+    const d::CoreCommand original{"read-guard-capture", d::CompleteFileCapture{selected, *witness, d::FileTagCapture(*track)}, {}};
+    auto staleReader = take(d::CoreStore::open(path));
+    const auto prior = take(staleReader.currentFileCapture(first.placement.handle.file));
+    const auto index = owner.sourceIndex();
+    denyCoreCommit = true;
+    const auto refused = submit<d::CoreCommandOutcome>(owner, original);
+    require(!refused && refused.error().code == d::CoreErrorCode::Storage && !denyCoreCommit,
+        "Injected commit refusal did not stop completed capture");
+    require(owner.sourceIndex() == index
+        && take(take(d::CoreStore::open(path)).currentFileCapture(first.placement.handle.file))->version == prior->version,
+        "Refused capture changed current evidence or published availability");
+    const auto admitted = take(submit<d::CoreCommandOutcome>(owner, original));
+    require(!admitted.replayed, "Failed capture retained a receipt");
+    require(admitted.fileCapture && admitted.fileCapture->evidence == first.capture.evidence,
+        "A forced reread of equal facts minted another evidence ID");
+    const auto failed = submit<d::CoreCommandOutcome>(owner, d::CoreCommand{
+        "fresh-parse-for-settled-version", original.body, {}});
+    require(!failed && failed.error().code == d::CoreErrorCode::StaleRevision, "Settled version admitted fresh command");
+    auto changedWitness = *witness;
+    ++changedWitness.ctimeNanoseconds;
+    const auto conflict = submit<d::CoreCommandOutcome>(owner, d::CoreCommand{
+        original.id, d::CompleteFileCapture{selected, changedWitness, d::FileTagCapture(*track)}, {}});
+    require(!conflict && conflict.error().code == d::CoreErrorCode::Rejected, "Receipt admitted altered witness");
+    require(prior && take(staleReader.currentFileCapture(first.placement.handle.file))->version == prior->version,
+        "Pinned reader moved during a capture commit");
+    const auto later = take(submit<d::CoreCommandOutcome>(owner, d::CoreCommand{
+        "read-guard-new-epoch", d::BeginFileScan{root.toStdString()}, {}}));
+    const auto requeued = take(submit<d::CoreCommandOutcome>(owner, d::CoreCommand{"read-guard-requeue",
+        d::UpdateFilePlacements{*later.fileScan, {{relative, admitted.fileCapture->handle.version,
+            witness->signature, true}}}, {}}));
+    const auto replacement = QDir(root).filePath(u"substitute.flac"_s);
+    require(QFile::copy(target, replacement), "Could not create private substitute audio");
+    stamp(replacement, *witness->signature.mtimeNanoseconds);
+    const auto saved = QDir(root).filePath(u"saved.flac"_s);
+    require(QFile::rename(target, saved) && QFile::rename(replacement, target), "Could not substitute fixture audio");
+    const d::FileCaptureTarget selectedAgain{*later.fileScan, relative, requeued.filePlacements.front(), witness->signature};
+    const auto substitute = submit<d::CoreCommandOutcome>(owner, d::CoreCommand{
+        "read-guard-replaced", d::CompleteFileCapture{selectedAgain, *witness, d::FileTagCapture(*track)}, {}});
+    require(!substitute && substitute.error().code == d::CoreErrorCode::StaleRevision,
+        "An equal-signature replacement authorized an earlier buffer");
+    require(QFile::remove(target) && QFile::rename(saved, target), "Could not restore fixture audio");
+    const auto replay = take(submit<d::CoreCommandOutcome>(owner, original));
+    require(replay.replayed && replay.fileCapture->handle == admitted.fileCapture->handle,
+        "Replay after a newer placement did not return the original version");
+}
+
+d::CoreCommand lostCaptureCommand(const d::CorePath &path, const QString &mediaPath)
+{
+    const auto reader = take(d::CoreStore::open(path));
+    auto pending = take(reader.pendingFileRead(mediaPath.toStdString()));
+    require(pending.has_value(), "Missing pending capture for lost acknowledgement");
+    Track track;
+    MetadataBlob::FullMetadata full;
+    const auto witness = TagReader{}.readObserved(pending->absolutePath, pending->target.signature, track, full);
+    require(witness.has_value(), "Could not witness real media before lost acknowledgement");
+    const auto archive = MetadataBlob::encode(full);
+    track.fullMetadataBlob = archive.data;
+    track.fullMetadataRawSize = archive.rawSize;
+    return {"lost-file-capture", d::CompleteFileCapture{pending->target, *witness, d::FileTagCapture(track)}, {}};
+}
+
+int dropAck(const char *generationId, const char *nativePath)
+{
+    const auto profile = StoreGeneration::select();
+    const auto generation = take(d::GenerationId::parse(generationId));
+    const auto path = take(d::HistoryPath::checked(profile.profile(), generation));
+    auto writer = open(path, d::DomainOpen::ExistingPair);
+    auto command = lostCaptureCommand(path.corePath(), QString::fromUtf8(nativePath));
+    dropCaptureAck = true;
+    take(submit<d::CoreCommandOutcome>(*writer, std::move(command)));
+    throw std::runtime_error("Capture unexpectedly acknowledged after injected process loss");
+}
+
+void replayAfterProcessLoss(muzaiten::test::ProcessCoordinator &owner, const d::HistoryPath &path,
+    const d::GenerationId &generation, const QString &mediaPath)
+{
+    const auto original = lostCaptureCommand(path.corePath(), mediaPath);
+    const auto &attempt = std::get<d::CompleteFileCapture>(original.body);
+    owner.reset();
+
+    QProcess process;
+    process.start(QCoreApplication::applicationFilePath(),
+        {u"--drop-capture-ack"_s, QString::fromStdString(generation.text()), mediaPath});
+    require(process.waitForFinished(20000) && process.exitStatus() == QProcess::CrashExit
+        && process.readAllStandardOutput().contains("Capture committed before acknowledgement"),
+        "Fixture process did not die at committed capture");
+    owner = open(path, d::DomainOpen::ExistingPair);
+    const auto reopened = take(take(d::CoreStore::open(path.corePath())).currentFileCapture(attempt.target.handle.file));
+    require(reopened && reopened->version == attempt.target.handle.version + 1,
+        "Committed unacknowledged file capture did not survive restart");
+    const auto next = take(submit<d::CoreCommandOutcome>(*owner, d::CoreCommand{
+        "new-epoch-after-capture-loss", d::BeginFileScan{QFileInfo(mediaPath).absolutePath().toStdString()}, {}}));
+    retag(mediaPath, "Newest", "1", afterCode, false);
+    stamp(mediaPath, 908000000);
+    const auto newWitness = scanPathWitness(mediaPath.toStdString());
+    require(newWitness.has_value(), "Could not witness later synthetic retag");
+    take(submit<d::CoreCommandOutcome>(*owner, d::CoreCommand{"requeue-after-capture-loss",
+        d::UpdateFilePlacements{*next.fileScan, {{attempt.target.relativePath, reopened->version, newWitness->signature}}}, {}}));
+    auto newest = lostCaptureCommand(path.corePath(), mediaPath);
+    newest.id = "newer-file-capture-after-process-loss";
+    const auto current = take(submit<d::CoreCommandOutcome>(*owner, std::move(newest)));
+    require(current.fileCapture && current.fileCapture->evidence != reopened->evidence
+        && current.fileCapture->recording == reopened->recording, "Later real capture did not advance its evidence");
+    const auto replay = take(submit<d::CoreCommandOutcome>(*owner, original));
+    require(replay.replayed && replay.fileCapture && replay.fileCapture->evidence == reopened->evidence
+        && replay.fileCapture->recording == reopened->recording && replay.fileCapture->handle.version == reopened->version,
+        "Lost acknowledgement did not return the original capture receipt");
+}
+
+void qualifiesSharing(const d::CorePath &path, const Captured &captured, const QDir &scratch)
+{
+    auto reader = take(d::CoreStore::open(path));
+    std::set<std::string> pending{captured.placement.handle.file, captured.capture.recording, captured.edition};
+    for (const auto &[subject, evidence] : captured.capture.subjectEvidence) {
+        pending.insert(subject);
+        pending.insert(evidence);
+    }
+    for (const auto &source : take(reader.recordingSources(captured.capture.recording))) {
+        for (const auto &binding : source.bindings) {
+            pending.insert(binding.links.begin(), binding.links.end());
+            pending.insert(binding.playsRecording.begin(), binding.playsRecording.end());
+        }
+    }
+
+    std::set<std::string, std::less<>> seen;
+    std::map<std::pair<m::RecordKind, std::string>, m::Bytes> named;
+    while (!pending.empty()) {
+        auto id = pending.extract(pending.begin()).value();
+        if (!seen.insert(id).second) continue;
+        require(seen.size() <= 128, "Fixture export exceeded its bounded record set");
+        auto held = take(reader.find(id));
+        if (!held || held->kind == "track") continue;
+        const auto kind = m::recordKind(held->kind);
+        auto body = m::decodeRecord(held->body);
+        m::recordReferences(m::Carrier::Mzt, kind, body,
+            [&](std::string_view ref, m::ReferenceSlot) { if (!seen.contains(ref)) pending.emplace(ref); });
+        named.emplace(std::pair(kind, id), m::encodeNamed(kind, body));
+    }
+    auto header = object({{"format", text("mzt")}, {"kind", text("playlist")}, {"profile", text("private")},
+        {"version", number(1)}, {"draft", number(4)}, {"playlist", text(id("playlist"))},
+        {"revision", text(id("revision"))}});
+    const m::TransformOptions options;
+    m::TransformContext context(options);
+    m::TransformRecords records(&context.memory);
+    for (const auto &[key, bytes] : named) records.emplace_back(key.first, bytes, &context.memory);
+    using enum m::RecordKind;
+    auto occurrence = object({{"id", text(id("occurrence"))}, {"recording", text(captured.capture.recording)},
+        {"status", text("resolved")}, {"display", m::object()}});
+    records.emplace_back(Occurrence, m::encodeNamed(Occurrence, occurrence), &context.memory);
+    const auto output = qEnvironmentVariable("MZT_TEST_SCAN_TWIN_DIR", scratch.path());
+    const auto privatePath = std::filesystem::path(QDir(output).filePath(u"scan-private.mzt"_s).toStdString());
+    const auto sharedPath = privatePath.parent_path() / "scan-shared.mzt";
+    m::writeCheckedDocument(m::Carrier::Mzt, header, records, privatePath, context, true);
+    (void)m::projectSharingDocument(privatePath, sharedPath);
+    require(m::readDocumentFile(privatePath).carrier == m::Carrier::Mzt
+        && m::readDocumentFile(sharedPath).carrier == m::Carrier::Mzt, "Native reader refused real captured facts");
+    for (const auto &file : {privatePath, sharedPath}) {
+        auto twin = file;
+        twin += ".jsonl";
+        std::ostringstream diagnostics;
+        (void)m::dumpDocumentTwin(file, twin, diagnostics);
+        if (file == sharedPath) {
+            std::ifstream read(twin);
+            const std::string data{std::istreambuf_iterator<char>(read), {}};
+            require(data.find(captured.placement.handle.file) == data.npos && data.find(scratch.path().toStdString()) == data.npos
+                && data.find("private-metadata/1") == data.npos && data.find("org.muzaiten.file-tags") == data.npos
+                && data.find(captured.capture.recording) != data.npos, "Ordinary sharing leaked local scan facts");
+        }
+    }
+}
+
+int qualifyScan()
+{
+    QTemporaryDir scratch;
+    require(scratch.isValid() && qputenv("MUZAITEN_STATE_ROOT", scratch.filePath(u"profile"_s).toUtf8()),
+        "Missing isolated scan profile");
+    const auto profile = StoreGeneration::select();
+    const auto generation = d::GenerationId::mint();
+    const auto path = take(d::HistoryPath::checked(profile.profile(), generation));
+    const auto &corePath = path.corePath();
+    auto owner = open(path, d::DomainOpen::InitializePair);
+    require(QDir(scratch.path()).mkdir(u"album"_s) && QDir(scratch.path()).mkdir(u"exact"_s), "Missing private audio directories");
+    const QDir album(scratch.filePath(u"album"_s)), exactDir(scratch.filePath(u"exact"_s));
+    const auto a = media(album, u"a.flac"_s), b = media(album, u"b�.flac"_s);
+    const auto seed = media(exactDir, u"exact.flac"_s);
+    retag(a, "Before", "1", beforeCode);
+    retag(b, "Second", "2", beforeCode);
+    retag(seed, "Exact slot", "1", beforeCode);
+    stamp(a, 101000000);
+    const auto initialStat = QFileInfo(a).size();
+
+    const auto invalidMedia = media(album, u"invalid-original.flac"_s);
+    retag(invalidMedia, "Different raw file", "3", afterCode);
+    const auto nativeInvalid = album.absolutePath().toUtf8() + QByteArray("/b\xff.flac");
+    require(std::rename(invalidMedia.toUtf8().constData(), nativeInvalid.constData()) == 0, "Could not create native invalid name");
+
+    const auto root = take(submit<d::CoreCommandOutcome>(*owner, d::CoreCommand{
+        "seed-exact-root", d::BeginFileScan{exactDir.path().toStdString()}, {}}));
+    struct stat st {};
+    require(lstat(seed.toUtf8().constData(), &st) == 0, "Missing exact-slot audio");
+    const auto exactPlaced = take(submit<d::CoreCommandOutcome>(*owner, d::CoreCommand{"seed-exact-file",
+        d::UpdateFilePlacements{*root.fileScan, {{"exact.flac", {},
+            ScanFileSignature{st.st_size, st.st_mtim.tv_sec, static_cast<int>(st.st_mtim.tv_nsec)}}}}, {}}));
+    const auto origin = take(take(d::CoreStore::open(corePath)).installation()).writerOrigin;
+    const auto exactFile = exactPlaced.filePlacements.front().file;
+    const auto existingEdition = id("release"), existingTrack = id("track"), otherTrack = id("track");
+    const auto existingRecording = id("recording");
+    auto firstTrack = object({{"id", text(existingTrack)}, {"position", number(1)}});
+    auto secondTrack = object({{"id", text(otherTrack)}, {"position", number(2)}});
+    m::Value::Array tracks;
+    tracks.push_back(std::move(firstTrack));
+    tracks.push_back(std::move(secondTrack));
+    m::Value::Array mediaRows;
+    mediaRows.push_back(object({{"position", number(1)}, {"tracks", {std::move(tracks)}}}));
+    using enum m::RecordKind;
+    auto complete = record(Release, existingEdition, {{"media", {std::move(mediaRows)}}});
+    const auto editionBody = complete.body;
+    write(*owner, "seed-specific-binding", {std::move(complete), record(Recording, existingRecording),
+        record(File, exactFile, {{"locator", text(seed.toStdString())}}),
+        link(id("link"), origin, exactFile, "file-of", existingTrack),
+        link(id("link"), origin, existingTrack, "plays-recording", existingRecording)});
+    {
+        const auto prior = owner->sourceIndex();
+        const auto last = take(take(d::CoreStore::open(corePath)).installation()).frontier;
+        auto captureAttempt = lostCaptureCommand(corePath, seed);
+        captureAttempt.id = "deny-first-file-observation";
+        denyCoreCommit = true;
+        const auto refused = submit<d::CoreCommandOutcome>(*owner, std::move(captureAttempt));
+        require(!refused && refused.error().code == d::CoreErrorCode::Storage && !denyCoreCommit,
+            "Fault reached a first completed capture before COMMIT");
+        const auto afterFault = take(d::CoreStore::open(corePath));
+        require(owner->sourceIndex() == prior && take(afterFault.installation()).frontier == last
+            && !take(afterFault.currentFileCapture(exactFile)) && take(afterFault.pendingFileRead(seed.toStdString())),
+            "Refused first capture leaked subjects, a current pointer or publication");
+    }
+    owner.reset();
+
+    legacyScanWrites = 0;
+    ScanRuntime run(profile, generation);
+    const auto mapped = capture(corePath, exactDir.path(), "exact.flac");
+    require(mapped.edition == existingEdition && mapped.capture.recording == existingRecording
+        && mapped.capture.track == existingTrack, "Exact pre-established edition slot was not reused");
+    require(take(take(d::CoreStore::open(corePath)).find(existingEdition))->body == editionBody,
+        "Local capture restated or modified an established layout");
+
+    const auto cold = Clock::now();
+    require(run.scan(album.path()).enumerated == 3, "Real directory enumeration did not preserve native paths");
+    const auto coldMs = ms(Clock::now() - cold);
+    const auto one = capture(corePath, album.path(), "a.flac");
+    const auto two = capture(corePath, album.path(), "b\xef\xbf\xbd.flac");
+    require(one.capture.recording != two.capture.recording && one.edition != two.edition
+        && one.capture.track != two.capture.track
+        && two.metadata.tags.value(u"TITLE"_s) == QStringList{u"Second"_s},
+        "Album identity or native name conflated independently captured files");
+    const auto performer = capturedCredit(corePath, one, one.capture.recording);
+    const auto albumArtist = capturedCredit(corePath, one, one.edition);
+    require(performer != albumArtist && performer != capturedCredit(corePath, two, two.capture.recording)
+        && capturedSubject(one, "work") != capturedSubject(two, "work")
+        && capturedSubject(one, "release_group") != capturedSubject(two, "release_group"),
+        "Observed names or codes crossed independent file subject boundaries");
+    {
+        const auto reader = take(d::CoreStore::open(corePath));
+        const auto token = take(reader.fileRoot(album.path().toStdString()));
+        const auto invalid = take(reader.filePlacement(token->root, "b\xff.flac"));
+        require(invalid && invalid->retry && !invalid->pending && invalid->handle.file != two.placement.handle.file
+            && !take(reader.currentFileCapture(invalid->handle.file)), "Invalid UTF-8 name captured its Unicode neighbor");
+    }
+    require(::unlink(nativeInvalid.constData()) == 0, "Could not remove synthetic invalid name");
+    run.scan(album.path());
+
+    const auto window = localWindow(one, two);
+    const auto selected = lookup(run.caller, window, {}, {}, 2000);
+    std::cout << "isolated cold album scan ms=" << coldMs << " runtime source p50/p99 ms="
+              << selected.p50 << '/' << selected.p99 << " SQL reads on lookup=" << runtimeSql << '\n';
+    for (std::size_t i = 0; i < window.size(); ++i)
+        expect(selected.decisions, i, rt::SourceReason::Original, i == 2 ? two.placement.handle.file : one.placement.handle.file);
+    auto wrongEdition = window;
+    wrongEdition[0]->pinnedRelease = two.edition;
+    expect(lookup(run.caller, wrongEdition, {}, {}).decisions, 0, rt::SourceReason::Unavailable, "");
+
+    placementWrites = capturesWritten = 0;
+    const auto warm = Clock::now();
+    const auto stable = run.scan(album.path());
+    require(stable.skipped == 2 && stable.indexed == 0 && placementWrites == 0 && capturesWritten == 0,
+        "Unchanged warm scan rewrote placements or reread tags");
+    std::cout << "isolated unchanged scan ms=" << ms(Clock::now() - warm) << " placement/capture writes=0/0\n";
+
+    const QDir reverse(scratch.filePath(u"reverse"_s));
+    const auto priority = reverse.filePath(u"priority %_"_s);
+    require(QDir().mkpath(priority), "Could not create priority fixture directory");
+    const auto reverseA = reverse.filePath(u"a.flac"_s);
+    const auto reverseB = QDir(priority).filePath(u"b.flac"_s);
+    require(QFile::copy(a, reverseA) && QFile::copy(b, reverseB), "Could not create reverse fixture album");
+    require(run.scan(reverse.path(), false, false, false, priority).enumerated == 2
+        && run.committedPaths == QStringList{reverseB, reverseA}, "Priority directory did not fill before its sibling");
+    const auto reverseOne = capture(corePath, reverse.path(), "a.flac");
+    const auto reverseTwo = capture(corePath, reverse.path(), "priority %_/b.flac");
+    require(reverseOne.edition != reverseTwo.edition && reverseTwo.capture.recording != two.capture.recording
+        && reverseOne.edition != mapped.edition, "Reverse order or a matching position equated unrelated slots");
+
+    {
+        const auto nativePriority = priority.toUtf8();
+        require(chmod(nativePriority.constData(), 0) == 0, "Could not make private subtree unavailable");
+        const auto restore = qScopeGuard([&] { (void)chmod(nativePriority.constData(), 0700); });
+        require(run.scan(reverse.path()).enumerationIncomplete, "Partial walk counted as complete");
+        expect(lookup(run.caller, localWindow(reverseOne, reverseTwo), {}, {}).decisions,
+            2, rt::SourceReason::Original, reverseTwo.placement.handle.file);
+    }
+
+    retag(a, "Edited", "1", afterCode, false);
+    stamp(a, 907000000);
+    require(QFileInfo(a).size() == initialStat, "Synthetic subsecond retag changed file length");
+    require(run.scan(album.path()).indexed == 1, "Same-second edit did not reach foreground capture");
+    const auto edited = capture(corePath, album.path(), "a.flac");
+    require(edited.placement.handle.file == one.placement.handle.file && edited.capture.recording == one.capture.recording
+        && edited.edition == one.edition && edited.capture.evidence != one.capture.evidence,
+        "Compatible retag changed stable identities or reused observation evidence");
+    require(capturedCredit(corePath, edited, edited.capture.recording) == performer
+        && capturedCredit(corePath, edited, edited.edition) == albumArtist
+        && capturedSubject(edited, "work") == capturedSubject(one, "work")
+        && capturedSubject(edited, "release_group") == capturedSubject(one, "release_group"),
+        "Compatible retag reassigned file-local credit, work or release group");
+    require(edited.metadata.tags.value(u"TITLE"_s) == QStringList{u"Edited"_s}
+        && !edited.metadata.tags.contains(u"GENRE"_s)
+        && edited.metadata.tags.value(u"MUSICBRAINZ_TRACKID"_s) == QStringList{QString::fromLatin1(afterCode)},
+        "Current local capture lost a confirmed removal or corrected identifier");
+    require(take(take(d::CoreStore::open(corePath)).find(one.capture.evidence)).has_value(),
+        "Retag dropped historical evidence");
+
+    retag(a, "Forced", "1", afterCode, false);
+    stamp(a, 907000000);
+    require(run.scan(album.path()).indexed == 0, "Equal-signature ordinary scan reread media");
+    require(run.scan(album.path(), true, false, true).indexed == 2,
+        "Enabled-root force request did not reread both files");
+    const auto forced = capture(corePath, album.path(), "a.flac");
+    require(forced.metadata.tags.value(u"TITLE"_s) == QStringList{u"Forced"_s}
+        && forced.capture.recording == one.capture.recording, "Forced edit did not preserve identity");
+
+    const auto bad = scratch.filePath(u"retag-saved.flac"_s);
+    require(QFile::rename(a, bad), "Could not preserve good fixture before rejected read");
+    {
+        QFile invalid(a);
+        require(invalid.open(QIODevice::WriteOnly) && invalid.write("unreadable as audio") > 0,
+            "Could not create rejected tag input");
+    }
+    const auto failedRead = run.scan(album.path());
+    require(failedRead.indexed == 0 && failedRead.deferred == 1,
+        "Unsuccessful audio read published or lost its retry status");
+    const auto retained = capture(corePath, album.path(), "a.flac");
+    require(retained.capture.evidence == forced.capture.evidence && retained.placement.retry
+        && retained.metadata.tags.value(u"TITLE"_s) == QStringList{u"Forced"_s},
+        "Unsuccessful reread changed the current capture");
+    require(QFile::remove(a) && QFile::rename(bad, a), "Could not restore good fixture after rejected read");
+    require(run.scan(album.path()).indexed == 1, "Restored file did not complete its retry");
+    require(capture(corePath, album.path(), "a.flac").capture.evidence == forced.capture.evidence,
+        "Restoring equal capture facts minted duplicate evidence");
+
+    const auto away = scratch.filePath(u"away.flac"_s);
+    require(QFile::rename(a, away), "Could not hide one file");
+    run.scan(album.path());
+    rt::SourceAvailability syntheticFallback;
+    syntheticFallback.localFiles.insert(one.placement.handle.file);
+    expect(lookup(run.caller, window, syntheticFallback, {}).decisions, 0, rt::SourceReason::Unavailable, "");
+    require(std::get<d::LocalSourceAddress>(selected.decisions[0]->actual->address).managedPresent == true,
+        "Later disappearance mutated an earlier source snapshot");
+    expect(lookup(run.caller, window, {}, {}).decisions, 2, rt::SourceReason::Original, two.placement.handle.file);
+    require(QFile::rename(away, a), "Could not return unchanged file");
+    require(run.scan(album.path()).indexed == 0, "Unchanged return reopened media");
+    expect(lookup(run.caller, window, {}, {}).decisions, 0, rt::SourceReason::Original, one.placement.handle.file);
+
+    const auto awayOther = scratch.filePath(u"away-other.flac"_s);
+    require(QFile::rename(a, away) && QFile::rename(b, awayOther), "Could not empty fixture root");
+    require(run.scan(album.path()).enumerationIncomplete, "Populated empty root counted as complete");
+    expect(lookup(run.caller, window, {}, {}).decisions, 0, rt::SourceReason::Original, one.placement.handle.file);
+    require(QFile::rename(away, a) && QFile::rename(awayOther, b), "Could not restore fixture root contents");
+
+    require(QDir(scratch.path()).rename(u"album"_s, u"offline"_s), "Could not hide entire root");
+    require(run.scan(album.path()).enumerationIncomplete, "Unavailable root counted as complete");
+    expect(lookup(run.caller, window, {}, {}).decisions, 0, rt::SourceReason::Original, one.placement.handle.file);
+    require(QDir(scratch.path()).rename(u"offline"_s, u"album"_s), "Could not return album root");
+    require(run.scan(album.path(), false, true).canceled, "Ordinary runtime cancellation did not stop a scan");
+    struct LegacyProbe { qsizetype tracks, configured, rootStamps; };
+    const auto legacy = await<Async::Result<LegacyProbe>>([&](auto reply) {
+        run.caller.queryValue(&run.caller, [root = album.path()](AppCore &core) {
+            const auto fingerprints = core.database()->trackFingerprints();
+            LegacyProbe probe{fingerprints ? fingerprints->size() : -1, 0, 0};
+            for (const auto &listed : core.database()->scanRoots()) {
+                if (listed.path != root) continue;
+                ++probe.configured;
+                if (!listed.lastScannedAt.isEmpty() || !listed.lastError.isEmpty()) ++probe.rootStamps;
+            }
+            return probe;
+        }, std::move(reply));
+    });
+    require(legacy.ok(), "Could not read the private legacy store tripwire");
+    const auto &shadow = *legacy.value;
+    std::cout << "Legacy tripwire rows/configured/stamps/writes=" << shadow.tracks << '/' << shadow.configured
+              << '/' << shadow.rootStamps << '/' << legacyScanWrites << '\n';
+    require(shadow.tracks == 0 && shadow.configured == 1 && shadow.rootStamps == 0 && legacyScanWrites == 0,
+        "Isolated scans wrote through the legacy scan store");
+    run.stop();
+
+    {
+        ScanRuntime reopened(profile, generation);
+        expect(lookup(reopened.caller, window, {}, {}).decisions, 0, rt::SourceReason::Original, one.placement.handle.file);
+        require(capture(corePath, album.path(), "b\xef\xbf\xbd.flac").capture.recording == two.capture.recording,
+            "Second local recording identity changed at restart");
+        reopened.stop();
+    }
+    qualifiesSharing(corePath, forced, QDir(scratch.path()));
+    owner = open(path, d::DomainOpen::ExistingPair);
+    captureRetry(*owner, corePath, album.path(), a, capture(corePath, album.path(), "a.flac"));
+    replayAfterProcessLoss(owner, path, generation, a);
+    std::cout << "Threaded isolated scan qualification passed\n";
+    return 0;
+}
+
 int qualify(unsigned unrelated, unsigned alternatives)
 {
     QTemporaryDir root;
@@ -845,6 +1494,8 @@ int main(int argc, char **argv)
     QApplication application(argc, argv);
     sqlite3_auto_extension(reinterpret_cast<void (*)()>(instrument));
     try {
+        if (argc == 4 && std::string_view(argv[1]) == "--drop-capture-ack") return dropAck(argv[2], argv[3]);
+        if (argc == 2 && std::string_view(argv[1]) == "--core-scan") return qualifyScan();
         if (argc == 2 && std::string_view(argv[1]) == "--measure") return qualify(20000, 768);
         if (argc > 2 && (std::string_view(argv[1]) == "--migrate" || std::string_view(argv[1]) == "--reopen"))
             return inspect(argc, argv);

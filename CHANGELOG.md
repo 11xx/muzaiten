@@ -9,9 +9,11 @@
   release positions, and stated identifiers keep their own subjects. The
   private export carries unresolved TagLib properties and exact rating
   strings alongside the typed fields. The local capture retains all properties.
-- The isolated Core coordinator stores private scan roots and file placements.
-  File handles persist across restarts, and enumeration detects fractional
-  modification-time changes before scheduling metadata work.
+- The isolated Core scanner stores private placements, current tag captures
+  and source bindings. File and recording identities persist through retags
+  and restarts. A playable local source follows committed presence and its
+  accepted recording or edition binding. A scan scheduled with both a parent
+  and a nested source visits the parent once regardless of selection order.
 
 - The isolated runtime can resolve an occurrence and its upcoming sources
   from a Core-published snapshot of accepted bindings. Source decisions

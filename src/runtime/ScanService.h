@@ -29,6 +29,7 @@ struct ScanOutcome {
     bool enumerationIncomplete = false;
     QString error;
     bool drained = false;
+    qint64 deferred = 0;
 };
 Q_DECLARE_METATYPE(ScanProgress)
 Q_DECLARE_METATYPE(ScanOutcome)
@@ -65,6 +66,7 @@ private:
     void beginSession();
     void endSessionIfIdle();
     void startNext();
+    void startFill(const QStringList &paths, const QString &priorityDirectory);
     void scanDirectory(const QString &root, int rootId);
     QString scanError() const;
     void finishScan(const ScanStore::Run &run, qint64 enumerated, qint64 indexed, qint64 skipped, bool canceled);
@@ -89,5 +91,7 @@ private:
     bool m_session = false;
     // A scan with unobserved paths cannot hand them to an automatic fill.
     bool m_pauseFill = false;
+    bool m_continueFill = false;
+    qint64 m_deferredInSession = 0;
     bool m_stopping = false;
 };

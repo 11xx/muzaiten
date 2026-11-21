@@ -123,6 +123,17 @@ bool ScanPipeline::drainDelivery()
     return false;
 }
 
+void ScanPipeline::selectFilePlacements(PlacementLoader placements, FileReadLoader foreground)
+{
+    m_options.loadFilePlacements = std::move(placements);
+    m_fileReads = std::move(foreground);
+}
+
+void ScanPipeline::selectFileFill(FileReadLoader fill)
+{
+    m_fileReads = std::move(fill);
+}
+
 void ScanPipeline::runScan()
 {
     PlacementMap placements;
@@ -131,6 +142,13 @@ void ScanPipeline::runScan()
             emit fingerprintsUnavailable(QStringLiteral("File placement enumeration requires acknowledged delivery"));
             emit finished(0, 0, 0, true);
             return;
+        }
+        if (m_fileReads) {
+            if (acquireDelivery()) emit fileScanStarted();
+            if (!drainDelivery()) {
+                emit finished(0, 0, 0, true);
+                return;
+            }
         }
         auto loaded = m_options.loadFilePlacements();
         if (!loaded) {
@@ -194,11 +212,29 @@ void ScanPipeline::runScan()
         }
 
         if (m_options.loadFilePlacements) {
-            skipped = deliverFilePlacements(walkRoot, found, placements, incomplete);
+            std::vector<std::string> foreground;
+            skipped = deliverFilePlacements(walkRoot, found, placements, incomplete, foreground);
+            qint64 indexed = 0;
+            emit progress(enumerated, static_cast<qint64>(foreground.size()), 0, QStringLiteral("reading"));
+            constexpr std::size_t page = 128;
+            for (std::size_t first = 0; !m_cancel && first < foreground.size(); first += page) {
+                const auto last = std::min(first + page, foreground.size());
+                std::vector<std::string> paths(std::make_move_iterator(foreground.begin() + first),
+                    std::make_move_iterator(foreground.begin() + last));
+                auto reads = m_fileReads(paths);
+                if (!reads) {
+                    emit fingerprintsUnavailable(reads.error());
+                    m_cancel = true;
+                    break;
+                }
+                indexed += processFileReads(*reads);
+                emit progress(enumerated, static_cast<qint64>(foreground.size()),
+                    static_cast<qint64>(last), QStringLiteral("reading"));
+            }
             if (incomplete) {
                 emit enumerationIncomplete(QStringLiteral("Some directories could not be read; missing-file detection was skipped"));
             }
-            emit finished(enumerated, 0, skipped, m_cancel);
+            emit finished(enumerated, indexed, skipped, m_cancel);
             return;
         }
 
@@ -311,7 +347,8 @@ void ScanPipeline::runScan()
 }
 
 qint64 ScanPipeline::deliverFilePlacements(std::string_view root,
-    std::vector<DirectoryWalker::Found> &found, PlacementMap &unseen, bool incomplete)
+    std::vector<DirectoryWalker::Found> &found, PlacementMap &unseen, bool incomplete,
+    std::vector<std::string> &foreground)
 {
     ScanFileChanges batch;
     const auto deliver = [&] {
@@ -333,16 +370,20 @@ qint64 ScanPipeline::deliverFilePlacements(std::string_view root,
         item.path.erase(0, prefix);
         const auto old = unseen.find(item.path);
         std::optional<std::int64_t> version;
+        bool reread = m_fileReads && m_options.forceFullRescan;
         if (old != unseen.end()) {
             const auto observed = old->second;
             unseen.erase(old);
-            if (observed.present && observed.signature == item.signature) {
+            reread = reread || (m_fileReads && observed.retry);
+            if (!reread && observed.present && observed.signature == item.signature) {
                 ++unchanged;
                 continue;
             }
             version = observed.version;
         }
-        if (!append({std::move(item.path), version, item.signature})) break;
+        if (m_fileReads && (reread || (version && !incomplete)))
+            foreground.push_back(item.path);
+        if (!append({std::move(item.path), version, item.signature, reread})) break;
     }
     if (!m_cancel && deliver() && !incomplete) {
         // A partial walk can establish a sighting, never a disappearance.
@@ -364,11 +405,50 @@ void ScanPipeline::runFill()
         if (m_cancel) break;
         paths.push_back(m_fillPaths.at(i).toStdString());
     }
+    if (m_fileReads && !m_cancel) {
+        auto selected = m_fileReads(paths);
+        if (!selected) {
+            emit fingerprintsUnavailable(selected.error());
+            emit finished(0, 0, 0, true);
+            return;
+        }
+        const auto total = static_cast<qint64>(selected->size());
+        emit progress(total, total, 0, QStringLiteral("filling"));
+        const auto indexed = processFileReads(*selected);
+        emit finished(total, indexed, 0, m_cancel);
+        return;
+    }
     const qint64 total = static_cast<qint64>(paths.size());
     emit progress(total, total, 0, QStringLiteral("filling"));
     const qint64 indexed = m_cancel ? 0 : processPaths(paths, total, QStringLiteral("filling"));
     drainDelivery();
     emit finished(total, indexed, 0, m_cancel);
+}
+
+qint64 ScanPipeline::processFileReads(FileReadList &files)
+{
+    TagReader reader;
+    qint64 read = 0, processed = 0;
+    const auto total = static_cast<qint64>(files.size());
+    for (auto &file : files) {
+        if (m_cancel) break;
+        auto track = std::make_shared<Track>();
+        MetadataBlob::FullMetadata metadata;
+        auto witness = reader.readObserved(file.absolutePath, file.target.signature, *track, metadata);
+        if (witness) {
+            const auto encoded = MetadataBlob::encode(metadata);
+            track->fullMetadataBlob = encoded.data;
+            track->fullMetadataRawSize = encoded.rawSize;
+        }
+        if (!acquireDelivery()) break;
+        emit fileReadReady(std::move(file), witness, witness ? std::move(track) : nullptr);
+        read += witness.has_value();
+        ++processed;
+        if (m_mode == Mode::Fill && (processed % 16 == 0 || processed == total))
+            emit progress(total, total, processed, QStringLiteral("filling"));
+    }
+    drainDelivery();
+    return read;
 }
 
 qint64 ScanPipeline::processPaths(const std::vector<std::string> &paths, qint64 enumerated, const QString &phase)

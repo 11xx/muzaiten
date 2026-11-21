@@ -1,0 +1,257 @@
+#include "scanner/CoreScanStore.h"
+
+#include "db/Database.h"
+#include "scanner/ScanDelivery.h"
+#include "scanner/ScanPipeline.h"
+
+#include <QDir>
+#include <QUuid>
+
+using namespace muzaiten::domain;
+
+namespace {
+
+std::string commandId()
+{
+    return QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+}
+
+QString errorText(const CoreError &error)
+{
+    return QString::fromStdString(error.detail);
+}
+
+std::string absolute(const std::string &root, std::string_view relative)
+{
+    return root + (root == "/" ? "" : "/") + std::string(relative);
+}
+
+}
+
+CoreScanStore::CoreScanStore(CorePath path, Database &configuration)
+    : m_path(std::move(path)), m_configuration(configuration)
+{
+}
+
+void CoreScanStore::bind(DomainCoordinator &owner) { m_owner = &owner; }
+qint64 CoreScanStore::committedCaptures(quint64 run) const { return m_counts.value(run).committed; }
+qint64 CoreScanStore::deferredCaptures(quint64 run) const { return m_counts.value(run).deferred; }
+
+void CoreScanStore::cancelRun(quint64 run)
+{
+    const auto request = m_inFlight.constFind(run);
+    if (request != m_inFlight.cend()) request->cancel();
+}
+
+QVector<ScanRoot> CoreScanStore::enabledRoots() const { return m_configuration.enabledScanRoots(); }
+
+std::expected<QHash<QString, TrackFingerprint>, QString> CoreScanStore::fingerprints(const QString &) const
+{
+    return std::unexpected(QStringLiteral("Core scans use native file placements"));
+}
+
+void CoreScanStore::configurePipeline(ScanPipeline *pipeline, const Run &run,
+    const std::shared_ptr<ScanDelivery> &delivery)
+{
+    // Only current scan/fill runs can report receipts. Retain the other
+    // producer's counter while a canceled fill and a new directory overlap.
+    if (m_counts.size() >= 2) m_counts.remove(run.id - 2);
+    m_counts.insert(run.id, CaptureCounts{});
+    connect(pipeline, &ScanPipeline::fileReadReady, this,
+        [this, id = run.id, delivery](PendingFileRead file, std::optional<ScanReadWitness> witness,
+                                     std::shared_ptr<const Track> track) {
+            QMetaObject::invokeMethod(this, [this, id, delivery, file = std::move(file), witness, track = std::move(track)]() mutable {
+                admit(id, delivery, std::move(file), witness, std::move(track));
+            }, Qt::QueuedConnection);
+        }, Qt::DirectConnection);
+
+    if (run.kind == Kind::MetadataFill) {
+        pipeline->selectFileFill([path = m_path, priority = run.priorityDirectory.toUtf8().toStdString()]
+            (const std::vector<std::string> &paths) -> std::expected<ScanPipeline::FileReadList, QString> {
+            auto reader = CoreStore::open(path);
+            if (!reader) return std::unexpected(errorText(reader.error()));
+            if (!paths.empty()) {
+                ScanPipeline::FileReadList reads;
+                for (const auto &file : paths) {
+                    auto result = reader->pendingFileRead(file);
+                    if (!result) return std::unexpected(errorText(result.error()));
+                    if (*result) reads.push_back(std::move(**result));
+                    if (reads.size() >= maxFilePlacementPage) break;
+                }
+                return reads;
+            }
+            if (!priority.empty()) {
+                auto selected = reader->pendingFileReads(priority, 256);
+                if (!selected) return std::unexpected(errorText(selected.error()));
+                if (!selected->empty()) return std::move(*selected);
+            }
+            auto selected = reader->pendingFileReads({}, 512);
+            if (!selected) return std::unexpected(errorText(selected.error()));
+            return std::move(*selected);
+        });
+        return;
+    }
+
+    const auto root = run.rootPath.toUtf8().toStdString();
+    const auto token = m_activeRoot = std::make_shared<std::optional<Token>>();
+    connect(pipeline, &ScanPipeline::fileScanStarted, this, [this, id = run.id, root, token, delivery] {
+        QMetaObject::invokeMethod(this, [this, id, root, token, delivery] {
+            if (delivery->state().closed) { delivery->release(); return; }
+            send(id, {commandId(), BeginFileScan{root}, {}}, [this, id, token, delivery](auto outcome) {
+                if (!outcome) { refuse(id, delivery, errorText(outcome.error())); return; }
+                *token = std::move(outcome->fileScan);
+                delivery->release();
+            });
+        }, Qt::QueuedConnection);
+    }, Qt::DirectConnection);
+    connect(pipeline, &ScanPipeline::filePlacementsReady, this, [this, id = run.id, token, root, delivery](ScanFileChanges changes) {
+        QMetaObject::invokeMethod(this, [this, id, token, root, delivery, changes = std::move(changes)]() mutable {
+            if (delivery->state().closed) { delivery->release(); return; }
+            QStringList missing, present;
+            qsizetype seen = 0;
+            for (const auto &change : changes) {
+                if (change.signature) ++seen;
+                if (change.signature && !change.expectedVersion) continue;
+                const auto path = absolute(root, change.relativePath);
+                const auto display = QString::fromStdString(path);
+                if (display.toStdString() == path)
+                    (change.signature ? present : missing).push_back(display);
+            }
+            send(id, {commandId(), UpdateFilePlacements{**token, std::move(changes)}, {}},
+                [this, id, delivery, seen, missing = std::move(missing), present = std::move(present)](auto outcome) {
+                    if (!outcome) { refuse(id, delivery, errorText(outcome.error())); return; }
+                    if (seen) emit placeholdersCommitted(id, seen);
+                    if (!missing.isEmpty()) emit missingCommitted(missing);
+                    if (!present.isEmpty()) emit presentCommitted(present);
+                    delivery->release();
+                });
+        }, Qt::QueuedConnection);
+    }, Qt::DirectConnection);
+    pipeline->selectFilePlacements([path = m_path, token]() -> std::expected<ScanPipeline::PlacementMap, QString> {
+        auto reader = CoreStore::open(path);
+        if (!reader) return std::unexpected(errorText(reader.error()));
+        ScanPipeline::PlacementMap states;
+        std::string after;
+        for (;;) {
+            auto page = reader->filePlacements((**token).root, after, maxFilePlacementPage);
+            if (!page) return std::unexpected(errorText(page.error()));
+            if (page->empty()) return states;
+            after = page->back().relativePath;
+            for (auto &file : *page)
+                states.emplace(std::move(file.relativePath),
+                    ScanFileState{file.signature, file.handle.version, file.present, file.retry});
+            if (page->size() < maxFilePlacementPage) return states;
+        }
+    }, [path = m_path, root, token](const std::vector<std::string> &paths)
+        -> std::expected<ScanPipeline::FileReadList, QString> {
+        auto reader = CoreStore::open(path);
+        if (!reader) return std::unexpected(errorText(reader.error()));
+        ScanPipeline::FileReadList reads;
+        for (const auto &relative : paths) {
+            auto file = reader->filePlacement((**token).root, relative);
+            if (!file) return std::unexpected(errorText(file.error()));
+            if (*file && (**file).present && (**file).pending)
+                reads.push_back({{**token, relative, std::move((**file).handle), (**file).signature},
+                    absolute(root, relative)});
+        }
+        return reads;
+    });
+}
+
+void CoreScanStore::send(quint64 run, CoreCommand command, Reply reply)
+{
+    auto delivered = [this, run, reply = std::move(reply)](CoreResult<CoreCommandOutcome> outcome) mutable {
+        m_inFlight.remove(run);
+        reply(std::move(outcome));
+    };
+    if (!m_owner) {
+        delivered(std::unexpected(CoreError{CoreErrorCode::Unopened, "Selected scanner owner is unavailable"}));
+        return;
+    }
+    auto submitted = m_owner->submit(this, std::move(command), delivered);
+    if (submitted) m_inFlight.insert(run, *submitted);
+    else delivered(std::unexpected(submitted.error()));
+}
+
+void CoreScanStore::admit(quint64 run, const std::shared_ptr<ScanDelivery> &delivery, PendingFileRead file,
+    std::optional<ScanReadWitness> witness, std::shared_ptr<const Track> track)
+{
+    if (delivery->state().closed) { delivery->release(); return; }
+    if (!witness) { defer(run, delivery, std::move(file.target)); return; }
+    CoreCommand command{commandId(), CompleteFileCapture{file.target, *witness, FileTagCapture(*track)}, {}};
+    send(run, std::move(command),
+        [this, run, delivery, file = std::move(file), track = std::move(track)](auto outcome) {
+            if (outcome) {
+                ++m_counts[run].committed;
+                emit tracksCommitted(run, {*track});
+                delivery->release();
+                return;
+            }
+            if (outcome.error().code == CoreErrorCode::StaleRevision
+                || outcome.error().code == CoreErrorCode::ResourceRefused
+                || outcome.error().code == CoreErrorCode::Rejected) {
+                defer(run, delivery, std::move(file.target));
+                return;
+            }
+            refuse(run, delivery, errorText(outcome.error()));
+        });
+}
+
+void CoreScanStore::defer(quint64 run, const std::shared_ptr<ScanDelivery> &delivery, FileCaptureTarget target)
+{
+    if (delivery->state().closed) { delivery->release(); return; }
+    send(run, {commandId(), DeferFileCapture{std::move(target)}, {}}, [this, run, delivery](auto outcome) {
+        if (!outcome && outcome.error().code != CoreErrorCode::StaleRevision) {
+            refuse(run, delivery, errorText(outcome.error()));
+            return;
+        }
+        if (outcome) ++m_counts[run].deferred;
+        delivery->release();
+    });
+}
+
+void CoreScanStore::refuse(quint64 run, const std::shared_ptr<ScanDelivery> &delivery, QString error)
+{
+    if (!delivery->state().closed) {
+        emit failed(run, std::move(error));
+        delivery->close(true);
+    }
+    delivery->release();
+}
+
+void CoreScanStore::stampRoot(const Run &run, QString error)
+{
+    if (!m_activeRoot || !*m_activeRoot) return;
+    send(run.id, {commandId(), FinishFileScan{**m_activeRoot, error.isEmpty()}, {}}, [this, id = run.id](auto outcome) {
+        if (!outcome) emit failed(id, errorText(outcome.error()));
+    });
+}
+
+void CoreScanStore::whenCommitted(std::function<void()> done)
+{
+    if (m_owner) m_owner->flush(this, [done = std::move(done)](bool) { done(); });
+    else done();
+}
+
+void CoreScanStore::shutdown()
+{
+    m_stopped = true;
+    emit stopped();
+}
+
+void CoreScanStore::submitPlaceholders(const Run &run, QVector<Track>, std::shared_ptr<ScanDelivery> delivery)
+{
+    refuse(run.id, delivery, QStringLiteral("Legacy scan submission to Core"));
+}
+void CoreScanStore::submitTracks(const Run &run, QVector<Track>, std::shared_ptr<ScanDelivery> delivery)
+{
+    refuse(run.id, delivery, QStringLiteral("Legacy scan submission to Core"));
+}
+void CoreScanStore::submitMissing(const Run &run, QStringList, std::shared_ptr<ScanDelivery> delivery)
+{
+    refuse(run.id, delivery, QStringLiteral("Legacy scan submission to Core"));
+}
+void CoreScanStore::submitPresent(const Run &run, QStringList, std::shared_ptr<ScanDelivery> delivery)
+{
+    refuse(run.id, delivery, QStringLiteral("Legacy scan submission to Core"));
+}
