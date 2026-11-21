@@ -452,7 +452,10 @@ Private capture witnesses include device, inode and change time alongside
 size and modification time. An equal-tag reread records its fresh witness
 without changing the held evidence identity. Older captures require a
 native reread before they can authorize preparation. Captures, bindings,
-annotation revisions and attempts are checked at the current cut.
+annotation revisions and attempts are checked at the current cut. Each
+alias used to authorize the edit must retain an originally cited acceptance.
+Rejoining the same members through a later decision requires fresh mirror
+authorization. The original rating revisions remain readable.
 
 A private worker can page an edit's decisions or the pending queue at the
 current cut. It claims an intent with a unique command ID. Retry replaces

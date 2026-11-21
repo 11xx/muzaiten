@@ -1597,12 +1597,19 @@ int qualifyRatingIntents()
     const auto beforeSplit = std::ranges::find(anotherResult.ratingTargets, selection.file, &d::RatingTargetDecision::file);
     require(beforeSplit != anotherResult.ratingTargets.end(), "Missing selected target before split");
     take(claim(beforeSplit->id, splitClaim));
-    write(*owner, "rating-split", {link(id("link"), origin, a.capture.recording, "same-as", b.capture.recording,
+    const auto withdrawn = id("link");
+    write(*owner, "rating-split", {link(withdrawn, origin, a.capture.recording, "same-as", b.capture.recording,
         "retracted", sameAs)});
     require(!scanner::prepareCoreRatingMirror(core, beforeSplit->id, splitClaim, stageRoot)
         && activeScore(selection.recording) == 35 && activeScore(b.capture.recording) == 35
         && take(submit<d::CoreCommandOutcome>(*owner, another)).revisions == anotherResult.revisions,
         "Split did not fence the prior stage while preserving original authored revisions");
+    write(*owner, "rating-rejoin", {link(id("link"), origin, a.capture.recording, "same-as", b.capture.recording,
+        "accepted", withdrawn)});
+    const auto reclaimed = claim(beforeSplit->id, id("edit"), splitClaim);
+    require(!reclaimed && reclaimed.error().code == d::CoreErrorCode::StaleRevision
+        && activeScore(selection.recording) == 35,
+        "A new recording match rearmed an old file mirror");
 
     owner.reset();
     {

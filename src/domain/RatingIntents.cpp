@@ -210,8 +210,20 @@ RatingAuthorization activeAct(const Database &db, CoreView &view, std::string_vi
     std::vector<std::string> heads;
     for (const auto &head : ratings.heads) heads.push_back(head.id);
     std::ranges::sort(heads);
-    if (ratings.conflict() || !ratings.current || !std::ranges::equal(encodeRecord(strings(heads)), row.bytes(6)))
+    if (ratings.conflict() || !ratings.current || heads.empty()
+        || !std::ranges::equal(encodeRecord(strings(heads)), row.bytes(6)))
         staleClaim();
+
+    // The first revision of a local edit carries the grouping citations.
+    // At least one originally cited acceptance must still support each edge.
+    Query lostBasis(db, R"(SELECT 1 FROM cites c
+        JOIN link l ON l.rid=c.cited_rid
+        JOIN link_key k ON k.k=l.k
+        LEFT JOIN link_head h ON h.k=l.k AND h.rid=l.rid
+        WHERE c.revision_rid=?1 AND l.state='accepted' AND k.relation IN ('same-as','same-listener')
+        GROUP BY l.k,k.state HAVING k.state<>?2 OR count(h.rid)=0 LIMIT 1)",
+        *identityRow(db, heads.front()), static_cast<RowId>(LinkState::Accepted));
+    if (lostBasis.next()) staleClaim();
 
     auto files = view.ratingFiles(row.text(1));
     return {installation, recordings,
