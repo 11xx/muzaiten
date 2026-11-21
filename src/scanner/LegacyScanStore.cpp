@@ -74,7 +74,7 @@ void LegacyScanStore::reconcileAvailability(const Run &run, const std::shared_pt
     m_ingest->reconcileAvailability(run.id, run.rootPath, delivery);
 }
 
-void LegacyScanStore::stampRoot(const Run &run, QString error)
+void LegacyScanStore::stampRoot(const Run &run, QString error, ScanRootAvailability)
 {
     m_ingest->stampScanRoot(run.id, run.rootId, std::move(error));
 }

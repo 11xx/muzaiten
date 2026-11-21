@@ -2,6 +2,8 @@
 
 #include <QString>
 
+enum class ScanRootAvailability { Unobserved, Available, Unavailable };
+
 struct ScanRoot {
     int id = 0;
     QString name;

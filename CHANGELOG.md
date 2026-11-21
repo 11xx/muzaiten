@@ -231,6 +231,14 @@
 
 ### Fixed
 
+- The isolated scanner marks a missing or unexpectedly empty source
+  unavailable without removing its placements. Playback can use an
+  eligible alternative, and a healthy unchanged return needs no tag reread.
+- Reordering or editing unambiguous file credits preserves each person's
+  local identity. An affirmative track-position correction withdraws
+  an obsolete scanner-owned binding when the scanner is its sole
+  supporter. Native and exported source views retain independent support.
+
 - A multi-source scan visits nested directories once regardless of the
   order in which their roots were selected.
 - A previously populated source that appears empty leaves its tracks and

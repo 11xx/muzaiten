@@ -240,6 +240,29 @@ managed file is eligible for new playback selections after its current
 signature has a successful capture. Pending and failed reads retain the last
 successful metadata while other eligible sources can supply the recording.
 
+Core schema 10 records unavailable roots separately from file presence.
+A missing directory or a previously populated root that enumerates no
+audio marks that root unavailable. A complete scan makes it eligible
+again. A partial or canceled scan leaves the last root observation
+intact. Playback checks both the root and file in the same immutable
+source snapshot. A root transition changes one private root row and
+leaves source groups and file placements intact. An occurrence can fall
+back to an independently eligible source.
+
+Per-file credit witnesses keep performer and album-artist assignments
+separate. A unique matching name or a consistent scoped identifier can
+carry an assignment into a subsequent capture. Ambiguous changes get
+provisional assignments and contradictory codes keep separate subjects.
+Historical evidence remains attached to its original subject.
+
+The writer records the revision it owns for each scanner-asserted
+file/track binding. A different affirmative position can retract a
+scanner-owned acceptance in the capture transaction. Independent accepted
+heads defer the withdrawal. A subsequent affirmative return can
+supersede the scanner's own retraction. Uncertain layout leaves earlier
+assertions intact. Native source views and private carriers resolve
+these same heads.
+
 A completion checks its root epoch, native relative path, generation,
 file identity, presence and placement version. The producer compares the
 opened file descriptor with the selected path and checks that the file
@@ -250,8 +273,11 @@ original receipt, including the original evidence ID and version.
 
 On open, the exclusive owner verifies the paired stores and adds the
 scan tables and indexes in one Core schema transaction. The migration
-preserves existing placements, source projections and acknowledgement
-state.
+preserves placements, accepted assertion history and acknowledgement
+state. A schema-9 result with an unsuccessful scan requires a complete
+scan to restore root eligibility. The owner refreshes affected persisted
+source groups from held bindings. Schema-9 bindings carry no private
+scanner ownership and retain their recorded authority.
 
 History schema 2 adds `ops_pair_receipt`, keyed by the same token with the
 sequence and Core frontier, the original History outcome and optional

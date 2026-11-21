@@ -176,6 +176,7 @@ struct CatalogueCommit {
     // Private listing instances completed by disclosure joins.
     std::vector<std::string> changedListingInstances;
     std::vector<std::string> changedLocalFiles = {};
+    std::optional<std::int64_t> changedFileRoot = {};
 };
 
 enum class UserTrust { Grant, Revoke };

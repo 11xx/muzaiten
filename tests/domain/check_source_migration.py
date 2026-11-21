@@ -75,9 +75,9 @@ def migrate(root, label):
         with closing(sqlite3.connect(core)) as db:
             assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='ops_source_group'").fetchone()
     inspect(root, info, "--migrate")
-    assert state(directory, (9, 4)) == before
+    assert state(directory, (10, 4)) == before
     inspect(root, info, "--reopen")
-    assert state(directory, (9, 4)) == before
+    assert state(directory, (10, 4)) == before
     with closing(sqlite3.connect(core)) as db:
         assert db.execute("SELECT canonical FROM ops_source_group").fetchall() == (
             [(paired.R,)] if label == "sources" else [])

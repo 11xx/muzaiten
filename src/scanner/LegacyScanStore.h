@@ -23,7 +23,7 @@ public:
     void submitMissing(const Run &run, QStringList paths, std::shared_ptr<ScanDelivery> delivery) override;
     void submitPresent(const Run &run, QStringList paths, std::shared_ptr<ScanDelivery> delivery) override;
     void reconcileAvailability(const Run &run, const std::shared_ptr<ScanDelivery> &delivery) override;
-    void stampRoot(const Run &run, QString error) override;
+    void stampRoot(const Run &run, QString error, ScanRootAvailability availability) override;
     void whenCommitted(std::function<void()> done) override;
     void shutdown() override;
     bool isStopped() const override;

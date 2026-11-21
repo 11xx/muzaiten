@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <set>
+#include <utility>
 
 namespace muzaiten::domain {
 
@@ -21,6 +23,7 @@ struct SourceIndex::Data {
 
     std::uint64_t revision = 0;
     std::array<std::shared_ptr<const Shard>, shardCount> shards;
+    std::shared_ptr<const std::set<std::int64_t>> unavailableRoots;
 };
 
 std::shared_ptr<const IndexedRecordingSources> SourceIndex::find(std::string_view recording) const
@@ -32,6 +35,11 @@ std::shared_ptr<const IndexedRecordingSources> SourceIndex::find(std::string_vie
 }
 
 std::uint64_t SourceIndex::revision() const { return data->revision; }
+
+bool SourceIndex::rootAvailable(std::int64_t root) const
+{
+    return root == 0 || !data->unavailableRoots->contains(root);
+}
 
 namespace detail {
 namespace {
@@ -111,24 +119,17 @@ std::vector<IndexedSource> indexedSources(const Database &db, CoreView &view, st
                     AND p.byte_size=c.byte_size AND p.mtime_seconds=c.mtime_seconds
                     AND p.mtime_nanoseconds IS c.mtime_nanoseconds
                     AND NOT EXISTS (SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid
-                        AND f.version=p.version), c.recording,c.track,r.absolute_path,p.relative_path
+                        AND f.version=p.version), r.absolute_path,p.relative_path,p.root
                     FROM identity i JOIN ops_file_placement p ON p.file_rid=i.rid
                     JOIN ops_file_root r ON r.root=p.root LEFT JOIN ops_file_capture c ON c.file_rid=i.rid
                     WHERE i.public_id=?1)", source.accepted.id);
                 if (placement.next()) {
-                    const auto root = placement.text(3);
+                    const auto root = placement.text(1);
                     address.locator = std::string(root);
                     if (root != "/") address.locator += '/';
-                    address.locator += placement.text(4);
+                    address.locator += placement.text(2);
                     address.managedPresent = placement.integer(0) != 0;
-                    if (!placement.null(1)) {
-                        const auto bound = placement.text(1);
-                        const auto slot = placement.text(2);
-                        std::erase_if(source.accepted.bindings, [&](const auto &binding) {
-                            return binding.target != bound && binding.target != slot;
-                        });
-                        if (source.accepted.bindings.empty()) continue;
-                    }
+                    address.scanRoot = placement.integer(3);
                 }
             }
             source.address = std::move(address);
@@ -194,7 +195,7 @@ Bytes encodeGroup(const IndexedRecordingSources &entry)
     auto sources = encodeArray(entry.sources, [](const IndexedSource &source) {
         auto address = std::visit([](const auto &value) {
             if constexpr (std::is_same_v<std::decay_t<decltype(value)>, LocalSourceAddress>)
-                return value.managedPresent ? pack(value.locator, *value.managedPresent) : pack(value.locator);
+                return value.managedPresent ? pack(value.locator, *value.managedPresent, static_cast<std::uint64_t>(value.scanRoot)) : pack(value.locator);
             else
                 return pack(value.service, value.key, value.accountScoped, optionalString(value.instance));
         }, source.address);
@@ -264,9 +265,15 @@ IndexedRecordingSources decodeGroup(std::string_view canonical, ByteView bytes)
         IndexedSource indexed{{std::move(id), RecordingSourceKind::File, true, {}}, LocalSourceAddress{}};
         if (file) {
             auto &address = field<Value::Array>(source[1]);
-            if (address.empty() || address.size() > 2) invalidProjection();
-            indexed.address = LocalSourceAddress{std::move(field<std::string>(address[0])),
-                address.size() == 2 ? std::optional(field<bool>(address[1])) : std::nullopt};
+            if (address.size() != 1 && address.size() != 3) invalidProjection();
+            LocalSourceAddress local{std::move(field<std::string>(address[0]))};
+            if (address.size() == 3) {
+                const auto root = field<std::uint64_t>(address[2]);
+                if (root == 0 || !std::in_range<RowId>(root)) invalidProjection();
+                local.managedPresent = field<bool>(address[1]);
+                local.scanRoot = static_cast<RowId>(root);
+            }
+            indexed.address = std::move(local);
         } else {
             if (prefix(indexed.accepted.id) != "listing") invalidProjection();
             auto &address = fields(source[1], 4);
@@ -302,11 +309,13 @@ void eraseGroup(const Database &db, std::string_view canonical)
 
 }
 
-void SourceIndexWriter::backfill(const Database &db, const std::function<bool()> &cancelled)
+void SourceIndexWriter::backfill(const Database &db, const std::function<bool()> &cancelled, bool placementsOnly)
 {
     AffectedRecordings affected(db, cancelled);
-    Query rows(db, R"(SELECT DISTINCT to_term FROM link_key
-        WHERE relation IN ('file-of','listing-of') AND state=?1)", static_cast<RowId>(LinkState::Accepted));
+    const auto sql = placementsOnly ? R"(SELECT k.to_term FROM ops_file_placement p
+        CROSS JOIN link_key k ON k.from_rid=p.file_rid WHERE k.relation='file-of' AND k.state=?1)"
+        : R"(SELECT DISTINCT to_term FROM link_key WHERE relation IN ('file-of','listing-of') AND state=?1)";
+    Query rows(db, sql, static_cast<RowId>(LinkState::Accepted));
     while (rows.next()) affected.target(rows.text(0));
     project(db, affected, cancelled, [&](const AliasGroup &group, std::vector<IndexedSource> sources) {
         if (!sources.empty()) persistGroup(db, {group.canonical, std::move(sources), group.members});
@@ -331,6 +340,13 @@ void SourceIndexWriter::publish(std::shared_ptr<PublishedSources> published, con
         }
     }
     std::ranges::move(shards, contents->shards.begin());
+    auto unavailable = std::make_shared<std::set<std::int64_t>>();
+    Query roots(db, "SELECT root FROM ops_file_root_unavailable");
+    while (roots.next()) {
+        checkCancelled(cancelled);
+        unavailable->insert(roots.integer(0));
+    }
+    contents->unavailableRoots = std::move(unavailable);
     read.commit();
     checkCancelled(cancelled);
     output = std::move(published);
@@ -359,11 +375,10 @@ void SourceIndexWriter::commit(Transaction &tx, const CatalogueCommit &change,
         while (targets.next()) affected.target(targets.text(0));
     }
 
-    std::shared_ptr<const SourceIndex> candidate;
+    const auto old = output ? output->load() : nullptr;
+    std::array<std::shared_ptr<Data::Shard>, Data::shardCount> edits;
+    bool changed = old && change.changedFileRoot.has_value();
     if (!affected.ids.empty()) {
-        const auto old = output ? output->load() : nullptr;
-        std::array<std::shared_ptr<Data::Shard>, Data::shardCount> edits;
-        bool changed = false;
         project(db, affected, cancelled, [&](const AliasGroup &group, std::vector<IndexedSource> sources) {
             IndexedRecordingSources fresh{group.canonical, std::move(sources), group.members};
             const auto previous = old ? old->find(group.canonical) : nullptr;
@@ -391,13 +406,22 @@ void SourceIndexWriter::commit(Transaction &tx, const CatalogueCommit &change,
                 else edit->erase(member);
             }
         });
-        if (changed) {
-            auto contents = std::make_shared<Data>(*old->data);
-            ++contents->revision;
-            for (std::size_t slot = 0; slot < edits.size(); ++slot)
-                if (edits[slot]) contents->shards[slot] = std::move(edits[slot]);
-            candidate.reset(new SourceIndex(std::move(contents)));
+    }
+    std::shared_ptr<const SourceIndex> candidate;
+    if (changed) {
+        auto contents = std::make_shared<Data>(*old->data);
+        ++contents->revision;
+        for (std::size_t slot = 0; slot < edits.size(); ++slot)
+            if (edits[slot]) contents->shards[slot] = std::move(edits[slot]);
+        if (const auto root = change.changedFileRoot) {
+            auto unavailable = std::make_shared<std::set<std::int64_t>>(*contents->unavailableRoots);
+            if (Query(db, "SELECT 1 FROM ops_file_root_unavailable WHERE root=?1", *root).next())
+                unavailable->insert(*root);
+            else
+                unavailable->erase(*root);
+            contents->unavailableRoots = std::move(unavailable);
         }
+        candidate.reset(new SourceIndex(std::move(contents)));
     }
 
     checkCancelled(cancelled);

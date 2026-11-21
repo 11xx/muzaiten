@@ -13,7 +13,8 @@ inline constexpr int pairSchemaVersion = 5;
 inline constexpr int observationSchemaVersion = 6;
 inline constexpr int sourceSchemaVersion = 7;
 inline constexpr int placementSchemaVersion = 8;
-inline constexpr int schemaVersion = 9;
+inline constexpr int captureSchemaVersion = 9;
+inline constexpr int schemaVersion = 10;
 
 // The exact definitions are also the constant-size installation check.
 inline constexpr const char *catalogueSchema[] = {
@@ -273,6 +274,18 @@ inline constexpr const char *fileCaptureSchema[] = {
         at INTEGER NOT NULL,
         succeeded INTEGER NOT NULL CHECK(succeeded IN (0,1))
     ))"
+};
+
+inline constexpr const char *scannerSourceSchema[] = {
+    R"(CREATE TABLE ops_file_root_unavailable(
+        root INTEGER PRIMARY KEY REFERENCES ops_file_root
+    ))",
+    R"(CREATE TABLE ops_file_slot_assertion(
+        file_rid INTEGER NOT NULL REFERENCES ops_file_placement(file_rid),
+        track_rid INTEGER NOT NULL REFERENCES track(track_rid),
+        revision_rid INTEGER NOT NULL REFERENCES link,
+        PRIMARY KEY(file_rid,track_rid)
+    ) WITHOUT ROWID)"
 };
 
 inline constexpr const char *sourceSchema = R"(CREATE TABLE ops_source_group(

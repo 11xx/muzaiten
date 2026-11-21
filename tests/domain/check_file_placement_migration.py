@@ -38,8 +38,9 @@ def state(directory, core_version):
             names = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             added = {"ops_file_root", "ops_file_placement"}
             added |= {"ops_file_capture", "ops_file_failure", "ops_file_scan_result"}
-            assert names & added == (added if version == 9 else set())
-            if version == 9:
+            added |= {"ops_file_root_unavailable", "ops_file_slot_assertion"}
+            assert names & added == (added if version == 10 else set())
+            if version == 10:
                 assert all(db.execute(f'SELECT count(*) FROM "{name}"').fetchone() == (0,) for name in added)
             result[store] = {name: sorted(db.execute(f'SELECT * FROM "{name}"').fetchall(), key=repr)
                              for name in names - added}
@@ -70,13 +71,13 @@ def upgrade(root, label, info):
         env={"MZT_TEST_DENY_PLACEMENT_MIGRATION": "1"})
     assert state(directory, 7) == before and file.read_bytes() == original
     run([sources, "--reopen", root, generation, *info["recordings"]])
-    assert state(directory, 9) == before
+    assert state(directory, 10) == before
     run([sources, "--reopen", root, generation, *info["recordings"]])
-    assert state(directory, 9) == before
+    assert state(directory, 10) == before
     command, frontier = ("trust-index-fixture", 1) if label == "sources" else ("old-grant", 2)
     actor = "origin_00000000000000000000000005"
     assert run([paired, root, generation, "trust", command, actor, "grant"]).splitlines()[0] == f"core {frontier} 1"
-    assert state(directory, 9) == before
+    assert state(directory, 10) == before
     if label == "sources":
         baseline = run([paired, root, generation, "read"]).splitlines()[0]
         assert baseline == "cut 2 1 2 2 2 0 1"

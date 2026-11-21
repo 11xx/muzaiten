@@ -43,14 +43,14 @@ struct Choice {
     std::size_t rank = std::numeric_limits<std::size_t>::max();
 };
 
-Choice eligible(const IndexedSource &source, const SourceOccurrence &occurrence,
+Choice eligible(const SourceIndex &index, const IndexedSource &source, const SourceOccurrence &occurrence,
     const SourceAvailability &availability, const SourcePreferences &preferences, const OccurrenceSource *original)
 {
     const auto binding = matchingBinding(source, occurrence, original ? original->target : std::nullopt);
     if (!binding) return {};
     if (const auto *local = std::get_if<LocalSourceAddress>(&source.address)) {
         const bool present = local->managedPresent ? *local->managedPresent : availability.localFiles.contains(source.accepted.id);
-        if ((!original || !original->connection) && present)
+        if ((!original || !original->connection) && present && index.rootAvailable(local->scanRoot))
             return {&source, nullptr, *binding};
         return {};
     }
@@ -81,7 +81,7 @@ SourceDecision decide(const std::shared_ptr<const SourceIndex> &index, const Sou
         const auto source = std::ranges::lower_bound(group->sources, bound.id, {},
             [](const IndexedSource &item) -> const std::string & { return item.accepted.id; });
         if (source != group->sources.end() && source->accepted.id == bound.id)
-            original = eligible(*source, occurrence, availability, preferences, &bound);
+            original = eligible(*index, *source, occurrence, availability, preferences, &bound);
         if (original.source && (!preferences.preferLocal || !original.route)) {
             select(original, SourceReason::Original);
             return result;
@@ -96,7 +96,7 @@ SourceDecision decide(const std::shared_ptr<const SourceIndex> &index, const Sou
         // listing to another account. Other accepted listings can substitute.
         if (occurrence.original && occurrence.original->connection
             && occurrence.original->id == source.accepted.id) continue;
-        const auto alternative = eligible(source, occurrence, availability, preferences, nullptr);
+        const auto alternative = eligible(*index, source, occurrence, availability, preferences, nullptr);
         if (!alternative.source) continue;
         if (local) {
             select(alternative, original.source ? SourceReason::PreferLocal : SourceReason::LocalAlternative);

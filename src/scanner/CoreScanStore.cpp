@@ -219,10 +219,10 @@ void CoreScanStore::refuse(quint64 run, const std::shared_ptr<ScanDelivery> &del
     delivery->release();
 }
 
-void CoreScanStore::stampRoot(const Run &run, QString error)
+void CoreScanStore::stampRoot(const Run &run, QString error, ScanRootAvailability availability)
 {
     if (!m_activeRoot || !*m_activeRoot) return;
-    send(run.id, {commandId(), FinishFileScan{**m_activeRoot, error.isEmpty()}, {}}, [this, id = run.id](auto outcome) {
+    send(run.id, {commandId(), FinishFileScan{**m_activeRoot, error.isEmpty(), availability}, {}}, [this, id = run.id](auto outcome) {
         if (!outcome) emit failed(id, errorText(outcome.error()));
     });
 }

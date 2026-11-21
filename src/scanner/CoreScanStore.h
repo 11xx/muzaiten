@@ -26,7 +26,7 @@ public:
     void endSession() override {}
     void configurePipeline(ScanPipeline *pipeline, const Run &run,
         const std::shared_ptr<ScanDelivery> &delivery) override;
-    void stampRoot(const Run &run, QString error) override;
+    void stampRoot(const Run &run, QString error, ScanRootAvailability availability) override;
     void whenCommitted(std::function<void()> done) override;
     void shutdown() override;
     bool isStopped() const override { return m_stopped; }

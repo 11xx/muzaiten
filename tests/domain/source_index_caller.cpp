@@ -958,7 +958,9 @@ std::string capturedSubject(const Captured &file, std::string_view kind)
     return found->first;
 }
 
-std::string capturedCredit(const d::CorePath &path, const Captured &file, const std::string &subject)
+using Credits = std::vector<std::pair<std::string, std::string>>;
+
+Credits capturedCredits(const d::CorePath &path, const Captured &file, const std::string &subject)
 {
     const auto reader = take(d::CoreStore::open(path));
     const auto found = std::ranges::find(file.capture.subjectEvidence, subject, &std::pair<std::string, std::string>::first);
@@ -966,13 +968,19 @@ std::string capturedCredit(const d::CorePath &path, const Captured &file, const 
     const auto evidence = take(reader.find(found->second));
     require(evidence.has_value(), "Current subject evidence is not held");
     const auto body = m::decodeRecord(evidence->body);
-    const auto *observation = m::member(body, "value");
-    require(observation != nullptr, "Missing captured metadata");
-    const auto *fields = m::member(*observation, "fields");
+    const auto *fields = m::member(m::member(body, "value"), "fields");
     require(fields != nullptr, "Missing captured fields");
-    const auto &credits = m::items(m::member(*fields, "credits"));
+    Credits result;
+    for (const auto &credit : m::items(m::member(*fields, "credits")))
+        result.emplace_back(m::textMember(credit, "name"), m::textMember(credit, "artist"));
+    return result;
+}
+
+std::string capturedCredit(const d::CorePath &path, const Captured &file, const std::string &subject)
+{
+    const auto credits = capturedCredits(path, file, subject);
     require(credits.size() == 1, "Synthetic credit not bound to its own subject");
-    return std::string(m::textMember(credits.front(), "artist"));
+    return credits.front().second;
 }
 
 rt::SourceWindow localWindow(const Captured &a, const Captured &b)
@@ -1110,10 +1118,12 @@ void replayAfterProcessLoss(muzaiten::test::ProcessCoordinator &owner, const d::
         "Lost acknowledgement did not return the original capture receipt");
 }
 
-void qualifiesSharing(const d::CorePath &path, const Captured &captured, const QDir &scratch)
+void qualifiesSharing(const d::CorePath &path, const Captured &captured, const QDir &scratch,
+    std::string_view label = "scan", const std::vector<std::string> &priorHeads = {})
 {
     auto reader = take(d::CoreStore::open(path));
     std::set<std::string> pending{captured.placement.handle.file, captured.capture.recording, captured.edition};
+    pending.insert(priorHeads.begin(), priorHeads.end());
     for (const auto &[subject, evidence] : captured.capture.subjectEvidence) {
         pending.insert(subject);
         pending.insert(evidence);
@@ -1132,7 +1142,11 @@ void qualifiesSharing(const d::CorePath &path, const Captured &captured, const Q
         if (!seen.insert(id).second) continue;
         require(seen.size() <= 128, "Fixture export exceeded its bounded record set");
         auto held = take(reader.find(id));
-        if (!held || held->kind == "track") continue;
+        if (!held) continue;
+        if (held->kind == "track") {
+            pending.insert(*held->release);
+            continue;
+        }
         const auto kind = m::recordKind(held->kind);
         auto body = m::decodeRecord(held->body);
         m::recordReferences(m::Carrier::Mzt, kind, body,
@@ -1151,8 +1165,8 @@ void qualifiesSharing(const d::CorePath &path, const Captured &captured, const Q
         {"status", text("resolved")}, {"display", m::object()}});
     records.emplace_back(Occurrence, m::encodeNamed(Occurrence, occurrence), &context.memory);
     const auto output = qEnvironmentVariable("MZT_TEST_SCAN_TWIN_DIR", scratch.path());
-    const auto privatePath = std::filesystem::path(QDir(output).filePath(u"scan-private.mzt"_s).toStdString());
-    const auto sharedPath = privatePath.parent_path() / "scan-shared.mzt";
+    const auto privatePath = std::filesystem::path(output.toStdString()) / (std::string(label) + "-private.mzt");
+    const auto sharedPath = privatePath.parent_path() / (std::string(label) + "-shared.mzt");
     m::writeCheckedDocument(m::Carrier::Mzt, header, records, privatePath, context, true);
     (void)m::projectSharingDocument(privatePath, sharedPath);
     require(m::readDocumentFile(privatePath).carrier == m::Carrier::Mzt
@@ -1169,6 +1183,192 @@ void qualifiesSharing(const d::CorePath &path, const Captured &captured, const Q
                 && data.find("private-metadata/1") == data.npos && data.find("org.muzaiten.file-tags") == data.npos
                 && data.find(captured.capture.recording) != data.npos, "Ordinary sharing leaked local scan facts");
         }
+    }
+}
+
+void retagCredits(const QString &path, const char *position, std::initializer_list<const char *> names,
+    const char *display, long fraction, const QByteArray &artistCode = {})
+{
+    retag(path, "Credits", position, beforeCode);
+    TagLib::FileRef file(path.toUtf8().constData(), false);
+    auto props = file.file()->properties();
+    TagLib::StringList artists;
+    for (const auto *name : names) artists.append(name);
+    props.replace("ARTISTS", artists);
+    props.replace("ARTIST", TagLib::StringList{display});
+    if (!artistCode.isEmpty()) props.replace("MUSICBRAINZ_ARTISTID", TagLib::StringList{artistCode.constData()});
+    require(file.file()->setProperties(props).isEmpty() && file.file()->save(), "Could not write synthetic credits");
+    stamp(path, fraction);
+}
+
+d::LinkKey slotKey(const Captured &file)
+{
+    return {file.placement.handle.file, "file-of", d::EntityTarget{*file.capture.track}};
+}
+
+int scanExternal(char **argv)
+{
+    require(qputenv("MUZAITEN_STATE_ROOT", argv[2]), "Missing isolated process profile");
+    ScanRuntime run(StoreGeneration::select(), take(d::GenerationId::parse(argv[3])));
+    require(run.scan(QString::fromUtf8(argv[4])).indexed == QByteArray(argv[5]).toLongLong(),
+        "External threaded caller did not commit the expected captures");
+    run.stop();
+    return 0;
+}
+
+void creditAndSlotCorrections(const StoreGeneration &profile, const d::HistoryPath &path,
+    const d::GenerationId &generation, const QDir &scratch)
+{
+    const auto &core = path.corePath();
+    require(scratch.mkdir(u"credits"_s), "Could not create credit fixture directory");
+    const QDir root(scratch.filePath(u"credits"_s));
+    const auto a = media(root, u"change.flac"_s);
+    const auto b = media(root, u"independent.flac"_s);
+    retagCredits(a, "1", {"Beech", "Cedar"}, "Beech & Cedar", 120000000);
+    retag(b, "1", "1", beforeCode);
+    Captured initial, independent;
+    {
+        ScanRuntime run(profile, generation);
+        run.scan(root.path());
+        initial = capture(core, root.path(), "change.flac");
+        independent = capture(core, root.path(), "independent.flac");
+        run.stop();
+    }
+    const auto oldCredits = capturedCredits(core, initial, initial.capture.recording);
+    require(oldCredits.size() == 2 && oldCredits[0].first == "Beech" && oldCredits[1].first == "Cedar"
+        && oldCredits[0].second != oldCredits[1].second, "Original ordered artist assignments are not distinct");
+    const auto albumArtist = capturedCredit(core, initial, initial.edition);
+    require(albumArtist != oldCredits[0].second && albumArtist != oldCredits[1].second, "Credit roles share identities");
+
+    const auto external = id("link");
+    std::vector<std::string> priorIndependent;
+    {
+        auto owner = open(path, d::DomainOpen::ExistingPair);
+        auto coreReader = take(d::CoreStore::open(core));
+        const auto origin = take(coreReader.installation()).writerOrigin;
+        priorIndependent = take(coreReader.linkHeads(slotKey(independent))).heads.ids;
+        require(priorIndependent.size() == 1, "Missing independently supported slot's scanner head");
+        auto other = link(external, origin, independent.placement.handle.file, "file-of", *independent.capture.track);
+        auto body = m::decodeRecord(other.body);
+        const auto owned = m::decodeRecord(take(coreReader.find(priorIndependent.front()))->body);
+        m::setMember(body, "at", number(*m::get<std::uint64_t>(m::member(owned, "at"))));
+        m::setMember(body, "rule", text("local-file-slot/1"));
+        other.body = m::encodeRecord(body);
+        write(*owner, "same-origin-independent-credit-slot", {std::move(other)});
+    }
+    priorIndependent.push_back(external);
+    std::ranges::sort(priorIndependent);
+    const auto oldHeads = take(take(d::CoreStore::open(core)).linkHeads(slotKey(initial))).heads.ids;
+    require(oldHeads.size() == 1, "Expected an original slot assertion");
+    retagCredits(a, "3", {"Cedar", "Beech"}, "Cedar & Beech", 250000000);
+    retag(b, "3", "3", beforeCode);
+    stamp(b, 250000000);
+    QProcess next;
+    next.start(QCoreApplication::applicationFilePath(), {u"--scan-external"_s, profile.profile().root,
+        QString::fromStdString(generation.text()), root.path(), u"2"_s});
+    require(next.waitForFinished(30000) && next.exitStatus() == QProcess::NormalExit && next.exitCode() == 0,
+        "Retags did not reach a fresh threaded process: " + next.readAllStandardError().toStdString());
+
+    Captured moved;
+    std::string withdrawal;
+    {
+        ScanRuntime run(profile, generation);
+        moved = capture(core, root.path(), "change.flac");
+        const auto newCredits = capturedCredits(core, moved, moved.capture.recording);
+        require(newCredits == Credits{oldCredits[1], oldCredits[0]}, "Credit reorder transferred an artist identity");
+        require(capturedCredits(core, initial, initial.capture.recording) == oldCredits
+            && moved.capture.recording == initial.capture.recording
+            && capturedCredit(core, moved, moved.edition) == albumArtist,
+            "A reordered credit lost historical evidence, recording identity or album-artist identity");
+        require(moved.capture.track != initial.capture.track, "Affirmative drift did not select a new slot");
+        expect(lookup(run.caller, localWindow(initial, moved), {}, {}).decisions, 0, rt::SourceReason::Unavailable, "");
+        expect(lookup(run.caller, localWindow(initial, moved), {}, {}).decisions, 2,
+            rt::SourceReason::Original, moved.placement.handle.file);
+        const auto reader = take(d::CoreStore::open(core));
+        const auto old = take(reader.linkHeads(slotKey(initial)));
+        require(old.state == m::LinkState::Inactive && old.heads.ids.size() == 1 && old.heads.ids != oldHeads
+            && take(reader.find(oldHeads.front())), "Native Core left the obsolete scanner slot accepted");
+        withdrawal = old.heads.ids.front();
+        require(take(reader.linkHeads(slotKey(moved))).state == m::LinkState::Accepted,
+            "Native Core did not accept the new scanner slot");
+        for (const auto &source : take(reader.recordingSources(moved.capture.recording))) {
+            require(std::ranges::none_of(source.bindings, [&](const auto &binding) { return binding.release == initial.edition; }),
+                "Native accepted sources still offer the old pinned edition");
+        }
+        const auto kept = take(reader.linkHeads(slotKey(independent)));
+        require(kept.state == m::LinkState::Accepted && kept.heads.ids == priorIndependent,
+            "Withdrawal disturbed independent accepted support on the same key");
+        auto changedIndependent = capture(core, root.path(), "independent.flac");
+        expect(lookup(run.caller, localWindow(independent, changedIndependent), {}, {}).decisions, 0,
+            rt::SourceReason::Original, independent.placement.handle.file);
+        auto history = take(reader.linkHeads({*initial.capture.track, "plays-recording",
+            d::EntityTarget{initial.capture.recording}})).heads.ids;
+        require(history.size() == 1, "Retraction removed the old track's recording witness");
+        history.push_back(withdrawal);
+        qualifiesSharing(core, moved, scratch, "slot-drift", history);
+        qualifiesSharing(core, changedIndependent, scratch, "slot-independent", kept.heads.ids);
+        run.stop();
+    }
+    {
+        auto owner = open(path, d::DomainOpen::ExistingPair);
+        const auto reader = take(d::CoreStore::open(core));
+        const auto origin = take(reader.installation()).writerOrigin;
+        write(*owner, "withdraw-independent-slot-support", {
+            link(id("link"), origin, independent.placement.handle.file, "file-of", *independent.capture.track,
+                "retracted", external)});
+    }
+    {
+        ScanRuntime run(profile, generation);
+        expect(lookup(run.caller, localWindow(initial, moved), {}, {}).decisions, 0, rt::SourceReason::Unavailable, "");
+        retagCredits(a, "", {"Ash", "Cedar", "Beech"}, "Ash & Cedar & Beech", 400000000);
+        retag(b, "After independent withdrawal", "3", beforeCode);
+        stamp(b, 400000000);
+        require(run.scan(root.path()).indexed == 2, "Known edits did not reach the foreground scanner");
+        require(take(take(d::CoreStore::open(core)).linkHeads(slotKey(independent))).state == m::LinkState::Inactive,
+            "A resolved deferral left an obsolete scanner acceptance");
+        const auto inserted = capture(core, root.path(), "change.flac");
+        const auto credits = capturedCredits(core, inserted, inserted.capture.recording);
+        require(credits.size() == 3 && credits[0].first == "Ash" && credits[0].second != oldCredits[0].second
+            && credits[0].second != oldCredits[1].second && credits[1] == oldCredits[1] && credits[2] == oldCredits[0],
+            "Insertion disturbed retained artist IDs");
+        require(inserted.capture.track == moved.capture.track, "Missing position metadata negated an affirmative slot");
+        retagCredits(a, "1", {"Cedar"}, "Cedar", 510000000, beforeCode);
+        run.scan(root.path());
+        const auto returned = capture(core, root.path(), "change.flac");
+        require(returned.capture.track == initial.capture.track
+            && capturedCredits(core, returned, returned.capture.recording) == Credits{oldCredits[1]},
+            "Deletion or re-established slot changed verified IDs");
+        {
+            const auto reader = take(d::CoreStore::open(core));
+            const auto heads = take(reader.linkHeads(slotKey(initial)));
+            require(heads.state == m::LinkState::Accepted && heads.heads.ids.size() == 1
+                && heads.heads.ids.front() != oldHeads.front(), "Re-establishing the original slot left competing heads");
+            const auto revived = m::decodeRecord(take(reader.find(heads.heads.ids.front()))->body);
+            const auto &parents = m::items(m::member(revived, "supersedes"));
+            require(parents.size() == 1 && m::asText(parents.front()) == withdrawal,
+                "Re-established slot did not supersede its owned withdrawal");
+            require(take(reader.linkHeads(slotKey(moved))).state == m::LinkState::Inactive, "Return retained the moved slot");
+        }
+        retagCredits(a, "1", {"Cedar Edited"}, "Cedar Edited", 630000000, beforeCode);
+        run.scan(root.path());
+        const auto corrected = capture(core, root.path(), "change.flac");
+        require(capturedCredit(core, corrected, corrected.capture.recording) == oldCredits[1].second,
+            "A uniquely identified name correction lost its artist ID");
+        retagCredits(a, "1", {"Cedar Edited"}, "Cedar Edited", 710000000, afterCode);
+        run.scan(root.path());
+        const auto contradictory = capture(core, root.path(), "change.flac");
+        require(capturedCredit(core, contradictory, contradictory.capture.recording) != oldCredits[1].second
+            && capturedCredit(core, returned, returned.capture.recording) == oldCredits[1].second,
+            "A contradictory identifier reused an artist or modified historical evidence");
+        retagCredits(a, "1", {"Cedar Edited", "Cedar Edited"}, "Cedar Edited & Cedar Edited", 810000000);
+        run.scan(root.path());
+        const auto duplicate = capture(core, root.path(), "change.flac");
+        const auto anonymous = capturedCredits(core, duplicate, duplicate.capture.recording);
+        require(anonymous.size() == 2 && anonymous[0].second != anonymous[1].second
+            && anonymous[0].second != capturedCredit(core, contradictory, contradictory.capture.recording)
+            && anonymous[1].second != capturedCredit(core, contradictory, contradictory.capture.recording),
+            "Ambiguous duplicates inherited a previously identified credit");
+        run.stop();
     }
 }
 
@@ -1306,8 +1506,9 @@ int qualifyScan()
         require(chmod(nativePriority.constData(), 0) == 0, "Could not make private subtree unavailable");
         const auto restore = qScopeGuard([&] { (void)chmod(nativePriority.constData(), 0700); });
         require(run.scan(reverse.path()).enumerationIncomplete, "Partial walk counted as complete");
-        expect(lookup(run.caller, localWindow(reverseOne, reverseTwo), {}, {}).decisions,
-            2, rt::SourceReason::Original, reverseTwo.placement.handle.file);
+        const auto partial = lookup(run.caller, localWindow(reverseOne, reverseTwo), {}, {}).decisions;
+        expect(partial, 0, rt::SourceReason::Original, reverseOne.placement.handle.file);
+        expect(partial, 2, rt::SourceReason::Original, reverseTwo.placement.handle.file);
     }
 
     retag(a, "Edited", "1", afterCode, false);
@@ -1378,15 +1579,23 @@ int qualifyScan()
 
     const auto awayOther = scratch.filePath(u"away-other.flac"_s);
     require(QFile::rename(a, away) && QFile::rename(b, awayOther), "Could not empty fixture root");
+    sourceWrites = placementWrites = capturesWritten = 0;
     require(run.scan(album.path()).enumerationIncomplete, "Populated empty root counted as complete");
-    expect(lookup(run.caller, window, {}, {}).decisions, 0, rt::SourceReason::Original, one.placement.handle.file);
+    expect(lookup(run.caller, window, {}, {}).decisions, 0, rt::SourceReason::Unavailable, "");
+    require(sourceWrites == 0 && placementWrites == 0 && capturesWritten == 0,
+        "An empty root rewrote held sources, placements or captures");
     require(QFile::rename(away, a) && QFile::rename(awayOther, b), "Could not restore fixture root contents");
+    require(run.scan(album.path()).skipped == 2, "Healthy return from empty root reread files");
 
     require(QDir(scratch.path()).rename(u"album"_s, u"offline"_s), "Could not hide entire root");
     require(run.scan(album.path()).enumerationIncomplete, "Unavailable root counted as complete");
-    expect(lookup(run.caller, window, {}, {}).decisions, 0, rt::SourceReason::Original, one.placement.handle.file);
+    expect(lookup(run.caller, window, {}, {}).decisions, 0, rt::SourceReason::Unavailable, "");
+    expect(lookup(run.caller, localWindow(reverseOne, reverseTwo), {}, {}).decisions,
+        0, rt::SourceReason::Original, reverseOne.placement.handle.file);
+    require(capture(corePath, album.path(), "a.flac").placement.present, "Root loss rewrote durable placement");
     require(QDir(scratch.path()).rename(u"offline"_s, u"album"_s), "Could not return album root");
     require(run.scan(album.path(), false, true).canceled, "Ordinary runtime cancellation did not stop a scan");
+    expect(lookup(run.caller, window, {}, {}).decisions, 0, rt::SourceReason::Unavailable, "");
     struct LegacyProbe { qsizetype tracks, configured, rootStamps; };
     const auto legacy = await<Async::Result<LegacyProbe>>([&](auto reply) {
         run.caller.queryValue(&run.caller, [root = album.path()](AppCore &core) {
@@ -1408,19 +1617,115 @@ int qualifyScan()
         "Isolated scans wrote through the legacy scan store");
     run.stop();
 
+    owner = open(path, d::DomainOpen::ExistingPair);
+    const auto unavailable = owner->sourceIndex();
+    const auto rootId = std::get<d::LocalSourceAddress>(selected.decisions[0]->actual->address).scanRoot;
+    require(rootId > 0 && !unavailable->rootAvailable(rootId), "Root loss was not durable");
+    auto alternate = link(id("link"), origin, exactFile, "file-of", *one.capture.track);
+    write(*owner, "independent-root-fallback", {std::move(alternate)});
+    owner.reset();
     {
         ScanRuntime reopened(profile, generation);
+        expect(lookup(reopened.caller, window, {}, {}).decisions, 0, rt::SourceReason::LocalAlternative, exactFile);
+        sourceWrites = placementWrites = capturesWritten = 0;
+        require(reopened.scan(album.path()).skipped == 2 && sourceWrites == 0
+            && placementWrites == 0 && capturesWritten == 0, "Healthy root returned through the unchanged fast path");
         expect(lookup(reopened.caller, window, {}, {}).decisions, 0, rt::SourceReason::Original, one.placement.handle.file);
+        require(rt::decideSources(unavailable, window, {}, {})[0]->reason == rt::SourceReason::Unavailable,
+            "Recovery mutated an earlier immutable outage snapshot");
         require(capture(corePath, album.path(), "b\xef\xbf\xbd.flac").capture.recording == two.capture.recording,
             "Second local recording identity changed at restart");
         reopened.stop();
     }
     qualifiesSharing(corePath, forced, QDir(scratch.path()));
+    creditAndSlotCorrections(profile, path, generation, QDir(scratch.path()));
     owner = open(path, d::DomainOpen::ExistingPair);
     captureRetry(*owner, corePath, album.path(), a, capture(corePath, album.path(), "a.flac"));
     replayAfterProcessLoss(owner, path, generation, a);
     std::cout << "Threaded isolated scan qualification passed\n";
     return 0;
+}
+
+int scannerMigration(char **argv)
+{
+    require(qputenv("MUZAITEN_STATE_ROOT", argv[2]), "Expected a private migration profile");
+    const auto profile = StoreGeneration::select();
+    const auto generation = take(d::GenerationId::parse(argv[3]));
+    const auto core = take(d::CorePath::checked(profile.profile(), generation));
+    const auto root = QString::fromUtf8(argv[4]);
+    const auto original = capture(core, root, "a.flac");
+    const auto oldEvidence = take(take(d::CoreStore::open(core)).find(original.capture.evidence));
+    require(oldEvidence.has_value() && original.placement.present, "Missing held schema-9 capture");
+
+    const auto creditRoot = QDir(QFileInfo(root).absolutePath()).filePath(u"credits"_s);
+    const auto legacy = capture(core, creditRoot, "changes.flac");
+    const auto legacyCredits = capturedCredits(core, legacy, legacy.capture.recording);
+    rt::SourceWindow oldSlot;
+    for (const auto &entry : take(take(d::CoreStore::open(core)).recordingSources(legacy.capture.recording))) {
+        if (entry.id != legacy.placement.handle.file) continue;
+        for (const auto &binding : entry.bindings) {
+            if (binding.release && binding.target != *legacy.capture.track) {
+                oldSlot[0] = rt::SourceOccurrence{"legacy-slot", legacy.capture.recording,
+                    rt::OccurrenceSource{entry.id, {}, binding.target}, binding.release};
+            }
+        }
+    }
+    require(oldSlot[0].has_value(), "Missing independently unattributed legacy slot");
+
+    ScanRuntime run(profile, generation);
+    const auto window = localWindow(original, original);
+    expect(lookup(run.caller, window, {}, {}).decisions, 0, rt::SourceReason::Unavailable, "");
+    expect(lookup(run.caller, oldSlot, {}, {}).decisions, 0, rt::SourceReason::Original, legacy.placement.handle.file);
+    const auto retained = capture(core, root, "a.flac");
+    require(retained.placement.handle == original.placement.handle
+        && retained.capture.evidence == original.capture.evidence && retained.capture.archive == original.capture.archive
+        && take(take(d::CoreStore::open(core)).find(original.capture.evidence))->body == oldEvidence->body
+        && capturedCredits(core, legacy, legacy.capture.recording) == legacyCredits,
+        "Upgrade changed an original placement, private capture or archived evidence");
+    if (std::string_view(argv[5]) == "recover") {
+        sourceWrites = placementWrites = capturesWritten = 0;
+        require(run.scan(root).skipped == 2 && sourceWrites == 0 && placementWrites == 0 && capturesWritten == 0,
+            "An unchanged migrated root did not recover through the fast path");
+        expect(lookup(run.caller, window, {}, {}).decisions, 0, rt::SourceReason::Original, retained.placement.handle.file);
+        const auto media = QDir(creditRoot).filePath(u"changes.flac"_s);
+        require(legacyCredits.size() == 2, "Missing original typed credits in the legacy fixture");
+        retagCredits(media, "5", {legacyCredits[1].first.c_str(), legacyCredits[0].first.c_str()},
+            "Beech & Cedar", 846000000);
+        require(run.scan(creditRoot).indexed == 1, "Migrated file did not admit a new capture");
+        const auto edited = capture(core, creditRoot, "changes.flac");
+        require(capturedCredits(core, edited, edited.capture.recording) == Credits{legacyCredits[1], legacyCredits[0]},
+            "Post-migration credit reorder failed to reuse the original typed witnesses");
+        expect(lookup(run.caller, oldSlot, {}, {}).decisions, 0, rt::SourceReason::Original, legacy.placement.handle.file);
+    }
+    run.stop();
+    std::cout << "Legacy scanner snapshot, outage, accepted support and current captures verified\n";
+    return 0;
+}
+
+void measureRootTransition(d::DomainCoordinator &owner, std::string_view recording, std::string_view tier)
+{
+    const auto begun = take(submit<d::CoreCommandOutcome>(owner, d::CoreCommand{
+        "root-open-" + std::string(tier), d::BeginFileScan{"/synthetic/" + std::string(tier)}, {}}));
+    const auto root = begun.fileScan->root;
+    const auto old = owner.sourceIndex();
+    const auto entry = old->find(recording);
+    projections = sourceWrites = 0;
+    const auto started = Clock::now();
+    d::CoreCommand outage{"root-offline-" + std::string(tier),
+        d::FinishFileScan{*begun.fileScan, false, ScanRootAvailability::Unavailable}, {}};
+    take(submit<d::CoreCommandOutcome>(owner, outage));
+    const auto elapsed = ms(Clock::now() - started);
+    const auto current = owner.sourceIndex();
+    require(current->find(recording) == entry && old->rootAvailable(root) && !current->rootAvailable(root)
+        && projections == 0 && sourceWrites == 0, "Root transition rebuilt source groups or changed an earlier reader");
+    require(take(submit<d::CoreCommandOutcome>(owner, outage)).replayed && owner.sourceIndex() == current,
+        "Replay republished the root transition");
+    std::get<d::FinishFileScan>(outage.body).availability = ScanRootAvailability::Unobserved;
+    const auto reused = submit<d::CoreCommandOutcome>(owner, outage);
+    require(!reused && reused.error().code == d::CoreErrorCode::Rejected && owner.sourceIndex() == current,
+        "Reused root completion ID changed its receipt body");
+    std::cout << "root outage " << tier << " ms=" << elapsed << " source group reads/writes="
+        << projections << '/' << sourceWrites << '\n';
 }
 
 int qualify(unsigned unrelated, unsigned alternatives)
@@ -1471,12 +1776,14 @@ int qualify(unsigned unrelated, unsigned alternatives)
     listingDisclosure(owner, path, origin, "account-one");
     listingDisclosure(owner, path, origin, "");
     measureChange(*owner, "small", e.recording, origin);
+    measureRootTransition(*owner, e.recording, "small");
     const auto wide = id("recording");
     std::vector<std::string> wideListings(alternatives);
     std::ranges::generate(wideListings, [] { return id("listing"); });
     rt::SourceAvailability libraryAvailability;
     populate(*owner, origin, wide, unrelated, wideListings, libraryAvailability);
     measureChange(*owner, "large", e.recording, origin);
+    measureRootTransition(*owner, e.recording, "large");
     compare(*owner, wide);
 
     owner.reset();
@@ -1501,6 +1808,8 @@ int main(int argc, char **argv)
     try {
         if (argc == 4 && std::string_view(argv[1]) == "--drop-capture-ack") return dropAck(argv[2], argv[3]);
         if (argc == 2 && std::string_view(argv[1]) == "--core-scan") return qualifyScan();
+        if (argc == 6 && std::string_view(argv[1]) == "--scan-external") return scanExternal(argv);
+        if (argc == 6 && std::string_view(argv[1]) == "--scanner-migration") return scannerMigration(argv);
         if (argc == 2 && std::string_view(argv[1]) == "--measure") return qualify(20000, 768);
         if (argc > 2 && (std::string_view(argv[1]) == "--migrate" || std::string_view(argv[1]) == "--reopen"))
             return inspect(argc, argv);

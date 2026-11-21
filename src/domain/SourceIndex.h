@@ -12,6 +12,7 @@ namespace detail { class SourceIndexWriter; }
 struct LocalSourceAddress {
     std::string locator;
     std::optional<bool> managedPresent = {};
+    std::int64_t scanRoot = 0;
     bool operator==(const LocalSourceAddress &) const = default;
 };
 
@@ -41,6 +42,7 @@ class SourceIndex {
 public:
     std::shared_ptr<const IndexedRecordingSources> find(std::string_view recording) const;
     std::uint64_t revision() const;
+    bool rootAvailable(std::int64_t root) const;
 
 private:
     friend class detail::SourceIndexWriter;

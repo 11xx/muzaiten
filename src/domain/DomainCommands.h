@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/ScanRoot.h"
 #include "domain/HistoryStore.h"
 
 #include <QByteArray>
@@ -72,6 +73,7 @@ struct DeferFileCapture {
 struct FinishFileScan {
     FileScanToken scan;
     bool succeeded;
+    ScanRootAvailability availability = ScanRootAvailability::Unobserved;
 };
 
 struct FileCaptureAdmission {

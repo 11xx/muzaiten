@@ -597,6 +597,9 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         CommandFingerprint hash;
         addScan(hash, finish->scan);
         hash.add(finish->succeeded);
+        // The unobserved body retains its schema-9 receipt identity.
+        if (finish->availability != ScanRootAvailability::Unobserved)
+            hash.add(static_cast<std::uint64_t>(finish->availability));
         body = hash.result(HashedAct::FinishScan);
     } else {
         if (trust->decision != UserTrust::Grant && trust->decision != UserTrust::Revoke)
@@ -666,7 +669,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         commit.changedLocalFiles.push_back(defer->target.handle.file);
         outcome = {readInstallation(db).frontier, true, false, {}};
     } else if (finish) {
-        finishFileScan(db, *finish);
+        commit.changedFileRoot = finishFileScan(db, *finish);
         outcome = {readInstallation(db).frontier, true, false, {}};
     } else {
         commit = changeUserTrust(db, trust->origin, trust->decision, cancelled);

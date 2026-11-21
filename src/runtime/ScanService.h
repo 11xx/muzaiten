@@ -86,6 +86,7 @@ private:
     QString m_incomplete;
     quint64 m_scanRun = 0;
     quint64 m_fillRun = 0;
+    bool m_rootUnavailable = false;
     bool m_force = false;
     bool m_local = true;
     bool m_session = false;

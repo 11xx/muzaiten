@@ -104,7 +104,7 @@ signals:
     void progress(qint64 enumerated, qint64 toProcess, qint64 processed, QString phase);
     void missingReady(QStringList paths);
     void presentReady(QStringList paths);
-    void enumerationIncomplete(QString reason);
+    void enumerationIncomplete(QString reason, bool rootUnavailable = false);
     void fingerprintsUnavailable(QString error);
     void finished(qint64 enumerated, qint64 indexed, qint64 skipped, bool canceled);
 

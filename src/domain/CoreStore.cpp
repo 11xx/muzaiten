@@ -193,7 +193,8 @@ enum class FileState {
     Missing = -1, Empty = 0, Catalogue = catalogueSchemaVersion,
     Assertions = assertionSchemaVersion, Views = viewSchemaVersion,
     Commands = commandSchemaVersion, Pair = pairSchemaVersion, Observation = observationSchemaVersion,
-    Sources = sourceSchemaVersion, FilePlacement = placementSchemaVersion, FileCapture = schemaVersion
+    Sources = sourceSchemaVersion, FilePlacement = placementSchemaVersion, FileCapture = captureSchemaVersion,
+    ScannerSource = schemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -213,7 +214,8 @@ FileState diskFile(const fs::path &file)
     case observationSchemaVersion: return FileState::Observation;
     case sourceSchemaVersion: return FileState::Sources;
     case placementSchemaVersion: return FileState::FilePlacement;
-    case schemaVersion: return FileState::FileCapture;
+    case captureSchemaVersion: return FileState::FileCapture;
+    case schemaVersion: return FileState::ScannerSource;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -240,8 +242,10 @@ int verifyInstallation(const Database &db, const GenerationId &generation)
         definitions.insert(sourceSchema);
     if (version >= placementSchemaVersion)
         definitions.insert(std::begin(filePlacementSchema), std::end(filePlacementSchema));
-    if (version >= schemaVersion)
+    if (version >= captureSchemaVersion)
         definitions.insert(std::begin(fileCaptureSchema), std::end(fileCaptureSchema));
+    if (version >= schemaVersion)
+        definitions.insert(std::begin(scannerSourceSchema), std::end(scannerSourceSchema));
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
@@ -291,8 +295,16 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
     }
     if (version < placementSchemaVersion)
         for (const auto *definition : filePlacementSchema) db.exec(definition);
-    if (version < schemaVersion) {
+    if (version < captureSchemaVersion)
         for (const auto *definition : fileCaptureSchema) db.exec(definition);
+    if (version < schemaVersion) {
+        for (const auto *definition : scannerSourceSchema) db.exec(definition);
+        // Schema 9 stored one result bit for loss, interruption and partial
+        // scans. Require a complete scan before offering an uncertain root.
+        if (version == captureSchemaVersion) {
+            db.exec("INSERT INTO ops_file_root_unavailable SELECT root FROM ops_file_scan_result WHERE succeeded=0");
+            SourceIndexWriter::backfill(db, cancelled, true);
+        }
         if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     }
@@ -315,6 +327,7 @@ void initialize(const Database &db, const GenerationId &generation)
         db.exec(sourceSchema);
         for (const auto *definition : filePlacementSchema) db.exec(definition);
         for (const auto *definition : fileCaptureSchema) db.exec(definition);
+        for (const auto *definition : scannerSourceSchema) db.exec(definition);
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
         const auto listener = TypeId::mint("listener").format();
         const auto origin = TypeId::mint("origin").format();
@@ -480,7 +493,7 @@ CoreResult<std::optional<FilePlacement>> CoreStore::filePlacement(std::int64_t r
         if (db->version < placementSchemaVersion)
             fail(CoreErrorCode::MigrationRequired, "File placements require a Core schema upgrade");
         checkScanPath(relativePath, false);
-        return readFilePlacement(db->sql, root, relativePath, db->version >= schemaVersion);
+        return readFilePlacement(db->sql, root, relativePath, db->version >= captureSchemaVersion);
     });
 }
 
@@ -494,7 +507,7 @@ CoreResult<std::vector<FilePlacement>> CoreStore::filePlacements(std::int64_t ro
         if (limit > maxFilePlacementPage)
             fail(CoreErrorCode::ResourceRefused, "File placement page exceeds the row limit");
         if (!after.empty()) checkScanPath(after, false);
-        return readFilePlacements(db->sql, root, after, limit, filter, db->version >= schemaVersion);
+        return readFilePlacements(db->sql, root, after, limit, filter, db->version >= captureSchemaVersion);
     });
 }
 
@@ -502,7 +515,7 @@ CoreResult<std::vector<PendingFileRead>> CoreStore::pendingFileReads(std::string
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
-        if (db->version < schemaVersion) fail(CoreErrorCode::MigrationRequired, "Pending files require a Core schema upgrade");
+        if (db->version < captureSchemaVersion) fail(CoreErrorCode::MigrationRequired, "Pending files require a Core schema upgrade");
         if (!directory.empty()) checkScanPath(directory, true);
         if (!limit || limit > maxFilePlacementPage) fail(CoreErrorCode::ResourceRefused, "Invalid pending file limit");
         return detail::pendingFileReads(db->sql, directory, limit);
@@ -513,7 +526,7 @@ CoreResult<std::optional<PendingFileRead>> CoreStore::pendingFileRead(std::strin
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
-        if (db->version < schemaVersion) fail(CoreErrorCode::MigrationRequired, "Pending files require a Core schema upgrade");
+        if (db->version < captureSchemaVersion) fail(CoreErrorCode::MigrationRequired, "Pending files require a Core schema upgrade");
         checkScanPath(absolutePath, true);
         return detail::pendingFileRead(db->sql, absolutePath);
     });
@@ -523,7 +536,7 @@ CoreResult<std::optional<CoreStore::CurrentFileCapture>> CoreStore::currentFileC
 {
     return storeResult([&]() -> std::optional<CurrentFileCapture> {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
-        if (db->version < schemaVersion) fail(CoreErrorCode::MigrationRequired, "File captures require a Core schema upgrade");
+        if (db->version < captureSchemaVersion) fail(CoreErrorCode::MigrationRequired, "File captures require a Core schema upgrade");
         Query row(db->sql, R"(SELECT c.version,c.byte_size,c.mtime_seconds,c.mtime_nanoseconds,c.recording,
             c.evidence,c.track,c.archive,c.archive_size,c.subject_evidence FROM identity i JOIN ops_file_capture c ON c.file_rid=i.rid
             WHERE i.public_id=?1)", file);

@@ -14,6 +14,7 @@
 #include <QThread>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -173,8 +174,11 @@ void ScanPipeline::runScan()
 
     const auto rootPath = QFile::encodeName(QFileInfo(m_rootPath).absoluteFilePath());
     struct stat rootBefore {};
-    if (lstat(rootPath.constData(), &rootBefore) != 0 || !S_ISDIR(rootBefore.st_mode)) {
-        emit enumerationIncomplete(QStringLiteral("Source directory is unavailable. Missing-file detection was skipped"));
+    const int initialStatus = lstat(rootPath.constData(), &rootBefore);
+    if (initialStatus != 0 || !S_ISDIR(rootBefore.st_mode)) {
+        const bool unavailable = initialStatus == 0 || errno == ENOENT || errno == ENOTDIR;
+        emit enumerationIncomplete(QStringLiteral("Source directory is unavailable. Missing-file detection was skipped"),
+            unavailable);
         emit finished(0, 0, 0, false);
         return;
     }
@@ -199,14 +203,17 @@ void ScanPipeline::runScan()
         }
 
         struct stat rootAfter {};
-        if (lstat(rootPath.constData(), &rootAfter) != 0
-            || rootBefore.st_dev != rootAfter.st_dev || rootBefore.st_ino != rootAfter.st_ino) {
-            emit enumerationIncomplete(QStringLiteral("Source directory changed during enumeration. Missing-file detection was skipped"));
+        const int finalStatus = lstat(rootPath.constData(), &rootAfter);
+        if (finalStatus != 0 || rootBefore.st_dev != rootAfter.st_dev || rootBefore.st_ino != rootAfter.st_ino) {
+            const bool unavailable = finalStatus == 0 ? !S_ISDIR(rootAfter.st_mode) : errno == ENOENT || errno == ENOTDIR;
+            emit enumerationIncomplete(QStringLiteral("Source directory changed during enumeration. Missing-file detection was skipped"),
+                unavailable);
             emit finished(enumerated, 0, 0, false);
             return;
         }
         if (found.empty() && (!m_fingerprints.isEmpty() || !placements.empty()) && !incomplete) {
-            emit enumerationIncomplete(QStringLiteral("Source directory is unavailable (no audio files found). Missing-file detection was skipped"));
+            emit enumerationIncomplete(QStringLiteral("Source directory is unavailable (no audio files found). Missing-file detection was skipped"),
+                true);
             emit finished(0, 0, 0, false);
             return;
         }

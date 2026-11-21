@@ -105,6 +105,7 @@ void ScanService::scanDirectory(const QString &root, int rootId)
     if (isExtensionMedia(root)) { emit notice(QStringLiteral("Extension media cannot be scanned as a directory"),5000); return; }
     const QString rootPath = QDir::cleanPath(QFileInfo(root).absoluteFilePath());
     m_incomplete.clear();
+    m_rootUnavailable = false;
     m_scanError.clear(); m_fillError.clear(); m_fingerprintError.clear();
     beginSession();
     if (m_fill) {
@@ -128,8 +129,9 @@ void ScanService::scanDirectory(const QString &root, int rootId)
     connect(pipeline, &ScanPipeline::progress, this, [this](qint64 enumerated, qint64 total, qint64 processed, const QString &phase) {
         emit progress({enumerated, total, processed, 0, phase, false});
     });
-    connect(pipeline, &ScanPipeline::enumerationIncomplete, this, [this](const QString &reason) {
+    connect(pipeline, &ScanPipeline::enumerationIncomplete, this, [this](const QString &reason, bool rootUnavailable) {
         m_incomplete = reason;
+        m_rootUnavailable = rootUnavailable;
         m_pauseFill = true;
     });
     connect(pipeline, &ScanPipeline::fingerprintsUnavailable, this, [this, rootPath](const QString &error) {
@@ -146,7 +148,13 @@ void ScanService::scanDirectory(const QString &root, int rootId)
             const bool stopped = canceled || delivery->state().closed;
             const QString error = scanError();
             if (run.rootId > 0 || m_store->ownsFilePlacements()) {
-                m_store->stampRoot(run, !error.isEmpty() ? error : stopped ? QStringLiteral("Canceled") : m_incomplete);
+                auto availability = ScanRootAvailability::Unobserved;
+                if (!stopped && error.isEmpty()) {
+                    if (m_incomplete.isEmpty()) availability = ScanRootAvailability::Available;
+                    else if (m_rootUnavailable) availability = ScanRootAvailability::Unavailable;
+                }
+                m_store->stampRoot(run, !error.isEmpty() ? error : stopped ? QStringLiteral("Canceled") : m_incomplete,
+                    availability);
             }
             m_store->whenCommitted([this, run, thread, enumerated, indexed, skipped, stopped] {
                 if (stopped && m_store->ownsFilePlacements()) m_pauseFill = true;

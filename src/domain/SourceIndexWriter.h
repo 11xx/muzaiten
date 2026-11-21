@@ -20,7 +20,7 @@ class SourceIndexWriter {
 public:
     explicit SourceIndexWriter(const Database &database) : db(database) {}
     ~SourceIndexWriter();
-    static void backfill(const Database &db, const std::function<bool()> &cancelled);
+    static void backfill(const Database &db, const std::function<bool()> &cancelled, bool placementsOnly = false);
     void publish(std::shared_ptr<PublishedSources> published, const std::function<bool()> &cancelled);
     void commit(Transaction &tx, const CatalogueCommit &change, const std::function<bool()> &cancelled,
         const std::function<void()> &beforeCommit = {});

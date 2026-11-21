@@ -57,7 +57,7 @@ public:
     // After a complete directory scan, reconcile dependent views from committed
     // evidence before the root stamp and finished receipt.
     virtual void reconcileAvailability(const Run &, const std::shared_ptr<ScanDelivery> &) {}
-    virtual void stampRoot(const Run &run, QString error) = 0;
+    virtual void stampRoot(const Run &run, QString error, ScanRootAvailability availability) = 0;
     // On the owner thread, after preceding writes and their receipts settle.
     virtual void whenCommitted(std::function<void()> done) = 0;
     virtual void shutdown() = 0;

@@ -131,17 +131,74 @@ bool accepted(const Database &db, std::string_view from, std::string_view relati
         from, relation, to).next();
 }
 
+std::string appendBinding(const Database &db, AdmitCatalogue &batch, const scanner::FileObservationIds &ids,
+    std::string_view from, std::string_view relation, std::string_view to, std::string_view state,
+    std::string_view parent = {})
+{
+    auto revision = mint(db, "link");
+    auto link = reference(revision);
+    for (const auto &[key, value] : {std::pair{"origin", std::string_view(ids.origin)},
+             {"from", from}, {"relation", relation}, {"to", to}, {"state", state}})
+        setMember(link, key, stringValue(value));
+    setMember(link, "at", Value{static_cast<std::uint64_t>(ids.at)});
+    Value::Array parents;
+    if (!parent.empty()) parents.push_back(stringValue(parent));
+    setMember(link, "supersedes", Value{std::move(parents)});
+    batch.records.push_back({RecordKind::Link, encodeRecord(link)});
+    return revision;
+}
+
 void bindSource(const Database &db, AdmitCatalogue &batch, const scanner::FileObservationIds &ids,
     std::string_view from, std::string_view relation, std::string_view to)
 {
-    if (accepted(db, from, relation, to)) return;
-    auto link = reference(mint(db, "link"));
-    for (const auto &[key, value] : {std::pair{"origin", std::string_view(ids.origin)},
-             {"from", from}, {"relation", relation}, {"to", to}, {"state", std::string_view("accepted")}})
-        setMember(link, key, stringValue(value));
-    setMember(link, "at", Value{static_cast<std::uint64_t>(ids.at)});
-    setMember(link, "supersedes", Value{Value::Array{}});
-    batch.records.push_back({RecordKind::Link, encodeRecord(link)});
+    if (!accepted(db, from, relation, to))
+        appendBinding(db, batch, ids, from, relation, to, "accepted");
+}
+
+using SlotRevisions = std::vector<std::pair<std::string, std::string>>;
+
+SlotRevisions observeSlot(const Database &db, AdmitCatalogue &batch, RowId file,
+    const scanner::FileObservationIds &ids, std::string_view current)
+{
+    SlotRevisions revisions;
+    // Replace only the writer's active revision. An independent accepted
+    // head beside a retraction would conflict.
+    Query obsolete(db, R"(SELECT k.to_term,i.public_id FROM ops_file_slot_assertion o
+        JOIN link l ON l.rid=o.revision_rid JOIN link_key k ON k.k=l.k
+            AND k.from_rid=o.file_rid AND k.to_rid=o.track_rid AND k.relation='file-of'
+        JOIN identity i ON i.rid=l.rid JOIN link_head h ON h.k=l.k AND h.rid=l.rid
+        WHERE o.file_rid=?1 AND k.to_term<>?2 AND l.state='accepted'
+        AND NOT EXISTS (SELECT 1 FROM link_head other JOIN link support ON support.rid=other.rid
+            WHERE other.k=l.k AND other.rid<>l.rid AND support.state='accepted'))",
+        file, current);
+    while (obsolete.next()) {
+        const auto old = obsolete.text(0);
+        revisions.emplace_back(old, appendBinding(db, batch, ids, ids.file, "file-of", old,
+            "retracted", obsolete.text(1)));
+    }
+
+    if (accepted(db, ids.file, "file-of", current)) return revisions;
+    Query existing(db, R"(SELECT i.public_id,l.state,o.revision_rid IS NOT NULL FROM link_key k
+        JOIN link_head h ON h.k=k.k JOIN link l ON l.rid=h.rid JOIN identity i ON i.rid=l.rid
+        LEFT JOIN ops_file_slot_assertion o ON o.file_rid=k.from_rid AND o.track_rid=k.to_rid AND o.revision_rid=l.rid
+        WHERE k.from_rid=?1 AND k.relation='file-of' AND k.to_term=?2 AND l.state<>'accepted' LIMIT 2)", file, current);
+    std::string parent;
+    if (existing.next()) {
+        if (!existing.integer(2) || existing.text(1) != "retracted") return revisions;
+        parent = existing.text(0);
+        if (existing.next()) return revisions;
+    }
+    revisions.emplace_back(current, appendBinding(db, batch, ids, ids.file, "file-of", current, "accepted", parent));
+    return revisions;
+}
+
+void keepSlotRevisions(const Database &db, RowId file, const SlotRevisions &revisions)
+{
+    for (const auto &[track, revision] : revisions) {
+        write(db, R"(INSERT INTO ops_file_slot_assertion VALUES(?1,?2,?3)
+            ON CONFLICT(file_rid,track_rid) DO UPDATE SET revision_rid=excluded.revision_rid)",
+            file, *identityRow(db, track), *identityRow(db, revision));
+    }
 }
 
 std::optional<scanner::FileSubjectIds> subject(const Database &db, Value &assignments,
@@ -156,22 +213,106 @@ std::optional<scanner::FileSubjectIds> subject(const Database &db, Value &assign
     return scanner::FileSubjectIds{std::move(id), mint(db, "evidence")};
 }
 
+Value capturedFields(const Database &db, const Value &references, std::string_view subject, std::string_view file)
+{
+    const auto id = textMember(references, subject);
+    if (id.empty()) return {};
+    Query row(db, R"(SELECT r.body FROM identity i JOIN record r ON r.rid=i.rid
+        WHERE i.public_id=?1 AND r.kind='evidence')", id);
+    if (!row.next()) return {};
+    auto evidence = decodeRecord(row.bytes(0));
+    auto *value = editMember(evidence, "value");
+    const auto *source = member(value, "source");
+    if (textMember(evidence, "subject") != subject || textMember(evidence, "kind") != "private-metadata/1"
+        || !source || textMember(*source, "file") != file)
+        return {};
+    if (auto *fields = editMember(*value, "fields")) return std::move(*fields);
+    return {};
+}
+
+Value::Array legacyCredits(const Database &db, const Value &references, std::string_view subject, std::string_view file)
+{
+    const auto fields = capturedFields(db, references, subject, file);
+    const auto &prior = items(member(fields, "credits"));
+    if (prior.size() > 64) return {};
+    Value::Array witnesses;
+    for (const auto &credit : prior) {
+        const auto name = textMember(credit, "name");
+        const auto artist = textMember(credit, "artist");
+        if (name.empty() || prefix(artist) != "artist") return {};
+        auto witness = reference(artist);
+        setMember(witness, "name", stringValue(name));
+        if (const auto *join = member(credit, "join")) setMember(witness, "join", stringValue(asText(*join)));
+        if (prior.size() == 1) {
+            const auto artistFields = capturedFields(db, references, artist, file);
+            const auto &codes = items(member(artistFields, "identifiers"));
+            if (codes.size() == 1) setMember(witness, "code", stringValue(asText(codes.front())));
+        }
+        witnesses.push_back(std::move(witness));
+    }
+    return witnesses;
+}
+
+std::string_view releaseSubject(const Value &references)
+{
+    const auto *map = get<Value::Map>(&references);
+    if (!map) return {};
+    for (const auto &[subject, evidence] : *map)
+        if (prefix(asText(subject)) == "release") return asText(subject);
+    return {};
+}
+
 auto credits(const Database &db, Value &assignments, std::string_view role,
-    const scanner::PreparedFileObservation::CreditList &list)
+    const scanner::PreparedFileObservation::CreditList &list, const Value &previous,
+    std::string_view subject, std::string_view file)
 {
     std::vector<std::optional<scanner::FileArtistIds>> result;
-    if (list.unusableNames) return result;
+    if (list.unusableNames || list.credits.empty()) return result;
     if (list.credits.size() > 64) fail(CoreErrorCode::ResourceRefused, "File credit list exceeds the slot limit");
-    for (std::size_t i = 0; i < list.credits.size(); ++i) {
-        const auto key = std::string(role) + std::to_string(i);
-        auto id = std::string(textMember(assignments, key));
-        if (id.empty()) {
-            id = mint(db, "artist");
-            setMember(assignments, key, stringValue(id));
-        }
+    const auto *saved = member(assignments, role);
+    const auto legacy = saved ? Value::Array{} : legacyCredits(db, previous, subject, file);
+    const auto &prior = saved ? items(saved) : legacy;
+    std::vector<std::string> names;
+    names.reserve(list.credits.size());
+    for (const auto &credit : list.credits) names.push_back(credit.name.toUtf8().toStdString());
+    const bool exactList = std::ranges::equal(list.credits, prior, [](const auto &credit, const auto &witness) {
+        const auto *join = get<std::string>(member(witness, "join"));
+        return credit.name.toUtf8().toStdString() == textMember(witness, "name")
+            && (credit.join ? join && credit.join->toUtf8().toStdString() == *join : !join);
+    });
+    const auto currentCode = list.statedIdentifier.value_or("");
+    const auto sameCode = [&](const auto &witness) { return textMember(witness, "code") == currentCode; };
+    const Value *coded = !currentCode.empty() && std::ranges::count_if(prior, sameCode) == 1
+        ? &*std::ranges::find_if(prior, sameCode) : nullptr;
+    Value::Array witnesses;
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        const auto &name = names[i];
+        const auto matchName = [&](const auto &witness) { return textMember(witness, "name") == name; };
+        const Value *named = nullptr;
+        // Identical anonymous lists can retain their own duplicate slots.
+        // Reordering or editing duplicates provides no unique assignment.
+        if (exactList)
+            named = &prior[i];
+        else if (std::ranges::count(names, name) == 1 && std::ranges::count_if(prior, matchName) == 1)
+            named = &*std::ranges::find_if(prior, matchName);
+        const Value *match = named && coded && named != coded ? nullptr : named ? named : coded;
+        auto code = match ? std::string(textMember(*match, "code")) : std::string();
+        if (!currentCode.empty() && !code.empty() && code != currentCode) match = nullptr;
+        if (!currentCode.empty()) code = currentCode;
+        auto id = match ? std::string(textMember(*match, "id")) : mint(db, "artist");
+        auto witness = reference(id);
+        setMember(witness, "name", stringValue(name));
+        if (const auto &join = list.credits[i].join)
+            setMember(witness, "join", stringValue(join->toUtf8().toStdString()));
+        if (!code.empty()) setMember(witness, "code", stringValue(code));
+        witnesses.push_back(std::move(witness));
         result.emplace_back(scanner::FileArtistIds{std::move(id),
             list.statedIdentifier ? mint(db, "evidence") : std::string()});
     }
+    if (member(assignments, std::string(role) + '0')) {
+        for (unsigned i = 0; i < 64; ++i) eraseMember(assignments, std::string(role) + std::to_string(i));
+    }
+    setMember(assignments, role, Value{std::move(witnesses)});
     return result;
 }
 
@@ -213,7 +354,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     const auto prepared = scanner::prepareFileObservation(track);
     if (!prepared) fail(CoreErrorCode::Rejected, "Invalid completed file observation");
 
-    Query old(db, R"(SELECT assignments,recording,track,evidence,archive,archive_size,comparable,observed_at
+    Query old(db, R"(SELECT assignments,recording,track,evidence,archive,archive_size,comparable,observed_at,subject_evidence
         FROM ops_file_capture WHERE file_rid=?1)", file.rid);
     const bool held = old.next();
     auto assignments = held ? decodeRecord(old.bytes(0)) : object();
@@ -252,8 +393,12 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     ids.releaseTrack = subject(db, assignments, "track" + slotKey, "track", prepared->trackFields().has_value());
     ids.releaseGroup = subject(db, assignments, "group", "release_group", prepared->releaseGroupFields().has_value());
     ids.work = subject(db, assignments, "work", "work", prepared->workFields().has_value());
-    ids.performers = credits(db, assignments, "performer", prepared->performers());
-    if (ids.release) ids.albumArtists = credits(db, assignments, "albumArtist", prepared->albumArtists());
+    const auto previous = held ? decodeRecord(old.bytes(8)) : object();
+    ids.performers = credits(db, assignments, "performer", prepared->performers(), previous,
+        ids.recording.subject, ids.file);
+    if (ids.release)
+        ids.albumArtists = credits(db, assignments, "albumArtist", prepared->albumArtists(), previous,
+            releaseSubject(previous), ids.file);
 
     auto batch = prepared->materialize(ids);
     if (!batch) fail(CoreErrorCode::Rejected, "Unable to materialize checked file capture");
@@ -264,8 +409,9 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
         std::erase_if(batch->records, [](const auto &record) { return record.kind == RecordKind::Release; });
     }
     bindSource(db, *batch, ids, ids.file, "file-of", ids.recording.subject);
+    SlotRevisions slotRevisions;
     if (ids.releaseTrack) {
-        bindSource(db, *batch, ids, ids.file, "file-of", ids.releaseTrack->subject);
+        slotRevisions = observeSlot(db, *batch, file.rid, ids, ids.releaseTrack->subject);
         bindSource(db, *batch, ids, ids.releaseTrack->subject, "plays-recording", ids.recording.subject);
     }
     auto evidenceBySubject = object();
@@ -280,6 +426,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     }
     commit = acceptCatalogue(db, {{batch->carrier, batch->origin, batch->exportGeneration,
         batch->playlist, batch->profile}, records}, cancelled);
+    keepSlotRevisions(db, file.rid, slotRevisions);
     // Missing or ambiguous position metadata does not retract an accepted
     // binding. A new witnessed position supplies the next local slot.
     auto slot = ids.releaseTrack ? std::optional(ids.releaseTrack->subject) : std::nullopt;
@@ -309,12 +456,28 @@ void deferFileCapture(const Database &db, const DeferFileCapture &command)
         ON CONFLICT(file_rid) DO UPDATE SET version=excluded.version)", file.rid, version);
 }
 
-void finishFileScan(const Database &db, const FinishFileScan &command)
+std::optional<RowId> finishFileScan(const Database &db, const FinishFileScan &command)
 {
     checkEpoch(db, command.scan);
+    if (command.availability != ScanRootAvailability::Unobserved
+        && command.succeeded != (command.availability == ScanRootAvailability::Available))
+        fail(CoreErrorCode::Rejected, "Inconsistent scan root availability");
     write(db, R"(INSERT INTO ops_file_scan_result VALUES(?1,?2,?3,?4)
         ON CONFLICT(root) DO UPDATE SET epoch=excluded.epoch,at=excluded.at,succeeded=excluded.succeeded)",
         command.scan.root, command.scan.epoch, QDateTime::currentMSecsSinceEpoch(), RowId(command.succeeded));
+    switch (command.availability) {
+    case ScanRootAvailability::Unobserved:
+        return {};
+    case ScanRootAvailability::Available:
+        write(db, "DELETE FROM ops_file_root_unavailable WHERE root=?1", command.scan.root);
+        break;
+    case ScanRootAvailability::Unavailable:
+        write(db, "INSERT OR IGNORE INTO ops_file_root_unavailable VALUES(?1)", command.scan.root);
+        break;
+    default:
+        fail(CoreErrorCode::Rejected, "Invalid scan root availability");
+    }
+    return sqlite3_changes(db.get()) ? std::optional(command.scan.root) : std::nullopt;
 }
 
 }

@@ -958,7 +958,7 @@ public:
         });
     }
 
-    void stampRoot(const Run &run, QString error) override
+    void stampRoot(const Run &run, QString error, ScanRootAvailability) override
     {
         events.append(QStringLiteral("stamp"));
         stamp = error;
