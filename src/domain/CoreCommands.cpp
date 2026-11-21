@@ -232,7 +232,7 @@ CoreCommandOutcome readHeldEdit(const Database &db, RowId editId, const EditGrou
 // The receipt table groups hashed command bodies under the catalogue kind.
 enum class HashedAct : std::uint8_t { Observation = 1, FileScan = 2, FilePlacements = 3, RereadPlacements = 4,
     FileCapture = 5, DeferCapture = 6, FinishScan = 7, FileBindings = 8, FileContent = 9, CompleteBindingWalk = 10, BindingRestore = 11,
-    LocalRating = 12, RatingIntent = 13 };
+    LocalRating = 12, RatingIntent = 13, RatingDifference = 14, RatingSplit = 15 };
 
 class CommandFingerprint {
 public:
@@ -622,6 +622,8 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     checkCancelled(cancelled);
     const auto *local = std::get_if<EditLocalRating>(&command.body);
     const auto *intent = std::get_if<ChangeRatingIntent>(&command.body);
+    const auto *difference = std::get_if<ResolveRatingDifference>(&command.body);
+    const auto *split = std::get_if<SplitRatingBinding>(&command.body);
     const auto localEdit = local
         ? std::optional(EditAnnotation{local->selected.listener, local->selected.recording, local->at, local->value})
         : std::nullopt;
@@ -663,7 +665,8 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         if (intent->intent <= 0 || (intent->action != ChangeRatingIntent::Action::Claim
             && intent->action != ChangeRatingIntent::Action::Cancel && intent->action != ChangeRatingIntent::Action::Apply)
             || (intent->action == ChangeRatingIntent::Action::Apply
-                ? intent->observedVersion.value_or(0) <= 0 : intent->observedVersion.has_value()))
+                ? intent->observedVersion.value_or(0) <= 0 || (!intent->observedBasis.isEmpty() && intent->observedBasis.size() != 32)
+                : intent->observedVersion.has_value() || !intent->observedBasis.isEmpty()))
             fail(CoreErrorCode::Rejected, "Invalid rating intent operation");
         CommandFingerprint hash;
         hash.add(intent->intent);
@@ -674,7 +677,30 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             hash.add(QByteArrayView(*intent->previousAttempt));
         }
         if (intent->observedVersion) hash.add(*intent->observedVersion);
+        if (!intent->observedBasis.isEmpty()) hash.add(QByteArrayView(intent->observedBasis));
         body = hash.result(HashedAct::RatingIntent);
+    } else if (split) {
+        checkIdentity(command.id, "link");
+        checkIdentity(split->acceptedLink, "link");
+        CommandFingerprint hash;
+        hash.add(QByteArrayView(split->acceptedLink));
+        body = hash.result(HashedAct::RatingSplit);
+    } else if (difference) {
+        checkIdentity(command.id, "edit");
+        checkIdentity(difference->selection.file, "file");
+        checkIdentity(difference->selection.recording, "recording");
+        if (difference->selection.basis.size() != 32)
+            fail(CoreErrorCode::Rejected, "Invalid rating decision witness");
+        CommandFingerprint hash;
+        hash.add(QByteArrayView(difference->selection.recording));
+        hash.add(QByteArrayView(difference->selection.file));
+        if (difference->selection.split) {
+            checkIdentity(*difference->selection.split, "link");
+            hash.add(QByteArrayView(*difference->selection.split));
+        }
+        hash.add(QByteArrayView(difference->selection.basis));
+        hash.add(difference->apply);
+        body = hash.result(HashedAct::RatingDifference);
     } else if (batch) {
         body = fingerprint(*batch, cancelled);
     } else if (observation) {
@@ -814,6 +840,13 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     } else if (intent) {
         changeRatingIntent(db, *intent, command.id);
         outcome = {readInstallation(db).frontier, true, false, {}};
+    } else if (split) {
+        commit = splitRatingBinding(db, split->acceptedLink, command.id, cancelled);
+        outcome = {commit.frontier, commit.changed, false, {command.id}};
+    } else if (difference) {
+        const auto target = resolveRatingDifference(db, *difference, command.id);
+        outcome = {readInstallation(db).frontier, true, false, {}};
+        outcome.ratingTargets.push_back(target);
     } else if (batch) {
         commit = acceptBatch(db, *batch, cancelled);
         outcome = {commit.frontier, commit.changed, false, {}};
@@ -847,7 +880,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         outcome = {commit.frontier, commit.changed, false, {}};
     }
     if (!bindings) {
-        if (batch || observation || trust || capture) queueBindingChanges(db, commit.invalidation);
+        if (batch || observation || trust || capture || split) queueBindingChanges(db, commit.invalidation);
         if (placements)
             for (const auto &file : commit.changedLocalFiles) queueBindingFile(db, file);
     }

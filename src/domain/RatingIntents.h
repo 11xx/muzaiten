@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/ScanFile.h"
+#include "core/FileRatingObservation.h"
 
 #include <QByteArray>
 
@@ -36,6 +37,17 @@ struct RatingIntentStatus {
     std::optional<std::string> attempt;
 };
 
+struct RatingSplitChoice {
+    std::string link, left, right;
+    bool split;
+};
+
+struct RatingDifference {
+    std::string recording, file;
+    QByteArray basis;
+    std::optional<std::string> split = {};
+};
+
 struct RatingReviewRow {
     RatingTargetDecision target;
     std::optional<std::string> attempt;
@@ -44,12 +56,17 @@ struct RatingReviewRow {
     std::optional<std::int64_t> version;
     bool observedMissing = false;
     QString title, observation;
+    QString binding = {}, intendedFields = {};
+    std::optional<RatingDifference> difference = {};
+    bool retirementPending = false;
+    QByteArray observedBasis = {};
 };
 
 struct RatingJournalEntry {
     std::int64_t intent;
     std::string attempt;
     QByteArray manifest;
+    bool settled = false;
 };
 
 struct RatingMirrorClaim {
@@ -60,6 +77,7 @@ struct RatingMirrorClaim {
     ScanReadWitness witness;
     std::optional<unsigned> score;
     std::optional<std::string> capturedContent = {};
+    std::optional<FileRatingFields> correction = {};
     bool operator==(const RatingMirrorClaim &) const = default;
 };
 

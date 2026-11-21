@@ -17,6 +17,8 @@
 
 #include <QAction>
 #include <QDialog>
+#include <QInputDialog>
+#include <QLabel>
 #include <QPushButton>
 #include <QPixmap>
 #include <QTableWidget>
@@ -25,6 +27,7 @@
 
 #include <QApplication>
 #include <QEventLoop>
+#include <QElapsedTimer>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QJsonArray>
@@ -132,7 +135,7 @@ d::CatalogueItem link(const std::string &identity, const std::string &origin, co
     m::Value::Array parents;
     if (!supersedes.empty()) parents.push_back(text(supersedes));
     std::string_view left = from, right = to;
-    if (relation == "same-as" && left > right) std::swap(left, right);
+    if ((relation == "same-as" || relation == "same-listener") && left > right) std::swap(left, right);
     return record(m::RecordKind::Link, identity, {{"origin", text(origin)}, {"from", text(left)},
         {"relation", text(relation)}, {"to", text(right)}, {"state", text(state)}, {"at", number(1)},
         {"supersedes", {std::move(parents)}}});
@@ -191,7 +194,7 @@ thread_local bool measuringRuntime = false, projectedForFault = false, captureIn
 std::atomic_uint64_t ratingSql{0};
 thread_local bool ratingInTransaction = false;
 thread_local bool journalInTransaction = false, settlingInTransaction = false;
-enum class PublicationFault { None, Prepared, Published, Acknowledged };
+enum class PublicationFault { None, Prepared, Published, Acknowledged, Retiring };
 std::atomic<PublicationFault> publicationFault = PublicationFault::None;
 
 int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
@@ -254,6 +257,10 @@ int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
         }
         if (sql.starts_with("INSERT INTO ops_rating_publication")) journalInTransaction = true;
         if (sql.starts_with("UPDATE ops_rating_publication SET settled=1")) settlingInTransaction = true;
+        if (sql.starts_with("UPDATE ops_rating_publication SET manifest=") && publicationFault == PublicationFault::Retiring) {
+            std::cout << "Recovery original retired before retirement acknowledgement" << std::endl;
+            std::raise(SIGKILL);
+        }
         if (sql.starts_with("UPDATE ops_rating_intent SET delivered_native") && publicationFault == PublicationFault::Published) {
             std::cout << "File verified before durable completion" << std::endl;
             std::raise(SIGKILL);
@@ -1697,8 +1704,20 @@ int qualifyRatingIntents()
     return 0;
 }
 
-void useRatingReview(ScanRuntime &runtime, const QString &file, const QString &action)
+void useRatingReview(ScanRuntime &runtime, const QString &file, const QString &action, const QString &anchor = {},
+    const QString &mode = {})
 {
+    if (!anchor.isEmpty()) {
+        runtime.caller.post([anchor](AppCore &app) {
+            Track track;
+            track.path = anchor;
+            track.title = u"Rating fixture"_s;
+            app.player()->resetQueue({track}, 0);
+            app.player()->playAt(0, false);
+        });
+        require(QTest::qWaitFor([&] { return runtime.caller.player()->currentTrack().path == anchor; }, 5000),
+            "The isolated player did not hold the selected recording");
+    }
     const auto &environment = runtime.caller.environment();
     const LibraryReader::Paths paths{environment.libraryPath, environment.playlistPath,
         environment.historyPath, environment.featuresPath};
@@ -1727,23 +1746,90 @@ void useRatingReview(ScanRuntime &runtime, const QString &file, const QString &a
             if (candidate->windowTitle() == u"Pending rating writes"_s) review = candidate;
         return review != nullptr;
     }, 5000), "The native rating review dialog did not open");
+    const auto button = [&](const QString &text) -> QPushButton * {
+        for (auto *candidate : review->findChildren<QPushButton *>())
+            if (candidate->text() == text) return candidate;
+        return nullptr;
+    };
+    const auto press = [&](const QString &text) {
+        require(QTest::qWaitFor([&] { return button(text) && button(text)->isEnabled(); }, 5000),
+            "The requested file resolution is unavailable: " + text.toStdString());
+        button(text)->click();
+    };
+    if (!anchor.isEmpty()) {
+        press(u"Current recording copies"_s);
+        require(QTest::qWaitFor([&] { return review->windowTitle() == u"Recording rating differences"_s; }, 5000),
+            "The selected recording differences did not open");
+    }
+    if (mode == u"split"_s || mode == u"earlier"_s) {
+        const auto text = mode == u"split"_s ? u"Split recording match…"_s : u"Earlier splits…"_s;
+        require(QTest::qWaitFor([&] { return button(text) && button(text)->isEnabled(); }, 5000),
+            "Rating split action was not offered");
+        QTimer accept;
+        QObject::connect(&accept, &QTimer::timeout, review, [&] {
+            if (auto *dialog = review->findChild<QInputDialog *>()) dialog->accept();
+        });
+        accept.start(10);
+        press(text);
+        require(QTest::qWaitFor([&] { return review->windowTitle() == u"Rating corrections"_s; }, 5000),
+            "Native split did not open the correction review");
+    }
     auto *table = review->findChild<QTableWidget *>();
-    require(table && QTest::qWaitFor([&] { return table->rowCount() > 0; }, 5000), "The pending file was absent in review");
-    for (int row = 0; row < table->rowCount(); ++row) {
-        if (table->item(row, 0)->toolTip() != file) continue;
-        table->selectRow(row);
-        break;
+    require(table, "The file review table was absent");
+    if (action == u"No differences"_s) {
+        require(QTest::qWaitFor([&] {
+            for (auto *label : review->findChildren<QLabel *>())
+                if (label->text().startsWith(mode == u"split"_s || mode == u"earlier"_s
+                        ? u"No attributable file corrections"_s : u"No unresolved rating differences"_s)) return true;
+            return false;
+        }, 5000), "A decided or externally changed file appeared as a fresh proposal");
+        return;
+    }
+    const bool displayed = QTest::qWaitFor([&] {
+        for (int row = 0; row < table->rowCount(); ++row) {
+            if (table->item(row, 0)->toolTip() != file) continue;
+            if (!anchor.isEmpty() && table->item(row, 5)->text().isEmpty()) continue;
+            if (mode == u"split"_s || mode == u"earlier"_s) {
+                const auto prior = table->item(row, 2)->text();
+                if (!prior.contains(u"RATING = 85"_s) && !prior.contains(u"FMPS_RATING = 0.8500"_s)) continue;
+            }
+            table->selectRow(row);
+            return true;
+        }
+        return false;
+    }, 5000);
+    if (!displayed) {
+        for (const auto *label : review->findChildren<QLabel *>())
+            std::cerr << "Rating review message " << label->text().toStdString() << '\n';
+        for (int row = 0; row < table->rowCount(); ++row)
+            std::cerr << "Rating review row " << table->item(row, 0)->toolTip().toStdString() << " "
+                << table->item(row, 2)->text().toStdString() << '\n';
+        throw std::runtime_error("The requested file and its captured basis were absent in review");
     }
     const auto screenshots = qEnvironmentVariable("MZT_TEST_RATING_SHOTS");
     if (!screenshots.isEmpty()) {
-        const auto fileName = action == u"Apply"_s ? u"rating-apply.png"_s : u"rating-keep.png"_s;
+        const auto fileName = (mode.isEmpty() ? u"pending"_s : mode) + u"-"_s + action + u".png"_s;
         require(review->grab().save(QDir(screenshots).filePath(fileName)), "Could not save the offscreen rating review");
     }
-    QPushButton *button = nullptr;
-    for (auto *candidate : review->findChildren<QPushButton *>())
-        if (candidate->text() == action) button = candidate;
-    require(button && button->isEnabled(), "The requested file resolution is unavailable");
-    button->click();
+    if (action == u"Preview"_s) return;
+    if (action == u"Refuse stale correction"_s) {
+        auto edited = fileContents(file);
+        require(edited.contains("TITLE=Rating fixture"), "The unrelated fixture tag was missing");
+        edited.replace("TITLE=Rating fixture", "TITLE=Edited fixture");
+        QFile source(file);
+        require(source.open(QIODevice::WriteOnly | QIODevice::Truncate) && source.write(edited) == edited.size(),
+            "Could not edit a disposable rating fixture");
+        source.close();
+        press(u"Apply correction"_s);
+        require(QTest::qWaitFor([&] {
+            for (auto *label : review->findChildren<QLabel *>())
+                if (label->text().contains(u"no longer matches"_s)) return true;
+            return false;
+        }, 5000), "An intervening unrelated tag edit was treated as correction authority");
+        require(fileContents(file) == edited, "A stale correction changed the newer file");
+        return;
+    }
+    press(action);
     QTest::qWait(50);
 }
 
@@ -1786,6 +1872,18 @@ int publicationRuntime(int argc, char **argv)
             file(candidate), link(id("link"), installation.writerOrigin, candidate, "file-of", first.recording, "candidate")});
         return 0;
     }
+    if (operation == "--rating-publication-pair") {
+        const auto [installation, first, second] = [&] {
+            auto reader = take(d::CoreStore::open(path.corePath()));
+            const auto left = take(reader.ratingSelection(argv[4])), right = take(reader.ratingSelection(argv[5]));
+            require(left && right && left->recording != right->recording, "The pair must have independent recording keys");
+            return std::tuple{take(reader.installation()), *left, *right};
+        }();
+        auto owner = open(path, d::DomainOpen::ExistingPair);
+        const auto revision = id("link");
+        write(*owner, revision, {link(revision, installation.writerOrigin, first.recording, "same-as", second.recording)});
+        return 0;
+    }
     std::string selectedFile;
     const auto state = [&](std::string_view edit) {
         auto reader = d::CoreStore::open(path.corePath());
@@ -1802,10 +1900,77 @@ int publicationRuntime(int argc, char **argv)
         if (fault == "prepared") publicationFault = PublicationFault::Prepared;
         if (fault == "published") publicationFault = PublicationFault::Published;
         if (fault == "acknowledged") publicationFault = PublicationFault::Acknowledged;
+        if (fault == "retiring") publicationFault = PublicationFault::Retiring;
     }
     ScanRuntime runtime(profile, generation);
+    QElapsedTimer guiClock;
+    guiClock.start();
+    qint64 tickCount = 0, maximumGap = 0, previousTick = 0;
+    QTimer guiPulse;
+    QObject::connect(&guiPulse, &QTimer::timeout, &runtime.caller, [&] {
+        const auto now = guiClock.elapsed();
+        maximumGap = std::max(maximumGap, now - previousTick);
+        previousTick = now;
+        ++tickCount;
+    });
+    guiPulse.start(10);
     if (operation == "--rating-publication-rescan") {
         runtime.scan(QString::fromUtf8(argv[4]), true);
+        runtime.stop();
+        return 0;
+    }
+    if (operation == "--rating-publication-followup") {
+        const auto previous = take(take(d::CoreStore::open(path.corePath())).ratingReview({}));
+        const auto last = previous.empty() ? 0 : previous.front().target.id;
+        useRatingReview(runtime, QString::fromUtf8(argv[5]), QString::fromUtf8(argv[7]),
+            QString::fromUtf8(argv[4]), QString::fromUtf8(argv[6]));
+        const auto action = std::string_view(argv[7]);
+        if (action == "Apply" || action == "Apply correction" || action == "Keep file") {
+            const auto target = std::string(argv[5]);
+            require(QTest::qWaitFor([&] {
+                const auto rows = take(take(d::CoreStore::open(path.corePath())).ratingReview({}));
+                return std::ranges::any_of(rows, [&](const auto &entry) {
+                    return entry.target.id > last && entry.path == target
+                        && entry.target.state == (action == "Keep file" ? State::Cancelled : State::Published);
+                });
+            }, 15000), "The native follow-up did not complete for the selected file: " + target
+                + ". Last notice: " + runtime.notice.toStdString());
+            require(QTest::qWaitFor([&] {
+                const auto idle = await<Async::Result<bool>>([&](auto reply) {
+                    runtime.caller.queryValue(&runtime.caller, [](AppCore &core) {
+                        return !core.ratingSyncService()->running();
+                    }, std::move(reply));
+                });
+                return idle.ok() && *idle.value;
+            }, 15000), "The follow-up file worker did not finish: " + target);
+        }
+        runtime.stop();
+        return 0;
+    }
+    if (operation == "--rating-publication-stale-selection") {
+        const auto file = QString::fromUtf8(argv[4]);
+        const auto replacement = QString::fromUtf8(argv[5]);
+        std::optional<Track> held;
+        runtime.caller.post([&runtime, &held, file](AppCore &app) {
+            app.ratingSyncService()->selectTrackForRating(file, [&runtime, &held](Track track, QString error) {
+                QMetaObject::invokeMethod(&runtime.caller, [&held, track = std::move(track), error = std::move(error)] {
+                    require(error.isEmpty(), error.toStdString());
+                    held = track;
+                }, Qt::QueuedConnection);
+            });
+        });
+        require(QTest::qWaitFor([&] { return held.has_value() && held->localFile.has_value(); }, 5000),
+            "The selected row had no held file");
+        std::filesystem::rename(QFile::encodeName(replacement).toStdString(), QFile::encodeName(file).toStdString());
+        if (std::string_view(argv[6]) == "rescan") runtime.scan(QFileInfo(file).absolutePath(), true);
+        std::optional<RatingEditAck> result;
+        runtime.caller.post([&runtime, &result, held](AppCore &app) {
+            app.ratingSyncService()->applyIsolatedRating(*held, 99, [&runtime, &result](RatingEditAck reply) {
+                QMetaObject::invokeMethod(&runtime.caller, [&result, reply = std::move(reply)] { result = reply; }, Qt::QueuedConnection);
+            });
+        });
+        require(QTest::qWaitFor([&] { return result.has_value(); }, 5000)
+            && !result->error.isEmpty() && result->edit.isEmpty(), "The stale row rated the replacing file");
         runtime.stop();
         return 0;
     }
@@ -1846,6 +2011,16 @@ int publicationRuntime(int argc, char **argv)
             return terminal && (*terminal == State::Published || *terminal == State::Cancelled);
         return terminal && *terminal != State::Pending;
     }, 20000), "File publication did not settle. Last notice: " + runtime.notice.toStdString());
+    require(QTest::qWaitFor([&] {
+        const auto idle = await<Async::Result<bool>>([&](auto reply) {
+            runtime.caller.queryValue(&runtime.caller, [](AppCore &core) {
+                return !core.ratingSyncService()->running();
+            }, std::move(reply));
+        });
+        return idle.ok() && *idle.value;
+    }, 15000), "The file worker did not finish retirement");
+    guiPulse.stop();
+    std::cout << "GUI timer ticks " << tickCount << ", maximum gap " << maximumGap << " ms" << std::endl;
     runtime.stop();
     std::cout << "state " << static_cast<int>(*terminal) << std::endl;
     return 0;
@@ -2219,6 +2394,8 @@ std::filesystem::path localBindingBundle(const d::HistoryPath &source, const QDi
     const auto installation = take(core.installation());
     std::set<std::string> pending{file.placement.handle.file, file.capture.evidence, file.edition,
         file.capture.recording, recording, listen.id, listen.history};
+    const auto rating = take(core.groupedAnnotations(installation.listener, file.capture.recording, "rating/1"));
+    for (const auto &head : rating.heads) pending.insert(head.id);
     for (const auto &found : take(core.recordingSources(file.capture.recording))) {
         if (found.id != file.placement.handle.file) continue;
         for (const auto &binding : found.bindings) {
@@ -2287,12 +2464,27 @@ d::GenerationId restoreBindingBundle(const char *bridge, const QString &root, co
 
 void qualifyRestoration(const StoreGeneration &profile, const QDir &scratch, const QDir &album,
     const d::GenerationId &former, const d::HistoryPath &source, const Captured &original,
-    const std::string &first, const d::NativeListenOutcome &listen, const char *bridge)
+    const std::string &first, const d::NativeListenOutcome &listen, const char *bridge,
+    const std::function<void()> &verifyReadOnly)
 {
     std::cout << "Qualifying selected local and copied private bundles" << std::endl;
+    const auto formerInstallation = take(take(d::CoreStore::open(source.corePath())).installation());
+    {
+        auto owner = open(source, d::DomainOpen::ExistingPair);
+        take(submit<d::CoreCommandOutcome>(*owner, d::CoreCommand{id("edit"),
+            d::EditAnnotation{formerInstallation.listener, original.capture.recording, 123, d::RatingEdit{87}}, {}}));
+    }
     const auto bundle = localBindingBundle(source, scratch, first, listen, original);
     const auto local = restoreBindingBundle(bridge, profile.profile().root, bundle, &former);
     const auto localPath = take(d::HistoryPath::checked(profile.profile(), local));
+    {
+        const auto installed = take(take(d::CoreStore::open(localPath.corePath())).installation());
+        auto owner = open(localPath, d::DomainOpen::ExistingPair);
+        take(submit<d::CoreCommandOutcome>(*owner, d::CoreCommand{id("edit"),
+            d::SetOriginTrust{formerInstallation.writerOrigin, d::UserTrust::Grant}, {}}));
+        write(*owner, "restore-rating-listener", {link(id("link"), installed.writerOrigin, installed.listener,
+            "same-listener", formerInstallation.listener)});
+    }
     const rt::SourceWindow window{rt::SourceOccurrence{"before-restore", original.capture.recording,
         rt::OccurrenceSource{original.placement.handle.file, {}, original.capture.track}, original.edition}};
     {
@@ -2308,6 +2500,27 @@ void qualifyRestoration(const StoreGeneration &profile, const QDir &scratch, con
             present.placement.handle.file);
         require(take(take(d::HistoryStore::open(localPath)).find(listen.id)).has_value(),
             "Private restore lost the carried original listen");
+        const auto rating = take(d::CoreStore::open(localPath.corePath()));
+        const auto differences = take(rating.ratingDifferences(original.capture.recording));
+        if (!std::ranges::any_of(differences, [&present](const auto &entry) {
+            return entry.target.file == present.placement.handle.file && entry.intended == 87 && entry.difference
+                && entry.version.has_value();
+        })) {
+            const auto listener = take(rating.installation()).listener;
+            const std::array subjects{original.capture.recording, present.capture.recording};
+            const auto authorities = take(rating.personalViews(listener, subjects));
+            std::cerr << "Restored capture " << present.capture.recording << ", carried " << original.capture.recording << '\n';
+            for (const auto &view : authorities) {
+                std::cerr << "Rating view " << view.subject << " state " << static_cast<int>(view.active.state)
+                    << " heads " << view.ratings.heads.size() << " foreign " << view.ratings.foreign.size() << '\n';
+                for (const auto &item : take(rating.ratingDifferences(view.subject))) {
+                    std::cerr << "Difference " << item.target.file << " expected " << present.placement.handle.file
+                        << " state " << static_cast<int>(item.target.state) << " score " << item.intended.value_or(-1) << '\n';
+                }
+            }
+            throw std::runtime_error("A restored rating did not propose a freshly captured local copy");
+        }
+        require(take(rating.ratingIntents("")).empty(), "The restored rating armed executable work");
         restored.stop();
     }
     const auto foreignRoot = scratch.filePath(u"foreign"_s);
@@ -2322,6 +2535,28 @@ void qualifyRestoration(const StoreGeneration &profile, const QDir &scratch, con
     foreignRuntime.scan(album.path(), false, false, true);
     expect(lookup(foreignRuntime.caller, window, {}, {}).decisions, 0, rt::SourceReason::Unavailable, "");
     foreignRuntime.stop();
+    verifyReadOnly();
+
+    require(qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(profile.profile().root)), "Cannot reselect the local restored profile");
+    const auto target = album.filePath(u"b.flac"_s);
+    const auto other = album.filePath(u"a.flac"_s);
+    const auto outside = album.filePath(u"c.flac"_s);
+    const auto untouched = std::pair{digest(other), digest(outside)};
+    ScanRuntime restored(profile, local);
+    useRatingReview(restored, target, u"Apply"_s, target, u"restored"_s);
+    require(QTest::qWaitFor([&] {
+        const auto rating = take(d::CoreStore::open(localPath.corePath()));
+        const auto page = take(rating.ratingReview({}));
+        return std::ranges::any_of(page, [&](const auto &entry) {
+            return entry.path == target.toStdString() && entry.target.state == d::RatingIntentState::Published;
+        });
+    }, 15000), "Fresh native Apply did not publish the restored copy: " + restored.notice.toStdString());
+    restored.stop();
+    TagLib::FileRef file(QFile::encodeName(target).constData());
+    require(!file.isNull() && file.properties().value("RATING").toString() == TagLib::String("87")
+        && std::pair{digest(other), digest(outside)} == untouched,
+        "Fresh native Apply changed another restored file or published a different rating");
+    std::cout << "Fresh native Apply published only the selected restored copy" << std::endl;
 }
 
 d::CoreCommand bindingCommand(const d::CorePath &path, const QString &root, std::string name)
@@ -2635,8 +2870,8 @@ int qualifyBindings(const char *bridge)
         returned.stop();
     }
     require(!origin.empty(), "Selected generation lost its original writer identity");
-    qualifyRestoration(profile, QDir(scratch.path()), album, generation, path, second, first.capture.recording, playback, bridge);
-    writes.requireQuiet();
+    qualifyRestoration(profile, QDir(scratch.path()), album, generation, path, second, first.capture.recording, playback, bridge,
+        [&] { writes.requireQuiet(); });
     std::cout << "Runtime file identifiers, complete bucket, edition-pinned move and original listen qualified\n";
     return 0;
 }
@@ -3220,6 +3455,12 @@ int main(int argc, char **argv)
         if (argc == 5 && std::string_view(argv[1]) == "--binding-migration-read") return readBindingMigration(argv);
         if (argc == 3 && std::string_view(argv[1]) == "--file-rating-scan") return scanFileRatings(QString::fromUtf8(argv[2]));
         if (argc == 2 && std::string_view(argv[1]) == "--rating-intents") return qualifyRatingIntents();
+        if (argc == 6 && std::string_view(argv[1]) == "--rating-publication-pair")
+            return publicationRuntime(argc, argv);
+        if (argc == 7 && std::string_view(argv[1]) == "--rating-publication-stale-selection")
+            return publicationRuntime(argc, argv);
+        if (argc == 8 && std::string_view(argv[1]) == "--rating-publication-followup")
+            return publicationRuntime(argc, argv);
         if (argc == 4 && std::string_view(argv[1]) == "--rating-publication-init")
             return publicationRuntime(argc, argv);
         if (argc == 5 && (std::string_view(argv[1]) == "--rating-publication-restart"

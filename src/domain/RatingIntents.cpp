@@ -1,12 +1,18 @@
 #include "domain/RatingIntentsSql.h"
+#include "domain/RatingPublicationProof.h"
 
 #include "domain/CoreViewsInternal.h"
 #include "core/ScanReadWitness.h"
 #include "domain/FilePlacementsSql.h"
 #include "domain/binding/BindingWriter.h"
+#include "domain/binding/LocalFileBinding.h"
 #include "musicdata/ReaderRules.h"
+#include "musicdata/TransformRecords.h"
+
+#include <QDateTime>
 
 #include <QtEndian>
+#include <QCryptographicHash>
 
 #include <algorithm>
 #include <array>
@@ -120,10 +126,52 @@ struct FileContext {
     bool found;
 };
 
-State bindingState(const Database &db, CoreView &view, RowId file, const RecordingSource &source,
-    const AliasGroup &recordings)
+std::string_view databasePath(const Database &db)
 {
-    Query other(db, R"(SELECT to_term,state FROM link_key
+    return sqlite3_db_filename(db.get(), "main");
+}
+
+// Restored placement can have a new scanner-owned recording and edition.
+// The qualified restore links are the older selected identity for those
+// bytes. Unrelated accepted or contested links still prevent a write.
+std::optional<std::string> restoredRecording(const Database &db, CoreView &view, RowId file, const FileContext &capture)
+{
+    if (!capture.captured() || !capture.native()) return {};
+    const auto installation = readInstallation(db);
+    const auto witness = capture.witness();
+    Query rows(db, R"(SELECT previous.recording FROM ops_binding_source source
+        JOIN ops_binding_restore previous ON previous.file_rid=source.former_rid AND previous.target=source.target
+        JOIN link_key k ON k.from_rid=source.file_rid AND k.relation='file-of' AND k.to_term=source.target
+        WHERE source.file_rid=?1 AND source.rule=?7 AND previous.status='qualified'
+            AND k.state=3 AND ((source.capture_evidence=?2 AND source.digest=?3) OR EXISTS (
+                SELECT 1 FROM ops_rating_intent i JOIN ops_rating_act a ON a.edit=i.edit
+                JOIN ops_rating_publication p ON p.intent=i.intent
+                WHERE i.file_rid=source.file_rid AND i.disposition=12 AND p.settled=1
+                  AND i.delivered_native=?4 AND a.recording=previous.recording AND a.generation=?5 AND a.installation=?6))
+        ORDER BY previous.recording)", file, capture.evidence(), capture.content(), ByteView(witness),
+        installation.localGeneration, databasePath(db), binding::restoredBindingRule);
+    std::optional<std::string> restored;
+    while (rows.next()) {
+        view.budget.step();
+        if (!restored) restored.emplace(rows.text(0));
+        else if (view.sourceGroup(*restored).canonical != view.sourceGroup(rows.text(0)).canonical) return {};
+    }
+    return restored;
+}
+
+bool scannerAssociation(const Database &db, RowId file, RowId key)
+{
+    return !Query(db, R"(SELECT 1 FROM link_head h JOIN link l ON l.rid=h.rid
+        WHERE h.k=?2 AND l.state='accepted'
+          AND NOT EXISTS (SELECT 1 FROM ops_binding_scan_recording r WHERE r.file_rid=?1 AND r.revision_rid=h.rid)
+          AND NOT EXISTS (SELECT 1 FROM ops_file_slot_assertion s WHERE s.file_rid=?1 AND s.revision_rid=h.rid)
+        LIMIT 1)", file, key).next();
+}
+
+State bindingState(const Database &db, CoreView &view, RowId file, const RecordingSource &source,
+    const AliasGroup &recordings, bool restored)
+{
+    Query other(db, R"(SELECT to_term,state,k FROM link_key
         WHERE from_rid=?1 AND relation='file-of' AND state IN (2,3,4))", file);
     bool rejected = false;
     while (other.next()) {
@@ -133,8 +181,9 @@ State bindingState(const Database &db, CoreView &view, RowId file, const Recordi
             rejected = true;
             continue;
         }
-        if (state == LinkState::Conflicted
-            || std::ranges::none_of(source.bindings, [&](const auto &binding) { return binding.target == other.text(0); }))
+        if (state == LinkState::Conflicted) return State::BindingConflict;
+        if (std::ranges::none_of(source.bindings, [&](const auto &binding) { return binding.target == other.text(0); })
+            && (!restored || !scannerAssociation(db, file, other.integer(2))))
             return State::BindingConflict;
     }
     if (source.bindings.empty()) return rejected ? State::Ineligible : State::Candidate;
@@ -159,11 +208,14 @@ State bindingState(const Database &db, CoreView &view, RowId file, const Recordi
 State targetState(const Database &db, CoreView &view, RowId file, const RecordingSource &source,
     const AliasGroup &recordings, const FileContext &capture, bool selected)
 {
-    const auto binding = bindingState(db, view, file, source, recordings);
+    const auto inherited = restoredRecording(db, view, file, capture);
+    const auto subject = inherited ? std::string_view(*inherited) : capture.recording();
+    const bool restored = inherited && std::ranges::binary_search(recordings.members, subject);
+    const auto binding = bindingState(db, view, file, source, recordings, restored);
     if (binding != State::Pending) return binding;
     if (capture.found && !capture.present()) return State::Offline;
     if (!capture.captured() || capture.witness().empty()) return State::CaptureRequired;
-    if (!std::ranges::binary_search(recordings.members, capture.recording())) return State::BindingConflict;
+    if (!std::ranges::binary_search(recordings.members, subject)) return State::BindingConflict;
     const auto metadata = capture.metadata(view.budget);
     const auto rating = observeFileRating(metadata);
     if (!metadata.rawRatingFields || rating.state == FileRatingObservation::State::Scoped)
@@ -207,11 +259,137 @@ struct IntentCut {
     ScanReadWitness witness;
     std::optional<unsigned> score;
     std::optional<std::string> content;
+    std::optional<FileRatingFields> correction;
 };
 
-std::string_view databasePath(const Database &db)
+constexpr std::string_view splitRule = "org.muzaiten.rating-split/1";
+
+std::optional<RatingSplitChoice> splitLink(const Database &db, std::string_view id, const CoreInstallation &installation)
 {
-    return sqlite3_db_filename(db.get(), "main");
+    Query row(db, R"(SELECT leftid.public_id,k.to_term,l.state,k.state,r.body,
+         EXISTS(SELECT 1 FROM link_head h2 JOIN link l2 ON l2.rid=h2.rid
+             WHERE h2.k=k.k AND h2.rid<>l.rid AND l2.state='accepted')
+        FROM identity i JOIN link l ON l.rid=i.rid JOIN record r ON r.rid=l.rid
+        JOIN link_key k ON k.k=l.k JOIN link_head h ON h.k=k.k AND h.rid=l.rid
+        JOIN identity leftid ON leftid.rid=k.from_rid JOIN identity origin ON origin.rid=l.origin_rid
+        WHERE i.public_id=?1 AND k.relation='same-as' AND origin.public_id=?2)",
+        id, installation.writerOrigin);
+    if (!row.next() || prefix(row.text(0)) != "recording" || prefix(row.text(1)) != "recording" || row.integer(5))
+        return {};
+    const bool withdrawn = row.text(2) == "retracted";
+    if (withdrawn ? textMember(decodeRecord(row.bytes(4)), "rule") != splitRule
+                  : row.text(2) != "accepted" || row.integer(3) != static_cast<RowId>(LinkState::Accepted))
+        return {};
+    return RatingSplitChoice{std::string(id), std::string(row.text(0)), std::string(row.text(1)), withdrawn};
+}
+
+struct CorrectionKey {
+    std::string split;
+    RowId prior;
+};
+
+Bytes groupLinkBasis(const Database &db, const AliasGroup &recordings, GraphBudget &budget)
+{
+    std::vector<std::string> links;
+    for (const auto &recording : recordings.members) {
+        Query rows(db, R"(SELECT revision.public_id FROM identity source
+            JOIN link_key k ON k.from_rid=source.rid JOIN link_head h ON h.k=k.k
+            JOIN link l ON l.rid=h.rid JOIN identity revision ON revision.rid=l.rid
+            WHERE source.public_id=?1 AND k.relation='same-as' AND k.state=3 AND l.state='accepted')", recording);
+        while (rows.next()) {
+            budget.step();
+            if (links.size() == CatalogueBatch::maxRecords)
+                fail(CoreErrorCode::ResourceRefused, "Too many links in the recording rating basis");
+            links.emplace_back(rows.text(0));
+        }
+    }
+    std::ranges::sort(links);
+    return encodeRecord(strings(links));
+}
+
+Bytes freshGroupBasis(ByteView group, ByteView links, const std::optional<CorrectionKey> &correction = {})
+{
+    Value::Array basis;
+    basis.push_back(Value{Bytes(group.begin(), group.end())});
+    basis.push_back(Value{Bytes(links.begin(), links.end())});
+    if (correction) {
+        basis.push_back(stringValue(correction->split));
+        basis.push_back(Value{static_cast<std::uint64_t>(correction->prior)});
+    }
+    return encodeRecord(Value{std::move(basis)});
+}
+
+std::optional<RatingPublicationProof> attributableCorrection(const Database &db, CoreView &view,
+    const CoreInstallation &installation, const CorrectionKey &key, RowId file, const FileContext &capture,
+    const RecordingSource &source, ByteView heads, std::string_view ownEdit = {})
+{
+    const auto split = splitLink(db, key.split, installation);
+    if (!split || !split->split || !capture.captured() || !capture.native()) return {};
+    Query old(db, R"(SELECT a.recording,p.manifest,i.binding,i.delivered_native,a.revisions,a.basis
+        FROM ops_rating_publication p JOIN ops_rating_intent i ON i.intent=p.intent
+        JOIN ops_rating_act a ON a.edit=i.edit
+        WHERE i.intent=?1 AND i.file_rid=?2 AND i.disposition=12 AND p.settled=1
+            AND a.generation=?3 AND a.installation=?4 AND a.listener=?5
+            AND NOT EXISTS(SELECT 1 FROM ops_rating_intent newer
+                JOIN ops_rating_act b ON b.edit=newer.edit WHERE newer.file_rid=i.file_rid
+                AND newer.intent>i.intent AND b.listener=a.listener AND newer.edit<>?6))",
+        key.prior, file, installation.localGeneration, databasePath(db), installation.listener, ownEdit);
+    if (!old.next() || !std::ranges::equal(old.bytes(3), capture.witness())
+        || !std::ranges::equal(old.bytes(2), bindingBasis(source.bindings))) return {};
+    const auto &original = view.sourceGroup(old.text(0));
+    const auto &current = view.sourceGroup(capture.recording());
+    const auto includes = [](const AliasGroup &group, const std::string &recording) {
+        return std::ranges::binary_search(group.members, recording);
+    };
+    if (original.canonical == current.canonical ||
+        !((includes(original, split->left) && includes(current, split->right))
+          || (includes(original, split->right) && includes(current, split->left))))
+        return {};
+
+    const auto active = decodeRecord(heads), recorded = decodeRecord(old.bytes(4));
+    const auto *now = get<Value::Array>(&active), *then = get<Value::Array>(&recorded);
+    if (!now || !then
+        || !std::ranges::all_of(*now, [&](const Value &head) { return std::ranges::any_of(*then, [&](const Value &earlier) { return asText(earlier) == asText(head); }); }))
+        return {};
+    const auto splitRow = *identityRow(db, key.split);
+    bool cited = false;
+    for (const auto &revision : *then) {
+        view.budget.step();
+        if (Query(db, R"(SELECT 1 FROM identity i JOIN cites c ON c.revision_rid=i.rid
+            JOIN link_parent p ON p.parent=c.cited_rid WHERE i.public_id=?1 AND p.child=?2)",
+            asText(revision), splitRow).next()) {
+            cited = true;
+            break;
+        }
+    }
+    if (!cited) {
+        const auto originalBasis = decodeRecord(old.bytes(5));
+        const auto *originalFields = get<Value::Array>(&originalBasis);
+        if (!originalFields || originalFields->size() != 2) return {};
+        const auto *originalLinks = get<Bytes>(&(*originalFields)[1]);
+        if (!originalLinks) return {};
+        const auto links = decodeRecord(*originalLinks);
+        const auto *list = get<Value::Array>(&links);
+        if (!list) return {};
+        for (const auto &link : *list) {
+            view.budget.step();
+            if (Query(db, R"(SELECT 1 FROM link_parent p JOIN identity i ON i.rid=p.parent
+                WHERE p.child=?1 AND i.public_id=?2)", splitRow, asText(link)).next()) {
+                cited = true;
+                break;
+            }
+        }
+        if (!cited) return {};
+    }
+    const auto manifest = old.bytes(1);
+    auto proof = RatingPublicationProof::restore(QByteArray::fromRawData(
+        reinterpret_cast<const char *>(manifest.data()), static_cast<qsizetype>(manifest.size())));
+    if (!proof || proof->sideName.empty() || proof->sourcePath != capture.path()
+        || proof->output.device != capture.native()->device || proof->output.inode != capture.native()->inode
+        || proof->output.signature != capture.native()->signature
+        || observeFileRating(capture.metadata(view.budget)).fields != proof->intendedFields)
+        return {};
+    return std::move(*proof);
 }
 
 struct RatingAuthorization {
@@ -219,6 +397,9 @@ struct RatingAuthorization {
     AliasGroup recordings;
     std::optional<unsigned> score;
     std::vector<RecordingSource> files;
+    std::optional<CorrectionKey> correction = {};
+    Bytes heads = {};
+    std::string edit = {};
 };
 
 RatingAuthorization activeAct(const Database &db, CoreView &view, std::string_view edit)
@@ -231,29 +412,48 @@ RatingAuthorization activeAct(const Database &db, CoreView &view, std::string_vi
         staleClaim();
     const auto &recordings = view.sourceGroup(row.text(1));
     const auto listeners = readCanonical(db, AliasRelation::SameListener, row.text(0), GraphTrust{}, view.budget);
-    if (!std::ranges::equal(groupBasis(listeners, recordings), row.bytes(5))) staleClaim();
+    const auto original = decodeRecord(row.bytes(5));
+    const auto *basis = get<Value::Array>(&original);
+    if (!basis || basis->empty()) staleClaim();
+    const auto *fresh = get<Bytes>(&basis->front());
+    const auto group = groupBasis(listeners, recordings);
+    if (!std::ranges::equal(group, fresh ? ByteView(*fresh) : row.bytes(5))) staleClaim();
+    std::optional<CorrectionKey> correction;
+    if (fresh) {
+        if (basis->size() != 2 && basis->size() != 4) staleClaim();
+        const auto *links = get<Bytes>(&(*basis)[1]);
+        if (!links || *links != groupLinkBasis(db, recordings, view.budget)) staleClaim();
+    }
+    if (fresh && basis->size() == 4) {
+        const auto prior = get<std::uint64_t>(&basis->back());
+        if (!prior || !*prior || *prior > static_cast<std::uint64_t>(std::numeric_limits<RowId>::max())) staleClaim();
+        correction = CorrectionKey{std::string(asText((*basis)[2])), static_cast<RowId>(*prior)};
+    }
     const auto ratings = view.annotations(row.text(0), row.text(1), "rating/1");
     std::vector<std::string> heads;
     for (const auto &head : ratings.heads) heads.push_back(head.id);
     std::ranges::sort(heads);
-    if (ratings.conflict() || !ratings.current || heads.empty()
+    if (ratings.conflict() || (!correction && (!ratings.current || heads.empty()))
         || !std::ranges::equal(encodeRecord(strings(heads)), row.bytes(6)))
         staleClaim();
 
-    // The first revision of a local edit carries the grouping citations.
-    // At least one originally cited acceptance must still support each edge.
-    Query lostBasis(db, R"(SELECT 1 FROM cites c
-        JOIN link l ON l.rid=c.cited_rid
-        JOIN link_key k ON k.k=l.k
-        LEFT JOIN link_head h ON h.k=l.k AND h.rid=l.rid
-        WHERE c.revision_rid=?1 AND l.state='accepted' AND k.relation IN ('same-as','same-listener')
-        GROUP BY l.k,k.state HAVING k.state<>?2 OR count(h.rid)=0 LIMIT 1)",
-        *identityRow(db, heads.front()), static_cast<RowId>(LinkState::Accepted));
-    if (lostBasis.next()) staleClaim();
+    if (!fresh) {
+        // The first revision of a local edit carries the grouping citations.
+        // At least one originally cited acceptance must still support each edge.
+        Query lostBasis(db, R"(SELECT 1 FROM cites c
+            JOIN link l ON l.rid=c.cited_rid
+            JOIN link_key k ON k.k=l.k
+            LEFT JOIN link_head h ON h.k=l.k AND h.rid=l.rid
+            WHERE c.revision_rid=?1 AND l.state='accepted' AND k.relation IN ('same-as','same-listener')
+            GROUP BY l.k,k.state HAVING k.state<>?2 OR count(h.rid)=0 LIMIT 1)",
+            *identityRow(db, heads.front()), static_cast<RowId>(LinkState::Accepted));
+        if (lostBasis.next()) staleClaim();
+    }
 
     auto files = view.ratingFiles(row.text(1));
     return {installation, recordings,
-        row.null(2) ? std::nullopt : std::optional(static_cast<unsigned>(row.integer(2))), std::move(files)};
+        row.null(2) ? std::nullopt : std::optional(static_cast<unsigned>(row.integer(2))), std::move(files),
+        std::move(correction), encodeRecord(strings(heads)), std::string(edit)};
 }
 
 IntentCut activeFile(const Database &db, CoreView &view, const RatingAuthorization &act, RowId intent)
@@ -271,12 +471,21 @@ IntentCut activeFile(const Database &db, CoreView &view, const RatingAuthorizati
 
     const auto file = publicId(db, fileRow);
     const auto source = std::ranges::lower_bound(act.files, file, {}, &RecordingSource::id);
+    const auto inherited = restoredRecording(db, view, fileRow, capture);
     if (source == act.files.end() || source->id != file
-        || bindingState(db, view, fileRow, *source, act.recordings) != State::Pending
+        || bindingState(db, view, fileRow, *source, act.recordings,
+            inherited && std::ranges::binary_search(act.recordings.members, *inherited)) != State::Pending
         || !std::ranges::equal(bindingBasis(source->bindings), row.bytes(3)))
         staleClaim();
+    std::optional<FileRatingFields> correction;
+    if (act.correction) {
+        const auto proof = attributableCorrection(db, view, act.installation, *act.correction,
+            fileRow, capture, *source, act.heads, act.edit);
+        if (!proof) staleClaim();
+        correction = proof->previousFields;
+    }
     return {act.installation.localGeneration, file, capture.path(), std::string(capture.evidence()), capture.version(),
-        act.installation.frontier, *capture.native(), act.score, capture.content()};
+        act.installation.frontier, *capture.native(), act.score, capture.content(), std::move(correction)};
 }
 
 IntentCut activeIntent(const Database &db, RowId intent)
@@ -285,6 +494,206 @@ IntentCut activeIntent(const Database &db, RowId intent)
     if (!row.next()) fail(CoreErrorCode::Unheld, "Unknown rating intent");
     CoreView view(db, {});
     return activeFile(db, view, activeAct(db, view, row.text(0)), intent);
+}
+
+std::optional<RatingAuthorization> currentRating(const Database &db, CoreView &view, std::string_view recording,
+    Bytes &heads, bool forCorrection = false)
+{
+    const auto installation = readInstallation(db);
+    if (!checkBindingInstallation(db)) return {};
+    const auto personal = view.personal(installation.listener, recording, {});
+    if (personal.ratings.conflict() || (!forCorrection && (!personal.ratings.current
+        || (personal.active.state != PersonalState::Set && personal.active.state != PersonalState::Cleared))))
+        return {};
+    std::vector<std::string> revisions;
+    for (const auto &head : personal.ratings.heads) revisions.push_back(head.id);
+    std::ranges::sort(revisions);
+    heads = encodeRecord(strings(revisions));
+    const auto &recordings = view.sourceGroup(recording);
+    return RatingAuthorization{installation, recordings, personal.active.score, view.ratingFiles(recording)};
+}
+
+QByteArray differenceBasis(const RatingAuthorization &act, const AliasGroup &listeners,
+    const FileContext &capture, ByteView binding, ByteView heads, ByteView links, State state,
+    std::string_view recording, std::string_view file,
+    std::optional<std::string_view> correction = {})
+{
+    Value::Array fields;
+    fields.push_back(stringValue(act.installation.localGeneration));
+    fields.push_back(stringValue(recording));
+    fields.push_back(stringValue(file));
+    fields.push_back(Value{std::uint64_t(capture.found ? capture.version() : 0)});
+    fields.push_back(stringValue(capture.evidence()));
+    fields.push_back(Value{capture.captured() ? capture.witness() : Bytes{}});
+    fields.push_back(Value{Bytes(binding.begin(), binding.end())});
+    fields.push_back(Value{Bytes(heads.begin(), heads.end())});
+    fields.push_back(Value{Bytes(links.begin(), links.end())});
+    fields.push_back(Value{groupBasis(listeners, act.recordings)});
+    fields.push_back(Value{static_cast<std::uint64_t>(state)});
+    if (correction) fields.push_back(stringValue(*correction));
+    const auto encoded = encodeRecord(Value{std::move(fields)});
+    return QCryptographicHash::hash(QByteArrayView(reinterpret_cast<const char *>(encoded.data()),
+        static_cast<qsizetype>(encoded.size())), QCryptographicHash::Sha256);
+}
+
+QString bindingLabel(const RecordingSource &source)
+{
+    QStringList locations;
+    for (const auto &binding : source.bindings)
+        locations.push_back(QString::fromStdString(binding.release.value_or(binding.target)));
+    locations.removeDuplicates();
+    return locations.join(QStringLiteral(", "));
+}
+
+QByteArray fileDecisionBasis(const FileContext &capture, ByteView binding)
+{
+    Value::Array basis;
+    basis.push_back(stringValue(capture.evidence()));
+    basis.push_back(Value{capture.witness()});
+    basis.push_back(Value{Bytes(binding.begin(), binding.end())});
+    const auto encoded = encodeRecord(Value{std::move(basis)});
+    return QCryptographicHash::hash(QByteArrayView(reinterpret_cast<const char *>(encoded.data()), encoded.size()),
+        QCryptographicHash::Sha256);
+}
+
+QString rawRatingLabel(const FileRatingFields &fields)
+{
+    QStringList labels;
+    if (fields.rating) labels.push_back(QStringLiteral("RATING = ") + fields.rating->join(QStringLiteral(" | ")));
+    if (fields.fmps) labels.push_back(QStringLiteral("FMPS_RATING = ") + fields.fmps->join(QStringLiteral(" | ")));
+    return labels.join(QStringLiteral("\n"));
+}
+
+void describeRatingFile(RatingReviewRow &item, const MetadataBlob::FullMetadata &metadata)
+{
+    item.title = metadata.tags.value(QStringLiteral("TITLE")).value(0);
+    const auto observed = observeFileRating(metadata);
+    item.observed = observed.value;
+    using Observation = FileRatingObservation::State;
+    item.observedMissing = observed.state == Observation::Missing;
+    switch (observed.state) {
+    case Observation::Scoped: item.observation = QStringLiteral("Partial stream evidence"); break;
+    case Observation::Ambiguous: item.observation = QStringLiteral("Conflicting rating tags"); break;
+    case Observation::Invalid: item.observation = QStringLiteral("Invalid rating tag"); break;
+    case Observation::Unsupported: item.observation = QStringLiteral("Unknown rating format"); break;
+    case Observation::Exact:
+    case Observation::Missing: break;
+    }
+    const auto raw = rawRatingLabel(observed.fields);
+    if (!raw.isEmpty()) {
+        if (!item.observation.isEmpty()) item.observation += QStringLiteral("\n");
+        item.observation += raw;
+    }
+}
+
+bool alreadyDecided(const Database &db, const RatingAuthorization &act, const FileContext &capture,
+    RowId file, ByteView binding, ByteView heads, ByteView group, ByteView links)
+{
+    const auto native = capture.captured() ? capture.witness() : Bytes{};
+    return Query(db, R"(SELECT 1 FROM ops_rating_intent i JOIN ops_rating_act a ON a.edit=i.edit
+        WHERE i.file_rid=?1 AND a.listener=?2 AND a.generation=?3 AND a.installation=?4
+          AND a.revisions=?5 AND a.basis IN (?6,?11) AND i.binding=?7
+          AND i.version IS ?8 AND i.evidence IS ?9 AND i.native IS ?10 AND i.disposition IN (0,6,9,11,12,13,14,15)
+        LIMIT 1)", file, act.installation.listener, act.installation.localGeneration, databasePath(db),
+        heads, group, binding, capture.found ? std::optional(capture.version()) : std::nullopt,
+        capture.evidence().empty() ? std::nullopt : std::optional(capture.evidence()),
+        native.empty() ? std::nullopt : std::optional(ByteView(native)), ByteView(freshGroupBasis(group, links))).next();
+}
+
+std::optional<RatingReviewRow> fileDifference(const Database &db, CoreView &view, std::string_view recording,
+    const RatingAuthorization &act, const AliasGroup &listeners, const RecordingSource &source, ByteView heads, ByteView links)
+{
+    const auto file = *identityRow(db, source.id);
+    const FileContext capture(db, file);
+    const auto binding = bindingBasis(source.bindings);
+    const auto group = groupBasis(listeners, act.recordings);
+    const auto state = targetState(db, view, file, source, act.recordings, capture, true);
+    if (source.bindings.empty() || !capture.found
+        || alreadyDecided(db, act, capture, file, binding, heads, group, links))
+        return {};
+    std::optional<MetadataBlob::FullMetadata> metadata;
+    if (capture.captured()) {
+        metadata = capture.metadata(view.budget);
+        const auto observed = observeFileRating(*metadata);
+        if ((act.score && observed.value == static_cast<int>(*act.score))
+            || (!act.score && observed.state == FileRatingObservation::State::Missing))
+            return {};
+    }
+    RatingReviewRow row{{-file, source.id, state == State::Pending ? State::NeedsApply : state}, {},
+        capture.path(), std::string(recording), {}, act.score ? std::optional(static_cast<int>(*act.score)) : std::nullopt,
+        {}, {}, false, {}, {}, bindingLabel(source)};
+    if (state == State::Pending) row.version = capture.version();
+    if (metadata) describeRatingFile(row, *metadata);
+    row.difference = RatingDifference{std::string(recording), source.id,
+        differenceBasis(act, listeners, capture, binding, heads, links, state, recording, source.id)};
+    return row;
+}
+
+RatingTargetDecision keepDifference(const Database &db, std::string_view edit, std::string_view recording,
+    const RatingAuthorization &act, const FileContext &capture, RowId file, std::string_view fileId,
+    ByteView binding, ByteView heads, ByteView group, bool apply)
+{
+    const auto native = capture.captured() ? capture.witness() : Bytes{};
+    if (const auto expected = capture.native(); capture.captured() && expected && scanPathWitness(capture.path()) != expected)
+        staleClaim();
+    write(db, "INSERT INTO identity(public_id,required_kind) VALUES(?1,'edit')", edit);
+    write(db, "INSERT INTO ops_rating_act VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        edit, act.installation.listener, recording, act.score ? std::optional(static_cast<RowId>(*act.score)) : std::nullopt,
+        act.installation.localGeneration, databasePath(db), group, heads);
+    const auto state = apply ? State::Pending : State::Cancelled;
+    if (apply) {
+        write(db, R"(UPDATE ops_rating_intent SET disposition=?3,attempt=NULL,claimed_frontier=NULL
+            WHERE file_rid=?1 AND disposition=0 AND EXISTS (
+                SELECT 1 FROM ops_rating_act a WHERE a.edit=ops_rating_intent.edit AND a.listener=?2))",
+            file, act.installation.listener, static_cast<RowId>(State::Superseded));
+    }
+    write(db, R"(INSERT INTO ops_rating_intent(edit,file_rid,disposition,version,evidence,binding,native)
+        VALUES(?1,?2,?3,?4,?5,?6,?7))", edit, file, static_cast<RowId>(state),
+        capture.found ? std::optional(capture.version()) : std::nullopt,
+        capture.evidence().empty() ? std::nullopt : std::optional(capture.evidence()),
+        binding, native.empty() ? std::nullopt : std::optional(ByteView(native)));
+    const auto intent = db.inserted();
+    if (apply) (void)activeIntent(db, intent);
+    return {intent, std::string(fileId), state};
+}
+
+struct CorrectionRow {
+    RatingReviewRow row;
+    std::optional<unsigned> score;
+    Bytes binding, group;
+};
+
+std::optional<CorrectionRow> correctionRow(const Database &db, CoreView &view,
+    std::string_view split, const RecordingSource &source, std::string_view recording,
+    const RatingAuthorization &act, ByteView heads, ByteView links)
+{
+    const auto file = *identityRow(db, source.id);
+    Query recent(db, R"(SELECT i.intent FROM ops_rating_intent i JOIN ops_rating_act a ON a.edit=i.edit
+        WHERE i.file_rid=?1 AND a.listener=?2 AND a.generation=?3 AND a.installation=?4
+        ORDER BY i.intent DESC LIMIT 1)", file, act.installation.listener, act.installation.localGeneration, databasePath(db));
+    if (!recent.next()) return {};
+    CorrectionKey key{std::string(split), recent.integer(0)};
+    const FileContext capture(db, file);
+    if (targetState(db, view, file, source, act.recordings, capture, true) != State::Pending) return {};
+    const auto proof = attributableCorrection(db, view, act.installation, key, file, capture, source, heads);
+    if (!proof) return {};
+    const auto original = observeRatingFields(proof->previousFields);
+    const auto supported = original.state == FileRatingObservation::State::Exact
+        || original.state == FileRatingObservation::State::Missing;
+    const auto state = supported ? State::NeedsApply : State::Unsupported;
+    const auto listeners = readCanonical(db, AliasRelation::SameListener, act.installation.listener, GraphTrust{}, view.budget);
+    auto binding = bindingBasis(source.bindings);
+    RatingReviewRow row{{-file, source.id, state}, {}, capture.path(), std::string(recording), {}, original.value,
+        {}, supported ? std::optional(capture.version()) : std::nullopt, false, {}, {}, bindingLabel(source)};
+    describeRatingFile(row, capture.metadata(view.budget));
+    row.intendedFields = original.state == FileRatingObservation::State::Missing ? QStringLiteral("No rating tags")
+        : rawRatingLabel(original.fields);
+    row.difference = RatingDifference{std::string(recording), source.id,
+        differenceBasis(act, listeners, capture, binding, heads, links, state, recording, source.id, key.split + "/" + std::to_string(key.prior)),
+        key.split};
+    const auto score = original.value ? std::optional(static_cast<unsigned>(*original.value)) : std::nullopt;
+    auto group = freshGroupBasis(groupBasis(listeners, act.recordings), links, key);
+    return CorrectionRow{std::move(row), score, std::move(binding), std::move(group)};
 }
 
 }
@@ -325,14 +734,16 @@ void checkLocalRatingSelection(const Database &db, const RatingSelection &select
     const auto file = identityRow(db, selected.file);
     if (!file) staleClaim();
     FileContext capture(db, *file);
-    if (!capture.captured() || capture.version() != selected.version || capture.recording() != selected.recording
+    if (!capture.captured() || capture.version() != selected.version
         || (selected.selectedSource && (capture.native() != selected.selectedSource
             || scanPathWitness(capture.path()) != selected.selectedSource)))
         staleClaim();
     CoreView view(db, {{}, cancelled});
+    const auto inherited = restoredRecording(db, view, *file, capture);
+    if ((inherited ? std::string_view(*inherited) : capture.recording()) != selected.recording) staleClaim();
     const auto files = view.ratingFiles(selected.recording);
     const auto source = std::ranges::find(files, selected.file, &RecordingSource::id);
-    if (source == files.end() || bindingState(db, view, *file, *source, subjects) != State::Pending)
+    if (source == files.end() || bindingState(db, view, *file, *source, subjects, inherited.has_value()) != State::Pending)
         staleClaim();
 }
 
@@ -349,13 +760,15 @@ std::optional<RatingSelection> selectFileRating(const Database &db, std::string_
         FileContext capture(db, fileRow);
         if (!capture.captured()) return {};
         CoreView view(db, {});
-        const auto &recordings = view.sourceGroup(capture.recording());
-        const auto files = view.ratingFiles(capture.recording());
+        const auto inherited = restoredRecording(db, view, fileRow, capture);
+        const auto subject = inherited ? std::string_view(*inherited) : capture.recording();
+        const auto &recordings = view.sourceGroup(subject);
+        const auto files = view.ratingFiles(subject);
         const auto source = std::ranges::find(files, file.text(1), &RecordingSource::id);
-        if (source == files.end() || bindingState(db, view, fileRow, *source, recordings) != State::Pending)
+        if (source == files.end() || bindingState(db, view, fileRow, *source, recordings, inherited.has_value()) != State::Pending)
             return {};
-        return RatingSelection{readInstallation(db).listener, std::string(capture.recording()),
-            std::string(file.text(1)), capture.version(), observeFileRating(capture.metadata(view.budget)).value};
+        return RatingSelection{readInstallation(db).listener, std::string(subject),
+            std::string(file.text(1)), capture.version(), observeFileRating(capture.metadata(view.budget)).value, capture.native()};
     }
     return {};
 }
@@ -444,7 +857,9 @@ std::vector<RatingIntentStatus> readRatingIntents(const Database &db, std::strin
 
 std::vector<RatingReviewRow> readRatingReview(const Database &db, std::optional<RowId> before)
 {
-    Query rows(db, R"(SELECT i.intent,f.public_id,i.disposition,i.attempt,a.recording,a.edit,a.score,i.file_rid
+    Query rows(db, R"(SELECT i.intent,f.public_id,i.disposition,i.attempt,a.recording,a.edit,a.score,i.file_rid,
+        EXISTS(SELECT 1 FROM ops_rating_publication p WHERE p.intent=i.intent AND p.settled=1
+            AND substr(p.manifest,1,4)<>x'00000002')
         FROM ops_rating_intent i JOIN ops_rating_act a ON a.edit=i.edit JOIN identity f ON f.rid=i.file_rid
         WHERE i.intent<?1 AND a.installation=?2 AND a.generation=?3 ORDER BY i.intent DESC LIMIT 32)",
         before.value_or(std::numeric_limits<RowId>::max()), databasePath(db), readInstallation(db).localGeneration);
@@ -459,38 +874,148 @@ std::vector<RatingReviewRow> readRatingReview(const Database &db, std::optional<
             capture.found ? capture.path() : std::string{},
             std::string(rows.text(4)), std::string(rows.text(5)),
             rows.null(6) ? std::nullopt : std::optional(static_cast<int>(rows.integer(6))), {}, {}, false, {}, {}});
-        if (capture.captured()) {
-            item.version = capture.version();
-            const auto metadata = capture.metadata(view.budget);
-            item.title = metadata.tags.value(QStringLiteral("TITLE")).value(0);
-            const auto observed = observeFileRating(metadata);
-            item.observed = observed.value;
-            using Observation = FileRatingObservation::State;
-            item.observedMissing = observed.state == Observation::Missing;
-            switch (observed.state) {
-            case Observation::Scoped: item.observation = QStringLiteral("Partial stream evidence"); break;
-            case Observation::Ambiguous: item.observation = QStringLiteral("Conflicting rating tags"); break;
-            case Observation::Invalid: item.observation = QStringLiteral("Invalid rating tag"); break;
-            case Observation::Unsupported: item.observation = QStringLiteral("Unknown rating format"); break;
-            case Observation::Exact:
-            case Observation::Missing: break;
+        item.retirementPending = item.target.state == State::Published && rows.integer(8);
+        if (capture.captured()) describeRatingFile(item, capture.metadata(view.budget));
+        try {
+            const auto act = activeAct(db, view, item.edit);
+            const auto source = std::ranges::lower_bound(act.files, item.target.file, {}, &RecordingSource::id);
+            if (source != act.files.end() && source->id == item.target.file) {
+                item.binding = bindingLabel(*source);
+                if (targetState(db, view, rows.integer(7), *source, act.recordings, capture, true) == State::Pending) {
+                    item.version = capture.version();
+                    item.observedBasis = fileDecisionBasis(capture, bindingBasis(source->bindings));
+                }
             }
-        }
-        if (item.target.state == State::Pending) {
-            try {
-                (void)activeFile(db, view, activeAct(db, view, item.edit), item.target.id);
-            } catch (const Failure &error) {
-                if (error.error.code != CoreErrorCode::StaleRevision) throw;
-                item.target.state = State::Stale;
-            }
+            if (item.target.state == State::Pending) (void)activeFile(db, view, act, item.target.id);
+        } catch (const Failure &error) {
+            if (error.error.code != CoreErrorCode::StaleRevision) throw;
+            if (item.target.state == State::Pending) item.target.state = State::Stale;
         }
     }
     return result;
 }
 
+std::vector<RatingSplitChoice> readRatingSplits(const Database &db, std::string_view recording)
+{
+    if (!localRatingInstallation(db)) return {};
+    const auto file = identityRow(db, recording);
+    if (!file) return {};
+    const auto installation = readInstallation(db);
+    Query heads(db, R"(WITH keys AS (
+            SELECT k FROM link_key WHERE from_rid=?1 AND relation='same-as'
+            UNION SELECT k FROM link_key WHERE to_rid=?1 AND relation='same-as')
+        SELECT i.public_id FROM keys JOIN link_head h ON h.k=keys.k
+        JOIN link l ON l.rid=h.rid JOIN identity o ON o.rid=l.origin_rid JOIN identity i ON i.rid=l.rid
+        WHERE o.public_id=?2 AND l.state IN ('accepted','retracted')
+        ORDER BY h.rid DESC LIMIT ?3)", *file, installation.writerOrigin, maxRatingIntentPage);
+    std::vector<RatingSplitChoice> choices;
+    while (heads.next()) {
+        if (auto split = splitLink(db, heads.text(0), installation)) choices.push_back(std::move(*split));
+    }
+    return choices;
+}
+
+CatalogueCommit splitRatingBinding(const Database &db, std::string_view accepted, std::string_view revision,
+    const std::function<bool()> &cancelled)
+{
+    if (!localRatingInstallation(db)) staleClaim();
+    const auto installation = readInstallation(db);
+    const auto split = splitLink(db, accepted, installation);
+    if (!split || split->split) staleClaim();
+    auto body = object();
+    for (const auto &[key, value] : {std::pair{"id", revision}, {"origin", std::string_view(installation.writerOrigin)},
+             {"from", std::string_view(split->left)}, {"to", std::string_view(split->right)},
+             {"relation", std::string_view("same-as")}, {"rule", splitRule}, {"state", std::string_view("retracted")}})
+        setMember(body, key, stringValue(value));
+    setMember(body, "at", Value{static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch())});
+    Value::Array supersedes;
+    supersedes.push_back(stringValue(accepted));
+    setMember(body, "supersedes", Value{std::move(supersedes)});
+    const auto encoded = encodeRecord(body);
+    const CatalogueRecord record{RecordKind::Link, encoded};
+    return acceptCatalogue(db, {{Carrier::Mlb, installation.writerOrigin, {}, {}}, std::span(&record, 1)}, cancelled);
+}
+
+std::vector<RatingReviewRow> readRatingDifferences(const Database &db, std::string_view recording,
+    std::optional<std::string_view> split)
+{
+    CoreView view(db, {});
+    if (split) {
+        if (!localRatingInstallation(db)) return {};
+        checkIdentity(*split, "link");
+        const auto binding = splitLink(db, *split, readInstallation(db));
+        if (!binding || !binding->split || (recording != binding->left && recording != binding->right))
+            staleClaim();
+        std::vector<RatingReviewRow> result;
+        if (view.sourceGroup(binding->left).canonical == view.sourceGroup(binding->right).canonical) return result;
+        for (const auto &side : {binding->left, binding->right}) {
+            Bytes heads;
+            const auto act = currentRating(db, view, side, heads, true);
+            if (!act) continue;
+            if (act->files.size() > CatalogueBatch::maxRecords)
+                fail(CoreErrorCode::ResourceRefused, "Too many files in the split rating review");
+            const auto links = groupLinkBasis(db, act->recordings, view.budget);
+            for (const auto &source : act->files) {
+                view.budget.step();
+                const auto file = *identityRow(db, source.id);
+                const FileContext capture(db, file);
+                if (!capture.captured() || !std::ranges::binary_search(view.sourceGroup(side).members, capture.recording()))
+                    continue;
+                if (auto row = correctionRow(db, view, *split, source, capture.recording(), *act, heads, links))
+                    result.push_back(std::move(row->row));
+            }
+        }
+        return result;
+    }
+    Bytes heads;
+    const auto act = currentRating(db, view, recording, heads);
+    if (!act) return {};
+    if (act->files.size() > CatalogueBatch::maxRecords)
+        fail(CoreErrorCode::ResourceRefused, "Too many files in the recording rating review");
+    const auto listeners = readCanonical(db, AliasRelation::SameListener, act->installation.listener, GraphTrust{}, view.budget);
+    const auto links = groupLinkBasis(db, act->recordings, view.budget);
+    std::vector<RatingReviewRow> result;
+    for (const auto &source : act->files) {
+        view.budget.step();
+        if (auto row = fileDifference(db, view, recording, *act, listeners, source, heads, links))
+            result.push_back(std::move(*row));
+    }
+    return result;
+}
+
+RatingTargetDecision resolveRatingDifference(const Database &db, const ResolveRatingDifference &resolution,
+    std::string_view edit)
+{
+    const auto &selected = resolution.selection;
+    CoreView view(db, {});
+    Bytes heads;
+    auto act = currentRating(db, view, selected.recording, heads, selected.split.has_value());
+    if (!act) staleClaim();
+    const auto source = std::ranges::find(act->files, selected.file, &RecordingSource::id);
+    if (source == act->files.end()) staleClaim();
+    const auto links = groupLinkBasis(db, act->recordings, view.budget);
+    if (selected.split) {
+        const auto correction = correctionRow(db, view, *selected.split, *source, selected.recording, *act, heads, links);
+        if (!correction || correction->row.difference->basis != selected.basis || (resolution.apply && !correction->row.version))
+            staleClaim();
+        const auto file = *identityRow(db, selected.file);
+        act->score = correction->score;
+        return keepDifference(db, edit, selected.recording, *act, FileContext(db, file), file, selected.file,
+            correction->binding, heads, correction->group, resolution.apply);
+    }
+    const auto listeners = readCanonical(db, AliasRelation::SameListener, act->installation.listener, GraphTrust{}, view.budget);
+    const auto current = fileDifference(db, view, selected.recording, *act, listeners, *source, heads, links);
+    if (!current || current->difference->basis != selected.basis || (resolution.apply && !current->version))
+        staleClaim();
+    const auto file = *identityRow(db, selected.file);
+    return keepDifference(db, edit, selected.recording, *act, FileContext(db, file), file, selected.file,
+        bindingBasis(source->bindings), heads, freshGroupBasis(groupBasis(listeners, act->recordings), links), resolution.apply);
+}
+
 void changeRatingIntent(const Database &db, const ChangeRatingIntent &change, std::string_view attempt)
 {
-    Query row(db, R"(SELECT i.disposition,i.attempt,a.generation,a.installation,i.edit,i.file_rid FROM ops_rating_intent i
+    Query row(db, R"(SELECT i.disposition,i.attempt,a.generation,a.installation,i.edit,i.file_rid,i.binding,i.native,i.evidence
+        FROM ops_rating_intent i
         JOIN ops_rating_act a ON a.edit=i.edit WHERE i.intent=?1)", change.intent);
     if (!row.next()) fail(CoreErrorCode::Unheld, "Unknown rating intent");
     const auto prior = row.null(1) ? std::nullopt : std::optional(row.text(1));
@@ -521,6 +1046,11 @@ void changeRatingIntent(const Database &db, const ChangeRatingIntent &change, st
             staleClaim();
         const auto basis = bindingBasis(source->bindings);
         const auto witness = capture.witness();
+        const bool same = change.observedBasis.isEmpty()
+            ? std::ranges::equal(row.bytes(6), basis) && std::ranges::equal(row.bytes(7), witness)
+                && row.text(8) == capture.evidence()
+            : change.observedBasis == fileDecisionBasis(capture, basis);
+        if (!same || scanPathWitness(capture.path()) != capture.native()) staleClaim();
         write(db, R"(UPDATE ops_rating_intent SET disposition=0,version=?2,evidence=?3,binding=?4,
             native=?5,attempt=NULL,claimed_frontier=NULL WHERE intent=?1)", change.intent, capture.version(),
             capture.evidence(), ByteView(basis), ByteView(witness));
@@ -537,7 +1067,7 @@ RatingMirrorClaim readRatingClaim(const Database &db, RowId intent, std::string_
     if (!row.next() || row.null(0)) staleClaim();
     const auto cut = activeIntent(db, intent);
     return {intent, std::string(attempt), cut.generation, cut.file, cut.path, cut.evidence, cut.version,
-        static_cast<std::uint64_t>(row.integer(0)), cut.witness, cut.score, cut.content};
+        static_cast<std::uint64_t>(row.integer(0)), cut.witness, cut.score, cut.content, cut.correction};
 }
 
 }

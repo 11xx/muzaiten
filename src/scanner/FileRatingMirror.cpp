@@ -114,6 +114,12 @@ std::expected<FileRatingFields, FileRatingMirrorFailure> projectFileRating(const
     const FileRatingEdit &edit)
 {
     if (std::holds_alternative<ClearFileRating>(edit)) return FileRatingFields{};
+    if (const auto *restore = std::get_if<RestoreFileRating>(&edit)) {
+        const auto observed = observeRatingFields(restore->fields);
+        if (observed.state != FileRatingObservation::State::Exact && observed.state != FileRatingObservation::State::Missing)
+            return refuse(Code::RatingMismatch);
+        return restore->fields;
+    }
     const auto value = std::get<SetFileRating>(edit).value;
     if (value < 0 || value > 100) return refuse(Code::InvalidEdit);
     if (before.rating && before.rating->size() == 1 && (!before.fmps || before.fmps->size() == 1)

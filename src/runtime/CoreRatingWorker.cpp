@@ -121,7 +121,7 @@ void CoreRatingWorker::wake()
     }
     active = true;
     cursor = 0;
-    recovering = true;
+    recovering = std::exchange(recoveryNeeded, false);
     next();
 }
 
@@ -147,8 +147,9 @@ void CoreRatingWorker::next()
                 emit notice(proof.error(), 10000);
                 return next();
             }
-            return verify(journal.intent, std::move(journal.attempt),
-                std::make_shared<Publication>(std::move(*proof)), Publication::State::Unchanged);
+            auto publication = std::make_shared<Publication>(std::move(*proof));
+            if (journal.settled) return retire(journal.intent, std::move(journal.attempt), std::move(publication));
+            return verify(journal.intent, std::move(journal.attempt), std::move(publication), Publication::State::Unchanged);
         }
         if (recovering) {
             recovering = false;
@@ -238,13 +239,20 @@ void CoreRatingWorker::verify(std::int64_t intent, std::string attempt, std::sha
 void CoreRatingWorker::complete(std::int64_t intent, std::string attempt, State state, std::shared_ptr<Publication> proof,
     Publication::State verified, std::shared_ptr<const RatingPublicationRead> published)
 {
-    const auto sent = owner.settleRatingPublication(this, intent, std::move(attempt), state, bool(proof), std::move(published),
-        [this, proof, verified](CoreResult<void> saved) {
+    const auto sent = owner.settleRatingPublication(this, intent, attempt, state, bool(proof), std::move(published),
+        [this, intent, attempt, proof, verified, state](CoreResult<void> saved) {
             if (!saved) {
                 if (saved.error().code == CoreErrorCode::StaleRevision && !proof) return next();
                 return failed(saved.error());
             }
             emit changed();
+            if (proof && state == State::Published) {
+                // Re-read the durable verdict before retiring anything. Core
+                // can downgrade a worker observation raced by a replacement.
+                recovering = true;
+                cursor = intent - 1;
+                return next();
+            }
             if (!proof || verified != Publication::State::Unchanged) return next();
             onFileLane([proof, verified] {
                 proof->cleanup(verified);
@@ -254,8 +262,25 @@ void CoreRatingWorker::complete(std::int64_t intent, std::string attempt, State 
     if (!sent) failed(sent.error());
 }
 
+void CoreRatingWorker::retire(std::int64_t intent, std::string attempt, std::shared_ptr<Publication> proof)
+{
+    onFileLane([proof] { return proof->retireOriginal(); }, [this, intent, attempt = std::move(attempt)](bool removed) {
+        if (!removed) {
+            emit notice(QStringLiteral("The rating was written, but its recovery original needs attention"), 10000);
+            return next();
+        }
+        const auto done = owner.finishRatingRetirement(this, intent, attempt, [this](CoreResult<void> result) {
+            if (!result) return failed(result.error());
+            emit changed();
+            next();
+        });
+        if (!done) failed(done.error());
+    });
+}
+
 void CoreRatingWorker::failed(const CoreError &error)
 {
+    recoveryNeeded = true;
     emit notice(QString::fromStdString(error.detail), 10000);
     idle();
 }

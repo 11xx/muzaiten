@@ -65,6 +65,16 @@ struct ChangeRatingIntent {
     std::int64_t intent;
     std::optional<std::string> previousAttempt;
     std::optional<std::int64_t> observedVersion = {};
+    QByteArray observedBasis = {};
+};
+
+struct ResolveRatingDifference {
+    RatingDifference selection;
+    bool apply;
+};
+
+struct SplitRatingBinding {
+    std::string acceptedLink;
 };
 
 struct FileTagCapture {
@@ -131,7 +141,7 @@ struct CoreCommand {
     std::string id;
     std::variant<AdmitCatalogue, SetOriginTrust, EditAnnotation, AdmitObservation,
         BeginFileScan, UpdateFilePlacements, CompleteFileCapture, DeferFileCapture, FinishFileScan, ApplyFileBindings, StageFileBindingRestore,
-        EditLocalRating, ChangeRatingIntent> body;
+        EditLocalRating, ChangeRatingIntent, ResolveRatingDifference, SplitRatingBinding> body;
     std::optional<std::uint64_t> expectedFrontier;
 };
 

@@ -909,6 +909,7 @@ add_library(muzaiten_domain STATIC
     src/domain/CoreStore.cpp
     src/domain/CoreCommands.cpp
     src/domain/RatingIntents.cpp
+    src/domain/RatingPublicationProof.cpp
     src/domain/FilePlacements.cpp
     src/domain/FileCaptures.cpp
     src/scanner/FileTagObservation.cpp

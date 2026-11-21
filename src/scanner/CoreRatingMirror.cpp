@@ -72,8 +72,9 @@ std::expected<CoreRatingStage, CoreRatingStageError> prepareCoreRatingMirror(
     if (!directory->isValid()) return refuse(CoreErrorCode::Storage, "Cannot create a rating stage directory");
     const auto suffix = QFileInfo(QString::fromStdString(work->claim.path)).suffix();
     const auto output = directory->filePath(QStringLiteral("audio.") + suffix).toUtf8().toStdString();
-    const FileRatingEdit edit = work->claim.score ? FileRatingEdit(SetFileRating{static_cast<int>(*work->claim.score)})
-                                                 : FileRatingEdit(ClearFileRating{});
+    FileRatingEdit edit = ClearFileRating{};
+    if (work->claim.correction) edit = RestoreFileRating{*work->claim.correction};
+    else if (work->claim.score) edit = SetFileRating{static_cast<int>(*work->claim.score)};
     auto prepared = prepareRatingMirror(*source, edit, output);
     if (!prepared) return std::unexpected(CoreRatingStageError(std::move(prepared.error())));
 

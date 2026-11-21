@@ -151,6 +151,66 @@ void RatingSyncService::review(std::optional<std::int64_t> before, ReviewReply r
     if (!read) reply({}, QString::fromStdString(read.error().detail));
 }
 
+void RatingSyncService::reviewRecording(Track track, std::string recording, std::optional<std::string> split,
+    RecordingReviewReply reply)
+{
+    using namespace muzaiten::domain;
+    if (!m_coreOwner || m_stopping || !m_local) {
+        reply({}, {}, {}, QStringLiteral("Core recording ratings are unavailable"));
+        return;
+    }
+    struct Review {
+        std::string recording;
+        std::vector<RatingReviewRow> rows;
+        std::vector<RatingSplitChoice> splits;
+    };
+    auto page = std::make_shared<Review>();
+    page->recording = std::move(recording);
+    auto read = m_coreOwner->readPair(this, [page, track = std::move(track), split]
+        (const PairedRead &snapshot, const auto &) -> CoreResult<void> {
+        if (page->recording.empty()) {
+            const auto path = QFile::encodeName(track.path);
+            if (path.isEmpty() || QFile::decodeName(path) != track.path)
+                return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Choose a current local recording"});
+            const auto selected = snapshot.core.ratingSelection(path.toStdString());
+            if (!selected) return std::unexpected(selected.error());
+            if (!*selected || (track.localFile && ((*selected)->file != track.localFile->id.toStdString()
+                    || (*selected)->version != track.localFile->placementVersion
+                    || (*selected)->selectedSource != track.localFile->observed)))
+                return std::unexpected(CoreError{CoreErrorCode::StaleRevision, "Choose a current accepted local recording"});
+            page->recording = (*selected)->recording;
+        }
+        auto rows = snapshot.core.ratingDifferences(page->recording, split ? std::optional<std::string_view>(*split) : std::nullopt);
+        if (!rows) return std::unexpected(rows.error());
+        auto splits = snapshot.core.ratingSplits(page->recording);
+        if (!splits) return std::unexpected(splits.error());
+        page->rows = std::move(*rows);
+        page->splits = std::move(*splits);
+        return {};
+    }, [page, reply](CoreResult<PairedCut> result) {
+        if (!result) return reply({}, {}, {}, QString::fromStdString(result.error().detail));
+        reply(std::move(page->recording), std::move(page->rows), std::move(page->splits), {});
+    });
+    if (!read) reply({}, {}, {}, QString::fromStdString(read.error().detail));
+}
+
+void RatingSyncService::splitRecording(std::string link, std::function<void(std::string, QString)> reply)
+{
+    using namespace muzaiten::domain;
+    if (!m_coreOwner || m_stopping || !m_local) {
+        reply({}, QStringLiteral("Core recording bindings are unavailable"));
+        return;
+    }
+    const auto id = muzaiten::musicdata::TypeId::mint("link").format();
+    auto sent = m_coreOwner->submit(this, {id, SplitRatingBinding{std::move(link)}, {}},
+        [this, id, reply](CoreResult<CoreCommandOutcome> result) {
+            if (!result) return reply({}, QString::fromStdString(result.error().detail));
+            emit queueChanged();
+            reply(id, {});
+        });
+    if (!sent) reply({}, QString::fromStdString(sent.error().detail));
+}
+
 void RatingSyncService::resolve(const muzaiten::domain::RatingReviewRow &row, bool apply, std::function<void(QString)> reply)
 {
     using namespace muzaiten::domain;
@@ -160,11 +220,14 @@ void RatingSyncService::resolve(const muzaiten::domain::RatingReviewRow &row, bo
     }
     const auto id = muzaiten::musicdata::TypeId::mint("edit").format();
     using Action = ChangeRatingIntent::Action;
-    auto sent = m_coreOwner->submit(this, {id, ChangeRatingIntent{apply ? Action::Apply : Action::Cancel,
-        row.target.id, row.attempt, apply ? row.version : std::nullopt}, {}},
-        [this, reply](CoreResult<CoreCommandOutcome> result) {
+    CoreCommand command{id, ChangeRatingIntent{apply ? Action::Apply : Action::Cancel,
+        row.target.id, row.attempt, apply ? row.version : std::nullopt, apply ? row.observedBasis : QByteArray{}}, {}};
+    if (row.difference) command.body = ResolveRatingDifference{*row.difference, apply};
+    auto sent = m_coreOwner->submit(this, std::move(command),
+        [this, reply, apply](CoreResult<CoreCommandOutcome> result) {
             if (!result) return reply(QString::fromStdString(result.error().detail));
-            startCoreRatingWorker();
+            if (apply) startCoreRatingWorker();
+            emit queueChanged();
             reply({});
         });
     if (!sent) reply(QString::fromStdString(sent.error().detail));

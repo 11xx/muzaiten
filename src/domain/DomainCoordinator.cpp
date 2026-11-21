@@ -229,6 +229,20 @@ std::size_t boundedBytes(const CoreCommand &command)
     }
     if (const auto *intent = std::get_if<ChangeRatingIntent>(&command.body)) {
         if (intent->previousAttempt) boundedCoordinate(*intent->previousAttempt);
+        if (intent->observedBasis.size() > 32)
+            detail::fail(CoreErrorCode::Rejected, "Invalid rating observation witness");
+        return 0;
+    }
+    if (const auto *split = std::get_if<SplitRatingBinding>(&command.body)) {
+        boundedCoordinate(split->acceptedLink);
+        return 0;
+    }
+    if (const auto *rating = std::get_if<ResolveRatingDifference>(&command.body)) {
+        boundedCoordinate(rating->selection.file);
+        boundedCoordinate(rating->selection.recording);
+        if (rating->selection.split) boundedCoordinate(*rating->selection.split);
+        if (rating->selection.basis.size() != 32)
+            detail::fail(CoreErrorCode::Rejected, "Invalid rating decision witness");
         return 0;
     }
     if (const auto *edit = std::get_if<EditAnnotation>(&command.body)) {
@@ -438,7 +452,8 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreComm
     // ahead of an accepted interactive command.
     auto invalidated = std::make_shared<bool>(false);
     const bool affectsBindings = std::holds_alternative<AdmitCatalogue>(command.body)
-        || std::holds_alternative<SetOriginTrust>(command.body) || std::holds_alternative<AdmitObservation>(command.body);
+        || std::holds_alternative<SetOriginTrust>(command.body) || std::holds_alternative<AdmitObservation>(command.body)
+        || std::holds_alternative<SplitRatingBinding>(command.body);
     if (affectsBindings) {
         reply = [this, reply = std::move(reply)](CoreResult<CoreCommandOutcome> result) {
             if (result && result->changed && !result->replayed) notifyBindingEvidence();
@@ -449,6 +464,18 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreComm
         [command = std::move(command), invalidated](CoreStore &store, const std::function<bool()> &stop) {
             return store.execute(command, stop, *invalidated);
         }, std::move(reply), pendingCore, *bytes, invalidated);
+}
+
+CoreResult<DomainRequest> DomainCoordinator::finishRatingRetirement(QObject *requester, std::int64_t intent,
+    std::string attempt, Ready reply)
+{
+    assertFrontend();
+    if (phase != Phase::Ready || pendingCore >= maxPending)
+        return std::unexpected(admissionError(phase == Phase::Ready, pendingCore >= maxPending));
+    return dispatch<void>(lanes->core, requester,
+        [intent, attempt = std::move(attempt)](CoreStore &store, const auto &) {
+            return store.finishRatingRetirement(intent, attempt);
+        }, std::move(reply), pendingCore);
 }
 
 CoreResult<DomainRequest> DomainCoordinator::recordRatingJournal(QObject *requester, RatingMirrorClaim claim,

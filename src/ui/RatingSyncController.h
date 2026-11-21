@@ -14,6 +14,7 @@ public:
     void syncCurrentArtistRatingTags();
     void syncAllSavedRatingTags();
     void retryPendingRatingTags();
+    void reviewFileRatings(const Track &track);
     void applyAlbumRating(const QString &, const QString &, int);
 private:
     MainWindow &m_window;

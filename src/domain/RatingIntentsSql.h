@@ -20,6 +20,13 @@ std::vector<RatingIntentStatus> readRatingIntents(const Database &db, std::strin
 RatingMirrorClaim readRatingClaim(const Database &db, RowId intent, std::string_view attempt);
 void changeRatingIntent(const Database &db, const ChangeRatingIntent &change, std::string_view attempt);
 std::vector<RatingReviewRow> readRatingReview(const Database &db, std::optional<RowId> before);
+std::vector<RatingReviewRow> readRatingDifferences(const Database &db, std::string_view recording,
+    std::optional<std::string_view> split = {});
+RatingTargetDecision resolveRatingDifference(const Database &db, const ResolveRatingDifference &resolution,
+    std::string_view edit);
+std::vector<RatingSplitChoice> readRatingSplits(const Database &db, std::string_view recording);
+CatalogueCommit splitRatingBinding(const Database &db, std::string_view accepted, std::string_view revision,
+    const std::function<bool()> &cancelled);
 bool localRatingInstallation(const Database &db);
 
 }

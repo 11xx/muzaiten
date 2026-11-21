@@ -34,8 +34,11 @@
   pending rating writes dialog shows file outcomes and offers explicit
   Apply and Keep file for individual rows. Rating edits check the selected
   file identity and ask for a fresh selection when a view has only a path.
-  Core schema 12 preserves the
-  binding and scanner state from Core schema 11.
+  The recording copies review covers newly bound and restored files.
+  A recording split leaves file bytes intact and offers a separate,
+  attributable correction. Verified writes retain the raw rating fields
+  for correction and retire their proven temporary originals. Core
+  schema 12 preserves the binding and scanner state from Core schema 11.
 
 - The isolated runtime can resolve an occurrence and its upcoming sources
   from a Core-published snapshot of accepted bindings. Source decisions

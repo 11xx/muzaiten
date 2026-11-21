@@ -345,3 +345,25 @@ already committed rating in place.
 A rating action uses the file identity displayed by the selected row. A
 view with only a path asks you to confirm the current file, title and album
 before saving the rating.
+
+In the pending writes dialog, **Current recording copies** shows local
+files whose captured tags differ from the current recording rating. Open
+the same review from an explorer row with **Rating → Review file ratings**.
+It includes copies added after the rating was saved. The file row shows the
+edition or binding and the observed native rating fields. Apply authorizes
+the selected capture. Keep file dismisses that comparison until its file,
+binding or rating evidence changes.
+
+**Split recording match** withdraws a selected local match between
+recordings. It leaves the audio files alone and opens a review of prior
+tag writes attributable to that match. The review shows the exact prior
+rating fields. Use **Apply correction** to restore those fields to the
+selected file after its current contents and binding are checked. Use
+**Keep file** to retain its current tags. **Earlier splits** reopens this
+review. A file that received another local rating or was changed
+externally keeps its current contents.
+
+The file worker retires its recovery original after Core has recorded
+the verified publication and retained the prior rating fields. A retained
+original is shown in the file outcome if the worker cannot prove or
+complete retirement.

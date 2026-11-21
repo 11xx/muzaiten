@@ -2075,6 +2075,11 @@ void MainWindow::ensureFileExplorers()
 
     m_libraryFileExplorer->setLibraryReader(m_libraryReader);
     m_freeRoamFileExplorer->setLibraryReader(m_libraryReader);
+    for (auto *explorer : {m_libraryFileExplorer, m_freeRoamFileExplorer}) {
+        explorer->setIsolatedRatings(m_core->environment().isolatedRatings);
+        connect(explorer, &FileExplorerView::fileRatingReviewRequested,
+            m_ratingSyncController, &RatingSyncController::reviewFileRatings);
+    }
 
     const KeyBindingOverrides explorerOverrides = savedKeyBindingOverrides(KeyBindingScopeId::Explorer);
     m_libraryFileExplorer->setKeyBindingOverrides(explorerOverrides);

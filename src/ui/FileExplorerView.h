@@ -51,6 +51,7 @@ public:
     void setShowUnsupportedFiles(bool show);
     bool showUnsupportedFiles() const;
     void setLibraryReader(LibraryReader *reader);
+    void setIsolatedRatings(bool isolated) { m_isolatedRatings = isolated; }
     void setStartDirectory(const QString &path);
     QString startDirectory() const;
     void setRowHeight(int height);
@@ -80,6 +81,7 @@ signals:
     void propertiesRequested(const Track &track);
     void startRadioRequested(const QVector<Track> &tracks);
     void trackRatingChangeRequested(const Track &track, int rating0To100);
+    void fileRatingReviewRequested(const Track &track);
     void startDirectoryChanged(const QString &path);
     void rowHeightChanged(int height);
     void keyBindingProfileChanged(const QString &name);
@@ -159,5 +161,6 @@ private:
     MusicSort::SortField m_sortField = MusicSort::SortField::FileName;
     bool m_sortDescending = false;
     bool m_sortReverseGroups = false;
+    bool m_isolatedRatings = false;
     bool m_queueIsPlaylistSourced = false;
 };

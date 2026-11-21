@@ -233,6 +233,10 @@ public:
 
     CoreResult<std::optional<RatingSelection>> ratingSelection(std::string_view absolutePath) const;
     CoreResult<std::vector<RatingReviewRow>> ratingReview(std::optional<std::int64_t> before) const;
+    CoreResult<std::vector<RatingSplitChoice>> ratingSplits(std::string_view recording) const;
+    CoreResult<std::vector<RatingReviewRow>> ratingDifferences(std::string_view recording,
+        std::optional<std::string_view> split = {}) const;
+    CoreResult<void> finishRatingRetirement(std::int64_t intent, std::string_view attempt);
     CoreResult<std::vector<RatingJournalEntry>> ratingJournals(std::int64_t after = 0) const;
     CoreResult<std::vector<RatingIntentStatus>> ratingIntents(std::string_view edit,
         std::int64_t after = 0, unsigned limit = maxRatingIntentPage) const;

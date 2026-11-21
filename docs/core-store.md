@@ -502,3 +502,39 @@ remain bounded to tag headers and the Opus page-header walk. Explicit
 staging and verification stream the
 tail without decoding it. Creating a stage leaves source publication and
 any durable intent to the caller.
+
+
+### Local rating review and recovery
+
+A recording copy review is a read of the current authoritative annotation
+heads, accepted recording and edition bindings, and each local capture.
+Its per-file decision binds these facts to the placement and native
+file observation. Apply commits a file intent without creating an
+annotation revision. Keep file records a decision for the same facts.
+A portable restore supplies eligible annotation facts through the
+normal listener and origin trust rules. A qualified local restore can
+bind the newly scanned bytes to their prior recording despite the
+scanner's provisional self-associations. Independent conflicting
+links still prevent Apply. Only the selected installation can hold
+an executable intent.
+
+A recording split retracts an installed-origin positive match. The
+caller can then review an earlier published mirror if the split
+removed its original support, the original and target recordings
+are now separate, and the target has the same verified publication
+witness. A later local rating, changed file or remaining independent
+match can withhold correction. The separate correction intent uses
+the verified prior raw rating fields. The worker builds the
+correction from the current file and verifies its other metadata
+and audio against that file before publication.
+
+The installation-local journal identifies the prepared and displaced
+inodes, their byte digests, file attributes, and the raw fields
+before and after the edit. Publication settlement commits the
+verified receipt before the worker retires the displaced original.
+The worker checks the original against the receipt and uses its
+private directory to recover a partially completed retirement.
+Unknown objects and unverified originals remain available for recovery.
+The journal retains the before and after evidence after the file is
+retired. A settled receipt with no qualified proof remains visible
+for local recovery.

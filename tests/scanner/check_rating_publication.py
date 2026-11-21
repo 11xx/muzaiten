@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import random
 import signal
 import sqlite3
 import stat
@@ -29,7 +30,7 @@ def run(*args, crash=None):
     return result.stdout
 
 
-def create(path, codec, cover):
+def create(path, codec, cover, recording_id=None, raw_rating=("RATING=85", "FMPS_RATING=0.85")):
     source = "aevalsrc=0.4*sin(2*PI*459*t)|0.2*cos(2*PI*713*t):s=48000:d=0.25:c=stereo"
     args = ["-f", "lavfi", "-i", source, "-map", "0:a:0", "-c:a", codec]
     if path.suffix == ".opus":
@@ -39,8 +40,11 @@ def create(path, codec, cover):
     else:
         args[4:4] = ["-i", cover]
         args += ["-map", "1:v:0", "-c:v", "copy", "-disposition:v", "attached_pic"]
-    run("ffmpeg", "-nostdin", "-v", "error", *args,
-        "-metadata", "TITLE=Rating fixture", "-metadata", "RATING=85", "-metadata", "FMPS_RATING=0.85", path)
+    if recording_id is not None:
+        args += ["-metadata", f"MUSICBRAINZ_TRACKID={recording_id}"]
+    for field in raw_rating:
+        args += ["-metadata", field]
+    run("ffmpeg", "-nostdin", "-v", "error", *args, "-metadata", "TITLE=Rating fixture", path)
     path.chmod(0o640)
     os.setxattr(path, "user.music-test", b"survives publication")
     if path.suffix == ".flac":
@@ -100,6 +104,43 @@ def row(profile, generation, edit):
         ).fetchone()
 
 
+def side_directories(media):
+    return set(media.glob(".muzaiten-rating-edit_*"))
+
+
+def followup(profile, generation, anchor, file, mode, action):
+    return run(caller, "--rating-publication-followup", profile, generation, anchor, file, mode, action)
+
+
+def change_rating(path, old, new):
+    source = path.read_bytes()
+    changed = source.replace(f"RATING={old}".encode(), f"RATING={new}".encode())
+    changed = changed.replace(f"FMPS_RATING=0.{old}".encode(), f"FMPS_RATING=0.{new}".encode())
+    assert changed != source and len(changed) == len(source)
+    path.write_bytes(changed)
+
+
+def check_large(root, profile, generation, media):
+    file = media / "large.flac"
+    raw = root / "stereo.pcm"
+    raw.write_bytes(random.Random(73).randbytes(34_560_000))
+    run("ffmpeg", "-nostdin", "-v", "error", "-f", "s16le", "-ar", "48000", "-ac", "2",
+        "-i", raw, "-c:a", "flac", "-metadata", "TITLE=Large rating fixture", "-metadata", "RATING=85", file)
+    raw.unlink()
+    run(caller, "--rating-publication-rescan", profile, generation, media)
+    assert file.stat().st_size > 30_000_000
+    before = side_directories(media)
+    signal = audio(file)
+    for score in (87, 99, 0, -1):
+        started = time.monotonic()
+        edit, report = rate(profile, generation, file, score)
+        elapsed = time.monotonic() - started
+        assert b"state 12\n" in report and row(profile, generation, edit)[2] == 1
+        assert side_directories(media) == before
+        assert audio(file) == signal
+        print(f"{file.stat().st_size} byte edit {score} and retirement in {elapsed:.3f} s, zero bytes retained in new side directories")
+
+
 def check(root):
     profile = root / "profile"
     media = root / "media"
@@ -130,6 +171,7 @@ def check(root):
         edit, report = rate(profile, generation, file, 87)
         assert b"state 12\n" in report, report
         assert row(profile, generation, edit)[::2] == (12, 1)
+        assert not side_directories(media), "A verified publication retained a full original"
         assert tags(file)["RATING"] == "87" and tags(file)["FMPS_RATING"] == "0.87"
         assert tags(file)["TITLE"] == "Rating fixture" and audio(file) == saved[file][1]
         assert artwork(file) == picture
@@ -166,13 +208,16 @@ def check(root):
         (0, "prepared", "Prepared journal committed"),
         (-1, "published", "File verified before durable completion"),
         (99, "acknowledged", "Verified publication committed"),
+        (87, "retiring", "Recovery original retired before retirement acknowledgement"),
     ):
         before = (inspect(flac), digest(flac))
         edit, _ = rate(profile, generation, flac, score, fault, crash=marker)
         intermediate = (inspect(flac), digest(flac))
+        assert bool(side_directories(media)) == (fault != "retiring"), fault
         assert (intermediate == before) == (fault == "prepared"), (fault, before, intermediate)
         restart(profile, generation, edit, 12)
         assert row(profile, generation, edit)[::2] == (12, 1)
+        assert not side_directories(media), f"Permanent original after {fault}"
         if fault != "prepared":
             assert (inspect(flac), digest(flac)) == intermediate
         held = tags(flac)
@@ -193,6 +238,126 @@ def check(root):
         states = db.execute("SELECT disposition FROM ops_rating_intent WHERE edit=? ORDER BY disposition", (edit,)).fetchall()
     assert states == [(1,), (12,), (12,), (14,)], states
     print("One recording edit published both accepted writable copies, blocked the read-only copy, and left the candidate unchanged")
+
+    late_anchor = media / "late-anchor.flac"
+    create(late_anchor, "flac", cover)
+    run(caller, "--rating-publication-rescan", profile, generation, media)
+    edit, report = rate(profile, generation, late_anchor, 87)
+    assert b"state 12\n" in report
+    late = media / "late-arrival.flac"
+    create(late, "flac", cover)
+    untouched = digest(late)
+    run(caller, "--rating-publication-rescan", profile, generation, media)
+    run(caller, "--rating-publication-pair", profile, generation, late_anchor, late)
+    followup(profile, generation, late_anchor, late, "copies", "Preview")
+    assert digest(late) == untouched
+    followup(profile, generation, late_anchor, late, "copies", "Keep file")
+    followup(profile, generation, late_anchor, late, "copies", "No differences")
+    assert digest(late) == untouched
+    change_rating(late, 85, 73)
+    run(caller, "--rating-publication-rescan", profile, generation, media)
+    followup(profile, generation, late_anchor, late, "copies", "Apply")
+    assert tags(late)["RATING"] == "87" and tags(late)["FMPS_RATING"] == "0.87"
+    print("A late binding proposed only a fresh per-file choice and retained a decline until the facts changed")
+
+    for resolution in ("Apply correction", "Keep file", "Refuse stale correction"):
+        slug = resolution.split(" ")[0].lower()
+        anchor, target = (media / f"split-{slug}-{name}.flac" for name in ("anchor", "target"))
+        create(anchor, "flac", cover)
+        if resolution == "Apply correction":
+            create(target, "flac", cover, raw_rating=("FMPS_RATING=0.8500",))
+        else:
+            create(target, "flac", cover)
+        saved_target = (inspect(target), audio(target))
+        run(caller, "--rating-publication-rescan", profile, generation, media)
+        run(caller, "--rating-publication-pair", profile, generation, anchor, target)
+        _, report = rate(profile, generation, anchor, 87)
+        assert b"state 12\n" in report and tags(target)["RATING"] == "87"
+        held = digest(anchor), digest(target)
+        assert not side_directories(media)
+        followup(profile, generation, anchor, target, "split", "Preview")
+        assert (digest(anchor), digest(target)) == held and not side_directories(media)
+        followup(profile, generation, anchor, target, "earlier", resolution)
+        assert digest(anchor) == held[0] and inspect(target)[1:] == saved_target[0][1:]
+        assert audio(target) == saved_target[1] and not side_directories(media)
+        if resolution == "Apply correction":
+            assert "RATING" not in tags(target) and tags(target)["FMPS_RATING"] == "0.8500"
+        elif resolution == "Keep file":
+            assert digest(target) == held[1]
+        else:
+            assert tags(target)["TITLE"] == "Edited fixture" and tags(target)["RATING"] == "87"
+            run(caller, "--rating-publication-rescan", profile, generation, media)
+        followup(profile, generation, anchor, target, "earlier", "No differences")
+        print(f"Native split preserved both files, with a separate {resolution.lower()} after restart")
+
+    anchor, target = (media / f"later-rating-{name}.flac" for name in ("anchor", "target"))
+    for file in (anchor, target):
+        create(file, "flac", cover)
+    run(caller, "--rating-publication-rescan", profile, generation, media)
+    run(caller, "--rating-publication-pair", profile, generation, anchor, target)
+    _, report = rate(profile, generation, anchor, 87)
+    assert b"state 12\n" in report and tags(target)["RATING"] == "87"
+    followup(profile, generation, anchor, target, "split", "Preview")
+    _, report = rate(profile, generation, target, 99)
+    assert b"state 12\n" in report and tags(target)["RATING"] == "99"
+    followup(profile, generation, anchor, target, "earlier", "No differences")
+    assert tags(target)["RATING"] == "99"
+
+    supported = [media / f"independent-{part}.flac" for part in ("a", "b", "c")]
+    for file in supported:
+        create(file, "flac", cover)
+    run(caller, "--rating-publication-rescan", profile, generation, media)
+    for first, second in ((0, 1), (0, 2), (1, 2)):
+        run(caller, "--rating-publication-pair", profile, generation, supported[first], supported[second])
+    _, report = rate(profile, generation, supported[0], 87)
+    assert b"state 12\n" in report and all(tags(file)["RATING"] == "87" for file in supported)
+    held = [digest(file) for file in supported]
+    followup(profile, generation, supported[0], supported[1], "split", "No differences")
+    assert [digest(file) for file in supported] == held
+    print("A subsequent local re-rating and a remaining independent matching path each withheld correction")
+
+    for marker in ("before-scan", "rescan"):
+        selected, replacement = media / f"held-{marker}.flac", root / f"replacement-{marker}.flac"
+        create(selected, "flac", cover, "00000000-0000-4000-8000-000000000441")
+        create(replacement, "flac", cover, "00000000-0000-4000-8000-000000000442")
+        stat_selected = selected.stat()
+        assert replacement.stat().st_size == stat_selected.st_size
+        os.utime(replacement, ns=(stat_selected.st_atime_ns, stat_selected.st_mtime_ns))
+        replacement_hash = digest(replacement)
+        run(caller, "--rating-publication-rescan", profile, generation, media)
+        run(caller, "--rating-publication-stale-selection", profile, generation, selected, replacement, marker)
+        assert digest(selected) == replacement_hash and tags(selected)["RATING"] == "85"
+    print("A held rating selection refused the same-size, same-title, same-mtime substitute before and after scanning")
+
+    # Only the tracked original may be retired. A sibling remains visible,
+    # including across the retry that finishes retirement after it is removed.
+    edit, _ = rate(profile, generation, flac, 73, "acknowledged", crash="Verified publication committed")
+    side, = side_directories(media)
+    sibling = side / "unrecognized"
+    sibling.write_bytes(b"private sibling")
+    restart(profile, generation, edit, 12)
+    assert sibling.read_bytes() == b"private sibling" and not (side / "original").exists()
+    sibling.unlink()
+    restart(profile, generation, edit, 12)
+    assert not side_directories(media)
+
+    edit, _ = rate(profile, generation, flac, 42, "acknowledged", crash="Verified publication committed")
+    side, = side_directories(media)
+    original = side / "original"
+    original.chmod(0o440)
+    restart(profile, generation, edit, 12)
+    assert original.is_file()
+    original.chmod(0o640)
+    preserved = side / "moved-original"
+    original.rename(preserved)
+    original.write_bytes(b"third party replacement")
+    restart(profile, generation, edit, 12)
+    assert original.read_bytes() == b"third party replacement" and tags(preserved)["RATING"] == "73"
+    assert tags(flac)["RATING"] == "42"
+    print("Retirement interrupted by access, an unfamiliar sibling and a replaced original preserved all unproved objects")
+
+    if os.getenv("MZT_TEST_RATING_LARGE"):
+        check_large(root, profile, generation, media)
 
 
 with tempfile.TemporaryDirectory(prefix="rating-publish-", dir=os.getenv("MZT_TEST_PUBLICATION_ROOT")) as tmp:

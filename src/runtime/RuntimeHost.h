@@ -29,6 +29,7 @@ struct RuntimeEnvironment {
     StoreFile libraryPath, playlistPath, historyPath, settingsPath;
     QString featuresPath, artworkPath;
     QStringList storageWarnings;
+    bool isolatedRatings = false;
 };
 Q_DECLARE_METATYPE(RuntimeEnvironment)
 

@@ -33,11 +33,12 @@ private:
     void complete(std::int64_t intent, std::string attempt, State state, std::shared_ptr<Publication> proof = {},
         Publication::State verified = Publication::State::Conflict,
         std::shared_ptr<const muzaiten::domain::RatingPublicationRead> published = {});
+    void retire(std::int64_t intent, std::string attempt, std::shared_ptr<Publication> proof);
     void failed(const muzaiten::domain::CoreError &error);
     void idle();
 
     muzaiten::domain::DomainCoordinator &owner;
     QThreadPool files;
     std::int64_t cursor = 0;
-    bool active = false, requested = false, closing = false, recovering = true;
+    bool active = false, requested = false, closing = false, recovering = true, recoveryNeeded = true;
 };

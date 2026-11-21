@@ -672,6 +672,12 @@ void FileExplorerView::showContextMenu(const QPoint &pos)
     TrackMenuSections::appendTrackSections(menu, callbacks, state);
 
     QMenu *ratingMenu = menu.addMenu(QStringLiteral("Rating"));
+    if (m_isolatedRatings && tracks.size() == 1) {
+        auto *review = ratingMenu->addAction(QStringLiteral("Review file ratings…"));
+        connect(review, &QAction::triggered, this, [this, track = tracks.first()] {
+            emit fileRatingReviewRequested(track);
+        });
+    }
     QHash<QAction *, int> ratingActions;
     QAction *clearRating = ratingMenu->addAction(QStringLiteral("Clear rating"));
     ratingActions.insert(clearRating, -1);
@@ -702,7 +708,7 @@ void FileExplorerView::showContextMenu(const QPoint &pos)
         for (const Track &track : tracks) {
             emit trackRatingChangeRequested(track, rating);
         }
-        // Reflect the new rating immediately on the selected rows.
+        if (m_isolatedRatings) return;
         for (QTreeWidgetItem *selectedItem : m_tree->selectedItems()) {
             if (selectedItem != nullptr && selectedItem->data(0, TypeRole).toInt() == TrackItem) {
                 Track updated = selectedItem->data(0, TrackRole).value<Track>();

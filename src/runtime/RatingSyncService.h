@@ -43,6 +43,10 @@ public:
     bool isolated() const { return m_isolated; }
     using ReviewReply = std::function<void(std::vector<muzaiten::domain::RatingReviewRow>, QString)>;
     void review(std::optional<std::int64_t> before, ReviewReply reply);
+    using RecordingReviewReply = std::function<void(std::string, std::vector<muzaiten::domain::RatingReviewRow>,
+        std::vector<muzaiten::domain::RatingSplitChoice>, QString)>;
+    void reviewRecording(Track track, std::string recording, std::optional<std::string> split, RecordingReviewReply reply);
+    void splitRecording(std::string link, std::function<void(std::string, QString)> reply);
     void resolve(const muzaiten::domain::RatingReviewRow &row, bool apply, std::function<void(QString)> reply);
     void applyTrackRating(const Track &track, int rating0To100, const QString &sourceSurface);
     void applyAlbumRating(const QString &artist, const QString &album, int rating0To100);

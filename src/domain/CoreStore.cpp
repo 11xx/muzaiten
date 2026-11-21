@@ -8,6 +8,7 @@
 #include "domain/binding/BindingWriter.h"
 #include "domain/binding/LocalBindingRestore.h"
 #include "domain/RatingIntentsSql.h"
+#include "domain/RatingPublicationProof.h"
 #include "domain/PairProtocol.h"
 #include "domain/PairSchema.h"
 #include "domain/GenerationLease.h"
@@ -685,24 +686,72 @@ CoreResult<std::vector<RatingReviewRow>> CoreStore::ratingReview(std::optional<s
     });
 }
 
+CoreResult<std::vector<RatingSplitChoice>> CoreStore::ratingSplits(std::string_view recording) const
+{
+    return storeResult([&] {
+        if (!db || db->version < schemaVersion) fail(CoreErrorCode::Unopened, "Rating store is unavailable");
+        checkIdentity(recording, "recording");
+        return readRatingSplits(db->sql, recording);
+    });
+}
+
+CoreResult<std::vector<RatingReviewRow>> CoreStore::ratingDifferences(std::string_view recording,
+    std::optional<std::string_view> split) const
+{
+    return storeResult([&] {
+        if (!db || db->version < schemaVersion) fail(CoreErrorCode::Unopened, "Rating store is unavailable");
+        checkIdentity(recording, "recording");
+        return readRatingDifferences(db->sql, recording, split);
+    });
+}
+
 CoreResult<std::vector<RatingJournalEntry>> CoreStore::ratingJournals(std::int64_t after) const
 {
     return storeResult([&] {
         if (!db || db->version < schemaVersion) fail(CoreErrorCode::Unopened, "Rating store is unavailable");
         std::vector<RatingJournalEntry> result;
         if (!localRatingInstallation(db->sql)) return result;
-        Query rows(db->sql, R"(SELECT p.intent,p.attempt,p.manifest
+        Query rows(db->sql, R"(SELECT p.intent,p.attempt,p.manifest,p.settled
             FROM ops_rating_publication p JOIN ops_rating_intent i ON i.intent=p.intent
             JOIN ops_rating_act a ON a.edit=i.edit
-            WHERE p.intent>?1 AND p.settled=0 AND a.installation=?2 AND a.generation=?3
+            WHERE p.intent>?1 AND a.installation=?2 AND a.generation=?3 AND
+            (p.settled=0 OR (i.disposition=12 AND i.delivered_native IS NOT NULL
+                AND substr(p.manifest,1,4)=x'00000001'))
             ORDER BY p.intent LIMIT ?4)", after, sqlite3_db_filename(db->sql.get(), "main"),
             readInstallation(db->sql).localGeneration, maxRatingIntentPage);
         while (rows.next()) {
             const auto bytes = rows.bytes(2);
             result.push_back({rows.integer(0), std::string(rows.text(1)),
-                QByteArray(reinterpret_cast<const char *>(bytes.data()), static_cast<qsizetype>(bytes.size()))});
+                QByteArray(reinterpret_cast<const char *>(bytes.data()), static_cast<qsizetype>(bytes.size())), rows.integer(3) != 0});
         }
         return result;
+    });
+}
+
+CoreResult<void> CoreStore::finishRatingRetirement(std::int64_t intent, std::string_view attempt)
+{
+    return storeResult([&] {
+        if (!db || !db->writable || !localRatingInstallation(db->sql))
+            fail(CoreErrorCode::WrongOwner, "Rating retirement requires the local owner");
+        Transaction tx(db->sql);
+        Query row(db->sql, R"(SELECT p.manifest FROM ops_rating_publication p
+            JOIN ops_rating_intent i ON i.intent=p.intent JOIN ops_rating_act a ON a.edit=i.edit
+            WHERE p.intent=?1 AND p.attempt=?2 AND p.settled=1 AND i.disposition=12
+                AND i.delivered_native IS NOT NULL AND a.installation=?3 AND a.generation=?4)",
+            intent, attempt, sqlite3_db_filename(db->sql.get(), "main"), readInstallation(db->sql).localGeneration);
+        if (!row.next()) fail(CoreErrorCode::StaleRevision, "Rating retirement lost its completed receipt");
+        const auto stored = row.bytes(0);
+        auto proof = RatingPublicationProof::restore(QByteArray::fromRawData(
+            reinterpret_cast<const char *>(stored.data()), static_cast<qsizetype>(stored.size())));
+        if (!proof || proof->sideName.empty()) fail(CoreErrorCode::Storage, "Invalid rating retirement receipt");
+        if (!proof->retired) {
+            proof->retired = true;
+            const auto receipt = proof->manifest();
+            write(db->sql, "UPDATE ops_rating_publication SET manifest=?2 WHERE intent=?1", intent,
+                musicdata::ByteView(reinterpret_cast<const std::uint8_t *>(receipt.constData()),
+                    static_cast<std::size_t>(receipt.size())));
+        }
+        tx.commit();
     });
 }
 

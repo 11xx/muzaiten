@@ -11,12 +11,14 @@
 #include <QDialogButtonBox>
 #include <QFileInfo>
 #include <QHeaderView>
+#include <QInputDialog>
 #include <QLabel>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QStatusBar>
 #include <QTableWidget>
 #include <QVBoxLayout>
+#include <algorithm>
 
 namespace {
 
@@ -49,17 +51,17 @@ QString stateLabel(RatingIntentState state)
 
 class RatingReviewDialog final : public QDialog {
 public:
-    RatingReviewDialog(CoreClient &client, QWidget *parent)
-        : QDialog(parent), core(client)
+    RatingReviewDialog(CoreClient &client, QWidget *parent, Track current = {}, bool openCopies = false)
+        : QDialog(parent), core(client), track(std::move(current)), recordingReview(openCopies)
     {
         setAttribute(Qt::WA_DeleteOnClose);
         setWindowTitle(QStringLiteral("Pending rating writes"));
         resize(850, 410);
         auto *layout = new QVBoxLayout(this);
         table = new QTableWidget(this);
-        table->setColumnCount(5);
+        table->setColumnCount(6);
         table->setHorizontalHeaderLabels({QStringLiteral("File"), QStringLiteral("Recording"), QStringLiteral("Intended"),
-            QStringLiteral("Observed"), QStringLiteral("Outcome")});
+            QStringLiteral("Observed"), QStringLiteral("Outcome"), QStringLiteral("Edition or binding")});
         table->setSelectionBehavior(QAbstractItemView::SelectRows);
         table->setSelectionMode(QAbstractItemView::SingleSelection);
         table->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -76,13 +78,26 @@ public:
         auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
         apply = buttons->addButton(QStringLiteral("Apply"), QDialogButtonBox::ActionRole);
         retain = buttons->addButton(QStringLiteral("Keep file"), QDialogButtonBox::ActionRole);
-        auto *recent = buttons->addButton(QStringLiteral("Latest"), QDialogButtonBox::ActionRole);
+        recent = buttons->addButton(QStringLiteral("Latest"), QDialogButtonBox::ActionRole);
+        copies = buttons->addButton(QStringLiteral("Current recording copies"), QDialogButtonBox::ActionRole);
+        splitAction = buttons->addButton(QStringLiteral("Split recording match…"), QDialogButtonBox::ActionRole);
+        earlierSplits = buttons->addButton(QStringLiteral("Earlier splits…"), QDialogButtonBox::ActionRole);
         older = buttons->addButton(QStringLiteral("Older"), QDialogButtonBox::ActionRole);
         layout->addWidget(buttons);
         connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
         connect(apply, &QPushButton::clicked, this, [this] { resolve(true); });
         connect(retain, &QPushButton::clicked, this, [this] { resolve(false); });
-        connect(recent, &QPushButton::clicked, this, [this] { request({}); });
+        connect(recent, &QPushButton::clicked, this, [this] {
+            recordingReview = false;
+            request({});
+        });
+            connect(copies, &QPushButton::clicked, this, [this] {
+            recordingReview = true;
+            split.reset();
+            request({});
+        });
+        connect(splitAction, &QPushButton::clicked, this, [this] { chooseSplit(false); });
+        connect(earlierSplits, &QPushButton::clicked, this, [this] { chooseSplit(true); });
         connect(older, &QPushButton::clicked, this, [this] { request(rows.back().target.id); });
         connect(table, &QTableWidget::itemSelectionChanged, this, [this] { updateActions(); });
         connect(&core, &CoreClient::ratingQueueChanged, this, [this] {
@@ -102,6 +117,25 @@ private:
         busy = true;
         before = cursor;
         updateActions();
+        if (recordingReview) {
+            core.post([receiver = QPointer(this), track = track, recording = recording, split = split](AppCore &app) {
+                app.ratingSyncService()->reviewRecording(std::move(track), std::move(recording), std::move(split),
+                    [receiver](std::string id, std::vector<RatingReviewRow> result,
+                        std::vector<muzaiten::domain::RatingSplitChoice> options, QString error) mutable {
+                        if (!receiver) return;
+                        QMetaObject::invokeMethod(receiver, [receiver, id = std::move(id), result = std::move(result),
+                            options = std::move(options), error = std::move(error)]() mutable {
+                            if (!receiver) return;
+                            if (error.isEmpty()) {
+                                receiver->recording = std::move(id);
+                                receiver->splits = std::move(options);
+                            }
+                            receiver->populate(std::move(result), error);
+                        }, Qt::QueuedConnection);
+                    });
+            });
+            return;
+        }
         core.post([receiver = QPointer(this), cursor](AppCore &app) {
             app.ratingSyncService()->review(cursor, [receiver](std::vector<RatingReviewRow> result, QString error) mutable {
                 if (!receiver) return;
@@ -115,7 +149,12 @@ private:
     void populate(std::vector<RatingReviewRow> result, const QString &error)
     {
         busy = false;
+        setWindowTitle(!recordingReview ? QStringLiteral("Pending rating writes")
+            : split ? QStringLiteral("Rating corrections") : QStringLiteral("Recording rating differences"));
         if (!error.isEmpty()) {
+            rows.clear();
+            splits.clear();
+            table->setRowCount(0);
             message->setText(error);
         } else {
             const int previous = table->currentRow();
@@ -131,17 +170,33 @@ private:
                 file->setToolTip(text);
                 table->setItem(row, 0, file);
                 const auto id = QString::fromStdString(entry.recording);
-                auto *recording = new QTableWidgetItem(entry.title.isEmpty() ? id : entry.title);
-                recording->setToolTip(id);
-                table->setItem(row, 1, recording);
-                table->setItem(row, 2, new QTableWidgetItem(entry.intended ? QString::number(*entry.intended) : QStringLiteral("Clear")));
-                table->setItem(row, 3, new QTableWidgetItem(entry.observed ? QString::number(*entry.observed)
+                auto *recordingItem = new QTableWidgetItem(entry.title.isEmpty() ? id : entry.title);
+                recordingItem->setToolTip(id);
+                table->setItem(row, 1, recordingItem);
+                auto *intended = new QTableWidgetItem(!entry.intendedFields.isEmpty() ? entry.intendedFields
+                    : entry.intended ? QString::number(*entry.intended) : QStringLiteral("Clear"));
+                intended->setToolTip(entry.intendedFields);
+                table->setItem(row, 2, intended);
+                auto *observed = new QTableWidgetItem(entry.observed ? QString::number(*entry.observed)
                     : entry.observedMissing ? QStringLiteral("No rating tags")
-                    : entry.observation.isEmpty() ? QStringLiteral("Unconfirmed") : entry.observation));
-                table->setItem(row, 4, new QTableWidgetItem(stateLabel(entry.target.state)));
+                    : entry.observation.isEmpty() ? QStringLiteral("Unconfirmed") : entry.observation);
+                observed->setToolTip(entry.observation);
+                table->setItem(row, 3, observed);
+                table->setItem(row, 4, new QTableWidgetItem(entry.retirementPending
+                    ? QStringLiteral("Written, recovery needs attention") : stateLabel(entry.target.state)));
+                auto *basis = new QTableWidgetItem(entry.binding);
+                basis->setToolTip(entry.binding);
+                table->setItem(row, 5, basis);
                 if (entry.target.id == selected) table->selectRow(row);
             }
-            message->setText(rows.empty() ? QStringLiteral("No rating writes on this page") : QString{});
+            if (rows.empty()) {
+                message->setText(!recordingReview ? QStringLiteral("No rating writes on this page")
+                    : split ? QStringLiteral("No attributable file corrections")
+                            : QStringLiteral("No unresolved rating differences for this recording"));
+            } else {
+                message->setText(recordingReview && split
+                    ? QStringLiteral("Apply correction restores the prior rating fields on the selected file.") : QString{});
+            }
         }
         updateActions();
         if (std::exchange(refreshRequested, false)) request(before);
@@ -157,7 +212,53 @@ private:
             || state == State::ExternalConflict || state == State::Ineligible;
         apply->setEnabled(selected && !resolved && state != State::Pending && rows[static_cast<std::size_t>(row)].version);
         retain->setEnabled(selected && !resolved && state != State::Cancelled);
-        older->setEnabled(!busy && rows.size() == 32);
+        apply->setText(recordingReview && split ? QStringLiteral("Apply correction") : QStringLiteral("Apply"));
+        recent->setEnabled(!busy);
+        copies->setEnabled(!busy && !track.path.isEmpty());
+        older->setEnabled(!busy && !recordingReview && rows.size() == 32);
+        splitAction->setEnabled(!busy && recordingReview && std::ranges::any_of(splits, [](const auto &it) { return !it.split; }));
+        earlierSplits->setEnabled(!busy && recordingReview && std::ranges::any_of(splits, [](const auto &it) { return it.split; }));
+    }
+
+    void chooseSplit(bool previous)
+    {
+        QStringList labels;
+        std::vector<std::string> links;
+        for (const auto &choice : splits) {
+            if (choice.split != previous) continue;
+            labels.push_back(QStringLiteral("%1 ↔ %2").arg(QString::fromStdString(choice.left), QString::fromStdString(choice.right)));
+            links.push_back(choice.link);
+        }
+        if (links.empty()) return;
+        bool confirmed = false;
+        const auto chosen = QInputDialog::getItem(this, previous ? QStringLiteral("Review earlier split") : QStringLiteral("Split recording match"),
+            previous ? QStringLiteral("Recording pair") : QStringLiteral("Withdraw the selected recording match. File ratings are reviewed separately."),
+            labels, 0, false, &confirmed);
+        if (!confirmed) return;
+        const auto link = links.at(static_cast<std::size_t>(labels.indexOf(chosen)));
+        if (previous) {
+            split = link;
+            request({});
+            return;
+        }
+        busy = true;
+        updateActions();
+        core.post([receiver = QPointer(this), link](AppCore &app) {
+            app.ratingSyncService()->splitRecording(link, [receiver](std::string id, QString error) {
+                if (!receiver) return;
+                QMetaObject::invokeMethod(receiver, [receiver, id = std::move(id), error = std::move(error)]() mutable {
+                    if (!receiver) return;
+                    receiver->busy = false;
+                    if (error.isEmpty()) {
+                        receiver->split = std::move(id);
+                        receiver->request({});
+                    } else {
+                        receiver->updateActions();
+                        receiver->message->setText(error);
+                    }
+                }, Qt::QueuedConnection);
+            });
+        });
     }
 
     void resolve(bool write)
@@ -182,10 +283,15 @@ private:
     CoreClient &core;
     QTableWidget *table = nullptr;
     QLabel *message = nullptr;
-    QPushButton *apply = nullptr, *retain = nullptr, *older = nullptr;
+    QPushButton *apply = nullptr, *retain = nullptr, *older = nullptr, *recent = nullptr, *copies = nullptr;
+    QPushButton *splitAction = nullptr, *earlierSplits = nullptr;
+    Track track;
+    std::string recording;
+    std::optional<std::string> split;
     std::vector<RatingReviewRow> rows;
+    std::vector<muzaiten::domain::RatingSplitChoice> splits;
     std::optional<std::int64_t> before;
-    bool busy = false, refreshRequested = false;
+    bool busy = false, refreshRequested = false, recordingReview = false;
 };
 
 }
@@ -226,14 +332,16 @@ void RatingSyncController::applyTrackRating(const Track &track, int rating, cons
                 }
                 auto *confirm = new QMessageBox(QMessageBox::Question, QStringLiteral("Select file for rating"),
                     QStringLiteral("%1\n%2\n%3\n\n%4").arg(current.title, current.albumTitle, current.path,
-                        rating < 0 ? QStringLiteral("Clear the recording rating for this file?")
-                                   : QStringLiteral("Set the recording rating to %1 for this file?").arg(rating)),
+                        rating < 0 ? QStringLiteral("Clear the recording rating?")
+                                   : QStringLiteral("Set the recording rating to %1?").arg(rating)),
                     QMessageBox::Ok | QMessageBox::Cancel, &window);
                 confirm->setTextFormat(Qt::PlainText);
+                confirm->setInformativeText(QStringLiteral("Eligible local copies may be updated."));
+                confirm->setDetailedText(current.localFile->id);
                 confirm->setDefaultButton(QMessageBox::Cancel);
                 confirm->setAttribute(Qt::WA_DeleteOnClose);
-                connect(confirm, &QMessageBox::accepted, receiver, [receiver, current, rating, source] {
-                    receiver->applyTrackRating(current, rating, source);
+                connect(confirm, &QMessageBox::finished, receiver, [receiver, current, rating, source](int result) {
+                    if (result == QMessageBox::Ok) receiver->applyTrackRating(current, rating, source);
                 });
                 confirm->open();
             }, Qt::QueuedConnection);
@@ -260,15 +368,20 @@ void RatingSyncController::syncCurrentArtistRatingTags()
 void RatingSyncController::syncAllSavedRatingTags() { m_window.m_core->post([](AppCore &core) { core.ratingSyncService()->syncAll(); }); }
 void RatingSyncController::retryPendingRatingTags()
 {
-    m_window.m_core->post([receiver = QPointer(this)](AppCore &core) {
+    m_window.m_core->post([receiver = QPointer(this), track = m_window.m_player->currentTrack()](AppCore &core) {
         auto &ratings = *core.ratingSyncService();
         if (!ratings.isolated()) return ratings.retryPending();
         if (!receiver) return;
-        QMetaObject::invokeMethod(receiver, [receiver] {
-            if (receiver) (new RatingReviewDialog(*receiver->m_window.m_core, &receiver->m_window))->show();
+        QMetaObject::invokeMethod(receiver, [receiver, track] {
+            if (receiver) (new RatingReviewDialog(*receiver->m_window.m_core, &receiver->m_window, track))->show();
         }, Qt::QueuedConnection);
     });
 }
+void RatingSyncController::reviewFileRatings(const Track &track)
+{
+    (new RatingReviewDialog(*m_window.m_core, &m_window, track, true))->show();
+}
+
 void RatingSyncController::applyAlbumRating(const QString &artist, const QString &album, int rating)
 {
     m_window.m_core->post([artist, album, rating](AppCore &core) { core.ratingSyncService()->applyAlbumRating(artist, album, rating); });

@@ -9,7 +9,8 @@ namespace muzaiten::scanner {
 
 struct SetFileRating { int value; };
 struct ClearFileRating {};
-using FileRatingEdit = std::variant<SetFileRating, ClearFileRating>;
+struct RestoreFileRating { FileRatingFields fields; };
+using FileRatingEdit = std::variant<SetFileRating, ClearFileRating, RestoreFileRating>;
 
 struct FileRatingMirrorFailure {
     enum class Code {

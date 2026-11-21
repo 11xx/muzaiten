@@ -225,46 +225,6 @@ private:
     bool blocked = false;
 };
 
-void writeWitness(QDataStream &stream, const ScanReadWitness &value)
-{
-    stream << qint64(value.signature.size) << qint64(value.signature.mtimeSeconds)
-        << qint32(value.signature.mtimeNanoseconds.value_or(-1)) << quint64(value.device) << quint64(value.inode)
-        << qint64(value.ctimeSeconds) << qint32(value.ctimeNanoseconds);
-}
-
-ScanReadWitness readWitness(QDataStream &stream)
-{
-    qint64 size = 0, modified = 0, changed = 0;
-    qint32 mtimeNS = -1, ctimeNS = -1;
-    quint64 device = 0, inode = 0;
-    stream >> size >> modified >> mtimeNS >> device >> inode >> changed >> ctimeNS;
-    return {{size, modified, mtimeNS}, device, inode, changed, ctimeNS};
-}
-
-void writeFields(QDataStream &stream, const FileRatingFields &fields)
-{
-    for (const auto *field : {&fields.rating, &fields.fmps}) {
-        stream << field->has_value();
-        if (*field) stream << **field;
-    }
-}
-
-FileRatingFields readFields(QDataStream &stream)
-{
-    FileRatingFields fields;
-    for (auto *field : {&fields.rating, &fields.fmps}) {
-        bool present = false;
-        stream >> present;
-        if (present) stream >> field->emplace();
-    }
-    return fields;
-}
-
-bool validName(std::string_view name)
-{
-    return name.starts_with(".muzaiten-rating-edit_") && name.size() == 48
-        && std::ranges::all_of(name.substr(22), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z'); });
-}
 
 }
 
@@ -335,48 +295,13 @@ std::expected<RatingFilePublication, QString> RatingFilePublication::prepare(con
     return pending;
 }
 
-QByteArray RatingFilePublication::manifest() const
-{
-    QByteArray encoded;
-    QDataStream stream(&encoded, QIODevice::WriteOnly);
-    stream.setVersion(QDataStream::Qt_6_0);
-    stream << quint32(1) << QByteArray::fromStdString(sourcePath) << QByteArray::fromStdString(sideName)
-        << quint64(parentDevice) << quint64(parentInode) << quint64(sideInode);
-    writeWitness(stream, before);
-    writeWitness(stream, output);
-    stream << beforeHash << outputHash << attributes << preservedHeader << preservedTail;
-    writeFields(stream, previousFields);
-    writeFields(stream, intendedFields);
-    return encoded;
-}
-
 std::expected<RatingFilePublication, QString> RatingFilePublication::restore(const QByteArray &manifest)
 {
-    if (manifest.size() > 8192) return std::unexpected(QStringLiteral("Invalid rating journal"));
-    RatingFilePublication pending;
-    QDataStream stream(manifest);
-    stream.setVersion(QDataStream::Qt_6_0);
-    quint32 version = 0;
-    quint64 device = 0, parent = 0, side = 0;
-    QByteArray path, name;
-    stream >> version >> path >> name >> device >> parent >> side;
-    pending.before = readWitness(stream);
-    pending.output = readWitness(stream);
-    stream >> pending.beforeHash >> pending.outputHash >> pending.attributes >> pending.preservedHeader >> pending.preservedTail;
-    pending.previousFields = readFields(stream);
-    pending.intendedFields = readFields(stream);
-    if (version != 1 || stream.status() != QDataStream::Ok || !stream.atEnd()
-        || !path.startsWith('/') || path.contains('\0') || path.endsWith('/')
-        || (!name.isEmpty() && !validName(name.toStdString())) || pending.beforeHash.size() != 32
-        || pending.outputHash.size() != 32 || pending.attributes.size() != 32
-        || pending.preservedHeader.size() != 32 || pending.preservedTail.size() != 32)
-        return std::unexpected(QStringLiteral("Invalid rating journal"));
-    pending.sourcePath = path.toStdString();
-    pending.sideName = name.toStdString();
-    pending.parentDevice = device;
-    pending.parentInode = parent;
-    pending.sideInode = side;
-    return pending;
+    auto restored = domain::RatingPublicationProof::restore(manifest);
+    if (!restored) return std::unexpected(restored.error());
+    RatingFilePublication result;
+    static_cast<domain::RatingPublicationProof &>(result) = std::move(*restored);
+    return result;
 }
 
 State RatingFilePublication::publish() const
@@ -444,12 +369,46 @@ void RatingFilePublication::cleanup(State state) const
     if (!target.anchored(parentDevice, parentInode)) return;
     const Descriptor side(openat(target.parent, sideName.c_str(), O_DIRECTORY | O_RDONLY | sourceFlags));
     if (!safeSide(side, parentDevice, sideInode)) return;
-    // A verified original remains available for an explicit correction. An
-    // unused output is disposable only while it is still the prepared inode.
+    // An unused output is disposable only while it is still the prepared inode.
     if (state == State::Unchanged && named(side, "output") == output && absent(side, "original")) {
         unlinkat(side, "output", 0);
         unlinkat(target.parent, sideName.c_str(), AT_REMOVEDIR);
     }
+}
+
+bool RatingFilePublication::retireOriginal() const
+{
+    if (sideName.empty()) return false;
+    const Target target(sourcePath);
+    if (!target.anchored(parentDevice, parentInode)) return false;
+    const Descriptor side(openat(target.parent, sideName.c_str(), O_DIRECTORY | O_RDONLY | sourceFlags));
+    if (!side) return absent(target.parent, sideName.c_str()) && fsync(target.parent) == 0;
+    if (!safeSide(side, parentDevice, sideInode) || !absent(side, "output")) return false;
+
+    // The private name is also a restart point between moving and unlinking
+    // the original. A collision or a moved object with the wrong proof stays.
+    if (!absent(side, "original") || !absent(side, "retiring")) {
+        const bool moving = absent(side, "retiring");
+        if (!moving && !absent(side, "original")) return false;
+        const char *name = moving ? "original" : "retiring";
+        const LeaseSignal signal;
+        const Descriptor original(openat(side, name, O_RDWR | sourceFlags));
+        if (!original || !signal.watch(original) || !verified(original, before, beforeHash, attributes)
+            || named(side, name) != original.witness()
+            || fcntl(original, F_GETLEASE) != F_WRLCK)
+            return false;
+        if (moving && !transfer(side, "original", side, "retiring")) return false;
+        if (named(side, "retiring") != original.witness()
+            || !sameObject(original.witness(), before) || fcntl(original, F_GETLEASE) != F_WRLCK
+            || unlinkat(side, "retiring", 0) != 0)
+            return false;
+    }
+    if (fsync(side) != 0 || !target.anchored(parentDevice, parentInode)) return false;
+    const Descriptor current(openat(target.parent, sideName.c_str(), O_DIRECTORY | O_RDONLY | sourceFlags));
+    if (!safeSide(current, parentDevice, sideInode)
+        || unlinkat(target.parent, sideName.c_str(), AT_REMOVEDIR) != 0)
+        return false;
+    return fsync(target.parent) == 0;
 }
 
 }
