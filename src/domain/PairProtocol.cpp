@@ -1,4 +1,5 @@
 #include "domain/PairProtocol.h"
+#include "domain/binding/BindingWriter.h"
 
 #include "domain/CoreGraph.h"
 #include "domain/HistoryRecords.h"
@@ -639,6 +640,7 @@ CrossStoreOutcome PairProtocol::execute(CoreStore &core, const HistoryCall &hist
         const auto commit = acceptCatalogue(db, {{batch.carrier, batch.origin, batch.exportGeneration,
             batch.playlist, batch.profile}, records}, cancelled);
         requireRecording(db, command.body.requiredRecording);
+        queueBindingChanges(db, commit.invalidation);
         addEvent(db, commit, command.id, ByteView(request));
         recordStamp(db);
         checkCancelled(cancelled);

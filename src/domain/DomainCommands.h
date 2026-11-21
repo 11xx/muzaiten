@@ -2,6 +2,7 @@
 
 #include "core/ScanRoot.h"
 #include "domain/HistoryStore.h"
+#include "domain/binding/PlacementWalk.h"
 
 #include <QByteArray>
 
@@ -11,6 +12,8 @@ namespace ExtensionCatalogue { class PreparedObservation; }
 struct Track;
 
 namespace muzaiten::domain {
+
+namespace binding { class FileContentProof; class LocalBindingRestore; }
 
 struct CatalogueItem {
     musicdata::RecordKind kind;
@@ -64,6 +67,7 @@ struct CompleteFileCapture {
     FileCaptureTarget target;
     ScanReadWitness witness;
     FileTagCapture tags;
+    std::shared_ptr<const binding::FileContentProof> content = {};
 };
 
 struct DeferFileCapture {
@@ -74,6 +78,22 @@ struct FinishFileScan {
     FileScanToken scan;
     bool succeeded;
     ScanRootAvailability availability = ScanRootAvailability::Unobserved;
+    std::shared_ptr<const binding::PlacementWalk> walk = {};
+};
+
+inline constexpr std::size_t maxBindingRunChanges = 128;
+inline constexpr std::size_t maxBindingRoots = 64;
+
+struct ApplyFileBindings {
+    std::string generation, stamp;
+    std::uint64_t scanRun;
+    std::vector<std::string> roots;
+    bool fileTags, recordingMbids, localMoves, restoredBindings;
+    std::size_t changeLimit;
+};
+
+struct StageFileBindingRestore {
+    std::shared_ptr<const binding::LocalBindingRestore> proof;
 };
 
 struct FileCaptureAdmission {
@@ -86,7 +106,7 @@ struct CoreCommand {
     // commands use an independent, opaque client ID.
     std::string id;
     std::variant<AdmitCatalogue, SetOriginTrust, EditAnnotation, AdmitObservation,
-        BeginFileScan, UpdateFilePlacements, CompleteFileCapture, DeferFileCapture, FinishFileScan> body;
+        BeginFileScan, UpdateFilePlacements, CompleteFileCapture, DeferFileCapture, FinishFileScan, ApplyFileBindings, StageFileBindingRestore> body;
     std::optional<std::uint64_t> expectedFrontier;
 };
 
@@ -94,6 +114,13 @@ struct ObservationAdmission {
     std::string subject, listing, evidence;
     std::vector<std::string> artists;
     bool operator==(const ObservationAdmission &) const = default;
+};
+
+struct BindingRunOutcome {
+    std::uint64_t scanRun = 0;
+    std::size_t additions = 0, withdrawals = 0, sources = 0;
+    bool pending = false;
+    bool operator==(const BindingRunOutcome &) const = default;
 };
 
 struct CoreCommandOutcome {
@@ -105,6 +132,7 @@ struct CoreCommandOutcome {
     std::optional<FileScanToken> fileScan = {};
     std::vector<FilePlacementHandle> filePlacements = {};
     std::optional<FileCaptureAdmission> fileCapture = {};
+    std::optional<BindingRunOutcome> bindings = {};
 };
 
 struct ListenCommand {

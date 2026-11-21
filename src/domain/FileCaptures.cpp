@@ -4,6 +4,7 @@
 #include "core/Track.h"
 #include "domain/CoreViewsInternal.h"
 #include "domain/FilePlacementsSql.h"
+#include "domain/binding/BindingWriter.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
@@ -371,6 +372,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     const auto &signature = target.signature;
     const auto version = settle(db, file.rid, target.handle.version);
     write(db, "DELETE FROM ops_file_failure WHERE file_rid=?1", file.rid);
+    write(db, "DELETE FROM ops_binding_failed WHERE file_rid=?1", file.rid);
     if (held && std::ranges::equal(old.bytes(4), bytes(track.fullMetadataBlob))
         && old.integer(5) == track.fullMetadataRawSize && std::ranges::equal(old.bytes(6), comparison)) {
         commit.frontier = installation.frontier;
@@ -385,6 +387,8 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
         }
         write(db, R"(UPDATE ops_file_capture SET version=?2,byte_size=?3,mtime_seconds=?4,mtime_nanoseconds=?5
             WHERE file_rid=?1)", file.rid, version, signature.size, signature.mtimeSeconds, *signature.mtimeNanoseconds);
+        saveBindingContent(db, file.rid, version, command);
+        queueBindingFile(db, target.handle.file);
         commit.changedLocalFiles.push_back(target.handle.file);
         return {{target.handle.file, version}, std::string(old.text(1)), std::string(old.text(3))};
     }
@@ -448,6 +452,8 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
         file.rid, version, signature.size, signature.mtimeSeconds, *signature.mtimeNanoseconds,
         ids.recording.subject, slot, ByteView(assigned), ids.recording.evidence,
         bytes(track.fullMetadataBlob), track.fullMetadataRawSize, ByteView(comparison), ByteView(references), ids.at);
+    saveBindingContent(db, file.rid, version, command);
+    indexBindingCapture(db, file.rid);
     commit.changedLocalFiles.push_back(target.handle.file);
     return {{target.handle.file, version}, ids.recording.subject, ids.recording.evidence};
 }
@@ -459,6 +465,7 @@ void deferFileCapture(const Database &db, const DeferFileCapture &command)
     const auto version = settle(db, file.rid, target.handle.version);
     write(db, R"(INSERT INTO ops_file_failure VALUES(?1,?2)
         ON CONFLICT(file_rid) DO UPDATE SET version=excluded.version)", file.rid, version);
+    write(db, "INSERT OR IGNORE INTO ops_binding_failed VALUES(?1,?2)", file.rid, target.scan.root);
 }
 
 std::optional<RowId> finishFileScan(const Database &db, const FinishFileScan &command)
@@ -467,6 +474,7 @@ std::optional<RowId> finishFileScan(const Database &db, const FinishFileScan &co
     if (command.availability != ScanRootAvailability::Unobserved
         && command.succeeded != (command.availability == ScanRootAvailability::Available))
         fail(CoreErrorCode::Rejected, "Inconsistent scan root availability");
+    recordBindingWalk(db, command);
     write(db, R"(INSERT INTO ops_file_scan_result VALUES(?1,?2,?3,?4)
         ON CONFLICT(root) DO UPDATE SET epoch=excluded.epoch,at=excluded.at,succeeded=excluded.succeeded)",
         command.scan.root, command.scan.epoch, QDateTime::currentMSecsSinceEpoch(), RowId(command.succeeded));

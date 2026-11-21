@@ -15,6 +15,11 @@
   accepted recording or edition binding. A scan scheduled with both a parent
   and a nested source visits the parent once regardless of selection order.
 
+- The isolated scanner applies named, reversible identifier, recording,
+  move and local restoration decisions. Verified moves and restorations
+  can supply a playable source for the original recording and edition
+  while preserving occurrence and listen identities.
+
 - The isolated runtime can resolve an occurrence and its upcoming sources
   from a Core-published snapshot of accepted bindings. Source decisions
   honor the original listing, any stored connection, edition pins, local

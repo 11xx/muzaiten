@@ -1,12 +1,14 @@
 #include "domain/binding/LocalFileBinding.h"
 
 #include "domain/CoreSql.h"
+#include "core/ScanReadWitness.h"
 #include "musicdata/Cbor.h"
 #include "scanner/TagReader.h"
 
 #include <QCryptographicHash>
 #include <QFile>
 #include <QUrl>
+#include <QScopeGuard>
 #include <QtEndian>
 
 #include <algorithm>
@@ -60,10 +62,16 @@ Fd openWithin(Fd parent, std::string_view path, int leafFlags, int *error = null
     }
 }
 
-Fd openRoot(const PlacementWalk &walk)
+Fd openRoot(std::string_view path)
 {
     Fd root(open("/", rootFlags));
-    if (root && walk.root() != "/") root = openWithin(std::move(root), std::string_view(walk.root()).substr(1), rootFlags);
+    if (root && path != "/") root = openWithin(std::move(root), path.substr(1), rootFlags);
+    return root;
+}
+
+Fd openRoot(const PlacementWalk &walk)
+{
+    auto root = openRoot(walk.root());
     struct stat observed {};
     if (!root || fstat(root.get(), &observed) != 0
         || walk.identity() != RootIdentity{observed.st_dev, observed.st_ino}) return Fd();
@@ -186,6 +194,15 @@ struct ReadMedia {
     std::int64_t duration;
 };
 
+std::array<std::string, descriptorNames.size()> describe(const Track &track)
+{
+    return {track.title.toStdString(), track.artistName.toStdString(), track.albumTitle.toStdString(),
+        track.date.toStdString(), track.trackNumber > 0 ? std::to_string(track.trackNumber) : "",
+        track.discNumber > 0 ? std::to_string(track.discNumber) : "",
+        track.musicBrainz.recordingId.toStdString(), track.musicBrainz.releaseId.toStdString(),
+        track.musicBrainz.trackId.toStdString()};
+}
+
 std::optional<ReadMedia> readMedia(const PlacementWalk &walk, const FilePlacement &file, ReadBudget &budget,
     bool needPcm = true, std::string_view knownWhole = {})
 {
@@ -210,11 +227,7 @@ std::optional<ReadMedia> readMedia(const PlacementWalk &walk, const FilePlacemen
         || !locator || fstat(locator.get(), &located) != 0 || !precise(file.signature, located)
         || !sameVersion(after, located)) return {};
     return ReadMedia{{ContentBasis::WholeFileSha256, std::move(*whole)}, std::move(pcm),
-        {track.title.toStdString(), track.artistName.toStdString(), track.albumTitle.toStdString(),
-            track.date.toStdString(), track.trackNumber > 0 ? std::to_string(track.trackNumber) : "",
-            track.discNumber > 0 ? std::to_string(track.discNumber) : "",
-            track.musicBrainz.recordingId.toStdString(), track.musicBrainz.releaseId.toStdString(),
-            track.musicBrainz.trackId.toStdString()},
+        describe(track),
         track.scanError.isEmpty() ? track.durationMs : 0};
 }
 
@@ -311,6 +324,56 @@ std::optional<Status> unusable(const CoreStore &core, const CoreInstallation &cu
     return {};
 }
 
+}
+
+std::shared_ptr<const FileContentProof> FileContentProof::read(const PendingFileRead &file,
+    const ScanReadWitness &witness, const Track &track, std::atomic_uint64_t &bytesRead,
+    const std::function<bool()> &cancelled)
+{
+    const auto &path = file.absolutePath;
+    const auto &relative = file.target.relativePath;
+    if (!path.ends_with(relative) || path.size() <= relative.size() || track.durationMs <= 0
+        || witness.signature.size <= 0) return {};
+    const auto prefix = std::string_view(path).substr(0, path.size() - relative.size());
+    if (!prefix.ends_with('/')) return {};
+    const auto rootPath = prefix.size() == 1 ? prefix : prefix.substr(0, prefix.size() - 1);
+    const auto size = static_cast<std::uint64_t>(witness.signature.size);
+    auto charged = bytesRead.load();
+    std::uint64_t reserved;
+    bool needPcm;
+    do {
+        if (size > maxLocalBindingBytes - charged) return {};
+        needPcm = size * 2 + 1024 <= maxLocalBindingBytes - charged;
+        reserved = needPcm ? size * 2 + 1024 : size;
+    } while (!bytesRead.compare_exchange_weak(charged, charged + reserved));
+    std::uint64_t consumed = 0;
+    const auto release = qScopeGuard([&] { bytesRead.fetch_sub(reserved - consumed); });
+
+    auto root = openRoot(rootPath);
+    struct stat rootStat {}, info {};
+    if (!root || fstat(root.get(), &rootStat) != 0) return {};
+    auto fd = openWithin(std::move(root), relative, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (!fd || fstat(fd.get(), &info) != 0 || scanReadWitness(info) != witness) return {};
+    ReadBudget budget(consumed, cancelled);
+    try {
+        auto whole = sha256(fd.get(), 0, size, budget);
+        if (!whole) return {};
+        std::optional<ContentMatch> pcm;
+        if (needPcm) pcm = wavePcm(fd.get(), size, budget);
+        budget.checkpoint();
+        root = openRoot(rootPath);
+        struct stat currentRoot {};
+        if (!root || fstat(root.get(), &currentRoot) != 0 || currentRoot.st_dev != rootStat.st_dev
+            || currentRoot.st_ino != rootStat.st_ino) return {};
+        auto current = openWithin(std::move(root), relative, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        if (!current || fstat(current.get(), &info) != 0 || scanReadWitness(info) != witness) return {};
+        return std::shared_ptr<const FileContentProof>(new FileContentProof(
+            {ContentBasis::WholeFileSha256, std::move(*whole)}, std::move(pcm), describe(track),
+            track.durationMs, witness, {rootStat.st_dev, rootStat.st_ino}));
+    } catch (const detail::Failure &error) {
+        if (error.error.code == CoreErrorCode::ResourceRefused || error.error.code == CoreErrorCode::Cancelled) return {};
+        throw;
+    }
 }
 
 struct HeldLocalSource::RootDirectory {

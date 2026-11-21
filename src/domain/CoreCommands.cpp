@@ -2,6 +2,9 @@
 
 #include "domain/CoreViewsInternal.h"
 #include "domain/FileCapturesSql.h"
+#include "domain/binding/BindingWriter.h"
+#include "domain/binding/FileContentProof.h"
+#include "domain/binding/LocalBindingRestore.h"
 #include "domain/FilePlacementsSql.h"
 #include "domain/PairProtocol.h"
 #include "extensions/CatalogueObservation.h"
@@ -227,7 +230,7 @@ CoreCommandOutcome readHeldEdit(const Database &db, RowId editId, const EditGrou
 
 // The receipt table groups hashed command bodies under the catalogue kind.
 enum class HashedAct : std::uint8_t { Observation = 1, FileScan = 2, FilePlacements = 3, RereadPlacements = 4,
-    FileCapture = 5, DeferCapture = 6, FinishScan = 7 };
+    FileCapture = 5, DeferCapture = 6, FinishScan = 7, FileBindings = 8, FileContent = 9, CompleteBindingWalk = 10, BindingRestore = 11 };
 
 class CommandFingerprint {
 public:
@@ -404,6 +407,20 @@ Bytes fingerprint(const CompleteFileCapture &command)
     body.add(tags.codec.toUtf8());
     body.add(tags.archive);
     body.add(tags.archiveSize);
+    if (const auto &proof = command.content) {
+        body.add(proof->root().device);
+        body.add(proof->root().inode);
+        body.add(QByteArrayView(proof->whole().sha256));
+        body.add(proof->pcm().has_value());
+        if (const auto &pcm = proof->pcm()) {
+            body.add(QByteArrayView(pcm->sha256));
+            body.add(pcm->sampleRate);
+            body.add(pcm->frames);
+        }
+        body.add(proof->duration());
+        for (const auto &field : proof->description()) body.add(QByteArrayView(field));
+        return body.result(HashedAct::FileContent);
+    }
     return body.result(HashedAct::FileCapture);
 }
 
@@ -465,6 +482,15 @@ Bytes encodeOutcome(const CoreCommandOutcome &outcome)
         setMember(value, "evidence", stringValue(capture->evidence));
         setMember(body, "file-capture", std::move(value));
     }
+    if (const auto &binding = outcome.bindings) {
+        auto value = object();
+        setMember(value, "scan-run", Value{binding->scanRun});
+        setMember(value, "additions", Value{static_cast<std::uint64_t>(binding->additions)});
+        setMember(value, "withdrawals", Value{static_cast<std::uint64_t>(binding->withdrawals)});
+        setMember(value, "sources", Value{static_cast<std::uint64_t>(binding->sources)});
+        setMember(value, "pending", Value{binding->pending});
+        setMember(body, "bindings", std::move(value));
+    }
     if (!outcome.filePlacements.empty()) {
         Value::Array files;
         files.reserve(outcome.filePlacements.size());
@@ -513,6 +539,17 @@ CoreCommandOutcome previousOutcome(const Query &row)
         outcome.fileCapture = FileCaptureAdmission{{std::string(file), receiptNumber(member(*value, "version"))},
             std::string(recording), std::string(evidence)};
     }
+    if (const auto *value = member(body, "bindings")) {
+        const auto integer = [&](std::string_view name) {
+            const auto *field = get<std::uint64_t>(member(*value, name));
+            if (!field) fail(CoreErrorCode::Storage, "Invalid binding effect count");
+            return *field;
+        };
+        const auto *pending = get<bool>(member(*value, "pending"));
+        if (!pending) fail(CoreErrorCode::Storage, "Invalid binding status");
+        outcome.bindings = BindingRunOutcome{integer("scan-run"), integer("additions"),
+            integer("withdrawals"), integer("sources"), *pending};
+    }
     if (const auto *value = member(body, "file-placements")) {
         const auto *files = get<Value::Array>(value);
         if (!files || files->empty() || files->size() > maxScanFileChanges)
@@ -559,6 +596,8 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     const auto *capture = std::get_if<CompleteFileCapture>(&command.body);
     const auto *defer = std::get_if<DeferFileCapture>(&command.body);
     const auto *finish = std::get_if<FinishFileScan>(&command.body);
+    const auto *bindings = std::get_if<ApplyFileBindings>(&command.body);
+    const auto *restore = std::get_if<StageFileBindingRestore>(&command.body);
     const std::string_view kind = edit ? "annotation" : trust ? "trust" : "catalogue";
 
     auto act = object();
@@ -591,7 +630,54 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         // The unobserved body retains its schema-9 receipt identity.
         if (finish->availability != ScanRootAvailability::Unobserved)
             hash.add(static_cast<std::uint64_t>(finish->availability));
-        body = hash.result(HashedAct::FinishScan);
+        if (const auto &walk = finish->walk) {
+            addScan(hash, walk->scan());
+            hash.add(QByteArrayView(walk->root()));
+            hash.add(walk->identity().device);
+            hash.add(walk->identity().inode);
+            hash.add(walk->overLimit());
+            hash.add(walk->changes().size());
+            for (const auto &change : walk->changes()) {
+                hash.add(QByteArrayView(change.relativePath));
+                hash.add(change.expectedVersion.value_or(0));
+                hash.add(change.signature.has_value());
+                if (change.signature) addSignature(hash, *change.signature);
+                hash.add(change.reread);
+            }
+        }
+        body = hash.result(finish->walk ? HashedAct::CompleteBindingWalk : HashedAct::FinishScan);
+    } else if (bindings) {
+        CommandFingerprint hash;
+        hash.add(QByteArrayView(bindings->generation));
+        hash.add(QByteArrayView(bindings->stamp));
+        hash.add(command.expectedFrontier.has_value());
+        if (command.expectedFrontier) hash.add(*command.expectedFrontier);
+        hash.add(bindings->scanRun);
+        hash.add(bindings->fileTags);
+        hash.add(bindings->recordingMbids);
+        hash.add(bindings->localMoves);
+        hash.add(bindings->restoredBindings);
+        hash.add(bindings->changeLimit);
+        hash.add(bindings->roots.size());
+        for (const auto &root : bindings->roots) hash.add(QByteArrayView(root));
+        body = hash.result(HashedAct::FileBindings);
+    } else if (restore) {
+        if (!restore->proof) fail(CoreErrorCode::Rejected, "Missing local restore proof");
+        CommandFingerprint hash;
+        const auto &proof = *restore->proof;
+        for (const auto *part : {&proof.destination(), &proof.generation(), &proof.origin(), &proof.stamp(), &proof.bundleDigest()})
+            hash.add(QByteArrayView(*part));
+        hash.add(proof.sources().size());
+        for (const auto &source : proof.sources()) {
+            for (const auto *part : {&source.file, &source.target, &source.recording, &source.evidence, &source.root,
+                     &source.relative, &source.rootDevice, &source.rootInode, &source.digest})
+                hash.add(QByteArrayView(*part));
+            hash.add(source.heads.size());
+            for (const auto &head : source.heads) hash.add(QByteArrayView(head));
+            hash.add(source.playHeads.size());
+            for (const auto &head : source.playHeads) hash.add(QByteArrayView(head));
+        }
+        body = hash.result(HashedAct::BindingRestore);
     } else {
         if (trust->decision != UserTrust::Grant && trust->decision != UserTrust::Revoke)
             fail(CoreErrorCode::Rejected, "Invalid Core trust decision");
@@ -608,7 +694,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             if (prior.text(0) != kind || !std::ranges::equal(prior.bytes(1), body))
                 fail(CoreErrorCode::Rejected, edit ? "WRITE-EDIT-REUSED" : "CORE-COMMAND-ID-REUSED");
             auto outcome = previousOutcome(prior);
-            if (bool(outcome.fileCapture) != bool(capture) || bool(outcome.observation) != bool(observation) || bool(outcome.fileScan) != bool(scan)
+            if (bool(outcome.bindings) != bool(bindings) || bool(outcome.fileCapture) != bool(capture) || bool(outcome.observation) != bool(observation) || bool(outcome.fileScan) != bool(scan)
                 || outcome.filePlacements.size() != (placements ? placements->files.size() : 0))
                 fail(CoreErrorCode::Storage, "Core receipt result does not match the command");
             if (edit) {
@@ -662,9 +748,18 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     } else if (finish) {
         commit.changedFileRoot = finishFileScan(db, *finish);
         outcome = {readInstallation(db).frontier, true, false, {}};
+    } else if (bindings) {
+        outcome = applyFileBindings(db, command.id, *bindings, cancelled, commit);
+    } else if (restore) {
+        outcome = stageBindingRestore(db, *restore);
     } else {
         commit = changeUserTrust(db, trust->origin, trust->decision, cancelled);
         outcome = {commit.frontier, commit.changed, false, {}};
+    }
+    if (!bindings) {
+        if (batch || observation || trust) queueBindingChanges(db, commit.invalidation);
+        if (placements)
+            for (const auto &file : commit.changedLocalFiles) queueBindingFile(db, file);
     }
     const auto result = encodeOutcome(outcome);
     write(db, "INSERT INTO ops_command VALUES(?1,?2,?3,?4,?5)", command.id, kind, ByteView(body),

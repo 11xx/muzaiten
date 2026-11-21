@@ -33,7 +33,7 @@ struct Component {
 
 bool verified(const Database &db, RowId member, std::string_view id, const GraphTrust &trust, GraphBudget &budget)
 {
-    if (trust.scope == Scope::Installation && trust.ignoredLinkRule.empty())
+    if (trust.scope == Scope::Installation && !trust.excludesLinkActs())
         return Query(db, "SELECT 1 FROM link_key WHERE from_rid=?1 AND verifies=1 LIMIT 1", member).next();
     Query rows(db, "SELECT k,to_term FROM link_key WHERE from_rid=?1 AND relation='identified-by'", member);
     while (rows.next()) {
@@ -50,7 +50,7 @@ Component buildComponent(const Database &db, AliasSeed seed, const GraphTrust &t
     Component result;
     if (trust.scope == Scope::Selected && trust.origins.empty()) return result;
     const auto relation = relationName(seed.relation);
-    const bool installed = trust.scope == Scope::Installation && trust.ignoredLinkRule.empty();
+    const bool installed = trust.scope == Scope::Installation && !trust.excludesLinkActs();
     std::map<RowId, AliasEdge> edges;
     std::set<RowId> excluded;
     std::vector<RowId> pending{seed.member};
@@ -83,7 +83,7 @@ Component buildComponent(const Database &db, AliasSeed seed, const GraphTrust &t
                 musicdata::ViewLink view{static_cast<LinkState>(rows.integer(3)), rows.integer(4) != 0};
                 if (!installed) {
                     heads = keyHeads(db, {RecordKind::Link, key}, trust, budget);
-                    if (!trust.ignoredLinkRule.empty())
+                    if (trust.excludesLinkActs())
                         std::erase_if(heads, [](const GraphHead &head) {
                             return head.state == "accepted" && head.privateDerived;
                         });
@@ -224,7 +224,7 @@ AliasGroup readCanonical(const Database &db, AliasRelation relation, std::string
     const auto member = identityRow(db, id);
     if (!member) return {std::string(id), {std::string(id)}, {}};
     AliasGroup result;
-    if (trust.scope == Scope::Installation && trust.ignoredLinkRule.empty()) {
+    if (trust.scope == Scope::Installation && !trust.excludesLinkActs()) {
         result = storedGroup(db, name, *member, id, budget);
     } else {
         const auto component = buildComponent(db, {relation, *member}, trust, budget);

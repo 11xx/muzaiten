@@ -915,6 +915,7 @@ add_library(muzaiten_domain STATIC
     src/domain/SourceIndex.cpp
     src/domain/CoreAliases.cpp
     src/domain/binding/RecordingBinding.cpp
+    src/domain/binding/BindingWriter.cpp
     src/domain/HistoryStore.cpp
     src/domain/HistoryRecords.cpp
     src/domain/HistoryCounts.cpp

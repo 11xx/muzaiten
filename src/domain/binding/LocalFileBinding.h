@@ -1,7 +1,7 @@
 #pragma once
 
 #include "domain/CoreStore.h"
-#include "domain/binding/PlacementWalk.h"
+#include "domain/binding/FileContentProof.h"
 
 #include <array>
 
@@ -9,7 +9,6 @@ namespace muzaiten::domain::binding {
 
 inline constexpr std::string_view localMoveRule = "org.muzaiten.local-move/1";
 inline constexpr std::string_view restoredBindingRule = "org.muzaiten.restored-binding/1";
-inline constexpr std::uint64_t maxLocalBindingBytes = 32 * 1024 * 1024;
 
 struct LocalBindingCoordinate {
     FileScanToken scan;
@@ -26,18 +25,6 @@ enum class LocalBindingStatus {
     Qualified, Disabled, Incomplete, Stale, Cancelled, ChangeLimit, ReadLimit,
     SourceUnverified, SourceStillPresent, NoCandidate, InsufficientContent, ConflictingEvidence,
     Ambiguous, AlreadyBound, RestoreProvenanceUnknown
-};
-
-enum class ContentBasis { WholeFileSha256, WaveStereoPcm16Sha256 };
-
-struct ContentMatch {
-    ContentBasis basis;
-    std::string sha256;
-    // PCM /1 is interleaved signed little-endian 16-bit L/R at the given
-    // source rate. Frame count specifies the entire decoded coverage.
-    std::uint32_t sampleRate = 0;
-    std::uint64_t frames = 0;
-    bool operator==(const ContentMatch &) const = default;
 };
 
 struct LocalBindingPreview {

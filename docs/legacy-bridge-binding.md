@@ -177,6 +177,11 @@ The production codec seals the root, and the native strict reader checks the
 private bytes before publication. The checked restore uses the domain
 coordinator to admit the scoped Core and History records, then reopens the
 generation and compares the original record bodies and active rating views.
+The isolated scanner can apply the restore policy after a selected prior
+local generation affirms the carrier's original file and link records.
+The selected destination must independently verify its current native
+locator and content before it can publish a playable source. See
+[Private binding writes](domain-coordinator.md#private-binding-writes).
 Portable origins grant no installation trust. The specimen selects its bridge
 origin explicitly when comparing rating values. Repeating into another fresh
 generation retains source generation, digest and the same scoped dispositions.

@@ -232,7 +232,7 @@ The writer records the transaction's assigned file IDs and versions with
 its command receipt. An exact replay returns those original values
 even after the scan or placements have advanced.
 
-Core schema 9 retains a current successful tag capture per assigned file.
+Core retains a current successful tag capture per assigned file.
 The capture stores its placement version, signature, assigned subjects,
 full property archive and current private evidence reference. Historical
 observations keep their original scope. The current archive records the
@@ -401,3 +401,29 @@ fixture directories after each measurement. Its default sizes are
 uses the same callers to measure trusted bindings, marks and mixed
 recording keys, then adds connected and ambiguous components and checks
 an independent aggregate at each cut.
+
+## Private binding writes
+
+Core schema 11 stores binding indexes, local content witnesses, rule
+ownership and pending decisions. It indexes current captured observations
+when upgrading. The supported schema-10 predecessor has the scanner root
+and slot ownership tables. A local content witness requires the selected
+scanner to observe the actual media version.
+
+After the scanner settles a complete root walk or fill, the coordinator
+compares the selected generation, the Core frontier and the committed
+private write stamp. The writer evaluates current root and capture
+coordinates, active trust and revision heads within its transaction.
+External moves or replacements that invalidate a matched locator before
+commit leave the binding pending. The portable revisions, local source
+projection, operation receipt and History invalidation commit together.
+Replaying the command returns the originally accepted revisions and
+effect counts.
+
+A local restore additionally identifies the previously selected Core
+generation in the same private profile. Native restore compares the
+carrier's original file, observation and binding records with the held
+source cut. The current destination scanner must independently verify the
+root, locator and bytes before the restored binding becomes usable. The
+private proof is tied to the source database instance. The carrier alone
+does not transfer that authority or grant trust to its emitter.

@@ -5,6 +5,8 @@
 
 #include <QPointer>
 
+#include <atomic>
+
 class Database;
 
 // ScanService owns this adapter on the runtime thread. Each producer gates its
@@ -22,11 +24,12 @@ public:
     QStringList pendingPaths(const QString &, int) const override { return {}; }
     int pendingCount() const override { return 0; }
     std::expected<QHash<QString, TrackFingerprint>, QString> fingerprints(const QString &) const override;
-    void beginSession() override {}
-    void endSession() override {}
+    void beginSession() override { m_contentBudget = std::make_shared<std::atomic_uint64_t>(0); }
+    void endSession() override { m_contentBudget.reset(); }
     void configurePipeline(ScanPipeline *pipeline, const Run &run,
         const std::shared_ptr<ScanDelivery> &delivery) override;
     void stampRoot(const Run &run, QString error, ScanRootAvailability availability) override;
+    void settleBindings(quint64 run, bool completed, std::function<void()> done) override;
     void whenCommitted(std::function<void()> done) override;
     void shutdown() override;
     bool isStopped() const override { return m_stopped; }
@@ -44,17 +47,23 @@ private:
     void send(quint64 run, muzaiten::domain::CoreCommand command, Reply reply);
     void admit(quint64 run, const std::shared_ptr<ScanDelivery> &delivery,
         muzaiten::domain::PendingFileRead file, std::optional<ScanReadWitness> witness,
-        std::shared_ptr<const Track> track);
+        std::shared_ptr<const Track> track, std::shared_ptr<const muzaiten::domain::binding::FileContentProof> content);
     void defer(quint64 run, const std::shared_ptr<ScanDelivery> &delivery,
         muzaiten::domain::FileCaptureTarget target);
+    void reconcileEvidence();
+    void settleBindingsAtCut(quint64 run, bool retry, std::function<void()> done);
+    bool enabled(const QString &rule) const;
     void refuse(quint64 run, const std::shared_ptr<ScanDelivery> &delivery, QString error);
 
     const muzaiten::domain::CorePath m_path;
     Database &m_configuration;
     QPointer<muzaiten::domain::DomainCoordinator> m_owner;
     std::shared_ptr<std::optional<Token>> m_activeRoot;
+    std::optional<muzaiten::domain::binding::PlacementWalk> m_walk;
     QHash<quint64, Request> m_inFlight;
     struct CaptureCounts { qint64 committed = 0, deferred = 0; };
     QHash<quint64, CaptureCounts> m_counts;
+    std::shared_ptr<std::atomic_uint64_t> m_contentBudget;
+    bool m_reconcileQueued = false, m_evidenceChanged = false;
     bool m_stopped = false;
 };

@@ -1,4 +1,5 @@
 #include "domain/FilePlacementsSql.h"
+#include "domain/binding/BindingWriter.h"
 
 #include "domain/CoreGraph.h"
 #include "musicdata/TypeId.h"
@@ -260,8 +261,10 @@ PlacementUpdate updateFilePlacements(const Database &db, const UpdateFilePlaceme
                 mtime_nanoseconds=?6,present=?7,pending=?8 WHERE root=?1 AND relative_path=?2)",
                 command.scan.root, path, handle.version, signature.size, signature.mtimeSeconds,
                 signature.mtimeNanoseconds, RowId(present), RowId(pending));
-            if (present != before->present || pending != before->pending)
+            if (present != before->present || pending != before->pending) {
                 result.changedLocalFiles.push_back(handle.file);
+                recordBindingPlacement(db, command.scan, *before, handle, present);
+            }
             if (present && before->retry)
                 write(db, "DELETE FROM ops_file_failure WHERE file_rid=?1", *identityRow(db, handle.file));
             result.changed = true;

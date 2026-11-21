@@ -3,7 +3,7 @@
 #include "core/ScanFile.h"
 #include "core/Track.h"
 #include "core/TrackFingerprint.h"
-#include "domain/binding/PlacementWalk.h"
+#include "domain/binding/FileContentProof.h"
 #include "scanner/DirectoryWalker.h"
 #include "domain/FilePlacements.h"
 
@@ -90,6 +90,11 @@ public:
     using PlacementLoader = std::function<std::expected<PlacementMap, QString>()>;
     using FileReadLoader = std::function<std::expected<FileReadList, QString>(const std::vector<std::string> &)>;
     void selectFilePlacements(PlacementLoader placements, FileReadLoader foreground);
+    void selectPlacementObserver(std::function<std::optional<Options::ObservePlacements>()> observer)
+    {
+        m_placementObserver = std::move(observer);
+    }
+    void selectContentBudget(std::shared_ptr<std::atomic_uint64_t> budget) { m_contentBudget = std::move(budget); }
     void selectFileFill(FileReadLoader fill);
 
     int scanRootId() const { return m_scanRootId; }
@@ -108,7 +113,7 @@ signals:
     void fileScanStarted();
     void filePlacementsReady(ScanFileChanges changes);
     void fileReadReady(muzaiten::domain::PendingFileRead file, std::optional<ScanReadWitness> witness,
-        std::shared_ptr<const Track> track);
+        std::shared_ptr<const Track> track, std::shared_ptr<const muzaiten::domain::binding::FileContentProof> content);
     void progress(qint64 enumerated, qint64 toProcess, qint64 processed, QString phase);
     void missingReady(QStringList paths);
     void presentReady(QStringList paths);
@@ -126,6 +131,8 @@ private:
         muzaiten::domain::binding::PlacementWalk *walk);
     qint64 processFileReads(FileReadList &files);
     FileReadLoader m_fileReads;
+    std::shared_ptr<std::atomic_uint64_t> m_contentBudget;
+    std::function<std::optional<Options::ObservePlacements>()> m_placementObserver;
     qint64 processPaths(const std::vector<std::string> &paths, qint64 enumerated, const QString &phase);
     bool acquireDelivery();
     bool drainDelivery();

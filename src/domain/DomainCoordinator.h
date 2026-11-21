@@ -4,6 +4,7 @@
 #include "domain/HistoryCounts.h"
 
 #include <QObject>
+#include <QPointer>
 #include <atomic>
 
 namespace muzaiten::domain {
@@ -82,7 +83,10 @@ public:
     // the owner. Null while the generation has no ready writer.
     std::shared_ptr<const SourceIndex> sourceIndex() const;
 
+    void observeBindingEvidence(QObject *receiver, std::function<void()> observe);
+
 private:
+    void notifyBindingEvidence();
     enum class Phase { Starting, Ready, Closing, Closed };
 
     template<class Outcome, class Worker, class Work>
@@ -102,6 +106,8 @@ private:
     std::shared_ptr<std::atomic_bool> openingCancelled = std::make_shared<std::atomic_bool>(false);
     std::weak_ptr<detail::GenerationLease> generationLease;
     Ready opened;
+    QPointer<QObject> bindingReceiver;
+    std::function<void()> bindingObserver;
     Phase phase = Phase::Starting;
     unsigned stoppingLanes = 0;
     unsigned pendingCore = 0, pendingHistory = 0, pendingScans = 0;

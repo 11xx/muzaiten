@@ -203,6 +203,53 @@ human. A writer must establish those facts at the commit frontier before
 applying any proposal. The preview itself is read-only and grants no tag
 writing authority.
 
+## Scanner binding policies
+
+The isolated scanner evaluates binding policy after committed directory
+enumeration and successful fill. A candidate that needs more evidence
+stays pending. The available policies are:
+
+| Policy and version | Qualification |
+| --- | --- |
+| `org.muzaiten.file-tag-identifiers/1` | A checked file observation supports a canonical identifier on its assigned subject. Missing or contradictory current readings cannot certify the claim. |
+| `org.muzaiten.recording-mbid-bucket/1` | The complete current bucket qualifies one independently supported recording component with compatible stored durations and no standing objection. |
+| `org.muzaiten.local-move/1` | The selected old root was completely enumerated, the prior locator is gone, and one current candidate has a checked content match with compatible descriptions. |
+| `org.muzaiten.restored-binding/1` | A private bundle carries the exact source assertions from a selected local generation. The selected destination root contains one verified byte-identical file at the affirmed locator. |
+
+The isolated runtime reads `core.binding.<policy>/1` in library settings.
+Use the short policy name from the table, without the `org.muzaiten.`
+prefix. Each defaults to `true`. Use `false` to suspend new decisions
+from one policy. Set `core.binding.changeLimit` to bound the number of
+changes per policy and scan run. It defaults to 64 and accepts a ceiling of
+128. Scan the selected source directories to apply updated controls and
+reacquire missing proof. Over-budget plans stay pending as a unit.
+
+Recording membership is indexed from the particular successful capture,
+including an affirmative retag that removes or replaces a key. The
+writer also checks selected root epochs, unsettled or failed captures,
+independent trust and active assertions. Appropriately verified local
+restorations can contribute their individually affirmed observations.
+An unverified converted holding keeps its related bucket pending.
+Ordinary identifier-history queries can still return historical readings.
+
+Moves use SHA-256 of a complete encoded file or the complete checked
+interleaved signed 16-bit little-endian WAV stereo stream at its original
+sample rate. The stereo witness includes the rate, frame count and full
+ordered channel data. Retagged PCM matches also require matching title,
+performer, album, date and track position, with no conflicting known
+description or identifier. Acquisition reads at most 32 MiB per scanner
+session across changed captures and never decodes unchanged files in an
+ordinary scan. Missing proof, walk overflow, multiple copies and
+unsupported evidence leave the proposed source pending.
+
+The private writer identifies ownership by the locally emitted revision
+and its recorded policy and command. An accepted independent head can
+defer withdrawal on the same key. A reactivation supersedes only the
+previous local head, and replay returns the same revision IDs and counts.
+File assignments and prior observations stay resolvable. An accepted
+replacement source carries the specific recording or edition binding
+and is published with its current capture and content proof.
+
 ## Personal and catalogue views
 
 `groupedAnnotations` reads both independent alias axes and keeps each head's

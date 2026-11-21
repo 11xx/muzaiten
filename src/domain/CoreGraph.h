@@ -56,6 +56,8 @@ struct GraphTrust {
     std::set<std::string_view> origins;
     // Remove these acts before evaluating supersession.
     std::string_view ignoredLinkRule;
+    std::string_view ignoredBindingRule;
+    bool excludesLinkActs() const { return !ignoredLinkRule.empty() || !ignoredBindingRule.empty(); }
 };
 
 std::optional<RowId> identityRow(const Database &db, std::string_view id);

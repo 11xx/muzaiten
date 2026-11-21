@@ -13,6 +13,7 @@
 ScanService::ScanService(std::unique_ptr<ScanStore> store, SettingsStore &settings, QObject *parent)
     : QObject(parent), m_store(std::move(store)), m_settings(settings)
 {
+    connect(m_store.get(), &ScanStore::bindingNotice, this, [this](const QString &message) { emit notice(message, 5000); });
     connect(m_store.get(), &ScanStore::stopped, this, &ScanService::stopped);
     connect(m_store.get(), &ScanStore::placeholdersCommitted, this, &ScanService::libraryChanged);
     connect(m_store.get(), &ScanStore::tracksCommitted, this, [this](quint64, QVector<Track> tracks) {
@@ -158,9 +159,12 @@ void ScanService::scanDirectory(const QString &root, int rootId)
             }
             m_store->whenCommitted([this, run, thread, enumerated, indexed, skipped, stopped] {
                 if (stopped && m_store->ownsFilePlacements()) m_pauseFill = true;
-                const auto committed = m_store->ownsFilePlacements() ? m_store->committedCaptures(run.id) : indexed;
-                finishScan(run, enumerated, committed, skipped, stopped);
-                if (thread) thread->quit();
+                m_store->settleBindings(run.id, !stopped && scanError().isEmpty() && m_incomplete.isEmpty(),
+                    [this, run, thread, enumerated, indexed, skipped, stopped] {
+                        const auto committed = m_store->ownsFilePlacements() ? m_store->committedCaptures(run.id) : indexed;
+                        finishScan(run, enumerated, committed, skipped, stopped);
+                        if (thread) thread->quit();
+                    });
             });
         });
     });
@@ -284,8 +288,11 @@ void ScanService::startFill(const QStringList &paths, const QString &priorityDir
             m_continueFill = !isolated || (m_fillError.isEmpty() && !m_pauseFill
                 && (a > 0 || priorityChanged || canceled));
             if (isolated && !m_continueFill && !priorityChanged) m_priorityDirectory.clear();
-            finishFill(a, isolated ? m_store->committedCaptures(m_fillRun) : b, c, canceled);
-            if (thread) thread->quit();
+            m_store->settleBindings(m_fillRun, a > 0 && !canceled && m_fillError.isEmpty() && !m_pauseFill,
+                [this, thread, a, b, c, canceled, isolated] {
+                    finishFill(a, isolated ? m_store->committedCaptures(m_fillRun) : b, c, canceled);
+                    if (thread) thread->quit();
+                });
         });
     });
     connect(thread, &QThread::finished, pipeline, &QObject::deleteLater);
@@ -313,13 +320,11 @@ void ScanService::finishFill(qint64 enumerated, qint64 indexed, qint64 skipped, 
 void ScanService::cancel()
 {
     m_pendingRoots.clear(); m_force = false;
-    if (m_scan) {
-        m_scan->cancel();
-        m_store->cancelRun(m_scanRun);
-    }
-    if (m_store->ownsFilePlacements() && m_fill) {
+    if (m_scan) m_scan->cancel();
+    if (m_scanThread) m_store->cancelRun(m_scanRun);
+    if (m_store->ownsFilePlacements() && m_fillThread) {
         m_pauseFill = true;
-        m_fill->cancel();
+        if (m_fill) m_fill->cancel();
         m_store->cancelRun(m_fillRun);
     }
 }

@@ -220,7 +220,7 @@ void ScanPipeline::runScan()
 
         if (m_options.loadFilePlacements) {
             using namespace muzaiten::domain::binding;
-            const auto &observer = m_options.observePlacements;
+            const auto observer = m_placementObserver ? m_placementObserver() : m_options.observePlacements;
             auto observed = observer && observer->completed && !incomplete
                 ? std::optional(PlacementWalk(observer->token, walkRoot,
                     {rootBefore.st_dev, rootBefore.st_ino})) : std::nullopt;
@@ -463,8 +463,12 @@ qint64 ScanPipeline::processFileReads(FileReadList &files)
             track->fullMetadataBlob = encoded.data;
             track->fullMetadataRawSize = encoded.rawSize;
         }
+        const auto content = witness && m_contentBudget
+            ? muzaiten::domain::binding::FileContentProof::read(file, *witness, *track, *m_contentBudget,
+                [this] { return m_cancel.load(); })
+            : nullptr;
         if (!acquireDelivery()) break;
-        emit fileReadReady(std::move(file), witness, witness ? std::move(track) : nullptr);
+        emit fileReadReady(std::move(file), witness, witness ? std::move(track) : nullptr, content);
         read += witness.has_value();
         ++processed;
         if (m_mode == Mode::Fill && (processed % 16 == 0 || processed == total))

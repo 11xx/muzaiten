@@ -14,7 +14,8 @@ inline constexpr int observationSchemaVersion = 6;
 inline constexpr int sourceSchemaVersion = 7;
 inline constexpr int placementSchemaVersion = 8;
 inline constexpr int captureSchemaVersion = 9;
-inline constexpr int schemaVersion = 10;
+inline constexpr int scannerSourceSchemaVersion = 10;
+inline constexpr int schemaVersion = 11;
 
 // The exact definitions are also the constant-size installation check.
 inline constexpr const char *catalogueSchema[] = {
@@ -286,6 +287,128 @@ inline constexpr const char *scannerSourceSchema[] = {
         revision_rid INTEGER NOT NULL REFERENCES link,
         PRIMARY KEY(file_rid,track_rid)
     ) WITHOUT ROWID)"
+};
+
+inline constexpr const char *bindingSchema[] = {
+    R"(CREATE TABLE ops_binding_installation(
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        device TEXT NOT NULL,
+        inode TEXT NOT NULL
+    ))",
+    R"(CREATE TABLE ops_binding_restore(
+        file_rid INTEGER NOT NULL REFERENCES identity,
+        target TEXT NOT NULL REFERENCES identity(public_id),
+        recording TEXT NOT NULL REFERENCES identity(public_id),
+        evidence TEXT NOT NULL REFERENCES identity(public_id),
+        root TEXT NOT NULL,
+        relative_path TEXT NOT NULL,
+        root_device TEXT NOT NULL,
+        root_inode TEXT NOT NULL,
+        digest TEXT NOT NULL,
+        source_generation TEXT NOT NULL,
+        source_origin TEXT NOT NULL,
+        source_stamp TEXT NOT NULL,
+        bundle_digest TEXT NOT NULL,
+        heads BLOB NOT NULL,
+        play_heads BLOB NOT NULL,
+        status TEXT NOT NULL,
+        PRIMARY KEY(file_rid,target)
+    ) WITHOUT ROWID)",
+    "CREATE INDEX ops_binding_restore_evidence ON ops_binding_restore(evidence,file_rid,target)",
+    "CREATE INDEX ops_binding_restore_pending ON ops_binding_restore(file_rid,target) WHERE status='pending'",
+    R"(CREATE TABLE ops_binding_work(
+        scope TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        pending INTEGER NOT NULL,
+        reason TEXT NOT NULL,
+        PRIMARY KEY(scope,subject)
+    ) WITHOUT ROWID)",
+    R"(CREATE TABLE ops_binding_tag_value(
+        file_rid INTEGER NOT NULL REFERENCES ops_file_capture,
+        claim TEXT NOT NULL,
+        evidence TEXT NOT NULL REFERENCES identity(public_id),
+        PRIMARY KEY(file_rid,claim)
+    ) WITHOUT ROWID)",
+    "CREATE INDEX ops_binding_tag_claim ON ops_binding_tag_value(claim,evidence)",
+    "CREATE INDEX ops_binding_candidate ON ops_binding_work(subject) WHERE scope='recording' AND reason<>'qualified'",
+    "CREATE INDEX ops_binding_pending ON ops_binding_work(scope,subject) WHERE pending=1",
+    R"(CREATE TABLE ops_binding_member(
+        key TEXT NOT NULL,
+        file_rid INTEGER NOT NULL REFERENCES ops_file_capture(file_rid),
+        PRIMARY KEY(key,file_rid)
+    ) WITHOUT ROWID)",
+    "CREATE INDEX ops_binding_member_file ON ops_binding_member(file_rid,key)",
+    "CREATE INDEX ops_binding_capture_recording ON ops_file_capture(recording,file_rid)",
+    "CREATE INDEX ops_binding_observation_record ON identifier_observation(rid,kind,literal)",
+    "CREATE INDEX ops_binding_head_revision ON link_head(rid)",
+    R"(CREATE TABLE ops_binding_revision(
+        revision INTEGER PRIMARY KEY REFERENCES link,
+        rule TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        command TEXT NOT NULL
+    ))",
+    "CREATE INDEX ops_binding_revision_scope ON ops_binding_revision(rule,subject,revision)",
+    R"(CREATE TABLE ops_binding_failed(
+        file_rid INTEGER PRIMARY KEY REFERENCES ops_file_placement(file_rid),
+        root INTEGER NOT NULL REFERENCES ops_file_root(root)
+    ))",
+    "CREATE INDEX ops_binding_failed_root ON ops_binding_failed(root,file_rid)",
+    R"(CREATE TABLE ops_binding_root(
+        root INTEGER PRIMARY KEY REFERENCES ops_file_root,
+        epoch INTEGER NOT NULL,
+        device TEXT NOT NULL,
+        inode TEXT NOT NULL,
+        overflow INTEGER NOT NULL
+    ))",
+    R"(CREATE TABLE ops_binding_content(
+        file_rid INTEGER PRIMARY KEY REFERENCES ops_file_capture,
+        first_serial INTEGER NOT NULL,
+        version INTEGER NOT NULL,
+        root_device TEXT,
+        root_inode TEXT,
+        file_device TEXT,
+        file_inode TEXT,
+        ctime_seconds INTEGER,
+        ctime_nanoseconds INTEGER,
+        whole TEXT,
+        pcm TEXT,
+        rate INTEGER,
+        frames INTEGER,
+        duration INTEGER,
+        description BLOB
+    ))",
+    "CREATE INDEX ops_binding_unproved_content ON ops_binding_content(first_serial) WHERE whole IS NULL",
+    "CREATE INDEX ops_binding_content_whole ON ops_binding_content(whole) WHERE whole IS NOT NULL",
+    "CREATE INDEX ops_binding_content_pcm ON ops_binding_content(pcm,rate,frames) WHERE pcm IS NOT NULL",
+    R"(CREATE TABLE ops_binding_loss(
+        file_rid INTEGER PRIMARY KEY REFERENCES ops_file_placement(file_rid),
+        root INTEGER NOT NULL REFERENCES ops_file_root,
+        epoch INTEGER NOT NULL,
+        version INTEGER NOT NULL,
+        serial INTEGER NOT NULL,
+        reason TEXT NOT NULL
+    ))",
+    "CREATE INDEX ops_binding_loss_pending ON ops_binding_loss(file_rid) WHERE reason<>'qualified'",
+    R"(CREATE TABLE ops_binding_source(
+        file_rid INTEGER NOT NULL REFERENCES ops_file_capture,
+        target TEXT NOT NULL REFERENCES identity(public_id),
+        capture_evidence TEXT NOT NULL REFERENCES identity(public_id),
+        digest TEXT NOT NULL,
+        former_rid INTEGER NOT NULL REFERENCES identity,
+        rule TEXT NOT NULL,
+        command TEXT NOT NULL,
+        PRIMARY KEY(file_rid,target)
+    ) WITHOUT ROWID)",
+    "CREATE INDEX ops_binding_source_former ON ops_binding_source(former_rid,target,file_rid)",
+    "CREATE INDEX ops_binding_source_command ON ops_binding_source(command,file_rid)",
+    R"(CREATE TABLE ops_binding_policy(
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        file_tags INTEGER NOT NULL,
+        recording_mbids INTEGER NOT NULL,
+        local_moves INTEGER NOT NULL,
+        restored_bindings INTEGER NOT NULL,
+        change_limit INTEGER NOT NULL
+    ))"
 };
 
 inline constexpr const char *sourceSchema = R"(CREATE TABLE ops_source_group(

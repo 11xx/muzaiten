@@ -28,6 +28,7 @@ struct RecordingBucket {
     bool enabled = false;
     bool approved = false;
     std::size_t changeLimit = 0;
+    bool verifiedOwnership = false;
 };
 
 enum class Reason {

@@ -121,7 +121,8 @@ public:
     BindingRead(const Database &database, GraphBudget &limit, const RecordingBucket &bucket)
         : db(database), budget(limit), input(bucket)
     {
-        independent.ignoredLinkRule = recordingMbidRule;
+        if (input.verifiedOwnership) independent.ignoredBindingRule = recordingMbidRule;
+        else independent.ignoredLinkRule = recordingMbidRule;
     }
 
     std::optional<Value> evidence(std::string_view id, std::string_view kind)
@@ -131,6 +132,12 @@ public:
             JOIN record r ON r.rid=e.rid JOIN principal_trust t ON t.origin_rid=e.origin_rid
             WHERE i.public_id=?1 AND e.kind=?2)", id, kind);
         if (row.next()) return budget.decode(row.bytes(0));
+        if (input.verifiedOwnership && kind == "private-metadata/1") {
+            Query restored(db, R"(SELECT r.body FROM identity i JOIN ops_binding_restore b ON b.evidence=i.public_id
+                JOIN evidence e ON e.rid=i.rid JOIN record r ON r.rid=e.rid
+                WHERE i.public_id=?1 AND e.kind=?2 AND b.status='qualified' LIMIT 1)", id, kind);
+            if (restored.next()) return budget.decode(restored.bytes(0));
+        }
         return {};
     }
 
@@ -239,7 +246,11 @@ public:
         checkIdentity(selection.revision, "link");
         checkIdentity(selection.destination, "recording");
         const auto act = acceptedDecision(selection.revision);
-        if (!act || textMember(act->body, "rule") == recordingMbidRule) {
+        const bool ourAct = act && (input.verifiedOwnership
+            ? Query(db, R"(SELECT 1 FROM identity i JOIN ops_binding_revision a ON a.revision=i.rid
+                WHERE i.public_id=?1 AND a.rule=?2)", selection.revision, recordingMbidRule).next()
+            : textMember(act->body, "rule") == recordingMbidRule);
+        if (!act || ourAct) {
             reasons.insert(Reason::UnverifiedDecision);
             return;
         }

@@ -105,7 +105,7 @@ bool bindingLink(std::string_view relation)
 }
 
 std::vector<IndexedSource> indexedSources(const Database &db, CoreView &view, std::string_view recording,
-    bool scannerManaged)
+    bool scannerManaged, bool bindingManaged)
 {
     std::vector<IndexedSource> result;
     for (auto &accepted : view.recordingSources(recording)) {
@@ -130,6 +130,26 @@ std::vector<IndexedSource> indexedSources(const Database &db, CoreView &view, st
                     address.locator += placement.text(2);
                     address.managedPresent = placement.integer(0) != 0;
                     address.scanRoot = placement.integer(3);
+                    if (bindingManaged && address.managedPresent == true) {
+                        // A checked move or restore uses the admitted capture. Independent
+                        // file-to-track and file-to-recording decisions keep their own scope.
+                        Query stale(db, R"(SELECT s.target FROM identity i JOIN ops_binding_source s ON s.file_rid=i.rid
+                            JOIN link_key k ON k.from_rid=i.rid AND k.relation='file-of' AND k.to_term=s.target
+                            WHERE i.public_id=?1 AND NOT EXISTS (
+                                SELECT 1 FROM ops_file_capture c JOIN ops_binding_content w ON w.file_rid=c.file_rid
+                                WHERE c.file_rid=i.rid AND c.evidence=s.capture_evidence
+                                    AND w.version=c.version AND w.whole=s.digest
+                            ) AND NOT EXISTS (
+                                SELECT 1 FROM link_head h JOIN link l ON l.rid=h.rid
+                                WHERE h.k=k.k AND l.state='accepted'
+                                    AND NOT EXISTS (SELECT 1 FROM ops_binding_revision own WHERE own.revision=h.rid)
+                            ))", source.accepted.id);
+                        while (stale.next())
+                            std::erase_if(source.accepted.bindings, [&](const auto &binding) {
+                                return binding.target == stale.text(0);
+                            });
+                        if (source.accepted.bindings.empty()) continue;
+                    }
                 }
             }
             source.address = std::move(address);
@@ -150,13 +170,14 @@ void project(const Database &db, const AffectedRecordings &affected,
     const std::function<bool()> &cancelled, Visit visit)
 {
     const bool scannerManaged = Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_file_capture'").next();
+    const bool bindingManaged = Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_binding_source'").next();
     std::set<std::string, std::less<>> visited;
     for (const auto &recording : affected.ids) {
         if (visited.contains(recording)) continue;
         CoreView view(db, {{}, cancelled});
         const auto &group = view.sourceGroup(recording);
         visited.insert(group.members.begin(), group.members.end());
-        visit(group, indexedSources(db, view, recording, scannerManaged));
+        visit(group, indexedSources(db, view, recording, scannerManaged, bindingManaged));
     }
 }
 

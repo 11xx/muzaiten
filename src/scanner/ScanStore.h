@@ -59,6 +59,7 @@ public:
     virtual void reconcileAvailability(const Run &, const std::shared_ptr<ScanDelivery> &) {}
     virtual void stampRoot(const Run &run, QString error, ScanRootAvailability availability) = 0;
     // On the owner thread, after preceding writes and their receipts settle.
+    virtual void settleBindings(quint64, bool, std::function<void()> done) { done(); }
     virtual void whenCommitted(std::function<void()> done) = 0;
     virtual void shutdown() = 0;
     virtual bool isStopped() const = 0;
@@ -71,6 +72,7 @@ signals:
     void presentCommitted(QStringList paths);
     void playlistsChanged();
     void failed(quint64 run, QString error);
+    void bindingNotice(QString message);
 
 private:
     quint64 m_lastRun = 0;

@@ -11,6 +11,9 @@
 
 #include <QApplication>
 #include <QEventLoop>
+#include <QCryptographicHash>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QFile>
 #include <QProcess>
 #include <QScopeGuard>
@@ -21,12 +24,15 @@
 #include <taglib/tpropertymap.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <fstream>
 #include <fcntl.h>
+#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <iostream>
@@ -159,9 +165,10 @@ d::CoreCommandOutcome write(d::DomainCoordinator &owner, std::string name, std::
 std::atomic_bool denyCoreCommit{false}, holdHistoryReceipt{false}, atHistoryReceipt{false};
 std::atomic_uint64_t projections{0}, graphSeeds{0}, sourceLoads{0}, sourceWrites{0}, runtimeSql{0};
 std::atomic_uint64_t placementWrites{0}, capturesWritten{0}, legacyScanWrites{0};
+std::atomic_uint64_t bindingVmSteps{0}, bindingStatements{0};
 std::binary_semaphore resumeReceipt{0};
-std::atomic_bool dropCaptureAck{false};
-thread_local bool measuringRuntime = false, projectedForFault = false, captureInTransaction = false;
+std::atomic_bool dropCaptureAck{false}, denyBindingCommit{false}, dropBindingAck{false};
+thread_local bool measuringRuntime = false, projectedForFault = false, captureInTransaction = false, bindingInTransaction = false;
 
 int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
 {
@@ -173,7 +180,8 @@ int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
                 if (action == SQLITE_TRANSACTION && std::string_view(operation) == "BEGIN")
                     projectedForFault = false;
                 if (action == SQLITE_TRANSACTION && std::string_view(operation) == "COMMIT"
-                    && projectedForFault && denyCoreCommit.exchange(false)) return SQLITE_DENY;
+                    && ((projectedForFault && denyCoreCommit.exchange(false))
+                        || (bindingInTransaction && denyBindingCommit.exchange(false)))) return SQLITE_DENY;
                 return SQLITE_OK;
             }, nullptr);
         if (status != SQLITE_OK) return status;
@@ -183,13 +191,26 @@ int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
         const auto *statementSql = sqlite3_sql(static_cast<sqlite3_stmt *>(statement));
         const std::string_view sql(statementSql ? statementSql : "");
         if (event == SQLITE_TRACE_PROFILE) {
+            if (sql.find("ops_binding_") != std::string_view::npos) {
+                ++bindingStatements;
+                bindingVmSteps += static_cast<std::uint64_t>(
+                    sqlite3_stmt_status(static_cast<sqlite3_stmt *>(statement), SQLITE_STMTSTATUS_VM_STEP, 1));
+            }
+            if (bindingInTransaction && sql == "COMMIT" && dropBindingAck) {
+                std::cout << "Binding committed before acknowledgement" << std::endl;
+                std::raise(SIGKILL);
+            }
             if (captureInTransaction && sql == "COMMIT" && dropCaptureAck) {
                 std::cout << "Capture committed before acknowledgement" << std::endl;
                 std::raise(SIGKILL);
             }
             return 0;
         }
-        if (sql.starts_with("BEGIN")) captureInTransaction = false;
+        if (sql.starts_with("BEGIN")) {
+            captureInTransaction = false;
+            bindingInTransaction = false;
+        }
+        if (sql.starts_with("INSERT INTO ops_binding_revision")) bindingInTransaction = true;
         if (sql.starts_with("INSERT INTO ops_file_placement") || sql.starts_with("UPDATE ops_file_placement"))
             ++placementWrites;
         if (sql.starts_with("INSERT INTO ops_file_capture") || sql.starts_with("UPDATE ops_file_capture")) {
@@ -830,7 +851,7 @@ void retag(const QString &path, const char *title, const char *position, const Q
     props.insert("ALBUMARTIST", {TagLib::String("Synthetic Album Artist")});
     props.insert("TRACKNUMBER", {TagLib::String(position)});
     props.insert("DISCNUMBER", {TagLib::String("1")});
-    props.insert("MUSICBRAINZ_TRACKID", TagLib::String(code.constData(), TagLib::String::UTF8));
+    if (!code.isEmpty()) props.insert("MUSICBRAINZ_TRACKID", TagLib::String(code.constData(), TagLib::String::UTF8));
     props.insert("WORK", {TagLib::String("Synthetic Work")});
     props.insert("MUSICBRAINZ_WORKID", {TagLib::String("00000000-0000-4000-8000-000000000023")});
     props.insert("MUSICBRAINZ_RELEASEGROUPID", {TagLib::String("00000000-0000-4000-8000-000000000024")});
@@ -851,12 +872,13 @@ struct ScanRuntime {
     std::optional<bool> stopped;
     QVector<ScanOutcome> outcomes;
     QStringList committedPaths;
-    QString failure;
+    QString failure, notice;
 
     ScanRuntime(const StoreGeneration &profile, const d::GenerationId &generation)
     {
         QObject::connect(&host, &RuntimeHost::stopped, &caller, [&](bool clean) { stopped = clean; });
         QObject::connect(&host, &RuntimeHost::scanFinished, &caller, [&](ScanOutcome outcome) { outcomes.push_back(outcome); });
+        QObject::connect(&host, &RuntimeHost::notice, &caller, [&](const QString &message, int) { notice = message; });
         QObject::connect(&host, &RuntimeHost::tracksCommitted, &caller, [&](const QVector<Track> &tracks) {
             for (const auto &track : tracks) committedPaths.push_back(track.path);
         });
@@ -913,9 +935,10 @@ struct ScanRuntime {
             if (!priority.isEmpty()) core.scanService()->ensureDirectoryScanned(priority);
             if (cancel) core.scanService()->cancel();
         });
-        require(QTest::qWaitFor([&] {
+        const bool finished = QTest::qWaitFor([&] {
             return std::ranges::any_of(outcomes, [](const auto &result) { return !result.background; });
-        }, 10000), "Ordinary scan post never emitted a foreground receipt");
+        }, 10000);
+        require(finished, "Ordinary scan post never emitted a foreground receipt. Last notice: " + notice.toStdString());
         const auto found = std::ranges::find_if(outcomes, [](const auto &result) { return !result.background; });
         const auto outcome = *found;
         require(outcome.error.isEmpty(), outcome.error.toStdString());
@@ -1374,6 +1397,414 @@ void creditAndSlotCorrections(const StoreGeneration &profile, const d::HistoryPa
     }
 }
 
+void setting(ScanRuntime &runtime, QString key, QString value)
+{
+    const auto outcome = await<Async::Result<bool>>([&](auto reply) {
+        runtime.caller.queryValue(&runtime.caller, [key, value](AppCore &core) {
+            return core.database()->setSetting(key, value);
+        }, std::move(reply));
+    });
+    require(outcome.ok() && *outcome.value, "Could not configure the selected scanner binding rule");
+}
+
+std::string recordingKey(const QByteArray &number)
+{
+    return "musicbrainz-recording:" + number.toStdString();
+}
+
+m::Value arrayOf(auto... values)
+{
+    m::Value::Array result;
+    (result.push_back(std::move(values)), ...);
+    return {std::move(result)};
+}
+
+std::vector<d::CatalogueItem> authority(std::string_view key, const std::string &recording, const std::string &origin,
+    std::uint64_t duration)
+{
+    using enum m::RecordKind;
+    const auto resolved = id("evidence");
+    const auto observed = id("evidence");
+    const auto evidence = [&](const std::string &witness, std::string_view kind, m::Value value) {
+        return record(Evidence, witness, {{"subject", text(recording)}, {"origin", text(origin)},
+            {"kind", text(kind)}, {"value", std::move(value)}, {"at", number(2)},
+            {"method", text("observed")}, {"attribution", m::object()}});
+    };
+    auto accepted = link(id("link"), origin, recording, "identified-by", std::string(key));
+    auto body = m::decodeRecord(accepted.body);
+    m::setMember(body, "cites", arrayOf(text(resolved)));
+    accepted.body = m::encodeRecord(body);
+    return {record(Recording, recording, {{"duration_ms", number(duration)}}),
+        evidence(resolved, "authority-resolution/1", object({{"requested", text(key)},
+            {"resolved", text(key)}, {"outcome", text("same")}})),
+        evidence(observed, "catalogue-metadata/1", object({{"service", text("fixture")},
+            {"item", text("track")}, {"key", text(key.substr(key.find(':') + 1))},
+            {"fields", object({{"duration_ms", number(duration)}})}})), std::move(accepted)};
+}
+
+QByteArray digest(const QString &path)
+{
+    QFile file(path);
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    require(file.open(QIODevice::ReadOnly) && hash.addData(&file), "Missing private media digest");
+    return hash.result();
+}
+
+std::filesystem::path localBindingBundle(const d::HistoryPath &source, const QDir &scratch,
+    const std::string &recording, const d::NativeListenOutcome &listen, const Captured &file)
+{
+    const auto core = take(d::CoreStore::open(source.corePath()));
+    const auto history = take(d::HistoryStore::open(source));
+    const auto installation = take(core.installation());
+    std::set<std::string> pending{file.placement.handle.file, file.capture.evidence, file.edition,
+        file.capture.recording, recording, listen.id, listen.history};
+    for (const auto &found : take(core.recordingSources(file.capture.recording))) {
+        if (found.id != file.placement.handle.file) continue;
+        for (const auto &binding : found.bindings) {
+            pending.insert(binding.links.begin(), binding.links.end());
+            pending.insert(binding.playsRecording.begin(), binding.playsRecording.end());
+        }
+    }
+    std::set<std::string> seen;
+    std::map<std::pair<m::RecordKind, std::string>, m::Bytes> named;
+    while (!pending.empty()) {
+        const auto current = pending.extract(pending.begin()).value();
+        if (!seen.insert(current).second) continue;
+        require(seen.size() <= 128, "Private restore fixture exceeded its record limit");
+        auto held = take(core.find(current));
+        if (!held) held = take(history.find(current));
+        if (!held || held->kind == "track") continue;
+        const auto kind = m::recordKind(held->kind);
+        auto body = m::decodeRecord(held->body);
+        m::recordReferences(m::Carrier::Mlb, kind, body, [&](std::string_view ref, m::ReferenceSlot) {
+            if (!seen.contains(std::string(ref))) pending.emplace(ref);
+        });
+        named.emplace(std::pair(kind, current), m::encodeNamed(kind, body));
+    }
+
+    const auto playlist = id("playlist");
+    const auto revision = id("revision");
+    auto header = object({{"format", text("mlb")}, {"profile", text("private")},
+        {"version", number(1)}, {"draft", number(4)}, {"generation", text(id("generation"))},
+        {"origin", text(installation.writerOrigin)},
+        {"inventory", object({{"listeners", arrayOf(text(installation.listener))},
+            {"histories", arrayOf(text(listen.history))}, {"playlists", arrayOf(text(playlist))},
+            {"collections", {m::Value::Array{}}}})},
+        {"coverage", object({{"current_state", text("partial")}, {"causal_history", text("partial")}})},
+        {"omissions", arrayOf(object({{"kind", text("other")}}))}});
+    const m::TransformOptions options;
+    m::TransformContext context(options);
+    m::TransformRecords records(&context.memory);
+    for (const auto &[key, bytes] : named) records.emplace_back(key.first, bytes, &context.memory);
+    using enum m::RecordKind;
+    auto section = object({{"playlist", text(playlist)}, {"revision", text(revision)}, {"kind", text("playlist")}});
+    records.emplace_back(Section, m::encodeNamed(Section, section), &context.memory);
+    for (int n = 0; n < 2; ++n) {
+        auto occurrence = object({{"id", text(id("occurrence"))}, {"recording", text(file.capture.recording)},
+            {"status", text("resolved")}, {"bound_to", text(file.placement.handle.file)}, {"display", m::object()}});
+        records.emplace_back(Occurrence, m::encodeNamed(Occurrence, occurrence), &context.memory);
+    }
+
+    const std::filesystem::path bundle = scratch.filePath(u"local-binding.mlb"_s).toStdString();
+    m::writeCheckedDocument(m::Carrier::Mlb, header, records, bundle, context, true);
+    return bundle;
+}
+
+d::GenerationId restoreBindingBundle(const char *bridge, const QString &root, const std::filesystem::path &bundle,
+    const d::GenerationId *source = nullptr)
+{
+    QProcess process;
+    QStringList args{u"restore"_s, root, QString::fromStdString(bundle.native())};
+    if (source) args.push_back(QString::fromStdString(source->text()));
+    process.start(QString::fromUtf8(bridge), args);
+    const auto finished = process.waitForFinished(20000);
+    require(finished && process.exitCode() == 0,
+        "Native private bridge restore failed: " + process.readAllStandardError().toStdString());
+    const auto output = QJsonDocument::fromJson(process.readAllStandardOutput()).object();
+    return take(d::GenerationId::parse(output.value(u"generation"_s).toString().toStdString()));
+}
+
+void qualifyRestoration(const StoreGeneration &profile, const QDir &scratch, const QDir &album,
+    const d::GenerationId &former, const d::HistoryPath &source, const Captured &original,
+    const std::string &first, const d::NativeListenOutcome &listen, const char *bridge)
+{
+    std::cout << "Qualifying selected local and copied private bundles" << std::endl;
+    const auto bundle = localBindingBundle(source, scratch, first, listen, original);
+    const auto local = restoreBindingBundle(bridge, profile.profile().root, bundle, &former);
+    const auto localPath = take(d::HistoryPath::checked(profile.profile(), local));
+    const rt::SourceWindow window{rt::SourceOccurrence{"before-restore", original.capture.recording,
+        rt::OccurrenceSource{original.placement.handle.file, {}, original.capture.track}, original.edition}};
+    {
+        ScanRuntime restored(profile, local);
+        setting(restored, u"core.binding.restored-binding/1"_s, u"false"_s);
+        restored.scan(album.path());
+        expect(lookup(restored.caller, window, {}, {}).decisions, 0, rt::SourceReason::Unavailable, "");
+        setting(restored, u"core.binding.restored-binding/1"_s, u"true"_s);
+        restored.scan(album.path());
+        const auto present = capture(localPath.corePath(), album.path(), "b.flac");
+        require(present.placement.handle.file != original.placement.handle.file, "Restore reused original file instance");
+        expect(lookup(restored.caller, window, {}, {}).decisions, 0, rt::SourceReason::LocalAlternative,
+            present.placement.handle.file);
+        require(take(take(d::HistoryStore::open(localPath)).find(listen.id)).has_value(),
+            "Private restore lost the carried original listen");
+        restored.stop();
+    }
+    const auto foreignRoot = scratch.filePath(u"foreign"_s);
+    require(QDir().mkpath(foreignRoot), "Missing private foreign profile");
+    QFile foreignDirectory(foreignRoot);
+    require(foreignDirectory.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner),
+        "Foreign profile is not private");
+    const auto foreign = restoreBindingBundle(bridge, foreignRoot, bundle);
+    require(qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(foreignRoot)), "Cannot select the separate private profile");
+    const auto foreignProfile = StoreGeneration::select();
+    ScanRuntime foreignRuntime(foreignProfile, foreign);
+    foreignRuntime.scan(album.path(), false, false, true);
+    expect(lookup(foreignRuntime.caller, window, {}, {}).decisions, 0, rt::SourceReason::Unavailable, "");
+    foreignRuntime.stop();
+}
+
+d::CoreCommand bindingCommand(const d::CorePath &path, const QString &root, std::string name)
+{
+    const auto core = take(d::CoreStore::open(path));
+    const auto cut = take(core.installation());
+    return {std::move(name), d::ApplyFileBindings{cut.localGeneration, take(core.committedWriteStamp()), 27,
+        {root.toStdString()}, true, true, true, true, 64}, cut.frontier};
+}
+
+int dropBinding(const char *generationId, const char *root)
+{
+    const auto profile = StoreGeneration::select();
+    const auto generation = take(d::GenerationId::parse(generationId));
+    const auto path = take(d::HistoryPath::checked(profile.profile(), generation));
+    auto writer = open(path, d::DomainOpen::ExistingPair);
+    auto command = bindingCommand(path.corePath(), QString::fromUtf8(root), "recover-binding-command");
+    dropBindingAck = true;
+    take(submit<d::CoreCommandOutcome>(*writer, std::move(command)));
+    throw std::runtime_error("Binding unexpectedly acknowledged after injected process loss");
+}
+
+void checkBindingCommit(muzaiten::test::ProcessCoordinator &owner, const d::HistoryPath &path,
+    const QString &root, const std::string &recording)
+{
+    const auto &corePath = path.corePath();
+    auto stale = bindingCommand(corePath, root, "binding-stale-private-cut");
+    write(*owner, "advance-private-cut", {});
+    const auto refused = submit<d::CoreCommandOutcome>(*owner, std::move(stale));
+    require(!refused && refused.error().code == d::CoreErrorCode::StaleRevision,
+        "A binding command accepted a stale private cut at the same Core frontier");
+    take(await<d::CoreResult<d::PairedCut>>([&](auto reply) {
+        take(owner->readPair(nullptr, {}, std::move(reply)));
+    }));
+    const auto command = bindingCommand(corePath, root, "recover-binding-command");
+    denyBindingCommit = true;
+    const auto initial = owner->sourceIndex();
+    const auto rollback = submit<d::CoreCommandOutcome>(*owner, command);
+    require(!rollback && rollback.error().code == d::CoreErrorCode::Storage && !denyBindingCommit
+        && owner->sourceIndex() == initial, "A refused binding transaction published an alternative source");
+    const auto generation = [&] {
+        const auto reader = take(d::CoreStore::open(corePath));
+        require(take(reader.canonical(d::AliasRelation::SameAs, recording)).members.size() == 1,
+            "A noncommitted binding revision appeared in the normal Core view");
+        return take(reader.installation()).localGeneration;
+    }();
+    owner.reset();
+    QProcess process;
+    process.start(QCoreApplication::applicationFilePath(),
+        {u"--drop-binding-ack"_s, QString::fromStdString(generation), root});
+    require(process.waitForFinished(20000) && process.exitStatus() == QProcess::CrashExit
+        && process.readAllStandardOutput().contains("Binding committed before acknowledgement"),
+        "The binding receipt did not reach its recorded lost-ack boundary");
+    owner = open(path, d::DomainOpen::ExistingPair);
+    const auto replay = take(submit<d::CoreCommandOutcome>(*owner, command));
+    const auto repeated = take(submit<d::CoreCommandOutcome>(*owner, command));
+    require(replay.replayed && replay.bindings && replay.bindings->additions == 3 && replay.revisions.size() == 3
+        && repeated.bindings == replay.bindings && repeated.revisions == replay.revisions,
+        "Lost acknowledgement did not return the original revision IDs and effect counts");
+    std::cout << "Binding stale cut, refused commit and process-loss receipt qualified\n";
+}
+
+class MediaWrites {
+public:
+    explicit MediaWrites(const QString &root) : descriptor(inotify_init1(IN_NONBLOCK | IN_CLOEXEC))
+    {
+        require(descriptor >= 0, "Cannot monitor private media opens");
+        require(inotify_add_watch(descriptor, QFile::encodeName(root).constData(), IN_CLOSE_WRITE) >= 0,
+            "Cannot monitor the private source directory");
+    }
+    ~MediaWrites() { close(descriptor); }
+    MediaWrites(const MediaWrites &) = delete;
+    MediaWrites &operator=(const MediaWrites &) = delete;
+
+    void requireQuiet() const
+    {
+        std::array<char, 4096> events;
+        require(read(descriptor, events.data(), events.size()) == -1 && errno == EAGAIN,
+            "The binding runtime closed an audio file opened for writing");
+    }
+
+    void recordFixtureWrite() const
+    {
+        std::array<char, 4096> events;
+        while (read(descriptor, events.data(), events.size()) > 0) {}
+    }
+
+private:
+    int descriptor;
+};
+
+int qualifyBindings(const char *bridge)
+{
+    QTemporaryDir scratch;
+    require(scratch.isValid() && qputenv("MUZAITEN_STATE_ROOT", scratch.filePath(u"profile"_s).toUtf8()),
+        "Missing isolated binding profile");
+    const auto profile = StoreGeneration::select();
+    const auto generation = d::GenerationId::mint();
+    const auto path = take(d::HistoryPath::checked(profile.profile(), generation));
+    const auto &corePath = path.corePath();
+    auto owner = open(path, d::DomainOpen::InitializePair);
+    const auto origin = take(take(d::CoreStore::open(corePath)).installation()).writerOrigin;
+    owner.reset();
+    require(QDir(scratch.path()).mkdir(u"music"_s), "Missing private binding audio root");
+    const QDir album(scratch.filePath(u"music"_s));
+    const auto a = media(album, u"a.flac"_s), b = media(album, u"b.flac"_s), c = media(album, u"c.flac"_s);
+    retag(c, "Third", "3", beforeCode);
+    retag(a, "First", "1", beforeCode);
+    retag(b, "Second", "2", beforeCode);
+    const auto firstDigest = digest(a);
+    const MediaWrites writes(album.path());
+    const auto identifier = recordingKey(beforeCode);
+    const auto derived = m::TypeId::forAuthorityRecord(identifier).format();
+    const auto imported = id("origin");
+    Captured first, second, third;
+    {
+        ScanRuntime runtime(profile, generation);
+        setting(runtime, u"core.binding.file-tag-identifiers/1"_s, u"false"_s);
+        require(runtime.scan(album.path(), false, false, true).enumerated == 3,
+            "The selected scanner did not enumerate the complete bucket");
+        first = capture(corePath, album.path(), "a.flac");
+        second = capture(corePath, album.path(), "b.flac");
+        third = capture(corePath, album.path(), "c.flac");
+        auto core = take(d::CoreStore::open(corePath));
+        require(!take(core.find(derived)) && take(core.linkHeads({first.capture.recording, "identified-by",
+            d::LiteralTarget{identifier}})).state == d::LinkState::Inactive,
+            "Disabled tag policy exposed an identifier or minted authority");
+        setting(runtime, u"core.binding.file-tag-identifiers/1"_s, u"true"_s);
+        setting(runtime, u"core.binding.changeLimit"_s, u"1"_s);
+        runtime.scan(album.path());
+        require(take(take(d::CoreStore::open(corePath)).linkHeads({first.capture.recording, "identified-by",
+            d::LiteralTarget{identifier}})).state == d::LinkState::Inactive, "Over-budget tag policy wrote a subset");
+        setting(runtime, u"core.binding.changeLimit"_s, u"64"_s);
+        require(runtime.scan(album.path()).indexed == 0, "Enabling the policy reread unchanged files");
+        for (const auto *file : {&first, &second, &third}) {
+            auto view = take(d::CoreStore::open(corePath));
+            require(take(view.linkHeads({file->capture.recording, "identified-by", d::LiteralTarget{identifier}})).state
+                == d::LinkState::Accepted, "Normal typed capture did not establish its own identifier");
+            require(take(view.canonical(d::AliasRelation::SameAs, file->capture.recording)).members.size() == 1,
+                "Tag-only holds merged without authority");
+        }
+        runtime.stop();
+    }
+    owner = open(path, d::DomainOpen::ExistingPair);
+    const auto listen = id("listen");
+    const auto playback = take(submit<d::NativeListenOutcome>(*owner, d::ListenCommand{listen, first.capture.recording,
+        m::encodeRecord(object({{"utc", number(1770012345000)}, {"precision", text("millisecond")}, {"anchor", text("start")}})),
+        m::encodeRecord(object({{"file", text(first.placement.handle.file)}})), {}}));
+    write(*owner, "independent-authority", authority(identifier, derived, imported, 150));
+    owner.reset();
+    {
+        ScanRuntime runtime(profile, generation);
+        runtime.scan(album.path());
+        require(take(take(d::CoreStore::open(corePath)).canonical(d::AliasRelation::SameAs,
+            first.capture.recording)).members.size() == 1, "An untrusted authority grouped the runtime bucket");
+        runtime.stop();
+    }
+    owner = open(path, d::DomainOpen::ExistingPair);
+    take(submit<d::CoreCommandOutcome>(*owner, d::CoreCommand{"trust-fixture", d::SetOriginTrust{imported, d::UserTrust::Grant}, {}}));
+    checkBindingCommit(owner, path, album.path(), first.capture.recording);
+    take(submit<d::CoreCommandOutcome>(*owner, d::CoreCommand{"revoke-fixture", d::SetOriginTrust{imported, d::UserTrust::Revoke}, {}}));
+    owner.reset();
+    {
+        ScanRuntime runtime(profile, generation);
+        runtime.scan(album.path());
+        require(take(take(d::CoreStore::open(corePath)).canonical(d::AliasRelation::SameAs,
+            first.capture.recording)).members.size() == 1, "Revoked trust retained the owned grouping");
+        setting(runtime, u"core.binding.recording-mbid-bucket/1"_s, u"false"_s);
+        runtime.stop();
+    }
+    owner = open(path, d::DomainOpen::ExistingPair);
+    take(submit<d::CoreCommandOutcome>(*owner, d::CoreCommand{"regrant-fixture", d::SetOriginTrust{imported, d::UserTrust::Grant}, {}}));
+    owner.reset();
+    {
+        ScanRuntime runtime(profile, generation);
+        require(runtime.scan(album.path()).indexed == 0, "Independent trust admission required new tag reads");
+        require(take(take(d::CoreStore::open(corePath)).canonical(d::AliasRelation::SameAs,
+            first.capture.recording)).members.size() == 1, "Disabled recording policy applied an automatic group");
+        setting(runtime, u"core.binding.recording-mbid-bucket/1"_s, u"true"_s);
+        runtime.scan(album.path());
+        const auto core = take(d::CoreStore::open(corePath));
+        const auto group = take(core.canonical(d::AliasRelation::SameAs, first.capture.recording));
+        require(group.canonical == derived && group.members.size() == 4,
+            "Normal scanner did not commit the complete independently qualified recording bucket");
+        const std::array<std::string, 1> namespaces{"musicbrainz-recording"};
+        const auto preferred = take(core.preferredIdentifier(first.capture.recording, namespaces, {}));
+        require(preferred.canonical == derived && preferred.handle == identifier && preferred.verified, "Normal preferred handle lost authority qualification");
+        const auto queries = bindingStatements.load();
+        const auto steps = bindingVmSteps.load();
+        require(runtime.scan(album.path()).indexed == 0, "An unchanged scan repeated tag reading");
+        std::cout << "Stable binding SQL statements " << bindingStatements.load() - queries
+            << ", VM steps " << bindingVmSteps.load() - steps << '\n';
+        setting(runtime, u"core.binding.local-move/1"_s, u"false"_s);
+        runtime.stop();
+    }
+
+    std::cout << "Qualifying a normal rename while the selected runtime is stopped" << std::endl;
+    const auto moved = album.filePath(u"moved.flac"_s);
+    require(QFile::rename(a, moved), "Could not move private media with the runtime stopped");
+    writes.requireQuiet();
+    retag(c, "Third", "3", {});
+    writes.recordFixtureWrite();
+    {
+        ScanRuntime runtime(profile, generation);
+        runtime.scan(album.path());
+        expect(lookup(runtime.caller, localWindow(first, second), {}, {}).decisions, 0,
+            rt::SourceReason::Unavailable, "");
+        setting(runtime, u"core.binding.local-move/1"_s, u"true"_s);
+        runtime.scan(album.path());
+        const auto other = capture(corePath, album.path(), "moved.flac");
+        require(other.placement.handle.file != first.placement.handle.file && other.capture.recording != first.capture.recording,
+            "Move reused an original assigned identity");
+        const auto window = localWindow(first, second);
+        const auto decided = lookup(runtime.caller, window, {}, {}).decisions;
+        expect(decided, 0, rt::SourceReason::LocalAlternative, other.placement.handle.file);
+        expect(decided, 1, rt::SourceReason::LocalAlternative, other.placement.handle.file);
+        expect(decided, 2, rt::SourceReason::Original, second.placement.handle.file);
+        const auto core = take(d::CoreStore::open(corePath));
+        require(take(core.canonical(d::AliasRelation::SameAs, third.capture.recording)).members.size() == 1
+            && take(core.linkHeads({third.capture.recording, "identified-by", d::LiteralTarget{identifier}})).state
+                == d::LinkState::Inactive, "A completed tag removal retained earlier owned decisions");
+        require(take(core.find(first.placement.handle.file)).has_value()
+            && take(core.find(first.capture.evidence)).has_value(), "Move discarded the original file observation");
+        std::cout << "Edition-pinned replacement appeared after the rule was enabled" << std::endl;
+        require(digest(moved) == firstDigest, "The normal binding scanner wrote the synthetic media");
+        const auto history = take(d::HistoryStore::open(path));
+        require(take(history.find(listen)).has_value() && take(history.listens(playback.history, 5)).records.size() == 1,
+            "Binding or source replacement changed the original listen");
+        runtime.stop();
+    }
+    {
+        ScanRuntime reopened(profile, generation);
+        const auto other = capture(corePath, album.path(), "moved.flac");
+        expect(lookup(reopened.caller, localWindow(first, second), {}, {}).decisions, 1,
+            rt::SourceReason::LocalAlternative, other.placement.handle.file);
+        reopened.stop();
+    }
+    require(!origin.empty(), "Selected generation lost its original writer identity");
+    qualifyRestoration(profile, QDir(scratch.path()), album, generation, path, second, first.capture.recording, playback, bridge);
+    writes.requireQuiet();
+    std::cout << "Runtime file identifiers, complete bucket, edition-pinned move and original listen qualified\n";
+    return 0;
+}
+
 int qualifyScan()
 {
     QTemporaryDir scratch;
@@ -1809,9 +2240,11 @@ int main(int argc, char **argv)
     sqlite3_auto_extension(reinterpret_cast<void (*)()>(instrument));
     try {
         if (argc == 4 && std::string_view(argv[1]) == "--drop-capture-ack") return dropAck(argv[2], argv[3]);
+        if (argc == 4 && std::string_view(argv[1]) == "--drop-binding-ack") return dropBinding(argv[2], argv[3]);
         if (argc == 2 && std::string_view(argv[1]) == "--core-scan") return qualifyScan();
         if (argc == 6 && std::string_view(argv[1]) == "--scan-external") return scanExternal(argv);
         if (argc == 6 && std::string_view(argv[1]) == "--scanner-migration") return scannerMigration(argv);
+        if (argc == 3 && std::string_view(argv[1]) == "--core-bindings") return qualifyBindings(argv[2]);
         if (argc == 2 && std::string_view(argv[1]) == "--measure") return qualify(20000, 768);
         if (argc > 2 && (std::string_view(argv[1]) == "--migrate" || std::string_view(argv[1]) == "--reopen"))
             return inspect(argc, argv);

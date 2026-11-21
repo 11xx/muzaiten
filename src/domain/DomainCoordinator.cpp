@@ -1,4 +1,6 @@
 #include "domain/DomainCoordinator.h"
+#include "domain/binding/FileContentProof.h"
+#include "domain/binding/LocalBindingRestore.h"
 #include "domain/FilePlacementsSql.h"
 
 #include "db/AsyncStoreWorker.h"
@@ -175,13 +177,36 @@ std::size_t boundedBytes(const CoreCommand &command)
         if (tags.archive.size() > limit || tags.archiveSize > limit
             || tags.path.size() > 4096 || tags.codec.size() > 4096)
             detail::fail(CoreErrorCode::ResourceRefused, "File capture exceeds the admission limit");
-        return captureBytes(capture->target) + static_cast<std::size_t>(tags.archive.size())
+        std::size_t contentBytes = 0;
+        if (const auto &proof = capture->content) {
+            for (const auto &field : proof->description()) contentBytes += field.size();
+            if (contentBytes > limit)
+                detail::fail(CoreErrorCode::ResourceRefused, "File proof description exceeds the admission limit");
+        }
+        return contentBytes + captureBytes(capture->target) + static_cast<std::size_t>(tags.archive.size())
             + 2 * static_cast<std::size_t>(tags.path.size() + tags.codec.size());
     }
     if (const auto *defer = std::get_if<DeferFileCapture>(&command.body)) return captureBytes(defer->target);
     if (const auto *finish = std::get_if<FinishFileScan>(&command.body)) {
         boundedCoordinate(finish->scan.generation);
         return 1 + finish->scan.generation.size();
+    }
+    if (const auto *restore = std::get_if<StageFileBindingRestore>(&command.body)) {
+        if (!restore->proof || restore->proof->sources().size() > binding::maxLocalBindingChanges)
+            detail::fail(CoreErrorCode::ResourceRefused, "Local binding restore exceeds the admission limit");
+        return 1024 * 1024;
+    }
+    if (const auto *bindings = std::get_if<ApplyFileBindings>(&command.body)) {
+        if (bindings->roots.size() > maxBindingRoots || bindings->changeLimit > maxBindingRunChanges)
+            detail::fail(CoreErrorCode::ResourceRefused, "Binding run exceeds its scope limit");
+        boundedCoordinate(bindings->generation);
+        boundedCoordinate(bindings->stamp);
+        std::size_t bytes = 1 + bindings->generation.size() + bindings->stamp.size();
+        for (const auto &root : bindings->roots) {
+            detail::checkScanPath(root, true);
+            bytes += root.size();
+        }
+        return bytes;
     }
     if (const auto *edit = std::get_if<EditAnnotation>(&command.body)) {
         boundedCoordinate(edit->listener);
@@ -364,6 +389,19 @@ DomainRequest DomainCoordinator::dispatch(Worker &worker, QObject *requester, Wo
     return DomainRequest(cancel);
 }
 
+void DomainCoordinator::observeBindingEvidence(QObject *receiver, std::function<void()> observe)
+{
+    assertFrontend();
+    Q_ASSERT(receiver && receiver->thread() == thread());
+    bindingReceiver = receiver;
+    bindingObserver = std::move(observe);
+}
+
+void DomainCoordinator::notifyBindingEvidence()
+{
+    if (bindingReceiver && bindingObserver) bindingObserver();
+}
+
 CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreCommand command, CoreReply reply)
 {
     assertFrontend();
@@ -376,6 +414,14 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreComm
     // FIFO preserves frontier fences. At most two scan batches can be
     // ahead of an accepted interactive command.
     auto invalidated = std::make_shared<bool>(false);
+    const bool affectsBindings = std::holds_alternative<AdmitCatalogue>(command.body)
+        || std::holds_alternative<SetOriginTrust>(command.body) || std::holds_alternative<AdmitObservation>(command.body);
+    if (affectsBindings) {
+        reply = [this, reply = std::move(reply)](CoreResult<CoreCommandOutcome> result) {
+            if (result && result->changed && !result->replayed) notifyBindingEvidence();
+            if (reply) reply(std::move(result));
+        };
+    }
     return dispatch<CoreCommandOutcome>(lanes->core, requester,
         [command = std::move(command), invalidated](CoreStore &store, const std::function<bool()> &stop) {
             return store.execute(command, stop, *invalidated);
@@ -426,6 +472,8 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CrossSto
         --pendingHistory;
         --pendingScans;
         pendingScanBytes -= bytes;
+        if (status == Async::Status::Ok && *result && (*result)->coreChanged && !(*result)->replayed)
+            notifyBindingEvidence();
         if (interest && reply) {
             if (status == Async::Status::Ok) reply(std::move(*result));
             else reply(std::unexpected(dispatcherError(error)));

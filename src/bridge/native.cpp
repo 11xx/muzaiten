@@ -15,6 +15,7 @@
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QEventLoop>
+#include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -139,12 +140,22 @@ bool carrierOnly(const Named &record)
     }
 }
 
-void restore(const char *root, const char *bundle)
+std::string restoreDigest(const char *bundle)
+{
+    QFile file(QString::fromUtf8(bundle));
+    QCryptographicHash digest(QCryptographicHash::Sha256);
+    require(file.open(QIODevice::ReadOnly) && digest.addData(&file), "Cannot pin the private restore bundle");
+    return digest.result().toHex().toStdString();
+}
+
+void restore(const char *root, const char *bundle, const char *localSource = nullptr)
 {
     TransformOptions options;
     options.reader.structure.profile = ValueProfile::Muzaiten;
+    const auto digest = localSource ? restoreDigest(bundle) : std::string();
     std::ostringstream checked;
     dumpDocumentTwin(bundle, {}, checked, options);
+    if (localSource) require(digest == restoreDigest(bundle), "Private restore bundle changed during inspection");
 
     std::istringstream lines(std::move(checked).str());
     std::string line;
@@ -167,6 +178,13 @@ void restore(const char *root, const char *bundle)
     require(!body.requiredRecording.empty(), "Restore requires the specimen's held recording");
     const auto generation = GenerationId::mint();
     const auto path = take(HistoryPath::checked(privateProfile(root), generation));
+    std::shared_ptr<const binding::LocalBindingRestore> localBinding;
+    if (localSource) {
+        std::vector<CatalogueRecord> records;
+        for (const auto &record : body.catalogue.records) records.push_back({record.kind, record.body});
+        localBinding = take(CoreStore::prepareLocalBindingRestore(path.corePath(), take(GenerationId::parse(localSource)),
+            digest, {{Carrier::Mlb, body.catalogue.origin, body.catalogue.exportGeneration, {}, body.catalogue.profile}, records}));
+    }
     muzaiten::test::ProcessCoordinator owner;
     take(await<CoreResult<void>>([&](auto ready) {
         owner = muzaiten::test::makeProcessCoordinator(path, DomainOpen::InitializePair, std::move(ready));
@@ -176,6 +194,12 @@ void restore(const char *root, const char *bundle)
         take(owner->submit(nullptr, CrossStoreCommand{"restore:" + source, std::move(body)}, std::move(reply)));
     }));
     require(result.coreChanged && result.historyChanged && !result.quarantine, "Restore did not settle both stores");
+    if (localBinding) {
+        take(await<CoreResult<CoreCommandOutcome>>([&](auto reply) {
+            take(owner->submit(nullptr, CoreCommand{"restore-binding:" + digest, StageFileBindingRestore{localBinding},
+                result.coreFrontier}, std::move(reply)));
+        }));
+    }
     owner.reset();
     print({{"generation", qstr(generation.text())}, {"source_generation", qstr(source)}});
 }
@@ -341,7 +365,8 @@ int main(int argc, char **argv)
     try {
         const std::string_view command = argc > 1 ? argv[1] : "";
         if (command == "seal" && argc == 2) seal();
-        else if (command == "restore" && argc == 4) restore(argv[2], argv[3]);
+        else if (command == "restore" && (argc == 4 || argc == 5))
+            restore(argv[2], argv[3], argc == 5 ? argv[4] : nullptr);
         else if (command == "reopen" && argc == 5) reopen(argv[2], argv[3], argv[4]);
         else if (command == "legacy-facts" && argc == 3) legacyFacts(argv[2]);
         else if (command == "legacy-ratings" && argc >= 4) legacyRatings(argv[2], argv + 3, argv + argc);

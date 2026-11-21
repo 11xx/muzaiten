@@ -233,6 +233,7 @@ std::vector<GraphHead> keyHeads(const Database &db, RevisionKey key, const Graph
     const auto tables = revisionTables(key.kind);
     std::map<RowId, GraphHead> admitted;
     const bool filterRule = key.kind == Link && !trust.ignoredLinkRule.empty();
+    const bool filterOwned = key.kind == Link && !trust.ignoredBindingRule.empty();
     Query revisions(db, std::format(R"(SELECT v.rid,i.public_id,v.state,{},o.public_id,
         EXISTS(SELECT 1 FROM principal_trust t WHERE t.origin_rid=v.origin_rid),{}
         FROM {} v JOIN identity i ON i.rid=v.rid JOIN identity o ON o.rid=v.origin_rid {}
@@ -244,6 +245,9 @@ std::vector<GraphHead> keyHeads(const Database &db, RevisionKey key, const Graph
             || (trust.scope == Scope::Installation && revisions.integer(6))
             || (trust.scope == Scope::Selected && trust.origins.contains(revisions.text(5)))) {
             if (filterRule && textMember(budget.decode(revisions.bytes(7)), "rule") == trust.ignoredLinkRule)
+                continue;
+            if (filterOwned && Query(db, "SELECT 1 FROM ops_binding_revision WHERE revision=?1 AND rule=?2",
+                    revisions.integer(0), trust.ignoredBindingRule).next())
                 continue;
             admitted.emplace(revisions.integer(0), readHead(revisions, budget));
         }

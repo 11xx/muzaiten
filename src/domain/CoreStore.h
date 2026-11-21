@@ -18,12 +18,13 @@
 
 namespace muzaiten::domain {
 
-namespace binding { struct RecordingBucket; struct RecordingPreview; }
+namespace binding { class LocalBindingRestore; struct RecordingBucket; struct RecordingPreview; }
 namespace detail { class GenerationLease; class LocalSnapshot; class Transaction; struct PairProtocol; }
 class SourceIndex;
 class DomainCoordinator;
 struct DomainStoreFixture;
 struct CoreCommand;
+struct ApplyFileBindings;
 struct CoreCommandOutcome;
 
 enum class CoreErrorCode {
@@ -218,6 +219,10 @@ public:
         std::int64_t archiveSize;
         std::vector<std::pair<std::string, std::string>> subjectEvidence;
     };
+    static CoreResult<std::shared_ptr<const binding::LocalBindingRestore>> prepareLocalBindingRestore(
+        const CorePath &destination, const GenerationId &former, std::string_view bundleDigest,
+        const CatalogueBatch &bundle);
+
     CoreResult<std::optional<CurrentFileCapture>> currentFileCapture(std::string_view file) const;
 
     CoreResult<bool> hasOwnOriginTrust(std::string_view origin) const;
@@ -230,6 +235,7 @@ public:
     CoreResult<std::vector<std::pair<LinkKey, LinkHeads>>> fileBindingHeads(std::string_view file) const;
     // Includes committed private writer operations that leave the catalogue frontier unchanged.
     CoreResult<std::string> committedWriteStamp() const;
+    CoreResult<bool> fileBindingWorkReady(const ApplyFileBindings &policy) const;
     CoreResult<AssertionHeads> annotationHeads(const AnnotationKey &key, AssertionTrust trust = {}) const;
     CoreResult<AliasGroup> canonical(AliasRelation relation, std::string_view member,
         AssertionTrust trust = {}) const;

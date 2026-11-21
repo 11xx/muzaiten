@@ -4,6 +4,8 @@
 #include "domain/CoreSchema.h"
 #include "domain/FilePlacementsSql.h"
 #include "domain/FileCapturesSql.h"
+#include "domain/binding/BindingWriter.h"
+#include "domain/binding/LocalBindingRestore.h"
 #include "domain/PairProtocol.h"
 #include "domain/PairSchema.h"
 #include "domain/GenerationLease.h"
@@ -21,6 +23,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
+#include <map>
 #include <set>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -195,7 +198,7 @@ enum class FileState {
     Assertions = assertionSchemaVersion, Views = viewSchemaVersion,
     Commands = commandSchemaVersion, Pair = pairSchemaVersion, Observation = observationSchemaVersion,
     Sources = sourceSchemaVersion, FilePlacement = placementSchemaVersion, FileCapture = captureSchemaVersion,
-    ScannerSource = schemaVersion
+    ScannerSource = scannerSourceSchemaVersion, FileBinding = schemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -216,7 +219,8 @@ FileState diskFile(const fs::path &file)
     case sourceSchemaVersion: return FileState::Sources;
     case placementSchemaVersion: return FileState::FilePlacement;
     case captureSchemaVersion: return FileState::FileCapture;
-    case schemaVersion: return FileState::ScannerSource;
+    case scannerSourceSchemaVersion: return FileState::ScannerSource;
+    case schemaVersion: return FileState::FileBinding;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -245,8 +249,10 @@ int verifyInstallation(const Database &db, const GenerationId &generation)
         definitions.insert(std::begin(filePlacementSchema), std::end(filePlacementSchema));
     if (version >= captureSchemaVersion)
         definitions.insert(std::begin(fileCaptureSchema), std::end(fileCaptureSchema));
-    if (version >= schemaVersion)
+    if (version >= scannerSourceSchemaVersion)
         definitions.insert(std::begin(scannerSourceSchema), std::end(scannerSourceSchema));
+    if (version >= schemaVersion)
+        definitions.insert(std::begin(bindingSchema), std::end(bindingSchema));
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
@@ -298,7 +304,7 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
         for (const auto *definition : filePlacementSchema) db.exec(definition);
     if (version < captureSchemaVersion)
         for (const auto *definition : fileCaptureSchema) db.exec(definition);
-    if (version < schemaVersion) {
+    if (version < scannerSourceSchemaVersion) {
         for (const auto *definition : scannerSourceSchema) db.exec(definition);
         // Schema 9 stored one result bit for loss, interruption and partial
         // scans. Require a complete scan before offering an uncertain root.
@@ -306,6 +312,13 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
             db.exec("INSERT INTO ops_file_root_unavailable SELECT root FROM ops_file_scan_result WHERE succeeded=0");
             SourceIndexWriter::backfill(db, cancelled, true);
         }
+    }
+    if (version < schemaVersion) {
+        for (const auto *definition : bindingSchema) db.exec(definition);
+        setBindingInstallation(db);
+        backfillBindings(db, cancelled);
+        db.exec(R"(INSERT INTO ops_binding_failed SELECT f.file_rid,p.root FROM ops_file_failure f
+            JOIN ops_file_placement p ON p.file_rid=f.file_rid)");
         if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     }
@@ -329,6 +342,8 @@ void initialize(const Database &db, const GenerationId &generation)
         for (const auto *definition : filePlacementSchema) db.exec(definition);
         for (const auto *definition : fileCaptureSchema) db.exec(definition);
         for (const auto *definition : scannerSourceSchema) db.exec(definition);
+        for (const auto *definition : bindingSchema) db.exec(definition);
+        setBindingInstallation(db);
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
         const auto listener = TypeId::mint("listener").format();
         const auto origin = TypeId::mint("origin").format();
@@ -533,6 +548,78 @@ CoreResult<std::optional<PendingFileRead>> CoreStore::pendingFileRead(std::strin
     });
 }
 
+CoreResult<std::shared_ptr<const binding::LocalBindingRestore>> CoreStore::prepareLocalBindingRestore(
+    const CorePath &destination, const GenerationId &former, std::string_view bundleDigest, const CatalogueBatch &bundle)
+{
+    return storeResult([&] {
+        if (former.text() == destination.generation.text() || bundleDigest.size() != 64)
+            fail(CoreErrorCode::Rejected, "Invalid local binding restore coordinate");
+        const auto sourcePath = checkedResult(CorePath::checked(destination.profile, former));
+        auto source = checkedResult(CoreStore::open(sourcePath));
+        if (source.db->version < schemaVersion || !checkBindingInstallation(source.db->sql))
+            fail(CoreErrorCode::Unheld, "The selected installation has no original binding witness");
+        const auto installation = checkedResult(source.installation());
+        if (bundle.source.origin != installation.writerOrigin)
+            fail(CoreErrorCode::Rejected, "The private bundle does not name the selected local emitter");
+
+        std::map<std::string, musicdata::ByteView> carried;
+        std::vector<std::string> files;
+        for (const auto &record : bundle.records) {
+            if (record.kind != musicdata::RecordKind::File && record.kind != musicdata::RecordKind::Link && record.kind != musicdata::RecordKind::Evidence)
+                continue;
+            const auto body = musicdata::decodeRecord(record.body, CatalogueBatch::maxRecordBytes);
+            const auto id = musicdata::textMember(body, "id");
+            if (id.empty()) continue;
+            carried.emplace(id, record.body);
+            if (record.kind == musicdata::RecordKind::File) files.emplace_back(id);
+        }
+        const auto unchangedRecord = [&](std::string_view id) {
+            const auto found = carried.find(std::string(id));
+            if (found == carried.end()) return false;
+            const auto held = checkedResult(source.find(id));
+            return held && std::ranges::equal(found->second, held->body);
+        };
+        auto result = std::shared_ptr<binding::LocalBindingRestore>(new binding::LocalBindingRestore);
+        result->m_destination = destination.generation.text();
+        result->m_generation = installation.localGeneration;
+        result->m_origin = installation.writerOrigin;
+        result->m_stamp = checkedResult(source.committedWriteStamp());
+        result->m_digest = bundleDigest;
+        for (const auto &file : files) {
+            if (!unchangedRecord(file)) continue;
+            Query row(source.db->sql, R"(SELECT c.recording,c.track,c.evidence,r.absolute_path,p.relative_path,
+                w.root_device,w.root_inode,w.whole
+                FROM identity i JOIN ops_file_capture c ON c.file_rid=i.rid
+                JOIN ops_binding_content w ON w.file_rid=i.rid AND w.version=c.version
+                JOIN ops_file_placement p ON p.file_rid=i.rid
+                JOIN ops_file_root r ON r.root=p.root
+                WHERE i.public_id=?1 AND w.whole IS NOT NULL AND p.present=1 AND p.pending=0
+                AND c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds AND c.mtime_nanoseconds IS p.mtime_nanoseconds)", file);
+            if (!row.next() || !unchangedRecord(row.text(2))) continue;
+            for (const auto target : {row.text(0), row.text(1)}) {
+                if (target.empty()) continue;
+                const auto act = checkedResult(source.linkHeads({file, "file-of", EntityTarget{std::string(target)}}));
+                if (act.state != LinkState::Accepted || act.negative || act.heads.ids.empty()
+                    || !std::ranges::all_of(act.heads.ids, unchangedRecord)) continue;
+                std::vector<std::string> playHeads;
+                if (target == row.text(1)) {
+                    const auto plays = checkedResult(source.linkHeads({std::string(target), "plays-recording",
+                        EntityTarget{std::string(row.text(0))}}));
+                    if (plays.state != LinkState::Accepted || plays.heads.ids.empty()
+                        || !std::ranges::all_of(plays.heads.ids, unchangedRecord)) continue;
+                    playHeads = plays.heads.ids;
+                }
+                if (result->m_sources.size() == binding::maxLocalBindingChanges)
+                    fail(CoreErrorCode::ResourceRefused, "Local binding restore exceeds the proof limit");
+                result->m_sources.push_back({file, std::string(target), std::string(row.text(0)), std::string(row.text(2)),
+                    std::string(row.text(3)), std::string(row.text(4)), std::string(row.text(5)), std::string(row.text(6)),
+                    std::string(row.text(7)), act.heads.ids, std::move(playHeads)});
+            }
+        }
+        return std::shared_ptr<const binding::LocalBindingRestore>(std::move(result));
+    });
+}
+
 CoreResult<std::optional<CoreStore::CurrentFileCapture>> CoreStore::currentFileCapture(std::string_view file) const
 {
     return storeResult([&]() -> std::optional<CurrentFileCapture> {
@@ -641,6 +728,8 @@ CoreResult<CoreCommandOutcome> CoreStore::execute(const CoreCommand &command,
         const auto *capture = std::get_if<CompleteFileCapture>(&command.body);
         std::function<void()> beforeCommit;
         if (capture) beforeCommit = [&] { verifyFileRead(db->sql, *capture); };
+        if (std::holds_alternative<ApplyFileBindings>(command.body))
+            beforeCommit = [&] { verifyBindingSources(db->sql, command.id); };
         auto outcome = detail::executeCoreCommand(db->sql, command, cancelled, invalidated,
             [&](Transaction &tx, const CatalogueCommit &commit) { db->sources.commit(tx, commit, cancelled, beforeCommit); });
         PairProtocol::publish(*this);
@@ -663,6 +752,26 @@ CoreResult<LinkHeads> CoreStore::linkHeads(const LinkKey &key, AssertionTrust tr
         std::optional<Transaction> snapshot;
         if (db->writable) snapshot.emplace(db->sql, false);
         return readLinkHeads(db->sql, key, trust);
+    });
+}
+
+CoreResult<bool> CoreStore::fileBindingWorkReady(const ApplyFileBindings &policy) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < schemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Binding work requires a Core schema upgrade");
+        return !Query(db->sql, R"(SELECT 1 FROM ops_binding_policy WHERE singleton=1
+            AND file_tags=?1 AND recording_mbids=?2 AND local_moves=?3 AND restored_bindings=?4 AND change_limit=?5)",
+                RowId(policy.fileTags), RowId(policy.recordingMbids), RowId(policy.localMoves),
+                RowId(policy.restoredBindings), RowId(policy.changeLimit)).next()
+            || Query(db->sql, R"(SELECT 1 FROM ops_binding_work WHERE scope='file' AND pending=1
+                    AND (?1 OR reason<>'disabled')
+                UNION ALL SELECT 1 FROM ops_binding_work WHERE scope='recording' AND pending=1
+                    AND (?2 OR reason<>'disabled')
+                UNION ALL SELECT 1 FROM ops_binding_loss WHERE ?3 AND reason<>'qualified'
+                UNION ALL SELECT 1 FROM ops_binding_restore WHERE ?4 AND status='pending' LIMIT 1)",
+                RowId(policy.fileTags), RowId(policy.recordingMbids), RowId(policy.localMoves), RowId(policy.restoredBindings)).next();
     });
 }
 
