@@ -52,8 +52,12 @@ def state(directory, versions):
         with closing(sqlite3.connect(f"{(directory / store).as_uri()}?mode=ro", uri=True)) as db:
             assert db.execute("PRAGMA user_version").fetchone() == (version,)
             assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+            if version == 11:
+                for table in ("ops_file_read_witness", "ops_rating_act", "ops_rating_intent"):
+                    assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
             tables = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name!='ops_source_group' "
-                                "AND name NOT GLOB 'ops_file_*' AND name NOT GLOB 'ops_binding_*' AND name NOT GLOB 'history_count_*'")
+                                "AND name NOT GLOB 'ops_file_*' AND name NOT GLOB 'ops_binding_*' AND name NOT GLOB 'history_count_*' "
+                                "AND name NOT IN ('ops_rating_act', 'ops_rating_intent')")
             result[store] = {name: sorted(db.execute(f'SELECT * FROM "{name}"').fetchall(), key=repr)
                              for (name,) in tables}
         result[store]["witness"] = (directory / f"{store}.accepted").read_bytes()
