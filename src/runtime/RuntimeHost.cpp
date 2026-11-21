@@ -322,7 +322,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 if (receiver) emit receiver->playerEvent(QStringLiteral("error"), {}, reason);
             }, Qt::QueuedConnection);
             RuntimeEnvironment environment{core.settings()->mirror(), core.database()->settingsMirror(),
-                generation.library(false), generation.playlists(false), generation.history(false), generation.settings(false),
+                generation.library(false), pair ? StoreFile{} : generation.playlists(false), generation.history(false), generation.settings(false),
                 generation.features(false), generation.artwork(false), core.storageWarnings(),
                 core.ratingSyncService()->isolated(),
                 pair ? std::make_shared<const CorePath>(pair->corePath()) : nullptr};
@@ -358,6 +358,11 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 owner->observeCatalogueChanges(&core, [receiver] {
                     if (receiver) QMetaObject::invokeMethod(receiver, [receiver] {
                         if (receiver) emit receiver->localCatalogueChanged();
+                    }, Qt::QueuedConnection);
+                });
+                owner->observePlaylistChanges(&core, [receiver] {
+                    if (receiver) QMetaObject::invokeMethod(receiver, [receiver] {
+                        if (receiver) emit receiver->playlistsChanged();
                     }, Qt::QueuedConnection);
                 });
                 core.m_catalogueOwner = owner;
@@ -416,6 +421,41 @@ void RuntimeHost::enqueue(Async::RequestId request, CoreCommand command)
             deliverCommand(receiver, {request, state->publisher->queueRevision(), Async::Status::Failed,
                 {QStringLiteral("command_failed"), QStringLiteral("The runtime command failed")}});
         }
+    }, Qt::QueuedConnection);
+}
+
+void RuntimeHost::enqueuePlaylist(QObject *context, std::string id, muzaiten::domain::PlaylistCommand command,
+    std::function<void(QString, QStringList, QString)> done)
+{
+    using namespace muzaiten::domain;
+    const QPointer<QObject> receiver(context);
+    const auto finish = [receiver, done = std::move(done)](CoreResult<CoreCommandOutcome> result) {
+        if (!receiver || !done) return;
+        QMetaObject::invokeMethod(receiver, [receiver, done, result = std::move(result)] {
+            if (!receiver) return;
+            if (!result) {
+                done({}, {}, QString::fromStdString(result.error().detail));
+                return;
+            }
+            QStringList occurrences;
+            for (const auto &occurrence : result->occurrenceIds) occurrences.push_back(QString::fromStdString(occurrence));
+            done(QString::fromStdString(result->playlistId.value_or("")), std::move(occurrences), {});
+        }, Qt::QueuedConnection);
+    };
+    const auto unavailable = std::unexpected(CoreError{CoreErrorCode::Unopened, "Core playlist store is unavailable"});
+    if (m_stopping || !m_dispatcher) {
+        finish(unavailable);
+        return;
+    }
+    const auto state = m_state;
+    QMetaObject::invokeMethod(m_dispatcher, [state, id = std::move(id), command = std::move(command), finish, unavailable]() mutable {
+        if (state->stopping || state->waitingForCatalogue || !state->core || !state->core->m_catalogueOwner) {
+            finish(unavailable);
+            return;
+        }
+        auto *owner = state->core->m_catalogueOwner.data();
+        const auto admitted = owner->submit(owner, muzaiten::domain::CoreCommand{std::move(id), std::move(command), {}}, finish);
+        if (!admitted) finish(std::unexpected(admitted.error()));
     }, Qt::QueuedConnection);
 }
 

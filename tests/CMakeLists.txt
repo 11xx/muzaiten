@@ -974,8 +974,12 @@ add_executable(test_local_file_explorer test_local_file_explorer.cpp ../resource
 target_link_libraries(test_local_file_explorer PRIVATE muzaiten_app muzaiten_ui_app muzaiten_cli Qt6::Test
     PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET})
 target_compile_features(test_local_file_explorer PRIVATE cxx_std_26)
-add_test(NAME test_local_file_explorer COMMAND test_local_file_explorer)
+add_test(NAME test_local_file_explorer COMMAND test_local_file_explorer
+    selectedDesktopJourney measuredNarrowAndWideReads selectedCataloguePanels freshAlbum selectedSearch)
+add_test(NAME test_core_playlist_parity COMMAND test_local_file_explorer corePlaylistParity)
 set_tests_properties(test_local_file_explorer PROPERTIES TIMEOUT 90)
+set_tests_properties(test_core_playlist_parity PROPERTIES TIMEOUT 40
+    ENVIRONMENT "MUZAITEN_PARITY_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/legacy_parity/expected.json")
 
 
 add_executable(test_semantic_status_navigation

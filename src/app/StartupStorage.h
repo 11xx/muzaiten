@@ -31,7 +31,7 @@ public:
     const Report report;
 };
 
-Report inspect(const StoreGeneration &generation);
+Report inspect(const StoreGeneration &generation, bool legacyPlaylists = true);
 [[noreturn]] void fail(const QString &store, const QString &path, const QString &error);
 
 } // namespace StartupStorage

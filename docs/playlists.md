@@ -9,9 +9,9 @@ Several playlists (and saved queues) can be selected at once —
 in bulk from the right-click menu; `Ctrl+D`/`Delete` deletes the whole
 selection after one combined confirmation.
 
-Playlists live in their own database, separate from the scanned library,
-and each item carries a metadata snapshot plus the search query that
-produced it — so a playlist survives rescans and keeps remembering tracks
+In the default generation, playlists live in a database separate from the
+scanned library. Each item retains a metadata snapshot and the search query
+that produced it. A playlist survives rescans and keeps remembering tracks
 even after they go missing (missing entries stay, marked with a red `×`).
 When a scan sees the same file again, entries marked missing by that scan
 mechanism regain their match in place. An entry with no recorded scan mark,
@@ -23,6 +23,19 @@ The item table keeps your selection, the current item, and the scroll position o
 the same items when rows refresh, reorder, sort, stream in, or come back after
 an idle release. Each playlist and saved queue remembers its own table state,
 while deliberate reorder, edit, and now-playing actions still take precedence.
+
+## Playlists in an isolated Core generation
+
+Core playlists support adding the same recording more than once. Every
+occurrence keeps its own position, match, comment and selection. Remove or
+reorder items, then press `u` to restore their previous order and IDs.
+Playlist rows display the active Core listener's recording rating. If a file
+disappears, the item retains its title and notes. It becomes playable when
+a scan captures an eligible file for that recording.
+
+Play, Add to queue and Play next use current local file selections.
+Import, export, taste controls and track radio are unavailable on Core
+playlist rows. Changes to the player queue are independent of the playlist.
 
 ## Importing
 

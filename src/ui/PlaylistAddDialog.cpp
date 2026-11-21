@@ -1,5 +1,4 @@
 #include "ui/PlaylistAddDialog.h"
-#include "runtime/LibraryReader.h"
 
 #include "db/SettingsMirror.h"
 #include "runtime/LibraryReader.h"
@@ -293,7 +292,11 @@ void PlaylistAddDialog::chooseCurrent()
     if (track.path.isEmpty()) {
         return;
     }
-    if (track.localFile && m_selectionReader) {
+    if (m_selectionReader) {
+        if (!track.localFile) {
+            m_status->setText(QStringLiteral("Select a current Core library track"));
+            return;
+        }
         const auto queryId = m_queryId;
         m_selectionReader->localCatalogue(this, ++m_selectionRevision,
             {LibraryReader::CatalogueQuery::Page::Tracks, {}, {}, false, {track}},

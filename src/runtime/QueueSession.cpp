@@ -255,8 +255,9 @@ Track trackFromJson(const QJsonObject &root)
 }
 
 QueueSession::QueueSession(PlayerCore &player, Database &database, PlaylistDatabase &playlists,
-                                       SettingsStore &state, QObject *parent)
-    : QObject(parent), m_player(player), m_database(database), m_playlists(playlists), m_state(state),
+                                       SettingsStore &state, QObject *parent, bool legacyPlaylists)
+    : QObject(parent), m_player(player), m_database(database), m_playlists(playlists),
+      m_legacyPlaylists(legacyPlaylists), m_state(state),
       m_saveTimer(new QTimer(this))
 {
     m_saveTimer->setSingleShot(true);
@@ -654,7 +655,7 @@ void QueueSession::prepareQueueForTrackAddition(const QVector<Track> &tracks)
 {
     if (tracks.isEmpty()) return;
     if (m_queueSourceKind == QStringLiteral("playlist")) {
-        if (m_suppressPlaylistMirror || m_queueSourcePlaylistId <= 0
+        if (!m_legacyPlaylists || m_suppressPlaylistMirror || m_queueSourcePlaylistId <= 0
             || std::ranges::any_of(tracks, [](const Track &track) { return track.localFile || track.localCatalogue; })) return;
         QSet<QString> existingPaths;
         for (const PlaylistItem &item : m_playlists.items(m_queueSourcePlaylistId)) {

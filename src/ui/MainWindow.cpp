@@ -1,4 +1,7 @@
 #include "ui/MainWindow.h"
+
+#include "domain/DomainCommands.h"
+#include "runtime/LocalCatalogue.h"
 #include "ui/ScrobbleCredentialsDialog.h"
 
 #include "app/AppPaths.h"
@@ -1521,6 +1524,10 @@ void MainWindow::ensureDirectoryScanned(const QString &directory) { m_scanContro
 
 void MainWindow::removeMissingTracks()
 {
+    if (m_libraryReader->readsLocalCatalogue()) {
+        statusBar()->showMessage(QStringLiteral("Rescan Core library sources to refresh missing files"), 5000);
+        return;
+    }
     readLibrary([](LibraryReader::Stores &stores) { return stores.library.missingTrackPaths(); }, [this](QStringList paths) {
         if (paths.isEmpty()) { statusBar()->showMessage(QStringLiteral("No missing tracks to remove"), 5000); return; }
         if (QMessageBox::question(this, QStringLiteral("Remove missing tracks"),
@@ -2538,18 +2545,42 @@ PlaylistView *MainWindow::ensurePlaylistView()
     }
 
     m_playlistView = new PlaylistView(m_mainStack, idleReleaseMs());
+    m_playlistView->setCoreClient(m_core);
     m_playlistView->setLibraryServices(m_libraryReader, m_libraryWriter);
-    m_playlistView->setTrackFlagResolver([this](const QString &path, const QString &flag) {
-        return cachedTrackFlag(path, flag);
+    if (m_libraryReader->readsLocalCatalogue()) {
+        connect(m_core, &CoreClient::ratingChanged, m_playlistView, &PlaylistView::reloadPlaylists);
+        connect(m_core, &CoreClient::localCatalogueChanged, m_playlistView, &PlaylistView::reloadPlaylists);
+    }
+    connect(m_playlistView, &PlaylistView::playlistNotice, this, [this](const QString &text) {
+        statusBar()->showMessage(text, 5000);
     });
+    connect(m_playlistView, &PlaylistView::corePlayRequested, this, [this](const QVector<Track> &tracks, int start) {
+        validateCatalogueTracks(tracks, [this, start](QVector<Track> current) {
+            replaceQueueWithTracks(current, start, QStringLiteral("queue"), 0, {});
+        });
+    });
+    connect(m_playlistView, &PlaylistView::coreQueueRequested, this,
+        [this](const QVector<Track> &tracks, bool next, bool temporary) {
+            enqueueTracksFromMenu(tracks, next ? QueueAddMode::PlayNext : QueueAddMode::Append, temporary);
+        });
+    connect(m_playlistView, &PlaylistView::coreAddToPlaylistRequested, this, &MainWindow::openAddToPlaylistDialog);
+    connect(m_playlistView, &PlaylistView::coreRatingRequested, this, [this](const Track &track, int rating) {
+        applyTrackRating(track, rating, QStringLiteral("playlist"));
+    });
+    connect(m_playlistView, &PlaylistView::corePropertiesRequested, this, &MainWindow::showTrackProperties);
+    if (!m_libraryReader->readsLocalCatalogue()) {
+        m_playlistView->setTrackFlagResolver([this](const QString &path, const QString &flag) {
+            return cachedTrackFlag(path, flag);
+        });
+    }
     connect(m_playlistView, &PlaylistView::itemPathsLoaded, this, [this](const QStringList &paths) {
-        loadTrackAnnotationsForPaths(paths, m_playlistView);
+        if (!m_libraryReader->readsLocalCatalogue()) loadTrackAnnotationsForPaths(paths, m_playlistView);
     });
     m_playlistView->applyViewSettingsJson(m_state->setting(QStringLiteral("playlistView.view")));
     m_playlistView->setSavedQueueEntries(savedQueuePlaylistEntries());
     m_playlistView->setQueueIsPlaylistSourced(queueIsPlaylistSourced());
     if (!m_player->currentTrack().path.isEmpty()) {
-        const qint64 sourceId = m_queueSnapshotStore->sourceKind() == QStringLiteral("playlist") ? m_queueSnapshotStore->sourcePlaylistId() : 0;
+        const qint64 sourceId = queueIsPlaylistSourced() ? m_queueSnapshotStore->sourcePlaylistId() : 0;
         m_playlistView->setNowPlaying(m_player->currentTrack().path, sourceId);
     }
 
@@ -2567,6 +2598,11 @@ PlaylistView *MainWindow::ensurePlaylistView()
     // Playlist view (key 5). Resolves stored paths against the live library;
     // playing a playlist replaces the queue (snapshotting the previous one).
     connect(m_playlistView, &PlaylistView::playPathsRequested, this, [this](const QStringList &paths, int startIndex) {
+        if (m_libraryReader->readsLocalCatalogue()) {
+            readLibrary([paths](LibraryReader::Stores &stores) { return stores.library.tracksForPaths(paths); },
+                [this, startIndex](QVector<Track> tracks) { replaceQueueWithTracks(tracks, startIndex, QStringLiteral("queue")); });
+            return;
+        }
         const qint64 id = m_playlistView->currentPlaylistId();
         readLibrary([paths, id](LibraryReader::Stores &stores) {
             return std::make_pair(stores.library.tracksForPaths(paths), stores.playlists.playlist(id));
@@ -2594,11 +2630,19 @@ PlaylistView *MainWindow::ensurePlaylistView()
         Track track; track.path = path; showTrackProperties(track);
     });
     connect(m_playlistView, &PlaylistView::trackFlagChanged, this, [this](const QString &path, const QString &flag, bool on) {
+        if (m_libraryReader->readsLocalCatalogue()) {
+            statusBar()->showMessage(QStringLiteral("Taste controls require the Core preferences service"), 5000);
+            return;
+        }
         Track track;
         track.path = path;
         applyTrackFlag(track, flag, on);
     });
-    connect(m_playlistView, &PlaylistView::startRadioRequested, this, &MainWindow::startRadioFromSeeds);
+    connect(m_playlistView, &PlaylistView::startRadioRequested, this, [this](const QStringList &paths) {
+        if (m_libraryReader->readsLocalCatalogue())
+            statusBar()->showMessage(QStringLiteral("Radio requires the Core radio service"), 5000);
+        else startRadioFromSeeds(paths);
+    });
     connect(m_playlistView, &PlaylistView::addSongRequested, this, &MainWindow::openPlaylistAddModal);
     connect(m_playlistView, &PlaylistView::importRequested, this, &MainWindow::openPlaylistImportDialog);
     connect(m_playlistView, &PlaylistView::importNewRequested, this, &MainWindow::importAsNewPlaylist);
@@ -2620,6 +2664,7 @@ PlaylistView *MainWindow::ensurePlaylistView()
     connect(m_playlistView, &PlaylistView::deleteSavedQueuesConfirmedRequested, this,
             &MainWindow::deleteQueueSnapshotsConfirmed);
     connect(m_playlistView, &PlaylistView::trackRatingChanged, this, [this](const QString &path, int rating) {
+        if (m_libraryReader->readsLocalCatalogue()) return;
         Track track; track.path = path;
         applyTrackRating(track, rating, QStringLiteral("playlist"));
     });
@@ -3283,7 +3328,8 @@ void MainWindow::markQueueAsSpontaneous(const QString &id) { m_queueSnapshotStor
 
 bool MainWindow::queueIsPlaylistSourced() const
 {
-    return m_queueSnapshotStore->sourceKind() == QStringLiteral("playlist") && m_queueSnapshotStore->sourcePlaylistId() > 0;
+    return !m_libraryReader->readsLocalCatalogue() && m_queueSnapshotStore->sourceKind() == QStringLiteral("playlist")
+        && m_queueSnapshotStore->sourcePlaylistId() > 0;
 }
 
 void MainWindow::unlinkQueueFromPlaylist()
@@ -3847,6 +3893,7 @@ void MainWindow::configureSourceDirectories()
                 context->deleteLater();
                 const bool refresh = std::exchange(m_librarySourcesChanging, false);
                 if (refresh && m_searchView) m_searchView->invalidateIndex(databasePath());
+                if (refresh && m_playlistView) m_playlistView->reloadPlaylists();
                 if (!result.ok() || !*result.value) {
                     if (refresh) {
                         refreshArtists();
@@ -5477,6 +5524,7 @@ void MainWindow::syncQueueState()
 
 void MainWindow::syncPlaylistBackedQueue(qint64 id)
 {
+    if (m_libraryReader->readsLocalCatalogue()) return;
     m_core->post([id](AppCore &core) {
         if (core.queueSession()->sourceKind() != QStringLiteral("playlist") || core.queueSession()->sourcePlaylistId() != id) return;
         QStringList paths;
@@ -5662,8 +5710,116 @@ static PlaylistItem playlistItemFromTrack(const Track &track, const QString &que
     return item;
 }
 
+static PlaylistItem corePlaylistItemFromTrack(const Track &track, const QString &query)
+{
+    auto item = playlistItemFromTrack(track, query);
+    item.recordingId = track.localCatalogue->recording;
+    item.boundSourceId = track.localFile->id;
+    item.addedAt = QDateTime::currentSecsSinceEpoch();
+    return item;
+}
+
+void MainWindow::validatePlaylistTracks(const QVector<Track> &tracks, std::function<void(QVector<Track>)> done)
+{
+    if (std::ranges::any_of(tracks, [](const Track &track) { return !track.localFile; })) {
+        statusBar()->showMessage(QStringLiteral("Select current Core library tracks to edit playlists"), 5000);
+        return;
+    }
+    validateCatalogueTracks(tracks, [this, done = std::move(done)](QVector<Track> current) {
+        if (std::ranges::any_of(current, [](const Track &track) {
+            return !track.localFile || !track.localCatalogue || track.localCatalogue->recording.isEmpty();
+        })) {
+            statusBar()->showMessage(QStringLiteral("The selected files have no current Core recording"), 5000);
+            return;
+        }
+        done(std::move(current));
+    }, true);
+}
+
+void MainWindow::openCorePlaylistModal(qint64 playlistId, qint64 itemId, const QString &query)
+{
+    using namespace muzaiten::domain;
+    const auto playlist = m_playlistView ? m_playlistView->corePlaylistId(playlistId) : QString{};
+    if (playlist.isEmpty()) return;
+    auto *request = new QObject(this);
+    m_libraryReader->corePlaylists(request, 1, playlist, true, [this, request, playlist, playlistId, itemId, query](auto result) {
+        request->deleteLater();
+        if (!result.ok()) { showStorageError(result.error.message); return; }
+        if (result.value->playlists.isEmpty()) return;
+        const auto &items = result.value->items.value(playlistId);
+        const auto found = std::ranges::find(items, itemId, &PlaylistItem::id);
+        if (itemId && found == items.end()) return;
+        const PlaylistItem original = itemId ? *found : PlaylistItem{};
+        auto *dialog = new PlaylistAddDialog(databasePath(), result.value->playlists.front().name, this,
+            m_core->environment().localCatalogue);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setRankConfig(Search::RankConfig::fromJsonString(m_librarySettings->setting(QStringLiteral("search.ranking"))));
+        dialog->setEditMode(itemId > 0);
+        auto added = std::make_shared<QHash<QString, std::pair<QString, QString>>>();
+        auto recent = std::make_shared<QStringList>();
+        auto paths = std::make_shared<QSet<QString>>();
+        auto persistedPaths = std::make_shared<QSet<QString>>();
+        for (const auto &item : items) if (!item.trackPath.isEmpty()) persistedPaths->insert(item.trackPath);
+        *paths = *persistedPaths;
+        dialog->setAddedPaths(*paths);
+        if (itemId) {
+            dialog->setQueryText(query);
+            dialog->setEditContext(original.sourceText.isEmpty()
+                ? QStringLiteral("Editing: %1 - %2").arg(original.artistSnapshot, original.titleSnapshot)
+                : QStringLiteral("Imported as: %1").arg(original.sourceText));
+        }
+        const QPointer<PlaylistAddDialog> view(dialog);
+        connect(dialog, &PlaylistAddDialog::itemChosen, dialog,
+            [this, view, playlist, original, added, recent, paths](const Track &track, const QString &chosenQuery) {
+                validatePlaylistTracks({track}, [this, view, playlist, original, added, recent, paths, chosenQuery](QVector<Track> current) {
+                    auto item = corePlaylistItemFromTrack(current.front(), chosenQuery);
+                    if (!original.occurrenceId.isEmpty()) {
+                        item.coreBody = original.coreBody;
+                        item.comment = original.comment;
+                        item.sourceText = original.sourceText;
+                        item.externalId = original.externalId;
+                        item.addedAt = original.addedAt;
+                        m_core->submitPlaylist(this, {UpdatePlaylistOccurrence{playlist.toStdString(),
+                            original.occurrenceId.toStdString(), LocalCatalogue::playlistInput(item, true)}},
+                            [this, occurrence = original.occurrenceId](QString editedPlaylist, QStringList, QString error) {
+                                if (!error.isEmpty()) showStorageError(error);
+                                else if (m_playlistView) m_playlistView->selectCoreOccurrence(editedPlaylist, occurrence);
+                            });
+                    } else {
+                        m_core->submitPlaylist(this, {AppendPlaylistOccurrences{playlist.toStdString(), {LocalCatalogue::playlistInput(item)}}},
+                            [this, view, added, recent, paths, path = item.trackPath, chosenQuery](QString, QStringList ids, QString error) {
+                                if (!error.isEmpty()) { showStorageError(error); return; }
+                                if (!view || ids.isEmpty()) return;
+                                added->insert(ids.front(), {path, chosenQuery});
+                                recent->push_back(ids.front());
+                                paths->insert(path);
+                                view->setAddedPaths(*paths);
+                            });
+                    }
+                });
+            });
+        connect(dialog, &PlaylistAddDialog::undoRequested, dialog, [this, view, playlist, added, recent, paths, persistedPaths] {
+            if (recent->isEmpty()) return;
+            const auto occurrence = recent->takeLast();
+            m_core->submitPlaylist(this, {RemovePlaylistOccurrences{playlist.toStdString(), {occurrence.toStdString()}}},
+                [this, view, added, recent, paths, persistedPaths, occurrence](QString, QStringList, QString error) {
+                    if (!error.isEmpty()) { recent->push_back(occurrence); showStorageError(error); return; }
+                    const auto item = added->take(occurrence);
+                    *paths = *persistedPaths;
+                    for (const auto &remaining : *added) paths->insert(remaining.first);
+                    if (view) { view->setAddedPaths(*paths); view->setQueryText(item.second); }
+                });
+        });
+        dialog->open();
+    });
+}
+
 void MainWindow::openPlaylistAddModal(qint64 playlistId)
 {
+    if (m_libraryReader->readsLocalCatalogue()) {
+        openCorePlaylistModal(playlistId, 0, {});
+        return;
+    }
     if (playlistId <= 0) return;
     readLibrary([playlistId](LibraryReader::Stores &stores) {
         return std::make_pair(stores.playlists.playlist(playlistId), stores.playlists.items(playlistId));
@@ -5680,10 +5836,6 @@ void MainWindow::openPlaylistAddModal(qint64 playlistId)
         };
         refresh();
         connect(dialog, &PlaylistAddDialog::itemChosen, dialog, [this, dialog, playlistId, items, addedIds, refresh](const Track &track, const QString &query) {
-            if (m_libraryReader->readsLocalCatalogue()) {
-                statusBar()->showMessage(QStringLiteral("Playlist changes require the Core playlist service"), 5000);
-                return;
-            }
             const auto item = playlistItemFromTrack(track, query);
             m_libraryWriter->appendPlaylistItems(dialog, 1, playlistId, {item}, [this, playlistId, items, addedIds, refresh, item](Async::Result<QVector<qint64>> result) mutable {
                 if (!result.ok()) { showStorageError(result.error.message); return; }
@@ -5720,6 +5872,10 @@ void MainWindow::openPlaylistAddModal(qint64 playlistId)
 
 void MainWindow::openPlaylistImportDialog(qint64 id)
 {
+    if (m_libraryReader->readsLocalCatalogue()) {
+        statusBar()->showMessage(QStringLiteral("Import is unavailable for Core playlists"), 5000);
+        return;
+    }
     if (id <= 0) return;
     readLibrary([id](LibraryReader::Stores &stores) { return stores.playlists.playlist(id); }, [this, id](Playlist playlist) {
         PlaylistImportDialog dialog(databasePath(), playlist.name, this);
@@ -5904,6 +6060,10 @@ void MainWindow::commitImportItems(qint64 playlistId, const QVector<PlaylistImpo
 
 void MainWindow::importAsNewPlaylist()
 {
+    if (m_libraryReader->readsLocalCatalogue()) {
+        statusBar()->showMessage(QStringLiteral("Import is unavailable for Core playlists"), 5000);
+        return;
+    }
     PlaylistImportDialog dialog(databasePath(), QStringLiteral("new playlist"), this);
     if (dialog.exec() != QDialog::Accepted) return;
     const auto header = dialog.header();
@@ -5926,6 +6086,10 @@ void MainWindow::importAsNewPlaylist()
 
 void MainWindow::importDroppedFiles(const QStringList &paths)
 {
+    if (m_libraryReader->readsLocalCatalogue()) {
+        statusBar()->showMessage(QStringLiteral("Import is unavailable for Core playlists"), 5000);
+        return;
+    }
     if (paths.isEmpty()) return;
     const bool running = !m_dropImportPlaylists.isEmpty();
     m_dropImportSelectNext = true;
@@ -5969,6 +6133,10 @@ void MainWindow::finishDropImport(bool interrupted)
 
 void MainWindow::openPlaylistEditModal(qint64 playlistId, qint64 itemId, const QString &query)
 {
+    if (m_libraryReader->readsLocalCatalogue()) {
+        openCorePlaylistModal(playlistId, itemId, query);
+        return;
+    }
     if (playlistId <= 0 || itemId <= 0) return;
     readLibrary([playlistId](LibraryReader::Stores &stores) {
         return std::make_pair(stores.playlists.playlist(playlistId), stores.playlists.items(playlistId));
@@ -5988,10 +6156,6 @@ void MainWindow::openPlaylistEditModal(qint64 playlistId, qint64 itemId, const Q
             : QStringLiteral("Editing: %1 - %2").arg(original.artistSnapshot, original.titleSnapshot);
         dialog->setEditContext(shown);
         connect(dialog, &PlaylistAddDialog::itemChosen, dialog, [this, playlistId, itemId, original](const Track &track, const QString &chosenQuery) {
-            if (m_libraryReader->readsLocalCatalogue()) {
-                statusBar()->showMessage(QStringLiteral("Playlist changes require the Core playlist service"), 5000);
-                return;
-            }
             auto item = playlistItemFromTrack(track, chosenQuery);
             item.id = itemId; item.playlistId = playlistId; item.comment = original.comment; item.sourceText = original.sourceText;
             item.externalId = original.externalId; item.addedAt = original.addedAt;
@@ -6011,6 +6175,7 @@ void MainWindow::openPlaylistEditModal(qint64 playlistId, qint64 itemId, const Q
 
 void MainWindow::resolvePlaylistMultiMatches(qint64 playlistId)
 {
+    if (m_libraryReader->readsLocalCatalogue()) return;
     auto count = std::make_shared<qsizetype>(0);
     writeLibrary(LibraryWriter::Store::Library | LibraryWriter::Store::Playlists,
                  [playlistId, count](LibraryWriter::Stores &stores, QString &error) {
@@ -6070,6 +6235,39 @@ void MainWindow::openSemanticSearchDialog()
 
 void MainWindow::openAddToPlaylistDialog(const QVector<Track> &tracks)
 {
+    using namespace muzaiten::domain;
+    if (m_libraryReader->readsLocalCatalogue()) {
+        if (tracks.isEmpty()) return;
+        auto *request = new QObject(this);
+        m_libraryReader->corePlaylists(request, 1, {}, false, [this, request, tracks](auto result) {
+            request->deleteLater();
+            if (!result.ok()) { showStorageError(result.error.message); return; }
+            const auto &playlists = result.value->playlists;
+            QStringList names;
+            for (const auto &playlist : playlists) names.push_back(playlist.name);
+            bool accepted = false;
+            const auto name = QInputDialog::getItem(this, QStringLiteral("Add to playlist"), QStringLiteral("Playlist:"),
+                names, 0, true, &accepted).trimmed();
+            if (!accepted || name.isEmpty()) return;
+            const auto found = std::ranges::find(playlists, name, &Playlist::name);
+            const auto existing = found != playlists.end() ? found->coreId : QString{};
+            validatePlaylistTracks(tracks, [this, name, existing](QVector<Track> current) {
+                std::vector<PlaylistOccurrenceInput> inputs;
+                for (const auto &track : current)
+                    inputs.push_back(LocalCatalogue::playlistInput(corePlaylistItemFromTrack(track, {})));
+                const auto finish = [this](QString, QStringList, QString error) {
+                    if (!error.isEmpty()) showStorageError(error);
+                };
+                if (existing.isEmpty()) {
+                    m_core->submitPlaylist(this, {CreatePlaylist{name.toStdString(), {}, "manual", "private",
+                        false, false, std::move(inputs)}}, finish);
+                } else {
+                    m_core->submitPlaylist(this, {AppendPlaylistOccurrences{existing.toStdString(), std::move(inputs)}}, finish);
+                }
+            });
+        });
+        return;
+    }
     if (std::ranges::any_of(tracks, [](const Track &track) { return track.localFile || track.localCatalogue; })) {
         statusBar()->showMessage(QStringLiteral("Adding Core catalogue tracks to playlists requires the Core playlist service"), 5000);
         return;
@@ -6144,7 +6342,8 @@ void MainWindow::loadTrackAnnotationsForPaths(const QStringList &paths, QObject 
         }
     });
 }
-void MainWindow::validateCatalogueTracks(const QVector<Track> &tracks, std::function<void(QVector<Track>)> done)
+void MainWindow::validateCatalogueTracks(const QVector<Track> &tracks, std::function<void(QVector<Track>)> done,
+    bool resolveSelectedRecordings)
 {
     if (std::ranges::none_of(tracks, [](const Track &track) { return track.localFile || track.localCatalogue; })) {
         done(tracks);
@@ -6154,7 +6353,7 @@ void MainWindow::validateCatalogueTracks(const QVector<Track> &tracks, std::func
     auto *request = new QObject(this);
     const auto epoch = m_catalogueEpoch;
     m_libraryReader->localCatalogue(request, 1,
-        {LibraryReader::CatalogueQuery::Page::Tracks, {}, {}, false, tracks, guessedPlaceholdersEnabled()},
+        {LibraryReader::CatalogueQuery::Page::Tracks, {}, {}, false, tracks, guessedPlaceholdersEnabled(), resolveSelectedRecordings},
         [this, request, epoch, done = std::move(done), count = tracks.size()](auto result) {
             request->deleteLater();
             if (epoch != m_catalogueEpoch || m_librarySourcesChanging) return;

@@ -88,7 +88,9 @@ void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std:
     auto selected = std::make_shared<std::optional<RatingSelection>>();
     const auto id = muzaiten::musicdata::TypeId::mint("edit").format();
     const auto at = QDateTime::currentMSecsSinceEpoch();
-    auto read = m_coreOwner->readPair(this, [path, selected, held = *track.localFile]
+    const auto recording = track.localCatalogue && track.localCatalogue->albumKey.isEmpty()
+        ? track.localCatalogue->recording.toStdString() : std::string{};
+    auto read = m_coreOwner->readPair(this, [path, selected, held = *track.localFile, recording]
         (const PairedRead &snapshot, const auto &) -> CoreResult<void> {
         auto selection = snapshot.core.ratingSelection(path);
         if (!selection) return std::unexpected(selection.error());
@@ -97,6 +99,12 @@ void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std:
             if (current.file != held.id.toStdString() || current.version != held.placementVersion
                 || scanPathWitness(path) != held.observed)
                 return std::unexpected(CoreError{CoreErrorCode::StaleRevision, "The selected file changed before the rating edit"});
+            if (!recording.empty()) {
+                const auto group = snapshot.core.canonical(AliasRelation::SameAs, recording);
+                if (!group) return std::unexpected(group.error());
+                if (!std::ranges::binary_search(group->members, current.recording))
+                    return std::unexpected(CoreError{CoreErrorCode::StaleRevision, "The selected recording binding changed"});
+            }
             current.selectedSource = held.observed;
         }
         *selected = std::move(*selection);

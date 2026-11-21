@@ -125,7 +125,8 @@ private:
     bool browsingLocalCatalogue() const;
     void readLocalCatalogue(QObject *context, LibraryReader::CatalogueQuery query,
         std::function<void(LibraryReader::CatalogueRows)> done);
-    void validateCatalogueTracks(const QVector<Track> &tracks, std::function<void(QVector<Track>)> done);
+    void validateCatalogueTracks(const QVector<Track> &tracks, std::function<void(QVector<Track>)> done,
+        bool resolveSelectedRecordings = false);
     void writeLibrary(LibraryWriter::StoreMask stores,
                       std::function<bool(LibraryWriter::Stores &, QString &)> work, std::function<void()> done = {});
     void showStorageError(const QString &message);
@@ -377,6 +378,8 @@ private:
     void onArtworkMissing(const QString &token, quint64 generation);
     StoreFile databasePath() const;
     void openPlaylistAddModal(qint64 playlistId);
+    void openCorePlaylistModal(qint64 playlistId, qint64 itemId, const QString &query);
+    void validatePlaylistTracks(const QVector<Track> &tracks, std::function<void(QVector<Track>)> done);
     void openPlaylistImportDialog(qint64 playlistId);
     void importAsNewPlaylist();
     void importDroppedFiles(const QStringList &paths);

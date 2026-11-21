@@ -8,6 +8,8 @@
 #include "ui/TableViewState.h"
 
 #include <functional>
+#include <string>
+#include <vector>
 #include <QHash>
 #include <QModelIndex>
 #include <QSet>
@@ -16,6 +18,8 @@
 #include <QWidget>
 
 class PlaylistDatabase;
+class CoreClient;
+namespace muzaiten::domain { struct PlaylistCommand; }
 class LibraryReader;
 class LibraryWriter;
 class NavigableTableView;
@@ -56,6 +60,9 @@ public:
     enum class SelectorMetadata { None, CreatedAt, UpdatedAt, Comment };
 
     void setLibraryServices(LibraryReader *reader, LibraryWriter *writer);
+    void setCoreClient(CoreClient *client) { m_coreClient = client; }
+    QString corePlaylistId(qint64 row) const;
+    void selectCoreOccurrence(const QString &playlist, const QString &occurrence);
     void setSavedQueueEntries(const QVector<SavedQueuePlaylistEntry> &entries);
     void reloadPlaylists();
     void reloadItems();
@@ -166,6 +173,12 @@ signals:
     // Emitted after a structural edit made directly in this view. MainWindow
     // uses it to rebuild a queue that is mirroring this playlist.
     void playlistItemsChanged(qint64 playlistId);
+    void corePlayRequested(QVector<Track> tracks, int start);
+    void coreQueueRequested(QVector<Track> tracks, bool playNext, bool temporary);
+    void coreAddToPlaylistRequested(QVector<Track> tracks);
+    void coreRatingRequested(Track track, int rating);
+    void corePropertiesRequested(Track track);
+    void playlistNotice(QString text);
     // The item paths currently displayed, so the owner can resolve their taste
     // flags before the context menu needs them.
     void itemPathsLoaded(const QStringList &paths);
@@ -262,6 +275,12 @@ private:
 
     void populatePlaylists();
     void showCachedItems();
+    bool usesCorePlaylists() const;
+    QVector<Track> coreTracks(const QVector<PlaylistItem> &items) const;
+    QVector<Track> selectedCoreTracks(bool play, int *start = nullptr) const;
+    std::vector<std::string> coreOrder(const QVector<qint64> &ids) const;
+    void writeCorePlaylist(muzaiten::domain::PlaylistCommand command, std::function<void(QString)> done = {});
+    void retireCorePlaylists(QStringList remaining);
     void writePlaylist(std::function<bool(PlaylistDatabase &, QString &)> work,
                        std::function<void()> done = {});
     LibraryReader *m_reader = nullptr;
@@ -270,6 +289,8 @@ private:
     quint64 m_selectorRevision = 0;
     quint64 m_itemsRevision = 0;
     bool m_writePending = false;
+    CoreClient *m_coreClient = nullptr;
+    bool m_coreWritePending = false;
     std::function<void()> m_afterSelectorReload;
     QHash<qint64, Playlist> m_playlists;
     QVector<Playlist> m_playlistOrder;

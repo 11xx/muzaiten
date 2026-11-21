@@ -253,7 +253,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     const muzaiten::domain::CorePath *scanner)
     : QObject(parent), m_stores(std::move(generation))
 {
-    const auto health = StartupStorage::inspect(m_stores);
+    const auto health = StartupStorage::inspect(m_stores, !scanner);
     if (!health.ok()) throw StartupStorage::Failure(health);
     for (const auto &issue : health.issues) {
         m_storageWarnings.append(QStringLiteral("%1: %2 (%3)").arg(issue.store, issue.error, issue.path));
@@ -275,7 +275,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         0, 100);
 
     m_playlistDb = std::make_unique<PlaylistDatabase>(QStringLiteral("playlists-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    if (!m_playlistDb->open(playlistDatabasePath())) {
+    if (!scanner && !m_playlistDb->open(playlistDatabasePath())) {
         StartupStorage::fail(QStringLiteral("playlists"), playlistDatabasePath(), m_playlistDb->lastError());
     }
 
@@ -372,7 +372,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         return m_database ? m_database->randomTracks(count, excludePaths) : QVector<Track>{};
     });
 
-    m_queueSession = new QueueSession(*m_player, *m_database, *m_playlistDb, *m_state, this);
+    m_queueSession = new QueueSession(*m_player, *m_database, *m_playlistDb, *m_state, this, !scanner);
     m_playbackStateKeeper = new PlaybackStateKeeper(*m_player, *m_playback, *m_database,
                                                    *m_state, *m_queueSession, this);
     connect(m_playbackStateKeeper, &PlaybackStateKeeper::resumeScrobblers, this, &AppCore::resumeScrobblers);
@@ -389,7 +389,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         scanStore = std::make_unique<LegacyScanStore>(m_stores.library(false), *m_database, m_stores.playlists(false));
     }
     m_scanService = new ScanService(std::move(scanStore), *m_state, this);
-    m_importService = new ImportService(m_stores.library(false), m_stores.playlists(false), this);
+    m_importService = new ImportService(m_stores.library(false), scanner ? StoreFile{} : m_stores.playlists(false), this);
     m_ratingSyncService = new RatingSyncService(m_stores.library(false), *m_database, *m_player, this, scanner != nullptr);
     m_analysisService = new AnalysisService(m_stores.library(false), m_stores.settings(false), featuresPath(), this);
     connect(m_scanService, &ScanService::notice, this, &AppCore::notice);

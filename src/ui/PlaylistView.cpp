@@ -2,6 +2,9 @@
 
 #include "db/PlaylistDatabase.h"
 #include "db/Database.h"
+#include "domain/DomainCommands.h"
+#include "runtime/CoreClient.h"
+#include "runtime/LocalCatalogue.h"
 #include "runtime/LibraryReader.h"
 #include "runtime/LibraryWriter.h"
 #include "ui/AsyncUiWork.h"
@@ -74,6 +77,7 @@
 #include <utility>
 
 namespace {
+using namespace muzaiten::domain;
 
 constexpr HeaderViewStyle kTableHeaderStyle{
     HeaderLabelStyle{QFont::Normal, true, HeaderLabelTone::Muted, 0.20},
@@ -528,6 +532,7 @@ public:
 
         const PlaylistItem &item = m_rows.at(index.row());
         if (role == PlaylistItemIdentityRole) {
+            if (!item.occurrenceId.isEmpty()) return item.occurrenceId;
             return item.id > 0
                 ? QStringLiteral("item:%1").arg(item.id)
                 : QStringLiteral("saved:%1").arg(item.ordinal);
@@ -859,6 +864,11 @@ PlaylistView::PlaylistView(QWidget *parent, int idleReleaseMs)
     connect(m_ratingDelegate, &StarRatingDelegate::ratingEdited, this, [this](const QModelIndex &index, int rating) {
         const PlaylistItem *item = itemForDisplayRow(index.row());
         if (item != nullptr && !item->trackPath.isEmpty()) {
+            if (!item->occurrenceId.isEmpty()) {
+                if (const auto track = m_trackCache.constFind(item->occurrenceId); track != m_trackCache.cend())
+                    emit coreRatingRequested(*track, rating);
+                return;
+            }
             m_itemModel->setData(m_itemModel->index(index.row(), RatingColumn), rating, Qt::EditRole);
             emit trackRatingChanged(item->trackPath, rating);
         }
@@ -917,6 +927,72 @@ void PlaylistView::setLibraryServices(LibraryReader *reader, LibraryWriter *writ
     m_writer = writer;
     if (!m_selectorContext) m_selectorContext = new QObject(this);
     reloadPlaylists();
+}
+
+bool PlaylistView::usesCorePlaylists() const
+{
+    return m_reader && m_reader->readsLocalCatalogue();
+}
+
+QString PlaylistView::corePlaylistId(qint64 row) const
+{
+    return m_playlists.value(row).coreId;
+}
+
+void PlaylistView::selectCoreOccurrence(const QString &playlist, const QString &occurrence)
+{
+    m_afterSelectorReload = [this, playlist, occurrence] {
+        const auto found = std::ranges::find(m_playlistOrder, playlist, &Playlist::coreId);
+        if (found == m_playlistOrder.end()) return;
+        selectPlaylist(found->id);
+        if (occurrence.isEmpty()) return;
+        for (int row = 0; row < m_itemModel->rowCount(); ++row) {
+            const auto *item = itemForDisplayRow(row);
+            if (!item || item->occurrenceId != occurrence) continue;
+            selectItemById(item->id);
+            break;
+        }
+    };
+    reloadPlaylists();
+}
+
+QVector<Track> PlaylistView::coreTracks(const QVector<PlaylistItem> &items) const
+{
+    QVector<Track> tracks;
+    for (const auto &item : items)
+        if (const auto track = m_trackCache.constFind(item.occurrenceId); track != m_trackCache.cend())
+            tracks.push_back(*track);
+    return tracks;
+}
+
+QVector<Track> PlaylistView::selectedCoreTracks(bool play, int *start) const
+{
+    QVector<Track> tracks;
+    const auto selected = m_itemTable->selectionModel()->selectedRows(0);
+    const int current = currentItemRow();
+    const bool playThrough = play && selected.size() <= 1;
+    if (start) *start = 0;
+    for (int row = 0; row < m_itemModel->rowCount(); ++row) {
+        if (!playThrough && !selected.contains(m_itemModel->index(row, 0))
+            && !(selected.isEmpty() && row == current)) continue;
+        const auto *item = itemForDisplayRow(row);
+        if (!item) continue;
+        const auto track = m_trackCache.constFind(item->occurrenceId);
+        if (track == m_trackCache.cend()) continue;
+        if (start && playThrough && row == current) *start = static_cast<int>(tracks.size());
+        tracks.push_back(*track);
+    }
+    return tracks;
+}
+
+std::vector<std::string> PlaylistView::coreOrder(const QVector<qint64> &ids) const
+{
+    QHash<qint64, QString> occurrences;
+    for (const auto &item : m_items) occurrences.insert(item.id, item.occurrenceId);
+    std::vector<std::string> order;
+    order.reserve(ids.size());
+    for (const auto &id : ids) order.push_back(occurrences.value(id).toStdString());
+    return order;
 }
 
 void PlaylistView::setTrackFlagResolver(std::function<bool(const QString &, const QString &)> resolver)
@@ -1406,7 +1482,7 @@ void PlaylistView::refreshItemRatings()
 
 void PlaylistView::updateTrackRating(const QString &path, int effectiveRating0To100)
 {
-    if (path.isEmpty()) {
+    if (usesCorePlaylists() || path.isEmpty()) {
         return;
     }
     for (PlaylistItem &item : m_items) {
@@ -1697,6 +1773,11 @@ void PlaylistView::playCurrentPlaylist()
     if (m_reader == nullptr || m_currentPlaylistId <= 0) {
         return;
     }
+    if (usesCorePlaylists()) {
+        const auto tracks = coreTracks(m_playlistItems.value(m_currentPlaylistId));
+        if (!tracks.isEmpty()) emit corePlayRequested(tracks, 0);
+        return;
+    }
     QStringList paths;
     for (const PlaylistItem &item : m_playlistItems.value(m_currentPlaylistId)) {
         if (isPlayablePlaylistItem(item)) {
@@ -1731,6 +1812,11 @@ void PlaylistView::enqueueCurrentPlaylist(bool playNext, bool temporary)
         return;
     }
     if (m_reader == nullptr || m_currentPlaylistId <= 0) {
+        return;
+    }
+    if (usesCorePlaylists()) {
+        const auto tracks = coreTracks(m_playlistItems.value(m_currentPlaylistId));
+        if (!tracks.isEmpty()) emit coreQueueRequested(tracks, playNext, temporary);
         return;
     }
     QStringList paths;
@@ -1784,6 +1870,11 @@ void PlaylistView::playCurrentItem()
         return;
     }
     int startIndex = 0;
+    if (usesCorePlaylists()) {
+        const auto tracks = selectedCoreTracks(true, &startIndex);
+        if (!tracks.isEmpty()) emit corePlayRequested(tracks, startIndex);
+        return;
+    }
     const QStringList paths = selectedItemPaths(&startIndex);
     if (!paths.isEmpty()) {
         emit playPathsRequested(paths, startIndex);
@@ -1802,6 +1893,11 @@ void PlaylistView::addSelectedItemsToQueue()
 
 void PlaylistView::enqueueSelectedItems(bool playNext, bool temporary)
 {
+    if (usesCorePlaylists() && !currentSelectionIsSavedQueue()) {
+        const auto tracks = selectedCoreTracks(false);
+        if (!tracks.isEmpty()) emit coreQueueRequested(tracks, playNext, temporary);
+        return;
+    }
     const QStringList paths = selectedOnlyItemPaths();
     if (paths.isEmpty()) {
         return;
@@ -1815,6 +1911,11 @@ void PlaylistView::enqueueSelectedItems(bool playNext, bool temporary)
 
 void PlaylistView::addSelectedItemsToPlaylist()
 {
+    if (usesCorePlaylists() && !currentSelectionIsSavedQueue()) {
+        const auto tracks = selectedCoreTracks(false);
+        if (!tracks.isEmpty()) emit coreAddToPlaylistRequested(tracks);
+        return;
+    }
     const QStringList paths = selectedOnlyItemPaths();
     if (!paths.isEmpty()) {
         emit addToPlaylistRequested(paths);
@@ -1856,6 +1957,23 @@ void PlaylistView::showPlaylistMenu(const QPoint &pos)
 
         QMenu menu(this);
         menu.addSection(parts.join(QStringLiteral(" + ")));
+        const bool coreSelection = usesCorePlaylists() && std::ranges::any_of(selection, [](const auto *entry) {
+            return entry->data(PlaylistIdRole).toLongLong() > 0;
+        });
+        if (coreSelection) {
+            QVector<Track> tracks;
+            for (const auto *entry : selection)
+                tracks += coreTracks(m_playlistItems.value(entry->data(PlaylistIdRole).toLongLong()));
+            if (!tracks.isEmpty()) {
+                menu.addAction(QStringLiteral("Play"), this, [this, tracks] { emit corePlayRequested(tracks, 0); });
+                menu.addAction(QStringLiteral("Add to queue"), this, [this, tracks] { emit coreQueueRequested(tracks, false, false); });
+                menu.addAction(QStringLiteral("Play next"), this, [this, tracks] { emit coreQueueRequested(tracks, true, false); });
+                menu.addSeparator();
+            }
+            menu.addAction(QStringLiteral("Delete…"), this, &PlaylistView::deleteSelectedEntries);
+            menu.exec(m_playlistList->viewport()->mapToGlobal(pos));
+            return;
+        }
         const QStringList paths = pathsForSelectorItems(selection);
         QAction *play = menu.addAction(QStringLiteral("Play"));
         play->setEnabled(!paths.isEmpty());
@@ -2022,7 +2140,14 @@ void PlaylistView::showItemMenu(const QPoint &pos)
         callbacks.copyPath = [selectedPaths]() { QGuiApplication::clipboard()->setText(joinedPaths(selectedPaths)); };
     }
     if (item != nullptr && isPlayablePlaylistItem(*item)) {
-        callbacks.properties = [this, item]() { emit propertiesForPathRequested(item->trackPath); };
+        callbacks.properties = [this, item]() {
+            if (!item->occurrenceId.isEmpty()) {
+                if (const auto track = m_trackCache.constFind(item->occurrenceId); track != m_trackCache.cend())
+                    emit corePropertiesRequested(*track);
+            } else {
+                emit propertiesForPathRequested(item->trackPath);
+            }
+        };
     }
     TrackMenuSections::State state;
     state.trackCount = std::max(1, static_cast<int>(selectedPaths.size()));
@@ -2179,6 +2304,7 @@ QString PlaylistView::tracklistViewStateKey() const
     if (!m_currentQueueSnapshotId.isEmpty()) {
         return QStringLiteral("queue:%1").arg(m_currentQueueSnapshotId);
     }
+    if (usesCorePlaylists()) return corePlaylistId(m_currentPlaylistId);
     return m_currentPlaylistId > 0 ? QStringLiteral("playlist:%1").arg(m_currentPlaylistId) : QString();
 }
 
@@ -2268,6 +2394,15 @@ void PlaylistView::pushUndoSnapshot()
 void PlaylistView::undoLastChange()
 {
     if (m_reader == nullptr || m_undoStack.isEmpty()) {
+        return;
+    }
+    if (usesCorePlaylists()) {
+        if (m_writePending) return;
+        const auto &snapshot = m_undoStack.last();
+        std::vector<std::string> order;
+        for (const auto &item : snapshot.items) order.push_back(item.occurrenceId.toStdString());
+        writeCorePlaylist({RestorePlaylistOccurrences{corePlaylistId(snapshot.playlistId).toStdString(), std::move(order)}},
+            [this](const QString &) { m_undoStack.removeLast(); });
         return;
     }
     const UndoSnapshot snapshot = m_undoStack.takeLast();
@@ -2364,6 +2499,11 @@ void PlaylistView::moveSelectedItems(int delta)
             ids.swapItemsAt(row, row + 1);
         }
     }
+    if (usesCorePlaylists()) {
+        const auto playlist = corePlaylistId(m_currentPlaylistId).toStdString();
+        writeCorePlaylist({ReorderPlaylistOccurrences{playlist, coreOrder(ids)}});
+        return;
+    }
     pushUndoSnapshot();
     const int current = std::clamp(currentItemRow() + delta, 0, m_itemModel->rowCount() - 1);
     const qint64 playlistId = m_currentPlaylistId;
@@ -2429,6 +2569,11 @@ void PlaylistView::moveItemsToIndex(const QVector<int> &rows, int destinationRow
     reordered += rest.mid(0, insertAt);
     reordered += movingIds;
     reordered += rest.mid(insertAt);
+    if (usesCorePlaylists()) {
+        const auto playlist = corePlaylistId(m_currentPlaylistId).toStdString();
+        writeCorePlaylist({ReorderPlaylistOccurrences{playlist, coreOrder(reordered)}});
+        return;
+    }
     pushUndoSnapshot();
     const qint64 playlistId = m_currentPlaylistId;
     writePlaylist([playlistId, reordered](PlaylistDatabase &db, QString &error) {
@@ -2592,6 +2737,10 @@ void PlaylistView::createPlaylist()
     if (!ok || name.isEmpty()) {
         return;
     }
+    if (usesCorePlaylists()) {
+        writeCorePlaylist({CreatePlaylist{name.toStdString(), {}}}, [this](const QString &id) { selectCoreOccurrence(id, {}); });
+        return;
+    }
     auto id = std::make_shared<qint64>(0);
     writePlaylist([name, id](PlaylistDatabase &db, QString &error) {
         *id = db.createPlaylist(name);
@@ -2615,6 +2764,10 @@ void PlaylistView::renameCurrentPlaylist()
         return;
     }
     const qint64 playlistId = m_currentPlaylistId;
+    if (usesCorePlaylists()) {
+        writeCorePlaylist({UpdatePlaylist{playlist.coreId.toStdString(), name.toStdString(), {}}});
+        return;
+    }
     writePlaylist([playlistId, name](PlaylistDatabase &db, QString &error) {
         if (db.renamePlaylist(playlistId, name)) return true;
         error = db.lastError(); return false;
@@ -2635,6 +2788,10 @@ void PlaylistView::editCurrentPlaylistComment()
         return;
     }
     const qint64 playlistId = m_currentPlaylistId;
+    if (usesCorePlaylists()) {
+        writeCorePlaylist({UpdatePlaylist{playlist.coreId.toStdString(), {}, comment.trimmed().toStdString()}});
+        return;
+    }
     writePlaylist([playlistId, comment](PlaylistDatabase &db, QString &error) {
         if (db.setPlaylistComment(playlistId, comment.trimmed())) return true;
         error = db.lastError(); return false;
@@ -2647,16 +2804,21 @@ void PlaylistView::editCurrentItemComment()
     if (m_reader == nullptr || current == nullptr || m_currentPlaylistId <= 0) {
         return;
     }
-    const QString label = current->titleSnapshot.isEmpty() ? current->trackPath : current->titleSnapshot;
+    PlaylistItem item = *current;
+    const QString label = item.titleSnapshot.isEmpty() ? item.trackPath : item.titleSnapshot;
     bool ok = false;
     const QString comment = QInputDialog::getMultiLineText(this, QStringLiteral("Item comment"),
                                                            QStringLiteral("Comment for \"%1\":").arg(label),
-                                                           current->comment, &ok);
+                                                           item.comment, &ok);
     if (!ok) {
         return;
     }
-    PlaylistItem item = *current;
     item.comment = comment.trimmed();
+    if (usesCorePlaylists()) {
+        writeCorePlaylist({UpdatePlaylistOccurrence{corePlaylistId(item.playlistId).toStdString(),
+            item.occurrenceId.toStdString(), LocalCatalogue::playlistInput(item)}});
+        return;
+    }
     writePlaylist([item](PlaylistDatabase &db, QString &error) {
         if (db.updateItem(item)) return true;
         error = db.lastError(); return false;
@@ -2680,6 +2842,10 @@ void PlaylistView::deleteCurrentPlaylist()
         emit stopPlaylistImportRequested(m_currentPlaylistId);
     }
     const qint64 playlistId = m_currentPlaylistId;
+    if (usesCorePlaylists()) {
+        writeCorePlaylist({UpdatePlaylist{playlist.coreId.toStdString(), {}, {}, true}});
+        return;
+    }
     writePlaylist([playlistId](PlaylistDatabase &db, QString &error) {
         if (db.deletePlaylist(playlistId)) return true;
         error = db.lastError(); return false;
@@ -2784,7 +2950,12 @@ void PlaylistView::deleteSelectedEntries()
             }
         }
     }
-    if (!playlistIds.isEmpty()) writePlaylist([playlistIds](PlaylistDatabase &db, QString &error) {
+    if (usesCorePlaylists() && m_coreClient && !playlistIds.isEmpty() && !m_writePending) {
+        QStringList ids;
+        for (const auto &row : playlistIds) ids.push_back(corePlaylistId(row));
+        m_writePending = m_coreWritePending = true;
+        retireCorePlaylists(std::move(ids));
+    } else if (!playlistIds.isEmpty()) writePlaylist([playlistIds](PlaylistDatabase &db, QString &error) {
         for (qint64 id : playlistIds) if (!db.deletePlaylist(id)) { error = db.lastError(); return false; }
         return true;
     });
@@ -2798,6 +2969,10 @@ void PlaylistView::deleteSelectedEntries()
 
 void PlaylistView::exportCurrentPlaylist()
 {
+    if (usesCorePlaylists() && !currentSelectionIsSavedQueue()) {
+        emit playlistNotice(QStringLiteral("Export is unavailable for Core playlists"));
+        return;
+    }
     if (m_reader == nullptr || m_currentPlaylistId <= 0) {
         return;
     }
@@ -2895,6 +3070,12 @@ void PlaylistView::removeSelectedItemsImpl(bool missingOnly)
     }
     std::sort(targets.begin(), targets.end(),
               [](const PlaylistItem &a, const PlaylistItem &b) { return a.ordinal > b.ordinal; });
+    if (usesCorePlaylists()) {
+        std::vector<std::string> occurrences;
+        for (const auto &item : targets) occurrences.push_back(item.occurrenceId.toStdString());
+        writeCorePlaylist({RemovePlaylistOccurrences{corePlaylistId(m_currentPlaylistId).toStdString(), std::move(occurrences)}});
+        return;
+    }
     pushUndoSnapshot();
     const qint64 playlistId = m_currentPlaylistId;
     writePlaylist([targets](PlaylistDatabase &db, QString &error) {
@@ -3299,13 +3480,41 @@ void PlaylistView::reloadPlaylists()
 {
     if (!m_reader) return;
     if (!m_selectorContext) m_selectorContext = new QObject(this);
-    struct Snapshot {
-        QVector<Playlist> playlists;
-        QHash<qint64, QVector<PlaylistItem>> items;
-        QHash<QString, Track> tracks;
-    };
+    using Snapshot = LibraryReader::PlaylistSnapshot;
     const quint64 revision = ++m_selectorRevision;
     m_header->setToolTip(QStringLiteral("Loading playlists"));
+    auto loaded = [this, revision](Async::Result<Snapshot> result) {
+        if (revision != m_selectorRevision) return;
+        m_header->setToolTip({});
+        if (!result.ok()) {
+            if (result.status == Async::Status::Failed) m_header->setToolTip(result.error.message);
+            m_writePending = m_coreWritePending;
+            m_itemTable->setEnabled(true);
+            m_playlistList->setEnabled(true);
+            m_afterSelectorReload = {};
+            return;
+        }
+        ++m_itemsRevision;
+        m_reader->supersede(this, m_itemsRevision);
+        m_playlistOrder = result.value->playlists;
+        m_playlists.clear();
+        for (const Playlist &playlist : m_playlistOrder) m_playlists.insert(playlist.id, playlist);
+        if (usesCorePlaylists())
+            m_undoStack.removeIf([this](const auto &entry) { return !m_playlists.contains(entry.playlistId); });
+        m_playlistItems = std::move(result.value->items);
+        m_trackCache = std::move(result.value->tracks);
+        populatePlaylists();
+        m_writePending = m_coreWritePending;
+        m_itemTable->setEnabled(true);
+        m_playlistList->setEnabled(true);
+        auto done = std::move(m_afterSelectorReload);
+        m_afterSelectorReload = {};
+        if (done) done();
+    };
+    if (usesCorePlaylists()) {
+        m_reader->corePlaylists(m_selectorContext, revision, {}, true, std::move(loaded));
+        return;
+    }
     m_reader->read(m_selectorContext, revision, [](LibraryReader::Stores &stores) {
         Snapshot snapshot;
         snapshot.playlists = stores.playlists.playlists();
@@ -3318,36 +3527,15 @@ void PlaylistView::reloadPlaylists()
         paths.removeDuplicates();
         for (const Track &track : stores.library.tracksForPaths(paths)) snapshot.tracks.insert(track.path, track);
         return snapshot;
-    }, [this, revision](Async::Result<Snapshot> result) {
-        if (revision != m_selectorRevision) return;
-        m_header->setToolTip({});
-        if (!result.ok()) {
-            if (result.status == Async::Status::Failed) m_header->setToolTip(result.error.message);
-            m_writePending = false;
-            m_itemTable->setEnabled(true);
-            m_playlistList->setEnabled(true);
-            m_afterSelectorReload = {};
-            return;
-        }
-        ++m_itemsRevision;
-        m_reader->supersede(this, m_itemsRevision);
-        m_playlistOrder = result.value->playlists;
-        m_playlists.clear();
-        for (const Playlist &playlist : m_playlistOrder) m_playlists.insert(playlist.id, playlist);
-        m_playlistItems = std::move(result.value->items);
-        m_trackCache = std::move(result.value->tracks);
-        populatePlaylists();
-        m_writePending = false;
-        m_itemTable->setEnabled(true);
-        m_playlistList->setEnabled(true);
-        auto done = std::move(m_afterSelectorReload);
-        m_afterSelectorReload = {};
-        if (done) done();
-    });
+    }, std::move(loaded));
 }
 
 void PlaylistView::reloadItems()
 {
+    if (usesCorePlaylists()) {
+        showCachedItems();
+        return;
+    }
     if (!m_reader || m_currentPlaylistId <= 0 || !m_currentQueueSnapshotId.isEmpty()) {
         ++m_itemsRevision;
         showCachedItems();
@@ -3374,10 +3562,50 @@ void PlaylistView::reloadItems()
     });
 }
 
+void PlaylistView::retireCorePlaylists(QStringList remaining)
+{
+    if (remaining.isEmpty()) {
+        m_coreWritePending = false;
+        reloadPlaylists();
+        return;
+    }
+    const auto id = remaining.takeFirst().toStdString();
+    m_coreClient->submitPlaylist(this, {UpdatePlaylist{id, {}, {}, true}},
+        [this, remaining = std::move(remaining)](QString, QStringList, QString error) mutable {
+            if (!error.isEmpty()) emit playlistNotice(error);
+            retireCorePlaylists(std::move(remaining));
+        });
+}
+
+void PlaylistView::writeCorePlaylist(PlaylistCommand command, std::function<void(QString)> done)
+{
+    if (!m_coreClient || m_writePending) return;
+    const bool structural = std::holds_alternative<ReorderPlaylistOccurrences>(command.body)
+        || std::holds_alternative<RemovePlaylistOccurrences>(command.body);
+    const UndoSnapshot before{m_currentPlaylistId, m_items};
+    m_writePending = true;
+    m_coreWritePending = true;
+    m_coreClient->submitPlaylist(this, std::move(command),
+        [this, structural, before, done = std::move(done)](QString playlist, QStringList, QString error) {
+            m_coreWritePending = false;
+            if (!error.isEmpty()) {
+                m_writePending = false;
+                emit playlistNotice(error);
+                return;
+            }
+            if (structural) {
+                m_undoStack.push_back(before);
+                if (m_undoStack.size() > 50) m_undoStack.removeFirst();
+            }
+            if (done) done(playlist);
+            reloadPlaylists();
+        });
+}
+
 void PlaylistView::writePlaylist(std::function<bool(PlaylistDatabase &, QString &)> work,
                                 std::function<void()> done)
 {
-    if (!m_writer || m_writePending) return;
+    if (usesCorePlaylists() || !m_writer || m_writePending) return;
     m_writePending = true;
     // Disabling the focused pane hands focus to the next widget in the chain.
     // Remember which pane held it so the completed write hands it back.

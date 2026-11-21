@@ -1,4 +1,6 @@
 #include "runtime/CoreClient.h"
+
+#include "domain/DomainCommands.h"
 #include "extensions/ExtensionHost.h"
 
 #include "app/AppCore.h"
@@ -229,6 +231,14 @@ void CoreClient::sendCatalogue(QUuid route, quint64 serial, std::function<void(E
             {QStringLiteral("extension_unavailable"), {}}}});
     });
 }
+void CoreClient::submitPlaylist(QObject *context, muzaiten::domain::PlaylistCommand command,
+    std::function<void(QString, QStringList, QString)> done)
+{
+    if (m_host) m_host->enqueuePlaylist(context, QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+        std::move(command), std::move(done));
+    else if (done) done({}, {}, QStringLiteral("Runtime is unavailable"));
+}
+
 void CoreClient::openCatalogue(QUuid route, quint64 serial, QString extension, QString destination)
 {
     sendCatalogue(route, serial, [route, serial, extension = std::move(extension), destination = std::move(destination)](ExtensionHost &host) {

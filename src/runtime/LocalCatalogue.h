@@ -3,11 +3,13 @@
 #include "core/Album.h"
 #include "core/Artist.h"
 #include "core/Track.h"
+#include "core/Playlist.h"
 #include "domain/CoreStore.h"
 
 #include <QMap>
 
 class Database;
+namespace muzaiten::domain { struct PlaylistOccurrenceInput; }
 
 namespace LocalCatalogue {
 struct BrowseFile {
@@ -36,6 +38,7 @@ struct BrowseIndex {
     QMap<QString, BrowseArtist> artists;
 };
 
+muzaiten::domain::PlaylistOccurrenceInput playlistInput(const PlaylistItem &item, bool replaceMatch = false);
 QString representablePath(std::string_view native);
 std::optional<std::vector<std::string>> configuredLocalRoots(const Database &library, const QString &directory);
 std::pair<Track, MetadataBlob::FullMetadata> projectLocalFile(const muzaiten::domain::LocalDirectoryFile &file, const QString &path);

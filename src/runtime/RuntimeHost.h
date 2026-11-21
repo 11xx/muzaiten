@@ -21,7 +21,7 @@ class PlaybackBackend;
 class QThread;
 class SnapshotPublisher;
 class SettingsMirror;
-namespace muzaiten::domain { class GenerationId; class CorePath; }
+namespace muzaiten::domain { class GenerationId; class CorePath; struct PlaylistCommand; }
 
 struct RuntimeEnvironment {
     std::shared_ptr<SettingsMirror> stateSettings;
@@ -107,6 +107,8 @@ private:
     friend class CoreClient;
     void startWithCatalogue(const StoreGeneration &generation, const muzaiten::domain::GenerationId *catalogue);
     void enqueue(Async::RequestId request, CoreCommand command);
+    void enqueuePlaylist(QObject *context, std::string id, muzaiten::domain::PlaylistCommand command,
+        std::function<void(QString, QStringList, QString)> done);
     void enqueueWork(Async::RequestId request, QObject *context,
                      std::function<QJsonObject(AppCore &)> work,
                      std::function<void(Async::Result<QJsonObject>)> done);

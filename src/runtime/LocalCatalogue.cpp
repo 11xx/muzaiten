@@ -1,5 +1,10 @@
 #include "runtime/LocalCatalogue.h"
 
+#include "domain/DomainCommands.h"
+#include "musicdata/TransformRecords.h"
+
+#include <QDateTime>
+
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
 #include "db/SqlUtil.h"
@@ -27,6 +32,45 @@ T requireRead(CoreResult<T> result)
 }
 
 } // namespace
+
+PlaylistOccurrenceInput playlistInput(const PlaylistItem &item, bool replaceMatch)
+{
+    using namespace muzaiten::musicdata;
+    const bool isNew = item.coreBody.isEmpty();
+    auto value = isNew ? object() : decodeRecord(ByteView{
+        reinterpret_cast<const std::uint8_t *>(item.coreBody.constData()), static_cast<std::size_t>(item.coreBody.size())});
+    eraseMember(value, "id");
+    const auto setText = [](Value &body, std::string_view name, const QString &text) {
+        setMember(body, name, stringValue(text.toStdString()));
+    };
+    if (isNew || replaceMatch) {
+        auto display = object();
+        setText(display, "title", item.titleSnapshot);
+        setText(display, "artist", item.artistSnapshot);
+        setText(display, "album", item.albumSnapshot);
+        setMember(display, "duration_ms", Value{static_cast<std::uint64_t>(std::max<qint64>(0, item.durationMs))});
+        setMember(value, "display", std::move(display));
+        const bool resolved = !item.recordingId.isEmpty();
+        setMember(value, "recording", resolved ? stringValue(item.recordingId.toStdString()) : Value{});
+        setMember(value, "status", stringValue(resolved ? "resolved" :
+            item.status == PlaylistItemStatus::Missing ? "missing" : "unresolved"));
+        if (item.boundSourceId.isEmpty()) eraseMember(value, "bound_to");
+        else setText(value, "bound_to", item.boundSourceId);
+        if (replaceMatch) eraseMember(value, "connection");
+    }
+    if (isNew && !item.sourceText.isEmpty()) setText(value, "text", item.sourceText);
+
+    if (!get<Value::Map>(member(value, "extensions"))) setMember(value, "extensions", object());
+    auto &extensions = *editMember(value, "extensions");
+    if (!get<Value::Map>(member(extensions, "org.muzaiten"))) setMember(extensions, "org.muzaiten", object());
+    auto &details = *editMember(extensions, "org.muzaiten");
+    setText(details, "comment", item.comment);
+    setText(details, "query", item.query);
+    setText(details, "external_id", item.externalId);
+    setMember(details, "added_at", Value{static_cast<std::uint64_t>(std::max<qint64>(0, item.addedAt))});
+    setMember(details, "modified_at", Value{static_cast<std::uint64_t>(QDateTime::currentSecsSinceEpoch())});
+    return {encodeRecord(value)};
+}
 
 QString representablePath(std::string_view native)
 {

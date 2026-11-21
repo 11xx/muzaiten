@@ -4,6 +4,11 @@
 
 ### Added
 
+- An explicitly selected isolated Core generation stores playlists with
+  stable occurrence IDs, saved order history, live recording ratings and
+  local file resolution. Playlist edits preserve repeated recordings and
+  unavailable items through rescans and restarts.
+
 - Completed local-file tag reads can produce checked private music-data
   observations with host-assigned identities. Performer and album credits,
   release positions, and stated identifiers keep their own subjects. The

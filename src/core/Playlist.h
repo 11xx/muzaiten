@@ -6,13 +6,10 @@
 #include <QVector>
 #include <QtTypes>
 
-#include "core/Rating.h"
+#include "core/Track.h"
 
-// Rich, self-contained playlist model backed by playlists.sqlite (separate from
-// the scanned library). Items reference library tracks by path AND carry a
-// metadata snapshot plus the search query that produced the match, so a playlist
-// survives rescans, can be exported, and can represent unresolved imports.
-
+// Saved items retain display metadata and the search query used to match
+// them. A Core occurrence carries its own portable identity and file witness.
 enum class PlaylistItemStatus {
     Matched,     // resolved to a single library track
     Missing,     // had a track once, but the path is no longer in the library
@@ -40,6 +37,10 @@ struct PlaylistItem {
     QStringList candidatePaths; // MultiMatch: the import's close candidates,
                                 // shown by the edit modal for a quick pick
     int effectiveRating0To100 = Rating::unset; // transient live/library rating for UI display
+    QString occurrenceId, recordingId, boundSourceId;
+    std::optional<LocalFileIdentity> localFile;
+    std::optional<LocalCatalogueIdentity> localCatalogue;
+    QByteArray coreBody;
 };
 
 struct Playlist {
@@ -49,6 +50,7 @@ struct Playlist {
     qint64 createdAt = 0;       // epoch seconds
     qint64 updatedAt = 0;       // epoch seconds
     int itemCount = 0;          // populated by list queries; not stored
+    QString coreId, ordering;
 };
 
 Q_DECLARE_METATYPE(PlaylistItem)

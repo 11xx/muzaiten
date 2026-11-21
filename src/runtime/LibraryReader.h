@@ -10,6 +10,7 @@
 #include "core/MetadataBlob.h"
 
 #include <QObject>
+#include <QHash>
 #include <QString>
 #include <QStringList>
 #include <functional>
@@ -68,6 +69,7 @@ public:
         bool oneFilePerSlot = false;
         QVector<Track> selectedFiles = {};
         bool showPlaceholders = true;
+        bool resolveSelectedRecordings = false;
     };
 
     struct CatalogueRows {
@@ -107,6 +109,13 @@ public:
         std::function<void(Async::Result<QVector<Track>>)> done);
     Async::RequestId playlistItems(QObject *context, Async::Revision revision, qint64 playlistId,
         std::function<void(Async::Result<QVector<PlaylistItem>>)> done);
+    struct PlaylistSnapshot {
+        QVector<Playlist> playlists;
+        QHash<qint64, QVector<PlaylistItem>> items;
+        QHash<QString, Track> tracks;
+    };
+    void corePlaylists(QObject *context, Async::Revision revision, std::optional<QString> playlist, bool includeItems,
+        std::function<void(Async::Result<PlaylistSnapshot>)> done);
     void supersede(QObject *context, Async::Revision revision);
     void cancel(Async::RequestId request);
     void stop();

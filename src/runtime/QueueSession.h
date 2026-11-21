@@ -14,7 +14,7 @@ class QueueSession final : public QObject {
     Q_OBJECT
 public:
     explicit QueueSession(PlayerCore &player, Database &database, PlaylistDatabase &playlists,
-                                SettingsStore &state, QObject *parent);
+                                SettingsStore &state, QObject *parent, bool legacyPlaylists = true);
     QString queueId() const { return m_queueId; }
     QString sourceKind() const { return m_queueSourceKind; }
     qint64 sourcePlaylistId() const { return m_queueSourcePlaylistId; }
@@ -57,6 +57,7 @@ private:
     PlayerCore &m_player;
     Database &m_database;
     PlaylistDatabase &m_playlists;
+    const bool m_legacyPlaylists;
     SettingsStore &m_state;
     QTimer *m_saveTimer;
     QString m_queueId;

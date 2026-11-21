@@ -9,6 +9,7 @@
 #include "musicdata/Twin.h"
 #include "musicdata/TypeId.h"
 #include "runtime/QueueSession.h"
+#include "runtime/LocalCatalogue.h"
 #include "scanner/TagReader.h"
 #include "ui/AlbumGrid.h"
 #include "ui/ArtistSidebar.h"
@@ -19,6 +20,9 @@
 #include "ui/SearchResultsModel.h"
 #include "ui/SearchView.h"
 #include "ui/TrackPropertiesDialog.h"
+#include "ui/TableViewState.h"
+#include "ui/StarRatingDelegate.h"
+#include "musicdata/ReaderRules.h"
 
 #include <QDataStream>
 #include <QDir>
@@ -30,6 +34,10 @@
 #include <QInputDialog>
 #include <QListView>
 #include <QLineEdit>
+#include <QListWidget>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QTableView>
 #include <QLabel>
 #include <QMenu>
 #include <QScopeGuard>
@@ -363,6 +371,7 @@ struct CatalogueTrace {
     QSemaphore entered, release;
 };
 CatalogueTrace catalogueTrace;
+std::atomic<int> playlistStatements = 0;
 
 int traceDirectory(unsigned event, void *context, void *statement, void *)
 {
@@ -370,6 +379,8 @@ int traceDirectory(unsigned event, void *context, void *statement, void *)
     auto *db = static_cast<sqlite3 *>(context);
     if (trace.measure && event == SQLITE_TRACE_PROFILE
         && QByteArrayView(sqlite3_db_filename(db, "main")).endsWith("/core.sqlite")) ++trace.allStatements;
+    if (event == SQLITE_TRACE_STMT && QByteArrayView(sqlite3_db_filename(db, "main")).endsWith("/playlists.sqlite"))
+        ++playlistStatements;
     const QByteArrayView query(sqlite3_sql(sql));
     const bool media = query.startsWith("SELECT p.relative_path,i.public_id") && query.contains("i.public_id=?1");
     if (media && event == SQLITE_TRACE_STMT && catalogueTrace.pause) {
@@ -434,6 +445,7 @@ private slots:
     void freshAlbum_data();
     void freshAlbum();
     void selectedSearch();
+    void corePlaylistParity();
 };
 
 void LocalFileExplorerTest::selectedDesktopJourney()
@@ -838,23 +850,19 @@ void LocalFileExplorerTest::selectedDesktopJourney()
         }, [&](auto result) { legacyRating = std::move(result); });
         QTRY_VERIFY(legacyRating && legacyRating->ok());
 
-        bool offeredLegacyPlaylist = false;
-        QTimer closeLegacyDialog;
-        closeLegacyDialog.setInterval(10);
-        connect(&closeLegacyDialog, &QTimer::timeout, window, [&] {
+        bool offeredCorePicker = false;
+        QTimer closePicker;
+        closePicker.setInterval(10);
+        connect(&closePicker, &QTimer::timeout, window, [&] {
             if (auto *dialog = qobject_cast<QInputDialog *>(QApplication::activeModalWidget())) {
-                offeredLegacyPlaylist = true;
+                offeredCorePicker = true;
                 dialog->reject();
             }
         });
-        closeLegacyDialog.start();
-        window->statusBar()->clearMessage();
+        closePicker.start();
         view->addToPlaylistRequested({retagged});
-        QTRY_VERIFY(offeredLegacyPlaylist || window->statusBar()->currentMessage().contains(u"Core playlist service"_s));
-        closeLegacyDialog.stop();
-        QVERIFY2(!*legacyRating->value && !offeredLegacyPlaylist,
-            qPrintable(QStringLiteral("Core file reached legacy actions: rating=%1 playlist-dialog=%2")
-                .arg(*legacyRating->value).arg(offeredLegacyPlaylist)));
+        QTRY_VERIFY(offeredCorePicker);
+        QVERIFY(!*legacyRating->value);
 
         QVERIFY(desktop.shutdown());
     }
@@ -1484,17 +1492,26 @@ void LocalFileExplorerTest::selectedSearch()
         return false;
     };
 
+    const auto decoyPath = stores.playlists().path();
+    {
+        PlaylistDatabase decoyDb(u"playlist-decoy"_s);
+        QVERIFY(decoyDb.open(decoyPath));
+        QVERIFY(decoyDb.createPlaylist(u"Legacy decoy playlist"_s) > 0);
+    }
+    QFile decoyFile(decoyPath);
+    QVERIFY(decoyFile.open(QIODevice::ReadOnly));
+    const auto decoyBytes = decoyFile.readAll();
+    decoyFile.close();
+    playlistStatements = 0;
     QCOMPARE(sqlite3_auto_extension(instrument), SQLITE_OK);
     const QScopeGuard untrace([] { sqlite3_cancel_auto_extension(instrument); });
     LocalFileIdentity identity;
-    qint64 playlist = 0;
     {
         NavigationFixture desktop({}, RuntimeHost::Mode::Threaded);
         QVERIFY(desktop.start({}, 10000, &generation));
         desktop.client()->post([&](AppCore &core) {
             QVERIFY(core.database()->saveScanRoot(scanRoot(root)));
             QVERIFY(core.database()->upsertTrack(decoy(file)));
-            playlist = core.playlistDatabase()->createPlaylist(u"Private choice"_s);
             const auto source = core.database()->upsertMediaSource(u"mpd"_s, u"fixture"_s, root, {});
             QVERIFY(source > 0);
             MpdTrack track;
@@ -1589,9 +1606,6 @@ void LocalFileExplorerTest::selectedSearch()
                 << "cache bytes" << QFileInfo(cache).size() << "cache rewrites 0";
         catalogueTrace.measure = false;
 
-        desktop.client()->post([playlist](AppCore &core) {
-            core.queueSession()->setQueueIdentity(u"queue:fixture"_s, u"playlist"_s, playlist, u"Private choice"_s);
-        });
         QVERIFY(desktop.drain());
         QTest::keyClick(box, Qt::Key_Return, Qt::AltModifier);
         QTRY_COMPARE(desktop.client()->player()->currentTrack().localFile, std::optional(identity));
@@ -1612,12 +1626,54 @@ void LocalFileExplorerTest::selectedSearch()
         box->setText(u"legacy decoy"_s);
         QTRY_COMPARE(list->model()->rowCount(), 0);
 
-        QVERIFY(playlist > 0);
+        const auto readPlaylist = [&]() -> std::optional<domain::CorePlaylist> {
+            auto core = domain::CoreStore::open(*selected);
+            if (!core) return {};
+            auto rows = core->playlists();
+            if (!rows || rows->size() != 1) return {};
+            return std::move(rows->front());
+        };
+        const auto choosePlaylist = [&](auto action, const QString &name) {
+            bool accepted = false;
+            QTimer timer;
+            connect(&timer, &QTimer::timeout, desktop.window(), [&] {
+                if (auto *picker = qobject_cast<QInputDialog *>(QApplication::activeModalWidget())) {
+                    picker->setTextValue(name);
+                    picker->accept();
+                    accepted = true;
+                }
+            });
+            timer.start(10);
+            action();
+            return QTest::qWaitFor([&] { return accepted; }, 5000);
+        };
+        QVERIFY(choosePlaylist([&] { table->addToPlaylistRequested({track}); }, u"Private choice"_s));
+        QTRY_VERIFY(readPlaylist() && readPlaylist()->itemCount == 1);
+        QVERIFY(choosePlaylist([&] { search->addToPlaylistRequested({track}); }, u"Private choice"_s));
+        QTRY_VERIFY(readPlaylist() && readPlaylist()->itemCount == 2);
+        desktop.window()->showDemoFileExplorer(true, root, {});
+        auto *explorer = libraryExplorer(desktop.window());
+        QVERIFY(explorer);
+        auto *tree = explorer->findChild<QTreeWidget *>();
+        QTRY_COMPARE(labels(tree), QStringList{u"Core Finale"_s});
+        QSignalSpy activated(explorer, &FileExplorerView::trackActivated);
+        QVERIFY(activate(tree, 0));
+        QTRY_COMPARE(activated.size(), 1);
+        auto explorerTrack = activated.takeFirst().at(0).value<Track>();
+        QVERIFY(choosePlaylist([&] { explorer->addToPlaylistRequested({explorerTrack}); }, u"Private choice"_s));
+        QTRY_VERIFY(readPlaylist() && readPlaylist()->itemCount == 3);
+
         desktop.window()->setFocus();
         QVERIFY(triggerShortcut(desktop.window(), u"5"_s));
         auto *playlistView = desktop.window()->findChild<PlaylistView *>();
         QVERIFY(playlistView);
-        playlistView->addSongRequested(playlist);
+        auto *playlistList = playlistView->findChild<QListWidget *>(u"PlaylistList"_s);
+        auto *itemTable = playlistView->findChild<QTableView *>(u"PlaylistItemTable"_s);
+        QVERIFY(playlistList && itemTable);
+        QTRY_VERIFY(playlistList->item(0));
+        QCOMPARE(playlistList->item(0)->text(), u"Private choice"_s);
+        QTRY_COMPARE(itemTable->model()->rowCount(), 3);
+        playlistView->addSongToCurrentPlaylist();
         QTRY_VERIFY(desktop.window()->findChild<PlaylistAddDialog *>());
         auto *dialog = desktop.window()->findChild<PlaylistAddDialog *>();
         QSignalSpy chosen(dialog, &PlaylistAddDialog::itemChosen);
@@ -1629,8 +1685,153 @@ void LocalFileExplorerTest::selectedSearch()
         QTest::keyClick(dialogBox, Qt::Key_Return);
         QTRY_COMPARE(chosen.size(), 1);
         QCOMPARE(chosen.takeFirst().at(0).value<Track>().localFile, std::optional(identity));
-        QTRY_VERIFY(desktop.window()->statusBar()->currentMessage().contains(u"Core playlist service"_s));
+        QTRY_COMPARE(itemTable->model()->rowCount(), 4);
         dialog->close();
+
+        const auto rowIdentity = [itemTable](int row) {
+            return itemTable->model()->index(row, 0).data(TableViewState::IdentityRole).toString();
+        };
+        const auto first = rowIdentity(0);
+        const auto second = rowIdentity(1);
+        QVERIFY(first.startsWith(u"occurrence_"_s) && first != second);
+        itemTable->selectRow(1);
+        playlistView->moveCurrentItemUp();
+        QTRY_COMPARE(rowIdentity(0), second);
+        itemTable->selectRow(0);
+        playlistView->removeSelectedItems();
+        QTRY_COMPARE(itemTable->model()->rowCount(), 3);
+        QCOMPARE(rowIdentity(0), first);
+        itemTable->setFocus();
+        QTest::keyClick(itemTable, Qt::Key_U);
+        QTRY_COMPARE(itemTable->model()->rowCount(), 4);
+        QCOMPARE(rowIdentity(0), second);
+
+        QVERIFY(choosePlaylist([&] { playlistView->renameCurrentPlaylist(); }, u"Core renamed"_s));
+        QTRY_COMPARE(playlistList->item(0)->text(), u"Core renamed"_s);
+        QVERIFY(choosePlaylist([&] { playlistView->editCurrentPlaylistComment(); }, u"Playlist comment"_s));
+        QTRY_VERIFY(readPlaylist() && muzaiten::musicdata::textMember(readPlaylist()->header, "description") == "Playlist comment");
+        itemTable->selectRow(0);
+        QVERIFY(choosePlaylist([&] { playlistView->editCurrentItemComment(); }, u"Occurrence comment"_s));
+        const auto playlistId = std::string(muzaiten::musicdata::textMember(readPlaylist()->header, "playlist"));
+        const auto savedItems = [&] {
+            auto core = domain::CoreStore::open(*selected);
+            return core ? core->playlistOccurrences(playlistId) : domain::CoreResult<std::vector<domain::CorePlaylistOccurrence>>{};
+        };
+        QTRY_VERIFY([&] {
+            auto rows = savedItems();
+            if (!rows || rows->empty()) return false;
+            using muzaiten::musicdata::member;
+            const auto *details = member(member(rows->front().body, "extensions"), "org.muzaiten");
+            return details && muzaiten::musicdata::textMember(*details, "comment") == "Occurrence comment";
+        }());
+        const auto editedRow = itemTable->currentIndex().row();
+        QVERIFY(editedRow >= 0);
+        const auto storedRows = savedItems();
+        QVERIFY(storedRows && static_cast<std::size_t>(editedRow) < storedRows->size());
+        const auto edited = rowIdentity(editedRow);
+        emit playlistView->editItemRequested(playlistView->currentPlaylistId(), storedRows->at(editedRow).row, u"core finale"_s);
+        QTRY_VERIFY([&] {
+            auto *edit = desktop.window()->findChild<PlaylistAddDialog *>();
+            return edit && edit->isVisible();
+        }());
+        auto *edit = desktop.window()->findChild<PlaylistAddDialog *>();
+        auto *editList = edit->findChild<QListView *>();
+        QTRY_COMPARE(editList->model()->rowCount(), 1);
+        QTest::keyClick(edit->findChild<QLineEdit *>(), Qt::Key_Return);
+        QTRY_VERIFY(!desktop.window()->findChild<PlaylistAddDialog *>());
+        QTRY_COMPARE(rowIdentity(itemTable->currentIndex().row()), edited);
+
+        playlistView->playCurrentPlaylist();
+        QTRY_COMPARE(desktop.client()->player()->queue().size(), 4);
+        for (const auto &row : desktop.client()->player()->queue()) QCOMPARE(row.localFile, std::optional(identity));
+        playlistView->addCurrentPlaylistToQueue();
+        QTRY_COMPARE(desktop.client()->player()->queue().size(), 8);
+        playlistView->playNextCurrentPlaylist();
+        QTRY_COMPARE(desktop.client()->player()->queue().size(), 12);
+        desktop.client()->player()->stop();
+        QVERIFY(desktop.drain());
+
+        auto *stars = itemTable->findChild<StarRatingDelegate *>();
+        if (!stars) stars = playlistView->findChild<StarRatingDelegate *>();
+        QVERIFY(stars);
+        stars->ratingEdited(itemTable->model()->index(0, 0), 42);
+        QTRY_COMPARE(score(track), 42);
+        const auto ratingColumn = itemTable->model()->columnCount() - 1;
+        QTRY_COMPARE(itemTable->model()->index(0, ratingColumn).data(Qt::UserRole).toInt(), 42);
+
+        QVERIFY(QFile::rename(file, file + u".held"_s));
+        QVERIFY(awaitScan(desktop, root));
+        QTRY_COMPARE(itemTable->model()->index(0, 0).data().toString(), u"×"_s);
+        QCOMPARE(rowIdentity(0), second);
+        itemTable->selectRow(0);
+        playlistView->removeSelectedMissingItems();
+        QTRY_COMPARE(itemTable->model()->rowCount(), 3);
+        QTest::keyClick(itemTable, Qt::Key_U);
+        QTRY_COMPARE(itemTable->model()->rowCount(), 4);
+        QCOMPARE(rowIdentity(0), second);
+        QVERIFY(QFile::rename(file + u".held"_s, file));
+        QVERIFY(awaitScan(desktop, root));
+        QTRY_COMPARE(itemTable->model()->index(0, 0).data().toString(), u"1"_s);
+        QCOMPARE(rowIdentity(0), second);
+        QSignalSpy rescanned(explorer, &FileExplorerView::trackActivated);
+        desktop.window()->showDemoFileExplorer(true, root, {});
+        QTRY_COMPARE(labels(tree), QStringList{u"Core Finale"_s});
+        QVERIFY(activate(tree, 0));
+        QTRY_COMPARE(rescanned.size(), 1);
+        const auto staleTrack = rescanned.takeFirst().at(0).value<Track>();
+        desktop.window()->setFocus();
+        QVERIFY(triggerShortcut(desktop.window(), u"5"_s));
+        QVERIFY(QFile::rename(file, file + u".held"_s));
+        QVERIFY(taggedAudio(file, nullptr, "Replacement", "1/1", "1/1"));
+        QVERIFY(choosePlaylist([&] { search->addToPlaylistRequested({staleTrack}); }, u"Core renamed"_s));
+        QTRY_VERIFY(desktop.window()->statusBar()->currentMessage().contains(u"files have changed"_s));
+        QTRY_COMPARE(readPlaylist()->itemCount, 4);
+        QVERIFY(QFile::remove(file));
+        QVERIFY(QFile::rename(file + u".held"_s, file));
+        QVERIFY(awaitScan(desktop, root));
+        QTRY_COMPARE(itemTable->model()->rowCount(), 4);
+        {
+            auto core = domain::CoreStore::open(*selected);
+            QVERIFY(core);
+            const auto nativeRoot = QFile::encodeName(root).toStdString();
+            const auto scanned = core->fileRoot(nativeRoot);
+            QVERIFY(scanned && *scanned);
+            const auto placement = core->filePlacement((**scanned).root, "finale.wav");
+            const auto witness = scanPathWitness(QFile::encodeName(file).toStdString());
+            QVERIFY(placement && *placement && witness);
+            const auto &handle = (**placement).handle;
+            identity = {QString::fromStdString(handle.file), handle.version, *witness};
+        }
+
+        QTimer confirm;
+        connect(&confirm, &QTimer::timeout, playlistView, [] {
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+                if (auto *yes = box->button(QMessageBox::Yes)) yes->click();
+        });
+        confirm.start(10);
+        playlistView->deleteCurrentPlaylist();
+        confirm.stop();
+        QTRY_VERIFY(!readPlaylist());
+        QTRY_VERIFY(playlistList->findItems(u"Core renamed"_s, Qt::MatchExactly).isEmpty());
+        const QStringList bulkNames{u"Bulk one"_s, u"Bulk two"_s, u"Bulk three"_s};
+        for (const auto &name : bulkNames) {
+            QVERIFY(choosePlaylist([&] { playlistView->createPlaylist(); }, name));
+            QTRY_COMPARE(playlistList->findItems(name, Qt::MatchExactly).size(), 1);
+        }
+        playlistList->clearSelection();
+        for (const auto &name : bulkNames) playlistList->findItems(name, Qt::MatchExactly).front()->setSelected(true);
+        QTimer bulkConfirm;
+        connect(&bulkConfirm, &QTimer::timeout, playlistView, [] {
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+                for (auto *button : box->findChildren<QPushButton *>())
+                    if (button->text() == u"Delete"_s) { button->click(); break; }
+        });
+        bulkConfirm.start(10);
+        playlistList->setFocus();
+        QTest::keyClick(playlistList, Qt::Key_Delete);
+        bulkConfirm.stop();
+        for (const auto &name : bulkNames) QTRY_VERIFY(playlistList->findItems(name, Qt::MatchExactly).isEmpty());
+
         QCOMPARE(showSearch(desktop), search);
 
         // A new query and rebuild arrive while Core is hydrating the old
@@ -1650,10 +1851,14 @@ void LocalFileExplorerTest::selectedSearch()
 
         QObject probe;
         std::optional<Async::Result<bool>> legacyUntouched;
-        desktop.client()->queryValue(&probe, [file, playlist](AppCore &core) {
-            return !core.database()->trackRatingSnapshot(file).hasUserRating && core.playlistDatabase()->items(playlist).isEmpty();
+        desktop.client()->queryValue(&probe, [file](AppCore &core) {
+            return !core.database()->trackRatingSnapshot(file).hasUserRating;
         }, [&](auto result) { legacyUntouched = std::move(result); });
         QTRY_VERIFY(legacyUntouched && legacyUntouched->ok() && *legacyUntouched->value);
+        QCOMPARE(playlistStatements.load(), 0);
+        QVERIFY(decoyFile.open(QIODevice::ReadOnly));
+        QCOMPARE(decoyFile.readAll(), decoyBytes);
+        decoyFile.close();
         QVERIFY(desktop.shutdown());
     }
     {
@@ -1743,6 +1948,105 @@ void LocalFileExplorerTest::selectedSearch()
         QCOMPARE(scanPathWitness(QFile::encodeName(cache).toStdString()), published);
         QVERIFY(desktop.shutdown());
     }
+}
+
+void LocalFileExplorerTest::corePlaylistParity()
+{
+    QFile reference(qEnvironmentVariable("MUZAITEN_PARITY_FIXTURE"));
+    QVERIFY(reference.open(QIODevice::ReadOnly));
+    const auto expected = QJsonDocument::fromJson(reference.readAll()).object().value(u"playlist"_s).toObject();
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    QVERIFY(initializePair(stores.profile(), generation));
+    const auto path = domain::CorePath::checked(stores.profile(), generation);
+    QVERIFY(path);
+    const auto chorus = media.filePath(u"chorus.wav"_s);
+    const auto interlude = media.filePath(u"interlude.wav"_s);
+    QVERIFY(taggedAudio(chorus, nullptr, "Chorus", "1/2", "1/1"));
+    QVERIFY(taggedAudio(media.filePath(u"chorus-copy.wav"_s), nullptr, "Chorus", "1/2", "1/1"));
+    QVERIFY(taggedAudio(interlude, nullptr, "Interlude", "2/2", "1/1"));
+    QString playlist;
+    QStringList ids;
+    {
+        NavigationFixture desktop({}, RuntimeHost::Mode::Threaded);
+        QVERIFY(desktop.start({}, 10000, &generation));
+        desktop.client()->post([root = media.path()](AppCore &core) { core.database()->saveScanRoot(scanRoot(root)); });
+        QVERIFY(desktop.drain());
+        QVERIFY(awaitScan(desktop, media.path()));
+
+        const auto core = domain::CoreStore::open(*path);
+        QVERIFY(core);
+        const auto item = [&core](const QString &file, const QString &title) {
+            PlaylistItem value;
+            value.titleSnapshot = title;
+            value.addedAt = 1704067200;
+            const auto pick = core->ratingSelection(QFile::encodeName(file).toStdString());
+            if (pick && *pick) {
+                value.recordingId = QString::fromStdString((**pick).recording);
+                value.boundSourceId = QString::fromStdString((**pick).file);
+            }
+            return value;
+        };
+        const auto first = item(chorus, u"Chorus"_s);
+        const auto between = item(interlude, u"Interlude"_s);
+        QVERIFY(!first.recordingId.isEmpty() && !between.recordingId.isEmpty());
+        PlaylistItem missing;
+        missing.titleSnapshot = u"Absent song"_s;
+        missing.sourceText = u"absent.wav"_s;
+        missing.status = PlaylistItemStatus::Missing;
+        missing.addedAt = first.addedAt;
+        const auto duplicate = LocalCatalogue::playlistInput(first);
+        QObject context;
+        bool created = false;
+        QString error;
+        desktop.client()->submitPlaylist(&context, {domain::CreatePlaylist{"Fixture playlist", {}, "manual", "private",
+            false, false, {duplicate, duplicate, LocalCatalogue::playlistInput(between), LocalCatalogue::playlistInput(missing)}}},
+            [&](QString id, QStringList rows, QString failure) {
+                playlist = std::move(id);
+                ids = std::move(rows);
+                error = std::move(failure);
+                created = true;
+            });
+        QTRY_VERIFY(created);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QCOMPARE(ids.size(), 4);
+        QCOMPARE(QSet<QString>(ids.begin(), ids.end()).size(), 4);
+        bool reordered = false;
+        desktop.client()->submitPlaylist(&context, {domain::ReorderPlaylistOccurrences{playlist.toStdString(),
+            {ids[0].toStdString(), ids[2].toStdString(), ids[1].toStdString(), ids[3].toStdString()}}},
+            [&](QString, QStringList, QString failure) { error = std::move(failure); reordered = true; });
+        QTRY_VERIFY(reordered);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QVERIFY(desktop.shutdown());
+    }
+    NavigationFixture desktop({}, RuntimeHost::Mode::Threaded);
+    QVERIFY(desktop.start({}, 10000, &generation));
+    QObject context;
+    std::optional<Async::Result<LibraryReader::PlaylistSnapshot>> read;
+    desktop.reader()->corePlaylists(&context, 1, playlist, true, [&](auto result) { read = std::move(result); });
+    QTRY_VERIFY(read);
+    QVERIFY2(read->ok(), qPrintable(read->error.message));
+    QCOMPARE(read->value->playlists.size(), 1);
+    const auto &summary = read->value->playlists.front();
+    QCOMPARE(summary.ordering, u"manual"_s);
+    QJsonArray rows;
+    const QStringList names{u"first-chorus"_s, u"second-chorus"_s, u"interlude"_s, u"absent"_s};
+    for (const auto &item : read->value->items.value(summary.id)) {
+        const auto index = ids.indexOf(item.occurrenceId);
+        QVERIFY(index >= 0);
+        if (item.status == PlaylistItemStatus::Missing) {
+            QVERIFY(item.trackPath.isEmpty() && !item.localFile && item.recordingId.isEmpty());
+        }
+        rows.push_back(QJsonObject{{"occurrence", names.at(index)}, {"ordinal", item.ordinal},
+            {"path", item.trackPath.isEmpty() ? item.sourceText : QDir(media.path()).relativeFilePath(item.trackPath)},
+            {"title_snapshot", item.titleSnapshot}, {"added_at", item.addedAt},
+            {"matched", item.status == PlaylistItemStatus::Matched}, {"missing", item.status == PlaylistItemStatus::Missing}});
+    }
+    QCOMPARE((QJsonObject{{"name", summary.name}, {"item_count", summary.itemCount}, {"rows", rows}}), expected);
+    QVERIFY(desktop.shutdown());
 }
 
 QTEST_MAIN(LocalFileExplorerTest)

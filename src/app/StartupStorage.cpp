@@ -130,7 +130,7 @@ Failure::Failure(Report value)
     throw Failure(Report{{Issue{store, QFileInfo(path).absoluteFilePath(), error, true}}, QStringLiteral("initialize")});
 }
 
-Report inspect(const StoreGeneration &generation)
+Report inspect(const StoreGeneration &generation, bool legacyPlaylists)
 {
     const QVector<Store> stores{
         {QStringLiteral("library"), generation.library().path(), QStringLiteral("schema_migrations"), {}, Schema::currentVersion, true},
@@ -142,6 +142,7 @@ Report inspect(const StoreGeneration &generation)
     };
     Report report;
     for (const auto &store : stores) {
+        if (!legacyPlaylists && store.name == QStringLiteral("playlists")) continue;
         const QString error = inspectStore(store);
         if (!error.isEmpty()) report.issues.append({store.name, store.path, error, store.required});
     }
