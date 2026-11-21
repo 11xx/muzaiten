@@ -123,6 +123,15 @@ int check(int argc, char **argv)
     require(TagReader().readObserved(native, witness->signature, track, archive) == witness,
         "TagReader refused the selected test source");
     const Cost afterScan;
+    if (mode == "bool-only-archive") {
+        archive.ratingStream.reset();
+        archive.ratingWholeStreamFile = false;
+        const auto encoded = MetadataBlob::encode(archive);
+        const auto previous = MetadataBlob::decodeChecked(encoded.data, encoded.rawSize, 256 * 1024);
+        require(previous.has_value(), "The older native archive did not reopen");
+        write(rating(observeFileRating(*previous), track.rating0To100));
+        return 0;
+    }
     const auto observed = observeFileRating(archive);
     if (mode == "observe") {
         auto result = rating(observed, track.rating0To100);

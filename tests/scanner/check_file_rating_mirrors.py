@@ -210,6 +210,10 @@ def check(root, caller, core):
         assert observed["fields"] == rating_fields("85", "0.85")
         historical = invoke("legacy-archive", source)
         assert historical == dict(status="unsupported", exact=None, legacy=90, stream=None, fields=observed["fields"]), historical
+        old_native = invoke("bool-only-archive", source)
+        assert old_native["fields"] == observed["fields"]
+        assert (old_native["status"], old_native["exact"], old_native["stream"]) == (
+            ("stream-scoped", None, None) if fmt == "opus" else ("exact", 85, None)), old_native
 
     for name, score, raw, fmps in [("zero", 0, "0", "0.00"), ("low", 1, None, "0.010"),
                                    ("odd", 87, "87", None), ("high", 99, "99", None),
@@ -325,7 +329,12 @@ def check(root, caller, core):
 
     chained = stage_root / "chained.opus"
     stream = (media_root / "base.opus").read_bytes()
-    chained.write_bytes(stream + stream)
+    different_serial = stage_root / "middle.opus"
+    media(different_serial, "85")
+    chained.write_bytes(stream + different_serial.read_bytes() + stream)
+    chain_observation = invoke("observe", chained)
+    assert (chain_observation["status"], chain_observation["exact"], chain_observation["fields"]) == (
+        "stream-scoped", None, rating_fields("85", "0.85")), chain_observation
     prepare(chained, 87, stage_root / "unused.opus", "unsupported")
     wave = stage_root / "outside.wav"
     media(wave, "85", None)
