@@ -372,6 +372,7 @@ add_executable(features_cancel_fixture
 )
 target_include_directories(features_cancel_fixture PRIVATE ../src)
 target_link_libraries(features_cancel_fixture PRIVATE
+    muzaiten_version
     muzaiten_core muzaiten_dsp muzaiten_features Qt6::Core Qt6::Sql PkgConfig::Chromaprint
 )
 target_compile_features(features_cancel_fixture PRIVATE cxx_std_26)
