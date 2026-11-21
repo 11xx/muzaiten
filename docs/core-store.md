@@ -412,6 +412,11 @@ catalogue or placement change schedules a refresh and supersedes older UI
 requests. The projection is reconstructed from a current Core snapshot
 after restart or a scope change. It has no durable schema.
 
+A selected Core file keeps its store ownership in both the Library Explorer
+and the catalogue panels. Rating and playlist actions require the service
+for that store. Adding a Core file to the queue suppresses legacy playlist
+mirroring.
+
 The catalogue dispatches exact files to the active player. Durable queue and
 playlist identity, release rating edits, preference writes and radio depend
 on their Core services. Track stars can display the rating observed in the

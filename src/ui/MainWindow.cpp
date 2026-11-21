@@ -1876,10 +1876,6 @@ void MainWindow::refreshTrackTable()
 
 void MainWindow::applyTrackRating(const Track &track, int rating, const QString &source)
 {
-    if (track.localCatalogue) {
-        statusBar()->showMessage(QStringLiteral("Rating edits require the Core rating service"), 5000);
-        return;
-    }
     m_ratingSyncController->applyTrackRating(track, rating, source);
 }
 
@@ -3403,7 +3399,7 @@ void MainWindow::enqueueValidatedTracks(const QVector<Track> &tracks, QueueAddMo
     if (tracks.isEmpty()) {
         return;
     }
-    const bool coreRows = std::ranges::any_of(tracks, [](const Track &track) { return track.localCatalogue.has_value(); });
+    const bool coreRows = std::ranges::any_of(tracks, [](const Track &track) { return track.localFile || track.localCatalogue; });
     bool suppressMirror = temporary || coreRows;
     if (!suppressMirror && queueIsPlaylistSourced()) {
         switch (promptPlaylistMirror(static_cast<int>(tracks.size()))) {
@@ -6086,7 +6082,7 @@ void MainWindow::openSemanticSearchDialog()
 
 void MainWindow::openAddToPlaylistDialog(const QVector<Track> &tracks)
 {
-    if (std::ranges::any_of(tracks, [](const Track &track) { return track.localCatalogue.has_value(); })) {
+    if (std::ranges::any_of(tracks, [](const Track &track) { return track.localFile || track.localCatalogue; })) {
         statusBar()->showMessage(QStringLiteral("Adding Core catalogue tracks to playlists requires the Core playlist service"), 5000);
         return;
     }

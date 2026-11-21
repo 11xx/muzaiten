@@ -18,6 +18,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QInputDialog>
 #include <QListView>
 #include <QMenu>
 #include <QScopeGuard>
@@ -790,6 +791,35 @@ void LocalFileExplorerTest::selectedDesktopJourney()
         QVERIFY(retagged.localFile);
         QCOMPARE(retagged.localFile->id, secondId.id);
         QVERIFY(retagged.localFile->placementVersion > secondId.placementVersion);
+
+        // A file-instance row also belongs to Core when it has no catalogue membership.
+        QVERIFY(!retagged.localCatalogue);
+        view->trackRatingChangeRequested(retagged, 43);
+        QVERIFY(desktop.drain());
+        QObject ratingRead;
+        std::optional<Async::Result<bool>> legacyRating;
+        desktop.client()->queryValue(&ratingRead, [second](AppCore &core) {
+            return core.database()->trackRatingSnapshot(second).hasUserRating;
+        }, [&](auto result) { legacyRating = std::move(result); });
+        QTRY_VERIFY(legacyRating && legacyRating->ok());
+
+        bool offeredLegacyPlaylist = false;
+        QTimer closeLegacyDialog;
+        closeLegacyDialog.setInterval(10);
+        connect(&closeLegacyDialog, &QTimer::timeout, window, [&] {
+            if (auto *dialog = qobject_cast<QInputDialog *>(QApplication::activeModalWidget())) {
+                offeredLegacyPlaylist = true;
+                dialog->reject();
+            }
+        });
+        closeLegacyDialog.start();
+        window->statusBar()->clearMessage();
+        view->addToPlaylistRequested({retagged});
+        QTRY_VERIFY(offeredLegacyPlaylist || window->statusBar()->currentMessage().contains(u"Core playlist service"_s));
+        closeLegacyDialog.stop();
+        QVERIFY2(!*legacyRating->value && !offeredLegacyPlaylist,
+            qPrintable(QStringLiteral("Core file reached legacy actions: rating=%1 playlist-dialog=%2")
+                .arg(*legacyRating->value).arg(offeredLegacyPlaylist)));
 
         QVERIFY(desktop.shutdown());
     }

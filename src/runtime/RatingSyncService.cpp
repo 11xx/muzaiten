@@ -249,6 +249,10 @@ void RatingSyncService::applyTrackRating(const Track &track, int rating, const Q
         });
         return;
     }
+    if (track.localFile || track.localCatalogue) {
+        emit notice(QStringLiteral("Rating edits require the Core rating service"), 5000);
+        return;
+    }
     const auto old = m_database.trackRatingSnapshot(track.path);
     const bool ok = rating < 0 ? m_database.clearUserTrackRating(track.path) : m_database.setUserTrackRating(track.path, rating);
     if (!ok) { emit notice(QStringLiteral("Rating could not be saved: %1").arg(m_database.lastError()), 10000); return; }
@@ -278,6 +282,10 @@ void RatingSyncService::applyAlbumRating(const QString &artist, const QString &a
 void RatingSyncService::start(QVector<Track> tracks, RatingTagSyncRequest::Scope scope)
 {
     if (m_stopping || !legacySyncAvailable()) return;
+    if (std::ranges::any_of(tracks, [](const Track &track) { return track.localFile || track.localCatalogue; })) {
+        emit notice(QStringLiteral("Rating edits require the Core rating service"), 5000);
+        return;
+    }
     if (running()) {
         m_pending = true;
         emit notice(QStringLiteral("Rating tag sync already running; queued latest pending writes"), 5000);
