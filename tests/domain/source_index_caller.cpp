@@ -1526,6 +1526,16 @@ int qualifyRatingIntents()
     take(scanner::checkCoreRatingStage(core, *stage));
     require(fileContents(first) == original, "Preparing a rating modified the source");
 
+    const auto nativeSecond = QFile::encodeName(second);
+    struct stat mode {};
+    require(lstat(nativeSecond.constData(), &mode) == 0 && chmod(nativeSecond.constData(), 0400) == 0
+        && chmod(nativeSecond.constData(), mode.st_mode & 0777) == 0, "Could not change only native ctime");
+    const auto changedCtime = scanPathWitness(second.toStdString());
+    require(changedCtime && changedCtime->signature == b.capture.witness->signature
+        && changedCtime->device == b.capture.witness->device && changedCtime->inode == b.capture.witness->inode
+        && changedCtime != b.capture.witness && !scanner::prepareCoreRatingMirror(core, secondIntent, attemptSecond, stageRoot),
+        "A changed ctime on the same inode retained rating authorization");
+
     const auto replacement = scratch.filePath(u"replacement.flac"_s);
     require(QFile::copy(second, replacement), "Failed to make equal-signature replacement");
     stamp(replacement, 519394100);
@@ -1560,16 +1570,27 @@ int qualifyRatingIntents()
         d::CoreCommand{id("edit"), d::ChangeRatingIntent{Action::Cancel, zeroTarget->id, newToken}, {}}));
     require(!scanner::prepareCoreRatingMirror(core, zeroTarget->id, newToken, stageRoot), "Cancel retained claim authority");
 
+    const auto forwardedEdit = id("edit");
+    write(*owner, "forwarded-original-rating-key", {record(m::RecordKind::Annotation, id("annotation"),
+        {{"origin", text(origin)}, {"listener", text(listener)}, {"subject", text(b.capture.recording)},
+            {"kind", text("rating/1")}, {"state", text("set")}, {"value", number(50)},
+            {"at", number(120)}, {"edit", text(forwardedEdit)}, {"supersedes", m::Value{m::Value::Array{}}}})});
+    differ(ratingCommand(core, second, forwardedEdit, 50));
+    require(take(take(d::CoreStore::open(core)).ratingIntents(forwardedEdit)).empty(),
+        "Imported annotation armed a job");
+
     const auto splitClaim = id("edit");
     const auto another = ratingCommand(core, first, id("edit"), 35);
     const auto anotherResult = take(submit<d::CoreCommandOutcome>(*owner, another));
+    require(anotherResult.revisions.size() == 2 && prior(selection.recording).logical.size() == 1,
+        "Local rating did not preserve original annotation keys under the shared act");
     const auto beforeSplit = std::ranges::find(anotherResult.ratingTargets, selection.file, &d::RatingTargetDecision::file);
     require(beforeSplit != anotherResult.ratingTargets.end(), "Missing selected target before split");
     take(claim(beforeSplit->id, splitClaim));
     write(*owner, "rating-split", {link(id("link"), origin, a.capture.recording, "same-as", b.capture.recording,
         "retracted", sameAs)});
     require(!scanner::prepareCoreRatingMirror(core, beforeSplit->id, splitClaim, stageRoot)
-        && activeScore(selection.recording) == 35
+        && activeScore(selection.recording) == 35 && activeScore(b.capture.recording) == 35
         && take(submit<d::CoreCommandOutcome>(*owner, another)).revisions == anotherResult.revisions,
         "Split did not fence the prior stage while preserving original authored revisions");
 
