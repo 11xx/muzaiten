@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app/AppPaths.h"
+#include "core/FileRatingObservation.h"
 #include "domain/CoreViews.h"
 #include "domain/FilePlacements.h"
 #include "musicdata/RecordShape.h"
@@ -218,6 +219,8 @@ public:
         musicdata::Bytes archive;
         std::int64_t archiveSize;
         std::vector<std::pair<std::string, std::string>> subjectEvidence;
+
+        [[nodiscard]] std::expected<FileRatingObservation, MetadataBlob::DecodeError> ratingObservation() const;
     };
     static CoreResult<std::shared_ptr<const binding::LocalBindingRestore>> prepareLocalBindingRestore(
         const CorePath &destination, const GenerationId &former, std::string_view bundleDigest,

@@ -4,12 +4,15 @@
 
 #include "core/Rating.h"
 #include "scanner/TagRating.h"
+#include "scanner/FileRatingContainer.h"
 
+#include <QFile>
 #include <QFileInfo>
+#include <QStringList>
 
+#include <algorithm>
 #include <fcntl.h>
 #include <unistd.h>
-#include <QStringList>
 
 #include <taglib/audioproperties.h>
 #include <taglib/fileref.h>
@@ -215,9 +218,39 @@ std::optional<ScanReadWitness> TagReader::readObserved(const std::string &native
     {
         const ActiveScanFile active(path);
         NamedStream stream(QByteArrayLiteral("/proc/self/fd/") + QByteArray::number(fd), native);
+        metadata = {};
         track = readStream(path, stream, &metadata, &before->signature);
     }
-    if (!track.scanError.isEmpty() || statOpened() != before || scanPathWitness(nativePath) != before) return {};
+    if (!track.scanError.isEmpty()) return {};
+
+    using muzaiten::scanner::detail::readRatingContainer;
+    QFile media;
+    if (media.open(fd, QIODevice::ReadOnly, QFileDevice::DontCloseHandle)) {
+        if (const auto header = readRatingContainer(media, QFileInfo(path).suffix().toLower(), false)) {
+            const auto compatible = [&](const QString &key, const std::optional<QStringList> &raw) {
+                const auto mapped = metadata.tags.value(key);
+                if (!raw) return mapped.empty();
+                auto cursor = raw->cbegin();
+                for (const auto &value : mapped) {
+                    cursor = std::find(cursor, raw->cend(), value);
+                    if (cursor == raw->cend()) return false;
+                    ++cursor;
+                }
+                return true;
+            };
+            const auto ratingKey = QStringLiteral("RATING"), fmpsKey = QStringLiteral("FMPS_RATING");
+            if (compatible(ratingKey, header->fields.rating) && compatible(fmpsKey, header->fields.fmps)) {
+                const auto set = [&](const QString &key, const std::optional<QStringList> &values) {
+                    if (values) metadata.tags.insert(key, *values);
+                    else metadata.tags.remove(key);
+                };
+                set(ratingKey, header->fields.rating);
+                set(fmpsKey, header->fields.fmps);
+                metadata.rawRatingFields = true;
+            }
+        }
+    }
+    if (statOpened() != before || scanPathWitness(nativePath) != before) return {};
     return before;
 }
 

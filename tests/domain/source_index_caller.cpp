@@ -12,6 +12,8 @@
 #include <QApplication>
 #include <QEventLoop>
 #include <QCryptographicHash>
+#include <QDir>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QFile>
@@ -1258,6 +1260,49 @@ d::LinkKey slotKey(const Captured &file)
     return {file.placement.handle.file, "file-of", d::EntityTarget{*file.capture.track}};
 }
 
+int scanFileRatings(const QString &directory)
+{
+    QTemporaryDir scratch;
+    require(scratch.isValid() && qputenv("MUZAITEN_STATE_ROOT", scratch.filePath(u"ratings"_s).toUtf8()),
+        "Missing private rating scan profile");
+    const auto profile = StoreGeneration::select();
+    const auto generation = d::GenerationId::mint();
+    const auto path = take(d::HistoryPath::checked(profile.profile(), generation));
+    const auto &corePath = path.corePath();
+    auto owner = open(path, d::DomainOpen::InitializePair);
+    owner.reset();
+
+    {
+        ScanRuntime run(profile, generation);
+        run.scan(directory);
+        run.stop();
+    }
+    const auto reader = take(d::CoreStore::open(corePath));
+    const auto install = take(reader.installation());
+    const auto token = take(reader.fileRoot(directory.toStdString()));
+    require(token.has_value(), "Missing rating fixture root");
+    const auto placements = take(reader.filePlacements(token->root, "", d::maxFilePlacementPage));
+    QJsonObject rows;
+    for (const auto &file : placements) {
+        const auto capture = take(reader.currentFileCapture(file.handle.file));
+        require(capture && capture->version == file.handle.version && capture->signature == file.signature,
+            "A rating fixture has no current committed capture after restart");
+        const auto rating = capture->ratingObservation();
+        require(rating.has_value(), "A verified rating capture cannot be decoded");
+        const auto selected = take(reader.groupedAnnotations(install.listener, capture->recording, "rating/1"));
+        require(selected.heads.empty(), "Reading a file emitted a user rating");
+
+        const auto raw = [](const auto &list) {
+            return list ? QJsonValue(QJsonArray::fromStringList(*list)) : QJsonValue(QJsonValue::Null);
+        };
+        rows.insert(QString::fromStdString(file.relativePath), QJsonObject{
+            {u"exact"_s, rating->value ? QJsonValue(*rating->value) : QJsonValue(QJsonValue::Null)},
+            {u"rating"_s, raw(rating->fields.rating)}, {u"fmps"_s, raw(rating->fields.fmps)}});
+    }
+    std::cout << QJsonDocument(rows).toJson(QJsonDocument::Compact).constData() << '\n';
+    return 0;
+}
+
 int scanExternal(char **argv)
 {
     require(qputenv("MUZAITEN_STATE_ROOT", argv[2]), "Missing isolated process profile");
@@ -2488,6 +2533,7 @@ int main(int argc, char **argv)
         if (argc == 2 && std::string_view(argv[1]) == "--binding-backlog") return qualifyBindingBacklog();
         if (argc == 2 && std::string_view(argv[1]) == "--binding-root-coverage") return qualifyBindingRootCoverage();
         if (argc == 5 && std::string_view(argv[1]) == "--binding-migration-read") return readBindingMigration(argv);
+        if (argc == 3 && std::string_view(argv[1]) == "--file-rating-scan") return scanFileRatings(QString::fromUtf8(argv[2]));
         if (argc == 6 && std::string_view(argv[1]) == "--scan-external") return scanExternal(argv);
         if (argc == 6 && std::string_view(argv[1]) == "--scanner-migration") return scannerMigration(argv);
         if (argc == 3 && std::string_view(argv[1]) == "--core-bindings") return qualifyBindings(argv[2]);

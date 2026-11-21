@@ -13,6 +13,7 @@ namespace {
 constexpr int kCompressionLevel = 3;
 
 constexpr auto kTagsKey = "tags";
+constexpr auto kRawRatingsKey = "rawRatingFields";
 constexpr auto kTechKey = "tech";
 constexpr auto kBitrateKey = "bitrate";
 constexpr auto kSampleRateKey = "sampleRate";
@@ -41,6 +42,8 @@ QByteArray toJson(const MetadataBlob::FullMetadata &metadata)
     QJsonObject root;
     root.insert(QString::fromLatin1(kTagsKey), tags);
     root.insert(QString::fromLatin1(kTechKey), tech);
+    if (metadata.rawRatingFields)
+        root.insert(QString::fromLatin1(kRawRatingsKey), true);
     return QJsonDocument(root).toJson(QJsonDocument::Compact);
 }
 
@@ -65,6 +68,7 @@ MetadataBlob::FullMetadata fromJson(const QJsonObject &root)
     metadata.channels = tech.value(QString::fromLatin1(kChannelsKey)).toInt();
     metadata.bitDepth = tech.value(QString::fromLatin1(kBitDepthKey)).toInt();
     metadata.codec = tech.value(QString::fromLatin1(kCodecKey)).toString();
+    metadata.rawRatingFields = root.value(QString::fromLatin1(kRawRatingsKey)).toBool();
     return metadata;
 }
 
@@ -159,7 +163,8 @@ std::expected<FullMetadata, DecodeError> decodeChecked(const QByteArray &blob, q
     const QJsonObject root = QJsonDocument::fromJson(*json).object();
     const auto rawTags = root.value(QString::fromLatin1(kTagsKey));
     const auto tags = rawTags.toObject();
-    if (!rawTags.isObject())
+    const auto rawRatings = root.value(QString::fromLatin1(kRawRatingsKey));
+    if (!rawTags.isObject() || (!rawRatings.isUndefined() && !rawRatings.isBool()))
         return std::unexpected(DecodeError::InvalidArchive);
     for (auto it = tags.constBegin(); it != tags.constEnd(); ++it) {
         const auto values = it.value().toArray();

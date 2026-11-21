@@ -481,6 +481,15 @@ add_test(NAME test_file_observations
         "$<TARGET_FILE:file_observation_caller>")
 set_tests_properties(test_file_observations PROPERTIES TIMEOUT 90)
 
+add_executable(file_rating_mirror_caller scanner/file_rating_mirror_caller.cpp)
+set_target_properties(file_rating_mirror_caller PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+muzaiten_configure_executable(file_rating_mirror_caller)
+target_link_libraries(file_rating_mirror_caller PRIVATE muzaiten_scanner)
+add_test(NAME test_file_rating_mirrors
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/scanner/check_file_rating_mirrors.py"
+        "$<TARGET_FILE:file_rating_mirror_caller>" "$<TARGET_FILE:test_domain_source_index>")
+set_tests_properties(test_file_rating_mirrors PROPERTIES TIMEOUT 90)
+
 add_executable(test_scan_ingest_service
     test_scan_ingest_service.cpp
 )

@@ -1,0 +1,300 @@
+"""Qualify the isolated Core read and supervised staging on generated audio."""
+
+import argparse
+import base64
+import hashlib
+import json
+from pathlib import Path
+import random
+import struct
+import subprocess
+import tempfile
+import zlib
+
+
+FORMATS = {"flac": "flac", "mp3": "libmp3lame", "opus": "libopus"}
+TAG_KEYS = {"RATING", "FMPS_RATING"}
+
+
+def output(*args):
+    return subprocess.run(args, check=True, stdout=subprocess.PIPE).stdout
+
+
+def ffmpeg(*args):
+    return output("ffmpeg", "-v", "error", "-nostdin", *args)
+
+
+def png(color, size=(2, 1)):
+    def chunk(kind, data):
+        return struct.pack("!I", len(data)) + kind + data + struct.pack("!I", zlib.crc32(kind + data))
+
+    width, height = size
+    pixels = b"".join(b"\x00" + color[row * width * 3 : (row + 1) * width * 3] for row in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack("!2I5B", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(pixels, level=0)) + chunk(b"IEND", b""))
+
+
+def media(path, rating=None, fmps=None, cover=None, duration=0.2, frequency=431):
+    fmt = path.suffix[1:]
+    source = f"aevalsrc=0.6*sin(2*PI*{frequency}*t)|0.2*cos(2*PI*713*t):s=48000:d={duration}:c=stereo"
+    args = ["-f", "lavfi", "-i", source, "-map", "0:a:0", "-threads", "1",
+            "-c:a", FORMATS.get(fmt, "pcm_s16le")]
+    if cover and fmt == "opus":
+        image = cover.read_bytes()
+        picture = struct.pack("!II", 3, 9) + b"image/png" + struct.pack("!5I", 0, 0, 0, 24, 0)
+        picture += struct.pack("!I", len(image)) + image
+        args += ["-metadata", "METADATA_BLOCK_PICTURE=" + base64.b64encode(picture).decode()]
+    elif cover:
+        args[4:4] = ["-i", cover]
+        args += ["-map", "1:v:0", "-c:v", "copy", "-disposition:v", "attached_pic"]
+    args += ["-metadata", "title=Unrelated title", "-metadata", "composer=Unrelated composer",
+             "-metadata", "comment=Private sentinel"]
+    if rating is not None:
+        args += ["-metadata", f"RATING={rating}"]
+    if fmps is not None:
+        args += ["-metadata", f"FMPS_RATING={fmps}"]
+    ffmpeg(*args, path)
+
+
+def flac_comments(path, entries):
+    """Append literal fixture values, including blanks dropped by tag APIs."""
+    data = path.read_bytes()
+    assert data.startswith(b"fLaC")
+    i = 4
+    while i < len(data):
+        end = i + 4 + int.from_bytes(data[i + 1:i + 4], "big")
+        if data[i] & 127 == 4:
+            start = i + 4
+            count_at = start + 4 + struct.unpack_from("<I", data, start)[0]
+            count, = struct.unpack_from("<I", data, count_at)
+            payload = data[start:count_at] + struct.pack("<I", count + len(entries)) + data[count_at + 4:end]
+            payload += b"".join(struct.pack("<I", len(entry)) + entry for entry in entries)
+            path.write_bytes(data[:i + 1] + len(payload).to_bytes(3, "big") + payload + data[end:])
+            return
+        i = end
+    raise AssertionError("No native FLAC comments")
+
+
+def syncsafe(size):
+    return bytes((size >> shift) & 127 for shift in (21, 14, 7, 0))
+
+
+def unsyncsafe(data):
+    return sum(value << shift for value, shift in zip(data, (21, 14, 7, 0), strict=True))
+
+
+def mp3_unusual(path):
+    """Insert private and player-specific frames into the FFmpeg ID3v2.4 fixture."""
+    data = path.read_bytes()
+    assert data[:6] == b"ID3\x04\x00\x00"
+    end = 10 + unsyncsafe(data[6:10])
+    frame = 10
+    while frame < end and data[frame] != 0:
+        frame += 10 + unsyncsafe(data[frame + 4:frame + 8])
+    fixtures = {
+        b"PRIV": b"example.invalid\x00opaque\x00payload\xff",
+        b"POPM": b"legacy@example.invalid\x00\xb1\0\0\0\x07",
+        b"TXXX": b"\x03private-values\x00alpha\x00beta\x00alpha",
+    }
+    inserted = [key + syncsafe(len(value)) + b"\0\0" + value for key, value in fixtures.items()]
+    tags = data[10:frame] + b"".join(inserted) + data[frame:end]
+    path.write_bytes(data[:6] + syncsafe(len(tags)) + tags + data[end:])
+    return b"".join(inserted)
+
+
+def sha(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def tags(path):
+    data = json.loads(output("ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", path))
+    result = {key.upper(): value for key, value in data["format"].get("tags", {}).items()}
+    for stream in data["streams"]:
+        if stream["codec_type"] == "audio":
+            result.update({key.upper(): value for key, value in stream.get("tags", {}).items()})
+    return result
+
+
+def sentinels(path):
+    # Decode every sample of both channels in their original layout and rate.
+    audio = json.loads(output("ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+                              "stream=channels,channel_layout,sample_rate", "-of", "json", path))
+    assert audio["streams"][0]["channels"] == 2
+    pcm = ffmpeg("-i", path, "-map", "0:a:0", "-c:a", "pcm_s32le", "-f", "hash", "-hash", "sha256", "-")
+    artwork = ffmpeg("-i", path, "-map", "0:v:0", "-c:v", "copy", "-frames:v", "1", "-f", "image2pipe", "-")
+    assert artwork.startswith(b"\x89PNG\r\n\x1a\n") and pcm.startswith(b"SHA256=")
+    other = {key: value for key, value in tags(path).items() if key not in TAG_KEYS}
+    assert other["TITLE"] == "Unrelated title"
+    return audio, pcm, artwork, other
+
+
+def rating_fields(rating=None, fmps=None):
+    return {"rating": None if rating is None else [rating], "fmps": None if fmps is None else [fmps]}
+
+
+def check(root, caller, core):
+    media_root, stage_root = root / "media", root / "stage"
+    media_root.mkdir()
+    stage_root.mkdir()
+    cover = root / "cover.png"
+    cover.write_bytes(png(bytes((10, 20, 30, 60, 40, 11))))
+    big_cover = root / "big.png"
+    big_cover.write_bytes(png(random.Random(60).randbytes(144 * 180 * 3), (144, 180)))
+
+    def invoke(mode, path, *args):
+        return json.loads(output(caller, mode, path, *args))
+
+    def prepare(src, value, dest, status, expected=None):
+        result = invoke("prepare", src, str(value), dest)
+        assert result["status"] == status, (src.name, value, result, status)
+        if expected is not None:
+            assert result["fields"] == expected == result["intended"], (src.name, value, result, expected)
+        return result
+
+    # The caller sees exact values on restart without writing a tag or an annotation.
+    expected_core = {}
+    for fmt in FORMATS:
+        source = media_root / f"base.{fmt}"
+        media(source, "85", "0.85", big_cover if fmt == "opus" else cover)
+        if fmt == "mp3":
+            id3 = mp3_unusual(source)
+        expected_core[source.name] = dict(exact=85, **rating_fields("85", "0.85"))
+        observed = invoke("observe", source)
+        assert (observed["exact"], observed["legacy"]) == (85, 90), observed
+        assert observed["fields"] == rating_fields("85", "0.85")
+
+    for name, score, raw, fmps in [("zero", 0, "0", "0.00"), ("low", 1, None, "0.010"),
+                                   ("odd", 87, "87", None), ("high", 99, "99", None),
+                                   ("full", 100, "100", "1.00"), ("missing", None, None, None)]:
+        source = media_root / f"{name}.flac"
+        media(source, raw, fmps)
+        expected_core[source.name] = dict(exact=score, **rating_fields(raw, fmps))
+
+    for name, comments, state, rating, fmps, exact in [
+        ("conflict", [b"rating=85", b"RATING=", b"Rating=87", b"RATING=87", b"FMPS_RATING=0.85"],
+         "ambiguous", ["85", "", "87", "87"], ["0.85"], None),
+        ("repeat", [b"RATING=085", b"RATING=85"], "exact", ["085", "85"], None, 85),
+        ("malformed", [b"RATING=", b"RATING=unknown", b"FMPS_RATING=0.85"],
+         "invalid", ["", "unknown"], ["0.85"], None),
+        ("unrealizable", [b"FMPS_RATING=0.875"], "unsupported", None, ["0.875"], None),
+        ("out-of-range", [b"RATING=101", b"FMPS_RATING=NaN"], "invalid", ["101"], ["NaN"], None),
+    ]:
+        source = media_root / f"{name}.flac"
+        media(source)
+        flac_comments(source, comments)
+        observed = invoke("observe", source)
+        assert (observed["status"], observed["fields"]) == (state, {"rating": rating, "fmps": fmps}), observed
+        expected_core[source.name] = dict(exact=exact, rating=rating, fmps=fmps)
+
+    spelling = media_root / "spelling.flac"
+    media(spelling, "087", "0.8700")
+    expected_core[spelling.name] = dict(exact=87, **rating_fields("087", "0.8700"))
+    unused_spelling = stage_root / "spelling.flac"
+    prepare(spelling, 87, unused_spelling, "already-matching", rating_fields("087", "0.8700"))
+    assert not unused_spelling.exists()
+
+    originals = {path: sha(path) for path in media_root.iterdir()}
+    if core is not None:
+        rows = json.loads(output(core, "--file-rating-scan", media_root).splitlines()[-1])
+        assert rows == expected_core, (rows, expected_core)
+
+    for fmt in FORMATS:
+        source = media_root / f"base.{fmt}"
+        sent = sentinels(source)
+        edited = stage_root / f"edited.{fmt}"
+        witness = prepare(source, 87, edited, "staged", rating_fields("87", "0.87"))
+        assert not witness["scan"]["written"] and not witness["capture"]["written"]
+        assert witness["prepare"]["written"] == edited.stat().st_size
+        assert tags(edited)["RATING"] == "87" and tags(edited)["FMPS_RATING"] == "0.87"
+        assert sha(source) != sha(edited) and sentinels(edited) == sent
+        if fmt == "mp3":
+            assert id3 in edited.read_bytes(), "Ordered private, POPM and multi-value TXXX frames changed"
+
+        unused = stage_root / f"unused.{fmt}"
+        no_op = prepare(edited, 87, unused, "already-matching", rating_fields("87", "0.87"))
+        assert not unused.exists() and not no_op["prepare"]["written"]
+        assert prepare(source, 87, edited, "stage-unavailable")["status"] == "stage-unavailable"
+        assert prepare(source, 110, unused, "invalid-edit")["status"] == "invalid-edit"
+        assert invoke("stale", source, "87", unused)["status"] == "stale-source"
+
+        zero = stage_root / f"zero.{fmt}"
+        prepare(edited, 0, zero, "staged", rating_fields("0", "0.00"))
+        assert tags(zero)["RATING"] == "0" and tags(zero)["FMPS_RATING"] == "0.00" and sentinels(zero) == sent
+        cleared = stage_root / f"clear.{fmt}"
+        prepare(zero, "clear", cleared, "staged", rating_fields())
+        assert TAG_KEYS.isdisjoint(tags(cleared)) and sentinels(cleared) == sent
+        before = sha(cleared)
+        prepare(cleared, "clear", unused, "already-matching", rating_fields())
+        assert not unused.exists() and sha(cleared) == before
+        filled = stage_root / f"filled.{fmt}"
+        prepare(cleared, 100, filled, "staged", rating_fields("100"))
+        assert tags(filled)["RATING"] == "100" and "FMPS_RATING" not in tags(filled)
+        assert sentinels(filled) == sent
+
+    for name in ("malformed", "conflict"):
+        old = media_root / f"{name}.flac"
+        prepare(old, "clear", stage_root / f"{name}-clear.flac", "staged", rating_fields())
+        prepare(old, 87, stage_root / f"{name}-set.flac", "staged", rating_fields("87", "0.87"))
+
+    source = media_root / "base.flac"
+    correct = (stage_root / "edited.flac").read_bytes()
+    assert correct.count(cover.read_bytes()) == 1
+    for name, old, replacement, status in [
+        ("title", b"Unrelated title", b"Unrelated other", "preservation-mismatch"),
+        ("cover", cover.read_bytes(), png(bytes((30, 20, 10, 60, 40, 11))), "preservation-mismatch"),
+        ("fmps", b"FMPS_RATING=0.87", b"FMPS_RATING=0.85", "rating-mismatch"),
+    ]:
+        candidate = stage_root / f"wrong-{name}.flac"
+        assert len(old) == len(replacement) and correct.count(old) == 1, name
+        candidate.write_bytes(correct.replace(old, replacement))
+        assert invoke("verify", source, "87", candidate)["status"] == status, name
+
+    wrong_audio = stage_root / "wrong-audio.flac"
+    media(wrong_audio, "87", "0.87", cover, frequency=911)
+    assert sentinels(wrong_audio)[1] != sentinels(source)[1]
+    assert invoke("verify", source, "87", wrong_audio)["status"] == "preservation-mismatch"
+
+    chained = stage_root / "chained.opus"
+    stream = (media_root / "base.opus").read_bytes()
+    chained.write_bytes(stream + stream)
+    prepare(chained, 87, stage_root / "unused.opus", "unsupported")
+    wave = stage_root / "outside.wav"
+    media(wave, "85", None)
+    assert invoke("observe", wave)["status"] == "unsupported"
+    prepare(wave, 87, stage_root / "unused.wav", "unsupported")
+    symlink = stage_root / "symlink.flac"
+    symlink.symlink_to(source)
+    prepare(source, 87, symlink, "stage-unavailable")
+    assert symlink.is_symlink() and originals == {path: sha(path) for path in media_root.iterdir()}
+    print("Exact staging, audio and image preservation, and mismatched output checks passed")
+    if core is not None:
+        print("Isolated Core read, restart, and no-annotation checks passed")
+
+
+def measure(root, caller):
+    for duration in (0.2, 360):
+        source = root / f"measure-{duration}.flac"
+        stage = root / f"stage-{duration}.flac"
+        media(source, "85", "0.85", duration=duration)
+        for label, edit, target in (("rewrite", "87", stage), ("matching", "85", root / "unused.flac")):
+            result = json.loads(output(caller, "prepare", source, edit, target))
+            print(json.dumps({"duration": duration, "bytes": source.stat().st_size, "case": label, **result}))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("caller", type=Path)
+    parser.add_argument("core", type=Path, nargs="?")
+    parser.add_argument("--measure", action="store_true")
+    parser.add_argument("--scratch", type=Path)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="file-rating-", dir=args.scratch) as directory:
+        if args.measure:
+            measure(Path(directory), args.caller.resolve())
+        else:
+            check(Path(directory), args.caller.resolve(), args.core.resolve() if args.core else None)
+
+
+if __name__ == "__main__":
+    main()

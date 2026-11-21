@@ -620,6 +620,13 @@ CoreResult<std::shared_ptr<const binding::LocalBindingRestore>> CoreStore::prepa
     });
 }
 
+std::expected<FileRatingObservation, MetadataBlob::DecodeError> CoreStore::CurrentFileCapture::ratingObservation() const
+{
+    const auto bytes = QByteArray::fromRawData(reinterpret_cast<const char *>(archive.data()),
+        static_cast<qsizetype>(archive.size()));
+    return MetadataBlob::decodeChecked(bytes, archiveSize, 256 * 1024).transform(observeFileRating);
+}
+
 CoreResult<std::optional<CoreStore::CurrentFileCapture>> CoreStore::currentFileCapture(std::string_view file) const
 {
     return storeResult([&]() -> std::optional<CurrentFileCapture> {

@@ -432,10 +432,63 @@ or multiplicity, the frame remains. Competing identifier synonyms retain
 their frames. Precedence rules such as `LABEL` over `PUBLISHER` and
 `ORIGINALDATE` over `ORIGINALYEAR` leave the unused frames in the residual.
 
-The scanner's local `Track::fullMetadataBlob` retains the complete TagLib
-text property map for local provenance. The portable mapper refuses an
+The scanner's local `Track::fullMetadataBlob` retains the TagLib text
+property map for local provenance. Qualified native rating fields carry
+their original strings and a coverage flag in the local archive. The portable mapper refuses an
 invalid archive or one whose decoded JSON exceeds 256 KiB. Credit lists
 with more than 128 names stay raw. The private file record carries the path,
 scanner modification time in Unix seconds, and observed audio properties. The
 scanner opens media read-only. Ordinary sharing drops the file record and
 file evidence, preserving the portable IDs and eligible structure.
+
+### Local file ratings
+
+A current Core file capture exposes the raw presence and ordered text values
+of `RATING` and `FMPS_RATING`. The native header read preserves blanks and
+repeats. Historical property-map archives and unqualified headers retain
+whatever TagLib reported with unsupported coverage. A fresh qualified read
+can establish the fields without a schema change.
+
+`RATING` uses unsigned ASCII integer text from 0 through 100.
+`FMPS_RATING` uses unsigned ASCII decimal text from 0 through 1 with
+an integer part and optional fractional digits. Surrounding whitespace and
+leading zeroes are accepted. Trailing fractional zeroes are accepted when
+the value is exactly representable in hundredths. A finer fraction is
+unsupported. Out-of-range values, signs, exponents and nonnumeric text are
+invalid. Every present value must be valid, representable and numerically
+equal for an exact result. Contradictory exact values are ambiguous, even
+when another value is invalid. Both keys absent in a qualified capture
+means missing. Zero is a value. Reading this evidence creates no user
+annotation. The legacy scanner and star presentation use the legacy rating
+rules.
+
+The file-worker staging primitive takes a native path, its read witness
+and a complete capture. It independently checks the source archive and
+records a whole-file SHA-256 before preparing an edit. Set writes one
+decimal integer under `RATING` and, when the source has `FMPS_RATING`,
+one fraction with two decimal places under that key. Clear removes both
+keys and their values. When each required key already holds a single value
+equal to the requested rating, the receipt preserves its spelling and
+returns the source evidence without creating a stage. Clearing a file
+whose fields are already absent also returns the source evidence.
+
+A prepared edit creates an unused file in a caller-owned staging directory.
+Its verification reopens the selected stage and compares the raw rating
+fields, the ordered non-rating metadata and the complete stream payload.
+FLAC preserves every other metadata block and the audio bytes. MP3 preserves
+every other ID3 frame and the entire remainder of the file, allowing ID3
+padding and the tag length to vary. Opus preserves the identification and
+audio pages, comment vendor, unrelated comments and comment packet suffix.
+Comment page checksums and the final comment page's lacing can vary. The
+source and stage receipts record native identity, stat signature, rating
+fields and digests for the whole file, non-rating header and the tail.
+
+Staging qualifies FLAC with one native comment block, MP3 with a plain
+ID3v2.3 or ID3v2.4 header and directly interpretable rating text frames, and
+single-stream Opus with isolated comment pages. Opus edits that require
+changing the comment page count or redistributing data across page boundaries
+can be refused. Other containers, alternate rating layouts and headers
+beyond the resource limits can yield a refused staging result. Native reads
+remain bounded to tag headers. Explicit staging and verification stream the
+tail without decoding it. Creating a stage leaves source publication and
+any durable intent to the caller.

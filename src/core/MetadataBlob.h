@@ -20,6 +20,9 @@ struct FullMetadata {
     int channels = 0;
     int bitDepth = 0;  // lossless sample bit depth; 0 = unknown / lossy
     QString codec;
+    bool rawRatingFields = false;  // both rating fields inspected in their native header
+
+    bool operator==(const FullMetadata &) const = default;
 };
 
 struct Encoded {

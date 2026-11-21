@@ -189,6 +189,7 @@ set(MUZAITEN_SOURCES
     src/core/MetadataBlob.cpp
     src/core/MusicSort.cpp
     src/core/Rating.cpp
+    src/core/FileRatingObservation.cpp
     src/core/TrackDisplay.cpp
     src/db/Database.cpp
     src/db/SearchRevision.cpp
@@ -239,6 +240,8 @@ set(MUZAITEN_SOURCES
     src/scanner/LibraryScanner.cpp
     src/scanner/RatingTagSyncWorker.cpp
     src/scanner/TagRating.cpp
+    src/scanner/FileRatingContainer.cpp
+    src/scanner/FileRatingMirror.cpp
     src/scanner/TagReader.cpp
     src/scanner/TagRatingWriter.cpp
     src/scrobble/BackfillParse.cpp
@@ -529,6 +532,7 @@ set(MUZAITEN_CORE_SOURCES
     src/core/MetadataBlob.cpp
     src/core/MusicSort.cpp
     src/core/Rating.cpp
+    src/core/FileRatingObservation.cpp
     src/core/TrackDisplay.cpp
     src/fs/FilePublish.cpp
     src/fs/MediaProbe.cpp
@@ -652,6 +656,8 @@ set(MUZAITEN_SCANNER_SOURCES
     src/scanner/ScanStore.cpp
     src/scanner/ScanPipeline.cpp
     src/scanner/TagRating.cpp
+    src/scanner/FileRatingContainer.cpp
+    src/scanner/FileRatingMirror.cpp
     src/scanner/TagRatingWriter.cpp
     src/scanner/TagReader.cpp
 )

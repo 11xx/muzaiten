@@ -1,0 +1,512 @@
+#include "scanner/FileRatingContainer.h"
+
+#include <QCryptographicHash>
+#include <QFile>
+#include <QStringDecoder>
+#include <QtEndian>
+
+#include <algorithm>
+#include <array>
+#include <vector>
+
+namespace muzaiten::scanner::detail {
+namespace {
+
+using Error = RatingLayoutError;
+using namespace Qt::StringLiterals;
+constexpr qsizetype maxHeaderBytes = 16 * 1024 * 1024;
+constexpr qsizetype maxRatingTextBytes = 256 * 1024;
+constexpr qsizetype maxCommentFields = 65536;
+
+quint32 little32(QByteArrayView data) { return qFromLittleEndian<quint32>(data.data()); }
+quint32 big32(QByteArrayView data) { return qFromBigEndian<quint32>(data.data()); }
+
+void appendLittle32(QByteArray &out, quint32 value)
+{
+    std::array<char, 4> bytes;
+    qToLittleEndian(value, bytes.data());
+    out.append(bytes.data(), bytes.size());
+}
+
+void appendBig32(QByteArray &out, quint32 value)
+{
+    std::array<char, 4> bytes;
+    qToBigEndian(value, bytes.data());
+    out.append(bytes.data(), bytes.size());
+}
+
+uint byte(char value) { return static_cast<unsigned char>(value); }
+
+QByteArrayView take(QByteArrayView &input, qsizetype size)
+{
+    if (size < 0 || size > input.size())
+        return {};
+    const auto prefix = input.first(size);
+    input.slice(size);
+    return prefix;
+}
+
+std::optional<QByteArrayView> takeLengthPrefixed(QByteArrayView &input)
+{
+    const auto length = take(input, 4);
+    if (length.isNull()) return {};
+    const auto bytes = take(input, little32(length));
+    if (bytes.isNull()) return {};
+    return bytes;
+}
+
+void appendLengthPrefixed(QByteArray &out, QByteArrayView value)
+{
+    appendLittle32(out, static_cast<quint32>(value.size()));
+    out.append(value);
+}
+
+std::optional<QStringList> *ratingField(FileRatingFields &fields, QByteArrayView key)
+{
+    if (key.compare("RATING", Qt::CaseInsensitive) == 0) return &fields.rating;
+    if (key.compare("FMPS_RATING", Qt::CaseInsensitive) == 0) return &fields.fmps;
+    return nullptr;
+}
+
+void addValue(std::optional<QStringList> &field, QString value)
+{
+    if (!field) field.emplace();
+    field->push_back(std::move(value));
+}
+
+struct Comments {
+    QByteArray preserved, replacement;
+};
+
+std::expected<Comments, Error> comments(QByteArrayView input, FileRatingFields &fields,
+    bool rawWitness, const FileRatingFields *desired, bool opus)
+{
+    Comments result;
+    const auto vendor = takeLengthPrefixed(input);
+    const auto count = take(input, 4);
+    if (!vendor || count.isNull()) return std::unexpected(Error::Malformed);
+    const auto length = little32(count);
+    if (length > maxCommentFields) return std::unexpected(Error::TooLarge);
+    QByteArray others;
+    quint32 otherCount = 0;
+    qsizetype ratingBytes = 0;
+    for (quint32 i = 0; i < length; ++i) {
+        const auto entry = takeLengthPrefixed(input);
+        if (!entry) return std::unexpected(Error::Malformed);
+        const auto eq = entry->indexOf('=');
+        if (eq < 0) return std::unexpected(Error::Malformed);
+        if (auto *field = ratingField(fields, entry->first(eq))) {
+            const auto text = entry->sliced(eq + 1);
+            ratingBytes += text.size();
+            if (ratingBytes > maxRatingTextBytes) return std::unexpected(Error::TooLarge);
+            QStringDecoder decoder(QStringDecoder::Utf8, QStringDecoder::Flag::Stateless | QStringDecoder::Flag::ConvertInitialBom);
+            auto value = QString(decoder(text));
+            if (decoder.hasError()) return std::unexpected(Error::Unsupported);
+            addValue(*field, std::move(value));
+        } else {
+            ++otherCount;
+            if (rawWitness) appendLengthPrefixed(others, *entry);
+        }
+    }
+    if (!opus && !input.empty()) return std::unexpected(Error::Malformed);
+    if (!rawWitness) return result;
+    appendLengthPrefixed(result.preserved, *vendor);
+    appendLittle32(result.preserved, otherCount);
+    result.preserved.append(others).append(input);
+    if (desired) {
+        appendLengthPrefixed(result.replacement, *vendor);
+        const auto numberOfValues = [](const auto &field) { return field ? static_cast<quint32>(field->size()) : 0u; };
+        appendLittle32(result.replacement, otherCount + numberOfValues(desired->rating) + numberOfValues(desired->fmps));
+        result.replacement.append(others);
+        const auto append = [&](const auto &field, QByteArrayView key) {
+            if (!field) return;
+            for (const auto &value : *field) {
+                QByteArray entry(key.data(), key.size());
+                appendLengthPrefixed(result.replacement, entry.append('=').append(value.toUtf8()));
+            }
+        };
+        append(desired->rating, "RATING");
+        append(desired->fmps, "FMPS_RATING");
+        result.replacement.append(input);
+    }
+    return result;
+}
+
+void appendFlacBlock(QByteArray &out, uint typeAndLast, QByteArrayView bytes)
+{
+    appendBig32(out, (typeAndLast << 24) | static_cast<quint32>(bytes.size()));
+    out.append(bytes);
+}
+
+std::expected<RatingContainerHeader, Error> flac(QFile &file, bool rawWitness, const FileRatingFields *desired)
+{
+    if (file.read(4) != "fLaC") return std::unexpected(Error::Unsupported);
+    RatingContainerHeader result;
+    if (rawWitness) result.original = result.preserved = QByteArrayLiteral("fLaC");
+    if (desired) result.replacement = QByteArrayLiteral("fLaC");
+    bool first = true, hasComments = false, last = false;
+    for (int block = 0; !last; ++block) {
+        const auto header = file.read(4);
+        if (header.size() != 4) return std::unexpected(Error::Malformed);
+        const uint typeAndLast = byte(header[0]), type = typeAndLast & 127u;
+        const auto length = big32(header) & 0xffffffu;
+        if (file.pos() + length > file.size()) return std::unexpected(Error::Malformed);
+        if (block > 1024 || file.pos() + length > maxHeaderBytes) return std::unexpected(Error::TooLarge);
+        if (type == 127 || (first && (type != 0 || length != 34)) || (!first && type == 0))
+            return std::unexpected(Error::Malformed);
+        first = false;
+        last = (typeAndLast & 128u) != 0;
+        if (type != 4 && !rawWitness) {
+            if (!file.seek(file.pos() + length)) return std::unexpected(Error::Io);
+            continue;
+        }
+        const auto data = file.read(length);
+        if (data.size() != length) return std::unexpected(Error::Io);
+        if (rawWitness) result.original.append(header).append(data);
+        if (type != 4) {
+            if (rawWitness) result.preserved.append(header).append(data);
+            if (desired) result.replacement.append(header).append(data);
+            continue;
+        }
+        if (hasComments) return std::unexpected(Error::Unsupported);
+        hasComments = true;
+        const auto parsed = comments(data, result.fields, rawWitness, desired, false);
+        if (!parsed) return std::unexpected(parsed.error());
+        if (rawWitness) appendFlacBlock(result.preserved, typeAndLast, parsed->preserved);
+        if (desired) {
+            if (parsed->replacement.size() > 0xffffff) return std::unexpected(Error::TooLarge);
+            appendFlacBlock(result.replacement, typeAndLast, parsed->replacement);
+        }
+    }
+    if (!hasComments && rawWitness) return std::unexpected(Error::Unsupported);
+    return result;
+}
+
+std::optional<quint32> syncsafe(QByteArrayView field)
+{
+    quint32 result = 0;
+    for (const auto character : field) {
+        const auto part = byte(character);
+        if (part > 127) return {};
+        result = (result << 7) | part;
+    }
+    return result;
+}
+
+void appendSyncsafe(QByteArray &out, quint32 value)
+{
+    for (const auto shift : {21, 14, 7, 0})
+        out.append(static_cast<char>((value >> shift) & 127u));
+}
+
+std::optional<QString> decodeId3(QByteArrayView text, uint encoding, QStringDecoder::Encoding &endian)
+{
+    if (encoding == 0) return QString::fromLatin1(text);
+    auto codec = QStringDecoder::Utf8;
+    if (encoding == 1) {
+        if (text.startsWith(QByteArrayView("\xff\xfe", 2))) {
+            endian = QStringDecoder::Utf16LE;
+            text.slice(2);
+        } else if (text.startsWith(QByteArrayView("\xfe\xff", 2))) {
+            endian = QStringDecoder::Utf16BE;
+            text.slice(2);
+        }
+        if (endian == QStringDecoder::Utf16 && !text.empty()) return {};
+        codec = endian;
+    } else if (encoding == 2) {
+        codec = QStringDecoder::Utf16BE;
+    }
+    QStringDecoder decoder(codec, QStringDecoder::Flag::Stateless | QStringDecoder::Flag::ConvertInitialBom);
+    auto value = QString(decoder(text));
+    if (decoder.hasError()) return {};
+    return value;
+}
+
+std::expected<bool, Error> id3Rating(QByteArrayView payload, FileRatingFields &fields, qsizetype &ratingBytes)
+{
+    if (payload.empty() || byte(payload.front()) > 3) return std::unexpected(Error::Unsupported);
+    const auto encoding = byte(payload.front());
+    const qsizetype unit = encoding == 1 || encoding == 2 ? 2 : 1;
+    payload.slice(1);
+    if (payload.size() % unit != 0) return std::unexpected(Error::Malformed);
+    const auto separator = [unit](QByteArrayView text) {
+        for (qsizetype i = 0; i < text.size(); i += unit) {
+            if (text[i] == '\0' && (unit == 1 || text[i + 1] == '\0')) return i;
+        }
+        return text.size();
+    };
+    auto endian = QStringDecoder::Utf16;
+    const auto endDescription = separator(payload);
+    const auto desc = decodeId3(payload.first(endDescription), encoding, endian);
+    if (!desc) return std::unexpected(Error::Unsupported);
+    const auto key = desc->toUtf8();
+    auto *field = ratingField(fields, key);
+    if (!field) {
+        const auto alias = key.indexOf("::");
+        if (alias >= 0 && ratingField(fields, QByteArrayView(key).sliced(alias + 2)))
+            return std::unexpected(Error::Unsupported);
+        return false;
+    }
+    // A description with no value is still a present, invalid property.
+    if (!*field) field->emplace();
+    if (endDescription == payload.size()) return true;
+    payload.slice(endDescription + unit);
+    ratingBytes += payload.size();
+    if (ratingBytes > maxRatingTextBytes) return std::unexpected(Error::TooLarge);
+    for (;;) {
+        const auto end = separator(payload);
+        auto value = decodeId3(payload.first(end), encoding, endian);
+        if (!value) return std::unexpected(Error::Unsupported);
+        addValue(*field, std::move(*value));
+        if (end == payload.size()) break;
+        payload.slice(end + unit);
+        // ID3 text producers can terminate the last field. Interior nulls
+        // still delimit values, including a real empty field.
+        if (payload.empty()) break;
+    }
+    return true;
+}
+
+std::expected<RatingContainerHeader, Error> mp3(QFile &file, bool rawWitness, const FileRatingFields *desired)
+{
+    RatingContainerHeader result;
+    QByteArray header = file.peek(10);
+    QByteArray originalFrames, others;
+    uint version = 0;
+    if (header.startsWith("ID3")) {
+        if (header.size() != 10) return std::unexpected(Error::Malformed);
+        version = byte(header[3]);
+        if ((version != 3 && version != 4) || header[4] != 0 || header[5] != 0)
+            return std::unexpected(Error::Unsupported);
+        const auto length = syncsafe(QByteArrayView(header).sliced(6));
+        if (!length) return std::unexpected(Error::Malformed);
+        if (*length > maxHeaderBytes) return std::unexpected(Error::TooLarge);
+        if (!file.seek(10)) return std::unexpected(Error::Io);
+        originalFrames = file.read(*length);
+        if (originalFrames.size() != *length) return std::unexpected(Error::Malformed);
+        QByteArrayView input(originalFrames);
+        qsizetype ratingBytes = 0;
+        while (!input.empty() && input.front() != '\0') {
+            const auto frame = take(input, 10);
+            if (frame.isNull()) return std::unexpected(Error::Malformed);
+            const auto id = frame.first(4);
+            if (!std::ranges::all_of(id, [](char c) { return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'); }))
+                return std::unexpected(Error::Malformed);
+            const auto sizeBytes = frame.sliced(4, 4);
+            const auto size = version == 4 ? syncsafe(sizeBytes) : std::optional(big32(sizeBytes));
+            if (!size) return std::unexpected(Error::Malformed);
+            const auto data = take(input, *size);
+            if (data.isNull()) return std::unexpected(Error::Malformed);
+            if (id == "TXXX") {
+                if (frame[8] != 0 || frame[9] != 0) return std::unexpected(Error::Unsupported);
+                const auto interpreted = id3Rating(data, result.fields, ratingBytes);
+                if (!interpreted) return std::unexpected(interpreted.error());
+                if (*interpreted) continue;
+            }
+            if (rawWitness) others.append(frame).append(data);
+        }
+        if (!std::ranges::all_of(input, [](char c) { return c == '\0'; }))
+            return std::unexpected(Error::Malformed);
+        if (rawWitness) result.original = header + originalFrames;
+    } else {
+        if (header.size() < 2 || byte(header[0]) != 255 || (byte(header[1]) & 224u) != 224u)
+            return std::unexpected(Error::Unsupported);
+        if (rawWitness) return std::unexpected(Error::Unsupported);
+        return result;
+    }
+    if (rawWitness) {
+        result.preserved = header.first(6);
+        result.preserved.append(others);
+    }
+    if (desired) {
+        const auto append = [version, &others](const auto &field, QByteArrayView key) {
+            if (!field) return;
+            for (const auto &value : *field) {
+                QByteArray data(1, '\0'); // ISO-8859-1, for the ASCII key and exact numeral
+                data.append(key).append('\0').append(value.toLatin1()).append('\0');
+                others.append("TXXX");
+                const auto size = static_cast<quint32>(data.size());
+                if (version == 4) appendSyncsafe(others, size);
+                else appendBig32(others, size);
+                others.append(2, '\0').append(data);
+            }
+        };
+        append(desired->rating, "RATING");
+        append(desired->fmps, "FMPS_RATING");
+        if (others.size() > maxHeaderBytes) return std::unexpected(Error::TooLarge);
+        result.replacement = header.first(6);
+        // Retain available ID3 padding so small edits keep the audio offset.
+        others.resize(std::max(others.size(), originalFrames.size()), '\0');
+        appendSyncsafe(result.replacement, static_cast<quint32>(others.size()));
+        result.replacement.append(others);
+    }
+    return result;
+}
+
+constexpr auto oggCrcTable = [] {
+    std::array<quint32, 256> table{};
+    for (quint32 i = 0; i < table.size(); ++i) {
+        quint32 entry = i << 24;
+        for (int bit = 0; bit < 8; ++bit)
+            entry = (entry << 1) ^ ((entry & 0x80000000u) ? 0x04c11db7u : 0);
+        table[i] = entry;
+    }
+    return table;
+}();
+
+quint32 oggCrc(QByteArrayView page)
+{
+    quint32 crc = 0;
+    for (qsizetype i = 0; i < page.size(); ++i) {
+        const auto octet = i >= 22 && i < 26 ? 0 : byte(page[i]);
+        crc = (crc << 8) ^ oggCrcTable[(crc >> 24) ^ octet];
+    }
+    return crc;
+}
+
+struct OggPage {
+    QByteArray bytes;
+    qsizetype segments;
+    quint32 serial, number;
+    uint flags;
+
+    QByteArrayView lacing() const { return QByteArrayView(bytes).sliced(27, segments); }
+    QByteArrayView body() const { return QByteArrayView(bytes).sliced(27 + segments); }
+};
+
+std::expected<OggPage, Error> readPage(QFile &file)
+{
+    auto bytes = file.read(27);
+    if (bytes.size() != 27 || !bytes.startsWith("OggS") || bytes[4] != 0)
+        return std::unexpected(Error::Malformed);
+    const auto segments = byte(bytes[26]);
+    const auto lacing = file.read(segments);
+    if (lacing.size() != segments) return std::unexpected(Error::Malformed);
+    qsizetype payload = 0;
+    for (auto octet : lacing) payload += byte(octet);
+    bytes.append(lacing).append(file.read(payload));
+    if (bytes.size() != 27 + segments + payload || oggCrc(bytes) != little32(QByteArrayView(bytes).sliced(22, 4)))
+        return std::unexpected(Error::Malformed);
+    const auto serial = little32(QByteArrayView(bytes).sliced(14, 4));
+    const auto number = little32(QByteArrayView(bytes).sliced(18, 4));
+    const auto flags = byte(bytes[5]);
+    return OggPage{std::move(bytes), segments, serial, number, flags};
+}
+
+bool singlePacketPrefix(const OggPage &page)
+{
+    return page.segments > 0
+        && std::ranges::all_of(page.lacing().chopped(1), [](char c) { return byte(c) == 255; });
+}
+
+QByteArray renderTagPage(const OggPage &original, QByteArrayView payload, bool finished)
+{
+    const auto fullSegments = payload.size() / 255;
+    QByteArray page = original.bytes.first(26);
+    page.append(static_cast<char>(fullSegments + (finished ? 1 : 0)));
+    page.append(fullSegments, static_cast<char>(255));
+    if (finished) page.append(static_cast<char>(payload.size() % 255));
+    page.append(payload);
+    qToLittleEndian(oggCrc(page), page.data() + 22);
+    return page;
+}
+
+std::expected<RatingContainerHeader, Error> opus(QFile &file, bool rawWitness, const FileRatingFields *desired)
+{
+    const auto head = readPage(file);
+    if (!head) return std::unexpected(head.error());
+    if (head->flags != 2 || head->number != 0 || !singlePacketPrefix(*head) || byte(head->lacing().back()) == 255
+        || !head->body().startsWith("OpusHead") || head->body().size() < 19)
+        return std::unexpected(Error::Unsupported);
+
+    RatingContainerHeader result;
+    std::vector<OggPage> pages;
+    QByteArray packet;
+    if (rawWitness) result.original = result.preserved = head->bytes;
+    auto number = 1u;
+    for (;;) {
+        auto tag = readPage(file);
+        if (!tag) return std::unexpected(tag.error());
+        if (tag->flags != (number == 1 ? 0u : 1u) || tag->serial != head->serial || tag->number != number++
+            || !singlePacketPrefix(*tag))
+            return std::unexpected(Error::Unsupported);
+        const bool finished = byte(tag->lacing().back()) != 255;
+        const auto granule = qFromLittleEndian<qint64>(tag->bytes.constData() + 6);
+        if (granule != (finished ? 0 : -1)) return std::unexpected(Error::Unsupported);
+        if (file.pos() > maxHeaderBytes || number > 1024) return std::unexpected(Error::TooLarge);
+        packet.append(tag->body());
+        if (rawWitness) {
+            result.original.append(tag->bytes);
+            // Comment length can change the segment count and checksum.
+            result.preserved.append(QByteArrayView(tag->bytes).first(22));
+        }
+        if (desired) pages.push_back(std::move(*tag));
+        if (finished) break;
+    }
+    if (!packet.startsWith("OpusTags")) return std::unexpected(Error::Unsupported);
+    const auto parsed = comments(QByteArrayView(packet).sliced(8), result.fields, rawWitness, desired, true);
+    if (!parsed) return std::unexpected(parsed.error());
+    result.ogg = RatingContainerHeader::OggTail{head->serial, number};
+    if (rawWitness) result.preserved.append(parsed->preserved);
+    if (desired) {
+        const auto edited = QByteArrayLiteral("OpusTags") + parsed->replacement;
+        QByteArrayView remainder(edited);
+        result.replacement = head->bytes;
+        // Keep the existing page numbers and granule positions. Only the
+        // final comment page may change its size.
+        for (const auto &page : pages) {
+            const bool finished = &page == &pages.back();
+            const auto part = finished ? remainder : take(remainder, page.body().size());
+            if (part.isNull() || (finished && part.size() / 255 >= 255))
+                return std::unexpected(Error::Unsupported);
+            result.replacement.append(renderTagPage(page, part, finished));
+        }
+    }
+    return result;
+}
+
+}
+
+std::expected<RatingContainerHeader, RatingLayoutError> readRatingContainer(QFile &file, QStringView extension,
+    bool rawWitness, const FileRatingFields *replacement)
+{
+    if (extension == u"flac") return flac(file, rawWitness, replacement);
+    if (extension == u"mp3") return mp3(file, rawWitness, replacement);
+    if (extension == u"opus" || extension == u"ogg" || extension == u"oga") return opus(file, rawWitness, replacement);
+    return std::unexpected(Error::Unsupported);
+}
+
+std::expected<void, RatingLayoutError> streamRatingTail(QFile &file, const RatingContainerHeader &header,
+    QCryptographicHash &whole, QCryptographicHash &preserved, QFile *output)
+{
+    const auto consume = [&](QByteArrayView bytes) {
+        whole.addData(bytes);
+        preserved.addData(bytes);
+        return !output || output->write(bytes.data(), bytes.size()) == bytes.size();
+    };
+    if (header.ogg) {
+        auto pageNumber = header.ogg->nextPage;
+        bool continued = false;
+        while (!file.atEnd()) {
+            const auto page = readPage(file);
+            if (!page) return std::unexpected(page.error());
+            if (page->serial != header.ogg->serial || page->number != pageNumber++ || page->segments == 0
+                || (page->flags & ~5u) != 0 || static_cast<bool>(page->flags & 1u) != continued)
+                return std::unexpected(Error::Unsupported);
+            continued = byte(page->lacing().back()) == 255;
+            if (!consume(page->bytes)) return std::unexpected(Error::Io);
+            if ((page->flags & 4u) != 0)
+                return file.atEnd() && !continued ? std::expected<void, Error>{} : std::unexpected(Error::Unsupported);
+        }
+        return std::unexpected(Error::Malformed);
+    }
+    std::array<char, 65536> chunk;
+    if (file.atEnd()) return std::unexpected(Error::Malformed);
+    while (!file.atEnd()) {
+        const auto count = file.read(chunk.data(), chunk.size());
+        if (count <= 0 || !consume(QByteArrayView(chunk.data(), count))) return std::unexpected(Error::Io);
+    }
+    return {};
+}
+
+}

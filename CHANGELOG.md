@@ -21,6 +21,11 @@
   while preserving occurrence and listen identities. Recording decisions
   use the roots relevant to each identifier. Large reevaluation queues
   advance in pages, and grouped writes remain subject to the revision limit.
+- The isolated Core scanner preserves exact file ratings and their raw tag
+  values across restart, including zero, blanks and conflicting values.
+  A private staging primitive verifies exact set or clear operations on
+  qualified FLAC, MP3 and Opus files against their original metadata and
+  audio bytes.
 
 - The isolated runtime can resolve an occurrence and its upcoming sources
   from a Core-published snapshot of accepted bindings. Source decisions
