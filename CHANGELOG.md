@@ -18,7 +18,9 @@
 - The isolated scanner applies named, reversible identifier, recording,
   move and local restoration decisions. Verified moves and restorations
   can supply a playable source for the original recording and edition
-  while preserving occurrence and listen identities.
+  while preserving occurrence and listen identities. Recording decisions
+  use the roots relevant to each identifier. Large reevaluation queues
+  advance in pages, and grouped writes remain subject to the revision limit.
 
 - The isolated runtime can resolve an occurrence and its upcoming sources
   from a Core-published snapshot of accepted bindings. Source decisions

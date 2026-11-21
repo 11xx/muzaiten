@@ -206,6 +206,19 @@ std::size_t boundedBytes(const CoreCommand &command)
             detail::checkScanPath(root, true);
             bytes += root.size();
         }
+        if (const auto &selection = bindings->selection) {
+            const auto measure = [&](const auto &subjects, std::size_t limit) {
+                if (subjects.size() > maxBindingRunChanges)
+                    detail::fail(CoreErrorCode::ResourceRefused, "Binding selection exceeds its scope limit");
+                for (const auto &subject : subjects) {
+                    if (subject.size() > limit)
+                        detail::fail(CoreErrorCode::ResourceRefused, "Binding job exceeds its coordinate limit");
+                    bytes += subject.size();
+                }
+            };
+            measure(selection->fileClaims, 512);
+            measure(selection->recordingKeys, 128);
+        }
         return bytes;
     }
     if (const auto *edit = std::get_if<EditAnnotation>(&command.body)) {

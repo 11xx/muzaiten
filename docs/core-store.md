@@ -220,15 +220,26 @@ The isolated runtime reads `core.binding.<policy>/1` in library settings.
 Use the short policy name from the table, without the `org.muzaiten.`
 prefix. Each defaults to `true`. Use `false` to suspend new decisions
 from one policy. Set `core.binding.changeLimit` to bound the number of
-changes per policy and scan run. It defaults to 64 and accepts a ceiling of
-128. Scan the selected source directories to apply updated controls and
-reacquire missing proof. Over-budget plans stay pending as a unit.
+revisions per policy and scan run. It defaults to 64 and accepts a ceiling
+of 128. Each automatic file-tag or recording pass checks its pending
+policy group in pages of 128 jobs. Jobs with zero effects settle during
+the check. A page records proposed changes for reconsideration at the
+final cut, and the whole group must fit the revision limit before any
+of its revisions apply. The isolated owner can explicitly select exact
+identifier claims or whole recording keys under the same policy and
+limit. Over-budget groups stay pending until the input, selection or
+limit changes. Scan the selected source directories to apply updated
+controls and reacquire missing proof.
 
 Recording membership is indexed from the particular successful capture,
 including an affirmative retag that removes or replaces a key. The
-writer also checks selected root epochs, unsettled or failed captures,
-independent trust and active assertions. Appropriately verified local
-restorations can contribute their individually affirmed observations.
+writer checks the committed walk and filesystem identity of each root
+with a relevant member or a recorded departure, including roots covered
+by separate scans. It checks current capture signatures, unsettled or
+failed reads, independent trust and active assertions. A root unrelated
+to the key can be offline while the bucket settles. A relevant root
+with incomplete coverage holds the bucket pending. Appropriately verified
+local restorations can contribute their individually affirmed observations.
 An unverified converted holding keeps its related bucket pending.
 Ordinary identifier-history queries can still return historical readings.
 
@@ -243,9 +254,12 @@ ordinary scan. Missing proof, walk overflow, multiple copies and
 unsupported evidence leave the proposed source pending.
 
 The private writer identifies ownership by the locally emitted revision
-and its recorded policy and command. An accepted independent head can
-defer withdrawal on the same key. A reactivation supersedes only the
-previous local head, and replay returns the same revision IDs and counts.
+and its recorded policy and command. A verified move can retire an
+ordinary recording or slot membership through the scanner's own ledger.
+An accepted independent head can defer withdrawal on the same key.
+An affirmative return can reactivate the scanner's own withdrawn
+membership. A reactivation supersedes only the previous local head,
+and replay returns the same revision IDs and counts.
 File assignments and prior observations stay resolvable. An accepted
 replacement source carries the specific recording or edition binding
 and is published with its current capture and content proof.

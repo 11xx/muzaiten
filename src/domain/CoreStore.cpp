@@ -761,17 +761,17 @@ CoreResult<bool> CoreStore::fileBindingWorkReady(const ApplyFileBindings &policy
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
         if (db->version < schemaVersion)
             fail(CoreErrorCode::MigrationRequired, "Binding work requires a Core schema upgrade");
+        if (policy.scanRun == 0 && !Query(db->sql, "SELECT 1 FROM ops_binding_root LIMIT 1").next()) return false;
         return !Query(db->sql, R"(SELECT 1 FROM ops_binding_policy WHERE singleton=1
             AND file_tags=?1 AND recording_mbids=?2 AND local_moves=?3 AND restored_bindings=?4 AND change_limit=?5)",
                 RowId(policy.fileTags), RowId(policy.recordingMbids), RowId(policy.localMoves),
                 RowId(policy.restoredBindings), RowId(policy.changeLimit)).next()
-            || Query(db->sql, R"(SELECT 1 FROM ops_binding_work WHERE scope='file' AND pending=1
-                    AND (?1 OR reason<>'disabled')
-                UNION ALL SELECT 1 FROM ops_binding_work WHERE scope='recording' AND pending=1
-                    AND (?2 OR reason<>'disabled')
-                UNION ALL SELECT 1 FROM ops_binding_loss WHERE ?3 AND reason<>'qualified'
+            || Query(db->sql, R"(SELECT 1 FROM ops_binding_work WHERE ?1 AND scope='file' AND pending IN (1,2)
+                UNION ALL SELECT 1 FROM ops_binding_work WHERE ?2 AND scope='recording' AND pending IN (1,2)
+                UNION ALL SELECT 1 FROM ops_binding_loss WHERE ?3 AND reason='pending'
                 UNION ALL SELECT 1 FROM ops_binding_restore WHERE ?4 AND status='pending' LIMIT 1)",
-                RowId(policy.fileTags), RowId(policy.recordingMbids), RowId(policy.localMoves), RowId(policy.restoredBindings)).next();
+                RowId(policy.fileTags), RowId(policy.recordingMbids),
+                RowId(policy.localMoves && !policy.roots.empty()), RowId(policy.restoredBindings && !policy.roots.empty())).next();
     });
 }
 

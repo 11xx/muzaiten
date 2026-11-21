@@ -290,6 +290,10 @@ inline constexpr const char *scannerSourceSchema[] = {
 };
 
 inline constexpr const char *bindingSchema[] = {
+    R"(CREATE TABLE ops_binding_scan_recording(
+        file_rid INTEGER PRIMARY KEY REFERENCES ops_file_placement(file_rid),
+        revision_rid INTEGER NOT NULL REFERENCES link
+    ))",
     R"(CREATE TABLE ops_binding_installation(
         singleton INTEGER PRIMARY KEY CHECK(singleton=1),
         device TEXT NOT NULL,
@@ -315,6 +319,8 @@ inline constexpr const char *bindingSchema[] = {
         PRIMARY KEY(file_rid,target)
     ) WITHOUT ROWID)",
     "CREATE INDEX ops_binding_restore_evidence ON ops_binding_restore(evidence,file_rid,target)",
+    "CREATE INDEX ops_binding_restore_digest ON ops_binding_restore(digest)",
+    "CREATE INDEX ops_binding_restore_root ON ops_binding_restore(root)",
     "CREATE INDEX ops_binding_restore_pending ON ops_binding_restore(file_rid,target) WHERE status='pending'",
     R"(CREATE TABLE ops_binding_work(
         scope TEXT NOT NULL,
@@ -331,13 +337,20 @@ inline constexpr const char *bindingSchema[] = {
     ) WITHOUT ROWID)",
     "CREATE INDEX ops_binding_tag_claim ON ops_binding_tag_value(claim,evidence)",
     "CREATE INDEX ops_binding_candidate ON ops_binding_work(subject) WHERE scope='recording' AND reason<>'qualified'",
-    "CREATE INDEX ops_binding_pending ON ops_binding_work(scope,subject) WHERE pending=1",
+    "CREATE INDEX ops_binding_pending ON ops_binding_work(scope,pending,subject)",
     R"(CREATE TABLE ops_binding_member(
         key TEXT NOT NULL,
         file_rid INTEGER NOT NULL REFERENCES ops_file_capture(file_rid),
+        current INTEGER NOT NULL CHECK(current IN (0,1)),
         PRIMARY KEY(key,file_rid)
     ) WITHOUT ROWID)",
     "CREATE INDEX ops_binding_member_file ON ops_binding_member(file_rid,key)",
+    R"(CREATE TABLE ops_binding_blocked_root(
+        root INTEGER NOT NULL REFERENCES ops_file_root,
+        key TEXT NOT NULL,
+        PRIMARY KEY(root,key)
+    ) WITHOUT ROWID)",
+    "CREATE INDEX ops_binding_blocked_key ON ops_binding_blocked_root(key,root)",
     "CREATE INDEX ops_binding_capture_recording ON ops_file_capture(recording,file_rid)",
     "CREATE INDEX ops_binding_observation_record ON identifier_observation(rid,kind,literal)",
     "CREATE INDEX ops_binding_head_revision ON link_head(rid)",
@@ -388,7 +401,8 @@ inline constexpr const char *bindingSchema[] = {
         serial INTEGER NOT NULL,
         reason TEXT NOT NULL
     ))",
-    "CREATE INDEX ops_binding_loss_pending ON ops_binding_loss(file_rid) WHERE reason<>'qualified'",
+    "CREATE INDEX ops_binding_loss_pending ON ops_binding_loss(reason,file_rid)",
+    "CREATE INDEX ops_binding_loss_root ON ops_binding_loss(root)",
     R"(CREATE TABLE ops_binding_source(
         file_rid INTEGER NOT NULL REFERENCES ops_file_capture,
         target TEXT NOT NULL REFERENCES identity(public_id),

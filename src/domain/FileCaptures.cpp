@@ -156,6 +156,30 @@ void bindSource(const Database &db, AdmitCatalogue &batch, const scanner::FileOb
         appendBinding(db, batch, ids, from, relation, to, "accepted");
 }
 
+std::string observeRecording(const Database &db, AdmitCatalogue &batch, RowId file,
+    const scanner::FileObservationIds &ids, std::string_view recording)
+{
+    if (accepted(db, ids.file, "file-of", recording)) return {};
+    Query recorded(db, R"(SELECT i.public_id,l.state,o.revision_rid IS NOT NULL FROM link_key k
+        JOIN link_head h ON h.k=k.k JOIN link l ON l.rid=h.rid JOIN identity i ON i.rid=l.rid
+        LEFT JOIN ops_binding_scan_recording o ON o.file_rid=k.from_rid AND o.revision_rid=l.rid
+        WHERE k.from_rid=?1 AND k.relation='file-of' AND k.to_term=?2 LIMIT 2)", file, recording);
+    std::string parent;
+    if (recorded.next()) {
+        if (!recorded.integer(2) || recorded.text(1) != "retracted") return {};
+        parent = recorded.text(0);
+        if (recorded.next()) return {};
+    }
+    return appendBinding(db, batch, ids, ids.file, "file-of", recording, "accepted", parent);
+}
+
+void keepRecordingRevision(const Database &db, RowId file, std::string_view revision)
+{
+    if (!revision.empty())
+        write(db, R"(INSERT INTO ops_binding_scan_recording VALUES(?1,?2)
+            ON CONFLICT(file_rid) DO UPDATE SET revision_rid=excluded.revision_rid)", file, *identityRow(db, revision));
+}
+
 using SlotRevisions = std::vector<std::pair<std::string, std::string>>;
 
 SlotRevisions observeSlot(const Database &db, AdmitCatalogue &batch, RowId file,
@@ -373,17 +397,20 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     const auto version = settle(db, file.rid, target.handle.version);
     write(db, "DELETE FROM ops_file_failure WHERE file_rid=?1", file.rid);
     write(db, "DELETE FROM ops_binding_failed WHERE file_rid=?1", file.rid);
+    wakeBindingRoot(db, target.scan.root);
     if (held && std::ranges::equal(old.bytes(4), bytes(track.fullMetadataBlob))
         && old.integer(5) == track.fullMetadataRawSize && std::ranges::equal(old.bytes(6), comparison)) {
         commit.frontier = installation.frontier;
-        if (prepared->releasePosition() && !old.null(2)) {
-            AdmitCatalogue batch;
-            batch.origin = ids.origin;
-            const auto revisions = observeSlot(db, batch, file.rid, ids, old.text(2));
-            if (!revisions.empty()) {
-                commit = acceptBatch(db, batch, cancelled);
-                keepSlotRevisions(db, file.rid, revisions);
-            }
+        AdmitCatalogue batch;
+        batch.origin = ids.origin;
+        const auto recording = observeRecording(db, batch, file.rid, ids, old.text(1));
+        SlotRevisions observedSlots;
+        if (prepared->releasePosition() && !old.null(2))
+            observedSlots = observeSlot(db, batch, file.rid, ids, old.text(2));
+        if (!batch.records.empty()) {
+            commit = acceptBatch(db, batch, cancelled);
+            keepRecordingRevision(db, file.rid, recording);
+            keepSlotRevisions(db, file.rid, observedSlots);
         }
         write(db, R"(UPDATE ops_file_capture SET version=?2,byte_size=?3,mtime_seconds=?4,mtime_nanoseconds=?5
             WHERE file_rid=?1)", file.rid, version, signature.size, signature.mtimeSeconds, *signature.mtimeNanoseconds);
@@ -421,7 +448,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
         // supply a competing release body or append to an existing edition.
         std::erase_if(batch->records, [](const auto &record) { return record.kind == RecordKind::Release; });
     }
-    bindSource(db, *batch, ids, ids.file, "file-of", ids.recording.subject);
+    const auto recordingRevision = observeRecording(db, *batch, file.rid, ids, ids.recording.subject);
     SlotRevisions slotRevisions;
     if (ids.releaseTrack) {
         slotRevisions = observeSlot(db, *batch, file.rid, ids, ids.releaseTrack->subject);
@@ -435,6 +462,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
         }
     }
     commit = acceptBatch(db, *batch, cancelled);
+    keepRecordingRevision(db, file.rid, recordingRevision);
     keepSlotRevisions(db, file.rid, slotRevisions);
     // Missing or ambiguous position metadata does not retract an accepted
     // binding. A new witnessed position supplies the next local slot.

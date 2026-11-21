@@ -330,8 +330,10 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             const auto ready = [receiver, state](CoreResult<void> opened) {
                 if (opened) {
                     state->waitingForCatalogue = false;
-                    if (!state->stopping && state->core && state->core->m_coreScanStore)
+                    if (!state->stopping && state->core && state->core->m_coreScanStore) {
+                        state->core->m_coreScanStore->settleBindings(0, true, [] {});
                         state->core->scanService()->pumpMetadataFill();
+                    }
                 }
                 if (!receiver) return;
                 QMetaObject::invokeMethod(receiver, [receiver, opened = std::move(opened)] {

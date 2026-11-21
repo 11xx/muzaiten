@@ -8,9 +8,11 @@ namespace muzaiten::domain::detail {
 inline constexpr std::string_view fileTagRule = "org.muzaiten.file-tag-identifiers/1";
 
 void indexBindingCapture(const Database &db, RowId file);
+void wakeBindingRoot(const Database &db, RowId root);
 void queueBindingFile(const Database &db, std::string_view file);
 void saveBindingContent(const Database &db, RowId file, RowId version, const CompleteFileCapture &command);
 void recordBindingWalk(const Database &db, const FinishFileScan &command);
+bool retiredScannerBinding(const Database &db, std::string_view file);
 void recordBindingPlacement(const Database &db, const FileScanToken &scan, const FilePlacement &former,
     const FilePlacementHandle &current, bool present);
 void queueBindingChanges(const Database &db, const CoreInvalidation &changed);

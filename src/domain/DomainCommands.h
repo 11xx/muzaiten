@@ -90,6 +90,11 @@ struct ApplyFileBindings {
     std::vector<std::string> roots;
     bool fileTags, recordingMbids, localMoves, restoredBindings;
     std::size_t changeLimit;
+
+    struct Selection {
+        std::vector<std::string> fileClaims, recordingKeys;
+    };
+    std::optional<Selection> selection = {};
 };
 
 struct StageFileBindingRestore {
@@ -119,7 +124,7 @@ struct ObservationAdmission {
 struct BindingRunOutcome {
     std::uint64_t scanRun = 0;
     std::size_t additions = 0, withdrawals = 0, sources = 0;
-    bool pending = false;
+    bool pending = false, moreWork = false, changeLimited = false;
     bool operator==(const BindingRunOutcome &) const = default;
 };
 

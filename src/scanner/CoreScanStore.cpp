@@ -287,9 +287,12 @@ void CoreScanStore::settleBindingsAtCut(quint64 run, bool retry, std::function<v
     std::vector<std::string> roots;
     for (const auto &root : enabledRoots())
         roots.push_back(root.path.toUtf8().toStdString());
-    if (roots.empty() && m_walk) roots.push_back(m_walk->root());
+    if (m_walk) roots.push_back(m_walk->root());
     std::ranges::sort(roots);
     roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
+    // Move and restore require the complete selection. Other policies
+    // derive their scope from the installed captures.
+    if (roots.size() > maxBindingRoots) roots.clear();
     const auto limit = m_configuration.setting(QStringLiteral("core.binding.changeLimit"), QStringLiteral("64")).toULongLong();
     ApplyFileBindings requested{installation->localGeneration, *stamp, run, std::move(roots),
         enabled(QStringLiteral("file-tag-identifiers/1")), enabled(QStringLiteral("recording-mbid-bucket/1")),
@@ -302,10 +305,16 @@ void CoreScanStore::settleBindingsAtCut(quint64 run, bool retry, std::function<v
             settleBindingsAtCut(run, false, std::move(done));
             return;
         }
+        if (outcome && outcome->bindings && outcome->bindings->moreWork) {
+            settleBindingsAtCut(run, true, std::move(done));
+            return;
+        }
         const auto life = QPointer(this);
         done();
         if (!life) return;
         if (!outcome) emit bindingNotice(QStringLiteral("File binding decisions pending: %1").arg(errorText(outcome.error())));
+        else if (outcome->bindings && outcome->bindings->changeLimited)
+            emit bindingNotice(QStringLiteral("File binding change limit exceeded"));
         else if (outcome->bindings && outcome->bindings->pending)
             emit bindingNotice(QStringLiteral("Some file binding decisions are pending"));
     });

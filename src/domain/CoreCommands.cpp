@@ -489,6 +489,8 @@ Bytes encodeOutcome(const CoreCommandOutcome &outcome)
         setMember(value, "withdrawals", Value{static_cast<std::uint64_t>(binding->withdrawals)});
         setMember(value, "sources", Value{static_cast<std::uint64_t>(binding->sources)});
         setMember(value, "pending", Value{binding->pending});
+        setMember(value, "more-work", Value{binding->moreWork});
+        setMember(value, "change-limited", Value{binding->changeLimited});
         setMember(body, "bindings", std::move(value));
     }
     if (!outcome.filePlacements.empty()) {
@@ -545,10 +547,13 @@ CoreCommandOutcome previousOutcome(const Query &row)
             if (!field) fail(CoreErrorCode::Storage, "Invalid binding effect count");
             return *field;
         };
-        const auto *pending = get<bool>(member(*value, "pending"));
-        if (!pending) fail(CoreErrorCode::Storage, "Invalid binding status");
+        const auto flag = [&](std::string_view name) {
+            const auto *field = get<bool>(member(*value, name));
+            if (!field) fail(CoreErrorCode::Storage, "Invalid binding status");
+            return *field;
+        };
         outcome.bindings = BindingRunOutcome{integer("scan-run"), integer("additions"),
-            integer("withdrawals"), integer("sources"), *pending};
+            integer("withdrawals"), integer("sources"), flag("pending"), flag("more-work"), flag("change-limited")};
     }
     if (const auto *value = member(body, "file-placements")) {
         const auto *files = get<Value::Array>(value);
@@ -660,6 +665,12 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         hash.add(bindings->changeLimit);
         hash.add(bindings->roots.size());
         for (const auto &root : bindings->roots) hash.add(QByteArrayView(root));
+        if (const auto &selection = bindings->selection) {
+            for (const auto &subjects : {&selection->fileClaims, &selection->recordingKeys}) {
+                hash.add(subjects->size());
+                for (const auto &subject : *subjects) hash.add(QByteArrayView(subject));
+            }
+        }
         body = hash.result(HashedAct::FileBindings);
     } else if (restore) {
         if (!restore->proof) fail(CoreErrorCode::Rejected, "Missing local restore proof");
@@ -757,7 +768,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         outcome = {commit.frontier, commit.changed, false, {}};
     }
     if (!bindings) {
-        if (batch || observation || trust) queueBindingChanges(db, commit.invalidation);
+        if (batch || observation || trust || capture) queueBindingChanges(db, commit.invalidation);
         if (placements)
             for (const auto &file : commit.changedLocalFiles) queueBindingFile(db, file);
     }
