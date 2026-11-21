@@ -81,6 +81,10 @@ QJsonObject encode(const RecordingPreview &outcome)
         {"reasons", array(outcome.reasons, [](Reason reason) { return qstr(reasonName(reason)); })},
         {"additions", array(outcome.additions, link)},
         {"retractions", array(outcome.retractions, decision)},
+        {"deferred_withdrawals", array(outcome.deferredWithdrawals, [](const DeferredWithdrawal &deferred) {
+            return QJsonObject{{"key", link(deferred.key)}, {"owned", array(deferred.owned, qstr)},
+                {"other_acceptances", array(deferred.otherAcceptances, qstr)}};
+        })},
         {"change_count", static_cast<qint64>(outcome.changeCount)}
     };
 }

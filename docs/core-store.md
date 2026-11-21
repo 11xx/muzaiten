@@ -189,6 +189,14 @@ has no applicable actions. The preview accepts at most 128 entries
 in each of the copy, owned and human inputs, with Core's shared row and
 decode budgets for the entire read.
 
+A withdrawal can retire all the rule's accepted heads for a key when no
+other active acceptance survives. If another acceptance shares the key,
+the preview defers the withdrawal and names both the owned revisions and
+the surviving support. A portable retraction at that point would conflict
+with the independent acceptance and split an effective match. A later
+preview reevaluates the key at its current cut. Deferred withdrawals do
+not count against the write limit.
+
 The placement owner supplies complete membership and current read pointers,
 and identifies which revisions the rule owns and which selections are
 human. A writer must establish those facts at the commit frontier before

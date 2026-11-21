@@ -66,6 +66,11 @@ struct Destination {
     std::vector<std::string> authorityEvidence;
 };
 
+struct DeferredWithdrawal {
+    LinkKey key;
+    std::vector<std::string> owned, otherAcceptances;
+};
+
 struct RecordingPreview {
     std::uint64_t frontier;
     std::vector<std::string> members;
@@ -76,6 +81,7 @@ struct RecordingPreview {
     std::vector<Reason> reasons;
     std::vector<LinkKey> additions;
     std::vector<Decision> retractions;
+    std::vector<DeferredWithdrawal> deferredWithdrawals;
     std::size_t changeCount = 0;
 };
 

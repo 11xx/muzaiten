@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 
-from check_assertions import Caller, group, revision
+from check_assertions import Caller, group, link_view, revision
 from legacy_fixture import MBID, track, uri
 
 KEY = "musicbrainz-recording:" + MBID
@@ -143,6 +143,12 @@ def independent(bridge, preview, store, copies, good, damaged, withdrawn, local,
     ids = [act["link"]["id"] for act in owned]
     overlap = decision(220, member, target, local)
     store.put(*owned, overlap)
+    exact_key = (overlap["link"]["from"], overlap["link"]["to"])
+    [shared] = [row["link"]["id"] for row in owned if
+                (row["link"]["from"], row["link"]["to"]) == exact_key]
+    unshared = set(ids) - {shared}
+    deferred = {"key": [exact_key[0], "same-as", exact_key[1]],
+                "owned": [shared], "other_acceptances": [overlap["link"]["id"]]}
     for row in copies:
         assert group(store, row["evidence"]["subject"])["canonical"] == target
     # The caller may classify a separate human act even when both support the exact key.
@@ -152,7 +158,8 @@ def independent(bridge, preview, store, copies, good, damaged, withdrawn, local,
     assert [act["revision"] for act in result["destinations"][0]["human"]] == [overlap["link"]["id"]]
     assert len(result["owned"]) == 3
     drift = preview([copies[0], damaged, copies[2]], owned=ids, human=human)
-    assert drift["reasons"] == ["incompatible-duration"] and {d["revision"] for d in drift["retractions"]} == set(ids)
+    assert drift["reasons"] == ["incompatible-duration"] and {d["revision"] for d in drift["retractions"]} == unshared
+    assert drift["deferred_withdrawals"] == [deferred]
     assert overlap["link"]["id"] not in {d["revision"] for d in drift["retractions"]}
     assert preview([copies[0], damaged], owned=ids, human=human, complete=False)["retractions"] == []
     blocked = preview(copies, owned=[overlap["link"]["id"]], human=human)
@@ -175,14 +182,15 @@ def independent(bridge, preview, store, copies, good, damaged, withdrawn, local,
     conflict = preview(copies, owned=ids[::-1], human=rival_selection)
     assert conflict["reasons"] == ["competing-destinations"], ("rule history collapsed independent destinations", conflict)
     assert {d["recording"] for d in conflict["destinations"]} == {rival, target}
-    assert {d["revision"] for d in conflict["retractions"]} == set(ids)
+    assert {d["revision"] for d in conflict["retractions"]} == unshared
+    assert conflict["deferred_withdrawals"] == [deferred]
     qualified = [{"component": d["recording"], "members": d["component"], "qualified": True,
                   "duration_ms": 3001} for d in conflict["destinations"]]
     oracle(bridge, conflict, copies, qualified)
     assert before == (store.file.read_bytes(), store.run("meta"), group(store, rival))
-    limited = preview(copies, owned=ids, human=rival_selection, limit=2)
+    limited = preview(copies, owned=ids, human=rival_selection, limit=1)
     assert limited["reasons"] == ["competing-destinations", "change-limit"]
-    assert limited["change_count"] == 3 and not limited["retractions"]
+    assert limited["change_count"] == 2 and not limited["retractions"]
 
     # Rejected exact alias to the authority blocks the whole eligible bucket.
     negative = decision(222, copies[2]["evidence"]["subject"], target, local, state="rejected")
@@ -190,17 +198,42 @@ def independent(bridge, preview, store, copies, good, damaged, withdrawn, local,
     result = preview(copies, owned=ids)
     assert result["reasons"] == ["standing-negative"] and result["objections"], result
     assert negative["link"]["id"] in {d["revision"] for d in result["objections"]}
-    store.put(decision(223, copies[2]["evidence"]["subject"], target, local,
-                       supersedes=[negative["link"]["id"]]))
+    reaffirmed = decision(223, copies[2]["evidence"]["subject"], target, local, supersedes=[negative["link"]["id"]])
+    store.put(reaffirmed)
     result = preview([copies[0], withdrawn, copies[2]], owned=ids)
-    [former] = result["retractions"]
-    assert member in former["key"] and former["revision"] in ids, result
+    assert not result["retractions"] and result["deferred_withdrawals"] == [deferred], result
 
     store.run("trust-user", "revoke", imported)
     unqualified = preview(copies, owned=ids)
     assert unqualified["reasons"] == ["no-qualified-destination"] and not unqualified["destinations"]
-    assert {d["revision"] for d in unqualified["retractions"]} == set(ids)
+    assert len(unqualified["retractions"]) == 1
+    assert {item["other_acceptances"][0] for item in unqualified["deferred_withdrawals"]} == {
+        overlap["link"]["id"], reaffirmed["link"]["id"]}
     assert not preview(copies, owned=ids, approved=False)["retractions"]
+
+    # Apply every proposed withdrawal to the reopened store. The independent
+    # acceptance must remain effective, not merely present in the head list.
+    for i, act in enumerate(unqualified["retractions"]):
+        left, _, right = act["key"]
+        store.put(decision(901+i, left, right, local, state="retracted", rule=RULE, supersedes=[act["revision"]]))
+    assert link_view(store, *exact_key)["state"] == "accepted"
+    assert target in group(store, member)["members"], "rule withdrawal disconnected the human match"
+
+    # A separate acceptance can even carry the same rule name without
+    # belonging to this invocation. Its portable revision is independent.
+    other = decision(910, *exact_key, local, rule=RULE)
+    manual_withdrawal = decision(911, *exact_key, local, state="retracted", supersedes=[overlap["link"]["id"]])
+    store.put(other, manual_withdrawal)
+    still_shared = preview(copies, owned=ids)
+    assert {item["other_acceptances"][0] for item in still_shared["deferred_withdrawals"]} == {
+        other["link"]["id"], reaffirmed["link"]["id"]}
+    store.put(decision(912, *exact_key, local, state="retracted", rule=RULE, supersedes=[other["link"]["id"]]))
+    cleared = preview(copies, owned=ids)
+    assert [act["revision"] for act in cleared["retractions"]] == [shared]
+    store.put(decision(913, *exact_key, local, state="retracted", rule=RULE, supersedes=[shared]))
+    remaining = link_view(store, *exact_key)
+    assert remaining["state"] == "inactive" and manual_withdrawal["link"]["id"] in remaining["heads"]
+    assert not preview(copies, owned=ids)["retractions"]
     store.run("trust-user", "grant", imported)
 
 

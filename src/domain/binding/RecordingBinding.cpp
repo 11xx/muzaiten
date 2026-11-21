@@ -281,6 +281,25 @@ public:
         }
     }
 
+    void withdrawals(const LinkKey &key, const std::vector<std::string> &ids, RecordingPreview &result)
+    {
+        const auto row = exactLinkKey(db, key);
+        if (!row) fail(CoreErrorCode::Storage, "Owned recording link key is missing");
+        std::vector<std::string> other;
+        for (const auto &head : storedHeads(db, {RecordKind::Link, *row}, budget)) {
+            if (head.state == "accepted" && !std::ranges::binary_search(ids, head.id))
+                other.push_back(head.id);
+        }
+        if (!other.empty()) {
+            // A retracted head beside a surviving acceptance would make this key conflicted.
+            std::ranges::sort(other);
+            result.deferredWithdrawals.push_back({key, ids, std::move(other)});
+            return;
+        }
+        for (const auto &id : ids)
+            result.retractions.push_back({id, key});
+    }
+
     void includeComponent(const AliasGroup &group, Ids &relevant, RecordingPreview &result, Reasons &reasons)
     {
         for (const auto &member : group.members) {
@@ -393,7 +412,7 @@ void sortUnique(std::vector<T> &values)
     values.erase(tail.begin(), tail.end());
 }
 
-void planActions(RecordingPreview &result, const RecordingBucket &bucket,
+void planActions(BindingRead &read, RecordingPreview &result, const RecordingBucket &bucket,
     const std::set<LinkKey> &wanted, Reasons &reasons)
 {
     if (!bucket.complete || !bucket.enabled || !bucket.approved
@@ -401,10 +420,16 @@ void planActions(RecordingPreview &result, const RecordingBucket &bucket,
         || recordingKey(bucket.key) != bucket.key) return;
 
     std::set<LinkKey> owned;
+    std::map<LinkKey, std::vector<std::string>> withdrawing;
     for (const auto &act : result.owned) {
         owned.insert(act.key);
-        if (!wanted.contains(act.key)) result.retractions.push_back(act);
+        if (!wanted.contains(act.key)) withdrawing[act.key].push_back(act.revision);
     }
+    for (auto &[key, ids] : withdrawing) {
+        std::ranges::sort(ids);
+        read.withdrawals(key, ids, result);
+    }
+    std::ranges::sort(result.retractions);
     std::set<LinkKey> independent;
     for (const auto &act : result.independent) independent.insert(act.key);
     for (const auto &key : wanted)
@@ -533,7 +558,7 @@ binding::RecordingPreview CoreView::recordingBinding(const binding::RecordingBuc
     }
     sortUnique(result.objections);
     sortUnique(result.objectionEvidence);
-    planActions(result, bucket, wanted, reasons);
+    planActions(read, result, bucket, wanted, reasons);
     result.reasons.assign(reasons.begin(), reasons.end());
     return result;
 }
