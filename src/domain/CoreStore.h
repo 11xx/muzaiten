@@ -58,6 +58,9 @@ private:
 
 class CorePath {
 public:
+    const GenerationId &generationId() const { return generation; }
+    const AppPaths::Profile &profilePaths() const { return profile; }
+
     // An explicit path, when supplied, must name the selected Core file exactly.
     static CoreResult<CorePath> checked(const AppPaths::Profile &profile, const GenerationId &generation,
         const QString &explicitFile = {});
@@ -206,11 +209,20 @@ struct LocalDirectoryFile {
     musicdata::ByteView archive;
     std::int64_t archiveSize = 0;
     std::int64_t durationMs = 0;
+    std::string_view recording;
 };
 
 struct LocalDirectoryVisitor {
     std::function<void(std::string_view)> directory;
     std::function<void(const LocalDirectoryFile &)> file;
+};
+
+struct LocalCatalogueRevision {
+    std::string localGeneration;
+    std::string writerOrigin;
+    std::int64_t revision = -1;
+
+    bool operator==(const LocalCatalogueRevision &) const = default;
 };
 
 struct LocalCatalogueFile {
@@ -226,6 +238,7 @@ struct LocalCatalogueFile {
         SourceBinding source;
     };
     std::vector<Membership> memberships;
+    bool scannerEdition = false;
 };
 
 struct LocalEdition {
@@ -303,6 +316,7 @@ public:
     CoreResult<std::vector<std::pair<LinkKey, LinkHeads>>> fileBindingHeads(std::string_view file) const;
     // Includes committed private writer operations that leave the catalogue frontier unchanged.
     CoreResult<std::string> committedWriteStamp() const;
+    CoreResult<LocalCatalogueRevision> localCatalogueRevision() const;
     CoreResult<bool> fileBindingWorkReady(const ApplyFileBindings &policy) const;
     CoreResult<AssertionHeads> annotationHeads(const AnnotationKey &key, AssertionTrust trust = {}) const;
     CoreResult<AliasGroup> canonical(AliasRelation relation, std::string_view member,

@@ -67,7 +67,7 @@ def check(caller, fixture, profile):
             capture_output=True, text=True, timeout=30,
         )
         assert completed.returncode == 0, (phase, completed.stdout, completed.stderr)
-        assert core_state(core, 12, root) == original
+        assert core_state(core, 13, root) == original
         assert [file.read_bytes() for file in sorted(stores.glob("*.accepted"))] == witnesses
     print("Full schema-9 scanner snapshot, stale eligibility and legacy slot support verified")
 

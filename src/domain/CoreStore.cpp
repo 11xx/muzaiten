@@ -204,7 +204,8 @@ enum class FileState {
     Assertions = assertionSchemaVersion, Views = viewSchemaVersion,
     Commands = commandSchemaVersion, Pair = pairSchemaVersion, Observation = observationSchemaVersion,
     Sources = sourceSchemaVersion, FilePlacement = placementSchemaVersion, FileCapture = captureSchemaVersion,
-    ScannerSource = scannerSourceSchemaVersion, FileBinding = bindingSchemaVersion, RatingIntent = schemaVersion
+    ScannerSource = scannerSourceSchemaVersion, FileBinding = bindingSchemaVersion, RatingIntent = ratingIntentSchemaVersion,
+    CatalogueRevision = catalogueRevisionSchemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -227,7 +228,8 @@ FileState diskFile(const fs::path &file)
     case captureSchemaVersion: return FileState::FileCapture;
     case scannerSourceSchemaVersion: return FileState::ScannerSource;
     case bindingSchemaVersion: return FileState::FileBinding;
-    case schemaVersion: return FileState::RatingIntent;
+    case ratingIntentSchemaVersion: return FileState::RatingIntent;
+    case catalogueRevisionSchemaVersion: return FileState::CatalogueRevision;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -260,8 +262,10 @@ int verifyInstallation(const Database &db, const GenerationId &generation)
         definitions.insert(std::begin(scannerSourceSchema), std::end(scannerSourceSchema));
     if (version >= bindingSchemaVersion)
         definitions.insert(std::begin(bindingSchema), std::end(bindingSchema));
-    if (version >= schemaVersion)
+    if (version >= ratingIntentSchemaVersion)
         definitions.insert(std::begin(ratingIntentSchema), std::end(ratingIntentSchema));
+    if (version >= catalogueRevisionSchemaVersion)
+        definitions.insert(catalogueRevisionSchema);
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
@@ -291,6 +295,12 @@ int verifyInstallation(const Database &db, const GenerationId &generation)
 void installAssertions(const Database &db)
 {
     for (const auto *definition : assertionSchema) db.exec(definition);
+}
+
+void installCatalogueRevision(const Database &db)
+{
+    db.exec(catalogueRevisionSchema);
+    db.exec("INSERT INTO ops_catalogue_revision(singleton) VALUES(1)");
 }
 
 void upgrade(const Database &db, const GenerationId &generation, const std::function<bool()> &cancelled)
@@ -330,8 +340,10 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
             JOIN ops_file_placement p ON p.file_rid=f.file_rid)");
         if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
     }
-    if (version < schemaVersion) {
+    if (version < ratingIntentSchemaVersion)
         for (const auto *definition : ratingIntentSchema) db.exec(definition);
+    if (version < catalogueRevisionSchemaVersion) {
+        installCatalogueRevision(db);
         if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     }
@@ -358,6 +370,7 @@ void initialize(const Database &db, const GenerationId &generation)
         for (const auto *definition : bindingSchema) db.exec(definition);
         setBindingInstallation(db);
         for (const auto *definition : ratingIntentSchema) db.exec(definition);
+        installCatalogueRevision(db);
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
         const auto listener = TypeId::mint("listener").format();
         const auto origin = TypeId::mint("origin").format();
@@ -648,7 +661,7 @@ void visitDirectoryFile(const Query &row, std::string_view path, const std::func
     const auto *duration = musicdata::get<std::uint64_t>(musicdata::member(measurements, "duration"));
     visit({path, row.text(1), row.integer(2),
         {row.integer(3), row.integer(4), row.null(5) ? std::nullopt : std::optional(static_cast<int>(row.integer(5)))},
-        row.integer(6) != 0, *live, row.bytes(7), row.integer(8), duration ? static_cast<std::int64_t>(*duration) : 0});
+        row.integer(6) != 0, *live, row.bytes(7), row.integer(8), duration ? static_cast<std::int64_t>(*duration) : 0, row.text(14)});
 }
 
 constexpr auto directoryFileColumns = R"(SELECT p.relative_path,i.public_id,p.version,p.byte_size,
@@ -663,8 +676,8 @@ DirectoryFileSql directoryFileSql(int version)
     std::string columns = directoryFileColumns;
     const std::string join(currentCapture);
     if (version == scannerSourceSchemaVersion)
-        return {columns + ",NULL,NULL,NULL,NULL ", join + " AND c.version=p.version"};
-    return {columns + ",w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds ",
+        return {columns + ",NULL,NULL,NULL,NULL,c.recording ", join + " AND c.version=p.version"};
+    return {columns + ",w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds,c.recording ",
         join + R"( AND (c.version=p.version OR EXISTS (
             SELECT 1 FROM ops_binding_content prior WHERE prior.file_rid=c.file_rid
             AND prior.version=c.version AND prior.file_device IS NOT NULL))
@@ -782,7 +795,7 @@ CoreResult<void> CoreStore::visitLocalFile(std::string_view path, const FilePlac
             JOIN ops_file_root r ON r.root=p.root LEFT JOIN ops_file_capture c ON )" + fileSql.captureJoin
             + " WHERE i.public_id=?1 AND p.version=?2 AND " + std::string(eligiblePlacement)
             + " AND " + std::string(availableRoot), file.file, file.version);
-        if (row.next() && nativeFilePath(row.text(14), row.text(0)) == path)
+        if (row.next() && nativeFilePath(row.text(15), row.text(0)) == path)
             visitDirectoryFile(row, path, visit);
     });
 }
@@ -833,7 +846,7 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
         }, cancelled);
         const auto captureJoin = directoryFileSql(db->version).captureJoin;
         Query rows(sql, R"(SELECT r.absolute_path,p.relative_path,i.public_id,p.version,p.mtime_seconds,
-            c.recording,c.evidence,c.subject_evidence FROM ops_file_root r
+            c.recording,c.evidence,c.subject_evidence,i.rid,c.track FROM ops_file_root r
             CROSS JOIN ops_file_placement p ON p.root=r.root
             JOIN identity i ON i.rid=p.file_rid LEFT JOIN ops_file_capture c ON )" + captureJoin
             + " WHERE " + std::string(availableRoot) + " AND " + std::string(eligiblePlacement));
@@ -865,6 +878,27 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
                 if (items(member(file.releaseFields, "credits")).empty())
                     file.performerFields = fields(rows.text(6));
                 if (auto node = memberships.extract(file.file)) file.memberships = std::move(node.mapped());
+                // A scanner-created slot has a private assertion on this exact
+                // file. Any independently accepted head or held copy makes the
+                // release a concrete choice, regardless of the writer origin.
+                if (!rows.null(9)) {
+                    Query provisional(sql, R"(SELECT e.public_id FROM identity t
+                        JOIN track owner ON owner.track_rid=t.rid
+                        JOIN identity e ON e.rid=owner.release_rid
+                        JOIN ops_file_slot_assertion scanned ON scanned.track_rid=t.rid AND scanned.file_rid=?2
+                        JOIN link_head h ON h.rid=scanned.revision_rid
+                        JOIN link_key k ON k.k=h.k AND k.state=3
+                        WHERE t.public_id=?1 AND NOT EXISTS (
+                            SELECT 1 FROM track other WHERE other.release_rid=owner.release_rid AND other.track_rid<>t.rid
+                        ) AND NOT EXISTS (
+                            SELECT 1 FROM link_key binding JOIN link_head head ON head.k=binding.k
+                            JOIN link accepted ON accepted.rid=head.rid AND accepted.state='accepted'
+                            WHERE binding.to_rid=t.rid AND binding.relation='file-of' AND binding.state=3
+                                AND head.rid<>scanned.revision_rid
+                        ))", rows.text(9), rows.integer(8));
+                    file.scannerEdition = provisional.next() && provisional.text(0) == file.observedRelease;
+                }
+
             }
             visit(std::move(file));
         }
@@ -1014,7 +1048,7 @@ CoreResult<std::optional<RatingSelection>> CoreStore::ratingSelection(std::strin
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
-        if (db->version < schemaVersion) fail(CoreErrorCode::MigrationRequired, "Rating selection needs the rating schema");
+        if (db->version < ratingIntentSchemaVersion) fail(CoreErrorCode::MigrationRequired, "Rating selection needs the rating schema");
         std::optional<Transaction> read;
         if (db->writable) read.emplace(db->sql, false);
         return selectFileRating(db->sql, path);
@@ -1024,7 +1058,7 @@ CoreResult<std::optional<RatingSelection>> CoreStore::ratingSelection(std::strin
 CoreResult<std::vector<RatingReviewRow>> CoreStore::ratingReview(std::optional<std::int64_t> before) const
 {
     return storeResult([&] {
-        if (!db || db->version < schemaVersion) fail(CoreErrorCode::Unopened, "Rating store is unavailable");
+        if (!db || db->version < ratingIntentSchemaVersion) fail(CoreErrorCode::Unopened, "Rating store is unavailable");
         return readRatingReview(db->sql, before);
     });
 }
@@ -1032,7 +1066,7 @@ CoreResult<std::vector<RatingReviewRow>> CoreStore::ratingReview(std::optional<s
 CoreResult<std::vector<RatingSplitChoice>> CoreStore::ratingSplits(std::string_view recording) const
 {
     return storeResult([&] {
-        if (!db || db->version < schemaVersion) fail(CoreErrorCode::Unopened, "Rating store is unavailable");
+        if (!db || db->version < ratingIntentSchemaVersion) fail(CoreErrorCode::Unopened, "Rating store is unavailable");
         checkIdentity(recording, "recording");
         return readRatingSplits(db->sql, recording);
     });
@@ -1042,7 +1076,7 @@ CoreResult<std::vector<RatingReviewRow>> CoreStore::ratingDifferences(std::strin
     std::optional<std::string_view> split) const
 {
     return storeResult([&] {
-        if (!db || db->version < schemaVersion) fail(CoreErrorCode::Unopened, "Rating store is unavailable");
+        if (!db || db->version < ratingIntentSchemaVersion) fail(CoreErrorCode::Unopened, "Rating store is unavailable");
         checkIdentity(recording, "recording");
         return readRatingDifferences(db->sql, recording, split);
     });
@@ -1051,7 +1085,7 @@ CoreResult<std::vector<RatingReviewRow>> CoreStore::ratingDifferences(std::strin
 CoreResult<std::vector<RatingJournalEntry>> CoreStore::ratingJournals(std::int64_t after) const
 {
     return storeResult([&] {
-        if (!db || db->version < schemaVersion) fail(CoreErrorCode::Unopened, "Rating store is unavailable");
+        if (!db || db->version < ratingIntentSchemaVersion) fail(CoreErrorCode::Unopened, "Rating store is unavailable");
         std::vector<RatingJournalEntry> result;
         if (!localRatingInstallation(db->sql)) return result;
         Query rows(db->sql, R"(SELECT p.intent,p.attempt,p.manifest,p.settled
@@ -1202,6 +1236,7 @@ CoreResult<void> CoreStore::settleRatingPublication(std::int64_t intent, std::st
         if (updateDisposition || journal || state == RatingIntentState::Pending || state == RatingIntentState::Published)
             recordStamp(db->sql);
         if (capture) {
+            db->sql.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
             queueBindingChanges(db->sql, captureChange.invalidation);
             const bool obligation = recordInvalidation(db->sql, captureChange);
             db->sources.commit(tx, captureChange, {}, [&] { verifyFileRead(db->sql, *capture); });
@@ -1221,7 +1256,7 @@ CoreResult<std::vector<RatingIntentStatus>> CoreStore::ratingIntents(std::string
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
-        if (db->version < schemaVersion) fail(CoreErrorCode::MigrationRequired, "Rating intents need the rating schema");
+        if (db->version < ratingIntentSchemaVersion) fail(CoreErrorCode::MigrationRequired, "Rating intents need the rating schema");
         if (!edit.empty()) checkIdentity(edit, "edit");
         if (after < 0 || !limit || limit > maxRatingIntentPage)
             fail(CoreErrorCode::ResourceRefused, "Invalid rating intent page");
@@ -1233,7 +1268,7 @@ CoreResult<RatingMirrorClaim> CoreStore::ratingMirrorClaim(std::int64_t intent, 
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
-        if (db->version < schemaVersion) fail(CoreErrorCode::MigrationRequired, "Rating claims need the rating schema");
+        if (db->version < ratingIntentSchemaVersion) fail(CoreErrorCode::MigrationRequired, "Rating claims need the rating schema");
         std::optional<Transaction> read;
         if (db->writable) read.emplace(db->sql, false);
         return readRatingClaim(db->sql, intent, attempt);
@@ -1309,6 +1344,8 @@ void CoreStore::startSourceIndex(std::shared_ptr<PublishedSources> output, const
 void CoreStore::commitSources(Transaction &tx, const CatalogueCommit &change,
     const std::function<bool()> &cancelled)
 {
+    if (change.changed)
+        db->sql.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
     db->sources.commit(tx, change, cancelled);
 }
 
@@ -1374,6 +1411,19 @@ CoreResult<bool> CoreStore::fileBindingWorkReady(const ApplyFileBindings &policy
                 UNION ALL SELECT 1 FROM ops_binding_restore WHERE ?4 AND status='pending' LIMIT 1)",
                 RowId(policy.fileTags), RowId(policy.recordingMbids),
                 RowId(policy.localMoves && !policy.roots.empty()), RowId(policy.restoredBindings && !policy.roots.empty())).next();
+    });
+}
+
+CoreResult<LocalCatalogueRevision> CoreStore::localCatalogueRevision() const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < catalogueRevisionSchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Local catalogue revision requires a Core schema upgrade");
+        Query row(db->sql, R"(SELECT local_generation, writer_origin, revision FROM core_meta
+            CROSS JOIN ops_catalogue_revision c WHERE core_meta.singleton=1 AND c.singleton=1)");
+        if (!row.next()) fail(CoreErrorCode::Storage, "Core catalogue revision is missing");
+        return LocalCatalogueRevision{std::string(row.text(0)), std::string(row.text(1)), row.integer(2)};
     });
 }
 

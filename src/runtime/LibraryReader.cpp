@@ -1,13 +1,12 @@
 #include "runtime/LibraryReader.h"
+#include "runtime/LocalCatalogue.h"
 
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "db/SqlUtil.h"
 #include "domain/CoreStore.h"
-#include "musicdata/ReaderRules.h"
 #include "features/FeatureStore.h"
-#include "scanner/TagReader.h"
 #include "scrobble/ListenHistoryStore.h"
 
 #include <QFileInfo>
@@ -20,31 +19,7 @@
 #include <tuple>
 
 namespace {
-struct BrowseFile {
-    QString path;
-    QString file;
-    qint64 version;
-    int medium, position;
-    QString title;
-    LocalCatalogueIdentity identity;
-};
-
-struct BrowseAlbum {
-    Album display;
-    QVector<BrowseFile> sources;
-};
-
-struct BrowseArtist {
-    Artist display;
-    QMap<QString, BrowseAlbum> albums;
-};
-
-struct BrowseIndex {
-    std::string stamp;
-    std::optional<std::vector<std::string>> roots;
-    bool showPlaceholders = true;
-    QMap<QString, BrowseArtist> artists;
-};
+using namespace LocalCatalogue;
 
 class ReadStores final {
 public:
@@ -164,59 +139,6 @@ T requireRead(CoreResult<T> result)
     if constexpr (!std::is_void_v<T>) return std::move(*result);
 }
 
-QString representablePath(std::string_view native)
-{
-    const QByteArrayView bytes(native.data(), static_cast<qsizetype>(native.size()));
-    const auto path = QFile::decodeName(bytes.toByteArray());
-    return QFile::encodeName(path) == bytes ? path : QString{};
-}
-
-std::optional<std::vector<std::string>> configuredLocalRoots(ReadStores &owned, const QString &directory)
-{
-    SqlUtil::ErrorCapture failures;
-    const auto configured = owned.library.localExplorerScope(directory);
-    if (!failures.error().isEmpty())
-        throw AsyncStoreRejection(failures.error().toStdString());
-    if (!configured) return std::nullopt;
-
-    std::vector<std::string> enabled;
-    enabled.reserve(configured->size());
-    for (const auto &root : *configured) enabled.push_back(QFile::encodeName(root).toStdString());
-    // A containing enabled root covers any nested enabled source.
-    std::ranges::sort(enabled, {}, &std::string::size);
-    std::vector<std::string> visible;
-    for (auto &root : enabled) {
-        if (std::ranges::none_of(visible, [&root](const auto &parent) {
-            return root == parent || root.starts_with(parent == "/" ? parent : parent + '/');
-        })) visible.push_back(std::move(root));
-    }
-    return visible;
-}
-
-std::pair<Track, MetadataBlob::FullMetadata> projectLocalFile(const LocalDirectoryFile &file, const QString &path)
-{
-    const QFileInfo info(path);
-    Track track;
-    track.path = path;
-    track.filename = info.fileName();
-    track.parentDir = info.absolutePath();
-    track.fileSize = file.signature.size;
-    track.fileMtime = file.signature.mtimeSeconds;
-    track.codec = info.suffix().toLower();
-    track.durationMs = file.durationMs;
-    track.localFile = LocalFileIdentity{QString::fromUtf8(file.id.data(), file.id.size()), file.placementVersion, file.observed};
-    MetadataBlob::FullMetadata tags;
-    if (!file.archive.empty()) {
-        const auto archive = QByteArray::fromRawData(reinterpret_cast<const char *>(file.archive.data()), file.archive.size());
-        constexpr qint64 maxCaptureBytes = 256 * 1024;
-        auto captured = MetadataBlob::decodeChecked(archive, file.archiveSize, maxCaptureBytes);
-        if (!captured) throw AsyncStoreRejection("Invalid local file capture");
-        tags = std::move(*captured);
-        TagReader::applyCapturedTags(track, tags);
-    }
-    return std::make_pair(std::move(track), std::move(tags));
-}
-
 struct DirectoryBudget {
     void accept(qsizetype bytes)
     {
@@ -229,7 +151,7 @@ struct DirectoryBudget {
 LibraryReader::DirectoryRows selectedDirectory(const CorePath &path, ReadStores &owned,
     const QString &directory, const std::function<bool()> &cancelled)
 {
-    const auto scope = configuredLocalRoots(owned, directory);
+    const auto scope = configuredLocalRoots(owned.library, directory);
     if (cancelled()) return {};
     auto core = requireRead(CoreStore::open(path));
     LibraryReader::DirectoryRows rows;
@@ -260,6 +182,7 @@ LibraryReader::DirectoryRows selectedDirectory(const CorePath &path, ReadStores 
         if (files.contains(display)) return;
         auto projected = projectLocalFile(file, display);
         auto &track = projected.first;
+        applyLocalRating(core, track, QString::fromUtf8(file.recording.data(), file.recording.size()), cancelled);
         budget.accept(sizeof(Track) + display.size() * sizeof(QChar) * 3
             + std::max<qint64>(file.archiveSize, 0));
         files.insert(display);
@@ -277,7 +200,7 @@ LibraryReader::DirectoryRows selectedDirectory(const CorePath &path, ReadStores 
     };
     rows.directories = sortDirectories();
     if (!directory.isEmpty() && rows.directories.isEmpty() && rows.tracks.isEmpty()) {
-        requireRead(core.visitLocalDirectory({}, configuredLocalRoots(owned, {}), {addDirectory, {}}, cancelled));
+        requireRead(core.visitLocalDirectory({}, configuredLocalRoots(owned.library, {}), {addDirectory, {}}, cancelled));
         rows.rootDirectories = sortDirectories();
     }
     std::sort(rows.tracks.begin(), rows.tracks.end(), [](const Track &a, const Track &b) {
@@ -287,244 +210,26 @@ LibraryReader::DirectoryRows selectedDirectory(const CorePath &path, ReadStores 
     return rows;
 }
 
-QString displayText(std::string_view text)
-{
-    return QString::fromUtf8(text.data(), static_cast<qsizetype>(text.size()));
-}
-
-QStringList displayIds(const std::vector<std::string> &ids)
-{
-    QStringList result;
-    for (const auto &id : ids) result.push_back(displayText(id));
-    return result;
-}
-
-namespace musicdata = muzaiten::musicdata;
-using musicdata::Value;
-using musicdata::member;
-using musicdata::textMember;
-
-const Value *editionField(const LocalEdition &edition, std::string_view name)
-{
-    // A concrete held edition supplies its own layout and credits. Where the
-    // body has no value, use the installation-trusted metadata projection.
-    if (const auto *held = member(edition.layout, name); held && !std::holds_alternative<std::monostate>(held->data))
-        return held;
-    const auto found = std::ranges::find(edition.metadata.fields, name, &MetadataField::name);
-    return found == edition.metadata.fields.end() || !found->conflicts.empty() ? nullptr : &found->value;
-}
-
-int slotPosition(const Value &body)
-{
-    const auto *position = musicdata::get<std::uint64_t>(member(body, "position"));
-    return position && std::in_range<int>(*position) ? static_cast<int>(*position) : 0;
-}
-
-struct BrowseCredits {
-    QString label;
-    QStringList ids;
-    QStringList canonical;
-};
-
-BrowseCredits browseCredits(const Value *value, CoreStore &core, QHash<QString, QString> &aliases)
-{
-    BrowseCredits result;
-    QString join;
-    for (const auto &credit : musicdata::items(value)) {
-        const auto id = displayText(textMember(credit, "artist"));
-        auto name = displayText(textMember(credit, "name"));
-        if (id.isEmpty()) continue;
-        if (name.isEmpty()) {
-            const auto held = requireRead(core.find(id.toStdString()));
-            if (held) name = displayText(textMember(musicdata::decodeRecord(held->body), "name"));
-        }
-        auto canonical = aliases.constFind(id);
-        if (canonical == aliases.cend())
-            canonical = aliases.insert(id, displayText(requireRead(core.localArtistCanonical(id.toStdString()))));
-        result.label += join + name;
-        const auto *separator = musicdata::get<std::string>(member(credit, "join"));
-        join = separator ? displayText(*separator) : QStringLiteral(" / ");
-        result.ids.push_back(id);
-        result.canonical.push_back(*canonical);
-    }
-    return result;
-}
-
-struct EditionSummary {
-    struct Slot {
-        int medium = 0, position = 0;
-        QString title;
-    };
-
-    QString title, released, originalReleased;
-    BrowseCredits credits;
-    QHash<QString, Slot> layout;
-};
-
-QString browseText(const Value *field)
-{
-    const auto *text = musicdata::get<std::string>(field);
-    return text ? displayText(*text) : QString{};
-}
-
-void spendBrowseBytes(qsizetype &remaining, qsizetype bytes)
-{
-    remaining -= bytes;
-    if (remaining < 0) throw AsyncStoreRejection("The local catalogue exceeds the browse memory limit");
-}
-
-EditionSummary summarizeEdition(CoreStore &core, std::string_view release, QHash<QString, QString> &aliases,
-    qsizetype &budget, const std::function<bool()> &cancelled)
-{
-    const auto edition = requireRead(core.localEdition(release, {{}, cancelled}));
-    EditionSummary summary;
-    summary.title = browseText(editionField(edition, "title"));
-    summary.released = browseText(editionField(edition, "released"));
-    summary.originalReleased = browseText(editionField(edition, "original_released"));
-    summary.credits = browseCredits(editionField(edition, "credits"), core, aliases);
-    spendBrowseBytes(budget, sizeof(EditionSummary)
-        + 2 * (summary.title.size() + summary.credits.label.size() + 96 * summary.credits.ids.size()));
-    for (const auto &medium : musicdata::items(member(edition.layout, "media"))) {
-        for (const auto &track : musicdata::items(member(medium, "tracks"))) {
-            const auto id = displayText(textMember(track, "id"));
-            const auto title = displayText(textMember(track, "title"));
-            spendBrowseBytes(budget, sizeof(EditionSummary::Slot) + 2 * (id.size() + title.size()));
-            summary.layout.insert(id, {slotPosition(medium), slotPosition(track), title});
-        }
-    }
-    return summary;
-}
-
-BrowseIndex makeBrowseIndex(CoreStore &core, std::string stamp,
-    std::optional<std::vector<std::string>> roots, bool showPlaceholders, const std::function<bool()> &cancelled)
-{
-    BrowseIndex result{std::move(stamp), std::move(roots), showPlaceholders, {}};
-    QHash<QString, QString> aliases;
-    QHash<QString, EditionSummary> editions;
-    qsizetype budget = 128 * 1024 * 1024;
-    requireRead(core.visitLocalCatalogue(result.roots, [&](LocalCatalogueFile file) {
-        if (!showPlaceholders && file.observedRecording.empty()) return;
-        const auto path = representablePath(file.path);
-        if (path.isEmpty()) return;
-        const auto fileId = displayText(file.file);
-        const auto dir = QFileInfo(path).absolutePath();
-        bool hasEdition = false;
-        const auto add = [&](const LocalCatalogueFile::Membership *membership) {
-            LocalCatalogueIdentity identity;
-            identity.observedRecording = displayText(file.observedRecording);
-            identity.recording = displayText(membership ? membership->recording : file.observedRecording);
-            const EditionSummary *edition = nullptr;
-            EditionSummary::Slot slot;
-            if (membership) {
-                const auto &source = membership->source;
-                identity.canonicalRecording = displayText(membership->canonicalRecording);
-                identity.sourceLinks = displayIds(source.links);
-                identity.playLinks = displayIds(source.playsRecording);
-                if (source.release) {
-                    identity.release = displayText(*source.release);
-                    identity.slot = displayText(source.target);
-                    auto held = editions.constFind(identity.release);
-                    if (held == editions.cend())
-                        held = editions.insert(identity.release, summarizeEdition(core, *source.release, aliases, budget, cancelled));
-                    edition = &*held;
-                    slot = edition->layout.value(identity.slot);
-                }
-            }
-            const auto observedRelease = displayText(file.observedRelease);
-            if (!edition) identity.release = observedRelease;
-            const bool sameObservation = identity.release == observedRelease;
-            const auto releaseField = [&](std::string_view name) -> const Value * {
-                return sameObservation ? member(file.releaseFields, name) : nullptr;
-            };
-            auto credits = edition ? edition->credits : BrowseCredits{};
-            if (credits.ids.isEmpty()) credits = browseCredits(releaseField("credits"), core, aliases);
-            identity.albumArtists = credits.ids;
-            if (credits.ids.isEmpty() && sameObservation)
-                credits = browseCredits(member(file.performerFields, "credits"), core, aliases);
-            identity.artistKey = credits.canonical.isEmpty()
-                ? QStringLiteral("core-file-artist/") + fileId
-                : QStringLiteral("core-artist/") + credits.canonical.join(u'/');
-            identity.albumKey = edition ? identity.release : QStringLiteral("core-file-album/") + fileId;
-            spendBrowseBytes(budget, sizeof(BrowseFile) + sizeof(BrowseAlbum) + sizeof(BrowseArtist)
-                + 2 * (path.size() + identity.artistKey.size() + identity.albumKey.size() + credits.label.size()
-                    + (identity.sourceLinks.size() + identity.playLinks.size()) * 48));
-
-            auto &artist = result.artists[identity.artistKey];
-            if (artist.display.browseId.isEmpty()) {
-                artist.display.browseId = identity.artistKey;
-                artist.display.name = credits.label.isEmpty() ? QStringLiteral("Unknown artist") : credits.label;
-                artist.display.browseDetail = dir;
-                if (!credits.ids.isEmpty()) artist.display.browseDetail += u'\n' + credits.ids.join(QStringLiteral(", "));
-            }
-            auto &album = artist.albums[identity.albumKey];
-            if (album.display.browseId.isEmpty()) {
-                album.display.browseId = identity.albumKey;
-                album.display.albumArtistName = artist.display.name;
-                album.display.title = edition && !edition->title.isEmpty() ? edition->title : browseText(releaseField("title"));
-                if (album.display.title.isEmpty()) album.display.title = QStringLiteral("Unknown release");
-                album.display.date = edition && !edition->released.isEmpty() ? edition->released : browseText(releaseField("released"));
-                album.display.originalDate = edition && !edition->originalReleased.isEmpty()
-                    ? edition->originalReleased : browseText(releaseField("original_released"));
-                album.display.representativeDir = dir;
-                album.display.browseDetail = edition ? dir + u'\n' + identity.release
-                                                     : QStringLiteral("File observation: %1").arg(path);
-            }
-            album.display.addedMtime = std::max(album.display.addedMtime, static_cast<qint64>(file.modified));
-            album.sources.push_back({path, fileId, file.placementVersion, slot.medium, slot.position, std::move(slot.title), std::move(identity)});
-        };
-        QHash<QString, const LocalCatalogueFile::Membership *> slotsById;
-        for (const auto &membership : file.memberships) {
-            if (!membership.source.release) continue;
-            const auto slot = displayText(membership.source.target);
-            const auto entry = slotsById.find(slot);
-            if (entry == slotsById.end()) slotsById.insert(slot, &membership);
-            else entry.value() = nullptr;
-        }
-        for (const auto *membership : slotsById) {
-            if (!membership) continue;
-            hasEdition = true;
-            add(membership);
-        }
-        if (!hasEdition) {
-            // Recording-only evidence stays scoped to this file. Competing
-            // accepted recordings cannot pick a shared release or recording.
-            add(file.memberships.size() == 1 && !file.memberships.front().source.release
-                ? &file.memberships.front() : nullptr);
-        }
-    }, cancelled));
-    for (auto &artist : result.artists) {
-        if (cancelled()) return {};
-        artist.display.albumCount = static_cast<int>(artist.albums.size());
-        for (auto &album : artist.albums) {
-            QSet<QString> slotsSeen;
-            std::ranges::sort(album.sources, [](const BrowseFile &a, const BrowseFile &b) {
-                return std::tie(a.medium, a.position, a.path, a.file, a.identity.slot, a.identity.recording)
-                    < std::tie(b.medium, b.position, b.path, b.file, b.identity.slot, b.identity.recording);
-            });
-            for (const auto &source : album.sources)
-                slotsSeen.insert(source.identity.slot.isEmpty() ? source.file : source.identity.slot);
-            album.display.trackCount = static_cast<int>(slotsSeen.size());
-        }
-    }
-    return result;
-}
-
 LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores &owned,
     const LibraryReader::CatalogueQuery &query, const std::function<bool()> &cancelled)
 {
     using Page = LibraryReader::CatalogueQuery::Page;
-    auto roots = configuredLocalRoots(owned, {});
+    auto roots = configuredLocalRoots(owned.library, {});
     if (roots) std::ranges::sort(*roots);
     auto core = requireRead(CoreStore::open(path));
-    auto stamp = requireRead(core.committedWriteStamp());
-    if (owned.browse.stamp != stamp || owned.browse.roots != roots || owned.browse.showPlaceholders != query.showPlaceholders)
-        owned.browse = makeBrowseIndex(core, std::move(stamp), std::move(roots), query.showPlaceholders, cancelled);
+    auto revision = requireRead(core.localCatalogueRevision());
+    const bool needsBrowse = query.selectedFiles.isEmpty()
+        || std::ranges::any_of(query.selectedFiles, [](const Track &track) { return track.localCatalogue.has_value(); });
+    if (needsBrowse
+        && (owned.browse.revision != revision || owned.browse.roots != roots || owned.browse.showPlaceholders != query.showPlaceholders))
+        owned.browse = makeBrowseIndex(core, std::move(revision), roots, query.showPlaceholders, cancelled);
 
     LibraryReader::CatalogueRows result;
     if (query.page == Page::Artists) {
         for (const auto &artist : owned.browse.artists) result.artists.push_back(artist.display);
         std::stable_sort(result.artists.begin(), result.artists.end(), [](const Artist &a, const Artist &b) {
-            return QString::localeAwareCompare(a.name, b.name) < 0;
+            const int order = QString::localeAwareCompare(a.name, b.name);
+            return order != 0 ? order < 0 : a.browseId < b.browseId;
         });
         return result;
     }
@@ -544,15 +249,8 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                     if (expected
                         && (expected->localFile->observed != file.observed || expected->localFile->placementVersion != file.placementVersion))
                         return;
-                    auto projected = projectLocalFile(file, source.path);
-                    auto &track = projected.first;
-                    track.localCatalogue = identity;
-                    track.albumArtistName = album.display.albumArtistName;
-                    track.albumTitle = album.display.title;
-                    if (source.position > 0) track.trackNumber = source.position;
-                    if (source.medium > 0) track.discNumber = source.medium;
-                    if (!source.title.isEmpty()) track.title = source.title;
-                    if (track.title.isEmpty()) track.title = track.filename;
+                    auto track = projectBrowseFile(file, source, album.display);
+                    applyLocalRating(core, track, identity.recording, cancelled);
                     if (acceptedKeys.contains(track.selectionKey())) return;
                     budget.accept(sizeof(Track) + 6 * source.path.size() + std::max<qint64>(file.archiveSize, 0));
                     acceptedKeys.insert(track.selectionKey());
@@ -563,7 +261,24 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
     };
     if (!query.selectedFiles.isEmpty()) {
         for (const auto &track : query.selectedFiles) {
-            if (!track.localCatalogue) continue;
+            if (cancelled()) return {};
+            if (!track.localFile) {
+                if (!track.localCatalogue) result.tracks.push_back(track);
+                continue;
+            }
+            if (!track.localCatalogue) {
+                const auto native = QFile::encodeName(track.path).toStdString();
+                if (representablePath(native) != track.path || (roots && std::ranges::none_of(*roots, [&](const auto &root) {
+                    return native.starts_with(root == "/" ? root : root + '/');
+                }))) continue;
+                requireRead(core.visitLocalFile(native, {track.localFile->id.toStdString(), track.localFile->placementVersion},
+                    [&](const LocalDirectoryFile &file) {
+                        if (file.observed == track.localFile->observed)
+                            result.tracks.push_back(projectLocalFile(file, track.path).first);
+                    }));
+                continue;
+            }
+            acceptedKeys.clear();
             const auto artist = owned.browse.artists.constFind(track.localCatalogue->artistKey);
             if (artist == owned.browse.artists.cend()) continue;
             const auto album = artist->albums.constFind(track.localCatalogue->albumKey);
@@ -634,7 +349,7 @@ void LibraryReader::localFileDetails(QObject *context, Track track,
             const auto parentPath = QFileInfo(track.path).absolutePath();
             const QFileInfo parent(parentPath);
             if (!parent.isDir() || parent.isSymLink()) return;
-            const auto scope = configuredLocalRoots(owned, parentPath);
+            const auto scope = configuredLocalRoots(owned.library, parentPath);
             if (scope && std::ranges::none_of(*scope, [&](const auto &root) {
                 return native.starts_with(root == "/" ? root : root + '/');
             })) return;
@@ -642,7 +357,11 @@ void LibraryReader::localFileDetails(QObject *context, Track track,
             auto core = requireRead(CoreStore::open(*path));
             requireRead(core.visitLocalFile(native, {track.localFile->id.toStdString(), track.localFile->placementVersion},
                 [&](const LocalDirectoryFile &file) {
-                    if (file.observed == track.localFile->observed) *value = projectLocalFile(file, track.path);
+                    if (file.observed != track.localFile->observed) return;
+                    *value = projectLocalFile(file, track.path);
+                    const auto recording = track.localCatalogue ? track.localCatalogue->recording
+                        : QString::fromUtf8(file.recording.data(), file.recording.size());
+                    applyLocalRating(core, (*value)->first, recording, cancelled);
                 }));
         }, [value, done = std::move(done)](auto id, auto completedRevision, auto status, auto error) {
             done(localResult(id, completedRevision, status, std::move(error), std::move(*value)));

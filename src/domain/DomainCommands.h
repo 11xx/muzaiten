@@ -169,6 +169,7 @@ struct CoreCommandOutcome {
     std::optional<FileCaptureAdmission> fileCapture = {};
     std::optional<BindingRunOutcome> bindings = {};
     std::vector<RatingTargetDecision> ratingTargets = {};
+    bool catalogueChanged = false; // live notification, excluded from receipts
 };
 
 struct ListenCommand {

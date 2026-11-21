@@ -16,7 +16,14 @@ inline constexpr int placementSchemaVersion = 8;
 inline constexpr int captureSchemaVersion = 9;
 inline constexpr int scannerSourceSchemaVersion = 10;
 inline constexpr int bindingSchemaVersion = 11;
-inline constexpr int schemaVersion = 12;
+inline constexpr int ratingIntentSchemaVersion = 12;
+inline constexpr int catalogueRevisionSchemaVersion = 13;
+inline constexpr int schemaVersion = catalogueRevisionSchemaVersion;
+
+inline constexpr const char *catalogueRevisionSchema = R"(CREATE TABLE ops_catalogue_revision(
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    revision INTEGER NOT NULL DEFAULT 0
+))";
 
 // The exact definitions are also the constant-size installation check.
 inline constexpr const char *catalogueSchema[] = {

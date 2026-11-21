@@ -884,6 +884,11 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         if (placements)
             for (const auto &file : commit.changedLocalFiles) queueBindingFile(db, file);
     }
+    outcome.catalogueChanged = capture || defer || commit.changedFileRoot
+        || ((placements || bindings) && outcome.changed)
+        || ((edit || split || batch || trust || observation) && commit.changed);
+    if (outcome.catalogueChanged)
+        db.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
     const auto result = encodeOutcome(outcome);
     write(db, "INSERT INTO ops_command VALUES(?1,?2,?3,?4,?5)", command.id, kind, ByteView(body),
         ByteView(result), static_cast<RowId>(*outcome.acceptedFrontier));

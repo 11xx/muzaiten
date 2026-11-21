@@ -40,16 +40,16 @@ def state(directory, core_version):
             added |= {"ops_file_capture", "ops_file_failure", "ops_file_scan_result"}
             added |= {"ops_file_root_unavailable", "ops_file_slot_assertion"}
             added |= {"ops_rating_act", "ops_rating_intent", "ops_rating_publication"}
-            assert names & added == (added if version == 12 else set())
-            if version == 12:
+            assert names & added == (added if version == 13 else set())
+            if version == 13:
                 assert all(db.execute(f'SELECT count(*) FROM "{name}"').fetchone() == (0,) for name in added)
             binding = {name for name in names if name.startswith("ops_binding_")}
-            if store == "core.sqlite" and version == 12:
+            if store == "core.sqlite" and version == 13:
                 assert db.execute("SELECT count(*) FROM ops_binding_installation").fetchone() == (1,)
                 assert all(db.execute(f'SELECT count(*) FROM "{name}"').fetchone() == (0,)
                            for name in binding - {"ops_binding_installation"})
             result[store] = {name: sorted(db.execute(f'SELECT * FROM "{name}"').fetchall(), key=repr)
-                             for name in names - added - binding}
+                             for name in names - added - binding - {"ops_catalogue_revision"}}
         result[store]["witness"] = file.with_name(f"{store}.accepted").read_bytes()
     return result
 
@@ -77,13 +77,13 @@ def upgrade(root, label, info):
         env={"MZT_TEST_DENY_PLACEMENT_MIGRATION": "1"})
     assert state(directory, 7) == before and file.read_bytes() == original
     run([sources, "--reopen", root, generation, *info["recordings"]])
-    assert state(directory, 12) == before
+    assert state(directory, 13) == before
     run([sources, "--reopen", root, generation, *info["recordings"]])
-    assert state(directory, 12) == before
+    assert state(directory, 13) == before
     command, frontier = ("trust-index-fixture", 1) if label == "sources" else ("old-grant", 2)
     actor = "origin_00000000000000000000000005"
     assert run([paired, root, generation, "trust", command, actor, "grant"]).splitlines()[0] == f"core {frontier} 1"
-    assert state(directory, 12) == before
+    assert state(directory, 13) == before
     if label == "sources":
         baseline = run([paired, root, generation, "read"]).splitlines()[0]
         assert baseline == "cut 2 1 2 2 2 0 1"

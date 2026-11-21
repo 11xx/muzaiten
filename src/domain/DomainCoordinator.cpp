@@ -468,21 +468,13 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreComm
     const bool affectsBindings = std::holds_alternative<AdmitCatalogue>(command.body)
         || std::holds_alternative<SetOriginTrust>(command.body) || std::holds_alternative<AdmitObservation>(command.body)
         || std::holds_alternative<SplitRatingBinding>(command.body);
-    const bool affectsBrowse = affectsBindings
-        || std::holds_alternative<UpdateFilePlacements>(command.body)
-        || std::holds_alternative<CompleteFileCapture>(command.body)
-        || std::holds_alternative<DeferFileCapture>(command.body)
-        || std::holds_alternative<FinishFileScan>(command.body)
-        || std::holds_alternative<ApplyFileBindings>(command.body);
-    if (affectsBrowse) {
-        reply = [this, reply = std::move(reply), affectsBindings](CoreResult<CoreCommandOutcome> result) {
-            if (result && result->changed && !result->replayed) {
-                if (affectsBindings) notifyBindingEvidence();
-                notifyCatalogueChange();
-            }
-            if (reply) reply(std::move(result));
-        };
-    }
+    reply = [this, reply = std::move(reply), affectsBindings](CoreResult<CoreCommandOutcome> result) {
+        if (result && !result->replayed) {
+            if (affectsBindings && result->changed) notifyBindingEvidence();
+            if (result->catalogueChanged) notifyCatalogueChange();
+        }
+        if (reply) reply(std::move(result));
+    };
     return dispatch<CoreCommandOutcome>(lanes->core, requester,
         [command = std::move(command), invalidated](CoreStore &store, const std::function<bool()> &stop) {
             return store.execute(command, stop, *invalidated);

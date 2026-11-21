@@ -811,6 +811,7 @@ set(MUZAITEN_RUNTIME_SOURCES
     src/runtime/CoreClient.cpp
     src/runtime/ImportService.cpp
     src/runtime/LibraryReader.cpp
+    src/runtime/LocalCatalogue.cpp
     src/runtime/LibraryWriter.cpp
     src/runtime/OutputController.cpp
     src/runtime/PlaybackStateKeeper.cpp

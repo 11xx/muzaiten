@@ -19,7 +19,7 @@ again before seeding the file.
 
 Use `CoreStore::open` to pin a read-only Core snapshot. The generation
 coordinator opens the write owner. The file marker is `MZCO` and the
-current schema version is 8. Opening checks the physical SQLite header
+current schema version is 13. Opening checks the physical SQLite header
 before normal SQLite journal handling. The effective
 version, table definitions and installation identity are verified in one
 SQLite snapshot. A checkpointed header can still show schema 1 while a
@@ -391,7 +391,10 @@ rating authority.
 The artist sidebar, album grid, track table and Music Explorer use the
 selected Core generation for local browsing. The sidebar follows accepted
 artist aliases for album credits. Edition rows retain the original held
-release and slot IDs. The source projection supplies the accepted
+release and slot IDs. A single-file scanner observation can share a display
+album with compatible observations from the same directory. The display
+album does not supply a shared release, same-as assertion or album rating
+target. Independent memberships and held editions keep their own rows. The source projection supplies the accepted
 file-to-slot and slot-to-recording evidence. A file with no unambiguous
 slot stays selectable through its own observation. The displayed title,
 performer credit and stated external identifiers carry no binding authority.
@@ -404,13 +407,20 @@ action. Selection, narrowing, marks and expansion use Core identities,
 including when the visible labels match.
 
 The read worker keeps an in-memory projection of artists, editions and file
-coordinates for one selected generation, committed Core stamp and enabled
+coordinates for one selected installation, catalogue revision and enabled
 source scope. Enumeration reads the persisted accepted-source projection and
 current observation fields without opening audio files or decompressing tag
 archives. A warm release lookup hydrates only its source rows. A committed
 catalogue or placement change schedules a refresh and supersedes older UI
 requests. The projection is reconstructed from a current Core snapshot
-after restart or a scope change. It has no durable schema.
+after restart or a scope change.
+
+Core schema 13 stores a single catalogue revision row. Catalogue and file
+changes advance it in the transaction that owns the change. Scan bookkeeping,
+unchanged scans, command replays and rating publication receipts leave the
+revision alone. The write stamp and accepted witnesses track recovery
+separately. The schema-12 upgrade adds the revision row and preserves
+existing records, placements, bindings, rating state and accepted witnesses.
 
 A selected Core file keeps its store ownership in both the Library Explorer
 and the catalogue panels. Rating and playlist actions require the service
@@ -420,8 +430,9 @@ mirroring.
 The catalogue dispatches exact files to the active player. Durable queue and
 playlist identity, release rating edits, preference writes and radio depend
 on their Core services. Track stars can display the rating observed in the
-selected file. Browse panels never read legacy local ratings or use a
-legacy album-title update for a Core edition. MPD, the default legacy
+selected file and the active listener rating on its recording. Core panels
+decline release-wide rating actions until a release rating service can
+authorize the edit. MPD, the default legacy
 library and the separate Library Explorer keep their own read routes.
 
 ## Completed file tag observations
