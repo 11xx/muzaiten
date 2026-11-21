@@ -353,6 +353,77 @@ def snapshots(root):
           f" both writers acknowledged at {write_return} us while the scan held {wal} WAL bytes")
 
 
+def witness(pair, store):
+    return Path(f"{getattr(pair, store)}.accepted")
+
+
+def stamp(path):
+    return state(path, "SELECT serial,token FROM ops_stamp ORDER BY serial DESC LIMIT 1")[0][0]
+
+
+def lagging(root, mode):
+    pair = Pair(single, core_caller, root)
+    pair.call("init")
+    pair.core("recording", row("recording"))
+    pair.call(mode, A2, B if mode == "unwitnessed-core" else R)
+    for store in ("file", "history"):
+        accepted = witness(pair, store).read_text().splitlines()
+        serial, token = stamp(getattr(pair, store))
+        assert accepted[1:3] == [str(serial), token], (mode, store, accepted, serial)
+
+
+def cross_rewind(root, rewound, *, core_only=False):
+    pair = Pair(single, core_caller, root)
+    pair.call("init")
+    initial = [row("recording")]
+    if core_only:
+        initial.append(row("recording", 2))
+    pair.core("first-recording", *initial)
+    pair.single("listen", A1, "-", R, 100)
+    assert pair.cut().endswith(" 1")
+    files = (pair.file, witness(pair, "file"), pair.history, witness(pair, "history"))
+    first = {path: path.read_bytes() for path in files}
+    if rewound == "file":
+        pair.core("second-recording", *([] if core_only else [row("recording", 2)]))
+    target = B if rewound == "file" else R
+    pair.single("listen", A2, "-", target, 200)
+    assert pair.cut().endswith(" 1")
+    second = {path: path.read_bytes() for path in files}
+    for path in (getattr(pair, rewound), witness(pair, rewound)):
+        path.write_bytes(first[path])
+    rejected = {path: path.read_bytes() for path in files}
+    pair.call("read", fail="acknowledged write witness")
+    assert {path: path.read_bytes() for path in files} == rejected
+    for path, data in first.items():
+        path.write_bytes(data)
+    assert pair.call("read", R, A1).startswith("held 1 1\n")
+    assert pair.call("read", target, A2).startswith(f"held {int(target == R or core_only)} 0\n")
+    for path, data in second.items():
+        path.write_bytes(data)
+    assert pair.call("read", target, A2).startswith("held 1 1\n")
+
+
+def rewind_schema(root):
+    pair = Pair(single, core_caller, root)
+    pair.call("init")
+    pair.core("recording", row("recording"))
+    with closing(sqlite3.connect(pair.history)) as db:
+        with db:
+            objects = db.execute("SELECT type,name FROM sqlite_master WHERE name GLOB 'history_count_*'"
+                                 " ORDER BY CASE type WHEN 'table' THEN 1 ELSE 0 END").fetchall()
+            for kind, name in objects:
+                db.execute(f"DROP {kind} IF EXISTS {name}")
+            db.execute("PRAGMA user_version=2")
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    before = pair.history.read_bytes()
+    pair.single("listen", A2, "-", R, 1234)
+    assert state(pair.history, "PRAGMA user_version") == [[(4,)]]
+    pair.history.write_bytes(before)
+    pair.call("read", fail="acknowledged write witness")
+    assert state(pair.history, "PRAGMA user_version") == [[(2,)]]
+    assert pair.history.read_bytes() == before
+
+
 def migrate(root):
     pair = Pair(single, core_caller, root)
     pair.call("init")
@@ -400,8 +471,12 @@ def migrate(root):
 
 if __name__ == "__main__":
     paired, single, core_caller = map(Path, sys.argv[1:4])
-    cases = os.getenv("MZT_PAIR_TEST_CASES",
-                      "crashes,source-crash,validation,trust,trust-crashes,recovery,snapshots,migrate").split(",")
+    cases = os.getenv(
+        "MZT_PAIR_TEST_CASES",
+        "crashes,source-crash,validation,trust,trust-crashes,recovery,snapshots,migrate,"
+        "lagging-read,lagging-close,unwitnessed-core,retry-core-witness,"
+        "rewind-history,rewind-core,rewind-core-only,rewind-schema",
+    ).split(",")
     with TemporaryDirectory(prefix="mzt-paired-") as directory:
         root = Path(directory)
         for case in cases:
@@ -411,7 +486,15 @@ if __name__ == "__main__":
                 assert large[0] <= small[0] + 100 and large[1] == small[1], (small, large)
                 print(f"Trust grant with 1 vs 1024 unrelated listens used {small} vs {large} (SQLite VM steps, full-scan steps)")
                 continue
+            if case in {"lagging-read", "lagging-close", "unwitnessed-core", "retry-core-witness"}:
+                lagging(root / case, case)
+                continue
+            if case in {"rewind-core", "rewind-core-only", "rewind-history"}:
+                cross_rewind(root / case, "history" if case == "rewind-history" else "file",
+                             core_only=case == "rewind-core-only")
+                continue
             checks = dict(crashes=crash_matrix, validation=validation,
                           **{"trust-crashes": invalidation_crashes, "source-crash": source_crash},
-                          recovery=quarantine_and_restore, snapshots=snapshots, migrate=migrate)
+                          recovery=quarantine_and_restore, snapshots=snapshots, migrate=migrate,
+                          **{"rewind-schema": rewind_schema})
             checks[case](root / case)

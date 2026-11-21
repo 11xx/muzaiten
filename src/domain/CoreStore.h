@@ -301,7 +301,7 @@ private:
     CoreResult<void> recordRatingJournal(const RatingMirrorClaim &claim, const QByteArray &manifest);
     CoreResult<void> fenceRatingPublication(const RatingMirrorClaim &claim, const std::function<void()> &publish);
     CoreResult<void> settleRatingPublication(std::int64_t intent, std::string_view attempt, RatingIntentState state,
-        bool journal, const RatingPublicationRead *published);
+        bool journal, const RatingPublicationRead *published, bool &invalidated, bool &captured);
     void startSourceIndex(std::shared_ptr<std::atomic<std::shared_ptr<const SourceIndex>>> output,
         const GenerationId &generation, const std::function<bool()> &cancelled);
     void commitSources(detail::Transaction &tx, const CatalogueCommit &change,

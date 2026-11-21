@@ -194,6 +194,8 @@ thread_local bool measuringRuntime = false, projectedForFault = false, captureIn
 std::atomic_uint64_t ratingSql{0};
 thread_local bool ratingInTransaction = false;
 thread_local bool journalInTransaction = false, settlingInTransaction = false;
+thread_local bool retirementInTransaction = false, stampInTransaction = false;
+bool checkPublicationStamps = false;
 enum class PublicationFault { None, Prepared, Published, Acknowledged, Retiring };
 std::atomic<PublicationFault> publicationFault = PublicationFault::None;
 
@@ -237,6 +239,10 @@ int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
                 std::cout << "Capture committed before acknowledgement" << std::endl;
                 std::raise(SIGKILL);
             }
+            if (checkPublicationStamps && sql == "COMMIT"
+                && (journalInTransaction || settlingInTransaction || retirementInTransaction))
+                std::cout << "publication stamp " << (journalInTransaction ? "journal"
+                    : settlingInTransaction ? "settlement" : "retirement") << ' ' << stampInTransaction << std::endl;
             if (sql == "COMMIT" && ((journalInTransaction && publicationFault == PublicationFault::Prepared)
                 || (settlingInTransaction && publicationFault == PublicationFault::Acknowledged))) {
                 std::cout << (journalInTransaction ? "Prepared journal committed" : "Verified publication committed") << std::endl;
@@ -254,12 +260,18 @@ int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
             ratingInTransaction = false;
             journalInTransaction = false;
             settlingInTransaction = false;
+            retirementInTransaction = false;
+            stampInTransaction = false;
         }
+        if (sql.starts_with("INSERT INTO ops_stamp")) stampInTransaction = true;
         if (sql.starts_with("INSERT INTO ops_rating_publication")) journalInTransaction = true;
         if (sql.starts_with("UPDATE ops_rating_publication SET settled=1")) settlingInTransaction = true;
-        if (sql.starts_with("UPDATE ops_rating_publication SET manifest=") && publicationFault == PublicationFault::Retiring) {
-            std::cout << "Recovery original retired before retirement acknowledgement" << std::endl;
-            std::raise(SIGKILL);
+        if (sql.starts_with("UPDATE ops_rating_publication SET manifest=")) {
+            retirementInTransaction = true;
+            if (publicationFault == PublicationFault::Retiring) {
+                std::cout << "Recovery original retired before retirement acknowledgement" << std::endl;
+                std::raise(SIGKILL);
+            }
         }
         if (sql.starts_with("UPDATE ops_rating_intent SET delivered_native") && publicationFault == PublicationFault::Published) {
             std::cout << "File verified before durable completion" << std::endl;
@@ -1222,7 +1234,8 @@ void replayAfterProcessLoss(muzaiten::test::ProcessCoordinator &owner, const d::
     newest.id = "newer-file-capture-after-process-loss";
     const auto current = take(submit<d::CoreCommandOutcome>(*owner, std::move(newest)));
     require(current.fileCapture && current.fileCapture->evidence != reopened->evidence
-        && current.fileCapture->recording == reopened->recording, "Later real capture did not advance its evidence");
+        && current.fileCapture->recording != reopened->recording,
+        "Later capture with a conflicting MBID reused the original recording or evidence");
     const auto replay = take(submit<d::CoreCommandOutcome>(*owner, original));
     require(replay.replayed && replay.fileCapture && replay.fileCapture->evidence == reopened->evidence
         && replay.fileCapture->recording == reopened->recording && replay.fileCapture->handle.version == reopened->version,
@@ -1414,8 +1427,8 @@ int qualifyRatingIntents()
     const auto first = media(root, u"first.flac"_s);
     const auto second = media(root, u"second.flac"_s);
     const auto third = media(root, u"edition.flac"_s);
-    retag(first, "Same Title", "1", beforeCode);
-    retag(second, "Same Title", "2", beforeCode);
+    retag(first, "Same Title", "1", {});
+    retag(second, "Same Title", "2", {});
     retag(third, "Same Title", "1", afterCode);
     stamp(second, 519394100);
     const auto original = fileContents(first);
@@ -1650,7 +1663,11 @@ int qualifyRatingIntents()
     require(anotherResult.revisions.size() == 2 && prior(selection.recording).logical.size() == 1,
         "Local rating did not preserve original annotation keys under the shared act");
     const auto beforeSplit = std::ranges::find(anotherResult.ratingTargets, selection.file, &d::RatingTargetDecision::file);
-    require(beforeSplit != anotherResult.ratingTargets.end(), "Missing selected target before split");
+    require(beforeSplit != anotherResult.ratingTargets.end() && beforeSplit->state == State::NeedsApply,
+        "The new rating reused the cancelled file authorization");
+    const auto newSelection = std::get<d::EditLocalRating>(another.body).selected;
+    take(submit<d::CoreCommandOutcome>(*owner, d::CoreCommand{id("edit"),
+        d::ChangeRatingIntent{Action::Apply, beforeSplit->id, {}, newSelection.version}, {}}));
     take(claim(beforeSplit->id, splitClaim));
     const auto withdrawn = id("link");
     write(*owner, "rating-split", {link(withdrawn, origin, a.capture.recording, "same-as", b.capture.recording,
@@ -1833,9 +1850,36 @@ void useRatingReview(ScanRuntime &runtime, const QString &file, const QString &a
     QTest::qWait(50);
 }
 
+std::vector<d::CatalogueItem> authority(std::string_view key, const std::string &recording,
+    const std::string &origin, std::uint64_t duration);
+
+void captureForPublication(d::DomainCoordinator &owner, const d::CorePath &path, const QString &target)
+{
+    const auto root = QFileInfo(target).absolutePath().toStdString();
+    const auto relative = QFileInfo(target).fileName().toStdString();
+    const auto reader = take(d::CoreStore::open(path));
+    const auto token = take(reader.fileRoot(root)).value();
+    const auto placement = take(reader.filePlacement(token.root, relative)).value();
+    const auto witness = scanPathWitness(target.toStdString()).value();
+    auto scan = take(submit<d::CoreCommandOutcome>(owner, d::CoreCommand{id("edit"), d::BeginFileScan{root}, {}}));
+    const auto updated = take(submit<d::CoreCommandOutcome>(owner, d::CoreCommand{id("edit"),
+        d::UpdateFilePlacements{*scan.fileScan, {{relative, placement.handle.version, witness.signature, true}}}, {}}));
+    Track track;
+    MetadataBlob::FullMetadata full;
+    require(TagReader{}.readObserved(target.toStdString(), witness.signature, track, full) == witness,
+        "Could not capture changed tags");
+    const auto archive = MetadataBlob::encode(full);
+    track.fullMetadataBlob = archive.data;
+    track.fullMetadataRawSize = archive.rawSize;
+    take(submit<d::CoreCommandOutcome>(owner, d::CoreCommand{id("edit"),
+        d::CompleteFileCapture{{*scan.fileScan, relative, updated.filePlacements.front(), witness.signature},
+            witness, d::FileTagCapture(track)}, {}}));
+}
+
 int publicationRuntime(int argc, char **argv)
 {
     using State = d::RatingIntentState;
+    checkPublicationStamps = qEnvironmentVariableIsSet("MZT_CHECK_RATING_STAMPS");
     require(qputenv("MUZAITEN_STATE_ROOT", argv[2]), "Missing private runtime profile");
     const auto profile = StoreGeneration::select();
     if (std::string_view(argv[1]) == "--rating-publication-init") {
@@ -1852,6 +1896,23 @@ int publicationRuntime(int argc, char **argv)
     const auto generation = take(d::GenerationId::parse(argv[3]));
     const auto path = take(d::HistoryPath::checked(profile.profile(), generation));
     const std::string_view operation(argv[1]);
+    if (operation == "--rating-publication-stamp") {
+        auto owner = open(path, d::DomainOpen::ExistingPair);
+        std::cout << take(take(d::CoreStore::open(path.corePath())).committedWriteStamp()) << std::endl;
+        return 0;
+    }
+    if (operation == "--rating-publication-authority") {
+        auto owner = open(path, d::DomainOpen::ExistingPair);
+        const auto origin = take(take(d::CoreStore::open(path.corePath())).installation()).writerOrigin;
+        const auto subject = m::TypeId::forAuthorityRecord(argv[4]).format();
+        write(*owner, "rating-publication-authority", authority(argv[4], subject, origin, 250));
+        return 0;
+    }
+    if (operation == "--rating-publication-capture-only") {
+        auto owner = open(path, d::DomainOpen::ExistingPair);
+        captureForPublication(*owner, path.corePath(), QString::fromUtf8(argv[4]));
+        return 0;
+    }
     if (operation == "--rating-publication-group") {
         const auto [installation, first, second, third] = [&] {
             const auto reader = take(d::CoreStore::open(path.corePath()));
@@ -1874,14 +1935,20 @@ int publicationRuntime(int argc, char **argv)
     }
     if (operation == "--rating-publication-pair") {
         const auto [installation, first, second] = [&] {
-            auto reader = take(d::CoreStore::open(path.corePath()));
-            const auto left = take(reader.ratingSelection(argv[4])), right = take(reader.ratingSelection(argv[5]));
-            require(left && right && left->recording != right->recording, "The pair must have independent recording keys");
-            return std::tuple{take(reader.installation()), *left, *right};
+            const auto reader = take(d::CoreStore::open(path.corePath()));
+            const auto recording = [&](const QString &file) {
+                const QFileInfo name(file);
+                const auto root = take(reader.fileRoot(name.absolutePath().toStdString())).value();
+                const auto placement = take(reader.filePlacement(root.root, name.fileName().toStdString())).value();
+                return take(reader.currentFileCapture(placement.handle.file)).value().recording;
+            };
+            return std::tuple{take(reader.installation()), recording(QString::fromUtf8(argv[4])),
+                recording(QString::fromUtf8(argv[5]))};
         }();
+        require(first != second, "The pair must have independent recording keys");
         auto owner = open(path, d::DomainOpen::ExistingPair);
         const auto revision = id("link");
-        write(*owner, revision, {link(revision, installation.writerOrigin, first.recording, "same-as", second.recording)});
+        write(*owner, revision, {link(revision, installation.writerOrigin, first, "same-as", second)});
         return 0;
     }
     std::string selectedFile;
@@ -3152,7 +3219,7 @@ int qualifyScan()
         expect(partial, 2, rt::SourceReason::Original, reverseTwo.placement.handle.file);
     }
 
-    retag(a, "Edited", "1", afterCode, false);
+    retag(a, "Edited", "1", beforeCode, false);
     stamp(a, 907000000);
     require(QFileInfo(a).size() == initialStat, "Synthetic subsecond retag changed file length");
     require(run.scan(album.path()).indexed == 1, "Same-second edit did not reach foreground capture");
@@ -3167,12 +3234,12 @@ int qualifyScan()
         "Compatible retag reassigned file-local credit, work or release group");
     require(edited.metadata.tags.value(u"TITLE"_s) == QStringList{u"Edited"_s}
         && !edited.metadata.tags.contains(u"GENRE"_s)
-        && edited.metadata.tags.value(u"MUSICBRAINZ_TRACKID"_s) == QStringList{QString::fromLatin1(afterCode)},
-        "Current local capture lost a confirmed removal or corrected identifier");
+        && edited.metadata.tags.value(u"MUSICBRAINZ_TRACKID"_s) == QStringList{QString::fromLatin1(beforeCode)},
+        "Current local capture lost a confirmed removal or unchanged identifier");
     require(take(take(d::CoreStore::open(corePath)).find(one.capture.evidence)).has_value(),
         "Retag dropped historical evidence");
 
-    retag(a, "Forced", "1", afterCode, false);
+    retag(a, "Forced", "1", beforeCode, false);
     stamp(a, 907000000);
     require(run.scan(album.path()).indexed == 0, "Equal-signature ordinary scan reread media");
     require(run.scan(album.path(), true, false, true).indexed == 2,
@@ -3461,10 +3528,13 @@ int main(int argc, char **argv)
             return publicationRuntime(argc, argv);
         if (argc == 8 && std::string_view(argv[1]) == "--rating-publication-followup")
             return publicationRuntime(argc, argv);
-        if (argc == 4 && std::string_view(argv[1]) == "--rating-publication-init")
+        if (argc == 4 && (std::string_view(argv[1]) == "--rating-publication-init"
+            || std::string_view(argv[1]) == "--rating-publication-stamp"))
             return publicationRuntime(argc, argv);
         if (argc == 5 && (std::string_view(argv[1]) == "--rating-publication-restart"
-            || std::string_view(argv[1]) == "--rating-publication-rescan"))
+            || std::string_view(argv[1]) == "--rating-publication-rescan"
+            || std::string_view(argv[1]) == "--rating-publication-authority"
+            || std::string_view(argv[1]) == "--rating-publication-capture-only"))
             return publicationRuntime(argc, argv);
         if (argc == 7 && (std::string_view(argv[1]) == "--rating-publication-review"
             || std::string_view(argv[1]) == "--rating-publication-group"))

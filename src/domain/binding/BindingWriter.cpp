@@ -986,6 +986,8 @@ bool retiredScannerBinding(const Database &db, std::string_view file)
     return Query(db, R"(SELECT 1 FROM identity i JOIN ops_binding_scan_recording s ON s.file_rid=i.rid
         JOIN link l ON l.rid=s.revision_rid WHERE i.public_id=?1 AND l.state='retracted'
         UNION ALL SELECT 1 FROM identity i JOIN ops_file_slot_assertion s ON s.file_rid=i.rid
+        JOIN identity track ON track.rid=s.track_rid
+        JOIN ops_file_capture c ON c.file_rid=s.file_rid AND c.track=track.public_id
         JOIN link l ON l.rid=s.revision_rid JOIN ops_binding_revision b ON b.revision=l.rid
         WHERE i.public_id=?1 AND l.state='retracted' AND b.rule=?2 LIMIT 1)", file, localMoveRule).next();
 }

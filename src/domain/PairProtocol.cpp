@@ -266,6 +266,8 @@ Receipt receiptFor(const Database &db, const EventRef &event)
     if (!row.next() || row.text(0) != event.token || row.integer(1) != event.coreFrontier
         || (event.state != 0 && (event.state == 2) != !row.null(4)))
         recovery("History receipt does not match Core event");
+    if (row.integer(2) < 0 || static_cast<std::uint64_t>(row.integer(2)) > historyFrontier(db))
+        recovery("History receipt exceeds its acknowledged write witness frontier");
     return {row.integer(2), row.integer(3) != 0, row.null(4) ? std::nullopt : std::optional(std::string(row.text(4)))};
 }
 
@@ -437,9 +439,9 @@ Receipt apply(HistoryStore &history, const Event &event, const std::optional<Mix
         diagnostic = outcome.error().detail.substr(0, maxDiagnostic);
         outcome = storeResult([&] { return commit(false); });
     }
-    auto result = checkedResult(std::move(outcome));
+    if (!outcome) throw Failure{std::move(outcome.error())};
     PairProtocol::publish(history);
-    return result;
+    return std::move(*outcome);
 }
 
 void settle(const Database &core, const EventRef &event, const Receipt &receipt)
@@ -463,27 +465,125 @@ CrossStoreOutcome outcome(const EventRef &event, const Receipt &receipt, bool re
         replayed, receipt.diagnostic};
 }
 
-struct Stamp {
-    RowId serial;
-    std::string token;
-};
-
-Stamp readStamp(const Database &db, RowId serial)
+std::string stampToken(const Database &db, RowId serial)
 {
-    if (serial == 0) return {0, "baseline"};
+    if (serial == 0) return "baseline";
     Query row(db, "SELECT token FROM ops_stamp WHERE serial=?1", serial);
     if (!row.next()) recovery("Store predates its acknowledged write witness");
-    return {serial, std::string(row.text(0))};
+    return std::string(row.text(0));
 }
 
-void baseline(const Database &db, std::string_view origin)
+RowId witnessSerial(const QByteArray &field)
 {
-    if (pragma(db, "SELECT EXISTS(SELECT 1 FROM ops_stamp)")) return;
-    checkWitness(db, origin, true);
+    RowId serial = -1;
+    const auto end = field.constData() + field.size();
+    const auto parsed = std::from_chars(field.constData(), end, serial);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || serial < 0)
+        recovery("Invalid acknowledged write witness serial");
+    return serial;
+}
+
+struct WitnessState {
+    WriteWitness own;
+    RowId last;
+    std::optional<WriteWitness> peer;
+    bool present;
+};
+
+WitnessState readWitness(const Database &db, std::string_view origin, bool allowAhead = false)
+{
+    const std::filesystem::path database(sqlite3_db_filename(db.get(), "main"));
+    const auto path = database.native() + ".accepted";
+    const auto last = pragma(db, "SELECT COALESCE(max(serial),0) FROM ops_stamp");
+    const bool present = privateFileExists(path);
+    WitnessState state{{std::string(origin), 0, "baseline"}, last, {}, present};
+    if (!state.present) {
+        if (last != 0) recovery("Missing acknowledged write witness");
+        return state;
+    }
+
+    QFile file(QFile::decodeName(path.c_str()));
+    if (!file.open(QIODevice::ReadOnly)) recovery("Cannot read acknowledged write witness");
+    const auto raw = file.read(512);
+    if (!file.atEnd()) recovery("Oversized acknowledged write witness");
+    const auto fields = raw.split('\n');
+    if ((fields.size() != 4 && fields.size() != 5) || fields.front().toStdString() != origin
+        || !fields.back().isEmpty())
+        recovery("Invalid acknowledged write witness");
+    state.own.serial = witnessSerial(fields[1]);
+    state.own.token = fields[2].toStdString();
+    if ((!allowAhead && state.own.serial > last)
+        || (state.own.serial <= last && state.own.token != stampToken(db, state.own.serial)))
+        recovery("Store differs from its acknowledged write witness");
+    if (fields.size() == 5) {
+        const auto pin = fields[3].split(' ');
+        if (pin.size() != 3 || pin[0].isEmpty() || pin[2].isEmpty())
+            recovery("Invalid acknowledged write witness peer pin");
+        state.peer = WriteWitness{pin[0].toStdString(), witnessSerial(pin[1]), pin[2].toStdString()};
+    }
+    return state;
+}
+
+void checkPeer(const WitnessState &state, const Database &peer, const WitnessState &companion)
+{
+    const auto &pin = state.peer;
+    if (pin && (pin->origin != companion.own.origin || pin->serial > companion.last
+        || pin->token != stampToken(peer, pin->serial)))
+        recovery("Companion store differs from its acknowledged write witness");
+}
+
+WriteWitness latestWitness(const Database &db, const WitnessState &state)
+{
+    return {state.own.origin, state.last, stampToken(db, state.last)};
+}
+
+bool advanceWitness(const Database &db, const WitnessState &state, const std::optional<WriteWitness> &peer)
+{
+    if (peer && state.peer && (peer->origin != state.peer->origin
+        || (peer->serial == state.peer->serial && peer->token != state.peer->token)))
+        recovery("Companion store differs from its acknowledged write witness");
+    const bool advancePeer = peer && (!state.peer || peer->serial > state.peer->serial);
+    if (state.present && state.own.serial == state.last && !advancePeer) return false;
+
+    const std::filesystem::path database(sqlite3_db_filename(db.get(), "main"));
+    const auto path = database.native() + ".accepted";
+    const auto own = latestWitness(db, state);
+    auto raw = QByteArray::fromStdString(own.origin) + '\n' + QByteArray::number(own.serial) + '\n'
+        + QByteArray::fromStdString(own.token) + '\n';
+    if (const auto &pin = advancePeer ? peer : state.peer)
+        raw += QByteArray::fromStdString(pin->origin) + ' ' + QByteArray::number(pin->serial) + ' '
+            + QByteArray::fromStdString(pin->token) + '\n';
+    QSaveFile file(QFile::decodeName(path.c_str()));
+    if (!file.open(QIODevice::WriteOnly) || !file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)
+        || file.write(raw) != raw.size() || !file.flush() || ::fsync(file.handle()) != 0 || !file.commit())
+        fail(CoreErrorCode::Storage, "Cannot publish acknowledged write witness");
+    const int directory = ::open(database.parent_path().c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY);
+    if (directory < 0) fail(CoreErrorCode::Storage, "Cannot open write witness directory");
+    const int synced = ::fsync(directory);
+    ::close(directory);
+    if (synced != 0) fail(CoreErrorCode::Storage, "Cannot sync write witness directory");
+    return true;
+}
+
+void baseline(const Database &db, const WitnessState &state, const WriteWitness &peer)
+{
+    if (state.last) return;
+    advanceWitness(db, state, peer);
     Transaction tx(db);
     recordStamp(db);
     tx.commit();
-    checkWitness(db, origin, true);
+}
+
+std::vector<EventRef> checkedWatermarks(const Database &core, RowId settled, RowId admitted, RowId applied)
+{
+    auto tips = watermarkEvents(core, admitted, settled, applied);
+    if (!tips.empty()) {
+        const auto frontier = readInstallation(core).frontier;
+        for (const auto &event : tips)
+            if (event.coreFrontier < 0 || static_cast<std::uint64_t>(event.coreFrontier) > frontier)
+                recovery("Core event exceeds its acknowledged write witness frontier");
+    }
+    return tips;
 }
 
 }
@@ -502,75 +602,89 @@ bool recordInvalidation(const Database &db, const CatalogueCommit &commit)
     return true;
 }
 
-void checkWitness(const Database &db, std::string_view origin, bool advance)
+void checkWitness(const Database &db, std::string_view origin)
 {
-    const std::filesystem::path database(sqlite3_db_filename(db.get(), "main"));
-    const auto path = database.native() + ".accepted";
-    const auto last = pragma(db, "SELECT COALESCE(max(serial),0) FROM ops_stamp");
-    const auto originBytes = QByteArray::fromStdString(std::string(origin));
-    if (privateFileExists(path)) {
-        QFile file(QFile::decodeName(path.c_str()));
-        if (!file.open(QIODevice::ReadOnly)) recovery("Cannot read acknowledged write witness");
-        const auto raw = file.read(256);
-        if (!file.atEnd()) recovery("Oversized acknowledged write witness");
-        const auto fields = raw.split('\n');
-        RowId serial = -1;
-        if (fields.size() != 4 || fields[0] != originBytes || !fields[3].isEmpty())
-            recovery("Invalid acknowledged write witness");
-        const auto parsed = std::from_chars(fields[1].constData(), fields[1].constData() + fields[1].size(), serial);
-        if (parsed.ec != std::errc{} || parsed.ptr != fields[1].constData() + fields[1].size()
-            || serial < 0 || serial > last || fields[2] != QByteArray::fromStdString(readStamp(db, serial).token))
-            recovery("Store differs from its acknowledged write witness");
-        if (!advance || serial == last) return;
-    } else if (last != 0) {
-        recovery("Missing acknowledged write witness");
-    }
-    if (!advance) return;
-    const auto stamp = readStamp(db, last);
-    const auto raw = originBytes + '\n' + QByteArray::number(stamp.serial) + '\n'
-        + QByteArray::fromStdString(stamp.token) + '\n';
-    QSaveFile file(QFile::decodeName(path.c_str()));
-    if (!file.open(QIODevice::WriteOnly) || !file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)
-        || file.write(raw) != raw.size() || !file.flush() || ::fsync(file.handle()) != 0 || !file.commit())
-        fail(CoreErrorCode::Storage, "Cannot publish acknowledged write witness");
-    const int directory = ::open(database.parent_path().c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY);
-    if (directory < 0) fail(CoreErrorCode::Storage, "Cannot open write witness directory");
-    const int synced = ::fsync(directory);
-    ::close(directory);
-    if (synced != 0) fail(CoreErrorCode::Storage, "Cannot sync write witness directory");
+    readWitness(db, origin);
+}
+
+bool publishWitness(const Database &db, std::string_view origin, const std::optional<WriteWitness> &peer)
+{
+    return advanceWitness(db, readWitness(db, origin), peer);
+}
+
+std::optional<WriteWitness> PairProtocol::currentCoreWitness(const CoreStore &core)
+{
+    const auto &db = sql(core);
+    const auto state = readWitness(db, readInstallation(db).writerOrigin, true);
+    if (!state.present || state.own.serial != state.last) return {};
+    return state.own;
 }
 
 void PairProtocol::start(CoreStore &core, const HistoryCall &history)
 {
-    witness(core, false);
-    HistoryInstallation peer;
-    history([&](HistoryStore &store) {
-        witness(store, false);
-        if (lastReceipt(sql(store)) != pragma(sql(store), "SELECT count(*) FROM ops_pair_receipt"))
-            recovery("History receipt sequence has a hole");
-        peer = checkedResult(store.installation());
-    });
     const auto &db = sql(core);
-    if (!pragma(db, "SELECT count(*) FROM ops_pair_progress")) {
-        if (lastEvent(db) != 0) recovery("Core pair identity is missing");
+    const auto own = readWitness(db, readInstallation(db).writerOrigin);
+    const bool bound = pragma(db, "SELECT count(*) FROM ops_pair_progress");
+    const auto admitted = lastEvent(db);
+    if (!bound && admitted != 0) recovery("Core pair identity is missing");
+
+    WitnessState peer;
+    RowId applied = 0;
+    history([&](HistoryStore &store) {
+        const auto &other = sql(store);
+        peer = readWitness(other, checkedResult(store.installation()).writerOrigin);
+        checkPeer(own, other, peer);
+        applied = lastReceipt(other);
+        if (applied != pragma(other, "SELECT count(*) FROM ops_pair_receipt"))
+            recovery("History receipt sequence has a hole");
+    });
+    checkPeer(peer, db, own);
+    const auto state = bound ? progress(db, peer.own.origin) : Progress{};
+    Query ledger(db, R"(SELECT count(*),count(*) FILTER(WHERE seq<=?1 AND state!=0),
+        count(*) FILTER(WHERE state!=0),count(*) FILTER(WHERE state=2) FROM ops_pair_event)", state.settled);
+    if (!ledger.next() || ledger.integer(0) != admitted || ledger.integer(1) != state.settled
+        || ledger.integer(2) != state.settled || ledger.integer(3) != state.quarantined)
+        recovery("Core event sequence has a hole or a mismatched settlement");
+    const auto tips = checkedWatermarks(db, state.settled, admitted, applied);
+    history([&](HistoryStore &store) {
+        const auto &other = sql(store);
+        for (const auto &event : tips) receiptFor(other, event);
+        baseline(other, peer, own.own);
+    });
+    if (!bound) {
         Transaction tx(db);
-        write(db, "INSERT INTO ops_pair_progress(singleton,history_origin) VALUES(1,?1)", peer.writerOrigin);
+        write(db, "INSERT INTO ops_pair_progress(singleton,history_origin) VALUES(1,?1)", peer.own.origin);
         tx.commit();
     }
-    {
-        const auto state = progress(db, peer.writerOrigin);
-        Query ledger(db, R"(SELECT count(*),count(*) FILTER(WHERE seq<=?1 AND state!=0),
-            count(*) FILTER(WHERE state!=0),count(*) FILTER(WHERE state=2) FROM ops_pair_event)", state.settled);
-        if (!ledger.next() || ledger.integer(0) != lastEvent(db) || ledger.integer(1) != state.settled
-            || ledger.integer(2) != state.settled || ledger.integer(3) != state.quarantined)
-            recovery("Core event sequence has a hole or a mismatched settlement");
-    }
-    // Establish baseline witnesses before the first write can be admitted.
-    baseline(db, readInstallation(db).writerOrigin);
-    history([&](HistoryStore &store) { baseline(sql(store), peer.writerOrigin); });
+    baseline(db, own, peer.own);
     recover(core, history);
-    publish(core);
-    history([](HistoryStore &store) { publish(store); });
+}
+
+void PairProtocol::flushWitnesses(CoreStore &core, const HistoryCall &history)
+{
+    const auto &db = sql(core);
+    const auto own = readWitness(db, readInstallation(db).writerOrigin);
+    WitnessState peer;
+    std::optional<WriteWitness> peerPin;
+    history([&](HistoryStore &store) {
+        const auto &other = sql(store);
+        peer = readWitness(other, checkedResult(store.installation()).writerOrigin);
+        checkPeer(own, other, peer);
+        peerPin = latestWitness(other, peer);
+    });
+    checkPeer(peer, db, own);
+    // A current three-line pair does not acquire pins until a write.
+    if (own.peer || peer.peer || coreWitnessAdvanced(core)
+        || own.own.serial < own.last || peer.own.serial < peer.last) {
+        if (peer.own.serial < peer.last || !peer.peer || peer.peer->serial < own.last) {
+            const auto pin = latestWitness(db, own);
+            history([&](HistoryStore &store) { publish(store, pin); });
+        }
+    } else {
+        peerPin.reset();
+    }
+    advanceWitness(db, own, peerPin);
+    clearCoreWitnessAdvanced(core);
 }
 
 void PairProtocol::recover(CoreStore &core, const HistoryCall &history, const Stop &cancelled)
@@ -584,7 +698,7 @@ void PairProtocol::recover(CoreStore &core, const HistoryCall &history, const St
         applied = lastReceipt(sql(store));
     });
     auto settled = progress(db, historyOrigin).settled;
-    const auto tips = watermarkEvents(db, admitted, settled, applied);
+    const auto tips = checkedWatermarks(db, settled, admitted, applied);
     if (!tips.empty())
         history([&](HistoryStore &store) {
             for (const auto &event : tips) receiptFor(sql(store), event);
@@ -608,6 +722,7 @@ void PairProtocol::recover(CoreStore &core, const HistoryCall &history, const St
         settle(db, event->ref, receipt);
         publish(core);
     }
+    flushWitnesses(core, history);
     if (!progress(db, historyOrigin).quarantined) {
         history([&](HistoryStore &store) { store.refreshCounts(static_cast<std::uint64_t>(admitted), cancelled); });
     }
@@ -659,17 +774,22 @@ PairedCut PairProtocol::cut(const CoreStore &core, const HistoryStore &history)
 {
     // Reads verify the witnesses on the pinned copies as well. A file
     // replaced out of band can differ from the still-open writer inode.
-    witness(core, false);
-    witness(history, false);
     const auto &coreDb = sql(core);
     const auto &historyDb = sql(history);
+    const auto installation = readInstallation(coreDb);
     const auto peer = checkedResult(history.installation());
+    const auto own = readWitness(coreDb, installation.writerOrigin);
+    const auto companion = readWitness(historyDb, peer.writerOrigin);
+    if (!own.present || !companion.present || own.own.serial != own.last || companion.own.serial != companion.last)
+        recovery("Paired cut exceeds its acknowledged write witness");
+    checkPeer(own, historyDb, companion);
+    checkPeer(companion, coreDb, own);
     const auto state = progress(coreDb, peer.writerOrigin);
     const auto admitted = lastEvent(coreDb);
     const auto applied = lastReceipt(historyDb);
-    for (const auto &event : watermarkEvents(coreDb, admitted, state.settled, applied))
+    for (const auto &event : checkedWatermarks(coreDb, state.settled, admitted, applied))
         receiptFor(historyDb, event);
-    return {readInstallation(coreDb).frontier, peer.frontier, static_cast<std::uint64_t>(admitted),
+    return {installation.frontier, peer.frontier, static_cast<std::uint64_t>(admitted),
         static_cast<std::uint64_t>(state.settled), static_cast<std::uint64_t>(applied),
         static_cast<std::uint64_t>(state.quarantined), state.firstQuarantine};
 }

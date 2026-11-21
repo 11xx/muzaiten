@@ -100,7 +100,7 @@ private:
     CoreResult<HistoryCommit> accept(const HistoryBatch &batch, const std::function<bool()> &cancelled = {});
     // The cancellation callback must not re-enter the store.
     CoreResult<NativeListenOutcome> append(const NativeListen &command, const std::function<bool()> &cancelled = {},
-        std::optional<std::uint64_t> expectedFrontier = {}, bool witnessed = false);
+        std::optional<std::uint64_t> expectedFrontier = {}, bool witnessed = false, bool *retryCoreWitness = nullptr);
 
     void refreshCounts(std::uint64_t sequence, const std::function<bool()> &cancelled);
 

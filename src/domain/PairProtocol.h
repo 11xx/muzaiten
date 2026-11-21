@@ -7,16 +7,24 @@ namespace muzaiten::domain::detail {
 
 void recordStamp(const Database &db);
 bool recordInvalidation(const Database &db, const CatalogueCommit &commit);
-void checkWitness(const Database &db, std::string_view origin, bool advance);
+void checkWitness(const Database &db, std::string_view origin);
+
+struct WriteWitness {
+    std::string origin;
+    RowId serial;
+    std::string token;
+};
+
+bool publishWitness(const Database &db, std::string_view origin, const std::optional<WriteWitness> &peer = {});
 
 struct PairProtocol {
     using HistoryCall = std::function<void(std::function<void(HistoryStore &)>)>;
 
     static const Database &sql(const CoreStore &);
     static const Database &sql(const HistoryStore &);
-    static void witness(const CoreStore &, bool advance);
-    static void witness(const HistoryStore &, bool advance);
-    static void publish(const auto &store) { witness(store, true); }
+    static void publish(const CoreStore &);
+    static void publish(const HistoryStore &, const std::optional<WriteWitness> &peer = {});
+    static std::optional<WriteWitness> currentCoreWitness(const CoreStore &);
 
     static void start(CoreStore &core, const HistoryCall &history);
     static void recover(CoreStore &core, const HistoryCall &history, const std::function<bool()> &cancelled = {});
@@ -27,6 +35,11 @@ struct PairProtocol {
         std::uint64_t sequence, std::string_view after, unsigned limit);
     static CoreResult<std::optional<PairOperation>> operation(const CoreStore &core,
         const HistoryStore &history, std::uint64_t sequence);
+
+private:
+    static void flushWitnesses(CoreStore &core, const HistoryCall &history);
+    static bool coreWitnessAdvanced(const CoreStore &core);
+    static void clearCoreWitnessAdvanced(CoreStore &core);
 };
 
 }

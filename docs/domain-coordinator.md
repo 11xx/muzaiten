@@ -298,20 +298,31 @@ Each store owns `ops_stamp` rows keyed by a local serial. The owner
 publishes the latest committed serial and token in the private
 `core.sqlite.accepted` or `history.sqlite.accepted` file before
 acknowledging that store's write. A stamp and its facts or receipt share
-one transaction. Startup compares each witness with its corresponding
-installation and exact stamp. SQLite can be ahead of the witness after
-process death. A restored store missing a witnessed stamp needs explicit
-recovery. Keep the witnesses when diagnosing or replacing a companion.
+one transaction, including the prepared journal, settlement and retirement
+of a rating tag write. A native listen checks the witnessed Core stamp
+before it uses a Core recording or source and records that stamp in the
+History witness. A paired drain brings both witnesses up to date and
+records the latest companion stamp in each. Three-line witnesses without a
+companion stamp remain valid and stay byte-identical on a read-only drain
+of a legacy pair with no new writes.
+
+Startup checks each witness and any companion stamp against the paired
+installations. SQLite can be ahead of its witness after process death.
+A restored store missing a stamp acknowledged by either witness needs
+explicit recovery. Keep both databases and both witnesses together when
+restoring a paired cut.
+
 Store IDs in records crossing the database boundary are portable TypeIDs.
 Operational tables and witness files stay private to the generation.
 
 ## Paired reads
 
 `readPair` reserves a position on both writer queues. It settles earlier
-obligations and holds new durable writes through the first table reads
-of both read-only SQLite transactions. The cut includes both fact
-frontiers and the admitted, settled, applied and quarantined operation
-positions. Check `PairedCut::complete()` before treating the cut as
+obligations, publishes both witnesses, and holds new durable writes
+through the first table reads of both read-only SQLite transactions. If
+either witness cannot be published or verified, the read fails. The cut
+includes both fact frontiers and the admitted, settled, applied and
+quarantined operation positions. Check `PairedCut::complete()` before treating the cut as
 complete. Quarantined cuts remain available for diagnostics.
 
 An optional scan callback borrows `PairedRead` on the reader lane. Use
@@ -460,7 +471,8 @@ attributes and the filesystem no-compression flag. Publication requires an owned
 one link and a parent reached without symbolic links. Unsupported inode flags,
 extended attributes and layouts produce a scoped refusal. The worker
 syncs the staged file and directories, then commits a private manifest
-with the native identities and whole-file digests.
+with the native identities and whole-file digests. A committed manifest
+whose witness cannot be published retains its staged file for recovery.
 
 The serialized Core writer revalidates the claim before the short
 filesystem operation. It checks the original edit, binding, capture and

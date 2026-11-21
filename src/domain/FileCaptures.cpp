@@ -5,6 +5,7 @@
 #include "domain/CoreViewsInternal.h"
 #include "domain/FilePlacementsSql.h"
 #include "domain/binding/BindingWriter.h"
+#include "domain/binding/FileContentProof.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
@@ -173,6 +174,20 @@ std::string observeRecording(const Database &db, AdmitCatalogue &batch, RowId fi
     return appendBinding(db, batch, ids, ids.file, "file-of", recording, "accepted", parent);
 }
 
+void retractRecording(const Database &db, AdmitCatalogue &batch, RowId file,
+    const scanner::FileObservationIds &ids, std::string_view recording)
+{
+    Query owned(db, R"(SELECT i.public_id FROM ops_binding_scan_recording o
+        JOIN link l ON l.rid=o.revision_rid JOIN link_key k ON k.k=l.k
+            AND k.from_rid=o.file_rid AND k.relation='file-of' AND k.to_term=?2
+        JOIN identity i ON i.rid=l.rid JOIN link_head h ON h.k=l.k AND h.rid=l.rid
+        WHERE o.file_rid=?1 AND l.state='accepted'
+        AND NOT EXISTS (SELECT 1 FROM link_head other JOIN link support ON support.rid=other.rid
+            WHERE other.k=l.k AND other.rid<>l.rid AND support.state='accepted'))", file, recording);
+    if (owned.next())
+        appendBinding(db, batch, ids, ids.file, "file-of", recording, "retracted", owned.text(0));
+}
+
 void keepRecordingRevision(const Database &db, RowId file, std::string_view revision)
 {
     if (!revision.empty())
@@ -202,7 +217,7 @@ SlotRevisions observeSlot(const Database &db, AdmitCatalogue &batch, RowId file,
             "retracted", obsolete.text(1)));
     }
 
-    if (accepted(db, ids.file, "file-of", current)) return revisions;
+    if (current.empty() || accepted(db, ids.file, "file-of", current)) return revisions;
     Query existing(db, R"(SELECT i.public_id,l.state,o.revision_rid IS NOT NULL FROM link_key k
         JOIN link_head h ON h.k=k.k JOIN link l ON l.rid=h.rid JOIN identity i ON i.rid=l.rid
         LEFT JOIN ops_file_slot_assertion o ON o.file_rid=k.from_rid AND o.track_rid=k.to_rid AND o.revision_rid=l.rid
@@ -253,6 +268,89 @@ Value capturedFields(const Database &db, const Value &references, std::string_vi
         return {};
     if (auto *fields = editMember(*value, "fields")) return std::move(*fields);
     return {};
+}
+
+std::optional<std::string> recordingMbid(const Value &fields)
+{
+    std::optional<std::string> result;
+    for (const auto &identifier : items(member(fields, "identifiers"))) {
+        auto normalized = normalizeIdentifier(asText(identifier), true);
+        if (!normalized || !normalized->starts_with("musicbrainz-recording:")) continue;
+        if (result && *result != *normalized) return {};
+        result = std::move(normalized);
+    }
+    return result;
+}
+
+Value streamParameters(const Track &track)
+{
+    auto fields = object();
+    setMember(fields, "codec_hint", stringValue(track.codec.toUtf8().toStdString()));
+    for (const auto &[key, number] : {std::pair{"sample_rate_hz", track.sampleRateHz},
+             {"channels", track.channels}, {"bit_depth", track.bitDepth}}) {
+        if (number > 0) setMember(fields, key, Value{static_cast<std::uint64_t>(number)});
+    }
+    return fields;
+}
+
+bool differentStreams(const Value &first, const Value &second)
+{
+    const auto firstCodec = textMember(first, "codec_hint"), secondCodec = textMember(second, "codec_hint");
+    if (!firstCodec.empty() && !secondCodec.empty() && firstCodec != secondCodec) return true;
+    for (const auto *key : {"sample_rate_hz", "channels", "bit_depth"}) {
+        const auto *a = get<std::uint64_t>(member(first, key));
+        const auto *b = get<std::uint64_t>(member(second, key));
+        if (a && b && *a && *b && *a != *b) return true;
+    }
+    return false;
+}
+
+bool replacement(const Database &db, RowId file, const Query &old, const CompleteFileCapture &command,
+    const Value &recording, const Value &comparison, const Value &stream, bool sameArchive)
+{
+    Query proof(db, R"(SELECT whole,pcm,rate,frames,file_device,file_inode FROM ops_binding_content
+        WHERE file_rid=?1)", file);
+    const bool hasPriorProof = proof.next();
+    const bool hasWhole = hasPriorProof && command.content && proof.text(0) == command.content->whole().sha256;
+    const bool comparePcm = hasPriorProof && !proof.null(1) && command.content && command.content->pcm();
+    const bool samePcm = comparePcm && proof.text(1) == command.content->pcm()->sha256
+        && proof.integer(2) == command.content->pcm()->sampleRate
+        && static_cast<std::uint64_t>(proof.integer(3)) == command.content->pcm()->frames;
+    if (comparePcm && !samePcm) return true;
+
+    const auto *duration = get<std::uint64_t>(member(comparison, "duration"));
+    const auto measured = static_cast<std::uint64_t>(command.tags.duration);
+    if (duration && *duration && measured && std::max(*duration, measured) - std::min(*duration, measured) > 50)
+        return true;
+    if (const auto *prior = member(comparison, "stream")) {
+        if (differentStreams(*prior, stream)) return true;
+    } else {
+        Query legacy(db, "SELECT body FROM record WHERE rid=?1", file);
+        if (legacy.next()) {
+            const auto body = decodeRecord(legacy.bytes(0));
+            const auto *format = member(body, "format");
+            if (const auto *audio = member(format, "org.muzaiten.scanner-audio"); audio && differentStreams(*audio, stream))
+                return true;
+        }
+    }
+
+    const bool retired = retiredScannerBinding(db, command.target.handle.file);
+    if (sameArchive) {
+        const bool described = !textMember(recording, "title").empty() || recordingMbid(recording).has_value();
+        return retired && !hasWhole && !(samePcm && described);
+    }
+    const auto prior = capturedFields(db, decodeRecord(old.bytes(8)), old.text(1), command.target.handle.file);
+    const auto oldMbid = recordingMbid(prior), newMbid = recordingMbid(recording);
+    if (oldMbid && newMbid && oldMbid != newMbid) return true;
+    const auto oldTitle = textMember(prior, "title"), newTitle = textMember(recording, "title");
+    const bool sameMbid = oldMbid && oldMbid == newMbid;
+    if (retired)
+        return !hasWhole && !(samePcm && (sameMbid || (!oldTitle.empty() && oldTitle == newTitle)));
+    const bool replacedInode = hasPriorProof && !proof.null(4) && !proof.null(5)
+        && (proof.text(4) != std::to_string(command.witness.device)
+            || proof.text(5) != std::to_string(command.witness.inode));
+    return replacedInode && !hasWhole && !samePcm && !sameMbid
+        && (oldTitle != newTitle || (oldMbid && !newMbid));
 }
 
 Value::Array legacyCredits(const Database &db, const Value &references, std::string_view subject, std::string_view file)
@@ -355,7 +453,7 @@ void verifyFileRead(const Database &db, const CompleteFileCapture &command)
 }
 
 FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapture &command,
-    const std::function<bool()> &cancelled, CatalogueCommit &commit)
+    const std::function<bool()> &cancelled, CatalogueCommit &commit, bool preserveRecording)
 {
     const auto &target = command.target;
     const auto file = locate(db, target);
@@ -382,9 +480,17 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     Query old(db, R"(SELECT assignments,recording,track,evidence,archive,archive_size,comparable,observed_at,subject_evidence
         FROM ops_file_capture WHERE file_rid=?1)", file.rid);
     const bool held = old.next();
-    auto assignments = held ? decodeRecord(old.bytes(0)) : object();
+    const auto priorComparison = held ? decodeRecord(old.bytes(6)) : object();
+    auto stream = streamParameters(track);
+    const bool sameArchive = held && std::ranges::equal(old.bytes(4), bytes(track.fullMetadataBlob))
+        && old.integer(5) == track.fullMetadataRawSize;
+    const bool detached = held && !preserveRecording
+        && replacement(db, file.rid, old, command, prepared->recordingFields(), priorComparison, stream, sameArchive);
+    const bool retained = held && !detached;
+    auto assignments = retained ? decodeRecord(old.bytes(0)) : object();
     auto comparable = object();
     setMember(comparable, "duration", Value{static_cast<std::uint64_t>(track.durationMs)});
+    setMember(comparable, "stream", std::move(stream));
     const auto comparison = encodeRecord(comparable);
     const auto installation = readInstallation(db);
     std::int64_t at = QDateTime::currentMSecsSinceEpoch();
@@ -398,8 +504,8 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     write(db, "DELETE FROM ops_file_failure WHERE file_rid=?1", file.rid);
     write(db, "DELETE FROM ops_binding_failed WHERE file_rid=?1", file.rid);
     wakeBindingRoot(db, target.scan.root);
-    if (held && std::ranges::equal(old.bytes(4), bytes(track.fullMetadataBlob))
-        && old.integer(5) == track.fullMetadataRawSize && std::ranges::equal(old.bytes(6), comparison)) {
+    const auto *priorDuration = get<std::uint64_t>(member(priorComparison, "duration"));
+    if (retained && sameArchive && priorDuration && *priorDuration == static_cast<std::uint64_t>(track.durationMs)) {
         commit.frontier = installation.frontier;
         AdmitCatalogue batch;
         batch.origin = ids.origin;
@@ -412,8 +518,9 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
             keepRecordingRevision(db, file.rid, recording);
             keepSlotRevisions(db, file.rid, observedSlots);
         }
-        write(db, R"(UPDATE ops_file_capture SET version=?2,byte_size=?3,mtime_seconds=?4,mtime_nanoseconds=?5
-            WHERE file_rid=?1)", file.rid, version, signature.size, signature.mtimeSeconds, *signature.mtimeNanoseconds);
+        write(db, R"(UPDATE ops_file_capture SET version=?2,byte_size=?3,mtime_seconds=?4,mtime_nanoseconds=?5,comparable=?6
+            WHERE file_rid=?1)", file.rid, version, signature.size, signature.mtimeSeconds, *signature.mtimeNanoseconds,
+            ByteView(comparison));
         saveBindingContent(db, file.rid, version, command);
         queueBindingFile(db, target.handle.file);
         commit.changedLocalFiles.push_back(target.handle.file);
@@ -433,7 +540,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     ids.releaseTrack = subject(db, assignments, "track" + slotKey, "track", prepared->trackFields().has_value());
     ids.releaseGroup = subject(db, assignments, "group", "release_group", prepared->releaseGroupFields().has_value());
     ids.work = subject(db, assignments, "work", "work", prepared->workFields().has_value());
-    const auto previous = held ? decodeRecord(old.bytes(8)) : object();
+    const auto previous = retained ? decodeRecord(old.bytes(8)) : object();
     ids.performers = credits(db, assignments, "performer", prepared->performers(), previous,
         ids.recording.subject, ids.file);
     if (ids.release)
@@ -448,12 +555,14 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
         // supply a competing release body or append to an existing edition.
         std::erase_if(batch->records, [](const auto &record) { return record.kind == RecordKind::Release; });
     }
+    if (detached) retractRecording(db, *batch, file.rid, ids, old.text(1));
     const auto recordingRevision = observeRecording(db, *batch, file.rid, ids, ids.recording.subject);
     SlotRevisions slotRevisions;
-    if (ids.releaseTrack) {
-        slotRevisions = observeSlot(db, *batch, file.rid, ids, ids.releaseTrack->subject);
+    if (detached || ids.releaseTrack)
+        slotRevisions = observeSlot(db, *batch, file.rid, ids,
+            ids.releaseTrack ? std::string_view(ids.releaseTrack->subject) : std::string_view{});
+    if (ids.releaseTrack)
         bindSource(db, *batch, ids, ids.releaseTrack->subject, "plays-recording", ids.recording.subject);
-    }
     auto evidenceBySubject = object();
     for (const auto &record : batch->records) {
         if (record.kind == RecordKind::Evidence) {
@@ -467,14 +576,14 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     // Missing or ambiguous position metadata does not retract an accepted
     // binding. A new witnessed position supplies the next local slot.
     auto slot = ids.releaseTrack ? std::optional(ids.releaseTrack->subject) : std::nullopt;
-    if (!slot && held && !old.null(2)) slot = std::string(old.text(2));
+    if (!slot && retained && !old.null(2)) slot = std::string(old.text(2));
     const auto assigned = encodeRecord(assignments);
     if (assigned.size() > 256 * 1024) fail(CoreErrorCode::ResourceRefused, "File assignments exceed the byte limit");
     const auto references = encodeRecord(evidenceBySubject);
     write(db, R"(INSERT INTO ops_file_capture VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
         ON CONFLICT(file_rid) DO UPDATE SET version=excluded.version,byte_size=excluded.byte_size,
         mtime_seconds=excluded.mtime_seconds,mtime_nanoseconds=excluded.mtime_nanoseconds,
-        track=excluded.track,assignments=excluded.assignments,evidence=excluded.evidence,
+        recording=excluded.recording,track=excluded.track,assignments=excluded.assignments,evidence=excluded.evidence,
         archive=excluded.archive,archive_size=excluded.archive_size,comparable=excluded.comparable,
         subject_evidence=excluded.subject_evidence,observed_at=excluded.observed_at)",
         file.rid, version, signature.size, signature.mtimeSeconds, *signature.mtimeNanoseconds,

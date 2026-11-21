@@ -1,5 +1,6 @@
 """Exercise the isolated native rating action and the durable file publication boundary."""
 
+from contextlib import closing
 import base64
 import fcntl
 import hashlib
@@ -21,8 +22,8 @@ import zlib
 caller = Path(sys.argv[1]).resolve()
 
 
-def run(*args, crash=None):
-    result = subprocess.run([str(arg) for arg in args], capture_output=True, timeout=42)
+def run(*args, crash=None, env=None):
+    result = subprocess.run([str(arg) for arg in args], capture_output=True, timeout=42, env=env)
     if crash:
         assert result.returncode == -signal.SIGKILL and crash.encode() in result.stdout, result
     else:
@@ -30,8 +31,9 @@ def run(*args, crash=None):
     return result.stdout
 
 
-def create(path, codec, cover, recording_id=None, raw_rating=("RATING=85", "FMPS_RATING=0.85")):
-    source = "aevalsrc=0.4*sin(2*PI*459*t)|0.2*cos(2*PI*713*t):s=48000:d=0.25:c=stereo"
+def create(path, codec, cover, recording_id=None, raw_rating=("RATING=85", "FMPS_RATING=0.85"),
+           *, title="Rating fixture", duration=0.25, frequency=459, positioned=False):
+    source = f"aevalsrc=0.4*sin(2*PI*{frequency}*t)|0.2*cos(2*PI*713*t):s=48000:d={duration}:c=stereo"
     args = ["-f", "lavfi", "-i", source, "-map", "0:a:0", "-c:a", codec]
     if path.suffix == ".opus":
         image = cover.read_bytes()
@@ -44,7 +46,10 @@ def create(path, codec, cover, recording_id=None, raw_rating=("RATING=85", "FMPS
         args += ["-metadata", f"MUSICBRAINZ_TRACKID={recording_id}"]
     for field in raw_rating:
         args += ["-metadata", field]
-    run("ffmpeg", "-nostdin", "-v", "error", *args, "-metadata", "TITLE=Rating fixture", path)
+    if positioned:
+        args += ["-metadata", "TRACKNUMBER=1", "-metadata", "ARTIST=Fixture Artist",
+                 "-metadata", "ALBUM=Fixture Album"]
+    run("ffmpeg", "-nostdin", "-v", "error", *args, "-metadata", f"TITLE={title}", path)
     path.chmod(0o640)
     os.setxattr(path, "user.music-test", b"survives publication")
     if path.suffix == ".flac":
@@ -83,8 +88,8 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def rate(profile, generation, file, score, *fault, crash=None):
-    report = run(caller, "--rating-publication-rate", profile, generation, file, score, *fault, crash=crash)
+def rate(profile, generation, file, score, *fault, crash=None, env=None):
+    report = run(caller, "--rating-publication-rate", profile, generation, file, score, *fault, crash=crash, env=env)
     matches = re.findall(rb"^edit (edit_\w+)$", report, re.M)
     assert len(matches) == 1, report
     return matches[0].decode(), report
@@ -166,6 +171,141 @@ def check_publication_replay(root):
     assert row(profile, generation, edit)[::2] == (12, 1)
     assert tags(file)["RATING"] == "87" and audio(file) == original_audio
     assert not side_directories(media)
+
+
+REVIEW_CASES = ("replacement", "move-replacement", "move-replacement-identical-tags",
+                "pending-mbid", "pending-mbid-loss", "keep-late", "keep-external", "stamps")
+
+
+def check_review(root, case):
+    profile, media = root / "profile", root / "media"
+    media.mkdir(parents=True)
+    cover = write_cover(root)
+    anchor, copy = media / "a.flac", media / "b.flac"
+    mbid = "00000000-0000-4000-8000-000000000471" if case.startswith("pending-mbid") else None
+    moved_copy = case.startswith("move-replacement")
+    create(anchor, "flac", cover, mbid, frequency=617 if moved_copy else 459)
+    if case not in ("keep-late", "stamps"):
+        create(copy, "flac", cover, mbid, positioned=case == "replacement")
+    generation = run(caller, "--rating-publication-init", profile, media).decode().splitlines()[-1]
+    core = profile / "data" / "generations" / generation / "core.sqlite"
+
+    def query(sql, *parameters):
+        with sqlite3.connect(core.as_uri() + "?mode=ro", uri=True) as db:
+            return db.execute(sql, parameters).fetchall()
+
+    def publication(op, *args, env=None):
+        return run(caller, f"--rating-publication-{op}", profile, generation, *args, env=env)
+
+    def rescan():
+        publication("rescan", media)
+
+    if case == "stamps":
+        traces = os.environ | {"MZT_CHECK_RATING_STAMPS": "1"}
+        edit, journal = rate(profile, generation, anchor, 87, "published",
+                             crash="File verified before durable completion", env=traces)
+        accepted = Path(f"{core}.accepted")
+        serial, token = query("SELECT serial,token FROM ops_stamp ORDER BY serial DESC LIMIT 1")[0]
+        assert accepted.read_text().splitlines()[1:3] == [str(serial), token]
+        older = root / "before-settlement.sqlite"
+        with closing(sqlite3.connect(core)) as source, closing(sqlite3.connect(older)) as target:
+            source.backup(target)
+        completion = publication("restart", edit, env=traces)
+        assert b"state 12\n" in completion, completion
+        latest, stamp = query("SELECT serial,token FROM ops_stamp ORDER BY serial DESC LIMIT 1")[0]
+        assert latest >= serial + 2, "Rating settlement and retirement did not each stamp their write"
+        assert b"publication stamp journal 1\n" in journal, journal
+        assert b"publication stamp settlement 1\n" in completion, completion
+        assert b"publication stamp retirement 1\n" in completion, completion
+        assert accepted.read_text().splitlines()[1:3] == [str(latest), stamp]
+        assert publication("stamp").decode().strip() == stamp
+        for suffix in ("-wal", "-shm"):
+            Path(f"{core}{suffix}").unlink(missing_ok=True)
+        core.write_bytes(older.read_bytes())
+        rejected = subprocess.run([caller, "--rating-publication-stamp", profile, generation],
+                                  capture_output=True, timeout=15)
+        assert rejected.returncode == 1 and b"acknowledged write witness" in rejected.stderr, rejected
+        return
+
+    if case == "keep-late":
+        rate(profile, generation, anchor, 87)
+        create(copy, "flac", cover)
+        rescan()
+    if case.startswith("pending-mbid"):
+        key = f"musicbrainz-recording:{mbid}"
+        publication("authority", key)
+        rescan()
+        assert query("SELECT count(*) FROM ops_binding_revision WHERE rule=? AND subject=?",
+                     "org.muzaiten.recording-mbid-bucket/1", key)[0][0] >= 2
+        content = copy.read_bytes()
+        changed = (content.replace(mbid.encode(), mbid[:-1].encode() + b"2") if case == "pending-mbid"
+                   else content.replace(b"MUSICBRAINZ_TRACKID=", b"XUSICBRAINZ_TRACKID="))
+        assert changed != copy.read_bytes()
+        copy.write_bytes(changed)
+        publication("capture-only", copy)
+        assert query("SELECT pending FROM ops_binding_work WHERE scope='recording' AND subject=?", key)[0][0] != 0
+    else:
+        publication("pair", anchor, copy)
+
+    if case == "replacement" or moved_copy:
+        copy_rid, old_recording, old_track = query(
+            "SELECT c.file_rid,c.recording,c.track FROM ops_file_capture c JOIN ops_file_placement p"
+            " USING(file_rid) WHERE p.relative_path='b.flac'")[0]
+
+        def accepted_link(target):
+            return query("SELECT state FROM link_key WHERE from_rid=? AND relation='file-of' AND to_term=?",
+                         copy_rid, target) == [(3,)]
+
+        if moved_copy:
+            moved = media / "moved.flac"
+            copy.rename(moved)
+            rescan()
+            assert not accepted_link(old_recording), "The verified move did not retract its scanner association"
+        staged = root / "replacement.flac"
+        if case == "move-replacement-identical-tags":
+            create(staged, "flac", cover, frequency=997)
+            assert tags(staged) == tags(moved) and audio(staged) != audio(moved)
+        else:
+            create(staged, "flac", cover, raw_rating=("RATING=20", "FMPS_RATING=0.20"),
+                   title="Completely Unrelated Song Z", duration=0.5, frequency=997)
+        staged.replace(copy)
+        rescan()
+        if moved_copy:
+            assert not accepted_link(old_recording), "The replacement reactivated a move-retracted association"
+            publication("pair", anchor, moved)
+            anchor = moved
+        before = copy.read_bytes()
+        rate(profile, generation, anchor, 99)
+        expected = "85" if case == "move-replacement-identical-tags" else "20"
+        assert copy.read_bytes() == before and tags(copy)["RATING"] == expected, "Rating wrote the replacement file"
+        assert not accepted_link(old_recording) and not accepted_link(old_track)
+        return
+
+    def copy_state(edit):
+        return query("SELECT i.disposition FROM ops_rating_intent i JOIN ops_file_placement p USING(file_rid)"
+                     " WHERE i.edit=? AND p.relative_path='b.flac'", edit)
+
+    if case == "keep-external":
+        rate(profile, generation, anchor, 87)
+        assert tags(copy)["RATING"] == "87"
+        change_rating(copy, 87, 73)
+        rescan()
+        edit, _ = rate(profile, generation, anchor, 93)
+        assert copy_state(edit) == [(6,)]
+        publication("review", copy, edit, "Keep file")
+        assert copy_state(edit) == [(9,)]
+    if case == "keep-late":
+        followup(profile, generation, anchor, copy, "copies", "Keep file")
+        followup(profile, generation, anchor, copy, "copies", "No differences")
+
+    before = copy.read_bytes()
+    edit, _ = rate(profile, generation, anchor, 99)
+    states = copy_state(edit)
+    assert copy.read_bytes() == before, (case, "Rating wrote a copy without fresh authority")
+    if case.startswith("keep-") or case == "pending-mbid-loss":
+        assert states == [(6,)], (case, states)
+    else:
+        assert states in ([], [(6,)]), (case, states)
 
 
 def check(root):
@@ -384,6 +524,12 @@ with tempfile.TemporaryDirectory(prefix="rating-publish-", dir=os.getenv("MZT_TE
     if sys.argv[2:] == ["--landing"]:
         check_publication_replay(Path(tmp))
     elif len(sys.argv) == 2:
-        check(Path(tmp))
+        case = os.getenv("MZT_RATING_REVIEW_CASE")
+        if case:
+            check_review(Path(tmp) / case, case)
+        else:
+            check(Path(tmp))
+            for review in REVIEW_CASES:
+                check_review(Path(tmp) / review, review)
     else:
         sys.exit("unexpected publication case")

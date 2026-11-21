@@ -199,7 +199,7 @@ struct HistoryStore::Connection {
     Database sql;
     std::thread::id thread;
     bool writable;
-    mutable bool nativeWitnessPending = false;
+    mutable std::optional<WriteWitness> nativeWitnessPending;
 };
 
 CoreResult<HistoryPath> HistoryPath::checked(const AppPaths::Profile &profile, const GenerationId &generation,
@@ -264,9 +264,13 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
             const auto version = verifySchema(sql);
             if (version < headerVersion)
                 fail(CoreErrorCode::UnknownSchema, "History WAL predates its checkpointed schema");
-            if (owner && version < pairedHistorySchemaVersion && privateFileExists(path.file.native() + ".accepted"))
-                fail(CoreErrorCode::RecoveryRequired, "History schema predates its acknowledged write witness");
-            verifyPair(readHistoryInstallation(sql), pair);
+            const auto installation = readHistoryInstallation(sql);
+            if (owner && version < historySchemaVersion) {
+                if (version >= pairedHistorySchemaVersion) checkWitness(sql, installation.writerOrigin);
+                else if (privateFileExists(path.file.native() + ".accepted"))
+                    fail(CoreErrorCode::RecoveryRequired, "History schema predates its acknowledged write witness");
+            }
+            verifyPair(installation, pair);
             return version;
         };
         if (owner && !fresh && !privateFileExists(path.file.native() + "-journal")
@@ -366,7 +370,7 @@ CoreResult<HistoryCommit> HistoryStore::accept(const HistoryBatch &batch, const 
 }
 
 CoreResult<NativeListenOutcome> HistoryStore::append(const NativeListen &command, const std::function<bool()> &cancelled,
-    std::optional<std::uint64_t> expectedFrontier, bool witnessed)
+    std::optional<std::uint64_t> expectedFrontier, bool witnessed, bool *retryCoreWitness)
 {
     return storeResult([&] {
         const auto &owner = connection(true);
@@ -387,6 +391,11 @@ CoreResult<NativeListenOutcome> HistoryStore::append(const NativeListen &command
 
         const auto core = checkedResult(CoreStore::open(owner.path.core));
         verifyPair(meta, checkedResult(core.installation()));
+        const auto pin = witnessed ? PairProtocol::currentCoreWitness(core) : std::nullopt;
+        if (witnessed && !pin) {
+            if (retryCoreWitness) *retryCoreWitness = true;
+            fail(CoreErrorCode::RecoveryRequired, "Core snapshot does not match its current acknowledged write witness");
+        }
         const auto history = nativeHistory(owner.sql, meta);
         setMember(body, "id", stringValue(command.id));
         setMember(body, "origin", stringValue(meta.writerOrigin));
@@ -409,7 +418,7 @@ CoreResult<NativeListenOutcome> HistoryStore::append(const NativeListen &command
         checkCancelled(cancelled);
         tx.commit();
         if (witnessed) {
-            owner.nativeWitnessPending = true;
+            owner.nativeWitnessPending = pin;
             PairProtocol::publish(*this);
         }
         return outcome;
@@ -418,10 +427,11 @@ CoreResult<NativeListenOutcome> HistoryStore::append(const NativeListen &command
 
 const Database &PairProtocol::sql(const HistoryStore &store) { return store.connection().sql; }
 
-void PairProtocol::witness(const HistoryStore &store, bool advance)
+void PairProtocol::publish(const HistoryStore &store, const std::optional<WriteWitness> &peer)
 {
-    checkWitness(sql(store), readHistoryInstallation(sql(store)).writerOrigin, advance);
-    if (advance) store.connection().nativeWitnessPending = false;
+    auto &pending = store.connection().nativeWitnessPending;
+    publishWitness(sql(store), readHistoryInstallation(sql(store)).writerOrigin, peer ? peer : pending);
+    pending.reset();
 }
 
 }

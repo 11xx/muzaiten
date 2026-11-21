@@ -205,6 +205,25 @@ State bindingState(const Database &db, CoreView &view, RowId file, const Recordi
     return State::Pending;
 }
 
+bool unsettledFile(const Database &db, RowId file)
+{
+    return Query(db, R"(SELECT 1 FROM ops_binding_loss WHERE file_rid=?1 AND reason='pending'
+        UNION ALL SELECT 1 FROM ops_binding_member m JOIN ops_binding_work w ON w.subject=m.key
+        WHERE m.file_rid=?1 AND w.scope='recording' AND (w.pending<>0 OR w.reason='incomplete') LIMIT 1)", file).next();
+}
+
+bool unsettledRecordings(const Database &db, CoreView &view, const AliasGroup &recordings)
+{
+    return std::ranges::any_of(recordings.members, [&](const auto &recording) {
+        view.budget.step();
+        return Query(db, R"(SELECT 1 FROM ops_binding_work w WHERE w.scope='recording'
+            AND (w.pending<>0 OR w.reason='incomplete') AND w.subject IN (
+                SELECT m.key FROM ops_file_capture c JOIN ops_binding_member m USING(file_rid) WHERE c.recording=?1
+                UNION SELECT x.normalized FROM identity i JOIN link_key k ON k.from_rid=i.rid
+                    JOIN identifier_link x ON x.k=k.k WHERE i.public_id=?1) LIMIT 1)", recording).next();
+    });
+}
+
 State targetState(const Database &db, CoreView &view, RowId file, const RecordingSource &source,
     const AliasGroup &recordings, const FileContext &capture, bool selected)
 {
@@ -239,7 +258,6 @@ State overwriteState(const Database &db, RowId file, const AliasGroup &listeners
             || (prior.integer(3) != static_cast<RowId>(State::Pending)
                 && prior.integer(3) != static_cast<RowId>(State::Matching)
                 && prior.integer(3) != static_cast<RowId>(State::Published)
-                && prior.integer(3) != static_cast<RowId>(State::Cancelled)
                 && prior.integer(3) != static_cast<RowId>(State::Superseded)))
             return State::NeedsApply;
         return State::Pending;
@@ -790,16 +808,21 @@ std::vector<RatingTargetDecision> keepRatingIntents(const Database &db, std::str
         installation.localGeneration, databasePath(db), ByteView(basis), ByteView(original));
 
     std::vector<RatingTargetDecision> decisions;
+    std::optional<bool> unsettled;
     for (const auto &source : files) {
         view.budget.step();
         const auto file = *identityRow(db, source.id);
         FileContext capture(db, file);
         const auto binding = bindingBasis(source.bindings);
         const auto native = capture.witness();
-        auto state = targetState(db, view, file, source, subjects, capture, source.id == selected.file);
+        const bool chosen = source.id == selected.file;
+        auto state = targetState(db, view, file, source, subjects, capture, chosen);
+        if (state == State::Pending && !chosen && subjects.members.size() > 1) {
+            if (!unsettled) unsettled = unsettledRecordings(db, view, subjects);
+            if (*unsettled || unsettledFile(db, file)) state = State::NeedsApply;
+        }
         if (state == State::Pending)
-            state = overwriteState(db, file, listeners, capture, binding, previousRating,
-                source.id == selected.file, view.budget);
+            state = overwriteState(db, file, listeners, capture, binding, previousRating, chosen, view.budget);
 
         for (const auto &listener : listeners.members) {
             view.budget.step();

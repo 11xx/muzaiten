@@ -191,6 +191,7 @@ void CoreRatingWorker::prepare(std::int64_t intent, std::string attempt)
             auto saved = owner.recordRatingJournal(this, claim, proof->manifest(),
                 [this, claim, proof](CoreResult<void> result) {
                     if (result) return publish(claim, proof);
+                    if (result.error().code == CoreErrorCode::RecoveryRequired) return failed(result.error());
                     onFileLane([proof] {
                         proof->cleanup(Publication::State::Unchanged);
                         return true;

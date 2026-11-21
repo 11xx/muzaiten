@@ -6,6 +6,7 @@
 #include "db/AsyncStoreWorker.h"
 #include "domain/CoreSql.h"
 #include "domain/GenerationLease.h"
+#include "domain/HistoryRecords.h"
 #include "domain/PairProtocol.h"
 #include "domain/SourceIndexWriter.h"
 
@@ -508,10 +509,18 @@ CoreResult<DomainRequest> DomainCoordinator::settleRatingPublication(QObject *re
     assertFrontend();
     if (phase != Phase::Ready || pendingCore >= maxPending)
         return std::unexpected(admissionError(phase == Phase::Ready, pendingCore >= maxPending));
-    return dispatch<void>(lanes->core, requester,
-        [intent, attempt = std::move(attempt), state, journal, published = std::move(published)](CoreStore &store, const auto &) {
-            return store.settleRatingPublication(intent, attempt, state, journal, published.get());
-        }, std::move(reply), pendingCore);
+    auto invalidated = std::make_shared<bool>(false);
+    auto captured = std::make_shared<bool>(false);
+    Q_ASSERT(!requester || requester->thread() == thread());
+    const QPointer interest(requester ? requester : this);
+    return dispatch<void>(lanes->core, this,
+        [intent, attempt = std::move(attempt), state, journal, published = std::move(published), invalidated, captured]
+            (CoreStore &store, const auto &) {
+            return store.settleRatingPublication(intent, attempt, state, journal, published.get(), *invalidated, *captured);
+        }, [this, interest, captured, reply = std::move(reply)](CoreResult<void> result) {
+            if (*captured) notifyBindingEvidence();
+            if (interest && reply) reply(std::move(result));
+        }, pendingCore, 0, invalidated);
 }
 
 CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ListenCommand command, ListenReply reply)
@@ -522,11 +531,51 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ListenCo
     if (command.id.size() > 128 || command.recording.size() > 128
         || command.at.size() > CatalogueBatch::maxRecordBytes || command.source.size() > CatalogueBatch::maxRecordBytes)
         return std::unexpected(CoreError{CoreErrorCode::ResourceRefused, "Native listen command is too large"});
-    return dispatch<NativeListenOutcome>(lanes->history, requester,
-        [command = std::move(command)](HistoryStore &store, const std::function<bool()> &stop) {
-            return store.append({command.id, command.recording, command.at, command.source},
-                stop, command.expectedFrontier, true);
-        }, std::move(reply), pendingHistory);
+    Q_ASSERT(!requester || requester->thread() == thread());
+    const QPointer interest(requester ? requester : this);
+    auto cancelled = std::make_shared<std::atomic_bool>(false);
+    const auto stop = [cancelled] { return cancelled->load(); };
+    struct Attempt {
+        CoreResult<NativeListenOutcome> result;
+        bool retryCoreWitness = false;
+    };
+    auto attempt = std::make_shared<Attempt>();
+    const auto append = [command = std::move(command), attempt, stop](HistoryStore &store, bool allowRetry) {
+        attempt->result = store.append({command.id, command.recording, command.at, command.source},
+            stop, command.expectedFrontier, true, allowRetry ? &attempt->retryCoreWitness : nullptr);
+    };
+    ++pendingHistory;
+    const auto finish = [this, life = QPointer(this), interest, attempt, reply = std::move(reply)]
+        (auto, auto, Async::Status status, const Async::Error &error) {
+        if (!life) return;
+        --pendingHistory;
+        if (interest && reply) {
+            if (status == Async::Status::Ok) reply(std::move(attempt->result));
+            else reply(std::unexpected(dispatcherError(error)));
+        }
+        if (life) propagate();
+    };
+    lanes->history.submit(this, {}, [append, attempt](HistoryLane &lane) {
+        if (lane.store) append(*lane.store, true);
+        else attempt->result = std::unexpected(CoreError{CoreErrorCode::Unopened, "History writer lane is unavailable"});
+    }, [this, life = QPointer(this), append, attempt, finish, stop]
+        (auto key, auto request, Async::Status status, const Async::Error &error) {
+        if (!life) return;
+        if (status != Async::Status::Ok || !attempt->retryCoreWitness || phase != Phase::Ready)
+            return finish(key, request, status, error);
+        // Core may have committed or published while the peer snapshot opened.
+        // Retry once with both writers fenced at the same point.
+        lanes->pair(this, [append, attempt, stop](CoreStore *core, const PairProtocol::HistoryCall &peer) {
+            auto prepared = detail::storeResult([&] {
+                detail::checkCancelled(stop);
+                if (!core) detail::fail(CoreErrorCode::Unopened, "Core writer lane is unavailable");
+                PairProtocol::publish(*core);
+                peer([&](HistoryStore &store) { append(store, false); });
+            });
+            if (!prepared) attempt->result = std::unexpected(std::move(prepared.error()));
+        }, finish);
+    });
+    return DomainRequest(cancelled);
 }
 
 CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CrossStoreCommand command, CrossReply reply)

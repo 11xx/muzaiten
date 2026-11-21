@@ -6,6 +6,7 @@
 
 #include <QCoreApplication>
 #include <QEventLoop>
+#include <QFile>
 #include <QTimer>
 #include <sqlite3.h>
 
@@ -392,6 +393,67 @@ void retryWitness(DomainCoordinator &owner, const std::filesystem::path &root,
     std::cout << "retried " << retry.acceptedFrontier << '\n';
 }
 
+void blockedWitness(DomainCoordinator &owner, const HistoryPath &path, const std::filesystem::path &root, std::string_view generation,
+    std::string_view mode,
+    const std::string &listen, const std::string &recording)
+{
+    const bool coreBlocked = mode == "unwitnessed-core" || mode == "retry-core-witness";
+    const auto file = root / "data" / "generations" / generation
+        / (coreBlocked ? "core.sqlite" : "history.sqlite");
+    const std::filesystem::path witness(file.native() + ".accepted");
+    const auto saved = witness.native() + ".saved";
+    const auto witnessBytes = [&] {
+        QFile input(QFile::decodeName(witness.c_str()));
+        require(input.open(QIODevice::ReadOnly), "Could not read the synthetic witness");
+        return input.readAll();
+    };
+    const auto prior = witnessBytes();
+    std::filesystem::rename(witness, saved);
+    std::filesystem::create_directory(witness);
+    const auto at = buildTwinRecord("{\"utc\":1234,\"anchor\":\"start\",\"precision\":\"millisecond\"}\n");
+    const auto unblock = [&] {
+        std::filesystem::remove(witness);
+        std::filesystem::rename(saved, witness);
+    };
+    const ListenCommand command{listen, recording, at, {}, {}};
+    if (coreBlocked) {
+        AdmitCatalogue batch;
+        if (mode == "unwitnessed-core") {
+            auto body = object();
+            setMember(body, "id", stringValue(recording));
+            batch.records.push_back({RecordKind::Recording, encodeRecord(body)});
+        }
+        const auto unwitnessed = await<CoreResult<CoreCommandOutcome>>([&](auto done) {
+            take(owner.submit(nullptr, CoreCommand{"unwitnessed-recording", std::move(batch), {}}, std::move(done)));
+        });
+        require(!unwitnessed && take(take(CoreStore::open(path.corePath())).find(recording)).has_value(),
+            "Core write did not commit behind the blocked witness");
+        if (mode == "retry-core-witness") {
+            unblock();
+            require(submit<NativeListenOutcome>(owner, command).id == listen && witnessBytes() != prior,
+                "Native listen acknowledged before the fenced retry published the lagging Core witness");
+            return;
+        }
+    }
+    const auto outcome = await<CoreResult<NativeListenOutcome>>([&](auto done) {
+        take(owner.submit(nullptr, command, std::move(done)));
+    });
+    const bool held = take(take(HistoryStore::open(path)).find(listen)).has_value();
+    const auto cut = await<CoreResult<PairedCut>>([&](auto done) {
+        take(owner.readPair(nullptr, {}, std::move(done)));
+    });
+    unblock();
+    if (mode == "unwitnessed-core")
+        require(!outcome && !held, "Native listen committed against unwitnessed Core WAL");
+    else
+        require(!outcome && held, "Listen did not commit behind the blocked witness");
+    require(!cut && cut.error().code == CoreErrorCode::UnsafePath, "Blocked witness returned a paired cut");
+    if (mode == "lagging-read") {
+        require(read(owner).complete(), "Unblocked paired read did not complete");
+        require(witnessBytes() != prior, "Paired read returned before publishing the lagging History witness");
+    }
+}
+
 int run(int argc, char **argv)
 {
     require(argc >= 4, "Expected profile, generation and operation");
@@ -503,6 +565,10 @@ int run(int argc, char **argv)
         cancelDerived(*owner, argv[4], argv[5], argc == 7);
     } else if (op == "close-scanning") {
         closeWhileScanning(*owner);
+    } else if (op == "lagging-read" || op == "lagging-close" || op == "unwitnessed-core"
+        || op == "retry-core-witness") {
+        require(argc == 6, "Expected listen and recording IDs");
+        blockedWitness(*owner, path, argv[1], argv[2], op, argv[4], argv[5]);
     } else if (op == "retry-witness") {
         require(argc == 6, "Expected listen and recording IDs");
         retryWitness(*owner, argv[1], argv[2], argv[4], argv[5]);

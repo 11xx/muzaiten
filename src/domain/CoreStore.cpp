@@ -409,6 +409,7 @@ struct CoreStore::Connection {
     detail::Database sql;
     SourceIndexWriter sources;
     bool writable;
+    bool witnessAdvanced = false;
     int version = schemaVersion;
 };
 
@@ -471,7 +472,7 @@ CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode,
                 fail(CoreErrorCode::UnknownSchema, "Core WAL predates its checkpointed schema");
             if (writable && connection->version < schemaVersion) {
                 if (connection->version >= pairSchemaVersion)
-                    checkWitness(sql, readInstallation(sql).writerOrigin, false);
+                    checkWitness(sql, readInstallation(sql).writerOrigin);
                 else if (privateFileExists(path.file.native() + ".accepted"))
                     fail(CoreErrorCode::RecoveryRequired, "Core schema predates its acknowledged write witness");
             }
@@ -750,8 +751,10 @@ CoreResult<void> CoreStore::finishRatingRetirement(std::int64_t intent, std::str
             write(db->sql, "UPDATE ops_rating_publication SET manifest=?2 WHERE intent=?1", intent,
                 musicdata::ByteView(reinterpret_cast<const std::uint8_t *>(receipt.constData()),
                     static_cast<std::size_t>(receipt.size())));
+            recordStamp(db->sql);
         }
         tx.commit();
+        PairProtocol::publish(*this);
     });
 }
 
@@ -767,7 +770,11 @@ CoreResult<void> CoreStore::recordRatingJournal(const RatingMirrorClaim &claim, 
         write(db->sql, "INSERT INTO ops_rating_publication(intent,attempt,manifest) VALUES(?1,?2,?3)",
             claim.intent, claim.attempt, musicdata::ByteView(reinterpret_cast<const std::uint8_t *>(manifest.constData()),
                 static_cast<std::size_t>(manifest.size())));
+        recordStamp(db->sql);
         tx.commit();
+        const auto witnessed = storeResult([&] { PairProtocol::publish(*this); });
+        if (!witnessed)
+            fail(CoreErrorCode::RecoveryRequired, "Prepared rating journal could not be acknowledged. " + witnessed.error().detail);
     });
 }
 
@@ -786,7 +793,7 @@ CoreResult<void> CoreStore::fenceRatingPublication(const RatingMirrorClaim &clai
 }
 
 CoreResult<void> CoreStore::settleRatingPublication(std::int64_t intent, std::string_view attempt,
-    RatingIntentState state, bool journal, const RatingPublicationRead *published)
+    RatingIntentState state, bool journal, const RatingPublicationRead *published, bool &invalidated, bool &captured)
 {
     return storeResult([&] {
         if (!db || !db->writable || !localRatingInstallation(db->sql))
@@ -797,7 +804,10 @@ CoreResult<void> CoreStore::settleRatingPublication(std::int64_t intent, std::st
             WHERE i.intent=?1)", intent);
         if (!held.next() || (journal ? held.text(2) != attempt : held.text(1) != attempt || !held.null(2)))
             fail(CoreErrorCode::StaleRevision, "Rating attempt changed before completion");
-        if (journal && held.integer(3)) return;
+        if (journal && held.integer(3)) {
+            PairProtocol::publish(*this);
+            return;
+        }
 
         CatalogueCommit captureChange;
         std::optional<CompleteFileCapture> capture;
@@ -824,16 +834,17 @@ CoreResult<void> CoreStore::settleRatingPublication(std::int64_t intent, std::st
                     if (changed.handles.size() == 1) {
                         capture.emplace(CompleteFileCapture{{root, rel, changed.handles.front(), published->witness.signature},
                             published->witness, published->tags});
-                        admitFileCapture(db->sql, *capture, {}, captureChange);
+                        admitFileCapture(db->sql, *capture, {}, captureChange, true);
                     }
                 }
             }
         }
         const auto delivered = state == RatingIntentState::Matching || state == RatingIntentState::Published;
         const auto previous = static_cast<RatingIntentState>(held.integer(0));
-        if (previous == RatingIntentState::Pending
+        const bool updateDisposition = previous == RatingIntentState::Pending
             || (journal && delivered && (previous == RatingIntentState::Superseded || previous == RatingIntentState::Cancelled))
-            || (journal && state == RatingIntentState::ExternalConflict)) {
+            || (journal && state == RatingIntentState::ExternalConflict);
+        if (updateDisposition) {
             write(db->sql, "UPDATE ops_rating_intent SET disposition=?2 WHERE intent=?1",
                 intent, static_cast<RowId>(state));
         }
@@ -846,14 +857,20 @@ CoreResult<void> CoreStore::settleRatingPublication(std::int64_t intent, std::st
             else
                 write(db->sql, "DELETE FROM ops_rating_publication WHERE intent=?1", intent);
         }
+        if (updateDisposition || journal || state == RatingIntentState::Pending || state == RatingIntentState::Published)
+            recordStamp(db->sql);
         if (capture) {
+            queueBindingChanges(db->sql, captureChange.invalidation);
+            const bool obligation = recordInvalidation(db->sql, captureChange);
             db->sources.commit(tx, captureChange, {}, [&] { verifyFileRead(db->sql, *capture); });
-            PairProtocol::publish(*this);
+            invalidated = obligation;
+            captured = !captureChange.changedLocalFiles.empty();
         } else {
             if (state == RatingIntentState::Published && !matches())
                 fail(CoreErrorCode::StaleRevision, "Published rating changed before acknowledgement");
             tx.commit();
         }
+        PairProtocol::publish(*this);
     });
 }
 
@@ -977,10 +994,15 @@ CoreResult<CoreCommandOutcome> CoreStore::execute(const CoreCommand &command,
 
 const Database &PairProtocol::sql(const CoreStore &store) { return store.db->sql; }
 
-void PairProtocol::witness(const CoreStore &store, bool advance)
+void PairProtocol::publish(const CoreStore &store)
 {
-    checkWitness(sql(store), readInstallation(sql(store)).writerOrigin, advance);
+    if (publishWitness(sql(store), readInstallation(sql(store)).writerOrigin))
+        store.db->witnessAdvanced = true;
 }
+
+bool PairProtocol::coreWitnessAdvanced(const CoreStore &core) { return core.db->witnessAdvanced; }
+
+void PairProtocol::clearCoreWitnessAdvanced(CoreStore &core) { core.db->witnessAdvanced = false; }
 
 CoreResult<LinkHeads> CoreStore::linkHeads(const LinkKey &key, AssertionTrust trust) const
 {

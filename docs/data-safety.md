@@ -107,9 +107,16 @@ They preserve a field removal independently of historical metadata evidence
 and user ratings.
 
 Each file's assignments, private observations, accepted local bindings and
-receipt commit together. Unverified release fragments have their own edition
-and track identities. A pre-established accepted file and track binding can
-name an exact slot in an existing layout. Source selection uses the committed
+receipt commit together. A replacement at a known path gets fresh recording
+and edition assignments when the capture establishes a change of recording.
+A return to a path with a move-retracted binding needs matching file content
+or matching decoded audio with corroborating metadata to recover the old
+assignment. Matched copies awaiting recording binding reassessment or marked
+**Keep file** need explicit approval before a later rating is written to them.
+
+Unverified release fragments have their own edition and track identities.
+A pre-established accepted file and track binding can name an exact slot in an
+existing layout. Source selection uses the committed
 binding and placement presence. The ordinary profile uses the library scanner
 described above.
 
