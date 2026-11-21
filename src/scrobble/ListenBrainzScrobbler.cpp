@@ -1,6 +1,6 @@
 #include "scrobble/ListenBrainzScrobbler.h"
 
-#include "Version.h"
+#include "core/Version.h"
 #include "scrobble/ListenBrainzUrl.h"
 
 #include <QDateTime>
@@ -345,7 +345,7 @@ QJsonObject ListenBrainzScrobbler::additionalInfoObject(const Track &track) cons
     }
     additionalInfo.insert(QStringLiteral("media_player"), QStringLiteral("muzaiten"));
     additionalInfo.insert(QStringLiteral("submission_client"), QStringLiteral("muzaiten"));
-    additionalInfo.insert(QStringLiteral("submission_client_version"), QStringLiteral(MUZAITEN_VERSION));
+    additionalInfo.insert(QStringLiteral("submission_client_version"), QString::fromLatin1(muzaiten::buildVersion));
     return additionalInfo;
 }
 

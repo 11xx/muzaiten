@@ -8,7 +8,7 @@
 #include "indexer/FeaturesPack.h"
 #include "indexer/PcmBuffer.h"
 #include "indexer/StagingBuffer.h"
-#include "Version.h"
+#include "core/Version.h"
 
 #include <QByteArray>
 #include <QCoreApplication>
@@ -4017,7 +4017,7 @@ int main(int argc, char **argv)
     // Answered from the compiled-in build identity before any store, state or
     // provider path is resolved.
     if (arguments.size() == 1 && arguments.first() == QLatin1String("--version")) {
-        std::printf("muzaiten-features %s\n", MUZAITEN_VERSION);
+        std::printf("muzaiten-features %s\n", muzaiten::buildVersion);
         return 0;
     }
     if (arguments.isEmpty()) {

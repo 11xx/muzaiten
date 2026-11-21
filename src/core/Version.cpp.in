@@ -1,0 +1,5 @@
+#include "core/Version.h"
+
+namespace muzaiten {
+const char buildVersion[] = "@MUZAITEN_VERSION@";
+}

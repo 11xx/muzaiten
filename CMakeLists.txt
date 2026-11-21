@@ -167,8 +167,8 @@ set(MUZAITEN_TOOLCHAIN_CONFIGURED "${MUZAITEN_TOOLCHAIN_ID}" CACHE INTERNAL
     "Compiler, Qt, and packaged dependency versions the objects in this build directory were compiled against")
 
 configure_file(
-    src/core/Version.h.in
-    ${CMAKE_CURRENT_BINARY_DIR}/generated/Version.h
+    src/core/Version.cpp.in
+    ${CMAKE_CURRENT_BINARY_DIR}/generated/Version.cpp
     @ONLY
 )
 configure_file(
@@ -899,6 +899,10 @@ function(muzaiten_configure_executable target)
     )
 endfunction()
 
+add_library(muzaiten_version STATIC "${CMAKE_CURRENT_BINARY_DIR}/generated/Version.cpp")
+set_target_properties(muzaiten_version PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+target_include_directories(muzaiten_version PRIVATE src)
+
 add_library(muzaiten_store_paths STATIC src/app/AppPaths.cpp src/app/StorePathChecks.cpp)
 set_target_properties(muzaiten_store_paths PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_library(muzaiten_store_paths)
@@ -982,7 +986,7 @@ target_link_libraries(muzaiten_reco PUBLIC muzaiten_core Qt6::Core PRIVATE muzai
 
 add_library(muzaiten_scrobble STATIC ${MUZAITEN_SCROBBLE_SOURCES})
 muzaiten_configure_library(muzaiten_scrobble)
-target_link_libraries(muzaiten_scrobble PUBLIC muzaiten_core muzaiten_sql Qt6::Core Qt6::Network Qt6::Sql PRIVATE muzaiten_db)
+target_link_libraries(muzaiten_scrobble PUBLIC muzaiten_core muzaiten_sql Qt6::Core Qt6::Network Qt6::Sql PRIVATE muzaiten_version muzaiten_db)
 
 add_library(muzaiten_playlist STATIC ${MUZAITEN_PLAYLIST_SOURCES})
 muzaiten_configure_library(muzaiten_playlist)
@@ -1037,7 +1041,7 @@ target_link_libraries(muzaiten_runtime PUBLIC
     muzaiten_reco muzaiten_scanner muzaiten_scrobble muzaiten_search
     Qt6::Core Qt6::Concurrent Qt6::DBus Qt6::Network Qt6::Sql
     PkgConfig::GSTREAMER PkgConfig::TAGLIB PkgConfig::ZSTD
-    PRIVATE PkgConfig::SECRET PkgConfig::SODIUM PNG::PNG JPEG::JPEG muzaiten_domain
+    PRIVATE muzaiten_version PkgConfig::SECRET PkgConfig::SODIUM PNG::PNG JPEG::JPEG muzaiten_domain
 )
 
 add_library(muzaiten_artwork STATIC ${MUZAITEN_ARTWORK_SOURCES})
@@ -1210,6 +1214,7 @@ target_link_libraries(muzaiten_app PUBLIC
     PkgConfig::GSTREAMER
     PkgConfig::TAGLIB
     PkgConfig::ZSTD
+    PRIVATE muzaiten_version
 )
 
 foreach(frontend_target
@@ -1233,6 +1238,7 @@ target_link_libraries(muzaiten_cli PUBLIC muzaiten_core muzaiten_db muzaiten_sea
 add_executable(muzaitenctl src/cli/MuzaitenCtl.cpp)
 muzaiten_configure_executable(muzaitenctl)
 target_link_libraries(muzaitenctl PRIVATE
+    muzaiten_version
     muzaiten_cli
     muzaiten_features
     muzaiten_ipc
@@ -1264,6 +1270,7 @@ target_compile_options(muzaiten_dsp PRIVATE
 add_executable(muzaiten-features src/indexer/FeaturesMain.cpp src/indexer/FeaturesPack.cpp)
 muzaiten_configure_executable(muzaiten-features)
 target_link_libraries(muzaiten-features PRIVATE
+    muzaiten_version
     muzaiten_core
     muzaiten_dsp
     muzaiten_features

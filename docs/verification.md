@@ -2,7 +2,7 @@
 
 Run `make test` from the source checkout. It builds the application, both CLIs
 and the native fixtures used by the landing witnesses, then runs the witnesses
-serially. Compilation is a preparation step. A failed build stops verification.
+serially. The build embeds its Git version in one compiled object shared by the version-reporting binaries. Compilation is a preparation step. A failed build stops verification.
 Arc uses the checkout's incremental CMake build under a path-specific lease.
 The commands and budgets are in [the gate declaration](../.arc/gates.toml).
 

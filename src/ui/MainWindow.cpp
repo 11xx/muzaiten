@@ -5,7 +5,6 @@
 
 #include <limits>
 
-#include "Version.h"
 #include "app/AppCore.h"
 #include "core/MusicSort.h"
 #include "core/MediaRef.h"

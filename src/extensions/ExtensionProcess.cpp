@@ -1,5 +1,5 @@
 #include "extensions/ExtensionProcess.h"
-#include "Version.h"
+#include "core/Version.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -108,7 +108,7 @@ bool ExtensionProcess::start()
         send({{QStringLiteral("v"), 1}, {QStringLiteral("type"), QStringLiteral("hello")},
               {QStringLiteral("protocol_versions"), QJsonArray{1}},
               {QStringLiteral("host"), QJsonObject{{QStringLiteral("name"), QStringLiteral("muzaiten")},
-                                                  {QStringLiteral("version"), QString::fromLatin1(MUZAITEN_VERSION)}}},
+                                                  {QStringLiteral("version"), QString::fromLatin1(muzaiten::buildVersion)}}},
               {QStringLiteral("granted"), QJsonArray::fromStringList(m_manifest.status.granted)}});
     });
     connect(m_process, &QProcess::readyReadStandardOutput, this, &ExtensionProcess::readOutput);

@@ -1,6 +1,6 @@
 #include "app/MuzaitenApplication.h"
 
-#include "Version.h"
+#include "core/Version.h"
 #include "ui/DesktopShell.h"
 #include "runtime/CoreClient.h"
 #include "app/StartupStorage.h"
@@ -94,7 +94,7 @@ MuzaitenApplication::MuzaitenApplication(int &argc, char **argv)
 {
     MenuHighlightStyle::installAsApplicationStyle(MenuHighlightStyle::Emphasis::Soft);
     QCoreApplication::setApplicationName(QStringLiteral(MUZAITEN_APP_NAME));
-    QCoreApplication::setApplicationVersion(QStringLiteral(MUZAITEN_VERSION));
+    QCoreApplication::setApplicationVersion(QString::fromLatin1(muzaiten::buildVersion));
     QCoreApplication::setOrganizationName(QStringLiteral("11xx"));
     QCoreApplication::setOrganizationDomain(QStringLiteral("11xx.org"));
     const QString desktopFile = QStringLiteral(MUZAITEN_APP_ID ".desktop");

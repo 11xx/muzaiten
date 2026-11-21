@@ -759,7 +759,7 @@ add_test(NAME test_features_indexes
 )
 add_test(NAME test_cli_version
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_version.py
-            ${CMAKE_COMMAND} ${CMAKE_BINARY_DIR}
+            ${CMAKE_COMMAND} ${CMAKE_BINARY_DIR} "${MUZAITEN_VERSION}"
 )
 add_test(NAME test_startup_storage
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_startup_storage.py $<TARGET_FILE:muzaiten>

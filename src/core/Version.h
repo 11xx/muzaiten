@@ -1,5 +1,8 @@
 #pragma once
 
-#define MUZAITEN_VERSION "@MUZAITEN_VERSION@"
+namespace muzaiten {
+extern const char buildVersion[];
+}
+
 #define MUZAITEN_APP_ID "org.11xx.muzaiten"
 #define MUZAITEN_APP_NAME "muzaiten"

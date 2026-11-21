@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 CMAKE, BUILD = sys.argv.pop(1), Path(sys.argv.pop(1)).resolve()
+EXPECTED_VERSION = sys.argv.pop(1)
 
 
 class CliVersionTest(unittest.TestCase):
@@ -67,7 +68,7 @@ class CliVersionTest(unittest.TestCase):
         app = self.run_binary("muzaiten", "--version")
         self.assertEqual(app.returncode, 0, app.stderr)
         name, version = app.stdout.split()
-        self.assertEqual(name, "muzaiten")
+        self.assertEqual((name, version), ("muzaiten", EXPECTED_VERSION))
         for binary in ("muzaitenctl", "muzaiten-features"):
             with self.subTest(binary=binary):
                 result = self.run_binary(binary, "--version")

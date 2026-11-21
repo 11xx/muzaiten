@@ -1,6 +1,6 @@
 #include "mpris/MprisService.h"
 
-#include "Version.h"
+#include "core/Version.h"
 #include "db/Database.h"
 #include "core/MediaRef.h"
 

@@ -25,7 +25,7 @@
 #include "search/SearchIndex.h"
 #include "search/SearchQuery.h"
 #include "search/SearchRecord.h"
-#include "Version.h"
+#include "core/Version.h"
 
 #include <QCoreApplication>
 #include <QDate>
@@ -2210,7 +2210,7 @@ int main(int argc, char **argv) try
     // Answered locally from the compiled-in build identity, before any path,
     // store or socket is resolved: it describes this binary, not a running app.
     if (arguments.size() == 1 && arguments.first() == QLatin1String("--version")) {
-        std::printf("muzaitenctl %s\n", MUZAITEN_VERSION);
+        std::printf("muzaitenctl %s\n", muzaiten::buildVersion);
         return 0;
     }
 
