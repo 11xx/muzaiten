@@ -32,7 +32,9 @@
   verifies set and clear operations, preserves supported source metadata,
   and reconciles interrupted publication in the same installation. The
   pending rating writes dialog shows file outcomes and offers explicit
-  Apply and Keep file for individual rows. Core schema 12 preserves the
+  Apply and Keep file for individual rows. Rating edits check the selected
+  file identity and ask for a fresh selection when a view has only a path.
+  Core schema 12 preserves the
   binding and scanner state from Core schema 11.
 
 - The isolated runtime can resolve an occurrence and its upcoming sources

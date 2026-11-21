@@ -1668,9 +1668,11 @@ int qualifyRatingIntents()
                 if (changed == first && user) acknowledged = value;
             });
         runtime.caller.post([first](AppCore &app) {
-            Track selectedTrack;
-            selectedTrack.path = first;
-            app.ratingSyncService()->applyTrackRating(selectedTrack, 99, u"test"_s);
+            auto *ratings = app.ratingSyncService();
+            ratings->selectTrackForRating(first, [ratings](Track selectedTrack, QString error) {
+                require(error.isEmpty(), "Fresh rating selection failed: " + error.toStdString());
+                ratings->applyTrackRating(selectedTrack, 99, u"test"_s);
+            });
         });
         require(QTest::qWaitFor([&] { return acknowledged.has_value(); }, 10000) && acknowledged == 99,
             "Normal isolated RuntimeHost rating did not acknowledge the committed exact value");
@@ -1820,11 +1822,14 @@ int publicationRuntime(int argc, char **argv)
         const int score = QString::fromUtf8(argv[5]).toInt();
         std::optional<RatingEditAck> result;
         runtime.caller.post([&runtime, &result, file, score](AppCore &app) {
-            Track selected;
-            selected.path = file;
-            app.ratingSyncService()->applyIsolatedRating(selected, score, [&runtime, &result](RatingEditAck reply) {
+            auto *ratings = app.ratingSyncService();
+            const auto acknowledge = [&runtime, &result](RatingEditAck reply) {
                 QMetaObject::invokeMethod(&runtime.caller, [&result, reply = std::move(reply)]() mutable { result = std::move(reply); },
                     Qt::QueuedConnection);
+            };
+            ratings->selectTrackForRating(file, [ratings, score, acknowledge](Track selected, QString error) {
+                if (!error.isEmpty()) return acknowledge({std::move(error), {}, {}, {}, -1});
+                ratings->applyIsolatedRating(selected, score, acknowledge);
             });
         });
         require(QTest::qWaitFor([&] { return result.has_value(); }, 8000), "No local rating edit acknowledgement");

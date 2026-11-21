@@ -341,3 +341,7 @@ current binding and capture are checked. Use **Keep file** to decline
 the selected write. An exact score of 0 is a rating. Clear removes the
 two interpreted rating tags. Applying a file rating leaves the recording's
 already committed rating in place.
+
+A rating action uses the file identity displayed by the selected row. A
+view with only a path asks you to confirm the current file, title and album
+before saving the rating.

@@ -5,6 +5,7 @@
 #include "domain/DomainCoordinator.h"
 #include "musicdata/TypeId.h"
 #include <QDateTime>
+#include <QFile>
 #include "player/PlayerCore.h"
 #include <QThread>
 #include <QTimer>
@@ -31,6 +32,45 @@ void RatingSyncService::startCoreRatingWorker()
     if (m_publication && !m_stopping) m_publication->wake();
 }
 
+void RatingSyncService::selectTrackForRating(QString path, std::function<void(Track, QString)> reply)
+{
+    using namespace muzaiten::domain;
+    const auto nativePath = QFile::encodeName(path);
+    if (!m_coreOwner || m_stopping || !m_local || QFile::decodeName(nativePath) != path) {
+        reply({}, QStringLiteral("The local file cannot be selected"));
+        return;
+    }
+    auto track = std::make_shared<Track>();
+    track->path = std::move(path);
+    auto read = m_coreOwner->readPair(this, [path = nativePath.toStdString(), track]
+        (const PairedRead &snapshot, const auto &) -> CoreResult<void> {
+        auto selection = snapshot.core.ratingSelection(path);
+        if (!selection) return std::unexpected(selection.error());
+        if (*selection) {
+            const auto &selected = **selection;
+            auto capture = snapshot.core.currentFileCapture(selected.file);
+            if (!capture) return std::unexpected(capture.error());
+            const auto native = scanPathWitness(path);
+            if (*capture && native && (*capture)->witness == native && (*capture)->version == selected.version) {
+                const auto &current = **capture;
+                const auto metadata = MetadataBlob::decodeChecked(QByteArray::fromRawData(
+                    reinterpret_cast<const char *>(current.archive.data()), current.archive.size()), current.archiveSize, 256 * 1024);
+                if (metadata) {
+                    track->title = metadata->tags.value(QStringLiteral("TITLE")).value(0);
+                    track->albumTitle = metadata->tags.value(QStringLiteral("ALBUM")).value(0);
+                    track->localFile = LocalFileIdentity{QString::fromStdString(selected.file), selected.version, *native};
+                    return {};
+                }
+            }
+        }
+        return std::unexpected(CoreError{CoreErrorCode::StaleRevision, "The file needs a current accepted capture"});
+    }, [track, reply](CoreResult<PairedCut> result) {
+        if (!result) return reply({}, QString::fromStdString(result.error().detail));
+        reply(std::move(*track), {});
+    });
+    if (!read) reply({}, QString::fromStdString(read.error().detail));
+}
+
 void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std::function<void(RatingEditAck)> reply)
 {
     using namespace muzaiten::domain;
@@ -39,23 +79,25 @@ void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std:
         reject(QStringLiteral("Core recording rating is unavailable"));
         return;
     }
-    const auto path = track.path.toUtf8().toStdString();
+    const auto nativePath = QFile::encodeName(track.path);
+    if (!track.localFile || QFile::decodeName(nativePath) != track.path) {
+        reject(QStringLiteral("Select the current file before editing its rating"));
+        return;
+    }
+    const auto path = nativePath.toStdString();
     auto selected = std::make_shared<std::optional<RatingSelection>>();
     const auto id = muzaiten::musicdata::TypeId::mint("edit").format();
     const auto at = QDateTime::currentMSecsSinceEpoch();
-    auto read = m_coreOwner->readPair(this, [path, selected, size = track.fileSize, modified = track.fileMtime]
+    auto read = m_coreOwner->readPair(this, [path, selected, held = *track.localFile]
         (const PairedRead &snapshot, const auto &) -> CoreResult<void> {
         auto selection = snapshot.core.ratingSelection(path);
         if (!selection) return std::unexpected(selection.error());
         if (*selection) {
-            auto capture = snapshot.core.currentFileCapture((*selection)->file);
-            if (!capture) return std::unexpected(capture.error());
-            const auto native = scanPathWitness(path);
-            if (!*capture || !native || native->signature != (*capture)->signature
-                || ((*capture)->witness && native != (*capture)->witness)
-                || (size > 0 && (native->signature.size != size || native->signature.mtimeSeconds != modified)))
+            auto &current = **selection;
+            if (current.file != held.id.toStdString() || current.version != held.placementVersion
+                || scanPathWitness(path) != held.observed)
                 return std::unexpected(CoreError{CoreErrorCode::StaleRevision, "The selected file changed before the rating edit"});
-            (*selection)->selectedSource = native;
+            current.selectedSource = held.observed;
         }
         *selected = std::move(*selection);
         return {};
@@ -75,8 +117,10 @@ void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std:
                     reject(QString::fromStdString(saved.error().detail));
                     return;
                 }
-                m_player.updateTrackRating(path, rating, rating >= 0, /*useFileFallback=*/false);
-                emit ratingChanged(path, rating, rating >= 0);
+                if (scanPathWitness(QFile::encodeName(path).toStdString()) == (*selected)->selectedSource) {
+                    m_player.updateTrackRating(path, rating, rating >= 0, /*useFileFallback=*/false);
+                    emit ratingChanged(path, rating, rating >= 0);
+                }
                 emit queueChanged();
                 startCoreRatingWorker();
                 reply({{}, QString::fromStdString(id), QString::fromStdString((*selected)->file),

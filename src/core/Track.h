@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/ScanFile.h"
+
 #include "core/MusicBrainzIds.h"
 #include "core/Rating.h"
 
@@ -8,6 +10,15 @@
 #include <QtTypes>
 #include <QMetaType>
 #include <QVector>
+#include <optional>
+
+struct LocalFileIdentity {
+    QString id;
+    qint64 placementVersion = 0;
+    ScanReadWitness observed{};
+
+    bool operator==(const LocalFileIdentity &) const = default;
+};
 
 struct Track {
     QString path;
@@ -50,6 +61,7 @@ struct Track {
     int bitDepth = 0;  // lossless sample bit depth; 0 = unknown / lossy
     QString codec;  // lower-cased codec, e.g. "flac", "vorbis", "alac"; falls
                     // back to the file extension when it already names the codec
+    std::optional<LocalFileIdentity> localFile;
 };
 
 // DSD (Direct Stream Digital) source formats: the .dsf and .dsdiff (.dff)

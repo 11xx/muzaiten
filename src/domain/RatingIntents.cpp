@@ -326,7 +326,8 @@ void checkLocalRatingSelection(const Database &db, const RatingSelection &select
     if (!file) staleClaim();
     FileContext capture(db, *file);
     if (!capture.captured() || capture.version() != selected.version || capture.recording() != selected.recording
-        || (selected.selectedSource && scanPathWitness(capture.path()) != selected.selectedSource))
+        || (selected.selectedSource && (capture.native() != selected.selectedSource
+            || scanPathWitness(capture.path()) != selected.selectedSource)))
         staleClaim();
     CoreView view(db, {{}, cancelled});
     const auto files = view.ratingFiles(selected.recording);

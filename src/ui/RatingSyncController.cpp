@@ -12,6 +12,7 @@
 #include <QFileInfo>
 #include <QHeaderView>
 #include <QLabel>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QStatusBar>
 #include <QTableWidget>
@@ -211,7 +212,33 @@ RatingSyncController::RatingSyncController(MainWindow &window) : QObject(&window
 RatingSyncController::~RatingSyncController() = default;
 void RatingSyncController::applyTrackRating(const Track &track, int rating, const QString &source)
 {
-    m_window.m_core->post([track, rating, source](AppCore &core) { core.ratingSyncService()->applyTrackRating(track, rating, source); });
+    m_window.m_core->post([track, rating, source, receiver = QPointer(this)](AppCore &core) {
+        auto &ratings = *core.ratingSyncService();
+        if (!ratings.isolated() || track.localFile) return ratings.applyTrackRating(track, rating, source);
+        ratings.selectTrackForRating(track.path, [receiver, rating, source](Track current, QString error) {
+            if (!receiver) return;
+            QMetaObject::invokeMethod(receiver, [receiver, current = std::move(current), error = std::move(error), rating, source] {
+                if (!receiver) return;
+                auto &window = receiver->m_window;
+                if (!error.isEmpty()) {
+                    window.statusBar()->showMessage(error, 10000);
+                    return;
+                }
+                auto *confirm = new QMessageBox(QMessageBox::Question, QStringLiteral("Select file for rating"),
+                    QStringLiteral("%1\n%2\n%3\n\n%4").arg(current.title, current.albumTitle, current.path,
+                        rating < 0 ? QStringLiteral("Clear the recording rating for this file?")
+                                   : QStringLiteral("Set the recording rating to %1 for this file?").arg(rating)),
+                    QMessageBox::Ok | QMessageBox::Cancel, &window);
+                confirm->setTextFormat(Qt::PlainText);
+                confirm->setDefaultButton(QMessageBox::Cancel);
+                confirm->setAttribute(Qt::WA_DeleteOnClose);
+                connect(confirm, &QMessageBox::accepted, receiver, [receiver, current, rating, source] {
+                    receiver->applyTrackRating(current, rating, source);
+                });
+                confirm->open();
+            }, Qt::QueuedConnection);
+        });
+    });
 }
 void RatingSyncController::startRatingTagSync(const QVector<Track> &tracks, int scope)
 {
