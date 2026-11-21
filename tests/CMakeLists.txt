@@ -41,6 +41,14 @@ add_test(NAME test_extension_catalogue COMMAND test_extension_catalogue)
 set_tests_properties(test_extension_catalogue PROPERTIES
     TIMEOUT 90 ENVIRONMENT "MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 
+add_executable(test_extension_leases_reporting test_extension_leases_reporting.cpp)
+target_include_directories(test_extension_leases_reporting PRIVATE ../src)
+target_link_libraries(test_extension_leases_reporting PRIVATE muzaiten_app muzaiten_domain muzaiten_runtime Qt6::Core Qt6::Sql Qt6::Network Qt6::Test ${MUZAITEN_SQLITE_TARGET})
+target_compile_features(test_extension_leases_reporting PRIVATE cxx_std_26)
+add_test(NAME test_extension_leases_reporting COMMAND test_extension_leases_reporting)
+set_tests_properties(test_extension_leases_reporting PROPERTIES
+    TIMEOUT 90 ENVIRONMENT "MUZAITEN_E1B_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_e1b_fixture.py;MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py")
+
 add_executable(test_extension_destination test_extension_destination.cpp ../resources/resources.qrc)
 target_link_libraries(test_extension_destination PRIVATE muzaiten_app muzaiten_ui_app Qt6::Test)
 target_compile_features(test_extension_destination PRIVATE cxx_std_26)

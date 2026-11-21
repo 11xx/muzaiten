@@ -119,7 +119,7 @@ class ServiceExchange:
             if "lease" not in self.granted:
                 self.refuse(request, "capability_denied")
                 return
-            if params.get("item") not in ("1", "2") or params.get("purpose") not in ("play", "prepare-next"):
+            if params.get("item") not in ("1", "2") or params.get("purpose") not in ("play", "prepare-next", "revalidate"):
                 self.refuse(request, "source_unavailable")
                 return
             fmt = pcm_rendition()
@@ -141,12 +141,12 @@ class ServiceExchange:
             self.refuse(request, "lease_unavailable")
         elif method == "lease.release":
             del self.leases[token]
-            self.reply(request, released=True)
+            self.reply(request, connection=context[0], generation=context[1], released=True)
         elif self.fault == "expire-before-handoff":
             del self.leases[token]
             self.refuse(request, "lease_unavailable")
         else:
-            self.reply(request, expires_at_ms=expiry)
+            self.reply(request, connection=context[0], generation=context[1], expires_at_ms=expiry)
 
     def page(self, request, params, context):
         destination = params.get("destination")

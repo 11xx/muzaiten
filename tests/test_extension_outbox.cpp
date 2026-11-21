@@ -118,6 +118,9 @@ private slots:
     void failedAckDoesNotClaimDurabilityOrClearBacklog();
     void callsAfterShutdownFailWithoutTheWorker();
     void schemaOneMigrationPreservesBytesAndRollsBackOnRecoveryFailure();
+    void schemaTwoMigrationPreservesConnectionsAndEnrichesEvents();
+    void faultyMigrationDroppingUnackedRowsFailsAndRollsBack();
+    void sessionListenCorrelationIsIdempotentAndRejectsConflict();
     void newerStoreIsRefusedWithoutChangingItsJournalMode();
 };
 
@@ -395,7 +398,8 @@ void ExtensionOutboxTest::schemaOneMigrationPreservesBytesAndRollsBackOnRecovery
         QVERIFY(inspect.db.open());
         QSqlQuery sql(inspect.db);
         QVERIFY(sql.exec(QStringLiteral("PRAGMA user_version")) && sql.next());
-        QCOMPARE(sql.value(0).toInt(), 2);
+        QCOMPARE(sql.value(0).toInt(), ExtensionOutbox::currentSchemaVersion);
+        QCOMPARE(ExtensionOutbox::currentSchemaVersion, 3);
         QVERIFY(sql.exec(QStringLiteral("SELECT payload,acked_ms FROM events WHERE seq=4")) && sql.next());
         QCOMPARE(sql.value(0).toByteArray(), finished);
         QCOMPARE(sql.value(1).toInt(), 333);
@@ -421,6 +425,191 @@ void ExtensionOutboxTest::schemaOneMigrationPreservesBytesAndRollsBackOnRecovery
     QCOMPARE(reopened->events.at(1).data, terminal);
 }
 
+// Schema 2 -> 3 migration preserves stored connections, unacknowledged events,
+// and enriches schema 3 columns (connection/occurrence/lease/listen correlation).
+void ExtensionOutboxTest::schemaTwoMigrationPreservesConnectionsAndEnrichesEvents()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto path = directory.filePath(QStringLiteral("extensions.sqlite"));
+    const auto priorPayload = QJsonDocument(QJsonObject{
+        {QStringLiteral("session"), QStringLiteral("s2")},
+        {QStringLiteral("event_seq"), 1},
+        {QStringLiteral("kind"), QStringLiteral("started")},
+        {QStringLiteral("connection"), QStringLiteral("conn-alpha")},
+        {QStringLiteral("generation"), 2},
+        {QStringLiteral("occurrence"), QStringLiteral("occurrence_01h00000000000000000000000")},
+        {QStringLiteral("lease"), QStringLiteral("lease-42")},
+        {QStringLiteral("item"), QStringLiteral("item-1")},
+        {QStringLiteral("at_ms"), 1000},
+        {QStringLiteral("audible_ms"), 0},
+    }).toJson(QJsonDocument::Compact);
+    {
+        Connection v2(path);
+        QVERIFY(v2.db.open());
+        QSqlQuery sql(v2.db);
+        QVERIFY(sql.exec(QStringLiteral("CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, extension_id TEXT NOT NULL, session TEXT NOT NULL, event_seq INTEGER NOT NULL, payload BLOB NOT NULL, created_ms INTEGER NOT NULL, acked_ms INTEGER, UNIQUE(extension_id,session,event_seq))")));
+        QVERIFY(sql.exec(QStringLiteral("CREATE INDEX events_pending ON events(extension_id,acked_ms,seq)")));
+        QVERIFY(sql.exec(QStringLiteral("CREATE TABLE sessions (extension_id TEXT NOT NULL, session TEXT NOT NULL, event_seq INTEGER NOT NULL, payload BLOB NOT NULL, ended INTEGER NOT NULL, PRIMARY KEY(extension_id,session))")));
+        QVERIFY(sql.exec(QStringLiteral("CREATE TABLE connections (id TEXT PRIMARY KEY NOT NULL, extension_id TEXT NOT NULL, fingerprint BLOB NOT NULL, account_hash BLOB NOT NULL, generation INTEGER NOT NULL, retired INTEGER NOT NULL DEFAULT 0, pending INTEGER, unknown INTEGER, wake_ms INTEGER)")));
+        QVERIFY(sql.exec(QStringLiteral("CREATE UNIQUE INDEX connections_current ON connections(extension_id) WHERE retired=0")));
+        QVERIFY(sql.exec(QStringLiteral("PRAGMA user_version=2")));
+        sql.prepare(QStringLiteral("INSERT INTO events(seq,extension_id,session,event_seq,payload,created_ms,acked_ms) VALUES(12,'example.a','s2',1,?,1000,NULL)"));
+        sql.addBindValue(priorPayload);
+        QVERIFY(sql.exec());
+        sql.prepare(QStringLiteral("INSERT INTO sessions(extension_id,session,event_seq,payload,ended) VALUES('example.a','s2',1,?,1)"));
+        sql.addBindValue(priorPayload);
+        QVERIFY(sql.exec());
+        sql.prepare(QStringLiteral("INSERT INTO connections(id,extension_id,fingerprint,account_hash,generation,retired,pending,unknown,wake_ms) VALUES('conn-alpha','example.a',?,?,2,0,1,0,NULL)"));
+        sql.addBindValue(QByteArray("fp"));
+        sql.addBindValue(QByteArray("acct"));
+        QVERIFY(sql.exec());
+    }
+
+    Box migrated(path);
+    QVERIFY(migrated.initialize()->ok);
+    const auto pending = migrated.pending(QStringLiteral("example.a"));
+    QVERIFY(pending->error.isEmpty());
+    QCOMPARE(pending->events.size(), 1);
+    QCOMPARE(pending->events.first().sequence, qint64(12));
+    QCOMPARE(pending->events.first().connectionId, QStringLiteral("conn-alpha"));
+    QCOMPARE(pending->events.first().connectionGeneration, qint64(2));
+    QCOMPARE(pending->events.first().occurrenceId, QStringLiteral("occurrence_01h00000000000000000000000"));
+    QCOMPARE(pending->events.first().leaseId, QStringLiteral("lease-42"));
+
+    // Connection-scoped pending query delivers only matching connection events.
+    auto scoped = std::make_shared<Pending>();
+    migrated.outbox->pendingForConnection(QStringLiteral("example.a"), QStringLiteral("conn-beta"), false, 0, 32,
+        [scoped](QVector<ExtensionOutboxEvent> events, QString error) {
+            scoped->events = std::move(events); scoped->error = std::move(error); scoped->done = true;
+        });
+    awaitCallback([&] { return scoped->done; });
+    QVERIFY(scoped->error.isEmpty());
+    QVERIFY(scoped->events.isEmpty());
+
+    auto matching = std::make_shared<Pending>();
+    migrated.outbox->pendingForConnection(QStringLiteral("example.a"), QStringLiteral("conn-alpha"), false, 0, 32,
+        [matching](QVector<ExtensionOutboxEvent> events, QString error) {
+            matching->events = std::move(events); matching->error = std::move(error); matching->done = true;
+        });
+    awaitCallback([&] { return matching->done; });
+    QVERIFY(matching->error.isEmpty());
+    QCOMPARE(matching->events.size(), 1);
+    QCOMPARE(matching->events.first().sequence, qint64(12));
+
+    QVERIFY(migrated.close());
+    Connection inspect(path);
+    QVERIFY(inspect.db.open());
+    QSqlQuery sql(inspect.db);
+    QVERIFY(sql.exec(QStringLiteral("PRAGMA user_version")) && sql.next());
+    QCOMPARE(sql.value(0).toInt(), 3);
+    QVERIFY(sql.exec(QStringLiteral("SELECT count(*) FROM connections WHERE id='conn-alpha'")) && sql.next());
+    QCOMPARE(sql.value(0).toInt(), 1);
+}
+
+// Negative control: a faulty migration that drops an unacknowledged row MUST
+// fail verification and roll back completely, leaving the prior schema-1 store
+// untouched and every unacknowledged row intact.
+void ExtensionOutboxTest::faultyMigrationDroppingUnackedRowsFailsAndRollsBack()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto path = directory.filePath(QStringLiteral("extensions.sqlite"));
+    const auto unacked = QJsonDocument(sessionEvent(QStringLiteral("keep-me"), 1, QStringLiteral("ended"))).toJson(QJsonDocument::Compact);
+    {
+        Connection v1(path);
+        QVERIFY(v1.db.open());
+        QSqlQuery sql(v1.db);
+        QVERIFY(sql.exec(QStringLiteral("CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, extension_id TEXT NOT NULL, session TEXT NOT NULL, event_seq INTEGER NOT NULL, payload BLOB NOT NULL, created_ms INTEGER NOT NULL, acked_ms INTEGER, UNIQUE(extension_id,session,event_seq))")));
+        QVERIFY(sql.exec(QStringLiteral("CREATE INDEX events_pending ON events(extension_id,acked_ms,seq)")));
+        QVERIFY(sql.exec(QStringLiteral("CREATE TABLE sessions (extension_id TEXT NOT NULL, session TEXT NOT NULL, event_seq INTEGER NOT NULL, payload BLOB NOT NULL, ended INTEGER NOT NULL, PRIMARY KEY(extension_id,session))")));
+        QVERIFY(sql.exec(QStringLiteral("PRAGMA user_version=1")));
+        sql.prepare(QStringLiteral("INSERT INTO events(seq,extension_id,session,event_seq,payload,created_ms,acked_ms) VALUES(7,'example.a','keep-me',1,?,100,NULL)"));
+        sql.addBindValue(unacked);
+        QVERIFY(sql.exec());
+        sql.prepare(QStringLiteral("INSERT INTO sessions(extension_id,session,event_seq,payload,ended) VALUES('example.a','keep-me',1,?,1)"));
+        sql.addBindValue(unacked);
+        QVERIFY(sql.exec());
+    }
+
+    {
+        Box faulty(path);
+        faulty.outbox->setMigrationTestHook([](QSqlDatabase &db) {
+            QSqlQuery drop(db);
+            return drop.exec(QStringLiteral("DELETE FROM events WHERE seq=7"));
+        });
+        const auto init = faulty.initialize();
+        QVERIFY(init->done && !init->ok);
+        QVERIFY(init->error.contains(QStringLiteral("unacknowledged"), Qt::CaseInsensitive));
+        QVERIFY(faulty.close());
+    }
+
+    // Verify rollback left schema 1 and row 7 completely intact.
+    {
+        Connection inspect(path);
+        QVERIFY(inspect.db.open());
+        QSqlQuery sql(inspect.db);
+        QVERIFY(sql.exec(QStringLiteral("PRAGMA user_version")) && sql.next());
+        QCOMPARE(sql.value(0).toInt(), 1);
+        QVERIFY(sql.exec(QStringLiteral("SELECT seq,payload,acked_ms FROM events")) && sql.next());
+        QCOMPARE(sql.value(0).toInt(), 7);
+        QCOMPARE(sql.value(1).toByteArray(), unacked);
+        QVERIFY(sql.isNull(2));
+        QVERIFY(!sql.next());
+    }
+
+    // A healthy migration subsequently succeeds and preserves row 7.
+    Box healthy(path);
+    QVERIFY(healthy.initialize()->ok);
+    const auto pending = healthy.pending(QStringLiteral("example.a"));
+    QCOMPARE(pending->events.size(), 1);
+    QCOMPARE(pending->events.first().sequence, qint64(7));
+}
+
+// Listen-to-outbox-session correlation is durable, idempotent for the same
+// listen ID, and rejects a conflicting listen ID for the same playback session.
+void ExtensionOutboxTest::sessionListenCorrelationIsIdempotentAndRejectsConflict()
+{
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto path = directory.filePath(QStringLiteral("extensions.sqlite"));
+    Box box(path);
+    QVERIFY(box.initialize()->ok);
+
+    const auto correlate = [&](const QString &listenId) {
+        auto done = std::make_shared<Completion>();
+        box.outbox->correlateListen({QStringLiteral("example.a"), QStringLiteral("sess-1"), listenId,
+            QStringLiteral("recording_01h00000000000000000000000"),
+            QStringLiteral("occurrence_01h00000000000000000000000"),
+            QStringLiteral("conn-1"), 5000},
+            [done](bool ok, QString err) { done->ok = ok; done->error = std::move(err); done->done = true; });
+        awaitCallback([&] { return done->done; });
+        return done;
+    };
+    QVERIFY(correlate(QStringLiteral("listen_01h00000000000000000000001"))->ok);
+    // Exact replay is idempotent (prevents double-counting).
+    QVERIFY(correlate(QStringLiteral("listen_01h00000000000000000000001"))->ok);
+    // Conflicting listen ID for the same session is refused.
+    const auto conflict = correlate(QStringLiteral("listen_01h00000000000000000000002"));
+    QVERIFY(!conflict->ok);
+    QCOMPARE(conflict->error, QStringLiteral("listen_correlation_conflict"));
+    QVERIFY(box.close());
+
+    Box reopened(path);
+    QVERIFY(reopened.initialize()->ok);
+    struct Lookup { bool done = false; std::optional<ExtensionSessionListen> value; QString error; };
+    auto lookup = std::make_shared<Lookup>();
+    reopened.outbox->listenForSession(QStringLiteral("example.a"), QStringLiteral("sess-1"),
+        [lookup](std::optional<ExtensionSessionListen> value, QString err) {
+            lookup->value = std::move(value); lookup->error = std::move(err); lookup->done = true;
+        });
+    awaitCallback([&] { return lookup->done; });
+    QVERIFY(lookup->error.isEmpty());
+    QVERIFY(lookup->value.has_value());
+    QCOMPARE(lookup->value->listenId, QStringLiteral("listen_01h00000000000000000000001"));
+    QCOMPARE(lookup->value->connectionId, QStringLiteral("conn-1"));
+}
+
 // Refusal of a newer operational schema happens before switching a real
 // database to WAL, changing bytes, or recovering sessions.
 void ExtensionOutboxTest::newerStoreIsRefusedWithoutChangingItsJournalMode()
@@ -432,7 +621,7 @@ void ExtensionOutboxTest::newerStoreIsRefusedWithoutChangingItsJournalMode()
         Connection newer(path);
         QVERIFY(newer.db.open());
         QSqlQuery sql(newer.db);
-        QVERIFY(sql.exec(QStringLiteral("PRAGMA user_version=3")));
+        QVERIFY(sql.exec(QStringLiteral("PRAGMA user_version=4")));
         QVERIFY(sql.exec(QStringLiteral("CREATE TABLE sentinel (value BLOB)")));
         QVERIFY(sql.exec(QStringLiteral("INSERT INTO sentinel VALUES (X'000102')")));
     }

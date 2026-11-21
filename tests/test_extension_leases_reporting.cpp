@@ -1,0 +1,1314 @@
+#include "app/AppPaths.h"
+#include "core/MediaRef.h"
+#include "db/SettingsMirror.h"
+#include "db/SettingsStore.h"
+#include "domain/CoreStore.h"
+#include "domain/DomainCoordinator.h"
+#include "extensions/ExtensionHost.h"
+#include "extensions/ExtensionManifest.h"
+#include "extensions/ExtensionOutbox.h"
+#include "mpris/MprisService.h"
+#include "musicdata/ReaderRules.h"
+#include "musicdata/TransformRecords.h"
+#include "musicdata/TypeId.h"
+#include "playback/PlaybackBackend.h"
+#include "player/PlayerCore.h"
+#include "runtime/QueueSession.h"
+
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSignalSpy>
+#include <QSqlDatabase>
+#include <QSqlQuery>
+#include <QTemporaryDir>
+#include <QTest>
+#include <QUuid>
+
+#include <chrono>
+#include <csignal>
+#include <memory>
+#include <optional>
+#include <utility>
+
+using namespace Qt::StringLiterals;
+using namespace muzaiten::domain;
+using namespace muzaiten::musicdata;
+
+namespace {
+
+QString e1bFixturePath()
+{
+    const QString override = qEnvironmentVariable("MUZAITEN_E1B_FIXTURE");
+    return override.isEmpty()
+        ? QFileInfo(QDir(QCoreApplication::applicationDirPath()).filePath(u"../../tests/fixtures/extension_e1b_fixture.py"_s)).canonicalFilePath()
+        : override;
+}
+
+QString v1FixturePath()
+{
+    const QString override = qEnvironmentVariable("MUZAITEN_EXTENSION_FIXTURE");
+    return override.isEmpty()
+        ? QFileInfo(QDir(QCoreApplication::applicationDirPath()).filePath(u"../../tests/fixtures/extension_fixture.py"_s)).canonicalFilePath()
+        : override;
+}
+
+class FakeBackend final : public PlaybackBackend {
+public:
+    explicit FakeBackend(QObject *parent = nullptr) : PlaybackBackend(parent) {}
+    void setProfile(const PlaybackProfile &) override {}
+    void play(const QUrl &url) override
+    {
+        noteTransportRequest();
+        m_current = url;
+        m_hasSource = !url.isEmpty();
+        m_position = 0;
+        playUrls.append(url);
+        setState(State::Playing);
+        emit positionChanged(0);
+    }
+    void loadPaused(const QUrl &url) override
+    {
+        noteTransportRequest();
+        m_current = url;
+        m_hasSource = !url.isEmpty();
+        m_position = 0;
+        playUrls.append(url);
+        setState(State::Paused);
+    }
+    void prepareNext(const QUrl &url) override
+    {
+        m_prepared = url;
+        m_preparedExpiry = 0;
+        preparedUrls.append(url);
+    }
+    void prepareNextWithLease(const QUrl &url, qint64 expiresAtMs) override
+    {
+        m_prepared = url;
+        m_preparedExpiry = expiresAtMs;
+        preparedUrls.append(url);
+    }
+    void pause() override
+    {
+        if (m_hasSource) setState(State::Paused);
+    }
+    void resume() override
+    {
+        if (m_hasSource) setState(State::Playing);
+    }
+    void stop() override
+    {
+        noteTransportRequest();
+        m_hasSource = false;
+        m_current.clear();
+        m_prepared.clear();
+        m_position = 0;
+        setState(State::Stopped);
+    }
+    void seek(qint64 positionMs) override
+    {
+        noteTransportRequest();
+        m_position = std::max<qint64>(0, positionMs);
+        seeks.append(m_position);
+        emit positionChanged(m_position);
+    }
+    void setVolume(double) override {}
+    State state() const override { return m_state; }
+    bool hasSource() const override { return m_hasSource; }
+    qint64 position() const override { return m_position; }
+    qint64 duration() const override { return 180000; }
+
+    void advancePosition(qint64 posMs)
+    {
+        m_position = posMs;
+        emit positionChanged(posMs);
+    }
+    void triggerAboutToNeedNext() { emit aboutToNeedNext(); }
+    void triggerGaplessAdvance()
+    {
+        m_current = m_prepared;
+        m_prepared.clear();
+        emit preparedTrackStarted();
+    }
+    void triggerNaturalEnd() { emit finished(); }
+
+    QUrl m_current;
+    QUrl m_prepared;
+    qint64 m_preparedExpiry = 0;
+    QVector<QUrl> playUrls;
+    QVector<QUrl> preparedUrls;
+    QVector<qint64> seeks;
+    State m_state = State::Stopped;
+    bool m_hasSource = false;
+    qint64 m_position = 0;
+
+private:
+    void setState(State next)
+    {
+        if (m_state == next) return;
+        m_state = next;
+        emit stateChanged(next);
+    }
+};
+
+QVector<QJsonObject> readJsonl(const QString &path)
+{
+    QVector<QJsonObject> rows;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return rows;
+    for (const auto &line : file.readAll().split('\n')) {
+        if (line.trimmed().isEmpty()) continue;
+        rows.append(QJsonDocument::fromJson(line).object());
+    }
+    return rows;
+}
+
+QByteArray readRawFile(const QString &path)
+{
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+}
+
+struct HostFixture {
+    QTemporaryDir dir;
+    ExtensionHost::Paths paths;
+    ExtensionHost::Timing timing;
+    std::unique_ptr<SettingsStore> settings;
+    std::unique_ptr<ExtensionHost> host;
+
+    HostFixture()
+    {
+        paths.profileRoot = dir.path();
+        paths.configRoot = dir.filePath(u"config"_s);
+        paths.manifestDirs = {dir.filePath(u"manifests"_s)};
+        paths.dataRoot = dir.filePath(u"data"_s);
+        paths.stateRoot = dir.filePath(u"state"_s);
+        paths.cacheRoot = dir.filePath(u"cache"_s);
+        paths.outboxPath = dir.filePath(u"extensions.sqlite"_s);
+        QDir().mkpath(paths.manifestDirs.first());
+        QDir().mkpath(dir.filePath(u"bin"_s));
+        QDir().mkpath(paths.configRoot);
+    }
+    ~HostFixture()
+    {
+        close();
+        closeSettings();
+    }
+    bool closeSettings()
+    {
+        bool ok = true;
+        if (settings && settings->mirror()) {
+            auto mirror = settings->mirror();
+            auto flushed = std::make_shared<std::optional<bool>>();
+            mirror->flush(QCoreApplication::instance(), [flushed](bool r) { *flushed = r; });
+            ok = QTest::qWaitFor([flushed] { return flushed->has_value(); }, 5000) && flushed->value();
+            auto stopped = std::make_shared<bool>(false);
+            QObject::connect(mirror.get(), &SettingsMirror::stopped, QCoreApplication::instance(), [stopped] { *stopped = true; });
+            mirror->stop();
+            ok = QTest::qWaitFor([stopped] { return *stopped; }, 5000) && ok;
+        }
+        settings.reset();
+        return ok;
+    }
+    QString stateDir(const QString &id) const { return QDir(paths.stateRoot).filePath(id); }
+    QString cacheDir(const QString &id) const { return QDir(paths.cacheRoot).filePath(id); }
+
+    bool addE1b(const QString &id, const QString &fault = {},
+                const QJsonArray &required = {u"actions"_s, u"media.resolve"_s, u"playback.report"_s},
+                const QJsonArray &optional = {u"connections"_s, u"lease"_s, u"library.read"_s, u"library.command"_s, u"library.files"_s},
+                const QString &account = u"acct-1"_s)
+    {
+        const QString exe = dir.filePath(u"bin/"_s + id + u".py"_s);
+        QFile::remove(exe);
+        if (!QFile::copy(e1bFixturePath(), exe)) return false;
+        if (!QFile::setPermissions(exe, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner)) return false;
+        QJsonArray args{u"--id"_s, id, u"--account"_s, account};
+        if (!fault.isEmpty()) { args.append(u"--fault"_s); args.append(fault); }
+        QJsonArray actions{
+            QJsonObject{{u"id"_s, u"lib-read"_s}, {u"label"_s, u"Read"_s}, {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"none"_s}},
+            QJsonObject{{u"id"_s, u"lib-command"_s}, {u"label"_s, u"Cmd"_s}, {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"none"_s}},
+            QJsonObject{{u"id"_s, u"invalidate-lease"_s}, {u"label"_s, u"Inv"_s}, {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"none"_s}},
+            QJsonObject{{u"id"_s, u"switch-account"_s}, {u"label"_s, u"Switch"_s}, {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"none"_s}},
+            QJsonObject{{u"id"_s, u"crash"_s}, {u"label"_s, u"Crash"_s}, {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"none"_s}},
+        };
+        QJsonObject manifest{
+            {u"manifest_version"_s, 1}, {u"id"_s, id}, {u"name"_s, u"E1b Synthetic"_s},
+            {u"version"_s, u"1.0"_s}, {u"executable"_s, exe}, {u"args"_s, args},
+            {u"protocol_versions"_s, QJsonArray{1}}, {u"capabilities"_s, required},
+            {u"optional_capabilities"_s, optional}, {u"actions"_s, actions},
+        };
+        QFile file(QDir(paths.manifestDirs.first()).filePath(id + u".extension.json"_s));
+        if (!file.open(QIODevice::WriteOnly)) return false;
+        const auto bytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
+        return file.write(bytes) == bytes.size();
+    }
+
+    bool addV1RequiredOnly(const QString &id)
+    {
+        const QString exe = dir.filePath(u"bin/"_s + id + u".py"_s);
+        QFile::remove(exe);
+        if (!QFile::copy(v1FixturePath(), exe)) return false;
+        if (!QFile::setPermissions(exe, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner)) return false;
+        QJsonObject manifest{
+            {u"manifest_version"_s, 1}, {u"id"_s, id}, {u"name"_s, u"V1 Required Only"_s},
+            {u"version"_s, u"1.0"_s}, {u"executable"_s, exe}, {u"args"_s, QJsonArray{u"--id"_s, id}},
+            {u"protocol_versions"_s, QJsonArray{1}},
+            {u"capabilities"_s, QJsonArray{u"actions"_s, u"media.resolve"_s, u"playback.report"_s}},
+            {u"actions"_s, QJsonArray{QJsonObject{{u"id"_s, u"fixture"_s}, {u"label"_s, u"Fixture"_s},
+                {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"none"_s}}}},
+        };
+        QFile file(QDir(paths.manifestDirs.first()).filePath(id + u".extension.json"_s));
+        if (!file.open(QIODevice::WriteOnly)) return false;
+        const auto bytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
+        return file.write(bytes) == bytes.size();
+    }
+
+    bool start(bool expectStorageReady = true)
+    {
+        if (!settings) settings = std::make_unique<SettingsStore>(dir.filePath(u"settings.sqlite"_s));
+        if (!settings->isOpen()) return false;
+        host = std::make_unique<ExtensionHost>(paths, *settings, timing);
+        if (!expectStorageReady) {
+            return QTest::qWaitFor([this] {
+                return !host->handleIpc(u"extensions-status"_s, {}).value(u"storage_error"_s).toString().isEmpty();
+            }, 5000);
+        }
+        return QTest::qWaitFor([this] {
+            return host->handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool();
+        }, 5000);
+    }
+
+    bool close(std::chrono::milliseconds budget = std::chrono::milliseconds(2000), bool *cleanOut = nullptr)
+    {
+        if (!host) return true;
+        auto done = std::make_shared<std::optional<bool>>();
+        host->shutdown(budget, [done](bool clean) { *done = clean; });
+        const bool ok = QTest::qWaitFor([done] { return done->has_value(); }, 5000);
+        if (cleanOut && done->has_value()) *cleanOut = **done;
+        host.reset();
+        return ok;
+    }
+
+    bool enableAndConnect(const QString &id, const QStringList &grants)
+    {
+        if (!host->setEnabled(id, true, false, grants)) return false;
+        if (!grants.contains(u"connections"_s)) return true;
+        if (!host->handleIpc(u"extensions-connect"_s, {{u"id"_s, id}}).value(u"ok"_s).toBool()) return false;
+        return QTest::qWaitFor([this, id] {
+            for (const auto &st : host->extensions()) {
+                if (st.id != id) continue;
+                for (const auto &c : st.connections)
+                    if (!c.retired && c.connected) return true;
+            }
+            return false;
+        }, 5000);
+    }
+
+    std::optional<ExtensionConnectionStatus> activeConnection(const QString &id) const
+    {
+        for (const auto &st : host->extensions()) {
+            if (st.id != id) continue;
+            for (const auto &c : st.connections)
+                if (!c.retired && c.connected) return c;
+        }
+        return std::nullopt;
+    }
+
+    std::optional<ExtensionStatus> status(const QString &id) const
+    {
+        for (const auto &st : host->extensions())
+            if (st.id == id) return st;
+        return std::nullopt;
+    }
+
+    QJsonObject callAction(const QString &id, const QString &action, const QJsonObject &input)
+    {
+        auto result = std::make_shared<std::optional<Async::Result<ActionResult>>>();
+        host->invokeAction(id, action, input, [result](Async::Result<ActionResult> r) { *result = std::move(r); });
+        if (!QTest::qWaitFor([result] { return result->has_value(); }, 5000)) return {};
+        if (!(*result)->ok()) return {{u"action_error"_s, (*result)->error.code}};
+        return QJsonDocument::fromJson((*result)->value->message.toUtf8()).object();
+    }
+
+    QVector<QJsonObject> outboxEvents(const QString &id, bool unackedOnly = false) const
+    {
+        QVector<QJsonObject> rows;
+        const QString connName = QUuid::createUuid().toString(QUuid::Id128);
+        {
+            auto db = QSqlDatabase::addDatabase(u"QSQLITE"_s, connName);
+            db.setDatabaseName(paths.outboxPath);
+            db.setConnectOptions(u"QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=500"_s);
+            if (db.open()) {
+                QSqlQuery q(db);
+                q.prepare(unackedOnly
+                    ? u"SELECT payload FROM events WHERE extension_id=? AND acked_ms IS NULL ORDER BY seq"_s
+                    : u"SELECT payload FROM events WHERE extension_id=? ORDER BY seq"_s);
+                q.addBindValue(id);
+                if (q.exec()) {
+                    while (q.next()) rows.append(QJsonDocument::fromJson(q.value(0).toByteArray()).object());
+                }
+            }
+            db.close();
+        }
+        QSqlDatabase::removeDatabase(connName);
+        return rows;
+    }
+};
+
+Track makeExtTrack(const QString &extId, const QString &item, const QString &title = u"Track"_s,
+                   const QString &listing = {})
+{
+    Track t;
+    t.path = MediaRef{extId, item}.toUri();
+    t.title = title;
+    t.artistName = u"Synthetic Artist"_s;
+    t.albumTitle = u"Synthetic Album"_s;
+    t.durationMs = 180000;
+    t.extensionListingId = listing;
+    return t;
+}
+
+} // namespace
+
+class ExtensionLeasesReportingTest final : public QObject {
+    Q_OBJECT
+private slots:
+    void initTestCase();
+    void mediaResolveQualityPolicyAndPerTrackEntitlement();
+    void leaseLifecycleReleaseInvalidateRevalidateAndLiveness();
+    void outboxDurabilityLocalFailureStopsAdmissionUpstreamOutageContinues();
+    void disableBehaviorAndBoundedShutdown();
+    void libraryReadAndCommandTypedScopedAndIdempotent();
+    void redactionReservedCapabilitiesAndV1Compatibility();
+};
+
+void ExtensionLeasesReportingTest::initTestCase()
+{
+    QVERIFY2(QFileInfo(e1bFixturePath()).isExecutable(), qPrintable(e1bFixturePath()));
+    QVERIFY2(QFileInfo(v1FixturePath()).isExecutable(), qPrintable(v1FixturePath()));
+}
+
+void ExtensionLeasesReportingTest::mediaResolveQualityPolicyAndPerTrackEntitlement()
+{
+    const QString id = u"example.e1b"_s;
+    const QString dishonestId = u"example.strictlie"_s;
+    const QString badUrlId = u"example.badurl"_s;
+    const QString shortTtlId = u"example.shortttl"_s;
+    const QString badCtxId = u"example.badctx"_s;
+
+    HostFixture fx;
+    QVERIFY(fx.dir.isValid());
+    QVERIFY(fx.addE1b(id));
+    QVERIFY(fx.addE1b(dishonestId, u"strict-lie"_s));
+    QVERIFY(fx.addE1b(badUrlId, u"bad-url"_s));
+    QVERIFY(fx.addE1b(shortTtlId, u"short-ttl"_s));
+    QVERIFY(fx.addE1b(badCtxId, u"url-in-context"_s));
+    QVERIFY(fx.start());
+    const QStringList grants{u"connections"_s, u"lease"_s};
+    QVERIFY(fx.enableAndConnect(id, grants));
+    QVERIFY(fx.enableAndConnect(dishonestId, grants));
+    QVERIFY(fx.enableAndConnect(badUrlId, grants));
+    QVERIFY(fx.enableAndConnect(shortTtlId, grants));
+    QVERIFY(fx.enableAndConnect(badCtxId, grants));
+
+    auto *backend = new FakeBackend();
+    PlayerCore player(backend);
+    player.setMediaResolver(&fx.host->resolver());
+    QObject::connect(&player, &PlayerCore::playbackSessionEvent, fx.host.get(), &ExtensionHost::recordSessionEvent);
+
+    // 1. BestAvailable policy with 24/96 requested on a track whose album advertises hi-res
+    //    but whose own entitlement is 16/44.1: resolves with actual 16/44.1 (never album quality).
+    QualityPolicy bestPolicy;
+    bestPolicy.mode = QualityPolicy::Mode::BestAvailable;
+    bestPolicy.requested = {.codec = u"flac"_s, .bitDepth = 24, .sampleRateHz = 96000, .channels = 2};
+    player.setQualityPolicy(bestPolicy);
+
+    const QString listingId = QString::fromStdString(TypeId::mint("listing").format());
+    player.resetQueue({makeExtTrack(id, u"track-cd-on-hires-album"_s, u"CD Track on HiRes Album"_s, listingId)});
+    player.playAt(0);
+    QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
+
+    QCOMPARE(player.activeSource().actualRendition.bitDepth, 16);
+    QCOMPARE(player.activeSource().actualRendition.sampleRateHz, 44100);
+    QCOMPARE(player.activeSource().requestedRendition.bitDepth, 24);
+    QVERIFY(player.activeSource().lease.valid());
+    QVERIFY(!player.activeSource().connectionId.isEmpty());
+    QCOMPARE(player.currentTrack().extensionArtworkRef, u"art-ref-track-cd-on-hires-album"_s);
+    QCOMPARE(player.currentTrack().sourceAttribution, u"Synthetic Provider Label"_s);
+    QCOMPARE(player.currentTrack().extensionListingId, listingId);
+
+    // Verify wire request carried occurrence, listing, connection, purpose=play, policy.
+    const auto resolves = readJsonl(QDir(fx.stateDir(id)).filePath(u"resolves.jsonl"_s));
+    QVERIFY(!resolves.isEmpty());
+    QCOMPARE(resolves.last().value(u"purpose"_s).toString(), u"play"_s);
+    QCOMPARE(resolves.last().value(u"occurrence"_s).toString(), player.currentOccurrenceId());
+    QCOMPARE(resolves.last().value(u"listing"_s).toString(), listingId);
+    QVERIFY(!resolves.last().value(u"connection"_s).toString().isEmpty());
+
+    // 2. Strict policy requesting 24-bit on 16-bit track refuses with rendition_unavailable
+    //    and records terminal resolve_failed event into the outbox.
+    player.stop();
+    QualityPolicy strict24;
+    strict24.mode = QualityPolicy::Mode::Strict;
+    strict24.requested = {.codec = u"flac"_s, .bitDepth = 24, .sampleRateHz = 96000, .channels = 2};
+    player.setQualityPolicy(strict24);
+    QSignalSpy skipped(&player, &PlayerCore::trackStartSkipped);
+    player.resetQueue({makeExtTrack(id, u"track-cd-on-hires-album"_s, u"CD Only"_s)});
+    player.playAt(0);
+    QVERIFY(QTest::qWaitFor([&] { return skipped.count() >= 1; }, 5000));
+    QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
+    QVERIFY(QTest::qWaitFor([&] {
+        for (const auto &ev : fx.outboxEvents(id)) {
+            if (ev.value(u"reason"_s).toString() == u"resolve_failed"_s
+                && ev.value(u"error"_s).toString() == u"rendition_unavailable"_s)
+                return true;
+        }
+        return false;
+    }, 5000));
+
+    // 3. Strict 24/96 succeeds on genuinely entitled hi-res track.
+    player.resetQueue({makeExtTrack(id, u"track-hires"_s, u"True HiRes"_s)});
+    player.playAt(0);
+    QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
+    QCOMPARE(player.activeSource().actualRendition.bitDepth, 24);
+    QCOMPARE(player.activeSource().actualRendition.sampleRateHz, 96000);
+
+    // 4. Negative control: dishonest helper returns 16-bit under Strict 24-bit -> host refuses!
+    player.stop();
+    auto dishonestResult = std::make_shared<std::optional<Async::Result<PlayableSource>>>();
+    Track dishonestTrack = makeExtTrack(dishonestId, u"track-cd-on-hires-album"_s);
+    dishonestTrack.queueOccurrenceId = QString::fromStdString(TypeId::mint("occurrence").format());
+    fx.host->resolver().resolve(dishonestTrack, ResolvePurpose::Play, strict24,
+        [dishonestResult](Async::Result<PlayableSource> r) { *dishonestResult = std::move(r); });
+    QVERIFY(QTest::qWaitFor([dishonestResult] { return dishonestResult->has_value(); }, 5000));
+    QVERIFY(!(*dishonestResult)->ok());
+    QCOMPARE((*dishonestResult)->error.code, u"rendition_unavailable"_s);
+
+    // 5. Loopback-gateway delivery accepted; bad non-loopback HTTP, short TTL, and URL-in-context rejected.
+    auto resolveDirect = [&](const QString &ext, const QString &item) -> std::optional<Async::Result<PlayableSource>> {
+        auto out = std::make_shared<std::optional<Async::Result<PlayableSource>>>();
+        Track t = makeExtTrack(ext, item);
+        t.queueOccurrenceId = QString::fromStdString(TypeId::mint("occurrence").format());
+        fx.host->resolver().resolve(t, ResolvePurpose::Play, QualityPolicy{},
+            [out](Async::Result<PlayableSource> r) { *out = std::move(r); });
+        if (!QTest::qWaitFor([out] { return out->has_value(); }, 5000)) return std::nullopt;
+        return *out;
+    };
+    const auto gw = resolveDirect(id, u"track-gateway"_s);
+    QVERIFY(gw.has_value() && gw->ok());
+    QCOMPARE(gw->value->deliveryKind, u"loopback-gateway"_s);
+    if (gw->value->lease.valid()) fx.host->resolver().releaseLease(gw->value->lease);
+
+    const auto badUrlRes = resolveDirect(badUrlId, u"any"_s);
+    QVERIFY(badUrlRes.has_value() && !badUrlRes->ok());
+    const auto shortTtlRes = resolveDirect(shortTtlId, u"any"_s);
+    QVERIFY(shortTtlRes.has_value() && !shortTtlRes->ok());
+    const auto badCtxRes = resolveDirect(badCtxId, u"any"_s);
+    QVERIFY(badCtxRes.has_value() && !badCtxRes->ok());
+}
+
+void ExtensionLeasesReportingTest::leaseLifecycleReleaseInvalidateRevalidateAndLiveness()
+{
+    const QString id = u"example.leases"_s;
+    const QString expiringId = u"example.expiring"_s;
+
+    HostFixture fx;
+    fx.timing.maintenanceMs = 50;
+    fx.timing.idleMs = 200;
+    QVERIFY(fx.dir.isValid());
+    QVERIFY(fx.addE1b(id));
+    QVERIFY(fx.addE1b(expiringId, u"expire-check"_s));
+    QVERIFY(fx.start());
+    const QStringList grants{u"connections"_s, u"lease"_s};
+    QVERIFY(fx.enableAndConnect(id, grants));
+    QVERIFY(fx.enableAndConnect(expiringId, grants));
+
+    auto *backend = new FakeBackend();
+    PlayerCore player(backend);
+    qint64 fakeClock = QDateTime::currentMSecsSinceEpoch();
+    player.setClock([&] { return fakeClock; });
+    player.setLongPauseThresholdMs(5000);
+    player.setMediaResolver(&fx.host->resolver());
+    QObject::connect(&player, &PlayerCore::playbackSessionEvent, fx.host.get(), &ExtensionHost::recordSessionEvent);
+
+    // 1. Play track 1 with track 2 queued: active + prepared leases held; active lease prevents idle stop.
+    player.resetQueue({
+        makeExtTrack(id, u"item-1"_s, u"One"_s),
+        makeExtTrack(id, u"item-2"_s, u"Two"_s),
+    });
+    player.playAt(0);
+    QVERIFY(QTest::qWaitFor([&] {
+        return backend->state() == PlaybackBackend::State::Playing && !backend->m_prepared.isEmpty();
+    }, 5000));
+    const QString firstLease = player.activeSource().lease.leaseId;
+    const QString firstOcc = player.currentOccurrenceId();
+
+    // Wait longer than idleMs (200ms) -> active lease MUST keep helper Ready (liveness).
+    QTest::qWait(350);
+    QCOMPARE(fx.status(id)->state, ExtensionStatus::State::Ready);
+
+    // 2. Unrelated queue edit (append row 3, remove row 3) preserves current play & active lease.
+    player.appendTracks({makeExtTrack(id, u"item-3"_s, u"Three"_s)});
+    player.removeRows({2});
+    QCOMPARE(player.currentOccurrenceId(), firstOcc);
+    QVERIFY(player.activeSource().lease.valid());
+    QCOMPARE(player.activeSource().lease.leaseId, firstLease);
+    QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
+
+    // 3. Long pause revalidation: pause, advance fake clock past threshold, resume -> lease.check runs!
+    backend->advancePosition(15000);
+    player.togglePlayPause();
+    QCOMPARE(backend->state(), PlaybackBackend::State::Paused);
+    fakeClock += 10000;
+    const qsizetype checksBefore = readJsonl(QDir(fx.stateDir(id)).filePath(u"lease_checks.jsonl"_s)).size();
+    player.play();
+    QVERIFY(QTest::qWaitFor([&] {
+        return backend->state() == PlaybackBackend::State::Playing
+            && readJsonl(QDir(fx.stateDir(id)).filePath(u"lease_checks.jsonl"_s)).size() > checksBefore;
+    }, 5000));
+
+    // 4. Skip releases previous lease; stop releases active + prepared leases.
+    player.next();
+    QVERIFY(QTest::qWaitFor([&] {
+        for (const auto &rel : readJsonl(QDir(fx.stateDir(id)).filePath(u"lease_releases.jsonl"_s)))
+            if (rel.value(u"lease"_s).toString() == firstLease) return true;
+        return false;
+    }, 5000));
+
+    // 5. Extension-originated lease.invalidated triggers revalidation on active lease.
+    QVERIFY(QTest::qWaitFor([&] { return player.activeSource().lease.valid(); }, 5000));
+    const QString secondLease = player.activeSource().lease.leaseId;
+    const auto invRes = fx.callAction(id, u"invalidate-lease"_s, {{u"lease"_s, secondLease}, {u"reason"_s, u"revoked"_s}});
+    Q_UNUSED(invRes);
+    QVERIFY(QTest::qWaitFor([&] {
+        return player.activeSource().lease.valid() && player.activeSource().lease.leaseId != secondLease;
+    }, 5000));
+
+    // 5b. Quality policy change invalidates active & prepared leases and resolves under new policy.
+    {
+        const QString beforeQualityLease = player.activeSource().lease.leaseId;
+        QualityPolicy changedPolicy;
+        changedPolicy.mode = QualityPolicy::Mode::BestAvailable;
+        changedPolicy.requested = {.codec = u"flac"_s, .bitDepth = 16, .sampleRateHz = 44100, .channels = 2};
+        player.setQualityPolicy(changedPolicy);
+        QVERIFY(QTest::qWaitFor([&] {
+            return player.activeSource().lease.valid() && player.activeSource().lease.leaseId != beforeQualityLease;
+        }, 5000));
+        QVERIFY(QTest::qWaitFor([&] {
+            for (const auto &rel : readJsonl(QDir(fx.stateDir(id)).filePath(u"lease_releases.jsonl"_s)))
+                if (rel.value(u"lease"_s).toString() == beforeQualityLease) return true;
+            return false;
+        }, 5000));
+    }
+
+    // 5c. Stale resolve cannot start or prepare the wrong occurrence and releases its orphaned lease.
+    {
+        class StaleGuardResolver final : public MediaResolver {
+        public:
+            Async::RequestId resolve(const Track &track, ResolvePurpose purpose, Done done) override
+            {
+                return resolve(track, purpose, QualityPolicy{}, std::move(done));
+            }
+            Async::RequestId resolve(const Track &track, ResolvePurpose purpose, const QualityPolicy &, Done done) override
+            {
+                const Async::RequestId id = ++nextId;
+                if (purpose == ResolvePurpose::Play && track.path.endsWith(u"/slow-a"_s)) {
+                    staleDone = std::move(done);
+                    staleOcc = track.queueOccurrenceId;
+                    return id;
+                }
+                PlayableSource src;
+                src.url = QUrl::fromLocalFile(u"/tmp/fast-b.wav"_s);
+                src.expiresAtMs = QDateTime::currentMSecsSinceEpoch() + 3600000;
+                src.lease = {u"example.guard"_s, u"lease-fast-"_s + QString::number(id), track.queueOccurrenceId, u"c1"_s, 1, 1, src.expiresAtMs};
+                done({id, 0, Async::Status::Ok, std::move(src), {}});
+                return id;
+            }
+            void cancel(Async::RequestId) override {}
+            void releaseLease(const MediaLease &lease) override { released.append(lease.leaseId); }
+            Async::RequestId nextId = 0;
+            Done staleDone;
+            QString staleOcc;
+            QStringList released;
+        };
+        auto *guardBackend = new FakeBackend();
+        PlayerCore guardPlayer(guardBackend);
+        StaleGuardResolver guardResolver;
+        guardPlayer.setMediaResolver(&guardResolver);
+        guardPlayer.resetQueue({
+            makeExtTrack(u"example.guard"_s, u"slow-a"_s, u"Slow A"_s),
+            makeExtTrack(u"example.guard"_s, u"fast-b"_s, u"Fast B"_s),
+        });
+        guardPlayer.playAt(0);
+        QVERIFY(static_cast<bool>(guardResolver.staleDone));
+        guardPlayer.playAt(1);
+        QCOMPARE(guardPlayer.queueIndex(), 1);
+        QCOMPARE(guardBackend->m_current, QUrl::fromLocalFile(u"/tmp/fast-b.wav"_s));
+        // Now deliver the stale resolve for occurrence A: MUST NOT hijack occurrence B and MUST release its lease!
+        PlayableSource staleSrc;
+        staleSrc.url = QUrl::fromLocalFile(u"/tmp/stale-a.wav"_s);
+        staleSrc.expiresAtMs = QDateTime::currentMSecsSinceEpoch() + 3600000;
+        staleSrc.lease = {u"example.guard"_s, u"lease-stale-a"_s, guardResolver.staleOcc, u"c1"_s, 1, 1, staleSrc.expiresAtMs};
+        guardResolver.staleDone({1, 0, Async::Status::Ok, std::move(staleSrc), {}});
+        QCOMPARE(guardPlayer.queueIndex(), 1);
+        QCOMPARE(guardBackend->m_current, QUrl::fromLocalFile(u"/tmp/fast-b.wav"_s));
+        QVERIFY(guardResolver.released.contains(u"lease-stale-a"_s));
+    }
+
+    // 6. Account replacement (switch-account) ends affected playback so stale connection URLs never play.
+    fx.callAction(id, u"switch-account"_s, {{u"account"_s, u"acct-replacement"_s}});
+    QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Stopped; }, 5000));
+
+    // 7. Prepared lease expiry at gapless boundary: lease.check fails -> re-resolves with purpose="revalidate"!
+    player.resetQueue({
+        makeExtTrack(expiringId, u"item-a"_s, u"A"_s),
+        makeExtTrack(expiringId, u"item-b"_s, u"B"_s),
+    });
+    player.playAt(0);
+    QVERIFY(QTest::qWaitFor([&] {
+        return backend->state() == PlaybackBackend::State::Playing && !backend->m_prepared.isEmpty();
+    }, 5000));
+    backend->triggerAboutToNeedNext();
+    QVERIFY(QTest::qWaitFor([&] {
+        for (const auto &r : readJsonl(QDir(fx.stateDir(expiringId)).filePath(u"resolves.jsonl"_s)))
+            if (r.value(u"purpose"_s).toString() == u"revalidate"_s && r.value(u"item"_s).toString() == u"item-b"_s)
+                return true;
+        return false;
+    }, 5000));
+
+    // After stopping all leases and clearing outbox, helper stops once idle timeout elapses.
+    player.stop();
+    QVERIFY(QTest::qWaitFor([&] {
+        const auto st = fx.status(id);
+        return st && st->outboxBacklog == 0 && st->state == ExtensionStatus::State::Stopped;
+    }, 5000));
+}
+
+void ExtensionLeasesReportingTest::outboxDurabilityLocalFailureStopsAdmissionUpstreamOutageContinues()
+{
+    // Part A: Failed local outbox storage MUST stop admission of new reportable playback.
+    {
+        HostFixture badStore;
+        QVERIFY(badStore.dir.isValid());
+        // Create a directory where the sqlite file belongs so opening/initializing outbox fails.
+        QVERIFY(QDir().mkpath(badStore.paths.outboxPath));
+        QVERIFY(badStore.addE1b(u"example.storefail"_s));
+        QVERIFY(badStore.start(/*expectStorageReady=*/false));
+        QVERIFY(!badStore.host->isStorageHealthy());
+        QString err;
+        QVERIFY(!badStore.host->canAdmitReportablePlayback(u"example.storefail"_s, &err));
+        QVERIFY(!err.isEmpty());
+
+        auto *backend = new FakeBackend();
+        PlayerCore player(backend);
+        player.setMediaResolver(&badStore.host->resolver());
+        QSignalSpy skipped(&player, &PlayerCore::trackStartSkipped);
+        player.resetQueue({makeExtTrack(u"example.storefail"_s, u"item-1"_s)});
+        player.playAt(0);
+        QVERIFY(QTest::qWaitFor([&] { return skipped.count() == 1; }, 5000));
+        QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
+        QVERIFY(backend->playUrls.isEmpty());
+    }
+
+    // Part B: Upstream outage / helper crash NEVER stops active playback; outbox preserves rows;
+    //         output switch keeps logical session; gapless transition suppresses spurious seek;
+    //         listen correlation attaches listen_id cleanly.
+    const QString id = u"example.outage"_s;
+    HostFixture fx;
+    QVERIFY(fx.dir.isValid());
+    QVERIFY(fx.addE1b(id, u"no-ack"_s));
+    QVERIFY(fx.start());
+    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
+
+    QVector<PlaybackSessionEvent> capturedEvents;
+    auto *backend = new FakeBackend();
+    PlayerCore player(backend);
+    player.setMediaResolver(&fx.host->resolver());
+    QObject::connect(&player, &PlayerCore::playbackSessionEvent, &player, [&](const PlaybackSessionEvent &ev) {
+        capturedEvents.append(ev);
+        fx.host->recordSessionEvent(ev);
+    });
+
+    player.resetQueue({
+        makeExtTrack(id, u"item-1"_s, u"Song 1"_s),
+        makeExtTrack(id, u"item-2"_s, u"Song 2"_s),
+    });
+    player.playAt(0);
+    QVERIFY(QTest::qWaitFor([&] {
+        return backend->state() == PlaybackBackend::State::Playing && !backend->m_prepared.isEmpty();
+    }, 5000));
+
+    backend->advancePosition(20);
+    const QString sessionId = player.currentPlaybackSessionId();
+    QVERIFY(!sessionId.isEmpty());
+    QTest::qWait(40);
+    backend->advancePosition(60);
+
+    // Correlate completed listen with active outbox session.
+    const QString listenId = QString::fromStdString(TypeId::mint("listen").format());
+    player.attachListenId(sessionId, listenId);
+    auto corrOk = std::make_shared<std::optional<bool>>();
+    fx.host->correlateSessionListen(id, sessionId, listenId, {}, player.currentOccurrenceId(),
+        player.activeSource().connectionId, [corrOk](bool ok, QString) { *corrOk = ok; });
+    QVERIFY(QTest::qWaitFor([corrOk] { return corrOk->has_value() && **corrOk; }, 5000));
+
+    // Output switch keeps the exact same logical sessionId and emits no EndReason::Replaced.
+    player.resumeCurrentAfterOutputSwitch(0, 60, true);
+    QCOMPARE(player.currentPlaybackSessionId(), sessionId);
+    QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
+    for (const auto &ev : capturedEvents) {
+        QVERIFY(ev.endReason != PlaybackSessionEvent::EndReason::Replaced);
+    }
+
+    // Crash the helper mid-song -> active playback MUST NOT stop!
+    fx.callAction(id, u"crash"_s, {});
+    QVERIFY(QTest::qWaitFor([&] { return fx.status(id)->state == ExtensionStatus::State::Stopped; }, 5000));
+    QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
+    QVERIFY(QTest::qWaitFor([&] { return fx.outboxEvents(id, /*unackedOnly=*/true).size() >= 1; }, 5000));
+
+    // Gapless transition: trailing outgoing sample followed by successor 0ms MUST NOT emit spurious seeked!
+    player.stop();
+    capturedEvents.clear();
+    Track localA; localA.path = u"/tmp/local-a.flac"_s; localA.title = u"A"_s; localA.durationMs = 10000;
+    Track localB; localB.path = u"/tmp/local-b.flac"_s; localB.title = u"B"_s; localB.durationMs = 10000;
+    player.setPathResolver([](const Track &t) { return t.path; });
+    player.resetQueue({localA, localB});
+    player.playAt(0);
+    backend->advancePosition(9500);
+    backend->triggerGaplessAdvance();
+    // Stale outgoing trailing position (9800ms) then real successor baseline (50ms) and steady progress: zero seeked events!
+    backend->advancePosition(9800);
+    backend->advancePosition(50);
+    backend->advancePosition(80);
+    const bool hadSpuriousSeek = std::ranges::any_of(capturedEvents, [](const PlaybackSessionEvent &ev) {
+        return ev.kind == PlaybackSessionEvent::Kind::Seeked;
+    });
+    QVERIFY(!hadSpuriousSeek);
+    // Real user seek DOES emit Seeked.
+    player.seekTo(5000);
+    const bool hadRealSeek = std::ranges::any_of(capturedEvents, [](const PlaybackSessionEvent &ev) {
+        return ev.kind == PlaybackSessionEvent::Kind::Seeked;
+    });
+    QVERIFY(hadRealSeek);
+}
+
+void ExtensionLeasesReportingTest::disableBehaviorAndBoundedShutdown()
+{
+    const QString id = u"example.disable"_s;
+    HostFixture fx;
+    QVERIFY(fx.dir.isValid());
+    QVERIFY(fx.addE1b(id, u"no-ack"_s));
+    QVERIFY(fx.start());
+    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
+
+    auto *backend = new FakeBackend();
+    PlayerCore player(backend);
+    player.setPathResolver([](const Track &t) { return t.path; });
+    player.setMediaResolver(&fx.host->resolver());
+    QObject::connect(&player, &PlayerCore::playbackSessionEvent, fx.host.get(), &ExtensionHost::recordSessionEvent);
+
+    // Start provider playback -> helper running, active lease held, events unacked in outbox.
+    player.resetQueue({makeExtTrack(id, u"item-1"_s, u"Provider Song"_s)});
+    player.playAt(0);
+    QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
+    backend->advancePosition(20);
+    QVERIFY(QTest::qWaitFor([&] { return fx.outboxEvents(id, true).size() >= 1; }, 5000));
+    const qint64 helperPid = readRawFile(QDir(fx.stateDir(id)).filePath(u"pid"_s)).trimmed().toLongLong();
+    QVERIFY(helperPid > 0);
+    const qsizetype launchesBeforeDisable = readRawFile(QDir(fx.stateDir(id)).filePath(u"launches"_s)).count('\n');
+
+    // Disabling with backlog without acknowledge_backlog fails.
+    QVERIFY(!fx.host->setEnabled(id, false, /*acknowledgeBacklog=*/false));
+    QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
+
+    // Disabling with acknowledge_backlog: ends affected provider playback, records final Disabled event locally,
+    // releases active leases, stops helper within bounded time, preserves outbox without re-contacting helper.
+    QVERIFY(fx.host->setEnabled(id, false, /*acknowledgeBacklog=*/true));
+    QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
+    QVERIFY(QTest::qWaitFor([&] { return ::kill(static_cast<pid_t>(helperPid), 0) != 0; }, 5000));
+    QVERIFY(QTest::qWaitFor([&] {
+        for (const auto &ev : fx.outboxEvents(id, true))
+            if (ev.value(u"reason"_s).toString() == u"disabled"_s) return true;
+        return false;
+    }, 5000));
+    // New work rejected and disabled helper NOT relaunched.
+    QCOMPARE(readRawFile(QDir(fx.stateDir(id)).filePath(u"launches"_s)).count('\n'), launchesBeforeDisable);
+    QCOMPARE(fx.status(id)->state, ExtensionStatus::State::Disabled);
+
+    // Unrelated local playback continues uninterrupted when an extension is disabled.
+    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
+    Track localTrack;
+    localTrack.path = u"/tmp/unrelated-local.flac"_s;
+    localTrack.title = u"Local Song"_s;
+    player.resetQueue({localTrack});
+    player.playAt(0);
+    QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
+    QVERIFY(fx.host->setEnabled(id, false, /*acknowledgeBacklog=*/true));
+    QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
+    QCOMPARE(player.currentTrack().path, localTrack.path);
+    player.stop();
+
+    // Bounded shutdown: re-enable, start helper, shut down cleanly; no post-exit helper process,
+    // and unacknowledged rows remain retained on restart (never fabricated upstream ack).
+    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
+    const qint64 secondPid = readRawFile(QDir(fx.stateDir(id)).filePath(u"pid"_s)).trimmed().toLongLong();
+    QVERIFY(secondPid > 0);
+    const qsizetype unackedBeforeShutdown = fx.outboxEvents(id, true).size();
+    QVERIFY(unackedBeforeShutdown >= 2);
+    bool clean = false;
+    QVERIFY(fx.close(std::chrono::milliseconds(2000), &clean));
+    QVERIFY(clean);
+    QVERIFY(QTest::qWaitFor([&] { return ::kill(static_cast<pid_t>(secondPid), 0) != 0; }, 5000));
+    // Reopen outbox: every unacknowledged row is still unacknowledged!
+    QVERIFY(fx.start());
+    QCOMPARE(fx.outboxEvents(id, true).size(), unackedBeforeShutdown);
+}
+
+void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent()
+{
+    const QString id = u"example.lib"_s;
+    const QString foreignId = u"example.foreign"_s;
+
+    HostFixture fx;
+    QVERIFY(fx.dir.isValid());
+    QVERIFY(fx.addE1b(id));
+    QVERIFY(fx.start());
+
+    // Initialize an isolated Core + History DomainCoordinator pair in fx.dir.
+    const QString canonicalRoot = QFileInfo(fx.dir.path()).canonicalFilePath();
+    AppPaths::Profile profile;
+    profile.root = canonicalRoot;
+    profile.data = QDir(canonicalRoot).filePath(u"core-data"_s);
+    profile.state = QDir(canonicalRoot).filePath(u"core-state"_s);
+    profile.cache = QDir(canonicalRoot).filePath(u"core-cache"_s);
+    profile.config = QDir(canonicalRoot).filePath(u"core-config"_s);
+    for (const auto &d : {profile.data, profile.state, profile.cache, profile.config}) {
+        QVERIFY(QDir().mkpath(d));
+        QVERIFY(QFile::setPermissions(d, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+    }
+    const auto gen = GenerationId::mint();
+    const auto corePathRes = CorePath::checked(profile, gen);
+    QVERIFY2(corePathRes.has_value(), corePathRes ? "" : corePathRes.error().detail.c_str());
+    const auto histPathRes = HistoryPath::checked(profile, gen);
+    QVERIFY2(histPathRes.has_value(), histPathRes ? "" : histPathRes.error().detail.c_str());
+
+    std::optional<CoreResult<void>> coordReady;
+    DomainCoordinator coordinator(*histPathRes, DomainOpen::InitializePair,
+        [&](CoreResult<void> res) { coordReady = std::move(res); });
+    QVERIFY(QTest::qWaitFor([&] { return coordReady.has_value(); }, 5000));
+    QVERIFY(coordReady->has_value());
+    fx.host->bindCatalogueOwner(coordinator);
+
+    auto *backend = new FakeBackend();
+    PlayerCore player(backend);
+    // Put a local track and a foreign extension track in live queue before testing queue-occurrences.
+    Track localRow; localRow.path = u"/tmp/private-local.flac"_s; localRow.title = u"Private Local"_s;
+    Track foreignRow = makeExtTrack(foreignId, u"foreign-item"_s, u"Foreign Track"_s);
+    player.resetQueue({localRow, foreignRow});
+    fx.host->setQueueBridge({
+        .currentQueue = [&] { return player.queue(); },
+        .enqueueTracks = [&](const QVector<Track> &tracks, bool playNext) {
+            if (playNext) player.playTracksNext(tracks);
+            else player.appendTracks(tracks);
+        },
+    });
+
+    // Enable with connections only first (NO library.read / library.command / library.files).
+    QVERIFY(fx.enableAndConnect(id, {u"connections"_s}));
+    const auto conn = fx.activeConnection(id);
+    QVERIFY(conn.has_value());
+    const QString connId = conn->ref.id;
+
+    // Seed Core with:
+    // - ownedListing (instance: example.lib/<connId>/track/recording) -> accepted listing-of -> rec1
+    // - file1 (locator: /music/secret/track1.flac) -> accepted file-of -> rec1
+    // - foreignListing (instance: example.foreign/other-conn/track/recording) -> accepted listing-of -> rec2
+    // - rec1 rating=80, preference=like; rec2 rating=60
+    const std::string ownedListing = TypeId::mint("listing").format();
+    const std::string foreignListing = TypeId::mint("listing").format();
+    const std::string rec1 = TypeId::mint("recording").format();
+    const std::string rec2 = TypeId::mint("recording").format();
+    const std::string file1 = TypeId::mint("file").format();
+
+    const auto submitSync = [&](CoreCommand cmd) -> CoreResult<CoreCommandOutcome> {
+        std::optional<CoreResult<CoreCommandOutcome>> out;
+        auto req = coordinator.submit(this, std::move(cmd), [&](CoreResult<CoreCommandOutcome> r) { out = std::move(r); });
+        if (!req) return std::unexpected(req.error());
+        if (!QTest::qWaitFor([&] { return out.has_value(); }, 5000))
+            return std::unexpected(CoreError{CoreErrorCode::Cancelled, "Timed out waiting for coordinator"});
+        return *out;
+    };
+
+    {
+        auto coreSnap = CoreStore::open(*corePathRes);
+        QVERIFY(coreSnap.has_value());
+        const auto install = coreSnap->installation();
+        QVERIFY(install.has_value());
+        const auto nowMs = static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch());
+
+        auto makeAnchor = [](std::string_view entityId) {
+            auto m = object();
+            setMember(m, "id", stringValue(entityId));
+            return encodeRecord(m);
+        };
+        auto makeListing = [](std::string_view listingId, std::string_view instance, std::string_view key) {
+            auto m = object();
+            setMember(m, "id", stringValue(listingId));
+            setMember(m, "scope", stringValue("account"));
+            setMember(m, "service", stringValue("synthetic"));
+            setMember(m, "key", stringValue(key));
+            setMember(m, "instance", stringValue(instance));
+            return encodeRecord(m);
+        };
+        auto makeFile = [](std::string_view fileId, std::string_view locator) {
+            auto m = object();
+            setMember(m, "id", stringValue(fileId));
+            setMember(m, "locator", stringValue(locator));
+            return encodeRecord(m);
+        };
+        auto makeAcceptedLink = [&](std::string_view from, std::string_view rel, std::string_view to) {
+            auto m = object();
+            setMember(m, "id", stringValue(TypeId::mint("link").format()));
+            setMember(m, "origin", stringValue(install->writerOrigin));
+            setMember(m, "from", stringValue(from));
+            setMember(m, "relation", stringValue(rel));
+            setMember(m, "to", stringValue(to));
+            setMember(m, "state", stringValue("accepted"));
+            setMember(m, "at", Value{nowMs});
+            setMember(m, "supersedes", Value{Value::Array{}});
+            return encodeRecord(m);
+        };
+
+        AdmitCatalogue batch;
+        batch.origin = install->writerOrigin;
+        batch.records.push_back({RecordKind::Recording, makeAnchor(rec1)});
+        batch.records.push_back({RecordKind::Recording, makeAnchor(rec2)});
+        batch.records.push_back({RecordKind::Listing, makeListing(ownedListing,
+            id.toStdString() + "/" + connId.toStdString() + "/track/recording", "k1")});
+        batch.records.push_back({RecordKind::Listing, makeListing(foreignListing,
+            foreignId.toStdString() + "/foreign-conn/track/recording", "k2")});
+        batch.records.push_back({RecordKind::File, makeFile(file1, "/music/secret/track1.flac")});
+        batch.records.push_back({RecordKind::Link, makeAcceptedLink(ownedListing, "listing-of", rec1)});
+        batch.records.push_back({RecordKind::Link, makeAcceptedLink(file1, "file-of", rec1)});
+        batch.records.push_back({RecordKind::Link, makeAcceptedLink(foreignListing, "listing-of", rec2)});
+        const auto seeded = submitSync({TypeId::mint("ext").format(), std::move(batch), {}});
+        QVERIFY2(seeded.has_value(), seeded ? "" : seeded.error().detail.c_str());
+
+        const auto rate1 = submitSync({TypeId::mint("edit").format(),
+            EditAnnotation{install->listener, rec1, static_cast<std::int64_t>(nowMs), RatingEdit{80U}}, {}});
+        QVERIFY(rate1.has_value());
+        const auto pref1 = submitSync({TypeId::mint("edit").format(),
+            EditAnnotation{install->listener, rec1, static_cast<std::int64_t>(nowMs), PreferenceEdit{Preference::Like}}, {}});
+        QVERIFY(pref1.has_value());
+        const auto rate2 = submitSync({TypeId::mint("edit").format(),
+            EditAnnotation{install->listener, rec2, static_cast<std::int64_t>(nowMs), RatingEdit{60U}}, {}});
+        QVERIFY(rate2.has_value());
+    }
+
+    // 1. Without library.read / library.command grants, both are refused with capability_denied.
+    const auto deniedRead = fx.callAction(id, u"lib-read"_s, {{u"query"_s, u"sources"_s}});
+    QCOMPARE(deniedRead.value(u"error"_s).toObject().value(u"code"_s).toString(), u"capability_denied"_s);
+    const auto deniedCmd = fx.callAction(id, u"lib-command"_s, {
+        {u"operation_id"_s, u"op-denied"_s}, {u"command"_s, u"enqueue"_s}, {u"expected_revision"_s, 0},
+        {u"args"_s, QJsonObject{{u"items"_s, QJsonArray{QJsonObject{{u"item"_s, u"x"_s}, {u"title"_s, u"X"_s}}}}}},
+    });
+    QCOMPARE(deniedCmd.value(u"error"_s).toObject().value(u"code"_s).toString(), u"capability_denied"_s);
+
+    // 2. Grant library.read + library.command (WITHOUT library.files).
+    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"library.read"_s, u"library.command"_s}));
+
+    // Raw SQL / invalid query refused.
+    const auto badQuery = fx.callAction(id, u"lib-read"_s, {{u"query"_s, u"SELECT * FROM entity"_s}});
+    QCOMPARE(badQuery.value(u"error"_s).toObject().value(u"code"_s).toString(), u"invalid_library_request"_s);
+
+    // sources on owned listing returns file1 WITHOUT locator.
+    const auto srcNoFiles = fx.callAction(id, u"lib-read"_s, {
+        {u"query"_s, u"sources"_s}, {u"listings"_s, QJsonArray{QString::fromStdString(ownedListing)}},
+    });
+    QVERIFY(srcNoFiles.contains(u"result"_s));
+    const auto srcItems = srcNoFiles.value(u"result"_s).toObject().value(u"items"_s).toArray();
+    bool sawFile1WithoutLocator = false;
+    for (const auto &v : srcItems) {
+        const auto obj = v.toObject();
+        if (obj.value(u"source"_s).toString() == QString::fromStdString(file1)) {
+            QVERIFY(!obj.contains(u"locator"_s));
+            sawFile1WithoutLocator = true;
+        }
+        QVERIFY(obj.value(u"source"_s).toString() != QString::fromStdString(foreignListing));
+    }
+    QVERIFY(sawFile1WithoutLocator);
+
+    // Requesting file locators without library.files fails with capability_denied.
+    const auto deniedFiles = fx.callAction(id, u"lib-read"_s, {
+        {u"query"_s, u"sources"_s},
+        {u"listings"_s, QJsonArray{QString::fromStdString(ownedListing)}},
+        {u"include_file_locators"_s, true},
+    });
+    QCOMPARE(deniedFiles.value(u"error"_s).toObject().value(u"code"_s).toString(), u"capability_denied"_s);
+
+    // Querying foreign listing fails with scope_denied.
+    const auto foreignSrc = fx.callAction(id, u"lib-read"_s, {
+        {u"query"_s, u"sources"_s}, {u"listings"_s, QJsonArray{QString::fromStdString(foreignListing)}},
+    });
+    QCOMPARE(foreignSrc.value(u"error"_s).toObject().value(u"code"_s).toString(), u"scope_denied"_s);
+
+    // personal on owned listing returns rating=80 & preference=like; unowned rec2 fails with scope_denied.
+    const auto persOwned = fx.callAction(id, u"lib-read"_s, {
+        {u"query"_s, u"personal"_s}, {u"listings"_s, QJsonArray{QString::fromStdString(ownedListing)}},
+    });
+    QVERIFY(persOwned.contains(u"result"_s));
+    const auto persItems = persOwned.value(u"result"_s).toObject().value(u"items"_s).toArray();
+    QCOMPARE(persItems.size(), 1);
+    QCOMPARE(persItems.first().toObject().value(u"rating"_s).toObject().value(u"score"_s).toInt(), 80);
+    QCOMPARE(persItems.first().toObject().value(u"preference"_s).toObject().value(u"value"_s).toString(), u"like"_s);
+
+    const auto persForeign = fx.callAction(id, u"lib-read"_s, {
+        {u"query"_s, u"personal"_s}, {u"subjects"_s, QJsonArray{QString::fromStdString(rec2)}},
+    });
+    QCOMPARE(persForeign.value(u"error"_s).toObject().value(u"code"_s).toString(), u"scope_denied"_s);
+
+    // 3. library.command enqueue: revision precondition, artwork & attribution propagation, URL refusal.
+    const qint64 rev0 = persOwned.value(u"result"_s).toObject().value(u"revision"_s).toInteger();
+    const auto staleEnqueue = fx.callAction(id, u"lib-command"_s, {
+        {u"operation_id"_s, u"op-stale"_s}, {u"command"_s, u"enqueue"_s}, {u"expected_revision"_s, rev0 + 99},
+        {u"args"_s, QJsonObject{{u"items"_s, QJsonArray{QJsonObject{{u"item"_s, u"q1"_s}, {u"title"_s, u"Q1"_s}}}}}},
+    });
+    QCOMPARE(staleEnqueue.value(u"error"_s).toObject().value(u"code"_s).toString(), u"stale_revision"_s);
+
+    const auto urlEnqueue = fx.callAction(id, u"lib-command"_s, {
+        {u"operation_id"_s, u"op-url"_s}, {u"command"_s, u"enqueue"_s}, {u"expected_revision"_s, rev0},
+        {u"args"_s, QJsonObject{{u"items"_s, QJsonArray{QJsonObject{
+            {u"item"_s, u"https://evil.example/stream"_s}, {u"title"_s, u"Evil"_s}}}}}},
+    });
+    QCOMPARE(urlEnqueue.value(u"error"_s).toObject().value(u"code"_s).toString(), u"invalid_library_request"_s);
+
+    const QJsonObject enqueuePayload{
+        {u"operation_id"_s, u"op-enq-1"_s}, {u"command"_s, u"enqueue"_s}, {u"expected_revision"_s, rev0},
+        {u"args"_s, QJsonObject{{u"items"_s, QJsonArray{
+            QJsonObject{{u"item"_s, u"q1"_s}, {u"listing"_s, QString::fromStdString(ownedListing)},
+                        {u"title"_s, u"Enqueued 1"_s}, {u"artist"_s, u"Art 1"_s},
+                        {u"source_attribution"_s, u"Label One"_s},
+                        {u"artwork"_s, QJsonObject{{u"ref"_s, u"art-q1"_s}, {u"sha256"_s, QString(64, u'b')},
+                                                   {u"width"_s, 500}, {u"height"_s, 500}}}},
+            QJsonObject{{u"item"_s, u"q2"_s}, {u"title"_s, u"Enqueued 2"_s}, {u"artist"_s, u"Art 2"_s}},
+        }}}},
+    };
+    const auto enqOk = fx.callAction(id, u"lib-command"_s, enqueuePayload);
+    QVERIFY2(enqOk.contains(u"result"_s), QJsonDocument(enqOk).toJson(QJsonDocument::Compact).constData());
+    const auto enqRes = enqOk.value(u"result"_s).toObject();
+    QCOMPARE(enqRes.value(u"replayed"_s).toBool(), false);
+    const auto occIds = enqRes.value(u"occurrences"_s).toArray();
+    QCOMPARE(occIds.size(), 2);
+    // Live PlayerCore received mirrored tracks with identical portable occurrence IDs, artwork ref, attribution!
+    QCOMPARE(player.queue().size(), 4);
+    QCOMPARE(player.queue().at(2).queueOccurrenceId, occIds.at(0).toString());
+    QCOMPARE(player.queue().at(2).extensionArtworkRef, u"art-q1"_s);
+    QCOMPARE(player.queue().at(2).sourceAttribution, u"Label One"_s);
+    QCOMPARE(player.queue().at(3).queueOccurrenceId, occIds.at(1).toString());
+
+    // queue-occurrences read with limit=1 + cursor paging returns ONLY our 2 owned occurrences (excludes local & foreign).
+    const auto page1 = fx.callAction(id, u"lib-read"_s, {{u"query"_s, u"queue-occurrences"_s}, {u"limit"_s, 1}});
+    QVERIFY(page1.contains(u"result"_s));
+    const auto p1Res = page1.value(u"result"_s).toObject();
+    QCOMPARE(p1Res.value(u"items"_s).toArray().size(), 1);
+    QCOMPARE(p1Res.value(u"items"_s).toArray().first().toObject().value(u"occurrence"_s).toString(), occIds.at(0).toString());
+    const QString cursor1 = p1Res.value(u"next"_s).toString();
+    QVERIFY(!cursor1.isEmpty());
+
+    const auto page2 = fx.callAction(id, u"lib-read"_s, {
+        {u"query"_s, u"queue-occurrences"_s}, {u"limit"_s, 1}, {u"cursor"_s, cursor1},
+    });
+    const auto p2Res = page2.value(u"result"_s).toObject();
+    QCOMPARE(p2Res.value(u"items"_s).toArray().size(), 1);
+    QCOMPARE(p2Res.value(u"items"_s).toArray().first().toObject().value(u"occurrence"_s).toString(), occIds.at(1).toString());
+    QVERIFY(p2Res.value(u"next"_s).isNull());
+
+    // Reusing consumed cursor returns stale_cursor.
+    const auto reusedCursor = fx.callAction(id, u"lib-read"_s, {
+        {u"query"_s, u"queue-occurrences"_s}, {u"limit"_s, 1}, {u"cursor"_s, cursor1},
+    });
+    QCOMPARE(reusedCursor.value(u"error"_s).toObject().value(u"code"_s).toString(), u"stale_cursor"_s);
+
+    // 4. library.command propose-link: lands strictly as Candidate with evidence, NEVER auto-accepted!
+    const qint64 rev1 = enqRes.value(u"revision"_s).toInteger();
+    const QJsonObject proposePayload{
+        {u"operation_id"_s, u"op-link-1"_s}, {u"command"_s, u"propose-link"_s}, {u"expected_revision"_s, rev1},
+        {u"args"_s, QJsonObject{
+            {u"listing"_s, QString::fromStdString(ownedListing)},
+            {u"recording"_s, QString::fromStdString(rec2)},
+            {u"evidence"_s, QJsonObject{{u"isrc"_s, u"USRC17607839"_s}, {u"confidence"_s, 95}}},
+        }},
+    };
+    const auto propOk = fx.callAction(id, u"lib-command"_s, proposePayload);
+    QVERIFY2(propOk.contains(u"result"_s), QJsonDocument(propOk).toJson(QJsonDocument::Compact).constData());
+    const auto propRes = propOk.value(u"result"_s).toObject();
+    QCOMPARE(propRes.value(u"state"_s).toString(), u"candidate"_s);
+    QCOMPARE(propRes.value(u"replayed"_s).toBool(), false);
+    const QString mintedLink = propRes.value(u"link"_s).toString();
+    const QString mintedEvidence = propRes.value(u"evidence"_s).toString();
+    QVERIFY(mintedLink.startsWith(u"link_"_s));
+    QVERIFY(mintedEvidence.startsWith(u"evidence_"_s));
+
+    // Verify in Core directly: LinkState::Candidate, and NOT in accepted recordingSources(rec2).
+    {
+        auto coreSnap = CoreStore::open(*corePathRes);
+        QVERIFY(coreSnap.has_value());
+        const auto heads = coreSnap->linkHeads({ownedListing, "listing-of", EntityTarget{rec2}});
+        QVERIFY(heads.has_value());
+        QCOMPARE(heads->state, LinkState::Candidate);
+        const auto sources = coreSnap->recordingSources(rec2);
+        QVERIFY(sources.has_value());
+        for (const auto &s : *sources) QVERIFY(s.id != ownedListing);
+    }
+
+    // Exact replay returns replayed=true with identical link/evidence.
+    const auto replayProp = fx.callAction(id, u"lib-command"_s, proposePayload);
+    QVERIFY(replayProp.contains(u"result"_s));
+    QCOMPARE(replayProp.value(u"result"_s).toObject().value(u"replayed"_s).toBool(), true);
+    QCOMPARE(replayProp.value(u"result"_s).toObject().value(u"link"_s).toString(), mintedLink);
+    QCOMPARE(replayProp.value(u"result"_s).toObject().value(u"evidence"_s).toString(), mintedEvidence);
+
+    // Changed payload under same operation_id fails with command_conflict.
+    QJsonObject conflictPayload = proposePayload;
+    auto cArgs = conflictPayload.value(u"args"_s).toObject();
+    cArgs.insert(u"evidence"_s, QJsonObject{{u"isrc"_s, u"DIFFERENT"_s}});
+    conflictPayload.insert(u"args"_s, cArgs);
+    const auto conflictRes = fx.callAction(id, u"lib-command"_s, conflictPayload);
+    QCOMPARE(conflictRes.value(u"error"_s).toObject().value(u"code"_s).toString(), u"command_conflict"_s);
+
+    // propose-link on foreign listing fails with scope_denied.
+    const auto rev2 = propRes.value(u"revision"_s).toInteger();
+    const auto foreignLink = fx.callAction(id, u"lib-command"_s, {
+        {u"operation_id"_s, u"op-foreign-link"_s}, {u"command"_s, u"propose-link"_s}, {u"expected_revision"_s, rev2},
+        {u"args"_s, QJsonObject{
+            {u"listing"_s, QString::fromStdString(foreignListing)},
+            {u"recording"_s, QString::fromStdString(rec1)},
+            {u"evidence"_s, QJsonObject{{u"note"_s, u"nope"_s}}},
+        }},
+    });
+    QCOMPARE(foreignLink.value(u"error"_s).toObject().value(u"code"_s).toString(), u"scope_denied"_s);
+
+    // 5. Grant optional-only library.files -> file locators now returned when requested!
+    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"library.read"_s, u"library.command"_s, u"library.files"_s}));
+    const auto srcWithFiles = fx.callAction(id, u"lib-read"_s, {
+        {u"query"_s, u"sources"_s},
+        {u"listings"_s, QJsonArray{QString::fromStdString(ownedListing)}},
+        {u"include_file_locators"_s, true},
+    });
+    QVERIFY(srcWithFiles.contains(u"result"_s));
+    bool sawLocator = false;
+    for (const auto &v : srcWithFiles.value(u"result"_s).toObject().value(u"items"_s).toArray()) {
+        const auto obj = v.toObject();
+        if (obj.value(u"source"_s).toString() == QString::fromStdString(file1)) {
+            QCOMPARE(obj.value(u"locator"_s).toString(), u"/music/secret/track1.flac"_s);
+            sawLocator = true;
+        }
+    }
+    QVERIFY(sawLocator);
+
+    bool closed = false;
+    coordinator.close([&] { closed = true; });
+    QVERIFY(QTest::qWaitFor([&] { return closed; }, 5000));
+}
+
+void ExtensionLeasesReportingTest::redactionReservedCapabilitiesAndV1Compatibility()
+{
+    const QString id = u"example.redact"_s;
+    const QString reservedReq = u"example.reservedreq"_s;
+    const QString reservedOpt = u"example.reservedopt"_s;
+    const QString undeclared = u"example.undeclared"_s;
+    const QString v1Only = u"example.v1only"_s;
+
+    HostFixture fx;
+    QVERIFY(fx.dir.isValid());
+    QVERIFY(fx.addE1b(id));
+    QVERIFY(fx.addE1b(reservedReq, {}, {u"actions"_s, u"operations"_s}, {}));
+    QVERIFY(fx.addE1b(reservedOpt, {}, {u"actions"_s, u"media.resolve"_s, u"playback.report"_s}, {u"operations"_s, u"ui.surface"_s}));
+    QVERIFY(fx.addE1b(undeclared, u"undeclared-grant"_s, {u"actions"_s, u"media.resolve"_s, u"playback.report"_s}, {}));
+    QVERIFY(fx.addV1RequiredOnly(v1Only));
+    QVERIFY(fx.start());
+
+    // 1. Reserved capabilities: operations & ui.surface refused as required and NEVER advertised/granted as optional.
+    QVERIFY(!fx.host->setEnabled(reservedReq, true));
+    QCOMPARE(fx.status(reservedReq)->state, ExtensionStatus::State::Refused);
+    QVERIFY(fx.host->setEnabled(reservedOpt, true));
+    QVERIFY(!fx.status(reservedOpt)->granted.contains(u"operations"_s));
+    QVERIFY(!fx.status(reservedOpt)->granted.contains(u"ui.surface"_s));
+    QVERIFY(!fx.status(reservedOpt)->availableOptional.contains(u"operations"_s));
+    QVERIFY(!fx.status(reservedOpt)->availableOptional.contains(u"ui.surface"_s));
+
+    // 2. Negative control: helper echoing undeclared grant fails handshake.
+    QVERIFY(fx.host->setEnabled(undeclared, true));
+    const auto badHandshake = fx.callAction(undeclared, u"lib-read"_s, {});
+    QVERIFY(badHandshake.contains(u"action_error"_s));
+
+    // 3. Redaction: play secret URL and loopback-gateway URL; verify ZERO leakage in IPC, Track,
+    //    QueueSession snapshot, outbox SQLite, and host.log.
+    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
+    auto *backend = new FakeBackend();
+    PlayerCore player(backend);
+    player.setMediaResolver(&fx.host->resolver());
+    QObject::connect(&player, &PlayerCore::playbackSessionEvent, fx.host.get(), &ExtensionHost::recordSessionEvent);
+
+    MprisService mpris(nullptr, /*registerImmediately=*/false);
+    player.resetQueue({
+        makeExtTrack(id, u"track-secret-url"_s, u"Secret Track"_s),
+        makeExtTrack(id, u"track-gateway"_s, u"Gateway Track"_s),
+    });
+    player.playAt(0);
+    QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
+    mpris.setTrack(player.currentTrack());
+    const QByteArray mprisMeta1 = QJsonDocument(QJsonObject::fromVariantMap(mpris.metadata())).toJson(QJsonDocument::Compact);
+    const QByteArray mprisJson1 = mpris.currentTrackJson().toUtf8();
+    backend->advancePosition(20);
+    player.next();
+    QVERIFY(QTest::qWaitFor([&] {
+        return player.queueIndex() == 1 && backend->state() == PlaybackBackend::State::Playing;
+    }, 5000));
+    mpris.setTrack(player.currentTrack());
+    const QByteArray mprisMeta2 = QJsonDocument(QJsonObject::fromVariantMap(mpris.metadata())).toJson(QJsonDocument::Compact);
+    const QByteArray mprisJson2 = mpris.currentTrackJson().toUtf8();
+    backend->advancePosition(20);
+    player.stop();
+    QVERIFY(QTest::qWaitFor([&] { return fx.outboxEvents(id).size() >= 4; }, 5000));
+
+    const QByteArray ipcBytes = QJsonDocument(fx.host->handleIpc(u"extensions-status"_s, {})).toJson(QJsonDocument::Compact);
+    const QByteArray snapBytes = QJsonDocument(QueueSession::snapshotTrackToJson(player.currentTrack(), true)).toJson(QJsonDocument::Compact);
+    const QByteArray logBytes = readRawFile(QDir(fx.cacheDir(id)).filePath(u"host.log"_s));
+    const QByteArray outboxBytes = readRawFile(fx.paths.outboxPath);
+
+    const QList<QByteArray> forbidden{
+        "SECRET_STREAM_TOKEN_777",
+        "SECRET_GW_TOKEN_999",
+        "cdn.example.invalid",
+        "127.0.0.1:18080",
+    };
+    for (const auto &secret : forbidden) {
+        QVERIFY2(!ipcBytes.contains(secret), secret.constData());
+        QVERIFY2(!snapBytes.contains(secret), secret.constData());
+        QVERIFY2(!mprisMeta1.contains(secret), secret.constData());
+        QVERIFY2(!mprisJson1.contains(secret), secret.constData());
+        QVERIFY2(!mprisMeta2.contains(secret), secret.constData());
+        QVERIFY2(!mprisJson2.contains(secret), secret.constData());
+        QVERIFY2(!logBytes.contains(secret), secret.constData());
+        QVERIFY2(!outboxBytes.contains(secret), secret.constData());
+    }
+
+    // 4. Required-only v1 helper compatibility: resolves, plays, and reports without lease/connections grants.
+    QVERIFY(fx.host->setEnabled(v1Only, true));
+    player.resetQueue({makeExtTrack(v1Only, u"fixture"_s, u"Legacy V1"_s)});
+    player.playAt(0);
+    QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
+    backend->advancePosition(20);
+    QVERIFY(!player.activeSource().lease.valid());
+    player.stop();
+    QVERIFY(QTest::qWaitFor([&] { return fx.status(v1Only)->outboxBacklog == 0 && !fx.outboxEvents(v1Only).isEmpty(); }, 5000));
+}
+
+QTEST_MAIN(ExtensionLeasesReportingTest)
+#include "test_extension_leases_reporting.moc"

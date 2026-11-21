@@ -3,10 +3,12 @@
 This document specifies the service contract and offline exchange. The Qt host
 implements negotiated grants, bidirectional operations, private connections,
 readiness, durable work status, wakes, host-owned sign-in, connection
-credentials, typed catalogue queries and artwork byte transfer in
+credentials, typed catalogue queries, artwork byte transfer, playback leases,
+schema-3 report persistence, and typed `library.read` / `library.command`
+(plus optional-only `library.files`) in
 [Extensions protocol v1](../extension-protocol.md). Native destination
-rendering has its own acceptance boundary. Playback leases and report attribution use the
-separate schema-3 contract.
+rendering has its own acceptance boundary. `operations` and `ui.surface`
+remain reserved and unadvertised.
 
 ## Negotiation and requests
 

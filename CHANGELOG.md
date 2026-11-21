@@ -25,6 +25,37 @@
   preference and declared invocation buttons. Input prompts accept bounded
   plain text. Actions require the active page, account and approved subject.
 
+- Extension playback leases, durable schema-3 reporting, and typed library
+  access (`lease`, `library.read`, `library.command`, and optional-only
+  `library.files`):
+  - `media.resolve` carries portable occurrence IDs, connection scope, resolve
+    purpose (`play`, `prepare-next`, `revalidate`), and per-track rendition
+    policies (`best` vs `strict`), returning ephemeral live-only leases,
+    loopback-restricted gateway or HTTPS handles, actual renditions, artwork
+    references, source attribution, and non-secret report context without
+    persisting or leaking stream URLs or secrets.
+  - Full lease lifecycle with host release (`lease.release`), extension and
+    host invalidation (`lease.invalidated`, sign-out, connection change,
+    quality change, disable), gapless-boundary and long-pause revalidation
+    (`lease.check` plus re-resolve), active-lease liveness holding, and
+    occurrence-guarded resolution so unrelated queue edits preserve the active
+    play and stale resolves release their lease.
+  - Upgraded `state/extensions.sqlite` cleanly to schema 3 (atomic 1->2->3 and
+    2->3 migrations with unacknowledged-row preservation verification),
+    recording connection, occurrence, lease, rendition, failed-resolve facts,
+    output-switch session continuity, gapless spurious-seek suppression, and
+    listen-to-outbox-session correlation. Local outbox failure blocks new
+    reportable extension playback admission, while upstream/helper failure
+    never stops active playback. Disabling ends affected provider playback,
+    records final facts locally, closes leases, stops the helper, and preserves
+    the outbox without contacting the disabled helper while unrelated local
+    playback continues.
+  - Typed, paged `library.read` (`sources`, `personal`, `queue-occurrences`,
+    with `library.files` required for file locators) and coordinator-backed
+    `library.command` (`enqueue`, `propose-link` landing strictly as
+    `candidate` with private evidence, revision preconditions, and
+    `operation_id` idempotency). `operations` and `ui.surface` remain reserved
+    and unadvertised.
 
 - Explicitly selected isolated Core generations store completed listens, play
   events and record-only playback telemetry in their paired History store.

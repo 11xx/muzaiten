@@ -141,17 +141,36 @@ those identities, not a signed streaming URL. The extension resolves an item
 to a short-lived source when needed. Native DSD remains a local-file feature.
 
 Muzaiten records playback starts, pauses, resumes, seeks, stalls, progress and
-ends with stable session and event identities. Reported rendered duration is
-an estimate from bounded position advances while playing; seeks do not add
-listening time. The accounting method accompanies the events. This is not a
+ends with stable session, occurrence, connection, lease and rendition
+identities. Reported rendered duration is an estimate from bounded position
+advances while playing; seeks and gapless track boundaries do not add
+listening time, and switching audio outputs keeps the same logical playback
+session. The accounting method accompanies the events. This is not a
 measurement of acoustic output or a decision that a service must count a play.
 
-Events are persisted before delivery, retained until acknowledged, and may
-be delivered again. The extension acknowledges durable receipt and owns its
-provider-facing outbox, accounting rules and network requests. Muzaiten's
-backlog count is distinct from confirmation that a provider accepted a report.
-Disabling or removing a helper keeps its unacknowledged events. A recovered
-unfinished session is marked interrupted.
+With the `lease` capability, stream leases remain live-only (never stored in
+Core, History, settings, queue snapshots or the outbox). Muzaiten releases
+leases on track end, stop, skip, replacement, disable or shutdown, revalidates
+prepared leases before gapless transitions and active leases after long pauses,
+and honors per-track rendition policies without treating album-advertised
+quality as a per-track entitlement.
+
+Events are persisted in `state/extensions.sqlite` (schema 3) before delivery,
+retained until acknowledged, and may be delivered again. Local outbox storage
+failures block admission of new reportable extension playback until storage
+recovers, whereas upstream outages or helper crashes never stop active audio.
+Disabling an extension ends its active playback, saves final session facts
+locally, releases active leases, stops the helper, and keeps its unacknowledged
+events without contacting the disabled helper while unrelated local playback
+continues. Normal shutdown performs a bounded drain for already-running ready
+helpers and keeps unacknowledged rows for restart.
+
+With explicit optional capability grants (`library.read`, `library.command`,
+and separately approved `library.files` for local file locators), a helper can
+query accepted sources, personal ratings/preferences and owned queue
+occurrences through typed paged calls, enqueue items with artwork references
+and attribution, or propose candidate listing-to-recording links (which always
+land as candidates and are never auto-accepted).
 
 Provider clients own their credentials and service-specific behavior and can
 be distributed independently. Muzaiten includes no Qobuz client. Separating

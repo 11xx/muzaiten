@@ -363,7 +363,7 @@ void ExtensionHostTest::optionalGrantsRequireExplicitApprovalForTheFingerprint()
     const QString refused = QStringLiteral("example.refused");
     const QString duplicate = QStringLiteral("example.duplicate");
     const QString connections = QStringLiteral("connections");
-    const QString reserved = QStringLiteral("library.files");
+    const QString reserved = QStringLiteral("ui.surface");
     QVERIFY(fixture.add(id, {}, QJsonArray{connections, reserved}, true));
     QVERIFY(fixture.add(refused, {}, {}, true, QJsonArray{reserved}));
     QVERIFY(fixture.add(duplicate, {}, QJsonArray{QStringLiteral("actions")}, true));

@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""Synthetic offline fixture exercising E1b leases, reporting, library.read and library.command."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sqlite3
+import struct
+import sys
+import time
+import wave
+
+
+def write_wav(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        with wave.open(str(path), "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(8000)
+            wav.writeframes(struct.pack("<800h", *([0] * 800)))
+    return path
+
+
+def emit(msg: dict) -> None:
+    sys.stdout.write(json.dumps({"v": 1, **msg}, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def append_jsonl(path: Path, obj: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(obj, separators=(",", ":")) + "\n")
+
+
+class E1bFixture:
+    def __init__(self, args):
+        self.args = args
+        self.data_dir = Path(os.environ["MUZAITEN_EXTENSION_DATA_DIR"])
+        self.state_dir = Path(os.environ["MUZAITEN_EXTENSION_STATE_DIR"])
+        self.cache_dir = Path(os.environ["MUZAITEN_EXTENSION_CACHE_DIR"])
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.audio = write_wav(self.data_dir / "fixture.wav")
+        self.granted = set()
+        self.connection = None  # (id, generation)
+        self.next_out_id = 1
+        self.pending_out = {}  # out_id -> callback
+        self.next_lease = 1
+        self.leases = {}  # token -> (conn_tuple, occurrence, expires_at_ms)
+        self.account = args.account
+        self.fault = args.fault or ""
+        self.check_calls = 0
+
+        with (self.state_dir / "launches").open("a", encoding="utf-8") as fh:
+            fh.write(f"{os.getpid()}\n")
+        (self.state_dir / "pid").write_text(str(os.getpid()), encoding="utf-8")
+
+        self.db = sqlite3.connect(self.state_dir / "accepted.sqlite")
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS accepted ("
+            "seq INTEGER NOT NULL, session TEXT NOT NULL, event_seq INTEGER NOT NULL, "
+            "payload TEXT NOT NULL, PRIMARY KEY(session, event_seq))"
+        )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS receipts (id INTEGER PRIMARY KEY AUTOINCREMENT, seq INTEGER NOT NULL)"
+        )
+        self.db.commit()
+
+    def send_request(self, method: str, params: dict, on_reply, deadline_ms: int = 4000) -> int:
+        req_id = self.next_out_id
+        self.next_out_id += 1
+        self.pending_out[req_id] = on_reply
+        emit({"type": "request", "id": req_id, "method": method, "params": params, "deadline_ms": deadline_ms})
+        return req_id
+
+    def open_connection(self, account: str, on_done=None):
+        def finish(msg):
+            if "result" in msg:
+                res = msg["result"]
+                self.connection = (res["connection"], res["generation"])
+                append_jsonl(self.state_dir / "connections.jsonl", res)
+            if on_done:
+                on_done(msg)
+
+        self.send_request("connections.open", {"account": account, "name": f"Account {account}"}, finish)
+
+    def scope_fields(self) -> dict:
+        if self.connection:
+            return {"connection": self.connection[0], "generation": self.connection[1]}
+        return {}
+
+    def reply_ok(self, req_id: int, result: dict) -> None:
+        emit({"type": "reply", "id": req_id, "result": result})
+
+    def reply_err(self, req_id: int, code: str, message: str = "") -> None:
+        err = {"code": code}
+        if message:
+            err["message"] = message
+        emit({"type": "reply", "id": req_id, "error": err})
+
+    def handle_resolve(self, req_id: int, params: dict) -> None:
+        append_jsonl(self.state_dir / "resolves.jsonl", params)
+        item = params.get("item", "")
+        occurrence = params.get("occurrence", "")
+        purpose = params.get("purpose", "play")
+        policy = params.get("policy") or {"mode": "best"}
+        mode = policy.get("mode", "best")
+        requested = policy.get("rendition") or {}
+
+        if item == "track-fail":
+            self.reply_err(req_id, "source_unavailable", "Source unavailable")
+            return
+
+        # Per-track entitlements: album-advertised hi-res does NOT entitle track-cd-on-hires-album.
+        if item == "track-hires":
+            hires = {"codec": "flac", "sample_rate_hz": 96000, "bit_depth": 24, "channels": 2}
+            cd = {"codec": "flac", "sample_rate_hz": 44100, "bit_depth": 16, "channels": 2}
+            actual = cd if (mode == "strict" and requested.get("bit_depth") == 16) else hires
+        elif item == "track-cd-on-hires-album":
+            actual = {"codec": "flac", "sample_rate_hz": 44100, "bit_depth": 16, "channels": 2}
+            if mode == "strict":
+                req_bd = requested.get("bit_depth", 0)
+                req_sr = requested.get("sample_rate_hz", 0)
+                if (req_bd and req_bd > 16) or (req_sr and req_sr > 44100):
+                    if self.fault != "strict-lie":
+                        self.reply_err(req_id, "rendition_unavailable", "Track is only entitled to 16/44.1")
+                        return
+        else:
+            actual = {"codec": "flac", "sample_rate_hz": 44100, "bit_depth": 16, "channels": 2}
+            if mode == "strict":
+                if (requested.get("bit_depth", 0) > 16) or (requested.get("sample_rate_hz", 0) > 44100):
+                    if self.fault != "strict-lie":
+                        self.reply_err(req_id, "rendition_unavailable", "Rendition unavailable")
+                        return
+
+        now_ms = int(time.time() * 1000)
+        ttl_ms = 10000 if self.fault == "short-ttl" else 3600000
+        expires_at = now_ms + ttl_ms
+
+        if self.fault == "bad-url":
+            url = "http://198.51.100.10/unencrypted?token=LEAKED_BAD_URL"
+        elif item == "track-gateway":
+            url = "http://127.0.0.1:18080/gateway/stream?token=SECRET_GW_TOKEN_999"
+        elif item == "track-secret-url":
+            url = "https://cdn.example.invalid/stream/abc?token=SECRET_STREAM_TOKEN_777"
+        else:
+            url = self.audio.as_uri()
+
+        report_context = {"stream_id": f"ctx-{item}", "purpose": purpose}
+        if self.fault == "url-in-context":
+            report_context["bad"] = "https://leak.example.invalid/token"
+
+        handle = {
+            "url": url,
+            "expires_at_ms": expires_at,
+            "format": actual,
+            "report_context": report_context,
+        }
+        if item == "track-gateway":
+            handle["delivery_kind"] = "loopback-gateway"
+
+        result = {
+            **self.scope_fields(),
+            "handle": handle,
+            "rendition": {"requested": requested, "actual": actual},
+            "artwork": {
+                "ref": f"art-ref-{item}",
+                "sha256": "a" * 64,
+                "width": 600,
+                "height": 600,
+                "attribution": "Synthetic Cover Studio",
+            },
+            "source_attribution": "Synthetic Provider Label",
+        }
+        if params.get("listing"):
+            result["listing"] = params["listing"]
+        if occurrence:
+            result["occurrence"] = occurrence
+        if "lease" in self.granted:
+            token = f"lease-{self.next_lease}"
+            self.next_lease += 1
+            self.leases[token] = (self.connection, occurrence, expires_at)
+            result["lease"] = token
+
+        self.reply_ok(req_id, result)
+        if self.fault == "crash-after-resolve":
+            sys.exit(2)
+
+    def handle_lease_check(self, req_id: int, params: dict) -> None:
+        self.check_calls += 1
+        append_jsonl(self.state_dir / "lease_checks.jsonl", params)
+        token = params.get("lease", "")
+        occurrence = params.get("occurrence", "")
+        held = self.leases.get(token)
+        now_ms = int(time.time() * 1000)
+        if self.fault == "expire-check" or held is None:
+            self.leases.pop(token, None)
+            self.reply_err(req_id, "lease_unavailable")
+            return
+        conn, occ, expires = held
+        if conn != self.connection or occ != occurrence or expires <= now_ms:
+            self.leases.pop(token, None)
+            self.reply_err(req_id, "lease_unavailable")
+            return
+        new_expiry = max(expires, now_ms + 3600000)
+        self.leases[token] = (conn, occ, new_expiry)
+        self.reply_ok(req_id, {**self.scope_fields(), "expires_at_ms": new_expiry})
+
+    def handle_lease_release(self, req_id: int, params: dict) -> None:
+        append_jsonl(self.state_dir / "lease_releases.jsonl", params)
+        token = params.get("lease", "")
+        self.leases.pop(token, None)
+        self.reply_ok(req_id, {**self.scope_fields(), "released": True})
+
+    def handle_action(self, req_id: int, params: dict) -> None:
+        action = params.get("action", "")
+        inp = params.get("input") or {}
+        if action == "lib-read":
+            req_params = dict(inp)
+            if not req_params.pop("_omit_connection", False) and self.connection:
+                req_params.setdefault("connection", self.connection[0])
+                req_params.setdefault("generation", self.connection[1])
+
+            def done(reply):
+                self.reply_ok(req_id, {**self.scope_fields(), "kind": "message",
+                                       "text": json.dumps(reply, separators=(",", ":"))})
+
+            self.send_request("library.read", req_params, done)
+            return
+        if action == "lib-command":
+            req_params = dict(inp)
+            if not req_params.pop("_omit_connection", False) and self.connection:
+                req_params.setdefault("connection", self.connection[0])
+                req_params.setdefault("generation", self.connection[1])
+
+            def done(reply):
+                self.reply_ok(req_id, {**self.scope_fields(), "kind": "message",
+                                       "text": json.dumps(reply, separators=(",", ":"))})
+
+            self.send_request("library.command", req_params, done)
+            return
+        if action == "invalidate-lease":
+            data = {**self.scope_fields(), "reason": inp.get("reason", "revoked")}
+            if inp.get("lease"):
+                data["lease"] = inp["lease"]
+                self.leases.pop(inp["lease"], None)
+            else:
+                self.leases.clear()
+            emit({"type": "notify", "name": "lease.invalidated", "data": data})
+            self.reply_ok(req_id, {**self.scope_fields(), "kind": "message", "text": "invalidated"})
+            return
+        if action == "switch-account":
+            new_acct = inp.get("account", "acct-2")
+            self.account = new_acct
+
+            def done(reply):
+                self.reply_ok(req_id, {**self.scope_fields(), "kind": "message",
+                                       "text": json.dumps(reply, separators=(",", ":"))})
+
+            self.open_connection(new_acct, done)
+            return
+        if action == "crash":
+            self.reply_ok(req_id, {**self.scope_fields(), "kind": "message", "text": "crashing"})
+            sys.exit(3)
+        self.reply_ok(req_id, {**self.scope_fields(), "kind": "message", "text": "ok"})
+
+    def handle_event(self, msg: dict) -> None:
+        seq = msg["seq"]
+        data = msg["data"]
+        append_jsonl(self.state_dir / "events.jsonl", {"seq": seq, "data": data})
+        self.db.execute("INSERT INTO receipts(seq) VALUES (?)", (seq,))
+        self.db.execute(
+            "INSERT OR IGNORE INTO accepted(seq, session, event_seq, payload) VALUES (?, ?, ?, ?)",
+            (seq, data.get("session", ""), data.get("event_seq", 0), json.dumps(data, separators=(",", ":"))),
+        )
+        self.db.commit()
+        if self.fault != "no-ack":
+            emit({"type": "ack", "seq": seq})
+
+    def run(self) -> None:
+        hello_line = sys.stdin.readline()
+        if not hello_line:
+            return
+        hello = json.loads(hello_line)
+        self.granted = set(hello.get("granted", []))
+        caps = sorted(self.granted)
+        if self.fault == "undeclared-grant":
+            caps.append("library.files")
+        emit({
+            "type": "hello",
+            "protocol_version": 1,
+            "extension": {"id": self.args.id, "version": self.args.version},
+            "capabilities": caps,
+        })
+        if "connections" in self.granted:
+            self.open_connection(self.account)
+
+        for raw in sys.stdin:
+            raw = raw.strip()
+            if not raw:
+                continue
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+            if mtype == "reply":
+                cb = self.pending_out.pop(msg.get("id"), None)
+                if cb:
+                    cb(msg)
+            elif mtype == "notify":
+                if msg.get("name") == "connection.retired":
+                    self.connection = None
+                    self.leases.clear()
+                    if self.fault == "reopen-new-account":
+                        self.account = "acct-reopened"
+                        self.open_connection(self.account)
+            elif mtype == "event" and msg.get("name") == "playback.session":
+                self.handle_event(msg)
+            elif mtype == "request":
+                req_id = msg["id"]
+                method = msg.get("method", "")
+                params = msg.get("params") or {}
+                if method == "media.resolve":
+                    self.handle_resolve(req_id, params)
+                elif method == "lease.check":
+                    self.handle_lease_check(req_id, params)
+                elif method == "lease.release":
+                    self.handle_lease_release(req_id, params)
+                elif method == "actions.invoke":
+                    self.handle_action(req_id, params)
+                else:
+                    self.reply_err(req_id, "unknown_method")
+            elif mtype == "cancel":
+                pass
+
+        if self.fault == "hang-on-shutdown":
+            time.sleep(0.4)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--id", required=True)
+    parser.add_argument("--version", default="1.0")
+    parser.add_argument("--account", default="acct-1")
+    parser.add_argument("--fault", default="")
+    args = parser.parse_args()
+    E1bFixture(args).run()
+
+
+if __name__ == "__main__":
+    main()

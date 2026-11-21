@@ -63,9 +63,11 @@ keeps previously approved optional capabilities and can add more. Capability
 grants govern the pipe. The process has the user's operating-system permissions.
 
 The host supports `actions`, `media.resolve`, `playback.report`, `connections`,
-`work.status`, `auth.interaction`, `secrets`, `catalogue` and `resource.fetch`. The
-[service design](design/extension-v1-services.md) also covers artwork transfer
-and leases.
+`work.status`, `auth.interaction`, `secrets`, `catalogue`, `resource.fetch`,
+`lease`, `library.read`, `library.command` and optional-only `library.files`.
+`operations` and `ui.surface` remain reserved and are never advertised or
+granted. See the [service design](design/extension-v1-services.md) for the
+service boundaries.
 
 Per-extension directories are exported as `MUZAITEN_EXTENSION_DATA_DIR`,
 `MUZAITEN_EXTENSION_STATE_DIR` and `MUZAITEN_EXTENSION_CACHE_DIR`, under the
@@ -617,56 +619,77 @@ and `channels`. Queue actions never mirror items into a playlist.
 The stable queue identity is `muzaiten-ext:<id>/<percent-encoded item>`. This
 identity, rather than a stream URL, is persisted in tracks and queue snapshots.
 
-### Resolution
+### Resolution and playback leases
 
-`media.resolve` takes `{ "item": "track-17", "purpose": "play" }` or purpose
-`prepare-next`, and returns:
+`media.resolve` takes `{ "item": "track-17", "purpose": "play" }`,
+`prepare-next`, or `revalidate`, plus optional `listing` (Core listing ID),
+`occurrence` (portable queue occurrence ID), `connection`/`generation` when
+scoped, and `policy` (`{"mode":"best"}` or `{"mode":"strict","rendition":{...}}`).
+Under `best`, the helper returns the highest actually available rendition for
+that specific track. Album-advertised quality never substitutes for a track's
+own entitlement. Under `strict`, if the track cannot deliver the requested
+rendition, the helper returns `rendition_unavailable`, and the host also refuses
+any returned rendition that fails the strict requirement.
 
 ```json
-{"handle":{"url":"https://example.invalid/ephemeral-stream","expires_at_ms":2000000000000,"report_context":{"stream_id":"opaque-correlation"},"format":{"codec":"flac"}}}
+{"connection":"00112233445566778899aabbccddeeff","generation":1,"occurrence":"occurrence_...","lease":"lease-1","handle":{"url":"https://example.invalid/ephemeral-stream","expires_at_ms":2000000000000,"delivery_kind":"direct","report_context":{"stream_id":"opaque-correlation"},"format":{"codec":"flac","sample_rate_hz":44100,"bit_depth":16,"channels":2}},"rendition":{"requested":{},"actual":{"codec":"flac","sample_rate_hz":44100,"bit_depth":16,"channels":2}},"artwork":{"ref":"cover-1","sha256":"...","width":600,"height":600},"source_attribution":"Example Label"}
 ```
 
 Handles are ephemeral. Allowed URLs are HTTPS, local file URLs and HTTP to
-literal loopback addresses or `localhost`. Expiry is required and must be a
-future Unix time in milliseconds; the host refuses a handle that expires
-within 30 seconds of resolution. A handle resolved for `play` starts the
-track when playback is requested. The handle resolved for `prepare-next` is
-looked up once, when preparation starts, and is opened at the gapless
-boundary without being resolved again, so it must stay valid for the rest of
-the current track. URL text
-is limited to 16 KiB. `report_context` is an object of at most 4 KiB. It must
-contain only durable correlation data suitable for the local outbox, never
-credentials or an ephemeral URL. Format metadata is informational; the playback
-backend determines the actual format. Native DSD output is local-file-only;
-extension media use normal output even when their container is DSD.
+literal loopback addresses or `localhost` (`delivery_kind: "loopback-gateway"`
+is restricted to literal loopback HTTP or `localhost`). Expiry is required and
+must be a future Unix time in milliseconds; the host refuses a handle that
+expires within 30 seconds of resolution. URL text is limited to 16 KiB.
+`report_context` is a non-secret object of at most 4 KiB; URLs and credential
+fields are rejected. Native DSD output is local-file-only; extension media use
+normal output even when their container is DSD.
 
-The host never persists the handle URL or exposes it in IPC, MPRIS, notices,
-track metadata or technical information. Raw GStreamer debug output is outside
-the host's redaction boundary.
+With the `lease` grant, `media.resolve` returns a process-scoped opaque `lease`
+token. Leases are live-only and never persisted to Core, History, settings,
+queue snapshots, or the outbox. Active leases prevent idle helper stop.
+
+- **`lease.check` (host -> helper):** `{connection?, generation?, lease, occurrence}` revalidates a prepared lease before the gapless boundary or an active lease after a long pause. A valid reply returns `{connection?, generation?, expires_at_ms}`; otherwise the helper returns `lease_unavailable` and the host resolves afresh with `purpose: "revalidate"`.
+- **`lease.release` (host -> helper):** `{connection?, generation?, lease, occurrence}` releases a lease on track end, stop, skip, replacement, disable, or shutdown.
+- **`lease.invalidated` (helper -> host notification):** `{connection?, generation?, lease?, reason}` invalidates one lease or all active/prepared leases for the connection so stale URLs are never played. Host-originated invalidations also fire on sign-out, connection removal or replacement, quality policy change, and disable.
+
+The host never persists the handle URL or lease secret, or exposes them in IPC,
+MPRIS, notices, track metadata, host logs, or technical information. Raw
+GStreamer debug output is outside the host's redaction boundary.
 
 ### Playback reports
 
 ```json
-{"v":1,"type":"event","seq":1042,"name":"playback.session","data":{"session":"uuid","event_seq":3,"kind":"paused","item":"track-17","report_context":{"stream_id":"opaque-correlation"},"at_ms":2000000000000,"position_ms":45000,"audible_ms":30000,"accounting_method":"estimated-rendered-progress","recovered":false}}
+{"v":1,"type":"event","seq":1042,"name":"playback.session","data":{"session":"uuid","event_seq":3,"kind":"paused","item":"track-17","connection":"00112233445566778899aabbccddeeff","generation":1,"occurrence":"occurrence_...","occurrence_id":"occurrence_...","lease":"lease-1","rendition":{"requested":{},"actual":{"codec":"flac","sample_rate_hz":44100,"bit_depth":16,"channels":2}},"report_context":{"stream_id":"opaque-correlation"},"at_ms":2000000000000,"position_ms":45000,"audible_ms":30000,"accounting_method":"estimated-rendered-progress","recovered":false}}
 {"v":1,"type":"ack","seq":1042}
 ```
 
 The host reports only an extension's own media. Kinds are `started`, `paused`,
-`resumed`, `seeked`, `stall_started`, `stall_ended`, `progress` and `ended`.
+`resumed`, `seeked`, `stall_started`, `stall_ended`, `progress` and `ended`
+(including `reason: "resolve_failed"` for terminal resolution failures and
+`reason: "disabled"` when playback ends due to extension disablement).
 The accounting method labels position advances clipped by elapsed time while
 Playing. `audible_ms` is a compatibility field for estimated rendered progress;
-it excludes seek jumps and is not physical audible-output proof. Extensions
-choose their provider accounting from these facts. `report_context` follows
-the session, and `session:event_seq` is its stable idempotency key.
-Events can also carry `occurrence_id` for the queue row and
-`session_generation` for the runtime-local playback instance.
+it excludes seek jumps and spurious gapless transition position resets, and is
+not physical audible-output proof. Output-device switches preserve the logical
+session and accumulated rendered progress. Completed listens correlate with the
+active outbox session in `session_listens` so plays are not double-counted.
 
-Events are committed to the separate `state/extensions.sqlite` before delivery.
-Delivery is ordered per extension and at least once, with a window of at most
-256 delivered, unacknowledged events per process. The durable unacknowledged
-backlog has no truncation limit. An extension must durably accept an event in
-its own storage before acknowledging it. Its provider-facing reporting,
-retries and outbox are its responsibility.
+Events are committed to the separate `state/extensions.sqlite` (schema 3) before
+delivery. Local storage durability is distinct from extension acceptance and
+upstream delivery uncertainty:
+
+- A failed local outbox append or unhealthy outbox blocks admission of new
+  reportable service playback with `storage_unavailable` until storage recovers.
+- Upstream outages or helper crashes never stop active playback; unacknowledged
+  rows remain safely in the local outbox for at-least-once idempotent retry.
+- Disabling an extension rejects new provider work, cancels queued consumers,
+  ends affected provider playback, records final session facts locally, closes
+  active leases, stops the helper within a bounded window, and retains pending
+  reports without contacting the disabled helper, while unrelated local playback
+  continues.
+- Normal shutdown runs a bounded permitted drain for already-running ready
+  helpers, releases active leases, retains unacknowledged rows, and stops every
+  helper without fabricating upstream acknowledgement.
 
 `ack.seq` is cumulative for that extension's actually delivered sequences.
 A sequence delivered only to another extension, an undelivered future sequence
@@ -679,11 +702,43 @@ with their original sequence and idempotency key. Open session checkpoints
 produce a synthetic `ended` event with `reason: interrupted`, `recovered: true`
 and the last persisted progress estimate. Acknowledged rows are eligible for
 pruning after seven days; unacknowledged rows are never automatically pruned.
-An upgrade of the operational database from schema 1 to 2 preserves every
-existing row, acknowledgement, sequence allocation and payload byte. Recovery
-of an open session may append its normal terminal event. Legacy pending events
-retain their extension and session identity with no inferred account. Opening
-a newer unsupported schema leaves the database and its journal mode untouched.
+Upgrades of `state/extensions.sqlite` from schema 1 to 2 to 3 (or 2 to 3) run
+atomically, verify that every unacknowledged row and payload byte is preserved,
+and roll back on any error. Opening a newer unsupported schema leaves the
+database and its journal mode untouched.
+
+### Typed library read and command
+
+Helpers with approved optional grants can call host-owned typed library
+interfaces over the bidirectional pipe (SQL is never exposed):
+
+- **`library.read` (helper -> host, requires `library.read` grant):** accepts
+  `query` (`"sources"`, `"personal"`, or `"queue-occurrences"`), bounded `limit`
+  (`1..64`, default `50`), opaque single-use host `cursor`, and connection scope
+  when `connections` is granted. Replies carry `{connection?, generation?, revision, items, next}`.
+  - `sources`: returns accepted sources for listings owned by the calling
+    extension and connection (unowned listings fail with `scope_denied`; foreign
+    private listings are omitted). Local file `locator` paths are returned only
+    when `include_file_locators: true` AND optional-only `library.files` is
+    explicitly granted; otherwise `include_file_locators: true` fails with
+    `capability_denied`.
+  - `personal`: returns current rating and preference for owned listings or
+    canonical subjects those listings resolve to (unowned subjects fail with
+    `scope_denied`).
+  - `queue-occurrences`: returns current queue occurrences owned by the calling
+    extension and connection, excluding local and other-extension rows and never
+    exposing stream URLs, tokens, or local file hints.
+- **`library.command` (helper -> host, requires `library.command` grant):**
+  accepts `{connection?, generation?, operation_id, command, expected_revision, args}`
+  and routes through `DomainCoordinator` with `expected_revision` matching Core
+  frontier (`stale_revision` on mismatch) and `operation_id` idempotency
+  (`replayed: true` on exact replay, `command_conflict` on changed payload).
+  - `enqueue`: appends or plays-next up to 200 items/listings, propagating
+    non-secret `artwork` references and `source_attribution` onto Core and live
+    queue occurrences while rejecting stream URLs and credentials.
+  - `propose-link`: attaches private non-secret `evidence` and creates a
+    `listing-of` link from an owned listing to a held recording strictly in
+    `candidate` state (never auto-accepted).
 
 Disabling with a backlog requires explicit acknowledgement and preserves all
 pending reports. Removing an extension's executable or manifest does not remove
