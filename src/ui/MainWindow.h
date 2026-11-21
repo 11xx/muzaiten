@@ -313,6 +313,7 @@ private:
     void clearQueue();
     void clearPlayNextPriority();
     void syncRadioUiState();
+    void startRadioFromTracks(const QVector<Track> &tracks);
     void startRadioFromSeeds(const QStringList &paths);
     void startRadioFromSeed(const QString &path);
     void startArtistRadio(const QString &artistName);

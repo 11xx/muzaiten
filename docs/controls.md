@@ -358,7 +358,8 @@ In an isolated Core desktop, use a track's rating stars in Browse or
 the file identity retained by the selected row and saves the recording
 rating in Core. A view with only a path asks you to confirm the current
 file, title and album before saving the rating. Album-wide ratings and
-playlist changes for Core rows require their own Core services.
+playlist changes for Core rows require their own Core services. Track radio
+also waits for the Core radio service when the selection includes a Core file.
 
 In the pending writes dialog, **Current recording copies** shows local
 files whose captured tags differ from the current recording rating. Open

@@ -1,17 +1,21 @@
 #include "NavigationFixture.h"
 #include "core/ScanReadWitness.h"
 #include "db/Database.h"
+#include "db/PlaylistDatabase.h"
 #include "cli/SearchCli.h"
 #include "search/SearchSource.h"
+#include "search/SearchWorker.h"
 #include "domain/DomainCoordinator.h"
 #include "musicdata/Twin.h"
 #include "musicdata/TypeId.h"
+#include "runtime/QueueSession.h"
 #include "scanner/TagReader.h"
 #include "ui/AlbumGrid.h"
 #include "ui/ArtistSidebar.h"
 #include "ui/FileExplorerView.h"
 #include "ui/MusicExplorerView.h"
 #include "ui/PlaylistAddDialog.h"
+#include "ui/PlaylistView.h"
 #include "ui/SearchResultsModel.h"
 #include "ui/SearchView.h"
 #include "ui/TrackPropertiesDialog.h"
@@ -35,11 +39,13 @@
 #include <QTabBar>
 #include <QTextBrowser>
 #include <QTemporaryDir>
+#include <QThread>
 #include <QToolButton>
 #include <QTimer>
 #include <QTreeWidget>
 #include <QUuid>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <fcntl.h>
 #include <sqlite3.h>
@@ -728,7 +734,12 @@ void LocalFileExplorerTest::selectedDesktopJourney()
             "The old explorer row played an unscanned replacement with the same size and mtime");
 
         const auto staleSelection = qvariant_cast<Track>(activated.constLast().at(0));
-        QVERIFY(staleSelection.localFile);
+        QVERIFY(staleSelection.localFile && !staleSelection.localCatalogue);
+        const auto queued = desktop.client()->player()->queue().size();
+        window->statusBar()->clearMessage();
+        view->playNextRequested({staleSelection});
+        QTRY_VERIFY(window->statusBar()->currentMessage().contains(u"have changed"_s));
+        QCOMPARE(desktop.client()->player()->queue().size(), queued);
         QVERIFY(awaitScan(desktop, root));
         QObject refreshed;
         std::optional<Async::Result<LibraryReader::DirectoryRows>> listing;
@@ -1362,8 +1373,8 @@ void LocalFileExplorerTest::freshAlbum()
     QTRY_COMPARE(grid->rowCount(), 1);
     sidebar->setCurrentRow(0);
     sidebar->activateCurrentArtist();
-    QTRY_VERIFY(grid->currentAlbumKey().startsWith(u"core-obs-album/"_s));
     grid->setCurrentRow(0);
+    QTRY_VERIFY(grid->currentAlbumKey().startsWith(u"core-obs-album/"_s));
     grid->activateCurrentAlbum();
     QTRY_COMPARE(table->rowCount(), 2);
     const auto a = panelTrack(table, 0);
@@ -1395,7 +1406,6 @@ void LocalFileExplorerTest::freshAlbum()
     catalogueTrace.measure = true;
     const QScopeGuard stop([] { catalogueTrace.measure = false; });
     QVERIFY(awaitScan(desktop, root));
-    QCOMPARE(revision(), warmed);
     QObject request;
     std::optional<Async::Result<LibraryReader::CatalogueRows>> read;
     desktop.reader()->localCatalogue(&request, 1, {LibraryReader::CatalogueQuery::Page::Artists},
@@ -1403,6 +1413,7 @@ void LocalFileExplorerTest::freshAlbum()
     QTRY_VERIFY(read && read->ok());
     QCOMPARE(read->value->artists.size(), 1);
     QCOMPARE(catalogueTrace.enumerations.load(), 0);
+    QCOMPARE(revision(), warmed);
     qInfo() << "Warm browse and unchanged scan: SQL" << catalogueTrace.sql.load()
             << "VM steps" << catalogueTrace.vm.load() << "placement enumerations" << catalogueTrace.enumerations.load();
     catalogueTrace.measure = false;
@@ -1412,10 +1423,12 @@ void LocalFileExplorerTest::freshAlbum()
     QVERIFY(awaitScan(desktop, root));
     QTRY_COMPARE(sidebar->rowCount(), 1);
     QTRY_COMPARE(grid->rowCount(), 2);
-    const int album = albumRow(grid, a.localCatalogue->albumKey);
-    QVERIFY(album >= 0);
-    grid->setCurrentRow(album);
-    grid->activateCurrentAlbum();
+    for (int row = 0; row < grid->rowCount(); ++row) {
+        grid->setCurrentRow(row);
+        if (grid->currentAlbumKey() == a.localCatalogue->albumKey) break;
+    }
+    QCOMPARE(grid->currentAlbumKey(), a.localCatalogue->albumKey);
+    grid->albumSelectionNarrowRequested({grid->currentAlbumKey()});
     QTRY_COMPARE(table->rowCount(), 3);
     QVERIFY(revision().revision > warmed.revision);
     QVERIFY(desktop.shutdown());
@@ -1459,7 +1472,9 @@ void LocalFileExplorerTest::selectedSearch()
     const auto record = [](QListView *list, int row = 0) {
         return list->model()->index(row, 0).data(SearchResultsModel::SearchRecordRole).value<Search::SearchRecord>();
     };
-    const auto showSearch = [&](NavigationFixture &desktop) -> SearchView * {
+    const auto showSearch = [](NavigationFixture &desktop) -> SearchView * {
+        if (auto *view = desktop.window()->findChild<SearchView *>(); view && view->isVisible()) return view;
+        desktop.window()->setFocus();
         if (!triggerShortcut(desktop.window(), u"4"_s)) return nullptr;
         return desktop.window()->findChild<SearchView *>();
     };
@@ -1472,12 +1487,14 @@ void LocalFileExplorerTest::selectedSearch()
     QCOMPARE(sqlite3_auto_extension(instrument), SQLITE_OK);
     const QScopeGuard untrace([] { sqlite3_cancel_auto_extension(instrument); });
     LocalFileIdentity identity;
+    qint64 playlist = 0;
     {
         NavigationFixture desktop({}, RuntimeHost::Mode::Threaded);
         QVERIFY(desktop.start({}, 10000, &generation));
         desktop.client()->post([&](AppCore &core) {
             QVERIFY(core.database()->saveScanRoot(scanRoot(root)));
             QVERIFY(core.database()->upsertTrack(decoy(file)));
+            playlist = core.playlistDatabase()->createPlaylist(u"Private choice"_s);
             const auto source = core.database()->upsertMediaSource(u"mpd"_s, u"fixture"_s, root, {});
             QVERIFY(source > 0);
             MpdTrack track;
@@ -1488,6 +1505,18 @@ void LocalFileExplorerTest::selectedSearch()
         QVERIFY(desktop.drain());
         desktop.showWindow();
         QVERIFY(awaitScan(desktop, root));
+        auto *table = desktop.window()->findChild<TrackTable *>();
+        QVERIFY(table);
+        QTRY_COMPARE(table->rowCount(), 1);
+        catalogueTrace.enumerations = 0;
+        catalogueTrace.sql = 0;
+        catalogueTrace.vm = 0;
+        catalogueTrace.mediaRows = 0;
+        catalogueTrace.bytes = 0;
+        catalogueTrace.measure = true;
+        const QScopeGuard finishCold([] { catalogueTrace.measure = false; });
+        QElapsedTimer cold;
+        cold.start();
         auto *search = showSearch(desktop);
         QVERIFY(search);
         auto *box = search->findChild<QLineEdit *>();
@@ -1496,6 +1525,9 @@ void LocalFileExplorerTest::selectedSearch()
         box->setText(u"finale"_s);
         QTRY_COMPARE(list->model()->rowCount(), 2);
         QVERIFY(record(list, 0).source != record(list, 1).source);
+        const auto mpdRow = record(list, record(list, 0).source == Search::TrackSource::Mpd ? 0 : 1);
+        QCOMPARE(mpdRow.path, file);
+        QVERIFY(!mpdRow.localFile && !mpdRow.localCatalogue);
         box->setText(u"title:core"_s);
         QTRY_COMPARE(list->model()->rowCount(), 1);
         const auto selectedRecord = record(list);
@@ -1503,10 +1535,14 @@ void LocalFileExplorerTest::selectedSearch()
         QVERIFY(selectedRecord.localFile && selectedRecord.localCatalogue);
         identity = *selectedRecord.localFile;
         QTRY_VERIFY(Search::IndexCache::read(cache).ok);
+        catalogueTrace.measure = false;
+        struct rusage use {};
+        getrusage(RUSAGE_SELF, &use);
+        qInfo() << "Cold selected search: Core SQL" << catalogueTrace.sql.load()
+                << "VM steps" << catalogueTrace.vm.load() << "placement enumerations" << catalogueTrace.enumerations.load()
+                << "hydrated rows" << catalogueTrace.mediaRows.load() << "projected bytes" << catalogueTrace.bytes.load()
+                << "cache bytes" << QFileInfo(cache).size() << "elapsed ms" << cold.elapsed() << "peak RSS KiB" << use.ru_maxrss;
         QVERIFY(saveShot(desktop.window(), u"08-selected-core-search"_s));
-        auto *table = desktop.window()->findChild<TrackTable *>();
-        QVERIFY(table);
-        QTRY_COMPARE(table->rowCount(), 1);
         table->trackRatingChanged(panelTrack(table, 0), 23);
         const auto track = Search::trackFromRecord(selectedRecord);
         QTRY_COMPARE(score(track), 23);
@@ -1553,24 +1589,49 @@ void LocalFileExplorerTest::selectedSearch()
                 << "cache bytes" << QFileInfo(cache).size() << "cache rewrites 0";
         catalogueTrace.measure = false;
 
+        desktop.client()->post([playlist](AppCore &core) {
+            core.queueSession()->setQueueIdentity(u"queue:fixture"_s, u"playlist"_s, playlist, u"Private choice"_s);
+        });
+        QVERIFY(desktop.drain());
         QTest::keyClick(box, Qt::Key_Return, Qt::AltModifier);
         QTRY_COMPARE(desktop.client()->player()->currentTrack().localFile, std::optional(identity));
         QTRY_COMPARE(desktop.client()->player()->currentTrack().localCatalogue, selectedRecord.localCatalogue);
+        const auto count = desktop.client()->player()->queue().size();
+        search->playNextRequested({Search::trackFromRecord(mpdRow), track});
+        QTRY_COMPARE(desktop.client()->player()->queue().size(), count + 2);
+        QCOMPARE(desktop.client()->player()->queue().at(count).title, u"MPD Finale"_s);
+        QCOMPARE(desktop.client()->player()->queue().at(count + 1).localFile, std::optional(identity));
+
+        search->propertiesRequested(track);
+        QTRY_VERIFY(desktop.window()->findChild<TrackPropertiesDialog *>());
+        desktop.window()->findChild<TrackPropertiesDialog *>()->close();
+        search->findInLibraryRequested(track);
+        QTRY_VERIFY(table->isVisible() && table->currentIndex().isValid());
+        QCOMPARE(panelTrack(table, table->currentIndex().row()).localFile, std::optional(identity));
+        QCOMPARE(showSearch(desktop), search);
         box->setText(u"legacy decoy"_s);
         QTRY_COMPARE(list->model()->rowCount(), 0);
 
-        PlaylistAddDialog dialog(stores.library(false), u"Private choice"_s, desktop.window(), selected);
-        QSignalSpy chosen(&dialog, &PlaylistAddDialog::itemChosen);
-        dialog.setQueryText(u"core finale"_s);
-        dialog.show();
-        auto *dialogList = dialog.findChild<QListView *>();
-        auto *dialogBox = dialog.findChild<QLineEdit *>();
+        QVERIFY(playlist > 0);
+        desktop.window()->setFocus();
+        QVERIFY(triggerShortcut(desktop.window(), u"5"_s));
+        auto *playlistView = desktop.window()->findChild<PlaylistView *>();
+        QVERIFY(playlistView);
+        playlistView->addSongRequested(playlist);
+        QTRY_VERIFY(desktop.window()->findChild<PlaylistAddDialog *>());
+        auto *dialog = desktop.window()->findChild<PlaylistAddDialog *>();
+        QSignalSpy chosen(dialog, &PlaylistAddDialog::itemChosen);
+        dialog->setQueryText(u"core finale"_s);
+        auto *dialogList = dialog->findChild<QListView *>();
+        auto *dialogBox = dialog->findChild<QLineEdit *>();
         QVERIFY(dialogList && dialogBox);
         QTRY_COMPARE(dialogList->model()->rowCount(), 1);
         QTest::keyClick(dialogBox, Qt::Key_Return);
         QTRY_COMPARE(chosen.size(), 1);
         QCOMPARE(chosen.takeFirst().at(0).value<Track>().localFile, std::optional(identity));
-        dialog.close();
+        QTRY_VERIFY(desktop.window()->statusBar()->currentMessage().contains(u"Core playlist service"_s));
+        dialog->close();
+        QCOMPARE(showSearch(desktop), search);
 
         // A new query and rebuild arrive while Core is hydrating the old
         // build. Only the current query reaches the result model.
@@ -1589,8 +1650,8 @@ void LocalFileExplorerTest::selectedSearch()
 
         QObject probe;
         std::optional<Async::Result<bool>> legacyUntouched;
-        desktop.client()->queryValue(&probe, [file](AppCore &core) {
-            return !core.database()->trackRatingSnapshot(file).hasUserRating;
+        desktop.client()->queryValue(&probe, [file, playlist](AppCore &core) {
+            return !core.database()->trackRatingSnapshot(file).hasUserRating && core.playlistDatabase()->items(playlist).isEmpty();
         }, [&](auto result) { legacyUntouched = std::move(result); });
         QTRY_VERIFY(legacyUntouched && legacyUntouched->ok() && *legacyUntouched->value);
         QVERIFY(desktop.shutdown());
@@ -1619,7 +1680,16 @@ void LocalFileExplorerTest::selectedSearch()
         box->setText(u"title:replacement"_s);
         QTRY_COMPARE(record(list).title, u"Replacement title"_s);
         QVERIFY(record(list).localFile != old.localFile);
-        QTRY_VERIFY(Search::IndexCache::read(cache).ok);
+        desktop.window()->statusBar()->clearMessage();
+        search->addToQueueRequested({Search::trackFromRecord(old)});
+        QTRY_VERIFY(desktop.window()->statusBar()->currentMessage().contains(u"have changed"_s));
+        QCOMPARE(desktop.client()->player()->queue().size(), count);
+        QTRY_VERIFY([&] {
+            const auto cached = Search::IndexCache::read(cache);
+            return cached.ok && std::ranges::any_of(cached.records, [](const auto &row) {
+                return row.title == u"Replacement title"_s;
+            });
+        }());
         QVERIFY(SearchCli::clearCache(nullptr, selected));
         QVERIFY(QFile::exists(legacyCache) && QFile::exists(otherCache));
         QVERIFY(sentinel(cache));
@@ -1641,6 +1711,36 @@ void LocalFileExplorerTest::selectedSearch()
             return entry.title == u"Replacement title"_s && entry.localFile == record(list).localFile;
         }));
         QTRY_VERIFY(Search::IndexCache::read(cache).ok);
+        const auto published = scanPathWitness(QFile::encodeName(cache).toStdString());
+        QVERIFY(published);
+        QSemaphore writing;
+        std::atomic_bool sawCancellation = false;
+        QThread writerLane;
+        auto *worker = new Search::SearchWorker(stores.library(false), nullptr,
+            [&](const QString &destination, const auto &signature, const auto &rows, const auto &cancelled) {
+                return Search::IndexCache::prepare(destination, signature, rows, [&] {
+                    writing.release();
+                    QElapsedTimer timeout;
+                    timeout.start();
+                    while (!cancelled() && timeout.elapsed() < 4000) QThread::msleep(2);
+                    sawCancellation = cancelled();
+                    return sawCancellation.load();
+                });
+            }, selected);
+        worker->moveToThread(&writerLane);
+        connect(&writerLane, &QThread::finished, worker, &QObject::deleteLater);
+        writerLane.start();
+        const QScopeGuard stopWriter([&] {
+            writerLane.requestInterruption();
+            writerLane.quit();
+            writerLane.wait();
+        });
+        QMetaObject::invokeMethod(worker, "rebuildIndex", Qt::QueuedConnection);
+        QTRY_VERIFY(writing.available() > 0);
+        writerLane.quit();
+        QVERIFY(writerLane.wait(5000));
+        QVERIFY(sawCancellation.load());
+        QCOMPARE(scanPathWitness(QFile::encodeName(cache).toStdString()), published);
         QVERIFY(desktop.shutdown());
     }
 }

@@ -654,7 +654,8 @@ void QueueSession::prepareQueueForTrackAddition(const QVector<Track> &tracks)
 {
     if (tracks.isEmpty()) return;
     if (m_queueSourceKind == QStringLiteral("playlist")) {
-        if (m_suppressPlaylistMirror || m_queueSourcePlaylistId <= 0) return;
+        if (m_suppressPlaylistMirror || m_queueSourcePlaylistId <= 0
+            || std::ranges::any_of(tracks, [](const Track &track) { return track.localFile || track.localCatalogue; })) return;
         QSet<QString> existingPaths;
         for (const PlaylistItem &item : m_playlists.items(m_queueSourcePlaylistId)) {
             if (!item.trackPath.isEmpty()) existingPaths.insert(item.trackPath);

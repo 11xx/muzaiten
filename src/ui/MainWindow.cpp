@@ -1316,28 +1316,11 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     connect(m_trackTable, &TrackTable::findFileRequested, this, &MainWindow::findTrackFile);
     connect(m_trackTable, &TrackTable::propertiesRequested, this, &MainWindow::showTrackProperties);
     connect(m_trackTable, &TrackTable::addToPlaylistRequested, this, &MainWindow::openAddToPlaylistDialog);
-    connect(m_trackTable, &TrackTable::startRadioRequested, this, [this](const QVector<Track> &tracks) {
-        if (std::ranges::any_of(tracks, [](const Track &track) { return track.localCatalogue.has_value(); })) return;
-        QStringList paths;
-        for (const Track &track : tracks) {
-            if (!track.path.isEmpty()) {
-                paths.push_back(track.path);
-            }
-        }
-        startRadioFromSeeds(paths);
-    });
+    connect(m_trackTable, &TrackTable::startRadioRequested, this, &MainWindow::startRadioFromTracks);
     connect(m_trackTable, &TrackTable::startArtistRadioRequested, this, &MainWindow::startArtistRadio);
     connect(m_rightSidebar, &RightSidebar::findFileRequested, this, &MainWindow::findTrackFile);
     connect(m_rightSidebar, &RightSidebar::propertiesRequested, this, &MainWindow::showTrackProperties);
-    connect(m_rightSidebar, &RightSidebar::startRadioRequested, this, [this](const QVector<Track> &tracks) {
-        QStringList paths;
-        for (const Track &track : tracks) {
-            if (!track.path.isEmpty()) {
-                paths.push_back(track.path);
-            }
-        }
-        startRadioFromSeeds(paths);
-    });
+    connect(m_rightSidebar, &RightSidebar::startRadioRequested, this, &MainWindow::startRadioFromTracks);
     connect(m_rightSidebar, &RightSidebar::trackFlagChanged, this, &MainWindow::applyTrackFlag);
     connect(m_rightSidebar, &RightSidebar::saveQueueAsRequested, this, &MainWindow::saveCurrentQueueAs);
     connect(m_rightSidebar, &RightSidebar::restorePreviousQueueRequested, this, &MainWindow::restorePreviousQueue);
@@ -2074,15 +2057,7 @@ QueueScreen *MainWindow::ensureQueueScreen()
     connect(m_queueScreen, &QueueScreen::clearPlayNextPriorityRequested, this, &MainWindow::clearPlayNextPriority);
     connect(m_queueScreen, &QueueScreen::findFileRequested, this, &MainWindow::findTrackFile);
     connect(m_queueScreen, &QueueScreen::propertiesRequested, this, &MainWindow::showTrackProperties);
-    connect(m_queueScreen, &QueueScreen::startRadioRequested, this, [this](const QVector<Track> &tracks) {
-        QStringList paths;
-        for (const Track &track : tracks) {
-            if (!track.path.isEmpty()) {
-                paths.push_back(track.path);
-            }
-        }
-        startRadioFromSeeds(paths);
-    });
+    connect(m_queueScreen, &QueueScreen::startRadioRequested, this, &MainWindow::startRadioFromTracks);
     connect(m_queueScreen, &QueueScreen::trackFlagChanged, this, &MainWindow::applyTrackFlag);
     connect(m_queueScreen, &QueueScreen::addToPlaylistRequested, this, &MainWindow::openAddToPlaylistDialog);
     connect(m_queueScreen, &QueueScreen::saveQueueAsRequested, this, &MainWindow::saveCurrentQueueAs);
@@ -2151,19 +2126,7 @@ SearchView *MainWindow::ensureSearchView()
     connect(m_searchView, &SearchView::propertiesRequested, this, &MainWindow::showTrackProperties);
     connect(m_searchView, &SearchView::addToPlaylistRequested, this, &MainWindow::openAddToPlaylistDialog);
     connect(m_searchView, &SearchView::searchRankingRequested, this, &MainWindow::configureSearchRanking);
-    connect(m_searchView, &SearchView::startRadioRequested, this, [this](const QVector<Track> &tracks) {
-        if (std::ranges::any_of(tracks, [](const Track &track) { return track.localFile.has_value(); })) {
-            statusBar()->showMessage(QStringLiteral("Radio requires the Core radio service"), 5000);
-            return;
-        }
-        QStringList paths;
-        for (const Track &track : tracks) {
-            if (!track.path.isEmpty()) {
-                paths.push_back(track.path);
-            }
-        }
-        startRadioFromSeeds(paths);
-    });
+    connect(m_searchView, &SearchView::startRadioRequested, this, &MainWindow::startRadioFromTracks);
     connect(m_searchView, &SearchView::trackRatingChanged, this, [this](const Track &track, int rating) {
         applyTrackRating(track, rating, QStringLiteral("search"));
     });
@@ -2248,15 +2211,7 @@ void MainWindow::ensureFileExplorers()
     });
     connect(m_libraryFileExplorer, &FileExplorerView::findFileRequested, this, &MainWindow::findTrackFile);
     connect(m_libraryFileExplorer, &FileExplorerView::propertiesRequested, this, &MainWindow::showTrackProperties);
-    connect(m_libraryFileExplorer, &FileExplorerView::startRadioRequested, this, [this](const QVector<Track> &tracks) {
-        QStringList paths;
-        for (const Track &track : tracks) {
-            if (!track.path.isEmpty()) {
-                paths.push_back(track.path);
-            }
-        }
-        startRadioFromSeeds(paths);
-    });
+    connect(m_libraryFileExplorer, &FileExplorerView::startRadioRequested, this, &MainWindow::startRadioFromTracks);
     connect(m_libraryFileExplorer, &FileExplorerView::addToPlaylistRequested, this, &MainWindow::openAddToPlaylistDialog);
     connect(m_freeRoamFileExplorer, &FileExplorerView::directoryRequested, this, &MainWindow::setFreeRoamDirectory);
     connect(m_freeRoamFileExplorer, &FileExplorerView::trackActivated, this, &MainWindow::appendAndPlayTrack);
@@ -2277,15 +2232,7 @@ void MainWindow::ensureFileExplorers()
     });
     connect(m_freeRoamFileExplorer, &FileExplorerView::findFileRequested, this, &MainWindow::findTrackFile);
     connect(m_freeRoamFileExplorer, &FileExplorerView::propertiesRequested, this, &MainWindow::showTrackProperties);
-    connect(m_freeRoamFileExplorer, &FileExplorerView::startRadioRequested, this, [this](const QVector<Track> &tracks) {
-        QStringList paths;
-        for (const Track &track : tracks) {
-            if (!track.path.isEmpty()) {
-                paths.push_back(track.path);
-            }
-        }
-        startRadioFromSeeds(paths);
-    });
+    connect(m_freeRoamFileExplorer, &FileExplorerView::startRadioRequested, this, &MainWindow::startRadioFromTracks);
     connect(m_freeRoamFileExplorer, &FileExplorerView::addToPlaylistRequested, this, &MainWindow::openAddToPlaylistDialog);
     connect(m_libraryFileExplorer, &FileExplorerView::trackRatingChangeRequested, this, [this](const Track &track, int rating) {
         applyTrackRating(track, rating, QStringLiteral("library_file_explorer"));
@@ -2421,16 +2368,7 @@ MusicExplorerView *MainWindow::ensureMusicExplorerView()
     connect(m_musicExplorerView, &MusicExplorerView::trackAddToPlaylistRequested, this, &MainWindow::openAddToPlaylistDialog);
     connect(m_musicExplorerView, &MusicExplorerView::findFileRequested, this, &MainWindow::findTrackFile);
     connect(m_musicExplorerView, &MusicExplorerView::propertiesRequested, this, &MainWindow::showTrackProperties);
-    connect(m_musicExplorerView, &MusicExplorerView::startRadioRequested, this, [this](const QVector<Track> &tracks) {
-        if (std::ranges::any_of(tracks, [](const Track &track) { return track.localCatalogue.has_value(); })) return;
-        QStringList paths;
-        for (const Track &track : tracks) {
-            if (!track.path.isEmpty()) {
-                paths.push_back(track.path);
-            }
-        }
-        startRadioFromSeeds(paths);
-    });
+    connect(m_musicExplorerView, &MusicExplorerView::startRadioRequested, this, &MainWindow::startRadioFromTracks);
     connect(m_musicExplorerView, &MusicExplorerView::startArtistRadioRequested, this, &MainWindow::startArtistRadio);
     connect(m_musicExplorerView, &MusicExplorerView::trackFlagChanged, this, &MainWindow::applyTrackFlag);
     connect(m_musicExplorerView, &MusicExplorerView::trackRatingChanged, this, [this](const Track &track, int rating) {
@@ -2960,11 +2898,12 @@ void MainWindow::revealTrackInLibrary(const Track &track)
     }
 
     if (browsingLocalCatalogue() && (m_mainView == MainView::LibraryPanels || m_mainView == MainView::LibraryMusicExplorer)) {
-        if (!track.localCatalogue || !m_artistSidebar->selectArtist(track.localCatalogue->artistKey)) {
+        if (!track.localCatalogue) {
             statusBar()->showMessage(QStringLiteral("The track has no current Core catalogue selection"), 5000);
             return;
         }
         const auto &identity = *track.localCatalogue;
+        m_artistSidebar->selectArtist(identity.artistKey);
         m_pendingRevealPath = track.path;
         m_pendingRevealTrackKey = track.selectionKey();
         m_pendingRevealArtist = identity.artistKey;
@@ -4654,6 +4593,7 @@ void MainWindow::configureMpdSource()
     m_librarySettings->setSetting(QStringLiteral("mpd.configPath"), path);
     m_librarySettings->setSetting(QStringLiteral("mpd.musicDirectory"), config.musicDirectory);
     m_librarySettings->setSetting(QStringLiteral("mpd.playlistDirectory"), config.playlistDirectory);
+    if (m_catalogueRefresh) m_catalogueRefresh->start();
     statusBar()->showMessage(QStringLiteral("MPD music directory: %1").arg(config.musicDirectory), 5000);
 }
 
@@ -5399,6 +5339,19 @@ void MainWindow::clearPlayNextPriority()
     scheduleQueueStateSave();
 }
 
+void MainWindow::startRadioFromTracks(const QVector<Track> &tracks)
+{
+    if (std::ranges::any_of(tracks, [](const Track &track) { return track.localFile || track.localCatalogue; })) {
+        statusBar()->showMessage(QStringLiteral("Radio requires the Core radio service"), 5000);
+        return;
+    }
+    QStringList paths;
+    for (const auto &track : tracks) {
+        if (!track.path.isEmpty()) paths.push_back(track.path);
+    }
+    startRadioFromSeeds(paths);
+}
+
 void MainWindow::startRadioFromSeeds(const QStringList &paths)
 {
     if (paths.isEmpty()) return;
@@ -5711,10 +5664,6 @@ static PlaylistItem playlistItemFromTrack(const Track &track, const QString &que
 
 void MainWindow::openPlaylistAddModal(qint64 playlistId)
 {
-    if (m_libraryReader->readsLocalCatalogue()) {
-        statusBar()->showMessage(QStringLiteral("Playlist changes require the Core playlist service"), 5000);
-        return;
-    }
     if (playlistId <= 0) return;
     readLibrary([playlistId](LibraryReader::Stores &stores) {
         return std::make_pair(stores.playlists.playlist(playlistId), stores.playlists.items(playlistId));
@@ -5731,6 +5680,10 @@ void MainWindow::openPlaylistAddModal(qint64 playlistId)
         };
         refresh();
         connect(dialog, &PlaylistAddDialog::itemChosen, dialog, [this, dialog, playlistId, items, addedIds, refresh](const Track &track, const QString &query) {
+            if (m_libraryReader->readsLocalCatalogue()) {
+                statusBar()->showMessage(QStringLiteral("Playlist changes require the Core playlist service"), 5000);
+                return;
+            }
             const auto item = playlistItemFromTrack(track, query);
             m_libraryWriter->appendPlaylistItems(dialog, 1, playlistId, {item}, [this, playlistId, items, addedIds, refresh, item](Async::Result<QVector<qint64>> result) mutable {
                 if (!result.ok()) { showStorageError(result.error.message); return; }
@@ -6016,10 +5969,6 @@ void MainWindow::finishDropImport(bool interrupted)
 
 void MainWindow::openPlaylistEditModal(qint64 playlistId, qint64 itemId, const QString &query)
 {
-    if (m_libraryReader->readsLocalCatalogue()) {
-        statusBar()->showMessage(QStringLiteral("Playlist changes require the Core playlist service"), 5000);
-        return;
-    }
     if (playlistId <= 0 || itemId <= 0) return;
     readLibrary([playlistId](LibraryReader::Stores &stores) {
         return std::make_pair(stores.playlists.playlist(playlistId), stores.playlists.items(playlistId));
@@ -6039,6 +5988,10 @@ void MainWindow::openPlaylistEditModal(qint64 playlistId, qint64 itemId, const Q
             : QStringLiteral("Editing: %1 - %2").arg(original.artistSnapshot, original.titleSnapshot);
         dialog->setEditContext(shown);
         connect(dialog, &PlaylistAddDialog::itemChosen, dialog, [this, playlistId, itemId, original](const Track &track, const QString &chosenQuery) {
+            if (m_libraryReader->readsLocalCatalogue()) {
+                statusBar()->showMessage(QStringLiteral("Playlist changes require the Core playlist service"), 5000);
+                return;
+            }
             auto item = playlistItemFromTrack(track, chosenQuery);
             item.id = itemId; item.playlistId = playlistId; item.comment = original.comment; item.sourceText = original.sourceText;
             item.externalId = original.externalId; item.addedAt = original.addedAt;

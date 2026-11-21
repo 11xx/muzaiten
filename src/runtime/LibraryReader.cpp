@@ -280,8 +280,10 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 }))) continue;
                 requireRead(core.visitLocalFile(native, {track.localFile->id.toStdString(), track.localFile->placementVersion},
                     [&](const LocalDirectoryFile &file) {
-                        if (file.observed == track.localFile->observed)
-                            result.tracks.push_back(projectLocalFile(file, track.path).first);
+                        if (file.observed != track.localFile->observed) return;
+                        auto current = projectLocalFile(file, track.path).first;
+                        applyLocalRating(core, current, QString::fromUtf8(file.recording.data(), file.recording.size()), cancelled);
+                        result.tracks.push_back(std::move(current));
                     }));
                 continue;
             }
