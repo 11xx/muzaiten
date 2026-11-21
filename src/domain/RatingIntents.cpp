@@ -356,20 +356,25 @@ std::vector<RatingTargetDecision> keepRatingIntents(const Database &db, std::str
 
 std::vector<RatingIntentStatus> readRatingIntents(const Database &db, std::string_view act, RowId after, unsigned limit)
 {
-    Query rows(db, R"(SELECT i.intent,f.public_id,i.disposition,i.attempt,i.claimed_frontier
+    const auto sql = act.empty() ? R"(SELECT i.intent,f.public_id,i.disposition,i.attempt,i.claimed_frontier,i.edit
         FROM ops_rating_intent i JOIN identity f ON f.rid=i.file_rid
-        WHERE i.edit=?1 AND i.intent>?2 ORDER BY i.intent LIMIT ?3)", act, after, limit);
+        WHERE i.disposition=0 AND i.intent>?2 ORDER BY i.intent LIMIT ?3)"
+        : R"(SELECT i.intent,f.public_id,i.disposition,i.attempt,i.claimed_frontier,i.edit
+        FROM ops_rating_intent i JOIN identity f ON f.rid=i.file_rid
+        WHERE i.edit=?1 AND i.intent>?2 ORDER BY i.intent LIMIT ?3)";
+    Query rows(db, sql, act, after, limit);
     std::vector<RatingIntentStatus> results;
     CoreView view(db, {});
     std::optional<RatingAuthorization> actBasis;
-    bool checked = false;
+    std::string checked;
     while (rows.next()) {
         auto state = static_cast<State>(rows.integer(2));
         if (state == State::Pending) {
             try {
-                if (!checked) {
-                    checked = true;
-                    actBasis = activeAct(db, view, act);
+                if (checked != rows.text(5)) {
+                    checked = rows.text(5);
+                    actBasis.reset();
+                    actBasis = activeAct(db, view, checked);
                 }
                 if (!actBasis) staleClaim();
                 const auto cut = activeFile(db, view, *actBasis, rows.integer(0));

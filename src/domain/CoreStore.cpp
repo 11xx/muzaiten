@@ -682,7 +682,7 @@ CoreResult<std::vector<RatingIntentStatus>> CoreStore::ratingIntents(std::string
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
         if (db->version < schemaVersion) fail(CoreErrorCode::MigrationRequired, "Rating intents need the rating schema");
-        checkIdentity(edit, "edit");
+        if (!edit.empty()) checkIdentity(edit, "edit");
         if (after < 0 || !limit || limit > maxRatingIntentPage)
             fail(CoreErrorCode::ResourceRefused, "Invalid rating intent page");
         return readRatingIntents(db->sql, edit, after, limit);

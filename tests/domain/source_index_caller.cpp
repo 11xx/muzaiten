@@ -1518,6 +1518,16 @@ int qualifyRatingIntents()
         require(qputenv("MUZAITEN_STATE_ROOT", originalRoot), "Could not reselect the original synthetic profile");
     }
     owner = open(path, d::DomainOpen::ExistingPair);
+    {
+        auto reader = take(d::CoreStore::open(core));
+        const auto firstPage = take(reader.ratingIntents("", 0, 1));
+        require(firstPage.size() == 1 && firstPage.front().attempt,
+            "Restarted private queue lost a pending claim");
+        const auto secondPage = take(reader.ratingIntents("", firstPage.front().target.id, 1));
+        require(secondPage.size() == 1 && secondPage.front().attempt != firstPage.front().attempt
+            && secondPage.front().target.id > firstPage.front().target.id,
+            "Pending queue pagination did not return distinct claims in order");
+    }
     auto prepared = scanner::prepareCoreRatingMirror(core, firstIntent, attemptFirst, stageRoot);
     require(prepared && prepared->prepared().file.fields.rating == QStringList{u"87"_s}
         && prepared->claim().witness == a.capture.witness && prepared->before().nativePath == first.toStdString(),

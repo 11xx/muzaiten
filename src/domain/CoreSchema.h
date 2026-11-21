@@ -457,7 +457,8 @@ inline constexpr const char *ratingIntentSchema[] = {
     ))",
     "CREATE INDEX ops_rating_edit_page ON ops_rating_intent(edit,intent)",
     "CREATE INDEX ops_rating_file_history ON ops_rating_intent(file_rid,intent DESC)",
-    "CREATE INDEX ops_rating_file_pending ON ops_rating_intent(file_rid) WHERE disposition=0"
+    "CREATE INDEX ops_rating_file_pending ON ops_rating_intent(file_rid) WHERE disposition=0",
+    "CREATE INDEX ops_rating_queue ON ops_rating_intent(intent) WHERE disposition=0"
 };
 
 inline constexpr const char *sourceSchema = R"(CREATE TABLE ops_source_group(

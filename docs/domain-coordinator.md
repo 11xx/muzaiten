@@ -454,7 +454,8 @@ without changing the held evidence identity. Older captures require a
 native reread before they can authorize preparation. Captures, bindings,
 annotation revisions and attempts are checked at the current cut.
 
-A private worker claims an intent with a unique command ID. Retry replaces
+A private worker can page an edit's decisions or the pending queue at the
+current cut. It claims an intent with a unique command ID. Retry replaces
 the recorded attempt by compare-and-set. Cancellation and supersession
 invalidate the old attempt. Prepared stages are disposable and return the
 before and after evidence for the specific claim. The worker reopens Core
