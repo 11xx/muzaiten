@@ -11,6 +11,7 @@ namespace detail { class SourceIndexWriter; }
 
 struct LocalSourceAddress {
     std::string locator;
+    std::optional<bool> managedPresent = {};
     bool operator==(const LocalSourceAddress &) const = default;
 };
 

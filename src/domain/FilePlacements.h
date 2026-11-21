@@ -32,6 +32,19 @@ struct FilePlacement {
     FilePlacementHandle handle;
     ScanFileSignature signature;
     bool present, pending;
+    bool retry = false;
+};
+
+struct FileCaptureTarget {
+    FileScanToken scan;
+    std::string relativePath;
+    FilePlacementHandle handle;
+    ScanFileSignature signature;
+};
+
+struct PendingFileRead {
+    FileCaptureTarget target;
+    std::string absolutePath;
 };
 
 enum class FilePlacementFilter { All, Pending };

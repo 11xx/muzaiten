@@ -1,6 +1,7 @@
 #include "domain/DomainCommands.h"
 
 #include "domain/CoreViewsInternal.h"
+#include "domain/FileCapturesSql.h"
 #include "domain/FilePlacementsSql.h"
 #include "domain/PairProtocol.h"
 #include "extensions/CatalogueObservation.h"
@@ -225,7 +226,8 @@ CoreCommandOutcome readHeldEdit(const Database &db, RowId editId, const EditGrou
 }
 
 // The receipt table groups hashed command bodies under the catalogue kind.
-enum class HashedAct : std::uint8_t { Observation = 1, FileScan = 2, FilePlacements = 3 };
+enum class HashedAct : std::uint8_t { Observation = 1, FileScan = 2, FilePlacements = 3, RereadPlacements = 4,
+    FileCapture = 5, DeferCapture = 6, FinishScan = 7 };
 
 class CommandFingerprint {
 public:
@@ -366,26 +368,69 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
     return {commit.frontier, commit.changed, false, {}, std::move(result)};
 }
 
+void addScan(CommandFingerprint &body, const FileScanToken &scan)
+{
+    body.add(scan.root);
+    body.add(scan.epoch);
+    body.add(QByteArrayView(scan.generation));
+}
+
+void addSignature(CommandFingerprint &body, const ScanFileSignature &signature)
+{
+    body.add(signature.size);
+    body.add(signature.mtimeSeconds);
+    body.add(signature.mtimeNanoseconds.has_value());
+    if (signature.mtimeNanoseconds) body.add(static_cast<std::uint64_t>(*signature.mtimeNanoseconds));
+}
+
+void addTarget(CommandFingerprint &body, const FileCaptureTarget &target)
+{
+    addScan(body, target.scan);
+    body.add(QByteArrayView(target.relativePath));
+    body.add(QByteArrayView(target.handle.file));
+    body.add(target.handle.version);
+    addSignature(body, target.signature);
+}
+
+Bytes fingerprint(const CompleteFileCapture &command)
+{
+    CommandFingerprint body;
+    addTarget(body, command.target);
+    addSignature(body, command.witness.signature);
+    body.add(command.witness.device);
+    body.add(command.witness.inode);
+    body.add(command.witness.ctimeSeconds);
+    body.add(static_cast<std::uint64_t>(command.witness.ctimeNanoseconds));
+    const auto &tags = command.tags;
+    body.add(tags.path.toUtf8());
+    body.add(tags.size);
+    body.add(tags.modified);
+    body.add(tags.duration);
+    body.add(static_cast<std::uint64_t>(tags.bitrate));
+    body.add(static_cast<std::uint64_t>(tags.sampleRate));
+    body.add(static_cast<std::uint64_t>(tags.channels));
+    body.add(static_cast<std::uint64_t>(tags.bitDepth));
+    body.add(tags.codec.toUtf8());
+    body.add(tags.archive);
+    body.add(tags.archiveSize);
+    return body.result(HashedAct::FileCapture);
+}
+
 Bytes fingerprint(const UpdateFilePlacements &command)
 {
     CommandFingerprint body;
-    body.add(command.scan.root);
-    body.add(command.scan.epoch);
-    body.add(QByteArrayView(command.scan.generation));
+    addScan(body, command.scan);
+    const bool rereads = std::ranges::any_of(command.files, &ScanFileChange::reread);
     body.add(command.files.size());
     for (const auto &file : command.files) {
         body.add(QByteArrayView(file.relativePath));
         body.add(file.expectedVersion.has_value());
         if (file.expectedVersion) body.add(*file.expectedVersion);
         body.add(file.signature.has_value());
-        if (const auto &signature = file.signature) {
-            body.add(signature->size);
-            body.add(signature->mtimeSeconds);
-            body.add(signature->mtimeNanoseconds.has_value());
-            if (signature->mtimeNanoseconds) body.add(static_cast<std::uint64_t>(*signature->mtimeNanoseconds));
-        }
+        if (file.signature) addSignature(body, *file.signature);
+        if (rereads) body.add(file.reread);
     }
-    return body.result(HashedAct::FilePlacements);
+    return body.result(rereads ? HashedAct::RereadPlacements : HashedAct::FilePlacements);
 }
 
 Value positiveInteger(RowId number)
@@ -420,6 +465,14 @@ Bytes encodeOutcome(const CoreCommandOutcome &outcome)
         setMember(value, "epoch", positiveInteger(scan->epoch));
         setMember(value, "generation", stringValue(scan->generation));
         setMember(body, "file-scan", std::move(value));
+    }
+    if (const auto &capture = outcome.fileCapture) {
+        auto value = object();
+        setMember(value, "file", stringValue(capture->handle.file));
+        setMember(value, "version", positiveInteger(capture->handle.version));
+        setMember(value, "recording", stringValue(capture->recording));
+        setMember(value, "evidence", stringValue(capture->evidence));
+        setMember(body, "file-capture", std::move(value));
     }
     if (!outcome.filePlacements.empty()) {
         Value::Array files;
@@ -459,6 +512,15 @@ CoreCommandOutcome previousOutcome(const Query &row)
         if (generation.empty()) fail(CoreErrorCode::Storage, "Invalid generation in Core file scan receipt");
         outcome.fileScan = FileScanToken{receiptNumber(member(*value, "root")),
             receiptNumber(member(*value, "epoch")), std::string(generation)};
+    }
+    if (const auto *value = member(body, "file-capture")) {
+        const auto file = textMember(*value, "file");
+        const auto recording = textMember(*value, "recording");
+        const auto evidence = textMember(*value, "evidence");
+        if (prefix(file) != "file" || prefix(recording) != "recording" || prefix(evidence) != "evidence")
+            fail(CoreErrorCode::Storage, "Invalid Core capture receipt");
+        outcome.fileCapture = FileCaptureAdmission{{std::string(file), receiptNumber(member(*value, "version"))},
+            std::string(recording), std::string(evidence)};
     }
     if (const auto *value = member(body, "file-placements")) {
         const auto *files = get<Value::Array>(value);
@@ -503,6 +565,9 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     const auto *observation = std::get_if<AdmitObservation>(&command.body);
     const auto *scan = std::get_if<BeginFileScan>(&command.body);
     const auto *placements = std::get_if<UpdateFilePlacements>(&command.body);
+    const auto *capture = std::get_if<CompleteFileCapture>(&command.body);
+    const auto *defer = std::get_if<DeferFileCapture>(&command.body);
+    const auto *finish = std::get_if<FinishFileScan>(&command.body);
     const std::string_view kind = edit ? "annotation" : trust ? "trust" : "catalogue";
 
     auto act = object();
@@ -522,6 +587,17 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         body = root.result(HashedAct::FileScan);
     } else if (placements) {
         body = fingerprint(*placements);
+    } else if (capture) {
+        body = fingerprint(*capture);
+    } else if (defer) {
+        CommandFingerprint hash;
+        addTarget(hash, defer->target);
+        body = hash.result(HashedAct::DeferCapture);
+    } else if (finish) {
+        CommandFingerprint hash;
+        addScan(hash, finish->scan);
+        hash.add(finish->succeeded);
+        body = hash.result(HashedAct::FinishScan);
     } else {
         if (trust->decision != UserTrust::Grant && trust->decision != UserTrust::Revoke)
             fail(CoreErrorCode::Rejected, "Invalid Core trust decision");
@@ -538,7 +614,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             if (prior.text(0) != kind || !std::ranges::equal(prior.bytes(1), body))
                 fail(CoreErrorCode::Rejected, edit ? "WRITE-EDIT-REUSED" : "CORE-COMMAND-ID-REUSED");
             auto outcome = previousOutcome(prior);
-            if (bool(outcome.observation) != bool(observation) || bool(outcome.fileScan) != bool(scan)
+            if (bool(outcome.fileCapture) != bool(capture) || bool(outcome.observation) != bool(observation) || bool(outcome.fileScan) != bool(scan)
                 || outcome.filePlacements.size() != (placements ? placements->files.size() : 0))
                 fail(CoreErrorCode::Storage, "Core receipt result does not match the command");
             if (edit) {
@@ -580,6 +656,17 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         auto written = updateFilePlacements(db, *placements, cancelled);
         outcome = {readInstallation(db).frontier, written.changed, false, {}};
         outcome.filePlacements = std::move(written.handles);
+        commit.changedLocalFiles = std::move(written.changedLocalFiles);
+    } else if (capture) {
+        auto admitted = admitFileCapture(db, *capture, cancelled, commit);
+        outcome = {commit.frontier, true, false, {}};
+        outcome.fileCapture = std::move(admitted);
+    } else if (defer) {
+        deferFileCapture(db, *defer);
+        outcome = {readInstallation(db).frontier, true, false, {}};
+    } else if (finish) {
+        finishFileScan(db, *finish);
+        outcome = {readInstallation(db).frontier, true, false, {}};
     } else {
         commit = changeUserTrust(db, trust->origin, trust->decision, cancelled);
         outcome = {commit.frontier, commit.changed, false, {}};

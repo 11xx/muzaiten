@@ -161,6 +161,28 @@ std::size_t boundedBytes(const CoreCommand &command)
         }
         return bytes;
     }
+    const auto captureBytes = [](const FileCaptureTarget &target) {
+        detail::checkScanPath(target.relativePath, false);
+        boundedCoordinate(target.scan.generation);
+        boundedCoordinate(target.handle.file);
+        return 1 + target.relativePath.size() + target.scan.generation.size() + target.handle.file.size();
+    };
+    if (const auto *capture = std::get_if<CompleteFileCapture>(&command.body)) {
+        const auto &tags = capture->tags;
+        constexpr qsizetype limit = 256 * 1024;
+        if (!tags.path.isValidUtf16() || !tags.codec.isValidUtf16())
+            detail::fail(CoreErrorCode::Rejected, "Malformed file capture text");
+        if (tags.archive.size() > limit || tags.archiveSize > limit
+            || tags.path.size() > 4096 || tags.codec.size() > 4096)
+            detail::fail(CoreErrorCode::ResourceRefused, "File capture exceeds the admission limit");
+        return captureBytes(capture->target) + static_cast<std::size_t>(tags.archive.size())
+            + 2 * static_cast<std::size_t>(tags.path.size() + tags.codec.size());
+    }
+    if (const auto *defer = std::get_if<DeferFileCapture>(&command.body)) return captureBytes(defer->target);
+    if (const auto *finish = std::get_if<FinishFileScan>(&command.body)) {
+        boundedCoordinate(finish->scan.generation);
+        return 1 + finish->scan.generation.size();
+    }
     if (const auto *edit = std::get_if<EditAnnotation>(&command.body)) {
         boundedCoordinate(edit->listener);
         boundedCoordinate(edit->subject);

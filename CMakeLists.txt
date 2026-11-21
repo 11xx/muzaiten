@@ -899,6 +899,8 @@ add_library(muzaiten_domain STATIC
     src/domain/CoreStore.cpp
     src/domain/CoreCommands.cpp
     src/domain/FilePlacements.cpp
+    src/domain/FileCaptures.cpp
+    src/scanner/FileTagObservation.cpp
     src/extensions/CatalogueObservation.cpp
     src/domain/GenerationLease.cpp
     src/domain/DomainCoordinator.cpp
@@ -919,7 +921,7 @@ add_library(muzaiten_domain STATIC
 set_target_properties(muzaiten_domain PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_library(muzaiten_domain)
 target_link_libraries(muzaiten_domain PUBLIC muzaiten_musicdata muzaiten_store_paths
-    PRIVATE Qt6::Sql ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB)
+    PRIVATE muzaiten_core Qt6::Sql ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB)
 
 add_library(muzaiten_core STATIC ${MUZAITEN_CORE_SOURCES})
 muzaiten_configure_library(muzaiten_core)
@@ -990,7 +992,7 @@ if(PIPEWIRE_FOUND)
     target_compile_definitions(muzaiten_playback PRIVATE MUZAITEN_HAVE_PIPEWIRE=1)
 endif()
 
-add_library(muzaiten_scanner STATIC ${MUZAITEN_SCANNER_SOURCES} src/scanner/FileTagObservation.cpp)
+add_library(muzaiten_scanner STATIC ${MUZAITEN_SCANNER_SOURCES})
 muzaiten_configure_library(muzaiten_scanner)
 target_link_libraries(muzaiten_scanner PUBLIC
     muzaiten_core

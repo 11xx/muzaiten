@@ -175,6 +175,7 @@ struct CatalogueCommit {
     CoreInvalidation invalidation;
     // Private listing instances completed by disclosure joins.
     std::vector<std::string> changedListingInstances;
+    std::vector<std::string> changedLocalFiles = {};
 };
 
 enum class UserTrust { Grant, Revoke };
@@ -202,6 +203,20 @@ public:
     CoreResult<std::optional<FilePlacement>> filePlacement(std::int64_t root, std::string_view relativePath) const;
     CoreResult<std::vector<FilePlacement>> filePlacements(std::int64_t root, std::string_view after,
         unsigned limit, FilePlacementFilter filter = FilePlacementFilter::All) const;
+
+    CoreResult<std::vector<PendingFileRead>> pendingFileReads(std::string_view directory, unsigned limit) const;
+    CoreResult<std::optional<PendingFileRead>> pendingFileRead(std::string_view absolutePath) const;
+
+    struct CurrentFileCapture {
+        std::int64_t version;
+        ScanFileSignature signature;
+        std::string recording, evidence;
+        std::optional<std::string> track;
+        musicdata::Bytes archive;
+        std::int64_t archiveSize;
+        std::vector<std::pair<std::string, std::string>> subjectEvidence;
+    };
+    CoreResult<std::optional<CurrentFileCapture>> currentFileCapture(std::string_view file) const;
 
     CoreResult<bool> hasOwnOriginTrust(std::string_view origin) const;
     CoreResult<std::optional<Holding>> find(std::string_view id) const;

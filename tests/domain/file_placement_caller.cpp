@@ -88,7 +88,7 @@ int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
                 ++writes;
                 touched = true;
             }
-            if (sql.starts_with("CREATE INDEX ops_file_pending")) touched = true;
+            if (sql.starts_with("CREATE INDEX ops_file_pending") || sql.starts_with("CREATE TABLE ops_file_capture")) touched = true;
             if (sql.starts_with("INSERT INTO ops_command")) ++receipts;
             if (sql.starts_with("INSERT INTO ops_source_group") || sql.starts_with("DELETE FROM ops_source_group"))
                 ++sourceWrites;

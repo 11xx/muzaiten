@@ -200,10 +200,11 @@ checks the installed schema, the encoding and unique group membership.
 The projection's correspondence to graph facts is maintained by Core's
 write transactions under the generation lease. Recovery of externally
 modified rows requires a consistent store from an acknowledged cut.
-This operational data stays private to Core. Account grants, live
-availability and preferences come from the host at decision time.
+This operational data stays private to Core. Account grants and preferences
+come from the host at decision time. Scanner-owned file availability comes
+from the same published snapshot as the accepted bindings.
 
-Core schema 8 holds private scan roots and file placements. A normalized
+Core holds private scan roots and file placements. A normalized
 absolute root gets a durable local coordinate. Each scan reserves an epoch
 for that root. Placement writes carry the selected generation and epoch
 and use the expected version at each relative path. A superseded scan
@@ -229,10 +230,25 @@ The writer records the transaction's assigned file IDs and versions with
 its command receipt. An exact replay returns those original values
 even after the scan or placements have advanced.
 
-Schema 7 readers can still open catalogue and source snapshots. A
-placement read requires schema 8. The exclusive writer adds the tables
-and index atomically after verifying the paired stores, preserving the
-accepted-source index and the existing acknowledgement state.
+Core schema 9 retains a current successful tag capture per assigned file.
+The capture stores its placement version, signature, assigned subjects,
+full property archive and current private evidence reference. Historical
+observations keep their original scope. The current archive records the
+fields present at the last successful read, including absence exposed by a
+retag. Failed reads are marked for retry on a later directory scan.
+
+A completion checks its root epoch, native relative path, generation,
+file identity, presence and placement version. The producer compares the
+opened file descriptor with the selected path and checks that the file
+did not change during the read. The writer rechecks the witness before
+commit. Assignment, materialization, current capture, pending state,
+source projection and receipt commit together. Exact retries return the
+original receipt, including the original evidence ID and version.
+
+On open, the exclusive owner verifies the paired stores and adds the
+scan tables and indexes in one Core schema transaction. The migration
+preserves existing placements, source projections and acknowledgement
+state.
 
 History schema 2 adds `ops_pair_receipt`, keyed by the same token with the
 sequence and Core frontier, the original History outcome and optional

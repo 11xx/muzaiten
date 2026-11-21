@@ -15,16 +15,28 @@ struct ScanFileSignature {
     bool operator==(const ScanFileSignature &) const = default;
 };
 
+// Native identity of the opened audio stream. A signature alone cannot
+// distinguish a substituted file or a write that preserves its mtime.
+struct ScanReadWitness {
+    ScanFileSignature signature;
+    std::uint64_t device, inode;
+    std::int64_t ctimeSeconds;
+    int ctimeNanoseconds;
+    bool operator==(const ScanReadWitness &) const = default;
+};
+
 struct ScanFileState {
     ScanFileSignature signature;
     std::int64_t version;
     bool present;
+    bool retry = false;
 };
 
 struct ScanFileChange {
     std::string relativePath;
     std::optional<std::int64_t> expectedVersion; // absent for a new placement
     std::optional<ScanFileSignature> signature;  // absent for a missing file
+    bool reread = false;
 };
 
 using ScanFileChanges = std::vector<ScanFileChange>;

@@ -10,11 +10,14 @@ void checkScanPath(std::string_view path, bool absolute);
 std::optional<FileScanToken> findFileRoot(const Database &db, std::string_view absoluteRoot);
 FileScanToken beginFileScan(const Database &db, const BeginFileScan &command);
 std::vector<FilePlacement> readFilePlacements(const Database &db, RowId root, std::string_view after,
-    unsigned limit, FilePlacementFilter filter);
-std::optional<FilePlacement> readFilePlacement(const Database &db, RowId root, std::string_view relativePath);
+    unsigned limit, FilePlacementFilter filter, bool captureSchema = true);
+std::optional<FilePlacement> readFilePlacement(const Database &db, RowId root, std::string_view relativePath, bool captureSchema = true);
+std::vector<PendingFileRead> pendingFileReads(const Database &db, std::string_view directory, unsigned limit);
+std::optional<PendingFileRead> pendingFileRead(const Database &db, std::string_view absolutePath);
 struct PlacementUpdate {
     bool changed = false;
     std::vector<FilePlacementHandle> handles;
+    std::vector<std::string> changedLocalFiles;
 };
 PlacementUpdate updateFilePlacements(const Database &db, const UpdateFilePlacements &command,
     const std::function<bool()> &cancelled);

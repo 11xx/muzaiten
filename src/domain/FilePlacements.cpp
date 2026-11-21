@@ -3,6 +3,7 @@
 #include "domain/CoreGraph.h"
 #include "musicdata/TypeId.h"
 
+#include <algorithm>
 #include <limits>
 #include <set>
 
@@ -21,7 +22,7 @@ FilePlacement placement(const Query &row)
     ScanFileSignature signature{row.integer(3), row.integer(4), std::nullopt};
     if (!row.null(5)) signature.mtimeNanoseconds = static_cast<int>(row.integer(5));
     return {std::string(row.text(0)), {std::string(row.text(1)), row.integer(2)}, signature,
-        row.integer(6) != 0, row.integer(7) != 0};
+        row.integer(6) != 0, row.integer(7) != 0, row.integer(8) != 0};
 }
 
 FilePlacementHandle assignPlacement(const Database &db, RowId root, std::string_view path,
@@ -42,7 +43,7 @@ void checkChange(const ScanFileChange &change)
     if (change.expectedVersion && *change.expectedVersion <= 0)
         fail(CoreErrorCode::Rejected, "Invalid file placement version");
     if (!change.signature) {
-        if (!change.expectedVersion) fail(CoreErrorCode::Rejected, "Missing file has no expected placement");
+        if (!change.expectedVersion || change.reread) fail(CoreErrorCode::Rejected, "Invalid disappearance");
         return;
     }
     const auto &signature = *change.signature;
@@ -92,31 +93,132 @@ FileScanToken beginFileScan(const Database &db, const BeginFileScan &command)
     return {db.inserted(), 1, readInstallation(db).localGeneration};
 }
 
-std::optional<FilePlacement> readFilePlacement(const Database &db, RowId root, std::string_view relativePath)
+namespace {
+
+std::string placementSelect(bool captureSchema)
 {
-    Query row(db, R"(SELECT p.relative_path,i.public_id,p.version,p.byte_size,p.mtime_seconds,
-        p.mtime_nanoseconds,p.present,p.pending FROM ops_file_placement p
-        JOIN identity i ON i.rid=p.file_rid WHERE p.root=?1 AND p.relative_path=?2)", root, relativePath);
+    std::string sql = R"(SELECT p.relative_path,i.public_id,p.version,p.byte_size,p.mtime_seconds,
+        p.mtime_nanoseconds,p.present,p.pending,)";
+    if (captureSchema)
+        sql += "EXISTS(SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid)";
+    else
+        sql += "0";
+    sql += " FROM ops_file_placement p JOIN identity i ON i.rid=p.file_rid WHERE p.root=?1";
+    return sql;
+}
+
+}
+
+std::optional<FilePlacement> readFilePlacement(const Database &db, RowId root, std::string_view relativePath,
+    bool captureSchema)
+{
+    Query row(db, placementSelect(captureSchema) + " AND p.relative_path=?2", root, relativePath);
     if (!row.next()) return {};
     return placement(row);
 }
 
 std::vector<FilePlacement> readFilePlacements(const Database &db, RowId root, std::string_view after,
-    unsigned limit, FilePlacementFilter filter)
+    unsigned limit, FilePlacementFilter filter, bool captureSchema)
 {
-    const auto sql = filter == FilePlacementFilter::Pending
-        ? R"(SELECT p.relative_path,i.public_id,p.version,p.byte_size,p.mtime_seconds,
-            p.mtime_nanoseconds,p.present,p.pending FROM ops_file_placement p
-            JOIN identity i ON i.rid=p.file_rid WHERE p.root=?1 AND p.relative_path>?2
-            AND p.present=1 AND p.pending=1 ORDER BY p.relative_path LIMIT ?3)"
-        : R"(SELECT p.relative_path,i.public_id,p.version,p.byte_size,p.mtime_seconds,
-            p.mtime_nanoseconds,p.present,p.pending FROM ops_file_placement p
-            JOIN identity i ON i.rid=p.file_rid WHERE p.root=?1 AND p.relative_path>?2
-            ORDER BY p.relative_path LIMIT ?3)";
+    auto sql = placementSelect(captureSchema) + " AND p.relative_path>?2";
+    if (filter == FilePlacementFilter::Pending)
+        sql += " AND p.present=1 AND p.pending=1";
+    sql += " ORDER BY p.relative_path LIMIT ?3";
     Query rows(db, sql, root, after, limit);
     std::vector<FilePlacement> result;
     while (rows.next()) result.push_back(placement(rows));
     return result;
+}
+
+namespace {
+
+constexpr std::string_view pendingColumns = R"(SELECT p.root,r.epoch,r.absolute_path,p.relative_path,
+    i.public_id,p.version,p.byte_size,p.mtime_seconds,p.mtime_nanoseconds
+    FROM ops_file_placement p JOIN ops_file_root r ON r.root=p.root
+    JOIN identity i ON i.rid=p.file_rid WHERE p.present=1 AND p.pending=1 AND )";
+
+PendingFileRead pendingRead(const Query &row, std::string_view generation)
+{
+    auto path = std::string(row.text(2));
+    if (path != "/") path += '/';
+    path += row.text(3);
+    return {{{row.integer(0), row.integer(1), std::string(generation)}, std::string(row.text(3)),
+        {std::string(row.text(4)), row.integer(5)}, {row.integer(6), row.integer(7),
+            row.null(8) ? std::nullopt : std::optional(static_cast<int>(row.integer(8)))}}, std::move(path)};
+}
+
+std::string prefixEnd(std::string prefix)
+{
+    // Every range prefix ends in a directory separator.
+    prefix.back() = '0';
+    return prefix;
+}
+
+}
+
+std::vector<PendingFileRead> pendingFileReads(const Database &db, std::string_view directory, unsigned limit)
+{
+    std::vector<PendingFileRead> result;
+    const auto generation = readInstallation(db).localGeneration;
+    const auto collect = [&](Query &rows) {
+        while (rows.next()) result.push_back(pendingRead(rows, generation));
+    };
+    if (directory.empty() || directory == "/") {
+        const auto sql = std::string(pendingColumns) + "p.root>0 ORDER BY p.root,p.relative_path LIMIT ?1";
+        Query rows(db, sql.c_str(), limit);
+        collect(rows);
+        return result;
+    }
+
+    std::string within = std::string(directory) + '/';
+    const auto childrenSql = std::string(pendingColumns) + R"(p.root=?1 AND p.relative_path>=?2
+        AND p.relative_path<?3 ORDER BY p.relative_path LIMIT ?4)";
+    auto ancestor = directory;
+    for (;;) {
+        if (const auto root = findFileRoot(db, ancestor)) {
+            const auto prefix = ancestor == directory ? std::string_view{} :
+                std::string_view(within).substr(ancestor.size() + (ancestor != "/"));
+
+            const auto allSql = std::string(pendingColumns) + "p.root=?1 ORDER BY p.relative_path LIMIT ?2";
+            if (prefix.empty()) {
+                Query rows(db, allSql.c_str(), root->root, limit - result.size());
+                collect(rows);
+            } else {
+                Query rows(db, childrenSql.c_str(), root->root, prefix, prefixEnd(std::string(prefix)), limit - result.size());
+                collect(rows);
+            }
+            if (result.size() >= limit) return result;
+        }
+        if (ancestor == "/") break;
+        const auto slash = ancestor.rfind('/');
+        ancestor = ancestor.substr(0, std::max<std::size_t>(slash, 1));
+    }
+
+    // Roots configured strictly below this directory form a literal path range.
+    // Seek those roots before joining their pending index.
+    constexpr auto descendantSql = R"(SELECT p.root,r.epoch,r.absolute_path,p.relative_path,
+        i.public_id,p.version,p.byte_size,p.mtime_seconds,p.mtime_nanoseconds
+        FROM ops_file_root r CROSS JOIN ops_file_placement p INDEXED BY ops_file_pending ON p.root=r.root
+        JOIN identity i ON i.rid=p.file_rid WHERE p.present=1 AND p.pending=1
+        AND r.absolute_path>=?1 AND r.absolute_path<?2 LIMIT ?3)";
+    Query descendants(db, descendantSql, within, prefixEnd(within), limit - result.size());
+    collect(descendants);
+    return result;
+}
+
+std::optional<PendingFileRead> pendingFileRead(const Database &db, std::string_view path)
+{
+    const auto sql = std::string(pendingColumns) + "p.root=?1 AND p.relative_path=?2";
+    auto ancestor = path;
+    while (ancestor != "/") {
+        const auto slash = ancestor.rfind('/');
+        ancestor = ancestor.substr(0, std::max<std::size_t>(slash, 1));
+        if (const auto root = findFileRoot(db, ancestor)) {
+            Query row(db, sql.c_str(), root->root, path.substr(ancestor.size() + (ancestor != "/")));
+            if (row.next()) return pendingRead(row, root->generation);
+        }
+    }
+    return {};
 }
 
 PlacementUpdate updateFilePlacements(const Database &db, const UpdateFilePlacements &command,
@@ -150,13 +252,16 @@ PlacementUpdate updateFilePlacements(const Database &db, const UpdateFilePlaceme
         const bool present = change.signature.has_value();
         const bool modified = present && before->signature != *change.signature;
         auto handle = before->handle;
-        if (present != before->present || modified) {
+        if (present != before->present || modified || change.reread) {
             handle.version = nextVersion(handle.version);
             const auto &signature = present ? *change.signature : before->signature;
             write(db, R"(UPDATE ops_file_placement SET version=?3,byte_size=?4,mtime_seconds=?5,
                 mtime_nanoseconds=?6,present=?7,pending=?8 WHERE root=?1 AND relative_path=?2)",
                 command.scan.root, path, handle.version, signature.size, signature.mtimeSeconds,
-                signature.mtimeNanoseconds, RowId(present), RowId(before->pending || modified));
+                signature.mtimeNanoseconds, RowId(present), RowId(before->pending || modified || change.reread || (present && before->retry)));
+            if (present != before->present) result.changedLocalFiles.push_back(handle.file);
+            if (present && before->retry)
+                write(db, "DELETE FROM ops_file_failure WHERE file_rid=?1", *identityRow(db, handle.file));
             result.changed = true;
         }
         result.handles.push_back(std::move(handle));

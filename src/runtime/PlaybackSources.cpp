@@ -48,8 +48,9 @@ Choice eligible(const IndexedSource &source, const SourceOccurrence &occurrence,
 {
     const auto binding = matchingBinding(source, occurrence, original ? original->target : std::nullopt);
     if (!binding) return {};
-    if (std::holds_alternative<LocalSourceAddress>(source.address)) {
-        if ((!original || !original->connection) && availability.localFiles.contains(source.accepted.id))
+    if (const auto *local = std::get_if<LocalSourceAddress>(&source.address)) {
+        const bool present = local->managedPresent ? *local->managedPresent : availability.localFiles.contains(source.accepted.id);
+        if ((!original || !original->connection) && present)
             return {&source, nullptr, *binding};
         return {};
     }

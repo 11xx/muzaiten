@@ -3,6 +3,7 @@
 #include "app/StorePathChecks.h"
 #include "domain/CoreSchema.h"
 #include "domain/FilePlacementsSql.h"
+#include "domain/FileCapturesSql.h"
 #include "domain/PairProtocol.h"
 #include "domain/PairSchema.h"
 #include "domain/GenerationLease.h"
@@ -10,6 +11,7 @@
 #include "domain/CoreViewsInternal.h"
 #include "domain/SourceIndexWriter.h"
 #include "musicdata/CodecError.h"
+#include "musicdata/ReaderRules.h"
 #include "musicdata/TypeId.h"
 
 #include <QFile>
@@ -191,7 +193,7 @@ enum class FileState {
     Missing = -1, Empty = 0, Catalogue = catalogueSchemaVersion,
     Assertions = assertionSchemaVersion, Views = viewSchemaVersion,
     Commands = commandSchemaVersion, Pair = pairSchemaVersion, Observation = observationSchemaVersion,
-    Sources = sourceSchemaVersion, FilePlacement = schemaVersion
+    Sources = sourceSchemaVersion, FilePlacement = placementSchemaVersion, FileCapture = schemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -210,7 +212,8 @@ FileState diskFile(const fs::path &file)
     case pairSchemaVersion: return FileState::Pair;
     case observationSchemaVersion: return FileState::Observation;
     case sourceSchemaVersion: return FileState::Sources;
-    case schemaVersion: return FileState::FilePlacement;
+    case placementSchemaVersion: return FileState::FilePlacement;
+    case schemaVersion: return FileState::FileCapture;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -235,8 +238,10 @@ int verifyInstallation(const Database &db, const GenerationId &generation)
         definitions.insert(std::begin(observationSchema), std::end(observationSchema));
     if (version >= sourceSchemaVersion)
         definitions.insert(sourceSchema);
-    if (version >= schemaVersion)
+    if (version >= placementSchemaVersion)
         definitions.insert(std::begin(filePlacementSchema), std::end(filePlacementSchema));
+    if (version >= schemaVersion)
+        definitions.insert(std::begin(fileCaptureSchema), std::end(fileCaptureSchema));
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
@@ -284,8 +289,10 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
         db.exec(sourceSchema);
         SourceIndexWriter::backfill(db, cancelled);
     }
-    if (version < schemaVersion) {
+    if (version < placementSchemaVersion)
         for (const auto *definition : filePlacementSchema) db.exec(definition);
+    if (version < schemaVersion) {
+        for (const auto *definition : fileCaptureSchema) db.exec(definition);
         if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     }
@@ -307,6 +314,7 @@ void initialize(const Database &db, const GenerationId &generation)
         for (const auto *definition : observationSchema) db.exec(definition);
         db.exec(sourceSchema);
         for (const auto *definition : filePlacementSchema) db.exec(definition);
+        for (const auto *definition : fileCaptureSchema) db.exec(definition);
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
         const auto listener = TypeId::mint("listener").format();
         const auto origin = TypeId::mint("origin").format();
@@ -458,7 +466,7 @@ CoreResult<std::optional<FileScanToken>> CoreStore::fileRoot(std::string_view ab
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
-        if (db->version < schemaVersion)
+        if (db->version < placementSchemaVersion)
             fail(CoreErrorCode::MigrationRequired, "File placements require a Core schema upgrade");
         checkScanPath(absoluteRoot, true);
         return findFileRoot(db->sql, absoluteRoot);
@@ -469,10 +477,10 @@ CoreResult<std::optional<FilePlacement>> CoreStore::filePlacement(std::int64_t r
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
-        if (db->version < schemaVersion)
+        if (db->version < placementSchemaVersion)
             fail(CoreErrorCode::MigrationRequired, "File placements require a Core schema upgrade");
         checkScanPath(relativePath, false);
-        return readFilePlacement(db->sql, root, relativePath);
+        return readFilePlacement(db->sql, root, relativePath, db->version >= schemaVersion);
     });
 }
 
@@ -481,12 +489,56 @@ CoreResult<std::vector<FilePlacement>> CoreStore::filePlacements(std::int64_t ro
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
-        if (db->version < schemaVersion)
+        if (db->version < placementSchemaVersion)
             fail(CoreErrorCode::MigrationRequired, "File placements require a Core schema upgrade");
         if (limit > maxFilePlacementPage)
             fail(CoreErrorCode::ResourceRefused, "File placement page exceeds the row limit");
         if (!after.empty()) checkScanPath(after, false);
-        return readFilePlacements(db->sql, root, after, limit, filter);
+        return readFilePlacements(db->sql, root, after, limit, filter, db->version >= schemaVersion);
+    });
+}
+
+CoreResult<std::vector<PendingFileRead>> CoreStore::pendingFileReads(std::string_view directory, unsigned limit) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < schemaVersion) fail(CoreErrorCode::MigrationRequired, "Pending files require a Core schema upgrade");
+        if (!directory.empty()) checkScanPath(directory, true);
+        if (!limit || limit > maxFilePlacementPage) fail(CoreErrorCode::ResourceRefused, "Invalid pending file limit");
+        return detail::pendingFileReads(db->sql, directory, limit);
+    });
+}
+
+CoreResult<std::optional<PendingFileRead>> CoreStore::pendingFileRead(std::string_view absolutePath) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < schemaVersion) fail(CoreErrorCode::MigrationRequired, "Pending files require a Core schema upgrade");
+        checkScanPath(absolutePath, true);
+        return detail::pendingFileRead(db->sql, absolutePath);
+    });
+}
+
+CoreResult<std::optional<CoreStore::CurrentFileCapture>> CoreStore::currentFileCapture(std::string_view file) const
+{
+    return storeResult([&]() -> std::optional<CurrentFileCapture> {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < schemaVersion) fail(CoreErrorCode::MigrationRequired, "File captures require a Core schema upgrade");
+        Query row(db->sql, R"(SELECT c.version,c.byte_size,c.mtime_seconds,c.mtime_nanoseconds,c.recording,
+            c.evidence,c.track,c.archive,c.archive_size,c.subject_evidence FROM identity i JOIN ops_file_capture c ON c.file_rid=i.rid
+            WHERE i.public_id=?1)", file);
+        if (!row.next()) return {};
+        const auto raw = row.bytes(7);
+        CurrentFileCapture result{row.integer(0), {row.integer(1), row.integer(2), static_cast<int>(row.integer(3))},
+            std::string(row.text(4)), std::string(row.text(5)),
+            row.null(6) ? std::nullopt : std::optional(std::string(row.text(6))),
+            musicdata::Bytes(raw.begin(), raw.end()), row.integer(8), {}};
+        const auto ids = musicdata::decodeRecord(row.bytes(9));
+        const auto *references = musicdata::get<musicdata::Value::Map>(&ids);
+        if (!references) fail(CoreErrorCode::Storage, "Invalid current file evidence references");
+        for (const auto &[subject, evidence] : *references)
+            result.subjectEvidence.emplace_back(musicdata::asText(subject), musicdata::asText(evidence));
+        return result;
     });
 }
 
@@ -572,8 +624,11 @@ CoreResult<CoreCommandOutcome> CoreStore::execute(const CoreCommand &command,
 {
     return storeResult([&] {
         if (!db || !db->writable) fail(CoreErrorCode::WrongOwner, "Core command requires the owner");
+        const auto *capture = std::get_if<CompleteFileCapture>(&command.body);
+        std::function<void()> beforeCommit;
+        if (capture) beforeCommit = [&] { verifyFileRead(db->sql, *capture); };
         auto outcome = detail::executeCoreCommand(db->sql, command, cancelled, invalidated,
-            [&](Transaction &tx, const CatalogueCommit &commit) { commitSources(tx, commit, cancelled); });
+            [&](Transaction &tx, const CatalogueCommit &commit) { db->sources.commit(tx, commit, cancelled, beforeCommit); });
         PairProtocol::publish(*this);
         return outcome;
     });

@@ -9,6 +9,7 @@ class HistoryPath {
 public:
     static CoreResult<HistoryPath> checked(const AppPaths::Profile &profile, const GenerationId &generation,
         const QString &explicitFile = {});
+    const CorePath &corePath() const { return core; }
 
 private:
     friend class HistoryStore;

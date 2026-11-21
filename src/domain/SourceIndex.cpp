@@ -96,7 +96,8 @@ bool bindingLink(std::string_view relation)
     return relation == "plays-recording" || relation == "listing-of" || relation == "file-of";
 }
 
-std::vector<IndexedSource> indexedSources(CoreView &view, std::string_view recording)
+std::vector<IndexedSource> indexedSources(const Database &db, CoreView &view, std::string_view recording,
+    bool scannerManaged)
 {
     std::vector<IndexedSource> result;
     for (auto &accepted : view.recordingSources(recording)) {
@@ -104,7 +105,29 @@ std::vector<IndexedSource> indexedSources(CoreView &view, std::string_view recor
         if (!held) fail(CoreErrorCode::Storage, "Accepted source body is missing");
         IndexedSource source{std::move(accepted), LocalSourceAddress{}};
         if (source.accepted.kind == RecordingSourceKind::File) {
-            source.address = LocalSourceAddress{std::string(textMember(*held, "locator"))};
+            LocalSourceAddress address{std::string(textMember(*held, "locator"))};
+            if (scannerManaged) {
+                Query placement(db, R"(SELECT p.present,c.recording,c.track,r.absolute_path,p.relative_path
+                    FROM identity i JOIN ops_file_placement p ON p.file_rid=i.rid
+                    JOIN ops_file_root r ON r.root=p.root LEFT JOIN ops_file_capture c ON c.file_rid=i.rid
+                    WHERE i.public_id=?1)", source.accepted.id);
+                if (placement.next()) {
+                    const auto root = placement.text(3);
+                    address.locator = std::string(root);
+                    if (root != "/") address.locator += '/';
+                    address.locator += placement.text(4);
+                    address.managedPresent = placement.integer(0) != 0 && !placement.null(1);
+                    if (!placement.null(1)) {
+                        const auto bound = placement.text(1);
+                        const auto slot = placement.text(2);
+                        std::erase_if(source.accepted.bindings, [&](const auto &binding) {
+                            return binding.target != bound && binding.target != slot;
+                        });
+                        if (source.accepted.bindings.empty()) continue;
+                    }
+                }
+            }
+            source.address = std::move(address);
         } else {
             const auto *instance = get<std::string>(member(*held, "instance"));
             source.address = ListingSourceAddress{std::string(textMember(*held, "service")),
@@ -121,13 +144,14 @@ template<class Visit>
 void project(const Database &db, const AffectedRecordings &affected,
     const std::function<bool()> &cancelled, Visit visit)
 {
+    const bool scannerManaged = Query(db, "SELECT 1 FROM sqlite_master WHERE name='ops_file_capture'").next();
     std::set<std::string, std::less<>> visited;
     for (const auto &recording : affected.ids) {
         if (visited.contains(recording)) continue;
         CoreView view(db, {{}, cancelled});
         const auto &group = view.sourceGroup(recording);
         visited.insert(group.members.begin(), group.members.end());
-        visit(group, indexedSources(view, recording));
+        visit(group, indexedSources(db, view, recording, scannerManaged));
     }
 }
 
@@ -166,7 +190,7 @@ Bytes encodeGroup(const IndexedRecordingSources &entry)
     auto sources = encodeArray(entry.sources, [](const IndexedSource &source) {
         auto address = std::visit([](const auto &value) {
             if constexpr (std::is_same_v<std::decay_t<decltype(value)>, LocalSourceAddress>)
-                return pack(value.locator);
+                return value.managedPresent ? pack(value.locator, *value.managedPresent) : pack(value.locator);
             else
                 return pack(value.service, value.key, value.accountScoped, optionalString(value.instance));
         }, source.address);
@@ -235,8 +259,10 @@ IndexedRecordingSources decodeGroup(std::string_view canonical, ByteView bytes)
         const bool file = prefix(id) == "file";
         IndexedSource indexed{{std::move(id), RecordingSourceKind::File, true, {}}, LocalSourceAddress{}};
         if (file) {
-            auto &address = fields(source[1], 1);
-            indexed.address = LocalSourceAddress{std::move(field<std::string>(address[0]))};
+            auto &address = field<Value::Array>(source[1]);
+            if (address.empty() || address.size() > 2) invalidProjection();
+            indexed.address = LocalSourceAddress{std::move(field<std::string>(address[0])),
+                address.size() == 2 ? std::optional(field<bool>(address[1])) : std::nullopt};
         } else {
             if (prefix(indexed.accepted.id) != "listing") invalidProjection();
             auto &address = fields(source[1], 4);
@@ -313,7 +339,7 @@ SourceIndexWriter::~SourceIndexWriter()
 }
 
 void SourceIndexWriter::commit(Transaction &tx, const CatalogueCommit &change,
-    const std::function<bool()> &cancelled)
+    const std::function<bool()> &cancelled, const std::function<void()> &beforeCommit)
 {
     using Data = SourceIndex::Data;
     AffectedRecordings affected(db, cancelled);
@@ -323,6 +349,11 @@ void SourceIndexWriter::commit(Transaction &tx, const CatalogueCommit &change,
     for (const auto &alias : change.invalidation.aliases)
         if (alias.relation == AliasRelation::SameAs) affected.target(alias.id);
     for (const auto &listing : change.changedListingInstances) affected.listing(listing);
+    for (const auto &file : change.changedLocalFiles) {
+        Query targets(db, R"(SELECT k.to_term FROM identity i CROSS JOIN link_key k
+            WHERE i.public_id=?1 AND k.from_rid=i.rid AND k.relation='file-of' AND k.state=3)", file);
+        while (targets.next()) affected.target(targets.text(0));
+    }
 
     std::shared_ptr<const SourceIndex> candidate;
     if (!affected.ids.empty()) {
@@ -370,6 +401,8 @@ void SourceIndexWriter::commit(Transaction &tx, const CatalogueCommit &change,
     // the published index and its reclamation list intact.
     std::list<std::shared_ptr<const SourceIndex>> replacement;
     if (candidate) replacement.emplace_back();
+    if (beforeCommit) beforeCommit();
+    checkCancelled(cancelled);
     tx.commit();
     if (candidate) {
         replacement.front() = output->exchange(std::move(candidate));

@@ -12,7 +12,8 @@ inline constexpr int commandSchemaVersion = 4;
 inline constexpr int pairSchemaVersion = 5;
 inline constexpr int observationSchemaVersion = 6;
 inline constexpr int sourceSchemaVersion = 7;
-inline constexpr int schemaVersion = 8;
+inline constexpr int placementSchemaVersion = 8;
+inline constexpr int schemaVersion = 9;
 
 // The exact definitions are also the constant-size installation check.
 inline constexpr const char *catalogueSchema[] = {
@@ -243,6 +244,35 @@ inline constexpr const char *filePlacementSchema[] = {
         PRIMARY KEY(root,relative_path)
     ) WITHOUT ROWID)",
     "CREATE INDEX ops_file_pending ON ops_file_placement(root,relative_path) WHERE present=1 AND pending=1"
+};
+
+inline constexpr const char *fileCaptureSchema[] = {
+    R"(CREATE TABLE ops_file_capture(
+        file_rid INTEGER PRIMARY KEY REFERENCES ops_file_placement(file_rid),
+        version INTEGER NOT NULL CHECK(version>0),
+        byte_size INTEGER NOT NULL CHECK(byte_size>=0),
+        mtime_seconds INTEGER NOT NULL,
+        mtime_nanoseconds INTEGER NOT NULL CHECK(mtime_nanoseconds BETWEEN 0 AND 999999999),
+        recording TEXT NOT NULL REFERENCES identity(public_id),
+        track TEXT REFERENCES identity(public_id),
+        assignments BLOB NOT NULL,
+        evidence TEXT NOT NULL REFERENCES identity(public_id),
+        archive BLOB NOT NULL,
+        archive_size INTEGER NOT NULL CHECK(archive_size>0),
+        comparable BLOB NOT NULL,
+        subject_evidence BLOB NOT NULL,
+        observed_at INTEGER NOT NULL
+    ))",
+    R"(CREATE TABLE ops_file_failure(
+        file_rid INTEGER PRIMARY KEY REFERENCES ops_file_placement(file_rid),
+        version INTEGER NOT NULL CHECK(version>0)
+    ))",
+    R"(CREATE TABLE ops_file_scan_result(
+        root INTEGER PRIMARY KEY REFERENCES ops_file_root,
+        epoch INTEGER NOT NULL CHECK(epoch>0),
+        at INTEGER NOT NULL,
+        succeeded INTEGER NOT NULL CHECK(succeeded IN (0,1))
+    ))"
 };
 
 inline constexpr const char *sourceSchema = R"(CREATE TABLE ops_source_group(

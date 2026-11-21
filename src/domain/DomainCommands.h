@@ -2,8 +2,12 @@
 
 #include "domain/HistoryStore.h"
 
+#include <QByteArray>
+
 class ExtensionHost;
 namespace ExtensionCatalogue { class PreparedObservation; }
+
+struct Track;
 
 namespace muzaiten::domain {
 
@@ -45,12 +49,42 @@ struct EditAnnotation {
     std::variant<RatingEdit, PreferenceEdit> value;
 };
 
+struct FileTagCapture {
+    explicit FileTagCapture(const Track &completed);
+
+    QString path, codec;
+    qint64 size, modified, duration;
+    int bitrate, sampleRate, channels, bitDepth;
+    QByteArray archive;
+    qint64 archiveSize;
+};
+
+struct CompleteFileCapture {
+    FileCaptureTarget target;
+    ScanReadWitness witness;
+    FileTagCapture tags;
+};
+
+struct DeferFileCapture {
+    FileCaptureTarget target;
+};
+
+struct FinishFileScan {
+    FileScanToken scan;
+    bool succeeded;
+};
+
+struct FileCaptureAdmission {
+    FilePlacementHandle handle;
+    std::string recording, evidence;
+};
+
 struct CoreCommand {
     // For an annotation this is also the portable edit TypeID. Other
     // commands use an independent, opaque client ID.
     std::string id;
     std::variant<AdmitCatalogue, SetOriginTrust, EditAnnotation, AdmitObservation,
-        BeginFileScan, UpdateFilePlacements> body;
+        BeginFileScan, UpdateFilePlacements, CompleteFileCapture, DeferFileCapture, FinishFileScan> body;
     std::optional<std::uint64_t> expectedFrontier;
 };
 
@@ -68,6 +102,7 @@ struct CoreCommandOutcome {
     std::optional<ObservationAdmission> observation = {};
     std::optional<FileScanToken> fileScan = {};
     std::vector<FilePlacementHandle> filePlacements = {};
+    std::optional<FileCaptureAdmission> fileCapture = {};
 };
 
 struct ListenCommand {
