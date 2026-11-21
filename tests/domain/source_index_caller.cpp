@@ -1353,10 +1353,15 @@ int qualifyScan()
     require(retained.capture.evidence == forced.capture.evidence && retained.placement.retry
         && retained.metadata.tags.value(u"TITLE"_s) == QStringList{u"Forced"_s},
         "Unsuccessful reread changed the current capture");
+    rt::SourceAvailability previouslyPlayable;
+    previouslyPlayable.localFiles.insert(retained.placement.handle.file);
+    expect(lookup(run.caller, window, previouslyPlayable, {}).decisions, 0, rt::SourceReason::Unavailable, "");
+    expect(lookup(run.caller, window, {}, {}).decisions, 2, rt::SourceReason::Original, two.placement.handle.file);
     require(QFile::remove(a) && QFile::rename(bad, a), "Could not restore good fixture after rejected read");
     require(run.scan(album.path()).indexed == 1, "Restored file did not complete its retry");
     require(capture(corePath, album.path(), "a.flac").capture.evidence == forced.capture.evidence,
         "Restoring equal capture facts minted duplicate evidence");
+    expect(lookup(run.caller, window, {}, {}).decisions, 0, rt::SourceReason::Original, one.placement.handle.file);
 
     const auto away = scratch.filePath(u"away.flac"_s);
     require(QFile::rename(a, away), "Could not hide one file");

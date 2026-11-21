@@ -235,7 +235,10 @@ The capture stores its placement version, signature, assigned subjects,
 full property archive and current private evidence reference. Historical
 observations keep their original scope. The current archive records the
 fields present at the last successful read, including absence exposed by a
-retag. Failed reads are marked for retry on a later directory scan.
+retag. Failed reads are marked for retry on a later directory scan. A
+managed file is eligible for new playback selections after its current
+signature has a successful capture. Pending and failed reads retain the last
+successful metadata while other eligible sources can supply the recording.
 
 A completion checks its root epoch, native relative path, generation,
 file identity, presence and placement version. The producer compares the

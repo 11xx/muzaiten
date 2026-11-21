@@ -663,6 +663,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         outcome.fileCapture = std::move(admitted);
     } else if (defer) {
         deferFileCapture(db, *defer);
+        commit.changedLocalFiles.push_back(defer->target.handle.file);
         outcome = {readInstallation(db).frontier, true, false, {}};
     } else if (finish) {
         finishFileScan(db, *finish);

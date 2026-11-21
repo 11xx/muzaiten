@@ -255,11 +255,13 @@ PlacementUpdate updateFilePlacements(const Database &db, const UpdateFilePlaceme
         if (present != before->present || modified || change.reread) {
             handle.version = nextVersion(handle.version);
             const auto &signature = present ? *change.signature : before->signature;
+            const bool pending = before->pending || modified || change.reread || (present && before->retry);
             write(db, R"(UPDATE ops_file_placement SET version=?3,byte_size=?4,mtime_seconds=?5,
                 mtime_nanoseconds=?6,present=?7,pending=?8 WHERE root=?1 AND relative_path=?2)",
                 command.scan.root, path, handle.version, signature.size, signature.mtimeSeconds,
-                signature.mtimeNanoseconds, RowId(present), RowId(before->pending || modified || change.reread || (present && before->retry)));
-            if (present != before->present) result.changedLocalFiles.push_back(handle.file);
+                signature.mtimeNanoseconds, RowId(present), RowId(pending));
+            if (present != before->present || pending != before->pending)
+                result.changedLocalFiles.push_back(handle.file);
             if (present && before->retry)
                 write(db, "DELETE FROM ops_file_failure WHERE file_rid=?1", *identityRow(db, handle.file));
             result.changed = true;

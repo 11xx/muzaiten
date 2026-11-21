@@ -107,7 +107,11 @@ std::vector<IndexedSource> indexedSources(const Database &db, CoreView &view, st
         if (source.accepted.kind == RecordingSourceKind::File) {
             LocalSourceAddress address{std::string(textMember(*held, "locator"))};
             if (scannerManaged) {
-                Query placement(db, R"(SELECT p.present,c.recording,c.track,r.absolute_path,p.relative_path
+                Query placement(db, R"(SELECT p.present=1 AND p.pending=0 AND c.file_rid IS NOT NULL
+                    AND p.byte_size=c.byte_size AND p.mtime_seconds=c.mtime_seconds
+                    AND p.mtime_nanoseconds IS c.mtime_nanoseconds
+                    AND NOT EXISTS (SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid
+                        AND f.version=p.version), c.recording,c.track,r.absolute_path,p.relative_path
                     FROM identity i JOIN ops_file_placement p ON p.file_rid=i.rid
                     JOIN ops_file_root r ON r.root=p.root LEFT JOIN ops_file_capture c ON c.file_rid=i.rid
                     WHERE i.public_id=?1)", source.accepted.id);
@@ -116,7 +120,7 @@ std::vector<IndexedSource> indexedSources(const Database &db, CoreView &view, st
                     address.locator = std::string(root);
                     if (root != "/") address.locator += '/';
                     address.locator += placement.text(4);
-                    address.managedPresent = placement.integer(0) != 0 && !placement.null(1);
+                    address.managedPresent = placement.integer(0) != 0;
                     if (!placement.null(1)) {
                         const auto bound = placement.text(1);
                         const auto slot = placement.text(2);
