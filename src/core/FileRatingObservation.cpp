@@ -67,7 +67,11 @@ FileRatingObservation observeFileRating(const MetadataBlob::FullMetadata &metada
         field(metadata.tags, QStringLiteral("FMPS_RATING"))};
     if (!metadata.rawRatingFields)
         return {std::move(fields), State::Unsupported, {}};
-    return observeRatingFields(std::move(fields));
+    if (metadata.ratingStream ? !metadata.ratingWholeStreamFile : metadata.codec == QStringLiteral("opus"))
+        return {std::move(fields), State::Scoped, {}, metadata.ratingStream};
+    auto observed = observeRatingFields(std::move(fields));
+    observed.stream = metadata.ratingStream;
+    return observed;
 }
 
 FileRatingObservation observeRatingFields(FileRatingFields fields)

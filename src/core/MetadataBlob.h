@@ -6,6 +6,7 @@
 #include <QStringList>
 #include <QtTypes>
 #include <expected>
+#include <optional>
 
 // Complete, format-agnostic metadata captured from an audio file: every text
 // tag (including Picard/MusicBrainz and custom tags) plus the technical audio
@@ -21,6 +22,8 @@ struct FullMetadata {
     int bitDepth = 0;  // lossless sample bit depth; 0 = unknown / lossy
     QString codec;
     bool rawRatingFields = false;  // both rating fields inspected in their native header
+    std::optional<quint32> ratingStream;
+    bool ratingWholeStreamFile = false;
 
     bool operator==(const FullMetadata &) const = default;
 };

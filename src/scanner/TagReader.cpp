@@ -247,6 +247,10 @@ std::optional<ScanReadWitness> TagReader::readObserved(const std::string &native
                 set(ratingKey, header->fields.rating);
                 set(fmpsKey, header->fields.fmps);
                 metadata.rawRatingFields = true;
+                if (header->ogg) {
+                    metadata.ratingStream = header->ogg->serial;
+                    metadata.ratingWholeStreamFile = muzaiten::scanner::detail::coversOggFile(media, *header->ogg);
+                }
             }
         }
     }

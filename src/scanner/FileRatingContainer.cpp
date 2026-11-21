@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <vector>
+#include <unistd.h>
 
 namespace muzaiten::scanner::detail {
 namespace {
@@ -488,6 +489,38 @@ std::expected<RatingContainerHeader, RatingLayoutError> readRatingContainer(QFil
     if (extension == u"mp3") return mp3(file, rawWitness, replacement);
     if (extension == u"opus" || extension == u"ogg" || extension == u"oga") return opus(file, rawWitness, replacement);
     return std::unexpected(Error::Unsupported);
+}
+
+bool coversOggFile(const QFile &file, const RatingContainerHeader::OggTail &tail)
+{
+    constexpr unsigned maxPages = 8192;
+    constexpr unsigned fixedHeader = 27;
+    std::array<char, fixedHeader + 255> bytes;
+    const auto size = file.size();
+    auto offset = file.pos();
+    auto number = tail.nextPage;
+    bool continued = false;
+    for (unsigned i = 0; i < maxPages; ++i) {
+        const auto read = pread(file.handle(), bytes.data(), bytes.size(), offset);
+        if (read < fixedHeader) return false;
+        const QByteArrayView page(bytes.data(), read);
+        const auto flags = byte(page[5]);
+        const auto segments = byte(page[26]);
+        if (!page.startsWith("OggS") || page[4] != 0 || (flags & ~5u) != 0
+            || static_cast<bool>(flags & 1u) != continued || segments == 0 || read < fixedHeader + segments
+            || little32(page.sliced(14, 4)) != tail.serial || little32(page.sliced(18, 4)) != number++)
+            return false;
+        const auto lacing = page.sliced(fixedHeader, segments);
+        qsizetype body = 0;
+        for (auto octet : lacing) body += byte(octet);
+        const auto span = fixedHeader + segments + body;
+        if (span > size - offset) return false;
+        offset += span;
+        continued = byte(lacing.back()) == 255;
+        if ((flags & 4u) != 0) return offset == size && !continued;
+        if (offset == size) return false;
+    }
+    return false;
 }
 
 std::expected<void, RatingLayoutError> streamRatingTail(QFile &file, const RatingContainerHeader &header,

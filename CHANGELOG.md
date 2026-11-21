@@ -25,7 +25,8 @@
   values across restart, including zero, blanks and conflicting values.
   A private staging primitive verifies exact set or clear operations on
   qualified FLAC, MP3 and Opus files against their original metadata and
-  audio bytes.
+  audio bytes. Opus captures keep first-stream fields separate from
+  qualified whole-file ratings.
 
 - The isolated runtime can resolve an occurrence and its upcoming sources
   from a Core-published snapshot of accepted bindings. Source decisions

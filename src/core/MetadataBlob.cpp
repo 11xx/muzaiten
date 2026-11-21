@@ -44,6 +44,10 @@ QByteArray toJson(const MetadataBlob::FullMetadata &metadata)
     root.insert(QString::fromLatin1(kTechKey), tech);
     if (metadata.rawRatingFields)
         root.insert(QString::fromLatin1(kRawRatingsKey), true);
+    if (metadata.ratingStream) {
+        root.insert(QStringLiteral("ratingStream"), static_cast<qint64>(*metadata.ratingStream));
+        root.insert(QStringLiteral("ratingWholeStreamFile"), metadata.ratingWholeStreamFile);
+    }
     return QJsonDocument(root).toJson(QJsonDocument::Compact);
 }
 
@@ -69,6 +73,11 @@ MetadataBlob::FullMetadata fromJson(const QJsonObject &root)
     metadata.bitDepth = tech.value(QString::fromLatin1(kBitDepthKey)).toInt();
     metadata.codec = tech.value(QString::fromLatin1(kCodecKey)).toString();
     metadata.rawRatingFields = root.value(QString::fromLatin1(kRawRatingsKey)).toBool();
+    const auto stream = root.value(QStringLiteral("ratingStream")).toInteger(-1);
+    if (stream >= 0 && stream <= std::numeric_limits<quint32>::max()) {
+        metadata.ratingStream = static_cast<quint32>(stream);
+        metadata.ratingWholeStreamFile = root.value(QStringLiteral("ratingWholeStreamFile")).toBool();
+    }
     return metadata;
 }
 
@@ -166,6 +175,13 @@ std::expected<FullMetadata, DecodeError> decodeChecked(const QByteArray &blob, q
     const auto rawRatings = root.value(QString::fromLatin1(kRawRatingsKey));
     if (!rawTags.isObject() || (!rawRatings.isUndefined() && !rawRatings.isBool()))
         return std::unexpected(DecodeError::InvalidArchive);
+    const auto stream = root.value(QStringLiteral("ratingStream"));
+    const auto whole = root.value(QStringLiteral("ratingWholeStreamFile"));
+    if (!stream.isUndefined() || !whole.isUndefined()) {
+        const auto serial = stream.toInteger(-1);
+        if (!rawRatings.toBool() || serial < 0 || serial > std::numeric_limits<quint32>::max() || !whole.isBool())
+            return std::unexpected(DecodeError::InvalidArchive);
+    }
     for (auto it = tags.constBegin(); it != tags.constEnd(); ++it) {
         const auto values = it.value().toArray();
         if (it.key().isEmpty() || !it.value().isArray())

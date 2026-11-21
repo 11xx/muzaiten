@@ -209,7 +209,7 @@ def check(root, caller, core):
         assert (observed["exact"], observed["legacy"]) == (85, 90), observed
         assert observed["fields"] == rating_fields("85", "0.85")
         historical = invoke("legacy-archive", source)
-        assert historical == dict(status="unsupported", exact=None, legacy=90, fields=observed["fields"]), historical
+        assert historical == dict(status="unsupported", exact=None, legacy=90, stream=None, fields=observed["fields"]), historical
 
     for name, score, raw, fmps in [("zero", 0, "0", "0.00"), ("low", 1, None, "0.010"),
                                    ("odd", 87, "87", None), ("high", 99, "99", None),
@@ -240,6 +240,27 @@ def check(root, caller, core):
     unused_spelling = stage_root / "spelling.flac"
     prepare(spelling, 87, unused_spelling, "already-matching", rating_fields("087", "0.8700"))
     assert not unused_spelling.exists()
+
+    for name, first_rating, next_rating, duration in [
+        ("conflicting-stream", "40", "90", 0.2),
+        ("missing-first", None, "90", 0.2),
+        ("equal-stream", "40", "40", 0.2),
+        ("late-next-stream", "40", "90", 120),
+    ]:
+        first, second = stage_root / "first.opus", stage_root / "second.opus"
+        media(first, first_rating, duration=duration)
+        media(second, next_rating, frequency=912)
+        only = invoke("observe", first)
+        assert only["status"] == ("exact" if first_rating else "missing") and only["stream"] is not None, only
+        chained = media_root / f"{name}.opus"
+        chained.write_bytes(first.read_bytes() + second.read_bytes())
+        first.unlink()
+        second.unlink()
+        scoped = invoke("observe", chained)
+        assert (scoped["status"], scoped["exact"], scoped["stream"], scoped["fields"]) == (
+            "stream-scoped", None, only["stream"], rating_fields(first_rating)), scoped
+        expected_core[chained.name] = dict(exact=None, **rating_fields(first_rating))
+        prepare(chained, 87, stage_root / "unusable.opus", "unsupported")
 
     originals = {path: sha(path) for path in media_root.iterdir()}
     if core is not None:

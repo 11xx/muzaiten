@@ -68,14 +68,15 @@ QJsonObject rating(const FileRatingObservation &observed, int legacy)
     case FileRatingObservation::State::Invalid: state = u"invalid"_s; break;
     case FileRatingObservation::State::Unsupported: state = u"unsupported"_s; break;
     case FileRatingObservation::State::Ambiguous: state = u"ambiguous"_s; break;
+    case FileRatingObservation::State::Scoped: state = u"stream-scoped"_s; break;
     }
-    return {{u"status"_s, state}, {u"fields"_s, fields(observed.fields)},
+    return {{u"status"_s, state}, {u"stream"_s, observed.stream ? QJsonValue(qint64(*observed.stream)) : QJsonValue(QJsonValue::Null)}, {u"fields"_s, fields(observed.fields)},
         {u"exact"_s, observed.value ? QJsonValue(*observed.value) : QJsonValue(QJsonValue::Null)},
         {u"legacy"_s, legacy}};
 }
 
 struct Cost {
-    long long read = 0, wrote = 0;
+    long long read = 0, wrote = 0, readCalls = 0;
     Clock::time_point start = Clock::now();
 
     Cost()
@@ -86,6 +87,7 @@ struct Cost {
         while (io >> label >> amount) {
             if (label == "rchar:") read = amount;
             if (label == "wchar:") wrote = amount;
+            if (label == "syscr:") readCalls = amount;
         }
     }
 
@@ -94,7 +96,7 @@ struct Cost {
         rusage usage{};
         require(getrusage(RUSAGE_SELF, &usage) == 0, "Missing caller resources");
         return {{u"read"_s, read - before.read}, {u"written"_s, wrote - before.wrote},
-            {u"peakKiB"_s, static_cast<qint64>(usage.ru_maxrss)},
+            {u"readCalls"_s, readCalls - before.readCalls}, {u"peakKiB"_s, static_cast<qint64>(usage.ru_maxrss)},
             {u"ms"_s, std::chrono::duration<double, std::milli>(start - before.start).count()}};
     }
 };

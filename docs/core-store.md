@@ -447,7 +447,14 @@ A current Core file capture exposes the raw presence and ordered text values
 of `RATING` and `FMPS_RATING`. The native header read preserves blanks and
 repeats. Historical property-map archives and unqualified headers retain
 whatever TagLib reported with unsupported coverage. A fresh qualified read
-can establish the fields without a schema change.
+can establish the fields. Opus captures identify the inspected stream by its
+Ogg serial. A walk of at most 8,192 audio page headers checks continuity and
+requires the stream to end at the physical end of the file. It reads up to
+282 bytes per page, skipping packet payloads without hashing, decoding or
+checking their CRC. A chain, multiplexed stream, incomplete walk or older
+boolean-only Opus capture yields scoped evidence with no whole-file value,
+even when the first stream has no rating or all its values agree. The
+explicit target verifier checks every page and checksum before staging.
 
 `RATING` uses unsigned ASCII integer text from 0 through 100.
 `FMPS_RATING` uses unsigned ASCII decimal text from 0 through 1 with
@@ -491,6 +498,7 @@ single-stream Opus with isolated comment pages. Opus edits that require
 changing the comment page count or redistributing data across page boundaries
 can be refused. Other containers, alternate rating layouts and headers
 beyond the resource limits can yield a refused staging result. Native reads
-remain bounded to tag headers. Explicit staging and verification stream the
+remain bounded to tag headers and the Opus page-header walk. Explicit
+staging and verification stream the
 tail without decoding it. Creating a stage leaves source publication and
 any durable intent to the caller.

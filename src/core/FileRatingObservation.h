@@ -13,11 +13,12 @@ struct FileRatingFields {
 };
 
 struct FileRatingObservation {
-    enum class State { Missing, Exact, Invalid, Unsupported, Ambiguous };
+    enum class State { Missing, Exact, Invalid, Unsupported, Ambiguous, Scoped };
 
     FileRatingFields fields;
     State state;
     std::optional<int> value;
+    std::optional<quint32> stream = {};
 };
 
 [[nodiscard]] FileRatingObservation observeFileRating(const MetadataBlob::FullMetadata &metadata);
