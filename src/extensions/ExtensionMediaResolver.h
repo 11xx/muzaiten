@@ -1,15 +1,40 @@
 #pragma once
 
+#include "extensions/ExtensionTypes.h"
 #include "player/MediaResolver.h"
+
+#include <QJsonObject>
+#include <functional>
+#include <optional>
+
+struct ExtensionMediaHooks {
+    using Request = std::function<Async::RequestId(QString, QString, QJsonObject,
+                                                   std::function<void(Async::Result<QJsonObject>)>)>;
+    Request request;
+    std::function<void(Async::RequestId)> cancel;
+    std::function<bool(const QString &extensionId)> hasLeaseGrant;
+    std::function<bool(const QString &extensionId)> requiresConnection;
+    std::function<bool(const QString &extensionId)> hasConnection;
+    std::function<std::optional<ExtensionConnectionRef>(const QString &extensionId)> activeConnection;
+    std::function<quint64(const QString &extensionId)> processGeneration;
+    std::function<bool(const QString &extensionId, QString *errorOut)> canAdmitPlayback;
+    std::function<bool(const MediaLease &lease)> registerLease;
+    std::function<void(const MediaLease &lease)> releaseLease;
+    std::function<Async::RequestId(const MediaLease &lease, MediaResolver::CheckDone done)> checkLease;
+};
 
 class ExtensionMediaResolver final : public MediaResolver {
 public:
-    using Request = std::function<Async::RequestId(QString, QString, QJsonObject,
-                                                  std::function<void(Async::Result<QJsonObject>)>)>;
-    ExtensionMediaResolver(Request request, std::function<void(Async::RequestId)> cancel);
+    explicit ExtensionMediaResolver(ExtensionMediaHooks hooks);
     Async::RequestId resolve(const Track &track, ResolvePurpose purpose, Done done) override;
+    Async::RequestId resolve(const Track &track, ResolvePurpose purpose,
+                             const QualityPolicy &policy, Done done) override;
     void cancel(Async::RequestId request) override;
+    Async::RequestId checkLease(const MediaLease &lease, CheckDone done) override;
+    void releaseLease(const MediaLease &lease) override;
+    void setLeaseInvalidatedCallback(LeaseInvalidated callback) override;
+    void notifyLeaseInvalidated(const QString &extensionId, const QString &leaseId, const QString &reason);
 private:
-    Request m_request;
-    std::function<void(Async::RequestId)> m_cancel;
+    ExtensionMediaHooks m_hooks;
+    LeaseInvalidated m_invalidated;
 };

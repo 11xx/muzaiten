@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/Track.h"
+#include "player/MediaResolver.h"
 #include "player/PlaybackSessionEvent.h"
 #include "playback/PlaybackBackend.h"
 
@@ -12,7 +13,21 @@ class PlaybackSessionTracker final : public QObject {
 public:
     explicit PlaybackSessionTracker(QObject *parent = nullptr);
     void stage(const Track &track, const QJsonObject &context, bool userInitiated, quint64 sessionGeneration = 0);
+    void stage(const Track &track, const PlayableSource &source, bool userInitiated, quint64 sessionGeneration = 0);
     void gapless(const Track &track, const QJsonObject &context, quint64 sessionGeneration = 0);
+    void gapless(const Track &track, const PlayableSource &source, quint64 sessionGeneration = 0);
+    void recordResolveFailed(const Track &track, const QString &errorCode, const MediaRendition &requestedRendition,
+                             const QString &connectionId, qint64 connectionGeneration,
+                             bool userInitiated, quint64 sessionGeneration = 0);
+    // Keep the logical session alive across output profile/sink switches or
+    // in-place lease revalidation without resetting rendered progress or
+    // emitting spurious seeks.
+    void beginOutputSwitch(qint64 positionMs);
+    void updateSource(const PlayableSource &source);
+    void finishOutputSwitch(qint64 positionMs);
+    bool inOutputSwitch() const { return m_outputSwitch; }
+    QString currentSessionId() const { return m_started ? m_event.sessionId : QString(); }
+    bool attachListenId(const QString &sessionId, const QString &listenId);
     void stateChanged(PlaybackBackend::State state);
     void sample(qint64 positionMs);
     void seek(qint64 fromMs, qint64 toMs);
@@ -22,12 +37,17 @@ signals:
 private:
     void begin(const QString &gaplessFrom = {});
     void emitEvent(PlaybackSessionEvent::Kind kind);
+    void applySource(const PlayableSource &source);
     PlaybackSessionEvent m_event;
     PlaybackBackend::State m_state = PlaybackBackend::State::Stopped;
     QElapsedTimer m_clock;
+    QElapsedTimer m_gaplessElapsed;
     qint64 m_lastPosition = -1;
     qint64 m_lastProgress = 0;
+    qint64 m_gaplessPrevPositionMs = -1;
     bool m_started = false;
     bool m_staged = false;
     bool m_pendingSeek = false;
+    bool m_awaitingGaplessBaseline = false;
+    bool m_outputSwitch = false;
 };

@@ -84,9 +84,17 @@ public:
     explicit PlayerCore(PlaybackBackend *backend, QObject *parent = nullptr);
     ~PlayerCore() override;
     void setMediaResolver(MediaResolver *resolver);
+    void setQualityPolicy(QualityPolicy policy);
+    const QualityPolicy &qualityPolicy() const { return m_qualityPolicy; }
+    void setLongPauseThresholdMs(qint64 thresholdMs) { m_longPauseThresholdMs = std::max<qint64>(0, thresholdMs); }
+    void setClock(std::function<qint64()> clock) { m_clock = std::move(clock); }
     quint64 playbackSessionGeneration() const { return m_playbackSessionGeneration; }
     QString currentOccurrenceId() const;
     quint64 queueRevision() const { return m_queueRevision; }
+    QString currentPlaybackSessionId() const;
+    const PlayableSource &activeSource() const { return m_activeSource; }
+    void attachListenId(const QString &sessionId, const QString &listenId);
+    void resumeCurrentAfterOutputSwitch(int index, qint64 positionMs, bool playing);
     void finishPlaybackSession(PlaybackSessionEvent::EndReason reason);
     void seekTo(qint64 positionMs);
 
@@ -292,12 +300,21 @@ private:
     void resetShuffleState();
 
     void consumePendingStagedStart();
-    void playCurrent(bool notifyScrobbler, bool startPaused, bool stagedStart = false);
+    void playCurrent(bool notifyScrobbler, bool startPaused, bool stagedStart = false,
+                     ResolvePurpose purpose = ResolvePurpose::Play);
     void startTrack(const Track &track, const QString &playbackPath, bool notifyScrobbler,
                     bool startPaused, const PlaybackStartPlan &plan);
     void startResolvedTrack(const Track &track, const PlayableSource &source, bool notifyScrobbler,
                             bool startPaused, const PlaybackStartPlan &plan, bool stagedStart = false);
     void cancelMediaResolution();
+    void releaseActiveLease();
+    void releasePreparedLease();
+    void schedulePreparedLeaseTimer();
+    void revalidatePreparedLease();
+    void revalidateAndResumeActive(qint64 resumePositionMs, bool playing);
+    void onLeaseInvalidated(const QString &extensionId, const QString &leaseId, const QString &reason);
+    qint64 nowMs() const;
+    bool sourceUsable(const PlayableSource &source) const;
     void skipCurrentTrack();
     void collapsePlayNextIfStale();
     void scheduleStopAfterDeadlineWakeup();
@@ -314,10 +331,20 @@ private:
     PlaybackSessionTracker *m_sessionTracker = nullptr;
     Async::RequestId m_resolveRequest = 0;
     Async::RequestId m_prepareResolveRequest = 0;
+    Async::RequestId m_leaseCheckRequest = 0;
+    Async::RequestId m_preparedCheckRequest = 0;
     quint64 m_startGeneration = 0;
     quint64 m_playbackSessionGeneration = 0;
     bool m_startUserInitiated = true;
     qsizetype m_resolutionFailures = 0;
+    QualityPolicy m_qualityPolicy;
+    std::function<qint64()> m_clock;
+    qint64 m_longPauseThresholdMs = 60000;
+    qint64 m_pausedAtMs = 0;
+    qint64 m_pausedPositionMs = 0;
+    bool m_activeLeaseInvalidated = false;
+    bool m_preparedLeaseInvalidated = false;
+    QTimer m_preparedLeaseTimer;
     PlayableSource m_activeSource;
     PlayableSource m_preparedSource;
     QString m_preparedOccurrenceId;

@@ -2,6 +2,7 @@
 
 #include "extensions/CatalogueObservation.h"
 #include "extensions/ExtensionArtwork.h"
+#include "extensions/ExtensionLibrary.h"
 #include "extensions/ExtensionSecrets.h"
 #include <atomic>
 
@@ -81,7 +82,15 @@ public:
     void closeCatalogueRoute(QUuid route);
     void cancel(Async::RequestId request);
     MediaResolver &resolver();
+    bool isStorageHealthy() const;
+    bool canAdmitReportablePlayback(const QString &extensionId, QString *errorOut = nullptr) const;
     void recordSessionEvent(const PlaybackSessionEvent &event);
+    void correlateSessionListen(const QString &extensionId, const QString &sessionId,
+                                const QString &listenId, const QString &recordingId,
+                                const QString &occurrenceId, const QString &connectionId,
+                                std::function<void(bool, QString)> done = {});
+    void setQueueBridge(ExtensionQueueBridge bridge);
+    void bindCatalogueOwner(muzaiten::domain::DomainCoordinator &owner);
     void shutdown(std::chrono::milliseconds budget, std::function<void(bool)> done);
     QJsonObject handleIpc(const QString &command, const QJsonObject &args);
 signals:
@@ -95,7 +104,6 @@ signals:
 private:
     friend class AppCore;
     friend class RuntimeHost;
-    void bindCatalogueOwner(muzaiten::domain::DomainCoordinator &owner);
     ExtensionSecrets &nativeSecrets();
     class Impl;
     std::unique_ptr<Impl> d;

@@ -11,6 +11,7 @@
 
 #include "app/AppPaths.h"
 #include "core/FoldKey.h"
+#include "core/MediaRef.h"
 #include "core/GenreTags.h"
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
@@ -461,6 +462,17 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         emit scrobbleCredentialsChanged({});
     });
     m_player->setMediaResolver(&m_extensions->resolver());
+    m_extensions->setQueueBridge({
+        .currentQueue = [this]() { return m_player ? m_player->queue() : QVector<Track>{}; },
+        .enqueueTracks = [this](const QVector<Track> &tracks, bool playNext) {
+            if (m_shutdownStarted || tracks.isEmpty() || !m_player || !m_queueSession) return;
+            m_queueSession->markQueueAsSpontaneous();
+            m_queueSession->setPlaylistMirrorSuppressed(true);
+            if (playNext) m_player->playTracksNext(tracks);
+            else m_player->appendTracks(tracks);
+            m_queueSession->setPlaylistMirrorSuppressed(false);
+        },
+    });
     connect(m_player, &PlayerCore::playbackSessionEvent, m_extensions, &ExtensionHost::recordSessionEvent);
     connect(m_extensions, &ExtensionHost::notice, this, &AppCore::notice);
     connect(m_extensions, &ExtensionHost::actionReady, this, [this](const ActionResult &result) {
@@ -506,8 +518,23 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
             }
         };
         if (m_selectedHistory) recordSelectedListen(track, startedAtSecs, owed, accepted);
-        else m_historyWriter->recordListen(track, startedAtSecs, owed,
-            [accepted](Async::Result<qint64> result) { if (result.ok()) accepted(); });
+        else {
+            const QString sessionId = m_player ? m_player->currentPlaybackSessionId() : QString{};
+            const QString connectionId = m_player ? m_player->activeSource().connectionId : QString{};
+            m_historyWriter->recordListen(track, startedAtSecs, owed,
+                [this, track, sessionId, connectionId, accepted](Async::Result<qint64> result) {
+                    if (result.ok()) {
+                        if (const auto ref = MediaRef::fromUri(track.path); ref && !sessionId.isEmpty() && m_extensions) {
+                            const QString listenId = QStringLiteral("legacy:%1").arg(*result.value);
+                            if (m_player) m_player->attachListenId(sessionId, listenId);
+                            m_extensions->correlateSessionListen(ref->extensionId, sessionId, listenId,
+                                track.localCatalogue ? track.localCatalogue->recording : QString{},
+                                track.queueOccurrenceId, connectionId);
+                        }
+                        accepted();
+                    }
+                });
+        }
     });
 
     m_playEventRecorder = new PlayEventRecorder(this);

@@ -1,0 +1,86 @@
+#pragma once
+
+#include "core/Track.h"
+#include "domain/CoreStore.h"
+#include "domain/DomainCommands.h"
+#include "extensions/ExtensionTypes.h"
+
+#include <QByteArray>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QString>
+#include <QStringList>
+#include <QVector>
+
+#include <expected>
+#include <functional>
+#include <optional>
+#include <vector>
+
+struct ExtensionQueueBridge {
+    std::function<QVector<Track>()> currentQueue;
+    std::function<void(const QVector<Track> &tracks, bool playNext)> enqueueTracks;
+};
+
+namespace ExtensionLibrary {
+
+inline constexpr int maxPageLimit = 64;
+inline constexpr int defaultPageLimit = 50;
+inline constexpr int maxEnqueueItems = 200;
+inline constexpr qsizetype maxCursorsPerExtension = 64;
+
+struct CursorState {
+    quint64 processGeneration = 0;
+    QString connectionId;
+    qint64 connectionGeneration = 0;
+    QByteArray queryDigest;
+    qsizetype offset = 0;
+};
+
+struct ReadRequest {
+    enum class Query { Sources, Personal, QueueOccurrences };
+    Query query = Query::Sources;
+    int limit = defaultPageLimit;
+    QString cursor;
+    QStringList listings;
+    QStringList subjects;
+    bool includeFileLocators = false;
+    QByteArray queryDigest;
+};
+
+struct ReadResponse {
+    quint64 revision = 0;
+    QJsonArray items;
+    bool hasMore = false;
+    qsizetype nextOffset = 0;
+};
+
+struct ParsedCommand {
+    QString operationId;
+    QString commandName;
+    muzaiten::domain::CoreCommand coreCommand;
+    QVector<Track> enqueueTracks;
+    bool playNext = false;
+};
+
+std::expected<ReadRequest, QString> parseReadRequest(const QJsonObject &params, bool allowFileLocators);
+
+std::expected<ReadResponse, QString> executeRead(const muzaiten::domain::CorePath &corePath,
+                                                 const QString &extensionId,
+                                                 const QString &connectionId,
+                                                 const ReadRequest &request,
+                                                 qsizetype offset,
+                                                 bool allowFileLocators,
+                                                 const QVector<Track> &liveQueueFallback);
+
+std::expected<ParsedCommand, QString> parseCommandRequest(const QString &extensionId,
+                                                          const QString &connectionId,
+                                                          const QJsonObject &params);
+
+QString mapCoreError(const muzaiten::domain::CoreError &error);
+
+QJsonObject formatCommandReply(const ParsedCommand &parsed,
+                               const muzaiten::domain::CoreCommandOutcome &outcome,
+                               const std::optional<ExtensionConnectionRef> &connection);
+
+} // namespace ExtensionLibrary

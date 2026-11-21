@@ -832,6 +832,7 @@ set(MUZAITEN_RUNTIME_SOURCES
     src/extensions/ExtensionArtworkWorker.cpp
     src/extensions/ExtensionHost.cpp
     src/extensions/ExtensionCatalogueWire.cpp
+    src/extensions/ExtensionLibrary.cpp
     src/extensions/ExtensionSecrets.cpp
     src/scrobble/ScrobbleSessions.cpp
     src/extensions/ExtensionSecretVault.cpp

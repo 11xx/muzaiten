@@ -35,11 +35,14 @@ QString requestError(const QString &method, const QJsonObject &error, const std:
 {
     using namespace Qt::StringLiterals;
     const bool resource = method == "resource.fetch"_L1 || method == "resource.consumed"_L1;
-    if (resource || method == "catalogue.page"_L1 || method == "catalogue.search"_L1 || method == "catalogue.detail"_L1) {
+    const bool mediaOrLease = method == "media.resolve"_L1 || method == "lease.check"_L1 || method == "lease.release"_L1;
+    if (resource || mediaOrLease || method == "catalogue.page"_L1 || method == "catalogue.search"_L1 || method == "catalogue.detail"_L1) {
         if ((error.contains(QStringLiteral("connection")) || error.contains(QStringLiteral("generation")))
             && ExtensionConnectionRef::read(error) != scope) return QStringLiteral("stale_connection");
         const auto code = error.value(QStringLiteral("code")).toString();
         if (resource && (code == "resource_unavailable"_L1 || code == "stale_ticket"_L1)) return code;
+        if (mediaOrLease && (code == "rendition_unavailable"_L1 || code == "lease_unavailable"_L1
+                             || code == "source_unavailable"_L1)) return code;
         for (const auto &known : {QStringLiteral("unknown_item"), QStringLiteral("stale_cursor"),
                  QStringLiteral("stale_connection"), QStringLiteral("needs_sign_in"), QStringLiteral("upstream_unavailable"),
                  QStringLiteral("storage_unavailable"), QStringLiteral("unavailable"), QStringLiteral("canceled"),
@@ -77,6 +80,13 @@ bool ExtensionProcess::idle() const { return m_pending.isEmpty() && m_cancelOuts
 bool ExtensionProcess::start()
 {
     if (running()) return true;
+    for (const auto &cap : m_manifest.status.granted) {
+        if (!m_manifest.status.capabilities.contains(cap)
+            && !m_manifest.status.availableOptional.contains(cap)) {
+            fail(QStringLiteral("undeclared_capability_grant"));
+            return false;
+        }
+    }
     for (const auto &directory : {m_data, m_state, m_cache}) {
         if (!QDir().mkpath(directory)) { fail(QStringLiteral("extension_directory_failed")); return false; }
     }
@@ -379,7 +389,9 @@ void ExtensionProcess::receive(const QJsonObject &message)
     } else if (type == QStringLiteral("notify")) {
         const auto name = message.value(QStringLiteral("name")).toString();
         const auto data = message.value(QStringLiteral("data"));
-        if (!data.isObject() || (name != QStringLiteral("status") && name != QStringLiteral("work.status"))) {
+        if (!data.isObject()
+            || (name != QStringLiteral("status") && name != QStringLiteral("work.status")
+                && name != QStringLiteral("lease.invalidated"))) {
             fail(QStringLiteral("extension_protocol_error")); return;
         }
         if (name == QStringLiteral("status") && !data.toObject().contains(QStringLiteral("capability"))) {

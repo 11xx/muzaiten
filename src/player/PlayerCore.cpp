@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <utility>
 
@@ -27,11 +28,36 @@ Track queueOccurrence(Track track, const QVector<Track> &queue)
     return track;
 }
 
-bool usableSource(const PlayableSource &source)
+void applySourceMetadata(Track &track, const PlayableSource &source)
 {
-    return !source.url.isEmpty() && (source.expiresAtMs == 0
-        || source.expiresAtMs > QDateTime::currentMSecsSinceEpoch() + 30000);
+    if (!source.listingId.isEmpty()) track.extensionListingId = source.listingId;
+    if (!source.connectionId.isEmpty()) track.extensionConnectionId = source.connectionId;
+    if (!source.sourceAttribution.isEmpty()) track.sourceAttribution = source.sourceAttribution;
+    if (!source.artwork.ref.isEmpty()) {
+        track.extensionArtworkRef = source.artwork.ref;
+        track.extensionArtworkSha256 = source.artwork.sha256;
+        track.extensionArtworkWidth = source.artwork.width;
+        track.extensionArtworkHeight = source.artwork.height;
+    }
 }
+
+PlayableSource localSource(const QUrl &url)
+{
+    PlayableSource source;
+    source.url = url;
+    source.local = true;
+    return source;
+}
+}
+
+qint64 PlayerCore::nowMs() const
+{
+    return m_clock ? m_clock() : QDateTime::currentMSecsSinceEpoch();
+}
+
+bool PlayerCore::sourceUsable(const PlayableSource &source) const
+{
+    return !source.url.isEmpty() && (source.expiresAtMs == 0 || source.expiresAtMs > nowMs() + 30000);
 }
 
 PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
@@ -47,6 +73,7 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
     connect(m_backend, &PlaybackBackend::errorOccurred, this, [this](const QString &error) {
         m_sessionTracker->end(PlaybackSessionEvent::EndReason::Error, error);
     });
+    connect(m_backend, &PlaybackBackend::aboutToNeedNext, this, &PlayerCore::revalidatePreparedLease);
     connect(m_backend, &PlaybackBackend::preparedTrackStarted, this, &PlayerCore::onPreparedTrackStarted);
     connect(m_backend, &PlaybackBackend::finished, this, &PlayerCore::onFinished);
     connect(m_backend, &PlaybackBackend::stateChanged, this, [this](PlaybackBackend::State state) {
@@ -54,8 +81,17 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
         // not reset it merely because a track was selected or preroll began.
         if (state == PlaybackBackend::State::Playing) {
             m_skipDsdTakeoverBlock = false;
+            m_pausedAtMs = 0;
+        } else if (state == PlaybackBackend::State::Paused) {
+            if (m_pausedAtMs == 0) m_pausedAtMs = nowMs();
+            m_pausedPositionMs = std::max<qint64>(0, m_backend->position());
+        } else if (state == PlaybackBackend::State::Stopped) {
+            m_pausedAtMs = 0;
         }
     });
+    m_preparedLeaseTimer.setSingleShot(true);
+    m_preparedLeaseTimer.setTimerType(Qt::PreciseTimer);
+    connect(&m_preparedLeaseTimer, &QTimer::timeout, this, &PlayerCore::revalidatePreparedLease);
     connect(this, &PlayerCore::queueChanged, this, [this]() { ++m_queueRevision; });
     connect(this, &PlayerCore::queueReset, this, [this]() { ++m_queueRevision; });
     m_stopAfterTimer.setSingleShot(true);
@@ -69,13 +105,331 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
 PlayerCore::~PlayerCore()
 {
     cancelMediaResolution();
+    releasePreparedLease();
+    releaseActiveLease();
+    if (m_mediaResolver) m_mediaResolver->setLeaseInvalidatedCallback({});
     m_sessionTracker->end(PlaybackSessionEvent::EndReason::Shutdown);
 }
 
 void PlayerCore::setMediaResolver(MediaResolver *resolver)
 {
     cancelMediaResolution();
+    releasePreparedLease();
+    releaseActiveLease();
+    if (m_mediaResolver) m_mediaResolver->setLeaseInvalidatedCallback({});
     m_mediaResolver = resolver;
+    if (m_mediaResolver) {
+        QPointer<PlayerCore> guard(this);
+        m_mediaResolver->setLeaseInvalidatedCallback(
+            [guard](const QString &extensionId, const QString &leaseId, const QString &reason) {
+                if (guard) guard->onLeaseInvalidated(extensionId, leaseId, reason);
+            });
+    }
+}
+
+void PlayerCore::setQualityPolicy(QualityPolicy policy)
+{
+    if (m_qualityPolicy == policy) return;
+    m_qualityPolicy = std::move(policy);
+    releasePreparedLease();
+    m_preparedLeaseInvalidated = true;
+    m_backend->prepareNext({});
+    prepareNext();
+    if (isExtensionMedia(m_currentTrack.path) && m_backend->hasSource()) {
+        m_activeLeaseInvalidated = true;
+        if (m_backend->state() == PlaybackBackend::State::Playing) {
+            revalidateAndResumeActive(std::max<qint64>(0, m_backend->position()), true);
+        } else {
+            releaseActiveLease();
+        }
+    }
+}
+
+QString PlayerCore::currentPlaybackSessionId() const
+{
+    return m_sessionTracker->currentSessionId();
+}
+
+void PlayerCore::attachListenId(const QString &sessionId, const QString &listenId)
+{
+    m_sessionTracker->attachListenId(sessionId, listenId);
+}
+
+void PlayerCore::releaseActiveLease()
+{
+    const auto check = std::exchange(m_leaseCheckRequest, 0);
+    if (m_mediaResolver && check) m_mediaResolver->cancel(check);
+    if (m_activeSource.lease.valid() && m_mediaResolver)
+        m_mediaResolver->releaseLease(m_activeSource.lease);
+    m_activeSource.lease = {};
+    m_activeLeaseInvalidated = false;
+}
+
+void PlayerCore::releasePreparedLease()
+{
+    m_preparedLeaseTimer.stop();
+    const auto check = std::exchange(m_preparedCheckRequest, 0);
+    if (m_mediaResolver && check) m_mediaResolver->cancel(check);
+    if (m_preparedSource.lease.valid() && m_mediaResolver)
+        m_mediaResolver->releaseLease(m_preparedSource.lease);
+    m_preparedSource.lease = {};
+    m_preparedLeaseInvalidated = false;
+}
+
+void PlayerCore::schedulePreparedLeaseTimer()
+{
+    m_preparedLeaseTimer.stop();
+    if (m_preparedSource.expiresAtMs <= 0 || !m_preparedSource.lease.valid())
+        return;
+    const qint64 delay = m_preparedSource.expiresAtMs - nowMs() - 35000;
+    if (delay <= 0) {
+        m_preparedLeaseTimer.start(0);
+    } else if (delay < std::numeric_limits<int>::max()) {
+        m_preparedLeaseTimer.start(static_cast<int>(delay));
+    }
+}
+
+void PlayerCore::revalidatePreparedLease()
+{
+    if (!m_mediaResolver || m_preparedOccurrenceId.isEmpty()) return;
+    const int target = m_preparedNext.index;
+    if (target < 0 || target >= m_queue.size()
+        || m_queue.at(target).queueOccurrenceId != m_preparedOccurrenceId) return;
+    const Track candidate = m_queue.at(target);
+    if (!isExtensionMedia(candidate.path)) return;
+    const quint64 generation = m_prepareNextGeneration;
+    const QString occurrenceId = candidate.queueOccurrenceId;
+
+    const auto startReResolve = [this, generation, candidate, occurrenceId]() {
+        if (generation != m_prepareNextGeneration || m_preparedOccurrenceId != occurrenceId) return;
+        releasePreparedLease();
+        m_backend->prepareNext({});
+        const auto prev = std::exchange(m_prepareResolveRequest, 0);
+        if (prev && m_mediaResolver) m_mediaResolver->cancel(prev);
+        QPointer<PlayerCore> guard(this);
+        MediaResolver *resolver = m_mediaResolver;
+        const auto completed = std::make_shared<bool>(false);
+        const auto req = m_mediaResolver->resolve(candidate, ResolvePurpose::Revalidate, m_qualityPolicy,
+            [guard, resolver, completed, generation, candidate](Async::Result<PlayableSource> result) {
+                *completed = true;
+                if (!guard || generation != guard->m_prepareNextGeneration
+                    || candidate.queueOccurrenceId != guard->m_preparedOccurrenceId) {
+                    if (result.ok() && result.value->lease.valid() && resolver)
+                        resolver->releaseLease(result.value->lease);
+                    return;
+                }
+                guard->m_prepareResolveRequest = 0;
+                if (!result.ok() || !guard->sourceUsable(*result.value)) {
+                    if (result.ok() && result.value->lease.valid() && resolver)
+                        resolver->releaseLease(result.value->lease);
+                    guard->m_preparedSource = {};
+                    guard->m_backend->prepareNext({});
+                    return;
+                }
+                guard->m_preparedSource = *result.value;
+                guard->m_preparedLeaseInvalidated = false;
+                guard->m_backend->setSourceIdentity(candidate.path, result.value->url);
+                guard->m_backend->prepareNextWithLease(result.value->url, result.value->expiresAtMs);
+                guard->schedulePreparedLeaseTimer();
+            });
+        if (!*completed) m_prepareResolveRequest = req;
+    };
+
+    if (m_preparedLeaseInvalidated || !sourceUsable(m_preparedSource) || !m_preparedSource.lease.valid()) {
+        startReResolve();
+        return;
+    }
+    if (m_preparedCheckRequest) return;
+    QPointer<PlayerCore> guard(this);
+    const auto completed = std::make_shared<bool>(false);
+    const auto req = m_mediaResolver->checkLease(m_preparedSource.lease,
+        [guard, completed, generation, occurrenceId, startReResolve](Async::Result<LeaseCheckResult> result) {
+            *completed = true;
+            if (!guard || generation != guard->m_prepareNextGeneration
+                || guard->m_preparedOccurrenceId != occurrenceId) return;
+            guard->m_preparedCheckRequest = 0;
+            if (result.ok() && result.value->expiresAtMs > guard->nowMs() + 30000) {
+                guard->m_preparedSource.expiresAtMs = result.value->expiresAtMs;
+                if (guard->m_preparedSource.lease.valid())
+                    guard->m_preparedSource.lease.expiresAtMs = result.value->expiresAtMs;
+                guard->m_preparedLeaseInvalidated = false;
+                guard->m_backend->prepareNextWithLease(guard->m_preparedSource.url, guard->m_preparedSource.expiresAtMs);
+                guard->schedulePreparedLeaseTimer();
+                return;
+            }
+            startReResolve();
+        });
+    if (!*completed) m_preparedCheckRequest = req;
+}
+
+void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing)
+{
+    if (!m_mediaResolver || m_queueIndex < 0 || m_queueIndex >= m_queue.size()) return;
+    const Track track = m_queue.at(m_queueIndex);
+    if (!isExtensionMedia(track.path)) return;
+    const auto prevResolve = std::exchange(m_resolveRequest, 0);
+    if (prevResolve) m_mediaResolver->cancel(prevResolve);
+    releaseActiveLease();
+    const quint64 generation = ++m_startGeneration;
+    const QString occurrenceId = track.queueOccurrenceId;
+    QPointer<PlayerCore> guard(this);
+    MediaResolver *resolver = m_mediaResolver;
+    const auto completed = std::make_shared<bool>(false);
+    const auto req = m_mediaResolver->resolve(track, ResolvePurpose::Revalidate, m_qualityPolicy,
+        [guard, resolver, completed, generation, occurrenceId, track, resumePositionMs, playing]
+        (Async::Result<PlayableSource> result) {
+            *completed = true;
+            if (!guard || generation != guard->m_startGeneration
+                || guard->currentOccurrenceId() != occurrenceId) {
+                if (result.ok() && result.value->lease.valid() && resolver)
+                    resolver->releaseLease(result.value->lease);
+                return;
+            }
+            guard->m_resolveRequest = 0;
+            if (!result.ok() || !guard->sourceUsable(*result.value)) {
+                if (result.ok() && result.value->lease.valid() && resolver)
+                    resolver->releaseLease(result.value->lease);
+                const QString code = !result.ok() && !result.error.code.isEmpty()
+                    ? result.error.code : QStringLiteral("lease_unavailable");
+                if (code == QStringLiteral("storage_unavailable")) {
+                    emit guard->trackStartSkipped(track, result.error.message.isEmpty()
+                        ? QStringLiteral("Extension report storage is unavailable") : result.error.message);
+                    guard->m_backend->stop();
+                    return;
+                }
+                guard->m_sessionTracker->end(PlaybackSessionEvent::EndReason::Error, code);
+                guard->m_backend->stop();
+                emit guard->trackStartSkipped(track, QStringLiteral("Extension stream lease could not be revalidated"));
+                return;
+            }
+            guard->m_activeSource = *result.value;
+            guard->m_activeLeaseInvalidated = false;
+            applySourceMetadata(guard->m_currentTrack, guard->m_activeSource);
+            guard->m_sessionTracker->beginOutputSwitch(resumePositionMs);
+            guard->m_sessionTracker->updateSource(guard->m_activeSource);
+            guard->m_backend->setSourceIdentity(track.path, guard->m_activeSource.url);
+            if (playing) {
+                guard->consumePendingStagedStart();
+                guard->m_backend->play(guard->m_activeSource.url);
+            } else {
+                guard->m_backend->loadPaused(guard->m_activeSource.url);
+            }
+            if (resumePositionMs > 0) guard->m_backend->seek(resumePositionMs);
+            guard->m_sessionTracker->finishOutputSwitch(resumePositionMs);
+            guard->m_pausedAtMs = playing ? 0 : guard->nowMs();
+            guard->prepareNext();
+        });
+    if (!*completed) m_resolveRequest = req;
+}
+
+void PlayerCore::onLeaseInvalidated(const QString &extensionId, const QString &leaseId, const QString &reason)
+{
+    if (extensionId.isEmpty()) return;
+    // Check prepared next source first.
+    const bool preparedMatchesExt = m_preparedSource.lease.valid()
+        ? m_preparedSource.lease.extensionId == extensionId
+        : (m_preparedNext.index >= 0 && m_preparedNext.index < m_queue.size()
+           && MediaRef::fromUri(m_queue.at(m_preparedNext.index).path)
+           && MediaRef::fromUri(m_queue.at(m_preparedNext.index).path)->extensionId == extensionId);
+    const bool preparedMatchesLease = leaseId.isEmpty()
+        || (m_preparedSource.lease.valid() && m_preparedSource.lease.leaseId == leaseId);
+    if (preparedMatchesExt && preparedMatchesLease) {
+        m_preparedLeaseTimer.stop();
+        const auto check = std::exchange(m_preparedCheckRequest, 0);
+        if (m_mediaResolver && check) m_mediaResolver->cancel(check);
+        m_preparedSource.lease = {};
+        m_preparedSource.url.clear();
+        m_preparedLeaseInvalidated = true;
+        m_backend->prepareNext({});
+    }
+
+    // Check active track/source. Unrelated local or other-extension playback continues untouched.
+    const auto activeRef = MediaRef::fromUri(m_currentTrack.path);
+    const bool activeMatchesExt = activeRef && activeRef->extensionId == extensionId;
+    const bool activeMatchesLease = leaseId.isEmpty()
+        || (m_activeSource.lease.valid() && m_activeSource.lease.leaseId == leaseId);
+    if (!activeMatchesExt || !activeMatchesLease) return;
+
+    if (reason == QStringLiteral("extension_exited")) {
+        // Helper failure or upstream outage must never stop active playback.
+        m_activeSource.lease = {};
+        m_activeLeaseInvalidated = true;
+        return;
+    }
+
+    if (reason == QStringLiteral("extension_disabled")
+        || reason == QStringLiteral("signed_out")
+        || reason == QStringLiteral("connection_removed")
+        || reason == QStringLiteral("connection_replaced")) {
+        cancelMediaResolution();
+        m_activeSource.lease = {};
+        m_activeSource.url.clear();
+        m_activeLeaseInvalidated = true;
+        m_sessionTracker->end(reason == QStringLiteral("extension_disabled")
+            ? PlaybackSessionEvent::EndReason::Disabled
+            : PlaybackSessionEvent::EndReason::Stopped);
+        m_pendingStagedStartPath.clear();
+        disarmStopAfter(/*restoreGaplessPreparation=*/false);
+        m_backend->prepareNext({});
+        m_backend->stop();
+        return;
+    }
+
+    // Extension-originated invalidation of an active lease (revoked/expired/etc.).
+    m_activeSource.lease = {};
+    m_activeLeaseInvalidated = true;
+    if (m_backend->state() == PlaybackBackend::State::Playing) {
+        revalidateAndResumeActive(std::max<qint64>(0, m_backend->position()), true);
+    }
+}
+
+void PlayerCore::resumeCurrentAfterOutputSwitch(int index, qint64 positionMs, bool playing)
+{
+    if (index < 0 || index >= m_queue.size()) return;
+    const Track &track = m_queue.at(index);
+    if (index != m_queueIndex || m_currentTrack.queueOccurrenceId.isEmpty()
+        || track.queueOccurrenceId != m_currentTrack.queueOccurrenceId) {
+        playAt(index, false, !playing, false, false);
+        return;
+    }
+    if (isExtensionMedia(track.path)) {
+        if (m_activeLeaseInvalidated || !sourceUsable(m_activeSource)) {
+            revalidateAndResumeActive(std::max<qint64>(0, positionMs), playing);
+            return;
+        }
+        m_sessionTracker->beginOutputSwitch(positionMs);
+        m_backend->setSourceIdentity(track.path, m_activeSource.url);
+        if (playing) m_backend->play(m_activeSource.url);
+        else m_backend->loadPaused(m_activeSource.url);
+        if (positionMs > 0) m_backend->seek(positionMs);
+        m_sessionTracker->finishOutputSwitch(positionMs);
+        prepareNext();
+        return;
+    }
+    const QString playbackPath = resolvePath(track);
+    if (playbackPath.isEmpty()) {
+        playAt(index, false, !playing, false, false);
+        return;
+    }
+    const PlaybackStartPlan plan = m_playbackStartPlanner
+        ? m_playbackStartPlanner(track) : PlaybackStartPlan{};
+    if (plan.action != PlaybackStartPlan::Action::Normal && plan.action != PlaybackStartPlan::Action::NativeDsd) {
+        playAt(index, false, !playing, false, false);
+        return;
+    }
+    m_sessionTracker->beginOutputSwitch(positionMs);
+    m_backend->setOutputMode(plan.action == PlaybackStartPlan::Action::NativeDsd
+                                 ? PlaybackBackend::OutputMode::NativeDsd
+                                 : PlaybackBackend::OutputMode::Normal,
+                             plan.device);
+    const QUrl url = QUrl::fromLocalFile(playbackPath);
+    m_activeSource = localSource(url);
+    m_backend->setSourceIdentity(track.path, url);
+    if (playing) m_backend->play(url);
+    else m_backend->loadPaused(url);
+    if (positionMs > 0) m_backend->seek(positionMs);
+    m_sessionTracker->finishOutputSwitch(positionMs);
+    prepareNext();
 }
 
 void PlayerCore::cancelMediaResolution()
@@ -84,9 +438,14 @@ void PlayerCore::cancelMediaResolution()
     ++m_prepareNextGeneration;
     const auto start = std::exchange(m_resolveRequest, 0);
     const auto prepared = std::exchange(m_prepareResolveRequest, 0);
+    const auto check = std::exchange(m_leaseCheckRequest, 0);
+    const auto prepCheck = std::exchange(m_preparedCheckRequest, 0);
+    m_preparedLeaseTimer.stop();
     if (m_mediaResolver) {
         if (start) m_mediaResolver->cancel(start);
         if (prepared) m_mediaResolver->cancel(prepared);
+        if (check) m_mediaResolver->cancel(check);
+        if (prepCheck) m_mediaResolver->cancel(prepCheck);
     }
 }
 
@@ -158,12 +517,14 @@ QString PlayerCore::currentOccurrenceId() const
         ? m_queue.at(m_queueIndex).queueOccurrenceId : QString{};
 }
 
-void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool stagedStart)
+void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool stagedStart, ResolvePurpose purpose)
 {
     const Track track = m_queue.at(m_queueIndex);
     if (track.path.isEmpty()) {
         return;
     }
+    releaseActiveLease();
+    releasePreparedLease();
     if (isExtensionMedia(track.path)) {
         if (!m_mediaResolver || !MediaRef::fromUri(track.path)) {
             emit trackUnresolvable(track);
@@ -175,16 +536,38 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool staged
         m_backend->stop();
         const quint64 generation = m_startGeneration;
         QPointer<PlayerCore> guard(this);
+        MediaResolver *resolver = m_mediaResolver;
         const auto completed = std::make_shared<bool>(false);
-        const auto request = m_mediaResolver->resolve(track, ResolvePurpose::Play,
-            [guard, completed, generation, occurrenceId = track.queueOccurrenceId, track, notifyScrobbler, startPaused, stagedStart]
+        const auto request = m_mediaResolver->resolve(track, purpose, m_qualityPolicy,
+            [guard, resolver, completed, generation, occurrenceId = track.queueOccurrenceId, track, notifyScrobbler, startPaused, stagedStart]
             (Async::Result<PlayableSource> result) {
                 *completed = true;
                 if (!guard || generation != guard->m_startGeneration
-                    || guard->currentOccurrenceId() != occurrenceId) return;
+                    || guard->currentOccurrenceId() != occurrenceId) {
+                    if (result.ok() && result.value->lease.valid() && resolver)
+                        resolver->releaseLease(result.value->lease);
+                    return;
+                }
                 guard->m_resolveRequest = 0;
-                if (!result.ok() || !usableSource(*result.value)) {
-                    emit guard->trackStartSkipped(track, QStringLiteral("Extension media is unavailable or its stream handle has expired"));
+                if (!result.ok() || !guard->sourceUsable(*result.value)) {
+                    if (result.ok() && result.value->lease.valid() && resolver)
+                        resolver->releaseLease(result.value->lease);
+                    if (!result.ok() && result.error.code == QStringLiteral("storage_unavailable")) {
+                        emit guard->trackStartSkipped(track, result.error.message.isEmpty()
+                            ? QStringLiteral("Extension report storage is unavailable") : result.error.message);
+                        guard->stop();
+                        return;
+                    }
+                    if (result.status != Async::Status::Canceled && result.status != Async::Status::Superseded) {
+                        const QString code = !result.ok() && !result.error.code.isEmpty()
+                            ? result.error.code : QStringLiteral("resolve_failed");
+                        guard->m_sessionTracker->recordResolveFailed(track, code, guard->m_qualityPolicy.requested,
+                            track.extensionConnectionId, 0, guard->m_startUserInitiated, ++guard->m_playbackSessionGeneration);
+                    }
+                    const QString message = !result.ok() && !result.error.message.isEmpty()
+                        ? result.error.message
+                        : QStringLiteral("Extension media is unavailable or its stream handle has expired");
+                    emit guard->trackStartSkipped(track, message);
                     if (++guard->m_resolutionFailures >= guard->m_queue.size()) {
                         guard->stop();
                         return;
@@ -235,7 +618,7 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool staged
 void PlayerCore::startTrack(const Track &track, const QString &playbackPath, bool notifyScrobbler,
                             bool startPaused, const PlaybackStartPlan &plan)
 {
-    startResolvedTrack(track, PlayableSource{QUrl::fromLocalFile(playbackPath), 0, {}, true},
+    startResolvedTrack(track, localSource(QUrl::fromLocalFile(playbackPath)),
                        notifyScrobbler, startPaused, plan);
 }
 
@@ -249,11 +632,14 @@ void PlayerCore::startResolvedTrack(const Track &track, const PlayableSource &so
 
     m_pendingStagedStartPath.clear();
     m_currentTrack = track;
+    applySourceMetadata(m_currentTrack, source);
     // A staged silent start defers its session notification to Play.
     if (stagedStart) m_pendingStagedStartPath = track.path;
     m_activeSource = source;
+    m_activeLeaseInvalidated = false;
+    m_pausedAtMs = 0;
     m_resolutionFailures = 0;
-    m_sessionTracker->stage(track, source.reportContext, m_startUserInitiated, ++m_playbackSessionGeneration);
+    m_sessionTracker->stage(m_currentTrack, m_activeSource, m_startUserInitiated, ++m_playbackSessionGeneration);
     m_backend->setSourceIdentity(track.path, source.url);
     markVisited(m_queueIndex);
     emit currentTrackChanged(m_currentTrack, notifyScrobbler);
@@ -451,6 +837,43 @@ void PlayerCore::play()
         return;
     }
     if (m_backend->hasSource()) {
+        if (isExtensionMedia(m_currentTrack.path) && m_mediaResolver) {
+            const bool longPause = m_pausedAtMs > 0 && (nowMs() - m_pausedAtMs) >= m_longPauseThresholdMs;
+            const bool needsRevalidate = m_activeLeaseInvalidated || !sourceUsable(m_activeSource) || longPause;
+            if (needsRevalidate) {
+                const qint64 resumePos = m_pausedPositionMs > 0
+                    ? m_pausedPositionMs : std::max<qint64>(0, m_backend->position());
+                if (!m_activeLeaseInvalidated && sourceUsable(m_activeSource) && m_activeSource.lease.valid()) {
+                    if (m_leaseCheckRequest) return;
+                    const quint64 generation = m_startGeneration;
+                    const QString occurrenceId = m_currentTrack.queueOccurrenceId;
+                    QPointer<PlayerCore> guard(this);
+                    const auto completed = std::make_shared<bool>(false);
+                    const auto req = m_mediaResolver->checkLease(m_activeSource.lease,
+                        [guard, completed, generation, occurrenceId, resumePos](Async::Result<LeaseCheckResult> result) {
+                            *completed = true;
+                            if (!guard || generation != guard->m_startGeneration
+                                || guard->currentOccurrenceId() != occurrenceId) return;
+                            guard->m_leaseCheckRequest = 0;
+                            if (result.ok() && result.value->expiresAtMs > guard->nowMs() + 30000) {
+                                guard->m_activeSource.expiresAtMs = result.value->expiresAtMs;
+                                if (guard->m_activeSource.lease.valid())
+                                    guard->m_activeSource.lease.expiresAtMs = result.value->expiresAtMs;
+                                guard->m_pausedAtMs = 0;
+                                guard->consumePendingStagedStart();
+                                guard->m_backend->resume();
+                                return;
+                            }
+                            guard->revalidateAndResumeActive(resumePos, true);
+                        });
+                    if (!*completed) m_leaseCheckRequest = req;
+                    return;
+                }
+                revalidateAndResumeActive(resumePos, true);
+                return;
+            }
+        }
+        m_pausedAtMs = 0;
         consumePendingStagedStart();
         m_backend->resume();
         return;
@@ -463,6 +886,8 @@ void PlayerCore::play()
 void PlayerCore::stop()
 {
     cancelMediaResolution();
+    releasePreparedLease();
+    releaseActiveLease();
     m_sessionTracker->end(PlaybackSessionEvent::EndReason::Stopped);
     m_pendingStagedStartPath.clear();
     disarmStopAfter(/*restoreGaplessPreparation=*/false);
@@ -782,7 +1207,10 @@ void PlayerCore::removeRows(const QVector<int> &rows)
         newQueueIndex = std::min(m_queueIndex - removedBeforeCurrent, static_cast<int>(remaining.size()) - 1);
     }
 
-    if (removedCurrent) cancelMediaResolution();
+    if (removedCurrent) {
+        cancelMediaResolution();
+        releaseActiveLease();
+    }
     m_queue = remaining;
     m_queueIndex = std::clamp(newQueueIndex, -1, static_cast<int>(m_queue.size()) - 1);
     // Shift the play-next end by removals before it, then clamp into the valid
@@ -853,6 +1281,8 @@ void PlayerCore::clearKeepingCurrent()
 void PlayerCore::clearAll()
 {
     cancelMediaResolution();
+    releasePreparedLease();
+    releaseActiveLease();
     m_pendingStagedStartPath.clear();
     disarmStopAfter(/*restoreGaplessPreparation=*/false);
     m_backend->stabilizeGaplessHandoff();
@@ -1058,12 +1488,12 @@ void PlayerCore::presentTrack(const Track &track)
 
 void PlayerCore::prepareNext()
 {
-    const auto pending = std::exchange(m_prepareResolveRequest, 0);
-    if (m_mediaResolver && pending) m_mediaResolver->cancel(pending);
-    const quint64 generation = ++m_prepareNextGeneration;
     const bool stopGapless = m_stopAfterMode == StopAfterMode::NaturalCompletions
         && m_stopAfterRemainingCompletions == 1;
     if (stopGapless && m_preservePreparedNextForStopAfter) {
+        const auto pending = std::exchange(m_prepareResolveRequest, 0);
+        if (m_mediaResolver && pending) m_mediaResolver->cancel(pending);
+        const quint64 generation = ++m_prepareNextGeneration;
         m_preparedSourceGeneration = generation;
         m_backend->setGaplessStopPending(true);
         if (generation != m_prepareNextGeneration) {
@@ -1072,11 +1502,15 @@ void PlayerCore::prepareNext()
         m_backend->prepareNext({});
         return;
     }
-    m_preparedNext = {};
-    m_preparedContext.reset();
-    m_preparedOccurrenceId.clear();
-    m_preparedSource = {};
-    if (m_queueIndex < 0 || m_queueIndex >= m_queue.size()) {
+    if (m_queueIndex < 0 || m_queueIndex >= m_queue.size() || m_repeatMode == RepeatMode::One) {
+        const auto pending = std::exchange(m_prepareResolveRequest, 0);
+        if (m_mediaResolver && pending) m_mediaResolver->cancel(pending);
+        releasePreparedLease();
+        const quint64 generation = ++m_prepareNextGeneration;
+        m_preparedNext = {};
+        m_preparedContext.reset();
+        m_preparedOccurrenceId.clear();
+        m_preparedSource = {};
         m_backend->setGaplessStopPending(stopGapless);
         if (generation != m_prepareNextGeneration) {
             return;
@@ -1084,29 +1518,37 @@ void PlayerCore::prepareNext()
         m_backend->prepareNext({});
         return;
     }
-    // Repeat-one loops via onFinished (a re-play), not gapless preloading: a
-    // seamless self-loop is niche and fiddly to drive through the backend.
-    if (m_repeatMode == RepeatMode::One) {
-        m_backend->setGaplessStopPending(stopGapless);
-        if (generation != m_prepareNextGeneration) {
-            return;
-        }
-        m_backend->prepareNext({});
-        return;
-    }
+    const quint64 beforeDecide = m_prepareNextGeneration;
     const AutoNext target = decideAutoNext();
-    if (generation != m_prepareNextGeneration) {
+    if (m_prepareNextGeneration != beforeDecide) {
         return;
     }
+    const bool gapless = target.index >= 0 && target.index < m_queue.size()
+        && target.injected.path.isEmpty();
+    const Track candidate = gapless ? m_queue.at(target.index) : Track{};
+    // Preserve an existing valid prepared lease when an unrelated queue edit did not
+    // change which occurrence is next.
+    if (!stopGapless && gapless && isExtensionMedia(candidate.path)
+        && !isDsdTrack(m_currentTrack) && !isDsdTrack(candidate)
+        && !m_preparedOccurrenceId.isEmpty() && m_preparedOccurrenceId == candidate.queueOccurrenceId
+        && !m_preparedLeaseInvalidated && sourceUsable(m_preparedSource) && !m_prepareResolveRequest) {
+        m_preparedNext = target;
+        m_preparedContext = decisionContext();
+        return;
+    }
+    const auto pending = std::exchange(m_prepareResolveRequest, 0);
+    if (m_mediaResolver && pending) m_mediaResolver->cancel(pending);
+    releasePreparedLease();
+    const quint64 generation = ++m_prepareNextGeneration;
     m_preparedNext = target;
     m_preparedContext = decisionContext();
+    m_preparedOccurrenceId.clear();
+    m_preparedSource = {};
     // Only an in-queue follow-up can be gaplessly preloaded; injections (and
     // end-of-queue) preload nothing and are handled in onFinished. A radio pick
     // stays a proposal the owner may still decline at the boundary, which a
     // backend already playing it could not honour.
-    const bool gapless = m_preparedNext.index >= 0 && m_preparedNext.index < m_queue.size()
-        && m_preparedNext.injected.path.isEmpty();
-    if (!gapless) {
+    if (!gapless || isDsdTrack(m_currentTrack) || isDsdTrack(candidate)) {
         m_backend->setGaplessStopPending(stopGapless);
         if (generation != m_prepareNextGeneration) {
             return;
@@ -1114,18 +1556,6 @@ void PlayerCore::prepareNext()
         m_backend->prepareNext({});
         return;
     }
-    // A native-DSD boundary needs a different top-level pipeline, and a shared
-    // DSD start may wait on the asynchronous takeover prompt. Never preload
-    // through playbin across either side of that boundary.
-    if (isDsdTrack(m_currentTrack) || isDsdTrack(m_queue.at(m_preparedNext.index))) {
-        m_backend->setGaplessStopPending(stopGapless);
-        if (generation != m_prepareNextGeneration) {
-            return;
-        }
-        m_backend->prepareNext({});
-        return;
-    }
-    const Track candidate = m_queue.at(m_preparedNext.index);
     m_preparedOccurrenceId = candidate.queueOccurrenceId;
     m_preparedSourceGeneration = generation;
     const QString nextPath = isExtensionMedia(candidate.path) ? QString() : resolvePath(candidate);
@@ -1137,22 +1567,33 @@ void PlayerCore::prepareNext()
         m_backend->prepareNext({});
         if (!m_mediaResolver) return;
         QPointer<PlayerCore> guard(this);
+        MediaResolver *resolver = m_mediaResolver;
         const auto completed = std::make_shared<bool>(false);
-        const auto request = m_mediaResolver->resolve(candidate, ResolvePurpose::PrepareNext,
-            [guard, completed, generation, candidate](Async::Result<PlayableSource> result) {
+        const auto request = m_mediaResolver->resolve(candidate, ResolvePurpose::PrepareNext, m_qualityPolicy,
+            [guard, resolver, completed, generation, candidate](Async::Result<PlayableSource> result) {
                 *completed = true;
                 if (!guard || generation != guard->m_prepareNextGeneration
-                    || candidate.queueOccurrenceId != guard->m_preparedOccurrenceId) return;
+                    || candidate.queueOccurrenceId != guard->m_preparedOccurrenceId) {
+                    if (result.ok() && result.value->lease.valid() && resolver)
+                        resolver->releaseLease(result.value->lease);
+                    return;
+                }
                 guard->m_prepareResolveRequest = 0;
-                if (!result.ok() || !usableSource(*result.value)) return;
+                if (!result.ok() || !guard->sourceUsable(*result.value)) {
+                    if (result.ok() && result.value->lease.valid() && resolver)
+                        resolver->releaseLease(result.value->lease);
+                    return;
+                }
                 guard->m_preparedSource = *result.value;
+                guard->m_preparedLeaseInvalidated = false;
                 guard->m_backend->setSourceIdentity(candidate.path, result.value->url);
                 guard->m_backend->prepareNextWithLease(result.value->url, result.value->expiresAtMs);
+                guard->schedulePreparedLeaseTimer();
             });
         if (!*completed) m_prepareResolveRequest = request;
         return;
     }
-    m_preparedSource = PlayableSource{nextPath.isEmpty() ? QUrl() : QUrl::fromLocalFile(nextPath), 0, {}, true};
+    m_preparedSource = localSource(nextPath.isEmpty() ? QUrl() : QUrl::fromLocalFile(nextPath));
     m_backend->setSourceIdentity(candidate.path, m_preparedSource.url);
     m_backend->prepareNext(stopGapless || nextPath.isEmpty()
                                 ? QUrl()
@@ -1564,8 +2005,8 @@ void PlayerCore::stageExistingAutoNext(const AutoNext &next)
             m_startUserInitiated = false;
             playCurrent(false, true, /*stagedStart=*/true);
         } else {
-            m_activeSource = PlayableSource{QUrl::fromLocalFile(candidatePath), 0, {}, true};
-            m_sessionTracker->stage(candidate, {}, false, ++m_playbackSessionGeneration);
+            m_activeSource = localSource(QUrl::fromLocalFile(candidatePath));
+            m_sessionTracker->stage(candidate, m_activeSource, false, ++m_playbackSessionGeneration);
             m_backend->loadPaused(m_activeSource.url);
             prepareNext();
         }
@@ -1583,7 +2024,8 @@ void PlayerCore::onPreparedTrackStarted()
     const bool targetMatches = target >= 0 && target < m_queue.size()
         && m_queue.at(target).queueOccurrenceId == m_preparedOccurrenceId;
     if (!targetMatches || m_preparedSourceGeneration != m_prepareNextGeneration
-        || !usableSource(m_preparedSource)) {
+        || m_preparedLeaseInvalidated || !sourceUsable(m_preparedSource)) {
+        releasePreparedLease();
         m_backend->stop();
         if (!targetMatches || m_preparedSourceGeneration != m_prepareNextGeneration) {
             m_preparedNext = {};
@@ -1616,9 +2058,15 @@ void PlayerCore::onPreparedTrackStarted()
     emit currentIndexChanged(m_queueIndex, /*userInitiated=*/false);
     emit playNextRangeChanged();
     m_pendingStagedStartPath.clear();
+    m_preparedLeaseTimer.stop();
+    const auto prepCheck = std::exchange(m_preparedCheckRequest, 0);
+    if (m_mediaResolver && prepCheck) m_mediaResolver->cancel(prepCheck);
+    releaseActiveLease();
     m_currentTrack = m_queue.at(m_queueIndex);
-    m_activeSource = m_preparedSource;
-    m_sessionTracker->gapless(m_currentTrack, m_activeSource.reportContext, ++m_playbackSessionGeneration);
+    m_activeSource = std::exchange(m_preparedSource, PlayableSource{});
+    m_activeLeaseInvalidated = false;
+    applySourceMetadata(m_currentTrack, m_activeSource);
+    m_sessionTracker->gapless(m_currentTrack, m_activeSource, ++m_playbackSessionGeneration);
     if (triggered) {
         m_pendingStagedStartPath = m_currentTrack.path;
     }
@@ -1635,6 +2083,7 @@ void PlayerCore::onPreparedTrackStarted()
 
 void PlayerCore::onFinished()
 {
+    releaseActiveLease();
     m_sessionTracker->end(PlaybackSessionEvent::EndReason::Natural);
     if (m_queue.isEmpty() || m_queueIndex < 0) {
         disarmStopAfter(/*restoreGaplessPreparation=*/false);

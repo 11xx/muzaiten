@@ -15,7 +15,10 @@ Async::RequestId LocalMediaResolver::resolve(const Track &track, ResolvePurpose,
     const QString path = isExtensionMedia(track.path) ? QString() : m_resolver ? m_resolver(track) : track.path;
     if (!path.isEmpty()) {
         result.status = Async::Status::Ok;
-        result.value = PlayableSource{QUrl::fromLocalFile(path), 0, {}, true};
+        PlayableSource source;
+        source.url = QUrl::fromLocalFile(path);
+        source.local = true;
+        result.value = std::move(source);
     } else {
         result.error = {QStringLiteral("unresolvable"), QStringLiteral("The local track has no readable path")};
     }

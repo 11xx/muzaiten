@@ -83,6 +83,16 @@ struct Track {
     QString queueOccurrenceId;
     QByteArray queueOccurrenceBody;
 
+    // Non-secret extension source/artwork references; ephemeral stream URLs
+    // and lease secrets are never stored on Track.
+    QString extensionListingId;
+    QString extensionConnectionId;
+    QString extensionArtworkRef;
+    QString extensionArtworkSha256;
+    int extensionArtworkWidth = 0;
+    int extensionArtworkHeight = 0;
+    QString sourceAttribution;
+
     QString selectionKey() const
     {
         if (localCatalogue && localFile)

@@ -229,6 +229,13 @@ QJsonObject trackToJson(const Track &track)
     root.insert(QStringLiteral("bitrateKbps"), track.bitrateKbps);
     root.insert(QStringLiteral("channels"), track.channels);
     root.insert(QStringLiteral("bitDepth"), track.bitDepth);
+    if (!track.extensionListingId.isEmpty()) root.insert(QStringLiteral("extensionListingId"), track.extensionListingId);
+    if (!track.extensionConnectionId.isEmpty()) root.insert(QStringLiteral("extensionConnectionId"), track.extensionConnectionId);
+    if (!track.extensionArtworkRef.isEmpty()) root.insert(QStringLiteral("extensionArtworkRef"), track.extensionArtworkRef);
+    if (!track.extensionArtworkSha256.isEmpty()) root.insert(QStringLiteral("extensionArtworkSha256"), track.extensionArtworkSha256);
+    if (track.extensionArtworkWidth > 0) root.insert(QStringLiteral("extensionArtworkWidth"), track.extensionArtworkWidth);
+    if (track.extensionArtworkHeight > 0) root.insert(QStringLiteral("extensionArtworkHeight"), track.extensionArtworkHeight);
+    if (!track.sourceAttribution.isEmpty()) root.insert(QStringLiteral("sourceAttribution"), track.sourceAttribution);
     return root;
 }
 
@@ -263,6 +270,13 @@ Track trackFromJson(const QJsonObject &root)
     track.bitrateKbps = root.value(QStringLiteral("bitrateKbps")).toInt();
     track.channels = root.value(QStringLiteral("channels")).toInt();
     track.bitDepth = root.value(QStringLiteral("bitDepth")).toInt();
+    track.extensionListingId = root.value(QStringLiteral("extensionListingId")).toString();
+    track.extensionConnectionId = root.value(QStringLiteral("extensionConnectionId")).toString();
+    track.extensionArtworkRef = root.value(QStringLiteral("extensionArtworkRef")).toString();
+    track.extensionArtworkSha256 = root.value(QStringLiteral("extensionArtworkSha256")).toString();
+    track.extensionArtworkWidth = root.value(QStringLiteral("extensionArtworkWidth")).toInt();
+    track.extensionArtworkHeight = root.value(QStringLiteral("extensionArtworkHeight")).toInt();
+    track.sourceAttribution = root.value(QStringLiteral("sourceAttribution")).toString();
     return track;
 }
 const Value *queueFields(const Value &body)
@@ -288,6 +302,7 @@ Value queueOccurrenceBody(const Track &track)
         setMember(body, "recording", recording.isEmpty() ? Value{} : stringValue(recording.toStdString()));
         setMember(body, "status", stringValue(!recording.isEmpty() ? "resolved" : track.missing ? "missing" : "unresolved"));
         if (track.localFile) setMember(body, "bound_to", stringValue(track.localFile->id.toStdString()));
+        else if (!track.extensionListingId.isEmpty()) setMember(body, "bound_to", stringValue(track.extensionListingId.toStdString()));
     }
     if (!member(body, "extensions")) setMember(body, "extensions", object());
     auto &extensions = *editMember(body, "extensions");
@@ -301,9 +316,27 @@ Value queueOccurrenceBody(const Track &track)
     for (const auto *key : {"trackNumber", "discNumber", "sampleRateHz", "bitrateKbps", "channels", "bitDepth"}) {
         setMember(fields, key, Value{static_cast<std::uint64_t>(std::max(0, json.value(QString::fromLatin1(key)).toInt()))});
     }
-    // Absolute paths are display hints. Source selection uses Core bindings.
-    if (QFileInfo(track.path).isAbsolute() || track.path.startsWith(QStringLiteral("http"), Qt::CaseInsensitive))
+    if (const auto ref = MediaRef::fromUri(track.path)) {
+        setMember(fields, "extension", stringValue(ref->extensionId.toStdString()));
+        setMember(fields, "media_uri", stringValue(track.path.toStdString()));
+        if (!track.extensionConnectionId.isEmpty())
+            setMember(fields, "extension_connection", stringValue(track.extensionConnectionId.toStdString()));
+        if (!track.extensionListingId.isEmpty())
+            setMember(fields, "extension_listing", stringValue(track.extensionListingId.toStdString()));
+        if (!track.extensionArtworkRef.isEmpty())
+            setMember(fields, "artwork_ref", stringValue(track.extensionArtworkRef.toStdString()));
+        if (!track.extensionArtworkSha256.isEmpty())
+            setMember(fields, "artwork_sha256", stringValue(track.extensionArtworkSha256.toStdString()));
+        if (track.extensionArtworkWidth > 0)
+            setMember(fields, "artwork_width", Value{static_cast<std::uint64_t>(track.extensionArtworkWidth)});
+        if (track.extensionArtworkHeight > 0)
+            setMember(fields, "artwork_height", Value{static_cast<std::uint64_t>(track.extensionArtworkHeight)});
+        if (!track.sourceAttribution.isEmpty())
+            setMember(fields, "source_attribution", stringValue(track.sourceAttribution.toStdString()));
+    } else if (QFileInfo(track.path).isAbsolute() || track.path.startsWith(QStringLiteral("http"), Qt::CaseInsensitive)) {
+        // Absolute paths are display hints. Source selection uses Core bindings.
         setMember(fields, "local_hint", stringValue(track.path.toStdString()));
+    }
     setMember(details, "queue", std::move(fields));
     return body;
 }
@@ -339,12 +372,34 @@ Track queueOccurrenceTrack(const Value &body)
     if (const auto *duration = get<std::uint64_t>(member(display, "duration_ms")))
         json.insert(QStringLiteral("durationMs"), QString::number(*duration));
     const auto id = coreText(&body, "id");
+    const auto mediaUri = coreText(fields, "media_uri");
     const auto hint = coreText(fields, "local_hint");
-    json.insert(QStringLiteral("path"), hint.isEmpty() ? QStringLiteral("queue-occurrence:") + id : hint);
+    json.insert(QStringLiteral("path"), !mediaUri.isEmpty() ? mediaUri : (hint.isEmpty() ? QStringLiteral("queue-occurrence:") + id : hint));
     auto track = trackFromJson(json);
     track.queueOccurrenceId = id;
     track.queueOccurrenceBody = occurrenceBytes(body);
     track.missing = textMember(body, "status") == "missing";
+    if (track.extensionListingId.isEmpty()) {
+        const auto bound = coreText(&body, "bound_to");
+        if (bound.startsWith(QStringLiteral("listing_"))) track.extensionListingId = bound;
+        else track.extensionListingId = coreText(fields, "extension_listing");
+    }
+    if (track.extensionConnectionId.isEmpty())
+        track.extensionConnectionId = coreText(fields, "extension_connection");
+    if (track.extensionArtworkRef.isEmpty())
+        track.extensionArtworkRef = coreText(fields, "artwork_ref");
+    if (track.extensionArtworkSha256.isEmpty())
+        track.extensionArtworkSha256 = coreText(fields, "artwork_sha256");
+    if (track.extensionArtworkWidth <= 0) {
+        if (const auto *w = get<std::uint64_t>(member(fields, "artwork_width")))
+            track.extensionArtworkWidth = static_cast<int>(*w);
+    }
+    if (track.extensionArtworkHeight <= 0) {
+        if (const auto *h = get<std::uint64_t>(member(fields, "artwork_height")))
+            track.extensionArtworkHeight = static_cast<int>(*h);
+    }
+    if (track.sourceAttribution.isEmpty())
+        track.sourceAttribution = coreText(fields, "source_attribution");
     return track;
 }
 
@@ -404,7 +459,8 @@ Track hydrateQueueTrack(CoreStore &core, const std::shared_ptr<const SourceIndex
     const std::optional<std::vector<std::string>> &roots, const Value &body, const SourcePreferences &preferences)
 {
     auto track = queueOccurrenceTrack(body);
-    track.missing = true;
+    const bool extensionMedia = isExtensionMedia(track.path);
+    if (!extensionMedia) track.missing = true;
     if (const auto occurrence = sourceOccurrence(track)) {
         selectCoreFile(core, index, roots, *occurrence, preferences, &track);
         auto &identity = track.localCatalogue.emplace();

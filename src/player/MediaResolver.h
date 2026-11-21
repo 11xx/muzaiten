@@ -6,18 +6,153 @@
 #include <QJsonObject>
 #include <QUrl>
 #include <functional>
+#include <optional>
 
-enum class ResolvePurpose { Play, PrepareNext };
+enum class ResolvePurpose { Play, PrepareNext, Revalidate };
+
+struct MediaRendition {
+    QString codec;
+    int bitDepth = 0;
+    int sampleRateHz = 0;
+    int channels = 0;
+    int bitrateKbps = 0;
+
+    bool isEmpty() const
+    {
+        return codec.isEmpty() && bitDepth == 0 && sampleRateHz == 0 && channels == 0 && bitrateKbps == 0;
+    }
+    bool satisfiesStrict(const MediaRendition &required) const
+    {
+        if (!required.codec.isEmpty() && codec.compare(required.codec, Qt::CaseInsensitive) != 0) return false;
+        if (required.bitDepth > 0 && bitDepth != required.bitDepth) return false;
+        if (required.sampleRateHz > 0 && sampleRateHz != required.sampleRateHz) return false;
+        if (required.channels > 0 && channels != required.channels) return false;
+        if (required.bitrateKbps > 0 && bitrateKbps != required.bitrateKbps) return false;
+        return true;
+    }
+    QJsonObject toJson() const
+    {
+        QJsonObject out;
+        if (!codec.isEmpty()) out.insert(QStringLiteral("codec"), codec);
+        if (bitDepth > 0) out.insert(QStringLiteral("bit_depth"), bitDepth);
+        if (sampleRateHz > 0) out.insert(QStringLiteral("sample_rate_hz"), sampleRateHz);
+        if (channels > 0) out.insert(QStringLiteral("channels"), channels);
+        if (bitrateKbps > 0) out.insert(QStringLiteral("bitrate_kbps"), bitrateKbps);
+        return out;
+    }
+    static std::optional<MediaRendition> fromJson(const QJsonObject &obj)
+    {
+        MediaRendition out;
+        if (obj.contains(QStringLiteral("codec"))) {
+            const auto v = obj.value(QStringLiteral("codec"));
+            if (!v.isString()) return {};
+            const QString s = v.toString();
+            if (s.isEmpty() || s.size() > 64 || s.contains(QChar::Null) || s.contains(QStringLiteral("://"))) return {};
+            out.codec = s;
+        }
+        const auto posInt = [&](QLatin1StringView key, int &target) {
+            if (!obj.contains(key)) return true;
+            const qint64 n = obj.value(key).toInteger(-1);
+            if (n <= 0 || n > 100000000) return false;
+            target = static_cast<int>(n);
+            return true;
+        };
+        if (!posInt(QLatin1StringView("bit_depth"), out.bitDepth)
+            || !posInt(QLatin1StringView("sample_rate_hz"), out.sampleRateHz)
+            || !posInt(QLatin1StringView("channels"), out.channels)
+            || !posInt(QLatin1StringView("bitrate_kbps"), out.bitrateKbps))
+            return {};
+        return out;
+    }
+    bool operator==(const MediaRendition &) const = default;
+};
+
+struct QualityPolicy {
+    enum class Mode { BestAvailable, Strict };
+    Mode mode = Mode::BestAvailable;
+    MediaRendition requested;
+
+    QJsonObject toJson() const
+    {
+        QJsonObject out{{QStringLiteral("mode"),
+            mode == Mode::Strict ? QStringLiteral("strict") : QStringLiteral("best")}};
+        if (!requested.isEmpty()) out.insert(QStringLiteral("rendition"), requested.toJson());
+        return out;
+    }
+    bool operator==(const QualityPolicy &) const = default;
+};
+
+struct MediaArtworkRef {
+    QString ref;
+    QString sha256;
+    int width = 0;
+    int height = 0;
+    QString attribution;
+
+    bool isEmpty() const { return ref.isEmpty() && attribution.isEmpty(); }
+    bool operator==(const MediaArtworkRef &) const = default;
+};
+
+// Live-only process-scoped lease correlation. Never persisted to Core, History,
+// settings, or queue snapshots.
+struct MediaLease {
+    QString extensionId;
+    QString leaseId;
+    QString occurrenceId;
+    QString connectionId;
+    qint64 connectionGeneration = 0;
+    quint64 processGeneration = 0;
+    qint64 expiresAtMs = 0;
+
+    bool valid() const { return !extensionId.isEmpty() && !leaseId.isEmpty(); }
+    bool operator==(const MediaLease &) const = default;
+};
+
+struct LeaseCheckResult {
+    qint64 expiresAtMs = 0;
+};
+
 struct PlayableSource {
     QUrl url;
     qint64 expiresAtMs = 0;
     QJsonObject reportContext;
     bool local = true;
+    MediaLease lease;
+    MediaRendition requestedRendition;
+    MediaRendition actualRendition;
+    QString deliveryKind;
+    MediaArtworkRef artwork;
+    QString sourceAttribution;
+    QString listingId;
+    QString connectionId;
+    qint64 connectionGeneration = 0;
 };
+
 class MediaResolver {
 public:
     using Done = std::function<void(Async::Result<PlayableSource>)>;
+    using CheckDone = std::function<void(Async::Result<LeaseCheckResult>)>;
+    using LeaseInvalidated = std::function<void(const QString &extensionId, const QString &leaseId, const QString &reason)>;
+
     virtual ~MediaResolver() = default;
     virtual Async::RequestId resolve(const Track &track, ResolvePurpose purpose, Done done) = 0;
+    virtual Async::RequestId resolve(const Track &track, ResolvePurpose purpose,
+                                     const QualityPolicy &policy, Done done)
+    {
+        Q_UNUSED(policy);
+        return resolve(track, purpose, std::move(done));
+    }
     virtual void cancel(Async::RequestId request) = 0;
+    virtual Async::RequestId checkLease(const MediaLease &lease, CheckDone done)
+    {
+        if (done) {
+            Async::Result<LeaseCheckResult> result;
+            result.status = Async::Status::Ok;
+            result.value = LeaseCheckResult{lease.expiresAtMs};
+            done(std::move(result));
+        }
+        return 0;
+    }
+    virtual void releaseLease(const MediaLease &lease) { Q_UNUSED(lease); }
+    virtual void setLeaseInvalidatedCallback(LeaseInvalidated callback) { Q_UNUSED(callback); }
 };

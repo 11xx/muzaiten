@@ -8,6 +8,9 @@
 #include <QVector>
 #include <QThread>
 #include <functional>
+#include <optional>
+
+class QSqlDatabase;
 
 struct ExtensionBacklog {
     QString extension;
@@ -16,6 +19,20 @@ struct ExtensionBacklog {
 struct ExtensionOutboxEvent {
     qint64 sequence = 0;
     QJsonObject data;
+    QString connectionId;
+    qint64 connectionGeneration = 0;
+    QString occurrenceId;
+    QString leaseId;
+    QString listenId;
+};
+struct ExtensionSessionListen {
+    QString extension;
+    QString session;
+    QString listenId;
+    QString recordingId;
+    QString occurrenceId;
+    QString connectionId;
+    qint64 createdMs = 0;
 };
 struct ExtensionStoredConnection {
     QString extension;
@@ -38,15 +55,25 @@ struct ExtensionConnectionOperation {
 class ExtensionOutbox final : public QObject {
     Q_OBJECT
 public:
+    static constexpr int currentSchemaVersion = 3;
     using Completion = std::function<void(bool, QString)>;
+    using MigrationHook = std::function<bool(QSqlDatabase &)>;
     explicit ExtensionOutbox(QString path, QObject *parent = nullptr);
     ~ExtensionOutbox() override;
+    // Test-only hook invoked inside the migration transaction before commit
+    // verification so negative controls can verify faulty migrations fail and roll back.
+    void setMigrationTestHook(MigrationHook hook);
     void initialize(Completion done);
     void append(QString extension, QJsonObject data, Completion done);
     void pending(QString extension, qint64 after, int limit,
                  std::function<void(QVector<ExtensionOutboxEvent>, QString)> done);
+    void pendingForConnection(QString extension, QString connectionId, bool allowLegacy, qint64 after, int limit,
+                              std::function<void(QVector<ExtensionOutboxEvent>, QString)> done);
     void acknowledge(QString extension, qint64 sequence, Completion done);
     void backlogs(std::function<void(QVector<ExtensionBacklog>, QString)> done);
+    void correlateListen(ExtensionSessionListen correlation, Completion done);
+    void listenForSession(QString extension, QString session,
+                          std::function<void(std::optional<ExtensionSessionListen>, QString)> done);
     void connections(ExtensionConnectionOperation operation,
                      std::function<void(QVector<ExtensionStoredConnection>, QString)> done);
     void shutdown(std::function<void()> done);

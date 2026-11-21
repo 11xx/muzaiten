@@ -1,6 +1,9 @@
 #include "app/AppCore.h"
 
+#include "core/MediaRef.h"
 #include "domain/DomainCoordinator.h"
+#include "extensions/ExtensionHost.h"
+#include "player/PlayerCore.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
@@ -104,14 +107,28 @@ void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const Q
                 setMember(source, "connection", stringValue(connection));
             }
         }
+        if (get<Value::Map>(&source)->empty()) {
+            const QString activeListing = m_player && !m_player->activeSource().listingId.isEmpty()
+                ? m_player->activeSource().listingId : track.extensionListingId;
+            if (const auto listing = held(activeListing, "listing"); !listing.empty()) {
+                setMember(source, "listing", stringValue(listing));
+                const QString activeConn = m_player && !m_player->activeSource().connectionId.isEmpty()
+                    ? m_player->activeSource().connectionId : track.extensionConnectionId;
+                if (const auto connection = held(activeConn, "connection"); !connection.empty())
+                    setMember(source, "connection", stringValue(connection));
+            }
+        }
         if (!get<Value::Map>(&source)->empty()) command.source = encodeRecord(source);
     }
     command.snapshot = QJsonDocument(ListenHistoryStore::trackSnapshot(track)).toJson(QJsonDocument::Compact);
     const auto id = QString::fromStdString(command.id);
+    const QString sessionId = m_player ? m_player->currentPlaybackSessionId() : QString{};
+    const QString connectionId = m_player ? m_player->activeSource().connectionId : QString{};
+    const QString recordingId = QString::fromStdString(command.recording);
     const bool staged = m_delivery->owe({id, startedAt, track}, owed, false) >= 0;
     if (!staged) historyFailed(m_delivery->lastError());
     ++m_pendingSelectedListens;
-    const auto done = [this, id, accepted = std::move(accepted), staged](CoreResult<NativeListenOutcome> result) {
+    const auto done = [this, id, track, sessionId, connectionId, recordingId, accepted = std::move(accepted), staged](CoreResult<NativeListenOutcome> result) {
         const auto drained = qScopeGuard([this] {
             if (--m_pendingSelectedListens == 0) {
                 if (auto finished = std::exchange(m_selectedListensDrained, {})) finished();
@@ -124,6 +141,11 @@ void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const Q
             return;
         }
         if (m_playingListenId == id) m_acceptedPlayingListenId = id;
+        if (const auto ref = MediaRef::fromUri(track.path); ref && !sessionId.isEmpty() && m_extensions) {
+            if (m_player) m_player->attachListenId(sessionId, id);
+            m_extensions->correlateSessionListen(ref->extensionId, sessionId, id,
+                recordingId, track.queueOccurrenceId, connectionId);
+        }
         if (staged && !m_delivery->accept(id)) {
             historyFailed(m_delivery->lastError());
             return;

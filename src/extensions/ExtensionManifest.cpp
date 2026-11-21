@@ -74,7 +74,9 @@ ExtensionManifest read(const QString &path)
     }
     const QStringList supported{QStringLiteral("actions"), QStringLiteral("media.resolve"),
         QStringLiteral("playback.report"), QStringLiteral("connections"), QStringLiteral("work.status"),
-        QStringLiteral("auth.interaction"), ExtensionCatalogue::capability, ExtensionArtwork::capability};
+        QStringLiteral("auth.interaction"), ExtensionCatalogue::capability, ExtensionArtwork::capability,
+        QStringLiteral("lease"), QStringLiteral("library.read"), QStringLiteral("library.command")};
+    const QStringList optionalOnly{ExtensionSecrets::capability, QStringLiteral("library.files")};
     QSet<QString> declared;
     for (const auto &key : {QStringLiteral("capabilities"), QStringLiteral("optional_capabilities")}) {
         const bool required = key == QStringLiteral("capabilities");
@@ -90,7 +92,7 @@ ExtensionManifest read(const QString &path)
                 if (!supported.contains(token)) return fail(QStringLiteral("Unsupported required extension capability"));
             } else {
                 result.status.optionalCapabilities.append(token);
-                if (supported.contains(token) || token == ExtensionSecrets::capability)
+                if (supported.contains(token) || optionalOnly.contains(token))
                     result.status.availableOptional.append(token);
             }
         }

@@ -17,7 +17,9 @@ class ExtensionOutbox::Worker final : public QObject {
 public:
     explicit Worker(QString file) : path(std::move(file)) {}
     QString path, connection;
+    QString lastError;
     QSqlDatabase db;
+    ExtensionOutbox::MigrationHook migrationHook;
     bool ready = false;
     void close()
     {
@@ -30,8 +32,97 @@ public:
     }
     ~Worker() override { close(); }
     bool exec(const QString &sql) { return QSqlQuery(db).exec(sql); }
+    struct UnackedSnapshot {
+        qint64 seq = 0;
+        QString extension, session;
+        qint64 eventSeq = 0;
+        QByteArray payload;
+        bool operator==(const UnackedSnapshot &) const = default;
+    };
+    bool snapshotUnacked(QVector<UnackedSnapshot> &out, qint64 &totalCount)
+    {
+        out.clear();
+        totalCount = 0;
+        QSqlQuery countQuery(db);
+        if (!countQuery.exec(QStringLiteral("SELECT COUNT(*) FROM events")) || !countQuery.next()) return false;
+        totalCount = countQuery.value(0).toLongLong();
+        countQuery.finish();
+        QSqlQuery query(db);
+        if (!query.exec(QStringLiteral("SELECT seq,extension_id,session,event_seq,payload FROM events WHERE acked_ms IS NULL ORDER BY seq")))
+            return false;
+        while (query.next()) {
+            out.append({query.value(0).toLongLong(), query.value(1).toString(), query.value(2).toString(),
+                        query.value(3).toLongLong(), query.value(4).toByteArray()});
+        }
+        return !query.lastError().isValid();
+    }
+    bool backfillSchema3()
+    {
+        QSqlQuery readEvents(db);
+        if (!readEvents.exec(QStringLiteral("SELECT seq,payload FROM events WHERE connection_id IS NULL AND occurrence_id IS NULL AND lease_id IS NULL AND listen_id IS NULL")))
+            return false;
+        struct EventMeta { qint64 seq; QString conn; qint64 gen; QString occ; QString lease; QString listen; };
+        QVector<EventMeta> eventRows;
+        while (readEvents.next()) {
+            const auto obj = QJsonDocument::fromJson(readEvents.value(1).toByteArray()).object();
+            const QString conn = obj.value(QStringLiteral("connection")).toString();
+            const qint64 gen = obj.value(QStringLiteral("generation")).toInteger(0);
+            QString occ = obj.value(QStringLiteral("occurrence")).toString();
+            if (occ.isEmpty()) occ = obj.value(QStringLiteral("occurrence_id")).toString();
+            const QString lease = obj.value(QStringLiteral("lease")).toString();
+            const QString listen = obj.value(QStringLiteral("listen_id")).toString();
+            if (!conn.isEmpty() || gen > 0 || !occ.isEmpty() || !lease.isEmpty() || !listen.isEmpty())
+                eventRows.append({readEvents.value(0).toLongLong(), conn, gen, occ, lease, listen});
+        }
+        if (readEvents.lastError().isValid()) return false;
+        readEvents.finish();
+        for (const auto &row : eventRows) {
+            QSqlQuery upd(db);
+            upd.prepare(QStringLiteral("UPDATE events SET connection_id=?,connection_generation=?,occurrence_id=?,lease_id=?,listen_id=? WHERE seq=?"));
+            upd.addBindValue(optionalText(row.conn));
+            upd.addBindValue(row.gen > 0 ? QVariant(row.gen) : QVariant());
+            upd.addBindValue(optionalText(row.occ));
+            upd.addBindValue(optionalText(row.lease));
+            upd.addBindValue(optionalText(row.listen));
+            upd.addBindValue(row.seq);
+            if (!upd.exec()) return false;
+        }
+
+        QSqlQuery readSessions(db);
+        if (!readSessions.exec(QStringLiteral("SELECT extension_id,session,payload FROM sessions WHERE connection_id IS NULL AND occurrence_id IS NULL AND lease_id IS NULL AND listen_id IS NULL")))
+            return false;
+        struct SessionMeta { QString ext; QString sess; QString conn; qint64 gen; QString occ; QString lease; QString listen; };
+        QVector<SessionMeta> sessionRows;
+        while (readSessions.next()) {
+            const auto obj = QJsonDocument::fromJson(readSessions.value(2).toByteArray()).object();
+            const QString conn = obj.value(QStringLiteral("connection")).toString();
+            const qint64 gen = obj.value(QStringLiteral("generation")).toInteger(0);
+            QString occ = obj.value(QStringLiteral("occurrence")).toString();
+            if (occ.isEmpty()) occ = obj.value(QStringLiteral("occurrence_id")).toString();
+            const QString lease = obj.value(QStringLiteral("lease")).toString();
+            const QString listen = obj.value(QStringLiteral("listen_id")).toString();
+            if (!conn.isEmpty() || gen > 0 || !occ.isEmpty() || !lease.isEmpty() || !listen.isEmpty())
+                sessionRows.append({readSessions.value(0).toString(), readSessions.value(1).toString(), conn, gen, occ, lease, listen});
+        }
+        if (readSessions.lastError().isValid()) return false;
+        readSessions.finish();
+        for (const auto &row : sessionRows) {
+            QSqlQuery upd(db);
+            upd.prepare(QStringLiteral("UPDATE sessions SET connection_id=?,connection_generation=?,occurrence_id=?,lease_id=?,listen_id=? WHERE extension_id=? AND session=?"));
+            upd.addBindValue(optionalText(row.conn));
+            upd.addBindValue(row.gen > 0 ? QVariant(row.gen) : QVariant());
+            upd.addBindValue(optionalText(row.occ));
+            upd.addBindValue(optionalText(row.lease));
+            upd.addBindValue(optionalText(row.listen));
+            upd.addBindValue(row.ext);
+            upd.addBindValue(row.sess);
+            if (!upd.exec()) return false;
+        }
+        return true;
+    }
     bool initialize()
     {
+        lastError.clear();
         if (ready) return true;
         if (!QDir().mkpath(QFileInfo(path).absolutePath())) return false;
         close();
@@ -42,24 +133,65 @@ public:
         if (!db.open() || !exec(QStringLiteral("PRAGMA synchronous=FULL")) || !db.transaction()) return false;
         QSqlQuery version(db);
         if (!version.exec(QStringLiteral("PRAGMA user_version")) || !version.next()
-            || version.value(0).toInt() < 0 || version.value(0).toInt() > 2) {
+            || version.value(0).toInt() < 0 || version.value(0).toInt() > ExtensionOutbox::currentSchemaVersion) {
             version.finish();
             db.rollback();
             return false;
         }
         const int from = version.value(0).toInt();
         version.finish();
-        const bool base = from != 0 || (
+
+        QVector<UnackedSnapshot> preUnacked;
+        qint64 preTotal = 0;
+        if (from > 0 && from < ExtensionOutbox::currentSchemaVersion && !snapshotUnacked(preUnacked, preTotal)) {
+            db.rollback();
+            return false;
+        }
+
+        const bool step1 = from != 0 || (
             exec(QStringLiteral("CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, extension_id TEXT NOT NULL, session TEXT NOT NULL, event_seq INTEGER NOT NULL, payload BLOB NOT NULL, created_ms INTEGER NOT NULL, acked_ms INTEGER, UNIQUE(extension_id,session,event_seq))"))
             && exec(QStringLiteral("CREATE INDEX events_pending ON events(extension_id,acked_ms,seq)"))
             && exec(QStringLiteral("CREATE TABLE sessions (extension_id TEXT NOT NULL, session TEXT NOT NULL, event_seq INTEGER NOT NULL, payload BLOB NOT NULL, ended INTEGER NOT NULL, PRIMARY KEY(extension_id,session))")));
-        const bool schema = base && (from == 2 || (
+        const bool step2 = step1 && (from >= 2 || (
             exec(QStringLiteral("CREATE TABLE connections (id TEXT PRIMARY KEY NOT NULL, extension_id TEXT NOT NULL,"
                                 " fingerprint BLOB NOT NULL, account_hash BLOB NOT NULL, generation INTEGER NOT NULL,"
                                 " retired INTEGER NOT NULL DEFAULT 0, pending INTEGER, unknown INTEGER, wake_ms INTEGER)"))
-            && exec(QStringLiteral("CREATE UNIQUE INDEX connections_current ON connections(extension_id) WHERE retired=0"))
-            && exec(QStringLiteral("PRAGMA user_version=2"))));
-        if (!schema) { db.rollback(); return false; }
+            && exec(QStringLiteral("CREATE UNIQUE INDEX connections_current ON connections(extension_id) WHERE retired=0"))));
+        const bool step3 = step2 && (from >= 3 || (
+            exec(QStringLiteral("ALTER TABLE events ADD COLUMN connection_id TEXT"))
+            && exec(QStringLiteral("ALTER TABLE events ADD COLUMN connection_generation INTEGER"))
+            && exec(QStringLiteral("ALTER TABLE events ADD COLUMN occurrence_id TEXT"))
+            && exec(QStringLiteral("ALTER TABLE events ADD COLUMN lease_id TEXT"))
+            && exec(QStringLiteral("ALTER TABLE events ADD COLUMN listen_id TEXT"))
+            && exec(QStringLiteral("CREATE INDEX events_connection_pending ON events(extension_id,connection_id,acked_ms,seq)"))
+            && exec(QStringLiteral("CREATE INDEX events_session_listen ON events(extension_id,session,listen_id)"))
+            && exec(QStringLiteral("ALTER TABLE sessions ADD COLUMN connection_id TEXT"))
+            && exec(QStringLiteral("ALTER TABLE sessions ADD COLUMN connection_generation INTEGER"))
+            && exec(QStringLiteral("ALTER TABLE sessions ADD COLUMN occurrence_id TEXT"))
+            && exec(QStringLiteral("ALTER TABLE sessions ADD COLUMN lease_id TEXT"))
+            && exec(QStringLiteral("ALTER TABLE sessions ADD COLUMN listen_id TEXT"))
+            && exec(QStringLiteral("CREATE TABLE session_listens (extension_id TEXT NOT NULL, session TEXT NOT NULL,"
+                                   " listen_id TEXT NOT NULL, recording_id TEXT, occurrence_id TEXT, connection_id TEXT,"
+                                   " created_ms INTEGER NOT NULL, PRIMARY KEY(extension_id,session), UNIQUE(listen_id))"))
+            && (from == 0 || backfillSchema3())
+            && exec(QStringLiteral("PRAGMA user_version=3"))));
+        if (!step3) { db.rollback(); return false; }
+
+        if (from > 0 && from < ExtensionOutbox::currentSchemaVersion) {
+            if (migrationHook && !migrationHook(db)) {
+                lastError = QStringLiteral("Extension outbox migration failed");
+                db.rollback();
+                return false;
+            }
+            QVector<UnackedSnapshot> postUnacked;
+            qint64 postTotal = 0;
+            if (!snapshotUnacked(postUnacked, postTotal) || postTotal != preTotal || postUnacked != preUnacked) {
+                lastError = QStringLiteral("Extension outbox migration failed: unacknowledged rows were not preserved");
+                db.rollback();
+                return false;
+            }
+        }
+
         QSqlQuery sessions(db);
         if (!sessions.exec(QStringLiteral("SELECT extension_id,session,event_seq,payload FROM sessions WHERE ended=0"))) { db.rollback(); return false; }
         struct Recovered { QString extension; QJsonObject data; };
@@ -82,8 +214,8 @@ public:
         }
         if (!db.commit()) { db.rollback(); return false; }
         if (!exec(QStringLiteral("PRAGMA journal_mode=WAL"))) return false;
-        // The migration preserves every existing row. Normal retention resumes on schema-2 opens.
-        if (from == 2 && !pruneAcknowledged()) return false;
+        // Migrations preserve every existing row. Normal retention resumes on schema-3 opens.
+        if (from == ExtensionOutbox::currentSchemaVersion && !pruneAcknowledged()) return false;
         ready = true;
         return true;
     }
@@ -94,6 +226,7 @@ public:
         prune.addBindValue(QDateTime::currentMSecsSinceEpoch() - 7LL * 24 * 60 * 60 * 1000);
         return prune.exec() && exec(QStringLiteral("DELETE FROM sessions WHERE ended=1 AND NOT EXISTS (SELECT 1 FROM events WHERE events.extension_id=sessions.extension_id AND events.session=sessions.session)"));
     }
+    static QVariant optionalText(const QString &value) { return value.isEmpty() ? QVariant() : QVariant(value); }
     bool insert(const QString &extension, const QJsonObject &data)
     {
         const QString session = data.value(QStringLiteral("session")).toString();
@@ -106,15 +239,85 @@ public:
         if (!existing.exec()) return false;
         if (existing.next()) return existing.value(0).toByteArray() == payload;
         existing.finish();
+        const QString connectionId = data.value(QStringLiteral("connection")).toString();
+        const qint64 connectionGeneration = data.value(QStringLiteral("generation")).toInteger(0);
+        QString occurrenceId = data.value(QStringLiteral("occurrence")).toString();
+        if (occurrenceId.isEmpty()) occurrenceId = data.value(QStringLiteral("occurrence_id")).toString();
+        const QString leaseId = data.value(QStringLiteral("lease")).toString();
+        const QString listenId = data.value(QStringLiteral("listen_id")).toString();
         QSqlQuery query(db);
-        query.prepare(QStringLiteral("INSERT INTO events(extension_id,session,event_seq,payload,created_ms) VALUES(?,?,?,?,?)"));
+        query.prepare(QStringLiteral("INSERT INTO events(extension_id,session,event_seq,payload,created_ms,"
+                                     "connection_id,connection_generation,occurrence_id,lease_id,listen_id)"
+                                     " VALUES(?,?,?,?,?,?,?,?,?,?)"));
         query.addBindValue(extension); query.addBindValue(session); query.addBindValue(eventSeq);
         query.addBindValue(payload); query.addBindValue(data.value(QStringLiteral("at_ms")).toInteger());
+        query.addBindValue(optionalText(connectionId));
+        query.addBindValue(connectionGeneration > 0 ? QVariant(connectionGeneration) : QVariant());
+        query.addBindValue(optionalText(occurrenceId));
+        query.addBindValue(optionalText(leaseId));
+        query.addBindValue(optionalText(listenId));
         if (!query.exec()) return false;
-        query.prepare(QStringLiteral("INSERT INTO sessions(extension_id,session,event_seq,payload,ended) VALUES(?,?,?,?,?) ON CONFLICT(extension_id,session) DO UPDATE SET event_seq=excluded.event_seq,payload=excluded.payload,ended=excluded.ended WHERE excluded.event_seq>sessions.event_seq AND sessions.ended=0"));
+        query.prepare(QStringLiteral("INSERT INTO sessions(extension_id,session,event_seq,payload,ended,"
+                                     "connection_id,connection_generation,occurrence_id,lease_id,listen_id)"
+                                     " VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(extension_id,session) DO UPDATE SET"
+                                     " event_seq=excluded.event_seq,payload=excluded.payload,ended=excluded.ended,"
+                                     " connection_id=coalesce(excluded.connection_id,sessions.connection_id),"
+                                     " connection_generation=coalesce(excluded.connection_generation,sessions.connection_generation),"
+                                     " occurrence_id=coalesce(excluded.occurrence_id,sessions.occurrence_id),"
+                                     " lease_id=coalesce(excluded.lease_id,sessions.lease_id),"
+                                     " listen_id=coalesce(excluded.listen_id,sessions.listen_id)"
+                                     " WHERE excluded.event_seq>sessions.event_seq AND sessions.ended=0"));
         query.addBindValue(extension); query.addBindValue(session); query.addBindValue(eventSeq);
         query.addBindValue(payload); query.addBindValue(data.value(QStringLiteral("kind")).toString() == QStringLiteral("ended"));
+        query.addBindValue(optionalText(connectionId));
+        query.addBindValue(connectionGeneration > 0 ? QVariant(connectionGeneration) : QVariant());
+        query.addBindValue(optionalText(occurrenceId));
+        query.addBindValue(optionalText(leaseId));
+        query.addBindValue(optionalText(listenId));
         return query.exec();
+    }
+    bool correlateListen(const ExtensionSessionListen &entry)
+    {
+        lastError.clear();
+        if (entry.extension.isEmpty() || entry.session.isEmpty() || entry.listenId.isEmpty()) return false;
+        QSqlQuery existing(db);
+        existing.prepare(QStringLiteral("SELECT listen_id FROM session_listens WHERE extension_id=? AND session=?"));
+        existing.addBindValue(entry.extension);
+        existing.addBindValue(entry.session);
+        if (!existing.exec()) return false;
+        if (existing.next()) {
+            if (existing.value(0).toString() == entry.listenId) return true;
+            lastError = QStringLiteral("listen_correlation_conflict");
+            return false;
+        }
+        existing.finish();
+        QSqlQuery byListen(db);
+        byListen.prepare(QStringLiteral("SELECT extension_id,session FROM session_listens WHERE listen_id=?"));
+        byListen.addBindValue(entry.listenId);
+        if (!byListen.exec()) return false;
+        if (byListen.next()) {
+            if (byListen.value(0).toString() == entry.extension && byListen.value(1).toString() == entry.session) return true;
+            lastError = QStringLiteral("listen_correlation_conflict");
+            return false;
+        }
+        byListen.finish();
+        QSqlQuery ins(db);
+        ins.prepare(QStringLiteral("INSERT INTO session_listens(extension_id,session,listen_id,recording_id,occurrence_id,connection_id,created_ms)"
+                                   " VALUES(?,?,?,?,?,?,?)"));
+        ins.addBindValue(entry.extension);
+        ins.addBindValue(entry.session);
+        ins.addBindValue(entry.listenId);
+        ins.addBindValue(optionalText(entry.recordingId));
+        ins.addBindValue(optionalText(entry.occurrenceId));
+        ins.addBindValue(optionalText(entry.connectionId));
+        ins.addBindValue(entry.createdMs > 0 ? entry.createdMs : QDateTime::currentMSecsSinceEpoch());
+        if (!ins.exec()) return false;
+        QSqlQuery upd(db);
+        upd.prepare(QStringLiteral("UPDATE sessions SET listen_id=? WHERE extension_id=? AND session=? AND listen_id IS NULL"));
+        upd.addBindValue(entry.listenId);
+        upd.addBindValue(entry.extension);
+        upd.addBindValue(entry.session);
+        return upd.exec();
     }
     static ExtensionStoredConnection stored(const QSqlQuery &query)
     {
@@ -249,6 +452,14 @@ ExtensionOutbox::~ExtensionOutbox()
         QMetaObject::invokeMethod(worker, [worker] { worker->close(); QThread::currentThread()->quit(); }, Qt::QueuedConnection);
     }
 }
+void ExtensionOutbox::setMigrationTestHook(MigrationHook hook)
+{
+    if (m_closed) return;
+    auto *worker = m_worker;
+    QMetaObject::invokeMethod(worker, [worker, hook = std::move(hook)]() mutable {
+        worker->migrationHook = std::move(hook);
+    }, Qt::QueuedConnection);
+}
 void ExtensionOutbox::initialize(Completion done)
 {
     if (m_closed) { complete(this, std::move(done), false, storeError(false)); return; }
@@ -256,7 +467,8 @@ void ExtensionOutbox::initialize(Completion done)
     auto *worker = m_worker;
     QMetaObject::invokeMethod(worker, [worker, self, done = std::move(done)]() mutable {
         const bool ok = worker->initialize();
-        if (self) complete(self, std::move(done), ok, storeError(ok));
+        const QString err = ok ? QString() : (worker->lastError.isEmpty() ? storeError(false) : worker->lastError);
+        if (self) complete(self, std::move(done), ok, err);
     }, Qt::QueuedConnection);
 }
 void ExtensionOutbox::append(QString extension, QJsonObject data, Completion done)
@@ -275,22 +487,88 @@ void ExtensionOutbox::append(QString extension, QJsonObject data, Completion don
 }
 void ExtensionOutbox::pending(QString extension, qint64 after, int limit, std::function<void(QVector<ExtensionOutboxEvent>, QString)> done)
 {
+    pendingForConnection(std::move(extension), {}, true, after, limit, std::move(done));
+}
+void ExtensionOutbox::pendingForConnection(QString extension, QString connectionId, bool allowLegacy, qint64 after, int limit,
+                                           std::function<void(QVector<ExtensionOutboxEvent>, QString)> done)
+{
     if (m_closed) { complete(this, std::move(done), QVector<ExtensionOutboxEvent>{}, storeError(false)); return; }
     QPointer<ExtensionOutbox> self(this);
     auto *worker = m_worker;
-    QMetaObject::invokeMethod(worker, [worker, self, extension = std::move(extension), after, limit, done = std::move(done)]() mutable {
+    QMetaObject::invokeMethod(worker, [worker, self, extension = std::move(extension), connectionId = std::move(connectionId),
+                                       allowLegacy, after, limit, done = std::move(done)]() mutable {
         QVector<ExtensionOutboxEvent> events;
+        if (connectionId.isEmpty() && !allowLegacy) {
+            if (self) complete(self, std::move(done), std::move(events), storeError(worker->ready));
+            return;
+        }
         QSqlQuery query(worker->db);
-        query.prepare(QStringLiteral("SELECT seq,payload FROM events WHERE extension_id=? AND acked_ms IS NULL AND seq>? ORDER BY seq LIMIT ?"));
-        query.addBindValue(extension); query.addBindValue(after); query.addBindValue(std::clamp(limit, 1, 256));
+        if (connectionId.isEmpty()) {
+            query.prepare(QStringLiteral("SELECT seq,payload,connection_id,connection_generation,occurrence_id,lease_id,listen_id"
+                                         " FROM events WHERE extension_id=? AND acked_ms IS NULL AND seq>? ORDER BY seq LIMIT ?"));
+            query.addBindValue(extension); query.addBindValue(after); query.addBindValue(std::clamp(limit, 1, 256));
+        } else if (allowLegacy) {
+            query.prepare(QStringLiteral("SELECT seq,payload,connection_id,connection_generation,occurrence_id,lease_id,listen_id"
+                                         " FROM events WHERE extension_id=? AND acked_ms IS NULL AND seq>?"
+                                         " AND (connection_id=? OR connection_id IS NULL) ORDER BY seq LIMIT ?"));
+            query.addBindValue(extension); query.addBindValue(after); query.addBindValue(connectionId);
+            query.addBindValue(std::clamp(limit, 1, 256));
+        } else {
+            query.prepare(QStringLiteral("SELECT seq,payload,connection_id,connection_generation,occurrence_id,lease_id,listen_id"
+                                         " FROM events WHERE extension_id=? AND acked_ms IS NULL AND seq>?"
+                                         " AND connection_id=? ORDER BY seq LIMIT ?"));
+            query.addBindValue(extension); query.addBindValue(after); query.addBindValue(connectionId);
+            query.addBindValue(std::clamp(limit, 1, 256));
+        }
         bool ok = worker->ready && query.exec();
         while (ok && query.next()) {
             const auto document = QJsonDocument::fromJson(query.value(1).toByteArray());
             if (!document.isObject()) { ok = false; events.clear(); break; }
-            events.append({query.value(0).toLongLong(), document.object()});
+            events.append({query.value(0).toLongLong(), document.object(),
+                           query.value(2).toString(), query.value(3).toLongLong(),
+                           query.value(4).toString(), query.value(5).toString(),
+                           query.value(6).toString()});
         }
         ok = ok && !query.lastError().isValid();
         if (self) complete(self, std::move(done), std::move(events), storeError(ok));
+    }, Qt::QueuedConnection);
+}
+void ExtensionOutbox::correlateListen(ExtensionSessionListen correlation, Completion done)
+{
+    if (m_closed) { complete(this, std::move(done), false, storeError(false)); return; }
+    QPointer<ExtensionOutbox> self(this);
+    auto *worker = m_worker;
+    QMetaObject::invokeMethod(worker, [worker, self, correlation = std::move(correlation), done = std::move(done)]() mutable {
+        worker->lastError.clear();
+        bool ok = worker->ready && worker->db.transaction();
+        if (ok) {
+            ok = worker->correlateListen(correlation) && worker->db.commit();
+            if (!ok) worker->db.rollback();
+        }
+        const QString err = ok ? QString() : (worker->lastError.isEmpty() ? storeError(false) : worker->lastError);
+        if (self) complete(self, std::move(done), ok, err);
+    }, Qt::QueuedConnection);
+}
+void ExtensionOutbox::listenForSession(QString extension, QString session,
+                                       std::function<void(std::optional<ExtensionSessionListen>, QString)> done)
+{
+    if (m_closed) { complete(this, std::move(done), std::optional<ExtensionSessionListen>{}, storeError(false)); return; }
+    QPointer<ExtensionOutbox> self(this);
+    auto *worker = m_worker;
+    QMetaObject::invokeMethod(worker, [worker, self, extension = std::move(extension), session = std::move(session), done = std::move(done)]() mutable {
+        std::optional<ExtensionSessionListen> found;
+        QSqlQuery query(worker->db);
+        query.prepare(QStringLiteral("SELECT listen_id,recording_id,occurrence_id,connection_id,created_ms"
+                                     " FROM session_listens WHERE extension_id=? AND session=?"));
+        query.addBindValue(extension);
+        query.addBindValue(session);
+        bool ok = worker->ready && query.exec();
+        if (ok && query.next()) {
+            found = ExtensionSessionListen{extension, session, query.value(0).toString(), query.value(1).toString(),
+                                           query.value(2).toString(), query.value(3).toString(), query.value(4).toLongLong()};
+        }
+        ok = ok && !query.lastError().isValid();
+        if (self) complete(self, std::move(done), std::move(found), storeError(ok));
     }, Qt::QueuedConnection);
 }
 void ExtensionOutbox::acknowledge(QString extension, qint64 sequence, Completion done)

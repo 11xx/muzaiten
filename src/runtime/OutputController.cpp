@@ -556,7 +556,14 @@ void OutputController::resumePlaybackAt(int index, qint64 position, bool playing
         return;
     const quint64 transport = m_transportGeneration;
     const quint64 transition = m_transition;
-    m_player->playAt(index, false, !playing, false, false);
+    const bool sameCurrent = index == m_player->queueIndex()
+        && !m_player->currentTrack().queueOccurrenceId.isEmpty()
+        && m_player->queue().at(index).queueOccurrenceId == m_player->currentTrack().queueOccurrenceId;
+    if (sameCurrent) {
+        m_player->resumeCurrentAfterOutputSwitch(index, position, playing);
+    } else {
+        m_player->playAt(index, false, !playing, false, false);
+    }
     const quint64 requests = m_backend->transportRequests();
     const QString path = m_player->currentTrack().path;
     QTimer::singleShot(settleDelayMs, this, [this, index, position, playing, transport, transition, requests, path]() {
