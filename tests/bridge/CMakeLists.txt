@@ -9,3 +9,5 @@ add_test(NAME test_legacy_bridge
         "$<TARGET_FILE:test_legacy_bridge_caller>" "$<TARGET_FILE:mdm-conform>"
         "${MUZAITEN_MUSICDATA_CONTRACT}" "$<TARGET_FILE:test_domain_core_caller>" "$<TARGET_FILE:test_domain_file_placement_caller>")
 set_tests_properties(test_legacy_bridge PROPERTIES TIMEOUT 90)
+
+set_tests_properties(test_legacy_bridge PROPERTIES LABELS publication)

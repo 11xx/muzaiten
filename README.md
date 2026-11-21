@@ -138,9 +138,12 @@ moves (without it, Auto uses the PulseAudio transport).
 
 ```sh
 make build        # configure + compile (wraps CMake/Ninja)
-make test         # full suite
+make test         # prepare and run the landing witnesses
+make test-all     # full CTest inventory after make build
 make dev          # build + run against an isolated ./dev-state profile
 ```
+
+[Verification commands and coverage](docs/verification.md)
 
 Plain CMake works too: `cmake -S . -B build -G Ninja && cmake --build build`.
 After a compiler, Qt, or packaged dependency upgrade, `make build` recompiles

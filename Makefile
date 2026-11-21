@@ -2,7 +2,7 @@
 
 -include .env
 
-.PHONY: help configure build rebuild test smoke run dev demo-screens install uninstall clean distclean
+.PHONY: help configure build rebuild prepare-landing test test-all test-release smoke run dev demo-screens install uninstall clean distclean
 
 BUILD_DIR                  ?= build
 CMAKE                      ?= cmake
@@ -26,10 +26,6 @@ LINKER_TYPE                ?= $(if $(shell command -v mold 2>/dev/null),MOLD,$(i
 # every git worktree share one cache: a new worktree compiles only the files its
 # branch changed. Override: `COMPILER_CACHE=`.
 COMPILER_CACHE             ?= $(shell command -v ccache 2>/dev/null)
-# Private D-Bus session for the test suite, auto-detected and a no-op when absent:
-# test instances register MPRIS players and notifications, and on the desktop's
-# session bus they show up in its media controls. Override: `TEST_BUS=`.
-TEST_BUS                   ?= $(if $(shell command -v dbus-run-session 2>/dev/null),dbus-run-session --,)
 QT_QPA_PLATFORM            ?= offscreen
 MUZAITEN_LASTFM_API_KEY    ?=
 MUZAITEN_LASTFM_SHARED_SECRET ?=
@@ -67,7 +63,9 @@ help:
 		'Targets:' \
 		'  make configure  Configure the CMake build directory' \
 		'  make build      Configure and build the project' \
-		'  make test       Run the test suite for the existing build' \
+		'  make test       Prepare and verify the landing witnesses' \
+		'  make test-all   Run all retained CTests for a full build' \
+		'  make test-release  Verify package, compatibility, and file-publication checks' \
 		'  make smoke      Run the existing build offscreen as a startup smoke test' \
 		'  make run        Launch the existing build with --verbose (XDG dirs)' \
 		'  make dev        Build and launch with isolated ./dev-state (MUZAITEN_DEV_STATE)' \
@@ -130,18 +128,28 @@ configure:
 # Configure leaves a marker behind when the compiler, Qt, or a packaged
 # dependency differs from the recorded fingerprint; the objects may predate
 # the corresponding headers, so only a from-scratch recompile is trustworthy.
-build: configure
+prepare-landing: BUILD_TARGETS := --target landing-inputs
+prepare-landing: override MUZAITEN_LASTFM_API_KEY :=
+prepare-landing: override MUZAITEN_LASTFM_SHARED_SECRET :=
+prepare-landing: export CMAKE_BUILD_PARALLEL_LEVEL := 2
+build prepare-landing: configure
 	@if [ -f "$(BUILD_DIR)/toolchain-changed.stamp" ]; then \
 		rm -f "$(BUILD_DIR)/toolchain-changed.stamp"; \
-		$(CMAKE) --build $(BUILD_DIR) --clean-first; \
+		$(CMAKE) --build $(BUILD_DIR) --clean-first $(BUILD_TARGETS); \
 	else \
-		$(CMAKE) --build $(BUILD_DIR); \
+		$(CMAKE) --build $(BUILD_DIR) $(BUILD_TARGETS); \
 	fi
 
 rebuild: clean build
 
-test:
-	$(TEST_BUS) $(CTEST) --test-dir $(BUILD_DIR) --output-on-failure
+test: prepare-landing
+	tools/test-session "$(BUILD_DIR)" python3 -IB tools/check-landing.py "$(BUILD_DIR)"
+
+test-release:
+	tools/test-session "$(BUILD_DIR)" $(CTEST) --test-dir "$(BUILD_DIR)" -L '^publication$$' -j1 --no-tests=error --output-on-failure
+
+test-all:
+	tools/test-session "$(BUILD_DIR)" $(CTEST) --test-dir "$(BUILD_DIR)" -j1 --no-tests=error --output-on-failure
 
 smoke:
 	timeout 2s env QT_QPA_PLATFORM=$(QT_QPA_PLATFORM) ./$(APP); \

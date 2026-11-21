@@ -96,7 +96,10 @@ class StoreGenerationTest(unittest.TestCase):
         self.assertIn("refresh --library needs a path", malformed.stderr)
 
     def test_mixed_profiles_refuse_before_opening_or_bootstrap(self):
-        self.launch(self.sibling)
+        data = self.sibling / "data"
+        data.mkdir()
+        with sqlite3.connect(data / "library.sqlite") as db:
+            db.execute("CREATE TABLE preserved(value TEXT)")
         self.refusal(APP, "--state-root", self.selected, "--data-dir", self.sibling / "data",
                      "--check-storage", message="escapes the isolated state root")
         self.refusal(CTL, "search", "isolated", message="escapes the isolated state root",

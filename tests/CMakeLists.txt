@@ -103,12 +103,6 @@ function(link_muzaiten_test_offscreen)
 endfunction()
 cmake_language(DEFER CALL link_muzaiten_test_offscreen)
 
-# A widget test started from a shell whose platform it cannot load still runs.
-add_test(NAME test_offscreen_platform_default COMMAND test_track_menu_sections)
-set_tests_properties(test_offscreen_platform_default PROPERTIES
-    ENVIRONMENT "QT_QPA_PLATFORM=muzaiten-no-such-platform"
-    ENVIRONMENT_MODIFICATION "MUZAITEN_TEST_DISPLAY=unset:")
-
 add_muzaiten_test(test_rating test_rating.cpp)
 add_executable(test_index_cache test_index_cache.cpp)
 target_include_directories(test_index_cache PRIVATE ../src)
@@ -146,7 +140,10 @@ target_include_directories(test_track_menu_sections PRIVATE ../src)
 target_link_libraries(test_track_menu_sections PRIVATE muzaiten_ui_support Qt6::Core Qt6::Widgets Qt6::Test)
 target_compile_features(test_track_menu_sections PRIVATE cxx_std_26)
 add_test(NAME test_track_menu_sections COMMAND test_track_menu_sections)
-set_tests_properties(test_track_menu_sections PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+# Exercise widget startup and the menu in the same process.
+set_tests_properties(test_track_menu_sections PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=muzaiten-no-such-platform"
+    ENVIRONMENT_MODIFICATION "MUZAITEN_TEST_DISPLAY=unset:")
 
 add_executable(test_track_info_settings
     test_track_info_settings.cpp
@@ -1065,3 +1062,6 @@ set_tests_properties(test_radio_start_preparation PROPERTIES ENVIRONMENT "QT_QPA
 
 add_test(NAME test_fold_han_notice
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_fold_han_notice.py)
+
+set_tests_properties(test_version test_cli_version test_fold_han_notice test_arch_provider_gate
+    PROPERTIES LABELS publication)

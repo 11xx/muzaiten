@@ -1,0 +1,38 @@
+# Verifying a change
+
+Run `make test` from the source checkout. It builds the application, both CLIs
+and the native fixtures used by the landing witnesses, then runs the witnesses
+serially. Compilation is a preparation step. A failed build stops verification.
+Arc uses the checkout's incremental CMake build under a path-specific lease.
+The commands and budgets are in [the gate declaration](../.arc/gates.toml).
+
+[The witness list](../tests/landing.cmake) supplies both the build dependencies
+and the exact arguments. Each check uses generated media or a fixture. The
+suite runs on a private bus with loopback networking, private home, state,
+cache and runtime directories, and a synthetic device tree. It requires
+Bubblewrap, user namespaces, D-Bus, GStreamer, FFmpeg and a writable build
+directory. A failed or skipped witness fails verification. Per-check wall
+times are recorded in the build directory in `landing-timings.tsv`.
+
+| Boundary | What would fail |
+| --- | --- |
+| Profile selection and compatibility | The app or a CLI opens an escaped store before refusing it, or startup overwrites a future schema. |
+| Scan and library | A returning file restores a manually missing occurrence, a queue loses a repeated entry, or history collapses two plays. |
+| Playback | GStreamer presents, finishes or orders three tracks differently from the queue, or publishes the outgoing position for the successor. |
+| Extension account | Sign-in accepts a callback for the wrong interaction, or an unsuccessful acknowledgement clears retained reports. |
+| Core and History | A crash between commits leaves a partial operation or a retry duplicates it. |
+| Portable sharing | The native exporter includes private evidence in a shared document. |
+| File writes | Restart rewrites a published rating, alters decoded audio, or an export clobbers another writer's file. |
+
+Run the specialist checks for the behavior a change affects. After `make
+build`, `tools/test-session build ctest --test-dir build -N` lists them,
+and `tools/test-session build ctest --test-dir build -R '^test_domain_counts$'
+--output-on-failure` exercises a named case. `make test-all` runs the entire
+retained CTest inventory. `make test-release` runs the publication-labelled
+checks, including installed CLI behavior, package notices, the draft corpus,
+synthetic bridge conversion, and the multi-format file-publication matrix.
+
+A proposed landing witness should name a bad user-visible outcome and show
+that the check fails on that defect. Keep the setup small enough to run in the
+existing serial budget. Use the focused suites for rendering variants,
+provider matrices, performance sweeps and device-specific behavior.

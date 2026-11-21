@@ -141,10 +141,7 @@ def check_large(root, profile, generation, media):
         print(f"{file.stat().st_size} byte edit {score} and retirement in {elapsed:.3f} s, zero bytes retained in new side directories")
 
 
-def check(root):
-    profile = root / "profile"
-    media = root / "media"
-    media.mkdir()
+def write_cover(root):
     def chunk(kind, data):
         return struct.pack("!I", len(data)) + kind + data + struct.pack("!I", zlib.crc32(kind + data))
 
@@ -152,6 +149,29 @@ def check(root):
                + chunk(b"IDAT", zlib.compress(bytes((0, 10, 20, 30, 60, 40, 11)))) + chunk(b"IEND", b""))
     cover = root / "cover.png"
     cover.write_bytes(picture)
+    return cover
+
+
+def check_publication_replay(root):
+    profile, media = root / "profile", root / "media"
+    media.mkdir()
+    file = media / "rated.flac"
+    create(file, "flac", write_cover(root))
+    original_audio = audio(file)
+    generation = run(caller, "--rating-publication-init", profile, media).decode().splitlines()[-1]
+    edit, _ = rate(profile, generation, file, 87, "published", crash="File verified before durable completion")
+    published = inspect(file), digest(file)
+    restart(profile, generation, edit, 12)
+    assert (inspect(file), digest(file)) == published, "Restart repeated the published file write"
+    assert row(profile, generation, edit)[::2] == (12, 1)
+    assert tags(file)["RATING"] == "87" and audio(file) == original_audio
+    assert not side_directories(media)
+
+
+def check(root):
+    profile, media = root / "profile", root / "media"
+    media.mkdir()
+    cover = write_cover(root)
     tracks = {media / f"fixture.{suffix}": codec for suffix, codec in
               (("flac", "flac"), ("mp3", "libmp3lame"), ("opus", "libopus"))}
     for path, codec in tracks.items():
@@ -174,7 +194,7 @@ def check(root):
         assert not side_directories(media), "A verified publication retained a full original"
         assert tags(file)["RATING"] == "87" and tags(file)["FMPS_RATING"] == "0.87"
         assert tags(file)["TITLE"] == "Rating fixture" and audio(file) == saved[file][1]
-        assert artwork(file) == picture
+        assert artwork(file) == cover.read_bytes()
         assert inspect(file)[0] != saved[file][0][0] and inspect(file)[1:] == saved[file][0][1:]
         after = (inspect(file), digest(file))
         restart(profile, generation, edit, 12)
@@ -361,4 +381,9 @@ def check(root):
 
 
 with tempfile.TemporaryDirectory(prefix="rating-publish-", dir=os.getenv("MZT_TEST_PUBLICATION_ROOT")) as tmp:
-    check(Path(tmp))
+    if sys.argv[2:] == ["--landing"]:
+        check_publication_replay(Path(tmp))
+    elif len(sys.argv) == 2:
+        check(Path(tmp))
+    else:
+        sys.exit("unexpected publication case")

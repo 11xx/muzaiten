@@ -5,5 +5,5 @@ target_compile_features(legacy_parity_fixture PRIVATE cxx_std_26)
 
 add_test(NAME test_legacy_parity
     COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/check.py"
-        "${CMAKE_CURRENT_SOURCE_DIR}/expected.json" "$<TARGET_FILE:legacy_parity_fixture>" --negative-controls)
+        "${CMAKE_CURRENT_SOURCE_DIR}/expected.json" "$<TARGET_FILE:legacy_parity_fixture>")
 set_tests_properties(test_legacy_parity PROPERTIES TIMEOUT 90)

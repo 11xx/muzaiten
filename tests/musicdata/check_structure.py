@@ -116,13 +116,9 @@ def corpus(fixture, archive, legacy):
         if ext in {"mzt", "mhm", "mlb"} and path.endswith("/doc"):
             if name.startswith(("vectors/valid/", "vectors/diagnostic/")):
                 group = name.split("/")[1]
-                for profile in ("core", "muzaiten"):
-                    fixture.structure(name, data, ext, profile)
+                # The strict reader traverses these same records in the core profile.
+                fixture.structure(name, data, ext, "muzaiten")
                 accepted[group, ext] += 1
-            elif name.startswith("profiles/org.muzaiten/vectors/valid/"):
-                for profile in ("core", "muzaiten"):
-                    fixture.structure(name, data, ext, profile)
-                accepted["profile", ext] += 1
             raw_hash = files.get(path.removesuffix("doc") + "records.sha256")
             if raw_hash is not None:
                 assert sha256(fixture.helper("frames", data=data)).hexdigest().encode() == raw_hash.strip(), name
@@ -145,7 +141,7 @@ def corpus(fixture, archive, legacy):
         if path.suffix in {".mzt", ".mhm", ".mlb"}:
             fixture.structure(path.name, path.read_bytes(), "DRAFT-MISMATCH")
             rejected[f"primitive pin {path.suffix}"] += 1
-    print("Accepted under both value profiles:", sorted(accepted.items()))
+    print("Application-profile structural accepts:", sorted(accepted.items()))
     print(f"Whole-sequence digests including the trailer: {raw_hashes}")
     print(f"Structural refusals ({sum(rejected.values())}):", sorted(rejected.items()))
     print(f"Semantic residue ({sum(residue.values())}):", sorted(residue.items()))

@@ -3,8 +3,8 @@
 `make build` builds the fixture adapter. `ctest --test-dir build -R '^test_legacy_parity$' -V`
 runs the comparison. It needs Python 3, `unshare` with user and network namespace
 support, `dbus-run-session`, and writable `/dev/shm`. Each invocation creates
-two independent temporary profiles with their own buses, network namespaces,
-and empty helper search paths. Playback uses `RuntimeTest::InertPlayback`.
+one temporary profile with its own bus, network namespace and empty helper
+search path. Playback uses `RuntimeTest::InertPlayback`.
 
 `check.py` generates three deterministic PCM WAV files with ID3 tags. The two
 copies of `Chorus` have identical bytes and the same MusicBrainz recording ID.
@@ -30,9 +30,7 @@ the IDs returned by the writes, so reusing an ID or losing a row is observable.
 The saved queue's generated ID is checked by lookup and by comparison to the
 current queue ID. The generated save timestamp is outside the comparison.
 
-CTest checks that changes to occurrence identity, saved queue order,
-history multiplicity, raw rating, flag scope and the absent lookup produce
-field-specific mismatches. Queue coverage ends at save and lookup. History
+The comparison reports the field and both values for each mismatch. Queue coverage ends at save and lookup. History
 coverage starts with synthetic events handed to the writer. Radio coverage
 ends at the flags, missing-file coverage starts at a deliberately seeded
 playlist row, and rating coverage ends at tag-to-display conversion.

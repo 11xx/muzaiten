@@ -51,3 +51,5 @@ add_test(NAME test_musicdata_adapter_write
     COMMAND "${Python3_EXECUTABLE}" -BE "${CMAKE_CURRENT_SOURCE_DIR}/check_adapter_write.py"
             "$<TARGET_FILE:mdm-conform>" "$<TARGET_FILE:test_musicdata_codec>"
             "$<TARGET_FILE:test_musicdata_adapter_control>")
+
+set_tests_properties(test_musicdata_reader test_musicdata_contract_pin PROPERTIES LABELS publication)

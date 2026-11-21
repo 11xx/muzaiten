@@ -1,0 +1,36 @@
+# Each row supplies both the executable dependencies for preparation and the
+# exact argv for verification. A missing executable or renamed case fails.
+add_custom_target(landing-inputs)
+function(landing_witness name)
+    set(args "")
+    foreach(arg IN LISTS ARGN)
+        if(TARGET "${arg}")
+            add_dependencies(landing-inputs "${arg}")
+            set(arg "$<TARGET_FILE:${arg}>")
+        endif()
+        string(APPEND args "\t${arg}")
+    endforeach()
+    set_property(GLOBAL APPEND_STRING PROPERTY MUZAITEN_WITNESSES "${name}${args}\n")
+endfunction()
+
+set(s "${PROJECT_SOURCE_DIR}/tests")
+set(py "${Python3_EXECUTABLE}" -IB)
+landing_witness(profile-containment ${py} "${s}/test_store_generation.py"
+    muzaiten muzaitenctl muzaiten-features StoreGenerationTest.test_mixed_profiles_refuse_before_opening_or_bootstrap)
+landing_witness(future-store ${py} "${s}/test_startup_storage.py" muzaiten
+    StartupStorageTest.test_newer_formats_are_rejected_and_not_rewritten)
+landing_witness(scan-return test_scan_delivery returnRestoresOnlyScanMarkedOccurrences)
+landing_witness(legacy-library ${py} "${s}/legacy_parity/check.py" "${s}/legacy_parity/expected.json" legacy_parity_fixture)
+landing_witness(audible-queue test_gstreamer_playback playerCorePresentsEveryTrackOnceInAudibleOrder)
+landing_witness(scoped-sign-in "${CMAKE_COMMAND}" -E env "MUZAITEN_AUTH_FIXTURE=${s}/fixtures/extension_auth_fixture.py"
+    test_extension_sign_in typedForms:loopback)
+landing_witness(report-retention test_extension_outbox failedAckDoesNotClaimDurabilityOrClearBacklog)
+landing_witness(paired-recovery "${CMAKE_COMMAND}" -E env MZT_PAIR_TEST_CASES=crashes
+    ${py} "${s}/domain/check_paired.py" test_domain_paired_caller test_domain_coordinator_caller test_domain_core_caller)
+landing_witness(private-sharing "${Python3_EXECUTABLE}" -BE "${s}/musicdata/check_transforms.py"
+    mdm-conform test_musicdata_codec "${MUZAITEN_MUSICDATA_CONTRACT}" - share)
+landing_witness(rating-publication ${py} "${s}/scanner/check_rating_publication.py" test_domain_source_index --landing)
+landing_witness(export-collision test_file_publish refusesDestinationAppearingBeforePublication fallbackFailureKeepsForeignReplacement)
+
+get_property(rows GLOBAL PROPERTY MUZAITEN_WITNESSES)
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/landing-witnesses.tsv" CONTENT "${rows}")

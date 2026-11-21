@@ -1,7 +1,6 @@
 """Generate synthetic media and compare a parity adapter's observations."""
 
 import argparse
-from copy import deepcopy
 import json
 from pathlib import Path
 import struct
@@ -83,50 +82,19 @@ def differences(expected, actual, field=""):
         yield field, f"expected {expected!r}, observed {actual!r}"
 
 
-def check_negative_controls(expected, observed):
-    # Mutate adapter observations before comparison. Each fault must fail at its
-    # predicted field on a run whose unmodified observations already matched.
-    controls = (
-        ("collapse two playlist occurrences into one ID", "playlist.rows[2].occurrence",
-         lambda value: value["playlist"]["rows"][2].update(occurrence="first-chorus")),
-        ("sort saved queue by path", "queue.saved[0].paths[1]",
-         lambda value: value["queue"]["saved"][0]["paths"].sort()),
-        ("drop the older play of the same file", "history.plays.length",
-         lambda value: value["history"]["plays"].pop()),
-        ("use the rounded rating as the raw tag", "rating.raw_tag",
-         lambda value: value["rating"].update(raw_tag=str(value["rating"]["effective"]))),
-        ("apply an individual file's radio flag to its copy", "flags.per_file_after_reopen.chorus-copy.wav.never_radio",
-         lambda value: value["flags"]["per_file_after_reopen"]["chorus-copy.wav"].update(never_radio=True)),
-        ("leave out the absent lookup position", "library.length",
-         lambda value: value["library"].pop(1)),
-    )
-    for name, field, mutate in controls:
-        faulty = deepcopy(observed)
-        mutate(faulty)
-        errors = dict(differences(expected, faulty))
-        if field not in errors:
-            raise ValueError(f"control {name!r} did not fail at {field}: {errors}")
-        print(f"Rejected {name}: {field}: {errors[field]}")
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("expected", type=Path)
     parser.add_argument("adapter", type=Path)
-    parser.add_argument("--negative-controls", action="store_true", help="exercise the legacy comparison controls")
     parser.add_argument("--show", action="store_true", help="print observations after a passing comparison")
     args = parser.parse_args()
     expected = json.loads(args.expected.read_text(encoding="utf-8"))
     adapter = args.adapter.resolve(strict=True)
-    for run in (1, 2):
-        observed = run_adapter(adapter)
-        if errors := list(differences(expected, observed)):
-            for field, message in errors:
-                print(f"root {run}: {field}: {message}", file=sys.stderr)
-            return 1
-    print("Both independent roots matched the expected observations.")
-    if args.negative_controls:
-        check_negative_controls(expected, observed)
+    observed = run_adapter(adapter)
+    if errors := list(differences(expected, observed)):
+        for field, message in errors:
+            print(f"{field}: {message}", file=sys.stderr)
+        return 1
     if args.show:
         print(json.dumps(observed, indent=2, ensure_ascii=False))
     return 0

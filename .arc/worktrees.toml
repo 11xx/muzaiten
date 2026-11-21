@@ -1,0 +1,4 @@
+[prepare]
+mode = "path-stable"
+command = 'make -C "$ARC_WORKTREE_PATH" prepare-landing BUILD_DIR=build'
+timeout = "45m"

@@ -266,7 +266,7 @@ repository or GitHub settings.
    .venv/bin/python -m pytest -q
    .venv/bin/python -m ruff check .
    cd ../..
-   make build && make test
+   make build && make test-release
    ```
 
    Confirm that the wheel and sdist contain only the intended package source and

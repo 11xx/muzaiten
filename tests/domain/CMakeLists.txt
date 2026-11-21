@@ -83,3 +83,5 @@ add_test(NAME test_domain_file_placement_migration
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_file_placement_migration.py"
         "$<TARGET_FILE:test_domain_file_placement_caller>" "$<TARGET_FILE:test_domain_source_index>"
         "$<TARGET_FILE:test_domain_paired_caller>")
+
+set_tests_properties(test_domain_rating_publication PROPERTIES LABELS publication)

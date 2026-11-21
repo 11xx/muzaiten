@@ -430,6 +430,8 @@ def resources(files, controls):
 def main():
     cli, codec, contract, controls = sys.argv[1:5]
     cases = sys.argv[5:] or ["twins", "extract", "share", "resources"]
+    if unknown := set(cases) - {"twins", "extract", "share", "resources"}:
+        sys.exit(f"Unknown transform case: {sorted(unknown)}")
     with TemporaryDirectory() as directory, tarfile.open(contract, "r:gz") as archive:
         files = Files(Path(cli).resolve(), Fixture(Path(codec).resolve()), Path(directory), archive)
         if "twins" in cases:

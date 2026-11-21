@@ -1,8 +1,15 @@
-# Declared verification gates for arc-managed changes (see `arc verify --gate`).
-# Both must be green at the exact reviewed head before `arc integrate`.
+[gates.landing]
+events = ["integration"]
+budget = "30s"
+timeout = "30s"
+command = 'tools/test-session build python3 -IB tools/check-landing.py build'
+paths = ["src/", "tests/", "tools/", "resources/", "cmake/", "CMakeLists.txt", "Makefile", ".arc/"]
+timings = "build/landing-timings.tsv"
 
-[gates.build]
-command = "make build"
+[gates.release]
+events = ["publication"]
+command = 'CMAKE_BUILD_PARALLEL_LEVEL=2 make build BUILD_DIR=build MUZAITEN_LASTFM_API_KEY= MUZAITEN_LASTFM_SHARED_SECRET= && make test-release BUILD_DIR=build'
 
-[gates.test]
-command = "make test"
+[selection]
+base_passes = true
+inert = ["CHANGELOG.md", "README.md"]
