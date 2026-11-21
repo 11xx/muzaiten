@@ -75,7 +75,7 @@ void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std:
 {
     using namespace muzaiten::domain;
     const auto reject = [reply](QString error) { reply({std::move(error), {}, {}, {}, -1}); };
-    if (m_stopping || !m_coreOwner || !m_local || rating < -1 || rating > 100) {
+    if (m_stopping || !m_coreOwner || rating < -1 || rating > 100) {
         reject(QStringLiteral("Core recording rating is unavailable"));
         return;
     }
@@ -106,7 +106,7 @@ void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std:
             reject(QString::fromStdString(result.error().detail));
             return;
         }
-        if (!*selected || !m_coreOwner || m_stopping || !m_local) {
+        if (!*selected || !m_coreOwner || m_stopping) {
             reject(QStringLiteral("The selected file has no current accepted Core recording"));
             return;
         }

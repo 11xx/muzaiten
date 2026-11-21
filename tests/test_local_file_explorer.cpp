@@ -1,6 +1,8 @@
 #include "NavigationFixture.h"
 #include "core/ScanReadWitness.h"
 #include "db/Database.h"
+#include "cli/SearchCli.h"
+#include "search/SearchSource.h"
 #include "domain/DomainCoordinator.h"
 #include "musicdata/Twin.h"
 #include "musicdata/TypeId.h"
@@ -9,6 +11,9 @@
 #include "ui/ArtistSidebar.h"
 #include "ui/FileExplorerView.h"
 #include "ui/MusicExplorerView.h"
+#include "ui/PlaylistAddDialog.h"
+#include "ui/SearchResultsModel.h"
+#include "ui/SearchView.h"
 #include "ui/TrackPropertiesDialog.h"
 
 #include <QDataStream>
@@ -20,6 +25,8 @@
 #include <QJsonObject>
 #include <QInputDialog>
 #include <QListView>
+#include <QLineEdit>
+#include <QLabel>
 #include <QMenu>
 #include <QScopeGuard>
 #include <QShortcut>
@@ -76,8 +83,10 @@ bool taggedAudio(const QString &path, const char *release, const char *title = "
     tags.insert("ALBUM", TagLib::String("Colliding edition"));
     tags.insert("TRACKNUMBER", TagLib::String(position));
     tags.insert("DISCNUMBER", TagLib::String(medium));
-    tags.insert("MUSICBRAINZ_ALBUMID", TagLib::String(release));
-    tags.insert("MUSICBRAINZ_TRACKID", TagLib::String("3c10733f-d445-476a-8958-6e98212c4c10"));
+    if (release && *release) {
+        tags.insert("MUSICBRAINZ_ALBUMID", TagLib::String(release));
+        tags.insert("MUSICBRAINZ_TRACKID", TagLib::String("3c10733f-d445-476a-8958-6e98212c4c10"));
+    }
     return file.file()->setProperties(tags).isEmpty() && file.file()->save();
 }
 
@@ -416,6 +425,9 @@ private slots:
     void selectedDesktopJourney();
     void measuredNarrowAndWideReads();
     void selectedCataloguePanels();
+    void freshAlbum_data();
+    void freshAlbum();
+    void selectedSearch();
 };
 
 void LocalFileExplorerTest::selectedDesktopJourney()
@@ -795,6 +807,18 @@ void LocalFileExplorerTest::selectedDesktopJourney()
         // A file-instance row also belongs to Core when it has no catalogue membership.
         QVERIFY(!retagged.localCatalogue);
         view->trackRatingChangeRequested(retagged, 43);
+        const auto corePath = domain::CorePath::checked(profile, generation);
+        QVERIFY(corePath);
+        QTRY_VERIFY([&] {
+            const auto core = domain::CoreStore::open(*corePath);
+            if (!core) return false;
+            const auto selection = core->ratingSelection(QFile::encodeName(second).toStdString());
+            const auto installation = core->installation();
+            if (!selection || !*selection || !installation) return false;
+            const std::array subjects{(**selection).recording};
+            const auto ratings = core->personalViews(installation->listener, subjects);
+            return ratings && ratings->front().active.score == 43u;
+        }());
         QVERIFY(desktop.drain());
         QObject ratingRead;
         std::optional<Async::Result<bool>> legacyRating;
@@ -1291,6 +1315,325 @@ void LocalFileExplorerTest::selectedCataloguePanels()
     QVERIFY(seedEditions(profile, generation, {}, {},
         FixtureArtistAlias{mintId("link"), from, to, alias}));
     expectArtists(2, 2, true);
+}
+
+void LocalFileExplorerTest::freshAlbum_data()
+{
+    QTest::addColumn<QString>("releaseCode");
+    QTest::newRow("tag-only") << QString();
+    QTest::newRow("stated-code") << u"f22ea1d5-1d91-4eda-a5c5-ba0573f2d9c4"_s;
+}
+
+void LocalFileExplorerTest::freshAlbum()
+{
+    QFETCH(QString, releaseCode);
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    QVERIFY(initializePair(stores.profile(), generation));
+    const auto path = domain::CorePath::checked(stores.profile(), generation);
+    QVERIFY(path);
+    const auto root = media.filePath(u"Library"_s);
+    const auto opening = root + u"/Album/01.wav"_s;
+    const auto finale = root + u"/Album/02.wav"_s;
+    const auto code = releaseCode.toLatin1();
+    QVERIFY(taggedAudio(opening, code.constData(), "Opening", "1/2", "1/1"));
+    QVERIFY(taggedAudio(finale, code.constData(), "Finale", "2/2", "1/1"));
+
+    QCOMPARE(sqlite3_auto_extension(instrument), SQLITE_OK);
+    const QScopeGuard untrace([] { sqlite3_cancel_auto_extension(instrument); });
+    NavigationFixture desktop({}, RuntimeHost::Mode::Threaded);
+    QVERIFY(desktop.start({}, 10000, &generation));
+    desktop.client()->post([root](AppCore &core) { QVERIFY(core.database()->saveScanRoot(scanRoot(root))); });
+    QVERIFY(desktop.drain());
+    desktop.showWindow();
+    QVERIFY(awaitScan(desktop, root));
+    auto *sidebar = desktop.window()->findChild<ArtistSidebar *>();
+    auto *grid = desktop.window()->findChild<AlbumGrid *>();
+    auto *table = desktop.window()->findChild<TrackTable *>();
+    QVERIFY(sidebar && grid && table);
+    QTRY_COMPARE(sidebar->rowCount(), 1);
+    QTRY_COMPARE(grid->rowCount(), 1);
+    sidebar->setCurrentRow(0);
+    sidebar->activateCurrentArtist();
+    QTRY_VERIFY(grid->currentAlbumKey().startsWith(u"core-obs-album/"_s));
+    grid->setCurrentRow(0);
+    grid->activateCurrentAlbum();
+    QTRY_COMPARE(table->rowCount(), 2);
+    const auto a = panelTrack(table, 0);
+    const auto b = panelTrack(table, 1);
+    QVERIFY(a.localFile && b.localFile && a.localCatalogue && b.localCatalogue);
+    QVERIFY(a.localFile->id != b.localFile->id && a.localCatalogue->slot != b.localCatalogue->slot);
+    QVERIFY(a.localCatalogue->release != b.localCatalogue->release);
+    QCOMPARE(a.localCatalogue->albumKey, b.localCatalogue->albumKey);
+    grid->addCurrentAlbumToQueue();
+    QTRY_COMPARE(desktop.client()->player()->queue().size(), 2);
+    QCOMPARE(desktop.client()->player()->queue().at(0).path, opening);
+    QCOMPARE(desktop.client()->player()->queue().at(1).path, finale);
+    QVERIFY(saveShot(desktop.window(), u"07-fresh-core-album"_s));
+
+    const auto revision = [&] {
+        const auto core = domain::CoreStore::open(*path);
+        return core ? core->localCatalogueRevision().value_or(domain::LocalCatalogueRevision{})
+                    : domain::LocalCatalogueRevision{};
+    };
+    const auto warmed = revision();
+    catalogueTrace.enumerations = 0;
+    catalogueTrace.sql = 0;
+    catalogueTrace.vm = 0;
+    catalogueTrace.measure = true;
+    const QScopeGuard stop([] { catalogueTrace.measure = false; });
+    QVERIFY(awaitScan(desktop, root));
+    QCOMPARE(revision(), warmed);
+    QObject request;
+    std::optional<Async::Result<LibraryReader::CatalogueRows>> read;
+    desktop.reader()->localCatalogue(&request, 1, {LibraryReader::CatalogueQuery::Page::Artists},
+        [&](auto result) { read = std::move(result); });
+    QTRY_VERIFY(read && read->ok());
+    QCOMPARE(read->value->artists.size(), 1);
+    QCOMPARE(catalogueTrace.enumerations.load(), 0);
+    qInfo() << "Warm browse and unchanged scan: SQL" << catalogueTrace.sql.load()
+            << "VM steps" << catalogueTrace.vm.load() << "placement enumerations" << catalogueTrace.enumerations.load();
+    catalogueTrace.measure = false;
+
+    QVERIFY(taggedAudio(root + u"/Other/01.wav"_s, code.constData(), "Other copy", "1/2", "1/1"));
+    QVERIFY(taggedAudio(root + u"/Album/03.wav"_s, code.constData(), "Another first slot", "1/2", "1/1"));
+    QVERIFY(awaitScan(desktop, root));
+    QTRY_COMPARE(sidebar->rowCount(), 1);
+    QTRY_COMPARE(grid->rowCount(), 2);
+    const int album = albumRow(grid, a.localCatalogue->albumKey);
+    QVERIFY(album >= 0);
+    grid->setCurrentRow(album);
+    grid->activateCurrentAlbum();
+    QTRY_COMPARE(table->rowCount(), 3);
+    QVERIFY(revision().revision > warmed.revision);
+    QVERIFY(desktop.shutdown());
+}
+
+void LocalFileExplorerTest::selectedSearch()
+{
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    QVERIFY(initializePair(stores.profile(), generation));
+    auto path = domain::CorePath::checked(stores.profile(), generation);
+    QVERIFY(path);
+    const auto selected = std::make_shared<const domain::CorePath>(*path);
+    const auto cache = Search::scopedCachePath(selected.get());
+    const auto legacyCache = Search::scopedCachePath(nullptr);
+    const auto sentinel = [](const QString &name) {
+        QFile file(name);
+        return file.open(QIODevice::WriteOnly) && file.write("sentinel") == 8;
+    };
+    QVERIFY(sentinel(legacyCache));
+    const auto other = domain::CorePath::checked(stores.profile(), domain::GenerationId::mint());
+    QVERIFY(other);
+    const auto otherCache = Search::scopedCachePath(&*other);
+    QVERIFY(cache != otherCache && sentinel(otherCache));
+    const auto root = media.filePath(u"Search"_s);
+    const auto file = root + u"/finale.wav"_s;
+    QVERIFY(taggedAudio(file, nullptr, "Core Finale", "1/1", "1/1"));
+    const auto score = [&](const Track &track) {
+        const auto core = domain::CoreStore::open(*selected);
+        if (!core || !track.localCatalogue) return -2;
+        const auto installation = core->installation();
+        if (!installation) return -2;
+        const std::array subjects{track.localCatalogue->recording.toStdString()};
+        const auto views = core->personalViews(installation->listener, subjects);
+        if (!views) return -2;
+        return views->front().active.score ? int(*views->front().active.score) : -1;
+    };
+    const auto record = [](QListView *list, int row = 0) {
+        return list->model()->index(row, 0).data(SearchResultsModel::SearchRecordRole).value<Search::SearchRecord>();
+    };
+    const auto showSearch = [&](NavigationFixture &desktop) -> SearchView * {
+        if (!triggerShortcut(desktop.window(), u"4"_s)) return nullptr;
+        return desktop.window()->findChild<SearchView *>();
+    };
+    const auto hit = [](SearchView *search) {
+        for (const auto *label : search->findChildren<QLabel *>())
+            if (label->toolTip().contains(u"Search cache: hit."_s)) return true;
+        return false;
+    };
+
+    QCOMPARE(sqlite3_auto_extension(instrument), SQLITE_OK);
+    const QScopeGuard untrace([] { sqlite3_cancel_auto_extension(instrument); });
+    LocalFileIdentity identity;
+    {
+        NavigationFixture desktop({}, RuntimeHost::Mode::Threaded);
+        QVERIFY(desktop.start({}, 10000, &generation));
+        desktop.client()->post([&](AppCore &core) {
+            QVERIFY(core.database()->saveScanRoot(scanRoot(root)));
+            QVERIFY(core.database()->upsertTrack(decoy(file)));
+            const auto source = core.database()->upsertMediaSource(u"mpd"_s, u"fixture"_s, root, {});
+            QVERIFY(source > 0);
+            MpdTrack track;
+            track.uri = file;
+            track.title = u"MPD Finale"_s;
+            QVERIFY(core.database()->upsertMpdTrack(source, track));
+        });
+        QVERIFY(desktop.drain());
+        desktop.showWindow();
+        QVERIFY(awaitScan(desktop, root));
+        auto *search = showSearch(desktop);
+        QVERIFY(search);
+        auto *box = search->findChild<QLineEdit *>();
+        auto *list = search->findChild<QListView *>();
+        QVERIFY(box && list);
+        box->setText(u"finale"_s);
+        QTRY_COMPARE(list->model()->rowCount(), 2);
+        QVERIFY(record(list, 0).source != record(list, 1).source);
+        box->setText(u"title:core"_s);
+        QTRY_COMPARE(list->model()->rowCount(), 1);
+        const auto selectedRecord = record(list);
+        QCOMPARE(selectedRecord.title, u"Core Finale"_s);
+        QVERIFY(selectedRecord.localFile && selectedRecord.localCatalogue);
+        identity = *selectedRecord.localFile;
+        QTRY_VERIFY(Search::IndexCache::read(cache).ok);
+        QVERIFY(saveShot(desktop.window(), u"08-selected-core-search"_s));
+        auto *table = desktop.window()->findChild<TrackTable *>();
+        QVERIFY(table);
+        QTRY_COMPARE(table->rowCount(), 1);
+        table->trackRatingChanged(panelTrack(table, 0), 23);
+        const auto track = Search::trackFromRecord(selectedRecord);
+        QTRY_COMPARE(score(track), 23);
+        QTRY_COMPARE(record(list).rating0To100, 23);
+        bool choseRating = false;
+        QTimer::singleShot(0, search, [&] {
+            auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (!menu) return;
+            for (auto *action : menu->actions()) {
+                if (action->text() != u"Rating"_s || !action->menu()) continue;
+                for (auto *rating : action->menu()->actions()) {
+                    if (rating->text() != u"★★★"_s) continue;
+                    rating->trigger();
+                    choseRating = true;
+                    break;
+                }
+            }
+            menu->close();
+        });
+        list->customContextMenuRequested(list->visualRect(list->model()->index(0, 0)).center());
+        QVERIFY(choseRating);
+        QTRY_COMPARE(score(track), 60);
+        box->setText(u"rating:=60"_s);
+        QTRY_COMPARE(record(list).rating0To100, 60);
+        QTRY_VERIFY([&] {
+            const auto cached = Search::IndexCache::read(cache);
+            return cached.ok && std::ranges::any_of(cached.records, [](const auto &row) { return row.rating0To100 == 60; });
+        }());
+        const auto before = scanPathWitness(QFile::encodeName(cache).toStdString());
+        QVERIFY(before);
+        catalogueTrace.enumerations = 0;
+        catalogueTrace.sql = 0;
+        catalogueTrace.vm = 0;
+        catalogueTrace.mediaRows = 0;
+        catalogueTrace.measure = true;
+        const QScopeGuard stop([] { catalogueTrace.measure = false; });
+        QVERIFY(awaitScan(desktop, root));
+        QTRY_VERIFY(hit(search));
+        QTRY_COMPARE(record(list).rating0To100, 60);
+        QCOMPARE(catalogueTrace.enumerations.load(), 0);
+        QCOMPARE(scanPathWitness(QFile::encodeName(cache).toStdString()), before);
+        qInfo() << "Warm search after unchanged scan: Core SQL" << catalogueTrace.sql.load()
+                << "VM steps" << catalogueTrace.vm.load() << "placement enumerations" << catalogueTrace.enumerations.load()
+                << "cache bytes" << QFileInfo(cache).size() << "cache rewrites 0";
+        catalogueTrace.measure = false;
+
+        QTest::keyClick(box, Qt::Key_Return, Qt::AltModifier);
+        QTRY_COMPARE(desktop.client()->player()->currentTrack().localFile, std::optional(identity));
+        QTRY_COMPARE(desktop.client()->player()->currentTrack().localCatalogue, selectedRecord.localCatalogue);
+        box->setText(u"legacy decoy"_s);
+        QTRY_COMPARE(list->model()->rowCount(), 0);
+
+        PlaylistAddDialog dialog(stores.library(false), u"Private choice"_s, desktop.window(), selected);
+        QSignalSpy chosen(&dialog, &PlaylistAddDialog::itemChosen);
+        dialog.setQueryText(u"core finale"_s);
+        dialog.show();
+        auto *dialogList = dialog.findChild<QListView *>();
+        auto *dialogBox = dialog.findChild<QLineEdit *>();
+        QVERIFY(dialogList && dialogBox);
+        QTRY_COMPARE(dialogList->model()->rowCount(), 1);
+        QTest::keyClick(dialogBox, Qt::Key_Return);
+        QTRY_COMPARE(chosen.size(), 1);
+        QCOMPARE(chosen.takeFirst().at(0).value<Track>().localFile, std::optional(identity));
+        dialog.close();
+
+        // A new query and rebuild arrive while Core is hydrating the old
+        // build. Only the current query reaches the result model.
+        catalogueTrace.pausedFile = identity.id.toUtf8();
+        catalogueTrace.pause = true;
+        {
+            const QScopeGuard release([] { catalogueTrace.pause = false; catalogueTrace.release.release(); });
+            box->setText(u"deprecated query"_s);
+            search->invalidateIndex(stores.library(false), true);
+            QTRY_VERIFY(catalogueTrace.entered.available() == 1);
+            catalogueTrace.entered.acquire();
+            box->setText(u"title:core"_s);
+            search->invalidateIndex(stores.library(false), true);
+        }
+        QTRY_COMPARE(record(list).localFile, std::optional(identity));
+
+        QObject probe;
+        std::optional<Async::Result<bool>> legacyUntouched;
+        desktop.client()->queryValue(&probe, [file](AppCore &core) {
+            return !core.database()->trackRatingSnapshot(file).hasUserRating;
+        }, [&](auto result) { legacyUntouched = std::move(result); });
+        QTRY_VERIFY(legacyUntouched && legacyUntouched->ok() && *legacyUntouched->value);
+        QVERIFY(desktop.shutdown());
+    }
+    {
+        NavigationFixture desktop({}, RuntimeHost::Mode::Threaded);
+        QVERIFY(desktop.start({}, 10000, &generation));
+        desktop.showWindow();
+        auto *search = showSearch(desktop);
+        QVERIFY(search);
+        auto *box = search->findChild<QLineEdit *>();
+        auto *list = search->findChild<QListView *>();
+        QVERIFY(box && list);
+        box->setText(u"title:core"_s);
+        QTRY_VERIFY(hit(search));
+        QTRY_COMPARE(record(list).localFile, std::optional(identity));
+        const auto old = record(list);
+        const auto replacement = media.filePath(u"replacement.wav"_s);
+        QVERIFY(taggedAudio(replacement, nullptr, "Replacement title", "1/1", "1/1"));
+        const auto count = desktop.client()->player()->queue().size();
+        QCOMPARE(::rename(QFile::encodeName(replacement).constData(), QFile::encodeName(file).constData()), 0);
+        search->addToQueueRequested({Search::trackFromRecord(old)});
+        QTRY_VERIFY(desktop.window()->statusBar()->currentMessage().contains(u"have changed"_s));
+        QCOMPARE(desktop.client()->player()->queue().size(), count);
+        QVERIFY(awaitScan(desktop, root));
+        box->setText(u"title:replacement"_s);
+        QTRY_COMPARE(record(list).title, u"Replacement title"_s);
+        QVERIFY(record(list).localFile != old.localFile);
+        QTRY_VERIFY(Search::IndexCache::read(cache).ok);
+        QVERIFY(SearchCli::clearCache(nullptr, selected));
+        QVERIFY(QFile::exists(legacyCache) && QFile::exists(otherCache));
+        QVERIFY(sentinel(cache));
+        QObject cli;
+        using CliResult = std::pair<SearchCli::LoadResult, QVector<Search::SearchRecord>>;
+        std::optional<Async::Result<CliResult>> cliResult;
+        desktop.client()->queryValue(&cli, [library = stores.library(false), selected](AppCore &) {
+            CliResult result;
+            result.first = SearchCli::streamRecords(library, [&](const auto &row) { result.second.push_back(row); },
+                false, selected);
+            return result;
+        }, [&](auto result) { cliResult = std::move(result); });
+        QTRY_VERIFY(cliResult && cliResult->ok());
+        const auto &[info, records] = *cliResult->value;
+        QVERIFY2(info.ok, qPrintable(info.error));
+        QCOMPARE(info.cacheReason, u"invalid-cache"_s);
+        QCOMPARE(records.size(), 2);
+        QVERIFY(std::ranges::any_of(records, [&](const auto &entry) {
+            return entry.title == u"Replacement title"_s && entry.localFile == record(list).localFile;
+        }));
+        QTRY_VERIFY(Search::IndexCache::read(cache).ok);
+        QVERIFY(desktop.shutdown());
+    }
 }
 
 QTEST_MAIN(LocalFileExplorerTest)

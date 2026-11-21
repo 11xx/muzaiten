@@ -9,6 +9,65 @@
 
 namespace Search {
 
+SearchRecord recordFromTrack(const Track &track)
+{
+    SearchRecord record;
+    record.path = track.path;
+    record.filename = track.filename;
+    record.title = track.title;
+    record.artistName = track.artistName;
+    record.albumArtistName = track.albumArtistName;
+    record.albumTitle = track.albumTitle;
+    record.date = track.date;
+    record.durationMs = track.durationMs;
+    record.sampleRateHz = track.sampleRateHz;
+    record.bitrateKbps = track.bitrateKbps;
+    record.channels = track.channels;
+    record.codec = track.codec;
+    record.bitDepth = track.bitDepth;
+    record.trackNumber = track.trackNumber;
+    record.discNumber = track.discNumber;
+    record.fileSize = track.fileSize;
+    record.fileMtime = track.fileMtime;
+    record.localFile = track.localFile;
+    record.localCatalogue = track.localCatalogue;
+    record.titleSort = track.titleSort;
+    record.artistSort = track.artistSort;
+    record.albumArtistSort = track.albumArtistSort;
+    record.albumSort = track.albumSort;
+    record.rating0To100 = track.effectiveRating0To100;
+    return record;
+}
+
+Track trackFromRecord(const SearchRecord &record)
+{
+    Track track;
+    track.path = record.path;
+    track.filename = record.filename;
+    track.title = record.title;
+    track.artistName = record.artistName;
+    track.albumArtistName = record.albumArtistName;
+    track.albumTitle = record.albumTitle;
+    track.date = record.date;
+    track.durationMs = record.durationMs;
+    track.sampleRateHz = record.sampleRateHz;
+    track.bitrateKbps = record.bitrateKbps;
+    track.channels = record.channels;
+    track.codec = record.codec;
+    track.bitDepth = record.bitDepth;
+    track.trackNumber = record.trackNumber;
+    track.discNumber = record.discNumber;
+    track.fileSize = record.fileSize;
+    track.fileMtime = record.fileMtime;
+    track.localFile = record.localFile;
+    track.localCatalogue = record.localCatalogue;
+    const auto separator = record.path.lastIndexOf(u'/');
+    if (separator >= 0) track.parentDir = record.path.left(separator);
+    track.effectiveRating0To100 = track.rating0To100 = record.rating0To100;
+    return track;
+}
+
+
 void foldRecordBatch(QVector<SearchRecord> &records, QHash<QString, QString> *pool)
 {
     // Workers claim short runs of records in turn, so a stretch of costly

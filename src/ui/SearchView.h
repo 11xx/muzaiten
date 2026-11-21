@@ -11,6 +11,7 @@
 #include "ui/KeyBindingTypes.h"
 
 #include <QWidget>
+#include <memory>
 #include <QVector>
 
 #include <functional>
@@ -28,11 +29,14 @@ namespace Search {
 class SearchWorker;
 }
 
+namespace muzaiten::domain { class CorePath; }
+
 class SearchView : public QWidget {
     Q_OBJECT
 public:
     explicit SearchView(QWidget *parent = nullptr,
-                        int idleReleaseMs = IdleReleaseController::kDefaultIdleMs);
+                        int idleReleaseMs = IdleReleaseController::kDefaultIdleMs,
+                        std::shared_ptr<const muzaiten::domain::CorePath> core = {});
     ~SearchView() override;
 
     // Called by MainWindow when the view becomes visible; builds the in-memory
@@ -78,6 +82,7 @@ signals:
     // The paths of the rows now shown, so the owner can resolve their taste
     // flags before the context menu needs them.
     void resultPathsLoaded(const QStringList &paths);
+    void trackRatingChanged(const Track &track, int rating);
     void trackFlagChanged(const Track &track, const QString &flag, bool on);
 
 protected:
@@ -141,6 +146,7 @@ private:
     Search::ResultRanker m_ranker;
 
     StoreFile   m_dbPath;
+    std::shared_ptr<const muzaiten::domain::CorePath> m_core;
     std::function<bool(const Track &, const QString &)> m_trackFlagResolver;
     bool      m_indexLoaded  = false;  // first batch arrived (or load done) — queries enabled
     bool      m_indexStreaming = false; // a cold streaming build is in progress (main spinner)

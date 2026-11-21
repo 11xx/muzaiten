@@ -548,7 +548,7 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     m_trackTable = new TrackTable(m_centerSplitter);
     m_trackTable->setMinimumHeight(kPanelMinimumHeight);
     m_trackTable->setTrackFlagResolver([this](const Track &track, const QString &flag) {
-        return !track.localCatalogue && cachedTrackFlag(track.path, flag);
+        return !track.localFile && !track.localCatalogue && cachedTrackFlag(track.path, flag);
     });
     m_centerSplitter->setStretchFactor(0, 55);
     m_centerSplitter->setStretchFactor(1, 45);
@@ -696,15 +696,20 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         m_catalogueRefresh->setInterval(120);
         connect(m_catalogueRefresh, &QTimer::timeout, this, [this] {
             if (browsingLocalCatalogue()) refreshArtists();
+            if (m_searchView) m_searchView->invalidateIndex(databasePath());
+        });
+        connect(m_core, &CoreClient::ratingChanged, this, [this] {
+            m_catalogueRefresh->start();
+            if (m_libraryFileExplorer) refreshLibraryFileExplorer();
         });
         connect(m_core, &CoreClient::localCatalogueChanged, this, [this] {
+            m_catalogueRefresh->start();
             if (!browsingLocalCatalogue()) return;
             ++m_catalogueEpoch;
             for (auto *context : {m_artistRequests, m_albumRequests, m_trackRequests})
                 m_libraryReader->supersede(context, ++m_readRevisions[context]);
             if (m_musicExplorerView)
                 m_libraryReader->supersede(m_musicExplorerView, ++m_readRevisions[m_musicExplorerView]);
-            m_catalogueRefresh->start();
         });
     }
     m_artworkBudgetTimer = new QTimer(this);
@@ -1876,7 +1881,9 @@ void MainWindow::refreshTrackTable()
 
 void MainWindow::applyTrackRating(const Track &track, int rating, const QString &source)
 {
-    m_ratingSyncController->applyTrackRating(track, rating, source);
+    validateCatalogueTracks({track}, [this, rating, source](const QVector<Track> &current) {
+        m_ratingSyncController->applyTrackRating(current.front(), rating, source);
+    });
 }
 
 void MainWindow::startRatingTagSync(const QVector<Track> &t, int s) { m_ratingSyncController->startRatingTagSync(t, s); }
@@ -2096,7 +2103,7 @@ SearchView *MainWindow::ensureSearchView()
         return m_searchView;
     }
 
-    m_searchView = new SearchView(m_mainStack, idleReleaseMs());
+    m_searchView = new SearchView(m_mainStack, idleReleaseMs(), m_core->environment().localCatalogue);
     m_searchView->setRankConfig(Search::RankConfig::fromJsonString(m_librarySettings->setting(QStringLiteral("search.ranking"))));
     m_searchView->setQueueIsPlaylistSourced(queueIsPlaylistSourced());
     m_searchView->setTrackFlagResolver([this](const Track &track, const QString &flag) {
@@ -2120,19 +2127,35 @@ SearchView *MainWindow::ensureSearchView()
     });
     connect(m_searchView, &SearchView::playNowRequested, this, [this](const QVector<Track> &tracks) {
         if (tracks.isEmpty()) return;
-        m_core->post([tracks](AppCore &core) {
-            const int start = static_cast<int>(core.player()->queue().size());
-            core.player()->appendTracks(tracks);
-            core.player()->playAt(start);
+        validateCatalogueTracks(tracks, [this](QVector<Track> current) {
+            m_core->post([current = std::move(current)](AppCore &core) {
+                const int start = static_cast<int>(core.player()->queue().size());
+                core.player()->appendTracks(current);
+                core.player()->playAt(start);
+            });
         });
     });
     connect(m_searchView, &SearchView::semanticSearchRequested, this, &MainWindow::openSemanticSearchDialog);
-    connect(m_searchView, &SearchView::findInLibraryRequested, this, &MainWindow::revealTrackInLibrary);
+    connect(m_searchView, &SearchView::findInLibraryRequested, this, [this](const Track &track) {
+        validateCatalogueTracks({track}, [this](const QVector<Track> &current) {
+            const auto &selected = current.front();
+            if (selected.localFile && (!selected.localCatalogue || !browsingLocalCatalogue())) {
+                switchMainView(MainView::LibraryFileExplorer);
+                ensureLibraryFileExplorer()->revealFile(selected.path);
+            } else {
+                revealTrackInLibrary(selected);
+            }
+        });
+    });
     connect(m_searchView, &SearchView::findFileRequested, this, &MainWindow::findTrackFile);
     connect(m_searchView, &SearchView::propertiesRequested, this, &MainWindow::showTrackProperties);
     connect(m_searchView, &SearchView::addToPlaylistRequested, this, &MainWindow::openAddToPlaylistDialog);
     connect(m_searchView, &SearchView::searchRankingRequested, this, &MainWindow::configureSearchRanking);
     connect(m_searchView, &SearchView::startRadioRequested, this, [this](const QVector<Track> &tracks) {
+        if (std::ranges::any_of(tracks, [](const Track &track) { return track.localFile.has_value(); })) {
+            statusBar()->showMessage(QStringLiteral("Radio requires the Core radio service"), 5000);
+            return;
+        }
         QStringList paths;
         for (const Track &track : tracks) {
             if (!track.path.isEmpty()) {
@@ -2140,6 +2163,9 @@ SearchView *MainWindow::ensureSearchView()
             }
         }
         startRadioFromSeeds(paths);
+    });
+    connect(m_searchView, &SearchView::trackRatingChanged, this, [this](const Track &track, int rating) {
+        applyTrackRating(track, rating, QStringLiteral("search"));
     });
     connect(m_searchView, &SearchView::trackFlagChanged, this, &MainWindow::applyTrackFlag);
 
@@ -3385,7 +3411,7 @@ void MainWindow::enqueueTracksFromMenu(const QVector<Track> &tracks, QueueAddMod
 {
     validateCatalogueTracks(tracks, [this, mode, temporary](QVector<Track> current) {
         if (std::ranges::any_of(current, [](const Track &track) {
-            return track.localCatalogue && track.sampleRateHz <= 0 && track.channels <= 0;
+            return track.localFile && track.sampleRateHz <= 0 && track.channels <= 0;
         })) {
             statusBar()->showMessage(QStringLiteral("Read the selected files' metadata before queuing them"), 5000);
             return;
@@ -3881,6 +3907,7 @@ void MainWindow::configureSourceDirectories()
             }, [this, context](Async::Result<bool> result) {
                 context->deleteLater();
                 const bool refresh = std::exchange(m_librarySourcesChanging, false);
+                if (refresh && m_searchView) m_searchView->invalidateIndex(databasePath());
                 if (!result.ok() || !*result.value) {
                     if (refresh) {
                         refreshArtists();
@@ -5409,7 +5436,7 @@ void MainWindow::startArtistRadio(const QString &artist)
 
 void MainWindow::applyTrackFlag(const Track &track, const QString &flag, bool on)
 {
-    if (track.localCatalogue) {
+    if (track.localFile || track.localCatalogue) {
         statusBar()->showMessage(QStringLiteral("Taste controls require the Core preferences service"), 5000);
         return;
     }
@@ -5684,11 +5711,15 @@ static PlaylistItem playlistItemFromTrack(const Track &track, const QString &que
 
 void MainWindow::openPlaylistAddModal(qint64 playlistId)
 {
+    if (m_libraryReader->readsLocalCatalogue()) {
+        statusBar()->showMessage(QStringLiteral("Playlist changes require the Core playlist service"), 5000);
+        return;
+    }
     if (playlistId <= 0) return;
     readLibrary([playlistId](LibraryReader::Stores &stores) {
         return std::make_pair(stores.playlists.playlist(playlistId), stores.playlists.items(playlistId));
     }, [this, playlistId](auto values) {
-        auto *dialog = new PlaylistAddDialog(databasePath(), values.first.name, this);
+        auto *dialog = new PlaylistAddDialog(databasePath(), values.first.name, this, m_core->environment().localCatalogue);
         dialog->setAttribute(Qt::WA_DeleteOnClose);
         dialog->setRankConfig(Search::RankConfig::fromJsonString(m_librarySettings->setting(QStringLiteral("search.ranking"))));
         auto items = std::make_shared<QVector<PlaylistItem>>(std::move(values.second));
@@ -5985,11 +6016,15 @@ void MainWindow::finishDropImport(bool interrupted)
 
 void MainWindow::openPlaylistEditModal(qint64 playlistId, qint64 itemId, const QString &query)
 {
+    if (m_libraryReader->readsLocalCatalogue()) {
+        statusBar()->showMessage(QStringLiteral("Playlist changes require the Core playlist service"), 5000);
+        return;
+    }
     if (playlistId <= 0 || itemId <= 0) return;
     readLibrary([playlistId](LibraryReader::Stores &stores) {
         return std::make_pair(stores.playlists.playlist(playlistId), stores.playlists.items(playlistId));
     }, [this, playlistId, itemId, query](auto values) {
-        auto *dialog = new PlaylistAddDialog(databasePath(), values.first.name, this);
+        auto *dialog = new PlaylistAddDialog(databasePath(), values.first.name, this, m_core->environment().localCatalogue);
         dialog->setAttribute(Qt::WA_DeleteOnClose);
         dialog->setRankConfig(Search::RankConfig::fromJsonString(m_librarySettings->setting(QStringLiteral("search.ranking"))));
         dialog->setEditMode(true);
@@ -6158,14 +6193,19 @@ void MainWindow::loadTrackAnnotationsForPaths(const QStringList &paths, QObject 
 }
 void MainWindow::validateCatalogueTracks(const QVector<Track> &tracks, std::function<void(QVector<Track>)> done)
 {
-    if (std::ranges::none_of(tracks, [](const Track &track) { return track.localCatalogue.has_value(); })) {
+    if (std::ranges::none_of(tracks, [](const Track &track) { return track.localFile || track.localCatalogue; })) {
         done(tracks);
         return;
     }
-    if (!browsingLocalCatalogue()) return;
-    readLocalCatalogue(nullptr, {LibraryReader::CatalogueQuery::Page::Tracks, {}, {}, false, tracks},
-        [this, done = std::move(done), count = tracks.size()](auto rows) {
-            if (rows.tracks.size() == count) done(std::move(rows.tracks));
+    if (!m_libraryReader->readsLocalCatalogue() || m_librarySourcesChanging) return;
+    auto *request = new QObject(this);
+    const auto epoch = m_catalogueEpoch;
+    m_libraryReader->localCatalogue(request, 1,
+        {LibraryReader::CatalogueQuery::Page::Tracks, {}, {}, false, tracks, guessedPlaceholdersEnabled()},
+        [this, request, epoch, done = std::move(done), count = tracks.size()](auto result) {
+            request->deleteLater();
+            if (epoch != m_catalogueEpoch || m_librarySourcesChanging) return;
+            if (result.ok() && result.value->tracks.size() == count) done(std::move(result.value->tracks));
             else statusBar()->showMessage(QStringLiteral("The selected Core catalogue files have changed"), 5000);
         });
 }

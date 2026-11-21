@@ -128,7 +128,7 @@ add_test(NAME test_artwork_sizing COMMAND test_artwork_sizing)
 
 add_executable(test_search_worker test_search_worker.cpp)
 target_include_directories(test_search_worker PRIVATE ../src)
-target_link_libraries(test_search_worker PRIVATE muzaiten_db muzaiten_search Qt6::Core Qt6::Test)
+target_link_libraries(test_search_worker PRIVATE muzaiten_catalogue_search Qt6::Core Qt6::Test)
 target_compile_features(test_search_worker PRIVATE cxx_std_26)
 add_test(NAME test_search_worker COMMAND test_search_worker)
 set_tests_properties(test_rating PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
@@ -351,7 +351,7 @@ target_compile_features(bench_radio_context PRIVATE cxx_std_26)
 # timings need an explicit library copy and an otherwise idle machine.
 add_executable(bench_search bench_search.cpp)
 target_include_directories(bench_search PRIVATE ../src)
-target_link_libraries(bench_search PRIVATE muzaiten_db muzaiten_search Qt6::Core)
+target_link_libraries(bench_search PRIVATE muzaiten_catalogue_search Qt6::Core)
 target_compile_features(bench_search PRIVATE cxx_std_26)
 
 # Queue-state save benchmark. Built by default but not registered with CTest:
@@ -971,7 +971,7 @@ add_test(NAME test_main_window_navigation COMMAND test_main_window_navigation)
 set_tests_properties(test_main_window_navigation PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 add_executable(test_local_file_explorer test_local_file_explorer.cpp ../resources/resources.qrc)
-target_link_libraries(test_local_file_explorer PRIVATE muzaiten_app muzaiten_ui_app Qt6::Test
+target_link_libraries(test_local_file_explorer PRIVATE muzaiten_app muzaiten_ui_app muzaiten_cli Qt6::Test
     PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET})
 target_compile_features(test_local_file_explorer PRIVATE cxx_std_26)
 add_test(NAME test_local_file_explorer COMMAND test_local_file_explorer)

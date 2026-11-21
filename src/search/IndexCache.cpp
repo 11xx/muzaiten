@@ -87,7 +87,8 @@ QByteArray zstdDecompress(const QByteArray &blob, quint64 rawSize)
 void writeSignature(QDataStream &s, const CacheSignature &sig)
 {
     s << sig.formatVersion << sig.foldVersion << sig.schemaVersion
-      << sig.databaseId << sig.databasePath << sig.contentRevision;
+      << sig.databaseId << sig.databasePath << sig.contentRevision
+      << sig.coreGeneration << sig.coreWriterOrigin << sig.coreScopeDigest << sig.catalogueRevision;
 }
 
 bool readSignature(QDataStream &s, CacheSignature &sig)
@@ -97,6 +98,9 @@ bool readSignature(QDataStream &s, CacheSignature &sig)
     s >> sig.foldVersion >> sig.schemaVersion;
     if (!readBoundedString(s, sig.databaseId) || !readBoundedString(s, sig.databasePath)) return false;
     s >> sig.contentRevision;
+    if (!readBoundedString(s, sig.coreGeneration) || !readBoundedString(s, sig.coreWriterOrigin)
+        || !readBoundedString(s, sig.coreScopeDigest)) return false;
+    s >> sig.catalogueRevision;
     return s.status() == QDataStream::Ok && sig.valid();
 }
 
@@ -110,7 +114,21 @@ void writeRecord(QDataStream &s, const SearchRecord &r)
       << static_cast<qint32>(r.sampleRateHz) << static_cast<qint32>(r.bitrateKbps)
       << static_cast<qint32>(r.channels) << static_cast<qint32>(r.bitDepth) << r.codec
       << static_cast<qint32>(r.trackNumber) << static_cast<qint32>(r.discNumber)
-      << r.fileMtime << r.fileSize << static_cast<quint8>(r.source);
+      << r.fileMtime << r.fileSize << static_cast<quint8>(r.source)
+      << bool(r.localFile) << bool(r.localCatalogue);
+    if (r.localFile) {
+        const auto &file = *r.localFile;
+        const auto &observed = file.observed;
+        s << file.id << file.placementVersion << qint64(observed.signature.size)
+          << qint64(observed.signature.mtimeSeconds) << qint32(observed.signature.mtimeNanoseconds.value_or(-1))
+          << quint64(observed.device) << quint64(observed.inode)
+          << qint64(observed.ctimeSeconds) << qint32(observed.ctimeNanoseconds);
+    }
+    if (r.localCatalogue) {
+        const auto &c = *r.localCatalogue;
+        s << c.artistKey << c.albumKey << c.albumArtists << c.release << c.slot << c.recording
+          << c.canonicalRecording << c.observedRecording << c.sourceLinks << c.playLinks;
+    }
 }
 
 QString readString(QDataStream &s)
@@ -161,6 +179,29 @@ SearchRecord readRecord(QDataStream &s, QHash<QString, QString> *pool)
     r.trackNumber = track;
     r.discNumber = disc;
     r.source = source == static_cast<quint8>(TrackSource::Mpd) ? TrackSource::Mpd : TrackSource::Local;
+    bool localFile = false, localCatalogue = false;
+    s >> localFile >> localCatalogue;
+    if (localFile) {
+        auto &file = r.localFile.emplace();
+        qint64 size = 0, mtime = 0, ctime = 0;
+        qint32 mtimeNs = 0, ctimeNs = 0;
+        quint64 device = 0, inode = 0;
+        s >> file.id >> file.placementVersion >> size >> mtime >> mtimeNs >> device >> inode >> ctime >> ctimeNs;
+        if (file.id.isEmpty() || file.placementVersion <= 0 || size < 0 || mtimeNs < -1
+            || mtimeNs >= 1000000000 || ctimeNs < 0 || ctimeNs >= 1000000000) {
+            s.setStatus(QDataStream::ReadCorruptData);
+        }
+        file.observed = {{size, mtime, mtimeNs < 0 ? std::nullopt : std::optional<int>(mtimeNs)},
+            device, inode, ctime, ctimeNs};
+    }
+    if (localCatalogue) {
+        auto &c = r.localCatalogue.emplace();
+        s >> c.artistKey >> c.albumKey >> c.albumArtists >> c.release >> c.slot >> c.recording
+          >> c.canonicalRecording >> c.observedRecording >> c.sourceLinks >> c.playLinks;
+        if (!r.localFile || c.artistKey.isEmpty() || c.albumKey.isEmpty())
+            s.setStatus(QDataStream::ReadCorruptData);
+    }
+    if (source > static_cast<quint8>(TrackSource::Mpd)) s.setStatus(QDataStream::ReadCorruptData);
     return r;
 }
 
@@ -171,9 +212,9 @@ QString defaultPath()
     return QDir(AppPaths::cacheDir()).filePath(QStringLiteral("search-index.cache"));
 }
 
-CacheSignature currentSignature(const Database &db)
+CacheSignature currentSignature(const Database &db, bool mpdOnly)
 {
-    const auto state = db.searchContentState();
+    const auto state = db.searchContentState(mpdOnly);
     CacheSignature sig;
     sig.formatVersion  = kFormatVersion;
     sig.foldVersion    = Fold::cacheSignature();
@@ -193,6 +234,9 @@ QString mismatchReason(const CacheSignature &cached, const CacheSignature &curre
     if (cached.schemaVersion != current.schemaVersion) return QStringLiteral("schema-version");
     if (cached.databaseId != current.databaseId) return QStringLiteral("database-identity");
     if (cached.databasePath != current.databasePath) return QStringLiteral("database-path");
+    if (cached.coreGeneration != current.coreGeneration || cached.coreWriterOrigin != current.coreWriterOrigin
+        || cached.coreScopeDigest != current.coreScopeDigest) return QStringLiteral("core-scope");
+    if (cached.catalogueRevision != current.catalogueRevision) return QStringLiteral("catalogue-revision");
     if (cached.contentRevision != current.contentRevision) return QStringLiteral("content-revision");
     return QStringLiteral("hit");
 }
@@ -322,7 +366,7 @@ std::unique_ptr<PreparedWrite> prepare(
 
 bool forEachRecord(const QString &path, CacheSignature *outSignature,
                    const std::function<void(SearchRecord)> &sink,
-                   const CacheSignature *expected, ReadMode mode)
+                   const CacheSignature *expected, ReadMode mode, const std::function<bool()> &cancelled)
 {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) return false;
@@ -344,6 +388,7 @@ bool forEachRecord(const QString &path, CacheSignature *outSignature,
     QHash<QString, QString> pool;
     QHash<QString, QString> *internPool = mode == ReadMode::Interned ? &pool : nullptr;
     while (true) {
+        if (cancelled && cancelled()) return false;
         quint32 count = 0;
         s >> count;
         if (s.status() != QDataStream::Ok) return false;
@@ -361,8 +406,10 @@ bool forEachRecord(const QString &path, CacheSignature *outSignature,
         QDataStream chunk(raw);
         chunk.setVersion(kDataStreamVersion);
         for (quint32 i = 0; i < count; ++i) {
+            if (cancelled && cancelled()) return false;
             SearchRecord rec = readRecord(chunk, internPool);
-            if (chunk.status() != QDataStream::Ok) return false;
+            const bool coreLocal = !signature.coreGeneration.isEmpty() && rec.source == TrackSource::Local;
+            if (chunk.status() != QDataStream::Ok || coreLocal != rec.localFile.has_value()) return false;
             sink(std::move(rec));
         }
         if (!chunk.atEnd()) return false;
@@ -370,13 +417,13 @@ bool forEachRecord(const QString &path, CacheSignature *outSignature,
     }
 }
 
-Loaded read(const QString &path)
+Loaded read(const QString &path, const std::function<bool()> &cancelled)
 {
     Loaded result;
     QVector<SearchRecord> records;
     CacheSignature signature;
     const bool ok = forEachRecord(path, &signature,
-                                  [&records](SearchRecord rec) { records.push_back(std::move(rec)); });
+                                  [&records](SearchRecord rec) { records.push_back(std::move(rec)); }, nullptr, ReadMode::Interned, cancelled);
     if (!ok) {
         return result;
     }

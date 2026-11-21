@@ -285,10 +285,19 @@ SQLite triggers advance that revision for searchable track metadata, rating
 overlays, MPD rows and library-root visibility; rollback also rolls back the
 revision. Playback settings and scan bookkeeping do not invalidate the cache.
 An unchanged warm load reads this small revision record rather than scanning
-all tracks for counts or timestamps. Cache format 3 and library schema 19 carry
+all tracks for counts or timestamps. Cache format 4 and library schema 19 carry
 the identity/revision contract; older caches are rebuilt automatically.
 
-Cache builders read local and MPD records under one database snapshot. GUI
+Legacy cache builders read local and MPD records under one database snapshot.
+An explicitly selected Core desktop searches captured local files from its
+Core generation and enabled MPD sources from its profile. A local result
+retains the exact file and any edition membership and uses the active
+recording rating for the installation's listener. The separate generation
+cache stores those selection coordinates. Before installing an index or
+publishing a cache, the builder rechecks the Core installation and catalogue
+revision, enabled local roots, and the profile's MPD revision and settings.
+An unchanged scan reuses the warm index. Selected Core search publishes
+results after both source snapshots have been checked. GUI
 queries can use a completed index while its cache is being serialized and
 compressed on a separate thread. Each search worker persists one immutable
 record snapshot at a time and coalesces pending writes to the latest completed

@@ -3,6 +3,7 @@
 #include "db/Database.h"
 #include "search/SearchQuery.h"
 #include "search/SearchRecord.h"
+#include "search/SearchSource.h"
 
 #include <QUuid>
 #include <QFileInfo>
@@ -10,9 +11,11 @@
 
 namespace Search {
 
-SearchWorker::SearchWorker(const StoreFile &dbPath, QObject *parent, CacheWriter writer)
+SearchWorker::SearchWorker(const StoreFile &dbPath, QObject *parent, CacheWriter writer,
+    std::shared_ptr<const muzaiten::domain::CorePath> core)
     : QObject(parent)
     , m_dbPath(dbPath)
+    , m_core(std::move(core))
     , m_cacheWriter(writer ? std::move(writer) : CacheWriter{
           [](const QString &path, const CacheSignature &signature,
              const QVector<SearchRecord> &records, const std::function<bool()> &cancelled) {
@@ -53,10 +56,6 @@ void SearchWorker::rebuildIndex()
 
 void SearchWorker::startBuild(bool forceRefresh)
 {
-    ++m_buildGeneration;
-    cancelCacheWrite();
-    closeSnapshot();
-    m_staging.clear();
     // Open (or reuse) a DB connection on this worker thread.
     if (!m_db) {
         const QString connName = QStringLiteral("search-worker-%1")
@@ -71,6 +70,15 @@ void SearchWorker::startBuild(bool forceRefresh)
         }
     }
 
+    if (m_core) {
+        buildSelected(forceRefresh);
+        return;
+    }
+
+    ++m_buildGeneration;
+    cancelCacheWrite();
+    closeSnapshot();
+    m_staging.clear();
     if (!m_db->beginTransaction()) {
         emit indexError(m_db->lastError());
         return;
@@ -125,6 +133,76 @@ void SearchWorker::startBuild(bool forceRefresh)
     QMetaObject::invokeMethod(this, "readChunk", Qt::QueuedConnection, Q_ARG(quint64, generation));
 }
 
+void SearchWorker::scheduleRefresh(quint64 generation)
+{
+    QMetaObject::invokeMethod(this, [this, generation] {
+        if (m_buildGeneration == generation) buildIndex();
+    }, Qt::QueuedConnection);
+}
+
+void SearchWorker::buildSelected(bool forceRefresh)
+{
+    const auto epoch = m_scopeEpoch.load();
+    const auto cancelled = [this, epoch] {
+        return m_scopeEpoch.load() != epoch || QThread::currentThread()->isInterruptionRequested();
+    };
+    if (cancelled()) return;
+    if (!m_db->beginTransaction()) {
+        emit indexError(m_db->lastError());
+        return;
+    }
+    m_snapshotOpen = true;
+    try {
+        const SelectedSearchSource source(*m_db, *m_core);
+        const auto current = source.signature();
+        if (!current.valid()) throw std::runtime_error("Selected search content revision is unavailable");
+        if (!forceRefresh && current == m_installedSignature) {
+            closeSnapshot();
+            if (cancelled()) return;
+            if (liveSignature(*m_db, m_core.get()) != current) {
+                scheduleRefresh(m_buildGeneration);
+                return;
+            }
+            emit cacheDecision(QStringLiteral("hit"), current.catalogueRevision);
+            emit indexLoaded(m_index.size());
+            return;
+        }
+        const quint64 generation = ++m_buildGeneration;
+        cancelCacheWrite();
+        m_index.clear();
+        m_installedSignature = {};
+        const QString path = scopedCachePath(m_core.get());
+        auto cached = forceRefresh ? IndexCache::Loaded{} : IndexCache::read(path, cancelled);
+        const QString reason = forceRefresh ? QStringLiteral("forced-refresh") : cached.ok
+            ? IndexCache::mismatchReason(cached.signature, current)
+            : QFileInfo::exists(path) ? QStringLiteral("invalid-cache") : QStringLiteral("missing-cache");
+        if (cancelled()) {
+            closeSnapshot();
+            return;
+        }
+        emit cacheDecision(reason, current.catalogueRevision);
+        const bool hit = cached.ok && cached.signature == current;
+        auto records = hit ? std::move(cached.records) : source.read(cancelled);
+        closeSnapshot();
+        if (cancelled()) return;
+        if (liveSignature(*m_db, m_core.get()) != current) {
+            scheduleRefresh(generation);
+            return;
+        }
+        m_index.build(std::move(records));
+        m_installedSignature = current;
+        emit indexLoaded(m_index.size());
+        if (!hit) {
+            m_pendingSignature = current;
+            m_cacheWritePending = true;
+            startCacheWrite();
+        }
+    } catch (const std::exception &error) {
+        closeSnapshot();
+        if (!cancelled()) emit indexError(QString::fromUtf8(error.what()));
+    }
+}
+
 void SearchWorker::readChunk(quint64 generation)
 {
     if (generation != m_buildGeneration || !m_cursor) {
@@ -167,7 +245,7 @@ void SearchWorker::finishBuild(quint64 generation)
         emit indexLoaded(m_index.size());
     }
     if (generation == m_buildGeneration) {
-        const auto live = IndexCache::currentSignature(*m_db);
+        const auto live = liveSignature(*m_db, m_core.get());
         if (!live.valid()) {
             emit indexError(QStringLiteral("Search content revision is unavailable"));
         } else if (live == m_pendingSignature) {
@@ -193,24 +271,28 @@ void SearchWorker::startCacheWrite()
     m_cacheWritePending = false;
     const quint64 generation = m_buildGeneration;
     const CacheSignature signature = m_pendingSignature;
+    const auto epoch = m_scopeEpoch.load();
     const auto cancelled = std::make_shared<std::atomic<bool>>(false);
     m_cacheCancelled = cancelled;
     auto prepared = std::make_shared<std::unique_ptr<IndexCache::PreparedWrite>>();
     m_cacheThread = QThread::create(
-        [writer = m_cacheWriter, path = IndexCache::defaultPath(), signature,
-         records = m_index.records(), cancelled, prepared]() mutable {
-            *prepared = writer(path, signature, records, [cancelled] { return cancelled->load(); });
+        [writer = m_cacheWriter, path = scopedCachePath(m_core.get()), signature,
+         records = m_index.records(), cancelled, prepared, this, epoch]() mutable {
+            *prepared = writer(path, signature, records, [cancelled, this, epoch] {
+                return cancelled->load() || m_scopeEpoch.load() != epoch;
+            });
             records = QVector<SearchRecord>{};
         });
     connect(m_cacheThread, &QThread::finished, this,
-            [this, generation, signature, cancelled, prepared] {
+            [this, generation, signature, cancelled, prepared, epoch] {
         m_cacheThread->wait();
         delete m_cacheThread;
         m_cacheThread = nullptr;
         m_cacheCancelled.reset();
         bool published = false;
-        if (!cancelled->load() && generation == m_buildGeneration) {
-            const auto live = IndexCache::currentSignature(*m_db);
+        if (!cancelled->load() && generation == m_buildGeneration && epoch == m_scopeEpoch.load()
+            && !QThread::currentThread()->isInterruptionRequested()) {
+            const auto live = liveSignature(*m_db, m_core.get());
             if (!live.valid()) {
                 emit indexError(QStringLiteral("Search content revision is unavailable"));
             } else if (live == signature) {
@@ -235,6 +317,7 @@ void SearchWorker::clearIndex()
     closeSnapshot();
     m_staging.clear();
     m_index.clear();
+    m_installedSignature = {};
 }
 
 void SearchWorker::setExclusions(QVector<Search::ExcludeRule> rules)
@@ -253,6 +336,10 @@ void SearchWorker::submitQuery(quint64 queryId, const QString &queryString, bool
 
 void SearchWorker::runQuery(quint64 queryId, const QString &queryString, bool fuzzyMode)
 {
+    if (m_core && m_installedSignature.valid() && liveSignature(*m_db, m_core.get()) != m_installedSignature) {
+        buildIndex();
+        return;
+    }
     if (m_index.isEmpty()) {
         emit resultsReady(queryId, {}, 0, 0);
         return;
@@ -267,6 +354,10 @@ void SearchWorker::runQuery(quint64 queryId, const QString &queryString, bool fu
 
     // Only emit if this is still the most recent query
     if (m_latestQueryId.load() == queryId) {
+        if (m_core && liveSignature(*m_db, m_core.get()) != m_installedSignature) {
+            buildIndex();
+            return;
+        }
         emit resultsReady(queryId, std::move(results), totalMatches, hiddenMatches);
     }
 }

@@ -3,6 +3,7 @@
 #include "db/Database.h"
 #include "search/IndexCache.h"
 #include "search/SearchRecord.h"
+#include "search/SearchSource.h"
 
 #include <QFile>
 #include <QUuid>
@@ -10,14 +11,14 @@
 
 namespace SearchCli {
 
-QString cachePath()
+QString cachePath(std::shared_ptr<const muzaiten::domain::CorePath> core)
 {
-    return Search::IndexCache::defaultPath();
+    return Search::scopedCachePath(core.get());
 }
 
-bool clearCache(QString *path)
+bool clearCache(QString *path, std::shared_ptr<const muzaiten::domain::CorePath> core)
 {
-    const QString file = cachePath();
+    const QString file = cachePath(core);
     if (path) {
         *path = file;
     }
@@ -51,7 +52,8 @@ QVector<Search::SearchRecord> readAll(const Database &db, QString *error)
 
 } // namespace
 
-LoadResult loadIndex(const StoreFile &library, Search::SearchIndex &index, bool forceRefresh)
+LoadResult loadIndex(const StoreFile &library, Search::SearchIndex &index, bool forceRefresh,
+    std::shared_ptr<const muzaiten::domain::CorePath> core)
 {
     LoadResult result;
     const QString &path = library.path();
@@ -64,7 +66,37 @@ LoadResult loadIndex(const StoreFile &library, Search::SearchIndex &index, bool 
         result.error = db.lastError();
         return result;
     }
-    const auto rollback = qScopeGuard([&db] { db.rollbackTransaction(); });
+    auto rollback = qScopeGuard([&db] { db.rollbackTransaction(); });
+    if (core) {
+        try {
+            const Search::SelectedSearchSource source(db, *core);
+            const auto current = source.signature();
+            if (!current.valid()) throw std::runtime_error("Selected search content revision is unavailable");
+            result.sourceRevision = current.catalogueRevision;
+            const QString cache = cachePath(core);
+            auto cached = forceRefresh ? Search::IndexCache::Loaded{} : Search::IndexCache::read(cache);
+            result.cacheReason = forceRefresh ? QStringLiteral("forced-refresh") : cached.ok
+                ? Search::IndexCache::mismatchReason(cached.signature, current)
+                : QFile::exists(cache) ? QStringLiteral("invalid-cache") : QStringLiteral("missing-cache");
+            const bool hit = cached.ok && cached.signature == current;
+            auto records = hit ? std::move(cached.records) : source.read([] { return false; });
+            db.rollbackTransaction();
+            rollback.dismiss();
+            auto prepared = hit ? nullptr : Search::IndexCache::prepare(cache, current, records);
+            if (Search::liveSignature(db, core.get()) != current)
+                throw std::runtime_error("Selected search sources changed during the read");
+            if (prepared) prepared->publish();
+            index.build(std::move(records));
+            result.trackCount = index.size();
+            result.usedCache = hit;
+            result.wasStale = cached.ok && !hit;
+            result.rebuilt = !hit;
+            result.ok = true;
+        } catch (const std::exception &error) {
+            result.error = QString::fromUtf8(error.what());
+        }
+        return result;
+    }
     const auto current = Search::IndexCache::currentSignature(db);
     if (!current.valid()) {
         result.error = QStringLiteral("Search content revision is unavailable");
@@ -95,8 +127,17 @@ LoadResult loadIndex(const StoreFile &library, Search::SearchIndex &index, bool 
     return result;
 }
 
-LoadResult streamRecords(const StoreFile &library, const std::function<void(const Search::SearchRecord &)> &sink, bool forceRefresh)
+LoadResult streamRecords(const StoreFile &library, const std::function<void(const Search::SearchRecord &)> &sink, bool forceRefresh,
+    std::shared_ptr<const muzaiten::domain::CorePath> core)
 {
+    if (core) {
+        Search::SearchIndex index;
+        auto result = loadIndex(library, index, forceRefresh, core);
+        if (result.ok) {
+            for (const auto &record : index.records()) sink(record);
+        }
+        return result;
+    }
     LoadResult result;
     const QString &path = library.path();
     if (!QFile::exists(path)) {

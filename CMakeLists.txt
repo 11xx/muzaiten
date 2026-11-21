@@ -559,7 +559,6 @@ set(MUZAITEN_SEARCH_SOURCES
     src/search/SearchMatcher.cpp
     src/search/SearchQuery.cpp
     src/search/SearchRecord.cpp
-    src/search/SearchWorker.cpp
 )
 
 set(MUZAITEN_DB_SOURCES
@@ -811,7 +810,6 @@ set(MUZAITEN_RUNTIME_SOURCES
     src/runtime/CoreClient.cpp
     src/runtime/ImportService.cpp
     src/runtime/LibraryReader.cpp
-    src/runtime/LocalCatalogue.cpp
     src/runtime/LibraryWriter.cpp
     src/runtime/OutputController.cpp
     src/runtime/PlaybackStateKeeper.cpp
@@ -849,6 +847,7 @@ list(REMOVE_ITEM MUZAITEN_UNASSIGNED_SOURCES
     resources/resources.qrc
     ${MUZAITEN_CORE_SOURCES}
     ${MUZAITEN_SEARCH_SOURCES}
+    src/search/SearchWorker.cpp
     ${MUZAITEN_DB_SOURCES}
     ${MUZAITEN_SQL_SOURCES}
     ${MUZAITEN_FEATURES_SOURCES}
@@ -1034,10 +1033,21 @@ add_library(muzaiten_mpris STATIC ${MUZAITEN_MPRIS_SOURCES})
 muzaiten_configure_library(muzaiten_mpris)
 target_link_libraries(muzaiten_mpris PUBLIC muzaiten_core muzaiten_player Qt6::Core Qt6::DBus PRIVATE muzaiten_db)
 
+add_library(muzaiten_catalogue_search STATIC
+    src/runtime/LocalCatalogue.cpp
+    src/search/SearchSource.cpp
+    src/search/SearchWorker.cpp
+)
+muzaiten_configure_library(muzaiten_catalogue_search)
+target_link_libraries(muzaiten_catalogue_search
+    PUBLIC muzaiten_db muzaiten_domain muzaiten_scanner muzaiten_search
+    PRIVATE PkgConfig::GLIB
+)
+
 add_library(muzaiten_runtime STATIC ${MUZAITEN_RUNTIME_SOURCES})
 muzaiten_configure_library(muzaiten_runtime)
 target_link_libraries(muzaiten_runtime PUBLIC
-    muzaiten_core muzaiten_db muzaiten_features muzaiten_ipc muzaiten_mpd
+    muzaiten_core muzaiten_catalogue_search muzaiten_db muzaiten_features muzaiten_ipc muzaiten_mpd
     muzaiten_mpris muzaiten_player muzaiten_playback muzaiten_playlist
     muzaiten_reco muzaiten_scanner muzaiten_scrobble muzaiten_search
     Qt6::Core Qt6::Concurrent Qt6::DBus Qt6::Network Qt6::Sql
@@ -1234,7 +1244,7 @@ target_link_libraries(muzaiten PRIVATE muzaiten_app muzaiten_ui_app)
 # needed), so the binary links the DB and search engine alongside the IPC socket.
 add_library(muzaiten_cli STATIC src/cli/SearchCli.cpp)
 muzaiten_configure_library(muzaiten_cli)
-target_link_libraries(muzaiten_cli PUBLIC muzaiten_core muzaiten_db muzaiten_search Qt6::Core)
+target_link_libraries(muzaiten_cli PUBLIC muzaiten_catalogue_search Qt6::Core)
 
 add_executable(muzaitenctl src/cli/MuzaitenCtl.cpp)
 muzaiten_configure_executable(muzaitenctl)

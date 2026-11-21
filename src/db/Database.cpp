@@ -3241,9 +3241,14 @@ QVector<Search::SearchRecord> Database::allMpdTracksForSearch() const
 }
 
 
-std::unique_ptr<TrackSearchCursor> Database::beginTrackSearchStream() const
+std::unique_ptr<TrackSearchCursor> Database::beginTrackSearchStream(bool mpdOnly) const
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::beginTrackSearchStream");
+    if (mpdOnly) {
+        return std::unique_ptr<TrackSearchCursor>(new TrackSearchCursor(m_db, {},
+            QString::fromLatin1(kMpdSearchSelect) + QStringLiteral(
+                " WHERE source_id IN (SELECT id FROM media_sources WHERE kind='mpd' AND enabled=1)")));
+    }
     QString localSql = kLocalSearchSelect;
     if (hasScanRoots(m_db)) {
         localSql += QStringLiteral(" AND %1").arg(enabledLibraryRootPredicate(QStringLiteral("t"), enabledLibraryRoots()));

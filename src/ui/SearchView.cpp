@@ -73,32 +73,8 @@ QString joinedTrackPaths(const QVector<Track> &tracks)
 
 }
 
-// Build a minimal Track from a SearchRecord — sufficient for playback and display.
-static Track trackFromRecord(const Search::SearchRecord &rec)
-{
-    Track t;
-    t.path             = rec.path;
-    t.filename         = rec.filename;
-    t.parentDir        = rec.path.contains(QLatin1Char('/'))
-                          ? rec.path.left(rec.path.lastIndexOf(QLatin1Char('/')))
-                          : QString();
-    t.title            = rec.title;
-    t.artistName       = rec.artistName;
-    t.albumArtistName  = rec.albumArtistName;
-    t.albumTitle       = rec.albumTitle;
-    t.date             = rec.date;
-    t.durationMs       = rec.durationMs;
-    t.effectiveRating0To100 = rec.rating0To100;
-    t.rating0To100     = rec.rating0To100;
-    t.sampleRateHz     = rec.sampleRateHz;
-    t.bitrateKbps      = rec.bitrateKbps;
-    t.channels         = rec.channels;
-    t.codec            = rec.codec;
-    return t;
-}
-
-SearchView::SearchView(QWidget *parent, int idleReleaseMs)
-    : QWidget(parent)
+SearchView::SearchView(QWidget *parent, int idleReleaseMs, std::shared_ptr<const muzaiten::domain::CorePath> core)
+    : QWidget(parent), m_core(std::move(core))
 {
     setupUi(idleReleaseMs);
 }
@@ -399,6 +375,11 @@ void SearchView::invalidateIndex(const StoreFile &dbPath, bool forceRefresh)
 {
     m_dbPath = dbPath;
     if (!m_worker) return;
+    if (m_core) {
+        ++m_queryId;
+        m_model->clear();
+        if (forceRefresh) m_worker->supersedeBuild();
+    }
     // A fresh stream replaces the index; gate queries until its first batch.
     m_indexLoaded = false;
     m_indexStreaming = true;
@@ -438,7 +419,7 @@ void SearchView::setupWorker(const StoreFile &dbPath)
     m_dbPath = dbPath;
     qRegisterMetaType<QVector<Search::ExcludeRule>>();
     m_workerThread = new QThread;
-    m_worker = new Search::SearchWorker(dbPath);
+    m_worker = new Search::SearchWorker(dbPath, nullptr, {}, m_core);
     m_worker->moveToThread(m_workerThread);
     // Push any exclusions already configured before the worker existed.
     if (!m_rankConfig.excludes.isEmpty()) {
@@ -472,6 +453,7 @@ void SearchView::teardownWorker()
     ++m_queryId;
     if (m_workerThread) {
         if (m_worker) disconnect(m_worker, nullptr, this, nullptr);
+        m_workerThread->requestInterruption();
         m_workerThread->quit();
         m_workerThread = nullptr;
         m_worker = nullptr;
@@ -481,6 +463,7 @@ void SearchView::teardownWorker()
 void SearchView::releaseIdleResources()
 {
     if (m_worker) {
+        if (m_core) m_worker->supersedeBuild();
         QMetaObject::invokeMethod(m_worker, "clearIndex", Qt::QueuedConnection);
     }
     m_indexLoaded = false;
@@ -498,6 +481,7 @@ void SearchView::releaseIdleResources()
 void SearchView::onTextChanged()
 {
     ++m_queryId;
+    if (m_core) m_model->clear();
     m_hiddenMatchCount = 0;
     m_hiddenLabel->hide();
     m_debounce->start(); // restart the debounce
@@ -628,7 +612,7 @@ void SearchView::onResultsReady(quint64 queryId, QVector<Search::ScoredResult> r
         paths.reserve(m_model->rowCount());
         for (int row = 0; row < m_model->rowCount(); ++row) {
             const Track track = trackAt(m_model->index(row, 0));
-            if (!track.path.isEmpty()) paths.push_back(track.path);
+            if (!track.path.isEmpty() && !track.localFile) paths.push_back(track.path);
         }
         emit resultPathsLoaded(paths);
 
@@ -710,7 +694,7 @@ Track SearchView::trackAt(const QModelIndex &index) const
     if (!index.isValid()) return {};
     const auto recVar = index.data(SearchResultsModel::SearchRecordRole);
     if (!recVar.isValid()) return {};
-    return trackFromRecord(qvariant_cast<Search::SearchRecord>(recVar));
+    return Search::trackFromRecord(qvariant_cast<Search::SearchRecord>(recVar));
 }
 
 QVector<Track> SearchView::selectedTracks() const
@@ -831,6 +815,15 @@ void SearchView::showContextMenu(const QPoint &pos)
     state.neverRadioChecked = allFlagged(QStringLiteral("never_radio"));
     state.noLearnChecked = allFlagged(QStringLiteral("no_learn"));
     TrackMenuSections::appendTrackSections(menu, callbacks, state);
+    if (single.localFile) {
+        auto *ratingMenu = menu.addMenu(QStringLiteral("Rating"));
+        connect(ratingMenu->addAction(QStringLiteral("Clear rating")), &QAction::triggered, this,
+            [this, single] { emit trackRatingChanged(single, Rating::unset); });
+        for (int stars = 1; stars <= 5; ++stars) {
+            connect(ratingMenu->addAction(QString(stars, QChar(u'★'))), &QAction::triggered, this,
+                [this, single, stars] { emit trackRatingChanged(single, stars * 20); });
+        }
+    }
 
     menu.exec(m_resultList->viewport()->mapToGlobal(pos));
 }

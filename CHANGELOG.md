@@ -23,6 +23,13 @@
   browse an explicitly selected isolated Core library. Same-name artists
   and editions keep distinct selection identities. A release counts its
   slots once and lists the available local copies for individual selection.
+  Fresh file-tag observations from the same album and directory can appear
+  together without acquiring a shared release identity. Unchanged scans
+  reuse the catalogue projection and folded search index.
+- Global search and the playlist picker can read an explicitly selected
+  Core catalogue alongside enabled MPD sources. Core search results keep
+  their exact file and edition coordinates for playback, queueing and
+  ratings. Each selected generation has its own disposable search cache.
 
 - The isolated scanner applies named, reversible identifier, recording,
   move and local restoration decisions. Verified moves and restorations

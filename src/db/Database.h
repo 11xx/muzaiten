@@ -307,14 +307,14 @@ public:
     // Streaming alternative to the two functions above: returns a cursor that
     // yields the same records (local then MPD) in batches, so the search index
     // can be filled incrementally instead of in one blocking read.
-    std::unique_ptr<TrackSearchCursor> beginTrackSearchStream() const;
+    std::unique_ptr<TrackSearchCursor> beginTrackSearchStream(bool mpdOnly = false) const;
 
     struct SearchContentState {
         QString databaseId;
         QString databasePath;
         qint64 revision = -1;
     };
-    SearchContentState searchContentState() const;
+    SearchContentState searchContentState(bool mpdOnly = false) const;
 
 private:
     bool loadSettingsMirror(const QString &path);

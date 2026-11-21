@@ -3,9 +3,9 @@
 // Lightweight per-track record held in the in-memory search index.  One record
 // per library + MPD track; built once when the index is (re)loaded, kept for
 // the session. Only the fields needed for matching and display are stored here.
-// Full Track objects are resolved on-demand via Database::trackForPath when the
-// user enqueues a selection.
+// Selected Core rows retain the coordinates required to validate an action.
 
+#include "core/Track.h"
 #include "search/fold/Fold.h"
 
 #include <QHash>
@@ -60,7 +60,12 @@ struct SearchRecord {
     qint64 fileSize = 0;
 
     TrackSource source = TrackSource::Local;
+    std::optional<LocalFileIdentity> localFile;
+    std::optional<LocalCatalogueIdentity> localCatalogue;
 };
+
+SearchRecord recordFromTrack(const Track &track);
+Track trackFromRecord(const SearchRecord &record);
 
 // Compute a record's folded norm fields from its display fields and sort/reading
 // names: every folded form of each (Fold::foldSegments), the sort name's after

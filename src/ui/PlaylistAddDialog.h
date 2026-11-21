@@ -10,12 +10,14 @@
 #include <QDialog>
 #include <QSet>
 #include <QString>
+#include <memory>
 
 class QLabel;
 class QLineEdit;
 class QListView;
 class QThread;
 class QTimer;
+class LibraryReader;
 class SearchResultsModel;
 class SearchResultDelegate;
 
@@ -34,10 +36,13 @@ class SearchWorker;
 //   RET             add current track, clear box, ready for the next
 //   C-/             undo the last add (restores its query to the box)
 //   C-g / Esc       clear the box; on an empty box, close the modal
+namespace muzaiten::domain { class CorePath; }
+
 class PlaylistAddDialog final : public QDialog {
     Q_OBJECT
 public:
-    PlaylistAddDialog(const StoreFile &dbPath, const QString &playlistName, QWidget *parent = nullptr);
+    PlaylistAddDialog(const StoreFile &dbPath, const QString &playlistName, QWidget *parent = nullptr,
+        std::shared_ptr<const muzaiten::domain::CorePath> core = {});
     ~PlaylistAddDialog() override;
 
     void setRankConfig(const Search::RankConfig &config);
@@ -73,8 +78,11 @@ private:
     void moveCursor(int delta);
     void setCursorRow(int row);
     void chooseCurrent();
+    void chooseValidated(const Track &track);
     void updateStatus();
 
+    LibraryReader        *m_selectionReader = nullptr;
+    quint64               m_selectionRevision = 0;
     QLabel               *m_editHeader = nullptr;
     QLineEdit            *m_box      = nullptr;
     QLabel               *m_status   = nullptr;

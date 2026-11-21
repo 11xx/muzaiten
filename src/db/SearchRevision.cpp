@@ -58,7 +58,8 @@ bool Database::ensureSearchRevision()
     for (const auto &table : trackedTables()) {
         for (const auto &operation : operations) complete = complete && installed.contains(triggerName(table.name, operation));
     }
-    if (complete) return true;
+    const bool haveMpdRevision = installed.contains(QStringLiteral("search_revision_mpd_scope_update"));
+    if (complete && haveMpdRevision) return true;
 
     SqlUtil::Savepoint migration(m_db, &m_lastError);
     if (!migration.active()) return false;
@@ -67,35 +68,66 @@ bool Database::ensureSearchRevision()
         m_lastError = query.lastError().text();
         return false;
     };
-    if (!exec(QStringLiteral("CREATE TABLE IF NOT EXISTS search_content_state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), database_id TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision>=0))"))) return false;
-    if (!exec(QStringLiteral("DELETE FROM search_content_state"))) return false;
-    query.prepare(QStringLiteral("INSERT INTO search_content_state VALUES(1, ?, 0)"));
-    query.addBindValue(QUuid::createUuid().toString(QUuid::WithoutBraces));
-    if (!query.exec()) {
-        m_lastError = query.lastError().text();
-        return false;
+    if (!complete) {
+        if (!exec(QStringLiteral("CREATE TABLE IF NOT EXISTS search_content_state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), database_id TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision>=0))"))) return false;
+        if (!exec(QStringLiteral("DELETE FROM search_content_state"))) return false;
+        query.prepare(QStringLiteral("INSERT INTO search_content_state VALUES(1, ?, 0)"));
+        query.addBindValue(QUuid::createUuid().toString(QUuid::WithoutBraces));
+        if (!query.exec()) {
+            m_lastError = query.lastError().text();
+            return false;
+        }
+        for (const auto &table : trackedTables()) {
+            QStringList changed;
+            for (const auto &column : table.columns) changed << QStringLiteral("OLD.%1 IS NOT NEW.%1").arg(column);
+            for (const auto &operation : operations) {
+                const QString name = triggerName(table.name, operation);
+                if (!exec(QStringLiteral("DROP TRIGGER IF EXISTS %1").arg(name))) return false;
+                const QString when = operation == QStringLiteral("UPDATE")
+                    ? QStringLiteral(" WHEN ") + changed.join(QStringLiteral(" OR ")) : QString();
+                if (!exec(QStringLiteral("CREATE TRIGGER %1 AFTER %2 ON %3%4 BEGIN UPDATE search_content_state SET revision=revision+1 WHERE singleton=1; END")
+                              .arg(name, operation, table.name, when))) return false;
+            }
+        }
     }
-    for (const auto &table : trackedTables()) {
-        QStringList changed;
-        for (const auto &column : table.columns) changed << QStringLiteral("OLD.%1 IS NOT NEW.%1").arg(column);
+    if (!haveMpdRevision) {
+        if (!exec(QStringLiteral("CREATE TABLE IF NOT EXISTS search_mpd_state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL)"))
+            || !exec(QStringLiteral("INSERT OR IGNORE INTO search_mpd_state VALUES(1,0)"))) return false;
         for (const auto &operation : operations) {
-            const QString name = triggerName(table.name, operation);
-            if (!exec(QStringLiteral("DROP TRIGGER IF EXISTS %1").arg(name))) return false;
-            const QString when = operation == QStringLiteral("UPDATE")
-                ? QStringLiteral(" WHEN ") + changed.join(QStringLiteral(" OR ")) : QString();
-            if (!exec(QStringLiteral("CREATE TRIGGER %1 AFTER %2 ON %3%4 BEGIN UPDATE search_content_state SET revision=revision+1 WHERE singleton=1; END")
-                          .arg(name, operation, table.name, when))) return false;
+            const QString trackCondition = operation == QStringLiteral("UPDATE")
+                ? QStringLiteral(" WHEN OLD.source_id IS NOT NEW.source_id OR ") + [&] {
+                    QStringList changed;
+                    for (const auto &column : trackedTables().back().columns)
+                        changed << QStringLiteral("OLD.%1 IS NOT NEW.%1").arg(column);
+                    return changed.join(QStringLiteral(" OR "));
+                }() : QString();
+            const QString sourceCondition = operation == QStringLiteral("UPDATE")
+                ? QStringLiteral(" WHEN (OLD.kind='mpd' OR NEW.kind='mpd') AND "
+                                 "(OLD.enabled IS NOT NEW.enabled OR OLD.kind IS NOT NEW.kind OR OLD.id IS NOT NEW.id)")
+                : operation == QStringLiteral("INSERT") ? QStringLiteral(" WHEN NEW.kind='mpd'")
+                                                       : QStringLiteral(" WHEN OLD.kind='mpd'");
+            const auto create = [&](const QString &name, const QString &table, const QString &condition) {
+                return exec(QStringLiteral("CREATE TRIGGER %1 AFTER %2 ON %3%4 BEGIN UPDATE search_mpd_state "
+                                           "SET revision=revision+1 WHERE singleton=1; END")
+                                .arg(triggerName(name, operation), operation, table, condition));
+            };
+            if (!create(QStringLiteral("mpd_content"), QStringLiteral("mpd_tracks"), trackCondition)
+                || !create(QStringLiteral("mpd_scope"), QStringLiteral("media_sources"), sourceCondition)) return false;
         }
     }
     return migration.commit();
 }
 
-Database::SearchContentState Database::searchContentState() const
+Database::SearchContentState Database::searchContentState(bool mpdOnly) const
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::searchContentState");
     SearchContentState state;
     SqlUtil::Query query(m_db);
-    if (!query.exec(QStringLiteral("SELECT database_id, revision FROM search_content_state WHERE singleton=1")) || !query.next()) return state;
+    const QString sql = mpdOnly
+        ? QStringLiteral("SELECT c.database_id, m.revision FROM search_content_state c CROSS JOIN search_mpd_state m "
+                         "WHERE c.singleton=1 AND m.singleton=1")
+        : QStringLiteral("SELECT database_id, revision FROM search_content_state WHERE singleton=1");
+    if (!query.exec(sql) || !query.next()) return state;
     bool ok = false;
     state.revision = query.value(1).toLongLong(&ok);
     if (!ok || state.revision < 0) return {};

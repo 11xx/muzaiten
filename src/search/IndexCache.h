@@ -33,8 +33,17 @@ struct CacheSignature {
     QString databaseId;
     QString databasePath;
     qint64 contentRevision = -1;
+    QString coreGeneration;
+    QString coreWriterOrigin;
+    QString coreScopeDigest;
+    qint64 catalogueRevision = -1;
 
-    bool valid() const { return !databaseId.isEmpty() && !databasePath.isEmpty() && contentRevision >= 0; }
+    bool valid() const
+    {
+        return !databaseId.isEmpty() && !databasePath.isEmpty() && contentRevision >= 0
+            && (coreGeneration.isEmpty() ? catalogueRevision == -1 && coreWriterOrigin.isEmpty() && coreScopeDigest.isEmpty()
+                                         : catalogueRevision >= 0 && !coreWriterOrigin.isEmpty() && coreScopeDigest.size() == 64);
+    }
 
     bool operator==(const CacheSignature &other) const = default;
 };
@@ -42,13 +51,13 @@ struct CacheSignature {
 namespace IndexCache {
 
 // Layout version of the serialized record stream; bump on any field change.
-inline constexpr quint32 kFormatVersion = 3;
+inline constexpr quint32 kFormatVersion = 4;
 
 // Default cache file under AppPaths::cacheDir().
 QString defaultPath();
 
 // The signature describing the DB's search row set as it stands now.
-CacheSignature currentSignature(const Database &db);
+CacheSignature currentSignature(const Database &db, bool mpdOnly = false);
 QString mismatchReason(const CacheSignature &cached, const CacheSignature &current);
 
 // How the writer cuts records into chunks: a chunk closes at `records`
@@ -99,7 +108,7 @@ struct Loaded {
 // Read the cache. ok=false if the file is absent or fails integrity checks.
 // Does NOT consult the database — the caller compares loaded.signature against
 // currentSignature(db) to decide freshness.
-Loaded read(const QString &path);
+Loaded read(const QString &path, const std::function<bool()> &cancelled = {});
 
 // Streaming read: invokes `sink` for each record as it is deserialized, so a
 // consumer (e.g. the fzf picker) can start using rows immediately instead of
@@ -113,7 +122,7 @@ enum class ReadMode { Interned, Ephemeral };
 bool forEachRecord(const QString &path, CacheSignature *outSignature,
                    const std::function<void(SearchRecord)> &sink,
                    const CacheSignature *expected = nullptr,
-                   ReadMode mode = ReadMode::Interned);
+                   ReadMode mode = ReadMode::Interned, const std::function<bool()> &cancelled = {});
 
 } // namespace IndexCache
 } // namespace Search

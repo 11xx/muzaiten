@@ -74,7 +74,7 @@ private:
         s.setVersion(QDataStream::Qt_6_0);
         quint32 magic, version, fold;
         qint32 schema;
-        QString id, dbPath;
+        QString id, dbPath, generation, origin, scope;
         qint64 revision;
         quint64 total;
         s >> magic >> version >> fold >> schema >> id >> dbPath >> revision >> total;
@@ -213,7 +213,7 @@ private slots:
         s.setVersion(QDataStream::Qt_6_0);
         quint32 magic, version, fold, firstCount;
         qint32 schema;
-        QString id, dbPath;
+        QString id, dbPath, generation, origin, scope;
         qint64 revision;
         quint64 total;
         s >> magic >> version >> fold >> schema >> id >> dbPath >> revision >> total >> firstCount;
@@ -296,10 +296,10 @@ private slots:
         s.setVersion(QDataStream::Qt_6_0);
         quint32 magic, version, fold;
         qint32 schema;
-        QString id, dbPath;
+        QString id, dbPath, generation, origin, scope;
         qint64 revision;
         quint64 total;
-        s >> magic >> version >> fold >> schema >> id >> dbPath >> revision;
+        s >> magic >> version >> fold >> schema >> id >> dbPath >> revision >> generation >> origin >> scope >> revision;
         const qsizetype totalOffset = s.device()->pos();
         s >> total;
         const qsizetype chunkOffset = s.device()->pos();

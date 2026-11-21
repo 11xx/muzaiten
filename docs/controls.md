@@ -353,9 +353,12 @@ the selected write. An exact score of 0 is a rating. Clear removes the
 two interpreted rating tags. Applying a file rating leaves the recording's
 already committed rating in place.
 
-A rating action uses the file identity displayed by the selected row. A
-view with only a path asks you to confirm the current file, title and album
-before saving the rating.
+In an isolated Core desktop, use a track's rating stars in Browse or
+**Rating** in the Library Explorer or Search row menu. The action checks
+the file identity retained by the selected row and saves the recording
+rating in Core. A view with only a path asks you to confirm the current
+file, title and album before saving the rating. Album-wide ratings and
+playlist changes for Core rows require their own Core services.
 
 In the pending writes dialog, **Current recording copies** shows local
 files whose captured tags differ from the current recording rating. Open

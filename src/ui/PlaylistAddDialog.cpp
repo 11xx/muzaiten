@@ -1,4 +1,5 @@
 #include "ui/PlaylistAddDialog.h"
+#include "runtime/LibraryReader.h"
 
 #include "db/SettingsMirror.h"
 #include "runtime/LibraryReader.h"
@@ -25,31 +26,8 @@
 
 #include <algorithm>
 
-namespace {
-
-Track trackFromRecord(const Search::SearchRecord &rec)
-{
-    Track t;
-    t.path = rec.path;
-    t.filename = rec.filename;
-    t.title = rec.title;
-    t.artistName = rec.artistName;
-    t.albumArtistName = rec.albumArtistName;
-    t.albumTitle = rec.albumTitle;
-    t.date = rec.date;
-    t.durationMs = rec.durationMs;
-    t.effectiveRating0To100 = rec.rating0To100;
-    t.rating0To100 = rec.rating0To100;
-    t.sampleRateHz = rec.sampleRateHz;
-    t.bitrateKbps = rec.bitrateKbps;
-    t.channels = rec.channels;
-    t.codec = rec.codec;
-    return t;
-}
-
-} // namespace
-
-PlaylistAddDialog::PlaylistAddDialog(const StoreFile &dbPath, const QString &playlistName, QWidget *parent)
+PlaylistAddDialog::PlaylistAddDialog(const StoreFile &dbPath, const QString &playlistName, QWidget *parent,
+    std::shared_ptr<const muzaiten::domain::CorePath> core)
     : QDialog(parent)
     , m_playlistName(playlistName)
 {
@@ -119,7 +97,9 @@ PlaylistAddDialog::PlaylistAddDialog(const StoreFile &dbPath, const QString &pla
 
     qRegisterMetaType<QVector<Search::ExcludeRule>>();
     m_workerThread = new QThread;
-    m_worker = new Search::SearchWorker(dbPath);
+    if (core)
+        m_selectionReader = new LibraryReader({dbPath, {}, {}, {}}, core, this);
+    m_worker = new Search::SearchWorker(dbPath, nullptr, {}, std::move(core));
     m_worker->moveToThread(m_workerThread);
     // The index streams in (cold) or loads from cache then refreshes in the
     // background; re-query on each so results stay current.
@@ -143,6 +123,7 @@ PlaylistAddDialog::~PlaylistAddDialog()
     ++m_queryId;
     if (m_workerThread != nullptr) {
         disconnect(m_worker, nullptr, this, nullptr);
+        m_workerThread->requestInterruption();
         m_workerThread->quit();
         m_workerThread = nullptr;
         m_worker = nullptr;
@@ -308,10 +289,30 @@ void PlaylistAddDialog::chooseCurrent()
     if (!recVar.isValid()) {
         return;
     }
-    const Track track = trackFromRecord(qvariant_cast<Search::SearchRecord>(recVar));
+    const Track track = Search::trackFromRecord(qvariant_cast<Search::SearchRecord>(recVar));
     if (track.path.isEmpty()) {
         return;
     }
+    if (track.localFile && m_selectionReader) {
+        const auto queryId = m_queryId;
+        m_selectionReader->localCatalogue(this, ++m_selectionRevision,
+            {LibraryReader::CatalogueQuery::Page::Tracks, {}, {}, false, {track}},
+            [this, queryId](auto result) {
+                if (queryId != m_queryId || !isVisible() || result.status == Async::Status::Superseded) return;
+                if (result.ok() && result.value->tracks.size() == 1) {
+                    chooseValidated(result.value->tracks.front());
+                } else {
+                    m_model->clear();
+                    m_status->setText(QStringLiteral("The selected Core catalogue file has changed"));
+                }
+            });
+        return;
+    }
+    chooseValidated(track);
+}
+
+void PlaylistAddDialog::chooseValidated(const Track &track)
+{
     emit itemChosen(track, m_box->text().trimmed());
     if (m_editMode) {
         accept();
