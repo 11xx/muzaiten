@@ -267,11 +267,20 @@ std::expected<bool, Error> id3Rating(QByteArrayView payload, FileRatingFields &f
     return true;
 }
 
+// Chapter and seek frames can address bytes from the start of the file.
+// Opaque frames also keep their original audio offset.
+bool offsetIndependentFrame(QByteArrayView id)
+{
+    return id.startsWith('T') || id.startsWith('W') || id == "APIC"
+        || id == "COMM" || id == "USLT" || id == "POPM";
+}
+
 std::expected<RatingContainerHeader, Error> mp3(QFile &file, bool rawWitness, const FileRatingFields *desired)
 {
     RatingContainerHeader result;
     QByteArray header = file.peek(10);
     QByteArray originalFrames, others;
+    bool fixedAudioOffset = false;
     uint version = 0;
     if (header.startsWith("ID3")) {
         if (header.size() != 10) return std::unexpected(Error::Malformed);
@@ -303,7 +312,10 @@ std::expected<RatingContainerHeader, Error> mp3(QFile &file, bool rawWitness, co
                 if (!interpreted) return std::unexpected(interpreted.error());
                 if (*interpreted) continue;
             }
-            if (rawWitness) others.append(frame).append(data);
+            if (rawWitness) {
+                fixedAudioOffset |= !offsetIndependentFrame(id);
+                others.append(frame).append(data);
+            }
         }
         if (!std::ranges::all_of(input, [](char c) { return c == '\0'; }))
             return std::unexpected(Error::Malformed);
@@ -316,6 +328,7 @@ std::expected<RatingContainerHeader, Error> mp3(QFile &file, bool rawWitness, co
     }
     if (rawWitness) {
         result.preserved = header.first(6);
+        appendBig32(result.preserved, fixedAudioOffset ? static_cast<quint32>(originalFrames.size()) : 0);
         result.preserved.append(others);
     }
     if (desired) {
@@ -333,6 +346,7 @@ std::expected<RatingContainerHeader, Error> mp3(QFile &file, bool rawWitness, co
         };
         append(desired->rating, "RATING");
         append(desired->fmps, "FMPS_RATING");
+        if (fixedAudioOffset && others.size() > originalFrames.size()) return std::unexpected(Error::Unsupported);
         if (others.size() > maxHeaderBytes) return std::unexpected(Error::TooLarge);
         result.replacement = header.first(6);
         // Retain available ID3 padding so small edits keep the audio offset.

@@ -477,7 +477,9 @@ Its verification reopens the selected stage and compares the raw rating
 fields, the ordered non-rating metadata and the complete stream payload.
 FLAC preserves every other metadata block and the audio bytes. MP3 preserves
 every other ID3 frame and the entire remainder of the file, allowing ID3
-padding and the tag length to vary. Opus preserves the identification and
+padding and the tag length to vary for offset-independent frames. A tag with
+chapters, seek positions or unclassified frames uses the existing space.
+The verifier checks its audio start offset as well as frame contents. Opus preserves the identification and
 audio pages, comment vendor, unrelated comments and comment packet suffix.
 Comment page checksums and the final comment page's lacing can vary. The
 source and stage receipts record native identity, stat signature, rating

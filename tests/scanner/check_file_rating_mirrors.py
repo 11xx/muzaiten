@@ -102,6 +102,49 @@ def mp3_unusual(path):
     return b"".join(inserted)
 
 
+def chapter_offsets(root, caller):
+    def packet(path):
+        data = json.loads(output("ffprobe", "-v", "error", "-select_streams", "a:0",
+                                 "-show_entries", "packet=pos", "-of", "json", path))
+        return int(data["packets"][3]["pos"])
+
+    def call(mode, source, dest):
+        return json.loads(output(caller, mode, source, "87", dest))["status"]
+
+    for padding in (0, 256):
+        source = root / f"chapters-{padding}.mp3"
+        media(source)
+        raw = source.read_bytes()
+        tag_end = 10 + unsyncsafe(raw[6:10])
+        frames_end = 10
+        while frames_end < tag_end and raw[frames_end]:
+            frames_end += 10 + unsyncsafe(raw[frames_end + 4:frames_end + 8])
+        frames = raw[10:frames_end]
+        element = b"chapter-one\0"
+        payload = element + struct.pack(">IIII", 78, 150, 0, 0xffffffff)
+        chapter_size = 10 + len(payload)
+        size = len(frames) + chapter_size + padding
+        position = packet(source) + size + 10 - tag_end
+        payload = element + struct.pack(">IIII", 78, 150, position, 0xffffffff)
+        chapter = b"CHAP" + syncsafe(len(payload)) + b"\0\0" + payload
+        source.write_bytes(raw[:6] + syncsafe(size) + frames + chapter + bytes(padding) + raw[tag_end:])
+        assert packet(source) == position
+        stage = root / f"chapters-{padding}-stage.mp3"
+        status = call("prepare", source, stage)
+        if not padding:
+            assert status == "unsupported" and not stage.exists(), "Unpadded rating edit moved chapter audio"
+            continue
+        assert status == "staged" and chapter in stage.read_bytes() and packet(stage) == position
+        # A separately prepared result can contain the right rating and an unmodified
+        # CHAP frame, yet place its fourth MPEG packet at a different byte offset.
+        raw = stage.read_bytes()
+        tag_end = 10 + unsyncsafe(raw[6:10])
+        shifted = root / "shifted-chapter.mp3"
+        shifted.write_bytes(raw[:6] + syncsafe(tag_end - 10 + 32) + raw[10:tag_end] + bytes(32) + raw[tag_end:])
+        assert chapter in shifted.read_bytes() and packet(shifted) == position + 32
+        assert call("verify", source, shifted) == "preservation-mismatch"
+
+
 def sha(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -151,6 +194,8 @@ def check(root, caller, core):
         if expected is not None:
             assert result["fields"] == expected == result["intended"], (src.name, value, result, expected)
         return result
+
+    chapter_offsets(stage_root, caller)
 
     # The caller sees exact values on restart without writing a tag or an annotation.
     expected_core = {}
