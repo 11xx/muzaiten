@@ -14,7 +14,7 @@ def run(*args):
 
 def snapshot(directory, core_version, *, ignore_catalogue=False, include_playlists=False):
     snapshot = {}
-    for name, version in (("core.sqlite", core_version), ("history.sqlite", 4)):
+    for name, version in (("core.sqlite", core_version), ("history.sqlite", 5)):
         path = directory / name
         with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
             assert db.execute("PRAGMA user_version").fetchone() == (version,)

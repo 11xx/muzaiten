@@ -3,6 +3,8 @@
 #include "domain/CoreStore.h"
 #include "musicdata/ViewTime.h"
 
+#include <QByteArray>
+
 namespace muzaiten::domain {
 
 class HistoryPath {
@@ -44,6 +46,7 @@ struct HistoryBatch {
 struct HistoryCommit {
     std::uint64_t frontier;
     bool changed;
+    unsigned insertedObservations = 0;
 };
 
 struct ListenCursor {
@@ -62,6 +65,19 @@ struct NativeListen {
     musicdata::ByteView at; // canonical event-time CBOR map
     // Empty means omitted. A nonempty source is a canonical listen-source map.
     musicdata::ByteView source = {};
+    musicdata::ByteView display = {};
+    std::string_view occurrence = {};
+    QByteArray snapshot = {};
+};
+
+struct HistoryRuntimeRecord {
+    std::string id, kind;
+    QByteArray body;
+};
+
+struct NativeHistoryRow {
+    Holding listen;
+    QByteArray snapshot;
 };
 
 struct NativeListenOutcome {
@@ -84,6 +100,11 @@ public:
     CoreResult<std::optional<Holding>> find(std::string_view id) const;
     CoreResult<ListenPage> listens(std::string_view history, unsigned limit,
         const std::optional<ListenCursor> &after = {}) const;
+    CoreResult<std::vector<Holding>> lineages(std::string_view kind, unsigned limit) const;
+    CoreResult<std::vector<NativeHistoryRow>> recentNativeListens(unsigned limit) const;
+    CoreResult<std::uint64_t> nativeListenCount() const;
+    CoreResult<std::uint64_t> importedListenCount() const;
+    CoreResult<std::vector<HistoryRuntimeRecord>> recentRuntimeRecords(std::string_view kind, unsigned limit) const;
     CoreResult<std::vector<Holding>> evidenceFor(std::string_view subject, std::string_view kind,
         unsigned limit) const;
     // Model heads for the original key, before trust or alias grouping.
@@ -101,6 +122,9 @@ private:
     // The cancellation callback must not re-enter the store.
     CoreResult<NativeListenOutcome> append(const NativeListen &command, const std::function<bool()> &cancelled = {},
         std::optional<std::uint64_t> expectedFrontier = {}, bool witnessed = false, bool *retryCoreWitness = nullptr);
+
+    CoreResult<void> appendRuntime(const HistoryRuntimeRecord &event, const std::function<bool()> &cancelled);
+    CoreResult<HistoryCommit> appendObservations(std::span<const HistoryRecord> records, const std::function<bool()> &cancelled);
 
     void refreshCounts(std::uint64_t sequence, const std::function<bool()> &cancelled);
 

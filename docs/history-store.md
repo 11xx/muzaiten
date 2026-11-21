@@ -1,7 +1,9 @@
 # History store
 
 `domain/HistoryStore.h` is the History entry point in the non-GUI
-`muzaiten_domain` library. The app and CLI select the legacy generation.
+`muzaiten_domain` library. Ordinary desktop and CLI startup selects the
+legacy generation. An explicit isolated desktop generation uses its paired
+Core and History stores.
 
 ## Installation and snapshots
 
@@ -11,8 +13,9 @@ paths and their SQLite sidecars. The generation contains `core.sqlite`
 and `history.sqlite`, with application markers `MZCO` and `MZHI`.
 History binds the local generation, listener and companion Core writer
 identity. History has its own writer origin. Each identity is retained
-across opens. History schema 4 indexes raw witness counts, effective
-singleton adjustments, listen components and the derived paired cut.
+across opens. History indexes raw witness counts, effective singleton
+adjustments, listen components and the derived paired cut. Schema 5 stores
+installation-local event records and the display snapshots used by the desktop.
 The owner upgrades supported older schemas transactionally and preserves
 existing facts, provenance, frontiers, command outcomes and accepted-write
 witnesses. Binding and count operations
@@ -71,9 +74,9 @@ Citation lookup returns original target IDs in record order.
 ## Native listens
 
 The client mints a `listen` ID for each observed play. Submit a `ListenCommand` with that ID,
-a held Core recording, canonical event time, and an optional canonical
-file or listing witness. A supplied file, listing, or connection must
-be held in Core. History records the local listener's native lineage
+canonical event time, and the track's display snapshot. An unassociated track
+can omit the recording. Each supplied recording, file, listing, connection or
+occurrence must be held in Core. History records the local listener's native lineage
 on its first successful play.
 
 History commits the lineage if needed, listen, indexes, frontier and

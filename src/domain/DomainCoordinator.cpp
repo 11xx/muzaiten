@@ -567,7 +567,9 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ListenCo
     if (phase != Phase::Ready || pendingHistory >= maxPending)
         return std::unexpected(admissionError(phase == Phase::Ready, pendingHistory >= maxPending));
     if (command.id.size() > 128 || command.recording.size() > 128
-        || command.at.size() > CatalogueBatch::maxRecordBytes || command.source.size() > CatalogueBatch::maxRecordBytes)
+        || command.at.size() > CatalogueBatch::maxRecordBytes || command.source.size() > CatalogueBatch::maxRecordBytes
+        || command.display.size() > CatalogueBatch::maxRecordBytes || command.occurrence.size() > 128
+        || std::size_t(command.snapshot.size()) > CatalogueBatch::maxRecordBytes)
         return std::unexpected(CoreError{CoreErrorCode::ResourceRefused, "Native listen command is too large"});
     Q_ASSERT(!requester || requester->thread() == thread());
     const QPointer interest(requester ? requester : this);
@@ -579,7 +581,7 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ListenCo
     };
     auto attempt = std::make_shared<Attempt>();
     const auto append = [command = std::move(command), attempt, stop](HistoryStore &store, bool allowRetry) {
-        attempt->result = store.append({command.id, command.recording, command.at, command.source},
+        attempt->result = store.append({command.id, command.recording, command.at, command.source, command.display, command.occurrence, command.snapshot},
             stop, command.expectedFrontier, true, allowRetry ? &attempt->retryCoreWitness : nullptr);
     };
     ++pendingHistory;
@@ -614,6 +616,39 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ListenCo
         }, finish);
     });
     return DomainRequest(cancelled);
+}
+
+CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, HistoryRuntimeRecord event, Ready reply)
+{
+    assertFrontend();
+    if (phase != Phase::Ready || pendingHistory >= maxPending)
+        return std::unexpected(admissionError(phase == Phase::Ready, pendingHistory >= maxPending));
+    if (event.id.size() > 128 || event.kind.size() > 128 || std::size_t(event.body.size()) > CatalogueBatch::maxRecordBytes)
+        return std::unexpected(CoreError{CoreErrorCode::ResourceRefused, "History event exceeds the byte limit"});
+    return dispatch<void>(lanes->history, requester,
+        [event = std::move(event)](HistoryStore &store, const auto &stop) { return store.appendRuntime(event, stop); },
+        std::move(reply), pendingHistory);
+}
+
+CoreResult<DomainRequest> DomainCoordinator::appendHistoryObservations(QObject *requester, std::vector<CatalogueItem> records,
+    std::function<void(CoreResult<HistoryCommit>)> reply)
+{
+    assertFrontend();
+    if (phase != Phase::Ready || pendingHistory >= maxPending)
+        return std::unexpected(admissionError(phase == Phase::Ready, pendingHistory >= maxPending));
+    std::size_t remaining = CatalogueBatch::maxBytes;
+    for (const auto &record : records) {
+        if (record.body.size() > remaining || record.body.size() > CatalogueBatch::maxRecordBytes)
+            return std::unexpected(CoreError{CoreErrorCode::ResourceRefused, "History observations exceed the byte limit"});
+        remaining -= record.body.size();
+    }
+    return dispatch<HistoryCommit>(lanes->history, requester,
+        [records = std::move(records)](HistoryStore &store, const auto &stop) {
+            std::vector<HistoryRecord> batch;
+            batch.reserve(records.size());
+            for (const auto &record : records) batch.push_back({record.kind, record.body});
+            return store.appendObservations(batch, stop);
+        }, std::move(reply), pendingHistory);
 }
 
 CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CrossStoreCommand command, CrossReply reply)

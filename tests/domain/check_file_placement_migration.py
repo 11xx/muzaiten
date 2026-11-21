@@ -28,9 +28,9 @@ def run(args, *, expected=None, env=None):
     return result.stdout.strip()
 
 
-def state(directory, core_version):
+def state(directory, core_version, history_version=5):
     result = {}
-    for store, version in (("core.sqlite", core_version), ("history.sqlite", 4)):
+    for store, version in (("core.sqlite", core_version), ("history.sqlite", history_version)):
         file = directory / store
         with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True)) as db:
             assert db.execute("PRAGMA user_version").fetchone() == (version,)
@@ -43,13 +43,17 @@ def state(directory, core_version):
             assert names & added == (added if version == 15 else set())
             if version == 15:
                 assert all(db.execute(f'SELECT count(*) FROM "{name}"').fetchone() == (0,) for name in added)
+            if store == "history.sqlite":
+                assert ("history_runtime" in names) == (version == 5)
+                if version == 5:
+                    assert db.execute("SELECT count(*) FROM history_runtime").fetchone() == (0,)
             binding = {name for name in names if name.startswith("ops_binding_")}
             if store == "core.sqlite" and version == 15:
                 assert db.execute("SELECT count(*) FROM ops_binding_installation").fetchone() == (1,)
                 assert all(db.execute(f'SELECT count(*) FROM "{name}"').fetchone() == (0,)
                            for name in binding - {"ops_binding_installation"})
             result[store] = {name: sorted(db.execute(f'SELECT * FROM "{name}"').fetchall(), key=repr)
-                             for name in names - added - binding - {"ops_catalogue_revision"}}
+                             for name in names - added - binding - {"ops_catalogue_revision", "history_runtime"}}
         result[store]["witness"] = file.with_name(f"{store}.accepted").read_bytes()
     return result
 
@@ -65,7 +69,7 @@ def upgrade(root, label, info):
             target.write_bytes(data)
             target.chmod(0o600)
 
-    before = state(directory, 7)
+    before = state(directory, 7, history_version=4)
     core = before["core.sqlite"]
     assert len(core["ops_observation_identity"]) == info["mapping_rows"]
     assert core["ops_command"] and core["principal_trust"] and core["record"]
@@ -75,6 +79,7 @@ def upgrade(root, label, info):
     run([placement, root, generation, "snapshot", "/synthetic/old"], expected="require a Core schema upgrade")
     run([placement, root, generation, "open"], expected="not authorized",
         env={"MZT_TEST_DENY_PLACEMENT_MIGRATION": "1"})
+    # The paired opener upgrades History before it attempts the gated Core migration.
     assert state(directory, 7) == before and file.read_bytes() == original
     run([sources, "--reopen", root, generation, *info["recordings"]])
     assert state(directory, 15) == before

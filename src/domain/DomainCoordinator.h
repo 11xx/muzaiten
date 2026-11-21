@@ -67,6 +67,9 @@ public:
     // one outcome if its requester and coordinator are still alive.
     CoreResult<DomainRequest> submit(QObject *requester, CoreCommand command, CoreReply reply);
     CoreResult<DomainRequest> submit(QObject *requester, ListenCommand command, ListenReply reply);
+    CoreResult<DomainRequest> submit(QObject *requester, HistoryRuntimeRecord event, Ready reply);
+    CoreResult<DomainRequest> appendHistoryObservations(QObject *requester, std::vector<CatalogueItem> records,
+        std::function<void(CoreResult<HistoryCommit>)> reply);
     CoreResult<DomainRequest> submit(QObject *requester, CrossStoreCommand command, CrossReply reply);
 
     CoreResult<DomainRequest> finishRatingRetirement(QObject *requester, std::int64_t intent, std::string attempt, Ready reply);

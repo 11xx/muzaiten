@@ -255,6 +255,9 @@ struct ListenCommand {
     std::string id, recording;
     musicdata::Bytes at, source;
     std::optional<std::uint64_t> expectedFrontier;
+    musicdata::Bytes display = {};
+    std::string occurrence = {};
+    QByteArray snapshot = {};
 };
 
 // Two scoped passages from one admitted observation. The explicit recording

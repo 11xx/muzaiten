@@ -73,8 +73,10 @@ unsigned verifySchema(const Database &sql)
         definitions.insert(historyCountComponentV3);
         definitions.insert(historyCountScopeV3);
     }
-    if (version >= historySchemaVersion)
+    if (version >= singletonHistorySchemaVersion)
         definitions.insert(std::begin(historySingletonCountSchema), std::end(historySingletonCountSchema));
+    if (version >= historySchemaVersion)
+        definitions.insert(std::begin(historyRuntimeSchema), std::end(historyRuntimeSchema));
     Query objects(sql, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next())
@@ -109,7 +111,7 @@ void installCountSchema(const Database &sql)
         if (!edit.empty()) write(sql, "INSERT INTO history_count_edit VALUES(?1,?2)", edit, annotations.integer(0));
     }
     sql.exec("INSERT INTO history_count_cut VALUES(1,0,0,1)");
-    sql.exec(("PRAGMA user_version=" + std::to_string(historySchemaVersion)).c_str());
+    sql.exec(("PRAGMA user_version=" + std::to_string(singletonHistorySchemaVersion)).c_str());
 }
 
 void upgradeCountSchema(const Database &sql)
@@ -119,6 +121,12 @@ void upgradeCountSchema(const Database &sql)
     sql.exec("DROP TABLE history_count_component");
     for (const auto *definition : historySingletonCountSchema) sql.exec(definition);
     sql.exec("UPDATE history_count_cut SET dirty=1 WHERE singleton=1");
+    sql.exec(("PRAGMA user_version=" + std::to_string(singletonHistorySchemaVersion)).c_str());
+}
+
+void installRuntimeSchema(const Database &sql)
+{
+    for (const auto *definition : historyRuntimeSchema) sql.exec(definition);
     sql.exec(("PRAGMA user_version=" + std::to_string(historySchemaVersion)).c_str());
 }
 
@@ -128,6 +136,7 @@ void initialize(const Database &sql, const CoreInstallation &partner)
     for (const auto *definition : historySchema) sql.exec(definition);
     installPairSchema(sql);
     installCountSchema(sql);
+    installRuntimeSchema(sql);
     write(sql, "INSERT INTO history_meta VALUES(1,?1,?2,?3,?4,0,NULL)",
         partner.localGeneration, partner.listener, TypeId::mint("origin").format(), partner.writerOrigin);
     sql.exec(("PRAGMA application_id=" + std::to_string(historyApplicationId)).c_str());
@@ -153,11 +162,15 @@ Value boundedMap(ByteView raw)
 Value nativeBody(const NativeListen &command)
 {
     checkIdentity(command.id, "listen");
-    checkIdentity(command.recording, "recording");
     auto body = object();
-    setMember(body, "recording", stringValue(command.recording));
+    if (!command.recording.empty()) {
+        checkIdentity(command.recording, "recording");
+        setMember(body, "recording", stringValue(command.recording));
+    }
     setMember(body, "at", boundedMap(command.at));
     if (!command.source.empty()) setMember(body, "source", boundedMap(command.source));
+    if (!command.display.empty()) setMember(body, "display", boundedMap(command.display));
+    if (!command.occurrence.empty()) setMember(body, "occurrence", stringValue(command.occurrence));
     return body;
 }
 
@@ -294,7 +307,8 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
                     Transaction migration(sql);
                     if (version < pairedHistorySchemaVersion) installPairSchema(sql);
                     if (version < componentHistorySchemaVersion) installCountSchema(sql);
-                    else upgradeCountSchema(sql);
+                    else if (version < singletonHistorySchemaVersion) upgradeCountSchema(sql);
+                    installRuntimeSchema(sql);
                     migration.commit();
                 }
             }
@@ -375,7 +389,10 @@ CoreResult<NativeListenOutcome> HistoryStore::append(const NativeListen &command
     return storeResult([&] {
         const auto &owner = connection(true);
         auto body = nativeBody(command);
-        const auto act = encodeRecord(body);
+        auto actBody = nativeBody(command);
+        if (!command.snapshot.isEmpty())
+            setMember(actBody, "snapshot", stringValue(command.snapshot.toStdString()));
+        const auto act = encodeRecord(actBody);
         checkCancelled(cancelled);
         // An exact retry usually needs only this point read in History.
         if (auto previous = previousListen(owner.sql, command.id, act)) {
@@ -401,15 +418,21 @@ CoreResult<NativeListenOutcome> HistoryStore::append(const NativeListen &command
         setMember(body, "origin", stringValue(meta.writerOrigin));
         setMember(body, "history", stringValue(history));
         setMember(body, "witness", stringValue("native-player"));
-        checkRecordShape(RecordKind::Listen, body, Carrier::Mhm, ValueProfile::Muzaiten);
+        checkRecordShape(RecordKind::Listen, body, command.occurrence.empty() ? Carrier::Mhm : Carrier::Mlb, ValueProfile::Muzaiten);
         checkSemanticRecord(RecordKind::Listen, body);
-        checkHeld(core, command.recording, "recording");
+        if (!command.recording.empty()) checkHeld(core, command.recording, "recording");
+        if (!command.occurrence.empty()) checkHeld(core, command.occurrence, "occurrence");
         for (const auto kind : {"file", "listing", "connection"}) {
             if (const auto *id = get<std::string>(member(member(body, "source"), kind)))
                 checkHeld(core, *id, kind);
         }
 
         recordNativeHistory(owner.sql, RecordKind::Listen, body);
+        if (!command.snapshot.isEmpty()) {
+            const ByteView snapshot(reinterpret_cast<const std::uint8_t *>(command.snapshot.constData()), command.snapshot.size());
+            write(owner.sql, "INSERT INTO history_runtime(event_id,kind,body) VALUES(?1,'native-snapshot',?2)",
+                command.id, snapshot);
+        }
         const auto frontier = historyFrontier(owner.sql, true);
         write(owner.sql, "INSERT INTO ops_command VALUES(?1,'native-listen',?2,?1,?3,?4)", command.id,
             ByteView(act), history, static_cast<RowId>(frontier));
@@ -422,6 +445,157 @@ CoreResult<NativeListenOutcome> HistoryStore::append(const NativeListen &command
             PairProtocol::publish(*this);
         }
         return outcome;
+    });
+}
+
+CoreResult<std::vector<Holding>> HistoryStore::lineages(std::string_view kind, unsigned limit) const
+{
+    return storeResult([&] {
+        if (limit == 0 || limit > 1000) fail(CoreErrorCode::Rejected, "Invalid History lookup limit");
+        Query rows(connection().sql, R"(SELECT i.public_id,r.body FROM history_lineage l
+            JOIN history_record r USING(rid) JOIN history_identity i USING(rid)
+            WHERE l.kind=?1 ORDER BY l.rid DESC LIMIT ?2)", kind, static_cast<RowId>(limit));
+        std::vector<Holding> found;
+        auto remaining = CatalogueBatch::maxBytes;
+        while (rows.next()) {
+            const auto body = rows.bytes(1);
+            if (body.size() > remaining) fail(CoreErrorCode::ResourceRefused, "History page exceeds the byte limit");
+            remaining -= body.size();
+            found.push_back({std::string(rows.text(0)), "history", Bytes(body.begin(), body.end()), {}});
+        }
+        return found;
+    });
+}
+
+CoreResult<std::vector<NativeHistoryRow>> HistoryStore::recentNativeListens(unsigned limit) const
+{
+    return storeResult([&] {
+        if (limit == 0 || limit > 5000) fail(CoreErrorCode::Rejected, "Invalid History lookup limit");
+        const auto &sql = connection().sql;
+        const auto version = pragma(sql, "PRAGMA user_version");
+        const auto statement = version < historySchemaVersion
+            ? R"(SELECT l.public_id,r.body,NULL FROM history_meta m JOIN history_identity i ON i.public_id=m.native_history
+                CROSS JOIN history_listen l ON l.history_rid=i.rid JOIN history_record r ON r.rid=l.rid
+                ORDER BY l.utc_order DESC,l.public_id DESC LIMIT ?1)"
+            : R"(SELECT l.public_id,r.body,s.body FROM history_meta m JOIN history_identity i ON i.public_id=m.native_history
+                CROSS JOIN history_listen l ON l.history_rid=i.rid JOIN history_record r ON r.rid=l.rid
+                LEFT JOIN history_runtime s ON s.event_id=l.public_id AND s.kind='native-snapshot'
+                ORDER BY l.utc_order DESC,l.public_id DESC LIMIT ?1)";
+        Query rows(sql, statement, static_cast<RowId>(limit));
+        std::vector<NativeHistoryRow> found;
+        auto remaining = CatalogueBatch::maxBytes;
+        while (rows.next()) {
+            const auto body = rows.bytes(1);
+            const auto snapshot = rows.bytes(2);
+            if (body.size() + snapshot.size() > remaining)
+                fail(CoreErrorCode::ResourceRefused, "History page exceeds the byte limit");
+            remaining -= body.size() + snapshot.size();
+            found.push_back({{std::string(rows.text(0)), "listen", Bytes(body.begin(), body.end()), {}},
+                QByteArray(reinterpret_cast<const char *>(snapshot.data()), snapshot.size())});
+        }
+        return found;
+    });
+}
+
+CoreResult<std::uint64_t> HistoryStore::nativeListenCount() const
+{
+    return storeResult([&] {
+        Query count(connection().sql, R"(SELECT count(*) FROM history_meta m JOIN history_identity i
+            ON i.public_id=m.native_history CROSS JOIN history_listen l ON l.history_rid=i.rid)");
+        if (!count.next()) fail(CoreErrorCode::Storage, "History count is unavailable");
+        return static_cast<std::uint64_t>(count.integer(0));
+    });
+}
+
+CoreResult<std::uint64_t> HistoryStore::importedListenCount() const
+{
+    return storeResult([&] {
+        Query count(connection().sql, R"(SELECT count(*) FROM history_lineage h
+            CROSS JOIN history_listen l ON l.history_rid=h.rid WHERE h.kind='imported')");
+        if (!count.next()) fail(CoreErrorCode::Storage, "Imported History count is unavailable");
+        return static_cast<std::uint64_t>(count.integer(0));
+    });
+}
+
+CoreResult<std::vector<HistoryRuntimeRecord>> HistoryStore::recentRuntimeRecords(std::string_view kind, unsigned limit) const
+{
+    return storeResult([&] {
+        if (limit == 0 || limit > 1000) fail(CoreErrorCode::Rejected, "Invalid History lookup limit");
+        const auto &sql = connection().sql;
+        std::vector<HistoryRuntimeRecord> found;
+        if (pragma(sql, "PRAGMA user_version") < historySchemaVersion) return found;
+        Query rows(sql, "SELECT event_id,body FROM history_runtime WHERE kind=?1 ORDER BY sequence DESC LIMIT ?2",
+            kind, static_cast<RowId>(limit));
+        auto remaining = CatalogueBatch::maxBytes;
+        while (rows.next()) {
+            const auto body = rows.bytes(1);
+            if (body.size() > remaining) fail(CoreErrorCode::ResourceRefused, "History page exceeds the byte limit");
+            remaining -= body.size();
+            found.push_back({std::string(rows.text(0)), std::string(kind),
+                QByteArray(reinterpret_cast<const char *>(body.data()), body.size())});
+        }
+        return found;
+    });
+}
+
+CoreResult<void> HistoryStore::appendRuntime(const HistoryRuntimeRecord &event, const std::function<bool()> &cancelled)
+{
+    return storeResult([&] {
+        const auto &sql = connection(true).sql;
+        if (event.id.empty() || !oneOf(event.kind, "play-event/1|org.muzaiten.queue-removal/1|org.muzaiten.radio-pick/1|org.muzaiten.forget-behavior/1"))
+            fail(CoreErrorCode::Rejected, "Invalid History event");
+        const ByteView body(reinterpret_cast<const std::uint8_t *>(event.body.constData()), event.body.size());
+        Transaction tx(sql);
+        Query previous(sql, "SELECT kind,body FROM history_runtime WHERE event_id=?1", event.id);
+        if (previous.next()) {
+            if (previous.text(0) != event.kind || !std::ranges::equal(previous.bytes(1), body))
+                fail(CoreErrorCode::Rejected, "History event ID reused");
+            PairProtocol::publish(*this);
+            return;
+        }
+        write(sql, "INSERT INTO history_runtime(event_id,kind,body) VALUES(?1,?2,?3)", event.id, event.kind, body);
+        historyFrontier(sql, true);
+        recordStamp(sql);
+        checkCancelled(cancelled);
+        tx.commit();
+        PairProtocol::publish(*this);
+    });
+}
+
+CoreResult<HistoryCommit> HistoryStore::appendObservations(std::span<const HistoryRecord> records,
+    const std::function<bool()> &cancelled)
+{
+    return storeResult([&] {
+        const auto &sql = connection(true).sql;
+        Transaction tx(sql);
+        std::set<std::string> observations;
+        const auto core = checkedResult(CoreStore::open(connection().path.core));
+        const auto meta = readHistoryInstallation(sql);
+        for (const auto &record : records) {
+            checkCancelled(cancelled);
+            const auto body = decodeRecord(record.body, CatalogueBatch::maxBytes);
+            if (record.kind == RecordKind::History && textMember(body, "kind") == "imported"
+                && textMember(body, "listener") == meta.listener) continue;
+            const auto evidence = textMember(body, "kind");
+            if (record.kind == RecordKind::Evidence && evidence == "provider-row/1") continue;
+            if (record.kind != RecordKind::Listen && (record.kind != RecordKind::Evidence || evidence != "aggregate-count/1"))
+                fail(CoreErrorCode::WrongOwner, "Expected a History import observation");
+            if (record.kind == RecordKind::Listen && (textMember(body, "witness") != "provider-row"
+                || textMember(body, "origin") != meta.writerOrigin))
+                fail(CoreErrorCode::WrongOwner, "Expected an imported provider listen");
+            const auto *fields = record.kind == RecordKind::Listen ? &body : member(body, "value");
+            if (const auto *recording = get<std::string>(member(fields, "recording")))
+                checkHeld(core, *recording, "recording");
+            const auto id = textMember(body, "id");
+            if (!findHistory(sql, id)) observations.emplace(id);
+        }
+        auto result = admitHistory(sql, {Carrier::Mhm, records}, cancelled);
+        result.insertedObservations = static_cast<unsigned>(observations.size());
+        if (result.changed) recordStamp(sql);
+        checkCancelled(cancelled);
+        tx.commit();
+        PairProtocol::publish(*this);
+        return result;
     });
 }
 
