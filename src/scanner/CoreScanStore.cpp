@@ -162,7 +162,7 @@ void CoreScanStore::configurePipeline(ScanPipeline *pipeline, const Run &run,
             after = page->back().relativePath;
             for (auto &file : *page)
                 states.emplace(std::move(file.relativePath),
-                    ScanFileState{file.signature, file.handle.version, file.present, file.retry});
+                    ScanFileState{file.signature, file.handle.version, file.present, file.retry, file.captured});
             if (page->size() < maxFilePlacementPage) return states;
         }
     }, [path = m_path, root, token](const std::vector<std::string> &paths)

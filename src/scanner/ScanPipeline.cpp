@@ -284,8 +284,8 @@ void ScanPipeline::runScan()
                 placeholder.parentDir = info.absolutePath();
                 placeholder.filename = info.fileName();
                 placeholder.title = info.completeBaseName();
-                placeholder.fileSize = item.signature.size;
-                placeholder.fileMtime = item.signature.mtimeSeconds;
+                placeholder.fileSize = item.observed.signature.size;
+                placeholder.fileMtime = item.observed.signature.mtimeSeconds;
                 if (m_options.guessPlaceholders) {
                     // Best-effort path parse so the row can show in the artist/album
                     // browse before its real tags are read (see PathMetadataGuesser).
@@ -322,8 +322,8 @@ void ScanPipeline::runScan()
                 // Existing placeholder: already visible; the background fill reads it.
                 continue;
             }
-            if (m_options.forceFullRescan || fingerprint.mtime != item.signature.mtimeSeconds
-                || fingerprint.size != item.signature.size) {
+            if (m_options.forceFullRescan || fingerprint.mtime != item.observed.signature.mtimeSeconds
+                || fingerprint.size != item.observed.signature.size) {
                 toRead.push_back(std::move(item.path));
             } else {
                 ++skipped;
@@ -397,8 +397,9 @@ qint64 ScanPipeline::deliverFilePlacements(std::string_view root,
         if (old != unseen.end()) {
             const auto observed = old->second;
             unseen.erase(old);
-            reread = reread || (m_fileReads && observed.retry);
-            if (!reread && observed.present && observed.signature == item.signature) {
+            reread = reread || (m_fileReads && (observed.retry
+                || (observed.captured && *observed.captured != item.observed)));
+            if (!reread && observed.present && observed.signature == item.observed.signature) {
                 ++unchanged;
                 continue;
             }
@@ -406,7 +407,7 @@ qint64 ScanPipeline::deliverFilePlacements(std::string_view root,
         }
         if (m_fileReads && (reread || (version && !incomplete)))
             foreground.push_back(item.path);
-        if (!append({std::move(item.path), version, item.signature, reread})) break;
+        if (!append({std::move(item.path), version, item.observed.signature, reread})) break;
     }
     if (!m_cancel && deliver() && !incomplete) {
         // A partial walk can establish a sighting, never a disappearance.

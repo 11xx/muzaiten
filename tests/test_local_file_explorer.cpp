@@ -22,6 +22,7 @@
 #include <QUuid>
 #include <algorithm>
 #include <atomic>
+#include <fcntl.h>
 #include <sqlite3.h>
 #include <sys/resource.h>
 #include <taglib/fileref.h>
@@ -489,7 +490,50 @@ void LocalFileExplorerTest::selectedDesktopJourney()
         QVERIFY(std::ranges::all_of(navigationScans,
             [](const auto &signal) { return qvariant_cast<ScanOutcome>(signal.at(0)).background; }));
 
+        // A replacement can preserve both size and nanosecond mtime.
+        QVERIFY(desktop.client()->player()->currentTrack().path != replacement);
+        const auto other = media.filePath(u"substitute.wav"_s);
+        QVERIFY(QFile::copy(third, other));
+        const auto selectedPath = QFile::encodeName(replacement);
+        const auto substitutePath = QFile::encodeName(other);
+        struct stat original {};
+        QCOMPARE(::stat(selectedPath.constData(), &original), 0);
+        const timespec times[] = {original.st_atim, original.st_mtim};
+        QCOMPARE(::utimensat(AT_FDCWD, substitutePath.constData(), times, 0), 0);
+        const auto selectedWitness = scanPathWitness(selectedPath.toStdString());
+        const auto substituteWitness = scanPathWitness(substitutePath.toStdString());
+        QVERIFY(selectedWitness && substituteWitness);
+        QVERIFY(selectedWitness->signature == substituteWitness->signature);
+        QVERIFY(selectedWitness->inode != substituteWitness->inode);
+        QCOMPARE(::rename(substitutePath.constData(), selectedPath.constData()), 0);
+        window->statusBar()->clearMessage();
+        QVERIFY(activate(tree, 3));
+        QTRY_VERIFY(window->statusBar()->currentMessage().contains(u"no longer available"_s)
+            || desktop.client()->player()->currentTrack().path == replacement);
+        QVERIFY2(desktop.client()->player()->currentTrack().path != replacement,
+            "The old explorer row played an unscanned replacement with the same size and mtime");
+
+        const auto staleSelection = qvariant_cast<Track>(activated.constLast().at(0));
+        QVERIFY(staleSelection.localFile);
+        QVERIFY(awaitScan(desktop, root));
+        QObject refreshed;
+        std::optional<Async::Result<LibraryReader::DirectoryRows>> listing;
+        desktop.reader()->localDirectory(&refreshed, 1, folder, [&](auto result) { listing = std::move(result); });
+        QTRY_VERIFY(listing && listing->ok());
+        const auto &currentRows = listing->value->tracks;
+        const auto current = std::ranges::find(currentRows, replacement, &Track::path);
+        QVERIFY2(current != currentRows.end(), "An ordinary scan did not recover the substituted file");
+        QCOMPARE(current->musicBrainz.releaseId, QString::fromLatin1(releaseB));
+        QVERIFY(current->localFile && current->localFile->placementVersion > staleSelection.localFile->placementVersion);
+        std::optional<Async::Result<LibraryReader::LocalFileDetails>> stale;
+        desktop.reader()->localFileDetails(&refreshed, staleSelection, [&](auto result) { stale = std::move(result); });
+        QTRY_VERIFY(stale && stale->ok());
+        QVERIFY(!*stale->value);
+        view->revealFile(replacement);
+        QTRY_COMPARE(tree->topLevelItemCount(), 4);
+
         // A path disappearing before the scanner catches up cannot play.
+        window->statusBar()->clearMessage();
         QVERIFY(QFile::remove(replacement));
         QVERIFY(activate(tree, 3));
         QTRY_VERIFY(window->statusBar()->currentMessage().contains(u"no longer available"_s));
@@ -497,6 +541,22 @@ void LocalFileExplorerTest::selectedDesktopJourney()
         activated.clear();
         QVERIFY(QFile::copy(first, replacement));
         QVERIFY(awaitScan(desktop, root));
+
+        const auto parkedFolder = media.filePath(u"Temporarily absent"_s);
+        QVERIFY(QDir().rename(nested, parkedFolder));
+        QVERIFY(awaitScan(desktop, root));
+        QVERIFY(QDir().rename(parkedFolder, nested));
+        QVERIFY(awaitScan(desktop, root));
+        view->revealFile(third);
+        QTRY_COMPARE(labels(tree), QStringList{u"Shared title"_s});
+        activated.clear();
+        QVERIFY(activate(tree, 0));
+        QTRY_COMPARE(activated.size(), 1);
+        const auto returnedRow = qvariant_cast<Track>(activated.takeFirst().at(0));
+        QVERIFY(returnedRow.localFile && returnedRow.localFile->id == thirdId.id);
+        QVERIFY(returnedRow.localFile->placementVersion > thirdId.placementVersion);
+        QCOMPARE(returnedRow.musicBrainz.releaseId, QString::fromLatin1(releaseB));
+        thirdId = *returnedRow.localFile;
 
         const auto offline = media.filePath(u"Unmounted"_s);
         QVERIFY(QDir().rename(root, offline));
@@ -529,6 +589,7 @@ void LocalFileExplorerTest::selectedDesktopJourney()
         QVERIFY(retagged.localFile);
         QCOMPARE(retagged.localFile->id, secondId.id);
         QVERIFY(retagged.localFile->placementVersion > secondId.placementVersion);
+
         QVERIFY(desktop.shutdown());
     }
 

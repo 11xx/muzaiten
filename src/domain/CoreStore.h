@@ -200,6 +200,7 @@ struct LocalDirectoryFile {
     std::int64_t placementVersion;
     ScanFileSignature signature;
     bool pending;
+    ScanReadWitness observed;
     // The exact capture for this placement, if it has completed.
     musicdata::ByteView archive;
     std::int64_t archiveSize = 0;

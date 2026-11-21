@@ -30,6 +30,7 @@ struct ScanFileState {
     std::int64_t version;
     bool present;
     bool retry = false;
+    std::optional<ScanReadWitness> captured = std::nullopt;
 };
 
 struct ScanFileChange {

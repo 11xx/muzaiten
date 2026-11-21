@@ -5,6 +5,7 @@
 #include "musicdata/TypeId.h"
 
 #include <algorithm>
+#include <charconv>
 #include <limits>
 #include <set>
 
@@ -18,12 +19,21 @@ RowId nextVersion(RowId value)
     return value + 1;
 }
 
-FilePlacement placement(const Query &row)
+FilePlacement placement(const Query &row, bool withWitness)
 {
     ScanFileSignature signature{row.integer(3), row.integer(4), std::nullopt};
     if (!row.null(5)) signature.mtimeNanoseconds = static_cast<int>(row.integer(5));
-    return {std::string(row.text(0)), {std::string(row.text(1)), row.integer(2)}, signature,
+    FilePlacement file{std::string(row.text(0)), {std::string(row.text(1)), row.integer(2)}, signature,
         row.integer(6) != 0, row.integer(7) != 0, row.integer(8) != 0};
+    if (withWitness) {
+        if (!row.null(9)) {
+            const ScanFileSignature captured{row.integer(13), row.integer(14), static_cast<int>(row.integer(15))};
+            file.captured = storedFileWitness(row, 9, captured);
+        } else if (!row.null(13)) {
+            file.retry = true;
+        }
+    }
+    return file;
 }
 
 FilePlacementHandle assignPlacement(const Database &db, RowId root, std::string_view path,
@@ -96,7 +106,7 @@ FileScanToken beginFileScan(const Database &db, const BeginFileScan &command)
 
 namespace {
 
-std::string placementSelect(bool captureSchema)
+std::string placementSelect(bool captureSchema, bool withWitness)
 {
     std::string sql = R"(SELECT p.relative_path,i.public_id,p.version,p.byte_size,p.mtime_seconds,
         p.mtime_nanoseconds,p.present,p.pending,)";
@@ -104,30 +114,54 @@ std::string placementSelect(bool captureSchema)
         sql += "EXISTS(SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid)";
     else
         sql += "0";
-    sql += " FROM ops_file_placement p JOIN identity i ON i.rid=p.file_rid WHERE p.root=?1";
+    if (withWitness)
+        sql += ",w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds,"
+               "c.byte_size,c.mtime_seconds,c.mtime_nanoseconds";
+    sql += " FROM ops_file_placement p JOIN identity i ON i.rid=p.file_rid";
+    if (withWitness)
+        sql += " LEFT JOIN ops_file_capture c ON c.file_rid=p.file_rid"
+               " LEFT JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version";
+    sql += " WHERE p.root=?1";
     return sql;
 }
 
 }
 
 std::optional<FilePlacement> readFilePlacement(const Database &db, RowId root, std::string_view relativePath,
-    bool captureSchema)
+    bool captureSchema, bool withWitness)
 {
-    Query row(db, placementSelect(captureSchema) + " AND p.relative_path=?2", root, relativePath);
+    Query row(db, placementSelect(captureSchema, withWitness) + " AND p.relative_path=?2", root, relativePath);
     if (!row.next()) return {};
-    return placement(row);
+    return placement(row, withWitness);
+}
+
+std::optional<ScanReadWitness> storedFileWitness(const Query &row, int first, const ScanFileSignature &signature)
+{
+    if (row.null(first)) return std::nullopt;
+    const auto number = [&](int column) {
+        const auto text = row.text(column);
+        std::uint64_t value{};
+        if (text.empty()) fail(CoreErrorCode::Storage, "Incomplete native file witness");
+        const auto end = text.data() + text.size();
+        const auto parsed = std::from_chars(text.data(), end, value);
+        if (parsed.ec != std::errc{} || parsed.ptr != end)
+            fail(CoreErrorCode::Storage, "Invalid native file witness");
+        return value;
+    };
+    return ScanReadWitness{signature, number(first), number(first + 1), row.integer(first + 2),
+        static_cast<int>(row.integer(first + 3))};
 }
 
 std::vector<FilePlacement> readFilePlacements(const Database &db, RowId root, std::string_view after,
-    unsigned limit, FilePlacementFilter filter, bool captureSchema)
+    unsigned limit, FilePlacementFilter filter, bool captureSchema, bool withWitness)
 {
-    auto sql = placementSelect(captureSchema) + " AND p.relative_path>?2";
+    auto sql = placementSelect(captureSchema, withWitness) + " AND p.relative_path>?2";
     if (filter == FilePlacementFilter::Pending)
         sql += " AND p.present=1 AND p.pending=1";
     sql += " ORDER BY p.relative_path LIMIT ?3";
     Query rows(db, sql, root, after, limit);
     std::vector<FilePlacement> result;
-    while (rows.next()) result.push_back(placement(rows));
+    while (rows.next()) result.push_back(placement(rows, withWitness));
     return result;
 }
 

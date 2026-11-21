@@ -374,9 +374,16 @@ placements. A result that exceeds the explorer's memory limit reports an
 error instead of displaying a partial listing.
 
 The row carries the original file ID and placement version alongside its
-display path. An exact file lookup checks the current placement and filename
-before opening properties or activating it. Browse metadata comes from that
-file's capture. File tags and coincident display names carry no binding or
+display path. Browsing checks the size and modification time against the
+placement and, when the capture supplies them, the device, inode and change
+time. Opening properties, revealing the file and activating the row require
+the same native observation the row displayed. An older capture can attest
+only the fields it retained. An ordinary scan compares the observed device,
+inode and change time during enumeration and rereads the affected placement.
+An upgraded capture that lacks this observation receives one qualified reread.
+A file that disappears and returns with the same native observation keeps
+its captured tags across the change in placement version. Browse metadata
+comes from that file's capture. File tags and coincident display names carry no binding or
 rating authority.
 
 ## Completed file tag observations

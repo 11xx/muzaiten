@@ -3241,12 +3241,18 @@ int qualifyScan()
 
     retag(a, "Forced", "1", beforeCode, false);
     stamp(a, 907000000);
-    require(run.scan(album.path()).indexed == 0, "Equal-signature ordinary scan reread media");
+    require(run.scan(album.path()).indexed == 1, "Ordinary scan missed the equal-size and mtime retag");
+    const auto observed = capture(corePath, album.path(), "a.flac");
+    require(observed.metadata.tags.value(u"TITLE"_s) == QStringList{u"Forced"_s}
+        && observed.capture.evidence != edited.capture.evidence && observed.capture.recording == one.capture.recording,
+        "Ordinary scan failed to refresh the changed file while preserving recording identity");
+    require(run.scan(album.path()).indexed == 0, "Unchanged native file observations reread media");
     require(run.scan(album.path(), true, false, true).indexed == 2,
         "Enabled-root force request did not reread both files");
     const auto forced = capture(corePath, album.path(), "a.flac");
     require(forced.metadata.tags.value(u"TITLE"_s) == QStringList{u"Forced"_s}
-        && forced.capture.recording == one.capture.recording, "Forced edit did not preserve identity");
+        && forced.capture.recording == one.capture.recording && forced.capture.evidence == observed.capture.evidence,
+        "Forced reread of unchanged facts changed their evidence or recording");
 
     const auto bad = scratch.filePath(u"retag-saved.flac"_s);
     require(QFile::rename(a, bad), "Could not preserve good fixture before rejected read");
@@ -3272,6 +3278,21 @@ int qualifyScan()
         "Restoring equal capture facts minted duplicate evidence");
     expect(lookup(run.caller, window, {}, {}).decisions, 0, rt::SourceReason::Original, one.placement.handle.file);
 
+    const auto awayChild = scratch.filePath(u"away-subdirectory"_s);
+    const auto preservedChild = scanPathWitness(QFile::encodeName(reverseB).toStdString());
+    require(preservedChild && QDir().rename(priority, awayChild), "Could not move the child directory");
+    run.scan(reverse.path());
+    require(QDir().rename(awayChild, priority)
+        && scanPathWitness(QFile::encodeName(reverseB).toStdString()) == preservedChild,
+        "Subdirectory round trip changed the contained file");
+    require(run.scan(reverse.path()).indexed == 0, "A returning unchanged native file reopened media");
+    const auto childReturned = capture(corePath, reverse.path(), "priority %_/b.flac");
+    require(childReturned.placement.present && childReturned.capture.evidence == reverseTwo.capture.evidence,
+        "A returning unchanged file lost its placement or capture");
+
+    const auto nativeA = QFile::encodeName(a).toStdString();
+    const auto nativeB = QFile::encodeName(b).toStdString();
+    const auto beforeMove = scanPathWitness(nativeA);
     const auto away = scratch.filePath(u"away.flac"_s);
     require(QFile::rename(a, away), "Could not hide one file");
     run.scan(album.path());
@@ -3282,9 +3303,13 @@ int qualifyScan()
         "Later disappearance mutated an earlier source snapshot");
     expect(lookup(run.caller, window, {}, {}).decisions, 2, rt::SourceReason::Original, two.placement.handle.file);
     require(QFile::rename(away, a), "Could not return unchanged file");
-    require(run.scan(album.path()).indexed == 0, "Unchanged return reopened media");
+    const auto returnedA = scanPathWitness(nativeA);
+    require(run.scan(album.path()).indexed == (beforeMove != returnedA ? 1 : 0)
+        && capture(corePath, album.path(), "a.flac").capture.evidence == forced.capture.evidence,
+        "File return did not requalify exactly the changed native observation");
     expect(lookup(run.caller, window, {}, {}).decisions, 0, rt::SourceReason::Original, one.placement.handle.file);
 
+    const auto beforeEmptyB = scanPathWitness(nativeB);
     const auto awayOther = scratch.filePath(u"away-other.flac"_s);
     require(QFile::rename(a, away) && QFile::rename(b, awayOther), "Could not empty fixture root");
     sourceWrites = placementWrites = capturesWritten = 0;
@@ -3293,7 +3318,10 @@ int qualifyScan()
     require(sourceWrites == 0 && placementWrites == 0 && capturesWritten == 0,
         "An empty root rewrote held sources, placements or captures");
     require(QFile::rename(away, a) && QFile::rename(awayOther, b), "Could not restore fixture root contents");
-    require(run.scan(album.path()).skipped == 2, "Healthy return from empty root reread files");
+    const auto changedReturns = int(returnedA != scanPathWitness(nativeA)) + int(beforeEmptyB != scanPathWitness(nativeB));
+    const auto returned = run.scan(album.path());
+    require(returned.indexed == changedReturns && returned.skipped == 2 - changedReturns,
+        "Return from empty root did not preserve unchanged files and requalify changed witnesses");
 
     require(QDir(scratch.path()).rename(u"album"_s, u"offline"_s), "Could not hide entire root");
     require(run.scan(album.path()).enumerationIncomplete, "Unavailable root counted as complete");

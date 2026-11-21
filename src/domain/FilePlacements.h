@@ -33,6 +33,7 @@ struct FilePlacement {
     ScanFileSignature signature;
     bool present, pending;
     bool retry = false;
+    std::optional<ScanReadWitness> captured = std::nullopt;
 };
 
 struct FileCaptureTarget {

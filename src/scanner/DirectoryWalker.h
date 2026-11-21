@@ -9,13 +9,13 @@
 // Fast parallel directory enumeration inspired by fd: a bounded pool of threads
 // pulls directories off a shared queue and classifies entries via dirent.d_type,
 // avoiding a stat() per entry (the dominant cost of QDirIterator + QFileInfo).
-// Only supported audio files are returned; each carries the mtime/size needed by
-// the incremental-rescan diff (one lstat per audio file, not per entry).
+// Each supported audio file carries the native identity and timestamps from
+// its lstat so an incremental scan can compare it with the last capture.
 class DirectoryWalker {
 public:
     struct Found {
         std::string path;
-        ScanFileSignature signature;
+        ScanReadWitness observed;
     };
 
     struct Config {

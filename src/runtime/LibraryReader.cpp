@@ -1,6 +1,5 @@
 #include "runtime/LibraryReader.h"
 
-#include "core/ScanReadWitness.h"
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
@@ -159,17 +158,8 @@ std::optional<std::vector<std::string>> configuredLocalRoots(ReadStores &owned, 
     return visible;
 }
 
-bool isCurrentFile(const LocalDirectoryFile &file)
+std::pair<Track, MetadataBlob::FullMetadata> projectLocalFile(const LocalDirectoryFile &file, const QString &path)
 {
-    const auto observed = scanPathWitness(std::string(file.path));
-    return observed && observed->signature.size == file.signature.size
-        && observed->signature.mtimeSeconds == file.signature.mtimeSeconds
-        && (!file.signature.mtimeNanoseconds || observed->signature.mtimeNanoseconds == file.signature.mtimeNanoseconds);
-}
-
-LibraryReader::LocalFileDetails projectLocalFile(const LocalDirectoryFile &file, const QString &path)
-{
-    if (!isCurrentFile(file)) return std::nullopt;
     const QFileInfo info(path);
     Track track;
     track.path = path;
@@ -179,7 +169,7 @@ LibraryReader::LocalFileDetails projectLocalFile(const LocalDirectoryFile &file,
     track.fileMtime = file.signature.mtimeSeconds;
     track.codec = info.suffix().toLower();
     track.durationMs = file.durationMs;
-    track.localFile = LocalFileIdentity{QString::fromUtf8(file.id.data(), file.id.size()), file.placementVersion};
+    track.localFile = LocalFileIdentity{QString::fromUtf8(file.id.data(), file.id.size()), file.placementVersion, file.observed};
     MetadataBlob::FullMetadata tags;
     if (!file.archive.empty()) {
         const auto archive = QByteArray::fromRawData(reinterpret_cast<const char *>(file.archive.data()), file.archive.size());
@@ -234,8 +224,7 @@ LibraryReader::DirectoryRows selectedDirectory(const CorePath &path, ReadStores 
         }
         if (files.contains(display)) return;
         auto projected = projectLocalFile(file, display);
-        if (!projected) return;
-        auto &track = projected->first;
+        auto &track = projected.first;
         budget.accept(sizeof(Track) + display.size() * sizeof(QChar) * 3
             + std::max<qint64>(file.archiveSize, 0));
         files.insert(display);
@@ -316,7 +305,9 @@ void LibraryReader::localFileDetails(QObject *context, Track track,
             if (cancelled()) return;
             auto core = requireRead(CoreStore::open(*path));
             requireRead(core.visitLocalFile(native, {track.localFile->id.toStdString(), track.localFile->placementVersion},
-                [&](const LocalDirectoryFile &file) { *value = projectLocalFile(file, track.path); }));
+                [&](const LocalDirectoryFile &file) {
+                    if (file.observed == track.localFile->observed) *value = projectLocalFile(file, track.path);
+                }));
         }, [value, done = std::move(done)](auto id, auto completedRevision, auto status, auto error) {
             done(localResult(id, completedRevision, status, std::move(error), std::move(*value)));
         });

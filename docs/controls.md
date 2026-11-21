@@ -325,7 +325,8 @@ Explorer lists files from that catalogue and honors the enabled library
 sources. Each row represents one file, including copies with identical tags.
 A folder opens its immediate children. Backspace and Up return to the parent.
 A newly discovered file can appear by filename while the scanner fills its
-tags. Playback requires a current completed capture. Unavailable files and
+tags. Playback requires a current completed capture. If a file changes
+after selection, scan the source and select the refreshed row. Unavailable files and
 failed reads are omitted. A directory read reports in the status bar when
 it omits names that cannot round-trip through the desktop's filesystem
 encoding. File System Explorer continues to browse the filesystem.

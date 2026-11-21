@@ -1,5 +1,6 @@
 #include "scanner/DirectoryWalker.h"
 
+#include "core/ScanReadWitness.h"
 #include "scanner/LibraryScanner.h"
 
 #include <condition_variable>
@@ -149,8 +150,7 @@ std::vector<DirectoryWalker::Found> DirectoryWalker::enumerate(const std::string
                                 incomplete();
                                 continue;
                             }
-                            results.push_back({std::move(childPath), {st.st_size, st.st_mtim.tv_sec,
-                                static_cast<int>(st.st_mtim.tv_nsec)}});
+                            results.push_back({std::move(childPath), *scanReadWitness(st)});
                         }
                         // DT_LNK and other types are skipped.
                     }

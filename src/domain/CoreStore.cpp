@@ -1,6 +1,7 @@
 #include "domain/CoreStore.h"
 
 #include "app/StorePathChecks.h"
+#include "core/ScanReadWitness.h"
 #include "domain/CoreSchema.h"
 #include "core/ScanReadWitness.h"
 #include "domain/FilePlacementsSql.h"
@@ -522,7 +523,8 @@ CoreResult<std::optional<FilePlacement>> CoreStore::filePlacement(std::int64_t r
         if (db->version < placementSchemaVersion)
             fail(CoreErrorCode::MigrationRequired, "File placements require a Core schema upgrade");
         checkScanPath(relativePath, false);
-        return readFilePlacement(db->sql, root, relativePath, db->version >= captureSchemaVersion);
+        return readFilePlacement(db->sql, root, relativePath, db->version >= captureSchemaVersion,
+            db->version > scannerSourceSchemaVersion);
     });
 }
 
@@ -536,7 +538,8 @@ CoreResult<std::vector<FilePlacement>> CoreStore::filePlacements(std::int64_t ro
         if (limit > maxFilePlacementPage)
             fail(CoreErrorCode::ResourceRefused, "File placement page exceeds the row limit");
         if (!after.empty()) checkScanPath(after, false);
-        return readFilePlacements(db->sql, root, after, limit, filter, db->version >= captureSchemaVersion);
+        return readFilePlacements(db->sql, root, after, limit, filter, db->version >= captureSchemaVersion,
+            db->version > scannerSourceSchemaVersion);
     });
 }
 
@@ -564,7 +567,7 @@ constexpr std::string_view availableRoot = R"(NOT EXISTS (
 constexpr std::string_view eligiblePlacement = R"(p.present=1 AND NOT EXISTS (
     SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid AND f.version=p.version))";
 
-constexpr std::string_view currentCapture = R"(c.file_rid=p.file_rid AND c.version=p.version AND p.pending=0
+constexpr std::string_view currentCapture = R"(c.file_rid=p.file_rid AND p.pending=0
     AND c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds
     AND c.mtime_nanoseconds IS p.mtime_nanoseconds)";
 
@@ -634,18 +637,40 @@ bool hasDirectoryFiles(const Database &db, std::string_view directory, const Dir
 
 void visitDirectoryFile(const Query &row, std::string_view path, const std::function<void(const LocalDirectoryFile &)> &visit)
 {
+    const auto live = scanPathWitness(std::string(path));
+    if (!live || live->signature.size != row.integer(3) || live->signature.mtimeSeconds != row.integer(4)
+        || (!row.null(5) && live->signature.mtimeNanoseconds != row.integer(5))) return;
+    if (const auto captured = storedFileWitness(row, 10, live->signature); captured && *captured != *live) return;
+
     const auto comparable = row.bytes(9);
     const auto measurements = comparable.empty() ? musicdata::Value{} : musicdata::decodeRecord(comparable);
     const auto *duration = musicdata::get<std::uint64_t>(musicdata::member(measurements, "duration"));
     visit({path, row.text(1), row.integer(2),
         {row.integer(3), row.integer(4), row.null(5) ? std::nullopt : std::optional(static_cast<int>(row.integer(5)))},
-        row.integer(6) != 0, row.bytes(7), row.integer(8), duration ? static_cast<std::int64_t>(*duration) : 0});
+        row.integer(6) != 0, *live, row.bytes(7), row.integer(8), duration ? static_cast<std::int64_t>(*duration) : 0});
 }
 
 constexpr auto directoryFileColumns = R"(SELECT p.relative_path,i.public_id,p.version,p.byte_size,
     p.mtime_seconds,p.mtime_nanoseconds,p.pending,c.archive,c.archive_size,c.comparable )";
 
-void visitImmediateDirectory(const Database &db, std::string_view directory, const LocalDirectoryVisitor &visit,
+struct DirectoryFileSql {
+    std::string columns, captureJoin;
+};
+
+DirectoryFileSql directoryFileSql(int version)
+{
+    std::string columns = directoryFileColumns;
+    const std::string join(currentCapture);
+    if (version == scannerSourceSchemaVersion)
+        return {columns + ",NULL,NULL,NULL,NULL ", join + " AND c.version=p.version"};
+    return {columns + ",w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds ",
+        join + R"( AND (c.version=p.version OR EXISTS (
+            SELECT 1 FROM ops_binding_content prior WHERE prior.file_rid=c.file_rid
+            AND prior.version=c.version AND prior.file_device IS NOT NULL))
+            LEFT JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version )"};
+}
+
+void visitImmediateDirectory(const Database &db, int version, std::string_view directory, const LocalDirectoryVisitor &visit,
     const DirectoryReadCancellation &cancel)
 {
     visitDirectoryRoots(db, directory, [&](RowId root, std::string_view rootPath) {
@@ -660,9 +685,10 @@ void visitImmediateDirectory(const Database &db, std::string_view directory, con
         }
 
         const auto prefix = relativeDirectoryPrefix(rootPath, directory);
-        const auto sql = std::string(directoryFileColumns) + R"(FROM ops_file_placement p
+        const auto fileSql = directoryFileSql(version);
+        const auto sql = fileSql.columns + R"(FROM ops_file_placement p
             JOIN identity i ON i.rid=p.file_rid LEFT JOIN ops_file_capture c ON
-            instr(substr(CAST(p.relative_path AS BLOB),?3),x'2f')=0 AND )" + std::string(currentCapture)
+            instr(substr(CAST(p.relative_path AS BLOB),?3),x'2f')=0 AND )" + fileSql.captureJoin
             + " WHERE p.root=?1 AND p.relative_path>=?2 AND " + std::string(eligiblePlacement)
             + (prefix.empty() ? "" : " AND p.relative_path<?4") + " ORDER BY p.relative_path";
         auto after = prefix;
@@ -727,7 +753,7 @@ CoreResult<void> CoreStore::visitLocalDirectory(std::string_view directory,
         if (!enabledRoots || (!directory.empty() && std::ranges::any_of(*enabledRoots, [&](const auto &root) {
             return directory == root || directory.starts_with(directoryPrefix(root));
         }))) {
-            visitImmediateDirectory(db->sql, directory, visit, cancel);
+            visitImmediateDirectory(db->sql, db->version, directory, visit, cancel);
         } else {
             for (const auto &root : *enabledRoots) {
                 cancel.check();
@@ -749,12 +775,13 @@ CoreResult<void> CoreStore::visitLocalFile(std::string_view path, const FilePlac
         if (db->version < scannerSourceSchemaVersion)
             fail(CoreErrorCode::MigrationRequired, "Local file browsing requires a Core schema upgrade");
         checkScanPath(path, true);
-        Query row(db->sql, std::string(directoryFileColumns) + R"(,r.absolute_path
+        const auto fileSql = directoryFileSql(db->version);
+        Query row(db->sql, fileSql.columns + R"(,r.absolute_path
             FROM identity i JOIN ops_file_placement p ON p.file_rid=i.rid
-            JOIN ops_file_root r ON r.root=p.root LEFT JOIN ops_file_capture c ON )" + std::string(currentCapture)
+            JOIN ops_file_root r ON r.root=p.root LEFT JOIN ops_file_capture c ON )" + fileSql.captureJoin
             + " WHERE i.public_id=?1 AND p.version=?2 AND " + std::string(eligiblePlacement)
             + " AND " + std::string(availableRoot), file.file, file.version);
-        if (row.next() && nativeFilePath(row.text(10), row.text(0)) == path)
+        if (row.next() && nativeFilePath(row.text(14), row.text(0)) == path)
             visitDirectoryFile(row, path, visit);
     });
 }

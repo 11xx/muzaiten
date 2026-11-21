@@ -167,7 +167,7 @@ ScanPipeline::PlacementMap loadPlacements(const d::CorePath &core, const std::st
         after = page.back().relativePath;
         for (auto &file : page)
             result.emplace(std::move(file.relativePath),
-                ScanFileState{file.signature, file.handle.version, file.present});
+                ScanFileState{file.signature, file.handle.version, file.present, file.retry, file.captured});
         if (page.size() < d::maxFilePlacementPage) break;
     }
     return result;
