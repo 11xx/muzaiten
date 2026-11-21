@@ -187,7 +187,7 @@ private:
     void setFreeRoamDirectory(const QString &path);
     static QString browsableDirectoryPath(const QString &path);
     static QString restoredFreeRoamDirectory(const QString &path);
-    void refreshLibraryFileExplorer(std::function<void()> loaded = {});
+    void refreshLibraryFileExplorer(std::function<void()> loaded = {}, bool prioritizePending = false);
     void adoptQueueSession();
     void saveQueueState();
     void scheduleQueueStateSave(bool immediate = false);
@@ -230,6 +230,7 @@ private:
     void configureSourceDirectories();
     void findTrackFile(const Track &track);
     void showTrackProperties(const Track &track);
+    void withCurrentLocalFile(const Track &track, std::function<void(Track, MetadataBlob::FullMetadata)> use);
     void configureTrackInfoPanel();
     void configureAlbumArtResolution();
     void configureArtworkCache();
@@ -436,6 +437,7 @@ private:
     QObject *m_albumRequests = nullptr;
     QObject *m_trackRequests = nullptr;
     QObject *m_directoryRequests = nullptr;
+    bool m_librarySourcesChanging = false;
     QObject *m_queueAnnotationRequests = nullptr;
     QObject *m_bulkAnnotationRequests = nullptr;
     QHash<QObject *, Async::Revision> m_readRevisions;

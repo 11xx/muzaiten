@@ -5,6 +5,7 @@
 #include "core/AsyncResult.h"
 #include "core/Track.h"
 #include "core/Playlist.h"
+#include "core/MetadataBlob.h"
 
 #include <QObject>
 #include <QString>
@@ -19,6 +20,7 @@ class Database;
 class PlaylistDatabase;
 class ListenHistoryStore;
 class FeatureStore;
+namespace muzaiten::domain { class CorePath; }
 
 // Frontend dispatcher. Store references exist only inside a worker callback;
 // callbacks return owned values and must not retain a connection or QObject.
@@ -39,7 +41,22 @@ public:
     };
 
     explicit LibraryReader(Paths paths, QObject *parent = nullptr);
+    LibraryReader(Paths paths, std::shared_ptr<const muzaiten::domain::CorePath> catalogue, QObject *parent);
     ~LibraryReader() override;
+
+    struct DirectoryRows {
+        QStringList directories;
+        QVector<Track> tracks;
+        QStringList rootDirectories;
+        bool hasUnrepresentableNames = false;
+        bool hasPendingFiles = false;
+    };
+
+    using LocalFileDetails = std::optional<std::pair<Track, MetadataBlob::FullMetadata>>;
+    bool readsLocalCatalogue() const { return bool(m_catalogue); }
+    void localDirectory(QObject *context, Async::Revision revision, QString directory,
+        std::function<void(Async::Result<DirectoryRows>)> done);
+    void localFileDetails(QObject *context, Track track, std::function<void(Async::Result<LocalFileDetails>)> done);
 
     // A context's revision is its caller-owned model/query generation. Issuing
     // a different revision supersedes its earlier outstanding requests.
@@ -81,6 +98,7 @@ private:
     using Completion = std::function<void(Async::RequestId, Async::Revision, Async::Status, Async::Error)>;
     Async::RequestId enqueue(QObject *context, Async::Revision revision,
                             std::function<void(Stores &)> work, Completion done);
+    std::shared_ptr<const muzaiten::domain::CorePath> m_catalogue;
     class Impl;
     std::unique_ptr<Impl> m_impl;
 };

@@ -195,6 +195,22 @@ struct Holding {
 
 enum class CoreOpen { ReadSnapshot, WriteExisting, Initialize, PeerSnapshot };
 
+struct LocalDirectoryFile {
+    std::string_view path, id;
+    std::int64_t placementVersion;
+    ScanFileSignature signature;
+    bool pending;
+    // The exact capture for this placement, if it has completed.
+    musicdata::ByteView archive;
+    std::int64_t archiveSize = 0;
+    std::int64_t durationMs = 0;
+};
+
+struct LocalDirectoryVisitor {
+    std::function<void(std::string_view)> directory;
+    std::function<void(const LocalDirectoryFile &)> file;
+};
+
 // Thread-confined connection. A ReadSnapshot pins one committed SQLite read
 // transaction for its lifetime. Cancellation callbacks must not re-enter it.
 class CoreStore {
@@ -212,6 +228,14 @@ public:
 
     CoreResult<std::vector<PendingFileRead>> pendingFileReads(std::string_view directory, unsigned limit) const;
     CoreResult<std::optional<PendingFileRead>> pendingFileRead(std::string_view absolutePath) const;
+
+    // Views passed to the visitor are valid only for the duration of the callback.
+    // A missing scope means no source directories are configured.
+    CoreResult<void> visitLocalDirectory(std::string_view directory,
+        const std::optional<std::vector<std::string>> &enabledRoots,
+        const LocalDirectoryVisitor &visit, const std::function<bool()> &cancelled = {}) const;
+    CoreResult<void> visitLocalFile(std::string_view path, const FilePlacementHandle &file,
+        const std::function<void(const LocalDirectoryFile &)> &visit) const;
 
     struct CurrentFileCapture {
         std::int64_t version;

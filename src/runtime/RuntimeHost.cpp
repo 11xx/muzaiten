@@ -323,7 +323,9 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             }, Qt::QueuedConnection);
             RuntimeEnvironment environment{core.settings()->mirror(), core.database()->settingsMirror(),
                 generation.library(false), generation.playlists(false), generation.history(false), generation.settings(false),
-                generation.features(false), generation.artwork(false), core.storageWarnings(), core.ratingSyncService()->isolated()};
+                generation.features(false), generation.artwork(false), core.storageWarnings(),
+                core.ratingSyncService()->isolated(),
+                pair ? std::make_shared<const CorePath>(pair->corePath()) : nullptr};
             QMetaObject::invokeMethod(host, [receiver, environment = std::move(environment)] {
                 if (receiver) emit receiver->environmentReady(environment);
             }, Qt::QueuedConnection);

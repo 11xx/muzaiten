@@ -21,7 +21,7 @@ class PlaybackBackend;
 class QThread;
 class SnapshotPublisher;
 class SettingsMirror;
-namespace muzaiten::domain { class GenerationId; }
+namespace muzaiten::domain { class GenerationId; class CorePath; }
 
 struct RuntimeEnvironment {
     std::shared_ptr<SettingsMirror> stateSettings;
@@ -30,6 +30,7 @@ struct RuntimeEnvironment {
     QString featuresPath, artworkPath;
     QStringList storageWarnings;
     bool isolatedRatings = false;
+    std::shared_ptr<const muzaiten::domain::CorePath> localCatalogue = {};
 };
 Q_DECLARE_METATYPE(RuntimeEnvironment)
 

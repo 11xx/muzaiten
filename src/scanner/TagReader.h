@@ -19,6 +19,9 @@ public:
     std::optional<ScanReadWitness> readObserved(const std::string &nativePath,
         const ScanFileSignature &expected, Track &track, MetadataBlob::FullMetadata &fullMetadata) const;
 
+    // Project fields from the property map recorded by an isolated capture.
+    static void applyCapturedTags(Track &track, const MetadataBlob::FullMetadata &capture);
+
     // Path currently being read on the calling thread, or empty when no read is in
     // progress. TagLib emits its debug warnings synchronously on the reading
     // thread, so the debug listener can use this (thread-local) to attribute each

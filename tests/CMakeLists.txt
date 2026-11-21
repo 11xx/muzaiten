@@ -970,6 +970,14 @@ target_compile_features(test_main_window_navigation PRIVATE cxx_std_26)
 add_test(NAME test_main_window_navigation COMMAND test_main_window_navigation)
 set_tests_properties(test_main_window_navigation PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
+add_executable(test_local_file_explorer test_local_file_explorer.cpp ../resources/resources.qrc)
+target_link_libraries(test_local_file_explorer PRIVATE muzaiten_app muzaiten_ui_app Qt6::Test
+    PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET})
+target_compile_features(test_local_file_explorer PRIVATE cxx_std_26)
+add_test(NAME test_local_file_explorer COMMAND test_local_file_explorer)
+set_tests_properties(test_local_file_explorer PROPERTIES TIMEOUT 90)
+
+
 add_executable(test_semantic_status_navigation
     test_semantic_status_navigation.cpp
     ../resources/resources.qrc)

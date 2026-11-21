@@ -283,6 +283,7 @@ public:
     bool libraryRadioRows(QVector<RadioCandidateRow> *rows, QString *error) const;
     QVector<Track> tracksForDirectory(const QString &directory) const;
     QStringList localLibraryDirectories(const QString &parentDirectory = {}) const;
+    std::optional<QStringList> localExplorerScope(const QString &directory) const;
     qint64 upsertMediaSource(const QString &kind, const QString &name, const QString &rootHint, const QString &configPath);
     bool clearMpdTracksForSource(qint64 sourceId);
     bool upsertMpdTrack(qint64 sourceId, const MpdTrack &track);

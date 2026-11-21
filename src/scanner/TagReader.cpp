@@ -75,6 +75,67 @@ int firstTrackPart(const TagLib::PropertyMap &properties, const QStringList &key
     return ok ? parsed : 0;
 }
 
+void applyProperties(Track &track, const TagLib::PropertyMap &properties)
+{
+    track.albumArtistName = firstProperty(properties, {
+        QStringLiteral("ALBUMARTIST"),
+        QStringLiteral("ALBUM ARTIST"),
+        QStringLiteral("ALBUM_ARTIST"),
+    });
+    if (track.albumArtistName.isEmpty()) {
+        track.albumArtistName = track.artistName;
+    }
+
+    // Sort/reading names (often romaji/kana for non-Latin titles via MusicBrainz).
+    // Combine the standard *SORT tag with the Classical Extras "*SORTEN" variant
+    // (a latin/romaji transliteration) when present — both feed search recall.
+    const auto sortName = [&](const QString &key) {
+        const QString primary = firstProperty(properties, {key});
+        const QString latin = firstProperty(properties, {key + QStringLiteral("EN")});
+        if (latin.isEmpty() || latin == primary) {
+            return primary;
+        }
+        return primary.isEmpty() ? latin : primary + QLatin1Char(' ') + latin;
+    };
+    track.titleSort       = sortName(QStringLiteral("TITLESORT"));
+    track.artistSort      = sortName(QStringLiteral("ARTISTSORT"));
+    track.albumArtistSort = sortName(QStringLiteral("ALBUMARTISTSORT"));
+    track.albumSort       = sortName(QStringLiteral("ALBUMSORT"));
+
+    const TagRatingReadResult rating = readRating(properties);
+    if (rating.rating0To100 >= 0) {
+        track.rating0To100 = rating.rating0To100;
+        track.ratingSource = rating.source;
+    }
+
+    track.trackNumber = track.trackNumber == 0 ? firstTrackPart(properties, {QStringLiteral("TRACKNUMBER"), QStringLiteral("TRACK")}) : track.trackNumber;
+    track.trackTotal = firstIntProperty(properties, {QStringLiteral("TRACKTOTAL"), QStringLiteral("TOTALTRACKS")});
+    track.discNumber = firstTrackPart(properties, {QStringLiteral("DISCNUMBER"), QStringLiteral("DISC")});
+    track.discTotal = firstIntProperty(properties, {QStringLiteral("DISCTOTAL"), QStringLiteral("TOTALDISCS")});
+    track.originalDate = firstProperty(properties, {QStringLiteral("ORIGINALDATE"), QStringLiteral("ORIGINALYEAR")});
+
+    track.musicBrainz.artistId = firstProperty(properties, {QStringLiteral("MUSICBRAINZ_ARTISTID")});
+    track.musicBrainz.albumArtistId = firstProperty(properties, {QStringLiteral("MUSICBRAINZ_ALBUMARTISTID")});
+    track.musicBrainz.releaseId = firstProperty(properties, {QStringLiteral("MUSICBRAINZ_ALBUMID"), QStringLiteral("MUSICBRAINZ_RELEASEID")});
+    track.musicBrainz.releaseGroupId = firstProperty(properties, {QStringLiteral("MUSICBRAINZ_RELEASEGROUPID")});
+    track.musicBrainz.recordingId = firstProperty(properties, {QStringLiteral("MUSICBRAINZ_TRACKID"), QStringLiteral("MUSICBRAINZ_RECORDINGID")});
+    track.musicBrainz.trackId = firstProperty(properties, {QStringLiteral("MUSICBRAINZ_RELEASETRACKID")});
+    track.musicBrainz.workId = firstProperty(properties, {QStringLiteral("MUSICBRAINZ_WORKID")});
+
+    if (track.title.isEmpty()) {
+        track.title = QFileInfo(track.filename).completeBaseName();
+    }
+    if (track.albumTitle.isEmpty()) {
+        track.albumTitle = QStringLiteral("[unknown album]");
+    }
+    if (track.artistName.isEmpty()) {
+        track.artistName = QStringLiteral("[unknown artist]");
+    }
+    if (track.albumArtistName.isEmpty()) {
+        track.albumArtistName = track.artistName;
+    }
+}
+
 // The real codec, where the extension does not already name it. An Ogg file
 // may carry Vorbis, FLAC, Opus or Speex and an MP4 file may carry AAC or ALAC,
 // so `.oga` and `.m4a` say nothing about what is inside. TagLib has already
@@ -330,63 +391,35 @@ Track TagReader::readStream(const QString &path, TagLib::IOStream &stream, Metad
         }
         fullMetadata->codec = track.codec;
     }
-    track.albumArtistName = firstProperty(properties, {
-        QStringLiteral("ALBUMARTIST"),
-        QStringLiteral("ALBUM ARTIST"),
-        QStringLiteral("ALBUM_ARTIST"),
-    });
-    if (track.albumArtistName.isEmpty()) {
-        track.albumArtistName = track.artistName;
-    }
-
-    // Sort/reading names (often romaji/kana for non-Latin titles via MusicBrainz).
-    // Combine the standard *SORT tag with the Classical Extras "*SORTEN" variant
-    // (a latin/romaji transliteration) when present — both feed search recall.
-    const auto sortName = [&](const QString &key) {
-        const QString primary = firstProperty(properties, {key});
-        const QString latin = firstProperty(properties, {key + QStringLiteral("EN")});
-        if (latin.isEmpty() || latin == primary) {
-            return primary;
-        }
-        return primary.isEmpty() ? latin : primary + QLatin1Char(' ') + latin;
-    };
-    track.titleSort       = sortName(QStringLiteral("TITLESORT"));
-    track.artistSort      = sortName(QStringLiteral("ARTISTSORT"));
-    track.albumArtistSort = sortName(QStringLiteral("ALBUMARTISTSORT"));
-    track.albumSort       = sortName(QStringLiteral("ALBUMSORT"));
-
-    const TagRatingReadResult rating = readRating(properties);
-    if (rating.rating0To100 >= 0) {
-        track.rating0To100 = rating.rating0To100;
-        track.ratingSource = rating.source;
-    }
-
-    track.trackNumber = track.trackNumber == 0 ? firstTrackPart(properties, {QStringLiteral("TRACKNUMBER"), QStringLiteral("TRACK")}) : track.trackNumber;
-    track.trackTotal = firstIntProperty(properties, {QStringLiteral("TRACKTOTAL"), QStringLiteral("TOTALTRACKS")});
-    track.discNumber = firstTrackPart(properties, {QStringLiteral("DISCNUMBER"), QStringLiteral("DISC")});
-    track.discTotal = firstIntProperty(properties, {QStringLiteral("DISCTOTAL"), QStringLiteral("TOTALDISCS")});
-    track.originalDate = firstProperty(properties, {QStringLiteral("ORIGINALDATE"), QStringLiteral("ORIGINALYEAR")});
-
-    track.musicBrainz.artistId = firstProperty(properties, {QStringLiteral("MUSICBRAINZ_ARTISTID")});
-    track.musicBrainz.albumArtistId = firstProperty(properties, {QStringLiteral("MUSICBRAINZ_ALBUMARTISTID")});
-    track.musicBrainz.releaseId = firstProperty(properties, {QStringLiteral("MUSICBRAINZ_ALBUMID"), QStringLiteral("MUSICBRAINZ_RELEASEID")});
-    track.musicBrainz.releaseGroupId = firstProperty(properties, {QStringLiteral("MUSICBRAINZ_RELEASEGROUPID")});
-    track.musicBrainz.recordingId = firstProperty(properties, {QStringLiteral("MUSICBRAINZ_TRACKID"), QStringLiteral("MUSICBRAINZ_RECORDINGID")});
-    track.musicBrainz.trackId = firstProperty(properties, {QStringLiteral("MUSICBRAINZ_RELEASETRACKID")});
-    track.musicBrainz.workId = firstProperty(properties, {QStringLiteral("MUSICBRAINZ_WORKID")});
-
-    if (track.title.isEmpty()) {
-        track.title = info.completeBaseName();
-    }
-    if (track.albumTitle.isEmpty()) {
-        track.albumTitle = QStringLiteral("[unknown album]");
-    }
-    if (track.artistName.isEmpty()) {
-        track.artistName = QStringLiteral("[unknown artist]");
-    }
-    if (track.albumArtistName.isEmpty()) {
-        track.albumArtistName = track.artistName;
-    }
-
+    applyProperties(track, properties);
     return track;
+}
+
+void TagReader::applyCapturedTags(Track &track, const MetadataBlob::FullMetadata &capture)
+{
+    TagLib::PropertyMap properties;
+    for (auto it = capture.tags.cbegin(); it != capture.tags.cend(); ++it) {
+        TagLib::StringList values;
+        for (const auto &value : it.value())
+            values.append(TagLib::String(value.toStdString(), TagLib::String::UTF8));
+        properties.insert(TagLib::String(it.key().toStdString(), TagLib::String::UTF8), values);
+    }
+    const auto suffix = QFileInfo(track.filename).suffix().toLower();
+    const bool mp4 = capture.codec == QStringLiteral("alac") || capture.codec == QStringLiteral("aac")
+        || suffix == QStringLiteral("mp4") || suffix == QStringLiteral("m4a") || suffix == QStringLiteral("m4b");
+    const auto separator = mp4 ? QStringLiteral(", ") : QStringLiteral(" / ");
+    const auto raw = [&](const char *key) {
+        return capture.tags.value(QString::fromLatin1(key)).join(separator);
+    };
+    track.title = raw("TITLE");
+    track.artistName = raw("ARTIST");
+    track.albumTitle = raw("ALBUM");
+    track.date = firstProperty(properties, {QStringLiteral("DATE")});
+    track.sampleRateHz = capture.sampleRateHz;
+    track.bitrateKbps = capture.bitrateKbps;
+    track.channels = capture.channels;
+    track.bitDepth = capture.bitDepth;
+    if (!capture.codec.isEmpty()) track.codec = capture.codec;
+    applyProperties(track, properties);
+    track.effectiveRating0To100 = track.rating0To100;
 }

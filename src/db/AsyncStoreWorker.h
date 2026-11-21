@@ -55,6 +55,14 @@ public:
     Async::RequestId submit(QObject *context, Async::Revision revision,
                             std::function<void(Stores &)> work, Completion done)
     {
+        return submitCancellable(context, revision,
+            [work = std::move(work)](Stores &stores, const auto &) { work(stores); }, std::move(done), false);
+    }
+
+    using Cancelled = std::function<bool()>;
+    Async::RequestId submitCancellable(QObject *context, Async::Revision revision,
+        std::function<void(Stores &, const Cancelled &)> work, Completion done, bool cancelOnStop = true)
+    {
         assertOwner();
         if (!context) context = m_state->owner;
         Q_ASSERT(context && context->thread() == QThread::currentThread());
@@ -64,6 +72,7 @@ public:
         request->id = ++m_state->lastRequest;
         request->revision = revision;
         request->context = context;
+        request->cancelOnStop = cancelOnStop;
         m_state->requests.insert(request->id, request);
         const auto state = m_state;
         auto deliver = [state, request, done = std::move(done)](Async::Status status,
@@ -73,7 +82,8 @@ public:
                 state->requests.remove(request->id);
                 if (!request->context && !state->acceptedWrites) return;
                 const auto fence = request->status.load();
-                if (!state->acceptedWrites && status == Async::Status::Ok && fence != Async::Status::Ok) status = fence;
+                if (!state->acceptedWrites && fence != Async::Status::Ok
+                    && (status == Async::Status::Ok || request->cancelOnStop)) status = fence;
                 if (done) done(request->id, request->revision, status, std::move(error));
             }, Qt::QueuedConnection);
         };
@@ -92,7 +102,7 @@ public:
                 QString error;
                 if (!lane->stores->open(error))
                     throw std::runtime_error(error.isEmpty() ? "Storage could not be opened" : error.toStdString());
-                work(*lane->stores);
+                work(*lane->stores, [request] { return request->status.load() != Async::Status::Ok; });
                 lane->failed = false;
                 deliver(Async::Status::Ok, {});
             } catch (const AsyncStoreRejection &error) {
@@ -173,6 +183,11 @@ public:
         if (done) state->stopCallbacks.push_back(std::move(done));
         if (m_stopping) return;
         m_stopping = true;
+        if (!state->acceptedWrites) {
+            for (const auto &request : std::as_const(state->requests)) {
+                if (request->cancelOnStop) request->status.store(Async::Status::Canceled);
+            }
+        }
         for (const auto &lane : m_lanes) {
             QObject::connect(lane->thread, &QThread::finished, m_state->owner, [state] {
                 if (--state->remainingLanes != 0) return;
@@ -193,6 +208,7 @@ private:
         Async::RequestId id = 0;
         Async::Revision revision = 0;
         QPointer<QObject> context;
+        bool cancelOnStop = false;
         std::atomic<Async::Status> status{Async::Status::Ok};
     };
     struct State {

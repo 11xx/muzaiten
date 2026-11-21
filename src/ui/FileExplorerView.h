@@ -106,13 +106,14 @@ private:
     void activateItem(QTreeWidgetItem *item);
     void showContextMenu(const QPoint &pos);
     void navigateUp();
-    void addDirectoryItem(const QString &path);
-    void addTrackItem(const Track &track);
+    QTreeWidgetItem *directoryItem(const QString &path, const QIcon &icon);
+    QTreeWidgetItem *trackItem(const Track &track, const QIcon &icon);
     void addPendingTrackItem(const QFileInfo &info);
     void addUnsupportedItem(const QFileInfo &info);
     void applyTrackToItem(QTreeWidgetItem *item, const Track &track);
     void processNextMetadata();
     void sortTopLevelItems();
+    void sortItems(QList<QTreeWidgetItem *> &items) const;
     void buildSortMenu(QMenu *parent);
     void restoreSelectionForCurrentDirectory();
     void applyRowHeight();
@@ -155,7 +156,8 @@ private:
     QKeySequence m_pendingChord;
     bool m_showUnsupported = false;
     QString m_startDirectory;
-    QHash<QString, QString> m_lastSelectedByDir;
+    struct Selection { QString path, fileId; };
+    QHash<QString, Selection> m_lastSelectedByDir;
     bool m_restoringSelection = false;
     int m_rowHeight = 18;
     MusicSort::SortField m_sortField = MusicSort::SortField::FileName;

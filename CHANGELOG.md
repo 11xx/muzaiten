@@ -15,6 +15,10 @@
   accepted recording or edition binding. A scan scheduled with both a parent
   and a nested source visits the parent once regardless of selection order.
 
+- Library Explorer in an explicitly selected isolated desktop shows local
+  Core placements and their captured tags. Copies and colliding edition
+  names keep distinct file identities through selection and activation.
+
 - The isolated scanner applies named, reversible identifier, recording,
   move and local restoration decisions. Verified moves and restorations
   can supply a playable source for the original recording and edition

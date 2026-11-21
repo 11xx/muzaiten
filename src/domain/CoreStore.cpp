@@ -58,6 +58,7 @@ Database::Database(const std::filesystem::path &file, bool writable, bool readOn
 void Database::check(int status) const
 {
     if (status == SQLITE_OK) return;
+    if (status == SQLITE_INTERRUPT) fail(CoreErrorCode::Cancelled, "Core read was cancelled");
     if ((status & 0xff) == SQLITE_BUSY || (status & 0xff) == SQLITE_LOCKED)
         fail(CoreErrorCode::Busy, "Domain store is busy");
     if (status == SQLITE_NOTADB) fail(CoreErrorCode::WrongApplication, "File is not a domain database");
@@ -536,6 +537,225 @@ CoreResult<std::vector<FilePlacement>> CoreStore::filePlacements(std::int64_t ro
             fail(CoreErrorCode::ResourceRefused, "File placement page exceeds the row limit");
         if (!after.empty()) checkScanPath(after, false);
         return readFilePlacements(db->sql, root, after, limit, filter, db->version >= captureSchemaVersion);
+    });
+}
+
+namespace {
+
+std::string directoryPrefix(std::string_view path)
+{
+    return path == "/" ? std::string("/") : std::string(path) + '/';
+}
+
+std::string directoryEnd(std::string prefix)
+{
+    prefix.back() = '0';
+    return prefix;
+}
+
+std::string nativeFilePath(std::string_view root, std::string_view relative)
+{
+    return directoryPrefix(root).append(relative);
+}
+
+constexpr std::string_view availableRoot = R"(NOT EXISTS (
+    SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=r.root))";
+
+constexpr std::string_view eligiblePlacement = R"(p.present=1 AND NOT EXISTS (
+    SELECT 1 FROM ops_file_failure f WHERE f.file_rid=p.file_rid AND f.version=p.version))";
+
+constexpr std::string_view currentCapture = R"(c.file_rid=p.file_rid AND c.version=p.version AND p.pending=0
+    AND c.byte_size=p.byte_size AND c.mtime_seconds=p.mtime_seconds
+    AND c.mtime_nanoseconds IS p.mtime_nanoseconds)";
+
+class DirectoryReadCancellation {
+public:
+    DirectoryReadCancellation(const Database &db, const std::function<bool()> &cancelled) : m_db(db), m_cancelled(cancelled)
+    {
+        if (m_cancelled) {
+            sqlite3_progress_handler(m_db.get(), 1024, [](void *context) {
+                return (*static_cast<const std::function<bool()> *>(context))() ? 1 : 0;
+            }, const_cast<std::function<bool()> *>(&m_cancelled));
+        }
+    }
+    ~DirectoryReadCancellation() { sqlite3_progress_handler(m_db.get(), 0, nullptr, nullptr); }
+    DirectoryReadCancellation(const DirectoryReadCancellation &) = delete;
+
+    void check() const
+    {
+        if (m_cancelled && m_cancelled()) fail(CoreErrorCode::Cancelled, "Core read was cancelled");
+    }
+
+private:
+    const Database &m_db;
+    const std::function<bool()> &m_cancelled;
+};
+
+// The callback returns true when the requested scope is satisfied.
+template<typename Visit>
+bool visitDirectoryRoots(const Database &db, std::string_view directory, Visit visit)
+{
+    const std::string select = "SELECT r.root,r.absolute_path FROM ops_file_root r WHERE ";
+    if (!directory.empty()) {
+        for (auto ancestor = directory;; ancestor = ancestor.substr(0, std::max<std::size_t>(1, ancestor.rfind('/')))) {
+            Query row(db, select + "r.absolute_path=?1 AND " + std::string(availableRoot), ancestor);
+            if (row.next() && visit(row.integer(0), row.text(1))) return true;
+            if (ancestor == "/") break;
+        }
+    }
+    const auto prefix = directoryPrefix(directory);
+    const std::string descendants = directory.empty() ? "" : "r.absolute_path>?1 AND r.absolute_path<?2 AND ";
+    const auto sql = select + descendants + std::string(availableRoot);
+    auto rows = directory.empty() ? Query(db, sql) : Query(db, sql, prefix, directoryEnd(prefix));
+    while (rows.next()) {
+        if (visit(rows.integer(0), rows.text(1))) return true;
+    }
+    return false;
+}
+
+std::string relativeDirectoryPrefix(std::string_view root, std::string_view directory)
+{
+    if (directory.size() <= root.size()) return {};
+    return std::string(directory.substr(root == "/" ? 1 : root.size() + 1)) + '/';
+}
+
+bool hasDirectoryFiles(const Database &db, std::string_view directory, const DirectoryReadCancellation &cancel)
+{
+    return visitDirectoryRoots(db, directory, [&](RowId root, std::string_view path) {
+        cancel.check();
+        const auto prefix = relativeDirectoryPrefix(path, directory);
+        const auto sql = std::string("SELECT 1 FROM ops_file_placement p WHERE p.root=?1 AND ")
+            + std::string(eligiblePlacement);
+        if (prefix.empty()) return Query(db, sql + " LIMIT 1", root).next();
+        return Query(db, sql + " AND p.relative_path>=?2 AND p.relative_path<?3 LIMIT 1",
+            root, prefix, directoryEnd(prefix)).next();
+    });
+}
+
+void visitDirectoryFile(const Query &row, std::string_view path, const std::function<void(const LocalDirectoryFile &)> &visit)
+{
+    const auto comparable = row.bytes(9);
+    const auto measurements = comparable.empty() ? musicdata::Value{} : musicdata::decodeRecord(comparable);
+    const auto *duration = musicdata::get<std::uint64_t>(musicdata::member(measurements, "duration"));
+    visit({path, row.text(1), row.integer(2),
+        {row.integer(3), row.integer(4), row.null(5) ? std::nullopt : std::optional(static_cast<int>(row.integer(5)))},
+        row.integer(6) != 0, row.bytes(7), row.integer(8), duration ? static_cast<std::int64_t>(*duration) : 0});
+}
+
+constexpr auto directoryFileColumns = R"(SELECT p.relative_path,i.public_id,p.version,p.byte_size,
+    p.mtime_seconds,p.mtime_nanoseconds,p.pending,c.archive,c.archive_size,c.comparable )";
+
+void visitImmediateDirectory(const Database &db, std::string_view directory, const LocalDirectoryVisitor &visit,
+    const DirectoryReadCancellation &cancel)
+{
+    visitDirectoryRoots(db, directory, [&](RowId root, std::string_view rootPath) {
+        cancel.check();
+        const auto base = directoryPrefix(directory);
+        if (rootPath.size() > directory.size()) {
+            if (Query(db, "SELECT 1 FROM ops_file_placement p WHERE p.root=?1 AND "
+                + std::string(eligiblePlacement) + " LIMIT 1", root).next()) {
+                visit.directory(rootPath.substr(0, rootPath.find('/', base.size())));
+            }
+            return false;
+        }
+
+        const auto prefix = relativeDirectoryPrefix(rootPath, directory);
+        const auto sql = std::string(directoryFileColumns) + R"(FROM ops_file_placement p
+            JOIN identity i ON i.rid=p.file_rid LEFT JOIN ops_file_capture c ON
+            instr(substr(CAST(p.relative_path AS BLOB),?3),x'2f')=0 AND )" + std::string(currentCapture)
+            + " WHERE p.root=?1 AND p.relative_path>=?2 AND " + std::string(eligiblePlacement)
+            + (prefix.empty() ? "" : " AND p.relative_path<?4") + " ORDER BY p.relative_path";
+        auto after = prefix;
+        for (;;) {
+            cancel.check();
+            const auto offset = static_cast<RowId>(prefix.size() + 1);
+            auto rows = prefix.empty() ? Query(db, sql, root, after, offset)
+                                       : Query(db, sql, root, after, offset, directoryEnd(prefix));
+            bool seek = false;
+            while (rows.next()) {
+                cancel.check();
+                const auto relative = rows.text(0);
+                const auto slash = relative.find('/', prefix.size());
+                if (slash == relative.npos) {
+                    visitDirectoryFile(rows, nativeFilePath(rootPath, relative), visit.file);
+                    continue;
+                }
+                visit.directory(nativeFilePath(rootPath, relative.substr(0, slash)));
+                after = directoryEnd(std::string(relative.substr(0, slash + 1)));
+                seek = true;
+                break;
+            }
+            if (!seek) return false;
+        }
+    });
+}
+
+} // namespace
+
+CoreResult<void> CoreStore::visitLocalDirectory(std::string_view directory,
+    const std::optional<std::vector<std::string>> &enabledRoots, const LocalDirectoryVisitor &visit,
+    const std::function<bool()> &cancelled) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < scannerSourceSchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Local file browsing requires a Core schema upgrade");
+        if (!directory.empty()) checkScanPath(directory, true);
+        DirectoryReadCancellation cancel(db->sql, cancelled);
+        cancel.check();
+        if (directory.empty() && !enabledRoots) {
+            // Without source configuration the virtual root lists the distinct
+            // containing directories. This is a placement-only scan.
+            visitDirectoryRoots(db->sql, {}, [&](RowId root, std::string_view path) {
+                Query rows(db->sql, "SELECT p.relative_path FROM ops_file_placement p WHERE p.root=?1 AND "
+                    + std::string(eligiblePlacement), root);
+                std::set<std::string> parents;
+                while (rows.next()) {
+                    cancel.check();
+                    const auto relative = rows.text(0);
+                    const auto slash = relative.rfind('/');
+                    const auto parent = relative.substr(0, slash == relative.npos ? 0 : slash);
+                    if (parents.emplace(parent).second)
+                        visit.directory(parent.empty() ? std::string(path) : nativeFilePath(path, parent));
+                }
+                return false;
+            });
+            return;
+        }
+
+        const auto base = directoryPrefix(directory);
+        if (!enabledRoots || (!directory.empty() && std::ranges::any_of(*enabledRoots, [&](const auto &root) {
+            return directory == root || directory.starts_with(directoryPrefix(root));
+        }))) {
+            visitImmediateDirectory(db->sql, directory, visit, cancel);
+        } else {
+            for (const auto &root : *enabledRoots) {
+                cancel.check();
+                if (directory.empty()) {
+                    if (hasDirectoryFiles(db->sql, root, cancel)) visit.directory(root);
+                } else if (root.starts_with(base) && hasDirectoryFiles(db->sql, root, cancel)) {
+                    visit.directory(std::string_view(root).substr(0, root.find('/', base.size())));
+                }
+            }
+        }
+    });
+}
+
+CoreResult<void> CoreStore::visitLocalFile(std::string_view path, const FilePlacementHandle &file,
+    const std::function<void(const LocalDirectoryFile &)> &visit) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < scannerSourceSchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Local file browsing requires a Core schema upgrade");
+        checkScanPath(path, true);
+        Query row(db->sql, std::string(directoryFileColumns) + R"(,r.absolute_path
+            FROM identity i JOIN ops_file_placement p ON p.file_rid=i.rid
+            JOIN ops_file_root r ON r.root=p.root LEFT JOIN ops_file_capture c ON )" + std::string(currentCapture)
+            + " WHERE i.public_id=?1 AND p.version=?2 AND " + std::string(eligiblePlacement)
+            + " AND " + std::string(availableRoot), file.file, file.version);
+        if (row.next() && nativeFilePath(row.text(10), row.text(0)) == path)
+            visitDirectoryFile(row, path, visit);
     });
 }
 

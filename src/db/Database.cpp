@@ -2871,6 +2871,51 @@ bool Database::libraryRadioRows(QVector<RadioCandidateRow> *rows, QString *error
     return true;
 }
 
+std::optional<QStringList> Database::localExplorerScope(const QString &directory) const
+{
+    MUZAITEN_ASSERT_NOT_GUI("Database::localExplorerScope");
+    const auto selected = directory.isEmpty() ? QString{} : cleanRootPath(directory);
+    QString error;
+    SqlUtil::Savepoint snapshot(m_db, &error);
+    if (!snapshot.active()) {
+        SqlUtil::ErrorCapture::record(error);
+        return {};
+    }
+
+    std::optional<QStringList> scope;
+    if (hasScanRoots(m_db)) {
+        scope.emplace();
+        if (selected.isEmpty()) {
+            SqlUtil::Query roots(m_db);
+            roots.exec(QStringLiteral("SELECT path FROM scan_roots WHERE library_enabled=1 ORDER BY path"));
+            while (roots.next()) scope->push_back(roots.value(0).toString());
+        } else {
+            SqlUtil::Query root(m_db);
+            root.prepare(QStringLiteral("SELECT path FROM scan_roots WHERE path=? AND library_enabled=1"));
+            for (QString ancestor = selected;;) {
+                root.bindValue(0, ancestor);
+                if (root.exec() && root.next()) scope->push_back(root.value(0).toString());
+                root.finish();
+                if (!scope->isEmpty() || ancestor == QStringLiteral("/")) break;
+                ancestor.truncate(std::max<qsizetype>(1, ancestor.lastIndexOf(QLatin1Char('/'))));
+            }
+            if (scope->isEmpty()) {
+                const QString prefix = selected == QStringLiteral("/") ? selected : selected + QLatin1Char('/');
+                QString end = prefix;
+                end.back() = QLatin1Char('0');
+                SqlUtil::Query roots(m_db);
+                // The path index bounds the scan to descendants of this directory.
+                roots.prepare(QStringLiteral("SELECT path FROM scan_roots WHERE path>? AND path<? AND +library_enabled=1 ORDER BY path"));
+                roots.addBindValue(prefix);
+                roots.addBindValue(end);
+                if (roots.exec()) while (roots.next()) scope->push_back(roots.value(0).toString());
+            }
+        }
+    }
+    if (!snapshot.commit()) SqlUtil::ErrorCapture::record(error);
+    return scope;
+}
+
 QStringList Database::localLibraryDirectories(const QString &parentDirectory) const
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::localLibraryDirectories");

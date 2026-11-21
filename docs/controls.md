@@ -310,15 +310,25 @@ WavPack files. Bare `.mp4` is not scanned, since a video file carrying an audio
 track is indistinguishable from an audio one by extension. Playback still
 requires a matching GStreamer decoder plugin.
 
-A file with a recognized extension that cannot be read as audio (the tag reader
-cannot open it, or it reports no sample rate and no channels) still becomes a
-library row, and `Track properties` shows the reason under **Scan**. It exists
+In the default library, a file with a recognized extension that cannot be
+read as audio still becomes a library row. `Track properties` shows the
+reason under **Scan**. It exists
 on disk, so it is not hidden. It is left out of radio candidates and of the
 audio analysis pass, which would otherwise offer it up to be played or spend a
 decode attempt on it. The reason is written when the file is scanned, so a
 library built before this existed shows it after `Library > Force full rescan`.
 Unsupported files are hidden by default — enable `View > List unsupported
 files in explorer` while in an explorer view to show them.
+
+In a desktop started with an explicitly selected isolated catalogue, Library
+Explorer lists files from that catalogue and honors the enabled library
+sources. Each row represents one file, including copies with identical tags.
+A folder opens its immediate children. Backspace and Up return to the parent.
+A newly discovered file can appear by filename while the scanner fills its
+tags. Playback requires a current completed capture. Unavailable files and
+failed reads are omitted. A directory read reports in the status bar when
+it omits names that cannot round-trip through the desktop's filesystem
+encoding. File System Explorer continues to browse the filesystem.
 
 The scanner hands new files and tag results to a background library writer in
 batches and waits for each one to be saved, and for the window to take in each

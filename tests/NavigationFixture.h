@@ -32,11 +32,14 @@ public:
         if (!shutdown()) QTest::qFail("The isolated desktop runtime did not shut down cleanly", __FILE__, __LINE__);
     }
     bool start(int timeoutMs = 10000) { return start({}, timeoutMs); }
-    bool start(std::function<void(AppCore &)> setup, int timeoutMs = 10000)
+    bool start(std::function<void(AppCore &)> setup, int timeoutMs = 10000,
+        const muzaiten::domain::GenerationId *catalogue = nullptr)
     {
         if (m_started) return m_ready;
         m_started = true;
-        m_shell.start(StoreGeneration::select());
+        const auto profile = StoreGeneration::select();
+        if (catalogue) m_shell.start(profile, *catalogue);
+        else m_shell.start(profile);
         if (setup) client()->post(std::move(setup));
         return QTest::qWaitFor([this] { return m_ready || !m_error.isEmpty(); }, timeoutMs) && m_ready && drain(timeoutMs);
     }

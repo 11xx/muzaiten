@@ -23,6 +23,7 @@ public:
     CoreClient *client() const { return m_client; }
     MainWindow *window() const;
     void start(const StoreGeneration &generation);
+    void start(const StoreGeneration &generation, const muzaiten::domain::GenerationId &catalogue);
 public slots:
     void showWindow();
     void releaseWindow();

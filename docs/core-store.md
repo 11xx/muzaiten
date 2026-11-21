@@ -356,6 +356,29 @@ and leaves whole-document closure, cross-store
 coordination, activation, History, export, restoration,
 provider access and legacy conversion to their own entry points.
 
+## Isolated Library Explorer
+
+The desktop opens its explicitly selected Core generation after the paired
+runtime is ready. Source configuration supplies the scope. The reader uses
+one Core snapshot per directory request, and the window discards results
+superseded by another request or by closing the view. Directory and capture
+reads run off the GUI thread.
+
+A folder seeks literal byte ranges in the placement index and skips each
+child subtree once it has found that child. Current captures are joined to
+immediate files by file identity, placement version and signature. Only
+captures for those files are decoded. At the virtual root, configured
+sources with visible placements define the entries. Without configured
+sources the virtual root enumerates the distinct containing directories from
+placements. A result that exceeds the explorer's memory limit reports an
+error instead of displaying a partial listing.
+
+The row carries the original file ID and placement version alongside its
+display path. An exact file lookup checks the current placement and filename
+before opening properties or activating it. Browse metadata comes from that
+file's capture. File tags and coincident display names carry no binding or
+rating authority.
+
 ## Completed file tag observations
 
 `prepareFileObservation` consumes a successful tag batch row from the

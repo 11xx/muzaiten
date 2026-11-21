@@ -471,12 +471,6 @@ QString cleanDirectoryPath(const QString &path)
     return cleaned;
 }
 
-struct LibraryExplorerRows {
-    QStringList directories;
-    QVector<Track> tracks;
-    QStringList rootDirectories;
-};
-
 // tracksForPaths keeps one entry per requested path, using an empty Track for a
 // path the library no longer has. Queue operations skip those rows, so the
 // start index has to be expressed in the surviving rows before it is applied.
@@ -2902,12 +2896,15 @@ void MainWindow::clearPendingReveal()
 
 void MainWindow::setLibraryExplorerDirectory(const QString &path)
 {
-    m_libraryExplorerDirectory = cleanDirectoryPath(path);
-    refreshLibraryFileExplorer();
+    m_libraryExplorerDirectory = path.isEmpty() ? QString{} : cleanDirectoryPath(path);
+    if (m_libraryReader->readsLocalCatalogue() && m_libraryFileExplorer
+        && m_libraryFileExplorer->currentDirectory() != m_libraryExplorerDirectory) {
+        m_libraryFileExplorer->setRootPath(m_libraryExplorerDirectory);
+        m_libraryFileExplorer->setLibraryEntries({}, {});
+    }
+    refreshLibraryFileExplorer({}, true);
     saveMainWindowViewSettings();
-    // On access: if this directory still holds enumerated-only placeholders, jump
-    // it to the front of the background fill so its tags are read now.
-    ensureDirectoryScanned(m_libraryExplorerDirectory);
+    if (!m_libraryReader->readsLocalCatalogue()) ensureDirectoryScanned(m_libraryExplorerDirectory);
 }
 
 QString MainWindow::browsableDirectoryPath(const QString &path)
@@ -2943,32 +2940,36 @@ void MainWindow::setFreeRoamDirectory(const QString &path)
     saveMainWindowViewSettings();
 }
 
-void MainWindow::refreshLibraryFileExplorer(std::function<void()> loaded)
+void MainWindow::refreshLibraryFileExplorer(std::function<void()> loaded, bool prioritizePending)
 {
-    if (!m_libraryFileExplorer) return;
+    if (!m_libraryFileExplorer || m_librarySourcesChanging) return;
     const QString directory = m_libraryExplorerDirectory;
-    readLibrary(m_directoryRequests, [directory](LibraryReader::Stores &stores) {
-        LibraryExplorerRows rows;
-        rows.directories = stores.library.localLibraryDirectories(directory);
-        rows.tracks = directory.isEmpty() ? QVector<Track>{} : stores.library.tracksForDirectory(directory);
-        if (!directory.isEmpty() && rows.directories.isEmpty() && rows.tracks.isEmpty()) {
-            rows.rootDirectories = stores.library.localLibraryDirectories();
-        }
-        return rows;
-    }, [this, directory, loaded = std::move(loaded)](LibraryExplorerRows rows) {
-        if (directory != m_libraryExplorerDirectory || !m_libraryFileExplorer) return;
-        if (!directory.isEmpty() && rows.directories.isEmpty() && rows.tracks.isEmpty()) {
-            m_libraryExplorerDirectory.clear();
-            m_libraryFileExplorer->setRootPath(QString());
-            m_libraryFileExplorer->setLibraryEntries(rows.rootDirectories, {});
-            return;
-        }
-        m_libraryFileExplorer->setRootPath(directory);
-        m_libraryFileExplorer->setLibraryEntries(rows.directories, rows.tracks);
-        loadTrackAnnotations(rows.tracks, m_directoryRequests);
-        if (loaded) loaded();
-    });
+    m_libraryReader->localDirectory(m_directoryRequests, ++m_readRevisions[m_directoryRequests], directory,
+        [this, directory, prioritizePending, loaded = std::move(loaded)](Async::Result<LibraryReader::DirectoryRows> result) {
+            if (directory != m_libraryExplorerDirectory || !m_libraryFileExplorer) return;
+            if (result.status == Async::Status::Failed) {
+                if (m_libraryReader->readsLocalCatalogue()) m_libraryFileExplorer->setLibraryEntries({}, {});
+                showStorageError(result.error.message);
+                return;
+            }
+            if (!result.ok()) return;
+            const auto &rows = *result.value;
+            if (rows.hasUnrepresentableNames)
+                statusBar()->showMessage(QStringLiteral("Some library paths cannot be displayed in this locale"), 5000);
+            if (!directory.isEmpty() && rows.directories.isEmpty() && rows.tracks.isEmpty()) {
+                m_libraryExplorerDirectory.clear();
+                m_libraryFileExplorer->setRootPath(QString());
+                m_libraryFileExplorer->setLibraryEntries(rows.rootDirectories, {});
+                return;
+            }
+            m_libraryFileExplorer->setRootPath(directory);
+            m_libraryFileExplorer->setLibraryEntries(rows.directories, rows.tracks);
+            if (!m_libraryReader->readsLocalCatalogue()) loadTrackAnnotations(rows.tracks, m_directoryRequests);
+            if (prioritizePending && rows.hasPendingFiles) ensureDirectoryScanned(directory);
+            if (loaded) loaded();
+        });
 }
+
 
 
 void MainWindow::adoptQueueSession()
@@ -3681,18 +3682,40 @@ void MainWindow::configureSourceDirectories()
         connect(&dialog, &SourceDirectoriesDialog::scanRootsRequested, this, &MainWindow::scanSourceRoots);
         if (dialog.exec() != QDialog::Accepted) return;
         const auto updated = dialog.scanRoots();
-        writeLibrary(LibraryWriter::Store::Library, [existing, updated](LibraryWriter::Stores &stores, QString &error) {
-            for (const auto &root : existing) {
-                const bool present = std::ranges::any_of(updated, [&root](const auto &candidate) { return candidate.id == root.id; });
-                if (!present && !stores.library.removeScanRoot(root.id)) { error = stores.library.lastError(); return false; }
-            }
-            for (auto root : updated) if (!stores.library.saveScanRoot(root)) { error = stores.library.lastError(); return false; }
-            return true;
-        }, [this] {
-            refreshArtists();
-            refreshLibraryFileExplorer();
-            statusBar()->showMessage(QStringLiteral("Source directories updated"), 3000);
-        });
+        auto *context = new QObject(this);
+        m_librarySourcesChanging = m_libraryReader->readsLocalCatalogue();
+        if (m_librarySourcesChanging) {
+            m_libraryReader->supersede(m_directoryRequests, ++m_readRevisions[m_directoryRequests]);
+            if (m_libraryFileExplorer) m_libraryFileExplorer->setLibraryEntries({}, {});
+        }
+        m_libraryWriter->write(context, 1, LibraryWriter::Store::Library,
+            [existing, updated](LibraryWriter::Stores &stores, QString &error) {
+                for (const auto &root : existing) {
+                    const bool present = std::ranges::any_of(updated, [&root](const auto &candidate) { return candidate.id == root.id; });
+                    if (!present && !stores.library.removeScanRoot(root.id)) {
+                        error = stores.library.lastError();
+                        return false;
+                    }
+                }
+                for (const auto &root : updated) {
+                    if (!stores.library.saveScanRoot(root)) {
+                        error = stores.library.lastError();
+                        return false;
+                    }
+                }
+                return true;
+            }, [this, context](Async::Result<bool> result) {
+                context->deleteLater();
+                const bool refresh = std::exchange(m_librarySourcesChanging, false);
+                if (!result.ok() || !*result.value) {
+                    if (refresh) refreshLibraryFileExplorer();
+                    if (result.status == Async::Status::Failed) showStorageError(result.error.message);
+                    return;
+                }
+                refreshArtists();
+                refreshLibraryFileExplorer();
+                statusBar()->showMessage(QStringLiteral("Source directories updated"), 3000);
+            });
     });
 }
 
@@ -3705,9 +3728,7 @@ void MainWindow::findTrackFile(const Track &track)
     }
 
     if (track.path.isEmpty()) return;
-    readLibrary([track](LibraryReader::Stores &stores) {
-        return PathResolver(stores.library.linkRoots()).resolveLocalPath(track.path, PathUse::Read);
-    }, [this](PathResolution resolution) {
+    const auto open = [this](PathResolution resolution) {
         if (resolution.preferredPath.isEmpty()) {
             QMessageBox::warning(this,
                                  QStringLiteral("Open containing directory"),
@@ -3715,31 +3736,65 @@ void MainWindow::findTrackFile(const Track &track)
                                      .arg(resolution.failureReason, resolution.candidates.join(QLatin1Char('\n'))));
             return;
         }
-    // Try the FreeDesktop ShowItems D-Bus API first; it pre-selects the file
-    // in the running file manager (Nautilus, Dolphin, Nemo, Thunar 3+, etc.).
-    // Fall back to opening the parent directory via QDesktopServices when no
-    // file manager is registered on the session bus.
-    const QString fileUrl = QUrl::fromLocalFile(resolution.preferredPath).toString();
-    const auto session = QDBusConnection::sessionBus();
-    const auto *iface = session.interface();
-    if (iface && iface->isServiceRegistered(QStringLiteral("org.freedesktop.FileManager1"))) {
-        auto msg = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.FileManager1"),
-                                                  QStringLiteral("/org/freedesktop/FileManager1"),
-                                                  QStringLiteral("org.freedesktop.FileManager1"),
-                                                  QStringLiteral("ShowItems"));
-        msg << QStringList{fileUrl} << QString{};
-        session.asyncCall(msg);
+        // Try the FreeDesktop ShowItems D-Bus API first; it pre-selects the file
+        // in the running file manager (Nautilus, Dolphin, Nemo, Thunar 3+, etc.).
+        // Fall back to opening the parent directory via QDesktopServices when no
+        // file manager is registered on the session bus.
+        const QString fileUrl = QUrl::fromLocalFile(resolution.preferredPath).toString();
+        const auto session = QDBusConnection::sessionBus();
+        const auto *iface = session.interface();
+        if (iface && iface->isServiceRegistered(QStringLiteral("org.freedesktop.FileManager1"))) {
+            auto msg = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.FileManager1"),
+                                                      QStringLiteral("/org/freedesktop/FileManager1"),
+                                                      QStringLiteral("org.freedesktop.FileManager1"),
+                                                      QStringLiteral("ShowItems"));
+            msg << QStringList{fileUrl} << QString{};
+            session.asyncCall(msg);
+        } else {
+            QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(resolution.preferredPath).absolutePath()));
+        }
+        statusBar()->showMessage(QStringLiteral("Resolved %1").arg(resolution.preferredPath), 5000);
+    };
+    if (track.localFile) {
+        withCurrentLocalFile(track, [open](Track file, auto) {
+            PathResolution resolution;
+            resolution.preferredPath = file.path;
+            open(std::move(resolution));
+        });
     } else {
-        QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(resolution.preferredPath).absolutePath()));
+        readLibrary([track](LibraryReader::Stores &stores) {
+            return PathResolver(stores.library.linkRoots()).resolveLocalPath(track.path, PathUse::Read);
+        }, open);
     }
-    statusBar()->showMessage(QStringLiteral("Resolved %1").arg(resolution.preferredPath), 5000);
-    });
 }
 
+void MainWindow::withCurrentLocalFile(const Track &track, std::function<void(Track, MetadataBlob::FullMetadata)> use)
+{
+    auto *context = new QObject(this);
+    m_libraryReader->localFileDetails(context, track, [this, context, use = std::move(use)](auto result) {
+        context->deleteLater();
+        if (result.status == Async::Status::Failed) showStorageError(result.error.message);
+        if (!result.ok()) return;
+        if (!*result.value) {
+            statusBar()->showMessage(QStringLiteral("This library file is no longer available"), 5000);
+            return;
+        }
+        auto &[file, metadata] = **result.value;
+        use(std::move(file), std::move(metadata));
+    });
+}
 
 void MainWindow::showTrackProperties(const Track &track)
 {
     if (track.path.isEmpty()) return;
+    if (track.localFile) {
+        withCurrentLocalFile(track, [this](Track file, MetadataBlob::FullMetadata tags) {
+            auto *dialog = new TrackPropertiesDialog(file, tags, this);
+            dialog->setAttribute(Qt::WA_DeleteOnClose);
+            dialog->show();
+        });
+        return;
+    }
     readLibrary([track](LibraryReader::Stores &stores) {
         auto full = stores.library.trackForPath(track.path);
         if (full.path.isEmpty()) full = track;
@@ -5008,6 +5063,17 @@ void MainWindow::onPlayerIndexChanged(int index, bool userInitiated)
 
 void MainWindow::appendAndPlayTrack(const Track &track)
 {
+    if (track.localFile) {
+        withCurrentLocalFile(track, [this](Track file, auto) {
+            if (file.sampleRateHz <= 0 && file.channels <= 0) {
+                ensureDirectoryScanned(file.parentDir);
+                statusBar()->showMessage(QStringLiteral("Reading this library file's metadata"), 5000);
+                return;
+            }
+            m_player->appendAndPlay(file);
+        });
+        return;
+    }
     m_player->appendAndPlay(track);
 }
 

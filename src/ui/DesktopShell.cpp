@@ -83,12 +83,17 @@ DesktopShell::~DesktopShell()
 }
 MainWindow *DesktopShell::window() const { return m_window; }
 void DesktopShell::start(const StoreGeneration &generation) { m_runtime->start(generation); }
+void DesktopShell::start(const StoreGeneration &generation, const muzaiten::domain::GenerationId &catalogue)
+{
+    m_runtime->start(generation, catalogue);
+}
+
 void DesktopShell::initializeFrontend()
 {
     const auto &environment = m_client->environment();
     const LibraryReader::Paths paths{environment.libraryPath, environment.playlistPath,
                                       environment.historyPath, environment.featuresPath};
-    m_reader = new LibraryReader(paths, this);
+    m_reader = new LibraryReader(paths, environment.localCatalogue, this);
     m_writer = new LibraryWriter(paths, this);
     m_artwork = new ArtworkCache(environment.artworkPath);
     m_storageWarnings = environment.storageWarnings;

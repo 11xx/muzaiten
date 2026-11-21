@@ -361,10 +361,10 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         return m_output->playbackStartPlan(track);
     });
     m_player->setPathResolver([this](const Track &track) {
-        if (track.path.isEmpty()) {
+        if (track.path.isEmpty() || (track.localFile && track.sampleRateHz <= 0 && track.channels <= 0)) {
             return QString();
         }
-        const PathResolver resolver(m_database->linkRoots());
+        const PathResolver resolver(track.localFile ? QVector<LinkRoot>{} : m_database->linkRoots());
         const PathResolution resolution = resolver.resolveLocalPath(track.path, PathUse::Read);
         return resolution.preferredPath;
     });

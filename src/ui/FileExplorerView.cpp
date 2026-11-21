@@ -278,7 +278,8 @@ FileExplorerView::FileExplorerView(QWidget *parent, int idleReleaseMs)
         if (m_restoringSelection || current == nullptr) {
             return;
         }
-        m_lastSelectedByDir.insert(m_currentDirectory, current->data(0, PathRole).toString());
+        const auto file = current->data(0, TrackRole).value<Track>().localFile;
+        m_lastSelectedByDir.insert(m_currentDirectory, {current->data(0, PathRole).toString(), file ? file->id : QString{}});
     });
 
     // Drop the populated tree once the explorer has been hidden for a while; the
@@ -391,7 +392,7 @@ void FileExplorerView::revealFile(const QString &filePath)
 
     // Remember the wanted selection so it is applied once the directory's listing
     // is (re)populated; restoreSelectionForCurrentDirectory() consumes it.
-    m_lastSelectedByDir.insert(dir, cleaned);
+    m_lastSelectedByDir.insert(dir, {cleaned, {}});
 
     if (cleanPath(m_currentDirectory) == dir) {
         restoreSelectionForCurrentDirectory();
@@ -440,16 +441,14 @@ void FileExplorerView::restoreSelectionForCurrentDirectory()
         return;
     }
     m_restoringSelection = true;
-    const QString wanted = m_lastSelectedByDir.value(m_currentDirectory);
+    const auto wanted = m_lastSelectedByDir.value(m_currentDirectory);
     QTreeWidgetItem *target = nullptr;
-    if (!wanted.isEmpty()) {
-        for (int row = 0; row < m_tree->topLevelItemCount(); ++row) {
-            QTreeWidgetItem *item = m_tree->topLevelItem(row);
-            if (item != nullptr && item->data(0, PathRole).toString() == wanted) {
-                target = item;
-                break;
-            }
-        }
+    for (int row = 0; !wanted.path.isEmpty() && row < m_tree->topLevelItemCount(); ++row) {
+        auto *item = m_tree->topLevelItem(row);
+        if (item->data(0, PathRole).toString() != wanted.path) continue;
+        const auto file = item->data(0, TrackRole).value<Track>().localFile;
+        if (wanted.fileId.isEmpty() || (file && file->id == wanted.fileId)) target = item;
+        break;
     }
     if (target == nullptr) {
         target = m_tree->topLevelItem(0);
@@ -466,13 +465,14 @@ void FileExplorerView::setLibraryEntries(const QStringList &directories, const Q
     ++m_modelRevision;
     m_tree->clear();
     m_pathLabel->setText(m_currentDirectory.isEmpty() ? QStringLiteral("Library") : m_currentDirectory);
-    for (const QString &directory : directories) {
-        addDirectoryItem(directory);
-    }
-    for (const Track &track : tracks) {
-        addTrackItem(track);
-    }
-    sortTopLevelItems();
+    const auto folderIcon = QIcon::fromTheme(QStringLiteral("folder"), style()->standardIcon(QStyle::SP_DirIcon));
+    const auto audioIcon = QIcon::fromTheme(QStringLiteral("audio-x-generic"), style()->standardIcon(QStyle::SP_MediaPlay));
+    QList<QTreeWidgetItem *> items;
+    items.reserve(directories.size() + tracks.size());
+    for (const auto &directory : directories) items.push_back(directoryItem(directory, folderIcon));
+    for (const auto &track : tracks) items.push_back(trackItem(track, audioIcon));
+    sortItems(items);
+    m_tree->addTopLevelItems(items);
     restoreSelectionForCurrentDirectory();
     // Force a full repaint; without this the view can keep showing the prior
     // listing until each row is hovered.
@@ -493,12 +493,15 @@ void FileExplorerView::refreshFreeRoam()
             m_tree->clear();
             m_libraryTracks.clear();
             for (const Track &track : knownTracks) m_libraryTracks.insert(track.path, track);
+            const auto folderIcon = QIcon::fromTheme(QStringLiteral("folder"), style()->standardIcon(QStyle::SP_DirIcon));
+            const auto audioIcon = QIcon::fromTheme(QStringLiteral("audio-x-generic"), style()->standardIcon(QStyle::SP_MediaPlay));
             for (const QFileInfo &entry : entries) {
                 if (entry.isSymLink()) continue;
-                if (entry.isDir()) addDirectoryItem(entry.absoluteFilePath());
+                if (entry.isDir()) m_tree->addTopLevelItem(directoryItem(entry.absoluteFilePath(), folderIcon));
                 else if (LibraryScanner::isSupportedAudioFile(entry.absoluteFilePath())) {
                     const Track known = m_libraryTracks.value(cleanPath(entry.absoluteFilePath()));
-                    if (known.path.isEmpty()) addPendingTrackItem(entry); else addTrackItem(known);
+                    if (known.path.isEmpty()) addPendingTrackItem(entry);
+                    else m_tree->addTopLevelItem(trackItem(known, audioIcon));
                 } else if (m_showUnsupported) addUnsupportedItem(entry);
             }
             if (!m_pendingMetadata.isEmpty()) m_metadataTimer->start();
@@ -785,26 +788,9 @@ void FileExplorerView::sortTopLevelItems()
     QTreeWidgetItem *current = m_tree->currentItem();
     const QString currentPath = current != nullptr ? current->data(0, PathRole).toString() : QString();
 
-    QList<QTreeWidgetItem *> items;
-    items.reserve(count);
-    while (m_tree->topLevelItemCount() > 0) {
-        items.push_back(m_tree->takeTopLevelItem(0));
-    }
+    auto items = m_tree->invisibleRootItem()->takeChildren();
 
-    const auto dir = m_sortDescending ? MusicSort::SortDirection::Descending : MusicSort::SortDirection::Ascending;
-    const auto cmp = MusicSort::makeComparator<Track>(m_sortField, dir, m_sortReverseGroups);
-    std::stable_sort(items.begin(), items.end(), [&](QTreeWidgetItem *a, QTreeWidgetItem *b) {
-        const bool aDir = a->data(0, TypeRole).toInt() == DirectoryItem;
-        const bool bDir = b->data(0, TypeRole).toInt() == DirectoryItem;
-        if (aDir != bDir) {
-            return aDir; // directories always grouped first
-        }
-        if (aDir) {
-            return QString::localeAwareCompare(a->text(NameColumn), b->text(NameColumn)) < 0;
-        }
-        return cmp(a->data(0, TrackRole).value<Track>(), b->data(0, TrackRole).value<Track>());
-    });
-
+    sortItems(items);
     m_tree->addTopLevelItems(items);
 
     if (!currentPath.isEmpty()) {
@@ -816,6 +802,25 @@ void FileExplorerView::sortTopLevelItems()
             }
         }
     }
+}
+
+void FileExplorerView::sortItems(QList<QTreeWidgetItem *> &items) const
+{
+    const auto dir = m_sortDescending ? MusicSort::SortDirection::Descending : MusicSort::SortDirection::Ascending;
+    const auto cmp = MusicSort::makeComparator<Track>(m_sortField, dir, m_sortReverseGroups);
+    const auto less = [&](QTreeWidgetItem *a, QTreeWidgetItem *b) {
+        const bool aDir = a->data(0, TypeRole).toInt() == DirectoryItem;
+        const bool bDir = b->data(0, TypeRole).toInt() == DirectoryItem;
+        if (aDir != bDir) {
+            return aDir; // directories always grouped first
+        }
+        if (aDir) {
+            return QString::localeAwareCompare(a->text(NameColumn), b->text(NameColumn)) < 0;
+        }
+        return cmp(a->data(0, TrackRole).value<Track>(), b->data(0, TrackRole).value<Track>());
+    };
+    if (!std::is_sorted(items.cbegin(), items.cend(), less))
+        std::stable_sort(items.begin(), items.end(), less);
 }
 
 void FileExplorerView::setSort(MusicSort::SortField field, bool descending, bool reverseGroups)
@@ -866,14 +871,15 @@ void FileExplorerView::buildSortMenu(QMenu *parent)
     });
 }
 
-void FileExplorerView::addDirectoryItem(const QString &path)
+QTreeWidgetItem *FileExplorerView::directoryItem(const QString &path, const QIcon &icon)
 {
-    auto *item = new QTreeWidgetItem(m_tree);
+    auto *item = new QTreeWidgetItem;
     item->setText(0, QFileInfo(path).fileName().isEmpty() ? path : QFileInfo(path).fileName());
-    item->setIcon(0, QIcon::fromTheme(QStringLiteral("folder"), style()->standardIcon(QStyle::SP_DirIcon)));
+    item->setIcon(0, icon);
     item->setData(0, TypeRole, DirectoryItem);
     item->setData(0, PathRole, cleanPath(path));
     applyRowHeightToItem(item);
+    return item;
 }
 
 void FileExplorerView::applyTrackToItem(QTreeWidgetItem *item, const Track &track)
@@ -897,14 +903,15 @@ void FileExplorerView::applyTrackToItem(QTreeWidgetItem *item, const Track &trac
     item->setData(0, TrackRole, QVariant::fromValue(track));
 }
 
-void FileExplorerView::addTrackItem(const Track &track)
+QTreeWidgetItem *FileExplorerView::trackItem(const Track &track, const QIcon &icon)
 {
-    auto *item = new QTreeWidgetItem(m_tree);
-    item->setIcon(0, QIcon::fromTheme(QStringLiteral("audio-x-generic"), style()->standardIcon(QStyle::SP_MediaPlay)));
+    auto *item = new QTreeWidgetItem;
+    item->setIcon(0, icon);
     item->setData(0, TypeRole, TrackItem);
     item->setData(0, PathRole, track.path);
     applyTrackToItem(item, track);
     applyRowHeightToItem(item);
+    return item;
 }
 
 void FileExplorerView::addPendingTrackItem(const QFileInfo &info)
