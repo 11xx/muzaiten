@@ -135,7 +135,7 @@ def migration(caller, root, old_binary):
         assert db.execute("PRAGMA user_version").fetchone() == (13,)
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
     db.close()
-    assert int.from_bytes(store.file.read_bytes()[60:64], "big") == 12
+    assert int.from_bytes(store.file.read_bytes()[60:64], "big") == 13
     if stale:
         stale.run("meta", error="unknown-schema")
     assert not (store.root / "data" / "current-generation").exists()

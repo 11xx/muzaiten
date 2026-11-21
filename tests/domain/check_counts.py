@@ -421,7 +421,7 @@ def schema3(pair):
                 "SELECT name FROM sqlite_master WHERE type='table' "
                 "AND name NOT GLOB 'ops_file_*' AND name NOT GLOB 'ops_binding_*' AND name NOT GLOB 'sqlite_*' "
                 "AND name NOT GLOB 'history_count_*' AND name!='ops_source_group' "
-                "AND name NOT GLOB 'ops_rating_*'"
+                "AND name NOT GLOB 'ops_rating_*' AND name!='ops_catalogue_revision'"
             ).fetchall()
             return {table: db.execute(f'SELECT * FROM "{table}" ORDER BY 1').fetchall() for table, in tables}
 

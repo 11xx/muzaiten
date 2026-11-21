@@ -88,7 +88,7 @@ def opening(caller, root):
     assert int.from_bytes(first.db.read_bytes()[68:72], "big") == 0x4D5A4849
     assert int.from_bytes(first.db.read_bytes()[60:64], "big") == 4
     assert int.from_bytes(first.file.read_bytes()[68:72], "big") == 0x4D5A434F
-    assert int.from_bytes(first.file.read_bytes()[60:64], "big") == 12
+    assert int.from_bytes(first.file.read_bytes()[60:64], "big") == 13
     assert not (first.root / "data" / "current-generation").exists()
     assert not (first.root / "data" / "history.sqlite").exists()
     before = first.physical()

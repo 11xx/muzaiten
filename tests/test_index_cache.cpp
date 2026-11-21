@@ -67,17 +67,24 @@ private:
         return file.readAll();
     }
 
+    static void readHeader(QDataStream &stream)
+    {
+        quint32 magic, version, fold;
+        qint32 schema;
+        QString id, dbPath, generation, origin, scope;
+        qint64 revision, catalogueRevision;
+        stream >> magic >> version >> fold >> schema >> id >> dbPath >> revision
+               >> generation >> origin >> scope >> catalogueRevision;
+    }
+
     // The raw size of every chunk in a cache file, in order.
     static QVector<quint64> chunkRawSizes(const QString &path)
     {
         QDataStream s(bytes(path));
         s.setVersion(QDataStream::Qt_6_0);
-        quint32 magic, version, fold;
-        qint32 schema;
-        QString id, dbPath, generation, origin, scope;
-        qint64 revision;
+        readHeader(s);
         quint64 total;
-        s >> magic >> version >> fold >> schema >> id >> dbPath >> revision >> total;
+        s >> total;
         QVector<quint64> sizes;
         while (s.status() == QDataStream::Ok) {
             quint32 count = 0;
@@ -211,12 +218,10 @@ private slots:
         // after one record although the default count limit is far higher.
         QDataStream s(bytes(path));
         s.setVersion(QDataStream::Qt_6_0);
-        quint32 magic, version, fold, firstCount;
-        qint32 schema;
-        QString id, dbPath, generation, origin, scope;
-        qint64 revision;
+        readHeader(s);
         quint64 total;
-        s >> magic >> version >> fold >> schema >> id >> dbPath >> revision >> total >> firstCount;
+        quint32 firstCount;
+        s >> total >> firstCount;
         QCOMPARE(s.status(), QDataStream::Ok);
         QCOMPARE(total, quint64(3));
         QCOMPARE(firstCount, quint32(1));
@@ -294,12 +299,8 @@ private slots:
         QVERIFY(!data.isEmpty());
         QDataStream s(data);
         s.setVersion(QDataStream::Qt_6_0);
-        quint32 magic, version, fold;
-        qint32 schema;
-        QString id, dbPath, generation, origin, scope;
-        qint64 revision;
+        readHeader(s);
         quint64 total;
-        s >> magic >> version >> fold >> schema >> id >> dbPath >> revision >> generation >> origin >> scope >> revision;
         const qsizetype totalOffset = s.device()->pos();
         s >> total;
         const qsizetype chunkOffset = s.device()->pos();
