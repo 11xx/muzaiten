@@ -53,6 +53,15 @@ struct EditAnnotation {
     std::variant<RatingEdit, PreferenceEdit> value;
 };
 
+enum class RadioAnnotation { NeverRadio, NoLearn, ContentPin };
+std::string_view radioAnnotationKind(RadioAnnotation key);
+
+struct EditRadioAnnotations {
+    RadioAnnotation key;
+    std::int64_t at;
+    std::vector<std::pair<std::string, bool>> values;
+};
+
 // Direct installation-local recording edit, with an explicit file selection.
 struct EditLocalRating {
     RatingSelection selected;
@@ -215,7 +224,7 @@ struct CoreCommand {
     std::string id;
     std::variant<AdmitCatalogue, SetOriginTrust, EditAnnotation, AdmitObservation,
         BeginFileScan, UpdateFilePlacements, CompleteFileCapture, DeferFileCapture, FinishFileScan, ApplyFileBindings, StageFileBindingRestore,
-        EditLocalRating, ChangeRatingIntent, ResolveRatingDifference, SplitRatingBinding, PlaylistCommand, QueueCommand> body;
+        EditLocalRating, ChangeRatingIntent, ResolveRatingDifference, SplitRatingBinding, PlaylistCommand, QueueCommand, EditRadioAnnotations> body;
     std::optional<std::uint64_t> expectedFrontier;
 };
 

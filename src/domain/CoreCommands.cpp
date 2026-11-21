@@ -23,6 +23,18 @@
 #include <map>
 #include <set>
 
+namespace muzaiten::domain {
+std::string_view radioAnnotationKind(RadioAnnotation key)
+{
+    switch (key) {
+    case RadioAnnotation::NeverRadio: return "org.muzaiten.never-radio/1";
+    case RadioAnnotation::NoLearn: return "org.muzaiten.no-learn/1";
+    case RadioAnnotation::ContentPin: return "org.muzaiten.content-pin/1";
+    }
+    return {};
+}
+}
+
 namespace muzaiten::domain::detail {
 namespace {
 
@@ -200,6 +212,48 @@ CoreCommandOutcome mintEdit(const Database &db, std::string_view id, const EditA
     return {commit.frontier, commit.changed, false, std::move(ids)};
 }
 
+CatalogueCommit writeRadioAnnotations(const Database &db, const EditRadioAnnotations &edit,
+    const std::function<bool()> &cancelled)
+{
+    const auto installation = readInstallation(db);
+    const auto kind = radioAnnotationKind(edit.key);
+    std::set<std::string_view> subjects;
+    std::vector<Bytes> bodies;
+    std::vector<CatalogueRecord> records;
+    bodies.reserve(edit.values.size());
+    records.reserve(edit.values.size());
+    for (const auto &[subject, enabled] : edit.values) {
+        checkCancelled(cancelled);
+        checkIdentity(subject, edit.key == RadioAnnotation::ContentPin ? "file" : "recording");
+        if (!subjects.insert(subject).second || !identityRow(db, subject))
+            fail(CoreErrorCode::Rejected, "Invalid radio annotation subject");
+
+        std::vector<std::string> parents;
+        GraphBudget budget(cancelled);
+        Query key(db, R"(SELECT k.k FROM annotation_key k
+            JOIN identity l ON l.rid=k.listener_rid JOIN identity s ON s.rid=k.subject_rid
+            WHERE l.public_id=?1 AND s.public_id=?2 AND k.kind=?3)", installation.listener, subject, kind);
+        if (key.next())
+            for (auto &head : storedHeads(db, {Annotation, key.integer(0)}, budget))
+                parents.push_back(std::move(head.id));
+
+        auto body = object();
+        setMember(body, "id", stringValue(TypeId::mint("annotation").format()));
+        setMember(body, "listener", stringValue(installation.listener));
+        setMember(body, "subject", stringValue(subject));
+        setMember(body, "origin", stringValue(installation.writerOrigin));
+        setMember(body, "at", signedInteger(edit.at));
+        setMember(body, "kind", stringValue(kind));
+        setMember(body, "class", stringValue("personal"));
+        setMember(body, "state", stringValue("set"));
+        setMember(body, "value", Value{enabled});
+        setMember(body, "supersedes", idArray(parents));
+        bodies.push_back(encodeRecord(body));
+        records.push_back({Annotation, bodies.back()});
+    }
+    return acceptCatalogue(db, {{Carrier::Mhm, {}, {}, {}}, records}, cancelled);
+}
+
 CoreCommandOutcome readHeldEdit(const Database &db, RowId editId, const EditGroup &group,
     const Value &act, const std::function<bool()> &cancelled)
 {
@@ -233,7 +287,7 @@ CoreCommandOutcome readHeldEdit(const Database &db, RowId editId, const EditGrou
 // The receipt table groups hashed command bodies under the catalogue kind.
 enum class HashedAct : std::uint8_t { Observation = 1, FileScan = 2, FilePlacements = 3, RereadPlacements = 4,
     FileCapture = 5, DeferCapture = 6, FinishScan = 7, FileBindings = 8, FileContent = 9, CompleteBindingWalk = 10, BindingRestore = 11,
-    LocalRating = 12, RatingIntent = 13, RatingDifference = 14, RatingSplit = 15, Playlist = 16, Queue = 17 };
+    LocalRating = 12, RatingIntent = 13, RatingDifference = 14, RatingSplit = 15, Playlist = 16, Queue = 17, RadioAnnotation = 18 };
 
 class CommandFingerprint {
 public:
@@ -630,6 +684,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     if (command.id.empty() || command.id.size() > 128)
         fail(CoreErrorCode::Rejected, "Invalid Core command ID");
     checkCancelled(cancelled);
+    const auto *radio = std::get_if<EditRadioAnnotations>(&command.body);
     const auto *queue = std::get_if<QueueCommand>(&command.body);
     const auto *playlist = std::get_if<PlaylistCommand>(&command.body);
     const auto *local = std::get_if<EditLocalRating>(&command.body);
@@ -654,7 +709,19 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
 
     auto act = object();
     Bytes body;
-    if (playlist || queue) {
+    if (radio) {
+        const auto key = radioAnnotationKind(radio->key);
+        if (key.empty() || radio->values.empty() || radio->values.size() > CatalogueBatch::maxRecords)
+            fail(CoreErrorCode::Rejected, "Invalid radio annotations");
+        CommandFingerprint hash;
+        hash.add(QByteArrayView(key.data(), key.size()));
+        hash.add(radio->at);
+        for (const auto &[subject, value] : radio->values) {
+            hash.add(QByteArrayView(subject));
+            hash.add(value);
+        }
+        body = hash.result(HashedAct::RadioAnnotation);
+    } else if (playlist || queue) {
         const auto input = queue ? queueFingerprint(*queue, command.expectedFrontier)
                                  : playlistFingerprint(*playlist, command.expectedFrontier);
         CommandFingerprint hash;
@@ -842,7 +909,10 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         fail(CoreErrorCode::StaleRevision, "Core frontier does not match the command");
     CoreCommandOutcome outcome;
     CatalogueCommit commit{};
-    if (queue) {
+    if (radio) {
+        commit = writeRadioAnnotations(db, *radio, cancelled);
+        outcome = {commit.frontier, commit.changed, false, {}};
+    } else if (queue) {
         outcome = writeQueue(db, *queue, cancelled);
     } else if (playlist) {
         outcome = writePlaylist(db, *playlist, cancelled);
@@ -908,7 +978,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     }
     outcome.catalogueChanged = capture || defer || commit.changedFileRoot
         || ((placements || bindings) && outcome.changed)
-        || ((edit || split || batch || trust || observation) && commit.changed);
+        || ((radio || edit || split || batch || trust || observation) && commit.changed);
     if (outcome.catalogueChanged)
         db.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
     const auto result = encodeOutcome(outcome);

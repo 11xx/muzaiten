@@ -253,6 +253,12 @@ std::size_t boundedBytes(const CoreCommand &command)
             detail::fail(CoreErrorCode::Rejected, "Invalid rating decision witness");
         return 0;
     }
+    if (const auto *radio = std::get_if<EditRadioAnnotations>(&command.body)) {
+        if (radio->values.empty() || radio->values.size() > CatalogueBatch::maxRecords)
+            detail::fail(CoreErrorCode::ResourceRefused, "Invalid radio annotation count");
+        for (const auto &[subject, value] : radio->values) boundedCoordinate(subject);
+        return 0;
+    }
     if (const auto *edit = std::get_if<EditAnnotation>(&command.body)) {
         boundedCoordinate(edit->listener);
         boundedCoordinate(edit->subject);
