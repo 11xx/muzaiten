@@ -2885,13 +2885,15 @@ bool AppCore::setTrackFlagForSong(const QString &trackPath, const QString &flag,
         }
         QEventLoop loop;
         bool committed = false;
+        bool finished = false;
         QObject::connect(m_catalogueOwner, &QObject::destroyed, &loop, &QEventLoop::quit);
         const auto command = CoreCommand{QUuid::createUuid().toString().toStdString(), std::move(edit), {}};
         const auto sent = m_catalogueOwner->submit(&loop, command, [&](CoreResult<CoreCommandOutcome> outcome) {
             committed = outcome.has_value();
+            finished = true;
             loop.quit();
         });
-        if (sent) loop.exec();
+        if (sent && !finished) loop.exec();
         return committed;
     }
     for (const QString &path : paths) {
@@ -2908,13 +2910,18 @@ int AppCore::forgetTrackBehaviorForSong(const QString &trackPath, bool includeIm
     if (paths.isEmpty()) return 0;
     if (m_selectedHistory) {
         const auto track = radioSources().trackForPath(trackPath);
-        const auto recording = track.localCatalogue ? track.localCatalogue->observedRecording : QString{};
-        return recordSelectedHistoryEvent("org.muzaiten.forget-behavior/1", {
+        QJsonObject body{
             {QStringLiteral("occurred_at"), QDateTime::currentSecsSinceEpoch()},
             {QStringLiteral("paths"), QJsonArray::fromStringList(paths)},
-            {QStringLiteral("recording"), recording},
             {QStringLiteral("include_imported"), includeImportedListens}
-        }) ? static_cast<int>(paths.size()) : 0;
+        };
+        if (track.localCatalogue) {
+            const auto &identity = *track.localCatalogue;
+            body.insert(QStringLiteral("recording"), identity.recording);
+            if (identity.observedRecording != identity.recording)
+                body.insert(QStringLiteral("observed_recording"), identity.observedRecording);
+        }
+        return recordSelectedHistoryEvent("org.muzaiten.forget-behavior/1", body) ? static_cast<int>(paths.size()) : 0;
     }
     return m_listenHistory ? m_listenHistory->forgetTrackBehavior(paths, includeImportedListens) : 0;
 }

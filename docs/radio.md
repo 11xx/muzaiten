@@ -69,12 +69,17 @@ content, MusicBrainz recording ID and folded tags. Content pins select a
 preferred file when it is still eligible. Changes to flags and pins
 invalidate an in-flight radio library snapshot.
 
-Radio takes its rating from the active user rating or the file's captured tag.
+Radio checks the accepted recording for a user rating, then checks the
+file's observed recording if there is no rating decision. If neither has
+a rating decision, radio uses the file's captured tag. A cleared rating
+counts as a user decision.
 Rediscovery uses an active user rating of 70 or higher as one signal
 that a track is loved. Like and dislike annotations remain independent of radio ratings.
+Genre matching applies aliases and omits radio-ignored genres from the match.
 History matches by file or accepted recording and applies the learning
 exclusion before pooling across copies. Forgotten behavior is filtered at the
-recorded cutoff. Overlapping service playcounts contribute their maximum.
+recorded cutoff for the grouped paths and the track's accepted and observed
+recordings. Overlapping service playcounts contribute their maximum.
 Pick and queue-removal events train the offline weight learner, while
 listens, play outcomes and playcount baselines supply radio affinity.
 

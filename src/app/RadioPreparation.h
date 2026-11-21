@@ -77,7 +77,8 @@ private:
     struct Selected;
     const SelectedRadioLibrary::Files &localFiles() const;
     QVector<RadioCandidateRow> localCandidateRows(int limit, const QStringList &paths = {},
-        const QStringList &genres = {}) const;
+        const QStringList &genres = {}, const QHash<QString, QString> &aliases = {},
+        const QSet<QString> &ignored = {}) const;
     QHash<QString, TrackScorer::Affinity> localAffinities(const QHash<QString, QString> &keys,
         const QSet<QString> &noLearn) const;
     std::shared_ptr<Selected> m_selected;

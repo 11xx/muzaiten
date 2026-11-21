@@ -2365,7 +2365,12 @@ void LocalFileExplorerTest::coreRadioParity()
         TagLib::FileRef tagged(QFile::encodeName(path).constData(), false);
         QVERIFY(!tagged.isNull());
         auto properties = tagged.file()->properties();
-        properties.insert("GENRE", TagLib::String("Rock"));
+        TagLib::StringList genres{TagLib::String("Rock")};
+        if (path == extra || path == closer) {
+            genres.append(TagLib::String(path == extra ? "Classical" : "Baroque"));
+            properties.erase("TRACKNUMBER");
+        }
+        properties.insert("GENRE", genres);
         const auto artist = path == a || path == b ? "Chorus artist" : QFileInfo(path).baseName().toStdString();
         properties.replace("ARTIST", TagLib::String(artist));
         QVERIFY(tagged.file()->setProperties(properties).isEmpty() && tagged.file()->save());
@@ -2567,6 +2572,24 @@ void LocalFileExplorerTest::coreRadioParity()
         QVERIFY(keys.value(a) != keys.value(c)); // An alias-canonical song key merges these distinct fold keys.
         QCOMPARE(keys.size(), paths.size());
         QVERIFY(!keys.contains(remote));
+        const auto poolPaths = [](const auto &pool) {
+            QStringList result;
+            for (const auto &candidate : pool) result.push_back(candidate.path);
+            return result;
+        };
+        const auto fallback = poolPaths(sources.fallbackPool(500, {}, {}, keys));
+        QVERIFY(fallback.contains(extra) && fallback.contains(closer));
+        // Pick a match that the fallback alone would not place first.
+        const auto match = fallback.front() == extra ? closer : extra;
+        const auto genre = match == extra ? u"classical"_s : u"baroque"_s;
+        const QHash<QString, QString> aliases{{u"clássica"_s, genre}};
+        auto matchedFirst = fallback;
+        matchedFirst.removeOne(match);
+        matchedFirst.prepend(match);
+        const auto aliased = poolPaths(sources.candidatePool({u"clássica"_s}, aliases, {}, keys, {}));
+        const auto ignored = poolPaths(sources.candidatePool({genre}, aliases, {genre}, keys, {}));
+        [&] { QCOMPARE(aliased, matchedFirst); }();
+        [&] { QCOMPARE(ignored, fallback); }();
         {
             const auto held = domain::CoreStore::open(pair->corePath());
             QVERIFY(held);
@@ -2605,7 +2628,7 @@ void LocalFileExplorerTest::coreRadioParity()
             QCOMPARE(actual.songKey, expected.songKey);
             QCOMPARE(actual.effectiveRating0To100, expected.effectiveRating0To100);
             QCOMPARE(actual.hasUserRating, expected.hasUserRating);
-            QCOMPARE(actual.genresFolded, expected.genresFolded);
+            QVERIFY(std::ranges::is_permutation(actual.genresFolded, expected.genresFolded));
         }
         const auto rated = [&](const QString &path) {
             return std::ranges::find(inputs.pool, path, &TrackScorer::Candidate::path);
@@ -2658,8 +2681,93 @@ void LocalFileExplorerTest::coreRadioParity()
         QCOMPARE(learned.samples[1].weight, WeightLearnerData::kRemovalWeight);
     }
 
+    // Two separate radio song keys share an accepted slot without a same-as link.
+    const auto boundRecording = mintId("recording");
+    const auto boundSlot = mintId("track");
+    QVERIFY(seedRadioFixture(*pair, [&](auto &owner) {
+        const auto core = domain::CoreStore::open(pair->corePath());
+        const auto history = domain::HistoryStore::open(*pair);
+        if (!core || !history) return false;
+        const auto installation = core->installation();
+        const auto importer = history->installation();
+        if (!installation || !importer) return false;
+        const auto observation = [](md::RecordKind kind, const QJsonObject &body) {
+            return domain::CatalogueItem{kind, md::buildTwinRecord(
+                (QJsonDocument(body).toJson(QJsonDocument::Compact) + '\n').toStdString())};
+        };
+        domain::AdmitCatalogue binding;
+        binding.origin = installation->writerOrigin;
+        const auto append = [&](md::RecordKind kind, const QJsonObject &body) {
+            binding.records.push_back(observation(kind, body));
+        };
+        const auto link = [&](const QString &from, const char *relation, const QString &to,
+            const char *state, const QJsonArray &parents = {}) {
+            append(md::RecordKind::Link, {{"id", mintId("link")}, {"from", from}, {"to", to},
+                {"relation", relation}, {"state", state}, {"supersedes", parents},
+                {"origin", QString::fromStdString(installation->writerOrigin)}, {"at", QDateTime::currentMSecsSinceEpoch()}});
+        };
+        append(md::RecordKind::Recording, {{"id", boundRecording}, {"title", "Bound recording"}});
+        append(md::RecordKind::Release, {{"id", mintId("release")}, {"title", "Bound edition"},
+            {"media", QJsonArray{QJsonObject{{"position", 1}, {"tracks", QJsonArray{
+                QJsonObject{{"id", boundSlot}, {"position", 1}, {"title", "Bound recording"}}}}}}}});
+        link(boundSlot, "plays-recording", boundRecording, "accepted");
+        int attached = 0;
+        const auto read = core->visitLocalCatalogue({}, [&](domain::LocalCatalogueFile file) {
+            const auto path = QFile::decodeName(file.path.c_str());
+            if (path != extra && path != closer) return;
+            const auto direct = core->linkHeads({file.file, "file-of", domain::EntityTarget{file.observedRecording}});
+            if (!direct || direct->state != domain::LinkState::Accepted) return;
+            QJsonArray parents;
+            for (const auto &id : direct->heads.ids) parents.append(QString::fromStdString(id));
+            const auto fileId = QString::fromStdString(file.file);
+            link(fileId, "file-of", QString::fromStdString(file.observedRecording), "retracted", parents);
+            link(fileId, "file-of", boundSlot, "accepted");
+            ++attached;
+        }, {});
+        if (!read || attached != 2
+            || !submitRadioFixture<domain::CoreCommandOutcome>(owner, radioFixtureCommand(std::move(binding)))
+            || !submitRadioFixture<domain::CoreCommandOutcome>(owner, domain::CoreCommand{md::TypeId::mint("edit").format(),
+                domain::EditAnnotation{installation->listener, boundRecording.toStdString(), 1, domain::RatingEdit{78}}, {}}))
+            return false;
+        const auto lineage = mintId("history");
+        QObject request;
+        std::optional<domain::CoreResult<domain::HistoryCommit>> imported;
+        const auto sent = owner.appendHistoryObservations(&request, {
+            observation(md::RecordKind::History, {{"id", lineage}, {"kind", "imported"},
+                {"listener", QString::fromStdString(importer->listener)}}),
+            observation(md::RecordKind::Listen, {{"id", mintId("listen")}, {"history", lineage},
+                {"origin", QString::fromStdString(importer->writerOrigin)}, {"witness", "provider-row"},
+                {"recording", boundRecording},
+                {"at", QJsonObject{{"utc", first * 1000}, {"precision", "second"}, {"anchor", "start"}}}})
+        }, [&](auto result) { imported = std::move(result); });
+        return sent && QTest::qWaitFor([&] { return imported.has_value(); }, 10000) && imported->has_value();
+    }));
+
+    const RadioStorePaths workerPaths{stores.library(false), stores.features(false), {}, true,
+        std::make_shared<const domain::HistoryPath>(*pair)};
+    {
+        const RadioWorkerStores worker(workerPaths);
+        QVERIFY2(worker.isOpen(), qPrintable(worker.error()));
+        const auto sources = worker.sources();
+        const auto keys = sources.resolvedSongKeys();
+        const auto track = sources.trackForPath(extra);
+        QVERIFY(track.localCatalogue);
+        QCOMPARE(track.localCatalogue->slot, boundSlot);
+        QCOMPARE(track.localCatalogue->recording, boundRecording);
+        QVERIFY(track.localCatalogue->observedRecording != boundRecording);
+        QCOMPARE(track.localCatalogue->canonicalRecording, boundRecording);
+        QVERIFY(keys.value(extra) != keys.value(closer));
+        QCOMPARE(sources.affinities(keys).value(closer).listenCount, 1);
+        const auto pool = sources.fallbackPool(500, {}, {}, keys);
+        const auto candidate = std::ranges::find(pool, extra, &TrackScorer::Candidate::path);
+        QVERIFY(candidate != pool.end());
+        const TrackScorer::Affinity oldPlay{.lastPlayedAtSecs = first};
+        [&] { QCOMPARE(candidate->effectiveRating0To100, 78); }();
+        [&] { QVERIFY(RadioMix::isRediscoveryCandidate(*candidate, oldPlay, first + 200 * 86400, 180)); }();
+    }
+
     NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
-    QVERIFY(desktop.start({}, 10000, &generation));
+    QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
     QVERIFY(radioQuery(desktop, [seed](AppCore &core) { return core.startRadio(seed); }));
     QVERIFY(QTest::qWaitFor([&] {
         return radioQuery(desktop, [](AppCore &core) { return core.player()->radioActive(); });
@@ -2676,7 +2784,15 @@ void LocalFileExplorerTest::coreRadioParity()
     QVERIFY(QTest::qWaitFor([&] {
         return radioQuery(desktop, [](AppCore &core) { return core.activeTasteSeedName() == u"Fixture"_s; });
     }, 10000));
+    QCOMPARE(radioQuery(desktop, [extra](AppCore &core) {
+        return core.forgetTrackBehaviorForSong(extra, true);
+    }), 1);
     QVERIFY(desktop.shutdown());
+
+    const RadioWorkerStores worker(workerPaths);
+    QVERIFY2(worker.isOpen(), qPrintable(worker.error()));
+    const auto sources = worker.sources();
+    QCOMPARE(sources.affinities(sources.resolvedSongKeys()).value(closer).listenCount, 0);
     QVERIFY(!QFileInfo::exists(stores.history(false).path()));
     QCOMPARE(legacyHistoryStatements.load(), 0);
     QCOMPARE(legacyRadioStatements.load(), 0);

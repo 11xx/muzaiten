@@ -258,7 +258,7 @@ QSet<QString> RadioSources::flaggedPaths(Database::TrackFlag flag) const
 }
 
 QVector<RadioCandidateRow> RadioSources::localCandidateRows(int limit, const QStringList &paths,
-    const QStringList &genres) const
+    const QStringList &genres, const QHash<QString, QString> &aliases, const QSet<QString> &ignored) const
 {
     QVector<RadioCandidateRow> rows;
     const auto &files = localFiles();
@@ -269,10 +269,15 @@ QVector<RadioCandidateRow> RadioSources::localCandidateRows(int limit, const QSt
         }
         return rows;
     }
-    const auto aliases = genres.isEmpty() ? QHash<QString, QString>{} : m_library->genreAliases();
+    QSet<QString> targets;
+    for (const auto &genre : genres) {
+        const auto canonical = GenreTags::canonical(genre, aliases);
+        if (!canonical.isEmpty() && !ignored.contains(canonical)) targets.insert(canonical);
+    }
+    if (!genres.isEmpty() && targets.isEmpty()) return rows;
     for (const auto &file : files) {
         if (genres.isEmpty() || std::ranges::any_of(file.foldedGenres, [&](const QString &genre) {
-            return genres.contains(GenreTags::canonical(genre, aliases));
+            return targets.contains(GenreTags::canonical(genre, aliases));
         })) rows.push_back(SelectedRadioLibrary::candidateRow(file));
     }
     if (rows.size() > limit) {
@@ -492,7 +497,8 @@ QVector<TrackScorer::Candidate> RadioSources::candidatePool(const QStringList &i
         // cohort. The random slice gives novelty and the rolling context an
         // escape route; IDF-weighted scoring (TrackScorer) keeps it honest by
         // still favoring genuine genre matches over the noise.
-        rows = m_selected ? localCandidateRows(2000, {}, informativeGenres) : m_library->radioCandidates(informativeGenres, 2000);
+        rows = m_selected ? localCandidateRows(2000, {}, informativeGenres, genreAliases, ignoredRadioGenres)
+                          : m_library->radioCandidates(informativeGenres, 2000);
         const auto randomSlice = m_selected ? localCandidateRows(500) : m_library->radioFallbackCandidates(500);
         QSet<QString> seenPaths;
         seenPaths.reserve(rows.size());
@@ -674,8 +680,10 @@ QHash<QString, TrackScorer::Affinity> RadioSources::localAffinities(
         };
         for (const auto &path : body.value(QStringLiteral("paths")).toArray())
             if (path.isString()) update(byPathCutoff[path.toString()]);
-        const auto recording = canonical(body.value(QStringLiteral("recording")).toString());
-        if (!recording.isEmpty()) update(byRecordingCutoff[recording]);
+        for (const auto &field : {QStringLiteral("recording"), QStringLiteral("observed_recording")}) {
+            const auto recording = canonical(body.value(field).toString());
+            if (!recording.isEmpty()) update(byRecordingCutoff[recording]);
+        }
     });
 
     // A qualified file or runtime path supplies the provenance for a

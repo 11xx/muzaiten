@@ -145,7 +145,10 @@ try {
     if (!bridged) return std::unexpected(bridged.error());
 
     for (auto &file : files) {
-        LocalCatalogue::applyLocalRating(core, file.track, file.track.localCatalogue->observedRecording, {});
+        const auto &identity = *file.track.localCatalogue;
+        LocalCatalogue::applyLocalRating(core, file.track, identity.recording, {});
+        if (!file.track.hasUserRating && identity.observedRecording != identity.recording)
+            LocalCatalogue::applyLocalRating(core, file.track, identity.observedRecording, {});
         if (!file.track.hasUserRating) file.track.effectiveRating0To100 = file.track.rating0To100;
     }
     return files;
