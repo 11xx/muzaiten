@@ -4,6 +4,14 @@
 
 ### Added
 
+- Isolated Core generations persist the current queue, named saves, and
+  automatic and radio snapshots with separate occurrence identities.
+  Playlist-sourced queues can mirror additions to their Core playlist.
+  Playback can use an eligible alternative local copy when the original is
+  unavailable.
+- An in-flight stream start follows its queue occurrence through edits.
+  Gapless playback checks the prepared stream lease again at handoff.
+
 - An explicitly selected isolated Core generation stores playlists with
   stable occurrence IDs, saved order history, live recording ratings and
   local file resolution. Playlist edits preserve repeated recordings and

@@ -10,6 +10,7 @@
 #include "runtime/CoreClient.h"
 #include "runtime/OutputController.h"
 #include "runtime/PlaybackStateKeeper.h"
+#include "runtime/QueueSession.h"
 #include "runtime/SnapshotPublisher.h"
 #include "scanner/CoreScanStore.h"
 
@@ -334,6 +335,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 if (opened) {
                     state->waitingForCatalogue = false;
                     if (!state->stopping && state->core && state->core->m_coreScanStore) {
+                        state->core->restoreQueueSession();
                         state->core->m_coreScanStore->settleBindings(0, true, [] {});
                         state->core->scanService()->pumpMetadataFill();
                         state->core->ratingSyncService()->startCoreRatingWorker();
@@ -366,6 +368,13 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                     }, Qt::QueuedConnection);
                 });
                 core.m_catalogueOwner = owner;
+                core.queueSession()->bindCore(*owner);
+                QObject::connect(core.queueSession(), &QueueSession::snapshotsChanged, host, [receiver, session = core.queueSession()] {
+                    const auto snapshots = session->loadQueueSnapshotsRoot();
+                    QMetaObject::invokeMethod(receiver, [receiver, snapshots] {
+                        if (receiver) emit receiver->queueSnapshotsChanged(snapshots);
+                    }, Qt::QueuedConnection);
+                }, Qt::DirectConnection);
                 core.ratingSyncService()->bindCoreOwner(*owner);
                 core.extensionHost()->bindCatalogueOwner(*owner);
                 core.m_coreScanStore->bind(*owner);

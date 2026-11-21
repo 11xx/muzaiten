@@ -19,7 +19,7 @@ public:
     {
         if (ready) return true;
         if (!library.open(paths.library.path())) { error = library.lastError(); return false; }
-        if (!playlists.open(paths.playlists.path())) { error = playlists.lastError(); return false; }
+        if (!paths.playlists.isEmpty() && !playlists.open(paths.playlists.path())) { error = playlists.lastError(); return false; }
         if (!history.isOpen()) { error = history.lastError(); return false; }
         ready = true;
         return true;
@@ -30,9 +30,13 @@ public:
         const bool writesLibrary = stores.testFlag(LibraryWriter::Store::Library);
         const bool writesPlaylists = stores.testFlag(LibraryWriter::Store::Playlists);
         const bool writesHistory = stores.testFlag(LibraryWriter::Store::History);
+        if (writesPlaylists && paths.playlists.isEmpty()) {
+            error = QStringLiteral("Legacy playlist store is unavailable");
+            return false;
+        }
         const auto rollback = [&] {
             if (writesHistory) history.rollbackBatch();
-            if (writesPlaylists) playlists.rollbackBatch();
+            if (writesPlaylists && !paths.playlists.isEmpty()) playlists.rollbackBatch();
             if (writesLibrary) library.rollbackTransaction();
         };
         if (writesLibrary && !library.beginImmediateTransaction()) {

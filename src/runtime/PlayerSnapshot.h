@@ -12,6 +12,7 @@ struct RowRef {
     Async::Revision queueRevision = 0;
     int row = -1;
     QString path;
+    QString occurrenceId;
 };
 
 struct QueueSnapshot {
@@ -24,6 +25,7 @@ struct QueueSnapshot {
     QString id;
     QString sourceKind = QStringLiteral("queue");
     qint64 sourcePlaylistId = 0;
+    QString sourcePlaylistCoreId;
     QString sourceName;
 };
 

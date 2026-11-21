@@ -4,26 +4,38 @@
 #include <QJsonObject>
 #include <QStringList>
 #include <QVector>
+#include "domain/DomainCommands.h"
+
+namespace muzaiten::domain { class DomainCoordinator; }
 class Database;
 class PlayerCore;
 class PlaylistDatabase;
 class SettingsStore;
 class QTimer;
 struct Track;
+struct ScanRoot;
 class QueueSession final : public QObject {
     Q_OBJECT
 public:
     explicit QueueSession(PlayerCore &player, Database &database, PlaylistDatabase &playlists,
                                 SettingsStore &state, QObject *parent, bool legacyPlaylists = true);
+    void bindCore(muzaiten::domain::DomainCoordinator &owner);
+    void setCoreSourceDirectories(const QVector<ScanRoot> &roots);
+    QString corePlaybackPath(const Track &track) const;
+    static QJsonObject snapshotTrackToJson(const Track &track, bool core);
+    static Track snapshotTrackFromJson(const QJsonObject &object);
+
     QString queueId() const { return m_queueId; }
     QString sourceKind() const { return m_queueSourceKind; }
     qint64 sourcePlaylistId() const { return m_queueSourcePlaylistId; }
+    QString sourcePlaylistCoreId() const { return m_queueSourcePlaylistCoreId; }
     QString sourceName() const { return m_queueSourceName; }
     void setQueueIdentity(const QString &id, const QString &kind = QStringLiteral("queue"),
-                          qint64 playlistId = 0, const QString &name = {});
+                          qint64 playlistId = 0, const QString &name = {}, const QString &coreId = {});
     void setPlaylistMirrorSuppressed(bool suppressed) { m_suppressPlaylistMirror = suppressed; }
     void loadQueueState();
     void saveQueueState();
+    void flushCoreQueue(std::function<void(bool)> done);
     void scheduleQueueStateSave(bool immediate = false);
     QJsonObject queueSnapshotObject(const QString &, const QString & = {}) const;
     QJsonObject loadQueueSnapshotsRoot() const;
@@ -45,11 +57,15 @@ public:
     void applySavedQueueLimits(bool regularUnlimited, bool radioUnlimited);
     void saveCurrentQueueAs(const QString &name);
 signals:
+    void failed(const QString &error);
     void sourceChanged();
     void snapshotsChanged();
     void playlistItemsChanged();
 private:
     void syncQueueIdentity();
+    void refreshCoreSnapshots();
+    bool submitCore(muzaiten::domain::CoreCommand command, bool current = false);
+    void saveCoreQueueState();
     void prepareQueueForTrackAddition(const QVector<Track> &tracks);
     void prepareQueueForLibraryInjection(const Track &track);
     QByteArray currentQueueStructureFingerprint() const;
@@ -64,10 +80,14 @@ private:
     QString m_queueSourceKind = QStringLiteral("queue");
     qint64 m_queueSourcePlaylistId = 0;
     QString m_queueSourceName;
+    QString m_queueSourcePlaylistCoreId;
+    muzaiten::domain::DomainCoordinator *m_core = nullptr;
+    QJsonObject m_coreSnapshots;
+    std::optional<std::vector<std::string>> m_coreSourceRoots;
+    std::optional<std::pair<int, int>> m_coreCursor;
+    bool m_coreSaveFailed = false;
     bool m_restored = false;
     bool m_suppressPlaylistMirror = false;
-    // Fingerprint of the queue structure this store last wrote to `queue.state`;
-    // empty until the first structural save of the process, so that save always
-    // writes the document.
+    // Empty until the first successful load or admitted structural save.
     QByteArray m_savedStructureFingerprint;
 };

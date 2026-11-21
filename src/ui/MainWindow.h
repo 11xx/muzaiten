@@ -340,7 +340,7 @@ private:
     void replaceQueueWithTracks(const QVector<Track> &tracks, int playIndex,
                                 const QString &sourceKind = {},
                                 qint64 sourcePlaylistId = 0,
-                                const QString &sourceName = {});
+                                const QString &sourceName = {}, const QString &coreId = {});
     void snapshotCurrentQueueAsPrevious(const QString &source = {});
     void restorePreviousQueue();
     void saveCurrentQueueAs();

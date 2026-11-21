@@ -665,7 +665,8 @@ existing Core and History rows and their accepted witnesses.
 Occurrences carry display snapshots and optional original file or listing
 bindings. Stream URLs and credentials cannot be stored in occurrence bodies.
 Local playback selects a source through the accepted recording's alias group
-in the SourceIndex. It honours the original file when eligible, checks the
+in the SourceIndex and excludes disabled source directories. It honours the
+original file when eligible, checks the
 live file witness, and can use an eligible local alternative within a pinned
 release. An unavailable occurrence keeps its display and binding. Playback
 skips it until a source is available.

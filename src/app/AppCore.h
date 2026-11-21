@@ -328,6 +328,7 @@ private:
     QString startListenBrainzBackfill(bool manual);
     void setupScrobbleWiring();
     void setupIpcHandler();
+    void restoreQueueSession();
     void restoreSavedPlayback();
     void restorePlaybackModes();
     void updateMprisCapabilities();

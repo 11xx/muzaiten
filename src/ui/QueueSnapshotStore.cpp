@@ -11,40 +11,6 @@
 #include <QJsonDocument>
 #include <algorithm>
 
-namespace {
-QJsonObject trackToJson(const Track &track)
-{
-    QJsonObject root;
-    root.insert(QStringLiteral("path"), track.path);
-    root.insert(QStringLiteral("parentDir"), track.parentDir);
-    root.insert(QStringLiteral("filename"), track.filename);
-    root.insert(QStringLiteral("title"), track.title);
-    root.insert(QStringLiteral("artistName"), track.artistName);
-    root.insert(QStringLiteral("albumArtistName"), track.albumArtistName);
-    root.insert(QStringLiteral("albumTitle"), track.albumTitle);
-    root.insert(QStringLiteral("date"), track.date);
-    root.insert(QStringLiteral("originalDate"), track.originalDate);
-    root.insert(QStringLiteral("trackNumber"), track.trackNumber);
-    root.insert(QStringLiteral("discNumber"), track.discNumber);
-    root.insert(QStringLiteral("durationMs"), QString::number(track.durationMs));
-    root.insert(QStringLiteral("rating0To100"), track.rating0To100);
-    root.insert(QStringLiteral("effectiveRating0To100"), track.effectiveRating0To100);
-    root.insert(QStringLiteral("hasUserRating"), track.hasUserRating);
-    root.insert(QStringLiteral("fileSize"), QString::number(track.fileSize));
-    root.insert(QStringLiteral("missing"), track.missing);
-    // Technical fields the playback path needs — codec especially, since the DSD
-    // output strategy (native vs PCM) keys off it. Without these a restored queue
-    // would lose its codec and silently fall back to PCM for DSD.
-    root.insert(QStringLiteral("codec"), track.codec);
-    root.insert(QStringLiteral("sampleRateHz"), track.sampleRateHz);
-    root.insert(QStringLiteral("bitrateKbps"), track.bitrateKbps);
-    root.insert(QStringLiteral("channels"), track.channels);
-    root.insert(QStringLiteral("bitDepth"), track.bitDepth);
-    return root;
-}
-
-}
-
 QueueSnapshotStore::QueueSnapshotStore(CoreClient &client, SettingsMirror &state, QObject *parent)
     : QObject(parent), m_client(client), m_state(state)
 {
@@ -52,23 +18,26 @@ QueueSnapshotStore::QueueSnapshotStore(CoreClient &client, SettingsMirror &state
         [this, previous = client.snapshot().queue](const PlayerSnapshot &snapshot) mutable {
             const auto &queue = snapshot.queue;
             if (previous.id == queue.id && previous.sourceKind == queue.sourceKind
-                && previous.sourcePlaylistId == queue.sourcePlaylistId && previous.sourceName == queue.sourceName) return;
+                && previous.sourcePlaylistId == queue.sourcePlaylistId
+                && previous.sourcePlaylistCoreId == queue.sourcePlaylistCoreId && previous.sourceName == queue.sourceName) return;
             previous = queue;
             emit sourceChanged();
         });
+    connect(&client, &CoreClient::queueSnapshotsChanged, this, &QueueSnapshotStore::snapshotsChanged);
     connect(&state, &SettingsMirror::changed, this, [this](const QString &key) {
-        if (key == QStringLiteral("queue.snapshots")) emit snapshotsChanged();
+        if (!m_client.environment().localCatalogue && key == QStringLiteral("queue.snapshots")) emit snapshotsChanged();
     });
     connect(&client, &CoreClient::playlistsChanged, this, &QueueSnapshotStore::playlistItemsChanged);
 }
 QString QueueSnapshotStore::queueId() const { return m_client.snapshot().queue.id; }
 QString QueueSnapshotStore::sourceKind() const { return m_client.snapshot().queue.sourceKind; }
 qint64 QueueSnapshotStore::sourcePlaylistId() const { return m_client.snapshot().queue.sourcePlaylistId; }
+QString QueueSnapshotStore::sourcePlaylistCoreId() const { return m_client.snapshot().queue.sourcePlaylistCoreId; }
 QString QueueSnapshotStore::sourceName() const { return m_client.snapshot().queue.sourceName; }
-void QueueSnapshotStore::setQueueIdentity(const QString &id, const QString &kind, qint64 playlistId, const QString &name)
+void QueueSnapshotStore::setQueueIdentity(const QString &id, const QString &kind, qint64 playlistId, const QString &name, const QString &coreId)
 {
-    m_client.post([id, kind, playlistId, name](AppCore &core) {
-        core.queueSession()->setQueueIdentity(id, kind, playlistId, name);
+    m_client.post([id, kind, playlistId, name, coreId](AppCore &core) {
+        core.queueSession()->setQueueIdentity(id, kind, playlistId, name, coreId);
     });
 }
 void QueueSnapshotStore::setPlaylistMirrorSuppressed(bool suppressed)
@@ -84,7 +53,7 @@ QJsonObject QueueSnapshotStore::queueSnapshotObject(const QString &name, const Q
 {
     const auto &queue = m_client.snapshot().queue;
     QJsonArray tracks;
-    for (const Track &track : queue.tracks) tracks.append(trackToJson(track));
+    for (const Track &track : queue.tracks) tracks.append(QueueSession::snapshotTrackToJson(track, bool(m_client.environment().localCatalogue)));
     QJsonObject result{{QStringLiteral("id"), queue.id}, {QStringLiteral("name"), name},
                        {QStringLiteral("savedAt"), QDateTime::currentSecsSinceEpoch()},
                        {QStringLiteral("tracks"), tracks}, {QStringLiteral("index"), queue.currentIndex},
@@ -92,11 +61,14 @@ QJsonObject QueueSnapshotStore::queueSnapshotObject(const QString &name, const Q
                        {QStringLiteral("sourceKind"), queue.sourceKind},
                        {QStringLiteral("sourcePlaylistId"), QString::number(queue.sourcePlaylistId)},
                        {QStringLiteral("sourceName"), queue.sourceName}};
+    if (!queue.sourcePlaylistCoreId.isEmpty())
+        result.insert(QStringLiteral("sourcePlaylistCoreId"), queue.sourcePlaylistCoreId);
     if (!source.isEmpty()) result.insert(QStringLiteral("source"), source);
     return result;
 }
 QJsonObject QueueSnapshotStore::loadQueueSnapshotsRoot() const
 {
+    if (m_client.environment().localCatalogue) return m_client.queueSnapshots();
     return QJsonDocument::fromJson(m_state.setting(QStringLiteral("queue.snapshots")).toUtf8()).object();
 }
 QJsonObject QueueSnapshotStore::queueSnapshotByKey(const QString &key) const
@@ -104,6 +76,7 @@ QJsonObject QueueSnapshotStore::queueSnapshotByKey(const QString &key) const
     const auto root = loadQueueSnapshotsRoot();
     const auto matches = [&key](const QJsonObject &value) {
         return value.value(QStringLiteral("id")).toString() == key
+            || value.value(QStringLiteral("key")).toString() == key
             || QStringLiteral("%1|%2|%3").arg(value.value(QStringLiteral("id")).toString(),
                 QString::number(value.value(QStringLiteral("savedAt")).toVariant().toLongLong()),
                 value.value(QStringLiteral("name")).toString()) == key;

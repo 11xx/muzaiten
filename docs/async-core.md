@@ -15,8 +15,17 @@ runtime, independently of the window's lifetime.
 `CoreClient` lives with the front end. Its player and backend facades read
 cached snapshots and post commands; they do not expose runtime objects or
 database connections. Commands are queued in both threaded and inline modes.
-Queue edits identify the revision and the row's media identity, so an edit
-against a changed queue is refused rather than applied to another occurrence.
+Queue edits check the revision, row, and occurrence ID. Every repeat has a
+distinct occurrence ID, even when two rows use the same media.
+
+A pending Play resolution follows its occurrence across moves, appends,
+and removal of other rows. Removing that occurrence, replacing the queue,
+or superseding the start revokes the request. The callback checks both the
+start generation and occurrence ID before playing. Gapless preparation has
+its own generation and occurrence guard. Stream leases must extend more than
+30 seconds past the handoff. A successor with a stale lease is resolved again
+at the boundary. Playback session events carry an occurrence ID and a
+runtime-local session generation.
 
 Library readers and writers own separate connections on their workers.
 Results cross the boundary as values with a request identity and generation.

@@ -1,4 +1,9 @@
 #include "runtime/QueueSession.h"
+#include "domain/DomainCoordinator.h"
+#include "musicdata/TransformRecords.h"
+#include "musicdata/ReaderRules.h"
+#include "runtime/LocalCatalogue.h"
+#include "runtime/PlaybackSources.h"
 
 #include "core/Rating.h"
 #include "core/MediaRef.h"
@@ -10,6 +15,8 @@
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDateTime>
+#include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -17,8 +24,13 @@
 #include <QTimer>
 #include <QUuid>
 #include <algorithm>
+#include <utility>
 
 namespace {
+using namespace muzaiten::domain;
+using namespace muzaiten::musicdata;
+using namespace muzaiten::runtime;
+
 constexpr int kAutomaticSavedQueueLimit = 15;
 QString newQueueIdentity()
 {
@@ -120,7 +132,8 @@ bool removeQueueSnapshotFromArray(QJsonArray *array, const QString &keyOrId)
     }
     for (qsizetype i = 0; i < array->size(); ++i) {
         const QJsonObject snapshot = array->at(i).toObject();
-        if (queueSnapshotKey(snapshot) == keyOrId || snapshot.value(QStringLiteral("id")).toString() == keyOrId) {
+        if (queueSnapshotKey(snapshot) == keyOrId || snapshot.value(QStringLiteral("id")).toString() == keyOrId
+            || snapshot.value(QStringLiteral("key")).toString() == keyOrId) {
             array->removeAt(i);
             return true;
         }
@@ -252,6 +265,223 @@ Track trackFromJson(const QJsonObject &root)
     track.bitDepth = root.value(QStringLiteral("bitDepth")).toInt();
     return track;
 }
+const Value *queueFields(const Value &body)
+{
+    return member(member(member(body, "extensions"), "org.muzaiten"), "queue");
+}
+
+Value queueOccurrenceBody(const Track &track)
+{
+    auto body = track.queueOccurrenceBody.isEmpty() ? object() : decodeRecord(ByteView{
+        reinterpret_cast<const std::uint8_t *>(track.queueOccurrenceBody.constData()),
+        static_cast<std::size_t>(track.queueOccurrenceBody.size())});
+    eraseMember(body, "id");
+    if (queueFields(body)) return body;
+    if (!member(body, "display")) {
+        auto display = object();
+        setMember(display, "title", stringValue(track.title.toStdString()));
+        setMember(display, "artist", stringValue(track.artistName.toStdString()));
+        setMember(display, "album", stringValue(track.albumTitle.toStdString()));
+        setMember(display, "duration_ms", Value{static_cast<std::uint64_t>(std::max<qint64>(0, track.durationMs))});
+        setMember(body, "display", std::move(display));
+        const auto recording = track.localCatalogue ? track.localCatalogue->recording : QString{};
+        setMember(body, "recording", recording.isEmpty() ? Value{} : stringValue(recording.toStdString()));
+        setMember(body, "status", stringValue(!recording.isEmpty() ? "resolved" : track.missing ? "missing" : "unresolved"));
+        if (track.localFile) setMember(body, "bound_to", stringValue(track.localFile->id.toStdString()));
+    }
+    if (!member(body, "extensions")) setMember(body, "extensions", object());
+    auto &extensions = *editMember(body, "extensions");
+    if (!member(extensions, "org.muzaiten")) setMember(extensions, "org.muzaiten", object());
+    auto &details = *editMember(extensions, "org.muzaiten");
+    auto fields = object();
+    const auto json = trackToJson(track);
+    for (const auto *key : {"parentDir", "filename", "albumArtistName", "date", "originalDate", "fileSize", "codec"}) {
+        setMember(fields, key, stringValue(json.value(QString::fromLatin1(key)).toString().toStdString()));
+    }
+    for (const auto *key : {"trackNumber", "discNumber", "sampleRateHz", "bitrateKbps", "channels", "bitDepth"}) {
+        setMember(fields, key, Value{static_cast<std::uint64_t>(std::max(0, json.value(QString::fromLatin1(key)).toInt()))});
+    }
+    // Absolute paths are display hints. Source selection uses Core bindings.
+    if (QFileInfo(track.path).isAbsolute() || track.path.startsWith(QStringLiteral("http"), Qt::CaseInsensitive))
+        setMember(fields, "local_hint", stringValue(track.path.toStdString()));
+    setMember(details, "queue", std::move(fields));
+    return body;
+}
+
+QByteArray occurrenceBytes(const Value &body)
+{
+    const auto bytes = encodeRecord(body);
+    return QByteArray(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+}
+
+QString coreText(const Value *body, std::string_view field)
+{
+    const auto value = text(member(body, field));
+    return QString::fromUtf8(value.data(), value.size());
+}
+
+Track queueOccurrenceTrack(const Value &body)
+{
+    QJsonObject json;
+    const auto *fields = queueFields(body);
+    if (const auto *values = get<Value::Map>(fields)) {
+        for (const auto &[key, value] : *values) {
+            const auto name = asText(key);
+            const auto field = QString::fromUtf8(name.data(), name.size());
+            if (const auto *text = get<std::string>(&value)) json.insert(field, QString::fromStdString(*text));
+            else if (const auto *number = get<std::uint64_t>(&value)) json.insert(field, static_cast<qint64>(*number));
+        }
+    }
+    const auto *display = member(body, "display");
+    json.insert(QStringLiteral("title"), coreText(display, "title"));
+    json.insert(QStringLiteral("artistName"), coreText(display, "artist"));
+    json.insert(QStringLiteral("albumTitle"), coreText(display, "album"));
+    if (const auto *duration = get<std::uint64_t>(member(display, "duration_ms")))
+        json.insert(QStringLiteral("durationMs"), QString::number(*duration));
+    const auto id = coreText(&body, "id");
+    const auto hint = coreText(fields, "local_hint");
+    json.insert(QStringLiteral("path"), hint.isEmpty() ? QStringLiteral("queue-occurrence:") + id : hint);
+    auto track = trackFromJson(json);
+    track.queueOccurrenceId = id;
+    track.queueOccurrenceBody = occurrenceBytes(body);
+    track.missing = textMember(body, "status") == "missing";
+    return track;
+}
+
+std::optional<SourceOccurrence> sourceOccurrence(const Track &track)
+{
+    const auto body = queueOccurrenceBody(track);
+    const auto recording = textMember(body, "recording");
+    if (recording.empty()) return std::nullopt;
+    SourceOccurrence result{track.queueOccurrenceId.toStdString(), std::string(recording), {}, {}};
+    if (const auto original = textMember(body, "bound_to"); !original.empty()) {
+        const auto connection = textMember(body, "connection");
+        result.original = OccurrenceSource{std::string(original),
+            connection.empty() ? std::nullopt : std::optional(std::string(connection)), {}};
+    }
+    if (const auto pin = text(member(queueFields(body), "pinned_release")); !pin.empty())
+        result.pinnedRelease = std::string(pin);
+    return result;
+}
+
+QString selectCoreFile(CoreStore &core, const std::shared_ptr<const SourceIndex> &index,
+    const std::optional<std::vector<std::string>> &roots, const SourceOccurrence &occurrence,
+    const SourcePreferences &preferences, Track *hydrated = nullptr)
+{
+    SourceAvailability availability;
+    const SourceWindow window{occurrence, {}, {}};
+    while (const auto decision = decideSources(index, window, availability, preferences).front()) {
+        if (!decision->actual) break;
+        const auto &id = decision->actual->accepted.id;
+        const auto *local = std::get_if<LocalSourceAddress>(&decision->actual->address);
+        if (!local) break;
+        QString selected;
+        const auto canonical = core.resolvePlaylistRecording(occurrence.recording, id, roots,
+            [&](const LocalDirectoryFile &file) {
+                if (file.id != id || file.path != local->locator || !file.archiveSize) return;
+                selected = LocalCatalogue::representablePath(file.path);
+                if (hydrated && !selected.isEmpty()) {
+                    const auto source = LocalCatalogue::projectLocalFile(file, selected).first;
+                    hydrated->path = selected;
+                    hydrated->missing = false;
+                    hydrated->localFile = source.localFile;
+                    hydrated->codec = source.codec;
+                    hydrated->sampleRateHz = source.sampleRateHz;
+                    hydrated->bitDepth = source.bitDepth;
+                    hydrated->bitrateKbps = source.bitrateKbps;
+                    hydrated->channels = source.channels;
+                    hydrated->rating0To100 = source.rating0To100;
+                    hydrated->effectiveRating0To100 = source.effectiveRating0To100;
+                }
+            }, {});
+        if (canonical && !selected.isEmpty()) return selected;
+        availability.unavailableLocalFiles.insert(id);
+    }
+    return {};
+}
+
+Track hydrateQueueTrack(CoreStore &core, const std::shared_ptr<const SourceIndex> &index,
+    const std::optional<std::vector<std::string>> &roots, const Value &body, const SourcePreferences &preferences)
+{
+    auto track = queueOccurrenceTrack(body);
+    track.missing = true;
+    if (const auto occurrence = sourceOccurrence(track)) {
+        selectCoreFile(core, index, roots, *occurrence, preferences, &track);
+        auto &identity = track.localCatalogue.emplace();
+        identity.recording = QString::fromStdString(occurrence->recording);
+        if (const auto group = index ? index->find(occurrence->recording) : nullptr)
+            identity.canonicalRecording = QString::fromStdString(group->canonical);
+        const auto installation = core.installation();
+        const std::array subjects{identity.canonicalRecording.isEmpty() ? occurrence->recording : identity.canonicalRecording.toStdString()};
+        if (installation) {
+            const auto ratings = core.personalViews(installation->listener, subjects, {});
+            if (ratings && !ratings->empty()) {
+                const auto &rating = ratings->front().active;
+                track.hasUserRating = rating.state == PersonalState::Set || rating.state == PersonalState::Cleared;
+                track.effectiveRating0To100 = rating.score ? static_cast<int>(*rating.score) : Rating::unset;
+            }
+        }
+    }
+    return track;
+}
+
+std::vector<QueueOccurrenceInput> queueInputs(const QVector<Track> &tracks, const CorePath &path)
+{
+    std::vector<QueueOccurrenceInput> inputs;
+    inputs.reserve(tracks.size());
+    std::optional<CoreStore> reader;
+    for (const auto &track : tracks) {
+        if (track.path.isEmpty()) continue;
+        auto body = queueOccurrenceBody(track);
+        if (track.localFile && !track.localCatalogue && track.queueOccurrenceBody.isEmpty()) {
+            if (!reader) {
+                auto core = CoreStore::open(path);
+                if (core) reader.emplace(std::move(*core));
+            }
+            if (reader) {
+                (void)reader->visitLocalFile(QFile::encodeName(track.path).toStdString(),
+                    {track.localFile->id.toStdString(), track.localFile->placementVersion},
+                    [&](const LocalDirectoryFile &file) {
+                        if (file.observed != track.localFile->observed || file.recording.empty()) return;
+                        setMember(body, "recording", stringValue(file.recording));
+                        setMember(body, "status", stringValue("resolved"));
+                    });
+            }
+        }
+        inputs.push_back({track.queueOccurrenceId.toStdString(), {encodeRecord(body)}});
+    }
+    return inputs;
+}
+
+QueueMetadata queueMetadata(const QJsonObject &snapshot)
+{
+    const int index = snapshot.value(QStringLiteral("index")).toInt(-1);
+    const int next = index < 0 ? -1 : snapshot.value(QStringLiteral("playNextInsertIndex")).toInt(-1);
+    return {{}, snapshot.value(QStringLiteral("name")).toString().toStdString(), index, next,
+        normalizedQueueSourceKind(snapshot.value(QStringLiteral("sourceKind")).toString()).toStdString(),
+        snapshot.value(QStringLiteral("sourcePlaylistCoreId")).toString().toStdString(),
+        snapshot.value(QStringLiteral("sourceName")).toString().toStdString(), queueSnapshotSavedAt(snapshot),
+        queueSnapshotIsRadio(snapshot) ? snapshot.value(QStringLiteral("id")).toString().toStdString() : std::string{}};
+}
+
+QVector<Track> snapshotTracks(const QJsonObject &snapshot)
+{
+    QVector<Track> tracks;
+    for (const auto &entry : snapshot.value(QStringLiteral("tracks")).toArray()) {
+        auto track = QueueSession::snapshotTrackFromJson(entry.toObject());
+        if (!track.path.isEmpty()) tracks.push_back(std::move(track));
+    }
+    return tracks;
+}
+
+SourcePreferences sourcePreferences(const SettingsStore &state)
+{
+    SourcePreferences preferences;
+    preferences.preferLocal = state.setting(QStringLiteral("playback.preferLocal")) == QStringLiteral("true");
+    return preferences;
+}
+
+
 }
 
 QueueSession::QueueSession(PlayerCore &player, Database &database, PlaylistDatabase &playlists,
@@ -263,7 +493,8 @@ QueueSession::QueueSession(PlayerCore &player, Database &database, PlaylistDatab
     m_saveTimer->setSingleShot(true);
     m_saveTimer->setInterval(500);
     connect(m_saveTimer, &QTimer::timeout, this, &QueueSession::saveQueueState);
-    connect(qApp, &QCoreApplication::aboutToQuit, this, &QueueSession::saveQueueState);
+    if (m_legacyPlaylists)
+        connect(qApp, &QCoreApplication::aboutToQuit, this, &QueueSession::saveQueueState);
     connect(&m_player, &PlayerCore::queueChanged, this, &QueueSession::syncQueueIdentity);
     connect(&m_player, &PlayerCore::queueReset, this, &QueueSession::syncQueueIdentity);
     connect(&m_player, &PlayerCore::currentIndexChanged, this, [this]() { scheduleQueueStateSave(); });
@@ -274,6 +505,170 @@ QueueSession::QueueSession(PlayerCore &player, Database &database, PlaylistDatab
     connect(&m_player, &PlayerCore::radioActiveChanged, this, [this](bool active) {
         if (active) markQueueAsSpontaneous();
     });
+}
+
+QJsonObject QueueSession::snapshotTrackToJson(const Track &track, bool core)
+{
+    auto json = trackToJson(track);
+    if (core) {
+        json.insert(QStringLiteral("occurrenceId"), track.queueOccurrenceId);
+        json.insert(QStringLiteral("coreOccurrence"), QString::fromLatin1(occurrenceBytes(queueOccurrenceBody(track)).toBase64()));
+    }
+    return json;
+}
+
+Track QueueSession::snapshotTrackFromJson(const QJsonObject &object)
+{
+    auto track = trackFromJson(object);
+    track.queueOccurrenceId = object.value(QStringLiteral("occurrenceId")).toString();
+    track.queueOccurrenceBody = QByteArray::fromBase64(object.value(QStringLiteral("coreOccurrence")).toString().toLatin1());
+    return track;
+}
+
+void QueueSession::bindCore(DomainCoordinator &owner)
+{
+    m_core = &owner;
+    owner.observeQueueChanges(this, [this](bool snapshots) { if (snapshots) refreshCoreSnapshots(); });
+}
+
+void QueueSession::refreshCoreSnapshots()
+{
+    auto core = CoreStore::open(m_core->ratingCorePath());
+    if (!core) {
+        emit failed(QString::fromStdString(core.error().detail));
+        return;
+    }
+    const auto docs = core->savedQueues();
+    if (!docs) {
+        emit failed(QString::fromStdString(docs.error().detail));
+        return;
+    }
+    QJsonArray saved, autoRing, radio;
+    for (const auto &doc : *docs) {
+        const auto &metadata = doc.metadata;
+        QJsonArray tracks;
+        for (const auto &row : doc.occurrences)
+            tracks.append(snapshotTrackToJson(queueOccurrenceTrack(row.body), true));
+        QJsonObject snapshot{{QStringLiteral("id"), QString::fromStdString(doc.id)},
+            {QStringLiteral("key"), QString::fromStdString(metadata.key)},
+            {QStringLiteral("name"), QString::fromStdString(metadata.name)},
+            {QStringLiteral("savedAt"), static_cast<qint64>(metadata.savedAt)},
+            {QStringLiteral("index"), static_cast<qint64>(metadata.currentIndex)},
+            {QStringLiteral("playNextInsertIndex"), static_cast<qint64>(metadata.playNextIndex)},
+            {QStringLiteral("sourceKind"), QString::fromStdString(metadata.sourceKind)},
+            {QStringLiteral("sourcePlaylistCoreId"), QString::fromStdString(metadata.sourcePlaylist)},
+            {QStringLiteral("sourceName"), QString::fromStdString(metadata.sourceName)},
+            {QStringLiteral("tracks"), tracks}};
+        if (doc.role == "radio") {
+            snapshot.insert(QStringLiteral("source"), QStringLiteral("radio"));
+            radio.append(snapshot);
+        } else if (doc.role == "auto") {
+            autoRing.append(snapshot);
+        } else {
+            saved.append(snapshot);
+        }
+    }
+    auto root = QJsonObject{{QStringLiteral("saved"), saved}, {QStringLiteral("backlog"), autoRing},
+        {QStringLiteral("radioBacklog"), radio}};
+    if (std::exchange(m_coreSnapshots, root) != root) emit snapshotsChanged();
+}
+
+bool QueueSession::submitCore(muzaiten::domain::CoreCommand command, bool current)
+{
+    const auto report = [this, current](const CoreError &error) {
+        if (current) {
+            m_savedStructureFingerprint.clear();
+            m_coreSaveFailed = true;
+        }
+        emit failed(QString::fromStdString(error.detail));
+        if (current && error.code == CoreErrorCode::Busy) scheduleQueueStateSave();
+    };
+    const auto admitted = m_core->submit(this, std::move(command), [this, report, current](auto result) {
+        if (!result) report(result.error());
+        else if (current) m_coreSaveFailed = false;
+    });
+    if (!admitted) report(admitted.error());
+    return admitted.has_value();
+}
+
+void QueueSession::saveCoreQueueState()
+{
+    const auto fingerprint = currentQueueStructureFingerprint();
+    QueueCommand command;
+    const int index = m_player.queueIndex();
+    const int next = index < 0 ? -1 : m_player.playNextInsertIndex();
+    const auto cursor = std::pair{index, next};
+    if (fingerprint == m_savedStructureFingerprint) {
+        if (m_coreCursor == cursor) return;
+        command.body = UpdateQueueCursor{m_queueId.toStdString(), index, next};
+    } else {
+        QueueMetadata metadata{m_queueId.toStdString(), {}, index, next,
+            m_queueSourceKind.toStdString(), m_queueSourcePlaylistCoreId.toStdString(), m_queueSourceName.toStdString(),
+            QDateTime::currentSecsSinceEpoch(), {}};
+        command.body = ReplaceCurrentQueue{std::move(metadata), queueInputs(m_player.queue(), m_core->ratingCorePath())};
+    }
+    if (submitCore({newQueueIdentity().toStdString(), std::move(command), {}}, true)) {
+        m_savedStructureFingerprint = fingerprint;
+        m_coreCursor = cursor;
+    }
+}
+
+void QueueSession::flushCoreQueue(std::function<void(bool)> done)
+{
+    if (!m_core || !m_restored) {
+        done(true);
+        return;
+    }
+    m_saveTimer->stop();
+    m_core->flush(this, [this, done = std::move(done)](bool drained) mutable {
+        if (!drained) {
+            done(false);
+            return;
+        }
+        saveQueueState();
+        m_core->flush(this, [this, done = std::move(done)](bool saved) {
+            done(saved && !m_coreSaveFailed);
+        });
+    });
+}
+
+void QueueSession::setCoreSourceDirectories(const QVector<ScanRoot> &roots)
+{
+    std::optional<std::vector<std::string>> scope;
+    if (!roots.isEmpty()) {
+        auto &enabled = scope.emplace();
+        for (const auto &root : roots)
+            if (root.libraryEnabled) enabled.push_back(QFile::encodeName(QDir::cleanPath(root.path)).toStdString());
+    }
+    if (m_coreSourceRoots == scope) return;
+    m_coreSourceRoots = std::move(scope);
+    if (!m_player.queue().isEmpty()) m_player.prepareNext();
+}
+
+QString QueueSession::corePlaybackPath(const Track &track) const
+{
+    if (!m_core) return {};
+    const auto occurrence = sourceOccurrence(track);
+    if (!occurrence) {
+        // A fresh file-explorer row can have a capture before it has a
+        // catalogue association. Its exact placement still has a live witness.
+        if (!track.queueOccurrenceBody.isEmpty() || !track.localFile) return {};
+        const auto path = QFile::encodeName(track.path).toStdString();
+        if (m_coreSourceRoots && std::ranges::none_of(*m_coreSourceRoots, [&](const auto &root) {
+                return path.starts_with(root == "/" ? root : root + '/');
+            })) return {};
+        auto core = CoreStore::open(m_core->ratingCorePath());
+        if (!core) return {};
+        QString selected;
+        const auto checked = core->visitLocalFile(path,
+            {track.localFile->id.toStdString(), track.localFile->placementVersion},
+            [&](const LocalDirectoryFile &file) {
+                if (file.observed == track.localFile->observed && file.archiveSize) selected = track.path;
+            });
+        return checked ? selected : QString{};
+    }
+    auto core = CoreStore::open(m_core->ratingCorePath());
+    return core ? selectCoreFile(*core, m_core->sourceIndex(), m_coreSourceRoots, *occurrence, sourcePreferences(m_state)) : QString{};
 }
 
 // The persisted queue lives in two settings. `queue.state` holds the tracks and
@@ -298,9 +693,14 @@ QByteArray QueueSession::currentQueueStructureFingerprint() const
     addString(m_queueSourceKind);
     addInt(m_queueSourcePlaylistId);
     addString(m_queueSourceName);
+    if (m_core) addString(m_queueSourcePlaylistCoreId);
     const QVector<Track> &queue = m_player.queue();
     addInt(queue.size());
     for (const Track &track : queue) {
+        if (m_core) {
+            addString(track.queueOccurrenceId);
+            continue;
+        }
         addString(track.path);
         addInt(track.rating0To100);
         addInt(track.effectiveRating0To100);
@@ -311,8 +711,42 @@ QByteArray QueueSession::currentQueueStructureFingerprint() const
 
 void QueueSession::loadQueueState()
 {
-    if (m_restored) return;
+    if (m_restored || (!m_legacyPlaylists && !m_core)) return;
     m_restored = true;
+    if (m_core) {
+        auto core = CoreStore::open(m_core->ratingCorePath());
+        if (!core) {
+            emit failed(QString::fromStdString(core.error().detail));
+            return;
+        }
+        const auto current = core->currentQueue();
+        if (!current) {
+            emit failed(QString::fromStdString(current.error().detail));
+            return;
+        }
+        if (*current) {
+            const auto &meta = (*current)->metadata;
+            m_queueId = QString::fromStdString(meta.key);
+            m_queueSourceKind = QString::fromStdString(meta.sourceKind);
+            m_queueSourceName = QString::fromStdString(meta.sourceName);
+            m_queueSourcePlaylistCoreId = QString::fromStdString(meta.sourcePlaylist);
+            if (!meta.sourcePlaylist.empty()) {
+                const auto source = core->playlist(meta.sourcePlaylist);
+                if (source && *source) m_queueSourcePlaylistId = (*source)->row;
+            }
+            QVector<Track> tracks;
+            const auto index = m_core->sourceIndex();
+            const auto preferences = sourcePreferences(m_state);
+            for (const auto &row : (*current)->occurrences)
+                tracks.append(hydrateQueueTrack(*core, index, m_coreSourceRoots, row.body, preferences));
+            m_player.resetQueue(tracks, static_cast<int>(meta.currentIndex), static_cast<int>(meta.playNextIndex));
+            m_saveTimer->stop();
+            m_savedStructureFingerprint = currentQueueStructureFingerprint();
+            m_coreCursor = std::pair{m_player.queueIndex(), m_player.playNextInsertIndex()};
+        }
+        refreshCoreSnapshots();
+        return;
+    }
     m_savedStructureFingerprint.clear();
     const QJsonObject root = QJsonDocument::fromJson(m_state.setting(QStringLiteral("queue.state")).toUtf8()).object();
     const QJsonArray trackValues = root.value(QStringLiteral("tracks")).toArray();
@@ -351,6 +785,13 @@ void QueueSession::loadQueueState()
 void QueueSession::saveQueueState()
 {
     m_saveTimer->stop();
+    if (!m_legacyPlaylists && !m_core) return;
+    if (m_core) {
+        if (!m_coreCursor && m_player.queue().isEmpty()) return;
+        ensureCurrentQueueIdentity();
+        saveCoreQueueState();
+        return;
+    }
     if (!m_player.queue().isEmpty()) {
         ensureCurrentQueueIdentity();
     }
@@ -394,7 +835,7 @@ QJsonObject QueueSession::queueSnapshotObject(const QString &name, const QString
 {
     QJsonArray tracks;
     for (const Track &track : m_player.queue()) {
-        tracks.append(trackToJson(track));
+        tracks.append(snapshotTrackToJson(track, m_core != nullptr));
     }
     QJsonObject snapshot;
     snapshot.insert(QStringLiteral("id"), m_queueId);
@@ -405,6 +846,7 @@ QJsonObject QueueSession::queueSnapshotObject(const QString &name, const QString
     snapshot.insert(QStringLiteral("sourceKind"), m_queueSourceKind);
     snapshot.insert(QStringLiteral("sourcePlaylistId"), QString::number(m_queueSourcePlaylistId));
     snapshot.insert(QStringLiteral("sourceName"), m_queueSourceName);
+    if (m_core) snapshot.insert(QStringLiteral("sourcePlaylistCoreId"), m_queueSourcePlaylistCoreId);
     const QString trimmedSource = source.trimmed();
     if (!trimmedSource.isEmpty()) {
         snapshot.insert(QStringLiteral("source"), trimmedSource);
@@ -415,11 +857,13 @@ QJsonObject QueueSession::queueSnapshotObject(const QString &name, const QString
 
 QJsonObject QueueSession::loadQueueSnapshotsRoot() const
 {
+    if (!m_legacyPlaylists) return m_coreSnapshots;
     return QJsonDocument::fromJson(m_state.setting(QStringLiteral("queue.snapshots")).toUtf8()).object();
 }
 
 void QueueSession::saveQueueSnapshotsRoot(const QJsonObject &root)
 {
+    if (!m_legacyPlaylists) return;
     m_state.setSetting(QStringLiteral("queue.snapshots"),
                         QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact)));
     emit snapshotsChanged();
@@ -432,13 +876,15 @@ QJsonObject QueueSession::queueSnapshotByKey(const QString &keyOrId) const
     }
     const QJsonObject root = loadQueueSnapshotsRoot();
     for (const QJsonObject &snapshot : automaticQueueSnapshotsFromRoot(root)) {
-        if (queueSnapshotKey(snapshot) == keyOrId || snapshot.value(QStringLiteral("id")).toString() == keyOrId) {
+        if (queueSnapshotKey(snapshot) == keyOrId || snapshot.value(QStringLiteral("id")).toString() == keyOrId
+            || snapshot.value(QStringLiteral("key")).toString() == keyOrId) {
             return snapshot;
         }
     }
     for (const QJsonValue &value : root.value(QStringLiteral("saved")).toArray()) {
         const QJsonObject snapshot = value.toObject();
-        if (queueSnapshotKey(snapshot) == keyOrId || snapshot.value(QStringLiteral("id")).toString() == keyOrId) {
+        if (queueSnapshotKey(snapshot) == keyOrId || snapshot.value(QStringLiteral("id")).toString() == keyOrId
+            || snapshot.value(QStringLiteral("key")).toString() == keyOrId) {
             return snapshot;
         }
     }
@@ -475,6 +921,7 @@ void QueueSession::ensureCurrentQueueIdentity()
     m_queueSourceKind = normalizedQueueSourceKind(m_queueSourceKind);
     if (m_queueSourceKind != QStringLiteral("playlist")) {
         m_queueSourcePlaylistId = 0;
+        m_queueSourcePlaylistCoreId.clear();
     }
 }
 
@@ -498,6 +945,14 @@ QJsonObject QueueSession::captureCurrentQueueSnapshot(const QString &source)
 void QueueSession::pushQueueSnapshotToBacklog(const QJsonObject &snapshot)
 {
     if (snapshot.isEmpty()) {
+        return;
+    }
+
+    if (m_core) {
+        const bool radio = queueSnapshotIsRadio(snapshot);
+        const int limit = radio ? radioSavedQueueLimitSetting() : savedQueueLimitSetting();
+        submitCore({newQueueIdentity().toStdString(),
+            QueueCommand{PushQueueBacklog{queueMetadata(snapshot), queueInputs(snapshotTracks(snapshot), m_core->ratingCorePath()), radio, limit ? limit : -1}}, {}});
         return;
     }
 
@@ -549,6 +1004,38 @@ void QueueSession::markQueueAsSpontaneous(const QString &id)
 
 void QueueSession::restoreSnapshot(const QJsonObject &snapshot, const QString &snapshotKey, int playIndex)
 {
+    if (m_core) {
+        auto core = CoreStore::open(m_core->ratingCorePath());
+        if (!core) return;
+        const auto key = snapshot.value(QStringLiteral("id")).toString().toStdString();
+        const auto document = core->queueDocument(key);
+        if (!document || !*document || (*document)->role == "current") return;
+        const auto &metadata = (*document)->metadata;
+        QVector<Track> restored;
+        const auto sources = m_core->sourceIndex();
+        const auto preferences = sourcePreferences(m_state);
+        for (const auto &row : (*document)->occurrences) {
+            auto track = hydrateQueueTrack(*core, sources, m_coreSourceRoots, row.body, preferences);
+            track.queueOccurrenceId.clear();
+            restored.append(std::move(track));
+        }
+        if (restored.isEmpty()) return;
+        pushCurrentQueueToBacklog({});
+        if ((*document)->role != "saved") removeSnapshots({snapshotKey});
+        qint64 sourceRow = 0;
+        if (!metadata.sourcePlaylist.empty()) {
+            const auto source = core->playlist(metadata.sourcePlaylist);
+            if (source && *source) sourceRow = (*source)->row;
+        }
+        setQueueIdentity(newQueueIdentity(), QString::fromStdString(metadata.sourceKind), sourceRow,
+            QString::fromStdString(metadata.sourceName), QString::fromStdString(metadata.sourcePlaylist));
+        const int index = std::clamp(playIndex, 0, static_cast<int>(restored.size()) - 1);
+        const int boundary = index == metadata.currentIndex ? static_cast<int>(metadata.playNextIndex) : index + 1;
+        m_player.resetQueue(restored, index, boundary);
+        m_player.playAt(index, true, false, false);
+        return;
+    }
+
     QVector<Track> tracks;
     for (const QJsonValue &value : snapshot.value(QStringLiteral("tracks")).toArray()) {
         Track track = trackFromJson(value.toObject());
@@ -577,6 +1064,19 @@ int QueueSession::removeSnapshots(const QStringList &keys)
     if (keys.isEmpty()) {
         return 0;
     }
+    if (m_core) {
+        RemoveQueueSnapshots command;
+        QSet<QString> seen;
+        for (const auto &key : keys) {
+            const auto snapshot = queueSnapshotByKey(key);
+            const auto id = snapshot.value(QStringLiteral("id")).toString();
+            if (id.isEmpty() || seen.contains(id)) continue;
+            seen.insert(id);
+            command.keys.push_back(id.toStdString());
+        }
+        const int count = static_cast<int>(command.keys.size());
+        return count && submitCore({newQueueIdentity().toStdString(), QueueCommand{std::move(command)}, {}}) ? count : 0;
+    }
     QJsonObject root = loadQueueSnapshotsRoot();
     int removed = 0;
     for (const QString &key : keys) {
@@ -594,6 +1094,11 @@ void QueueSession::applySavedQueueLimits(bool regularUnlimited, bool radioUnlimi
 {
     m_state.setSetting(QStringLiteral("queue.savedQueueUnlimited"), regularUnlimited ? QStringLiteral("1") : QStringLiteral("0"));
     m_state.setSetting(QStringLiteral("queue.radioSavedQueueUnlimited"), radioUnlimited ? QStringLiteral("1") : QStringLiteral("0"));
+    if (m_core) {
+        submitCore({newQueueIdentity().toStdString(), QueueCommand{TrimQueueBacklogs{
+            regularUnlimited ? -1 : kAutomaticSavedQueueLimit, radioUnlimited ? -1 : kAutomaticSavedQueueLimit}}, {}});
+        return;
+    }
     QJsonObject root = loadQueueSnapshotsRoot();
     QJsonArray backlog = queueBacklogFromRoot(root);
     QJsonArray radioBacklog = radioQueueBacklogFromRoot(root);
@@ -612,6 +1117,11 @@ void QueueSession::saveCurrentQueueAs(const QString &name)
     }
     ensureCurrentQueueIdentity();
     QJsonObject snapshot = queueSnapshotObject(name);
+    if (m_core) {
+        submitCore({newQueueIdentity().toStdString(),
+            QueueCommand{SaveNamedQueue{queueMetadata(snapshot), queueInputs(m_player.queue(), m_core->ratingCorePath())}}, {}});
+        return;
+    }
     snapshot.insert(QStringLiteral("id"), newQueueIdentity());
     QJsonObject root = loadQueueSnapshotsRoot();
     QJsonArray saved = root.value(QStringLiteral("saved")).toArray();
@@ -631,12 +1141,13 @@ void QueueSession::saveCurrentQueueAs(const QString &name)
 }
 
 void QueueSession::setQueueIdentity(const QString &id, const QString &kind,
-                                          qint64 playlistId, const QString &name)
+                                          qint64 playlistId, const QString &name, const QString &coreId)
 {
     m_queueId = id;
     m_queueSourceKind = normalizedQueueSourceKind(kind);
     m_queueSourcePlaylistId = m_queueSourceKind == QStringLiteral("playlist") ? playlistId : 0;
     m_queueSourceName = name;
+    m_queueSourcePlaylistCoreId = m_queueSourceKind == QStringLiteral("playlist") ? coreId : QString{};
     emit sourceChanged();
     scheduleQueueStateSave();
 }
@@ -655,6 +1166,15 @@ void QueueSession::prepareQueueForTrackAddition(const QVector<Track> &tracks)
 {
     if (tracks.isEmpty()) return;
     if (m_queueSourceKind == QStringLiteral("playlist")) {
+        if (m_core) {
+            if (m_suppressPlaylistMirror || m_queueSourcePlaylistCoreId.isEmpty()) return;
+            AppendPlaylistOccurrences append{m_queueSourcePlaylistCoreId.toStdString(), {}};
+            for (auto &row : queueInputs(tracks, m_core->ratingCorePath()))
+                append.occurrences.push_back(std::move(row.value));
+            if (!append.occurrences.empty())
+                submitCore({newQueueIdentity().toStdString(), PlaylistCommand{std::move(append)}, {}});
+            return;
+        }
         if (!m_legacyPlaylists || m_suppressPlaylistMirror || m_queueSourcePlaylistId <= 0
             || std::ranges::any_of(tracks, [](const Track &track) { return track.localFile || track.localCatalogue; })) return;
         QSet<QString> existingPaths;

@@ -67,6 +67,7 @@ signals:
     void scanBusyChanged(bool busy);
     void libraryChanged();
     void playlistsChanged();
+    void queueSnapshotsChanged(QJsonObject snapshots);
     void tracksCommitted(QVector<Track> tracks);
     void tracksMarkedMissing(QStringList paths);
     void importMpdProgress(int imported, int total);

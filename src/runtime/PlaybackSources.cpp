@@ -50,7 +50,8 @@ Choice eligible(const SourceIndex &index, const IndexedSource &source, const Sou
     if (!binding) return {};
     if (const auto *local = std::get_if<LocalSourceAddress>(&source.address)) {
         const bool present = local->managedPresent ? *local->managedPresent : availability.localFiles.contains(source.accepted.id);
-        if ((!original || !original->connection) && present && index.rootAvailable(local->scanRoot))
+        if ((!original || !original->connection) && present && index.rootAvailable(local->scanRoot)
+            && !availability.unavailableLocalFiles.contains(source.accepted.id))
             return {&source, nullptr, *binding};
         return {};
     }

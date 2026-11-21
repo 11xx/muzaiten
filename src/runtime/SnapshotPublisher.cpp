@@ -80,6 +80,7 @@ PlayerSnapshot SnapshotPublisher::snapshot() const
     result.queue.id = session->queueId();
     result.queue.sourceKind = session->sourceKind();
     result.queue.sourcePlaylistId = session->sourcePlaylistId();
+    result.queue.sourcePlaylistCoreId = session->sourcePlaylistCoreId();
     result.queue.sourceName = session->sourceName();
     result.currentTrack = player->currentTrack();
     result.currentTrackSerial = m_currentTrackSerial;
@@ -134,7 +135,8 @@ bool SnapshotPublisher::accepts(const RowRef &row) const
 {
     const auto &queue = m_core.player()->queue();
     return row.queueRevision == m_queueRevision && row.row >= 0 && row.row < queue.size()
-        && queue.at(row.row).path == row.path;
+        && queue.at(row.row).path == row.path
+        && (row.occurrenceId.isEmpty() || queue.at(row.row).queueOccurrenceId == row.occurrenceId);
 }
 
 bool SnapshotPublisher::accepts(const QVector<RowRef> &rows, Async::Revision revision) const

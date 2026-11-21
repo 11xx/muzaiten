@@ -53,7 +53,9 @@ std::optional<PlayerCore::DsdTakeoverRequest> PlayerClient::pendingDsdTakeoverRe
 RowRef PlayerClient::rowRef(int row) const
 {
     const auto &queue = m_client.snapshot().queue;
-    return RowRef{queue.revision, row, row >= 0 && row < queue.tracks.size() ? queue.tracks.at(row).path : QString()};
+    if (row < 0 || row >= queue.tracks.size()) return {queue.revision, row, {}, {}};
+    const auto &track = queue.tracks.at(row);
+    return {queue.revision, row, track.path, track.queueOccurrenceId};
 }
 void PlayerClient::playAt(int row, bool notify, bool paused, bool jump, bool user)
 { playAt(rowRef(row), notify, paused, jump, user); }
@@ -161,6 +163,10 @@ CoreClient::CoreClient(RuntimeHost &host, QObject *parent)
     connect(&host, &RuntimeHost::scanBusyChanged, this, &CoreClient::scanBusyChanged);
     connect(&host, &RuntimeHost::libraryChanged, this, &CoreClient::libraryChanged);
     connect(&host, &RuntimeHost::playlistsChanged, this, &CoreClient::playlistsChanged);
+    connect(&host, &RuntimeHost::queueSnapshotsChanged, this, [this](QJsonObject snapshots) {
+        m_queueSnapshots = std::move(snapshots);
+        emit queueSnapshotsChanged();
+    });
     connect(&host, &RuntimeHost::tracksCommitted, this, &CoreClient::tracksCommitted);
     connect(&host, &RuntimeHost::tracksMarkedMissing, this, &CoreClient::tracksMarkedMissing);
     connect(&host, &RuntimeHost::importMpdProgress, this, &CoreClient::importMpdProgress);

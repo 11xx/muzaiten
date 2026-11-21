@@ -360,7 +360,8 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     m_player->setPlaybackStartPlanner([this](const Track &track) {
         return m_output->playbackStartPlan(track);
     });
-    m_player->setPathResolver([this](const Track &track) {
+    m_player->setPathResolver([this, coreMode = bool(scanner)](const Track &track) {
+        if (coreMode) return m_queueSession->corePlaybackPath(track);
         if (track.path.isEmpty() || (track.localFile && track.sampleRateHz <= 0 && track.channels <= 0)) {
             return QString();
         }
@@ -373,6 +374,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     });
 
     m_queueSession = new QueueSession(*m_player, *m_database, *m_playlistDb, *m_state, this, !scanner);
+    connect(m_queueSession, &QueueSession::failed, this, [this](const QString &error) { emit notice(error, 10000); });
     m_playbackStateKeeper = new PlaybackStateKeeper(*m_player, *m_playback, *m_database,
                                                    *m_state, *m_queueSession, this);
     connect(m_playbackStateKeeper, &PlaybackStateKeeper::resumeScrobblers, this, &AppCore::resumeScrobblers);
@@ -646,15 +648,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         emit scrobbleDestinationDisabled(destination, message);
     });
     reconfigureScrobblers();
-    m_queueSession->loadQueueState();
-    restorePlaybackModes();
-    if (m_player->queueIndex() >= 0) {
-        m_player->presentTrack(m_player->queue().at(m_player->queueIndex()));
-    }
-    if (qApp->property("muzaiten.demoScreensDir").toString().isEmpty()) {
-        restoreSavedPlayback();
-        maybeRestoreRadioSession();
-    }
+    if (!scanner) restoreQueueSession();
     updateMprisCapabilities();
     m_mpris->registerService();
     setupIpcHandler();
@@ -664,6 +658,19 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     // window to settle first so the import doesn't compete with it for disk
     // and CPU right as the app comes up.
     QTimer::singleShot(20000, this, [this]() { maybeAutoResumeListenBrainzBackfill(); });
+}
+
+void AppCore::restoreQueueSession()
+{
+    if (m_catalogueOwner) m_queueSession->setCoreSourceDirectories(m_database->scanRoots());
+    m_queueSession->loadQueueState();
+    restorePlaybackModes();
+    if (m_player->queueIndex() >= 0)
+        m_player->presentTrack(m_player->queue().at(m_player->queueIndex()));
+    if (qApp->property("muzaiten.demoScreensDir").toString().isEmpty()) {
+        restoreSavedPlayback();
+        maybeRestoreRadioSession();
+    }
 }
 
 AppCore::~AppCore()
@@ -715,7 +722,7 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
     const auto arrived = [this, drain] {
         if (--drain->pending != 0) return;
         // Every producer is stopped before the store barriers are posted.
-        const auto pending = std::make_shared<int>(3);
+        const auto pending = std::make_shared<int>(4);
         const auto stored = [this, drain, pending](bool ok) {
             drain->clean = drain->clean && ok;
             if (--*pending != 0) return;
@@ -734,6 +741,7 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
         m_historyWriter->flush(this, stored);
         m_state->mirror()->flush(this, stored);
         m_database->settingsMirror()->flush(this, stored);
+        m_queueSession->flushCoreQueue(stored);
     };
 
     ++drain->pending;

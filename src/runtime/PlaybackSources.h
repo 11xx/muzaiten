@@ -37,6 +37,7 @@ struct ListingAvailability {
 
 struct SourceAvailability {
     std::set<std::string, std::less<>> localFiles;
+    std::set<std::string, std::less<>> unavailableLocalFiles;
     std::map<std::string, ListingAvailability, std::less<>> listings;
 };
 

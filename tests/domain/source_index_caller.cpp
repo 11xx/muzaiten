@@ -1726,11 +1726,14 @@ void useRatingReview(ScanRuntime &runtime, const QString &file, const QString &a
 {
     if (!anchor.isEmpty()) {
         runtime.caller.post([anchor](AppCore &app) {
-            Track track;
-            track.path = anchor;
-            track.title = u"Rating fixture"_s;
-            app.player()->resetQueue({track}, 0);
-            app.player()->playAt(0, false);
+            app.ratingSyncService()->selectTrackForRating(anchor, [&app](Track track, QString error) {
+                if (!error.isEmpty()) {
+                    qWarning("Cannot select the rating fixture for playback: %s", qPrintable(error));
+                    return;
+                }
+                app.player()->resetQueue({track}, 0);
+                app.player()->playAt(0, false);
+            });
         });
         require(QTest::qWaitFor([&] { return runtime.caller.player()->currentTrack().path == anchor; }, 5000),
             "The isolated player did not hold the selected recording");

@@ -62,6 +62,7 @@ public:
     void setLibraryServices(LibraryReader *reader, LibraryWriter *writer);
     void setCoreClient(CoreClient *client) { m_coreClient = client; }
     QString corePlaylistId(qint64 row) const;
+    QString playlistName(qint64 row) const;
     void selectCoreOccurrence(const QString &playlist, const QString &occurrence);
     void setSavedQueueEntries(const QVector<SavedQueuePlaylistEntry> &entries);
     void reloadPlaylists();
@@ -173,7 +174,7 @@ signals:
     // Emitted after a structural edit made directly in this view. MainWindow
     // uses it to rebuild a queue that is mirroring this playlist.
     void playlistItemsChanged(qint64 playlistId);
-    void corePlayRequested(QVector<Track> tracks, int start);
+    void corePlayRequested(QVector<Track> tracks, int start, qint64 sourcePlaylist);
     void coreQueueRequested(QVector<Track> tracks, bool playNext, bool temporary);
     void coreAddToPlaylistRequested(QVector<Track> tracks);
     void coreRatingRequested(Track track, int rating);

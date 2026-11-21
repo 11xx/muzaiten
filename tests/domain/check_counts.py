@@ -421,7 +421,7 @@ def schema3(pair):
                 "SELECT name FROM sqlite_master WHERE type='table' "
                 "AND name NOT GLOB 'ops_file_*' AND name NOT GLOB 'ops_binding_*' AND name NOT GLOB 'sqlite_*' "
                 "AND name NOT GLOB 'history_count_*' AND name!='ops_source_group' "
-                "AND name NOT GLOB 'ops_rating_*' AND name NOT IN ('ops_catalogue_revision','playlist','occurrence','playlist_history')"
+                "AND name NOT GLOB 'ops_rating_*' AND name NOT IN ('ops_catalogue_revision','playlist','occurrence','playlist_history','ops_queue_doc')"
             ).fetchall()
             return {table: db.execute(f'SELECT * FROM "{table}" ORDER BY 1').fetchall() for table, in tables}
 
@@ -444,11 +444,11 @@ def schema3(pair):
     assert pair.view("binding", listen=A5)["entry"]["recording"] == R
     assert old == [private_rows(path) for path in stores]
     assert original == [path.read_bytes() for path in witnesses]
-    for path, version in zip(stores, (14, 4), strict=True):
+    for path, version in zip(stores, (15, 4), strict=True):
         with closing(sqlite3.connect(path)) as db:
             assert db.execute("PRAGMA user_version").fetchone() == (version,)
             if path == pair.file:
-                for table in ("ops_rating_act", "ops_rating_intent", "ops_rating_publication"):
+                for table in ("ops_rating_act", "ops_rating_intent", "ops_rating_publication", "ops_queue_doc"):
                     assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
     assert pair.single("listen", identity("listen", 90), "-", R, 1234).split()[1] == "1"
     pair.verify()

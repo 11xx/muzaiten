@@ -118,6 +118,7 @@ public:
     explicit CoreClient(RuntimeHost &host, QObject *parent = nullptr);
     PlayerClient *player() const { return m_player; }
     BackendClient *backend() const { return m_backend; }
+    const QJsonObject &queueSnapshots() const { return m_queueSnapshots; }
     const PlayerSnapshot &snapshot() const { return m_snapshot; }
     const RuntimeEnvironment &environment() const { return m_environment; }
     bool isReady() const { return m_ready; }
@@ -182,6 +183,7 @@ signals:
     void scanBusyChanged(bool busy);
     void libraryChanged();
     void playlistsChanged();
+    void queueSnapshotsChanged();
     void tracksCommitted(QVector<Track> tracks);
     void tracksMarkedMissing(QStringList paths);
     void importMpdProgress(int imported, int total);
@@ -219,6 +221,7 @@ private:
     PlayerClient *m_player;
     BackendClient *m_backend;
     PlayerSnapshot m_snapshot;
+    QJsonObject m_queueSnapshots;
     QHash<QString, ScrobbleRemovalStatus> m_scrobbleRemovals;
     RuntimeEnvironment m_environment;
     Async::RequestId m_nextRequest = 0;

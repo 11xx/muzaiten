@@ -431,40 +431,6 @@ int chooseQueueSnapshot(QWidget *parent,
     return indexOk ? index : -1;
 }
 
-Track trackFromJson(const QJsonObject &root)
-{
-    Track track;
-    track.path = root.value(QStringLiteral("path")).toString();
-    track.parentDir = root.value(QStringLiteral("parentDir")).toString();
-    track.filename = root.value(QStringLiteral("filename")).toString(QFileInfo(track.path).fileName());
-    track.title = root.value(QStringLiteral("title")).toString();
-    track.artistName = root.value(QStringLiteral("artistName")).toString();
-    track.albumArtistName = root.value(QStringLiteral("albumArtistName")).toString();
-    track.albumTitle = root.value(QStringLiteral("albumTitle")).toString();
-    track.date = root.value(QStringLiteral("date")).toString();
-    track.originalDate = root.value(QStringLiteral("originalDate")).toString();
-    track.trackNumber = root.value(QStringLiteral("trackNumber")).toInt();
-    track.discNumber = root.value(QStringLiteral("discNumber")).toInt();
-    track.durationMs = root.value(QStringLiteral("durationMs")).toString().toLongLong();
-    track.rating0To100 = root.value(QStringLiteral("rating0To100")).toInt(Rating::unset);
-    track.effectiveRating0To100 = root.value(QStringLiteral("effectiveRating0To100")).toInt(track.rating0To100);
-    track.hasUserRating = root.value(QStringLiteral("hasUserRating")).toBool();
-    track.fileSize = root.value(QStringLiteral("fileSize")).toString().toLongLong();
-    track.missing = root.value(QStringLiteral("missing")).toBool(false);
-    track.codec = root.value(QStringLiteral("codec")).toString();
-    // Snapshots written before codec was persisted (and any other gap) fall back
-    // to the lower-cased file extension, which is exactly what the scanner stores
-    // — so DSD detection recovers immediately even for an old saved queue.
-    if (track.codec.isEmpty()) {
-        track.codec = QFileInfo(track.path).suffix().toLower();
-    }
-    track.sampleRateHz = root.value(QStringLiteral("sampleRateHz")).toInt();
-    track.bitrateKbps = root.value(QStringLiteral("bitrateKbps")).toInt();
-    track.channels = root.value(QStringLiteral("channels")).toInt();
-    track.bitDepth = root.value(QStringLiteral("bitDepth")).toInt();
-    return track;
-}
-
 QString cleanDirectoryPath(const QString &path)
 {
     const QString cleaned = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
@@ -676,6 +642,11 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     connect(m_player, &PlayerClient::radioActiveChanged, this, [this]() { syncRadioUiState(); });
     // Shuffle-percent persistence is handled by AppCore (state + MPRIS).
     connect(m_player, &PlayerClient::trackUnresolvable, this, [this](const Track &track) {
+        if (m_libraryReader->readsLocalCatalogue()) {
+            const auto title = track.title.isEmpty() ? track.path : track.title;
+            statusBar()->showMessage(QStringLiteral("No playable source for %1").arg(title), 8000);
+            return;
+        }
         QMessageBox::warning(this, QStringLiteral("Playback"),
                              QStringLiteral("Could not resolve a readable file for %1").arg(track.path));
     });
@@ -2554,10 +2525,11 @@ PlaylistView *MainWindow::ensurePlaylistView()
     connect(m_playlistView, &PlaylistView::playlistNotice, this, [this](const QString &text) {
         statusBar()->showMessage(text, 5000);
     });
-    connect(m_playlistView, &PlaylistView::corePlayRequested, this, [this](const QVector<Track> &tracks, int start) {
-        validateCatalogueTracks(tracks, [this, start](QVector<Track> current) {
-            replaceQueueWithTracks(current, start, QStringLiteral("queue"), 0, {});
-        });
+    connect(m_playlistView, &PlaylistView::corePlayRequested, this, [this](const QVector<Track> &tracks, int start, qint64 source) {
+        const auto id = m_playlistView->corePlaylistId(source);
+        if (id.isEmpty()) replaceQueueWithTracks(tracks, start);
+        else replaceQueueWithTracks(tracks, start, QStringLiteral("playlist"), source,
+            m_playlistView->playlistName(source), id);
     });
     connect(m_playlistView, &PlaylistView::coreQueueRequested, this,
         [this](const QVector<Track> &tracks, bool next, bool temporary) {
@@ -3148,7 +3120,8 @@ QVector<Track> MainWindow::tracksFromSnapshotObject(const QJsonObject &snapshot)
 {
     QVector<Track> tracks;
     for (const auto &value : snapshot.value(QStringLiteral("tracks")).toArray()) {
-        Track track = trackFromJson(value.toObject());
+        Track track = QueueSession::snapshotTrackFromJson(value.toObject());
+        track.queueOccurrenceId.clear();
         if (!track.path.isEmpty()) tracks.push_back(std::move(track));
     }
     return tracks;
@@ -3328,8 +3301,9 @@ void MainWindow::markQueueAsSpontaneous(const QString &id) { m_queueSnapshotStor
 
 bool MainWindow::queueIsPlaylistSourced() const
 {
-    return !m_libraryReader->readsLocalCatalogue() && m_queueSnapshotStore->sourceKind() == QStringLiteral("playlist")
-        && m_queueSnapshotStore->sourcePlaylistId() > 0;
+    return m_queueSnapshotStore->sourceKind() == QStringLiteral("playlist")
+        && (m_libraryReader->readsLocalCatalogue() ? !m_queueSnapshotStore->sourcePlaylistCoreId().isEmpty()
+                                                  : m_queueSnapshotStore->sourcePlaylistId() > 0);
 }
 
 void MainWindow::unlinkQueueFromPlaylist()
@@ -3411,8 +3385,8 @@ void MainWindow::enqueueValidatedTracks(const QVector<Track> &tracks, QueueAddMo
         return;
     }
     const bool coreRows = std::ranges::any_of(tracks, [](const Track &track) { return track.localFile || track.localCatalogue; });
-    bool suppressMirror = temporary || coreRows;
-    if (!suppressMirror && queueIsPlaylistSourced()) {
+    bool suppressMirror = temporary || (coreRows && !m_libraryReader->readsLocalCatalogue());
+    if (!suppressMirror && queueIsPlaylistSourced() && !m_libraryReader->readsLocalCatalogue()) {
         switch (promptPlaylistMirror(static_cast<int>(tracks.size()))) {
         case PlaylistMirrorChoice::Cancel:
             return;
@@ -3429,12 +3403,12 @@ void MainWindow::enqueueValidatedTracks(const QVector<Track> &tracks, QueueAddMo
 }
 
 void MainWindow::replaceQueueWithTracks(const QVector<Track> &tracks, int playIndex, const QString &sourceKind,
-                                       qint64 playlistId, const QString &sourceName)
+                                       qint64 playlistId, const QString &sourceName, const QString &coreId)
 {
     QVector<Track> playable = playableTracks(tracks, &playIndex);
     if (playable.isEmpty()) return;
     snapshotCurrentQueueAsPrevious();
-    m_queueSnapshotStore->setQueueIdentity(newQueueIdentity(), sourceKind, playlistId, sourceName);
+    m_queueSnapshotStore->setQueueIdentity(newQueueIdentity(), sourceKind, playlistId, sourceName, coreId);
     m_player->replaceAndPlay(playable, std::clamp(playIndex, 0, static_cast<int>(playable.size()) - 1));
 }
 
@@ -3889,7 +3863,7 @@ void MainWindow::configureSourceDirectories()
                     }
                 }
                 return true;
-            }, [this, context](Async::Result<bool> result) {
+            }, [this, context, updated](Async::Result<bool> result) {
                 context->deleteLater();
                 const bool refresh = std::exchange(m_librarySourcesChanging, false);
                 if (refresh && m_searchView) m_searchView->invalidateIndex(databasePath());
@@ -3902,6 +3876,7 @@ void MainWindow::configureSourceDirectories()
                     if (result.status == Async::Status::Failed) showStorageError(result.error.message);
                     return;
                 }
+                if (refresh) m_core->post([updated](AppCore &core) { core.queueSession()->setCoreSourceDirectories(updated); });
                 refreshArtists();
                 refreshLibraryFileExplorer();
                 statusBar()->showMessage(QStringLiteral("Source directories updated"), 3000);

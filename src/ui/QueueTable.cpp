@@ -705,7 +705,7 @@ QueueTable::QueueTable(QueueTablePreset preset, QWidget *parent)
             [this](const QVector<int> &rows, int destinationRow) {
                 CoreCommand command; command.kind = CoreCommand::Kind::MoveRows;
                 command.destination = destinationRow; command.row.queueRevision = m_dragRevision;
-                for (const int row : rows) command.rows.append(m_dragRows.value(row, RowRef{m_dragRevision, row, {}}));
+                for (const int row : rows) command.rows.append(m_dragRows.value(row, RowRef{m_dragRevision, row, {}, {}}));
                 emit queueCommandRequested(command);
             });
     connect(m_ratingDelegate, &StarRatingDelegate::ratingEdited, this, [this](const QModelIndex &index, int rating) {

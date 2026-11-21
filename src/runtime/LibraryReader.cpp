@@ -303,6 +303,8 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                             identity.recording = observed;
                             identity.observedRecording = observed;
                         }
+                        current.queueOccurrenceId = track.queueOccurrenceId;
+                        current.queueOccurrenceBody = track.queueOccurrenceBody;
                         applyLocalRating(core, current, recording, cancelled);
                         result.tracks.push_back(std::move(current));
                     }));
@@ -488,6 +490,7 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                                 identity.observedRecording = QString::fromUtf8(file.recording.data(), file.recording.size());
                             }, cancelled));
                         const auto canonicalId = QString::fromStdString(canonical);
+                        track.queueOccurrenceBody = item.coreBody;
                         applyLocalRating(core, track, canonicalId, cancelled);
                         item.effectiveRating0To100 = track.effectiveRating0To100;
                         if (track.localFile) {

@@ -20,9 +20,10 @@ public:
     QString queueId() const;
     QString sourceKind() const;
     qint64 sourcePlaylistId() const;
+    QString sourcePlaylistCoreId() const;
     QString sourceName() const;
     void setQueueIdentity(const QString &id, const QString &kind = QStringLiteral("queue"),
-                          qint64 playlistId = 0, const QString &name = {});
+                          qint64 playlistId = 0, const QString &name = {}, const QString &coreId = {});
     void setPlaylistMirrorSuppressed(bool suppressed);
     void saveQueueState();
     void scheduleQueueStateSave(bool immediate = false);

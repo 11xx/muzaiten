@@ -939,6 +939,11 @@ QString PlaylistView::corePlaylistId(qint64 row) const
     return m_playlists.value(row).coreId;
 }
 
+QString PlaylistView::playlistName(qint64 row) const
+{
+    return m_playlists.value(row).name;
+}
+
 void PlaylistView::selectCoreOccurrence(const QString &playlist, const QString &occurrence)
 {
     m_afterSelectorReload = [this, playlist, occurrence] {
@@ -1775,7 +1780,7 @@ void PlaylistView::playCurrentPlaylist()
     }
     if (usesCorePlaylists()) {
         const auto tracks = coreTracks(m_playlistItems.value(m_currentPlaylistId));
-        if (!tracks.isEmpty()) emit corePlayRequested(tracks, 0);
+        if (!tracks.isEmpty()) emit corePlayRequested(tracks, 0, m_currentPlaylistId);
         return;
     }
     QStringList paths;
@@ -1872,7 +1877,7 @@ void PlaylistView::playCurrentItem()
     int startIndex = 0;
     if (usesCorePlaylists()) {
         const auto tracks = selectedCoreTracks(true, &startIndex);
-        if (!tracks.isEmpty()) emit corePlayRequested(tracks, startIndex);
+        if (!tracks.isEmpty()) emit corePlayRequested(tracks, startIndex, m_currentPlaylistId);
         return;
     }
     const QStringList paths = selectedItemPaths(&startIndex);
@@ -1965,7 +1970,8 @@ void PlaylistView::showPlaylistMenu(const QPoint &pos)
             for (const auto *entry : selection)
                 tracks += coreTracks(m_playlistItems.value(entry->data(PlaylistIdRole).toLongLong()));
             if (!tracks.isEmpty()) {
-                menu.addAction(QStringLiteral("Play"), this, [this, tracks] { emit corePlayRequested(tracks, 0); });
+                const auto source = selection.size() == 1 ? selection.front()->data(PlaylistIdRole).toLongLong() : 0;
+                menu.addAction(QStringLiteral("Play"), this, [this, tracks, source] { emit corePlayRequested(tracks, 0, source); });
                 menu.addAction(QStringLiteral("Add to queue"), this, [this, tracks] { emit coreQueueRequested(tracks, false, false); });
                 menu.addAction(QStringLiteral("Play next"), this, [this, tracks] { emit coreQueueRequested(tracks, true, false); });
                 menu.addSeparator();

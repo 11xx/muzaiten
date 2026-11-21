@@ -545,15 +545,24 @@ void PlayerCore::appendAndPlay(const Track &track)
     }
 
     for (int index = 0; index < m_queue.size(); ++index) {
-        if (m_queue.at(index).path == track.path) {
-            // Reset before jumping so playAt's guard always clears any stale
-            // play-next boundary. Without this, a boundary that coincides with
-            // m_queue.size() (left over from playing the last track) would
-            // survive the guard check and spuriously badge all trailing entries.
-            m_playNextInsertIndex = -1;
-            playAt(index, true, false, /*explicitJump=*/true);
-            return;
+        auto &queued = m_queue[index];
+        if (queued.path != track.path) continue;
+        if (track.localFile) {
+            if (!queued.localFile || queued.localFile->id != track.localFile->id) continue;
+            if (queued.localCatalogue && track.localCatalogue
+                && queued.selectionKey() != track.selectionKey()) continue;
+            if (queued.queueOccurrenceBody.isEmpty() && queued.localFile != track.localFile) {
+                auto refreshed = track;
+                refreshed.queueOccurrenceId = queued.queueOccurrenceId;
+                if (!refreshed.localCatalogue) refreshed.localCatalogue = queued.localCatalogue;
+                queued = std::move(refreshed);
+                emit queueTracksChanged({index});
+            }
         }
+        // An explicit jump clears the previous play-next boundary.
+        m_playNextInsertIndex = -1;
+        playAt(index, true, false, /*explicitJump=*/true);
+        return;
     }
 
     emit aboutToAddTracks(QVector<Track>{track});
