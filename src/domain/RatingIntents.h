@@ -2,6 +2,8 @@
 
 #include "core/ScanFile.h"
 
+#include <QByteArray>
+
 #include <optional>
 #include <string>
 #include <vector>
@@ -12,13 +14,14 @@ inline constexpr unsigned maxRatingIntentPage = 128;
 
 enum class RatingIntentState {
     Pending, Candidate, BindingConflict, Offline, CaptureRequired, Unsupported, NeedsApply,
-    Ineligible, Superseded, Cancelled, Stale
+    Ineligible, Superseded, Cancelled, Stale, Matching, Published, Failed, Blocked, ExternalConflict
 };
 
 struct RatingSelection {
     std::string listener, recording, file;
     std::int64_t version;
     std::optional<int> exactFileRating;
+    std::optional<ScanReadWitness> selectedSource = {};
 };
 
 struct RatingTargetDecision {
@@ -33,6 +36,22 @@ struct RatingIntentStatus {
     std::optional<std::string> attempt;
 };
 
+struct RatingReviewRow {
+    RatingTargetDecision target;
+    std::optional<std::string> attempt;
+    std::string path, recording, edit;
+    std::optional<int> intended, observed;
+    std::optional<std::int64_t> version;
+    bool observedMissing = false;
+    QString title, observation;
+};
+
+struct RatingJournalEntry {
+    std::int64_t intent;
+    std::string attempt;
+    QByteArray manifest;
+};
+
 struct RatingMirrorClaim {
     std::int64_t intent;
     std::string attempt, generation, file, path, evidence;
@@ -40,6 +59,7 @@ struct RatingMirrorClaim {
     std::uint64_t frontier;
     ScanReadWitness witness;
     std::optional<unsigned> score;
+    std::optional<std::string> capturedContent = {};
     bool operator==(const RatingMirrorClaim &) const = default;
 };
 

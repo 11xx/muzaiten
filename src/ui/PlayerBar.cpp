@@ -624,7 +624,7 @@ PlayerBar::PlayerBar(QWidget *parent)
     QAction *syncCurrentTrackRatingTags = ratingTagsMenu->addAction(QStringLiteral("Sync current track rating to file"));
     QAction *syncCurrentArtistRatingTags = ratingTagsMenu->addAction(QStringLiteral("Sync current artist rated tracks"));
     QAction *syncAllSavedRatingTags = ratingTagsMenu->addAction(QStringLiteral("Sync all saved rated tracks"));
-    QAction *retryPendingRatingTags = ratingTagsMenu->addAction(QStringLiteral("Retry pending rating writes"));
+    QAction *retryPendingRatingTags = ratingTagsMenu->addAction(QStringLiteral("Pending rating writes"));
 
     auto *playbackMenu = new QMenu(QStringLiteral("Playback"), this);
     QAction *findCurrentTrack = playbackMenu->addAction(QStringLiteral("Find current track in library"));

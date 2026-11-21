@@ -28,8 +28,12 @@
   audio bytes. Opus captures keep first-stream fields separate from
   qualified whole-file ratings.
 - Direct recording ratings in the isolated runtime commit exact Core
-  revisions and guarded per-file mirror intents together. Private workers
-  can verify disposable stages under an installation-local claim.
+  revisions and guarded per-file mirror intents together. The file worker
+  verifies set and clear operations, preserves supported source metadata,
+  and reconciles interrupted publication in the same installation. The
+  pending rating writes dialog shows file outcomes and offers explicit
+  Apply and Keep file for individual rows. Core schema 12 preserves the
+  binding and scanner state from Core schema 11.
 
 - The isolated runtime can resolve an occurrence and its upcoming sources
   from a Core-published snapshot of accepted bindings. Source decisions

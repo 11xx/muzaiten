@@ -2,6 +2,7 @@
 
 #include "app/StorePathChecks.h"
 #include "domain/CoreSchema.h"
+#include "core/ScanReadWitness.h"
 #include "domain/FilePlacementsSql.h"
 #include "domain/FileCapturesSql.h"
 #include "domain/binding/BindingWriter.h"
@@ -650,11 +651,11 @@ CoreResult<std::optional<CoreStore::CurrentFileCapture>> CoreStore::currentFileC
             std::string(row.text(4)), std::string(row.text(5)),
             row.null(6) ? std::nullopt : std::optional(std::string(row.text(6))),
             musicdata::Bytes(raw.begin(), raw.end()), row.integer(8), {}};
-        if (db->version >= schemaVersion) {
-            Query witness(db->sql, R"(SELECT w.native FROM identity i
-                JOIN ops_file_read_witness w ON w.file_rid=i.rid AND w.version=?2 WHERE i.public_id=?1)",
+        if (db->version >= bindingSchemaVersion) {
+            Query witness(db->sql, R"(SELECT w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds FROM identity i
+                JOIN ops_binding_content w ON w.file_rid=i.rid AND w.version=?2 WHERE i.public_id=?1)",
                 file, result.version);
-            if (witness.next()) result.witness = decodeFileWitness(witness.bytes(0));
+            if (witness.next()) result.witness = readNativeCapture(witness, 0, result.signature);
         }
         const auto ids = musicdata::decodeRecord(row.bytes(9));
         const auto *references = musicdata::get<musicdata::Value::Map>(&ids);
@@ -673,6 +674,137 @@ CoreResult<std::optional<RatingSelection>> CoreStore::ratingSelection(std::strin
         std::optional<Transaction> read;
         if (db->writable) read.emplace(db->sql, false);
         return selectFileRating(db->sql, path);
+    });
+}
+
+CoreResult<std::vector<RatingReviewRow>> CoreStore::ratingReview(std::optional<std::int64_t> before) const
+{
+    return storeResult([&] {
+        if (!db || db->version < schemaVersion) fail(CoreErrorCode::Unopened, "Rating store is unavailable");
+        return readRatingReview(db->sql, before);
+    });
+}
+
+CoreResult<std::vector<RatingJournalEntry>> CoreStore::ratingJournals(std::int64_t after) const
+{
+    return storeResult([&] {
+        if (!db || db->version < schemaVersion) fail(CoreErrorCode::Unopened, "Rating store is unavailable");
+        std::vector<RatingJournalEntry> result;
+        if (!localRatingInstallation(db->sql)) return result;
+        Query rows(db->sql, R"(SELECT p.intent,p.attempt,p.manifest
+            FROM ops_rating_publication p JOIN ops_rating_intent i ON i.intent=p.intent
+            JOIN ops_rating_act a ON a.edit=i.edit
+            WHERE p.intent>?1 AND p.settled=0 AND a.installation=?2 AND a.generation=?3
+            ORDER BY p.intent LIMIT ?4)", after, sqlite3_db_filename(db->sql.get(), "main"),
+            readInstallation(db->sql).localGeneration, maxRatingIntentPage);
+        while (rows.next()) {
+            const auto bytes = rows.bytes(2);
+            result.push_back({rows.integer(0), std::string(rows.text(1)),
+                QByteArray(reinterpret_cast<const char *>(bytes.data()), static_cast<qsizetype>(bytes.size()))});
+        }
+        return result;
+    });
+}
+
+CoreResult<void> CoreStore::recordRatingJournal(const RatingMirrorClaim &claim, const QByteArray &manifest)
+{
+    return storeResult([&] {
+        if (!db || !db->writable) fail(CoreErrorCode::WrongOwner, "Rating journal requires the owner");
+        Transaction tx(db->sql);
+        if (readRatingClaim(db->sql, claim.intent, claim.attempt) != claim)
+            fail(CoreErrorCode::StaleRevision, "Rating claim changed before recording the prepared file");
+        if (manifest.isEmpty() || manifest.size() > 8192)
+            fail(CoreErrorCode::ResourceRefused, "Rating journal entry exceeds the proof limit");
+        write(db->sql, "INSERT INTO ops_rating_publication(intent,attempt,manifest) VALUES(?1,?2,?3)",
+            claim.intent, claim.attempt, musicdata::ByteView(reinterpret_cast<const std::uint8_t *>(manifest.constData()),
+                static_cast<std::size_t>(manifest.size())));
+        tx.commit();
+    });
+}
+
+CoreResult<void> CoreStore::fenceRatingPublication(const RatingMirrorClaim &claim, const std::function<void()> &publish)
+{
+    return storeResult([&] {
+        if (!db || !db->writable) fail(CoreErrorCode::WrongOwner, "Rating publication requires the owner");
+        Transaction tx(db->sql);
+        if (readRatingClaim(db->sql, claim.intent, claim.attempt) != claim
+            || !Query(db->sql, "SELECT 1 FROM ops_rating_publication WHERE intent=?1 AND attempt=?2 AND settled=0",
+                claim.intent, claim.attempt).next())
+            fail(CoreErrorCode::StaleRevision, "Rating authorization changed before publication");
+        publish();
+        tx.commit();
+    });
+}
+
+CoreResult<void> CoreStore::settleRatingPublication(std::int64_t intent, std::string_view attempt,
+    RatingIntentState state, bool journal, const RatingPublicationRead *published)
+{
+    return storeResult([&] {
+        if (!db || !db->writable || !localRatingInstallation(db->sql))
+            fail(CoreErrorCode::WrongOwner, "Rating completion requires the local owner");
+        Transaction tx(db->sql);
+        Query held(db->sql, R"(SELECT i.disposition,i.attempt,p.attempt,p.settled,i.file_rid,i.version
+            FROM ops_rating_intent i LEFT JOIN ops_rating_publication p ON p.intent=i.intent
+            WHERE i.intent=?1)", intent);
+        if (!held.next() || (journal ? held.text(2) != attempt : held.text(1) != attempt || !held.null(2)))
+            fail(CoreErrorCode::StaleRevision, "Rating attempt changed before completion");
+        if (journal && held.integer(3)) return;
+
+        CatalogueCommit captureChange;
+        std::optional<CompleteFileCapture> capture;
+        const auto matches = [&] {
+            return published && scanPathWitness(published->tags.path.toStdString()) == published->witness;
+        };
+        if (state == RatingIntentState::Published && !matches())
+            state = RatingIntentState::ExternalConflict;
+        if (state == RatingIntentState::Published) {
+            const auto packed = encodeRatingWitness(published->witness);
+            write(db->sql, "UPDATE ops_rating_intent SET delivered_native=?2 WHERE intent=?1", intent, musicdata::ByteView(packed));
+            Query placement(db->sql, R"(SELECT p.root,r.epoch,r.absolute_path,p.relative_path
+                FROM ops_file_placement p JOIN ops_file_root r ON r.root=p.root
+                WHERE p.file_rid=?1 AND p.version=?2 AND p.present=1 AND p.pending=0
+                AND NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=p.root))",
+                held.integer(4), held.integer(5));
+            if (placement.next()) {
+                const FileScanToken root{placement.integer(0), placement.integer(1), readInstallation(db->sql).localGeneration};
+                const std::string rel(placement.text(3));
+                const auto expectedPath = std::string(placement.text(2)) + (placement.text(2) == "/" ? "" : "/") + rel;
+                if (expectedPath == published->tags.path.toStdString()) {
+                    const UpdateFilePlacements update{root, {{rel, held.integer(5), published->witness.signature, true}}};
+                    auto changed = updateFilePlacements(db->sql, update, {});
+                    if (changed.handles.size() == 1) {
+                        capture.emplace(CompleteFileCapture{{root, rel, changed.handles.front(), published->witness.signature},
+                            published->witness, published->tags});
+                        admitFileCapture(db->sql, *capture, {}, captureChange);
+                    }
+                }
+            }
+        }
+        const auto delivered = state == RatingIntentState::Matching || state == RatingIntentState::Published;
+        const auto previous = static_cast<RatingIntentState>(held.integer(0));
+        if (previous == RatingIntentState::Pending
+            || (journal && delivered && (previous == RatingIntentState::Superseded || previous == RatingIntentState::Cancelled))
+            || (journal && state == RatingIntentState::ExternalConflict)) {
+            write(db->sql, "UPDATE ops_rating_intent SET disposition=?2 WHERE intent=?1",
+                intent, static_cast<RowId>(state));
+        }
+        if (state == RatingIntentState::Pending)
+            write(db->sql, "UPDATE ops_rating_intent SET attempt=NULL,claimed_frontier=NULL WHERE intent=?1", intent);
+        if (journal) {
+            if (state == RatingIntentState::Matching || state == RatingIntentState::Published
+                || state == RatingIntentState::ExternalConflict)
+                write(db->sql, "UPDATE ops_rating_publication SET settled=1 WHERE intent=?1", intent);
+            else
+                write(db->sql, "DELETE FROM ops_rating_publication WHERE intent=?1", intent);
+        }
+        if (capture) {
+            db->sources.commit(tx, captureChange, {}, [&] { verifyFileRead(db->sql, *capture); });
+            PairProtocol::publish(*this);
+        } else {
+            if (state == RatingIntentState::Published && !matches())
+                fail(CoreErrorCode::StaleRevision, "Published rating changed before acknowledgement");
+            tx.commit();
+        }
     });
 }
 

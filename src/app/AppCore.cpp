@@ -3279,9 +3279,15 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         const Track rated = m_player->currentTrack();
         if (m_coreScanStore) {
             auto reply = m_ipc->deferReply();
-            m_ratingSyncService->applyIsolatedRating(rated, rating, [status, error, reply = std::move(reply)](QString failure) {
+            m_ratingSyncService->applyIsolatedRating(rated, rating, [status, error, reply = std::move(reply)](RatingEditAck result) {
                 if (!reply) return;
-                reply(failure.isEmpty() ? status() : error(failure));
+                if (!result.error.isEmpty()) return reply(error(result.error));
+                auto message = status();
+                message.insert(QStringLiteral("ratingEdit"), QJsonObject{
+                    {QStringLiteral("id"), result.edit}, {QStringLiteral("file"), result.file},
+                    {QStringLiteral("recording"), result.recording},
+                    {QStringLiteral("value"), result.rating < 0 ? QJsonValue(QJsonValue::Null) : QJsonValue(result.rating)}});
+                reply(message);
             });
             return {};
         }

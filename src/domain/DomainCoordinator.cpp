@@ -451,6 +451,42 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreComm
         }, std::move(reply), pendingCore, *bytes, invalidated);
 }
 
+CoreResult<DomainRequest> DomainCoordinator::recordRatingJournal(QObject *requester, RatingMirrorClaim claim,
+    QByteArray manifest, Ready reply)
+{
+    assertFrontend();
+    if (phase != Phase::Ready || pendingCore >= maxPending)
+        return std::unexpected(admissionError(phase == Phase::Ready, pendingCore >= maxPending));
+    return dispatch<void>(lanes->core, requester,
+        [claim = std::move(claim), manifest = std::move(manifest)](CoreStore &store, const auto &) {
+            return store.recordRatingJournal(claim, manifest);
+        }, std::move(reply), pendingCore);
+}
+
+CoreResult<DomainRequest> DomainCoordinator::fenceRatingPublication(QObject *requester, RatingMirrorClaim claim,
+    std::function<void()> publish, Ready reply)
+{
+    assertFrontend();
+    if (phase != Phase::Ready || pendingCore >= maxPending)
+        return std::unexpected(admissionError(phase == Phase::Ready, pendingCore >= maxPending));
+    return dispatch<void>(lanes->core, requester,
+        [claim = std::move(claim), publish = std::move(publish)](CoreStore &store, const auto &) {
+            return store.fenceRatingPublication(claim, publish);
+        }, std::move(reply), pendingCore);
+}
+
+CoreResult<DomainRequest> DomainCoordinator::settleRatingPublication(QObject *requester, std::int64_t intent,
+    std::string attempt, RatingIntentState state, bool journal, std::shared_ptr<const RatingPublicationRead> published, Ready reply)
+{
+    assertFrontend();
+    if (phase != Phase::Ready || pendingCore >= maxPending)
+        return std::unexpected(admissionError(phase == Phase::Ready, pendingCore >= maxPending));
+    return dispatch<void>(lanes->core, requester,
+        [intent, attempt = std::move(attempt), state, journal, published = std::move(published)](CoreStore &store, const auto &) {
+            return store.settleRatingPublication(intent, attempt, state, journal, published.get());
+        }, std::move(reply), pendingCore);
+}
+
 CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ListenCommand command, ListenReply reply)
 {
     assertFrontend();

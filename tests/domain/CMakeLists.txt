@@ -52,6 +52,10 @@ target_link_libraries(test_domain_source_index PRIVATE muzaiten_app Qt6::Test ${
 add_test(NAME test_domain_source_index COMMAND test_domain_source_index)
 add_test(NAME test_domain_core_scanner COMMAND test_domain_source_index --core-scan)
 add_test(NAME test_domain_rating_intents COMMAND test_domain_source_index --rating-intents)
+add_test(NAME test_domain_rating_publication
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/../scanner/check_rating_publication.py"
+        "$<TARGET_FILE:test_domain_source_index>")
+set_tests_properties(test_domain_rating_publication PROPERTIES TIMEOUT 120)
 add_test(NAME test_domain_scanner_migration
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_scanner_migration.py"
         "$<TARGET_FILE:test_domain_source_index>")

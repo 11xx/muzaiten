@@ -27,6 +27,7 @@ class DomainCoordinator;
 struct DomainStoreFixture;
 struct CoreCommand;
 struct ApplyFileBindings;
+struct RatingPublicationRead;
 struct CoreCommandOutcome;
 
 enum class CoreErrorCode {
@@ -231,6 +232,8 @@ public:
     CoreResult<std::optional<CurrentFileCapture>> currentFileCapture(std::string_view file) const;
 
     CoreResult<std::optional<RatingSelection>> ratingSelection(std::string_view absolutePath) const;
+    CoreResult<std::vector<RatingReviewRow>> ratingReview(std::optional<std::int64_t> before) const;
+    CoreResult<std::vector<RatingJournalEntry>> ratingJournals(std::int64_t after = 0) const;
     CoreResult<std::vector<RatingIntentStatus>> ratingIntents(std::string_view edit,
         std::int64_t after = 0, unsigned limit = maxRatingIntentPage) const;
     CoreResult<RatingMirrorClaim> ratingMirrorClaim(std::int64_t intent, std::string_view attempt) const;
@@ -291,6 +294,10 @@ private:
         const std::function<bool()> &cancelled = {});
     CoreResult<CoreCommandOutcome> execute(const CoreCommand &command, const std::function<bool()> &cancelled,
         bool &invalidated);
+    CoreResult<void> recordRatingJournal(const RatingMirrorClaim &claim, const QByteArray &manifest);
+    CoreResult<void> fenceRatingPublication(const RatingMirrorClaim &claim, const std::function<void()> &publish);
+    CoreResult<void> settleRatingPublication(std::int64_t intent, std::string_view attempt, RatingIntentState state,
+        bool journal, const RatingPublicationRead *published);
     void startSourceIndex(std::shared_ptr<std::atomic<std::shared_ptr<const SourceIndex>>> output,
         const GenerationId &generation, const std::function<bool()> &cancelled);
     void commitSources(detail::Transaction &tx, const CatalogueCommit &change,

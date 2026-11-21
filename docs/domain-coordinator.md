@@ -430,47 +430,55 @@ does not transfer that authority or grant trust to its emitter.
 
 ### Isolated recording ratings
 
-The isolated runtime resolves the selected path to its current accepted
-Core recording and capture version. A direct rating set or clear uses the
-installation listener and its original annotation keys. The annotation
-revisions, per-file target decisions and command receipt commit together.
-Lost replies can be replayed with the original edit ID and selection.
-Reusing the ID for a generic or imported act, a different selection, or a
-different value is refused. Preferences and release ratings have separate
-authority. The runtime announces the exact score after Core commits, with
-star quantization confined to presentation.
+The isolated runtime resolves the selected path to an accepted Core
+recording, file identity, capture version and native file witness. A direct
+set or clear uses the installation listener and its original annotation
+keys. The annotation revisions, per-file target decisions and command
+receipt commit together. A repeated command returns those original
+decisions and revisions. The runtime acknowledgement carries the edit,
+file, recording and exact selected value. Stars use presentation steps.
 
-A local act records every held eligible file and dispositions for
-candidate, conflicting, unavailable, unverified and unsupported copies.
-The selected path identifies the recording. Playback source ordering
-does not determine recipients. A copy first encountered after an earlier
-recording rating, or a copy whose verified binding or native witness
-changed since its prior intent, can require explicit Apply. Reading a tag,
-including an absent tag, creates no annotation or executable intent.
+A local act records its held eligible files and classifies candidate,
+conflicting, unavailable, unverified and unsupported copies. Target
+qualification uses accepted file bindings. Playback source order governs
+playback. Capture and binding changes provide observations with their own
+provenance. A divergent file can require explicit Apply.
 
-Private capture witnesses include device, inode and change time alongside
-size and modification time. An equal-tag reread records its fresh witness
-without changing the held evidence identity. Older captures require a
-native reread before they can authorize preparation. Captures, bindings,
-annotation revisions and attempts are checked at the current cut. Each
-alias used to authorize the edit must retain an originally cited acceptance.
-Rejoining the same members through a later decision requires fresh mirror
-authorization. The original rating revisions remain readable.
+Core schema 12 adds private rating operations to the Core 11 binding
+schema. The file capture uses the binding scanner's versioned native
+witness for device, inode and change time alongside size and modification
+time. An equal-tag reread records the fresh witness under the held
+evidence identity. A capture needs a native witness for file preparation.
+When the capture holds a whole-file proof, the selected bytes must match
+that proof. Each alias used to authorize the edit must retain an originally cited
+acceptance. The original annotation revisions remain addressable when
+their subjects split.
 
-A private worker can page an edit's decisions or the pending queue at the
-current cut. It claims an intent with a unique command ID. Retry replaces
-the recorded attempt by compare-and-set. Cancellation and supersession
-invalidate the old attempt. Prepared stages are disposable and return the
-before and after evidence for the specific claim. The worker reopens Core
-after the file IO and confirms the claim, source identity and prepared
-output. Files with multiple hard links cannot be prepared through this
-route. A private stage has its own owner and mode. Publishing a stage would
-require a separate policy for ownership, permissions, extended attributes
-and link topology as well as crash recovery.
+The file lane prepares a same-filesystem candidate with the source's
+owner, group, permission bits, access ACL and supported user extended
+attributes. Publication requires an owned, writable regular file with
+one link and a parent reached without symbolic links. Unsupported inode flags,
+extended attributes and layouts produce a scoped refusal. The worker
+syncs the staged file and directories, then commits a private manifest
+with the native identities and whole-file digests.
 
-The intact installation retains committed intents across normal restart.
-Portable imports cannot restore executable jobs. Rating intent and
-native-witness tables are private Core operations. The isolated runtime
-records no legacy rating event and its legacy tag-sync, retry and album
-rating actions do not open a tag worker. Source publication and
-user-facing Apply are separate operations.
+The serialized Core writer revalidates the claim before the short
+filesystem operation. The operation holds exclusive Linux file leases
+and moves the original to an unused private name before moving the
+prepared inode into the vacated path. Both moves require an empty
+destination. A conflicting file at either destination is preserved.
+The original remains available in the private work directory. The
+file lane verifies the actual path, original and published bytes and
+attributes, and syncs the directories before Core commits completion.
+A published file also gets a targeted native capture when its placement
+still has the expected version.
+
+Restart on the same installation reconciles a committed manifest
+against the named inodes and bytes. A vacant source path with the
+original and unused output still held can be restored to the original
+inode. A verified publication completes against its existing bytes.
+An unexplained source, replacement or missing artifact stays in
+conflict. Catalogue exports carry no executable operation or authority.
+The runtime schedules work from edits, explicit resolution and startup.
+The paired owner serializes edits, claims, cancellations and the
+filesystem operation. Verifying audio bytes runs on the file lane.

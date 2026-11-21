@@ -6,8 +6,8 @@
 
 namespace muzaiten::domain::detail {
 
-void keepFileWitness(const Database &db, RowId file, RowId version, const ScanReadWitness &witness);
-ScanReadWitness decodeFileWitness(musicdata::ByteView bytes);
+musicdata::Bytes encodeRatingWitness(const ScanReadWitness &witness);
+std::optional<ScanReadWitness> readNativeCapture(const Query &row, int offset, ScanFileSignature signature);
 
 void checkLocalRatingSelection(const Database &db, const RatingSelection &selected, const AliasGroup &subjects,
     const std::function<bool()> &cancelled);
@@ -19,5 +19,7 @@ std::vector<RatingIntentStatus> readRatingIntents(const Database &db, std::strin
     unsigned limit);
 RatingMirrorClaim readRatingClaim(const Database &db, RowId intent, std::string_view attempt);
 void changeRatingIntent(const Database &db, const ChangeRatingIntent &change, std::string_view attempt);
+std::vector<RatingReviewRow> readRatingReview(const Database &db, std::optional<RowId> before);
+bool localRatingInstallation(const Database &db);
 
 }

@@ -330,3 +330,14 @@ If the library database rejects a batch, the scan or fill stops there: the
 status bar shows one `Scan failed: …` or `Metadata fill stopped: …` message, a
 source directory records it as its last-scan status, and a stopped fill waits
 for the next scan instead of retrying the same files.
+
+## File ratings in the isolated catalogue
+
+Use **File → Rating tags → Pending rating writes** to inspect each file
+in a recording edit. The list shows the intended score or clear, the
+latest captured observation and the file's outcome. Select a row and use
+**Apply** to authorize writing the intended rating to that copy after its
+current binding and capture are checked. Use **Keep file** to decline
+the selected write. An exact score of 0 is a rating. Clear removes the
+two interpreted rating tags. Applying a file rating leaves the recording's
+already committed rating in place.

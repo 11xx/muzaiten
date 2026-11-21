@@ -54,10 +54,15 @@ std::expected<CoreRatingStage, CoreRatingStageError> prepareCoreRatingMirror(
 {
     auto work = readWork(path, intent, attempt);
     if (!work) return std::unexpected(CoreRatingStageError(std::move(work.error())));
-    if (!sourceStillSelected(work->claim))
-        return refuse(CoreErrorCode::StaleRevision, "Rating source changed or has multiple hard links");
+    struct stat selected {};
+    if (lstat(work->claim.path.c_str(), &selected) != 0 || scanReadWitness(selected) != work->claim.witness)
+        return refuse(CoreErrorCode::StaleRevision, "Rating source changed");
+    if (selected.st_nlink != 1)
+        return refuse(CoreErrorCode::UnsafePath, "Rating source has multiple hard links");
     auto source = captureRatingMirrorSource(work->claim.path, work->claim.witness, work->archive);
     if (!source) return std::unexpected(CoreRatingStageError(std::move(source.error())));
+    if (work->claim.capturedContent && source->file().bytes.whole.toHex().toStdString() != work->claim.capturedContent)
+        return refuse(CoreErrorCode::StaleRevision, "Rating source differs from its captured content proof");
     const auto root = QFile::encodeName(privateStageRoot);
     struct stat info {};
     if (!QDir::isAbsolutePath(privateStageRoot) || root.contains('\0') || lstat(root.constData(), &info) != 0

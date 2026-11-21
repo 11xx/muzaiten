@@ -577,7 +577,7 @@ CoreCommandOutcome previousOutcome(const Query &row)
             if (!target || target->size() != 3)
                 fail(CoreErrorCode::Storage, "Invalid Core rating target");
             const auto *state = get<std::uint64_t>(&(*target)[2]);
-            if (!state || *state > static_cast<unsigned>(RatingIntentState::Ineligible))
+            if (!state || *state > static_cast<unsigned>(RatingIntentState::ExternalConflict))
                 fail(CoreErrorCode::Storage, "Invalid Core rating target state");
             outcome.ratingTargets.push_back({receiptNumber(&target->front()), std::string(asText((*target)[1])),
                 static_cast<RatingIntentState>(*state)});
@@ -653,11 +653,17 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             for (const auto *id : {&edit->listener, &edit->subject, &local->selected.file})
                 hash.add(QByteArrayView(*id));
             hash.add(local->selected.version);
+            if (local->selected.selectedSource) {
+                const auto native = encodeRatingWitness(*local->selected.selectedSource);
+                hash.add(QByteArrayView(reinterpret_cast<const char *>(native.data()), static_cast<qsizetype>(native.size())));
+            }
             body = hash.result(HashedAct::LocalRating);
         }
     } else if (intent) {
         if (intent->intent <= 0 || (intent->action != ChangeRatingIntent::Action::Claim
-            && intent->action != ChangeRatingIntent::Action::Cancel))
+            && intent->action != ChangeRatingIntent::Action::Cancel && intent->action != ChangeRatingIntent::Action::Apply)
+            || (intent->action == ChangeRatingIntent::Action::Apply
+                ? intent->observedVersion.value_or(0) <= 0 : intent->observedVersion.has_value()))
             fail(CoreErrorCode::Rejected, "Invalid rating intent operation");
         CommandFingerprint hash;
         hash.add(intent->intent);
@@ -667,6 +673,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             if (intent->previousAttempt->empty()) fail(CoreErrorCode::Rejected, "Empty rating attempt");
             hash.add(QByteArrayView(*intent->previousAttempt));
         }
+        if (intent->observedVersion) hash.add(*intent->observedVersion);
         body = hash.result(HashedAct::RatingIntent);
     } else if (batch) {
         body = fingerprint(*batch, cancelled);

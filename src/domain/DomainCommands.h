@@ -61,9 +61,10 @@ struct EditLocalRating {
 };
 
 struct ChangeRatingIntent {
-    enum class Action { Claim, Cancel } action;
+    enum class Action { Claim, Cancel, Apply } action;
     std::int64_t intent;
     std::optional<std::string> previousAttempt;
+    std::optional<std::int64_t> observedVersion = {};
 };
 
 struct FileTagCapture {
@@ -74,6 +75,11 @@ struct FileTagCapture {
     int bitrate, sampleRate, channels, bitDepth;
     QByteArray archive;
     qint64 archiveSize;
+};
+
+struct RatingPublicationRead {
+    ScanReadWitness witness;
+    FileTagCapture tags;
 };
 
 struct CompleteFileCapture {

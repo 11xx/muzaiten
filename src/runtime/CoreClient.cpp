@@ -167,6 +167,7 @@ CoreClient::CoreClient(RuntimeHost &host, QObject *parent)
     connect(&host, &RuntimeHost::importPlaylistFinished, this, &CoreClient::importPlaylistFinished);
     connect(&host, &RuntimeHost::importDropFinished, this, &CoreClient::importDropFinished);
     connect(&host, &RuntimeHost::ratingChanged, this, &CoreClient::ratingChanged);
+    connect(&host, &RuntimeHost::ratingQueueChanged, this, &CoreClient::ratingQueueChanged);
     connect(&host, &RuntimeHost::ratingProgress, this, &CoreClient::ratingProgress);
     connect(&host, &RuntimeHost::ratingFinished, this, &CoreClient::ratingFinished);
     connect(&host, &RuntimeHost::albumRatingChanged, this, &CoreClient::albumRatingChanged);

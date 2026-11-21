@@ -1,0 +1,445 @@
+#include "scanner/RatingFilePublication.h"
+
+#include "core/ScanReadWitness.h"
+
+#include <QIODevice>
+#include <QCryptographicHash>
+#include <QDataStream>
+#include <QScopeGuard>
+
+#include <algorithm>
+#include <cerrno>
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <linux/openat2.h>
+#include <map>
+#include <signal.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
+#include <sys/xattr.h>
+#include <unistd.h>
+
+namespace muzaiten::scanner {
+namespace {
+
+using State = RatingFilePublication::State;
+constexpr auto maxAttributes = 128 * 1024;
+constexpr auto maxAttributeNames = 64 * 1024;
+constexpr auto sourceFlags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+
+class Descriptor {
+public:
+    explicit Descriptor(int descriptor = -1) : fd(descriptor) {}
+    ~Descriptor() { if (fd >= 0) close(fd); }
+    Descriptor(const Descriptor &) = delete;
+
+    explicit operator bool() const { return fd >= 0; }
+    operator int() const { return fd; }
+
+    std::optional<struct stat> info() const
+    {
+        struct stat result {};
+        if (fstat(fd, &result) != 0) return {};
+        return result;
+    }
+    std::optional<ScanReadWitness> witness() const
+    {
+        const auto value = info();
+        return value ? scanReadWitness(*value) : std::nullopt;
+    }
+
+private:
+    int fd;
+};
+
+struct Target {
+    explicit Target(const std::string &path)
+        : folder(path.substr(0, std::max<std::size_t>(1, path.rfind('/')))),
+          name(path.substr(path.rfind('/') + 1)), parent(openFolder(folder))
+    {}
+
+    bool present() const { return parent && !name.empty(); }
+
+    bool anchored(std::uint64_t device, std::uint64_t inode) const
+    {
+        const Descriptor fresh(openFolder(folder));
+        const auto info = parent.info(), again = fresh.info();
+        return info && again && info->st_dev == device && info->st_ino == inode
+            && again->st_dev == device && again->st_ino == inode;
+    }
+
+    static int openFolder(const std::string &path)
+    {
+        const open_how how{.flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+            .mode = 0, .resolve = RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS};
+        return static_cast<int>(syscall(SYS_openat2, AT_FDCWD, path.c_str(), &how, sizeof(how)));
+    }
+
+    const std::string folder, name;
+    const Descriptor parent;
+};
+
+bool sameObject(const std::optional<ScanReadWitness> &actual, const ScanReadWitness &expected)
+{
+    return actual && actual->signature == expected.signature
+        && actual->device == expected.device && actual->inode == expected.inode;
+}
+
+std::optional<ScanReadWitness> named(int parent, const char *name)
+{
+    struct stat info {};
+    if (fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) != 0) return {};
+    return scanReadWitness(info);
+}
+
+bool absent(int parent, const char *name)
+{
+    struct stat info {};
+    return fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT;
+}
+
+bool transfer(int from, const char *name, int to, const char *destination)
+{
+    return renameat2(from, name, to, destination, RENAME_NOREPLACE) == 0;
+}
+
+bool safeSide(const Descriptor &side, std::uint64_t device, std::uint64_t inode)
+{
+    const auto info = side.info();
+    return info && S_ISDIR(info->st_mode) && info->st_dev == device && info->st_ino == inode
+        && info->st_uid == geteuid() && (info->st_mode & 0777) == 0700;
+}
+
+struct Attributes {
+    std::uint32_t owner, group, mode;
+    std::map<QByteArray, QByteArray> extended;
+
+    QByteArray fingerprint() const
+    {
+        QByteArray encoded;
+        QDataStream stream(&encoded, QIODevice::WriteOnly);
+        stream.setVersion(QDataStream::Qt_6_0);
+        stream << owner << group << mode;
+        for (const auto &[key, value] : extended) stream << key << value;
+        return QCryptographicHash::hash(encoded, QCryptographicHash::Sha256);
+    }
+};
+
+std::optional<Attributes> metadata(const Descriptor &file)
+{
+    const auto info = file.info();
+    if (!info || !S_ISREG(info->st_mode) || info->st_nlink != 1 || info->st_uid != geteuid()
+        || (info->st_mode & (S_ISUID | S_ISGID | S_ISVTX))) return {};
+    int flags = 0;
+    if (ioctl(file, FS_IOC_GETFLAGS, &flags) < 0 || (flags & ~FS_EXTENT_FL)) return {};
+    Attributes result{info->st_uid, info->st_gid, info->st_mode & 0777, {}};
+    QByteArray list(maxAttributeNames, Qt::Uninitialized);
+    const auto length = flistxattr(file, list.data(), static_cast<std::size_t>(list.size()));
+    if (length < 0) return {};
+    list.truncate(length);
+    qsizetype total = list.size();
+    for (const auto &key : list.split('\0')) {
+        if (key.isEmpty()) continue;
+        if (!key.startsWith("user.") && key != "system.posix_acl_access") return {};
+        const auto size = fgetxattr(file, key.constData(), nullptr, 0);
+        if (size < 0 || size > maxAttributes - total) return {};
+        QByteArray value(size, Qt::Uninitialized);
+        if (fgetxattr(file, key.constData(), value.data(), value.size()) != size) return {};
+        result.extended.emplace(key, std::move(value));
+        total += size;
+    }
+    return result;
+}
+
+bool setMetadata(const Descriptor &file, const Attributes &source)
+{
+    if (fchown(file, source.owner, source.group) != 0 || fchmod(file, source.mode) != 0) return false;
+    const auto existing = metadata(file);
+    if (!existing) return false;
+    for (const auto &[key, value] : existing->extended)
+        if (!source.extended.contains(key) && fremovexattr(file, key.constData()) != 0) return false;
+    for (const auto &[key, value] : source.extended)
+        if (fsetxattr(file, key.constData(), value.constData(), value.size(), 0) != 0) return false;
+    const auto applied = metadata(file);
+    return applied && applied->fingerprint() == source.fingerprint();
+}
+
+QByteArray digest(const Descriptor &source, int destination = -1)
+{
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    QByteArray buffer(256 * 1024, Qt::Uninitialized);
+    for (;;) {
+        const auto read = ::read(source, buffer.data(), buffer.size());
+        if (read < 0 && errno == EINTR) continue;
+        if (read < 0) return {};
+        if (read == 0) return hash.result();
+        hash.addData(QByteArrayView(buffer.constData(), read));
+        if (destination < 0) continue;
+        for (ssize_t offset = 0; offset < read;) {
+            const auto written = ::write(destination, buffer.constData() + offset, read - offset);
+            if (written < 0 && errno == EINTR) continue;
+            if (written <= 0) return {};
+            offset += written;
+        }
+    }
+}
+
+bool verified(const Descriptor &file, const ScanReadWitness &identity, const QByteArray &hash,
+    const QByteArray &fingerprint)
+{
+    const auto observed = file.witness();
+    const auto attrs = metadata(file);
+    return sameObject(observed, identity) && attrs && attrs->fingerprint() == fingerprint
+        && digest(file) == hash && file.witness() == observed;
+}
+
+// A conflicting open breaks the lease by notifying this thread. Deliver the
+// notification locally and keep it blocked until both leases are released.
+class LeaseSignal {
+public:
+    LeaseSignal()
+    {
+        sigemptyset(&signal);
+        sigaddset(&signal, SIGIO);
+        blocked = pthread_sigmask(SIG_BLOCK, &signal, &previous) == 0;
+    }
+    ~LeaseSignal()
+    {
+        if (!blocked) return;
+        const timespec immediately{};
+        while (sigtimedwait(&signal, nullptr, &immediately) == SIGIO) {}
+        pthread_sigmask(SIG_SETMASK, &previous, nullptr);
+    }
+    bool watch(int fd) const
+    {
+        const f_owner_ex owner{F_OWNER_TID, static_cast<pid_t>(syscall(SYS_gettid))};
+        return blocked && fcntl(fd, F_SETOWN_EX, &owner) == 0 && fcntl(fd, F_SETLEASE, F_WRLCK) == 0;
+    }
+
+private:
+    sigset_t signal{}, previous{};
+    bool blocked = false;
+};
+
+void writeWitness(QDataStream &stream, const ScanReadWitness &value)
+{
+    stream << qint64(value.signature.size) << qint64(value.signature.mtimeSeconds)
+        << qint32(value.signature.mtimeNanoseconds.value_or(-1)) << quint64(value.device) << quint64(value.inode)
+        << qint64(value.ctimeSeconds) << qint32(value.ctimeNanoseconds);
+}
+
+ScanReadWitness readWitness(QDataStream &stream)
+{
+    qint64 size = 0, modified = 0, changed = 0;
+    qint32 mtimeNS = -1, ctimeNS = -1;
+    quint64 device = 0, inode = 0;
+    stream >> size >> modified >> mtimeNS >> device >> inode >> changed >> ctimeNS;
+    return {{size, modified, mtimeNS}, device, inode, changed, ctimeNS};
+}
+
+void writeFields(QDataStream &stream, const FileRatingFields &fields)
+{
+    for (const auto *field : {&fields.rating, &fields.fmps}) {
+        stream << field->has_value();
+        if (*field) stream << **field;
+    }
+}
+
+FileRatingFields readFields(QDataStream &stream)
+{
+    FileRatingFields fields;
+    for (auto *field : {&fields.rating, &fields.fmps}) {
+        bool present = false;
+        stream >> present;
+        if (present) stream >> field->emplace();
+    }
+    return fields;
+}
+
+bool validName(std::string_view name)
+{
+    return name.starts_with(".muzaiten-rating-edit_") && name.size() == 48
+        && std::ranges::all_of(name.substr(22), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z'); });
+}
+
+}
+
+std::expected<RatingFilePublication, QString> RatingFilePublication::prepare(const CoreRatingStage &stage)
+{
+    RatingFilePublication pending;
+    pending.sourcePath = stage.claim().path;
+    pending.before = stage.before().witness;
+    pending.beforeHash = stage.before().bytes.whole;
+    pending.preservedHeader = stage.before().bytes.nonRatingHeader;
+    pending.preservedTail = stage.before().bytes.tail;
+    pending.previousFields = stage.before().fields;
+    pending.intendedFields = stage.prepared().intended;
+    const Target target(pending.sourcePath);
+    const auto parent = target.parent.info();
+    if (!target.present() || !parent || parent->st_dev != pending.before.device)
+        return std::unexpected(QStringLiteral("The file parent is unavailable, linked or on another device"));
+    pending.parentDevice = parent->st_dev;
+    pending.parentInode = parent->st_ino;
+    const bool matching = stage.prepared().status == PreparedRatingMirror::Status::AlreadyMatching;
+    const Descriptor source(openat(target.parent, target.name.c_str(),
+        (matching ? O_RDONLY : O_RDWR) | sourceFlags));
+    if (!source || source.witness() != pending.before)
+        return std::unexpected(QStringLiteral("The selected source changed or is read-only"));
+    const auto existing = metadata(source);
+    const auto sourceInfo = source.info();
+    if (!existing || !sourceInfo || (!matching && (!(sourceInfo->st_mode & S_IWUSR) || faccessat(target.parent,
+        target.name.c_str(), W_OK, AT_EACCESS | AT_SYMLINK_NOFOLLOW) != 0)))
+        return std::unexpected(QStringLiteral("The source permissions, links or attributes cannot be preserved"));
+    pending.attributes = existing->fingerprint();
+    pending.outputHash = stage.prepared().file.bytes.whole;
+    if (matching) {
+        pending.output = pending.before;
+        return pending;
+    }
+
+    pending.sideName = ".muzaiten-rating-" + stage.claim().attempt;
+    if (!validName(pending.sideName) || mkdirat(target.parent, pending.sideName.c_str(), 0700) != 0)
+        return std::unexpected(QStringLiteral("The file parent cannot create private rating work"));
+    const Descriptor side(openat(target.parent, pending.sideName.c_str(), O_DIRECTORY | O_RDONLY | sourceFlags));
+    const auto sideInfo = side.info();
+    if (!sideInfo) return std::unexpected(QStringLiteral("Cannot open private rating work"));
+    pending.sideInode = sideInfo->st_ino;
+    if (!safeSide(side, pending.parentDevice, pending.sideInode))
+        return std::unexpected(QStringLiteral("Cannot secure private rating work"));
+    auto remove = qScopeGuard([&] {
+        unlinkat(side, "output", 0);
+        unlinkat(target.parent, pending.sideName.c_str(), AT_REMOVEDIR);
+    });
+
+    const auto &staged = stage.prepared().file;
+    const Descriptor input(open(staged.nativePath.c_str(), O_RDONLY | sourceFlags));
+    const Descriptor output(openat(side, "output", O_WRONLY | O_CREAT | O_EXCL | sourceFlags, 0600));
+    if (!input || !output || input.witness() != staged.witness || digest(input, output) != pending.outputHash
+        || input.witness() != staged.witness || !setMetadata(output, *existing) || fsync(output) != 0)
+        return std::unexpected(QStringLiteral("Cannot copy and verify the prepared rating on the source filesystem"));
+    const auto outputWitness = output.witness();
+    if (!outputWitness || source.witness() != pending.before || fsync(side) != 0 || fsync(target.parent) != 0)
+        return std::unexpected(QStringLiteral("The source changed or its filesystem could not sync the rating stage"));
+    pending.output = *outputWitness;
+    remove.dismiss();
+    return pending;
+}
+
+QByteArray RatingFilePublication::manifest() const
+{
+    QByteArray encoded;
+    QDataStream stream(&encoded, QIODevice::WriteOnly);
+    stream.setVersion(QDataStream::Qt_6_0);
+    stream << quint32(1) << QByteArray::fromStdString(sourcePath) << QByteArray::fromStdString(sideName)
+        << quint64(parentDevice) << quint64(parentInode) << quint64(sideInode);
+    writeWitness(stream, before);
+    writeWitness(stream, output);
+    stream << beforeHash << outputHash << attributes << preservedHeader << preservedTail;
+    writeFields(stream, previousFields);
+    writeFields(stream, intendedFields);
+    return encoded;
+}
+
+std::expected<RatingFilePublication, QString> RatingFilePublication::restore(const QByteArray &manifest)
+{
+    if (manifest.size() > 8192) return std::unexpected(QStringLiteral("Invalid rating journal"));
+    RatingFilePublication pending;
+    QDataStream stream(manifest);
+    stream.setVersion(QDataStream::Qt_6_0);
+    quint32 version = 0;
+    quint64 device = 0, parent = 0, side = 0;
+    QByteArray path, name;
+    stream >> version >> path >> name >> device >> parent >> side;
+    pending.before = readWitness(stream);
+    pending.output = readWitness(stream);
+    stream >> pending.beforeHash >> pending.outputHash >> pending.attributes >> pending.preservedHeader >> pending.preservedTail;
+    pending.previousFields = readFields(stream);
+    pending.intendedFields = readFields(stream);
+    if (version != 1 || stream.status() != QDataStream::Ok || !stream.atEnd()
+        || !path.startsWith('/') || path.contains('\0') || path.endsWith('/')
+        || (!name.isEmpty() && !validName(name.toStdString())) || pending.beforeHash.size() != 32
+        || pending.outputHash.size() != 32 || pending.attributes.size() != 32
+        || pending.preservedHeader.size() != 32 || pending.preservedTail.size() != 32)
+        return std::unexpected(QStringLiteral("Invalid rating journal"));
+    pending.sourcePath = path.toStdString();
+    pending.sideName = name.toStdString();
+    pending.parentDevice = device;
+    pending.parentInode = parent;
+    pending.sideInode = side;
+    return pending;
+}
+
+State RatingFilePublication::publish() const
+{
+    const Target target(sourcePath);
+    const char *name = target.name.c_str();
+    if (!target.anchored(parentDevice, parentInode) || named(target.parent, name) != before)
+        return State::Conflict;
+    if (sideName.empty()) return State::Matching;
+
+    const LeaseSignal signal;
+    const Descriptor side(openat(target.parent, sideName.c_str(), O_DIRECTORY | O_RDONLY | sourceFlags));
+    const Descriptor ready(openat(side, "output", O_RDWR | sourceFlags));
+    const Descriptor source(openat(target.parent, name, O_RDWR | sourceFlags));
+    if (!safeSide(side, parentDevice, sideInode) || !ready || ready.witness() != output || !source)
+        return State::Blocked;
+    if (!signal.watch(source) || !signal.watch(ready)) return State::Retry;
+    const auto attrs = metadata(source), stageAttrs = metadata(ready);
+    if (!attrs || !stageAttrs || attrs->fingerprint() != attributes || stageAttrs->fingerprint() != attributes
+        || source.witness() != before || named(target.parent, name) != before
+        || named(side, "output") != output || !target.anchored(parentDevice, parentInode))
+        return State::Conflict;
+
+    if (!transfer(target.parent, name, side, "original")) return State::Retry;
+    if (!sameObject(named(side, "original"), before) || !target.anchored(parentDevice, parentInode)
+        || fcntl(source, F_GETLEASE) != F_WRLCK || fcntl(ready, F_GETLEASE) != F_WRLCK
+        || !transfer(side, "output", target.parent, name)) {
+        // If somebody claimed the vacant name, both versions remain intact.
+        transfer(side, "original", target.parent, name);
+        return State::Conflict;
+    }
+    return State::Published;
+}
+
+State RatingFilePublication::settle(std::optional<ScanReadWitness> *published) const
+{
+    const Target target(sourcePath);
+    const char *name = target.name.c_str();
+    if (!target.anchored(parentDevice, parentInode)) return State::Conflict;
+    if (sideName.empty()) return named(target.parent, name) == before ? State::Matching : State::Conflict;
+    const Descriptor side(openat(target.parent, sideName.c_str(), O_DIRECTORY | O_RDONLY | sourceFlags));
+    if (!safeSide(side, parentDevice, sideInode)) return State::Conflict;
+    const Descriptor original(openat(side, "original", O_RDONLY | sourceFlags));
+    const Descriptor visible(openat(target.parent, name, O_RDONLY | sourceFlags));
+    if (named(target.parent, name) == before && absent(side, "original")) return State::Unchanged;
+    if (verified(original, before, beforeHash, attributes)) {
+        const auto after = visible.witness();
+        if (verified(visible, output, outputHash, attributes) && named(target.parent, name) == after
+            && fsync(side) == 0 && fsync(target.parent) == 0) {
+            if (published) *published = after;
+            return State::Published;
+        }
+        if (absent(target.parent, name) && named(side, "output") == output
+            && target.anchored(parentDevice, parentInode) && transfer(side, "original", target.parent, name)
+            && fsync(side) == 0 && fsync(target.parent) == 0)
+            return State::Unchanged;
+    }
+    return State::Conflict;
+}
+
+void RatingFilePublication::cleanup(State state) const
+{
+    if (sideName.empty() || (state != State::Unchanged && state != State::Published)) return;
+    const Target target(sourcePath);
+    if (!target.anchored(parentDevice, parentInode)) return;
+    const Descriptor side(openat(target.parent, sideName.c_str(), O_DIRECTORY | O_RDONLY | sourceFlags));
+    if (!safeSide(side, parentDevice, sideInode)) return;
+    // A verified original remains available for an explicit correction. An
+    // unused output is disposable only while it is still the prepared inode.
+    if (state == State::Unchanged && named(side, "output") == output && absent(side, "original")) {
+        unlinkat(side, "output", 0);
+        unlinkat(target.parent, sideName.c_str(), AT_REMOVEDIR);
+    }
+}
+
+}

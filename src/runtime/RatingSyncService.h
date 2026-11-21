@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app/StoreFile.h"
+#include "domain/RatingIntents.h"
 
 #include "scanner/RatingTagSyncWorker.h"
 #include <QObject>
@@ -8,6 +9,7 @@
 #include <QPointer>
 
 class Database;
+class CoreRatingWorker;
 class PlayerCore;
 class QThread;
 namespace muzaiten::domain { class DomainCoordinator; }
@@ -22,6 +24,11 @@ struct RatingChange {
 };
 Q_DECLARE_METATYPE(RatingChange)
 
+struct RatingEditAck {
+    QString error, edit, file, recording;
+    int rating = -1;
+};
+
 class RatingSyncService final : public QObject {
     Q_OBJECT
 public:
@@ -30,7 +37,12 @@ public:
     ~RatingSyncService() override;
     bool running() const;
     void bindCoreOwner(muzaiten::domain::DomainCoordinator &owner);
-    void applyIsolatedRating(const Track &track, int rating, std::function<void(QString)> reply);
+    void startCoreRatingWorker();
+    void applyIsolatedRating(const Track &track, int rating, std::function<void(RatingEditAck)> reply);
+    bool isolated() const { return m_isolated; }
+    using ReviewReply = std::function<void(std::vector<muzaiten::domain::RatingReviewRow>, QString)>;
+    void review(std::optional<std::int64_t> before, ReviewReply reply);
+    void resolve(const muzaiten::domain::RatingReviewRow &row, bool apply, std::function<void(QString)> reply);
     void applyTrackRating(const Track &track, int rating0To100, const QString &sourceSurface);
     void applyAlbumRating(const QString &artist, const QString &album, int rating0To100);
     void start(QVector<Track> tracks, RatingTagSyncRequest::Scope scope);
@@ -57,6 +69,7 @@ private:
     StoreFile m_databasePath;
     Database &m_database;
     PlayerCore &m_player;
+    CoreRatingWorker *m_publication = nullptr;
     QThread *m_thread = nullptr;
     RatingTagSyncWorker *m_worker = nullptr;
     bool m_pending = false;

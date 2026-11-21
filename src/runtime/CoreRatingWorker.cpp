@@ -1,0 +1,268 @@
+#include "runtime/CoreRatingWorker.h"
+
+#include "musicdata/TypeId.h"
+#include "scanner/TagReader.h"
+
+#include <QDir>
+#include <QFile>
+#include <QTimer>
+#include <cerrno>
+#include <sys/stat.h>
+
+namespace {
+using namespace muzaiten::domain;
+using namespace muzaiten::scanner;
+
+using Attempt = std::pair<RatingMirrorClaim, std::shared_ptr<RatingFilePublication>>;
+using Prepared = std::expected<Attempt, std::pair<RatingIntentState, QString>>;
+
+auto error(RatingIntentState state, QString message = {})
+{
+    return std::unexpected(std::pair{state, std::move(message)});
+}
+
+Prepared prepareFile(const CorePath &path, const std::filesystem::path &directory,
+    std::int64_t intent, const std::string &attempt)
+{
+    if (mkdir(directory.c_str(), 0700) != 0 && errno != EEXIST)
+        return error(RatingIntentState::Failed, QStringLiteral("Cannot create private rating staging"));
+    auto stage = prepareCoreRatingMirror(path, intent, attempt, QFile::decodeName(directory.c_str()));
+    if (!stage) {
+        if (const auto *core = std::get_if<CoreError>(&stage.error())) {
+            auto state = RatingIntentState::Failed;
+            if (core->code == CoreErrorCode::StaleRevision) state = RatingIntentState::Stale;
+            if (core->code == CoreErrorCode::UnsafePath) state = RatingIntentState::Blocked;
+            return error(state, QString::fromStdString(core->detail));
+        }
+        using Code = FileRatingMirrorFailure::Code;
+        switch (std::get<FileRatingMirrorFailure>(stage.error()).code) {
+        case Code::UnsupportedLayout:
+        case Code::MalformedContainer:
+        case Code::ResourceLimit:
+        case Code::PreservationMismatch:
+        case Code::RatingMismatch:
+            return error(RatingIntentState::Unsupported, QStringLiteral("The file layout cannot preserve this rating edit"));
+        case Code::StaleSource:
+            return error(RatingIntentState::Stale, QStringLiteral("The file changed after it was selected"));
+        default:
+            return error(RatingIntentState::Failed, QStringLiteral("Could not verify a prepared file rating"));
+        }
+    }
+    auto proof = RatingFilePublication::prepare(*stage);
+    if (!proof) return error(RatingIntentState::Blocked, std::move(proof.error()));
+    return Attempt{stage->claim(), std::make_shared<RatingFilePublication>(std::move(*proof))};
+}
+
+struct Settled {
+    RatingFilePublication::State state;
+    std::shared_ptr<const RatingPublicationRead> read;
+};
+
+Settled verifyFile(const RatingFilePublication &publication)
+{
+    std::optional<ScanReadWitness> verified;
+    const auto state = publication.settle(&verified);
+    if (state != RatingFilePublication::State::Published) return {state, {}};
+    Track track;
+    MetadataBlob::FullMetadata metadata;
+    const auto &expected = publication.preparedFile();
+    const auto actual = TagReader().readObserved(publication.path(), expected.signature, track, metadata);
+    if (!actual || actual != verified || muzaiten::observeFileRating(metadata).fields != publication.expectedFields())
+        return {RatingFilePublication::State::Conflict, {}};
+    const auto encoded = MetadataBlob::encode(metadata);
+    track.fullMetadataBlob = encoded.data;
+    track.fullMetadataRawSize = encoded.rawSize;
+    return {state, std::make_shared<RatingPublicationRead>(RatingPublicationRead{*actual, FileTagCapture(track)})};
+}
+
+struct NextWork {
+    std::optional<RatingJournalEntry> journal;
+    std::optional<RatingIntentStatus> row;
+};
+
+CoreResult<NextWork> readNext(const CorePath &path, std::int64_t cursor, bool recover)
+{
+    auto reader = CoreStore::open(path);
+    if (!reader) return std::unexpected(reader.error());
+    if (recover) {
+        auto journals = reader->ratingJournals(cursor);
+        if (!journals) return std::unexpected(journals.error());
+        return NextWork{journals->empty() ? std::nullopt : std::optional(std::move(journals->front())), {}};
+    }
+    auto queue = reader->ratingIntents("", cursor, 1);
+    if (!queue) return std::unexpected(queue.error());
+    return NextWork{{}, queue->empty() ? std::nullopt : std::optional(std::move(queue->front()))};
+}
+}
+
+CoreRatingWorker::CoreRatingWorker(DomainCoordinator &coordinator, QObject *parent)
+    : QObject(parent), owner(coordinator)
+{
+    files.setMaxThreadCount(1);
+}
+
+template<class Work, class Reply>
+void CoreRatingWorker::onFileLane(Work work, Reply reply)
+{
+    files.start([this, work = std::move(work), reply = std::move(reply)]() mutable {
+        auto value = work();
+        QMetaObject::invokeMethod(this, [reply = std::move(reply), value = std::move(value)]() mutable {
+            reply(std::move(value));
+        }, Qt::QueuedConnection);
+    });
+}
+
+void CoreRatingWorker::wake()
+{
+    if (closing) return;
+    if (active) {
+        requested = true;
+        return;
+    }
+    active = true;
+    cursor = 0;
+    recovering = true;
+    next();
+}
+
+void CoreRatingWorker::shutdown()
+{
+    closing = true;
+    if (!active) emit stopped();
+}
+
+void CoreRatingWorker::next()
+{
+    if (closing) return idle();
+    onFileLane([path = owner.ratingCorePath(), after = cursor, recover = recovering] {
+        return readNext(path, after, recover);
+    }, [this](CoreResult<NextWork> item) {
+        if (!item) return failed(item.error());
+        if (closing) return idle();
+        if (item->journal) {
+            auto &journal = *item->journal;
+            cursor = journal.intent;
+            auto proof = Publication::restore(journal.manifest);
+            if (!proof) {
+                emit notice(proof.error(), 10000);
+                return next();
+            }
+            return verify(journal.intent, std::move(journal.attempt),
+                std::make_shared<Publication>(std::move(*proof)), Publication::State::Unchanged);
+        }
+        if (recovering) {
+            recovering = false;
+            cursor = 0;
+            return next();
+        }
+        if (!item->row) return idle();
+        cursor = item->row->target.id;
+        work(std::move(*item->row));
+    });
+}
+
+void CoreRatingWorker::work(RatingIntentStatus row)
+{
+    const auto attempt = muzaiten::musicdata::TypeId::mint("edit").format();
+    auto sent = owner.submit(this, {attempt, ChangeRatingIntent{ChangeRatingIntent::Action::Claim,
+        row.target.id, row.attempt}, {}}, [this, intent = row.target.id, attempt](CoreResult<CoreCommandOutcome> saved) {
+        if (!saved) {
+            if (saved.error().code == CoreErrorCode::StaleRevision) return next();
+            return failed(saved.error());
+        }
+        prepare(intent, attempt);
+    });
+    if (!sent) failed(sent.error());
+}
+
+void CoreRatingWorker::prepare(std::int64_t intent, std::string attempt)
+{
+    if (closing) return idle();
+    onFileLane([path = owner.ratingCorePath(), directory = owner.ratingStageDirectory(), intent, attempt] {
+        return prepareFile(path, directory, intent, attempt);
+    },
+        [this, intent, attempt](Prepared work) {
+            if (!work) {
+                if (!work.error().second.isEmpty()) emit notice(work.error().second, 5000);
+                return complete(intent, attempt, work.error().first);
+            }
+            auto &[claim, proof] = *work;
+            auto saved = owner.recordRatingJournal(this, claim, proof->manifest(),
+                [this, claim, proof](CoreResult<void> result) {
+                    if (result) return publish(claim, proof);
+                    onFileLane([proof] {
+                        proof->cleanup(Publication::State::Unchanged);
+                        return true;
+                    }, [this, error = result.error()](bool) { failed(error); });
+                });
+            if (!saved) {
+                onFileLane([proof] {
+                    proof->cleanup(Publication::State::Unchanged);
+                    return true;
+                }, [this, error = saved.error()](bool) { failed(error); });
+            }
+        });
+}
+
+void CoreRatingWorker::publish(Claim claim, std::shared_ptr<Publication> proof)
+{
+    const auto state = std::make_shared<Publication::State>(Publication::State::Unchanged);
+    auto sent = owner.fenceRatingPublication(this, claim, [proof, state] {
+        *state = proof->publish();
+    }, [this, claim, proof, state](CoreResult<void> result) {
+        if (!result) emit notice(QString::fromStdString(result.error().detail), 5000);
+        verify(claim.intent, claim.attempt, proof, *state);
+    });
+    if (!sent) failed(sent.error());
+}
+
+void CoreRatingWorker::verify(std::int64_t intent, std::string attempt, std::shared_ptr<Publication> proof,
+    Publication::State operation)
+{
+    onFileLane([proof] { return verifyFile(*proof); }, [this, intent, attempt, proof, operation](Settled result) {
+        const auto verdict = result.state;
+        using Result = Publication::State;
+        State state = State::ExternalConflict;
+        if (verdict == Result::Matching) state = State::Matching;
+        if (verdict == Result::Published) state = State::Published;
+        if (verdict == Result::Unchanged) {
+            if (recovering) state = State::Pending;
+            else if (operation == Result::Blocked) state = State::Blocked;
+            else if (operation == Result::Retry) state = State::Failed;
+            else state = State::Stale;
+        }
+        complete(intent, attempt, state, proof, verdict, std::move(result.read));
+    });
+}
+
+void CoreRatingWorker::complete(std::int64_t intent, std::string attempt, State state, std::shared_ptr<Publication> proof,
+    Publication::State verified, std::shared_ptr<const RatingPublicationRead> published)
+{
+    const auto sent = owner.settleRatingPublication(this, intent, std::move(attempt), state, bool(proof), std::move(published),
+        [this, proof, verified](CoreResult<void> saved) {
+            if (!saved) {
+                if (saved.error().code == CoreErrorCode::StaleRevision && !proof) return next();
+                return failed(saved.error());
+            }
+            emit changed();
+            if (!proof || verified != Publication::State::Unchanged) return next();
+            onFileLane([proof, verified] {
+                proof->cleanup(verified);
+                return true;
+            }, [this](bool) { next(); });
+        });
+    if (!sent) failed(sent.error());
+}
+
+void CoreRatingWorker::failed(const CoreError &error)
+{
+    emit notice(QString::fromStdString(error.detail), 10000);
+    idle();
+}
+
+void CoreRatingWorker::idle()
+{
+    active = false;
+    if (closing) emit stopped();
+    else if (std::exchange(requested, false)) QTimer::singleShot(0, this, &CoreRatingWorker::wake);
+}

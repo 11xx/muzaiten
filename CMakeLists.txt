@@ -653,6 +653,7 @@ set(MUZAITEN_SCANNER_SOURCES
     src/scanner/ScanIngestService.cpp
     src/scanner/CoreScanStore.cpp
     src/scanner/CoreRatingMirror.cpp
+    src/scanner/RatingFilePublication.cpp
     src/scanner/LegacyScanStore.cpp
     src/scanner/ScanStore.cpp
     src/scanner/ScanPipeline.cpp
@@ -816,6 +817,7 @@ set(MUZAITEN_RUNTIME_SOURCES
     src/runtime/PlaybackSources.cpp
     src/runtime/QueueSession.cpp
     src/runtime/RatingSyncService.cpp
+    src/runtime/CoreRatingWorker.cpp
     src/runtime/RuntimeHost.cpp
     src/runtime/ScanService.cpp
     src/runtime/SnapshotPublisher.cpp

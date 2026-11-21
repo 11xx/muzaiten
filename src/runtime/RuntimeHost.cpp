@@ -300,6 +300,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             QObject::connect(core.importService(), &ImportService::playlistFinished, host, &RuntimeHost::importPlaylistFinished, Qt::QueuedConnection);
             QObject::connect(core.importService(), &ImportService::dropFinished, host, &RuntimeHost::importDropFinished, Qt::QueuedConnection);
             QObject::connect(core.ratingSyncService(), &RatingSyncService::ratingChanged, host, &RuntimeHost::ratingChanged, Qt::QueuedConnection);
+            QObject::connect(core.ratingSyncService(), &RatingSyncService::queueChanged, host, &RuntimeHost::ratingQueueChanged, Qt::QueuedConnection);
             QObject::connect(core.ratingSyncService(), &RatingSyncService::progress, host, &RuntimeHost::ratingProgress, Qt::QueuedConnection);
             QObject::connect(core.ratingSyncService(), &RatingSyncService::finished, host, &RuntimeHost::ratingFinished, Qt::QueuedConnection);
             QObject::connect(core.ratingSyncService(), &RatingSyncService::albumRatingChanged, host, &RuntimeHost::albumRatingChanged, Qt::QueuedConnection);
@@ -333,6 +334,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                     if (!state->stopping && state->core && state->core->m_coreScanStore) {
                         state->core->m_coreScanStore->settleBindings(0, true, [] {});
                         state->core->scanService()->pumpMetadataFill();
+                        state->core->ratingSyncService()->startCoreRatingWorker();
                     }
                 }
                 if (!receiver) return;

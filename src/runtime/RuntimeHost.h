@@ -73,6 +73,7 @@ signals:
     void importPlaylistFinished(qint64 playlistId);
     void importDropFinished(bool interrupted);
     void ratingChanged(QString path, int effectiveRating, bool hasUserRating);
+    void ratingQueueChanged();
     void ratingProgress(int checked, int total);
     void ratingFinished(RatingTagSyncSummary summary, QString error);
     void albumRatingChanged();

@@ -1,0 +1,43 @@
+#pragma once
+
+#include "domain/DomainCoordinator.h"
+#include "scanner/RatingFilePublication.h"
+
+#include <QThreadPool>
+
+class CoreRatingWorker final : public QObject {
+    Q_OBJECT
+public:
+    explicit CoreRatingWorker(muzaiten::domain::DomainCoordinator &owner, QObject *parent);
+    bool running() const { return active; }
+    void wake();
+    void shutdown();
+
+signals:
+    void changed();
+    void notice(QString message, int timeoutMs);
+    void stopped();
+
+private:
+    using Claim = muzaiten::domain::RatingMirrorClaim;
+    using Publication = muzaiten::scanner::RatingFilePublication;
+    using State = muzaiten::domain::RatingIntentState;
+
+    template<class Work, class Reply> void onFileLane(Work work, Reply reply);
+    void next();
+    void work(muzaiten::domain::RatingIntentStatus row);
+    void prepare(std::int64_t intent, std::string attempt);
+    void publish(Claim claim, std::shared_ptr<Publication> proof);
+    void verify(std::int64_t intent, std::string attempt, std::shared_ptr<Publication> proof,
+        Publication::State operation);
+    void complete(std::int64_t intent, std::string attempt, State state, std::shared_ptr<Publication> proof = {},
+        Publication::State verified = Publication::State::Conflict,
+        std::shared_ptr<const muzaiten::domain::RatingPublicationRead> published = {});
+    void failed(const muzaiten::domain::CoreError &error);
+    void idle();
+
+    muzaiten::domain::DomainCoordinator &owner;
+    QThreadPool files;
+    std::int64_t cursor = 0;
+    bool active = false, requested = false, closing = false, recovering = true;
+};

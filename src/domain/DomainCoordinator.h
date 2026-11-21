@@ -69,6 +69,14 @@ public:
     CoreResult<DomainRequest> submit(QObject *requester, ListenCommand command, ListenReply reply);
     CoreResult<DomainRequest> submit(QObject *requester, CrossStoreCommand command, CrossReply reply);
 
+    CoreResult<DomainRequest> recordRatingJournal(QObject *requester, RatingMirrorClaim claim, QByteArray manifest, Ready reply);
+    CoreResult<DomainRequest> fenceRatingPublication(QObject *requester, RatingMirrorClaim claim,
+        std::function<void()> publish, Ready reply);
+    CoreResult<DomainRequest> settleRatingPublication(QObject *requester, std::int64_t intent, std::string attempt,
+        RatingIntentState state, bool journal, std::shared_ptr<const RatingPublicationRead> published, Ready reply);
+    const CorePath &ratingCorePath() const { return selected.corePath(); }
+    std::filesystem::path ratingStageDirectory() const { return selected.corePath().file.parent_path() / "rating-staging"; }
+
     // Reserves both writer queues through both snapshots' first table reads.
     // The optional scan runs off the frontend with writers free to proceed.
     // A second scan while this one is outstanding receives Busy.
