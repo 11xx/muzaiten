@@ -3,6 +3,7 @@
 #include "app/StoreFile.h"
 
 #include "scrobble/ListenHistoryStore.h"
+#include "scrobble/ScrobbleDeliveryStore.h"
 #include "scrobble/ScrobbleDestination.h"
 
 #include <QHash>
@@ -10,6 +11,8 @@
 #include <QString>
 
 #include <memory>
+#include <functional>
+#include <variant>
 
 class QNetworkAccessManager;
 class QNetworkReply;
@@ -37,7 +40,13 @@ public:
         QHash<QString, QString> byArtistTitle;     // folded key -> track path
     };
 
+    using Observations = std::variant<QList<ListenHistoryStore::ImportedListen>, QList<ListenHistoryStore::PlaycountBaseline>>;
+    using PageReply = std::function<void(int, QString)>;
+    using PublishPage = std::function<void(QString, Observations, PageReply)>;
+
     explicit ScrobbleBackfill(QObject *parent = nullptr);
+    void setEndpoints(QString listenBrainz, QString lastFm);
+    void selectHistory(ScrobbleDeliveryPath delivery, PublishPage publish);
     ~ScrobbleBackfill() override;
 
     // Folded "artist\ntitle" match key. Public + static so LibraryIndex builders
@@ -101,10 +110,15 @@ private:
     void requestListenBrainzListenCount();
     void requestListenBrainzPage();
     void handleListenBrainzPage();
+    void finishListenBrainzPage(int processed, int inserted, qint64 cursor, int nextDelay);
 
     // Last.fm flow.
     void requestLastFmPage();
     void handleLastFmPage();
+    void finishLastFmPage(int processed, int inserted, qint64 now);
+    QString metaValue(const QString &key) const;
+    void setMetaValue(const QString &key, const QString &value);
+    void publishPage(Observations rows, std::function<void(int)> completed);
 
     // Rate-limit gap (ms) before the next request, honoring LB response headers
     // with a floor; the reply is read for headers before it is deleted.
@@ -117,6 +131,12 @@ private:
     QTimer *m_timer = nullptr;                // single-shot; chains the next page
     QNetworkReply *m_reply = nullptr;         // in-flight request, if any
     std::unique_ptr<ListenHistoryStore> m_history;
+    std::unique_ptr<ScrobbleDeliveryStore> m_delivery;
+    ScrobbleDeliveryPath m_deliveryPath;
+    PublishPage m_publish;
+    QString m_listenBrainzEndpoint = QStringLiteral("https://api.listenbrainz.org/1");
+    QString m_lastFmEndpoint = QStringLiteral("https://ws.audioscrobbler.com/2.0/");
+    quint64 m_jobId = 0;
 
     Job m_job = Job::None;
     bool m_aborting = false;

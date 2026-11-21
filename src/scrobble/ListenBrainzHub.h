@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app/StoreFile.h"
+#include "scrobble/ScrobbleDeliveryStore.h"
 
 #include "core/Track.h"
 #include "scrobble/ScrobbleDestination.h"
@@ -40,7 +41,8 @@ public:
                    bool uploadAllowed, const StoreFile &history);
 
     void configureDestination(const ScrobbleDestination &destination, bool uploadAllowed, const QString &token,
-                              const StoreFile &history, ScrobblePermit permit);
+                              const StoreFile &history, ScrobblePermit permit,
+                              const ScrobbleDeliveryPath &delivery = {});
     void removeDestination(const QString &id);
 
     void trackStarted(const Track &track);

@@ -790,7 +790,7 @@ void ScrobblersPanel::refreshPendingCounts()
     const quint64 revision = ++m_revision;
     m_reader->read(this, revision, [ids](LibraryReader::Stores &stores) {
         QHash<QString, int> counts;
-        for (const QString &id : ids) counts.insert(id, stores.history.pendingCount(id));
+        for (const QString &id : ids) counts.insert(id, stores.deliveryCount(id, false));
         return counts;
     }, [this, revision](Async::Result<QHash<QString, int>> result) {
         if (revision != m_revision) return;

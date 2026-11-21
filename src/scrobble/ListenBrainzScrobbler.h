@@ -3,7 +3,7 @@
 #include "app/StoreFile.h"
 
 #include "core/Track.h"
-#include "scrobble/ListenHistoryStore.h"
+#include "scrobble/ScrobbleDeliveryStore.h"
 #include "scrobble/ScrobbleDestination.h"
 
 #include <QJsonObject>
@@ -43,7 +43,7 @@ public slots:
     // and history keeps accumulating, but nothing is sent (no listens, no
     // playing-now) until uploads are re-allowed.
     void configure(const QString &destinationId, const QString &displayName, const QString &apiRoot,
-                   bool enabled, bool uploadAllowed, const QString &token, const StoreFile &history);
+                   bool enabled, bool uploadAllowed, const QString &token, const StoreFile &history, const ScrobbleDeliveryPath &delivery = {});
     void trackStarted(const Track &track);
     void resumeTrack(const Track &track, qint64 elapsedMs, bool playing);
     // Hand a destination the track that is already playing. A destination that
@@ -87,12 +87,12 @@ private:
     bool canUpload() const;
     void submitPlayingNow(const Track &track);
     void submitPlayingNowForTrackStart(const Track &track);
-    void submitPayload(const QJsonObject &payload, SubmissionKind kind, const QList<qint64> &submittedIds = {});
+    void submitPayload(const QJsonObject &payload, SubmissionKind kind, const QStringList &submittedIds = {});
     QJsonObject listenObject(const Track &track, qint64 listenedAt) const;
     QJsonObject metadataObject(const Track &track) const;
     QJsonObject additionalInfoObject(const Track &track) const;
     bool hasMinimumMetadata(const Track &track, bool warn = true) const;
-    void handleSubmissionFinished(QNetworkReply *reply, SubmissionKind kind, QList<qint64> submittedIds);
+    void handleSubmissionFinished(QNetworkReply *reply, SubmissionKind kind, QStringList submittedIds);
     // Reads a validate-token reply. A status of 0 means no answer arrived, which
     // is an outcome of its own rather than a verdict on the token.
     static ScrobbleTestResult testResult(int status, const QString &errorString, const QJsonObject &body);
@@ -101,14 +101,13 @@ private:
     QNetworkAccessManager *m_network = nullptr;
     QTimer *m_retryTimer = nullptr;
     QTimer *m_trackStartPlayingNowTimer = nullptr;
-    std::unique_ptr<ListenHistoryStore> m_history;
+    ScrobbleQueue m_history;
     QString m_destinationId;
     QString m_displayName;
     QString m_apiRoot;
     bool m_enabled = false;
     bool m_uploadAllowed = true;
     QString m_token;
-    QString m_historyPath;
     Track m_currentTrack;
     bool m_hasCurrentTrack = false;
     bool m_playing = false;

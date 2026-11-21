@@ -4,6 +4,12 @@
 
 ### Added
 
+- Explicitly selected isolated Core generations store completed listens, play
+  events and record-only playback telemetry in their paired History store.
+  The Listening History panel uses portable listen IDs for per-destination
+  scrobble delivery. ListenBrainz backfill preserves distinct provider rows
+  and Last.fm counts remain aggregates.
+
 - Isolated Core generations persist the current queue, named saves, and
   automatic and radio snapshots with separate occurrence identities.
   Playlist-sourced queues can mirror additions to their Core playlist.

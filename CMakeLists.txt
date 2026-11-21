@@ -180,6 +180,7 @@ configure_file(
 set(MUZAITEN_SOURCES
     src/app/main.cpp
     src/app/AppCore.cpp
+    src/app/SelectedHistory.cpp
     src/app/RadioPreparation.cpp
     src/app/StartupStorage.cpp
     src/app/DemoScreens.cpp
@@ -251,6 +252,7 @@ set(MUZAITEN_SOURCES
     src/scrobble/ListenBrainzScrobbler.cpp
     src/scrobble/ListenBrainzUrl.cpp
     src/scrobble/ListenHistoryStore.cpp
+    src/scrobble/ScrobbleDeliveryStore.cpp
     src/scrobble/ListenTracker.cpp
     src/scrobble/PlayEventRecorder.cpp
     src/scrobble/ScrobbleBackfill.cpp
@@ -608,6 +610,7 @@ set(MUZAITEN_SCROBBLE_SOURCES
     src/scrobble/ListenBrainzScrobbler.cpp
     src/scrobble/ListenBrainzUrl.cpp
     src/scrobble/ListenHistoryStore.cpp
+    src/scrobble/ScrobbleDeliveryStore.cpp
     src/scrobble/ListenTracker.cpp
     src/scrobble/PlayEventRecorder.cpp
     src/scrobble/ScrobbleBackfill.cpp
@@ -804,6 +807,7 @@ endif()
 
 set(MUZAITEN_RUNTIME_SOURCES
     src/app/AppCore.cpp
+    src/app/SelectedHistory.cpp
     src/app/RadioPreparation.cpp
     src/app/StartupStorage.cpp
     src/runtime/AnalysisService.cpp
@@ -987,7 +991,7 @@ target_link_libraries(muzaiten_reco PUBLIC muzaiten_core Qt6::Core PRIVATE muzai
 
 add_library(muzaiten_scrobble STATIC ${MUZAITEN_SCROBBLE_SOURCES})
 muzaiten_configure_library(muzaiten_scrobble)
-target_link_libraries(muzaiten_scrobble PUBLIC muzaiten_core muzaiten_sql Qt6::Core Qt6::Network Qt6::Sql PRIVATE muzaiten_version muzaiten_db)
+target_link_libraries(muzaiten_scrobble PUBLIC muzaiten_core muzaiten_sql Qt6::Core Qt6::Network Qt6::Sql PRIVATE muzaiten_version muzaiten_db muzaiten_musicdata)
 
 add_library(muzaiten_playlist STATIC ${MUZAITEN_PLAYLIST_SOURCES})
 muzaiten_configure_library(muzaiten_playlist)

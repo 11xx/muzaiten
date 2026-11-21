@@ -1,0 +1,268 @@
+#include "scrobble/ScrobbleDeliveryStore.h"
+
+#include "db/SqlUtil.h"
+#include "musicdata/TypeId.h"
+
+#include <QFile>
+#include <QJsonDocument>
+#include <QScopeGuard>
+#include <QSqlError>
+#include <QSqlQuery>
+
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+
+namespace {
+
+QByteArray submissionSnapshot(const Track &track)
+{
+    Track clean;
+    clean.title = track.title;
+    clean.artistName = track.artistName;
+    clean.albumTitle = track.albumTitle;
+    clean.albumArtistName = track.albumArtistName;
+    clean.durationMs = track.durationMs;
+    clean.trackNumber = track.trackNumber;
+    clean.musicBrainz = track.musicBrainz;
+    return QJsonDocument(ListenHistoryStore::trackSnapshot(clean)).toJson(QJsonDocument::Compact);
+}
+
+}
+
+ScrobbleDeliveryStore::ScrobbleDeliveryStore(const ScrobbleDeliveryPath &path)
+    : m_connection(QStringLiteral("scrobble-delivery-%1").arg(reinterpret_cast<quintptr>(this))),
+      m_generation(path.generation)
+{
+    if (path.isEmpty() || m_generation.isEmpty()) return;
+    // Set the file mode before SQLite opens it and derives its sidecar modes.
+    const auto native = QFile::encodeName(path.file.path());
+    const int created = ::open(native.constData(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (created >= 0) ::close(created);
+    else if (errno != EEXIST) {
+        m_error = QStringLiteral("Cannot create private scrobble delivery store");
+        return;
+    }
+    m_db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_connection);
+    m_db.setDatabaseName(path.file.path());
+    m_db.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=5000"));
+    if (!m_db.open()) {
+        m_error = m_db.lastError().text();
+        return;
+    }
+    QSqlQuery query(m_db);
+    m_ready = execute(query, QStringLiteral("PRAGMA journal_mode=WAL")) && query.next()
+        && query.value(0).toString() == QStringLiteral("wal")
+        && execute(query, QStringLiteral("PRAGMA synchronous=FULL"))
+        && execute(query, QStringLiteral(R"(CREATE TABLE IF NOT EXISTS scrobble_delivery(
+            generation_id TEXT NOT NULL, listen_id TEXT NOT NULL, destination_id TEXT NOT NULL,
+            listened_at INTEGER NOT NULL, track BLOB NOT NULL,
+            ready INTEGER NOT NULL CHECK(ready IN(0,1)), sent INTEGER NOT NULL DEFAULT 0 CHECK(sent IN(0,1)),
+            PRIMARY KEY(generation_id,listen_id,destination_id)) WITHOUT ROWID)"))
+        && execute(query, QStringLiteral(R"(CREATE INDEX IF NOT EXISTS scrobble_pending
+            ON scrobble_delivery(generation_id,destination_id,ready,sent,listened_at,listen_id))"))
+        && execute(query, QStringLiteral(R"(CREATE TABLE IF NOT EXISTS scrobble_meta(
+            generation_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+            PRIMARY KEY(generation_id,key)) WITHOUT ROWID)"));
+    if (!m_ready && m_error.isEmpty()) m_error = QStringLiteral("Cannot enable scrobble delivery WAL mode");
+}
+
+ScrobbleDeliveryStore::~ScrobbleDeliveryStore()
+{
+    if (!m_db.isValid()) return;
+    m_db = {};
+    QSqlDatabase::removeDatabase(m_connection);
+}
+
+bool ScrobbleDeliveryStore::execute(QSqlQuery &query, const QString &sql, const QVariantList &values) const
+{
+    if (query.prepare(sql)) {
+        for (const auto &value : values) query.addBindValue(value);
+        if (query.exec()) return true;
+    }
+    m_error = query.lastError().text();
+    SqlUtil::ErrorCapture::record(m_error);
+    return false;
+}
+
+bool ScrobbleDeliveryStore::beginBatch()
+{
+    QSqlQuery query(m_db);
+    return execute(query, QStringLiteral("BEGIN IMMEDIATE"));
+}
+
+bool ScrobbleDeliveryStore::commitBatch()
+{
+    QSqlQuery query(m_db);
+    return execute(query, QStringLiteral("COMMIT"));
+}
+
+void ScrobbleDeliveryStore::rollbackBatch()
+{
+    QSqlQuery(m_db).exec(QStringLiteral("ROLLBACK"));
+}
+
+int ScrobbleDeliveryStore::owe(const Listen &listen, const QStringList &destinations, bool ready)
+{
+    if (destinations.isEmpty()) return 0;
+    try {
+        if (muzaiten::musicdata::TypeId::parse(listen.id.toStdString()).prefix != "listen") return -1;
+    } catch (const std::exception &) {
+        return -1;
+    }
+    SqlUtil::Savepoint transaction(m_db, &m_error, SqlUtil::Savepoint::Lock::Deferred);
+    if (!transaction.active()) return -1;
+    QSqlQuery query(m_db);
+    const auto snapshot = submissionSnapshot(listen.track);
+    int inserted = 0;
+    for (const auto &destination : destinations) {
+        if (!execute(query, QStringLiteral(R"(INSERT INTO scrobble_delivery
+            (generation_id,listen_id,destination_id,listened_at,track,ready) VALUES(?,?,?,?,?,?)
+            ON CONFLICT(generation_id,listen_id,destination_id) DO NOTHING)"),
+            {m_generation, listen.id, destination, listen.listenedAtSecs, snapshot, ready})) return -1;
+        inserted += query.numRowsAffected();
+    }
+    return transaction.commit() ? inserted : -1;
+}
+
+bool ScrobbleDeliveryStore::accept(const QString &listenId)
+{
+    QSqlQuery query(m_db);
+    return execute(query, QStringLiteral("UPDATE scrobble_delivery SET ready=1 WHERE generation_id=? AND listen_id=?"),
+        {m_generation, listenId});
+}
+
+bool ScrobbleDeliveryStore::discard(const QString &listenId)
+{
+    return erase(QStringLiteral("listen_id=? AND ready=0"), listenId) >= 0;
+}
+
+QStringList ScrobbleDeliveryStore::staged(int limit) const
+{
+    QSqlQuery query(m_db);
+    QStringList ids;
+    if (execute(query, QStringLiteral(R"(SELECT DISTINCT listen_id FROM scrobble_delivery
+        WHERE generation_id=? AND ready=0 ORDER BY listen_id LIMIT ?)"), {m_generation, limit}))
+        while (query.next()) ids.append(query.value(0).toString());
+    return ids;
+}
+
+QList<ScrobbleDeliveryStore::Listen> ScrobbleDeliveryStore::unsent(const QString &destination, int limit) const
+{
+    QSqlQuery query(m_db);
+    QList<Listen> found;
+    if (execute(query, QStringLiteral(R"(SELECT listen_id,listened_at,track FROM scrobble_delivery
+        WHERE generation_id=? AND destination_id=? AND ready=1 AND sent=0 ORDER BY listened_at,listen_id LIMIT ?)"),
+        {m_generation, destination, limit})) {
+        while (query.next()) found.append({query.value(0).toString(), query.value(1).toLongLong(),
+            ListenHistoryStore::trackFromSnapshot(QJsonDocument::fromJson(query.value(2).toByteArray()).object())});
+    }
+    return found;
+}
+
+bool ScrobbleDeliveryStore::markSent(const QString &destination, const QStringList &ids)
+{
+    if (ids.isEmpty()) return true;
+    QSqlQuery query(m_db);
+    if (!execute(query, QStringLiteral("BEGIN IMMEDIATE"))) return false;
+    auto rollback = qScopeGuard([&] { QSqlQuery(m_db).exec(QStringLiteral("ROLLBACK")); });
+    for (const auto &id : ids)
+        if (!execute(query, QStringLiteral(R"(UPDATE scrobble_delivery SET sent=1
+            WHERE generation_id=? AND destination_id=? AND listen_id=? AND ready=1)"), {m_generation, destination, id}))
+            return false;
+    if (!execute(query, QStringLiteral("COMMIT"))) return false;
+    rollback.dismiss();
+    return true;
+}
+
+int ScrobbleDeliveryStore::count(const QString &destination, bool sent) const
+{
+    QSqlQuery query(m_db);
+    if (!execute(query, QStringLiteral(R"(SELECT count(*) FROM scrobble_delivery
+        WHERE generation_id=? AND destination_id=? AND ready=1 AND sent=?)"), {m_generation, destination, sent})
+        || !query.next()) return -1;
+    return query.value(0).toInt();
+}
+
+int ScrobbleDeliveryStore::erase(const QString &condition, const QString &id)
+{
+    QSqlQuery query(m_db);
+    if (!execute(query, QStringLiteral("DELETE FROM scrobble_delivery WHERE generation_id=? AND ") + condition,
+        {m_generation, id})) return -1;
+    return query.numRowsAffected();
+}
+
+int ScrobbleDeliveryStore::clearPending(const QString &destination)
+{
+    return erase(QStringLiteral("destination_id=? AND sent=0"), destination);
+}
+
+int ScrobbleDeliveryStore::forgetDestination(const QString &destination)
+{
+    QSqlQuery query(m_db);
+    if (!execute(query, QStringLiteral("DELETE FROM scrobble_delivery WHERE destination_id=?"), {destination}))
+        return -1;
+    return query.numRowsAffected();
+}
+
+QList<ListenHistoryStore::Delivery> ScrobbleDeliveryStore::deliveries(const QString &id) const
+{
+    QSqlQuery query(m_db);
+    QList<ListenHistoryStore::Delivery> found;
+    if (execute(query, QStringLiteral(R"(SELECT destination_id,sent FROM scrobble_delivery
+        WHERE generation_id=? AND listen_id=? AND ready=1 ORDER BY destination_id)"), {m_generation, id}))
+        while (query.next()) found.append({query.value(0).toString(), query.value(1).toBool()});
+    return found;
+}
+
+QString ScrobbleDeliveryStore::metaValue(const QString &key) const
+{
+    QSqlQuery query(m_db);
+    if (execute(query, QStringLiteral("SELECT value FROM scrobble_meta WHERE generation_id=? AND key=?"),
+        {m_generation, key}) && query.next()) return query.value(0).toString();
+    return {};
+}
+
+bool ScrobbleDeliveryStore::setMetaValue(const QString &key, const QString &value)
+{
+    QSqlQuery query(m_db);
+    return execute(query, QStringLiteral(R"(INSERT INTO scrobble_meta VALUES(?,?,?)
+        ON CONFLICT(generation_id,key) DO UPDATE SET value=excluded.value)"), {m_generation, key, value.isNull() ? QStringLiteral("") : value});
+}
+
+void ScrobbleQueue::select(const StoreFile &legacy, const ScrobbleDeliveryPath &delivery)
+{
+    if (m_legacyFile.path() == legacy.path() && m_deliveryPath == delivery) return;
+    m_legacyFile = legacy;
+    m_deliveryPath = delivery;
+    m_legacy = legacy.isEmpty() ? nullptr : std::make_unique<ListenHistoryStore>(legacy.path());
+    m_delivery = delivery.isEmpty() ? nullptr : std::make_unique<ScrobbleDeliveryStore>(delivery);
+}
+
+bool ScrobbleQueue::isOpen() const
+{
+    return m_delivery ? m_delivery->isOpen() : m_legacy && m_legacy->isOpen();
+}
+
+QList<ScrobbleDeliveryStore::Listen> ScrobbleQueue::unsent(const QString &destination, int limit) const
+{
+    if (m_delivery) return m_delivery->unsent(destination, limit);
+    QList<ScrobbleDeliveryStore::Listen> found;
+    for (const auto &row : m_legacy->unsent(destination, limit))
+        found.append({QString::number(row.id), row.listenedAtSecs, row.track});
+    return found;
+}
+
+bool ScrobbleQueue::markSent(const QString &destination, const QStringList &ids)
+{
+    if (m_delivery) return m_delivery->markSent(destination, ids);
+    QList<qint64> legacyIds;
+    for (const auto &id : ids) legacyIds.append(id.toLongLong());
+    m_legacy->markSent(destination, legacyIds);
+    return true;
+}
+
+int ScrobbleQueue::pendingCount(const QString &destination) const
+{
+    return m_delivery ? m_delivery->count(destination, false) : m_legacy->pendingCount(destination);
+}

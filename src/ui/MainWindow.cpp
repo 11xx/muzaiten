@@ -4887,11 +4887,7 @@ void MainWindow::updateScrobbleBacklogActions()
 void MainWindow::updateBackfillStatusDisplay()
 {
     m_core->queryValue(this, [](AppCore &core) {
-        auto *history = core.listenHistory();
-        const bool resumable = history && history->isOpen()
-            && !history->metaValue(ScrobbleBackfill::OldestTsMetaKey).isEmpty()
-            && history->metaValue(ScrobbleBackfill::CanceledMetaKey).isEmpty();
-        return std::make_pair(core.backfillStatus(), resumable);
+        return std::make_pair(core.backfillStatus(), core.canResumeListenBrainzBackfill());
     }, [this](auto result) {
         if (!result.ok()) return;
         const auto &status = result.value->first;

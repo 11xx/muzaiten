@@ -360,7 +360,8 @@ void CoreClient::removeScrobbleDestination(const QString &id, LibraryWriter &wri
     if (pending != m_scrobbleRemovals.cend() && pending->stage == Stage::Removing) return;
     acceptScrobbleRemoval(id, {Stage::Removing});
     // Drain accepted History-tab writes before the runtime deletes delivery rows.
-    writer.write(this, 0, LibraryWriter::Store::History,
+    const auto store = writer.usesSelectedHistory() ? LibraryWriter::Store::ScrobbleDelivery : LibraryWriter::Store::History;
+    writer.write(this, 0, store,
         [](LibraryWriter::Stores &, QString &) { return true; },
         [this, id](Async::Result<bool> barrier) {
             if (!barrier.ok()) {

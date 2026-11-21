@@ -4,6 +4,7 @@
 
 #include <QByteArray>
 #include <QHash>
+#include <QJsonObject>
 #include <QList>
 #include <QSqlDatabase>
 #include <QString>
@@ -21,6 +22,9 @@
 // SQLite WAL + busy_timeout arbitrate concurrent access.
 class ListenHistoryStore final {
 public:
+    static QJsonObject trackSnapshot(const Track &track);
+    static Track trackFromSnapshot(const QJsonObject &snapshot);
+
     static constexpr int currentSchemaVersion = 8;
     struct Listen {
         qint64 id = 0;
@@ -40,6 +44,7 @@ public:
         qint64 listenedAtSecs = 0;
         Track track;
         QList<Delivery> deliveries;   // only destinations this listen is owed to
+        QString listenId = {};        // portable ID in a selected generation
 
         int owedCount() const { return static_cast<int>(deliveries.size()); }
         int sentCount() const;
@@ -65,6 +70,7 @@ public:
         QString shuffleMode;
         Track track;                // persisted as track_path/mb_recording_id/track_json
         QString previousTrackPath;
+        QString previousRecording = {};
         QString sessionId;
     };
 
@@ -127,6 +133,7 @@ public:
         QString album;
         QString mbRecordingId;
         QString matchedTrackPath;    // resolved library track; empty when unmatched
+        QString providerRow;         // provider identity or stable row fingerprint
     };
 
     // One per-service, per-track playcount snapshot (MusicBee-style count sync),

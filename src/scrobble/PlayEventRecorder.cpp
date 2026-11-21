@@ -61,6 +61,7 @@ void PlayEventRecorder::trackStarted(const Track &track, bool userInitiated, con
     m_segmentStartMs = now;
     m_playing = true;
     m_previousTrackPath = previous;
+    m_previousRecording = previous.isEmpty() ? QString() : m_lastFinalizedRecording;
     m_lastActivityMs = now;
 }
 
@@ -92,6 +93,7 @@ void PlayEventRecorder::resumeTrack(const Track &track, qint64 elapsedMs, bool p
     m_segmentStartMs = now;
     m_playing = playing;
     m_previousTrackPath = previous;
+    m_previousRecording = previous.isEmpty() ? QString() : m_lastFinalizedRecording;
     m_lastActivityMs = now;
 }
 
@@ -160,9 +162,11 @@ void PlayEventRecorder::finalizeOpenEvent(const QString &outcome)
     event.shuffleMode = m_eventShuffleMode;
     event.track = m_track;
     event.previousTrackPath = m_previousTrackPath;
+    event.previousRecording = m_previousRecording;
     event.sessionId = m_sessionId;
 
     m_lastFinalizedTrackPath = m_track.path;
+    m_lastFinalizedRecording = m_track.localCatalogue ? m_track.localCatalogue->recording : QString();
     m_lastFinalizedSessionId = m_sessionId;
     m_hasOpenEvent = false;
     m_playing = false;

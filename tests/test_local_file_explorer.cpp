@@ -9,7 +9,13 @@
 #include "musicdata/Twin.h"
 #include "musicdata/TypeId.h"
 #include "runtime/QueueSession.h"
+#include "scrobble/ListenTracker.h"
+#include "scrobble/PlayEventRecorder.h"
+#include "scrobble/LastFmScrobbler.h"
+#include "extensions/ExtensionHost.h"
+#include "ui/ListeningHistoryPanel.h"
 #include "runtime/LocalCatalogue.h"
+#include "reco/RadioSession.h"
 #include "scanner/TagReader.h"
 #include "ui/AlbumGrid.h"
 #include "ui/ArtistSidebar.h"
@@ -48,6 +54,8 @@
 #include <QTabBar>
 #include <QTextBrowser>
 #include <QTemporaryDir>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QThread>
 #include <QToolButton>
 #include <QTimer>
@@ -374,6 +382,8 @@ struct CatalogueTrace {
 };
 CatalogueTrace catalogueTrace;
 std::atomic<int> playlistStatements = 0;
+QByteArray legacyHistoryFile;
+std::atomic<int> legacyHistoryStatements = 0;
 
 int traceDirectory(unsigned event, void *context, void *statement, void *)
 {
@@ -383,6 +393,9 @@ int traceDirectory(unsigned event, void *context, void *statement, void *)
         && QByteArrayView(sqlite3_db_filename(db, "main")).endsWith("/core.sqlite")) ++trace.allStatements;
     if (event == SQLITE_TRACE_STMT && QByteArrayView(sqlite3_db_filename(db, "main")).endsWith("/playlists.sqlite"))
         ++playlistStatements;
+    if (event == SQLITE_TRACE_STMT && !legacyHistoryFile.isEmpty()
+        && QByteArrayView(sqlite3_db_filename(db, "main")) == QByteArrayView(legacyHistoryFile))
+        ++legacyHistoryStatements;
     const QByteArrayView query(sqlite3_sql(sql));
     const bool media = query.startsWith("SELECT p.relative_path,i.public_id") && query.contains("i.public_id=?1");
     if (media && event == SQLITE_TRACE_STMT && catalogueTrace.pause) {
@@ -450,6 +463,8 @@ private slots:
     void corePlaylistParity();
     void coreQueueParity();
     void coreQueueDesktop();
+    void coreHistoryParity();
+    void coreHistoryDesktop();
 };
 
 void LocalFileExplorerTest::selectedDesktopJourney()
@@ -2149,6 +2164,427 @@ void LocalFileExplorerTest::coreQueueParity()
     SettingsStore legacy(stores.settings(false).path());
     for (const auto &key : {u"queue.state"_s, u"queue.cursor"_s, u"queue.snapshots"_s})
         QCOMPARE(legacy.setting(key, u"absent"_s), u"absent"_s);
+}
+
+void LocalFileExplorerTest::coreHistoryParity()
+{
+    QFile reference(qEnvironmentVariable("MUZAITEN_PARITY_FIXTURE"));
+    QVERIFY(reference.open(QIODevice::ReadOnly));
+    const auto expected = QJsonDocument::fromJson(reference.readAll()).object().value(u"history"_s).toObject();
+    QTemporaryDir state;
+    QVERIFY(state.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    const auto history = domain::HistoryPath::checked(stores.profile(), generation);
+    QVERIFY(history && initializePair(stores.profile(), generation));
+
+    legacyHistoryFile = QFile::encodeName(stores.history(false).path());
+    legacyHistoryStatements = 0;
+    sqlite3_auto_extension(instrument);
+    const QScopeGuard tracing([] { sqlite3_cancel_auto_extension(instrument); legacyHistoryFile.clear(); });
+    Track track;
+    track.path = state.filePath(u"chorus.wav"_s);
+    track.title = u"Chorus"_s;
+    track.artistName = u"Fixture artist"_s;
+    track.durationMs = 2000;
+    constexpr qint64 first = 1704067200, second = 1704153600;
+    const auto factory = [] { return new RuntimeTest::InertPlayback; };
+    {
+        NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
+        QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+        QVERIFY(desktop.client()->environment().historyPath.isEmpty());
+        desktop.client()->post([track](AppCore &core) {
+            for (const auto start : {first, second}) {
+                core.listenTracker()->listenReached(track, start);
+                ListenHistoryStore::PlayEvent event;
+                event.track = track;
+                event.startedAtSecs = start;
+                event.endedAtSecs = start + 2;
+                event.playedMs = event.durationMs = 2000;
+                event.completion = 1;
+                event.outcome = u"completed"_s;
+                event.sessionId = u"fixture-session"_s;
+                core.playEventRecorder()->playEventReady(event);
+            }
+        });
+        QVERIFY(desktop.drain());
+        QVERIFY(desktop.shutdown());
+    }
+    NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
+    QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+    QObject context;
+    std::optional<Async::Result<std::pair<int, QList<ListenHistoryStore::HistoryRow>>>> rows;
+    desktop.reader()->read(&context, 1, [](LibraryReader::Stores &reader) {
+        return std::pair{reader.totalListens(), reader.historyRows(20)};
+    }, [&](auto result) { rows = std::move(result); });
+    QTRY_VERIFY(rows.has_value());
+    QVERIFY2(rows->ok(), qPrintable(rows->error.message));
+    QJsonArray listens, plays;
+    const auto label = [](qint64 start) { return start == first ? u"first"_s : u"second"_s; };
+    for (const auto &row : rows->value->second) {
+        QVERIFY(row.listenId.startsWith(u"listen_"_s));
+        listens.append(QJsonObject{{"occurrence", label(row.listenedAtSecs)}, {"path", QFileInfo(row.track.path).fileName()},
+            {"listened_at", row.listenedAtSecs}, {"owed_destinations", row.owedCount()}});
+    }
+    {
+        const auto snapshot = domain::HistoryStore::open(*history);
+        QVERIFY(snapshot);
+        const auto events = snapshot->recentRuntimeRecords("play-event/1", 20);
+        QVERIFY(events);
+        for (const auto &event : *events) {
+            const auto fields = QJsonDocument::fromJson(event.body).object();
+            const auto start = fields.value("started_at").toInteger();
+            const auto path = fields.value("track").toObject().value("path").toString();
+            plays.append(QJsonObject{{"occurrence", label(start)}, {"path", QFileInfo(path).fileName()}, {"started_at", start},
+                {"ended_at", fields.value("ended_at")}, {"played_ms", fields.value("played_ms")},
+                {"outcome", fields.value("outcome")}, {"session", fields.value("session_id")}});
+        }
+    }
+    QCOMPARE((QJsonObject{{"listen_count", rows->value->first}, {"listens", listens}, {"play_count", plays.size()},
+        {"plays", plays}}), expected);
+
+    std::optional<Async::Result<bool>> refused;
+    desktop.writer()->write(&context, 0, LibraryWriter::Store::History,
+        [](LibraryWriter::Stores &, QString &) { return true; }, [&](auto result) { refused = std::move(result); });
+    QTRY_VERIFY(refused);
+    QVERIFY(!refused->ok());
+    QCOMPARE(refused->error.message, u"Legacy history store is unavailable"_s);
+    // Exercise a real legacy statement for the trace's detection control.
+    QVERIFY(desktop.shutdown());
+    QCOMPARE(legacyHistoryStatements.load(), 0);
+    QVERIFY(!QFileInfo::exists(stores.history(false).path()));
+    QVERIFY(QDir().mkpath(QFileInfo(stores.history(false).path()).absolutePath()));
+    sqlite3 *probe = nullptr;
+    QCOMPARE(sqlite3_open(legacyHistoryFile.constData(), &probe), SQLITE_OK);
+    QCOMPARE(sqlite3_exec(probe, "SELECT 1", nullptr, nullptr, nullptr), SQLITE_OK);
+    QCOMPARE(sqlite3_close(probe), SQLITE_OK);
+    QCOMPARE(legacyHistoryStatements.load(), 1);
+}
+
+void LocalFileExplorerTest::coreHistoryDesktop()
+{
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    const auto history = domain::HistoryPath::checked(stores.profile(), generation);
+    QVERIFY(history && initializePair(stores.profile(), generation));
+
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost));
+    const auto endpoint = u"http://127.0.0.1:%1"_s.arg(server.serverPort());
+    QList<QByteArray> listenRequests, lastFmRequests;
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+        auto *socket = server.nextPendingConnection();
+        auto input = std::make_shared<QByteArray>();
+        QObject::connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+        QObject::connect(socket, &QTcpSocket::readyRead, socket, [&, socket, input] {
+            input->append(socket->readAll());
+            const auto split = input->indexOf("\r\n\r\n");
+            if (split < 0) return;
+            const auto header = input->left(split).toLower();
+            const auto lengthAt = header.indexOf("content-length:");
+            const auto length = lengthAt < 0 ? 0
+                : header.mid(lengthAt + 15).split('\n').front().trimmed().toInt();
+            if (input->size() < split + 4 + length) return;
+            const auto body = input->mid(split + 4, length);
+            QByteArray answer = R"({"status":"ok"})";
+            if (header.startsWith("post /lastfm")) {
+                if (body.contains("method=track.scrobble")) lastFmRequests.append(body);
+                answer = R"(<lfm status="ok"><scrobbles accepted="1" ignored="0"/></lfm>)";
+            } else if (header.startsWith("post ") && body.contains("\"import\"")) {
+                listenRequests.append(header);
+            } else if (header.startsWith("get /lastfm")) {
+                answer = R"({"toptracks":{"@attr":{"page":"1","totalPages":"1"},"track":[{"name":"Remote track","artist":{"name":"Remote artist"},"playcount":"7"}]}})";
+            } else if (header.startsWith("get /1/validate-token")) {
+                answer = R"({"valid":true,"user_name":"fixture-account"})";
+            } else if (header.contains("/listen-count ")) {
+                answer = R"({"payload":{"count":2}})";
+            } else if (header.contains("/listens?") && !header.contains("max_ts=")) {
+                answer = R"({"payload":{"listens":[
+                    {"listen_id":"alpha","listened_at":1700000000,"track_metadata":{"artist_name":"Remote artist","track_name":"Remote track"}},
+                    {"listen_id":"beta","listened_at":1700000000,"track_metadata":{"artist_name":"Remote artist","track_name":"Remote track"}}
+                ]}})";
+            } else if (header.contains("/listens")) {
+                answer = R"({"payload":{"listens":[]}})";
+            }
+            socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
+                + QByteArray::number(answer.size()) + "\r\n\r\n" + answer);
+            socket->disconnectFromHost();
+        });
+    });
+
+    auto config = ScrobbleDestinationConfig::defaults();
+    config.setEnabled(ScrobbleDestinationConfig::lastFmId(), true);
+    const auto url = endpoint + u"/1"_s;
+    const auto disconnected = config.addCustom(u"Disconnected"_s, url, true);
+    const auto protectedId = config.addCustom(u"Protected"_s, url, false);
+    const auto memory = config.addCustom(u"Memory"_s, url, true);
+    const auto enabledLater = config.addCustom(u"Later"_s, url, false);
+    Track track;
+    track.path = media.filePath(u"track.wav"_s);
+    QVERIFY(taggedAudio(track.path, nullptr, "Fixture track"));
+    track.title = u"Fixture track"_s;
+    track.artistName = u"Fixture artist"_s;
+    track.durationMs = 120000;
+    const auto factory = [] { return new RuntimeTest::InertPlayback; };
+    ScrobbleDeliveryPath deliveryPath;
+    {
+        NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
+        QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+        QObject::connect(desktop.client(), &CoreClient::notice, desktop.client(),
+            [](const QString &message, int) { qInfo().noquote() << message; });
+        deliveryPath = desktop.client()->environment().scrobbleDelivery;
+        QCOMPARE(deliveryPath.file.path(), QDir(stores.profile().state).filePath(u"scrobble-delivery.sqlite"_s));
+        constexpr auto shared = QFileDevice::ReadGroup | QFileDevice::WriteGroup | QFileDevice::ExeGroup |
+            QFileDevice::ReadOther | QFileDevice::WriteOther | QFileDevice::ExeOther;
+        QVERIFY(!(QFileInfo(deliveryPath.file.path()).permissions() & shared));
+        QVERIFY(!(QFileInfo(stores.profile().state).permissions() & shared));
+        desktop.client()->post([root = media.path()](AppCore &core) { core.database()->saveScanRoot(scanRoot(root)); });
+        QVERIFY(desktop.drain());
+        QVERIFY(awaitScan(desktop, media.path()));
+        auto setup = std::make_shared<std::atomic<bool>>(false);
+        desktop.client()->post([=](AppCore &core) {
+            auto *lastFm = core.lastFmScrobbler();
+            QMetaObject::invokeMethod(lastFm, [lastFm, endpoint] { lastFm->setApiEndpoint(QUrl(endpoint + u"/lastfm"_s)); });
+            auto *backfill = core.m_scrobbleBackfill;
+            QMetaObject::invokeMethod(backfill, [backfill, url, endpoint] { backfill->setEndpoints(url, endpoint + u"/lastfm"_s); });
+            core.database()->setSetting(u"lastfm.apiKey"_s, u"fixture-api-key"_s);
+            core.database()->setSetting(u"lastfm.sharedSecret"_s, u"fixture-secret"_s);
+            core.database()->setSetting(ScrobbleSessions::legacyKey(ScrobbleDestinationConfig::listenBrainzId()), u"fixture-backfill"_s);
+            core.setScrobbleDestinations(config);
+            core.disconnectScrobbleCredential(disconnected, [&core, disconnected, memory, setup](auto result) {
+                if (result != ScrobbleSessions::Result::Ok) return;
+                core.database()->setSetting(ScrobbleSessions::legacyKey(disconnected), u"fixture-revoked"_s);
+                core.storeScrobbleCredential(memory, ExtensionSecretBackend::SessionMemory,
+                    ScrobbleSessions::secret(u"fixture-memory"_s), [setup](auto saved) {
+                        *setup = saved == ScrobbleSessions::Result::Ok;
+                    });
+            });
+        });
+        QTRY_VERIFY(setup->load());
+        auto lastFmReady = std::make_shared<std::atomic<bool>>(false);
+        desktop.client()->post([lastFmReady](AppCore &core) {
+            const auto id = ScrobbleDestinationConfig::lastFmId();
+            core.m_scrobbleSessions->store(id, ExtensionSecretBackend::SessionMemory,
+                ScrobbleSessions::secret(u"fixture-lastfm"_s), [&core, id, lastFmReady](auto result) {
+                    if (result != ScrobbleSessions::Result::Ok) return;
+                    core.retryScrobbleCredential(id);
+                    *lastFmReady = true;
+                }, {}, u"fixture-user"_s);
+        });
+        QTRY_VERIFY(lastFmReady->load());
+        auto adopted = std::make_shared<std::atomic<bool>>(false);
+        desktop.client()->post([protectedId, adopted](AppCore &core) {
+            auto *host = core.extensionHost();
+            QObject::connect(host, &ExtensionHost::secretVaultChanged, host, [&core, host, protectedId, adopted] {
+                if (!host->secretVaultState().unlocked || adopted->load()) return;
+                core.database()->setSetting(ScrobbleSessions::legacyKey(protectedId), u"fixture-protected"_s);
+                core.adoptScrobbleCredential(protectedId, ExtensionSecretBackend::Passphrase, [&core, protectedId, adopted](auto result) {
+                    if (result != ScrobbleSessions::Result::Ok) return;
+                    core.database()->setSetting(ScrobbleSessions::legacyKey(protectedId), u"fixture-stale"_s);
+                    *adopted = true;
+                });
+            }, Qt::SingleShotConnection);
+            host->openSecretVault(true, ExtensionSecrets::passphrase(u"fixture vault passphrase"_s));
+        });
+        QTRY_VERIFY(adopted->load());
+        config.setEnabled(protectedId, true);
+        desktop.client()->post([config, track](AppCore &core) {
+            core.setScrobbleDestinations(config);
+            core.listenTracker()->listenReached(track, 1700000100);
+            core.player()->resetQueue({track}, 0);
+            core.recordUserQueueRemovals({0});
+            core.m_radioSession = std::make_unique<RadioSession>(QVector<TrackScorer::Candidate>{},
+                QHash<QString, TrackScorer::Affinity>{}, QHash<QString, double>{}, 25, 1700000100);
+            core.recordRadioPicks({track});
+        });
+        ScrobbleDeliveryStore delivery(deliveryPath);
+        QVERIFY2(delivery.isOpen(), qPrintable(delivery.lastError()));
+        QTRY_COMPARE(delivery.count(memory, true), 1);
+        QTRY_COMPARE(delivery.count(protectedId, true), 1);
+        QTRY_COMPARE(delivery.count(ScrobbleDestinationConfig::lastFmId(), true), 1);
+        QCOMPARE(delivery.count(disconnected, false), 1);
+        QCOMPARE(delivery.count(disconnected, true), 0);
+        QCOMPARE(lastFmRequests.size(), 1);
+        QVERIFY(lastFmRequests.front().contains("sk=fixture-lastfm"));
+        const auto selection = [&] {
+            auto core = domain::CoreStore::open(history->corePath());
+            return core ? core->ratingSelection(QFile::encodeName(track.path).toStdString()).value_or(std::nullopt)
+                : std::optional<domain::RatingSelection>{};
+        }();
+        QVERIFY(selection);
+        {
+            auto view = domain::HistoryStore::open(*history);
+            QVERIFY(view);
+            const auto rows = view->recentNativeListens(10);
+            QVERIFY(rows && rows->size() == 1);
+            const auto body = muzaiten::musicdata::decodeRecord(rows->front().listen.body);
+            QCOMPARE(muzaiten::musicdata::textMember(body, "recording"), selection->recording);
+            QCOMPARE(muzaiten::musicdata::text(muzaiten::musicdata::member(
+                muzaiten::musicdata::member(body, "source"), "file")), selection->file);
+        }
+        auto rated = std::make_shared<std::atomic<bool>>(false);
+        desktop.client()->post([path = track.path, rated](AppCore &core) {
+            auto *ratings = core.ratingSyncService();
+            ratings->selectTrackForRating(path, [ratings, rated](Track selected, QString error) {
+                if (!error.isEmpty()) return;
+                ratings->applyIsolatedRating(selected, 85, [rated](RatingEditAck ack) { *rated = ack.error.isEmpty(); },
+                    u"fixture"_s);
+            });
+        });
+        QTRY_VERIFY(rated->load());
+        const auto ratingContexts = [&] {
+            const auto core = domain::CoreStore::open(history->corePath());
+            if (!core) return std::size_t(0);
+            const auto heads = core->annotationHeads({selection->listener, selection->recording, "rating/1"});
+            if (!heads || heads->ids.size() != 1) return std::size_t(0);
+            const auto evidence = core->evidenceFor(heads->ids.front(), "rating-context/1", 10);
+            return evidence ? evidence->size() : 0;
+        };
+        QTRY_COMPARE(ratingContexts(), 1);
+        QCOMPARE(listenRequests.size(), 2);
+        QVERIFY(std::ranges::any_of(listenRequests, [](const auto &request) { return request.contains("token fixture-protected"); }));
+        QVERIFY(std::ranges::none_of(listenRequests, [](const auto &request) { return request.contains("fixture-revoked") || request.contains("fixture-stale"); }));
+
+        config.setEnabled(enabledLater, true);
+        desktop.client()->post([config](AppCore &core) { core.setScrobbleDestinations(config); });
+        QVERIFY(desktop.drain());
+        QCOMPARE(delivery.count(enabledLater, false), 0);
+        QCOMPARE(delivery.count(enabledLater, true), 0);
+
+        QObject context;
+        std::optional<Async::Result<QString>> result;
+        desktop.client()->queryValue(&context, [](AppCore &core) { return core.startBackfill(u"listenbrainz"_s); },
+            [&](auto outcome) { result = std::move(outcome); });
+        QTRY_VERIFY(result && result->ok());
+        const auto imported = [&] {
+            const auto snapshot = domain::HistoryStore::open(*history);
+            return snapshot ? snapshot->importedListenCount().value_or(0) : 0;
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(imported(), 2, 10000);
+        QTRY_VERIFY(!delivery.metaValue(ScrobbleBackfill::CompletedMetaKey).isEmpty());
+        result.reset();
+        desktop.client()->queryValue(&context, [](AppCore &core) { return core.startBackfill(u"lastfm"_s); },
+            [&](auto outcome) { result = std::move(outcome); });
+        QTRY_VERIFY(result && result->ok());
+        QCOMPARE(*result->value, u"started"_s);
+        QTRY_VERIFY(!delivery.metaValue(ScrobbleBackfill::LastFmSyncedMetaKey).isEmpty());
+
+        const auto snapshot = domain::HistoryStore::open(*history);
+        QVERIFY(snapshot);
+        QCOMPARE(snapshot->nativeListenCount().value_or(0), 1);
+        QCOMPARE(snapshot->importedListenCount().value_or(0), 2);
+        QCOMPARE(snapshot->recentRuntimeRecords("org.muzaiten.queue-removal/1", 10).value().size(), 1);
+        QCOMPARE(snapshot->recentRuntimeRecords("org.muzaiten.radio-pick/1", 10).value().size(), 1);
+        std::size_t baselines = 0, imports = 0;
+        const auto lineages = snapshot->lineages("imported", 10);
+        QVERIFY(lineages);
+        for (const auto &lineage : *lineages) {
+            const auto evidence = snapshot->evidenceFor(*lineage.id, "aggregate-count/1", 10).value();
+            baselines += evidence.size();
+            for (const auto &row : evidence) {
+                const auto value = muzaiten::musicdata::decodeRecord(row.body);
+                const auto *count = muzaiten::musicdata::get<std::uint64_t>(
+                    muzaiten::musicdata::member(muzaiten::musicdata::member(value, "value"), "count"));
+                QVERIFY(count);
+                QCOMPARE(*count, 7);
+            }
+            const auto page = snapshot->listens(*lineage.id, 10);
+            QVERIFY(page);
+            for (const auto &row : page->records) {
+                ++imports;
+                const auto listen = muzaiten::musicdata::decodeRecord(row.body);
+                QVERIFY(!muzaiten::musicdata::member(listen, "recording"));
+                QCOMPARE(snapshot->evidenceFor(*row.id, "provider-row/1", 10).value().size(), 1);
+                QVERIFY(delivery.deliveries(QString::fromStdString(*row.id)).isEmpty());
+            }
+        }
+        QCOMPARE(imports, 2);
+        QCOMPARE(baselines, 1);
+        QCOMPARE(delivery.count(memory, true), 1);
+        QCOMPARE(delivery.count(memory, false), 0);
+        QVERIFY(desktop.shutdown());
+    }
+
+    {
+        NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
+        QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+        desktop.client()->post([=](AppCore &core) {
+            core.listenTracker()->listenReached(track, 1700000200);
+            core.forgetTrackBehaviorForSong(track.path, true);
+        });
+        ScrobbleDeliveryStore delivery(deliveryPath);
+        QTRY_COMPARE(delivery.count(memory, false), 1);
+        QCOMPARE(delivery.count(memory, true), 1);
+        QCOMPARE(delivery.count(disconnected, false), 2);
+        QCOMPARE(delivery.count(disconnected, true), 0);
+        QCOMPARE(listenRequests.size(), 2);
+        QCOMPARE(lastFmRequests.size(), 1);
+        desktop.client()->post([endpoint](AppCore &core) {
+            auto *lastFm = core.lastFmScrobbler();
+            QMetaObject::invokeMethod(lastFm, [lastFm, endpoint] { lastFm->setApiEndpoint(QUrl(endpoint + u"/lastfm"_s)); });
+            const auto id = ScrobbleDestinationConfig::lastFmId();
+            core.m_scrobbleSessions->store(id, ExtensionSecretBackend::SessionMemory,
+                ScrobbleSessions::secret(u"fixture-lastfm-restarted"_s), [&core, id](auto status) {
+                    if (status == ScrobbleSessions::Result::Ok) core.retryScrobbleCredential(id);
+                });
+        });
+        QTRY_COMPARE(delivery.count(ScrobbleDestinationConfig::lastFmId(), true), 2);
+        QCOMPARE(lastFmRequests.size(), 2);
+        QVERIFY(lastFmRequests.back().contains("sk=fixture-lastfm-restarted"));
+        QVERIFY(lastFmRequests.back().contains("1700000200"));
+        desktop.client()->post([](AppCore &core) {
+            core.extensionHost()->openSecretVault(false, ExtensionSecrets::passphrase(u"fixture vault passphrase"_s));
+        });
+        QTRY_COMPARE(delivery.count(protectedId, true), 2);
+        QCOMPARE(listenRequests.size(), 3);
+        QVERIFY(listenRequests.back().contains("token fixture-protected"));
+        {
+            ListeningHistoryPanel panel(desktop.reader(), desktop.writer(), config);
+            auto *table = panel.findChild<QTableView *>();
+            QVERIFY(table);
+            QTRY_COMPARE(table->model()->rowCount(), 2);
+            QVERIFY(table->model()->index(0, 0).data(Qt::UserRole).toString().startsWith(u"listen_"_s));
+            QPushButton *queue = nullptr, *clear = nullptr, *retry = nullptr;
+            for (auto *button : panel.findChildren<QPushButton *>()) {
+                if (button->text() == u"Scrobble selected"_s) queue = button;
+                if (button->text() == u"Clear backlog"_s) clear = button;
+                if (button->text() == u"Retry pending"_s) retry = button;
+            }
+            QVERIFY(queue && clear && retry);
+            for (auto *action : panel.findChildren<QAction *>()) {
+                if (action->text() == u"Later"_s) { action->trigger(); break; }
+            }
+            QTRY_COMPARE(table->model()->rowCount(), 2);
+            table->selectRow(1);
+            QTRY_VERIFY(queue->isEnabled());
+            queue->click();
+            QTRY_COMPARE(delivery.count(enabledLater, false), 2);
+            QTRY_VERIFY(retry->isEnabled());
+            QSignalSpy backlogs(&panel, &ListeningHistoryPanel::backlogChanged);
+            retry->click();
+            QCOMPARE(backlogs.size(), 1);
+            QCOMPARE(backlogs.first().at(0).toString(), enabledLater);
+            QVERIFY(clear->isEnabled());
+            clear->click();
+            QTRY_COMPARE(delivery.count(enabledLater, false), 0);
+            QCOMPARE(delivery.count(memory, true), 1);
+        }
+        desktop.client()->removeScrobbleDestination(disconnected, *desktop.writer());
+        QTRY_VERIFY(!desktop.client()->scrobbleDestinations().find(disconnected));
+        QCOMPARE(delivery.count(disconnected, false), 0);
+        QCOMPARE(delivery.count(memory, true), 1);
+        QVERIFY(desktop.shutdown());
+        const auto snapshot = domain::HistoryStore::open(*history);
+        QVERIFY(snapshot);
+        QCOMPARE(snapshot->recentRuntimeRecords("org.muzaiten.forget-behavior/1", 10).value().size(), 1);
+        QCOMPARE(snapshot->nativeListenCount().value_or(0), 2);
+        QCOMPARE(snapshot->importedListenCount().value_or(0), 2);
+    }
+    QVERIFY(!QFileInfo::exists(stores.history(false).path()));
 }
 
 void LocalFileExplorerTest::coreQueueDesktop()

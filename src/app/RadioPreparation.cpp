@@ -513,6 +513,7 @@ RadioWorkerStores::RadioWorkerStores(const RadioStorePaths &paths)
     if (paths.featuresOpen) {
         m_features = std::make_unique<FeatureStore>(paths.features);
     }
+    if (paths.history.isEmpty()) return;
     m_history = std::make_unique<ListenHistoryStore>(paths.history.path(), ListenHistoryStore::Access::ReadOnly);
     if (!m_history->isOpen()) {
         m_error = m_history->lastError();

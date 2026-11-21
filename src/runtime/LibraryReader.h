@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app/StoreFile.h"
+#include "scrobble/ScrobbleDeliveryStore.h"
 
 #include "core/AsyncResult.h"
 #include "core/Track.h"
@@ -23,7 +24,7 @@ class Database;
 class PlaylistDatabase;
 class ListenHistoryStore;
 class FeatureStore;
-namespace muzaiten::domain { class CorePath; }
+namespace muzaiten::domain { class CorePath; class HistoryPath; }
 
 // Frontend dispatcher. Store references exist only inside a worker callback;
 // callbacks return owned values and must not retain a connection or QObject.
@@ -35,12 +36,20 @@ public:
         StoreFile playlists;
         StoreFile history;
         QString features;
+        std::shared_ptr<const muzaiten::domain::HistoryPath> selectedHistory = {};
+        ScrobbleDeliveryPath delivery = {};
     };
     struct Stores {
         Database &library;
         PlaylistDatabase &playlists;
         ListenHistoryStore &history;
         FeatureStore &features;
+        const muzaiten::domain::HistoryPath *selectedHistory = nullptr;
+        ScrobbleDeliveryStore *delivery = nullptr;
+
+        QList<ListenHistoryStore::HistoryRow> historyRows(int limit) const;
+        int totalListens() const;
+        int deliveryCount(const QString &destination, bool sent) const;
     };
 
     explicit LibraryReader(Paths paths, QObject *parent = nullptr);

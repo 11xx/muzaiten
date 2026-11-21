@@ -2,6 +2,7 @@
 
 #include "app/StartupStorage.h"
 #include "app/StoreFile.h"
+#include "scrobble/ScrobbleDeliveryStore.h"
 #include "runtime/CoreCommands.h"
 #include "runtime/ScanService.h"
 #include "runtime/ImportService.h"
@@ -21,7 +22,7 @@ class PlaybackBackend;
 class QThread;
 class SnapshotPublisher;
 class SettingsMirror;
-namespace muzaiten::domain { class GenerationId; class CorePath; struct PlaylistCommand; }
+namespace muzaiten::domain { class GenerationId; class CorePath; class HistoryPath; struct PlaylistCommand; }
 
 struct RuntimeEnvironment {
     std::shared_ptr<SettingsMirror> stateSettings;
@@ -31,6 +32,8 @@ struct RuntimeEnvironment {
     QStringList storageWarnings;
     bool isolatedRatings = false;
     std::shared_ptr<const muzaiten::domain::CorePath> localCatalogue = {};
+    std::shared_ptr<const muzaiten::domain::HistoryPath> selectedHistory = {};
+    ScrobbleDeliveryPath scrobbleDelivery = {};
 };
 Q_DECLARE_METATYPE(RuntimeEnvironment)
 

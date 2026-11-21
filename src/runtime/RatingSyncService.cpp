@@ -71,7 +71,7 @@ void RatingSyncService::selectTrackForRating(QString path, std::function<void(Tr
     if (!read) reply({}, QString::fromStdString(read.error().detail));
 }
 
-void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std::function<void(RatingEditAck)> reply)
+void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std::function<void(RatingEditAck)> reply, QString surface)
 {
     using namespace muzaiten::domain;
     const auto reject = [reply](QString error) { reply({std::move(error), {}, {}, {}, -1}); };
@@ -86,11 +86,12 @@ void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std:
     }
     const auto path = nativePath.toStdString();
     auto selected = std::make_shared<std::optional<RatingSelection>>();
+    auto previous = std::make_shared<std::optional<unsigned>>();
     const auto id = muzaiten::musicdata::TypeId::mint("edit").format();
     const auto at = QDateTime::currentMSecsSinceEpoch();
     const auto recording = track.localCatalogue && track.localCatalogue->albumKey.isEmpty()
         ? track.localCatalogue->recording.toStdString() : std::string{};
-    auto read = m_coreOwner->readPair(this, [path, selected, held = *track.localFile, recording]
+    auto read = m_coreOwner->readPair(this, [path, selected, previous, held = *track.localFile, recording]
         (const PairedRead &snapshot, const auto &) -> CoreResult<void> {
         auto selection = snapshot.core.ratingSelection(path);
         if (!selection) return std::unexpected(selection.error());
@@ -106,10 +107,13 @@ void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std:
                     return std::unexpected(CoreError{CoreErrorCode::StaleRevision, "The selected recording binding changed"});
             }
             current.selectedSource = held.observed;
+            const std::array subjects{current.recording};
+            if (const auto views = snapshot.core.personalViews(current.listener, subjects); views && !views->empty())
+                *previous = views->front().active.score;
         }
         *selected = std::move(*selection);
         return {};
-    }, [this, selected, reply, reject, id, at, rating, path = track.path](CoreResult<PairedCut> result) {
+    }, [this, selected, previous, reply, reject, id, at, rating, track, surface = std::move(surface)](CoreResult<PairedCut> result) {
         if (!result) {
             reject(QString::fromStdString(result.error().detail));
             return;
@@ -120,14 +124,21 @@ void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std:
         }
         const RatingEdit value{rating < 0 ? std::nullopt : std::optional(static_cast<unsigned>(rating))};
         auto sent = m_coreOwner->submit(this, {id, EditLocalRating{**selected, at, value}, {}},
-            [this, reply, reject, selected, id, path, rating](CoreResult<CoreCommandOutcome> saved) {
+            [this, reply, reject, selected, previous, id, track, surface, rating](CoreResult<CoreCommandOutcome> saved) {
                 if (!saved) {
                     reject(QString::fromStdString(saved.error().detail));
                     return;
                 }
-                if (scanPathWitness(QFile::encodeName(path).toStdString()) == (*selected)->selectedSource) {
-                    m_player.updateTrackRating(path, rating, rating >= 0, /*useFileFallback=*/false);
-                    emit ratingChanged(path, rating, rating >= 0);
+                if (!saved->replayed && !saved->revisions.empty()) {
+                    const int explicitScore = *previous ? static_cast<int>(**previous) : Rating::unset;
+                    const int effectiveScore = *previous ? explicitScore : track.effectiveRating0To100;
+                    emit ratingEvent({track, previous->has_value(), explicitScore, effectiveScore,
+                        rating, surface, QString::fromStdString(saved->revisions.front())});
+                }
+                const auto &displayPath = track.path;
+                if (scanPathWitness(QFile::encodeName(displayPath).toStdString()) == (*selected)->selectedSource) {
+                    m_player.updateTrackRating(displayPath, rating, rating >= 0, /*useFileFallback=*/false);
+                    emit ratingChanged(displayPath, rating, rating >= 0);
                 }
                 emit queueChanged();
                 startCoreRatingWorker();
@@ -254,7 +265,7 @@ void RatingSyncService::applyTrackRating(const Track &track, int rating, const Q
     if (m_isolated) {
         applyIsolatedRating(track, rating, [this](RatingEditAck result) {
             if (!result.error.isEmpty()) emit notice(QStringLiteral("Rating could not be saved. %1").arg(result.error), 10000);
-        });
+        }, surface);
         return;
     }
     if (track.localFile || track.localCatalogue) {

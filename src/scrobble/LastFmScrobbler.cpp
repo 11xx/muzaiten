@@ -25,7 +25,6 @@ constexpr qint64 kNowPlayingResubmitMinSecs = 30;
 constexpr qint64 kTrackStartNowPlayingMinSecs = 10;
 constexpr int errorTokenNotAuthorized = 14;
 constexpr int errorTokenExpired = 15;
-constexpr auto apiRootUrl = "https://ws.audioscrobbler.com/2.0/";
 constexpr auto authRootUrl = "https://www.last.fm/api/auth/";
 
 void addCommonTrackParams(LastFmApi::Params &params, const LastFmApi::Scrobble &scrobble)
@@ -80,17 +79,19 @@ void LastFmScrobbler::setSessionPermit(ScrobblePermit permit)
     m_announcedNowPlayingPath.clear();
 }
 
-void LastFmScrobbler::configure(bool enabled, bool uploadAllowed, const QString &apiKey, const QString &sharedSecret, const QString &sessionKey, const StoreFile &history)
+void LastFmScrobbler::setApiEndpoint(QUrl endpoint)
+{
+    m_apiEndpoint = std::move(endpoint);
+}
+
+void LastFmScrobbler::configure(bool enabled, bool uploadAllowed, const QString &apiKey, const QString &sharedSecret, const QString &sessionKey, const StoreFile &history, const ScrobbleDeliveryPath &delivery)
 {
     m_enabled = enabled;
     m_uploadAllowed = uploadAllowed;
     m_apiKey = apiKey.trimmed();
     m_sharedSecret = sharedSecret.trimmed();
     m_sessionKey = sessionKey.trimmed();
-    if (m_historyPath != history.path()) {
-        m_historyPath = history.path();
-        m_history = history.isEmpty() ? nullptr : std::make_unique<ListenHistoryStore>(history.path());
-    }
+    m_history.select(history, delivery);
     if (!canUpload()) {
         m_retryTimer->stop();
         // Nothing is being announced any more, so whatever was announced before
@@ -210,22 +211,22 @@ void LastFmScrobbler::pollAuthSession()
 
 void LastFmScrobbler::uploadBacklog()
 {
-    if (!canUpload() || m_scrobbleSubmissionInFlight || m_history == nullptr || !m_history->isOpen()) {
+    if (!canUpload() || m_scrobbleSubmissionInFlight || !m_history.isOpen()) {
         return;
     }
 
     QList<LastFmApi::Scrobble> batch;
-    QList<qint64> submittedIds;
+    QStringList submittedIds;
     while (batch.isEmpty()) {
-        const QList<ListenHistoryStore::Listen> rows = m_history->unsent(ListenHistoryStore::LastFm, maxScrobblesPerBatch);
+        const QList<ScrobbleDeliveryStore::Listen> rows = m_history.unsent(ListenHistoryStore::LastFm, maxScrobblesPerBatch);
         if (rows.isEmpty()) {
             return;
         }
         // Rows the service can never accept (no artist/title, or tracks under
         // the 30s scrobble minimum) are marked sent up front; left unsent at
         // the head of the queue they would block every valid listen forever.
-        QList<qint64> skippedIds;
-        for (const ListenHistoryStore::Listen &row : rows) {
+        QStringList skippedIds;
+        for (const ScrobbleDeliveryStore::Listen &row : rows) {
             if (!LastFmApi::hasMinimumMetadata(row.track) || LastFmApi::isKnownTooShortToScrobble(row.track)) {
                 skippedIds.push_back(row.id);
                 continue;
@@ -233,9 +234,9 @@ void LastFmScrobbler::uploadBacklog()
             batch.push_back(LastFmApi::scrobbleFromTrack(row.track, row.listenedAtSecs));
             submittedIds.push_back(row.id);
         }
-        m_history->markSent(ListenHistoryStore::LastFm, skippedIds);
+        if (!m_history.markSent(ListenHistoryStore::LastFm, skippedIds)) return;
         if (!skippedIds.isEmpty()) {
-            emit backlogProcessed(0, static_cast<int>(skippedIds.size()), m_history->pendingCount(ListenHistoryStore::LastFm));
+            emit backlogProcessed(0, static_cast<int>(skippedIds.size()), m_history.pendingCount(ListenHistoryStore::LastFm));
         }
         if (skippedIds.isEmpty() && batch.isEmpty()) {
             return;
@@ -307,12 +308,12 @@ void LastFmScrobbler::submitPendingTrackStartNowPlaying()
     submitNowPlaying(track);
 }
 
-void LastFmScrobbler::postParams(LastFmApi::Params params, RequestKind kind, const QList<qint64> &submittedIds)
+void LastFmScrobbler::postParams(LastFmApi::Params params, RequestKind kind, const QStringList &submittedIds)
 {
     const QString secret = (kind == RequestKind::AuthToken || kind == RequestKind::AuthSession) ? m_pendingAuthSecret : m_sharedSecret;
     LastFmApi::addParam(params, QStringLiteral("api_sig"), LastFmApi::signature(params, secret));
 
-    QNetworkRequest request(QUrl(QString::fromLatin1(apiRootUrl)));
+    QNetworkRequest request(m_apiEndpoint);
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/x-www-form-urlencoded; charset=UTF-8"));
     request.setTransferTimeout(30000);
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
@@ -330,7 +331,7 @@ void LastFmScrobbler::postParams(LastFmApi::Params params, RequestKind kind, con
     });
 }
 
-void LastFmScrobbler::handleRequestFinished(QNetworkReply *reply, RequestKind kind, const QList<qint64> &submittedIds)
+void LastFmScrobbler::handleRequestFinished(QNetworkReply *reply, RequestKind kind, const QStringList &submittedIds)
 {
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const QByteArray body = reply->isOpen() ? reply->readAll() : QByteArray();
@@ -440,12 +441,15 @@ void LastFmScrobbler::handleNowPlayingResponse(const LastFmApi::Response &respon
 void LastFmScrobbler::handleScrobbleResponse(const LastFmApi::Response &response,
                                              bool networkError,
                                              const QString &transportMessage,
-                                             const QList<qint64> &submittedIds)
+                                             const QStringList &submittedIds)
 {
     if (response.parsed && response.ok) {
-        if (m_history != nullptr) {
-            m_history->markSent(ListenHistoryStore::LastFm, submittedIds);
-            emit backlogProcessed(static_cast<int>(submittedIds.size()), 0, m_history->pendingCount(ListenHistoryStore::LastFm));
+        if (m_history.isOpen()) {
+            if (!m_history.markSent(ListenHistoryStore::LastFm, submittedIds)) {
+                emit submissionFailed(QStringLiteral("Could not save scrobble delivery"));
+                return;
+            }
+            emit backlogProcessed(static_cast<int>(submittedIds.size()), 0, m_history.pendingCount(ListenHistoryStore::LastFm));
         }
         // Keep draining until the backlog is empty.
         uploadBacklog();
@@ -462,8 +466,8 @@ void LastFmScrobbler::handleScrobbleResponse(const LastFmApi::Response &response
         // Transient server failures and rate limits delay delivery, not collection.
         return;
     case LastFmApi::FailureAction::DropSubmitted:
-        if (m_history != nullptr) {
-            m_history->markSent(ListenHistoryStore::LastFm, submittedIds);
+        if (m_history.isOpen()) {
+            m_history.markSent(ListenHistoryStore::LastFm, submittedIds);
         }
         emit submissionFailed(message);
         return;

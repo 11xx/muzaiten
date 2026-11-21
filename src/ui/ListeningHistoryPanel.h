@@ -50,7 +50,6 @@ private:
     void forgetSelectedBehavior();
     void updateActions();
     void updateDestinationButton();
-    QList<qint64> selectedIds() const;
     // The destinations the user picked. Empty is the read-only overview, which
     // is what the mutating actions test for.
     QStringList scopedDestinationIds() const;

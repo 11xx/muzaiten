@@ -20,6 +20,8 @@ struct ListenBrainzListen {
     QString artist;
     QString album;
     QString mbRecordingId;
+    QString providerId;
+    QByteArray fingerprint;
 };
 
 struct ListenBrainzPage {

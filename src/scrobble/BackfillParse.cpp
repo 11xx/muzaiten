@@ -1,5 +1,7 @@
 #include "scrobble/BackfillParse.h"
 
+#include <QCryptographicHash>
+
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -57,6 +59,19 @@ ListenBrainzPage parseListenBrainzPage(const QByteArray &json)
         row.album = metadata.value(QStringLiteral("release_name")).toString().trimmed();
         const QJsonObject mapping = metadata.value(QStringLiteral("mbid_mapping")).toObject();
         row.mbRecordingId = mapping.value(QStringLiteral("recording_mbid")).toString().trimmed();
+        const auto providerId = listen.value(QStringLiteral("listen_id"));
+        row.providerId = providerId.isString() ? providerId.toString()
+            : providerId.isDouble() ? QString::number(providerId.toInteger()) : QString();
+        // Mapping and display enrichment can change after submission.
+        const QJsonObject coordinate{
+            {QStringLiteral("at"), listenedAt},
+            {QStringLiteral("inserted_at"), listen.value(QStringLiteral("inserted_at"))},
+            {QStringLiteral("recording_msid"), listen.value(QStringLiteral("recording_msid"))},
+            {QStringLiteral("artist"), row.artist}, {QStringLiteral("title"), row.title},
+            {QStringLiteral("album"), row.album}
+        };
+        row.fingerprint = QCryptographicHash::hash(QJsonDocument(coordinate).toJson(QJsonDocument::Compact),
+            QCryptographicHash::Sha256);
 
         if (row.artist.isEmpty() || row.title.isEmpty() || row.listenedAtSecs <= 0) {
             continue;

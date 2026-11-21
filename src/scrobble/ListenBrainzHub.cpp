@@ -75,7 +75,8 @@ void ListenBrainzHub::configure(const ScrobbleDestinationSet &destinations,
 }
 
 void ListenBrainzHub::configureDestination(const ScrobbleDestination &destination, bool uploadAllowed,
-                                           const QString &token, const StoreFile &history, ScrobblePermit permit)
+                                           const QString &token, const StoreFile &history, ScrobblePermit permit,
+                              const ScrobbleDeliveryPath &delivery)
 {
     if (m_stopping) return;
     auto *scrobbler = m_scrobblers.value(destination.id);
@@ -83,11 +84,11 @@ void ListenBrainzHub::configureDestination(const ScrobbleDestination &destinatio
         scrobbler = createScrobbler();
         m_scrobblers.insert(destination.id, scrobbler);
     }
-    QMetaObject::invokeMethod(scrobbler, [scrobbler, destination, uploadAllowed, token, history, permit] {
+    QMetaObject::invokeMethod(scrobbler, [scrobbler, destination, uploadAllowed, token, history, permit, delivery] {
         if (!scrobbleCurrent(permit)) return;
         scrobbler->setSessionPermit(permit);
         scrobbler->configure(destination.id, destination.name, destination.apiRoot, destination.enabled,
-                             uploadAllowed, token, history);
+                             uploadAllowed, token, history, delivery);
     }, Qt::QueuedConnection);
 }
 

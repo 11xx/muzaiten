@@ -2,6 +2,7 @@
 
 #include <QDir>
 #include <QFileInfo>
+#include <QFile>
 
 #include <expected>
 
@@ -112,6 +113,27 @@ StoreFile StoreGeneration::history(bool create) const
 StoreFile StoreGeneration::settings(bool create) const
 {
     return StoreFile(child(AppPaths::stateDir(m_profile, create), settingsName));
+}
+
+StoreFile StoreGeneration::scrobbleDelivery() const
+{
+    const auto root = StorePaths::isolatedRoot(m_profile);
+    const auto state = AppPaths::stateDir(m_profile, false);
+    StorePaths::contained(state, root);
+    const auto path = child(state, "scrobble-delivery.sqlite");
+    StorePaths::checkDatabase(path, root, true);
+    const auto privateMode = [](const QFileInfo &info) {
+        return !info.exists() || !(info.permissions() & (QFileDevice::ReadGroup | QFileDevice::WriteGroup |
+            QFileDevice::ExeGroup | QFileDevice::ReadOther | QFileDevice::WriteOther | QFileDevice::ExeOther));
+    };
+    if (!QDir().mkpath(state) || !QFile::setPermissions(state,
+            QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner))
+        throw Refusal(state, QStringLiteral("Scrobble delivery requires a private state directory"));
+    for (const auto &suffix : {QString(), QStringLiteral("-wal"), QStringLiteral("-shm"), QStringLiteral("-journal")}) {
+        if (!privateMode(QFileInfo(path + suffix)))
+            throw Refusal(path, QStringLiteral("Scrobble delivery database permissions are not private"));
+    }
+    return StoreFile(path);
 }
 
 QString StoreGeneration::features(bool create) const

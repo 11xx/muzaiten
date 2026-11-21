@@ -75,7 +75,7 @@ void ListenBrainzScrobbler::setSessionPermit(ScrobblePermit permit)
 
 void ListenBrainzScrobbler::configure(const QString &destinationId, const QString &displayName,
                                       const QString &apiRoot, bool enabled, bool uploadAllowed,
-                                      const QString &token, const StoreFile &history)
+                                      const QString &token, const StoreFile &history, const ScrobbleDeliveryPath &delivery)
 {
     m_destinationId = destinationId;
     m_displayName = displayName;
@@ -84,10 +84,7 @@ void ListenBrainzScrobbler::configure(const QString &destinationId, const QStrin
     m_uploadAllowed = uploadAllowed;
     m_token = token.trimmed();
     m_consecutiveFailures = 0;
-    if (m_historyPath != history.path()) {
-        m_historyPath = history.path();
-        m_history = history.isEmpty() ? nullptr : std::make_unique<ListenHistoryStore>(history.path());
-    }
+    m_history.select(history, delivery);
     if (!canUpload()) {
         m_retryTimer->stop();
         // A destination that cannot upload announces nothing, so whatever it
@@ -154,22 +151,22 @@ void ListenBrainzScrobbler::resendNowPlaying()
 
 void ListenBrainzScrobbler::uploadBacklog()
 {
-    if (!canUpload() || m_listenSubmissionInFlight || m_history == nullptr || !m_history->isOpen()) {
+    if (!canUpload() || m_listenSubmissionInFlight || !m_history.isOpen()) {
         return;
     }
 
     QJsonArray listens;
-    QList<qint64> submittedIds;
+    QStringList submittedIds;
     while (listens.isEmpty()) {
-        const QList<ListenHistoryStore::Listen> rows = m_history->unsent(m_destinationId, maxListensPerImport);
+        const QList<ScrobbleDeliveryStore::Listen> rows = m_history.unsent(m_destinationId, maxListensPerImport);
         if (rows.isEmpty()) {
             return;
         }
         // Rows the service can never accept (no artist/title) are marked sent
         // up front; left unsent at the head of the queue they would block
         // every valid listen behind them forever.
-        QList<qint64> skippedIds;
-        for (const ListenHistoryStore::Listen &row : rows) {
+        QStringList skippedIds;
+        for (const ScrobbleDeliveryStore::Listen &row : rows) {
             if (!hasMinimumMetadata(row.track, /*warn=*/false)) {
                 skippedIds.push_back(row.id);
                 continue;
@@ -177,9 +174,9 @@ void ListenBrainzScrobbler::uploadBacklog()
             listens.append(listenObject(row.track, row.listenedAtSecs));
             submittedIds.push_back(row.id);
         }
-        m_history->markSent(m_destinationId, skippedIds);
+        if (!m_history.markSent(m_destinationId, skippedIds)) return;
         if (!skippedIds.isEmpty()) {
-            emit backlogProcessed(m_destinationId, 0, static_cast<int>(skippedIds.size()), m_history->pendingCount(m_destinationId));
+            emit backlogProcessed(m_destinationId, 0, static_cast<int>(skippedIds.size()), m_history.pendingCount(m_destinationId));
         }
         if (skippedIds.isEmpty() && listens.isEmpty()) {
             return;
@@ -288,7 +285,7 @@ void ListenBrainzScrobbler::submitPendingTrackStartPlayingNow()
     submitPlayingNow(track);
 }
 
-void ListenBrainzScrobbler::submitPayload(const QJsonObject &payload, SubmissionKind kind, const QList<qint64> &submittedIds)
+void ListenBrainzScrobbler::submitPayload(const QJsonObject &payload, SubmissionKind kind, const QStringList &submittedIds)
 {
     QNetworkRequest request{QUrl(ListenBrainzUrl::submitListensUrl(m_apiRoot))};
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
@@ -365,7 +362,7 @@ bool ListenBrainzScrobbler::canUpload() const
     return scrobbleCurrent(m_sessionPermit) && m_enabled && m_uploadAllowed && !m_token.isEmpty() && !m_apiRoot.isEmpty();
 }
 
-void ListenBrainzScrobbler::handleSubmissionFinished(QNetworkReply *reply, SubmissionKind kind, QList<qint64> submittedIds)
+void ListenBrainzScrobbler::handleSubmissionFinished(QNetworkReply *reply, SubmissionKind kind, QStringList submittedIds)
 {
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const QString errorString = QString::number(static_cast<int>(reply->error()));
@@ -416,9 +413,13 @@ void ListenBrainzScrobbler::handleSubmissionFinished(QNetworkReply *reply, Submi
     if (m_enabled && m_retryTimer->interval() != 60000) {
         m_retryTimer->start(60000);
     }
-    if (kind == SubmissionKind::Listen && !submittedIds.isEmpty() && m_history != nullptr) {
-        m_history->markSent(m_destinationId, submittedIds);
-        emit backlogProcessed(m_destinationId, static_cast<int>(submittedIds.size()), 0, m_history->pendingCount(m_destinationId));
+    if (kind == SubmissionKind::Listen && !submittedIds.isEmpty() && m_history.isOpen()) {
+        if (!m_history.markSent(m_destinationId, submittedIds)) {
+            emit submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+            reply->deleteLater();
+            return;
+        }
+        emit backlogProcessed(m_destinationId, static_cast<int>(submittedIds.size()), 0, m_history.pendingCount(m_destinationId));
         // Keep draining until the backlog is empty.
         uploadBacklog();
     }

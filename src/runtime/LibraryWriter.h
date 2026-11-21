@@ -15,12 +15,14 @@ public:
         Library = 0x1,
         Playlists = 0x2,
         History = 0x4,
+        ScrobbleDelivery = 0x8,
     };
     Q_DECLARE_FLAGS(StoreMask, Store)
     struct Stores {
         Database &library;
         PlaylistDatabase &playlists;
         ListenHistoryStore &history;
+        ScrobbleDeliveryStore *delivery = nullptr;
     };
     explicit LibraryWriter(Paths paths, QObject *parent = nullptr);
     ~LibraryWriter() override;
@@ -34,6 +36,7 @@ public:
     Async::RequestId appendPlaylistItems(QObject *context, Async::Revision revision,
         qint64 playlistId, QVector<PlaylistItem> items,
         std::function<void(Async::Result<QVector<qint64>>)> done = {});
+    bool usesSelectedHistory() const { return m_selectedHistory; }
     void supersede(QObject *context, Async::Revision revision);
     void cancel(Async::RequestId request);
     void flush(QObject *context, std::function<void(bool)> done);
@@ -45,6 +48,7 @@ signals:
     void stopped();
 
 private:
+    bool m_selectedHistory;
     class Impl;
     std::unique_ptr<Impl> m_impl;
 };

@@ -24,6 +24,7 @@ constexpr int kTopTracksPerPage = 1000;
 // Floor between any two requests, regardless of what the service reports.
 constexpr int kMinRequestGapMs = 1100;
 constexpr int kMaxPageRetries = 3;
+const QString listenBrainzAccountKey = QStringLiteral("backfill.listenbrainz.account");
 
 } // namespace
 
@@ -86,18 +87,57 @@ QString ScrobbleBackfill::matchTrackPath(const LibraryIndex &index, const QStrin
     return it != index.byArtistTitle.constEnd() ? it.value() : QString();
 }
 
+void ScrobbleBackfill::setEndpoints(QString listenBrainz, QString lastFm)
+{
+    m_listenBrainzEndpoint = std::move(listenBrainz);
+    m_lastFmEndpoint = std::move(lastFm);
+}
+
+void ScrobbleBackfill::selectHistory(ScrobbleDeliveryPath delivery, PublishPage publish)
+{
+    m_deliveryPath = std::move(delivery);
+    m_publish = std::move(publish);
+}
+
+QString ScrobbleBackfill::metaValue(const QString &key) const
+{
+    return m_delivery ? m_delivery->metaValue(key) : m_history->metaValue(key);
+}
+
+void ScrobbleBackfill::setMetaValue(const QString &key, const QString &value)
+{
+    if (m_delivery) m_delivery->setMetaValue(key, value);
+    else m_history->setMetaValue(key, value);
+}
+
+void ScrobbleBackfill::publishPage(Observations rows, std::function<void(int)> completed)
+{
+    m_publish(m_username, std::move(rows), [this, id = m_jobId, completed = std::move(completed)](int count, QString error) {
+        if (id != m_jobId || m_job == Job::None) return;
+        if (m_aborting || !scrobbleCurrent(m_permit)) {
+            finishFailed(QStringLiteral("aborted"));
+        } else if (!error.isEmpty()) {
+            finishFailed(error);
+        } else {
+            completed(count);
+        }
+    });
+}
+
 bool ScrobbleBackfill::beginJob(Job job, const StoreFile &history)
 {
     if (m_job != Job::None) {
         return false;
     }
     m_job = job;
+    ++m_jobId;
     m_aborting = false;
     m_processed = 0;
     m_inserted = 0;
     m_pageRetries = 0;
     m_lbTotalListens = 0;
-    m_history = history.isEmpty() ? nullptr : std::make_unique<ListenHistoryStore>(history.path());
+    if (!m_deliveryPath.isEmpty()) m_delivery = std::make_unique<ScrobbleDeliveryStore>(m_deliveryPath);
+    else m_history = history.isEmpty() ? nullptr : std::make_unique<ListenHistoryStore>(history.path());
     return true;
 }
 
@@ -108,6 +148,7 @@ void ScrobbleBackfill::endJob()
     m_aborting = false;
     m_reply = nullptr;
     m_history.reset();
+    m_delivery.reset();
     m_index = LibraryIndex();
     m_token.clear();
     m_permit.reset();
@@ -196,7 +237,7 @@ void ScrobbleBackfill::startListenBrainzImport(const QString &token, const Store
         return;
     }
     beginJob(Job::ListenBrainz, history);
-    if (m_history == nullptr || !m_history->isOpen()) {
+    if (m_delivery ? !m_delivery->isOpen() : !m_history || !m_history->isOpen()) {
         finishFailed(QStringLiteral("history store unavailable"));
         return;
     }
@@ -206,14 +247,14 @@ void ScrobbleBackfill::startListenBrainzImport(const QString &token, const Store
     // Resume from a prior interrupted run if a cursor persists; otherwise start
     // from now. A previously completed import may stop early once it pages into
     // already-imported history.
-    m_lbCursor = m_history->metaValue(OldestTsMetaKey).toLongLong();
-    m_lbEarlyStopAllowed = !m_history->metaValue(CompletedMetaKey).isEmpty();
+    m_lbCursor = metaValue(OldestTsMetaKey).toLongLong();
+    m_lbEarlyStopAllowed = !metaValue(CompletedMetaKey).isEmpty();
     validateListenBrainzToken();
 }
 
 void ScrobbleBackfill::validateListenBrainzToken()
 {
-    QNetworkRequest request(QUrl(QStringLiteral("https://api.listenbrainz.org/1/validate-token")));
+    QNetworkRequest request{QUrl(m_listenBrainzEndpoint + QStringLiteral("/validate-token"))};
     request.setTransferTimeout(30000);
     request.setRawHeader("Accept", "application/json");
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
@@ -240,6 +281,19 @@ void ScrobbleBackfill::validateListenBrainzToken()
             return;
         }
         m_username = validation.username;
+        if (m_delivery && m_delivery->metaValue(listenBrainzAccountKey) != m_username) {
+            if (!m_delivery->beginBatch()
+                || !m_delivery->setMetaValue(OldestTsMetaKey, {})
+                || !m_delivery->setMetaValue(CompletedMetaKey, {})
+                || !m_delivery->setMetaValue(listenBrainzAccountKey, m_username)
+                || !m_delivery->commitBatch()) {
+                m_delivery->rollbackBatch();
+                finishFailed(m_delivery->lastError());
+                return;
+            }
+            m_lbCursor = 0;
+            m_lbEarlyStopAllowed = false;
+        }
         requestListenBrainzListenCount();
     });
 }
@@ -247,7 +301,7 @@ void ScrobbleBackfill::validateListenBrainzToken()
 void ScrobbleBackfill::requestListenBrainzListenCount()
 {
     QNetworkRequest request(
-        QUrl(QStringLiteral("https://api.listenbrainz.org/1/user/%1/listen-count").arg(QString::fromLatin1(QUrl::toPercentEncoding(m_username)))));
+        QUrl((m_listenBrainzEndpoint + QStringLiteral("/user/%1/listen-count")).arg(QString::fromLatin1(QUrl::toPercentEncoding(m_username)))));
     request.setTransferTimeout(30000);
     request.setRawHeader("Accept", "application/json");
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::SameOriginRedirectPolicy);
@@ -283,7 +337,7 @@ void ScrobbleBackfill::requestListenBrainzPage()
         finishFailed(QStringLiteral("aborted"));
         return;
     }
-    QUrl url(QStringLiteral("https://api.listenbrainz.org/1/user/%1/listens").arg(QString::fromLatin1(QUrl::toPercentEncoding(m_username))));
+    QUrl url((m_listenBrainzEndpoint + QStringLiteral("/user/%1/listens")).arg(QString::fromLatin1(QUrl::toPercentEncoding(m_username))));
     QUrlQuery query;
     query.addQueryItem(QStringLiteral("count"), QString::number(kListensPerPage));
     if (m_lbCursor > 0) {
@@ -342,7 +396,7 @@ void ScrobbleBackfill::handleListenBrainzPage()
             m_timer->start(delay);
             return;
         }
-        m_history->setMetaValue(OldestTsMetaKey, QString::number(m_lbCursor));
+        setMetaValue(OldestTsMetaKey, QString::number(m_lbCursor));
         finishFailed(QStringLiteral("ListenBrainz import failed after %1 retries (last: HTTP %2, %3)")
                          .arg(kMaxPageRetries).arg(httpStatus).arg(errorText));
         return;
@@ -351,8 +405,8 @@ void ScrobbleBackfill::handleListenBrainzPage()
 
     // Empty page: reached the end of history. Mark complete and clear the cursor.
     if (page.listens.isEmpty()) {
-        m_history->setMetaValue(CompletedMetaKey, QString::number(QDateTime::currentSecsSinceEpoch()));
-        m_history->setMetaValue(OldestTsMetaKey, QString());
+        setMetaValue(CompletedMetaKey, QString::number(QDateTime::currentSecsSinceEpoch()));
+        setMetaValue(OldestTsMetaKey, QString());
         const QString source = sourceName();
         const int processed = m_processed;
         const int inserted = m_inserted;
@@ -365,6 +419,7 @@ void ScrobbleBackfill::handleListenBrainzPage()
 
     QList<ListenHistoryStore::ImportedListen> rows;
     rows.reserve(page.listens.size());
+    QHash<QByteArray, int> duplicates;
     for (const BackfillParse::ListenBrainzListen &listen : page.listens) {
         ListenHistoryStore::ImportedListen row;
         row.source = ListenHistoryStore::ListenBrainz;
@@ -374,30 +429,50 @@ void ScrobbleBackfill::handleListenBrainzPage()
         row.album = listen.album;
         row.mbRecordingId = listen.mbRecordingId;
         row.matchedTrackPath = matchTrackPath(m_index, listen.mbRecordingId, listen.artist, listen.title);
+        row.providerRow = !listen.providerId.isEmpty()
+            ? QStringLiteral("id:") + listen.providerId
+            : QStringLiteral("row:%1:%2").arg(QString::fromLatin1(listen.fingerprint.toHex()))
+                .arg(++duplicates[listen.fingerprint]);
         rows.push_back(row);
     }
-    const int insertedThisPage = m_history->recordImportedListens(rows);
-    m_processed += static_cast<int>(rows.size());
+    const int processed = static_cast<int>(rows.size());
+    if (m_delivery) {
+        publishPage(std::move(rows), [this, processed, cursor = page.oldestListenedAt, nextDelay](int inserted) {
+            finishListenBrainzPage(processed, inserted, cursor, nextDelay);
+        });
+    } else {
+        finishListenBrainzPage(processed, m_history->recordImportedListens(rows), page.oldestListenedAt, nextDelay);
+    }
+}
+
+void ScrobbleBackfill::finishListenBrainzPage(int processed, int insertedThisPage, qint64 cursor, int nextDelay)
+{
+    m_processed += processed;
     m_inserted += insertedThisPage;
 
-    // Page further back: max_ts is exclusive, so the oldest listened_at becomes
-    // the next cursor (the row we already stored is excluded next time).
-    m_lbCursor = page.oldestListenedAt;
-    m_history->setMetaValue(OldestTsMetaKey, QString::number(m_lbCursor));
+    // The selected path overlaps the oldest second so a page boundary cannot
+    // discard other observations at that second. Stable row IDs absorb replay.
+    const auto next = m_delivery && processed >= kListensPerPage ? cursor + 1 : cursor;
+    if (m_delivery && next == m_lbCursor) {
+        finishFailed(QStringLiteral("The ListenBrainz page cannot advance past this timestamp"));
+        return;
+    }
+    m_lbCursor = next;
+    setMetaValue(OldestTsMetaKey, QString::number(m_lbCursor));
     emit progress(ListenHistoryStore::ListenBrainz, m_processed, m_inserted, m_lbCursor, m_lbTotalListens);
 
     // Re-run optimization: once a completed import pages into a full page it has
     // already seen (nothing new inserted), everything older is known too — stop.
     if (m_lbEarlyStopAllowed && insertedThisPage == 0
-        && static_cast<int>(rows.size()) >= kListensPerPage) {
-        m_history->setMetaValue(CompletedMetaKey, QString::number(QDateTime::currentSecsSinceEpoch()));
-        m_history->setMetaValue(OldestTsMetaKey, QString());
+        && processed >= kListensPerPage) {
+        setMetaValue(CompletedMetaKey, QString::number(QDateTime::currentSecsSinceEpoch()));
+        setMetaValue(OldestTsMetaKey, QString());
         const QString source = sourceName();
-        const int processed = m_processed;
+        const int totalProcessed = m_processed;
         const int inserted = m_inserted;
         const qint64 total = m_lbTotalListens;
         endJob();
-        emit finished(source, processed, inserted, total,
+        emit finished(source, totalProcessed, inserted, total,
                       QStringLiteral("imported %1 new listens (reached known history)").arg(inserted));
         return;
     }
@@ -419,7 +494,7 @@ void ScrobbleBackfill::startLastFmCountSync(const QString &apiKey, const QString
         return;
     }
     beginJob(Job::LastFm, history);
-    if (m_history == nullptr || !m_history->isOpen()) {
+    if (m_delivery ? !m_delivery->isOpen() : !m_history || !m_history->isOpen()) {
         finishFailed(QStringLiteral("history store unavailable"));
         return;
     }
@@ -433,7 +508,7 @@ void ScrobbleBackfill::startLastFmCountSync(const QString &apiKey, const QString
 
 void ScrobbleBackfill::requestLastFmPage()
 {
-    QUrl url(QStringLiteral("https://ws.audioscrobbler.com/2.0/"));
+    QUrl url(m_lastFmEndpoint);
     QUrlQuery query;
     query.addQueryItem(QStringLiteral("method"), QStringLiteral("user.gettoptracks"));
     query.addQueryItem(QStringLiteral("user"), m_username);
@@ -493,6 +568,7 @@ void ScrobbleBackfill::handleLastFmPage()
     m_lfTotalPages = std::max(m_lfTotalPages, page.totalPages);
 
     const qint64 now = QDateTime::currentSecsSinceEpoch();
+    QList<ListenHistoryStore::PlaycountBaseline> rows;
     for (const BackfillParse::LastFmTrack &track : page.tracks) {
         ListenHistoryStore::PlaycountBaseline baseline;
         baseline.source = ListenHistoryStore::LastFm;
@@ -502,22 +578,34 @@ void ScrobbleBackfill::handleLastFmPage()
         baseline.matchedTrackPath = matchTrackPath(m_index, track.mbRecordingId, track.artist, track.title);
         baseline.count = track.count;
         baseline.syncedAtSecs = now;
-        if (m_history->upsertPlaycountBaseline(baseline)) {
-            ++m_inserted;
-        }
-        ++m_processed;
+        rows.append(std::move(baseline));
     }
+    const int processed = static_cast<int>(rows.size());
+    if (m_delivery && processed) {
+        publishPage(std::move(rows), [this, processed, now](int inserted) { finishLastFmPage(processed, inserted, now); });
+    } else {
+        int inserted = 0;
+        for (const auto &baseline : rows)
+            if (m_history->upsertPlaycountBaseline(baseline)) ++inserted;
+        finishLastFmPage(processed, inserted, now);
+    }
+}
+
+void ScrobbleBackfill::finishLastFmPage(int processed, int inserted, qint64 now)
+{
+    m_processed += processed;
+    m_inserted += inserted;
     emit progress(ListenHistoryStore::LastFm, m_processed, m_inserted, 0, 0);
 
     // Done when the last page was reached (or the page carried no tracks).
-    if (page.tracks.isEmpty() || (m_lfTotalPages > 0 && m_lfPage >= m_lfTotalPages)) {
-        m_history->setMetaValue(LastFmSyncedMetaKey, QString::number(now));
+    if (processed == 0 || (m_lfTotalPages > 0 && m_lfPage >= m_lfTotalPages)) {
+        setMetaValue(LastFmSyncedMetaKey, QString::number(now));
         const QString source = sourceName();
-        const int processed = m_processed;
-        const int inserted = m_inserted;
+        const int totalProcessed = m_processed;
+        const int totalInserted = m_inserted;
         endJob();
-        emit finished(source, processed, inserted, 0,
-                      QStringLiteral("synced %1 playcount baselines").arg(inserted));
+        emit finished(source, totalProcessed, totalInserted, 0,
+                      QStringLiteral("synced %1 playcount baselines").arg(totalInserted));
         return;
     }
 

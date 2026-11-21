@@ -80,6 +80,7 @@ private:
     qint64 m_segmentStartMs = 0;
     bool m_playing = false;
     QString m_previousTrackPath;
+    QString m_previousRecording;
 
     // The current shuffle mode, stamped into the next opened event.
     QString m_shuffleMode;
@@ -87,5 +88,6 @@ private:
     // The previously finalized event's track/session, used to chain
     // previousTrackPath within a session.
     QString m_lastFinalizedTrackPath;
+    QString m_lastFinalizedRecording;
     QString m_lastFinalizedSessionId;
 };

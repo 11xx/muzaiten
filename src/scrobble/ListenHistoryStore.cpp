@@ -167,10 +167,17 @@ int deleteByPaths(QSqlDatabase database, const QString &table, const QString &co
 const QString ListenHistoryStore::LastFm = QStringLiteral("lastfm");
 const QString ListenHistoryStore::ListenBrainz = QStringLiteral("listenbrainz");
 
+QJsonObject ListenHistoryStore::trackSnapshot(const Track &track) { return trackToJson(track); }
+Track ListenHistoryStore::trackFromSnapshot(const QJsonObject &snapshot) { return trackFromJson(snapshot); }
+
 ListenHistoryStore::ListenHistoryStore(const QString &path, Access access)
     : m_connectionName(QStringLiteral("muzaiten-history-%1").arg(reinterpret_cast<quintptr>(this)))
 {
     MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::ListenHistoryStore");
+    if (path.isEmpty()) {
+        m_lastError = QStringLiteral("Legacy history store is unavailable");
+        return;
+    }
     if (access == Access::ReadOnly) {
         if (!QFileInfo(path).isFile()) {
             m_lastError = QStringLiteral("Listening history not found");

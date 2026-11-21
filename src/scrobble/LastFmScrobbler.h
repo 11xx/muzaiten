@@ -5,7 +5,7 @@
 
 #include "core/Track.h"
 #include "scrobble/LastFmApi.h"
-#include "scrobble/ListenHistoryStore.h"
+#include "scrobble/ScrobbleDeliveryStore.h"
 
 #include <QList>
 #include <QNetworkAccessManager>
@@ -35,7 +35,8 @@ public slots:
     // uploadAllowed=false is the offline buffer: credentials stay configured
     // and history keeps accumulating, but nothing is sent (no scrobbles, no
     // now-playing) until uploads are re-allowed.
-    void configure(bool enabled, bool uploadAllowed, const QString &apiKey, const QString &sharedSecret, const QString &sessionKey, const StoreFile &history);
+    void setApiEndpoint(QUrl endpoint);
+    void configure(bool enabled, bool uploadAllowed, const QString &apiKey, const QString &sharedSecret, const QString &sessionKey, const StoreFile &history, const ScrobbleDeliveryPath &delivery = {});
     void trackStarted(const Track &track);
     void resumeTrack(const Track &track, qint64 elapsedMs, bool playing);
     // Hand the scrobbler the track that is already playing. Enabled in the
@@ -80,13 +81,13 @@ private:
     bool canUpload() const;
     void submitNowPlaying(const Track &track);
     void submitNowPlayingForTrackStart(const Track &track);
-    void postParams(LastFmApi::Params params, RequestKind kind, const QList<qint64> &submittedIds = {});
-    void handleRequestFinished(QNetworkReply *reply, RequestKind kind, const QList<qint64> &submittedIds);
+    void postParams(LastFmApi::Params params, RequestKind kind, const QStringList &submittedIds = {});
+    void handleRequestFinished(QNetworkReply *reply, RequestKind kind, const QStringList &submittedIds);
     void handleAuthTokenResponse(const LastFmApi::Response &response);
     void handleAuthSessionResponse(const LastFmApi::Response &response);
     void handleNowPlayingResponse(const LastFmApi::Response &response, const QString &transportMessage);
     void handleScrobbleResponse(const LastFmApi::Response &response, bool networkError,
-                                const QString &transportMessage, const QList<qint64> &submittedIds);
+                                const QString &transportMessage, const QStringList &submittedIds);
     void disableScrobbling(const QString &message);
     bool hasCredentials() const;
 
@@ -94,13 +95,13 @@ private:
     QTimer *m_retryTimer = nullptr;
     QTimer *m_authPollTimer = nullptr;
     QTimer *m_trackStartNowPlayingTimer = nullptr;
-    std::unique_ptr<ListenHistoryStore> m_history;
+    QUrl m_apiEndpoint{QStringLiteral("https://ws.audioscrobbler.com/2.0/")};
+    ScrobbleQueue m_history;
     bool m_enabled = false;
     bool m_uploadAllowed = true;
     QString m_apiKey;
     QString m_sharedSecret;
     QString m_sessionKey;
-    QString m_historyPath;
     Track m_currentTrack;
     bool m_hasCurrentTrack = false;
     bool m_playing = false;

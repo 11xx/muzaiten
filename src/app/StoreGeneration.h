@@ -24,6 +24,7 @@ public:
     StoreFile playlists(bool create = true) const;
     StoreFile history(bool create = true) const;
     StoreFile settings(bool create = true) const;
+    StoreFile scrobbleDelivery() const;
     // Standalone tools can open database inputs explicitly named on their CLI.
     StoreFile inputFile(QString path) const { return StoreFile(std::move(path)); }
     QString features(bool create = true) const;

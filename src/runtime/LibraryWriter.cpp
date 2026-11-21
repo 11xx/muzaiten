@@ -20,7 +20,7 @@ public:
         if (ready) return true;
         if (!library.open(paths.library.path())) { error = library.lastError(); return false; }
         if (!paths.playlists.isEmpty() && !playlists.open(paths.playlists.path())) { error = playlists.lastError(); return false; }
-        if (!history.isOpen()) { error = history.lastError(); return false; }
+        if (!paths.history.isEmpty() && !history.isOpen()) { error = history.lastError(); return false; }
         ready = true;
         return true;
     }
@@ -30,11 +30,27 @@ public:
         const bool writesLibrary = stores.testFlag(LibraryWriter::Store::Library);
         const bool writesPlaylists = stores.testFlag(LibraryWriter::Store::Playlists);
         const bool writesHistory = stores.testFlag(LibraryWriter::Store::History);
+        if (writesHistory && paths.history.isEmpty())
+            throw AsyncStoreRejection("Legacy history store is unavailable");
         if (writesPlaylists && paths.playlists.isEmpty()) {
             error = QStringLiteral("Legacy playlist store is unavailable");
             return false;
         }
+        const bool writesDelivery = stores.testFlag(LibraryWriter::Store::ScrobbleDelivery);
+        if (writesDelivery && !delivery) {
+            if (paths.delivery.isEmpty()) {
+                error = QStringLiteral("Scrobble delivery store is unavailable");
+                return false;
+            }
+            auto selected = std::make_unique<ScrobbleDeliveryStore>(paths.delivery);
+            if (!selected->isOpen()) {
+                error = selected->lastError();
+                return false;
+            }
+            delivery = std::move(selected);
+        }
         const auto rollback = [&] {
+            if (writesDelivery) delivery->rollbackBatch();
             if (writesHistory) history.rollbackBatch();
             if (writesPlaylists && !paths.playlists.isEmpty()) playlists.rollbackBatch();
             if (writesLibrary) library.rollbackTransaction();
@@ -53,10 +69,15 @@ public:
             rollback();
             return false;
         }
+        if (writesDelivery && !delivery->beginBatch()) {
+            error = delivery->lastError();
+            rollback();
+            return false;
+        }
         bool accepted = false;
         try {
             SqlUtil::ErrorCapture failures;
-            LibraryWriter::Stores written{library, playlists, history};
+            LibraryWriter::Stores written{library, playlists, history, delivery.get()};
             accepted = batch(written, error);
             if (!failures.error().isEmpty()) {
                 error = failures.error();
@@ -81,6 +102,11 @@ public:
             rollback();
             return false;
         }
+        if (writesDelivery && !delivery->commitBatch()) {
+            error = delivery->lastError();
+            rollback();
+            return false;
+        }
         if (writesLibrary && !library.commitTransaction()) {
             error = library.lastError();
             rollback();
@@ -92,6 +118,7 @@ public:
     Database library;
     PlaylistDatabase playlists;
     ListenHistoryStore history;
+    std::unique_ptr<ScrobbleDeliveryStore> delivery;
     bool ready = false;
 };
 }
@@ -104,7 +131,7 @@ public:
 };
 
 LibraryWriter::LibraryWriter(Paths paths, QObject *parent)
-    : QObject(parent), m_impl(std::make_unique<Impl>(this, std::move(paths))) {}
+    : QObject(parent), m_selectedHistory(bool(paths.selectedHistory)), m_impl(std::make_unique<Impl>(this, std::move(paths))) {}
 LibraryWriter::~LibraryWriter() = default;
 
 Async::RequestId LibraryWriter::write(QObject *context, Async::Revision revision, StoreMask stores,

@@ -92,7 +92,8 @@ void DesktopShell::initializeFrontend()
 {
     const auto &environment = m_client->environment();
     const LibraryReader::Paths paths{environment.libraryPath, environment.playlistPath,
-                                      environment.historyPath, environment.featuresPath};
+                                      environment.historyPath, environment.featuresPath,
+                                      environment.selectedHistory, environment.scrobbleDelivery};
     m_reader = new LibraryReader(paths, environment.localCatalogue, this);
     m_writer = new LibraryWriter(paths, this);
     m_artwork = new ArtworkCache(environment.artworkPath);

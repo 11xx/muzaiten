@@ -89,3 +89,24 @@ command receipt.
 The History SQLite `ops_command` table is installation state. Portable
 record reads expose the History facts. The replay compares the exact
 canonical listen body before applying an optional frontier precondition.
+
+
+## Desktop playback and imports
+
+Completed listens and finalized play events are independent streams.
+Play events include skips, stops, rendered time, source, shuffle mode and
+session context. Queue removals and radio picks are record-only event rows.
+Rating context is private Core evidence on the accepted rating annotation.
+It can carry a soft pointer to the accepted listen that is currently playing.
+
+ListenBrainz backfill writes imported lineages, listens and provider-row
+evidence. A provider row keeps its own identity even when another row has the
+same timestamp, artist and title. Unmatched rows have no recording pointer.
+Last.fm count sync writes aggregate-count evidence on its imported lineage.
+Selected backfill cursors and completion markers live in private state.
+
+The Listening History panel shows completed native listens and delivery counts.
+The panel can queue a selected listen for a destination, retry pending
+deliveries or clear pending rows. Forget listening behavior records a cutoff for
+recommendation history, with optional inclusion of imports. Completed listens
+and delivery receipts remain visible.

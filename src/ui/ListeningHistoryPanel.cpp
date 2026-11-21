@@ -155,7 +155,7 @@ public:
         }
         const ListenHistoryStore::HistoryRow &row = m_rows.at(index.row());
         if (role == Qt::UserRole) {
-            return row.id;
+            return row.listenId.isEmpty() ? QVariant(row.id) : QVariant(row.listenId);
         }
         if (role != Qt::DisplayRole) {
             return {};
@@ -182,9 +182,9 @@ public:
 
     // Listens among `indexes` that are not yet owed to `destinationId`, which
     // are the ones marking a backlog would actually change.
-    QList<qint64> idsQueueableFor(const QModelIndexList &indexes, const QString &destinationId) const
+    QList<ListenHistoryStore::HistoryRow> rowsQueueableFor(const QModelIndexList &indexes, const QString &destinationId) const
     {
-        QList<qint64> ids;
+        QList<ListenHistoryStore::HistoryRow> ids;
         QSet<int> seenRows;
         for (const QModelIndex &index : indexes) {
             if (!index.isValid() || seenRows.contains(index.row()) || index.row() >= m_rows.size()) {
@@ -193,7 +193,7 @@ public:
             seenRows.insert(index.row());
             const ListenHistoryStore::HistoryRow &row = m_rows.at(index.row());
             if (!row.owedTo(destinationId)) {
-                ids.push_back(row.id);
+                ids.push_back(row);
             }
         }
         return ids;
@@ -202,7 +202,7 @@ public:
     bool hasQueueableFor(const QModelIndexList &indexes, const QStringList &destinationIds) const
     {
         return std::any_of(destinationIds.cbegin(), destinationIds.cend(), [this, &indexes](const QString &id) {
-            return !idsQueueableFor(indexes, id).isEmpty();
+            return !rowsQueueableFor(indexes, id).isEmpty();
         });
     }
 
@@ -437,11 +437,11 @@ void ListeningHistoryPanel::reload()
     m_summary->setText(QStringLiteral("Loading listening history"));
     m_reader->read(this, revision, [destinations](LibraryReader::Stores &stores) {
         Snapshot snapshot;
-        snapshot.rows = stores.history.historyRows(kHistoryLimit);
-        snapshot.total = stores.history.totalCount();
+        snapshot.rows = stores.historyRows(kHistoryLimit);
+        snapshot.total = stores.totalListens();
         for (const auto &destination : destinations.items) {
-            snapshot.pending.insert(destination.id, stores.history.pendingCount(destination.id));
-            snapshot.sent.insert(destination.id, stores.history.sentCount(destination.id));
+            snapshot.pending.insert(destination.id, stores.deliveryCount(destination.id, false));
+            snapshot.sent.insert(destination.id, stores.deliveryCount(destination.id, true));
         }
         return snapshot;
     }, [this, revision](Async::Result<Snapshot> result) {
@@ -491,18 +491,6 @@ void ListeningHistoryPanel::reload()
     });
 }
 
-QList<qint64> ListeningHistoryPanel::selectedIds() const
-{
-    if (m_view == nullptr || m_view->selectionModel() == nullptr) {
-        return {};
-    }
-    QList<qint64> ids;
-    for (const QModelIndex &index : m_view->selectionModel()->selectedRows()) {
-        ids.push_back(index.data(Qt::UserRole).toLongLong());
-    }
-    return ids;
-}
-
 std::optional<ListenHistoryStore::HistoryRow> ListeningHistoryPanel::selectedHistoryRow() const
 {
     if (m_view == nullptr || m_view->selectionModel() == nullptr || m_model == nullptr) {
@@ -533,13 +521,25 @@ void ListeningHistoryPanel::queueSelected()
     const QModelIndexList selected = m_view->selectionModel()->selectedRows();
 
     if (!m_writer) return;
-    QHash<QString, QList<qint64>> queueable;
-    for (const QString &id : ids) queueable.insert(id, model->idsQueueableFor(selected, id));
+    QHash<QString, QList<ListenHistoryStore::HistoryRow>> queueable;
+    for (const QString &id : ids) queueable.insert(id, model->rowsQueueableFor(selected, id));
     auto counts = std::make_shared<QHash<QString, int>>();
-    m_writer->write(this, 0, LibraryWriter::Store::History, [queueable, counts](LibraryWriter::Stores &stores, QString &error) {
+    const auto store = m_writer->usesSelectedHistory() ? LibraryWriter::Store::ScrobbleDelivery : LibraryWriter::Store::History;
+    m_writer->write(this, 0, store, [queueable, counts](LibraryWriter::Stores &stores, QString &error) {
         for (auto it = queueable.cbegin(); it != queueable.cend(); ++it) {
-            const int changed = stores.history.markOwed(it.key(), it.value());
-            if (changed < 0) { error = stores.history.lastError(); return false; }
+            int changed = 0;
+            if (stores.delivery) {
+                for (const auto &row : it.value()) {
+                    const int added = stores.delivery->owe({row.listenId, row.listenedAtSecs, row.track}, {it.key()});
+                    if (added < 0) { error = stores.delivery->lastError(); return false; }
+                    changed += added;
+                }
+            } else {
+                QList<qint64> legacyIds;
+                for (const auto &row : it.value()) legacyIds.append(row.id);
+                changed = stores.history.markOwed(it.key(), legacyIds);
+                if (changed < 0) { error = stores.history.lastError(); return false; }
+            }
             counts->insert(it.key(), changed);
         }
         return true;
@@ -583,10 +583,14 @@ void ListeningHistoryPanel::clearBacklogs()
     }
     if (!m_writer) return;
     auto total = std::make_shared<int>(0);
-    m_writer->write(this, 0, LibraryWriter::Store::History, [ids, total](LibraryWriter::Stores &stores, QString &error) {
+    const auto store = m_writer->usesSelectedHistory() ? LibraryWriter::Store::ScrobbleDelivery : LibraryWriter::Store::History;
+    m_writer->write(this, 0, store, [ids, total](LibraryWriter::Stores &stores, QString &error) {
         for (const QString &id : ids) {
-            const int changed = stores.history.clearPending(id);
-            if (changed < 0) { error = stores.history.lastError(); return false; }
+            const int changed = stores.delivery ? stores.delivery->clearPending(id) : stores.history.clearPending(id);
+            if (changed < 0) {
+                error = stores.delivery ? stores.delivery->lastError() : stores.history.lastError();
+                return false;
+            }
             *total += changed;
         }
         return true;

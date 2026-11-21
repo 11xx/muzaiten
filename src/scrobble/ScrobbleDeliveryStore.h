@@ -1,0 +1,79 @@
+#pragma once
+
+#include "app/StoreFile.h"
+#include "scrobble/ListenHistoryStore.h"
+
+#include <memory>
+#include <QVariant>
+
+struct ScrobbleDeliveryPath {
+    StoreFile file;
+    QString generation;
+
+    bool isEmpty() const { return file.isEmpty(); }
+    bool operator==(const ScrobbleDeliveryPath &other) const
+    {
+        return file.path() == other.file.path() && generation == other.generation;
+    }
+};
+
+class ScrobbleDeliveryStore final {
+public:
+    struct Listen {
+        QString id;
+        qint64 listenedAtSecs;
+        Track track;
+    };
+
+    explicit ScrobbleDeliveryStore(const ScrobbleDeliveryPath &path);
+    ~ScrobbleDeliveryStore();
+    ScrobbleDeliveryStore(const ScrobbleDeliveryStore &) = delete;
+    ScrobbleDeliveryStore &operator=(const ScrobbleDeliveryStore &) = delete;
+
+    bool isOpen() const { return m_ready; }
+    QString lastError() const { return m_error; }
+
+    bool beginBatch();
+    bool commitBatch();
+    void rollbackBatch();
+
+    int owe(const Listen &listen, const QStringList &destinations, bool ready = true);
+    bool accept(const QString &listenId);
+    bool discard(const QString &listenId);
+    QStringList staged(int limit) const;
+    QList<Listen> unsent(const QString &destination, int limit) const;
+    bool markSent(const QString &destination, const QStringList &ids);
+    int count(const QString &destination, bool sent) const;
+    int clearPending(const QString &destination);
+    int forgetDestination(const QString &destination);
+    QList<ListenHistoryStore::Delivery> deliveries(const QString &id) const;
+
+    QString metaValue(const QString &key) const;
+    bool setMetaValue(const QString &key, const QString &value);
+
+private:
+    bool execute(QSqlQuery &query, const QString &sql, const QVariantList &values = {}) const;
+    int erase(const QString &condition, const QString &id);
+
+    QString m_connection, m_generation;
+    QSqlDatabase m_db;
+    bool m_ready = false;
+    mutable QString m_error;
+};
+
+// Both upload workers use the same delivery contract. Only the legacy
+// adapter translates integer row IDs from its own database.
+class ScrobbleQueue final {
+public:
+    void select(const StoreFile &legacy, const ScrobbleDeliveryPath &delivery);
+    bool isOpen() const;
+    QList<ScrobbleDeliveryStore::Listen> unsent(const QString &destination, int limit) const;
+    bool markSent(const QString &destination, const QStringList &ids);
+    int pendingCount(const QString &destination) const;
+
+private:
+    StoreFile m_legacyFile;
+    ScrobbleDeliveryPath m_deliveryPath;
+    std::unique_ptr<ListenHistoryStore> m_legacy;
+    std::unique_ptr<ScrobbleDeliveryStore> m_delivery;
+};

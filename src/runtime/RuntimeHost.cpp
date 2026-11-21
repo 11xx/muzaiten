@@ -253,7 +253,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
         try {
             state->waitingForCatalogue = pair.has_value();
             state->core = new AppCore(generation, factory ? factory() : nullptr, dispatcher,
-                pair ? &pair->corePath() : nullptr);
+                pair ? &*pair : nullptr);
             auto &core = *state->core;
             state->publisher = new SnapshotPublisher(core, dispatcher);
             auto *publisher = state->publisher.data();
@@ -323,10 +323,10 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 if (receiver) emit receiver->playerEvent(QStringLiteral("error"), {}, reason);
             }, Qt::QueuedConnection);
             RuntimeEnvironment environment{core.settings()->mirror(), core.database()->settingsMirror(),
-                generation.library(false), pair ? StoreFile{} : generation.playlists(false), generation.history(false), generation.settings(false),
+                generation.library(false), pair ? StoreFile{} : generation.playlists(false), core.legacyHistoryFile(), generation.settings(false),
                 generation.features(false), generation.artwork(false), core.storageWarnings(),
                 core.ratingSyncService()->isolated(),
-                pair ? std::make_shared<const CorePath>(pair->corePath()) : nullptr};
+                pair ? std::make_shared<const CorePath>(pair->corePath()) : nullptr, core.m_selectedHistory, core.m_deliveryPath};
             QMetaObject::invokeMethod(host, [receiver, environment = std::move(environment)] {
                 if (receiver) emit receiver->environmentReady(environment);
             }, Qt::QueuedConnection);
@@ -335,6 +335,9 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 if (opened) {
                     state->waitingForCatalogue = false;
                     if (!state->stopping && state->core && state->core->m_coreScanStore) {
+                        state->core->recoverScrobbleDelivery();
+                        state->core->reconfigureScrobblers();
+                        QTimer::singleShot(20000, state->core.data(), &AppCore::maybeAutoResumeListenBrainzBackfill);
                         state->core->restoreQueueSession();
                         state->core->m_coreScanStore->settleBindings(0, true, [] {});
                         state->core->scanService()->pumpMetadataFill();

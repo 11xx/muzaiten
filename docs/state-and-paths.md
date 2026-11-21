@@ -52,6 +52,17 @@ been moved or disconnected. Last.fm application credentials have their own
 settings. Portable MZT, MHM and MLB files carry no scrobbler sessions or
 storage routes.
 
+An explicitly selected isolated generation stores listening history in
+`data/generations/<gen>/history.sqlite`. Its upload backlog and backfill
+progress live in `state/scrobble-delivery.sqlite`, a private WAL database.
+Each delivery refers to a generation, portable listen ID and permanent
+destination. The submission snapshot includes track metadata and identifiers.
+Destinations enabled when a native listen is recorded receive obligations.
+Imports and count baselines are observations. A staged delivery becomes
+eligible once the native listen is durable. The runtime resolves staged
+deliveries against History on startup. Portable exports omit the delivery
+database.
+
 Saved queue items use stable `muzaiten-ext:` media identities. Resolved
 stream URLs and their expiry are transient and are resolved again for a
 saved item. See [Extensions](extensions.md).

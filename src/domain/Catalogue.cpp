@@ -253,11 +253,18 @@ void Admission::checkCollectionReading(const Value &body) const
 
 void Admission::indexEvidence(RowId rid, const Value &body)
 {
-    const auto subject = anchor(textMember(body, "subject"));
-    if (textMember(body, "kind") == "collection-reading/1") checkCollectionReading(body);
+    const auto owner = textMember(body, "subject");
+    const auto kind = textMember(body, "kind");
+    const auto subject = [&] {
+        if (kind != "rating-context/1") return anchor(owner);
+        Query row(db, R"(SELECT i.rid FROM identity i JOIN annotation a USING(rid) WHERE i.public_id=?1)", owner);
+        requireCatalogue(row.next(), "Rating context requires a held Core annotation");
+        return row.integer(0);
+    }();
+    if (kind == "collection-reading/1") checkCollectionReading(body);
     const auto origin = textMember(body, "origin");
     const auto originRid = origin.empty() ? std::optional<RowId>{} : intern(origin, "origin");
-    write(db, "INSERT INTO evidence VALUES(?1,?2,?3,?4)", rid, subject, textMember(body, "kind"), originRid);
+    write(db, "INSERT INTO evidence VALUES(?1,?2,?3,?4)", rid, subject, kind, originRid);
     indexIdentifierEvidence(db, rid, body);
 }
 

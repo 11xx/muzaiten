@@ -10,6 +10,7 @@
 #include "runtime/PlaybackSources.h"
 #include "scrobble/ScrobbleBackfill.h"
 #include "scrobble/ScrobbleDestination.h"
+#include "scrobble/ScrobbleDeliveryStore.h"
 #include "scrobble/ScrobbleSessions.h"
 
 #include <QHash>
@@ -25,7 +26,7 @@
 #include <memory>
 #include <optional>
 
-namespace muzaiten::domain { class CorePath; class DomainCoordinator; }
+namespace muzaiten::domain { class HistoryPath; class DomainCoordinator; }
 class CoreScanStore;
 
 class Database;
@@ -59,6 +60,7 @@ class WalCheckpointer;
 
 // AppCore and its returned services are confined to the owning runtime thread.
 class AppCore final : public QObject {
+    friend class LocalFileExplorerTest;
     Q_OBJECT
 
 public:
@@ -82,7 +84,7 @@ public:
 
     // An injected backend is owned by the player and supplies its device policy.
     AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *parent,
-        const muzaiten::domain::CorePath *scanner = nullptr);
+        const muzaiten::domain::HistoryPath *selected = nullptr);
     ~AppCore() override;
 
     PlayerCore          *player() const;
@@ -206,7 +208,7 @@ public:
                            int oldUserRating0To100,
                            int oldEffectiveRating0To100,
                            int newRating0To100,
-                           const QString &sourceSurface);
+                           const QString &sourceSurface, const QString &annotation = {});
     void recordUserQueueRemovals(const QVector<int> &rows);
 
     // Radio exploration/batch/refill knobs (plans/music-recommendation-plan.md,
@@ -246,6 +248,7 @@ public:
     // handler and the Scrobblers menu. Returns "started" | "already-running" |
     // "missing-credentials" | "unknown-service". Starting ListenBrainz clears
     // any stale canceled flag so a later interruption can auto-resume again.
+    bool canResumeListenBrainzBackfill() const;
     QString startBackfill(const QString &service);
     // Explicit cancel: the ONLY thing that stops eager auto-resume. Marks the
     // ListenBrainz canceled flag (via the runtime store, so it survives
@@ -427,6 +430,23 @@ private:
     std::unique_ptr<SettingsStore>     m_state;
     std::unique_ptr<FeatureStore>      m_features;
     std::unique_ptr<ListenHistoryStore> m_listenHistory;
+    std::shared_ptr<const muzaiten::domain::HistoryPath> m_selectedHistory;
+    ScrobbleDeliveryPath m_deliveryPath;
+    std::unique_ptr<ScrobbleDeliveryStore> m_delivery;
+    QString m_playingListenId, m_acceptedPlayingListenId;
+    bool m_historyStorageFailed = false;
+    unsigned m_pendingSelectedListens = 0;
+    std::function<void()> m_selectedListensDrained;
+
+    StoreFile legacyHistoryFile() const;
+    void recoverScrobbleDelivery();
+    QString backfillMeta(const QString &key) const;
+    void setBackfillMeta(const QString &key, const QString &value);
+    void publishBackfillPage(const QString &account, ScrobbleBackfill::Observations rows, ScrobbleBackfill::PageReply reply);
+    void recordSelectedListen(const Track &track, qint64 startedAt, const QStringList &owed,
+        std::function<void()> accepted);
+    void historyFailed(const QString &error);
+    bool recordSelectedHistoryEvent(std::string kind, const QJsonObject &body);
     // Declared after the stores it watches, so its connections close first and
     // a store's own close remains the one that removes the WAL.
     std::unique_ptr<WalCheckpointer>   m_walCheckpointer;
