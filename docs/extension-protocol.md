@@ -657,6 +657,8 @@ Playing. `audible_ms` is a compatibility field for estimated rendered progress;
 it excludes seek jumps and is not physical audible-output proof. Extensions
 choose their provider accounting from these facts. `report_context` follows
 the session, and `session:event_seq` is its stable idempotency key.
+Events can also carry `occurrence_id` for the queue row and
+`session_generation` for the runtime-local playback instance.
 
 Events are committed to the separate `state/extensions.sqlite` before delivery.
 Delivery is ordered per extension and at least once, with a window of at most

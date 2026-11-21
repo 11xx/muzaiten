@@ -1001,7 +1001,7 @@ target_link_libraries(muzaiten_playlist PUBLIC
 
 add_library(muzaiten_player STATIC ${MUZAITEN_PLAYER_SOURCES})
 muzaiten_configure_library(muzaiten_player)
-target_link_libraries(muzaiten_player PUBLIC muzaiten_core Qt6::Core)
+target_link_libraries(muzaiten_player PUBLIC muzaiten_core Qt6::Core PRIVATE muzaiten_musicdata)
 
 add_library(muzaiten_playback STATIC ${MUZAITEN_PLAYBACK_SOURCES})
 muzaiten_configure_library(muzaiten_playback)

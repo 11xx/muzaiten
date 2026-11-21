@@ -4,6 +4,7 @@
 #include "playback/PlaybackRedaction.h"
 #include "core/ThreadGuard.h"
 
+#include <QDateTime>
 #include <QThread>
 #include "playback/OutputEndpointMonitor.h"
 #include "playback/PipeWireStreamWatch.h"
@@ -631,6 +632,11 @@ void GStreamerPlaybackBackend::setSourceIdentity(const QString &stableMediaUri, 
 
 void GStreamerPlaybackBackend::prepareNext(const QUrl &url)
 {
+    prepareNextWithLease(url, 0);
+}
+
+void GStreamerPlaybackBackend::prepareNextWithLease(const QUrl &url, qint64 expiresAtMs)
+{
     assertRuntimeEntry();
     QString uri;
     if (!url.isEmpty() && acceptsSource(url)) {
@@ -642,6 +648,7 @@ void GStreamerPlaybackBackend::prepareNext(const QUrl &url)
     }
     QMutexLocker locker(&m_mutex);
     m_preparedUri = uri;
+    m_preparedExpiresAtMs = expiresAtMs;
 }
 
 void GStreamerPlaybackBackend::setGaplessStopPending(bool pending)
@@ -1056,6 +1063,7 @@ void GStreamerPlaybackBackend::reloadCurrentAtPosition(qint64 positionMs, State 
 {
     QString uri;
     QString nextUri;
+    qint64 nextExpiry = 0;
     {
         QMutexLocker locker(&m_mutex);
         uri = m_playingUri.isEmpty() ? m_currentUri : m_playingUri;
@@ -1063,6 +1071,7 @@ void GStreamerPlaybackBackend::reloadCurrentAtPosition(qint64 positionMs, State 
         // finish already swapped it); otherwise the prepared uri still holds it.
         if (preservePreparedNext) {
             nextUri = m_gaplessAdvancePending ? m_currentUri : m_preparedUri;
+            nextExpiry = m_gaplessAdvancePending ? m_gaplessExpiresAtMs : m_preparedExpiresAtMs;
         }
         invalidateGaplessAdvanceLocked();
     }
@@ -1078,6 +1087,7 @@ void GStreamerPlaybackBackend::reloadCurrentAtPosition(qint64 positionMs, State 
     {
         QMutexLocker locker(&m_mutex);
         m_preparedUri = nextUri;
+        m_preparedExpiresAtMs = nextExpiry;
     }
 }
 
@@ -1149,7 +1159,9 @@ void GStreamerPlaybackBackend::aboutToFinishCallback(GstElement *playbin, void *
     QString preparedUri;
     {
         QMutexLocker locker(&self->m_mutex);
-        if (!self->m_gaplessStopPending) {
+        const auto expiresAt = self->m_preparedExpiresAtMs;
+        if (!self->m_gaplessStopPending
+            && (expiresAt == 0 || expiresAt > QDateTime::currentMSecsSinceEpoch() + 30000)) {
             preparedUri = self->m_preparedUri;
         }
         self->m_preparedUri.clear();
@@ -1158,6 +1170,7 @@ void GStreamerPlaybackBackend::aboutToFinishCallback(GstElement *playbin, void *
             self->m_gaplessStartQueued = false;
             self->m_gaplessAdvancePending = true;
             self->m_currentUri = preparedUri;
+            self->m_gaplessExpiresAtMs = expiresAt;
             g_object_set(G_OBJECT(playbin), "uri", preparedUri.toUtf8().constData(), nullptr);
         } else if (!preparedUri.isEmpty()) {
             // A short or fully cached successor can trigger its own

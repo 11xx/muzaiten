@@ -82,6 +82,7 @@ public:
     // cannot distinguish the two; backends that can should override.
     virtual void loadPaused(const QUrl &url) { play(url); pause(); }
     virtual void prepareNext(const QUrl &url) = 0;
+    virtual void prepareNextWithLease(const QUrl &url, qint64) { prepareNext(url); }
     // Registers an ephemeral resolved address for diagnostic redaction. The
     // stable identity belongs to the queue; the resolved URL is never published.
     virtual void setSourceIdentity(const QString &stableMediaUri, const QUrl &resolvedUrl)

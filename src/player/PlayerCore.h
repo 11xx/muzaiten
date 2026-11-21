@@ -84,6 +84,8 @@ public:
     explicit PlayerCore(PlaybackBackend *backend, QObject *parent = nullptr);
     ~PlayerCore() override;
     void setMediaResolver(MediaResolver *resolver);
+    quint64 playbackSessionGeneration() const { return m_playbackSessionGeneration; }
+    QString currentOccurrenceId() const;
     void finishPlaybackSession(PlaybackSessionEvent::EndReason reason);
     void seekTo(qint64 positionMs);
 
@@ -312,10 +314,13 @@ private:
     Async::RequestId m_resolveRequest = 0;
     Async::RequestId m_prepareResolveRequest = 0;
     quint64 m_startGeneration = 0;
+    quint64 m_playbackSessionGeneration = 0;
     bool m_startUserInitiated = true;
     qsizetype m_resolutionFailures = 0;
     PlayableSource m_activeSource;
     PlayableSource m_preparedSource;
+    QString m_preparedOccurrenceId;
+    quint64 m_preparedSourceGeneration = 0;
     QDeadlineTimer m_stopAfterDeadline;
     QTimer m_stopAfterTimer;
     StopAfterMode m_stopAfterMode = StopAfterMode::None;

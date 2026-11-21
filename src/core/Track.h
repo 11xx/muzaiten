@@ -80,6 +80,9 @@ struct Track {
     std::optional<LocalFileIdentity> localFile;
     std::optional<LocalCatalogueIdentity> localCatalogue;
 
+    QString queueOccurrenceId;
+    QByteArray queueOccurrenceBody;
+
     QString selectionKey() const
     {
         if (localCatalogue && localFile)

@@ -22,6 +22,8 @@ struct PlaybackSessionEvent {
     QString error;
     bool recovered = false;
     QString accountingMethod = QStringLiteral("estimated-rendered-progress");
+    QString occurrenceId;
+    quint64 sessionGeneration = 0;
     QJsonObject toJson() const;
 };
 Q_DECLARE_METATYPE(PlaybackSessionEvent)

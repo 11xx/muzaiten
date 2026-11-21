@@ -3,6 +3,8 @@
 #include "core/MediaRef.h"
 #include "playback/PlaybackBackend.h"
 
+#include <QDateTime>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTest>
 
@@ -124,6 +126,30 @@ private:
     Async::RequestId m_lastRequest = 0;
 };
 
+class DeferredMediaResolver final : public MediaResolver {
+public:
+    struct Request { Track track; ResolvePurpose purpose; Done done; };
+    QVector<Request> requests;
+    QSet<Async::RequestId> cancelled;
+
+    Async::RequestId resolve(const Track &track, ResolvePurpose purpose, Done done) override
+    {
+        requests.push_back({track, purpose, std::move(done)});
+        return requests.size();
+    }
+
+    void cancel(Async::RequestId id) override { cancelled.insert(id); }
+
+    void complete(int row, qint64 expiry = 0)
+    {
+        auto done = std::move(requests[row].done);
+        Async::Result<PlayableSource> result;
+        result.status = Async::Status::Ok;
+        result.value = PlayableSource{QUrl(QStringLiteral("https://example.invalid/stream")), expiry, {}, false};
+        done(std::move(result));
+    }
+};
+
 namespace {
 
 Track makeTrack(const QString &path)
@@ -237,6 +263,9 @@ private slots:
     void stopAfterFinalRepeatOneStagesCurrentRow();
     void stopAfterFinalCompletionStagesExistingRow();
     void stopAfterFinalCompletionStagesExtensionRow();
+    void pendingPlayFollowsOccurrence();
+    void supersededPlayRejectsLateResolve();
+    void expiredPreparedLeaseResolvesAgain();
     void stopAfterFinalCompletionRejectsUnresolvableCandidate();
     void stopAfterFinalCompletionRejectsDsdPredecessor();
     void stopAfterFinalCompletionRejectsDsdCandidate();
@@ -1549,6 +1578,80 @@ void PlayerCoreTest::stopAfterFinalCompletionStagesExistingRow()
     QVERIFY(currentChanged.last().at(1).toBool());
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
     QVERIFY(m_core->radioActive());
+}
+
+void PlayerCoreTest::pendingPlayFollowsOccurrence()
+{
+    // A pending Play must start the same occurrence after its row shifts.
+    // Rejects fencing the callback with the queue revision or original row.
+    DeferredMediaResolver resolver;
+    m_core->setMediaResolver(&resolver);
+    const QScopeGuard detach([this] { m_core->setMediaResolver(nullptr); });
+    const auto uri = MediaRef{QStringLiteral("example.provider"), QStringLiteral("repeat")}.toUri();
+    m_core->resetQueue(makeTracks({"/before", uri, uri, "/after"}));
+    const auto id = m_core->queue().at(1).queueOccurrenceId;
+    QVERIFY(id.startsWith(QStringLiteral("occurrence_")));
+    QVERIFY(id != m_core->queue().at(2).queueOccurrenceId);
+    m_core->appendTracks({m_core->queue().at(1)});
+    QVERIFY(id != m_core->queue().last().queueOccurrenceId);
+    m_core->playAt(1);
+    QCOMPARE(resolver.requests.at(0).purpose, ResolvePurpose::Play);
+    QCOMPARE(resolver.requests.at(0).track.queueOccurrenceId, id);
+    m_core->appendTracks(makeTracks({"/another"}));
+    m_core->removeRows({0});
+    m_core->moveRows({3}, 0);
+    QCOMPARE(m_core->queueIndex(), 1);
+    QVERIFY(!resolver.cancelled.contains(1));
+    resolver.complete(0);
+    QCOMPARE(m_backend->playedUrls.size(), 1);
+    QCOMPARE(m_core->currentTrack().queueOccurrenceId, id);
+    QCOMPARE(m_core->currentOccurrenceId(), id);
+    QVERIFY(m_core->playbackSessionGeneration() > 0);
+}
+
+void PlayerCoreTest::supersededPlayRejectsLateResolve()
+{
+    // Both removing the target and selecting another row revoke a pending Play.
+    // A resolver that delivers after cancellation must leave the backend alone.
+    DeferredMediaResolver resolver;
+    m_core->setMediaResolver(&resolver);
+    const QScopeGuard detach([this] { m_core->setMediaResolver(nullptr); });
+    const auto uri = MediaRef{QStringLiteral("example.provider"), QStringLiteral("late")}.toUri();
+    m_core->resetQueue(makeTracks({uri, "/local", uri}));
+    m_core->playAt(0);
+    m_core->removeRows({0});
+    QVERIFY(resolver.cancelled.contains(1));
+    resolver.complete(0);
+    QVERIFY(m_backend->playedUrls.isEmpty());
+
+    m_core->playAt(1);
+    const int pending = resolver.requests.size() - 1;
+    m_core->playAt(0);
+    QVERIFY(resolver.cancelled.contains(pending + 1));
+    resolver.complete(pending);
+    QCOMPARE(m_backend->playedUrls, QVector<QUrl>{QUrl::fromLocalFile(QStringLiteral("/local"))});
+}
+
+void PlayerCoreTest::expiredPreparedLeaseResolvesAgain()
+{
+    // A lease that was safe when queued can enter the safety window at handoff.
+    // The boundary must issue Play and must not present the stale stream.
+    DeferredMediaResolver resolver;
+    m_core->setMediaResolver(&resolver);
+    const QScopeGuard detach([this] { m_core->setMediaResolver(nullptr); });
+    const auto uri = MediaRef{QStringLiteral("example.provider"), QStringLiteral("next")}.toUri();
+    m_core->resetQueue(makeTracks({"/local", uri}));
+    m_core->playAt(0);
+    QCOMPARE(resolver.requests.at(0).purpose, ResolvePurpose::PrepareNext);
+    resolver.complete(0, QDateTime::currentMSecsSinceEpoch() + 30250);
+    QVERIFY(!m_backend->preparedUrls.last().isEmpty());
+    QTest::qWait(260);
+    emit m_backend->preparedTrackStarted();
+    QCOMPARE(resolver.requests.size(), 2);
+    QCOMPARE(resolver.requests.at(1).purpose, ResolvePurpose::Play);
+    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/local"));
+    resolver.complete(1);
+    QCOMPARE(m_core->currentTrack().path, uri);
 }
 
 void PlayerCoreTest::stopAfterFinalCompletionStagesExtensionRow()

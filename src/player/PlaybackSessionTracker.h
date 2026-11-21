@@ -11,8 +11,8 @@ class PlaybackSessionTracker final : public QObject {
     Q_OBJECT
 public:
     explicit PlaybackSessionTracker(QObject *parent = nullptr);
-    void stage(const Track &track, const QJsonObject &context, bool userInitiated);
-    void gapless(const Track &track, const QJsonObject &context);
+    void stage(const Track &track, const QJsonObject &context, bool userInitiated, quint64 sessionGeneration = 0);
+    void gapless(const Track &track, const QJsonObject &context, quint64 sessionGeneration = 0);
     void stateChanged(PlaybackBackend::State state);
     void sample(qint64 positionMs);
     void seek(qint64 fromMs, qint64 toMs);

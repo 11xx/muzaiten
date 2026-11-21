@@ -49,6 +49,8 @@ QJsonObject PlaybackSessionEvent::toJson() const
                        {QStringLiteral("audible_ms"), audibleMs},
                        {QStringLiteral("accounting_method"), accountingMethod},
                        {QStringLiteral("recovered"), recovered}};
+    if (!occurrenceId.isEmpty()) result.insert(QStringLiteral("occurrence_id"), occurrenceId);
+    if (sessionGeneration) result.insert(QStringLiteral("session_generation"), static_cast<qint64>(sessionGeneration));
     if (kind == Kind::Started) {
         result.insert(QStringLiteral("user_initiated"), userInitiated);
         if (!gaplessFrom.isEmpty()) result.insert(QStringLiteral("gapless_from"), gaplessFrom);
@@ -61,11 +63,13 @@ QJsonObject PlaybackSessionEvent::toJson() const
 
 PlaybackSessionTracker::PlaybackSessionTracker(QObject *parent) : QObject(parent) {}
 
-void PlaybackSessionTracker::stage(const Track &track, const QJsonObject &context, bool userInitiated)
+void PlaybackSessionTracker::stage(const Track &track, const QJsonObject &context, bool userInitiated, quint64 sessionGeneration)
 {
     end(PlaybackSessionEvent::EndReason::Replaced);
     m_event = {};
     m_event.trackPath = track.path;
+    m_event.occurrenceId = track.queueOccurrenceId;
+    m_event.sessionGeneration = sessionGeneration;
     m_event.reportContext = context;
     m_event.userInitiated = userInitiated;
     m_lastPosition = -1;
@@ -84,11 +88,11 @@ void PlaybackSessionTracker::begin(const QString &gaplessFrom)
     emitEvent(PlaybackSessionEvent::Kind::Started);
 }
 
-void PlaybackSessionTracker::gapless(const Track &track, const QJsonObject &context)
+void PlaybackSessionTracker::gapless(const Track &track, const QJsonObject &context, quint64 sessionGeneration)
 {
     const QString previous = m_started ? m_event.sessionId : QString();
     end(PlaybackSessionEvent::EndReason::Natural);
-    stage(track, context, false);
+    stage(track, context, false, sessionGeneration);
     m_lastPosition = 0;
     begin(previous);
 }
