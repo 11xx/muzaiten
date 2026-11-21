@@ -82,7 +82,7 @@ bool taggedAudio(const QString &path, const char *release, const char *title = "
     tags.insert("ALBUMARTIST", TagLib::String("Exact album artist"));
     tags.insert("ALBUM", TagLib::String("Colliding edition"));
     tags.insert("TRACKNUMBER", TagLib::String(position));
-    tags.insert("DISCNUMBER", TagLib::String(medium));
+    if (medium) tags.insert("DISCNUMBER", TagLib::String(medium));
     if (release && *release) {
         tags.insert("MUSICBRAINZ_ALBUMID", TagLib::String(release));
         tags.insert("MUSICBRAINZ_TRACKID", TagLib::String("3c10733f-d445-476a-8958-6e98212c4c10"));
@@ -1320,13 +1320,16 @@ void LocalFileExplorerTest::selectedCataloguePanels()
 void LocalFileExplorerTest::freshAlbum_data()
 {
     QTest::addColumn<QString>("releaseCode");
-    QTest::newRow("tag-only") << QString();
-    QTest::newRow("stated-code") << u"f22ea1d5-1d91-4eda-a5c5-ba0573f2d9c4"_s;
+    QTest::addColumn<bool>("hasDisc");
+    QTest::newRow("tag-only") << QString() << true;
+    QTest::newRow("stated-code") << u"f22ea1d5-1d91-4eda-a5c5-ba0573f2d9c4"_s << true;
+    QTest::newRow("no-disc") << QString() << false;
 }
 
 void LocalFileExplorerTest::freshAlbum()
 {
     QFETCH(QString, releaseCode);
+    QFETCH(bool, hasDisc);
     QTemporaryDir state, media;
     QVERIFY(state.isValid() && media.isValid());
     qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
@@ -1339,8 +1342,9 @@ void LocalFileExplorerTest::freshAlbum()
     const auto opening = root + u"/Album/01.wav"_s;
     const auto finale = root + u"/Album/02.wav"_s;
     const auto code = releaseCode.toLatin1();
-    QVERIFY(taggedAudio(opening, code.constData(), "Opening", "1/2", "1/1"));
-    QVERIFY(taggedAudio(finale, code.constData(), "Finale", "2/2", "1/1"));
+    const char *disc = hasDisc ? "1/1" : nullptr;
+    QVERIFY(taggedAudio(opening, code.constData(), "Opening", "1/2", disc));
+    QVERIFY(taggedAudio(finale, code.constData(), "Finale", "2/2", disc));
 
     QCOMPARE(sqlite3_auto_extension(instrument), SQLITE_OK);
     const QScopeGuard untrace([] { sqlite3_cancel_auto_extension(instrument); });
@@ -1365,7 +1369,12 @@ void LocalFileExplorerTest::freshAlbum()
     const auto a = panelTrack(table, 0);
     const auto b = panelTrack(table, 1);
     QVERIFY(a.localFile && b.localFile && a.localCatalogue && b.localCatalogue);
-    QVERIFY(a.localFile->id != b.localFile->id && a.localCatalogue->slot != b.localCatalogue->slot);
+    QVERIFY(a.localFile->id != b.localFile->id);
+    if (hasDisc) {
+        QVERIFY(a.localCatalogue->slot != b.localCatalogue->slot);
+    } else {
+        QVERIFY(a.localCatalogue->slot.isEmpty() && b.localCatalogue->slot.isEmpty());
+    }
     QVERIFY(a.localCatalogue->release != b.localCatalogue->release);
     QCOMPARE(a.localCatalogue->albumKey, b.localCatalogue->albumKey);
     grid->addCurrentAlbumToQueue();
@@ -1398,8 +1407,8 @@ void LocalFileExplorerTest::freshAlbum()
             << "VM steps" << catalogueTrace.vm.load() << "placement enumerations" << catalogueTrace.enumerations.load();
     catalogueTrace.measure = false;
 
-    QVERIFY(taggedAudio(root + u"/Other/01.wav"_s, code.constData(), "Other copy", "1/2", "1/1"));
-    QVERIFY(taggedAudio(root + u"/Album/03.wav"_s, code.constData(), "Another first slot", "1/2", "1/1"));
+    QVERIFY(taggedAudio(root + u"/Other/01.wav"_s, code.constData(), "Other copy", "1/2", disc));
+    QVERIFY(taggedAudio(root + u"/Album/03.wav"_s, code.constData(), "Another first slot", "1/2", disc));
     QVERIFY(awaitScan(desktop, root));
     QTRY_COMPARE(sidebar->rowCount(), 1);
     QTRY_COMPARE(grid->rowCount(), 2);

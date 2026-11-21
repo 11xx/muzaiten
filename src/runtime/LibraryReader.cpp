@@ -236,6 +236,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
     DirectoryBudget budget;
     QSet<QString> acceptedKeys;
     const auto append = [&](const BrowseAlbum &album, const Track *expected) {
+        const auto start = result.tracks.size();
         QSet<QString> acceptedSlots;
         for (const auto &source : album.sources) {
             if (cancelled()) return;
@@ -257,6 +258,12 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                     if (!identity.slot.isEmpty()) acceptedSlots.insert(identity.slot);
                     result.tracks.push_back(std::move(track));
                 }));
+        }
+        if (!expected && album.display.browseId.startsWith(QStringLiteral("core-obs-album/"))) {
+            std::sort(result.tracks.begin() + start, result.tracks.end(), [](const Track &a, const Track &b) {
+                return std::tie(a.discNumber, a.trackNumber, a.path, a.localFile->id, a.localCatalogue->slot, a.localCatalogue->recording)
+                    < std::tie(b.discNumber, b.trackNumber, b.path, b.localFile->id, b.localCatalogue->slot, b.localCatalogue->recording);
+            });
         }
     };
     if (!query.selectedFiles.isEmpty()) {

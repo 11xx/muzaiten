@@ -396,7 +396,8 @@ album with compatible observations from the same directory. The display
 album does not supply a shared release, same-as assertion or album rating
 target. Independent memberships and held editions keep their own rows. The source projection supplies the accepted
 file-to-slot and slot-to-recording evidence. A file with no unambiguous
-slot stays selectable through its own observation. The displayed title,
+slot stays selectable through its own observation and can appear in a display
+album based on the captured album credit. The displayed title,
 performer credit and stated external identifiers carry no binding authority.
 
 The track table lists available copies separately so a listener can pick

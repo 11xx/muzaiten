@@ -897,6 +897,17 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
                                 AND head.rid<>scanned.revision_rid
                         ))", rows.text(9), rows.integer(8));
                     file.scannerEdition = provisional.next() && provisional.text(0) == file.observedRelease;
+                } else if (!file.observedRelease.empty()) {
+                    // Without a witnessed position the scanner holds only a
+                    // bare release and file-scoped evidence, with no layout.
+                    Query bare(sql, R"(SELECT r.body FROM identity i JOIN record r ON r.rid=i.rid
+                        WHERE i.public_id=?1 AND r.kind='release'
+                        AND NOT EXISTS (SELECT 1 FROM track t WHERE t.release_rid=i.rid))", file.observedRelease);
+                    if (bare.next()) {
+                        const auto release = decodeRecord(bare.bytes(0));
+                        const auto *attributes = get<Value::Map>(&release);
+                        file.scannerEdition = attributes && attributes->size() == 1 && member(release, "id");
+                    }
                 }
 
             }
