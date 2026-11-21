@@ -1582,6 +1582,9 @@ int qualifyRatingIntents()
     require(scanPathWitness(second.toStdString())->signature == b.capture.witness->signature
         && !scanner::prepareCoreRatingMirror(core, secondIntent, attemptSecond, stageRoot),
         "A byte-identical replacement at the old size and mtime retained rating authorization");
+    write(*owner, "rating-unrelated-frontier", {file(id("file"))});
+    require(scanner::checkCoreRatingStage(core, *stage).has_value(),
+        "An unrelated catalogue change invalidated an otherwise authorized rating stage");
     auto publication = scanner::RatingFilePublication::prepare(*stage);
     require(publication.has_value(), "Could not prepare a durable journal for the stale-claim control");
     take(await<d::CoreResult<void>>([&](auto reply) {

@@ -535,9 +535,8 @@ RatingMirrorClaim readRatingClaim(const Database &db, RowId intent, std::string_
     Query row(db, "SELECT claimed_frontier FROM ops_rating_intent WHERE intent=?1 AND attempt=?2", intent, attempt);
     if (!row.next() || row.null(0)) staleClaim();
     const auto cut = activeIntent(db, intent);
-    if (cut.frontier != static_cast<std::uint64_t>(row.integer(0))) staleClaim();
     return {intent, std::string(attempt), cut.generation, cut.file, cut.path, cut.evidence, cut.version,
-        cut.frontier, cut.witness, cut.score, cut.content};
+        static_cast<std::uint64_t>(row.integer(0)), cut.witness, cut.score, cut.content};
 }
 
 }

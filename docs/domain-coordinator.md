@@ -463,7 +463,9 @@ syncs the staged file and directories, then commits a private manifest
 with the native identities and whole-file digests.
 
 The serialized Core writer revalidates the claim before the short
-filesystem operation. The operation holds exclusive Linux file leases
+filesystem operation. It checks the original edit, binding, capture and
+attempt against the current cut, so an unrelated catalogue change leaves
+a valid claim usable. The operation holds exclusive Linux file leases
 and moves the original to an unused private name before moving the
 prepared inode into the vacated path. Both moves require an empty
 destination. A conflicting file at either destination is preserved.
