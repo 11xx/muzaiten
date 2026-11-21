@@ -1,3 +1,6 @@
+[budget]
+total = "30s"
+
 [gates.landing]
 events = ["integration"]
 budget = "30s"
