@@ -2005,6 +2005,161 @@ CoreResult<std::vector<RecordingSource>> CoreStore::recordingSources(std::string
     return queryView(options, [&](CoreView &view) { return view.recordingSources(recording); });
 }
 
+CoreResult<bool> CoreStore::ownsListing(std::string_view extension, std::string_view connection,
+    std::string_view listing) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (extension.empty() || listing.empty() || musicdata::prefix(listing) != "listing")
+            return false;
+        std::optional<Transaction> snapshot;
+        if (db->writable) snapshot.emplace(db->sql, false);
+        if (db->version >= observationSchemaVersion) {
+            Query obs(db->sql, R"(SELECT 1 FROM ops_observation_identity
+                WHERE public_id=?1 AND record_kind='listing' AND extension=?2 AND (?3='' OR account=?3) LIMIT 1)",
+                listing, extension, connection);
+            if (obs.next()) return true;
+        }
+        Query rec(db->sql, R"(SELECT r.body FROM identity i JOIN entity e USING(rid) JOIN record r USING(rid)
+            WHERE i.public_id=?1 AND e.kind='listing')", listing);
+        if (!rec.next()) return false;
+        const auto body = musicdata::decodeRecord(rec.bytes(0));
+        const auto instance = musicdata::textMember(body, "instance");
+        if (instance.empty()) return false;
+        std::string expectedPrefix(extension);
+        expectedPrefix.push_back('/');
+        if (!connection.empty()) {
+            expectedPrefix.append(connection);
+            expectedPrefix.push_back('/');
+        }
+        return instance.starts_with(expectedPrefix);
+    });
+}
+
+CoreResult<std::vector<std::string>> CoreStore::ownedListings(std::string_view extension,
+    std::string_view connection) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (extension.empty()) return std::vector<std::string>{};
+        std::optional<Transaction> snapshot;
+        if (db->writable) snapshot.emplace(db->sql, false);
+        std::set<std::string> listings;
+        if (db->version >= observationSchemaVersion) {
+            Query obs(db->sql, R"(SELECT public_id FROM ops_observation_identity
+                WHERE record_kind='listing' AND extension=?1 AND (?2='' OR account=?2)
+                ORDER BY public_id)", extension, connection);
+            while (obs.next()) listings.emplace(obs.text(0));
+        }
+        std::string expectedPrefix(extension);
+        expectedPrefix.push_back('/');
+        if (!connection.empty()) {
+            expectedPrefix.append(connection);
+            expectedPrefix.push_back('/');
+        }
+        Query recs(db->sql, R"(SELECT i.public_id,r.body FROM entity e
+            JOIN identity i USING(rid) JOIN record r USING(rid)
+            WHERE e.kind='listing' ORDER BY i.public_id)");
+        while (recs.next()) {
+            const std::string id(recs.text(0));
+            if (listings.contains(id)) continue;
+            const auto body = musicdata::decodeRecord(recs.bytes(1));
+            const auto instance = musicdata::textMember(body, "instance");
+            if (instance.starts_with(expectedPrefix)) listings.insert(id);
+        }
+        return std::vector<std::string>(listings.begin(), listings.end());
+    });
+}
+
+CoreResult<std::vector<std::string>> CoreStore::listingResolvedSubjects(std::string_view extension,
+    std::string_view connection, std::string_view listing, const CoreViewOptions &options) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        db->requireAssertions();
+        if (extension.empty() || musicdata::prefix(listing) != "listing")
+            fail(CoreErrorCode::Rejected, "Invalid listing identifier");
+        const auto owned = checkedResult(ownsListing(extension, connection, listing));
+        if (!owned) fail(CoreErrorCode::Rejected, "scope_denied");
+        std::optional<Transaction> snapshot;
+        if (db->writable) snapshot.emplace(db->sql, false);
+        checkTrust(options.trust);
+        GraphBudget budget(options.cancelled);
+        const GraphTrust trust(options.trust);
+        std::set<std::string> subjects;
+        const auto addCanonical = [&](std::string_view id) {
+            if (id.empty()) return;
+            const auto group = readCanonical(db->sql, AliasRelation::SameAs, id, trust, budget);
+            subjects.insert(group.canonical);
+            for (const auto &member : group.members) subjects.insert(member);
+        };
+        if (const auto rid = identityRow(db->sql, listing)) {
+            Query targets(db->sql, R"(SELECT i.public_id,k.to_rid FROM link_key k JOIN identity i ON i.rid=k.to_rid
+                WHERE k.from_rid=?1 AND k.relation='listing-of' AND k.state=3 AND k.to_rid IS NOT NULL
+                ORDER BY i.public_id)", *rid);
+            while (targets.next()) {
+                budget.step();
+                const std::string target(targets.text(0));
+                addCanonical(target);
+                if (musicdata::prefix(target) == "track") {
+                    Query plays(db->sql, R"(SELECT r.public_id FROM link_key k JOIN identity r ON r.rid=k.to_rid
+                        WHERE k.from_rid=?1 AND k.relation='plays-recording' AND k.state=3 AND k.to_rid IS NOT NULL)",
+                        targets.integer(1));
+                    while (plays.next()) {
+                        budget.step();
+                        addCanonical(plays.text(0));
+                    }
+                }
+            }
+        }
+        if (db->version >= observationSchemaVersion) {
+            Query sibling(db->sql, R"(SELECT s.public_id FROM ops_observation_identity l
+                JOIN ops_observation_identity s ON s.extension=l.extension AND s.account=l.account
+                    AND s.service=l.service AND s.item=l.item AND s.opaque_key=l.opaque_key
+                    AND s.subject_kind=l.subject_kind AND s.record_kind<>'listing'
+                WHERE l.public_id=?1 AND l.record_kind='listing' AND l.extension=?2 AND (?3='' OR l.account=?3))",
+                listing, extension, connection);
+            while (sibling.next()) {
+                budget.step();
+                addCanonical(sibling.text(0));
+            }
+        }
+        return std::vector<std::string>(subjects.begin(), subjects.end());
+    });
+}
+
+CoreResult<std::optional<std::string>> CoreStore::fileLocator(std::string_view fileId) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        checkIdentity(fileId, "file");
+        std::optional<Transaction> snapshot;
+        if (db->writable) snapshot.emplace(db->sql, false);
+        if (db->version >= placementSchemaVersion) {
+            Query placed(db->sql, R"(SELECT r.absolute_path,p.relative_path FROM identity i
+                JOIN ops_file_placement p ON p.file_rid=i.rid
+                JOIN ops_file_root r ON r.root=p.root
+                WHERE i.public_id=?1 AND p.present=1 LIMIT 1)", fileId);
+            if (placed.next()) {
+                std::string full(placed.text(0));
+                const auto rel = placed.text(1);
+                if (!rel.empty()) {
+                    if (!full.empty() && full.back() != '/') full.push_back('/');
+                    full.append(rel);
+                }
+                return std::optional<std::string>(std::move(full));
+            }
+        }
+        Query rec(db->sql, R"(SELECT r.body FROM identity i JOIN entity e USING(rid) JOIN record r USING(rid)
+            WHERE i.public_id=?1 AND e.kind='file')", fileId);
+        if (!rec.next()) return std::optional<std::string>{};
+        const auto body = musicdata::decodeRecord(rec.bytes(0));
+        const auto locator = musicdata::textMember(body, "locator");
+        if (locator.empty()) return std::optional<std::string>{};
+        return std::optional<std::string>(std::string(locator));
+    });
+}
+
 CoreResult<std::vector<std::string>> CoreStore::similarCovers(std::string_view artwork, const CoreViewOptions &options) const
 {
     return queryView(options, [&](CoreView &view) { return view.covers(artwork); });

@@ -287,7 +287,7 @@ CoreCommandOutcome readHeldEdit(const Database &db, RowId editId, const EditGrou
 // The receipt table groups hashed command bodies under the catalogue kind.
 enum class HashedAct : std::uint8_t { Observation = 1, FileScan = 2, FilePlacements = 3, RereadPlacements = 4,
     FileCapture = 5, DeferCapture = 6, FinishScan = 7, FileBindings = 8, FileContent = 9, CompleteBindingWalk = 10, BindingRestore = 11,
-    LocalRating = 12, RatingIntent = 13, RatingDifference = 14, RatingSplit = 15, Playlist = 16, Queue = 17, RadioAnnotation = 18 };
+    LocalRating = 12, RatingIntent = 13, RatingDifference = 14, RatingSplit = 15, Playlist = 16, Queue = 17, RadioAnnotation = 18, ProposeListingLink = 19 };
 
 class CommandFingerprint {
 public:
@@ -576,6 +576,13 @@ Bytes encodeOutcome(const CoreCommandOutcome &outcome)
         setMember(body, "playlist", stringValue(*outcome.playlistId));
         setMember(body, "occurrences", idArray(outcome.occurrenceIds));
     }
+    if (const auto &proposal = outcome.linkProposal) {
+        auto value = object();
+        setMember(value, "link", stringValue(proposal->link));
+        setMember(value, "evidence", stringValue(proposal->evidence));
+        setMember(value, "state", stringValue(proposal->state));
+        setMember(body, "link-proposal", std::move(value));
+    }
     return encodeRecord(body);
 }
 
@@ -657,6 +664,129 @@ CoreCommandOutcome previousOutcome(const Query &row)
         for (const auto &occurrence : items(member(body, "occurrences")))
             outcome.occurrenceIds.emplace_back(asText(occurrence));
     }
+    if (const auto *value = member(body, "link-proposal")) {
+        const auto link = textMember(*value, "link");
+        const auto evidence = textMember(*value, "evidence");
+        const auto state = textMember(*value, "state");
+        if (prefix(link) != "link" || prefix(evidence) != "evidence" || state.empty())
+            fail(CoreErrorCode::Storage, "Invalid Core link proposal receipt");
+        outcome.linkProposal = LinkProposalOutcome{std::string(link), std::string(evidence), std::string(state)};
+    }
+    return outcome;
+}
+
+void checkSafeProposalEvidence(const Value &value, int depth = 0)
+{
+    if (depth > 8) fail(CoreErrorCode::Rejected, "Link proposal evidence is too deeply nested");
+    if (const auto *text = get<std::string>(&value)) {
+        if (text->contains("://")) fail(CoreErrorCode::Rejected, "Link proposal evidence cannot contain URLs");
+    } else if (const auto *map = get<Value::Map>(&value)) {
+        for (const auto &[key, entry] : *map) {
+            checkSafeProposalEvidence(key, depth + 1);
+            const auto field = asText(key);
+            if (field == "token" || field == "access_token" || field == "refresh_token"
+                || field == "credentials" || field == "authorization" || field == "password"
+                || field == "secret" || field == "lease_id" || field == "url")
+                fail(CoreErrorCode::Rejected, "Link proposal evidence cannot contain secrets or URLs");
+            checkSafeProposalEvidence(entry, depth + 1);
+        }
+    } else if (const auto *array = get<Value::Array>(&value)) {
+        for (const auto &entry : *array) checkSafeProposalEvidence(entry, depth + 1);
+    }
+}
+
+bool listingOwnedByExtension(const Database &db, std::string_view extension, std::string_view connection,
+    std::string_view listing)
+{
+    if (extension.empty() || prefix(listing) != "listing") return false;
+    Query obs(db, R"(SELECT 1 FROM ops_observation_identity
+        WHERE public_id=?1 AND record_kind='listing' AND extension=?2 AND (?3='' OR account=?3) LIMIT 1)",
+        listing, extension, connection);
+    if (obs.next()) return true;
+    Query rec(db, R"(SELECT r.body FROM identity i JOIN entity e USING(rid) JOIN record r USING(rid)
+        WHERE i.public_id=?1 AND e.kind='listing')", listing);
+    if (!rec.next()) return false;
+    const auto body = decodeRecord(rec.bytes(0));
+    const auto instance = textMember(body, "instance");
+    if (instance.empty()) return false;
+    std::string expected(extension);
+    expected.push_back('/');
+    if (!connection.empty()) {
+        expected.append(connection);
+        expected.push_back('/');
+    }
+    return instance.starts_with(expected);
+}
+
+CoreCommandOutcome proposeListingLink(const Database &db, const ProposeListingLink &proposal,
+    const std::function<bool()> &cancelled, CatalogueCommit &commit)
+{
+    if (proposal.extension.empty() || proposal.evidence.empty() || proposal.evidence.size() > 16384)
+        fail(CoreErrorCode::Rejected, "Invalid link proposal");
+    checkIdentity(proposal.listing, "listing");
+    checkIdentity(proposal.recording, "recording");
+    auto evidenceValue = decodeRecord(proposal.evidence, 16384);
+    if (!get<Value::Map>(&evidenceValue))
+        fail(CoreErrorCode::Rejected, "Link proposal evidence must be a map");
+    checkSafeProposalEvidence(evidenceValue);
+
+    if (!listingOwnedByExtension(db, proposal.extension, proposal.connection, proposal.listing))
+        fail(CoreErrorCode::Rejected, "scope_denied");
+    Query heldListing(db, R"(SELECT 1 FROM identity i JOIN entity e USING(rid)
+        WHERE i.public_id=?1 AND e.kind='listing')", proposal.listing);
+    if (!heldListing.next()) fail(CoreErrorCode::Unheld, "Listing is not held");
+    Query heldRecording(db, R"(SELECT 1 FROM identity i JOIN entity e USING(rid)
+        WHERE i.public_id=?1 AND e.kind='recording')", proposal.recording);
+    if (!heldRecording.next()) fail(CoreErrorCode::Unheld, "Recording is not held");
+
+    const auto installation = readInstallation(db);
+    const auto evidenceId = mintUnused(db, "evidence");
+    const auto linkId = mintUnused(db, "link");
+    const auto nowMs = static_cast<std::uint64_t>(std::max<qint64>(0, QDateTime::currentMSecsSinceEpoch()));
+
+    auto attribution = object();
+    setMember(attribution, "scope", stringValue("private"));
+    setMember(attribution, "label", stringValue(proposal.extension));
+
+    auto evidence = object();
+    setMember(evidence, "id", stringValue(evidenceId));
+    setMember(evidence, "subject", stringValue(proposal.listing));
+    setMember(evidence, "kind", stringValue("org.muzaiten.extension-link/1"));
+    setMember(evidence, "class", stringValue("private"));
+    setMember(evidence, "method", stringValue("observed"));
+    setMember(evidence, "at", Value{nowMs});
+    setMember(evidence, "origin", stringValue(installation.writerOrigin));
+    setMember(evidence, "attribution", std::move(attribution));
+    setMember(evidence, "value", std::move(evidenceValue));
+    checkRecordShape(Evidence, evidence, Carrier::Mlb, ValueProfile::Muzaiten);
+    checkSemanticRecord(Evidence, evidence);
+    const auto evidenceBytes = encodeRecord(evidence);
+
+    auto link = object();
+    setMember(link, "id", stringValue(linkId));
+    setMember(link, "origin", stringValue(installation.writerOrigin));
+    setMember(link, "from", stringValue(proposal.listing));
+    setMember(link, "relation", stringValue("listing-of"));
+    setMember(link, "to", stringValue(proposal.recording));
+    // Extension-proposed links MUST land strictly as candidate; never auto-accepted.
+    setMember(link, "state", stringValue("candidate"));
+    setMember(link, "rule", stringValue("org.muzaiten.extension-proposal/1"));
+    setMember(link, "at", Value{nowMs});
+    setMember(link, "supersedes", Value{Value::Array{}});
+    Value::Array cites;
+    cites.push_back(stringValue(evidenceId));
+    setMember(link, "cites", Value{std::move(cites)});
+    checkRecordShape(Link, link, Carrier::Mlb, ValueProfile::Muzaiten);
+    checkSemanticRecord(Link, link);
+    const auto linkBytes = encodeRecord(link);
+
+    const std::array<CatalogueRecord, 2> records{{
+        {Evidence, evidenceBytes},
+        {Link, linkBytes},
+    }};
+    commit = acceptCatalogue(db, {{Carrier::Mlb, installation.writerOrigin, {}, {}}, records}, cancelled);
+    CoreCommandOutcome outcome{commit.frontier, commit.changed, false, {linkId}};
+    outcome.linkProposal = LinkProposalOutcome{linkId, evidenceId, "candidate"};
     return outcome;
 }
 
@@ -705,6 +835,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     const auto *finish = std::get_if<FinishFileScan>(&command.body);
     const auto *bindings = std::get_if<ApplyFileBindings>(&command.body);
     const auto *restore = std::get_if<StageFileBindingRestore>(&command.body);
+    const auto *proposeLink = std::get_if<ProposeListingLink>(&command.body);
     const std::string_view kind = edit ? "annotation" : trust ? "trust" : "catalogue";
 
     auto act = object();
@@ -864,6 +995,17 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             for (const auto &head : source.playHeads) hash.add(QByteArrayView(head));
         }
         body = hash.result(HashedAct::BindingRestore);
+    } else if (proposeLink) {
+        CommandFingerprint hash;
+        hash.add(QByteArrayView(proposeLink->extension));
+        hash.add(QByteArrayView(proposeLink->connection));
+        hash.add(QByteArrayView(proposeLink->listing));
+        hash.add(QByteArrayView(proposeLink->recording));
+        hash.add(QByteArrayView(reinterpret_cast<const char *>(proposeLink->evidence.data()),
+            static_cast<qsizetype>(proposeLink->evidence.size())));
+        hash.add(command.expectedFrontier.has_value());
+        if (command.expectedFrontier) hash.add(*command.expectedFrontier);
+        body = hash.result(HashedAct::ProposeListingLink);
     } else {
         if (trust->decision != UserTrust::Grant && trust->decision != UserTrust::Revoke)
             fail(CoreErrorCode::Rejected, "Invalid Core trust decision");
@@ -881,6 +1023,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
                 fail(CoreErrorCode::Rejected, edit ? "WRITE-EDIT-REUSED" : "CORE-COMMAND-ID-REUSED");
             auto outcome = previousOutcome(prior);
             if (bool(outcome.bindings) != bool(bindings) || bool(outcome.fileCapture) != bool(capture) || bool(outcome.observation) != bool(observation) || bool(outcome.fileScan) != bool(scan)
+                || bool(outcome.linkProposal) != bool(proposeLink)
                 || outcome.filePlacements.size() != (placements ? placements->files.size() : 0))
                 fail(CoreErrorCode::Storage, "Core receipt result does not match the command");
             if (edit && !local) {
@@ -967,18 +1110,20 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         outcome = applyFileBindings(db, command.id, *bindings, cancelled, commit);
     } else if (restore) {
         outcome = stageBindingRestore(db, *restore);
+    } else if (proposeLink) {
+        outcome = proposeListingLink(db, *proposeLink, cancelled, commit);
     } else {
         commit = changeUserTrust(db, trust->origin, trust->decision, cancelled);
         outcome = {commit.frontier, commit.changed, false, {}};
     }
     if (!bindings) {
-        if (batch || observation || trust || capture || split) queueBindingChanges(db, commit.invalidation);
+        if (batch || observation || trust || capture || split || proposeLink) queueBindingChanges(db, commit.invalidation);
         if (placements)
             for (const auto &file : commit.changedLocalFiles) queueBindingFile(db, file);
     }
     outcome.catalogueChanged = capture || defer || commit.changedFileRoot
         || ((placements || bindings) && outcome.changed)
-        || ((radio || edit || split || batch || trust || observation) && commit.changed);
+        || ((radio || edit || split || batch || trust || observation || proposeLink) && commit.changed);
     if (outcome.catalogueChanged)
         db.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
     const auto result = encodeOutcome(outcome);

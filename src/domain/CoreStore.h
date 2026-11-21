@@ -395,6 +395,13 @@ public:
         const CoreViewOptions &options = {}) const;
     CoreResult<std::vector<RecordingSource>> recordingSources(std::string_view recording,
         const CoreViewOptions &options = {}) const;
+    CoreResult<bool> ownsListing(std::string_view extension, std::string_view connection,
+        std::string_view listing) const;
+    CoreResult<std::vector<std::string>> ownedListings(std::string_view extension,
+        std::string_view connection) const;
+    CoreResult<std::vector<std::string>> listingResolvedSubjects(std::string_view extension,
+        std::string_view connection, std::string_view listing, const CoreViewOptions &options = {}) const;
+    CoreResult<std::optional<std::string>> fileLocator(std::string_view fileId) const;
     CoreResult<std::vector<std::string>> similarCovers(std::string_view artwork, const CoreViewOptions &options = {}) const;
     CoreResult<std::vector<CatalogueView>> catalogueViews(std::span<const std::string> subjects,
         std::span<const MetadataSource> priorities = {}, const CoreViewOptions &options = {}) const;

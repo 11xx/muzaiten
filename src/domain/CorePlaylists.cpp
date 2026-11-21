@@ -481,6 +481,141 @@ void storeQueue(const Database &db, std::string_view role, const QueueMetadata &
     outcome.occurrenceIds = std::move(order);
 }
 
+bool listingOwnedBy(const Database &db, std::string_view extension, std::string_view connection,
+    std::string_view listing)
+{
+    if (extension.empty() || prefix(listing) != "listing") return false;
+    Query obs(db, R"(SELECT 1 FROM ops_observation_identity
+        WHERE public_id=?1 AND record_kind='listing' AND extension=?2 AND (?3='' OR account=?3) LIMIT 1)",
+        listing, extension, connection);
+    if (obs.next()) return true;
+    Query rec(db, R"(SELECT r.body FROM identity i JOIN entity e USING(rid) JOIN record r USING(rid)
+        WHERE i.public_id=?1 AND e.kind='listing')", listing);
+    if (!rec.next()) return false;
+    const auto body = decodeRecord(rec.bytes(0));
+    const auto instance = textMember(body, "instance");
+    if (instance.empty()) return false;
+    std::string expected(extension);
+    expected.push_back('/');
+    if (!connection.empty()) {
+        expected.append(connection);
+        expected.push_back('/');
+    }
+    return instance.starts_with(expected);
+}
+
+void appendCurrentQueue(const Database &db, const AppendQueueOccurrences &edit, CoreCommandOutcome &outcome,
+    const std::function<bool()> &cancelled)
+{
+    if (edit.extension.empty() || edit.occurrences.empty() || edit.occurrences.size() > 200)
+        fail(CoreErrorCode::Rejected, "Invalid queue append command");
+    for (const auto &listing : edit.listingIds) {
+        if (!listingOwnedBy(db, edit.extension, edit.connection, listing))
+            fail(CoreErrorCode::Rejected, "scope_denied");
+    }
+
+    Query existing(db, R"(SELECT p.playlist_rid,i.public_id,p.header,q.queue_key,q.name,
+        q.current_index,q.play_next_index,q.source_kind,coalesce(q.source_playlist,''),
+        q.source_name,q.saved_at,q.radio_session
+        FROM ops_queue_doc q
+        JOIN playlist p USING(playlist_rid) JOIN identity i ON i.rid=p.playlist_rid
+        WHERE q.retired=0 AND q.role='current')");
+    Value header;
+    RowId row = 0;
+    std::string id;
+    QueueMetadata metadata;
+    if (existing.next()) {
+        row = existing.integer(0);
+        id = existing.text(1);
+        header = decodeRecord(existing.bytes(2));
+        metadata.key = existing.text(3);
+        metadata.name = existing.text(4);
+        metadata.currentIndex = existing.integer(5);
+        metadata.playNextIndex = existing.integer(6);
+        metadata.sourceKind = existing.text(7);
+        metadata.sourcePlaylist = existing.text(8);
+        metadata.sourceName = existing.text(9);
+        metadata.savedAt = existing.integer(10);
+        metadata.radioSession = existing.text(11);
+    } else {
+        id = TypeId::mint("playlist").format();
+        row = holdIdentity(db, id);
+        header = newPlaylistHeader(id, "queue", {.name = "Queue", .description = {}});
+        write(db, "INSERT INTO playlist VALUES(?1,'queue',0,'',0,?2)", row, ByteView{});
+        metadata.key = id;
+        metadata.name = "Queue";
+        metadata.currentIndex = -1;
+        metadata.playNextIndex = -1;
+        metadata.sourceKind = "queue";
+        metadata.savedAt = QDateTime::currentSecsSinceEpoch();
+    }
+
+    Order oldPlaces, order;
+    std::set<std::string> all, seen;
+    Query old(db, R"(SELECT i.public_id,o.current FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid
+        WHERE o.playlist_rid=?1 ORDER BY o.current DESC,o.place,i.public_id)", row);
+    while (old.next()) {
+        oldPlaces.emplace_back(old.text(0));
+        all.insert(oldPlaces.back());
+        if (old.integer(1)) {
+            order.push_back(oldPlaces.back());
+            seen.insert(oldPlaces.back());
+        }
+    }
+
+    std::vector<std::string> minted;
+    minted.reserve(edit.occurrences.size());
+    for (const auto &input : edit.occurrences) {
+        if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Queue command cancelled");
+        auto occurrence = input.id;
+        if (!occurrence.empty()) checkIdentity(occurrence, "occurrence");
+        if (occurrence.empty() || seen.contains(occurrence) || all.contains(occurrence) || identityRow(db, occurrence))
+            occurrence = TypeId::mint("occurrence").format();
+        const auto value = checkedOccurrence(input.value, occurrence);
+        checkQueueMedia(value);
+        if (const auto bound = textMember(value, "bound_to"); !bound.empty() && prefix(bound) == "listing") {
+            if (!listingOwnedBy(db, edit.extension, edit.connection, bound))
+                fail(CoreErrorCode::Rejected, "scope_denied");
+        }
+        saveOccurrence(db, row, holdIdentity(db, occurrence), value);
+        seen.insert(occurrence);
+        all.insert(occurrence);
+        minted.push_back(std::move(occurrence));
+    }
+
+    if (edit.playNext && metadata.currentIndex >= 0 && metadata.currentIndex < static_cast<std::int64_t>(order.size())) {
+        std::int64_t insertAt = metadata.playNextIndex;
+        if (insertAt <= metadata.currentIndex || insertAt > static_cast<std::int64_t>(order.size()))
+            insertAt = metadata.currentIndex + 1;
+        order.insert(order.begin() + insertAt, minted.begin(), minted.end());
+        metadata.playNextIndex = insertAt + static_cast<std::int64_t>(minted.size());
+    } else {
+        order.insert(order.end(), minted.begin(), minted.end());
+        if (metadata.currentIndex >= 0 && (metadata.playNextIndex <= metadata.currentIndex
+                || metadata.playNextIndex > static_cast<std::int64_t>(order.size())))
+            metadata.playNextIndex = metadata.currentIndex + 1;
+    }
+
+    queueCursor(metadata.currentIndex, metadata.playNextIndex, static_cast<std::int64_t>(order.size()));
+    write(db, "UPDATE occurrence SET current=0,place=NULL WHERE playlist_rid=?1 AND current=1", row);
+    for (std::size_t place = 0; place < order.size(); ++place)
+        write(db, "UPDATE occurrence SET current=1,place=?2 WHERE occurrence_rid=?1",
+            *identityRow(db, order[place]), static_cast<RowId>(place));
+    saveRevision(db, row, header, order, oldPlaces, all, false, false, cancelled);
+
+    const auto key = metadata.key.empty() ? id : metadata.key;
+    const auto source = metadata.sourcePlaylist.empty() ? std::nullopt : std::optional(metadata.sourcePlaylist);
+    write(db, R"(INSERT INTO ops_queue_doc VALUES(?1,'current',0,?2,?3,?4,?5,?6,?7,?8,?9,0,?10)
+        ON CONFLICT(playlist_rid) DO UPDATE SET queue_key=excluded.queue_key,name=excluded.name,
+        current_index=excluded.current_index,play_next_index=excluded.play_next_index,
+        source_kind=excluded.source_kind,source_playlist=excluded.source_playlist,source_name=excluded.source_name,
+        saved_at=excluded.saved_at,radio_session=excluded.radio_session)",
+        row, key, metadata.name, metadata.currentIndex, metadata.playNextIndex,
+        metadata.sourceKind, source, metadata.sourceName, metadata.savedAt, metadata.radioSession);
+    outcome.playlistId = std::move(id);
+    outcome.occurrenceIds = std::move(minted);
+}
+
 } // namespace
 
 Bytes queueFingerprint(const QueueCommand &command, std::optional<std::uint64_t> frontier)
@@ -520,6 +655,21 @@ Bytes queueFingerprint(const QueueCommand &command, std::optional<std::uint64_t>
         } else if constexpr (std::is_same_v<T, PushQueueBacklog>) {
             setMember(body, "limit", signedNumber(edit.limit));
             setMember(body, "radio", Value{edit.radio});
+        } else if constexpr (std::is_same_v<T, AppendQueueOccurrences>) {
+            setMember(body, "extension", stringValue(edit.extension));
+            setMember(body, "connection", stringValue(edit.connection));
+            setMember(body, "play_next", Value{edit.playNext});
+            setMember(body, "listings", orderArray(edit.listingIds));
+            if (edit.occurrences.size() > 200)
+                fail(CoreErrorCode::ResourceRefused, "Too many queue occurrences");
+            Value::Array values;
+            for (const auto &input : edit.occurrences) {
+                Value::Array encoded;
+                encoded.push_back(stringValue(input.id));
+                encoded.push_back(Value{input.value.body});
+                values.push_back(Value{std::move(encoded)});
+            }
+            setMember(body, "occurrences", Value{std::move(values)});
         }
     }, command.body);
     auto bytes = encodeRecord(body);
@@ -560,10 +710,14 @@ CoreCommandOutcome writeQueue(const Database &db, const QueueCommand &command,
             trimQueue(db, "auto", edit.regularLimit);
             trimQueue(db, "radio", edit.radioLimit);
         },
+        [&](const AppendQueueOccurrences &edit) {
+            appendCurrentQueue(db, edit, outcome, cancelled);
+        },
     }, command.body);
     outcome.queueChanged = true;
     outcome.queueSnapshotsChanged = !std::holds_alternative<ReplaceCurrentQueue>(command.body)
-        && !std::holds_alternative<UpdateQueueCursor>(command.body);
+        && !std::holds_alternative<UpdateQueueCursor>(command.body)
+        && !std::holds_alternative<AppendQueueOccurrences>(command.body);
     outcome.acceptedFrontier = commitFrontier(db, true);
     return outcome;
 }

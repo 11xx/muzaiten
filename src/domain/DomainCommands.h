@@ -213,9 +213,21 @@ struct PushQueueBacklog {
 struct RemoveQueueSnapshots { std::vector<std::string> keys; };
 struct TrimQueueBacklogs { std::int64_t regularLimit, radioLimit; };
 
+struct AppendQueueOccurrences {
+    std::string extension, connection;
+    bool playNext = false;
+    std::vector<std::string> listingIds;
+    std::vector<QueueOccurrenceInput> occurrences;
+};
+
 struct QueueCommand {
     std::variant<ReplaceCurrentQueue, UpdateQueueCursor, SaveNamedQueue,
-        PushQueueBacklog, RemoveQueueSnapshots, TrimQueueBacklogs> body;
+        PushQueueBacklog, RemoveQueueSnapshots, TrimQueueBacklogs, AppendQueueOccurrences> body;
+};
+
+struct ProposeListingLink {
+    std::string extension, connection, listing, recording;
+    musicdata::Bytes evidence;
 };
 
 struct CoreCommand {
@@ -224,8 +236,14 @@ struct CoreCommand {
     std::string id;
     std::variant<AdmitCatalogue, SetOriginTrust, EditAnnotation, AdmitObservation,
         BeginFileScan, UpdateFilePlacements, CompleteFileCapture, DeferFileCapture, FinishFileScan, ApplyFileBindings, StageFileBindingRestore,
-        EditLocalRating, ChangeRatingIntent, ResolveRatingDifference, SplitRatingBinding, PlaylistCommand, QueueCommand, EditRadioAnnotations> body;
+        EditLocalRating, ChangeRatingIntent, ResolveRatingDifference, SplitRatingBinding, PlaylistCommand, QueueCommand, EditRadioAnnotations,
+        ProposeListingLink> body;
     std::optional<std::uint64_t> expectedFrontier;
+};
+
+struct LinkProposalOutcome {
+    std::string link, evidence, state;
+    bool operator==(const LinkProposalOutcome &) const = default;
 };
 
 struct ObservationAdmission {
@@ -254,6 +272,7 @@ struct CoreCommandOutcome {
     std::vector<RatingTargetDecision> ratingTargets = {};
     std::optional<std::string> playlistId = {};
     std::vector<std::string> occurrenceIds = {};
+    std::optional<LinkProposalOutcome> linkProposal = {};
     bool playlistChanged = false; // live notification, excluded from receipts
     bool queueSnapshotsChanged = false;
     bool queueChanged = false; // live notification, excluded from receipts

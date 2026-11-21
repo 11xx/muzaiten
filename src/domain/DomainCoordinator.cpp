@@ -262,6 +262,14 @@ std::size_t boundedBytes(const CoreCommand &command)
     if (const auto *edit = std::get_if<EditAnnotation>(&command.body)) {
         boundedCoordinate(edit->listener);
         boundedCoordinate(edit->subject);
+    } else if (const auto *proposal = std::get_if<ProposeListingLink>(&command.body)) {
+        boundedCoordinate(proposal->extension);
+        boundedCoordinate(proposal->connection);
+        boundedCoordinate(proposal->listing);
+        boundedCoordinate(proposal->recording);
+        if (proposal->evidence.empty() || proposal->evidence.size() > 16384)
+            detail::fail(CoreErrorCode::ResourceRefused, "Link proposal evidence exceeds its limit");
+        return 1 + proposal->evidence.size();
     } else {
         boundedCoordinate(std::get<SetOriginTrust>(command.body).origin);
     }
@@ -495,7 +503,7 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreComm
     auto invalidated = std::make_shared<bool>(false);
     const bool affectsBindings = std::holds_alternative<AdmitCatalogue>(command.body)
         || std::holds_alternative<SetOriginTrust>(command.body) || std::holds_alternative<AdmitObservation>(command.body)
-        || std::holds_alternative<SplitRatingBinding>(command.body);
+        || std::holds_alternative<SplitRatingBinding>(command.body) || std::holds_alternative<ProposeListingLink>(command.body);
     reply = [this, reply = std::move(reply), affectsBindings](CoreResult<CoreCommandOutcome> result) {
         if (result && !result->replayed) {
             if (affectsBindings && result->changed) notifyBindingEvidence();
