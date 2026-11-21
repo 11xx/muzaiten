@@ -115,8 +115,8 @@ def opening(caller):
     for title, marker, version, mode in [
         ("foreign", 0x12345678, 1, "DELETE"),
         ("foreign-wal", 0, 0, "WAL"),
-        ("newer", APP_ID, 9, "DELETE"),
-        ("newer-wal", APP_ID, 9, "WAL"),
+        ("newer", APP_ID, 999, "DELETE"),
+        ("newer-wal", APP_ID, 999, "WAL"),
         ("partial", APP_ID, 1, "DELETE"),
     ]:
         bad = Caller(caller.executable, caller.root.parent / title, caller.generation)
