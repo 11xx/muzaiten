@@ -1,6 +1,7 @@
 """Exercise the isolated native rating action and the durable file publication boundary."""
 
 import base64
+import fcntl
 import hashlib
 import json
 import os
@@ -47,6 +48,8 @@ def create(path, codec, cover):
                       (16, 4, 0xFFFFFFFF), (32, 0, 0xFFFFFFFF)]
         acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in attributes)
         os.setxattr(path, "system.posix_acl_access", acl)
+    with path.open("rb") as generated:
+        os.fsync(generated)
 
 
 def tags(path):
@@ -66,7 +69,10 @@ def audio(path):
 def inspect(path):
     info = path.stat()
     attributes = tuple((key, os.getxattr(path, key)) for key in sorted(os.listxattr(path)))
-    return info.st_ino, stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid, attributes
+    getflags = 0x80006601 | (struct.calcsize("l") << 16)
+    with path.open("rb") as source:
+        flags, = struct.unpack("=I", fcntl.ioctl(source, getflags, bytes(4)))
+    return info.st_ino, stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid, attributes, flags
 
 
 def digest(path):

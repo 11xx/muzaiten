@@ -112,6 +112,7 @@ bool safeSide(const Descriptor &side, std::uint64_t device, std::uint64_t inode)
 
 struct Attributes {
     std::uint32_t owner, group, mode;
+    int flags;
     std::map<QByteArray, QByteArray> extended;
 
     QByteArray fingerprint() const
@@ -121,6 +122,7 @@ struct Attributes {
         stream.setVersion(QDataStream::Qt_6_0);
         stream << owner << group << mode;
         for (const auto &[key, value] : extended) stream << key << value;
+        if (flags & FS_NOCOMP_FL) stream << qint32(FS_NOCOMP_FL);
         return QCryptographicHash::hash(encoded, QCryptographicHash::Sha256);
     }
 };
@@ -131,8 +133,8 @@ std::optional<Attributes> metadata(const Descriptor &file)
     if (!info || !S_ISREG(info->st_mode) || info->st_nlink != 1 || info->st_uid != geteuid()
         || (info->st_mode & (S_ISUID | S_ISGID | S_ISVTX))) return {};
     int flags = 0;
-    if (ioctl(file, FS_IOC_GETFLAGS, &flags) < 0 || (flags & ~FS_EXTENT_FL)) return {};
-    Attributes result{info->st_uid, info->st_gid, info->st_mode & 0777, {}};
+    if (ioctl(file, FS_IOC_GETFLAGS, &flags) < 0 || (flags & ~(FS_EXTENT_FL | FS_NOCOMP_FL))) return {};
+    Attributes result{info->st_uid, info->st_gid, info->st_mode & 0777, flags, {}};
     QByteArray list(maxAttributeNames, Qt::Uninitialized);
     const auto length = flistxattr(file, list.data(), static_cast<std::size_t>(list.size()));
     if (length < 0) return {};
@@ -160,6 +162,8 @@ bool setMetadata(const Descriptor &file, const Attributes &source)
         if (!source.extended.contains(key) && fremovexattr(file, key.constData()) != 0) return false;
     for (const auto &[key, value] : source.extended)
         if (fsetxattr(file, key.constData(), value.constData(), value.size(), 0) != 0) return false;
+    auto flags = (existing->flags & ~FS_NOCOMP_FL) | (source.flags & FS_NOCOMP_FL);
+    if (flags != existing->flags && ioctl(file, FS_IOC_SETFLAGS, &flags) != 0) return false;
     const auto applied = metadata(file);
     return applied && applied->fingerprint() == source.fingerprint();
 }
@@ -285,11 +289,16 @@ std::expected<RatingFilePublication, QString> RatingFilePublication::prepare(con
         (matching ? O_RDONLY : O_RDWR) | sourceFlags));
     if (!source || source.witness() != pending.before)
         return std::unexpected(QStringLiteral("The selected source changed or is read-only"));
-    const auto existing = metadata(source);
     const auto sourceInfo = source.info();
-    if (!existing || !sourceInfo || (!matching && (!(sourceInfo->st_mode & S_IWUSR) || faccessat(target.parent,
+    if (!sourceInfo || (!matching && (!(sourceInfo->st_mode & S_IWUSR) || faccessat(target.parent,
         target.name.c_str(), W_OK, AT_EACCESS | AT_SYMLINK_NOFOLLOW) != 0)))
-        return std::unexpected(QStringLiteral("The source permissions, links or attributes cannot be preserved"));
+        return std::unexpected(QStringLiteral("The selected source is read-only"));
+    // Btrfs can set the no-compression flag while flushing file data.
+    if (!matching && fsync(source) != 0)
+        return std::unexpected(QStringLiteral("Cannot sync the selected source"));
+    const auto existing = metadata(source);
+    if (!existing || source.witness() != pending.before)
+        return std::unexpected(QStringLiteral("The source links or attributes cannot be preserved"));
     pending.attributes = existing->fingerprint();
     pending.outputHash = stage.prepared().file.bytes.whole;
     if (matching) {
@@ -315,7 +324,8 @@ std::expected<RatingFilePublication, QString> RatingFilePublication::prepare(con
     const Descriptor input(open(staged.nativePath.c_str(), O_RDONLY | sourceFlags));
     const Descriptor output(openat(side, "output", O_WRONLY | O_CREAT | O_EXCL | sourceFlags, 0600));
     if (!input || !output || input.witness() != staged.witness || digest(input, output) != pending.outputHash
-        || input.witness() != staged.witness || !setMetadata(output, *existing) || fsync(output) != 0)
+        || input.witness() != staged.witness || fsync(output) != 0
+        || !setMetadata(output, *existing) || fsync(output) != 0)
         return std::unexpected(QStringLiteral("Cannot copy and verify the prepared rating on the source filesystem"));
     const auto outputWitness = output.witness();
     if (!outputWitness || source.witness() != pending.before || fsync(side) != 0 || fsync(target.parent) != 0)

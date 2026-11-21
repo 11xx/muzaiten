@@ -455,8 +455,8 @@ acceptance. The original annotation revisions remain addressable when
 their subjects split.
 
 The file lane prepares a same-filesystem candidate with the source's
-owner, group, permission bits, access ACL and supported user extended
-attributes. Publication requires an owned, writable regular file with
+owner, group, permission bits, access ACL, supported user extended
+attributes and the filesystem no-compression flag. Publication requires an owned, writable regular file with
 one link and a parent reached without symbolic links. Unsupported inode flags,
 extended attributes and layouts produce a scoped refusal. The worker
 syncs the staged file and directories, then commits a private manifest
