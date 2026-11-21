@@ -19,7 +19,7 @@ again before seeding the file.
 
 Use `CoreStore::open` to pin a read-only Core snapshot. The generation
 coordinator opens the write owner. The file marker is `MZCO` and the
-current schema version is 13. Opening checks the physical SQLite header
+current schema version is 14. Opening checks the physical SQLite header
 before normal SQLite journal handling. The effective
 version, table definitions and installation identity are verified in one
 SQLite snapshot. A checkpointed header can still show schema 1 while a
@@ -29,7 +29,7 @@ compatible with the schema check.
 The owner upgrades older schemas in one transaction. It installs the
 applicable assertion tables, identifier indexes, command receipts, pair
 tables, observation mappings, accepted-source projection and private file
-placements. The upgrade preserves installation identity, trust bases, record bytes, claims, track
+placements and playlist documents. The upgrade preserves installation identity, trust bases, record bytes, claims, track
 ownership, frontiers and receipts. A read snapshot keeps its schema until close.
 Schema 1 supports catalogue holdings and installation reads. Schema 2 also
 supports original-key heads and canonical groups. Queries that require a
@@ -618,3 +618,27 @@ Unknown objects and unverified originals remain available for recovery.
 The journal retains the before and after evidence after the file is
 retired. A settled receipt with no qualified proof remains visible
 for local recovery.
+
+## Playlist documents
+
+The selected Core generation stores playlist headers, occurrence bodies and
+order revisions as canonical music-data draft-4 CBOR in `playlist`,
+`occurrence` and `playlist_history`. Each occurrence has its own portable
+TypeID. Current occurrences have consecutive ordinals starting at zero.
+Removed occurrences retain their IDs and bodies as former occurrences with
+no current ordinal.
+
+Create, header edit, retire, append, occurrence edit, remove, reorder and
+restore run through `DomainCoordinator`. Each request has a client command ID
+and can fence on the Core frontier. A replay returns the original IDs and
+frontier. Successful mutations notify playlist readers and leave the local
+catalogue revision intact. Order history opens with a snapshot. Revision
+orders refer to the current and former occurrences. Undo restores an earlier
+order using those same IDs.
+
+A resolved occurrence names a recording and can prefer a bound file. Readers
+use the installation's accepted recording group, current captures, enabled
+source scope and live file witnesses to choose a playable file. Active
+listener ratings come from the same Core snapshot. The saved display and
+recording survive loss of the file. An unresolved or explicitly missing
+occurrence stores a null recording and retains its display and notes.

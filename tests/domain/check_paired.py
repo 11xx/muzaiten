@@ -433,7 +433,7 @@ def migrate(root):
     prior = []
 
     def rows(db):
-        names = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'ops_*' AND name NOT GLOB 'history_count_*'")
+        names = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'ops_*' AND name NOT GLOB 'history_count_*' AND name NOT IN ('playlist','occurrence','playlist_history')")
         return {table: db.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall() for table, in names} | {
             "ops_command": db.execute("SELECT * FROM ops_command ORDER BY 1").fetchall()}
 
@@ -441,7 +441,7 @@ def migrate(root):
         with closing(sqlite3.connect(store)) as db:
             prior.append(rows(db))
             objects = db.execute("SELECT type,name FROM sqlite_master WHERE sql IS NOT NULL AND "
-                                 "(name GLOB 'ops_*' OR name GLOB 'history_by_*' OR name GLOB 'history_count_*') AND name!='ops_command'").fetchall()
+                                 "(name GLOB 'ops_*' OR name GLOB 'history_by_*' OR name GLOB 'history_count_*' OR name IN ('playlist','occurrence','playlist_history')) AND name!='ops_command'").fetchall()
             with db:
                 for kind, name in objects:
                     db.execute(f"DROP {kind} IF EXISTS {name}")
@@ -449,7 +449,7 @@ def migrate(root):
             db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         Path(f"{store}.accepted").unlink()
     assert pair.cut() == "cut 2 2 0 0 0 0 1"
-    for store, previous, version in zip((pair.file, pair.history), prior, (13, 4)):
+    for store, previous, version in zip((pair.file, pair.history), prior, (14, 4)):
         with closing(sqlite3.connect(store)) as db:
             assert rows(db) == previous
             assert db.execute("PRAGMA user_version").fetchone() == (version,)

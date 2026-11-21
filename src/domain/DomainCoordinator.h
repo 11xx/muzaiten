@@ -93,6 +93,7 @@ public:
     std::shared_ptr<const SourceIndex> sourceIndex() const;
 
     void observeBindingEvidence(QObject *receiver, std::function<void()> observe);
+    void observePlaylistChanges(QObject *receiver, std::function<void()> observe);
     void observeCatalogueChanges(QObject *receiver, std::function<void()> observe);
 
 private:
@@ -119,6 +120,8 @@ private:
     Ready opened;
     QPointer<QObject> bindingReceiver;
     std::function<void()> bindingObserver;
+    QPointer<QObject> playlistReceiver;
+    std::function<void()> playlistObserver;
     QPointer<QObject> catalogueReceiver;
     std::function<void()> catalogueObserver;
     Phase phase = Phase::Starting;

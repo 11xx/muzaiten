@@ -1,4 +1,5 @@
 #include "domain/DomainCoordinator.h"
+#include "domain/CorePlaylists.h"
 #include "domain/binding/FileContentProof.h"
 #include "domain/binding/LocalBindingRestore.h"
 #include "domain/FilePlacementsSql.h"
@@ -137,6 +138,8 @@ std::size_t catalogueBytes(const AdmitCatalogue &batch)
 std::size_t boundedBytes(const CoreCommand &command)
 {
     boundedCoordinate(command.id);
+    if (const auto *playlist = std::get_if<PlaylistCommand>(&command.body))
+        return 1 + detail::playlistFingerprint(*playlist, command.expectedFrontier).size();
     if (const auto *batch = std::get_if<AdmitCatalogue>(&command.body)) {
         const auto bytes = catalogueBytes(*batch);
         if (bytes > CatalogueBatch::maxBytes)
@@ -440,6 +443,14 @@ void DomainCoordinator::notifyBindingEvidence()
     if (bindingReceiver && bindingObserver) bindingObserver();
 }
 
+void DomainCoordinator::observePlaylistChanges(QObject *receiver, std::function<void()> observe)
+{
+    assertFrontend();
+    Q_ASSERT(receiver && receiver->thread() == thread());
+    playlistReceiver = receiver;
+    playlistObserver = std::move(observe);
+}
+
 void DomainCoordinator::observeCatalogueChanges(QObject *receiver, std::function<void()> observe)
 {
     assertFrontend();
@@ -472,6 +483,7 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreComm
         if (result && !result->replayed) {
             if (affectsBindings && result->changed) notifyBindingEvidence();
             if (result->catalogueChanged) notifyCatalogueChange();
+            if (result->playlistChanged && playlistReceiver && playlistObserver) playlistObserver();
         }
         if (reply) reply(std::move(result));
     };

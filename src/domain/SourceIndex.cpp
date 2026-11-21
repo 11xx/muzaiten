@@ -344,6 +344,13 @@ void SourceIndexWriter::backfill(const Database &db, const std::function<bool()>
     checkCancelled(cancelled);
 }
 
+std::optional<IndexedRecordingSources> readSourceGroup(const Database &db, std::string_view canonical)
+{
+    Query row(db, "SELECT body FROM ops_source_group WHERE canonical=?1", canonical);
+    if (!row.next()) return std::nullopt;
+    return decodeGroup(canonical, row.bytes(0));
+}
+
 void visitSourceGroups(const Database &db, const std::function<void(IndexedRecordingSources)> &visit,
     const std::function<bool()> &cancelled)
 {

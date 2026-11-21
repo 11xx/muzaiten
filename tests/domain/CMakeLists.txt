@@ -88,3 +88,9 @@ add_test(NAME test_domain_file_placement_migration
         "$<TARGET_FILE:test_domain_paired_caller>")
 
 set_tests_properties(test_domain_rating_publication PROPERTIES LABELS publication)
+
+add_executable(test_domain_playlists playlist_caller.cpp)
+set_target_properties(test_domain_playlists PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+muzaiten_configure_executable(test_domain_playlists)
+target_link_libraries(test_domain_playlists PRIVATE muzaiten_domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB)
+add_test(NAME test_domain_playlists COMMAND test_domain_playlists)

@@ -136,7 +136,7 @@ def migration(client):
         with closing(sqlite3.connect(store)) as db:
             # The earlier pair lacks the operational schema and Core's local receipts.
             objects = db.execute("SELECT type,name FROM sqlite_master WHERE sql IS NOT NULL AND "
-                                 "(name GLOB 'ops_*' OR name GLOB 'history_by_*' OR name GLOB 'history_count_*')").fetchall()
+                                 "(name GLOB 'ops_*' OR name GLOB 'history_by_*' OR name GLOB 'history_count_*' OR name IN ('playlist','occurrence','playlist_history'))").fetchall()
             with db:
                 for kind, name in objects:
                     if name == "ops_command" and version == 1:
@@ -151,7 +151,7 @@ def migration(client):
     assert client.owner("open").split() == [listener, origin]
     assert state(client.file, *queries) == previous
     assert state(client.file, "PRAGMA user_version", "SELECT * FROM ops_command", "PRAGMA foreign_key_check") == [
-        [(13,)], [], []]
+        [(14,)], [], []]
     print("schema 3 upgraded under lease with original Core rows, trust, frontier and pair identities")
 
 

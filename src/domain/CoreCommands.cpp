@@ -1,6 +1,7 @@
 #include "domain/DomainCommands.h"
 
 #include "domain/CoreViewsInternal.h"
+#include "domain/CorePlaylists.h"
 #include "domain/FileCapturesSql.h"
 #include "domain/binding/BindingWriter.h"
 #include "domain/binding/FileContentProof.h"
@@ -232,7 +233,7 @@ CoreCommandOutcome readHeldEdit(const Database &db, RowId editId, const EditGrou
 // The receipt table groups hashed command bodies under the catalogue kind.
 enum class HashedAct : std::uint8_t { Observation = 1, FileScan = 2, FilePlacements = 3, RereadPlacements = 4,
     FileCapture = 5, DeferCapture = 6, FinishScan = 7, FileBindings = 8, FileContent = 9, CompleteBindingWalk = 10, BindingRestore = 11,
-    LocalRating = 12, RatingIntent = 13, RatingDifference = 14, RatingSplit = 15 };
+    LocalRating = 12, RatingIntent = 13, RatingDifference = 14, RatingSplit = 15, Playlist = 16 };
 
 class CommandFingerprint {
 public:
@@ -517,6 +518,10 @@ Bytes encodeOutcome(const CoreCommandOutcome &outcome)
         }
         setMember(body, "file-placements", Value{std::move(files)});
     }
+    if (outcome.playlistId) {
+        setMember(body, "playlist", stringValue(*outcome.playlistId));
+        setMember(body, "occurrences", idArray(outcome.occurrenceIds));
+    }
     return encodeRecord(body);
 }
 
@@ -593,6 +598,11 @@ CoreCommandOutcome previousOutcome(const Query &row)
             outcome.filePlacements.push_back({std::string(id), receiptNumber(member(file, "version"))});
         }
     }
+    if (const auto id = textMember(body, "playlist"); !id.empty()) {
+        outcome.playlistId = std::string(id);
+        for (const auto &occurrence : items(member(body, "occurrences")))
+            outcome.occurrenceIds.emplace_back(asText(occurrence));
+    }
     return outcome;
 }
 
@@ -620,6 +630,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     if (command.id.empty() || command.id.size() > 128)
         fail(CoreErrorCode::Rejected, "Invalid Core command ID");
     checkCancelled(cancelled);
+    const auto *playlist = std::get_if<PlaylistCommand>(&command.body);
     const auto *local = std::get_if<EditLocalRating>(&command.body);
     const auto *intent = std::get_if<ChangeRatingIntent>(&command.body);
     const auto *difference = std::get_if<ResolveRatingDifference>(&command.body);
@@ -642,7 +653,12 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
 
     auto act = object();
     Bytes body;
-    if (edit) {
+    if (playlist) {
+        const auto input = playlistFingerprint(*playlist, command.expectedFrontier);
+        CommandFingerprint hash;
+        hash.add(QByteArrayView(reinterpret_cast<const char *>(input.data()), static_cast<qsizetype>(input.size())));
+        body = hash.result(HashedAct::Playlist);
+    } else if (edit) {
         checkIdentity(command.id, "edit");
         act = annotationAct(*edit, readInstallation(db).writerOrigin);
         body = encodeRecord(act);
@@ -824,7 +840,9 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         fail(CoreErrorCode::StaleRevision, "Core frontier does not match the command");
     CoreCommandOutcome outcome;
     CatalogueCommit commit{};
-    if (edit) {
+    if (playlist) {
+        outcome = writePlaylist(db, *playlist, cancelled);
+    } else if (edit) {
         bool previousRating = false;
         if (local) {
             const auto installation = readInstallation(db);

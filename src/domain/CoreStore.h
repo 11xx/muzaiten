@@ -212,6 +212,17 @@ struct LocalDirectoryFile {
     std::string_view recording;
 };
 
+struct CorePlaylist {
+    std::int64_t row;
+    musicdata::Value header;
+    std::int64_t itemCount;
+};
+
+struct CorePlaylistOccurrence {
+    std::int64_t row, place;
+    musicdata::Value body;
+};
+
 struct LocalDirectoryVisitor {
     std::function<void(std::string_view)> directory;
     std::function<void(const LocalDirectoryFile &)> file;
@@ -317,6 +328,13 @@ public:
     // Includes committed private writer operations that leave the catalogue frontier unchanged.
     CoreResult<std::string> committedWriteStamp() const;
     CoreResult<LocalCatalogueRevision> localCatalogueRevision() const;
+    CoreResult<std::vector<CorePlaylist>> playlists() const;
+    CoreResult<std::optional<CorePlaylist>> playlist(std::string_view id) const;
+    CoreResult<std::vector<CorePlaylistOccurrence>> playlistOccurrences(std::string_view id) const;
+    CoreResult<std::vector<std::pair<musicdata::RecordKind, musicdata::Value>>> playlistHistory(std::string_view id) const;
+    CoreResult<std::string> resolvePlaylistRecording(std::string_view recording, std::string_view boundSource,
+        const std::optional<std::vector<std::string>> &enabledRoots,
+        const std::function<void(const LocalDirectoryFile &)> &visit, const std::function<bool()> &cancelled) const;
     CoreResult<bool> fileBindingWorkReady(const ApplyFileBindings &policy) const;
     CoreResult<AssertionHeads> annotationHeads(const AnnotationKey &key, AssertionTrust trust = {}) const;
     CoreResult<AliasGroup> canonical(AliasRelation relation, std::string_view member,

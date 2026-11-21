@@ -18,7 +18,40 @@ inline constexpr int scannerSourceSchemaVersion = 10;
 inline constexpr int bindingSchemaVersion = 11;
 inline constexpr int ratingIntentSchemaVersion = 12;
 inline constexpr int catalogueRevisionSchemaVersion = 13;
-inline constexpr int schemaVersion = catalogueRevisionSchemaVersion;
+inline constexpr int playlistSchemaVersion = 14;
+inline constexpr int schemaVersion = playlistSchemaVersion;
+
+inline constexpr const char *playlistSchema[] = {
+    R"(CREATE TABLE playlist(
+        playlist_rid INTEGER PRIMARY KEY REFERENCES identity,
+        kind TEXT NOT NULL,
+        retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0,1)),
+        current_revision TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        header BLOB NOT NULL
+    ))",
+    R"(CREATE TABLE occurrence(
+        occurrence_rid INTEGER PRIMARY KEY REFERENCES identity,
+        playlist_rid INTEGER NOT NULL REFERENCES playlist,
+        current INTEGER NOT NULL CHECK(current IN (0,1)),
+        place INTEGER CHECK((current=1 AND place IS NOT NULL AND place>=0) OR (current=0 AND place IS NULL)),
+        recording_rid INTEGER REFERENCES identity,
+        bound_to_rid INTEGER REFERENCES identity,
+        status TEXT NOT NULL CHECK(status IN ('resolved','unresolved','missing')),
+        body BLOB NOT NULL,
+        CHECK((status='resolved')=(recording_rid IS NOT NULL))
+    ))",
+    "CREATE INDEX occurrence_playlist_order ON occurrence(playlist_rid,current,place)",
+    "CREATE UNIQUE INDEX occurrence_current_place ON occurrence(playlist_rid,place) WHERE current=1",
+    R"(CREATE TABLE playlist_history(
+        playlist_rid INTEGER NOT NULL REFERENCES playlist,
+        seq INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        record_id TEXT,
+        body BLOB NOT NULL,
+        PRIMARY KEY(playlist_rid,seq)
+    ) WITHOUT ROWID)",
+};
 
 inline constexpr const char *catalogueRevisionSchema = R"(CREATE TABLE ops_catalogue_revision(
     singleton INTEGER PRIMARY KEY CHECK(singleton=1),

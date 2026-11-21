@@ -205,7 +205,7 @@ enum class FileState {
     Commands = commandSchemaVersion, Pair = pairSchemaVersion, Observation = observationSchemaVersion,
     Sources = sourceSchemaVersion, FilePlacement = placementSchemaVersion, FileCapture = captureSchemaVersion,
     ScannerSource = scannerSourceSchemaVersion, FileBinding = bindingSchemaVersion, RatingIntent = ratingIntentSchemaVersion,
-    CatalogueRevision = catalogueRevisionSchemaVersion
+    CatalogueRevision = catalogueRevisionSchemaVersion, Playlist = playlistSchemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -230,6 +230,7 @@ FileState diskFile(const fs::path &file)
     case bindingSchemaVersion: return FileState::FileBinding;
     case ratingIntentSchemaVersion: return FileState::RatingIntent;
     case catalogueRevisionSchemaVersion: return FileState::CatalogueRevision;
+    case playlistSchemaVersion: return FileState::Playlist;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -266,6 +267,8 @@ int verifyInstallation(const Database &db, const GenerationId &generation)
         definitions.insert(std::begin(ratingIntentSchema), std::end(ratingIntentSchema));
     if (version >= catalogueRevisionSchemaVersion)
         definitions.insert(catalogueRevisionSchema);
+    if (version >= playlistSchemaVersion)
+        definitions.insert(std::begin(playlistSchema), std::end(playlistSchema));
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
@@ -342,8 +345,9 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
     }
     if (version < ratingIntentSchemaVersion)
         for (const auto *definition : ratingIntentSchema) db.exec(definition);
-    if (version < catalogueRevisionSchemaVersion) {
-        installCatalogueRevision(db);
+    if (version < catalogueRevisionSchemaVersion) installCatalogueRevision(db);
+    if (version < playlistSchemaVersion) {
+        for (const auto *definition : playlistSchema) db.exec(definition);
         if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     }
@@ -371,6 +375,7 @@ void initialize(const Database &db, const GenerationId &generation)
         setBindingInstallation(db);
         for (const auto *definition : ratingIntentSchema) db.exec(definition);
         installCatalogueRevision(db);
+        for (const auto *definition : playlistSchema) db.exec(definition);
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
         const auto listener = TypeId::mint("listener").format();
         const auto origin = TypeId::mint("origin").format();
@@ -797,6 +802,119 @@ CoreResult<void> CoreStore::visitLocalFile(std::string_view path, const FilePlac
             + " AND " + std::string(availableRoot), file.file, file.version);
         if (row.next() && nativeFilePath(row.text(15), row.text(0)) == path)
             visitDirectoryFile(row, path, visit);
+    });
+}
+
+CoreResult<std::vector<CorePlaylist>> CoreStore::playlists() const
+{
+    return storeResult([&] {
+        if (!db || db->version < playlistSchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Playlist store is unavailable");
+        Query rows(db->sql, R"(SELECT p.playlist_rid,p.header,
+            (SELECT count(*) FROM occurrence o WHERE o.playlist_rid=p.playlist_rid AND o.current=1)
+            FROM playlist p WHERE p.retired=0 AND p.kind='playlist' ORDER BY p.updated_at DESC,p.playlist_rid DESC)");
+        std::vector<CorePlaylist> result;
+        while (rows.next()) result.push_back({rows.integer(0), musicdata::decodeRecord(rows.bytes(1)), rows.integer(2)});
+        return result;
+    });
+}
+
+CoreResult<std::optional<CorePlaylist>> CoreStore::playlist(std::string_view id) const
+{
+    return storeResult([&]() -> std::optional<CorePlaylist> {
+        if (!db || db->version < playlistSchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Playlist store is unavailable");
+        checkIdentity(id, "playlist");
+        Query row(db->sql, R"(SELECT p.playlist_rid,p.header,
+            (SELECT count(*) FROM occurrence o WHERE o.playlist_rid=p.playlist_rid AND o.current=1)
+            FROM identity i JOIN playlist p ON p.playlist_rid=i.rid
+            WHERE i.public_id=?1 AND p.retired=0 AND p.kind='playlist')", id);
+        if (!row.next()) return std::nullopt;
+        return CorePlaylist{row.integer(0), musicdata::decodeRecord(row.bytes(1)), row.integer(2)};
+    });
+}
+
+CoreResult<std::vector<CorePlaylistOccurrence>> CoreStore::playlistOccurrences(std::string_view id) const
+{
+    return storeResult([&] {
+        if (!db || db->version < playlistSchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Playlist store is unavailable");
+        checkIdentity(id, "playlist");
+        Query rows(db->sql, R"(SELECT o.occurrence_rid,o.place,o.body
+            FROM identity i JOIN playlist p ON p.playlist_rid=i.rid JOIN occurrence o ON o.playlist_rid=p.playlist_rid
+            WHERE i.public_id=?1 AND p.retired=0 AND o.current=1 ORDER BY o.place)", id);
+        std::vector<CorePlaylistOccurrence> result;
+        while (rows.next()) result.push_back({rows.integer(0), rows.integer(1), musicdata::decodeRecord(rows.bytes(2))});
+        return result;
+    });
+}
+
+CoreResult<std::vector<std::pair<musicdata::RecordKind, musicdata::Value>>> CoreStore::playlistHistory(std::string_view id) const
+{
+    return storeResult([&] {
+        if (!db || db->version < playlistSchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Playlist store is unavailable");
+        checkIdentity(id, "playlist");
+        Query rows(db->sql, R"(SELECT h.kind,h.body FROM identity i JOIN playlist_history h ON h.playlist_rid=i.rid
+            WHERE i.public_id=?1 ORDER BY h.seq)", id);
+        std::vector<std::pair<musicdata::RecordKind, musicdata::Value>> result;
+        while (rows.next()) result.emplace_back(musicdata::recordKind(rows.text(0)), musicdata::decodeRecord(rows.bytes(1)));
+        return result;
+    });
+}
+
+CoreResult<std::string> CoreStore::resolvePlaylistRecording(std::string_view recording, std::string_view boundSource,
+    const std::optional<std::vector<std::string>> &enabledRoots,
+    const std::function<void(const LocalDirectoryFile &)> &visit, const std::function<bool()> &cancelled) const
+{
+    return storeResult([&] {
+        if (!db || db->version < playlistSchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Playlist store is unavailable");
+        const auto &sql = db->sql;
+        GraphBudget budget(cancelled);
+        const auto group = readCanonical(sql, AliasRelation::SameAs, recording, GraphTrust{}, budget);
+        const auto fileSql = directoryFileSql(db->version);
+        const auto base = fileSql.columns + R"(,r.absolute_path
+            FROM ops_file_capture c JOIN ops_file_placement p ON )" + fileSql.captureJoin + R"(
+            JOIN ops_file_root r ON r.root=p.root JOIN identity i ON i.rid=p.file_rid
+            WHERE )" + std::string(eligiblePlacement) + " AND " + std::string(availableRoot);
+        const auto visitCandidate = [&](const Query &row) {
+            const auto path = nativeFilePath(row.text(15), row.text(0));
+            if (enabledRoots && std::ranges::none_of(*enabledRoots, [&](const auto &root) {
+                return path.starts_with(directoryPrefix(root));
+            })) return false;
+            bool found = false;
+            visitDirectoryFile(row, path, [&](const LocalDirectoryFile &file) {
+                found = true;
+                visit(file);
+            });
+            return found;
+        };
+        const auto sources = readSourceGroup(sql, group.canonical);
+        const auto visitBound = [&](std::string_view id) {
+            Query row(sql, base + " AND i.public_id=?1", id);
+            if (!row.next()) return false;
+            const bool accepted = sources && std::ranges::any_of(sources->sources, [&](const auto &source) {
+                return source.accepted.id == id && std::holds_alternative<LocalSourceAddress>(source.address);
+            });
+            return (accepted || std::ranges::binary_search(group.members, row.text(14))) && visitCandidate(row);
+        };
+        if (boundSource.starts_with("file_") && visitBound(boundSource)) return group.canonical;
+        if (sources) {
+            for (const auto &source : sources->sources) {
+                budget.step();
+                if (source.accepted.id != boundSource && std::holds_alternative<LocalSourceAddress>(source.address)
+                    && visitBound(source.accepted.id)) return group.canonical;
+            }
+        }
+        for (const auto &member : group.members) {
+            Query rows(sql, base + " AND c.recording=?1 ORDER BY i.public_id", member);
+            while (rows.next()) {
+                budget.step();
+                if (rows.text(1) != boundSource && visitCandidate(rows)) return group.canonical;
+            }
+        }
+        return group.canonical;
     });
 }
 

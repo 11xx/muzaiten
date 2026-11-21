@@ -912,6 +912,7 @@ add_library(muzaiten_domain STATIC
     src/domain/CorePath.cpp
     src/domain/CoreStore.cpp
     src/domain/CoreCommands.cpp
+    src/domain/CorePlaylists.cpp
     src/domain/RatingIntents.cpp
     src/domain/RatingPublicationProof.cpp
     src/domain/FilePlacements.cpp

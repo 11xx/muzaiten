@@ -135,13 +135,55 @@ struct FileCaptureAdmission {
     std::string recording, evidence;
 };
 
+// Draft-4 occurrence members. Core supplies and owns the id.
+struct PlaylistOccurrenceInput { musicdata::Bytes body; };
+
+struct CreatePlaylist {
+    std::string name, description;
+    std::string ordering = "manual", visibility = "private";
+    bool collaborative = false, voting = false;
+    std::vector<PlaylistOccurrenceInput> occurrences = {};
+};
+
+struct UpdatePlaylist {
+    std::string playlist;
+    std::optional<std::string> name, description;
+    bool retire = false;
+};
+
+struct AppendPlaylistOccurrences {
+    std::string playlist;
+    std::vector<PlaylistOccurrenceInput> occurrences;
+};
+struct UpdatePlaylistOccurrence {
+    std::string playlist, occurrence;
+    PlaylistOccurrenceInput value;
+};
+struct RemovePlaylistOccurrences {
+    std::string playlist;
+    std::vector<std::string> occurrences;
+};
+struct ReorderPlaylistOccurrences {
+    std::string playlist;
+    std::vector<std::string> order;
+};
+struct RestorePlaylistOccurrences {
+    std::string playlist;
+    std::vector<std::string> order;
+};
+
+struct PlaylistCommand {
+    std::variant<CreatePlaylist, UpdatePlaylist, AppendPlaylistOccurrences, UpdatePlaylistOccurrence,
+        RemovePlaylistOccurrences, ReorderPlaylistOccurrences, RestorePlaylistOccurrences> body;
+};
+
 struct CoreCommand {
     // For an annotation this is also the portable edit TypeID. Other
     // commands use an independent, opaque client ID.
     std::string id;
     std::variant<AdmitCatalogue, SetOriginTrust, EditAnnotation, AdmitObservation,
         BeginFileScan, UpdateFilePlacements, CompleteFileCapture, DeferFileCapture, FinishFileScan, ApplyFileBindings, StageFileBindingRestore,
-        EditLocalRating, ChangeRatingIntent, ResolveRatingDifference, SplitRatingBinding> body;
+        EditLocalRating, ChangeRatingIntent, ResolveRatingDifference, SplitRatingBinding, PlaylistCommand> body;
     std::optional<std::uint64_t> expectedFrontier;
 };
 
@@ -169,6 +211,9 @@ struct CoreCommandOutcome {
     std::optional<FileCaptureAdmission> fileCapture = {};
     std::optional<BindingRunOutcome> bindings = {};
     std::vector<RatingTargetDecision> ratingTargets = {};
+    std::optional<std::string> playlistId = {};
+    std::vector<std::string> occurrenceIds = {};
+    bool playlistChanged = false; // live notification, excluded from receipts
     bool catalogueChanged = false; // live notification, excluded from receipts
 };
 
