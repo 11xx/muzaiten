@@ -8,6 +8,8 @@
 #include "core/ScanReadWitness.h"
 #include "db/Database.h"
 #include "scanner/TagReader.h"
+#include "scanner/CoreRatingMirror.h"
+#include "scrobble/ListenHistoryStore.h"
 
 #include <QApplication>
 #include <QEventLoop>
@@ -170,8 +172,12 @@ std::atomic_uint64_t placementWrites{0}, capturesWritten{0}, legacyScanWrites{0}
 std::atomic_uint64_t bindingVmSteps{0}, bindingStatements{0};
 std::binary_semaphore resumeReceipt{0};
 std::atomic_bool dropCaptureAck{false}, denyBindingCommit{false}, dropBindingAck{false};
+std::atomic_bool crashRatingBeforeCommit{false}, dropRatingAck{false}, measureRatingSql{false};
+
 std::atomic_uint64_t bindingRuns = 0;
 thread_local bool measuringRuntime = false, projectedForFault = false, captureInTransaction = false, bindingInTransaction = false;
+std::atomic_uint64_t ratingSql{0};
+thread_local bool ratingInTransaction = false;
 
 int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
 {
@@ -185,12 +191,18 @@ int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
                 if (action == SQLITE_TRANSACTION && std::string_view(operation) == "COMMIT"
                     && ((projectedForFault && denyCoreCommit.exchange(false))
                         || (bindingInTransaction && denyBindingCommit.exchange(false)))) return SQLITE_DENY;
+                if (action == SQLITE_TRANSACTION && std::string_view(operation) == "COMMIT"
+                    && ratingInTransaction && crashRatingBeforeCommit) {
+                    std::cout << "Rating intents inserted before commit" << std::endl;
+                    std::raise(SIGKILL);
+                }
                 return SQLITE_OK;
             }, nullptr);
         if (status != SQLITE_OK) return status;
     }
     return sqlite3_trace_v2(db, SQLITE_TRACE_STMT | SQLITE_TRACE_PROFILE, [](unsigned event, void *, void *statement, void *) {
         if (measuringRuntime) ++runtimeSql;
+        if (event == SQLITE_TRACE_STMT && measureRatingSql) ++ratingSql;
         const auto *statementSql = sqlite3_sql(static_cast<sqlite3_stmt *>(statement));
         const std::string_view sql(statementSql ? statementSql : "");
         if (event == SQLITE_TRACE_PROFILE) {
@@ -207,11 +219,16 @@ int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
                 std::cout << "Capture committed before acknowledgement" << std::endl;
                 std::raise(SIGKILL);
             }
+            if (ratingInTransaction && sql == "COMMIT" && dropRatingAck) {
+                std::cout << "Rating intents committed before acknowledgement" << std::endl;
+                std::raise(SIGKILL);
+            }
             return 0;
         }
         if (sql.starts_with("BEGIN")) {
             captureInTransaction = false;
             bindingInTransaction = false;
+            ratingInTransaction = false;
         }
         if (sql.starts_with("INSERT INTO ops_binding_revision")) bindingInTransaction = true;
         if (sql.starts_with("SELECT 1 FROM ops_binding_policy")
@@ -219,6 +236,10 @@ int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
             ++bindingRuns;
         if (sql.starts_with("CREATE TABLE ops_binding_installation") && denyCoreCommit)
             projectedForFault = true;
+        if (sql.starts_with("INSERT INTO ops_rating_intent")) {
+            ratingInTransaction = true;
+            if (denyCoreCommit) projectedForFault = true;
+        }
         if (sql.starts_with("INSERT INTO ops_file_placement") || sql.starts_with("UPDATE ops_file_placement"))
             ++placementWrites;
         if (sql.starts_with("INSERT INTO ops_file_capture") || sql.starts_with("UPDATE ops_file_capture")) {
@@ -1304,6 +1325,424 @@ int scanFileRatings(const QString &directory)
             {u"rating"_s, raw(rating->fields.rating)}, {u"fmps"_s, raw(rating->fields.fmps)}});
     }
     std::cout << QJsonDocument(rows).toJson(QJsonDocument::Compact).constData() << '\n';
+    return 0;
+}
+
+d::CoreCommand ratingCommand(const d::CorePath &core, const QString &file, std::string command,
+    std::optional<unsigned> value)
+{
+    auto selected = take(take(d::CoreStore::open(core)).ratingSelection(file.toStdString()));
+    require(selected.has_value(), "Real scan did not provide an accepted rating selection");
+    return {std::move(command), d::EditLocalRating{std::move(*selected), 123, {value}}, {}};
+}
+
+int crashRating(char **argv)
+{
+    const auto profile = StoreGeneration::select();
+    const auto path = take(d::HistoryPath::checked(profile.profile(), take(d::GenerationId::parse(argv[2]))));
+    auto command = ratingCommand(path.corePath(), QString::fromUtf8(argv[3]), argv[4], 87);
+    auto owner = open(path, d::DomainOpen::ExistingPair);
+    crashRatingBeforeCommit = std::string_view(argv[5]) == "before";
+    dropRatingAck = !crashRatingBeforeCommit;
+    take(submit<d::CoreCommandOutcome>(*owner, std::move(command)));
+    throw std::runtime_error("Rating unexpectedly acknowledged across process loss");
+}
+
+QByteArray fileContents(const QString &path)
+{
+    QFile file(path);
+    require(file.open(QIODevice::ReadOnly), "Unable to read synthetic media");
+    return file.readAll();
+}
+
+int qualifyRatingIntents()
+{
+    namespace scanner = muzaiten::scanner;
+    using State = d::RatingIntentState;
+    using Action = d::ChangeRatingIntent::Action;
+    QTemporaryDir scratch;
+    require(scratch.isValid() && qputenv("MUZAITEN_STATE_ROOT", scratch.filePath(u"profile"_s).toUtf8()),
+        "Missing private rating profile");
+    const auto profile = StoreGeneration::select();
+    const auto generation = d::GenerationId::mint();
+    const auto path = take(d::HistoryPath::checked(profile.profile(), generation));
+    const auto &core = path.corePath();
+    auto owner = open(path, d::DomainOpen::InitializePair);
+    owner.reset();
+
+    QDir directory(scratch.path());
+    require(directory.mkdir(u"media"_s) && directory.mkdir(u"stages"_s), "Missing private rating fixtures");
+    const QDir root(scratch.filePath(u"media"_s));
+    const auto stageRoot = scratch.filePath(u"stages"_s);
+    require(chmod(QFile::encodeName(stageRoot).constData(), 0700) == 0, "Missing private rating stage root");
+    const auto first = media(root, u"first.flac"_s);
+    const auto second = media(root, u"second.flac"_s);
+    const auto third = media(root, u"edition.flac"_s);
+    retag(first, "Same Title", "1", beforeCode);
+    retag(second, "Same Title", "2", beforeCode);
+    retag(third, "Same Title", "1", afterCode);
+    stamp(second, 519394100);
+    const auto original = fileContents(first);
+    const auto secondOriginal = fileContents(second);
+    const auto thirdOriginal = fileContents(third);
+
+    {
+        ScanRuntime runtime(profile, generation);
+        runtime.scan(root.path());
+        runtime.stop();
+    }
+    const auto a = capture(core, root.path(), "first.flac");
+    const auto b = capture(core, root.path(), "second.flac");
+    const auto edition = capture(core, root.path(), "edition.flac");
+    require(a.edition != edition.edition && a.capture.recording != edition.capture.recording
+        && a.capture.witness == scanPathWitness(first.toStdString()), "Rating fixtures lack independent edition or native evidence");
+    std::cout << "Begin intent-only media checks" << std::endl;
+
+    owner = open(path, d::DomainOpen::ExistingPair);
+    const auto installation = take(take(d::CoreStore::open(core)).installation());
+    const auto listener = installation.listener;
+    const auto origin = installation.writerOrigin;
+    const auto candidate = id("file");
+    const auto sameAs = id("link");
+    const auto independent = id("link");
+    write(*owner, "rating-targets-fixture", {file(candidate),
+        link(id("link"), origin, candidate, "file-of", a.capture.recording, "candidate"),
+        link(sameAs, origin, a.capture.recording, "same-as", b.capture.recording),
+        link(independent, origin, b.placement.handle.file, "file-of", b.capture.recording)});
+    {
+        const auto reader = take(d::CoreStore::open(core));
+        const auto group = take(reader.canonical(d::AliasRelation::SameAs, a.capture.recording));
+        require(group.members.size() == 2 && std::ranges::binary_search(group.members, b.capture.recording),
+            "Fixture lacks an accepted two-recording group");
+        const auto sources = take(reader.recordingSources(a.capture.recording));
+        require(sources.size() == 2 && std::ranges::any_of(sources, [&](const auto &source) {
+            return source.id == b.placement.handle.file && std::ranges::any_of(source.bindings, [&](const auto &binding) {
+                return std::ranges::find(binding.links, independent) != binding.links.end();
+            });
+        }), "Fixture lacks independent accepted binding support");
+    }
+
+    const auto set = ratingCommand(core, first, id("edit"), 87);
+    const auto selection = std::get<d::EditLocalRating>(set.body).selected;
+    auto prior = [&](std::string_view recording) {
+        return take(take(d::CoreStore::open(core)).groupedAnnotations(listener, recording, "rating/1"));
+    };
+    const auto activeScore = [&](const std::string &recording) {
+        const std::array subject{recording};
+        return take(take(d::CoreStore::open(core)).personalViews(listener, subject)).front().active.score;
+    };
+    denyCoreCommit = true;
+    auto failed = submit<d::CoreCommandOutcome>(*owner, set);
+    require(!failed && failed.error().code == d::CoreErrorCode::Storage && !denyCoreCommit,
+        "Fault did not intercept Core rating commit after intent insertion");
+    require(prior(selection.recording).heads.empty()
+        && take(take(d::CoreStore::open(core)).ratingIntents(set.id)).empty(),
+        "Failed commit leaked its rating or target intents");
+
+    const auto kill = [&](QString phase, QByteArray marker) {
+        QProcess child;
+        child.start(QCoreApplication::applicationFilePath(), {u"--crash-rating"_s, QString::fromStdString(generation.text()),
+            first, QString::fromStdString(set.id), phase});
+        require(child.waitForFinished(20000) && child.exitStatus() == QProcess::CrashExit
+            && child.readAllStandardOutput().contains(marker), "Rating fixture did not crash at the expected boundary");
+    };
+    owner.reset();
+    kill(u"before"_s, "Rating intents inserted before commit");
+    require(prior(selection.recording).heads.empty()
+        && take(take(d::CoreStore::open(core)).ratingIntents(set.id)).empty(),
+        "Process loss before commit leaked rating or intent rows");
+    kill(u"after"_s, "Rating intents committed before acknowledgement");
+    owner = open(path, d::DomainOpen::ExistingPair);
+    const auto started = Clock::now();
+    const auto replay = take(submit<d::CoreCommandOutcome>(*owner, set));
+    const auto retryMs = ms(Clock::now() - started);
+    if (!replay.replayed || replay.revisions.size() != 1 || replay.ratingTargets.size() != 3) {
+        std::cerr << "rating receipt replayed=" << replay.replayed << " revisions=" << replay.revisions.size()
+                  << " targets=" << replay.ratingTargets.size() << " expected files " << a.placement.handle.file
+                  << ' ' << b.placement.handle.file << ' ' << candidate << std::endl;
+        for (const auto &target : replay.ratingTargets)
+            std::cerr << target.file << " disposition " << static_cast<unsigned>(target.state) << std::endl;
+        throw std::runtime_error("Unacknowledged local rating did not replay the original intent set");
+    }
+    require(activeScore(selection.recording) == 87
+        && prior(edition.capture.recording).heads.empty(), "Local edit lost precision or reached the same-title edition");
+    const auto forFile = [&](std::string_view file, State state) {
+        const auto found = std::ranges::find(replay.ratingTargets, file, &d::RatingTargetDecision::file);
+        require(found != replay.ratingTargets.end() && found->state == state, "Unexpected rating target decision");
+        return found->id;
+    };
+    const auto firstIntent = forFile(a.placement.handle.file, State::Pending);
+    const auto secondIntent = forFile(b.placement.handle.file, State::Pending);
+    forFile(candidate, State::Candidate);
+    const auto differ = [&](d::CoreCommand command) {
+        const auto rejected = submit<d::CoreCommandOutcome>(*owner, std::move(command));
+        require(!rejected && rejected.error().detail == "WRITE-EDIT-REUSED", "Edit identity did not fence authority or body");
+    };
+    differ({set.id, d::EditAnnotation{listener, selection.recording, 123, d::RatingEdit{87}}, {}});
+    differ({set.id, d::EditLocalRating{selection, 123, {0}}, {}});
+    const auto genericId = id("edit");
+    take(submit<d::CoreCommandOutcome>(*owner, d::CoreCommand{genericId,
+        d::EditAnnotation{listener, edition.capture.recording, 123, d::RatingEdit{87}}, {}}));
+    const auto genericUse = ratingCommand(core, third, genericId, 87);
+    differ(genericUse);
+    require(take(take(d::CoreStore::open(core)).ratingIntents(genericId)).empty(), "Generic receipt granted mirror authority");
+
+    const auto attemptFirst = id("edit"), attemptSecond = id("edit");
+    const auto claim = [&](std::int64_t intent, const std::string &attempt, std::optional<std::string> previous = {}) {
+        return submit<d::CoreCommandOutcome>(*owner, d::CoreCommand{attempt, d::ChangeRatingIntent{Action::Claim, intent, previous}, {}});
+    };
+    take(claim(firstIntent, attemptFirst));
+    take(claim(secondIntent, attemptSecond));
+    const auto statuses = take(take(d::CoreStore::open(core)).ratingIntents(set.id));
+    require(statuses.size() == 3 && statuses.front().target == replay.ratingTargets.front(),
+        "Status did not preserve the originally chosen targets");
+    require(!claim(firstIntent, id("edit")) && take(claim(firstIntent, attemptFirst)).replayed,
+        "Another claim replaced ownership or same-token replay ran twice");
+    owner.reset();
+    {
+        const auto originalRoot = qgetenv("MUZAITEN_STATE_ROOT");
+        const auto clone = scratch.filePath(u"clone"_s);
+        require(qputenv("MUZAITEN_STATE_ROOT", clone.toUtf8()), "Could not isolate a cloned profile");
+        const auto foreign = StoreGeneration::select();
+        const auto relative = u"generations/"_s + QString::fromStdString(generation.text());
+        const QDir source(QDir(profile.profile().data).filePath(relative));
+        const QDir target(QDir(foreign.profile().data).filePath(relative));
+        require(QDir().mkpath(target.path()), "Could not create private clone directory");
+        for (const auto &name : source.entryList({u"core.sqlite*"_s}, QDir::Files))
+            require(QFile::copy(source.filePath(name), target.filePath(name)), "Could not copy synthetic Core into foreign profile");
+        const auto foreignCore = take(d::CorePath::checked(foreign.profile(), generation));
+        const auto denied = take(take(d::CoreStore::open(foreignCore)).ratingIntents(set.id));
+        require(std::ranges::count_if(denied, [](const auto &row) { return row.target.state == State::Stale; }) == 2
+            && !scanner::prepareCoreRatingMirror(foreignCore, firstIntent, attemptFirst, stageRoot),
+            "Copying a local database rearmed live-installation jobs");
+        require(qputenv("MUZAITEN_STATE_ROOT", originalRoot), "Could not reselect the original synthetic profile");
+    }
+    owner = open(path, d::DomainOpen::ExistingPair);
+    auto prepared = scanner::prepareCoreRatingMirror(core, firstIntent, attemptFirst, stageRoot);
+    require(prepared && prepared->prepared().file.fields.rating == QStringList{u"87"_s}
+        && prepared->claim().witness == a.capture.witness && prepared->before().nativePath == first.toStdString(),
+        "Intact live installation could not prepare its restarted claim");
+    auto stage = std::optional(std::move(prepared).value());
+    take(scanner::checkCoreRatingStage(core, *stage));
+    require(fileContents(first) == original, "Preparing a rating modified the source");
+
+    const auto replacement = scratch.filePath(u"replacement.flac"_s);
+    require(QFile::copy(second, replacement), "Failed to make equal-signature replacement");
+    stamp(replacement, 519394100);
+    require(QFile::remove(second) && QFile::rename(replacement, second), "Failed to substitute synthetic source");
+    require(scanPathWitness(second.toStdString())->signature == b.capture.witness->signature
+        && !scanner::prepareCoreRatingMirror(core, secondIntent, attemptSecond, stageRoot),
+        "A byte-identical replacement at the old size and mtime retained rating authorization");
+    const auto clear = ratingCommand(core, first, id("edit"), {});
+    take(submit<d::CoreCommandOutcome>(*owner, clear));
+    const auto clearView = prior(selection.recording);
+    require(clearView.heads.size() == 1 && clearView.heads.front().state == d::PersonalState::Cleared
+        && !scanner::checkCoreRatingStage(core, *stage)
+        && !scanner::prepareCoreRatingMirror(core, firstIntent, attemptFirst, stageRoot),
+        "Clear did not make the old prepared stage and claim obsolete");
+    stage.reset();
+    require(QDir(stageRoot).entryList(QDir::Dirs | QDir::NoDotAndDotDot).empty(), "Disposed stage was retained");
+    require(take(submit<d::CoreCommandOutcome>(*owner, set)).ratingTargets == replay.ratingTargets,
+        "Retry changed the original target dispositions after clear");
+
+    const auto zero = ratingCommand(core, first, id("edit"), 0);
+    auto zeroResult = take(submit<d::CoreCommandOutcome>(*owner, zero));
+    require(activeScore(selection.recording) == 0, "Zero became clear");
+    const auto zeroTarget = std::ranges::find(zeroResult.ratingTargets, selection.file, &d::RatingTargetDecision::file);
+    require(zeroTarget != zeroResult.ratingTargets.end() && zeroTarget->state == State::Pending,
+        "Current direct rating lost its selected target");
+    const auto oldToken = id("edit"), newToken = id("edit");
+    take(claim(zeroTarget->id, oldToken));
+    take(claim(zeroTarget->id, newToken, oldToken));
+    require(!scanner::prepareCoreRatingMirror(core, zeroTarget->id, oldToken, stageRoot),
+        "Retry did not release the original claim token");
+    take(submit<d::CoreCommandOutcome>(*owner,
+        d::CoreCommand{id("edit"), d::ChangeRatingIntent{Action::Cancel, zeroTarget->id, newToken}, {}}));
+    require(!scanner::prepareCoreRatingMirror(core, zeroTarget->id, newToken, stageRoot), "Cancel retained claim authority");
+
+    const auto splitClaim = id("edit");
+    const auto another = ratingCommand(core, first, id("edit"), 35);
+    const auto anotherResult = take(submit<d::CoreCommandOutcome>(*owner, another));
+    const auto beforeSplit = std::ranges::find(anotherResult.ratingTargets, selection.file, &d::RatingTargetDecision::file);
+    require(beforeSplit != anotherResult.ratingTargets.end(), "Missing selected target before split");
+    take(claim(beforeSplit->id, splitClaim));
+    write(*owner, "rating-split", {link(id("link"), origin, a.capture.recording, "same-as", b.capture.recording,
+        "retracted", sameAs)});
+    require(!scanner::prepareCoreRatingMirror(core, beforeSplit->id, splitClaim, stageRoot)
+        && activeScore(selection.recording) == 35
+        && take(submit<d::CoreCommandOutcome>(*owner, another)).revisions == anotherResult.revisions,
+        "Split did not fence the prior stage while preserving original authored revisions");
+
+    owner.reset();
+    {
+        ScanRuntime runtime(profile, generation);
+        std::optional<int> acknowledged;
+        QObject::connect(&runtime.host, &RuntimeHost::ratingChanged, &runtime.caller,
+            [&](const QString &changed, int value, bool user) {
+                if (changed == first && user) acknowledged = value;
+            });
+        runtime.caller.post([first](AppCore &app) {
+            Track selectedTrack;
+            selectedTrack.path = first;
+            app.ratingSyncService()->applyTrackRating(selectedTrack, 99, u"test"_s);
+        });
+        require(QTest::qWaitFor([&] { return acknowledged.has_value(); }, 10000) && acknowledged == 99,
+            "Normal isolated RuntimeHost rating did not acknowledge the committed exact value");
+        require(activeScore(selection.recording) == 99, "Runtime acknowledged without the Core head");
+        const auto legacyClean = await<Async::Result<bool>>([&](auto reply) {
+            runtime.caller.queryValue(&runtime.caller, [first](AppCore &app) {
+                app.ratingSyncService()->retryPending();
+                app.ratingSyncService()->syncAll();
+                app.ratingSyncService()->schedulePending();
+                app.ratingSyncService()->applyAlbumRating(u"Synthetic artist"_s, u"Same Title"_s, 100);
+                return !app.ratingSyncService()->running() && !app.database()->trackRatingSnapshot(first).hasUserRating
+                    && app.database()->tracksWithPendingRatingWrites().isEmpty()
+                    && app.listenHistory()->ratingEvents().isEmpty();
+            }, std::move(reply));
+        });
+        require(legacyClean.ok() && *legacyClean.value, "Isolated rating actions entered the legacy writer");
+        runtime.stop();
+    }
+    require(fileContents(first) == original && fileContents(second) == secondOriginal && fileContents(third) == thirdOriginal,
+        "Intent-only rating actions changed source bytes");
+    std::cout << "Rating atomicity, crash recovery, guarded stages and RuntimeHost passed; replay " << retryMs << " ms" << std::endl;
+    return 0;
+}
+
+std::pair<std::uint64_t, std::uint64_t> ioBytes()
+{
+    std::ifstream input("/proc/self/io");
+    std::string label;
+    std::uint64_t value;
+    std::pair<std::uint64_t, std::uint64_t> bytes{};
+    while (input >> label >> value) {
+        if (label == "rchar:") bytes.first = value;
+        if (label == "wchar:") bytes.second = value;
+    }
+    return bytes;
+}
+
+int measureRatingFanout(unsigned count, unsigned unrelated)
+{
+    QTemporaryDir scratch;
+    require(scratch.isValid() && qputenv("MUZAITEN_STATE_ROOT", scratch.filePath(u"profile"_s).toUtf8()),
+        "Missing private rating measure profile");
+    const auto profile = StoreGeneration::select();
+    const auto generation = d::GenerationId::mint();
+    const auto path = take(d::HistoryPath::checked(profile.profile(), generation));
+    const auto &core = path.corePath();
+    auto owner = open(path, d::DomainOpen::InitializePair);
+    owner.reset();
+    require(QDir(scratch.path()).mkdir(u"audio"_s), "Missing private measure media directory");
+    const QDir root(scratch.filePath(u"audio"_s));
+    const auto first = media(root, u"seed.flac"_s);
+    retag(first, "Fanout fixture", "1", beforeCode);
+    for (unsigned i = 1; i < count; ++i)
+        require(QFile::copy(first, root.filePath(QString::number(i) + u".flac"_s)), "Could not clone measure audio");
+
+    double steadyMs = 0;
+    std::uint64_t steadySql = 0;
+    std::pair<std::uint64_t, std::uint64_t> steadyIo;
+    {
+        ScanRuntime runtime(profile, generation);
+        runtime.scan(root.path());
+        capturesWritten = placementWrites = ratingSql = 0;
+        measureRatingSql = true;
+        const auto before = ioBytes();
+        const auto start = Clock::now();
+        const auto steady = runtime.scan(root.path());
+        steadyMs = ms(Clock::now() - start);
+        const auto after = ioBytes();
+        steadyIo = {after.first - before.first, after.second - before.second};
+        measureRatingSql = false;
+        steadySql = ratingSql;
+        require(steady.skipped == count && !capturesWritten && !placementWrites, "Steady scan rewrote a settled capture");
+        runtime.stop();
+    }
+
+    const auto set = ratingCommand(core, first, id("edit"), 87);
+    const auto selected = std::get<d::EditLocalRating>(set.body).selected;
+    std::vector<d::CatalogueItem> seed;
+    owner = open(path, d::DomainOpen::ExistingPair);
+    {
+        const auto reader = take(d::CoreStore::open(core));
+        const auto install = take(reader.installation());
+        const auto token = take(reader.fileRoot(root.path().toStdString()));
+        for (const auto &file : take(reader.filePlacements(token->root, "", d::maxFilePlacementPage))) {
+            const auto capture = take(reader.currentFileCapture(file.handle.file));
+            if (capture->recording != selected.recording)
+                seed.push_back(link(id("link"), install.writerOrigin, selected.recording, "same-as", capture->recording));
+        }
+    }
+    for (unsigned i = 0; i < unrelated; ++i)
+        seed.push_back(record(m::RecordKind::Recording, id("recording"), {{"title", text("Other")}}));
+    if (!seed.empty()) write(*owner, "rating-fanout-measure", std::move(seed));
+    const auto measure = [&](std::string_view operation) {
+        ratingSql = 0;
+        measureRatingSql = true;
+        const auto rss = resident();
+        const auto before = ioBytes();
+        const auto start = Clock::now();
+        auto outcome = take(submit<d::CoreCommandOutcome>(*owner, set));
+        const auto elapsed = ms(Clock::now() - start);
+        const auto after = ioBytes();
+        measureRatingSql = false;
+        std::cout << operation << " files=" << count << " unrelated=" << unrelated
+                  << " sql=" << ratingSql << " ms=" << elapsed << " rss-before/after=" << rss << '/' << resident()
+                  << " read/written=" << after.first - before.first << '/' << after.second - before.second << '\n';
+        return outcome;
+    };
+    const auto issued = measure("write");
+    const auto replay = measure("retry");
+    require(issued.ratingTargets.size() == count && replay.replayed && replay.ratingTargets == issued.ratingTargets,
+        "Fanout measure did not replay held real-file target decisions");
+    std::cout << "steady files=" << count << " sql=" << steadySql << " ms=" << steadyMs
+              << " read/written=" << steadyIo.first << '/' << steadyIo.second << " capture/placement writes=0/0\n";
+    return 0;
+}
+
+int ratingMigration(char **argv)
+{
+    require(qputenv("MUZAITEN_STATE_ROOT", argv[2]), "Missing isolated migration profile");
+    const auto profile = StoreGeneration::select();
+    const auto generation = take(d::GenerationId::parse(argv[3]));
+    const auto path = take(d::HistoryPath::checked(profile.profile(), generation));
+    const auto &core = path.corePath();
+    const QString mediaPath = QString::fromUtf8(argv[4]);
+    const QDir root(QFileInfo(mediaPath).absolutePath());
+    const auto name = QFileInfo(mediaPath).fileName().toStdString();
+    const auto old = [&] {
+        auto reader = take(d::CoreStore::open(core));
+        const auto token = take(reader.fileRoot(root.path().toStdString()));
+        require(token.has_value(), "Missing genuine schema-10 root");
+        const auto file = take(reader.filePlacement(token->root, name));
+        require(file.has_value(), "Missing genuine schema-10 placement");
+        const auto capture = take(reader.currentFileCapture(file->handle.file));
+        require(capture.has_value(), "Missing genuine schema-10 capture");
+        return *capture;
+    }();
+    require(!old.witness && old.ratingObservation()->value == 85,
+        "Previous capture did not retain its exact FLAC fields without a native witness");
+    auto owner = open(path, d::DomainOpen::ExistingPair);
+    const auto edit = ratingCommand(core, mediaPath, id("edit"), 87);
+    const auto result = take(submit<d::CoreCommandOutcome>(*owner, edit));
+    require(result.ratingTargets.size() == 1 && result.ratingTargets.front().state == d::RatingIntentState::CaptureRequired,
+        "Schema upgrade manufactured native rating write authority");
+    owner.reset();
+    {
+        ScanRuntime run(profile, generation);
+        run.scan(root.path(), true);
+        run.stop();
+    }
+    auto reader = take(d::CoreStore::open(core));
+    const auto file = std::get<d::EditLocalRating>(edit.body).selected.file;
+    const auto verified = take(reader.currentFileCapture(file));
+    require(verified && verified->version > old.version && verified->witness == scanPathWitness(mediaPath.toStdString())
+        && verified->evidence == old.evidence && verified->archive == old.archive,
+        "Equal-tag reread failed to append the native witness without replacing old evidence");
+    require(take(reader.ratingIntents(edit.id)).front().target.state == d::RatingIntentState::CaptureRequired,
+        "A reread rearmed an old decision");
+    std::cout << "Populated previous capture upgraded and reread without rearming a job\n";
     return 0;
 }
 
@@ -2538,6 +2977,14 @@ int main(int argc, char **argv)
         if (argc == 2 && std::string_view(argv[1]) == "--binding-root-coverage") return qualifyBindingRootCoverage();
         if (argc == 5 && std::string_view(argv[1]) == "--binding-migration-read") return readBindingMigration(argv);
         if (argc == 3 && std::string_view(argv[1]) == "--file-rating-scan") return scanFileRatings(QString::fromUtf8(argv[2]));
+        if (argc == 2 && std::string_view(argv[1]) == "--rating-intents") return qualifyRatingIntents();
+        if (argc == 2 && std::string_view(argv[1]) == "--rating-measure") {
+            for (const auto &[files, held] : {std::pair{1u, 0u}, std::pair{64u, 0u}, std::pair{64u, 512u}})
+                measureRatingFanout(files, held);
+            return 0;
+        }
+        if (argc == 5 && std::string_view(argv[1]) == "--rating-migration") return ratingMigration(argv);
+        if (argc == 6 && std::string_view(argv[1]) == "--crash-rating") return crashRating(argv);
         if (argc == 6 && std::string_view(argv[1]) == "--scan-external") return scanExternal(argv);
         if (argc == 6 && std::string_view(argv[1]) == "--scanner-migration") return scannerMigration(argv);
         if (argc == 3 && std::string_view(argv[1]) == "--core-bindings") return qualifyBindings(argv[2]);

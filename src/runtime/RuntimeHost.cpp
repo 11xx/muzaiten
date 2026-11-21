@@ -352,6 +352,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 auto *owner = new DomainCoordinator(*pair, DomainOpen::ExistingPair, ready);
                 owner->setParent(&core);
                 core.m_catalogueOwner = owner;
+                core.ratingSyncService()->bindCoreOwner(*owner);
                 core.extensionHost()->bindCatalogueOwner(*owner);
                 core.m_coreScanStore->bind(*owner);
             } else {

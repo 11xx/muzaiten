@@ -39,6 +39,7 @@ def state(directory, core_version):
             added = {"ops_file_root", "ops_file_placement"}
             added |= {"ops_file_capture", "ops_file_failure", "ops_file_scan_result"}
             added |= {"ops_file_root_unavailable", "ops_file_slot_assertion"}
+            added |= {"ops_file_read_witness", "ops_rating_act", "ops_rating_intent"}
             assert names & added == (added if version == 11 else set())
             if version == 11:
                 assert all(db.execute(f'SELECT count(*) FROM "{name}"').fetchone() == (0,) for name in added)

@@ -4,6 +4,7 @@
 #include "core/FileRatingObservation.h"
 #include "domain/CoreViews.h"
 #include "domain/FilePlacements.h"
+#include "domain/RatingIntents.h"
 #include "musicdata/RecordShape.h"
 
 #include <atomic>
@@ -219,6 +220,7 @@ public:
         musicdata::Bytes archive;
         std::int64_t archiveSize;
         std::vector<std::pair<std::string, std::string>> subjectEvidence;
+        std::optional<ScanReadWitness> witness = {};
 
         [[nodiscard]] std::expected<FileRatingObservation, MetadataBlob::DecodeError> ratingObservation() const;
     };
@@ -227,6 +229,11 @@ public:
         const CatalogueBatch &bundle);
 
     CoreResult<std::optional<CurrentFileCapture>> currentFileCapture(std::string_view file) const;
+
+    CoreResult<std::optional<RatingSelection>> ratingSelection(std::string_view absolutePath) const;
+    CoreResult<std::vector<RatingIntentStatus>> ratingIntents(std::string_view edit,
+        std::int64_t after = 0, unsigned limit = maxRatingIntentPage) const;
+    CoreResult<RatingMirrorClaim> ratingMirrorClaim(std::int64_t intent, std::string_view attempt) const;
 
     CoreResult<bool> hasOwnOriginTrust(std::string_view origin) const;
     CoreResult<std::optional<Holding>> find(std::string_view id) const;

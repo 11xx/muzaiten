@@ -171,7 +171,7 @@ public:
     void patchTracksFromMetadata(const QVector<Track> &tracks);
     void markTracksMissing(const QStringList &paths);
     void markTracksPresent(const QStringList &paths);
-    void updateTrackRating(const QString &path, int rating0To100, bool hasUserRating);
+    void updateTrackRating(const QString &path, int rating0To100, bool hasUserRating, bool useFileFallback = true);
     // After a tag write the file rating equals the user rating; patch all three
     // rating fields. Returns true when the current track was affected.
     bool applyRatingSync(const QString &path, int effectiveRating0To100);

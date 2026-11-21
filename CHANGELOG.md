@@ -27,6 +27,9 @@
   qualified FLAC, MP3 and Opus files against their original metadata and
   audio bytes. Opus captures keep first-stream fields separate from
   qualified whole-file ratings.
+- Direct recording ratings in the isolated runtime commit exact Core
+  revisions and guarded per-file mirror intents together. Private workers
+  can verify disposable stages under an installation-local claim.
 
 - The isolated runtime can resolve an occurrence and its upcoming sources
   from a Core-published snapshot of accepted bindings. Source decisions

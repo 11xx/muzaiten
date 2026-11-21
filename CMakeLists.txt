@@ -652,6 +652,7 @@ set(MUZAITEN_SCANNER_SOURCES
     src/scanner/ScanDelivery.cpp
     src/scanner/ScanIngestService.cpp
     src/scanner/CoreScanStore.cpp
+    src/scanner/CoreRatingMirror.cpp
     src/scanner/LegacyScanStore.cpp
     src/scanner/ScanStore.cpp
     src/scanner/ScanPipeline.cpp
@@ -905,6 +906,7 @@ add_library(muzaiten_domain STATIC
     src/domain/CorePath.cpp
     src/domain/CoreStore.cpp
     src/domain/CoreCommands.cpp
+    src/domain/RatingIntents.cpp
     src/domain/FilePlacements.cpp
     src/domain/FileCaptures.cpp
     src/scanner/FileTagObservation.cpp

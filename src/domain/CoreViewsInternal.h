@@ -30,6 +30,7 @@ public:
     SubjectIdentifiers subjectIdentifiers(std::string_view subject);
     MetadataView metadataView(std::string_view subject);
     std::vector<RecordingSource> recordingSources(std::string_view recording);
+    std::vector<RecordingSource> ratingFiles(std::string_view recording);
     PreferredIdentifier preferred(std::string_view subject, std::span<const std::string> namespaces,
         std::span<const std::string> keys);
     std::vector<std::string> covers(std::string_view subject);
@@ -57,7 +58,8 @@ private:
     TrackBindings playTracks(const AliasGroup &recording);
     SubjectIdentifiers identifiers(const AliasGroup &group, const TrackBindings &tracks);
     MetadataView metadata(const AliasGroup &group, bool catalogueOnly = false);
-    std::vector<RecordingSource> sources(const AliasGroup &group, const TrackBindings &tracks);
+    std::vector<RecordingSource> sources(const AliasGroup &group, const TrackBindings &tracks,
+        bool includeUnacceptedFiles = false);
     IdentifierLookup lookupIdentifier(std::string_view normalized, bool observationsAndCandidates);
 
     const Database &db;

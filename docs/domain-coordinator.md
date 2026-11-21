@@ -47,7 +47,7 @@ leaves the prior frontier and creates no receipt.
   live result using caller-supplied assignments. See
   [Preparing a selected observation](extension-protocol.md#preparing-a-selected-observation).
   Trust changes compare the origin and decision.
-- A rating or preference uses the installation writer origin and trusted
+- A generic rating or preference uses the installation writer origin and trusted
   heads. Each original key in the acting groups that has a trusted head
   gets one revision. Its causal parents are that key's trusted heads.
   Revisions share an edit ID. The first carries the effective grouping
@@ -427,3 +427,46 @@ source cut. The current destination scanner must independently verify the
 root, locator and bytes before the restored binding becomes usable. The
 private proof is tied to the source database instance. The carrier alone
 does not transfer that authority or grant trust to its emitter.
+
+### Isolated recording ratings
+
+The isolated runtime resolves the selected path to its current accepted
+Core recording and capture version. A direct rating set or clear uses the
+installation listener and its original annotation keys. The annotation
+revisions, per-file target decisions and command receipt commit together.
+Lost replies can be replayed with the original edit ID and selection.
+Reusing the ID for a generic or imported act, a different selection, or a
+different value is refused. Preferences and release ratings have separate
+authority. The runtime announces the exact score after Core commits, with
+star quantization confined to presentation.
+
+A local act records every held eligible file and dispositions for
+candidate, conflicting, unavailable, unverified and unsupported copies.
+The selected path identifies the recording. Playback source ordering
+does not determine recipients. A copy first encountered after an earlier
+recording rating, or a copy whose verified binding or native witness
+changed since its prior intent, can require explicit Apply. Reading a tag,
+including an absent tag, creates no annotation or executable intent.
+
+Private capture witnesses include device, inode and change time alongside
+size and modification time. An equal-tag reread records its fresh witness
+without changing the held evidence identity. Older captures require a
+native reread before they can authorize preparation. Captures, bindings,
+annotation revisions and attempts are checked at the current cut.
+
+A private worker claims an intent with a unique command ID. Retry replaces
+the recorded attempt by compare-and-set. Cancellation and supersession
+invalidate the old attempt. Prepared stages are disposable and return the
+before and after evidence for the specific claim. The worker reopens Core
+after the file IO and confirms the claim, source identity and prepared
+output. Files with multiple hard links cannot be prepared through this
+route. A private stage has its own owner and mode. Publishing a stage would
+require a separate policy for ownership, permissions, extended attributes
+and link topology as well as crash recovery.
+
+The intact installation retains committed intents across normal restart.
+Portable imports cannot restore executable jobs. Rating intent and
+native-witness tables are private Core operations. The isolated runtime
+records no legacy rating event and its legacy tag-sync, retry and album
+rating actions do not open a tag worker. Source publication and
+user-facing Apply are separate operations.

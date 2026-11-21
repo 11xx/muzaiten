@@ -390,7 +390,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     }
     m_scanService = new ScanService(std::move(scanStore), *m_state, this);
     m_importService = new ImportService(m_stores.library(false), m_stores.playlists(false), this);
-    m_ratingSyncService = new RatingSyncService(m_stores.library(false), *m_database, *m_player, this);
+    m_ratingSyncService = new RatingSyncService(m_stores.library(false), *m_database, *m_player, this, scanner != nullptr);
     m_analysisService = new AnalysisService(m_stores.library(false), m_stores.settings(false), featuresPath(), this);
     connect(m_scanService, &ScanService::notice, this, &AppCore::notice);
     connect(m_importService, &ImportService::notice, this, &AppCore::notice);
@@ -3277,6 +3277,14 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
             }
         }
         const Track rated = m_player->currentTrack();
+        if (m_coreScanStore) {
+            auto reply = m_ipc->deferReply();
+            m_ratingSyncService->applyIsolatedRating(rated, rating, [status, error, reply = std::move(reply)](QString failure) {
+                if (!reply) return;
+                reply(failure.isEmpty() ? status() : error(failure));
+            });
+            return {};
+        }
         const auto oldRating = m_database->trackRatingSnapshot(rated.path);
         bool ok = false;
         if (rating >= 0) {

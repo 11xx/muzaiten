@@ -221,6 +221,16 @@ std::size_t boundedBytes(const CoreCommand &command)
         }
         return bytes;
     }
+    if (const auto *local = std::get_if<EditLocalRating>(&command.body)) {
+        boundedCoordinate(local->selected.listener);
+        boundedCoordinate(local->selected.recording);
+        boundedCoordinate(local->selected.file);
+        return 0;
+    }
+    if (const auto *intent = std::get_if<ChangeRatingIntent>(&command.body)) {
+        if (intent->previousAttempt) boundedCoordinate(*intent->previousAttempt);
+        return 0;
+    }
     if (const auto *edit = std::get_if<EditAnnotation>(&command.body)) {
         boundedCoordinate(edit->listener);
         boundedCoordinate(edit->subject);

@@ -15,7 +15,8 @@ inline constexpr int sourceSchemaVersion = 7;
 inline constexpr int placementSchemaVersion = 8;
 inline constexpr int captureSchemaVersion = 9;
 inline constexpr int scannerSourceSchemaVersion = 10;
-inline constexpr int schemaVersion = 11;
+inline constexpr int bindingSchemaVersion = 11;
+inline constexpr int schemaVersion = 12;
 
 // The exact definitions are also the constant-size installation check.
 inline constexpr const char *catalogueSchema[] = {
@@ -423,6 +424,40 @@ inline constexpr const char *bindingSchema[] = {
         restored_bindings INTEGER NOT NULL,
         change_limit INTEGER NOT NULL
     ))"
+};
+
+inline constexpr const char *ratingIntentSchema[] = {
+    R"(CREATE TABLE ops_file_read_witness(
+        file_rid INTEGER PRIMARY KEY REFERENCES ops_file_placement(file_rid),
+        version INTEGER NOT NULL,
+        native BLOB NOT NULL CHECK(length(native)=56)
+    ))",
+    R"(CREATE TABLE ops_rating_act(
+        edit TEXT PRIMARY KEY REFERENCES identity(public_id),
+        listener TEXT NOT NULL REFERENCES identity(public_id),
+        recording TEXT NOT NULL REFERENCES identity(public_id),
+        score INTEGER CHECK(score BETWEEN 0 AND 100),
+        generation TEXT NOT NULL,
+        installation TEXT NOT NULL,
+        basis BLOB NOT NULL,
+        revisions BLOB NOT NULL
+    ) WITHOUT ROWID)",
+    R"(CREATE TABLE ops_rating_intent(
+        intent INTEGER PRIMARY KEY,
+        edit TEXT NOT NULL REFERENCES ops_rating_act,
+        file_rid INTEGER NOT NULL REFERENCES identity,
+        disposition INTEGER NOT NULL CHECK(disposition BETWEEN 0 AND 9),
+        version INTEGER,
+        evidence TEXT REFERENCES identity(public_id),
+        binding BLOB NOT NULL,
+        native BLOB CHECK(length(native)=56),
+        attempt TEXT,
+        claimed_frontier INTEGER,
+        UNIQUE(edit,file_rid)
+    ))",
+    "CREATE INDEX ops_rating_edit_page ON ops_rating_intent(edit,intent)",
+    "CREATE INDEX ops_rating_file_history ON ops_rating_intent(file_rid,intent DESC)",
+    "CREATE INDEX ops_rating_file_pending ON ops_rating_intent(file_rid) WHERE disposition=0"
 };
 
 inline constexpr const char *sourceSchema = R"(CREATE TABLE ops_source_group(

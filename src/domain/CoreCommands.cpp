@@ -7,6 +7,7 @@
 #include "domain/binding/LocalBindingRestore.h"
 #include "domain/FilePlacementsSql.h"
 #include "domain/PairProtocol.h"
+#include "domain/RatingIntentsSql.h"
 #include "extensions/CatalogueObservation.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
@@ -230,7 +231,8 @@ CoreCommandOutcome readHeldEdit(const Database &db, RowId editId, const EditGrou
 
 // The receipt table groups hashed command bodies under the catalogue kind.
 enum class HashedAct : std::uint8_t { Observation = 1, FileScan = 2, FilePlacements = 3, RereadPlacements = 4,
-    FileCapture = 5, DeferCapture = 6, FinishScan = 7, FileBindings = 8, FileContent = 9, CompleteBindingWalk = 10, BindingRestore = 11 };
+    FileCapture = 5, DeferCapture = 6, FinishScan = 7, FileBindings = 8, FileContent = 9, CompleteBindingWalk = 10, BindingRestore = 11,
+    LocalRating = 12, RatingIntent = 13 };
 
 class CommandFingerprint {
 public:
@@ -493,6 +495,17 @@ Bytes encodeOutcome(const CoreCommandOutcome &outcome)
         setMember(value, "change-limited", Value{binding->changeLimited});
         setMember(body, "bindings", std::move(value));
     }
+    if (!outcome.ratingTargets.empty()) {
+        Value::Array targets;
+        for (const auto &target : outcome.ratingTargets) {
+            Value::Array row;
+            row.push_back(positiveInteger(target.id));
+            row.push_back(stringValue(target.file));
+            row.push_back(Value{static_cast<std::uint64_t>(target.state)});
+            targets.push_back(Value{std::move(row)});
+        }
+        setMember(body, "rating-targets", Value{std::move(targets)});
+    }
     if (!outcome.filePlacements.empty()) {
         Value::Array files;
         files.reserve(outcome.filePlacements.size());
@@ -555,6 +568,21 @@ CoreCommandOutcome previousOutcome(const Query &row)
         outcome.bindings = BindingRunOutcome{integer("scan-run"), integer("additions"),
             integer("withdrawals"), integer("sources"), flag("pending"), flag("more-work"), flag("change-limited")};
     }
+    if (const auto *value = member(body, "rating-targets")) {
+        const auto *targets = get<Value::Array>(value);
+        if (!targets || targets->size() > CatalogueBatch::maxRecords)
+            fail(CoreErrorCode::Storage, "Invalid Core rating target receipt");
+        for (const auto &entry : *targets) {
+            const auto *target = get<Value::Array>(&entry);
+            if (!target || target->size() != 3)
+                fail(CoreErrorCode::Storage, "Invalid Core rating target");
+            const auto *state = get<std::uint64_t>(&(*target)[2]);
+            if (!state || *state > static_cast<unsigned>(RatingIntentState::Ineligible))
+                fail(CoreErrorCode::Storage, "Invalid Core rating target state");
+            outcome.ratingTargets.push_back({receiptNumber(&target->front()), std::string(asText((*target)[1])),
+                static_cast<RatingIntentState>(*state)});
+        }
+    }
     if (const auto *value = member(body, "file-placements")) {
         const auto *files = get<Value::Array>(value);
         if (!files || files->empty() || files->size() > maxScanFileChanges)
@@ -592,7 +620,12 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     if (command.id.empty() || command.id.size() > 128)
         fail(CoreErrorCode::Rejected, "Invalid Core command ID");
     checkCancelled(cancelled);
-    const auto *edit = std::get_if<EditAnnotation>(&command.body);
+    const auto *local = std::get_if<EditLocalRating>(&command.body);
+    const auto *intent = std::get_if<ChangeRatingIntent>(&command.body);
+    const auto localEdit = local
+        ? std::optional(EditAnnotation{local->selected.listener, local->selected.recording, local->at, local->value})
+        : std::nullopt;
+    const auto *edit = localEdit ? &*localEdit : std::get_if<EditAnnotation>(&command.body);
     const auto *batch = std::get_if<AdmitCatalogue>(&command.body);
     const auto *trust = std::get_if<SetOriginTrust>(&command.body);
     const auto *observation = std::get_if<AdmitObservation>(&command.body);
@@ -611,6 +644,30 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         checkIdentity(command.id, "edit");
         act = annotationAct(*edit, readInstallation(db).writerOrigin);
         body = encodeRecord(act);
+        if (local) {
+            checkIdentity(local->selected.file, "file");
+            checkIdentity(edit->listener, "listener");
+            checkIdentity(edit->subject, "recording");
+            CommandFingerprint hash;
+            hash.add(QByteArrayView(reinterpret_cast<const char *>(body.data()), static_cast<qsizetype>(body.size())));
+            for (const auto *id : {&edit->listener, &edit->subject, &local->selected.file})
+                hash.add(QByteArrayView(*id));
+            hash.add(local->selected.version);
+            body = hash.result(HashedAct::LocalRating);
+        }
+    } else if (intent) {
+        if (intent->intent <= 0 || (intent->action != ChangeRatingIntent::Action::Claim
+            && intent->action != ChangeRatingIntent::Action::Cancel))
+            fail(CoreErrorCode::Rejected, "Invalid rating intent operation");
+        CommandFingerprint hash;
+        hash.add(intent->intent);
+        hash.add(static_cast<std::uint64_t>(intent->action));
+        hash.add(intent->previousAttempt.has_value());
+        if (intent->previousAttempt) {
+            if (intent->previousAttempt->empty()) fail(CoreErrorCode::Rejected, "Empty rating attempt");
+            hash.add(QByteArrayView(*intent->previousAttempt));
+        }
+        body = hash.result(HashedAct::RatingIntent);
     } else if (batch) {
         body = fingerprint(*batch, cancelled);
     } else if (observation) {
@@ -708,7 +765,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
             if (bool(outcome.bindings) != bool(bindings) || bool(outcome.fileCapture) != bool(capture) || bool(outcome.observation) != bool(observation) || bool(outcome.fileScan) != bool(scan)
                 || outcome.filePlacements.size() != (placements ? placements->files.size() : 0))
                 fail(CoreErrorCode::Storage, "Core receipt result does not match the command");
-            if (edit) {
+            if (edit && !local) {
                 const auto current = editGroup(db, *edit, budget);
                 requireReachable(reachesReceipt(db, current, outcome.revisions, budget));
                 // Locally minted act fields are immutable. Only additional held
@@ -723,6 +780,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     if (edit) {
         group.emplace(editGroup(db, *edit, budget));
         if (const auto id = identityRow(db, command.id)) {
+            if (local) requireReachable(false);
             auto prior = readHeldEdit(db, *id, *group, act, cancelled);
             if (!prior.revisions.empty()) return prior;
         }
@@ -734,7 +792,21 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     CoreCommandOutcome outcome;
     CatalogueCommit commit{};
     if (edit) {
+        bool previousRating = false;
+        if (local) {
+            const auto installation = readInstallation(db);
+            if (edit->listener != installation.listener || (local->value.score && *local->value.score > 100))
+                fail(CoreErrorCode::Rejected, "Invalid local recording rating");
+            checkLocalRatingSelection(db, local->selected, group->subjects, cancelled);
+            previousRating = !originalHeads(db, *group, "rating/1", budget).empty();
+        }
         outcome = mintEdit(db, command.id, *edit, std::move(act), *group, cancelled, commit);
+        if (local)
+            outcome.ratingTargets = keepRatingIntents(db, command.id, *edit, local->selected,
+                group->listeners, group->subjects, previousRating, outcome.revisions, cancelled);
+    } else if (intent) {
+        changeRatingIntent(db, *intent, command.id);
+        outcome = {readInstallation(db).frontier, true, false, {}};
     } else if (batch) {
         commit = acceptBatch(db, *batch, cancelled);
         outcome = {commit.frontier, commit.changed, false, {}};

@@ -53,6 +53,19 @@ struct EditAnnotation {
     std::variant<RatingEdit, PreferenceEdit> value;
 };
 
+// Direct installation-local recording edit, with an explicit file selection.
+struct EditLocalRating {
+    RatingSelection selected;
+    std::int64_t at;
+    RatingEdit value;
+};
+
+struct ChangeRatingIntent {
+    enum class Action { Claim, Cancel } action;
+    std::int64_t intent;
+    std::optional<std::string> previousAttempt;
+};
+
 struct FileTagCapture {
     explicit FileTagCapture(const Track &completed);
 
@@ -111,7 +124,8 @@ struct CoreCommand {
     // commands use an independent, opaque client ID.
     std::string id;
     std::variant<AdmitCatalogue, SetOriginTrust, EditAnnotation, AdmitObservation,
-        BeginFileScan, UpdateFilePlacements, CompleteFileCapture, DeferFileCapture, FinishFileScan, ApplyFileBindings, StageFileBindingRestore> body;
+        BeginFileScan, UpdateFilePlacements, CompleteFileCapture, DeferFileCapture, FinishFileScan, ApplyFileBindings, StageFileBindingRestore,
+        EditLocalRating, ChangeRatingIntent> body;
     std::optional<std::uint64_t> expectedFrontier;
 };
 
@@ -138,6 +152,7 @@ struct CoreCommandOutcome {
     std::vector<FilePlacementHandle> filePlacements = {};
     std::optional<FileCaptureAdmission> fileCapture = {};
     std::optional<BindingRunOutcome> bindings = {};
+    std::vector<RatingTargetDecision> ratingTargets = {};
 };
 
 struct ListenCommand {

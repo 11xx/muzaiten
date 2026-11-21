@@ -6,6 +6,7 @@
 #include "domain/FileCapturesSql.h"
 #include "domain/binding/BindingWriter.h"
 #include "domain/binding/LocalBindingRestore.h"
+#include "domain/RatingIntentsSql.h"
 #include "domain/PairProtocol.h"
 #include "domain/PairSchema.h"
 #include "domain/GenerationLease.h"
@@ -198,7 +199,7 @@ enum class FileState {
     Assertions = assertionSchemaVersion, Views = viewSchemaVersion,
     Commands = commandSchemaVersion, Pair = pairSchemaVersion, Observation = observationSchemaVersion,
     Sources = sourceSchemaVersion, FilePlacement = placementSchemaVersion, FileCapture = captureSchemaVersion,
-    ScannerSource = scannerSourceSchemaVersion, FileBinding = schemaVersion
+    ScannerSource = scannerSourceSchemaVersion, FileBinding = bindingSchemaVersion, RatingIntent = schemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -220,7 +221,8 @@ FileState diskFile(const fs::path &file)
     case placementSchemaVersion: return FileState::FilePlacement;
     case captureSchemaVersion: return FileState::FileCapture;
     case scannerSourceSchemaVersion: return FileState::ScannerSource;
-    case schemaVersion: return FileState::FileBinding;
+    case bindingSchemaVersion: return FileState::FileBinding;
+    case schemaVersion: return FileState::RatingIntent;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -251,8 +253,10 @@ int verifyInstallation(const Database &db, const GenerationId &generation)
         definitions.insert(std::begin(fileCaptureSchema), std::end(fileCaptureSchema));
     if (version >= scannerSourceSchemaVersion)
         definitions.insert(std::begin(scannerSourceSchema), std::end(scannerSourceSchema));
-    if (version >= schemaVersion)
+    if (version >= bindingSchemaVersion)
         definitions.insert(std::begin(bindingSchema), std::end(bindingSchema));
+    if (version >= schemaVersion)
+        definitions.insert(std::begin(ratingIntentSchema), std::end(ratingIntentSchema));
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
@@ -313,12 +317,16 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
             SourceIndexWriter::backfill(db, cancelled, true);
         }
     }
-    if (version < schemaVersion) {
+    if (version < bindingSchemaVersion) {
         for (const auto *definition : bindingSchema) db.exec(definition);
         setBindingInstallation(db);
         backfillBindings(db, cancelled);
         db.exec(R"(INSERT INTO ops_binding_failed SELECT f.file_rid,p.root FROM ops_file_failure f
             JOIN ops_file_placement p ON p.file_rid=f.file_rid)");
+        if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
+    }
+    if (version < schemaVersion) {
+        for (const auto *definition : ratingIntentSchema) db.exec(definition);
         if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     }
@@ -344,6 +352,7 @@ void initialize(const Database &db, const GenerationId &generation)
         for (const auto *definition : scannerSourceSchema) db.exec(definition);
         for (const auto *definition : bindingSchema) db.exec(definition);
         setBindingInstallation(db);
+        for (const auto *definition : ratingIntentSchema) db.exec(definition);
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
         const auto listener = TypeId::mint("listener").format();
         const auto origin = TypeId::mint("origin").format();
@@ -556,7 +565,7 @@ CoreResult<std::shared_ptr<const binding::LocalBindingRestore>> CoreStore::prepa
             fail(CoreErrorCode::Rejected, "Invalid local binding restore coordinate");
         const auto sourcePath = checkedResult(CorePath::checked(destination.profile, former));
         auto source = checkedResult(CoreStore::open(sourcePath));
-        if (source.db->version < schemaVersion || !checkBindingInstallation(source.db->sql))
+        if (source.db->version < bindingSchemaVersion || !checkBindingInstallation(source.db->sql))
             fail(CoreErrorCode::Unheld, "The selected installation has no original binding witness");
         const auto installation = checkedResult(source.installation());
         if (bundle.source.origin != installation.writerOrigin)
@@ -641,12 +650,53 @@ CoreResult<std::optional<CoreStore::CurrentFileCapture>> CoreStore::currentFileC
             std::string(row.text(4)), std::string(row.text(5)),
             row.null(6) ? std::nullopt : std::optional(std::string(row.text(6))),
             musicdata::Bytes(raw.begin(), raw.end()), row.integer(8), {}};
+        if (db->version >= schemaVersion) {
+            Query witness(db->sql, R"(SELECT w.native FROM identity i
+                JOIN ops_file_read_witness w ON w.file_rid=i.rid AND w.version=?2 WHERE i.public_id=?1)",
+                file, result.version);
+            if (witness.next()) result.witness = decodeFileWitness(witness.bytes(0));
+        }
         const auto ids = musicdata::decodeRecord(row.bytes(9));
         const auto *references = musicdata::get<musicdata::Value::Map>(&ids);
         if (!references) fail(CoreErrorCode::Storage, "Invalid current file evidence references");
         for (const auto &[subject, evidence] : *references)
             result.subjectEvidence.emplace_back(musicdata::asText(subject), musicdata::asText(evidence));
         return result;
+    });
+}
+
+CoreResult<std::optional<RatingSelection>> CoreStore::ratingSelection(std::string_view path) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < schemaVersion) fail(CoreErrorCode::MigrationRequired, "Rating selection needs the rating schema");
+        std::optional<Transaction> read;
+        if (db->writable) read.emplace(db->sql, false);
+        return selectFileRating(db->sql, path);
+    });
+}
+
+CoreResult<std::vector<RatingIntentStatus>> CoreStore::ratingIntents(std::string_view edit,
+    std::int64_t after, unsigned limit) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < schemaVersion) fail(CoreErrorCode::MigrationRequired, "Rating intents need the rating schema");
+        checkIdentity(edit, "edit");
+        if (after < 0 || !limit || limit > maxRatingIntentPage)
+            fail(CoreErrorCode::ResourceRefused, "Invalid rating intent page");
+        return readRatingIntents(db->sql, edit, after, limit);
+    });
+}
+
+CoreResult<RatingMirrorClaim> CoreStore::ratingMirrorClaim(std::int64_t intent, std::string_view attempt) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < schemaVersion) fail(CoreErrorCode::MigrationRequired, "Rating claims need the rating schema");
+        std::optional<Transaction> read;
+        if (db->writable) read.emplace(db->sql, false);
+        return readRatingClaim(db->sql, intent, attempt);
     });
 }
 
@@ -766,7 +816,7 @@ CoreResult<bool> CoreStore::fileBindingWorkReady(const ApplyFileBindings &policy
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
-        if (db->version < schemaVersion)
+        if (db->version < bindingSchemaVersion)
             fail(CoreErrorCode::MigrationRequired, "Binding work requires a Core schema upgrade");
         if (policy.scanRun == 0 && !Query(db->sql, "SELECT 1 FROM ops_binding_root LIMIT 1").next()) return false;
         return !Query(db->sql, R"(SELECT 1 FROM ops_binding_policy WHERE singleton=1

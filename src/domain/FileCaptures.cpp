@@ -1,4 +1,5 @@
 #include "domain/FileCapturesSql.h"
+#include "domain/RatingIntentsSql.h"
 
 #include "core/ScanReadWitness.h"
 #include "core/Track.h"
@@ -398,6 +399,7 @@ FileCaptureAdmission admitFileCapture(const Database &db, const CompleteFileCapt
     write(db, "DELETE FROM ops_file_failure WHERE file_rid=?1", file.rid);
     write(db, "DELETE FROM ops_binding_failed WHERE file_rid=?1", file.rid);
     wakeBindingRoot(db, target.scan.root);
+    keepFileWitness(db, file.rid, version, command.witness);
     if (held && std::ranges::equal(old.bytes(4), bytes(track.fullMetadataBlob))
         && old.integer(5) == track.fullMetadataRawSize && std::ranges::equal(old.bytes(6), comparison)) {
         commit.frontier = installation.frontier;

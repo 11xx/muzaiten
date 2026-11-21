@@ -1,19 +1,83 @@
 #include "runtime/RatingSyncService.h"
 #include "db/Database.h"
+#include "domain/DomainCoordinator.h"
+#include "musicdata/TypeId.h"
+#include <QDateTime>
 #include "player/PlayerCore.h"
 #include <QThread>
 #include <QTimer>
 #include <algorithm>
 #include <utility>
 
-RatingSyncService::RatingSyncService(StoreFile databasePath, Database &database, PlayerCore &player, QObject *parent)
-    : QObject(parent), m_databasePath(std::move(databasePath)), m_database(database), m_player(player) {}
+RatingSyncService::RatingSyncService(StoreFile databasePath, Database &database, PlayerCore &player, QObject *parent, bool isolated)
+    : QObject(parent), m_isolated(isolated), m_databasePath(std::move(databasePath)), m_database(database), m_player(player) {}
 RatingSyncService::~RatingSyncService() { Q_ASSERT(!running()); }
 bool RatingSyncService::running() const { return m_thread != nullptr; }
 void RatingSyncService::setLocalSource(bool local) { m_local = local; }
+void RatingSyncService::bindCoreOwner(muzaiten::domain::DomainCoordinator &owner)
+{
+    Q_ASSERT(m_isolated);
+    m_coreOwner = &owner;
+}
+
+void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std::function<void(QString)> reply)
+{
+    using namespace muzaiten::domain;
+    if (m_stopping || !m_coreOwner || !m_local || rating < -1 || rating > 100) {
+        reply(QStringLiteral("Core recording rating is unavailable"));
+        return;
+    }
+    const auto path = track.path.toUtf8().toStdString();
+    auto selected = std::make_shared<std::optional<RatingSelection>>();
+    const auto id = muzaiten::musicdata::TypeId::mint("edit").format();
+    const auto at = QDateTime::currentMSecsSinceEpoch();
+    auto read = m_coreOwner->readPair(this, [path, selected](const PairedRead &snapshot, const auto &) -> CoreResult<void> {
+        auto selection = snapshot.core.ratingSelection(path);
+        if (!selection) return std::unexpected(selection.error());
+        *selected = std::move(*selection);
+        return {};
+    }, [this, selected, reply, id, at, rating, path = track.path](CoreResult<PairedCut> result) {
+        if (!result) {
+            reply(QString::fromStdString(result.error().detail));
+            return;
+        }
+        if (!*selected || !m_coreOwner || m_stopping) {
+            reply(QStringLiteral("The selected file has no current accepted Core recording"));
+            return;
+        }
+        const RatingEdit value{rating < 0 ? std::nullopt : std::optional(static_cast<unsigned>(rating))};
+        auto sent = m_coreOwner->submit(this, {id, EditLocalRating{**selected, at, value}, {}},
+            [this, reply, path, rating](CoreResult<CoreCommandOutcome> saved) {
+                if (!saved) {
+                    reply(QString::fromStdString(saved.error().detail));
+                    return;
+                }
+                m_player.updateTrackRating(path, rating, rating >= 0, /*useFileFallback=*/false);
+                emit ratingChanged(path, rating, rating >= 0);
+                emit queueChanged();
+                reply({});
+            });
+        if (!sent) reply(QString::fromStdString(sent.error().detail));
+    });
+    if (!read) reply(QString::fromStdString(read.error().detail));
+}
+
+bool RatingSyncService::legacySyncAvailable()
+{
+    if (!m_isolated) return true;
+    emit notice(QStringLiteral("Rating tag Apply is unavailable in the isolated catalogue"), 5000);
+    return false;
+}
+
 void RatingSyncService::applyTrackRating(const Track &track, int rating, const QString &surface)
 {
     if (m_stopping) return;
+    if (m_isolated) {
+        applyIsolatedRating(track, rating, [this](QString error) {
+            if (!error.isEmpty()) emit notice(QStringLiteral("Rating could not be saved. %1").arg(error), 10000);
+        });
+        return;
+    }
     const auto old = m_database.trackRatingSnapshot(track.path);
     const bool ok = rating < 0 ? m_database.clearUserTrackRating(track.path) : m_database.setUserTrackRating(track.path, rating);
     if (!ok) { emit notice(QStringLiteral("Rating could not be saved: %1").arg(m_database.lastError()), 10000); return; }
@@ -32,13 +96,17 @@ void RatingSyncService::applyTrackRating(const Track &track, int rating, const Q
 void RatingSyncService::applyAlbumRating(const QString &artist, const QString &album, int rating)
 {
     if (m_stopping) return;
+    if (m_isolated) {
+        emit notice(QStringLiteral("Album rating requires an explicit Core release selection"), 5000);
+        return;
+    }
     const bool ok = rating < 0 ? m_database.clearUserAlbumRating(artist,album) : m_database.setUserAlbumRating(artist,album,rating);
     if (ok) emit albumRatingChanged();
     else emit notice(QStringLiteral("Album rating could not be saved: %1").arg(m_database.lastError()),10000);
 }
 void RatingSyncService::start(QVector<Track> tracks, RatingTagSyncRequest::Scope scope)
 {
-    if (m_stopping) return;
+    if (m_stopping || !legacySyncAvailable()) return;
     if (running()) {
         m_pending = true;
         emit notice(QStringLiteral("Rating tag sync already running; queued latest pending writes"), 5000);
@@ -77,6 +145,7 @@ void RatingSyncService::start(QVector<Track> tracks, RatingTagSyncRequest::Scope
 }
 void RatingSyncService::syncCurrentTrack()
 {
+    if (!legacySyncAvailable()) return;
     const auto track = m_player.currentTrack();
     if (!m_local || track.path.isEmpty() || track.effectiveRating0To100 < 0) {
         emit notice(QStringLiteral("No current local rated track to sync"), 5000);
@@ -86,6 +155,7 @@ void RatingSyncService::syncCurrentTrack()
 }
 void RatingSyncService::syncArtist(const QString &artist)
 {
+    if (!legacySyncAvailable()) return;
     if (!m_local || artist.isEmpty()) {
         emit notice(QStringLiteral("No current local artist to sync"), 5000);
         return;
@@ -96,10 +166,17 @@ void RatingSyncService::syncArtist(const QString &artist)
     }
     start(std::move(tracks),RatingTagSyncRequest::Scope::CurrentArtist);
 }
-void RatingSyncService::syncAll() { start(m_database.tracksWithUserRatings(),RatingTagSyncRequest::Scope::SavedRatedTracks); }
-void RatingSyncService::retryPending() { start(m_database.tracksWithPendingRatingWrites(),RatingTagSyncRequest::Scope::PendingWrites); }
+void RatingSyncService::syncAll()
+{
+    if (legacySyncAvailable()) start(m_database.tracksWithUserRatings(), RatingTagSyncRequest::Scope::SavedRatedTracks);
+}
+void RatingSyncService::retryPending()
+{
+    if (legacySyncAvailable()) start(m_database.tracksWithPendingRatingWrites(), RatingTagSyncRequest::Scope::PendingWrites);
+}
 void RatingSyncService::schedulePending()
 {
+    if (!legacySyncAvailable()) return;
     emit notice(QStringLiteral("Queued rating tag write"), 3000);
     m_pending = true;
     QTimer::singleShot(0,this,[this] {

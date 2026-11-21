@@ -4,10 +4,13 @@
 
 #include "scanner/RatingTagSyncWorker.h"
 #include <QObject>
+#include <functional>
+#include <QPointer>
 
 class Database;
 class PlayerCore;
 class QThread;
+namespace muzaiten::domain { class DomainCoordinator; }
 
 struct RatingChange {
     Track track;
@@ -23,9 +26,11 @@ class RatingSyncService final : public QObject {
     Q_OBJECT
 public:
     RatingSyncService(StoreFile databasePath, Database &database, PlayerCore &player,
-                      QObject *parent = nullptr);
+                      QObject *parent = nullptr, bool isolated = false);
     ~RatingSyncService() override;
     bool running() const;
+    void bindCoreOwner(muzaiten::domain::DomainCoordinator &owner);
+    void applyIsolatedRating(const Track &track, int rating, std::function<void(QString)> reply);
     void applyTrackRating(const Track &track, int rating0To100, const QString &sourceSurface);
     void applyAlbumRating(const QString &artist, const QString &album, int rating0To100);
     void start(QVector<Track> tracks, RatingTagSyncRequest::Scope scope);
@@ -46,6 +51,9 @@ signals:
     void notice(QString message, int timeoutMs);
     void stopped();
 private:
+    bool legacySyncAvailable();
+    const bool m_isolated;
+    QPointer<muzaiten::domain::DomainCoordinator> m_coreOwner;
     StoreFile m_databasePath;
     Database &m_database;
     PlayerCore &m_player;

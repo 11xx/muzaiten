@@ -106,7 +106,8 @@ CoreView::TrackBindings CoreView::playTracks(const AliasGroup &recording)
     return tracks;
 }
 
-std::vector<RecordingSource> CoreView::sources(const AliasGroup &group, const TrackBindings &tracks)
+std::vector<RecordingSource> CoreView::sources(const AliasGroup &group, const TrackBindings &tracks,
+    bool includeUnacceptedFiles)
 {
     TrackBindings targets;
     for (const auto &member : group.members)
@@ -138,8 +139,9 @@ std::vector<RecordingSource> CoreView::sources(const AliasGroup &group, const Tr
         }
         for (const auto relation : {"file-of", "listing-of"}) {
             const auto type = relation == std::string_view("file-of") ? "file" : "listing";
+            if (includeUnacceptedFiles && type == std::string_view("listing")) continue;
             for (const auto &key : links(*rid, relation, LinkDirection::To)) {
-                if (key.state != LinkState::Accepted) continue;
+                if (key.state != LinkState::Accepted && !includeUnacceptedFiles) continue;
                 const auto id = publicId(db, key.from);
                 auto source = found.find(id);
                 if (source == found.end()) {
@@ -151,6 +153,7 @@ std::vector<RecordingSource> CoreView::sources(const AliasGroup &group, const Tr
                         file ? RecordingSourceKind::File : RecordingSourceKind::Listing,
                         file || textMember(*body, "scope") == "account", {}}).first;
                 }
+                if (key.state != LinkState::Accepted) continue;
                 budget.bytes(target.size() + (release ? release->size() : 0));
                 for (const auto &play : acts) {
                     budget.step();
@@ -476,6 +479,12 @@ std::vector<RecordingSource> CoreView::recordingSources(std::string_view recordi
 {
     const auto &group = sourceGroup(recording);
     return sources(group, playTracks(group));
+}
+
+std::vector<RecordingSource> CoreView::ratingFiles(std::string_view recording)
+{
+    const auto &group = sourceGroup(recording);
+    return sources(group, playTracks(group), true);
 }
 
 CatalogueView CoreView::catalogue(std::string_view subject)
