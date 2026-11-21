@@ -89,8 +89,22 @@ def digest(path):
 
 
 def rate(profile, generation, file, score, *fault, crash=None, env=None):
+    def durable_edits():
+        path = profile / "data" / "generations" / generation / "core.sqlite"
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as core:
+            return {edit for edit, in core.execute("SELECT edit FROM ops_rating_act")}
+
+    before = durable_edits() if crash else set()
     report = run(caller, "--rating-publication-rate", profile, generation, file, score, *fault, crash=crash, env=env)
     matches = re.findall(rb"^edit (edit_\w+)$", report, re.M)
+    if crash:
+        # A publication fault may kill the process before the frontend prints
+        # its acknowledgement. The committed act identifies the edit in recovery.
+        created = durable_edits() - before
+        assert len(created) == 1, (created, report)
+        edit = created.pop()
+        assert not matches or matches == [edit.encode()], report
+        return edit, report
     assert len(matches) == 1, report
     return matches[0].decode(), report
 
