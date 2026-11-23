@@ -91,7 +91,9 @@ public:
                                 std::function<void(bool, QString)> done = {});
     void setQueueBridge(ExtensionQueueBridge bridge);
     void bindCatalogueOwner(muzaiten::domain::DomainCoordinator &owner);
-    void shutdown(std::chrono::milliseconds budget, std::function<void(bool)> done);
+    using CorrelationDrain = std::function<void(std::function<void(bool)>)>;
+    void shutdown(std::chrono::milliseconds budget, std::function<void(bool)> done,
+                  CorrelationDrain drainCorrelations = {});
     QJsonObject handleIpc(const QString &command, const QJsonObject &args);
 signals:
     void extensionsChanged();

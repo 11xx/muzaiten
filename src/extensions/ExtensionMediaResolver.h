@@ -18,6 +18,9 @@ struct ExtensionMediaHooks {
     std::function<std::optional<ExtensionConnectionRef>(const QString &extensionId)> activeConnection;
     std::function<quint64(const QString &extensionId)> processGeneration;
     std::function<bool(const QString &extensionId, QString *errorOut)> canAdmitPlayback;
+    std::function<bool(const Track &)> requiresPlaybackAdmission;
+    std::function<void(const PlaybackSessionEvent &, MediaResolver::AdmissionDone)> admitPlayback;
+    std::function<bool(const PlayableSource &)> sourceIsCurrent;
     std::function<bool(const MediaLease &lease)> registerLease;
     std::function<void(const MediaLease &lease)> releaseLease;
     std::function<Async::RequestId(const MediaLease &lease, MediaResolver::CheckDone done)> checkLease;
@@ -30,6 +33,9 @@ public:
     Async::RequestId resolve(const Track &track, ResolvePurpose purpose,
                              const QualityPolicy &policy, Done done) override;
     void cancel(Async::RequestId request) override;
+    bool requiresPlaybackAdmission(const Track &track) const override;
+    void admitPlayback(const PlaybackSessionEvent &event, AdmissionDone done) override;
+    bool sourceIsCurrent(const PlayableSource &source) const override;
     Async::RequestId checkLease(const MediaLease &lease, CheckDone done) override;
     void releaseLease(const MediaLease &lease) override;
     void setLeaseInvalidatedCallback(LeaseInvalidated callback) override;

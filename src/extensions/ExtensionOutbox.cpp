@@ -498,14 +498,12 @@ void ExtensionOutbox::pendingForConnection(QString extension, QString connection
     QMetaObject::invokeMethod(worker, [worker, self, extension = std::move(extension), connectionId = std::move(connectionId),
                                        allowLegacy, after, limit, done = std::move(done)]() mutable {
         QVector<ExtensionOutboxEvent> events;
-        if (connectionId.isEmpty() && !allowLegacy) {
-            if (self) complete(self, std::move(done), std::move(events), storeError(worker->ready));
-            return;
-        }
         QSqlQuery query(worker->db);
         if (connectionId.isEmpty()) {
-            query.prepare(QStringLiteral("SELECT seq,payload,connection_id,connection_generation,occurrence_id,lease_id,listen_id"
-                                         " FROM events WHERE extension_id=? AND acked_ms IS NULL AND seq>? ORDER BY seq LIMIT ?"));
+            QString sql = QStringLiteral("SELECT seq,payload,connection_id,connection_generation,occurrence_id,lease_id,listen_id"
+                                         " FROM events WHERE extension_id=? AND acked_ms IS NULL AND seq>?");
+            if (!allowLegacy) sql += QStringLiteral(" AND connection_id IS NULL");
+            query.prepare(sql + QStringLiteral(" ORDER BY seq LIMIT ?"));
             query.addBindValue(extension); query.addBindValue(after); query.addBindValue(std::clamp(limit, 1, 256));
         } else if (allowLegacy) {
             query.prepare(QStringLiteral("SELECT seq,payload,connection_id,connection_generation,occurrence_id,lease_id,listen_id"
@@ -571,18 +569,26 @@ void ExtensionOutbox::listenForSession(QString extension, QString session,
         if (self) complete(self, std::move(done), std::move(found), storeError(ok));
     }, Qt::QueuedConnection);
 }
-void ExtensionOutbox::acknowledge(QString extension, qint64 sequence, Completion done)
+void ExtensionOutbox::acknowledge(QString extension, QVector<qint64> delivered, Completion done)
 {
     if (m_closed) { complete(this, std::move(done), false, storeError(false)); return; }
     QPointer<ExtensionOutbox> self(this);
     auto *worker = m_worker;
-    QMetaObject::invokeMethod(worker, [worker, self, extension = std::move(extension), sequence, done = std::move(done)]() mutable {
-        bool ok = worker->ready && worker->db.transaction();
+    QMetaObject::invokeMethod(worker, [worker, self, extension = std::move(extension),
+                                      delivered = std::move(delivered), done = std::move(done)]() mutable {
+        bool ok = worker->ready && !delivered.isEmpty() && delivered.size() <= 256 && worker->db.transaction();
         if (ok) {
             QSqlQuery query(worker->db);
-            query.prepare(QStringLiteral("UPDATE events SET acked_ms=? WHERE extension_id=? AND seq<=? AND acked_ms IS NULL"));
-            query.addBindValue(QDateTime::currentMSecsSinceEpoch()); query.addBindValue(extension); query.addBindValue(sequence);
-            ok = query.exec() && worker->db.commit();
+            ok = query.prepare(QStringLiteral("UPDATE events SET acked_ms=? WHERE extension_id=? AND seq=? AND acked_ms IS NULL"));
+            const auto at = QDateTime::currentMSecsSinceEpoch();
+            for (const auto seq : delivered) {
+                if (!ok) break;
+                query.bindValue(0, at);
+                query.bindValue(1, extension);
+                query.bindValue(2, seq);
+                ok = query.exec();
+            }
+            ok = ok && worker->db.commit();
             if (!ok) worker->db.rollback();
         }
         if (self) complete(self, std::move(done), ok, storeError(ok));

@@ -141,7 +141,8 @@ public:
 
     // -- transport ---------------------------------------------------------
     void playAt(int index, bool notifyScrobbler = true, bool startPaused = false,
-                bool explicitJump = false, bool userInitiated = true);
+                bool explicitJump = false, bool userInitiated = true,
+                ResolvePurpose purpose = ResolvePurpose::Play);
     void next();
     void previous();
     void togglePlayPause();
@@ -282,7 +283,7 @@ private:
     // a fresh decision; a second decline ends the advance.
     AutoNext committedAutoNext(AutoNext next);
     int pickShuffleIndex();
-    void applyAutoNext(const AutoNext &next, bool userInitiated);
+    void applyAutoNext(const AutoNext &next, bool userInitiated, ResolvePurpose purpose = ResolvePurpose::Play);
     void markVisited(int index);
     void pushHistory(int index);
     // Records a forward auto-advance from `fromIndex` to `toIndex`: pushes the
@@ -305,11 +306,13 @@ private:
     void startTrack(const Track &track, const QString &playbackPath, bool notifyScrobbler,
                     bool startPaused, const PlaybackStartPlan &plan);
     void startResolvedTrack(const Track &track, const PlayableSource &source, bool notifyScrobbler,
-                            bool startPaused, const PlaybackStartPlan &plan, bool stagedStart = false);
+                            bool startPaused, const PlaybackStartPlan &plan, bool stagedStart = false,
+                            const PlaybackSessionEvent *durableStart = nullptr);
+    void admitResolvedTrack(const Track &track, PlayableSource source, bool notifyScrobbler,
+                            bool startPaused, bool stagedStart, quint64 generation);
     void cancelMediaResolution();
     void releaseActiveLease();
     void releasePreparedLease();
-    void schedulePreparedLeaseTimer();
     void revalidatePreparedLease();
     void revalidateAndResumeActive(qint64 resumePositionMs, bool playing);
     void onLeaseInvalidated(const QString &extensionId, const QString &leaseId, const QString &reason);
@@ -344,7 +347,18 @@ private:
     qint64 m_pausedPositionMs = 0;
     bool m_activeLeaseInvalidated = false;
     bool m_preparedLeaseInvalidated = false;
-    QTimer m_preparedLeaseTimer;
+    bool m_preparedLeaseChecked = false;
+    struct ServiceStart {
+        bool notifyScrobbler;
+        bool startPaused;
+        bool stagedStart;
+    };
+    std::optional<ServiceStart> m_pendingServiceStart;
+    struct ServiceResume {
+        qint64 position;
+        bool playing;
+    };
+    std::optional<ServiceResume> m_pendingServiceResume;
     PlayableSource m_activeSource;
     PlayableSource m_preparedSource;
     QString m_preparedOccurrenceId;

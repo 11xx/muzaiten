@@ -1014,7 +1014,7 @@ target_link_libraries(muzaiten_player PUBLIC muzaiten_core Qt6::Core PRIVATE muz
 
 add_library(muzaiten_playback STATIC ${MUZAITEN_PLAYBACK_SOURCES})
 muzaiten_configure_library(muzaiten_playback)
-target_link_libraries(muzaiten_playback PUBLIC muzaiten_core Qt6::Core PRIVATE PkgConfig::GSTREAMER)
+target_link_libraries(muzaiten_playback PUBLIC muzaiten_core Qt6::Core PRIVATE Qt6::Network PkgConfig::GSTREAMER)
 if(PIPEWIRE_FOUND)
     target_link_libraries(muzaiten_playback PRIVATE PkgConfig::PIPEWIRE)
     target_compile_definitions(muzaiten_playback PRIVATE MUZAITEN_HAVE_PIPEWIRE=1)

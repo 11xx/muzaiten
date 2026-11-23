@@ -1634,24 +1634,31 @@ void PlayerCoreTest::supersededPlayRejectsLateResolve()
 
 void PlayerCoreTest::expiredPreparedLeaseResolvesAgain()
 {
-    // A lease that was safe when queued can enter the safety window at handoff.
-    // The boundary must issue Play and must not present the stale stream.
+    // A service handle enters the safety window before the outgoing track
+    // ends. The backend must receive only the explicitly resolved successor.
     DeferredMediaResolver resolver;
+    qint64 now = QDateTime::currentMSecsSinceEpoch();
     m_core->setMediaResolver(&resolver);
-    const QScopeGuard detach([this] { m_core->setMediaResolver(nullptr); });
+    m_core->setClock([&] { return now; });
+    const QScopeGuard detach([this] {
+        m_core->setClock({});
+        m_core->setMediaResolver(nullptr);
+    });
     const auto uri = MediaRef{QStringLiteral("example.provider"), QStringLiteral("next")}.toUri();
     m_core->resetQueue(makeTracks({"/local", uri}));
     m_core->playAt(0);
     QCOMPARE(resolver.requests.at(0).purpose, ResolvePurpose::PrepareNext);
-    resolver.complete(0, QDateTime::currentMSecsSinceEpoch() + 30250);
-    QVERIFY(!m_backend->preparedUrls.last().isEmpty());
-    QTest::qWait(260);
-    emit m_backend->preparedTrackStarted();
+    resolver.complete(0, now + 30250);
+    QVERIFY(m_backend->preparedUrls.last().isEmpty());
+    now += 260;
+    emit m_backend->finished();
     QCOMPARE(resolver.requests.size(), 2);
-    QCOMPARE(resolver.requests.at(1).purpose, ResolvePurpose::Play);
+    QCOMPARE(resolver.requests.at(1).purpose, ResolvePurpose::Revalidate);
     QCOMPARE(m_core->currentTrack().path, QStringLiteral("/local"));
+    QCOMPARE(m_backend->playedUrls.size(), 1);
     resolver.complete(1);
     QCOMPARE(m_core->currentTrack().path, uri);
+    QCOMPARE(m_backend->playedUrls.size(), 2);
 }
 
 void PlayerCoreTest::stopAfterFinalCompletionStagesExtensionRow()

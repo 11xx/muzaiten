@@ -95,3 +95,6 @@ Q_DECLARE_METATYPE(ExtensionAction)
 Q_DECLARE_METATYPE(ExtensionStatus)
 Q_DECLARE_METATYPE(QVector<ExtensionStatus>)
 Q_DECLARE_METATYPE(ActionResult)
+
+// Return the validated process-scoped token from a media resolution reply.
+QString extensionLeaseToken(const QJsonObject &reply);

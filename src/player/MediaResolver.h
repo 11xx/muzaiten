@@ -118,6 +118,8 @@ struct PlayableSource {
     QJsonObject reportContext;
     bool local = true;
     MediaLease lease;
+    QString extensionId;
+    quint64 processGeneration = 0;
     MediaRendition requestedRendition;
     MediaRendition actualRendition;
     QString deliveryKind;
@@ -127,6 +129,8 @@ struct PlayableSource {
     QString connectionId;
     qint64 connectionGeneration = 0;
 };
+
+struct PlaybackSessionEvent;
 
 class MediaResolver {
 public:
@@ -142,7 +146,11 @@ public:
         Q_UNUSED(policy);
         return resolve(track, purpose, std::move(done));
     }
+    using AdmissionDone = std::function<void(bool, QString)>;
     virtual void cancel(Async::RequestId request) = 0;
+    virtual bool requiresPlaybackAdmission(const Track &) const { return false; }
+    virtual void admitPlayback(const PlaybackSessionEvent &, AdmissionDone done) { done(true, {}); }
+    virtual bool sourceIsCurrent(const PlayableSource &) const { return true; }
     virtual Async::RequestId checkLease(const MediaLease &lease, CheckDone done)
     {
         if (done) {

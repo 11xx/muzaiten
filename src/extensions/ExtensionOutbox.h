@@ -69,7 +69,7 @@ public:
                  std::function<void(QVector<ExtensionOutboxEvent>, QString)> done);
     void pendingForConnection(QString extension, QString connectionId, bool allowLegacy, qint64 after, int limit,
                               std::function<void(QVector<ExtensionOutboxEvent>, QString)> done);
-    void acknowledge(QString extension, qint64 sequence, Completion done);
+    void acknowledge(QString extension, QVector<qint64> delivered, Completion done);
     void backlogs(std::function<void(QVector<ExtensionBacklog>, QString)> done);
     void correlateListen(ExtensionSessionListen correlation, Completion done);
     void listenForSession(QString extension, QString session,

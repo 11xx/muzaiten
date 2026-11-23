@@ -53,10 +53,10 @@ public:
         awaitCallback([&] { return result->done; });
         return result;
     }
-    std::shared_ptr<Completion> acknowledge(const QString &extension, qint64 sequence)
+    std::shared_ptr<Completion> acknowledge(const QString &extension, QVector<qint64> delivered)
     {
         auto result = std::make_shared<Completion>();
-        outbox->acknowledge(extension, sequence, [result](bool ok, QString error) {
+        outbox->acknowledge(extension, std::move(delivered), [result](bool ok, QString error) {
             result->ok = ok; result->error = std::move(error); result->done = true;
         });
         awaitCallback([&] { return result->done; });
@@ -145,7 +145,7 @@ void ExtensionOutboxTest::cumulativeAckIsScopedAndDurable()
     QCOMPARE(beforeA->events.size(), 2);
     QCOMPARE(beforeB->events.size(), 2);
     QVERIFY(beforeB->events.first().sequence < beforeA->events.last().sequence);
-    QVERIFY(first.acknowledge(QStringLiteral("example.a"), beforeA->events.last().sequence)->ok);
+    QVERIFY(first.acknowledge(QStringLiteral("example.a"), {beforeA->events.first().sequence, beforeA->events.last().sequence})->ok);
     QVERIFY(first.close());
     Box reopened(path);
     QVERIFY(reopened.initialize()->ok);
@@ -275,7 +275,7 @@ void ExtensionOutboxTest::failedAckDoesNotClaimDurabilityOrClearBacklog()
     QVERIFY(blocker.db.open());
     QSqlQuery lock(blocker.db);
     QVERIFY(lock.exec(QStringLiteral("BEGIN IMMEDIATE")));
-    const auto failed = box.acknowledge(QStringLiteral("example.a"), before->events.first().sequence);
+    const auto failed = box.acknowledge(QStringLiteral("example.a"), {before->events.first().sequence});
     QVERIFY(failed->done && !failed->ok);
     QVERIFY(!failed->error.isEmpty());
     QVERIFY(lock.exec(QStringLiteral("ROLLBACK")));
@@ -311,7 +311,7 @@ void ExtensionOutboxTest::callsAfterShutdownFailWithoutTheWorker()
     QVERIFY(!appended->ok);
     QVERIFY(!appended->error.isEmpty());
 
-    const auto acknowledged = box.acknowledge(QStringLiteral("example.a"), 1);
+    const auto acknowledged = box.acknowledge(QStringLiteral("example.a"), {1});
     QVERIFY(!acknowledged->ok);
     QVERIFY(!acknowledged->error.isEmpty());
 

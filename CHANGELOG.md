@@ -36,10 +36,12 @@
     persisting or leaking stream URLs or secrets.
   - Full lease lifecycle with host release (`lease.release`), extension and
     host invalidation (`lease.invalidated`, sign-out, connection change,
-    quality change, disable), gapless-boundary and long-pause revalidation
-    (`lease.check` plus re-resolve), active-lease liveness holding, and
-    occurrence-guarded resolution so unrelated queue edits preserve the active
-    play and stale resolves release their lease.
+    quality change, disable), explicit service advance and long-pause
+    revalidation, and active-lease liveness. Resolutions keep the occurrence's
+    account and quality policy. Canceled resolutions release late leases.
+  - Commit reportable starts before opening playback and acknowledge only
+    rows delivered in the current account binding. Durable events carry a
+    session-local correlation. Normal shutdown correlates accepted listens.
   - Upgraded `state/extensions.sqlite` cleanly to schema 3 (atomic 1->2->3 and
     2->3 migrations with unacknowledged-row preservation verification),
     recording connection, occurrence, lease, rendition, failed-resolve facts,

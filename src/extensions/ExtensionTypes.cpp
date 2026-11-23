@@ -136,3 +136,16 @@ QJsonObject ExtensionSecretStatus::toJson() const
     return {{QStringLiteral("backend"), extensionSecretBackendName(backend)},
             {QStringLiteral("state"), state}, {QStringLiteral("persistent"), !session}};
 }
+
+QString extensionLeaseToken(const QJsonObject &reply)
+{
+    const auto value = reply.value(QStringLiteral("lease"));
+    const auto token = value.isObject() ? value.toObject().value(QStringLiteral("id")).toString() : value.toString();
+    if (token.isEmpty() || token.toUtf8().size() > 512 || token.contains(QChar::Null)) return {};
+    if (token.contains(QStringLiteral("://")) || token.contains(QLatin1Char('?'))
+        || token.contains(QLatin1Char('&'))) return {};
+    for (const QChar c : token) {
+        if (c.isSpace() || c.category() == QChar::Other_Control) return {};
+    }
+    return token;
+}

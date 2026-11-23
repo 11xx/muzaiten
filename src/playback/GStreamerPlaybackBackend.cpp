@@ -4,12 +4,12 @@
 #include "playback/PlaybackRedaction.h"
 #include "core/ThreadGuard.h"
 
-#include <QDateTime>
 #include <QThread>
 #include "playback/OutputEndpointMonitor.h"
 #include "playback/PipeWireStreamWatch.h"
 
 #include <QCoreApplication>
+#include <QHostAddress>
 #include <QMutexLocker>
 #include <QtGlobal>
 
@@ -33,6 +33,39 @@ void initializeGStreamer()
     std::call_once(once, []() {
         gst_init(nullptr, nullptr);
     });
+}
+
+void rejectNetworkElement(GstElement *element)
+{
+    gst_element_set_locked_state(element, TRUE);
+    GST_ELEMENT_ERROR(element, RESOURCE, SETTINGS, ("Media source violates the delivery policy"), (nullptr));
+}
+
+void configureNetworkSource(GstElement *, GstElement *source, gpointer)
+{
+    if (!GST_IS_URI_HANDLER(source)) return;
+    auto *raw = gst_uri_handler_get_uri(GST_URI_HANDLER(source));
+    const auto uri = QUrl::fromEncoded(QByteArray(raw ? raw : ""));
+    g_free(raw);
+    const bool http = uri.scheme() == QStringLiteral("http");
+    if (!http && uri.scheme() != QStringLiteral("https")) return;
+    auto *factory = gst_element_get_factory(source);
+    if (!factory || qstrcmp(GST_OBJECT_NAME(factory), "souphttpsrc") != 0
+        || uri.host().isEmpty() || !uri.userInfo().isEmpty()
+        || (http && !QHostAddress(uri.host()).isLoopback())) {
+        rejectNetworkElement(source);
+        return;
+    }
+    g_object_set(source, "automatic-redirect", FALSE, "http-log-level", 0, nullptr);
+    if (http) {
+        // Pin the HTTP transport to the same literal endpoint even when the
+        // desktop or environment configures a proxy.
+        QUrl endpoint;
+        endpoint.setScheme(QStringLiteral("http"));
+        endpoint.setHost(uri.host());
+        endpoint.setPort(uri.port(80));
+        g_object_set(source, "proxy", endpoint.toEncoded().constData(), nullptr);
+    }
 }
 
 bool factoryExists(const char *name)
@@ -632,11 +665,6 @@ void GStreamerPlaybackBackend::setSourceIdentity(const QString &stableMediaUri, 
 
 void GStreamerPlaybackBackend::prepareNext(const QUrl &url)
 {
-    prepareNextWithLease(url, 0);
-}
-
-void GStreamerPlaybackBackend::prepareNextWithLease(const QUrl &url, qint64 expiresAtMs)
-{
     assertRuntimeEntry();
     QString uri;
     if (!url.isEmpty() && acceptsSource(url)) {
@@ -648,7 +676,6 @@ void GStreamerPlaybackBackend::prepareNextWithLease(const QUrl &url, qint64 expi
     }
     QMutexLocker locker(&m_mutex);
     m_preparedUri = uri;
-    m_preparedExpiresAtMs = expiresAtMs;
 }
 
 void GStreamerPlaybackBackend::setGaplessStopPending(bool pending)
@@ -1063,7 +1090,6 @@ void GStreamerPlaybackBackend::reloadCurrentAtPosition(qint64 positionMs, State 
 {
     QString uri;
     QString nextUri;
-    qint64 nextExpiry = 0;
     {
         QMutexLocker locker(&m_mutex);
         uri = m_playingUri.isEmpty() ? m_currentUri : m_playingUri;
@@ -1071,7 +1097,6 @@ void GStreamerPlaybackBackend::reloadCurrentAtPosition(qint64 positionMs, State 
         // finish already swapped it); otherwise the prepared uri still holds it.
         if (preservePreparedNext) {
             nextUri = m_gaplessAdvancePending ? m_currentUri : m_preparedUri;
-            nextExpiry = m_gaplessAdvancePending ? m_gaplessExpiresAtMs : m_preparedExpiresAtMs;
         }
         invalidateGaplessAdvanceLocked();
     }
@@ -1087,7 +1112,6 @@ void GStreamerPlaybackBackend::reloadCurrentAtPosition(qint64 positionMs, State 
     {
         QMutexLocker locker(&m_mutex);
         m_preparedUri = nextUri;
-        m_preparedExpiresAtMs = nextExpiry;
     }
 }
 
@@ -1159,9 +1183,7 @@ void GStreamerPlaybackBackend::aboutToFinishCallback(GstElement *playbin, void *
     QString preparedUri;
     {
         QMutexLocker locker(&self->m_mutex);
-        const auto expiresAt = self->m_preparedExpiresAtMs;
-        if (!self->m_gaplessStopPending
-            && (expiresAt == 0 || expiresAt > QDateTime::currentMSecsSinceEpoch() + 30000)) {
+        if (!self->m_gaplessStopPending) {
             preparedUri = self->m_preparedUri;
         }
         self->m_preparedUri.clear();
@@ -1170,7 +1192,6 @@ void GStreamerPlaybackBackend::aboutToFinishCallback(GstElement *playbin, void *
             self->m_gaplessStartQueued = false;
             self->m_gaplessAdvancePending = true;
             self->m_currentUri = preparedUri;
-            self->m_gaplessExpiresAtMs = expiresAt;
             g_object_set(G_OBJECT(playbin), "uri", preparedUri.toUtf8().constData(), nullptr);
         } else if (!preparedUri.isEmpty()) {
             // A short or fully cached successor can trigger its own
@@ -1248,6 +1269,17 @@ void GStreamerPlaybackBackend::rebuildPipeline()
     }
     setVolume(m_volume);
     g_signal_connect(m_playbin, "about-to-finish", G_CALLBACK(GStreamerPlaybackBackend::aboutToFinishCallback), this);
+    g_signal_connect(m_playbin, "source-setup", G_CALLBACK(configureNetworkSource), nullptr);
+    g_signal_connect(m_playbin, "element-setup", G_CALLBACK(+[](GstElement *, GstElement *element, gpointer data) {
+        auto *factory = gst_element_get_factory(element);
+        const auto *kind = factory ? gst_element_factory_get_metadata(factory, GST_ELEMENT_METADATA_KLASS) : nullptr;
+        if (!kind || !QByteArrayView(kind).contains("/Adaptive")) return;
+        const auto *self = static_cast<GStreamerPlaybackBackend *>(data);
+        QMutexLocker locker(&self->m_mutex);
+        if (self->m_currentUri.startsWith(QStringLiteral("http:"), Qt::CaseInsensitive)
+            || self->m_currentUri.startsWith(QStringLiteral("https:"), Qt::CaseInsensitive))
+            rejectNetworkElement(element);
+    }), this);
     updateEndpointMonitor();
     publishOutputStatus();
     emit technicalInfoChanged(QStringLiteral("GStreamer backend using %1 with %2")

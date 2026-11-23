@@ -820,7 +820,7 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
     const auto arrived = [this, drain] {
         if (--drain->pending != 0) return;
         // Every producer is stopped before the store barriers are posted.
-        const auto pending = std::make_shared<int>(4);
+        const auto pending = std::make_shared<int>(3);
         const auto stored = [this, drain, pending](bool ok) {
             drain->clean = drain->clean && ok;
             if (--*pending != 0) return;
@@ -839,15 +839,6 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
             m_state->mirror()->stop();
             m_database->settingsMirror()->stop();
         };
-        if (m_catalogueOwner) {
-            m_catalogueOwner->flush(this, [this, stored](bool ok) {
-                // Native listen acknowledgement can queue one paired retry
-                // after the initial History lane barrier.
-                if (m_pendingSelectedListens) m_selectedListensDrained = [stored, ok] { stored(ok); };
-                else stored(ok);
-            });
-        } else if (m_historyWriter) m_historyWriter->flush(this, stored);
-        else stored(false);
         m_state->mirror()->flush(this, stored);
         m_database->settingsMirror()->flush(this, stored);
         m_queueSession->flushCoreQueue(stored);
@@ -875,6 +866,18 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
     m_extensions->shutdown(budget, [arrived, drain](bool clean) {
         drain->clean = drain->clean && clean;
         arrived();
+    }, [this](std::function<void(bool)> stored) {
+        if (m_catalogueOwner) {
+            m_catalogueOwner->flush(this, [this, stored = std::move(stored)](bool ok) {
+                // A native listen acknowledgement can enqueue a paired retry.
+                if (m_pendingSelectedListens) m_selectedListensDrained = [stored, ok] { stored(ok); };
+                else stored(ok);
+            });
+        } else if (m_historyWriter) {
+            m_historyWriter->flush(this, std::move(stored));
+        } else {
+            stored(false);
+        }
     });
     ++drain->pending;
     m_listenBrainzHub->shutdown(arrived);

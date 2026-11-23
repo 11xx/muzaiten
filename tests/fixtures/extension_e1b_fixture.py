@@ -6,20 +6,19 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-import struct
 import sys
 import time
 import wave
 
 
-def write_wav(path: Path) -> Path:
+def write_wav(path: Path, sample_count: int = 800) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
         with wave.open(str(path), "wb") as wav:
             wav.setnchannels(1)
             wav.setsampwidth(2)
             wav.setframerate(8000)
-            wav.writeframes(struct.pack("<800h", *([0] * 800)))
+            wav.writeframes(b"\0\0" * sample_count)
     return path
 
 
@@ -53,6 +52,7 @@ class E1bFixture:
         self.account = args.account
         self.fault = args.fault or ""
         self.check_calls = 0
+        self.held_ack = None
 
         with (self.state_dir / "launches").open("a", encoding="utf-8") as fh:
             fh.write(f"{os.getpid()}\n")
@@ -140,7 +140,12 @@ class E1bFixture:
         ttl_ms = 10000 if self.fault == "short-ttl" else 3600000
         expires_at = now_ms + ttl_ms
 
-        if self.fault == "bad-url":
+        if item in {"native-first", "native-second"}:
+            url = write_wav(self.data_dir / f"{item}.wav", 9600).as_uri()
+        elif item in {"native-http", "native-redirect"}:
+            endpoint = (self.state_dir / "fixture-http").read_text(encoding="utf-8").strip()
+            url = f"http://localhost:{endpoint}/{item}"
+        elif self.fault == "bad-url":
             url = "http://198.51.100.10/unencrypted?token=LEAKED_BAD_URL"
         elif item == "track-gateway":
             url = "http://127.0.0.1:18080/gateway/stream?token=SECRET_GW_TOKEN_999"
@@ -159,7 +164,7 @@ class E1bFixture:
             "format": actual,
             "report_context": report_context,
         }
-        if item == "track-gateway":
+        if item in {"track-gateway", "native-http", "native-redirect"}:
             handle["delivery_kind"] = "loopback-gateway"
 
         result = {
@@ -184,10 +189,17 @@ class E1bFixture:
             self.next_lease += 1
             self.leases[token] = (self.connection, occurrence, expires_at)
             result["lease"] = token
+            if self.fault == "hold-first-resolve" and self.next_lease == 2:
+                self.wait_for_marker("complete-resolve")
 
         self.reply_ok(req_id, result)
         if self.fault == "crash-after-resolve":
             sys.exit(2)
+
+    def wait_for_marker(self, name):
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not (self.state_dir / name).exists():
+            time.sleep(.005)
 
     def handle_lease_check(self, req_id: int, params: dict) -> None:
         self.check_calls += 1
@@ -257,6 +269,9 @@ class E1bFixture:
             self.account = new_acct
 
             def done(reply):
+                if self.held_ack is not None:
+                    emit({"type": "ack", "seq": self.held_ack})
+                    self.held_ack = None
                 self.reply_ok(req_id, {**self.scope_fields(), "kind": "message",
                                        "text": json.dumps(reply, separators=(",", ":"))})
 
@@ -277,7 +292,9 @@ class E1bFixture:
             (seq, data.get("session", ""), data.get("event_seq", 0), json.dumps(data, separators=(",", ":"))),
         )
         self.db.commit()
-        if self.fault != "no-ack":
+        if self.fault == "ack-second-account" and self.account == self.args.account:
+            self.held_ack = seq
+        elif self.fault != "no-ack":
             emit({"type": "ack", "seq": seq})
 
     def run(self) -> None:

@@ -11,11 +11,13 @@
 namespace {
 constexpr qint64 kLeaseSafetyMarginMs = 30000;
 
-bool safeReportContextValue(const QJsonValue &value, int depth)
+bool safeReportContextValue(const QJsonValue &value, int depth, const QString &wireToken = {})
 {
     if (depth > 8) return false;
     if (value.isString()) {
-        const QString text = value.toString();
+        const auto text = value.toString();
+        if (!wireToken.isEmpty() && (text == wireToken || (wireToken.size() >= 8 && text.contains(wireToken))))
+            return false;
         if (text.contains(QChar::Null)) return false;
         const QString lower = text.toLower();
         if (lower.contains(QStringLiteral("://"))) return false;
@@ -23,7 +25,7 @@ bool safeReportContextValue(const QJsonValue &value, int depth)
     }
     if (value.isArray()) {
         for (const auto &entry : value.toArray())
-            if (!safeReportContextValue(entry, depth + 1)) return false;
+            if (!safeReportContextValue(entry, depth + 1, wireToken)) return false;
         return true;
     }
     if (value.isObject()) {
@@ -37,20 +39,9 @@ bool safeReportContextValue(const QJsonValue &value, int depth)
                 || key == QStringLiteral("stream_url")) {
                 return false;
             }
-            if (!safeReportContextValue(it.value(), depth + 1)) return false;
+            if (!safeReportContextValue(it.value(), depth + 1, wireToken)) return false;
         }
         return true;
-    }
-    return true;
-}
-
-bool validLeaseToken(const QString &token)
-{
-    if (token.isEmpty() || token.toUtf8().size() > 512 || token.contains(QChar::Null)) return false;
-    if (token.contains(QStringLiteral("://")) || token.contains(QLatin1Char('?'))
-        || token.contains(QLatin1Char('&'))) return false;
-    for (const QChar c : token) {
-        if (c.isSpace() || c.category() == QChar::Other_Control) return false;
     }
     return true;
 }
@@ -144,6 +135,8 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
         {QStringLiteral("item"), ref->item},
         {QStringLiteral("purpose"), purposeName(purpose, leaseGranted)},
     };
+    if (!track.extensionConnectionId.isEmpty())
+        params.insert(QStringLiteral("connection"), track.extensionConnectionId);
     if (!track.extensionListingId.isEmpty())
         params.insert(QStringLiteral("listing"), track.extensionListingId);
     if (!track.queueOccurrenceId.isEmpty())
@@ -155,7 +148,8 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
     const QString expectedOccurrence = track.queueOccurrenceId;
     const QString listingId = track.extensionListingId;
     return m_hooks.request(extensionId, QStringLiteral("media.resolve"), std::move(params),
-                           [this, extensionId, expectedOccurrence, listingId, leaseGranted, policy,
+                           [this, extensionId, expectedOccurrence, listingId, account = track.extensionConnectionId,
+                            requiresConn, leaseGranted, policy,
                             done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
         Async::Result<PlayableSource> result;
         result.request = reply.request;
@@ -171,7 +165,7 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
                 ? delivery.value(QStringLiteral("kind")).toString()
                 : handle.value(QStringLiteral("delivery_kind")).toString();
             const QString text = handle.value(QStringLiteral("url")).toString();
-            const QUrl url(text, QUrl::StrictMode);
+            QUrl url(text, QUrl::StrictMode);
             const auto contextVal = handle.contains(QStringLiteral("report_context"))
                 ? handle.value(QStringLiteral("report_context"))
                 : body.value(QStringLiteral("report_context"));
@@ -191,20 +185,21 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
                 if (ttl > 0 && ttl <= 86400000LL) expiry = QDateTime::currentMSecsSinceEpoch() + ttl;
             }
 
+            if (url.scheme() == QStringLiteral("http") && url.host() == QStringLiteral("localhost"))
+                url.setHost(QStringLiteral("127.0.0.1"));
             QHostAddress address;
-            const bool loopback = url.host() == QStringLiteral("localhost")
-                || (address.setAddress(url.host()) && address.isLoopback());
+            const bool loopback = address.setAddress(url.host()) && address.isLoopback();
             const bool allowed = url.scheme() == QStringLiteral("https")
                 || (url.scheme() == QStringLiteral("http") && loopback)
                 || (url.isLocalFile() && QDir::isAbsolutePath(url.toLocalFile())
                     && (url.host().isEmpty() || url.host() == QStringLiteral("localhost")));
             const bool kindOk = deliveryKind.isEmpty() || deliveryKind == QStringLiteral("direct")
                 || (deliveryKind == QStringLiteral("loopback-gateway") && loopback
-                    && (url.scheme() == QStringLiteral("http") || url.scheme() == QStringLiteral("https")));
+                    && url.scheme() == QStringLiteral("http"));
 
             const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
             const bool basicValid = url.isValid() && !text.isEmpty() && text.toUtf8().size() <= 16384
-                && allowed && kindOk
+                && allowed && kindOk && url.userInfo().isEmpty()
                 && !((url.scheme() == QStringLiteral("https") || url.scheme() == QStringLiteral("http")) && url.host().isEmpty())
                 && expiry > nowMs + kLeaseSafetyMarginMs
                 && contextVal.isObject()
@@ -258,18 +253,16 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
                     && body.value(QStringLiteral("occurrence")).toString() != expectedOccurrence) {
                     leaseValid = false;
                 }
-                if (body.value(QStringLiteral("lease")).isString()) {
-                    leaseId = body.value(QStringLiteral("lease")).toString();
-                } else if (body.value(QStringLiteral("lease")).isObject()) {
-                    leaseId = body.value(QStringLiteral("lease")).toObject().value(QStringLiteral("id")).toString();
-                }
-                if (!validLeaseToken(leaseId)) leaseValid = false;
+                leaseId = extensionLeaseToken(body);
+                if (leaseId.isEmpty()) leaseValid = false;
             }
 
             const auto echoedConn = ExtensionConnectionRef::read(body);
             const auto currentConn = m_hooks.activeConnection ? m_hooks.activeConnection(extensionId) : std::nullopt;
             const auto currentGen = m_hooks.processGeneration ? m_hooks.processGeneration(extensionId) : quint64(0);
-            const auto effectiveConn = echoedConn ? echoedConn : currentConn;
+            const bool scopeValid = (!requiresConn || (echoedConn && echoedConn == currentConn))
+                && (account.isEmpty() || (echoedConn && echoedConn->id == account));
+            const auto &effectiveConn = echoedConn;
 
             MediaLease lease;
             if (leaseGranted && leaseValid) {
@@ -284,10 +277,12 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
                 lease.expiresAtMs = expiry;
             }
 
-            if (!basicValid || !renditionValid || !metaValid || !leaseValid) {
+            const bool tokenIsPrivate = leaseId.isEmpty() || (safeReportContextValue(context, 0, leaseId)
+                && actualRendition.codec != leaseId);
+            if (!scopeValid || !basicValid || !renditionValid || !metaValid || !leaseValid || !tokenIsPrivate) {
                 if (lease.valid() && m_hooks.releaseLease) m_hooks.releaseLease(lease);
                 result.status = Async::Status::Failed;
-                result.error = {QStringLiteral("invalid_media_handle"),
+                result.error = {scopeValid ? QStringLiteral("invalid_media_handle") : QStringLiteral("stale_connection"),
                                 QStringLiteral("Extension returned an invalid or expired media handle")};
             } else if (policy.mode == QualityPolicy::Mode::Strict
                        && (actualRendition.isEmpty() || !actualRendition.satisfiesStrict(policy.requested))) {
@@ -309,6 +304,8 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
                 source.reportContext = context;
                 source.local = false;
                 source.lease = std::move(lease);
+                source.extensionId = extensionId;
+                source.processGeneration = currentGen;
                 source.requestedRendition = policy.requested;
                 source.actualRendition = actualRendition;
                 source.deliveryKind = deliveryKind;
@@ -324,6 +321,21 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
         }
         done(std::move(result));
     });
+}
+
+bool ExtensionMediaResolver::requiresPlaybackAdmission(const Track &track) const
+{
+    return m_hooks.requiresPlaybackAdmission && m_hooks.requiresPlaybackAdmission(track);
+}
+
+void ExtensionMediaResolver::admitPlayback(const PlaybackSessionEvent &event, AdmissionDone done)
+{
+    m_hooks.admitPlayback(event, std::move(done));
+}
+
+bool ExtensionMediaResolver::sourceIsCurrent(const PlayableSource &source) const
+{
+    return !m_hooks.sourceIsCurrent || m_hooks.sourceIsCurrent(source);
 }
 
 void ExtensionMediaResolver::cancel(Async::RequestId request)

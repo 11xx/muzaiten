@@ -61,6 +61,7 @@ private:
     qint64 m_lastIncoming = 0;
     QHash<qint64, qint64> m_tombstones;
     QHash<qint64, qint64> m_cancelOutstanding;
+    QHash<qint64, QJsonObject> m_abandonedMedia;
     qint64 m_nextId = 0, m_helloDeadline = 0;
     bool m_ready = false, m_stopping = false, m_failureReported = false;
     bool m_readScheduled = false;
@@ -71,6 +72,7 @@ private:
     void fail(const QString &code);
     void finish(qint64 wireId, Async::Status status, QJsonObject value, QString code);
     void terminate(qint64 id, Async::Status status, const QString &code);
+    void releaseAbandonedMedia(const QJsonObject &params, const QJsonObject &value);
     void finishIncoming(qint64 id, QJsonObject value, QString code);
     void clearIncoming();
     void receiveRequest(const QJsonObject &message);

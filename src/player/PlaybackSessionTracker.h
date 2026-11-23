@@ -23,10 +23,13 @@ public:
     // in-place lease revalidation without resetting rendered progress or
     // emitting spurious seeks.
     void beginOutputSwitch(qint64 positionMs);
+    PlaybackSessionEvent prepareDurableStart();
+    void publishDurableStart(const PlaybackSessionEvent &event);
+    void discardDurableStart();
     void updateSource(const PlayableSource &source);
     void finishOutputSwitch(qint64 positionMs);
     bool inOutputSwitch() const { return m_outputSwitch; }
-    QString currentSessionId() const { return m_started ? m_event.sessionId : QString(); }
+    QString currentSessionId() const { return m_started && !m_admitting ? m_event.sessionId : QString(); }
     bool attachListenId(const QString &sessionId, const QString &listenId);
     void stateChanged(PlaybackBackend::State state);
     void sample(qint64 positionMs);
@@ -46,6 +49,7 @@ private:
     qint64 m_lastProgress = 0;
     qint64 m_gaplessPrevPositionMs = -1;
     bool m_started = false;
+    bool m_admitting = false;
     bool m_staged = false;
     bool m_pendingSeek = false;
     bool m_awaitingGaplessBaseline = false;

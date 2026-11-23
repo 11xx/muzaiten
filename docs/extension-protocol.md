@@ -636,8 +636,12 @@ any returned rendition that fails the strict requirement.
 ```
 
 Handles are ephemeral. Allowed URLs are HTTPS, local file URLs and HTTP to
-literal loopback addresses or `localhost` (`delivery_kind: "loopback-gateway"`
-is restricted to literal loopback HTTP or `localhost`). Expiry is required and
+literal loopback addresses or `localhost`. The `loopback-gateway` delivery kind
+uses HTTP to a literal loopback endpoint. The host maps `localhost` to
+`127.0.0.1`. The playback source opens that endpoint even if a proxy is
+configured. Gateways must accept HTTP/1.1 absolute-form request targets.
+Network media handles are progressive streams. The playback source refuses
+redirects and adaptive manifests. Expiry is required and
 must be a future Unix time in milliseconds; the host refuses a handle that
 expires within 30 seconds of resolution. URL text is limited to 16 KiB.
 `report_context` is a non-secret object of at most 4 KiB; URLs and credential
@@ -648,9 +652,20 @@ With the `lease` grant, `media.resolve` returns a process-scoped opaque `lease`
 token. Leases are live-only and never persisted to Core, History, settings,
 queue snapshots, or the outbox. Active leases prevent idle helper stop.
 
-- **`lease.check` (host -> helper):** `{connection?, generation?, lease, occurrence}` revalidates a prepared lease before the gapless boundary or an active lease after a long pause. A valid reply returns `{connection?, generation?, expires_at_ms}`; otherwise the helper returns `lease_unavailable` and the host resolves afresh with `purpose: "revalidate"`.
+- **`lease.check` (host -> helper)** takes `{connection?, generation?, lease, occurrence}`
+  and revalidates a prepared lease before advance or an active lease after a long
+  pause. A valid reply returns `{connection?, generation?, expires_at_ms}`.
+  If a prepared lease lacks a current successful check when the outgoing track
+  ends, the host resolves the successor with `purpose: "revalidate"` before
+  opening it. A failed check returns `lease_unavailable`.
 - **`lease.release` (host -> helper):** `{connection?, generation?, lease, occurrence}` releases a lease on track end, stop, skip, replacement, disable, or shutdown.
 - **`lease.invalidated` (helper -> host notification):** `{connection?, generation?, lease?, reason}` invalidates one lease or all active/prepared leases for the connection so stale URLs are never played. Host-originated invalidations also fire on sign-out, connection removal or replacement, quality policy change, and disable.
+
+An occurrence's recorded account must match the active or retained account
+before resolution. An account reopen can update the generation for that same
+account. After a canceled media request, the helper releases any allocated
+lease, or the host sends `lease.release` if it receives a matching success
+within the cancellation window.
 
 The host never persists the handle URL or lease secret, or exposes them in IPC,
 MPRIS, notices, track metadata, host logs, or technical information. Raw
@@ -659,11 +674,15 @@ GStreamer debug output is outside the host's redaction boundary.
 ### Playback reports
 
 ```json
-{"v":1,"type":"event","seq":1042,"name":"playback.session","data":{"session":"uuid","event_seq":3,"kind":"paused","item":"track-17","connection":"00112233445566778899aabbccddeeff","generation":1,"occurrence":"occurrence_...","occurrence_id":"occurrence_...","lease":"lease-1","rendition":{"requested":{},"actual":{"codec":"flac","sample_rate_hz":44100,"bit_depth":16,"channels":2}},"report_context":{"stream_id":"opaque-correlation"},"at_ms":2000000000000,"position_ms":45000,"audible_ms":30000,"accounting_method":"estimated-rendered-progress","recovered":false}}
+{"v":1,"type":"event","seq":1042,"name":"playback.session","data":{"session":"uuid","event_seq":3,"kind":"paused","item":"track-17","connection":"00112233445566778899aabbccddeeff","generation":1,"occurrence":"occurrence_...","occurrence_id":"occurrence_...","lease":"f07260d1-c5c8-41fd-a432-4e573d252b89","rendition":{"requested":{},"actual":{"codec":"flac","sample_rate_hz":44100,"bit_depth":16,"channels":2}},"report_context":{"stream_id":"opaque-correlation"},"at_ms":2000000000000,"position_ms":45000,"audible_ms":30000,"accounting_method":"estimated-rendered-progress","recovered":false}}
 {"v":1,"type":"ack","seq":1042}
 ```
 
-The host reports only an extension's own media. Kinds are `started`, `paused`,
+The report's `lease` is a host-generated correlation stable for the session.
+Lease control uses the helper's separate live token. For reportable playback
+the `started` event is the durable admission to open the source. It begins
+with zero rendered progress. The host reports only an extension's own media.
+Kinds are `started`, `paused`,
 `resumed`, `seeked`, `stall_started`, `stall_ended`, `progress` and `ended`
 (including `reason: "resolve_failed"` for terminal resolution failures and
 `reason: "disabled"` when playback ends due to extension disablement).
@@ -689,12 +708,15 @@ upstream delivery uncertainty:
   continues.
 - Normal shutdown runs a bounded permitted drain for already-running ready
   helpers, releases active leases, retains unacknowledged rows, and stops every
-  helper without fabricating upstream acknowledgement.
+  helper. The outbox barrier follows accepted History writes and their session
+  correlations, within the shutdown budget.
 
 `ack.seq` is cumulative for that extension's actually delivered sequences.
+The host commits only the sequences delivered in the current binding, through
+the acknowledged sequence. A binding change retires the delivery window.
+Recent acknowledgements from a retired window are ignored.
 A sequence delivered only to another extension, an undelivered future sequence
-or an unsolicited acknowledgement is rejected. The host commits acknowledgements
-before releasing the delivery window. Duplicate acknowledgements for already
+or an unsolicited acknowledgement is rejected. Duplicate acknowledgements for already
 committed delivery are harmless while their sequence remains in the bounded
 recent-acknowledgement history. Older unsolicited sequences are rejected.
 A restart redelivers all unacknowledged events

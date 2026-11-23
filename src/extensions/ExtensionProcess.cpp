@@ -95,6 +95,7 @@ bool ExtensionProcess::start()
     m_input.clear();
     m_tombstones.clear();
     m_cancelOutstanding.clear();
+    m_abandonedMedia.clear();
     clearIncoming();
     m_incomingRetired.clear();
     m_lastIncoming = m_nextId = 0;
@@ -205,9 +206,28 @@ void ExtensionProcess::terminate(qint64 id, Async::Status status, const QString 
     const auto it = m_pending.constFind(id);
     if (it == m_pending.cend()) return;
     const bool sent = it->sent;
-    if (sent) m_cancelOutstanding.insert(id, now() + 2000);
+    if (sent) {
+        m_cancelOutstanding.insert(id, now() + 2000);
+        if (it->method == QStringLiteral("media.resolve")
+            && m_manifest.status.granted.contains(QStringLiteral("lease")))
+            m_abandonedMedia.insert(id, it->params);
+    }
     finish(id, status, {}, code);
     if (sent && m_ready) send({{QStringLiteral("v"), 1}, {QStringLiteral("type"), QStringLiteral("cancel")}, {QStringLiteral("id"), id}});
+}
+void ExtensionProcess::releaseAbandonedMedia(const QJsonObject &params, const QJsonObject &value)
+{
+    if (params.isEmpty() || value.isEmpty()) return;
+    const auto scope = ExtensionConnectionRef::read(params);
+    const auto occurrence = params.value(QStringLiteral("occurrence")).toString();
+    if (ExtensionConnectionRef::read(value) != scope || occurrence.isEmpty()
+        || value.value(QStringLiteral("occurrence")).toString() != occurrence) return;
+    const auto token = extensionLeaseToken(value);
+    if (token.isEmpty()) return;
+    auto release = scope ? scope->toJson() : QJsonObject{};
+    release.insert(QStringLiteral("lease"), token);
+    release.insert(QStringLiteral("occurrence"), occurrence);
+    request(0, QStringLiteral("lease.release"), std::move(release), 2000, [](auto) {});
 }
 void ExtensionProcess::cancel(Async::RequestId request)
 {
@@ -357,15 +377,22 @@ void ExtensionProcess::receive(const QJsonObject &message)
                     || message.value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toString().isEmpty()))) {
             fail(QStringLiteral("extension_protocol_error")); return;
         }
-        if (m_tombstones.contains(id) || m_cancelOutstanding.contains(id)) { m_cancelOutstanding.remove(id); return; }
+        const auto value = message.value(QStringLiteral("result")).toObject();
+        if (m_tombstones.contains(id) || m_cancelOutstanding.contains(id)) {
+            m_cancelOutstanding.remove(id);
+            releaseAbandonedMedia(m_abandonedMedia.take(id), value);
+            return;
+        }
         const auto pending = m_pending.value(id);
         if (!pending.sent) { fail(QStringLiteral("extension_protocol_error")); return; }
         if (now() >= pending.deadline) {
             finish(id, Async::Status::Failed, {}, QStringLiteral("timeout"));
+            if (pending.method == QStringLiteral("media.resolve")
+                && m_manifest.status.granted.contains(QStringLiteral("lease")))
+                releaseAbandonedMedia(pending.params, value);
             return;
         }
         const bool success = message.contains(QStringLiteral("result"));
-        const auto value = message.value(QStringLiteral("result")).toObject();
         const auto scope = ExtensionConnectionRef::read(pending.params);
         if (success && scope && ExtensionConnectionRef::read(value) != scope) {
             finish(id, Async::Status::Failed, {}, QStringLiteral("stale_connection"));

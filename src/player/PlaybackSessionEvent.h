@@ -23,12 +23,13 @@ struct PlaybackSessionEvent {
     EndReason endReason = EndReason::None;
     QString error;
     bool recovered = false;
+    bool alreadyDurable = false;
     QString accountingMethod = QStringLiteral("estimated-rendered-progress");
     QString occurrenceId;
     quint64 sessionGeneration = 0;
     QString connectionId;
     qint64 connectionGeneration = 0;
-    QString leaseId;
+    QString leaseCorrelation;
     QString listingId;
     MediaRendition requestedRendition;
     MediaRendition actualRendition;

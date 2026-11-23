@@ -28,7 +28,6 @@ public:
     void play(const QUrl &url) override;
     void loadPaused(const QUrl &url) override;
     void prepareNext(const QUrl &url) override;
-    void prepareNextWithLease(const QUrl &url, qint64 expiresAtMs) override;
     void setSourceIdentity(const QString &stableMediaUri, const QUrl &resolvedUrl) override;
     void setGaplessStopPending(bool pending) override;
     void pause() override;
@@ -219,8 +218,6 @@ private:
     // the audible switch committed in pollPosition; equal otherwise.
     QString m_playingUri;
     QString m_preparedUri;
-    qint64 m_preparedExpiresAtMs = 0;
-    qint64 m_gaplessExpiresAtMs = 0;
     State m_state = State::Stopped;
     qint64 m_positionMs = 0;
     qint64 m_durationMs = 0;

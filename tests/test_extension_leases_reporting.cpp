@@ -1,5 +1,9 @@
+#include "app/AppCore.h"
 #include "app/AppPaths.h"
+#include "app/StoreGeneration.h"
 #include "core/MediaRef.h"
+#include "db/Database.h"
+#include "db/PlaylistDatabase.h"
 #include "db/SettingsMirror.h"
 #include "db/SettingsStore.h"
 #include "domain/CoreStore.h"
@@ -11,9 +15,12 @@
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
+#include "playback/GStreamerPlaybackBackend.h"
 #include "playback/PlaybackBackend.h"
 #include "player/PlayerCore.h"
 #include "runtime/QueueSession.h"
+#include "scrobble/HistoryWriter.h"
+#include "scrobble/ListenTracker.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -23,13 +30,19 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QScopeGuard>
+#include <QSemaphore>
 #include <QSignalSpy>
 #include <QSqlDatabase>
 #include <QSqlQuery>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
+#include <QTimer>
 #include <QTest>
 #include <QUuid>
 
+#include <algorithm>
 #include <chrono>
 #include <csignal>
 #include <memory>
@@ -84,14 +97,6 @@ public:
     void prepareNext(const QUrl &url) override
     {
         m_prepared = url;
-        m_preparedExpiry = 0;
-        preparedUrls.append(url);
-    }
-    void prepareNextWithLease(const QUrl &url, qint64 expiresAtMs) override
-    {
-        m_prepared = url;
-        m_preparedExpiry = expiresAtMs;
-        preparedUrls.append(url);
     }
     void pause() override
     {
@@ -139,9 +144,7 @@ public:
 
     QUrl m_current;
     QUrl m_prepared;
-    qint64 m_preparedExpiry = 0;
     QVector<QUrl> playUrls;
-    QVector<QUrl> preparedUrls;
     QVector<qint64> seeks;
     State m_state = State::Stopped;
     bool m_hasSource = false;
@@ -172,6 +175,29 @@ QByteArray readRawFile(const QString &path)
 {
     QFile file(path);
     return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+}
+
+bool touchFile(const QString &path, QByteArrayView data = {})
+{
+    QFile file(path);
+    return file.open(QIODevice::WriteOnly) && file.write(data.data(), data.size()) == data.size();
+}
+
+QVariant outboxQuery(const QString &path, const QString &statement)
+{
+    const auto connection = QUuid::createUuid().toString(QUuid::Id128);
+    QVariant result;
+    {
+        auto db = QSqlDatabase::addDatabase(u"QSQLITE"_s, connection);
+        db.setDatabaseName(path);
+        db.setConnectOptions(u"QSQLITE_BUSY_TIMEOUT=500"_s);
+        if (db.open()) {
+            QSqlQuery query(db);
+            if (query.exec(statement)) result = query.next() ? query.value(0) : QVariant(true);
+        }
+    }
+    QSqlDatabase::removeDatabase(connection);
+    return result;
 }
 
 struct HostFixture {
@@ -381,6 +407,11 @@ private slots:
     void initTestCase();
     void mediaResolveQualityPolicyAndPerTrackEntitlement();
     void leaseLifecycleReleaseInvalidateRevalidateAndLiveness();
+    void acknowledgementsAndPlaybackFollowTheRecordedAccount();
+    void qualityChangeCancelsWireResolveAndFencesPausedSource();
+    void nativeAdvanceRequiresDurableStart();
+    void nativeLoopbackDeliveryRefusesRedirects();
+    void nativeShutdownCorrelatesAcceptedHistory();
     void outboxDurabilityLocalFailureStopsAdmissionUpstreamOutageContinues();
     void disableBehaviorAndBoundedShutdown();
     void libraryReadAndCommandTypedScopedAndIdempotent();
@@ -543,7 +574,8 @@ void ExtensionLeasesReportingTest::leaseLifecycleReleaseInvalidateRevalidateAndL
     });
     player.playAt(0);
     QVERIFY(QTest::qWaitFor([&] {
-        return backend->state() == PlaybackBackend::State::Playing && !backend->m_prepared.isEmpty();
+        return backend->state() == PlaybackBackend::State::Playing
+            && readJsonl(QDir(fx.stateDir(id)).filePath(u"resolves.jsonl"_s)).size() >= 2;
     }, 5000));
     const QString firstLease = player.activeSource().lease.leaseId;
     const QString firstOcc = player.currentOccurrenceId();
@@ -658,11 +690,15 @@ void ExtensionLeasesReportingTest::leaseLifecycleReleaseInvalidateRevalidateAndL
         QCOMPARE(guardPlayer.queueIndex(), 1);
         QCOMPARE(guardBackend->m_current, QUrl::fromLocalFile(u"/tmp/fast-b.wav"_s));
         QVERIFY(guardResolver.released.contains(u"lease-stale-a"_s));
+        guardPlayer.setMediaResolver(nullptr);
     }
 
-    // 6. Account replacement (switch-account) ends affected playback so stale connection URLs never play.
+    const auto retired = fx.activeConnection(id)->ref;
     fx.callAction(id, u"switch-account"_s, {{u"account"_s, u"acct-replacement"_s}});
-    QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Stopped; }, 5000));
+    QTRY_COMPARE(backend->state(), PlaybackBackend::State::Stopped);
+    QTRY_VERIFY(!fx.outboxEvents(id, true).isEmpty());
+    for (const auto &event : fx.outboxEvents(id, true))
+        QCOMPARE(event.value(u"connection"_s).toString(), retired.id);
 
     // 7. Prepared lease expiry at gapless boundary: lease.check fails -> re-resolves with purpose="revalidate"!
     player.resetQueue({
@@ -671,9 +707,15 @@ void ExtensionLeasesReportingTest::leaseLifecycleReleaseInvalidateRevalidateAndL
     });
     player.playAt(0);
     QVERIFY(QTest::qWaitFor([&] {
-        return backend->state() == PlaybackBackend::State::Playing && !backend->m_prepared.isEmpty();
+        return backend->state() == PlaybackBackend::State::Playing
+            && readJsonl(QDir(fx.stateDir(expiringId)).filePath(u"resolves.jsonl"_s)).size() >= 2;
     }, 5000));
+    QVERIFY(backend->m_prepared.isEmpty());
     backend->triggerAboutToNeedNext();
+    QVERIFY(QTest::qWaitFor([&] {
+        return !readJsonl(QDir(fx.stateDir(expiringId)).filePath(u"lease_checks.jsonl"_s)).isEmpty();
+    }, 2000));
+    backend->triggerNaturalEnd();
     QVERIFY(QTest::qWaitFor([&] {
         for (const auto &r : readJsonl(QDir(fx.stateDir(expiringId)).filePath(u"resolves.jsonl"_s)))
             if (r.value(u"purpose"_s).toString() == u"revalidate"_s && r.value(u"item"_s).toString() == u"item-b"_s)
@@ -681,12 +723,279 @@ void ExtensionLeasesReportingTest::leaseLifecycleReleaseInvalidateRevalidateAndL
         return false;
     }, 5000));
 
-    // After stopping all leases and clearing outbox, helper stops once idle timeout elapses.
+    // A helper with released leases and acknowledged reports can idle out.
     player.stop();
     QVERIFY(QTest::qWaitFor([&] {
-        const auto st = fx.status(id);
+        const auto st = fx.status(expiringId);
         return st && st->outboxBacklog == 0 && st->state == ExtensionStatus::State::Stopped;
     }, 5000));
+}
+
+void ExtensionLeasesReportingTest::acknowledgementsAndPlaybackFollowTheRecordedAccount()
+{
+    const auto id = u"example.accounts"_s;
+    HostFixture fx;
+    QVERIFY(fx.addE1b(id, u"ack-second-account"_s));
+    QVERIFY(fx.start());
+    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
+    const auto first = fx.activeConnection(id)->ref;
+    const auto eventsPath = QDir(fx.stateDir(id)).filePath(u"events.jsonl"_s);
+    const auto resolvePath = QDir(fx.stateDir(id)).filePath(u"resolves.jsonl"_s);
+    const auto record = [&](const ExtensionConnectionRef &account, const QString &item) {
+        PlaybackSessionEvent event;
+        event.sessionId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        event.eventSeq = 1;
+        event.kind = PlaybackSessionEvent::Kind::Ended;
+        event.endReason = PlaybackSessionEvent::EndReason::Stopped;
+        event.trackPath = makeExtTrack(id, item).path;
+        event.connectionId = account.id;
+        event.connectionGeneration = account.generation;
+        event.atMs = QDateTime::currentMSecsSinceEpoch();
+        fx.host->recordSessionEvent(event);
+    };
+    record(first, u"for-first"_s);
+    QTRY_COMPARE(readJsonl(eventsPath).size(), 1);
+    QCOMPARE(fx.outboxEvents(id, true).size(), 1);
+    fx.callAction(id, u"switch-account"_s, {{u"account"_s, u"second"_s}});
+    QTRY_VERIFY(fx.activeConnection(id) && fx.activeConnection(id)->ref.id != first.id);
+    const auto second = fx.activeConnection(id)->ref;
+    record(first, u"still-for-first"_s);
+    record(second, u"for-second"_s);
+    QTRY_COMPARE(readJsonl(eventsPath).size(), 2);
+    QCOMPARE(readJsonl(eventsPath).last().value(u"data"_s).toObject().value(u"item"_s).toString(), u"for-second"_s);
+    QTRY_COMPARE(fx.outboxEvents(id, true).size(), 2);
+    for (const auto &event : fx.outboxEvents(id, true))
+        QCOMPARE(event.value(u"connection"_s).toString(), first.id);
+
+    auto *backend = new FakeBackend();
+    PlayerCore player(backend);
+    player.setMediaResolver(&fx.host->resolver());
+    auto track = makeExtTrack(id, u"retained-first"_s);
+    track.extensionConnectionId = first.id;
+    QSignalSpy skipped(&player, &PlayerCore::trackStartSkipped);
+    player.resetQueue({track});
+    player.playAt(0);
+    QTRY_COMPARE(skipped.size(), 1);
+    QVERIFY(backend->playUrls.isEmpty());
+    QVERIFY(readJsonl(resolvePath).isEmpty());
+
+    track.extensionConnectionId = second.id;
+    player.resetQueue({track});
+    player.playAt(0);
+    QTRY_COMPARE(backend->state(), PlaybackBackend::State::Playing);
+    QCOMPARE(readJsonl(resolvePath).last().value(u"connection"_s).toString(), second.id);
+    QCOMPARE(player.activeSource().connectionId, second.id);
+
+    const auto lazyId = u"example.lazy-account"_s;
+    HostFixture lazy;
+    lazy.timing.maintenanceMs = 50;
+    lazy.timing.idleMs = 300;
+    QVERIFY(lazy.addE1b(lazyId, {}, {u"actions"_s, u"media.resolve"_s}));
+    QVERIFY(lazy.start());
+    QVERIFY(lazy.enableAndConnect(lazyId, {u"connections"_s, u"lease"_s}));
+    const auto stored = lazy.activeConnection(lazyId)->ref;
+    QTRY_COMPARE(lazy.status(lazyId)->state, ExtensionStatus::State::Stopped);
+    auto *lazyBackend = new FakeBackend;
+    PlayerCore lazyPlayer(lazyBackend);
+    lazyPlayer.setMediaResolver(&lazy.host->resolver());
+    QSignalSpy lazySkipped(&lazyPlayer, &PlayerCore::trackStartSkipped);
+    auto retained = makeExtTrack(lazyId, u"lazy-occurrence"_s);
+    retained.extensionConnectionId = stored.id;
+    lazyPlayer.resetQueue({retained});
+    lazyPlayer.playAt(0);
+    QTRY_COMPARE(lazyBackend->state(), PlaybackBackend::State::Playing);
+    QCOMPARE(lazyPlayer.activeSource().connectionId, stored.id);
+    QVERIFY(lazyPlayer.activeSource().connectionGeneration > stored.generation);
+
+    QVERIFY(lazy.host->handleIpc(u"extensions-connect"_s, {{u"id"_s, lazyId}}).value(u"ok"_s).toBool());
+    lazy.callAction(lazyId, u"switch-account"_s, {{u"account"_s, u"replacement"_s}});
+    QTRY_VERIFY(lazy.activeConnection(lazyId) && lazy.activeConnection(lazyId)->ref.id != stored.id);
+    const auto replacement = lazy.activeConnection(lazyId)->ref;
+    QTRY_COMPARE(lazy.status(lazyId)->state, ExtensionStatus::State::Stopped);
+    retained.extensionConnectionId = replacement.id;
+    lazyPlayer.resetQueue({retained});
+    lazyPlayer.playAt(0);
+    QTRY_COMPARE(lazySkipped.size(), 1);
+    QCOMPARE(lazyBackend->playUrls.size(), 1);
+    QCOMPARE(readJsonl(QDir(lazy.stateDir(lazyId)).filePath(u"resolves.jsonl"_s)).size(), 1);
+
+}
+
+void ExtensionLeasesReportingTest::qualityChangeCancelsWireResolveAndFencesPausedSource()
+{
+    const auto id = u"example.policy"_s;
+    HostFixture fx;
+    QVERIFY(fx.addE1b(id, u"hold-first-resolve"_s));
+    QVERIFY(fx.start());
+    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
+    const QDir fixture(fx.stateDir(id));
+    const auto resolves = fixture.filePath(u"resolves.jsonl"_s);
+    const auto releases = fixture.filePath(u"lease_releases.jsonl"_s);
+    auto *backend = new FakeBackend();
+    PlayerCore player(backend);
+    player.setMediaResolver(&fx.host->resolver());
+    player.resetQueue({makeExtTrack(id, u"track-hires"_s)});
+
+    player.playAt(0);
+    QTRY_COMPARE(readJsonl(resolves).size(), 1);
+    QualityPolicy cd{QualityPolicy::Mode::Strict, {.codec = u"flac"_s, .bitDepth = 16}};
+    player.setQualityPolicy(cd);
+    QVERIFY(touchFile(fixture.filePath(u"complete-resolve"_s)));
+    QTRY_COMPARE(backend->state(), PlaybackBackend::State::Playing);
+    QCOMPARE(backend->playUrls.size(), 1);
+    QCOMPARE(player.activeSource().actualRendition.bitDepth, 16);
+    QTRY_VERIFY(std::ranges::any_of(readJsonl(releases), [](const auto &row) {
+        return row.value(u"lease"_s).toString() == u"lease-1"_s;
+    }));
+
+    player.togglePlayPause();
+    QCOMPARE(backend->state(), PlaybackBackend::State::Paused);
+    const QString session = player.currentPlaybackSessionId();
+    player.setQualityPolicy({QualityPolicy::Mode::Strict, {.codec = u"flac"_s, .bitDepth = 24}});
+    player.play();
+    QCOMPARE(backend->state(), PlaybackBackend::State::Paused);
+    QTRY_COMPARE(backend->state(), PlaybackBackend::State::Playing);
+    QCOMPARE(backend->playUrls.size(), 2);
+    QCOMPARE(player.activeSource().actualRendition.bitDepth, 24);
+    QCOMPARE(player.currentPlaybackSessionId(), session);
+}
+
+void ExtensionLeasesReportingTest::nativeAdvanceRequiresDurableStart()
+{
+    const auto id = u"example.native-advance"_s;
+    HostFixture fx;
+    QVERIFY(fx.addE1b(id, u"expire-check"_s));
+    QVERIFY(fx.start());
+    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
+    auto *backend = new GStreamerPlaybackBackend;
+    PlayerCore player(backend);
+    player.setMediaResolver(&fx.host->resolver());
+    connect(&player, &PlayerCore::playbackSessionEvent, fx.host.get(), &ExtensionHost::recordSessionEvent);
+    QSignalSpy skipped(&player, &PlayerCore::trackStartSkipped);
+    QSignalSpy preparedStarted(backend, &PlaybackBackend::preparedTrackStarted);
+    const auto resolves = QDir(fx.stateDir(id)).filePath(u"resolves.jsonl"_s);
+    const auto run = [&] {
+        player.resetQueue({makeExtTrack(id, u"native-first"_s), makeExtTrack(id, u"native-second"_s)});
+        player.playAt(0);
+    };
+    run();
+    QTRY_VERIFY(player.currentTrack().path.endsWith(u"/native-second"_s));
+    QCOMPARE(preparedStarted.size(), 0);
+    QVERIFY(std::ranges::any_of(readJsonl(resolves), [](const auto &row) {
+        return row.value(u"item"_s).toString() == u"native-second"_s
+            && row.value(u"purpose"_s).toString() == u"revalidate"_s;
+    }));
+    player.stop();
+
+    // A write-only fault installed after the worker initialized permits the
+    // first stream and the successor resolve. The successor cannot open.
+    QVERIFY(outboxQuery(fx.paths.outboxPath, uR"(CREATE TRIGGER reject_second_start BEFORE INSERT ON events
+        WHEN json_extract(NEW.payload,'$.kind')='started'
+         AND json_extract(NEW.payload,'$.item')='native-second'
+        BEGIN SELECT RAISE(ABORT,'fixture write fault'); END)"_s).isValid());
+    run();
+    QTRY_COMPARE(skipped.size(), 1);
+    QCOMPARE(preparedStarted.size(), 0);
+    QVERIFY(player.currentTrack().path.endsWith(u"/native-first"_s));
+    QVERIFY(!backend->hasSource());
+    QVERIFY(!fx.host->isStorageHealthy());
+}
+
+void ExtensionLeasesReportingTest::nativeLoopbackDeliveryRefusesRedirects()
+{
+    const auto id = u"example.loopback"_s;
+    HostFixture fx;
+    QVERIFY(fx.addE1b(id));
+    QVERIFY(fx.start());
+    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
+    const auto wav = readRawFile(QDir(fx.paths.dataRoot).filePath(id + u"/fixture.wav"_s));
+    QVERIFY(!wav.isEmpty());
+
+    QTcpServer origin, redirected;
+    QVERIFY(origin.listen(QHostAddress::LocalHost));
+    QVERIFY(redirected.listen(QHostAddress::LocalHost));
+    int requests = 0;
+    int redirects = 0;
+    connect(&origin, &QTcpServer::newConnection, this, [&] {
+        auto *socket = origin.nextPendingConnection();
+        connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+        connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+            if (socket->bytesAvailable() < 4 || !socket->peek(4096).contains("\r\n\r\n")) return;
+            const auto request = socket->readAll();
+            ++requests;
+            if (request.contains("/native-redirect")) {
+                ++redirects;
+                socket->write("HTTP/1.1 302 Found\r\nConnection: close\r\nContent-Length: 0\r\nLocation: http://127.0.0.1:"
+                              + QByteArray::number(redirected.serverPort()) + "/track.wav\r\n\r\n");
+            } else {
+                socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: audio/wav\r\nContent-Length: "
+                              + QByteArray::number(wav.size()) + "\r\n\r\n" + wav);
+            }
+            socket->disconnectFromHost();
+        });
+    });
+    QVERIFY(touchFile(QDir(fx.stateDir(id)).filePath(u"fixture-http"_s), QByteArray::number(origin.serverPort())));
+    const auto originalProxy = qgetenv("http_proxy");
+    const auto restore = qScopeGuard([&] {
+        if (originalProxy.isNull()) qunsetenv("http_proxy");
+        else qputenv("http_proxy", originalProxy);
+    });
+    qputenv("http_proxy", "http://127.0.0.1:" + QByteArray::number(redirected.serverPort()));
+    QSignalSpy prohibited(&redirected, &QTcpServer::newConnection);
+    auto *backend = new GStreamerPlaybackBackend;
+    PlayerCore player(backend);
+    player.setMediaResolver(&fx.host->resolver());
+    connect(&player, &PlayerCore::playbackSessionEvent, fx.host.get(), &ExtensionHost::recordSessionEvent);
+    QSignalSpy errors(backend, &PlaybackBackend::errorOccurred);
+    QSignalSpy finished(backend, &PlaybackBackend::finished);
+    player.resetQueue({makeExtTrack(id, u"native-http"_s)});
+    player.playAt(0);
+    QTRY_COMPARE(finished.size(), 1);
+    QCOMPARE(errors.size(), 0);
+    QVERIFY(requests >= 1);
+    player.resetQueue({makeExtTrack(id, u"native-redirect"_s)});
+    player.playAt(0);
+    QTRY_VERIFY(!errors.isEmpty());
+    QVERIFY(redirects >= 1);
+    QCOMPARE(prohibited.size(), 0);
+}
+
+void ExtensionLeasesReportingTest::nativeShutdownCorrelatesAcceptedHistory()
+{
+    const auto id = u"example.shutdown-history"_s;
+    HostFixture fx;
+    const auto original = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto restore = qScopeGuard([&] {
+        if (original.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", original);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.dir.path()));
+    auto stores = StoreGeneration::select();
+    fx.paths = ExtensionHost::defaultPaths(stores.profile());
+    QVERIFY(QDir().mkpath(fx.paths.manifestDirs.first()));
+    QVERIFY(fx.addE1b(id));
+    auto *backend = new FakeBackend;
+    AppCore app(std::move(stores), backend, nullptr);
+    auto *host = app.extensionHost();
+    QTRY_VERIFY(host->isStorageHealthy());
+    QVERIFY(host->setEnabled(id, true, false, {u"lease"_s}));
+    app.player()->resetQueue({makeExtTrack(id, u"correlated"_s)});
+    app.player()->playAt(0);
+    QTRY_COMPARE(backend->state(), PlaybackBackend::State::Playing);
+    const auto session = app.player()->currentPlaybackSessionId();
+    QVERIFY(!session.isEmpty());
+
+    auto release = std::make_shared<QSemaphore>();
+    app.historyWriter()->write([release](auto &) -> qint64 { return release->tryAcquire(1, 2500) ? 0 : -1; });
+    emit app.listenTracker()->listenReached(app.player()->currentTrack(), QDateTime::currentSecsSinceEpoch());
+    std::optional<bool> clean;
+    app.beginShutdown([&](bool ok) { clean = ok; }, std::chrono::milliseconds(3000));
+    QVERIFY(!clean.has_value());
+    QTimer::singleShot(75, &app, [release] { release->release(); });
+    QTRY_VERIFY(clean.has_value());
+    QVERIFY(*clean);
+    QCOMPARE(outboxQuery(fx.paths.outboxPath, u"SELECT session FROM session_listens"_s).toString(), session);
+    QVERIFY(outboxQuery(fx.paths.outboxPath, u"SELECT listen_id FROM session_listens"_s).toString().startsWith(u"legacy:"_s));
 }
 
 void ExtensionLeasesReportingTest::outboxDurabilityLocalFailureStopsAdmissionUpstreamOutageContinues()
@@ -740,7 +1049,7 @@ void ExtensionLeasesReportingTest::outboxDurabilityLocalFailureStopsAdmissionUps
     });
     player.playAt(0);
     QVERIFY(QTest::qWaitFor([&] {
-        return backend->state() == PlaybackBackend::State::Playing && !backend->m_prepared.isEmpty();
+        return backend->state() == PlaybackBackend::State::Playing;
     }, 5000));
 
     backend->advancePosition(20);
@@ -1280,9 +1589,16 @@ void ExtensionLeasesReportingTest::redactionReservedCapabilitiesAndV1Compatibili
     const QByteArray ipcBytes = QJsonDocument(fx.host->handleIpc(u"extensions-status"_s, {})).toJson(QJsonDocument::Compact);
     const QByteArray snapBytes = QJsonDocument(QueueSession::snapshotTrackToJson(player.currentTrack(), true)).toJson(QJsonDocument::Compact);
     const QByteArray logBytes = readRawFile(QDir(fx.cacheDir(id)).filePath(u"host.log"_s));
-    const QByteArray outboxBytes = readRawFile(fx.paths.outboxPath);
+    const QByteArray outboxBytes = readRawFile(fx.paths.outboxPath) + readRawFile(fx.paths.outboxPath + u"-wal"_s);
+    const auto events = fx.outboxEvents(id);
+    for (const auto &event : events) {
+        const auto correlation = event.value(u"lease"_s).toString();
+        QVERIFY(!QUuid::fromString(correlation).isNull());
+    }
 
     const QList<QByteArray> forbidden{
+        "lease-1",
+        "lease-2",
         "SECRET_STREAM_TOKEN_777",
         "SECRET_GW_TOKEN_999",
         "cdn.example.invalid",
