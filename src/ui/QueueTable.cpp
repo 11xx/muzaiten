@@ -481,7 +481,8 @@ public:
 
         const Track &track = m_store->tracks().at(index.row());
         if (role == Qt::ToolTipRole) {
-            if (index.column() == 2 && (track.localCatalogue || track.localFile) && track.effectiveRating0To100 >= 0)
+            if ((index.column() == 2 || index.column() == 3) && (track.localCatalogue || track.localFile)
+                && track.effectiveRating0To100 >= 0)
                 return StarRating::exactText(track.effectiveRating0To100);
             if (m_pickReasonResolver) {
                 const QString reason = m_pickReasonResolver(track.path);
@@ -531,7 +532,8 @@ public:
         case 2:
             return {};
         case 3:
-            return ratingText(track.effectiveRating0To100);
+            return ratingText(track.localCatalogue || track.localFile
+                ? Rating::normalized0To100(track.effectiveRating0To100) : track.effectiveRating0To100);
         case 4:
             return trackdisplay::artist(track);
         case 5:

@@ -926,6 +926,7 @@ PlayerBar::PlayerBar(QWidget *parent)
         button->setObjectName(name);
         button->setAutoRaise(true);
         button->setFocusPolicy(Qt::StrongFocus);
+        button->setMinimumSize(28, 24);
         button->hide();
         metaLayout->addWidget(button, 0, Qt::AlignVCenter);
         return button;
@@ -942,6 +943,10 @@ PlayerBar::PlayerBar(QWidget *parent)
         if (m_personal && m_personal->heart) m_personal->heart();
     });
     m_dislike = addPersonalButton(QStringLiteral("playerClearDislike"));
+    auto symbolFont = m_dislike->font();
+    symbolFont.setPixelSize(17);
+    m_heart->setFont(symbolFont);
+    m_dislike->setFont(symbolFont);
     m_dislike->setText(QStringLiteral("⊘"));
     m_dislike->setAccessibleName(QStringLiteral("Clear dislike"));
     m_dislike->setToolTip(QStringLiteral("Disliked. Clear dislike"));

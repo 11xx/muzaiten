@@ -41,6 +41,7 @@
 #include "ui/PlayerBar.h"
 #include "ui/StarRating.h"
 #include "ui/QueueScreen.h"
+#include "ui/QueueTable.h"
 #include "ui/SearchResultsModel.h"
 #include "ui/SearchView.h"
 #include "ui/TrackPropertiesDialog.h"
@@ -2876,6 +2877,12 @@ void LocalFileExplorerTest::personalRatingControls()
         QVERIFY2(strip->toolTip().contains(u"85/100"_s), qPrintable(strip->toolTip()));
         auto *table = desktop.window()->findChild<TrackTable *>();
         QTRY_COMPARE(table->model()->index(0, 0).data(Qt::ToolTipRole).toString(), u"85/100"_s);
+        auto *queue = desktop.window()->findChild<QueueTable *>();
+        QVERIFY(queue);
+        auto *rows = queue->findChild<QTableView *>();
+        QVERIFY(rows);
+        QTRY_COMPARE(rows->model()->index(0, 3).data().toString(), u"4.5 ★"_s);
+        QCOMPARE(rows->model()->index(0, 3).data(Qt::ToolTipRole).toString(), u"85/100"_s);
         QVERIFY(saveShot(desktop.window(), u"01-exact-score-and-held-dislike"_s));
 
         auto *details = personalButton(desktop, u"playerPersonalDetails"_s);
