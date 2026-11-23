@@ -2874,6 +2874,8 @@ void LocalFileExplorerTest::personalRatingControls()
         QCOMPARE(clear->accessibleName(), u"Clear dislike"_s);
         QCOMPARE(heart->accessibleName(), u"Like"_s);
         QVERIFY2(strip->toolTip().contains(u"85/100"_s), qPrintable(strip->toolTip()));
+        auto *table = desktop.window()->findChild<TrackTable *>();
+        QTRY_COMPARE(table->model()->index(0, 0).data(Qt::ToolTipRole).toString(), u"85/100"_s);
         QVERIFY(saveShot(desktop.window(), u"01-exact-score-and-held-dislike"_s));
 
         auto *details = personalButton(desktop, u"playerPersonalDetails"_s);

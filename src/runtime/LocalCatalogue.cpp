@@ -1,5 +1,7 @@
 #include "runtime/LocalCatalogue.h"
 
+#include "core/FileRatingObservation.h"
+
 #include "domain/DomainCommands.h"
 #include "musicdata/TransformRecords.h"
 
@@ -121,6 +123,10 @@ std::pair<Track, MetadataBlob::FullMetadata> projectLocalFile(const LocalDirecto
         if (!captured) throw AsyncStoreRejection("Invalid local file capture");
         tags = std::move(*captured);
         TagReader::applyCapturedTags(track, tags);
+        if (const auto exact = muzaiten::observeFileRating(tags).value) {
+            track.rating0To100 = *exact;
+            track.effectiveRating0To100 = *exact;
+        }
     }
     return std::make_pair(std::move(track), std::move(tags));
 }
