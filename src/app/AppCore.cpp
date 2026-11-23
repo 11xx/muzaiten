@@ -3495,7 +3495,6 @@ QJsonObject AppCore::submitQueueTracks(const QVector<Track> &tracks, QueuePlacem
 void AppCore::editPortableAnnotation(const Track &track, QString recording, const QString &preference,
     int rating, AnnotationReply reply, std::function<bool()> stillCurrent)
 {
-    using namespace muzaiten::domain;
     const auto reject = [reply](const QString &why) { reply({{QStringLiteral("error"), why}}); };
     if (!m_catalogueOwner || !m_selectedHistory) return reject(QStringLiteral("Core annotations are unavailable"));
     if (preference.isEmpty() && recording.isEmpty() && track.localFile) {
@@ -3510,37 +3509,20 @@ void AppCore::editPortableAnnotation(const Track &track, QString recording, cons
     }
 
     if (recording.isEmpty() && track.localCatalogue) recording = track.localCatalogue->recording;
-    if (recording.isEmpty()) return reject(QStringLiteral("Select an accepted Core recording"));
-    const auto core = CoreStore::open(m_selectedHistory->corePath());
-    if (!core) return reject(QStringLiteral("Core recordings are unavailable"));
-    const auto installation = core->installation();
-    const auto held = core->find(recording.toStdString());
-    if (!installation || !held || !*held || (*held)->kind != "recording")
-        return reject(QStringLiteral("Unknown Core recording"));
-
+    if (!recording.startsWith(QLatin1String("recording_")))
+        return reject(QStringLiteral("Select an accepted Core recording"));
     const bool isRating = preference.isEmpty();
-    const auto id = muzaiten::musicdata::TypeId::mint("edit").format();
-    const auto at = QDateTime::currentMSecsSinceEpoch();
-    EditAnnotation edit{installation->listener, recording.toStdString(), at, RatingEdit{
-        rating < 0 ? std::nullopt : std::optional(static_cast<unsigned>(rating))}};
-    if (!isRating) {
-        PreferenceEdit value;
-        if (preference == QLatin1String("like")) value.preference = Preference::Like;
-        if (preference == QLatin1String("dislike")) value.preference = Preference::Dislike;
-        edit.value = value;
-    }
-    const auto result = m_catalogueOwner->submit(this, CoreCommand{id, std::move(edit), {}},
-        [this, reply, reject, recording, id, isRating, rating, preference](CoreResult<CoreCommandOutcome> saved) {
-            if (!saved) return reject(QString::fromStdString(saved.error().detail));
+    m_ratingSyncService->editPersonalAnnotation(recording, preference, rating, {},
+        [this, reply, reject, recording, isRating, rating, preference](QString id, QString error) {
+            if (!error.isEmpty()) return reject(error);
             const auto value = isRating ? (rating < 0 ? QJsonValue(QJsonValue::Null) : QJsonValue(rating))
                 : (preference == QLatin1String("clear") ? QJsonValue(QJsonValue::Null) : QJsonValue(preference));
-            const QJsonObject receipt{{QStringLiteral("id"), QString::fromStdString(id)},
+            const QJsonObject receipt{{QStringLiteral("id"), id},
                 {isRating ? QStringLiteral("recording") : QStringLiteral("subject"), recording},
                 {QStringLiteral("value"), value}};
             reply({{QStringLiteral("status"), ipcStatus()},
                 {isRating ? QStringLiteral("ratingEdit") : QStringLiteral("preferenceEdit"), receipt}});
         });
-    if (!result) reject(QString::fromStdString(result.error().detail));
 }
 
 QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject &args)

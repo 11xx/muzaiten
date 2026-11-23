@@ -4,6 +4,11 @@
 
 ### Added
 
+- In isolated Core profiles, the player bar and track menu offer like,
+  dislike and clear. Rating tooltips and details show exact scores, and
+  conflict details show origins and let you choose how to resolve each
+  conflict. Release ratings stay with the selected release.
+
 - Isolated Core profiles import and browse MPD metadata within the selected
   generation. MPD imports keep the previous catalog available until the
   replacement is complete and allow other library edits during import.

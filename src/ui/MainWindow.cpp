@@ -63,6 +63,7 @@
 #include "ui/StopAfterDialog.h"
 #include "ui/QueueKeybindings.h"
 #include "ui/QueueScreen.h"
+#include "ui/QueueTable.h"
 #include "ui/QueueStore.h"
 #include "ui/RankingDialog.h"
 #include "ui/RightSidebar.h"
@@ -610,6 +611,13 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     });
     m_scanController = new ScanController(*this);
     m_ratingSyncController = new RatingSyncController(*this);
+    connect(m_trackTable, &TrackTable::personalMenuRequested,
+        m_ratingSyncController, &RatingSyncController::appendTrackPersonalMenu);
+    connect(m_albumGrid, &AlbumGrid::releaseRatingMenuRequested,
+        m_ratingSyncController, &RatingSyncController::appendReleaseRatingMenu);
+    for (auto *table : m_rightSidebar->findChildren<QueueTable *>()) {
+        connect(table, &QueueTable::personalMenuRequested, m_ratingSyncController, &RatingSyncController::appendTrackPersonalMenu);
+    }
     // Frontend snapshots and queued actions keep runtime objects out of views.
     connect(m_queueSnapshotStore, &QueueSnapshotStore::sourceChanged, this, &MainWindow::refreshQueueSourceDependentUi);
     connect(m_queueSnapshotStore, &QueueSnapshotStore::snapshotsChanged, this, &MainWindow::refreshSavedQueuePlaylistEntries);
@@ -677,6 +685,7 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
             if (m_libraryFileExplorer) refreshLibraryFileExplorer();
         });
         connect(m_core, &CoreClient::localCatalogueChanged, this, [this] {
+            m_ratingSyncController->presentTrack(m_player->currentTrack());
             m_catalogueRefresh->start();
             if (!browsingLocalCatalogue()) return;
             ++m_catalogueEpoch;
@@ -1865,10 +1874,7 @@ void MainWindow::syncAllSavedRatingTags() { m_ratingSyncController->syncAllSaved
 void MainWindow::retryPendingRatingTags() { m_ratingSyncController->retryPendingRatingTags(); }
 void MainWindow::applyAlbumRating(const QString &artist, const QString &album, int rating)
 {
-    if (browsingLocalCatalogue()) {
-        statusBar()->showMessage(QStringLiteral("Rating edits require the Core rating service"), 5000);
-        return;
-    }
+    if (browsingLocalCatalogue()) return m_ratingSyncController->applyReleaseRating(album, rating);
     m_ratingSyncController->applyAlbumRating(artist, album, rating);
 }
 
@@ -2035,6 +2041,9 @@ QueueScreen *MainWindow::ensureQueueScreen()
     connect(m_queueScreen, &QueueScreen::queueTrackActivated, this, [this](int index) {
         playQueueIndex(index, /*notifyScrobbler=*/true, /*startPaused=*/false, /*explicitJump=*/true);
     });
+    for (auto *table : m_queueScreen->findChildren<QueueTable *>()) {
+        connect(table, &QueueTable::personalMenuRequested, m_ratingSyncController, &RatingSyncController::appendTrackPersonalMenu);
+    }
     connect(m_queueScreen, &QueueScreen::queueTrackRatingChanged, this, [this](const Track &track, int rating) {
         applyTrackRating(track, rating, QStringLiteral("queue"));
     });
@@ -2115,6 +2124,8 @@ SearchView *MainWindow::ensureSearchView()
     connect(m_searchView, &SearchView::addToPlaylistRequested, this, &MainWindow::openAddToPlaylistDialog);
     connect(m_searchView, &SearchView::searchRankingRequested, this, &MainWindow::configureSearchRanking);
     connect(m_searchView, &SearchView::startRadioRequested, this, &MainWindow::startRadioFromTracks);
+    connect(m_searchView, &SearchView::personalMenuRequested,
+        m_ratingSyncController, &RatingSyncController::appendTrackPersonalMenu);
     connect(m_searchView, &SearchView::trackRatingChanged, this, [this](const Track &track, int rating) {
         applyTrackRating(track, rating, QStringLiteral("search"));
     });
@@ -2146,6 +2157,8 @@ void MainWindow::ensureFileExplorers()
     m_freeRoamFileExplorer->setLibraryReader(m_libraryReader);
     for (auto *explorer : {m_libraryFileExplorer, m_freeRoamFileExplorer}) {
         explorer->setIsolatedRatings(m_core->environment().isolatedRatings);
+        connect(explorer, &FileExplorerView::personalMenuRequested,
+            m_ratingSyncController, &RatingSyncController::appendTrackPersonalMenu);
         connect(explorer, &FileExplorerView::fileRatingReviewRequested,
             m_ratingSyncController, &RatingSyncController::reviewFileRatings);
     }
@@ -2339,6 +2352,10 @@ MusicExplorerView *MainWindow::ensureMusicExplorerView()
     connect(m_musicExplorerView, &MusicExplorerView::albumAddToPlaylistRequested, this, [this](const QStringList &titles) {
         readArtistTracks(m_currentArtist, titles, [this](QVector<Track> tracks) { openAddToPlaylistDialog(tracks); });
     });
+    connect(m_musicExplorerView->trackNavigationWidget(), &TrackTable::personalMenuRequested,
+        m_ratingSyncController, &RatingSyncController::appendTrackPersonalMenu);
+    connect(m_musicExplorerView, &MusicExplorerView::releaseRatingMenuRequested,
+        m_ratingSyncController, &RatingSyncController::appendReleaseRatingMenu);
     connect(m_musicExplorerView, &MusicExplorerView::albumRatingChanged, this, &MainWindow::applyAlbumRating);
     connect(m_musicExplorerView, &MusicExplorerView::trackActivated, this, &MainWindow::appendAndPlayTrack);
     connect(m_musicExplorerView, &MusicExplorerView::trackPlayNextRequested, this, [this](const QVector<Track> &tracks) {
@@ -2546,6 +2563,8 @@ PlaylistView *MainWindow::ensurePlaylistView()
             enqueueTracksFromMenu(tracks, next ? QueueAddMode::PlayNext : QueueAddMode::Append, temporary);
         });
     connect(m_playlistView, &PlaylistView::coreAddToPlaylistRequested, this, &MainWindow::openAddToPlaylistDialog);
+    connect(m_playlistView, &PlaylistView::personalMenuRequested,
+        m_ratingSyncController, &RatingSyncController::appendTrackPersonalMenu);
     connect(m_playlistView, &PlaylistView::coreRatingRequested, this, [this](const Track &track, int rating) {
         applyTrackRating(track, rating, QStringLiteral("playlist"));
     });
@@ -5248,6 +5267,7 @@ void MainWindow::presentNowPlaying(const Track &track)
         subtitle += QStringLiteral(" (%1)").arg(year);
     }
     m_playerBar->setTrackInfo(title, subtitle, track.effectiveRating0To100);
+    m_ratingSyncController->presentTrack(track);
     m_rightSidebar->setTrackInfo(track);
     // MPRIS is NOT mirrored here: AppCore's currentTrackChanged wiring owns
     // that (MprisService::setTrack re-queries the DB per call). Rating updates
@@ -5278,6 +5298,7 @@ void MainWindow::presentCurrentTrackUpdate(const Track &track)
 void MainWindow::clearPresentedTrack()
 {
     m_playerBar->setTrackText({});
+    m_ratingSyncController->presentTrack({});
     m_playerBar->setAlbumArt(QString());
     m_rightSidebar->setTrackInfo({});
     refreshPlaylistNowPlaying();

@@ -66,6 +66,7 @@ public:
     void setTrackFlagResolver(std::function<bool(const Track &, const QString &)> resolver);
 
 signals:
+    void personalMenuRequested(class QMenu &menu, const Track &track);
     void trackActivated(const Track &track);
     void playNextRequested(const QVector<Track> &tracks);
     void addToQueueRequested(const QVector<Track> &tracks);

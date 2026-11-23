@@ -71,6 +71,7 @@ public:
     QVector<Search::MatchDocument> searchDocuments() const;
 
 signals:
+    void releaseRatingMenuRequested(class QMenu &menu, const QString &release, const QString &title);
     void albumSelectionToggled(const QString &albumTitle);
     void albumSelectionCleared();
     void albumSelectionNarrowRequested(const QStringList &albumTitles);

@@ -77,6 +77,7 @@ public:
     TrackTable *inlineTrackTableForTests() const { return m_inlineTrackTable; }
 
 signals:
+    void releaseRatingMenuRequested(class QMenu &menu, const QString &release, const QString &title);
     void albumPlayNextRequested(const QString &albumTitle);
     void albumPlayReplaceRequested(const QStringList &albumTitles);
     void albumAddToQueueRequested(const QString &albumTitle);

@@ -34,20 +34,31 @@ automatic metadata lookup ever changes files on disk.
 
 The single, deliberate exception is **rating tag writes**:
 
-- Setting a local track rating queues its background tag write. There is no
-  separate tag-sync enable switch. `Library > Rating tags` also offers explicit
-  sync and retry actions. Clearing an application rating removes its override
-  and pending write; it does not erase an existing rating tag from the file.
+- In a legacy profile, setting a local track rating queues a background tag
+  write. **File → Rating tags** offers explicit sync and retry actions.
+  Clearing the application override removes its pending write and preserves
+  any existing file tag.
 - They are narrow: only the rating field is touched. No other tag, no file
   structure, no artwork.
 - They are verified: every write is confirmed by re-reading the file, and a
   failed or unwritable write is kept pending for retry rather than silently
   dropped.
 
-Rating edits always land in the application database first, so the database — not
-your files — is the source of truth. Tag writes only ever mirror that state back
-out following a rating edit or explicit sync action. A write that finishes after
-a newer edit cannot remove that edit's pending write or overwrite its UI value.
+A legacy rating edit lands in the application database first. A pending,
+failed or blocked tag write keeps the edited value visible. When no such write
+is held, the latest scanned tag is the effective rating if present. The stored
+application value is the fallback. An external tag change can therefore change
+the displayed rating after a scan. A completed write cannot replace a newer
+edit or clear its pending write.
+
+In an isolated Core profile, the recording’s accepted personal rating
+revisions determine its active score, clear or withheld state. A scanned file
+rating can supply the display before any personal revision is observed.
+Imported revisions and file observations preserve their own origins. A
+deliberate local recording edit can prepare guarded per-file mirror intents.
+Each file keeps its captured value until a write is authorized and verified.
+A release rating belongs to the release. Like, dislike and clear preference
+revisions belong to a separate annotation and prepare no file writes.
 
 Missing files are marked missing rather than deleted from the database until you
 explicitly choose `Library > Remove missing tracks`. Missing-file detection

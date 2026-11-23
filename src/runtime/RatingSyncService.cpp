@@ -72,7 +72,7 @@ void RatingSyncService::selectTrackForRating(QString path, std::function<void(Tr
 }
 
 void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std::function<void(RatingEditAck)> reply,
-    QString surface, std::function<bool()> stillCurrent)
+    QString surface, std::function<bool()> stillCurrent, std::optional<std::uint64_t> frontier)
 {
     using namespace muzaiten::domain;
     const auto reject = [reply](QString error) { reply({std::move(error), {}, {}, {}, -1}); };
@@ -90,8 +90,7 @@ void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std:
     auto previous = std::make_shared<std::optional<unsigned>>();
     const auto id = muzaiten::musicdata::TypeId::mint("edit").format();
     const auto at = QDateTime::currentMSecsSinceEpoch();
-    const auto recording = track.localCatalogue && track.localCatalogue->albumKey.isEmpty()
-        ? track.localCatalogue->recording.toStdString() : std::string{};
+    const auto recording = track.localCatalogue ? track.localCatalogue->recording.toStdString() : std::string{};
     auto read = m_coreOwner->readPair(this, [path, selected, previous, held = *track.localFile, recording]
         (const PairedRead &snapshot, const auto &) -> CoreResult<void> {
         auto selection = snapshot.core.ratingSelection(path);
@@ -114,7 +113,7 @@ void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std:
         }
         *selected = std::move(*selection);
         return {};
-    }, [this, selected, previous, reply, reject, id, at, rating, track, surface = std::move(surface), stillCurrent = std::move(stillCurrent)](CoreResult<PairedCut> result) {
+    }, [this, selected, previous, reply, reject, id, at, rating, track, surface = std::move(surface), stillCurrent = std::move(stillCurrent), frontier](CoreResult<PairedCut> result) {
         if (!result) {
             reject(QString::fromStdString(result.error().detail));
             return;
@@ -128,7 +127,7 @@ void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std:
             return;
         }
         const RatingEdit value{rating < 0 ? std::nullopt : std::optional(static_cast<unsigned>(rating))};
-        auto sent = m_coreOwner->submit(this, {id, EditLocalRating{**selected, at, value}, {}},
+        auto sent = m_coreOwner->submit(this, {id, EditLocalRating{**selected, at, value}, frontier},
             [this, reply, reject, selected, previous, id, track, surface, rating](CoreResult<CoreCommandOutcome> saved) {
                 if (!saved) {
                     reject(QString::fromStdString(saved.error().detail));
@@ -153,6 +152,43 @@ void RatingSyncService::applyIsolatedRating(const Track &track, int rating, std:
         if (!sent) reject(QString::fromStdString(sent.error().detail));
     });
     if (!read) reject(QString::fromStdString(read.error().detail));
+}
+
+void RatingSyncService::editPersonalAnnotation(QString subject, const QString &preference, int rating,
+    std::optional<std::uint64_t> frontier, std::function<void(QString, QString)> reply)
+{
+    using namespace muzaiten::domain;
+    const auto reject = [reply](const QString &why) { reply({}, why); };
+    if (!m_coreOwner || m_stopping) return reject(QStringLiteral("Core annotations are unavailable"));
+    if (subject.isEmpty()) return reject(QStringLiteral("Select an accepted Core subject"));
+    const auto core = CoreStore::open(m_coreOwner->ratingCorePath());
+    if (!core) return reject(QStringLiteral("Core recordings are unavailable"));
+    const auto installation = core->installation();
+    const auto held = core->find(subject.toStdString());
+    const bool isRating = preference.isEmpty();
+    if (!installation || !held || !*held
+        || ((*held)->kind != "recording" && !(isRating && (*held)->kind == "release")))
+        return reject(QStringLiteral("Unknown Core annotation subject"));
+    if (isRating ? (rating < -1 || rating > 100)
+                 : (preference != QLatin1String("like") && preference != QLatin1String("dislike")
+                     && preference != QLatin1String("clear")))
+        return reject(QStringLiteral("Invalid personal annotation"));
+    const auto id = muzaiten::musicdata::TypeId::mint("edit").format();
+    const auto at = QDateTime::currentMSecsSinceEpoch();
+    EditAnnotation edit{installation->listener, subject.toStdString(), at, RatingEdit{
+        rating < 0 ? std::nullopt : std::optional(static_cast<unsigned>(rating))}};
+    if (!isRating) {
+        PreferenceEdit value;
+        if (preference == QLatin1String("like")) value.preference = Preference::Like;
+        if (preference == QLatin1String("dislike")) value.preference = Preference::Dislike;
+        edit.value = value;
+    }
+    const auto result = m_coreOwner->submit(this, CoreCommand{id, std::move(edit), frontier},
+        [reply, reject, id](CoreResult<CoreCommandOutcome> saved) {
+            if (!saved) return reject(QString::fromStdString(saved.error().detail));
+            reply(QString::fromStdString(id), {});
+        });
+    if (!result) reject(QString::fromStdString(result.error().detail));
 }
 
 void RatingSyncService::review(std::optional<std::int64_t> before, ReviewReply reply)

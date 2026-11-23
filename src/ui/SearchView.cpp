@@ -815,6 +815,7 @@ void SearchView::showContextMenu(const QPoint &pos)
     state.neverRadioChecked = allFlagged(QStringLiteral("never_radio"));
     state.noLearnChecked = allFlagged(QStringLiteral("no_learn"));
     TrackMenuSections::appendTrackSections(menu, callbacks, state);
+    if (targets.size() == 1) emit personalMenuRequested(menu, single);
     if (single.localFile) {
         auto *ratingMenu = menu.addMenu(QStringLiteral("Rating"));
         connect(ratingMenu->addAction(QStringLiteral("Clear rating")), &QAction::triggered, this,

@@ -574,6 +574,8 @@ public:
             // Surface the original imported string (kept even after a match/replace)
             // alongside any free-form comment.
             QStringList parts;
+            if (index.column() == RatingColumn && !item.occurrenceId.isEmpty() && item.effectiveRating0To100 >= 0)
+                parts << StarRating::exactText(item.effectiveRating0To100);
             if (!item.sourceText.isEmpty()) {
                 parts << QStringLiteral("Imported as: %1").arg(item.sourceText);
             }
@@ -2160,6 +2162,16 @@ void PlaylistView::showItemMenu(const QPoint &pos)
     state.neverRadioChecked = allFlagged(QStringLiteral("never_radio"));
     state.noLearnChecked = allFlagged(QStringLiteral("no_learn"));
     TrackMenuSections::appendTrackSections(menu, callbacks, state);
+    if (item && selectedPaths.size() <= 1) {
+        if (const auto track = m_trackCache.constFind(item->occurrenceId); track != m_trackCache.cend())
+            emit personalMenuRequested(menu, *track);
+        else if (!item->recordingId.isEmpty()) {
+            Track unresolved;
+            unresolved.title = item->titleSnapshot;
+            unresolved.localCatalogue.emplace().recording = item->recordingId;
+            emit personalMenuRequested(menu, unresolved);
+        }
+    }
 
     if (!menu.actions().isEmpty() && !menu.actions().last()->isSeparator()) {
         menu.addSeparator();

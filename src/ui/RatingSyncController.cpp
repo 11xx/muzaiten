@@ -7,6 +7,10 @@
 #include "ui/PlaylistView.h"
 #include "ui/MusicExplorerView.h"
 #include "ui/QueueStore.h"
+#include "ui/PlayerBar.h"
+#include "ui/StarRating.h"
+#include "player/PlayerCore.h"
+#include "musicdata/ReaderRules.h"
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFileInfo>
@@ -14,6 +18,8 @@
 #include <QInputDialog>
 #include <QLabel>
 #include <QMessageBox>
+#include <QMenu>
+#include <QTreeWidget>
 #include <QPushButton>
 #include <QStatusBar>
 #include <QTableWidget>
@@ -316,8 +322,353 @@ RatingSyncController::RatingSyncController(MainWindow &window) : QObject(&window
     });
 }
 RatingSyncController::~RatingSyncController() = default;
+namespace {
+
+using namespace muzaiten::domain;
+
+QString recordingOf(const Track &track)
+{
+    return track.localCatalogue ? track.localCatalogue->recording : QString();
+}
+
+QString stateText(PersonalState state)
+{
+    switch (state) {
+    case PersonalState::Unobserved: return QStringLiteral("Never set");
+    case PersonalState::Cleared: return QStringLiteral("Cleared");
+    case PersonalState::Erased: return QStringLiteral("Erased");
+    case PersonalState::Withheld: return QStringLiteral("Withheld");
+    case PersonalState::Set: return QStringLiteral("Set");
+    }
+    return {};
+}
+
+QString ratingDescription(const PersonalView &view, const Track &track)
+{
+    const auto &active = view.active;
+    auto text = active.score ? StarRating::exactText(*active.score) : stateText(active.state);
+    if (active.state == PersonalState::Unobserved && track.rating0To100 >= 0)
+        text += QStringLiteral(" (%1 from file)").arg(StarRating::exactText(track.rating0To100));
+    return view.ratings.conflict() ? QStringLiteral("Rating conflict · %1 active").arg(text)
+                                  : QStringLiteral("Rating · %1").arg(text);
+}
+
+QString activeRatingReason(RatingReason reason)
+{
+    switch (reason) {
+    case RatingReason::OriginPreference: return QStringLiteral("The preferred origin supplied the active value.");
+    case RatingReason::Time: return QStringLiteral("The most recent usable time determined the active value.");
+    case RatingReason::AllCleared: return QStringLiteral("The remaining revisions have no numeric score.");
+    case RatingReason::NumberOverClear: return QStringLiteral("A numeric score takes precedence among the remaining revisions.");
+    case RatingReason::Highest: return QStringLiteral("The highest remaining score is active.");
+    case RatingReason::Id: return QStringLiteral("The revision ID broke the tie.");
+    case RatingReason::Causal:
+    case RatingReason::None: return {};
+    }
+    return {};
+}
+
+QString preferenceDescription(const PreferenceView &view)
+{
+    if (view.group.conflict()) return QStringLiteral("Preference conflict");
+    if (!view.value) return QStringLiteral("Preference · %1").arg(stateText(view.state));
+    return *view.value == Preference::Like ? QStringLiteral("Preference · Liked") : QStringLiteral("Preference · Disliked");
+}
+
+bool sameSelection(const Track &a, const Track &b)
+{
+    return a.queueOccurrenceId == b.queueOccurrenceId && a.path == b.path
+        && a.localCatalogue == b.localCatalogue && a.localFile == b.localFile;
+}
+
+QString headValue(const AnnotationHead &head)
+{
+    using namespace muzaiten::musicdata;
+    if (head.state != PersonalState::Set || !head.value) return stateText(head.state);
+    if (const auto *value = get<std::uint64_t>(&*head.value)) return StarRating::exactText(static_cast<int>(*value));
+    if (const auto *value = get<std::string>(&*head.value))
+        return *value == "like" ? QStringLiteral("Like") : QStringLiteral("Dislike");
+    return stateText(head.state);
+}
+
+} // namespace
+
+void RatingSyncController::presentTrack(const Track &track)
+{
+    if (!m_window.m_core->environment().selectedHistory) return;
+    const auto revision = ++m_playerRead;
+    auto *bar = m_window.m_playerBar;
+    if (revision == 1 || !sameSelection(track, m_presentedTrack)) bar->setPersonalControls(true);
+    m_presentedTrack = track;
+    auto *reader = m_window.m_libraryReader;
+    reader->supersede(this, revision);
+    if (recordingOf(track).isEmpty() && !track.localFile) {
+        if (!track.path.isEmpty()) {
+            PlayerBar::PersonalControls ui{};
+            ui.rating = Rating::unset;
+            ui.ratingDescription = QStringLiteral("Select the file to set a Core rating");
+            ui.rate = [this, track](int value) { applyTrackRating(track, value, QStringLiteral("player_bar")); };
+            bar->setPersonalControls(true, std::move(ui));
+        }
+        return;
+    }
+    reader->personalAnnotations(this, revision, recordingOf(track), track, [this, track, revision, bar](auto result) {
+        if (revision != m_playerRead || !sameSelection(track, m_window.m_player->currentTrack())) return;
+        if (!result.ok()) {
+            bar->setPersonalControls(true);
+            return;
+        }
+        const auto &snapshot = *result.value;
+        const auto &view = *snapshot.view;
+        const bool liked = view.preference.value == Preference::Like;
+        const bool disliked = view.preference.value == Preference::Dislike;
+        PlayerBar::PersonalControls ui{};
+        ui.rating = view.active.score ? static_cast<int>(*view.active.score)
+            : view.active.state == PersonalState::Unobserved ? track.rating0To100 : Rating::unset;
+        ui.ratingDescription = ratingDescription(view, track);
+        ui.preferenceDescription = preferenceDescription(view.preference);
+        ui.detailsAction = view.ratings.conflict() ? QStringLiteral("Rating conflict")
+            : view.preference.group.conflict() ? QStringLiteral("Preference conflict")
+            : view.active.state == PersonalState::Withheld || view.preference.state == PersonalState::Withheld
+                ? QStringLiteral("Withheld") : QStringLiteral("Details");
+        if (!view.ratings.conflict()) {
+            ui.rate = [this, track, snapshot](int value) {
+                save(track, snapshot, {}, value, QStringLiteral("player_bar"), true);
+            };
+        }
+        if (!view.preference.group.conflict()) {
+            ui.heartAction = liked ? QStringLiteral("Clear like") : QStringLiteral("Like");
+            ui.heart = [this, track, snapshot, liked] {
+                save(track, snapshot, liked ? QStringLiteral("clear") : QStringLiteral("like"), -1, {}, true);
+            };
+            if (disliked) ui.clearDislike = [this, track, snapshot] {
+                save(track, snapshot, QStringLiteral("clear"), -1, {}, true);
+            };
+            ui.preferenceMenu = [this, track, snapshot](QMenu &menu) {
+                menu.addSection(preferenceDescription(snapshot.view->preference));
+                appendPreferenceActions(menu, track, snapshot, true);
+            };
+        }
+        ui.inspect = [this, track, snapshot] { inspect(track, snapshot); };
+        bar->setPersonalControls(true, std::move(ui));
+    });
+}
+
+void RatingSyncController::appendPreferenceActions(QMenu &menu, const Track &track, const Snapshot &snapshot, bool player)
+{
+    const auto &preference = snapshot.view->preference;
+    if (preference.group.conflict()) return;
+    const auto add = [&](const QString &label, const QString &value) {
+        menu.addAction(label, this, [this, track, snapshot, value, player] {
+            save(track, snapshot, value, -1, {}, player);
+        });
+    };
+    if (preference.value != Preference::Like) add(QStringLiteral("♡  Like"), QStringLiteral("like"));
+    if (preference.value != Preference::Dislike) add(QStringLiteral("Dislike"), QStringLiteral("dislike"));
+    if (preference.value) {
+        add(preference.value == Preference::Like ? QStringLiteral("Clear like") : QStringLiteral("Clear dislike"),
+            QStringLiteral("clear"));
+    }
+}
+
+void RatingSyncController::appendTrackPersonalMenu(QMenu &menu, const Track &track)
+{
+    if (!m_window.m_core->environment().selectedHistory || (recordingOf(track).isEmpty() && !track.localFile)) return;
+    auto *personal = menu.addMenu(QStringLiteral("Rating && preference"));
+    personal->addAction(QStringLiteral("Loading Core annotations…"))->setEnabled(false);
+    m_window.m_libraryReader->personalAnnotations(personal, 1, recordingOf(track), track, [this, personal, track](auto result) {
+        personal->clear();
+        if (!result.ok()) {
+            personal->addAction(QStringLiteral("Core annotations unavailable"))->setEnabled(false);
+            return;
+        }
+        const auto &snapshot = *result.value;
+        const auto &view = *snapshot.view;
+        personal->addSection(preferenceDescription(view.preference));
+        appendPreferenceActions(*personal, track, snapshot, false);
+        const auto details = view.ratings.conflict() ? QStringLiteral("Rating conflict…")
+            : view.preference.group.conflict() ? QStringLiteral("Preference conflict…") : QStringLiteral("Rating and preference details…");
+        personal->addAction(details, this, [this, track, snapshot] { inspect(track, snapshot); });
+        if (view.active.score && !view.ratings.conflict())
+            personal->addAction(QStringLiteral("Clear rating"), this, [this, track, snapshot] {
+                save(track, snapshot, {}, Rating::unset, QStringLiteral("track_menu"));
+            });
+    });
+}
+
+void RatingSyncController::appendReleaseRatingMenu(QMenu &menu, const QString &release, const QString &title)
+{
+    if (!m_window.m_core->environment().selectedHistory || !release.startsWith(QLatin1String("release_"))) return;
+    Track display;
+    display.title = title;
+    auto *rating = menu.addMenu(QStringLiteral("Release rating"));
+    rating->addAction(QStringLiteral("Loading Core rating…"))->setEnabled(false);
+    m_window.m_libraryReader->personalAnnotations(rating, 1, release, {}, [this, rating, display](auto result) {
+        rating->clear();
+        if (!result.ok()) {
+            rating->addAction(QStringLiteral("Core rating unavailable"))->setEnabled(false);
+            return;
+        }
+        const auto &snapshot = *result.value;
+        rating->addSection(ratingDescription(*snapshot.view, display));
+        rating->addAction(snapshot.view->ratings.conflict() ? QStringLiteral("Rating conflict…") : QStringLiteral("Rating details…"),
+            this, [this, display, snapshot] { inspect(display, snapshot); });
+        if (!snapshot.view->ratings.conflict()) {
+            for (int value = 10; value <= 100; value += 10) {
+                rating->addAction(StarRating::exactText(value), this, [this, display, snapshot, value] {
+                    save(display, snapshot, {}, value);
+                });
+            }
+            if (snapshot.view->active.score) rating->addAction(QStringLiteral("Clear rating"), this, [this, display, snapshot] {
+                save(display, snapshot, {}, Rating::unset);
+            });
+        }
+    });
+}
+
+void RatingSyncController::inspect(Track track, Snapshot snapshot)
+{
+    auto *dialog = new QDialog(&m_window);
+    dialog->setWindowTitle(QStringLiteral("Rating and preference"));
+    dialog->setObjectName(QStringLiteral("personalAnnotationDetails"));
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    auto *layout = new QVBoxLayout(dialog);
+    auto *title = new QLabel(track.title.isEmpty() ? track.filename : track.title, dialog);
+    title->setTextFormat(Qt::PlainText);
+    title->setWordWrap(true);
+    layout->addWidget(title);
+
+    const auto &view = *snapshot.view;
+    const bool release = view.subject.starts_with("release_");
+    auto *coordinate = new QLabel(QString::fromStdString(view.subject), dialog);
+    coordinate->setTextFormat(Qt::PlainText);
+    coordinate->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    layout->addWidget(coordinate);
+    const auto section = [&](const AnnotationView &group, const QString &description, bool preference) {
+        auto *status = new QLabel(description, dialog);
+        status->setTextFormat(Qt::PlainText);
+        layout->addWidget(status);
+        if (group.heads.empty()) return;
+        auto *heads = new QTreeWidget(dialog);
+        heads->setRootIsDecorated(false);
+        heads->setHeaderLabels({QStringLiteral("Value"), QStringLiteral("Origin"), QStringLiteral("Revision"), QStringLiteral("Subject")});
+        heads->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+        heads->header()->setSectionResizeMode(QHeaderView::ResizeToContents);
+        heads->header()->setStretchLastSection(false);
+        for (const auto &head : group.heads) {
+            auto *item = new QTreeWidgetItem(heads, {headValue(head), QString::fromStdString(head.origin),
+                QString::fromStdString(head.id), QString::fromStdString(head.key.subject)});
+            item->setToolTip(1, item->text(1));
+        }
+        if (!group.conflict()) heads->setMaximumHeight(96);
+        layout->addWidget(heads);
+
+        if (!group.conflict()) return;
+        auto *resolve = new QPushButton(preference ? QStringLiteral("Resolve preference with selected value")
+                                                   : QStringLiteral("Resolve rating with selected value"), dialog);
+        resolve->setEnabled(false);
+        const auto selected = [heads, stored = snapshot.view, preference]() -> const AnnotationHead * {
+            const int index = heads->indexOfTopLevelItem(heads->currentItem());
+            if (index < 0) return nullptr;
+            const auto &revisions = preference ? stored->preference.group.heads : stored->ratings.heads;
+            const auto &head = revisions[index];
+            return head.state == PersonalState::Set || head.state == PersonalState::Cleared ? &head : nullptr;
+        };
+        connect(heads, &QTreeWidget::currentItemChanged, resolve, [selected, resolve] {
+            resolve->setEnabled(selected() != nullptr);
+        });
+        connect(resolve, &QPushButton::clicked, dialog, [this, dialog, track, snapshot, preference, selected] {
+            const auto head = selected();
+            if (!head) return;
+            QString pref;
+            int rating = Rating::unset;
+            if (preference) {
+                pref = head->value ? QString::fromStdString(*muzaiten::musicdata::get<std::string>(&*head->value))
+                                   : QStringLiteral("clear");
+            } else if (head->value) {
+                rating = static_cast<int>(*muzaiten::musicdata::get<std::uint64_t>(&*head->value));
+            }
+            save(track, snapshot, pref, rating, QStringLiteral("conflict_resolution"));
+            dialog->accept();
+        });
+        auto *clear = new QPushButton(preference ? QStringLiteral("Resolve by clearing preference")
+                                                 : QStringLiteral("Resolve by clearing rating"), dialog);
+        connect(clear, &QPushButton::clicked, dialog, [this, dialog, track, snapshot, preference] {
+            save(track, snapshot, preference ? QStringLiteral("clear") : QString(), Rating::unset,
+                QStringLiteral("conflict_resolution"));
+            dialog->accept();
+        });
+        auto *actions = new QHBoxLayout;
+        actions->addWidget(resolve);
+        actions->addWidget(clear);
+        actions->addStretch();
+        layout->addLayout(actions);
+    };
+    if (view.ratings.conflict()) {
+        const auto reason = activeRatingReason(view.active.reason);
+        if (!reason.isEmpty()) layout->addWidget(new QLabel(reason, dialog));
+    }
+    section(view.ratings, ratingDescription(view, track), false);
+    if (!release) section(view.preference.group, preferenceDescription(view.preference), true);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, dialog);
+    connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+    dialog->resize(900, view.ratings.conflict() || view.preference.group.conflict() ? 460 : 260);
+    dialog->open();
+}
+
+void RatingSyncController::save(Track track, const Snapshot &snapshot, const QString &preference, int rating,
+    const QString &source, bool player)
+{
+    const auto subject = QString::fromStdString(snapshot.view->subject);
+    m_window.m_core->post([receiver = QPointer(this), track = std::move(track), subject, preference, rating, source,
+                           frontier = snapshot.frontier, player](AppCore &core) {
+        const auto reply = [receiver](const QString &error) {
+            if (error.isEmpty() || !receiver) return;
+            QMetaObject::invokeMethod(receiver, [receiver, error] {
+                if (!receiver) return;
+                receiver->m_window.statusBar()->showMessage(QStringLiteral("Personal edit could not be saved. %1").arg(error), 10000);
+                receiver->presentTrack(receiver->m_window.m_player->currentTrack());
+            }, Qt::QueuedConnection);
+        };
+        const auto current = [&core, track] { return sameSelection(track, core.player()->currentTrack()); };
+        if (player && !current()) return reply(QStringLiteral("The current track changed"));
+        if (preference.isEmpty() && track.localFile) {
+            core.ratingSyncService()->applyIsolatedRating(track, rating, [reply](RatingEditAck result) {
+                reply(result.error);
+            }, source, player ? std::function<bool()>(current) : std::function<bool()>(), frontier);
+        } else {
+            core.ratingSyncService()->editPersonalAnnotation(subject, preference, rating, frontier, [reply](QString, QString error) { reply(error); });
+        }
+    });
+}
+
+void RatingSyncController::applyCoreRating(Track track, QString subject, int rating, const QString &source)
+{
+    auto *request = new QObject(this);
+    m_window.m_libraryReader->personalAnnotations(request, 1, subject, track,
+        [this, request, track, rating, source](auto result) {
+            request->deleteLater();
+            if (!result.ok()) {
+                m_window.statusBar()->showMessage(QStringLiteral("Core rating unavailable. %1").arg(result.error.message), 10000);
+                return;
+            }
+            auto &snapshot = *result.value;
+            if (snapshot.view->ratings.conflict()) inspect(track, std::move(snapshot));
+            else save(track, snapshot, {}, rating, source);
+        });
+}
+
+void RatingSyncController::applyReleaseRating(const QString &release, int rating)
+{
+    if (release.startsWith(QLatin1String("release_"))) applyCoreRating({}, release, rating, {});
+    else m_window.statusBar()->showMessage(QStringLiteral("Select a Core release to rate it"), 5000);
+}
+
 void RatingSyncController::applyTrackRating(const Track &track, int rating, const QString &source)
 {
+    if (m_window.m_core->environment().selectedHistory && (track.localFile || !recordingOf(track).isEmpty()))
+        return applyCoreRating(track, recordingOf(track), rating, source);
     m_window.m_core->post([track, rating, source, receiver = QPointer(this)](AppCore &core) {
         auto &ratings = *core.ratingSyncService();
         if (!ratings.isolated() || track.localFile) return ratings.applyTrackRating(track, rating, source);

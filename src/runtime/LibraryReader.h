@@ -24,7 +24,7 @@ class Database;
 class PlaylistDatabase;
 class ListenHistoryStore;
 class FeatureStore;
-namespace muzaiten::domain { class CorePath; class HistoryPath; }
+namespace muzaiten::domain { class CorePath; class HistoryPath; struct PersonalView; }
 
 // Frontend dispatcher. Store references exist only inside a worker callback;
 // callbacks return owned values and must not retain a connection or QObject.
@@ -132,6 +132,12 @@ public:
     };
     void corePlaylists(QObject *context, Async::Revision revision, std::optional<QString> playlist, bool includeItems,
         std::function<void(Async::Result<PlaylistSnapshot>)> done);
+    struct PersonalAnnotations {
+        std::shared_ptr<const muzaiten::domain::PersonalView> view;
+        std::uint64_t frontier;
+    };
+    void personalAnnotations(QObject *context, Async::Revision revision, QString subject, Track file,
+        std::function<void(Async::Result<PersonalAnnotations>)> done);
     void supersede(QObject *context, Async::Revision revision);
     void cancel(Async::RequestId request);
     void stop();

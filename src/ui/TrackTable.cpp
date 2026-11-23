@@ -138,8 +138,11 @@ public:
         if (role == TrackIdentityRole) {
             return track.selectionKey().isEmpty() ? QVariant() : track.selectionKey();
         }
-        if (role == Qt::ToolTipRole && track.localCatalogue)
+        if (role == Qt::ToolTipRole && (track.localCatalogue || track.localFile)) {
+            if (index.column() == 0 && track.effectiveRating0To100 >= 0)
+                return StarRating::exactText(track.effectiveRating0To100);
             return track.path;
+        }
         if (role == TrackRole) {
             return QVariant::fromValue(track);
         }
@@ -1082,7 +1085,9 @@ void TrackTable::showCellMenu(const QPoint &pos)
     state.noLearnChecked = allFlagged(QStringLiteral("no_learn"));
     TrackMenuSections::appendTrackSections(menu, callbacks, state);
 
-    if (index.column() == 0 && track.hasUserRating) {
+    if (tracks.size() == 1) emit personalMenuRequested(menu, track);
+
+    if (index.column() == 0 && track.hasUserRating && !track.localFile && !track.localCatalogue) {
         menu.addSeparator();
         QAction *clear = menu.addAction(QStringLiteral("Clear rating override"));
         connect(clear, &QAction::triggered, this, [this, track]() {

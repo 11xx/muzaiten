@@ -48,6 +48,7 @@ enum Roles {
     AlbumYearRole = Qt::UserRole + 13,
     RememberedOutlineRole = Qt::UserRole + 14,
     AlbumKeyRole = Qt::UserRole + 15,
+    CoreReleaseRole = Qt::UserRole + 16,
 };
 
 QString alignmentToString(Qt::Alignment alignment)
@@ -278,6 +279,7 @@ void AlbumGrid::populateItemFromAlbum(QStandardItem *item, const Album &album)
     item->setText(label);
     item->setData(album.title, AlbumTitleRole);
     item->setData(album.selectionKey(), AlbumKeyRole);
+    item->setData(album.browseId.startsWith(QLatin1String("release_")) ? album.browseId : QString(), CoreReleaseRole);
     item->setData(album.albumArtistName, AlbumArtistRole);
     item->setData(album.effectiveRating0To100, RatingRole);
     item->setData(StarRating::unset, HoverRatingRole);
@@ -291,7 +293,11 @@ void AlbumGrid::populateItemFromAlbum(QStandardItem *item, const Album &album)
     item->setData(m_effectiveArtSize, ArtSizeRole);
     item->setData(QSize(m_effectiveCellWidth, m_effectiveCellHeight), Qt::SizeHintRole);
     const auto count = QStringLiteral("%1 tracks").arg(album.trackCount);
-    item->setToolTip(album.browseDetail.isEmpty() ? count : count + u'\n' + album.browseDetail);
+    QStringList details{count};
+    if (album.effectiveRating0To100 >= 0 && album.browseId.startsWith(QLatin1String("release_")))
+        details << StarRating::exactText(album.effectiveRating0To100);
+    if (!album.browseDetail.isEmpty()) details << album.browseDetail;
+    item->setToolTip(details.join(u'\n'));
 }
 
 void AlbumGrid::appendNextAlbumBatch()
@@ -959,14 +965,20 @@ void AlbumGrid::showContextMenu(const QPoint &pos)
         }
     }
 
-    if (index.isValid() && index.data(HasUserRatingRole).toBool()) {
-        menu.addSeparator();
-        QAction *clear = menu.addAction(QStringLiteral("Clear album rating override"));
-        connect(clear, &QAction::triggered, this, [this, index]() {
-            emit albumRatingChanged(index.data(AlbumArtistRole).toString(), index.data(AlbumKeyRole).toString(), StarRating::unset);
-        });
+    if (index.isValid()) {
+        const auto key = index.data(AlbumKeyRole).toString();
+        const auto release = index.data(CoreReleaseRole).toString();
+        if (!release.isEmpty()) {
+            emit releaseRatingMenuRequested(menu, release, index.data(AlbumTitleRole).toString());
+        } else if (index.data(HasUserRatingRole).toBool()) {
+            menu.addSeparator();
+            QAction *clear = menu.addAction(QStringLiteral("Clear album rating override"));
+            const auto artist = index.data(AlbumArtistRole).toString();
+            connect(clear, &QAction::triggered, this, [this, artist, key] {
+                emit albumRatingChanged(artist, key, StarRating::unset);
+            });
+        }
     }
-
     menu.exec(viewport()->mapToGlobal(pos));
 }
 

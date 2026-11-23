@@ -381,6 +381,30 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
     if (artist == owned.browse.artists.cend()) return result;
     if (query.page == Page::Albums) {
         for (const auto &album : artist->albums) result.albums.push_back(album.display);
+        const auto install = requireRead(core.installation());
+        std::vector<std::string> subjects;
+        QVector<qsizetype> rows;
+        const auto applyRatings = [&] {
+            if (subjects.empty() || cancelled()) return;
+            const auto views = requireRead(core.personalViews(install.listener, subjects, {}, {{}, cancelled}));
+            for (qsizetype i = 0; i < rows.size(); ++i) {
+                auto &album = result.albums[rows[i]];
+                const auto &view = views[i];
+                album.effectiveRating0To100 = view.active.score ? static_cast<int>(*view.active.score) : Rating::unset;
+                album.hasUserRating = view.active.state == PersonalState::Set;
+            }
+            subjects.clear();
+            rows.clear();
+        };
+        for (qsizetype row = 0; row < result.albums.size(); ++row) {
+            if (cancelled()) return {};
+            const auto &key = result.albums[row].browseId;
+            if (!key.startsWith(QLatin1String("release_"))) continue;
+            subjects.push_back(key.toStdString());
+            rows.push_back(row);
+            if (subjects.size() == maxCoreViewPage) applyRatings();
+        }
+        applyRatings();
         return result;
     }
     if (query.albums.isEmpty()) {
@@ -617,6 +641,34 @@ Async::RequestId LibraryReader::playlistItems(QObject *context, Async::Revision 
             items[i].effectiveRating0To100 = tracks.at(i).effectiveRating0To100;
         return items;
     }, std::move(done));
+}
+
+void LibraryReader::personalAnnotations(QObject *context, Async::Revision revision, QString subject, Track file,
+    std::function<void(Async::Result<PersonalAnnotations>)> done)
+{
+    Q_ASSERT(m_catalogue);
+    auto result = std::make_shared<PersonalAnnotations>();
+    m_impl->workers.submitCancellable(context, revision,
+        [path = m_catalogue, result, subject = std::move(subject), file = std::move(file)]
+        (ReadStores &, const auto &cancelled) {
+            const auto core = requireRead(CoreStore::open(*path));
+            const auto install = requireRead(core.installation());
+            auto original = subject.toStdString();
+            if (original.empty() && file.localFile) {
+                const auto native = QFile::encodeName(file.path).toStdString();
+                if (representablePath(native) != file.path) throw AsyncStoreRejection("The file has no Core recording");
+                const auto held = requireRead(core.ratingSelection(native));
+                if (!held || held->file != file.localFile->id.toStdString()
+                    || held->version != file.localFile->placementVersion || held->selectedSource != file.localFile->observed)
+                    throw AsyncStoreRejection("The selected Core file or binding has changed");
+                original = held->recording;
+            }
+            const std::array subjects{std::move(original)};
+            auto views = requireRead(core.personalViews(install.listener, subjects, {}, {{}, cancelled}));
+            *result = {std::make_shared<const PersonalView>(std::move(views.front())), install.frontier};
+        }, [result, done = std::move(done)](auto id, auto completedRevision, auto status, auto error) {
+            done(localResult(id, completedRevision, status, std::move(error), std::move(*result)));
+        });
 }
 
 void LibraryReader::supersede(QObject *context, Async::Revision revision)

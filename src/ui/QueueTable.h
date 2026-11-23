@@ -67,6 +67,7 @@ public:
     void setRadioActive(bool active) { m_radioActive = active; }
 
 signals:
+    void personalMenuRequested(class QMenu &menu, const Track &track);
     void queueCommandRequested(CoreCommand command);
     void trackActivated(int index);
     void startRadioRequested(const QVector<Track> &tracks);

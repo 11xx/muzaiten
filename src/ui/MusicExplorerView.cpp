@@ -184,7 +184,11 @@ public:
     {
         m_album = album;
         const auto count = QStringLiteral("%1 tracks").arg(album.trackCount);
-        setToolTip(album.browseDetail.isEmpty() ? count : count + u'\n' + album.browseDetail);
+        QStringList details{count};
+        if (album.effectiveRating0To100 >= 0 && album.browseId.startsWith(QLatin1String("release_")))
+            details << StarRating::exactText(album.effectiveRating0To100);
+        if (!album.browseDetail.isEmpty()) details << album.browseDetail;
+        setToolTip(details.join(u'\n'));
         update();
     }
 
@@ -1329,6 +1333,7 @@ void MusicExplorerView::showAlbumContextMenu(int row, const QPoint &globalPos)
     connect(addPlaylist, &QAction::triggered, this, [this, album]() { emit albumAddToPlaylistRequested(QStringList{album.selectionKey()}); });
     QAction *startRadio = menu.addAction(QStringLiteral("Start radio from album"));
     connect(startRadio, &QAction::triggered, this, [this, album]() { emit albumStartRadioRequested(album.selectionKey()); });
+    emit releaseRatingMenuRequested(menu, album.browseId, album.title);
     menu.exec(globalPos);
 }
 

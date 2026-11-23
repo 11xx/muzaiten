@@ -674,6 +674,8 @@ void FileExplorerView::showContextMenu(const QPoint &pos)
     state.trackCount = static_cast<int>(tracks.size());
     TrackMenuSections::appendTrackSections(menu, callbacks, state);
 
+    if (tracks.size() == 1) emit personalMenuRequested(menu, tracks.front());
+
     QMenu *ratingMenu = menu.addMenu(QStringLiteral("Rating"));
     if (m_isolatedRatings && tracks.size() == 1) {
         auto *review = ratingMenu->addAction(QStringLiteral("Review file ratings…"));

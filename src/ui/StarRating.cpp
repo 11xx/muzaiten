@@ -35,6 +35,11 @@ QPainterPath starPath(const QRectF &rect)
 
 namespace StarRating {
 
+QString exactText(int rating0To100)
+{
+    return QStringLiteral("%1/100").arg(rating0To100);
+}
+
 QRect ratingRect(const QRect &cellRect, int starSize, int starCount)
 {
     const int totalWidth = starSize * starCount;

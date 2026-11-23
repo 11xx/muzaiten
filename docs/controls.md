@@ -342,6 +342,28 @@ status bar shows one `Scan failed: …` or `Metadata fill stopped: …` message,
 source directory records it as its last-scan status, and a stopped fill waits
 for the next scan instead of retrying the same files.
 
+## Ratings and preferences in an isolated Core profile
+
+The player bar and track stars draw the nearest half star. Hover over the
+stars to read the exact score, such as **85/100**. Clicking a star sets its
+half-star step. The player bar’s **Details** button and the track menu’s
+**Rating & preference** submenu show the exact score and its stored state.
+
+Use the heart to **Like** the playing track. Click a filled heart to **Clear
+like**. The arrow beside the heart opens the preference actions, including
+**Dislike**. A disliked track shows a separate **Clear dislike** control.
+The heart can replace a dislike with a like. The same actions are available
+from a single track’s **Rating & preference** submenu. A cleared preference
+is distinct from a preference that has never been set. Preference edits have
+no effect on star ratings, file tags, radio, collections or provider favourites.
+
+Open **Rating conflict** or **Preference conflict** to see the held values,
+origins and revision IDs. Select a row and choose **Resolve rating with
+selected value** or **Resolve preference with selected value** to commit a
+resolution. **Resolve by clearing rating** and **Resolve by clearing
+preference** are also available. Withheld values appear as withheld. The
+release’s stars and **Release rating** menu edit that release’s own rating.
+
 ## File ratings in the isolated catalogue
 
 Use **File → Rating tags → Pending rating writes** to inspect each file
@@ -357,9 +379,8 @@ In an isolated Core desktop, use a track's rating stars in Browse or
 **Rating** in the Library Explorer or Search row menu. The action checks
 the file identity retained by the selected row and saves the recording
 rating in Core. A view with only a path asks you to confirm the current
-file, title and album before saving the rating. Album-wide ratings and
-playlist changes for Core rows require their own Core services. Track radio
-also waits for the Core radio service when the selection includes a Core file.
+file, title and album before saving the rating. The file’s current capture
+and binding are checked again before a local recording rating commits.
 
 In the pending writes dialog, **Current recording copies** shows local
 files whose captured tags differ from the current recording rating. Open

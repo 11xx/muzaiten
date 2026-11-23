@@ -133,6 +133,7 @@ public slots:
     void moveCurrentItemDown();
 
 signals:
+    void personalMenuRequested(class QMenu &menu, const Track &track);
     void playPathsRequested(const QStringList &paths, int startIndex);
     void addPathsToQueueRequested(const QStringList &paths);
     void playNextPathsRequested(const QStringList &paths);

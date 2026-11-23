@@ -382,7 +382,7 @@ running. Terminal search ignores GUI exclusions.
 | `hz:=44100` | Sample rate = 44100 Hz |
 | `kbps:>320` | Bitrate > 320 kbps |
 | `ch:=2` | Stereo (2 channels) |
-| `rating:>=80` | User rating ≥ 80/100 |
+| `rating:>=80` | Effective rating ≥ 80/100 |
 | `year:>=2000` | Release year ≥ 2000 |
 | `dur:>3:30` | Duration > 3 min 30 sec |
 

@@ -67,6 +67,7 @@ public:
     void setQueueIsPlaylistSourced(bool sourced) { m_queueIsPlaylistSourced = sourced; }
 
 signals:
+    void personalMenuRequested(class QMenu &menu, const Track &track);
     void directoryRequested(const QString &path);
     void trackActivated(const Track &track);
     void playNextRequested(const QVector<Track> &tracks);

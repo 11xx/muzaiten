@@ -481,6 +481,8 @@ public:
 
         const Track &track = m_store->tracks().at(index.row());
         if (role == Qt::ToolTipRole) {
+            if (index.column() == 2 && (track.localCatalogue || track.localFile) && track.effectiveRating0To100 >= 0)
+                return StarRating::exactText(track.effectiveRating0To100);
             if (m_pickReasonResolver) {
                 const QString reason = m_pickReasonResolver(track.path);
                 if (!reason.isEmpty()) {
@@ -1241,6 +1243,8 @@ void QueueTable::showQueueMenu(const QPoint &pos)
     state.noLearnChecked = allFlagged(QStringLiteral("no_learn"));
     state.refreshRadioPicksBelowEnabled = row >= m_store->currentIndex();
     TrackMenuSections::appendTrackSections(menu, callbacks, state);
+
+    if (actionRows.size() == 1) emit personalMenuRequested(menu, track);
 
     if (track.missing) {
         QVector<int> missingRows;

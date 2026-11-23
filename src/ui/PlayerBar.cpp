@@ -112,9 +112,14 @@ public:
         update();
     }
 
-    int rating() const
+    void setPersonal(bool selected, bool editable, const QString &description)
     {
-        return m_rating0To100;
+        m_personal = selected;
+        m_editable = editable;
+        m_hoverRating0To100 = StarRating::unset;
+        setToolTip(description);
+        setAccessibleName(description);
+        update();
     }
 
     std::function<void(int)> ratingChanged;
@@ -122,19 +127,20 @@ public:
 protected:
     void mouseMoveEvent(QMouseEvent *event) override
     {
+        if (!m_editable) return;
         m_hoverRating0To100 = StarRating::ratingFromPosition(StarRating::ratingRect(rect(), 18), event->pos());
         update();
     }
 
     void mousePressEvent(QMouseEvent *event) override
     {
-        if (event->button() != Qt::LeftButton) {
+        if (event->button() != Qt::LeftButton || !m_editable) {
             return;
         }
 
         const int rating = StarRating::ratingFromPosition(StarRating::ratingRect(rect(), 18), event->pos());
         if (rating >= 0) {
-            m_rating0To100 = rating;
+            if (!m_personal) m_rating0To100 = rating;
             m_hoverRating0To100 = StarRating::unset;
             update();
             if (ratingChanged) {
@@ -156,6 +162,8 @@ protected:
     }
 
 private:
+    bool m_personal = false;
+    bool m_editable = true;
     int m_rating0To100 = StarRating::unset;
     int m_hoverRating0To100 = StarRating::unset;
 };
@@ -906,11 +914,44 @@ PlayerBar::PlayerBar(QWidget *parent)
     metaLayout->addLayout(textLayout, 1);
 
     auto *rating = new RatingStrip(this);
+    rating->setObjectName(QStringLiteral("playerRating"));
     rating->ratingChanged = [this](int value) {
-        emit currentTrackRatingChanged(value);
+        if (!m_personalSelected) emit currentTrackRatingChanged(value);
+        else if (m_personal && m_personal->rate) m_personal->rate(value);
     };
     m_rating = rating;
     metaLayout->addWidget(m_rating, 0, Qt::AlignVCenter);
+    const auto addPersonalButton = [this, metaLayout](const QString &name) {
+        auto *button = new QToolButton(this);
+        button->setObjectName(name);
+        button->setAutoRaise(true);
+        button->setFocusPolicy(Qt::StrongFocus);
+        button->hide();
+        metaLayout->addWidget(button, 0, Qt::AlignVCenter);
+        return button;
+    };
+    m_heart = addPersonalButton(QStringLiteral("playerPreference"));
+    m_heart->setPopupMode(QToolButton::MenuButtonPopup);
+    auto *preferenceMenu = new QMenu(m_heart);
+    m_heart->setMenu(preferenceMenu);
+    connect(preferenceMenu, &QMenu::aboutToShow, this, [this, preferenceMenu] {
+        preferenceMenu->clear();
+        if (m_personal && m_personal->preferenceMenu) m_personal->preferenceMenu(*preferenceMenu);
+    });
+    connect(m_heart, &QToolButton::clicked, this, [this] {
+        if (m_personal && m_personal->heart) m_personal->heart();
+    });
+    m_dislike = addPersonalButton(QStringLiteral("playerClearDislike"));
+    m_dislike->setText(QStringLiteral("⊘"));
+    m_dislike->setAccessibleName(QStringLiteral("Clear dislike"));
+    m_dislike->setToolTip(QStringLiteral("Disliked. Clear dislike"));
+    connect(m_dislike, &QToolButton::clicked, this, [this] {
+        if (m_personal && m_personal->clearDislike) m_personal->clearDislike();
+    });
+    m_personalDetails = addPersonalButton(QStringLiteral("playerPersonalDetails"));
+    connect(m_personalDetails, &QToolButton::clicked, this, [this] {
+        if (m_personal && m_personal->inspect) m_personal->inspect();
+    });
     progressLayout->addLayout(metaLayout);
 
     auto *timeline = new QHBoxLayout;
@@ -1189,7 +1230,7 @@ void PlayerBar::setTrackInfo(const QString &title, const QString &subtitle, int 
     m_hasTrack = !title.trimmed().isEmpty();
     m_title->setText(m_hasTrack ? title : QStringLiteral("No track playing"));
     m_subtitle->setText(subtitle);
-    static_cast<RatingStrip *>(m_rating)->setRating(rating0To100);
+    if (!m_personalSelected) static_cast<RatingStrip *>(m_rating)->setRating(rating0To100);
     m_progress->setEnabled(m_hasTrack);
     if (!m_hasTrack) {
         m_trackStartGuardActive = false;
@@ -1198,6 +1239,29 @@ void PlayerBar::setTrackInfo(const QString &title, const QString &subtitle, int 
     }
 }
 
+
+void PlayerBar::setPersonalControls(bool selected, std::optional<PersonalControls> controls)
+{
+    m_personalSelected = selected;
+    m_personal = std::move(controls);
+    const auto &personal = m_personal;
+    auto *rating = static_cast<RatingStrip *>(m_rating);
+    rating->setPersonal(selected, !selected || (personal && personal->rate),
+        personal ? personal->ratingDescription : selected ? QStringLiteral("Core rating unavailable") : QString());
+    if (selected) rating->setRating(personal ? personal->rating : StarRating::unset);
+
+    for (auto *button : {m_heart, m_dislike, m_personalDetails}) button->setDown(false);
+    m_heart->setVisible(personal.has_value() && bool(personal->heart));
+    m_dislike->setVisible(personal.has_value() && bool(personal->clearDislike));
+    m_personalDetails->setVisible(personal.has_value() && bool(personal->inspect));
+    if (!personal) return;
+    m_heart->setText(personal->heartAction == QLatin1String("Clear like") ? QStringLiteral("♥") : QStringLiteral("♡"));
+    m_heart->setAccessibleName(personal->heartAction);
+    m_heart->setToolTip(personal->heartAction + u'\n' + personal->preferenceDescription);
+    m_personalDetails->setText(personal->detailsAction);
+    m_personalDetails->setAccessibleName(personal->detailsAction);
+    m_personalDetails->setToolTip(personal->ratingDescription + u'\n' + personal->preferenceDescription);
+}
 
 void PlayerBar::setScrobbleOffline(bool offline)
 {

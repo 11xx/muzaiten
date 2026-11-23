@@ -2,6 +2,8 @@
 
 #include "player/PlayerCore.h"
 #include "extensions/ExtensionTypes.h"
+#include <functional>
+#include <optional>
 #include <variant>
 
 #include <QElapsedTimer>
@@ -24,6 +26,14 @@ public:
     void setExtensions(const QVector<ExtensionStatus> &extensions);
     void setTrackText(const QString &text);
     void setTrackInfo(const QString &title, const QString &subtitle, int rating0To100);
+    struct PersonalControls {
+        int rating;
+        QString ratingDescription, preferenceDescription, heartAction, detailsAction;
+        std::function<void(int)> rate;
+        std::function<void()> heart, clearDislike, inspect;
+        std::function<void(QMenu &)> preferenceMenu;
+    };
+    void setPersonalControls(bool selected, std::optional<PersonalControls> controls = {});
     void setTrackInfoPaneVisible(bool visible);
     void setScrobbleOffline(bool offline);
     // running: show live status text + Cancel, disable the start actions.
@@ -255,6 +265,11 @@ private:
     QLabel *m_subtitle = nullptr;
     QLabel *m_nowPlaying = nullptr;
     QWidget *m_rating = nullptr;
+    class QToolButton *m_heart = nullptr;
+    class QToolButton *m_dislike = nullptr;
+    class QToolButton *m_personalDetails = nullptr;
+    bool m_personalSelected = false;
+    std::optional<PersonalControls> m_personal;
     AlbumArtView *m_albumArt = nullptr;
     QLabel *m_elapsed = nullptr;
     QLabel *m_duration = nullptr;
