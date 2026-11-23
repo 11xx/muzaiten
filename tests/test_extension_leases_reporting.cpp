@@ -770,6 +770,7 @@ void ExtensionLeasesReportingTest::acknowledgementsAndPlaybackFollowTheRecordedA
     auto *backend = new FakeBackend();
     PlayerCore player(backend);
     player.setMediaResolver(&fx.host->resolver());
+    connect(&player, &PlayerCore::playbackSessionEvent, fx.host.get(), &ExtensionHost::recordSessionEvent);
     auto track = makeExtTrack(id, u"retained-first"_s);
     track.extensionConnectionId = first.id;
     QSignalSpy skipped(&player, &PlayerCore::trackStartSkipped);
@@ -778,6 +779,12 @@ void ExtensionLeasesReportingTest::acknowledgementsAndPlaybackFollowTheRecordedA
     QTRY_COMPARE(skipped.size(), 1);
     QVERIFY(backend->playUrls.isEmpty());
     QVERIFY(readJsonl(resolvePath).isEmpty());
+
+    QTRY_COMPARE(fx.outboxEvents(id).size(), 4);
+    const auto failure = fx.outboxEvents(id).last();
+    QCOMPARE(failure.value(u"reason"_s).toString(), u"resolve_failed"_s);
+    QCOMPARE(failure.value(u"connection"_s).toString(), first.id);
+    QVERIFY(!failure.contains(u"generation"_s));
 
     track.extensionConnectionId = second.id;
     player.resetQueue({track});

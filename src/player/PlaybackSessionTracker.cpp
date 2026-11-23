@@ -56,9 +56,10 @@ QJsonObject PlaybackSessionEvent::toJson() const
         result.insert(QStringLiteral("occurrence_id"), occurrenceId);
     }
     if (sessionGeneration) result.insert(QStringLiteral("session_generation"), static_cast<qint64>(sessionGeneration));
-    if (!connectionId.isEmpty() && connectionGeneration > 0) {
+    if (!connectionId.isEmpty()) {
         result.insert(QStringLiteral("connection"), connectionId);
-        result.insert(QStringLiteral("generation"), connectionGeneration);
+        if (connectionGeneration > 0)
+            result.insert(QStringLiteral("generation"), connectionGeneration);
     }
     if (!leaseCorrelation.isEmpty()) result.insert(QStringLiteral("lease"), leaseCorrelation);
     if (!listingId.isEmpty()) result.insert(QStringLiteral("listing"), listingId);

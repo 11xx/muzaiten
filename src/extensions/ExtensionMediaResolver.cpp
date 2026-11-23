@@ -11,18 +11,17 @@
 namespace {
 constexpr qint64 kLeaseSafetyMarginMs = 30000;
 
+bool safeReportText(const QString &text, const QString &wireToken)
+{
+    if (!wireToken.isEmpty() && (text == wireToken || (wireToken.size() >= 8 && text.contains(wireToken))))
+        return false;
+    return !text.contains(QChar::Null) && !text.contains(QStringLiteral("://"));
+}
+
 bool safeReportContextValue(const QJsonValue &value, int depth, const QString &wireToken = {})
 {
     if (depth > 8) return false;
-    if (value.isString()) {
-        const auto text = value.toString();
-        if (!wireToken.isEmpty() && (text == wireToken || (wireToken.size() >= 8 && text.contains(wireToken))))
-            return false;
-        if (text.contains(QChar::Null)) return false;
-        const QString lower = text.toLower();
-        if (lower.contains(QStringLiteral("://"))) return false;
-        return true;
-    }
+    if (value.isString()) return safeReportText(value.toString(), wireToken);
     if (value.isArray()) {
         for (const auto &entry : value.toArray())
             if (!safeReportContextValue(entry, depth + 1, wireToken)) return false;
@@ -31,6 +30,7 @@ bool safeReportContextValue(const QJsonValue &value, int depth, const QString &w
     if (value.isObject()) {
         const auto obj = value.toObject();
         for (auto it = obj.begin(); it != obj.end(); ++it) {
+            if (!safeReportText(it.key(), wireToken)) return false;
             const QString key = it.key().toLower();
             if (key == QStringLiteral("token") || key == QStringLiteral("access_token")
                 || key == QStringLiteral("refresh_token") || key == QStringLiteral("password")

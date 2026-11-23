@@ -645,7 +645,8 @@ redirects and adaptive manifests. Expiry is required and
 must be a future Unix time in milliseconds; the host refuses a handle that
 expires within 30 seconds of resolution. URL text is limited to 16 KiB.
 `report_context` is a non-secret object of at most 4 KiB; URLs and credential
-fields are rejected. Native DSD output is local-file-only; extension media use
+fields are rejected. Field names and string values must both keep live lease tokens private.
+Native DSD output is local-file-only; extension media use
 normal output even when their container is DSD.
 
 With the `lease` grant, `media.resolve` returns a process-scoped opaque `lease`
@@ -686,6 +687,8 @@ Kinds are `started`, `paused`,
 `resumed`, `seeked`, `stall_started`, `stall_ended`, `progress` and `ended`
 (including `reason: "resolve_failed"` for terminal resolution failures and
 `reason: "disabled"` when playback ends due to extension disablement).
+A failed resolve retains the queued occurrence's recorded connection. Its
+report includes a generation only when that generation is known.
 The accounting method labels position advances clipped by elapsed time while
 Playing. `audible_ms` is a compatibility field for estimated rendered progress;
 it excludes seek jumps and spurious gapless transition position resets, and is
