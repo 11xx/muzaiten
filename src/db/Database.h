@@ -117,8 +117,8 @@ public:
     Database &operator=(const Database &) = delete;
 
     bool open(const QString &path);
-    // Opens an existing library for queries only: nothing is created,
-    // migrated or written. Fails unless the schema is current.
+    // Read-only connections use the current schema or a compatible projection
+    // of the existing library. Only the writer migrates the on-disk schema.
     bool openReadOnly(const QString &path);
     bool migrate();
     QString lastError() const;

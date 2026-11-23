@@ -13,7 +13,8 @@ publication. Cancellation, rejected batches and interrupted imports leave
 that catalog readable after restart. An explicitly selected isolated profile
 publishes MPD metadata in its Core generation, with the source directory used
 at import. The import reads the MPD server and writes metadata only to
-muzaiten's database.
+muzaiten's database. Offline readers can use a schema-19 library before its
+first writable open. They read its MPD tracks through a connection-local view.
 
 muzaiten must assume the user's music library is irreplaceable.
 

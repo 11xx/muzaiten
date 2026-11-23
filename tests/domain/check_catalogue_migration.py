@@ -1,7 +1,10 @@
 """Exercise native opening and migration of populated Core schemas 12 through 15 pairs."""
 
 from contextlib import closing
+from hashlib import sha256
 from pathlib import Path
+import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -130,3 +133,20 @@ with TemporaryDirectory(prefix="mzt-catalogue-migration-") as scratch:
     run(caller, "--rating-publication-stamp", profile, generation)
     assert snapshot(directory, 16, include_playlists=True) == before
     print("Core 15 to 16 added an empty MPD catalogue and preserved rows and accepted witnesses")
+
+    # Offline selected search reads the existing profile before any writer upgrades it.
+    library = profile / "data" / "library.sqlite"
+    with closing(sqlite3.connect(library)) as db, db:
+        db.execute("DROP VIEW visible_mpd_tracks")
+        strip_mpd(db)
+        db.execute("DELETE FROM schema_migrations WHERE version=20")
+        assert db.execute("SELECT max(version) FROM schema_migrations").fetchone() == (19,)
+    before = sha256(library.read_bytes()).digest()
+    search = subprocess.run([sys.argv[3], "search", "--cache-info"], capture_output=True, text=True,
+                            env=os.environ | {"MUZAITEN_STATE_ROOT": str(profile),
+                                              "MUZAITEN_STORE_GENERATION": generation}, timeout=30)
+    assert search.returncode == 0, search.stderr
+    assert json.loads(search.stdout)["track_count"] > 0
+    assert sha256(library.read_bytes()).digest() == before
+    with closing(sqlite3.connect(f"{library.as_uri()}?mode=ro", uri=True)) as db:
+        assert db.execute("SELECT max(version) FROM schema_migrations").fetchone() == (19,)

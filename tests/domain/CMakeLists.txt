@@ -58,7 +58,7 @@ add_test(NAME test_domain_rating_publication
 set_tests_properties(test_domain_rating_publication PROPERTIES TIMEOUT 120)
 add_test(NAME test_domain_catalogue_migration
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_catalogue_migration.py"
-        "$<TARGET_FILE:test_domain_source_index>" "$<TARGET_FILE:test_domain_playlists>")
+        "$<TARGET_FILE:test_domain_source_index>" "$<TARGET_FILE:test_domain_playlists>" "$<TARGET_FILE:muzaitenctl>")
 add_test(NAME test_domain_scanner_migration
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_scanner_migration.py"
         "$<TARGET_FILE:test_domain_source_index>")

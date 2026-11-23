@@ -401,13 +401,18 @@ bool Database::openReadOnly(const QString &path)
         return false;
     }
     SqlUtil::Query query(m_db);
-    query.exec(QStringLiteral("PRAGMA query_only=ON"));
-    if (!query.exec(QStringLiteral("SELECT MAX(version) FROM schema_migrations")) || !query.next()
-        || query.value(0).toInt() != Schema::currentVersion) {
+    if (!execSql(query, QStringLiteral("SELECT MAX(version) FROM schema_migrations"), &m_lastError)) return false;
+    const int version = query.next() ? query.value(0).toInt() : -1;
+    query.finish();
+    if (version == 19 && Schema::currentVersion == 20) {
+        // Schema 19 exposes its entire MPD catalogue directly in mpd_tracks.
+        if (!execSql(query, QStringLiteral("CREATE TEMP VIEW visible_mpd_tracks AS SELECT * FROM main.mpd_tracks"),
+                     &m_lastError)) return false;
+    } else if (version != Schema::currentVersion) {
         m_lastError = QStringLiteral("Library schema is not current; start muzaiten once to update it");
         return false;
     }
-    query.finish();
+    if (!execSql(query, QStringLiteral("PRAGMA query_only=ON"), &m_lastError)) return false;
     return loadSettingsMirror(path);
 }
 
