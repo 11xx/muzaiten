@@ -14,6 +14,20 @@ void eraseMember(Value &body, std::string_view key);
 Bytes encodeNamed(RecordKind kind, Value &body);
 std::pair<RecordKind, Value> decodeNamed(ByteView raw, const TransformContext &context);
 
+class DocumentWriter {
+public:
+    DocumentWriter(std::ostream &output, Carrier format);
+    void add(RecordKind kind, ByteView raw);
+    Digest finish();
+    std::uint64_t decodedBytes() const { return decoded; }
+
+private:
+    FrameWriter writer;
+    Sha256 hash;
+    std::uint64_t decoded = 0;
+    std::array<std::uint64_t, static_cast<unsigned>(RecordKind::Count)> counts{};
+};
+
 struct TransformRecord {
     TransformRecord(RecordKind recordKind, ByteView data, std::pmr::memory_resource *memory)
         : kind(recordKind), bytes(data.begin(), data.end(), memory) {}

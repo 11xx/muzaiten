@@ -7,38 +7,34 @@ namespace {
 
 using enum RecordKind;
 
-class DocumentWriter {
-public:
-    DocumentWriter(std::ostream &output, Carrier format) : writer(output, format) {}
+}
 
-    void add(RecordKind kind, ByteView raw)
-    {
-        writer.writeRecord(raw);
-        hash.add(raw);
-        ++counts[static_cast<unsigned>(kind)];
+DocumentWriter::DocumentWriter(std::ostream &output, Carrier format) : writer(output, format) {}
+
+void DocumentWriter::add(RecordKind kind, ByteView raw)
+{
+    writer.writeRecord(raw);
+    decoded += raw.size();
+    hash.add(raw);
+    ++counts[static_cast<unsigned>(kind)];
+}
+
+Digest DocumentWriter::finish()
+{
+    auto countsMap = object();
+    for (unsigned i = 0; i < counts.size(); ++i) {
+        if (counts[i] != 0)
+            setMember(countsMap, recordName(static_cast<RecordKind>(i)), Value{counts[i]});
     }
-
-    void finish()
-    {
-        auto countsMap = object();
-        for (unsigned i = 0; i < counts.size(); ++i) {
-            if (counts[i] != 0)
-                setMember(countsMap, recordName(static_cast<RecordKind>(i)), Value{counts[i]});
-        }
-        auto trailer = object();
-        setMember(trailer, "counts", std::move(countsMap));
-        const auto digest = hash.finish();
-        setMember(trailer, "sha256", Value{Bytes(digest.begin(), digest.end())});
-        writer.writeRecord(encodeNamed(Trailer, trailer));
-        writer.finish();
-    }
-
-private:
-    FrameWriter writer;
-    Sha256 hash;
-    std::array<std::uint64_t, static_cast<unsigned>(Count)> counts{};
-};
-
+    auto trailer = object();
+    setMember(trailer, "counts", std::move(countsMap));
+    const auto digest = hash.finish();
+    setMember(trailer, "sha256", Value{Bytes(digest.begin(), digest.end())});
+    const auto raw = encodeNamed(Trailer, trailer);
+    writer.writeRecord(raw);
+    decoded += raw.size();
+    writer.finish();
+    return digest;
 }
 
 Value *editMember(Value &body, std::string_view key)
