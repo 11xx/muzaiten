@@ -5,10 +5,13 @@ before destroying their owners or stores. A deadline reports an unclean exit
 when work remains; the GUI does not wait indefinitely or destroy a live thread.
 Settings edits are accepted into a shared cache before their coalesced write
 commits, and persistence failures are surfaced separately.
-Scan batches commit as units; a failed batch rolls back. MPD catalog replacement
-keeps the previous catalog if the replacement fails or is interrupted, and it
-takes the library's write lock as it begins, so a scan or an edit saving at
-that moment delays the import instead of failing it.
+Scan batches commit as units. A failed batch rolls back. MPD import stages
+metadata in bounded transactions, leaving the writer available to scans and
+other library edits between batches. Browse and search see the previous
+complete catalog until the server finishes listing and the import commits its
+publication. Cancellation, rejected batches and interrupted imports leave
+that catalog readable after restart. The import reads the MPD server and
+writes metadata only to muzaiten's database.
 
 muzaiten must assume the user's music library is irreplaceable.
 

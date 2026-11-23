@@ -14,6 +14,7 @@
 #include <QSet>
 #include <QStringList>
 
+#include <atomic>
 #include <expected>
 #include <memory>
 #include <optional>
@@ -23,6 +24,7 @@
 #include "core/MetadataBlob.h"
 #include "core/ScanRoot.h"
 #include "core/Track.h"
+#include "mpd/MpdCatalogue.h"
 #include "core/TrackFingerprint.h"
 #include "fs/LinkRoot.h"
 #include "mpd/MpdTrack.h"
@@ -286,6 +288,7 @@ public:
     std::optional<QStringList> localExplorerScope(const QString &directory) const;
     qint64 upsertMediaSource(const QString &kind, const QString &name, const QString &rootHint, const QString &configPath);
     bool clearMpdTracksForSource(qint64 sourceId);
+    bool applyMpdImport(const MpdCatalogue::Step &step, const std::atomic_bool &cancelled, bool &more);
     bool upsertMpdTrack(qint64 sourceId, const MpdTrack &track);
     int mpdTrackCount(qint64 sourceId) const;
     qint64 mpdSourceId() const;

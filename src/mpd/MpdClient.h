@@ -6,6 +6,8 @@
 #include <QVector>
 
 #include <atomic>
+#include <functional>
+#include <optional>
 
 class QTcpSocket;
 
@@ -23,11 +25,11 @@ public:
 
     bool connectToServer(const QString &host, quint16 port, int timeoutMs, QString *error);
     QVector<MpdTrack> listAllInfo(QString *error);
+    bool streamListAllInfo(const std::function<bool(MpdTrack)> &receive, QString *error);
     QStringList sentCommands() const;
 
 private:
-    QStringList command(const QString &command, const QStringList &args, QString *error);
-    QString readResponse(QString *error);
+    std::optional<QByteArray> readLine(int timeoutMs, QString *error);
     bool isCancelled() const { return m_cancelFlag != nullptr && m_cancelFlag->load(); }
     bool waitForConnectedInterruptible(int timeoutMs);
     bool waitForReadableInterruptible(int timeoutMs);

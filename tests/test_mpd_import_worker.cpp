@@ -1,13 +1,18 @@
+#include "MpdLoopbackFixture.h"
 #include "StoreFixtureFile.h"
 #include "db/Database.h"
 #include "mpd/MpdImportWorker.h"
 
+#include <QElapsedTimer>
+#include <QFileInfo>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QThread>
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -62,6 +67,7 @@ class MpdImportWorkerTest final : public QObject {
 
 private slots:
     void importWaitsForAnotherLibraryWriter();
+    void legacyEditWhileReplacementIsStaged();
 };
 
 // Claim: an import that reaches the library while another connection (the scan
@@ -143,6 +149,72 @@ void MpdImportWorkerTest::importWaitsForAnotherLibraryWriter()
     QVERIFY(check.open(path));
     QCOMPARE(check.mpdTrackCount(check.mpdSourceId()), kTracks);
     QCOMPARE(check.setting(QStringLiteral("holder")), QStringLiteral("kept"));
+}
+
+// A fully staged batch leaves the old catalogue searchable and releases the
+// writer so a competing edit commits before the listing terminator arrives.
+void MpdImportWorkerTest::legacyEditWhileReplacementIsStaged()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto path = dir.filePath(QStringLiteral("library.sqlite"));
+    Database library(QStringLiteral("mpd-stage-check"));
+    QVERIFY(library.open(path));
+    const auto source = library.upsertMediaSource(QStringLiteral("mpd"), QStringLiteral("local"), {}, {});
+    const auto other = library.upsertMediaSource(QStringLiteral("mpd"), QStringLiteral("other"), {}, {});
+    QVERIFY(source > 0 && other > 0 && source != other);
+    MpdTrack old;
+    old.uri = QStringLiteral("original.flac");
+    old.title = QStringLiteral("Original");
+    old.albumArtistName = QStringLiteral("Original artist");
+    QVERIFY(library.upsertMpdTrack(source, old));
+    QVERIFY(library.upsertMpdTrack(other, old));
+    const auto startRevision = library.searchContentState().revision;
+
+    MpdLoopbackFixture fixture;
+    QVERIFY(fixture.listen());
+    QThread thread;
+    auto *worker = new MpdImportWorker(StoreFixtureFile::at(path), QStringLiteral("private.conf"),
+        dir.path(), QStringLiteral("127.0.0.1"), fixture.port(), 3000);
+    worker->moveToThread(&thread);
+    connect(&thread, &QThread::started, worker, &MpdImportWorker::run);
+    connect(&thread, &QThread::finished, worker, &QObject::deleteLater);
+    QSignalSpy progress(worker, &MpdImportWorker::progress);
+    QSignalSpy finished(worker, &MpdImportWorker::finished);
+    thread.start();
+    const QScopeGuard stop([&] { thread.quit(); thread.wait(); });
+    QTRY_VERIFY_WITH_TIMEOUT(fixture.requested(), 3000);
+    const int configured = qEnvironmentVariableIntValue("MUZAITEN_MPD_PROBE_ROWS");
+    const int count = configured >= 520 ? configured : 1200;
+    QElapsedTimer elapsed;
+    elapsed.start();
+    constexpr int pausedRows = 520;
+    fixture.send(MpdLoopbackFixture::listing(QStringLiteral("Staged artist"), pausedRows, QStringLiteral("staged")));
+    QTRY_VERIFY_WITH_TIMEOUT(!progress.isEmpty(), 3000);
+    QCOMPARE(library.mpdTrackCount(source), 1);
+    QCOMPARE(library.searchContentState().revision, startRevision);
+    QCOMPARE(library.mpdTracksForArtist(QStringLiteral("Staged artist"), dir.path()).size(), 0);
+
+    QElapsedTimer edit;
+    edit.start();
+    const auto editedPath = dir.filePath(QStringLiteral("unrelated.flac"));
+    QVERIFY2(library.setTrackFlag(editedPath, Database::TrackFlag::NeverRadio, true), qPrintable(library.lastError()));
+    QVERIFY(library.trackFlag(editedPath, Database::TrackFlag::NeverRadio));
+    const auto editMs = edit.elapsed();
+    QVERIFY(editMs < 1000);
+    QVERIFY(finished.isEmpty());
+    fixture.send(MpdLoopbackFixture::listing(QStringLiteral("Staged artist"), count - pausedRows,
+        QStringLiteral("remaining")) + "OK\n");
+    QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 3000);
+    QCOMPARE(finished.front().at(1).toString(), QString());
+    QCOMPARE(finished.front().at(0).toInt(), count);
+    QCOMPARE(library.mpdTrackCount(source), count);
+    QCOMPARE(library.mpdTrackCount(other), 1);
+    QCOMPARE(library.mpdTracksForArtist(QStringLiteral("Original artist"), dir.path()).size(), 1);
+    QVERIFY(library.trackFlag(editedPath, Database::TrackFlag::NeverRadio));
+    QVERIFY(library.searchContentState().revision > startRevision);
+    qInfo() << "Legacy MPD" << count << "rows, edit ms" << editMs << "import ms" << elapsed.elapsed()
+            << "WAL bytes" << QFileInfo(path + QStringLiteral("-wal")).size();
 }
 
 QTEST_GUILESS_MAIN(MpdImportWorkerTest)

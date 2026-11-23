@@ -1,26 +1,33 @@
 #pragma once
 
 #include "app/StoreFile.h"
+#include "mpd/MpdCatalogue.h"
 
 #include <QObject>
 #include <QString>
 
 #include <atomic>
+#include <functional>
+#include <memory>
 
 class MpdImportWorker final : public QObject {
     Q_OBJECT
 
 public:
+    using Writer = std::function<bool(MpdCatalogue::Step, const std::shared_ptr<std::atomic_bool> &, bool &more, QString &error)>;
+
     MpdImportWorker(StoreFile databasePath,
                     QString configPath,
                     QString musicDirectory,
                     QString host,
                     quint16 port,
-                    int timeoutMs);
+                    int timeoutMs,
+                    Writer writer = {});
 
     // Request cancellation. Thread-safe (atomic); the blocking run() loop and
     // the MpdClient waits observe it and return promptly.
-    void cancel() { m_cancel.store(true); }
+    void cancel() { m_cancel->store(true); }
+    bool wasCancelled() const { return m_aborted.load(); }
 
 public slots:
     void run();
@@ -36,5 +43,7 @@ private:
     QString m_host;
     quint16 m_port = 6600;
     int m_timeoutMs = 5000;
-    std::atomic_bool m_cancel{false};
+    Writer m_writer;
+    std::shared_ptr<std::atomic_bool> m_cancel = std::make_shared<std::atomic_bool>(false);
+    std::atomic_bool m_aborted{false};
 };

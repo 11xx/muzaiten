@@ -6,12 +6,14 @@
 #include "core/GenreTags.h"
 #include "db/Schema.h"
 #include "db/SqlUtil.h"
+#include "mpd/MpdCatalogueSql.h"
 #include "search/SearchRecord.h"
 #include "search/fold/Fold.h"
 
 #include <QDir>
 #include <QFileInfo>
 #include <QHash>
+#include <QScopeGuard>
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QStringList>
@@ -969,6 +971,25 @@ bool Database::migrate()
 
     if (!ensureSearchRevision()) return false;
     if (!execSql(query, QStringLiteral("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(19, datetime('now'))"), &m_lastError)) return false;
+    for (const char *definition : MpdCatalogue::Sql::schema) {
+        if (!execSql(query, QString::fromLatin1(definition), &m_lastError)) return false;
+    }
+    if (!execSql(query, QStringLiteral(R"(
+        CREATE VIEW IF NOT EXISTS visible_mpd_tracks AS
+        SELECT s.id AS source_id, t.uri, t.title, t.artist_name, t.album_artist_name,
+            t.album_title, t.track_number, t.disc_number, t.duration_ms, t.date
+        FROM published_mpd_catalogue t JOIN media_sources s ON s.kind='mpd' AND s.name=t.source
+        UNION ALL
+        SELECT t.source_id, t.uri, t.title, t.artist_name, t.album_artist_name,
+            t.album_title, t.track_number, t.disc_number, t.duration_ms, t.date
+        FROM mpd_tracks t
+        WHERE t.source_id NOT IN (
+            SELECT s.id FROM media_sources s JOIN mpd_catalogues c ON s.name=c.source WHERE s.kind='mpd')
+    )"), &m_lastError)
+        || !execSql(query, QStringLiteral(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(20, datetime('now'))"), &m_lastError))
+        return false;
+
     return migration.commit();
 }
 
@@ -3005,6 +3026,66 @@ qint64 Database::upsertMediaSource(const QString &kind, const QString &name, con
     return insert.lastInsertId().toLongLong();
 }
 
+bool Database::applyMpdImport(const MpdCatalogue::Step &step, const std::atomic_bool &cancelled, bool &more)
+{
+    MUZAITEN_ASSERT_NOT_GUI("Database::applyMpdImport");
+    namespace MpdSql = MpdCatalogue::Sql;
+    more = false;
+    if (cancelled.load() || !beginImmediateTransaction()) return false;
+    auto rollback = qScopeGuard([this] { rollbackTransaction(); });
+    SqlUtil::Query query(m_db);
+    const auto exec = [&]<class... Args>(const char *sql, const Args &...args) {
+        if (!query.prepare(QString::fromLatin1(sql))) {
+            m_lastError = query.lastError().text();
+            return false;
+        }
+        (query.addBindValue(args), ...);
+        if (query.exec()) return true;
+        m_lastError = query.lastError().text();
+        return false;
+    };
+    if (const auto *stage = std::get_if<MpdCatalogue::Stage>(&step)) {
+        if (!exec(MpdSql::beginBatch, stage->batch)) return false;
+        if (!query.prepare(QString::fromLatin1(MpdSql::stage))) {
+            m_lastError = query.lastError().text();
+            return false;
+        }
+        for (const auto &track : stage->tracks) {
+            query.addBindValue(stage->batch);
+            std::apply([&](const auto &...field) { (query.addBindValue(field), ...); }, MpdCatalogue::fields(track));
+            query.addBindValue(qint64(MpdCatalogue::bytes(track)));
+            if (!query.exec()) {
+                m_lastError = query.lastError().text();
+                return false;
+            }
+        }
+    } else if (const auto *publish = std::get_if<MpdCatalogue::Publish>(&step)) {
+        if (upsertMediaSource(QStringLiteral("mpd"), publish->source, publish->musicDirectory, publish->configPath) <= 0
+            || !exec(MpdSql::beginBatch, publish->batch)
+            || !exec(MpdSql::publish, publish->batch, publish->source, publish->musicDirectory, publish->configPath)
+            || !execSql(query, QStringLiteral("UPDATE search_content_state SET revision=revision+1 WHERE singleton=1"), &m_lastError)
+            || !execSql(query, QStringLiteral("UPDATE search_mpd_state SET revision=revision+1 WHERE singleton=1"), &m_lastError))
+            return false;
+    } else {
+        if (!exec(MpdSql::retiredBatch)) return false;
+        more = query.next();
+        if (query.lastError().isValid()) {
+            m_lastError = query.lastError().text();
+            return false;
+        }
+        if (more) {
+            const auto batch = query.value(0).toString();
+            query.finish();
+            if (!exec(MpdSql::pruneTracks, batch, qint64(MpdCatalogue::batchRows), qint64(MpdCatalogue::batchBytes))
+                || !exec(MpdSql::pruneBatch, batch, batch)) return false;
+        }
+    }
+    query.finish();
+    if (cancelled.load() || !commitTransaction()) return false;
+    rollback.dismiss();
+    return true;
+}
+
 bool Database::clearMpdTracksForSource(qint64 sourceId)
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::clearMpdTracksForSource");
@@ -3057,7 +3138,7 @@ int Database::mpdTrackCount(qint64 sourceId) const
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::mpdTrackCount");
     SqlUtil::Query query(m_db);
-    query.prepare(QStringLiteral("SELECT COUNT(*) FROM mpd_tracks WHERE source_id = ?"));
+    query.prepare(QStringLiteral("SELECT COUNT(*) FROM visible_mpd_tracks WHERE source_id = ?"));
     query.addBindValue(sourceId);
     if (!query.exec() || !query.next()) {
         return 0;
@@ -3083,7 +3164,7 @@ QVector<Artist> Database::mpdAlbumArtists() const
     SqlUtil::Query query(m_db);
     query.exec(QStringLiteral(
         "SELECT album_artist_name, COUNT(DISTINCT album_title) "
-        "FROM mpd_tracks "
+        "FROM visible_mpd_tracks "
         "WHERE album_artist_name IS NOT NULL AND album_artist_name != '' "
         "GROUP BY album_artist_name "
         "ORDER BY lower(album_artist_name)"));
@@ -3103,7 +3184,7 @@ QVector<Album> Database::mpdAlbumsForArtist(const QString &albumArtist, const QS
     SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
         "SELECT album_title, MIN(date), COUNT(*), MIN(uri) "
-        "FROM mpd_tracks "
+        "FROM visible_mpd_tracks "
         "WHERE album_artist_name = ? "
         "GROUP BY album_title "
         "ORDER BY lower(album_title)"));
@@ -3151,7 +3232,7 @@ const QString kLocalSearchSelect = QStringLiteral(
 constexpr char kMpdSearchSelect[] =
     "SELECT uri, title, artist_name, album_artist_name, album_title, date, duration_ms, "
     "track_number, disc_number "
-    "FROM mpd_tracks";
+    "FROM visible_mpd_tracks";
 
 // `pool` dedups the high-repetition fields (one buffer per distinct value).
 // The records come back unfolded; Search::foldRecordBatch folds them.
@@ -3330,7 +3411,7 @@ QVector<Track> Database::mpdTracksForArtist(const QString &albumArtist, const QS
     QString sql = QStringLiteral(
         "SELECT uri, title, artist_name, album_artist_name, album_title, "
         "track_number, disc_number, duration_ms, date "
-        "FROM mpd_tracks "
+        "FROM visible_mpd_tracks "
         "WHERE album_artist_name = ?");
     if (!filters.isEmpty()) {
         sql += QStringLiteral(" AND album_title IN (%1)").arg(SqlUtil::sqlPlaceholders(filters.size()));

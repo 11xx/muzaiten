@@ -4,15 +4,9 @@
 #include <QTcpSocket>
 
 #include <algorithm>
+#include <utility>
 
 namespace {
-
-QString quoteArg(QString arg)
-{
-    arg.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
-    arg.replace(QLatin1Char('"'), QStringLiteral("\\\""));
-    return QStringLiteral("\"%1\"").arg(arg);
-}
 
 int leadingNumber(const QString &value)
 {
@@ -58,43 +52,12 @@ void applyField(MpdTrack *track, const QString &key, const QString &value)
     }
 }
 
-QVector<MpdTrack> parseListAllInfo(const QStringList &lines)
-{
-    QVector<MpdTrack> tracks;
-    MpdTrack current;
-    bool hasTrack = false;
-
-    for (const QString &line : lines) {
-        const qsizetype colon = line.indexOf(QStringLiteral(": "));
-        if (colon < 0) {
-            continue;
-        }
-
-        const QString key = line.left(colon);
-        const QString value = line.mid(colon + 2);
-        if (key.compare(QStringLiteral("file"), Qt::CaseInsensitive) == 0) {
-            if (hasTrack && !current.uri.isEmpty()) {
-                tracks.push_back(current);
-            }
-            current = {};
-            hasTrack = true;
-        }
-        if (hasTrack) {
-            applyField(&current, key, value);
-        }
-    }
-
-    if (hasTrack && !current.uri.isEmpty()) {
-        tracks.push_back(current);
-    }
-    return tracks;
-}
-
 } // namespace
 
 MpdClient::MpdClient()
     : m_socket(new QTcpSocket)
 {
+    m_socket->setReadBufferSize(1024 * 1024);
 }
 
 MpdClient::~MpdClient()
@@ -163,13 +126,9 @@ bool MpdClient::connectToServer(const QString &host, quint16 port, int timeoutMs
         return false;
     }
 
-    if (!waitForReadableInterruptible(timeoutMs)) {
-        if (error != nullptr) {
-            *error = m_socket->errorString();
-        }
-        return false;
-    }
-    const QString greeting = QString::fromUtf8(m_socket->readLine()).trimmed();
+    const auto line = readLine(timeoutMs, error);
+    if (!line) return false;
+    const QString greeting = QString::fromUtf8(*line);
     if (!greeting.startsWith(QStringLiteral("OK MPD"))) {
         if (error != nullptr && error->isEmpty()) {
             *error = QStringLiteral("Invalid MPD greeting");
@@ -181,7 +140,43 @@ bool MpdClient::connectToServer(const QString &host, quint16 port, int timeoutMs
 
 QVector<MpdTrack> MpdClient::listAllInfo(QString *error)
 {
-    return parseListAllInfo(command(QStringLiteral("listallinfo"), {}, error));
+    QVector<MpdTrack> tracks;
+    if (!streamListAllInfo([&](MpdTrack track) {
+            tracks.push_back(std::move(track));
+            return true;
+        }, error))
+        tracks.clear();
+    return tracks;
+}
+
+bool MpdClient::streamListAllInfo(const std::function<bool(MpdTrack)> &receive, QString *error)
+{
+    m_sentCommands.push_back(QStringLiteral("listallinfo"));
+    if (m_socket->write("listallinfo\n") < 0 || !m_socket->waitForBytesWritten(3000)) {
+        if (error) *error = m_socket->errorString();
+        return false;
+    }
+
+    MpdTrack track;
+    const auto flush = [&] { return track.uri.isEmpty() || receive(std::exchange(track, {})); };
+    while (const auto raw = readLine(5000, error)) {
+        if (*raw == "OK") return flush();
+        if (raw->startsWith("ACK ")) {
+            if (error) *error = QString::fromUtf8(*raw);
+            return false;
+        }
+        const QString line = QString::fromUtf8(*raw);
+        const qsizetype colon = line.indexOf(QStringLiteral(": "));
+        if (colon < 0) continue;
+        const QString key = line.left(colon);
+        if (key.compare(QStringLiteral("file"), Qt::CaseInsensitive) == 0) {
+            if (!flush()) return false;
+        } else if (track.uri.isEmpty()) {
+            continue;
+        }
+        applyField(&track, key, line.mid(colon + 2));
+    }
+    return false;
 }
 
 QStringList MpdClient::sentCommands() const
@@ -189,66 +184,28 @@ QStringList MpdClient::sentCommands() const
     return m_sentCommands;
 }
 
-QStringList MpdClient::command(const QString &commandName, const QStringList &args, QString *error)
+std::optional<QByteArray> MpdClient::readLine(int timeoutMs, QString *error)
 {
-    if (!isReadOnlyCommand(commandName)) {
-        if (error != nullptr) {
-            *error = QStringLiteral("Refusing non-read-only MPD command: %1").arg(commandName);
-        }
-        return {};
-    }
-
-    QString commandLine = commandName;
-    for (const QString &arg : args) {
-        commandLine += QLatin1Char(' ');
-        commandLine += quoteArg(arg);
-    }
-    commandLine += QLatin1Char('\n');
-    m_sentCommands.push_back(commandName);
-    m_socket->write(commandLine.toUtf8());
-    if (!m_socket->waitForBytesWritten(3000)) {
-        if (error != nullptr) {
-            *error = m_socket->errorString();
-        }
-        return {};
-    }
-
-    const QString response = readResponse(error);
-    return response.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
-}
-
-QString MpdClient::readResponse(QString *error)
-{
-    QByteArray buffer;
-    while (true) {
-        if (!waitForReadableInterruptible(5000)) {
-            if (error != nullptr) {
-                *error = isCancelled() ? QStringLiteral("MPD import cancelled") : m_socket->errorString();
+    constexpr qint64 maxLine = 128 * 1024;
+    while (!isCancelled()) {
+        if (m_socket->canReadLine()) {
+            auto line = m_socket->readLine(maxLine + 1);
+            if (line.endsWith('\n')) {
+                line.chop(1);
+                if (line.endsWith('\r')) line.chop(1);
+                return line;
             }
-            return QString::fromUtf8(buffer).trimmed();
-        }
-
-        // Accumulate raw bytes and decode once at the end: a multi-byte UTF-8
-        // sequence in a tag can straddle two TCP reads, and decoding each chunk
-        // on its own would corrupt the split character into U+FFFD.
-        buffer += m_socket->readAll();
-        // A successful reply ends with "OK\n"; an error is a single
-        // "ACK [code@idx] {cmd} message\n" line. When that ACK is the first
-        // line it has no preceding newline, so match the start too — otherwise
-        // the loop blocks until the 5s timeout and reports a bogus socket error.
-        if (buffer == "OK\n" || buffer.endsWith("\nOK\n") || buffer.startsWith("ACK ")
-            || buffer.contains("\nACK ")) {
             break;
         }
+        if (m_socket->bytesAvailable() >= maxLine) break;
+        if (!waitForReadableInterruptible(timeoutMs)) {
+            if (error) *error = m_socket->errorString();
+            return {};
+        }
     }
-
-    QString response = QString::fromUtf8(buffer);
-    if ((response.startsWith(QStringLiteral("ACK ")) || response.contains(QStringLiteral("\nACK ")))
-        && error != nullptr) {
-        *error = response.trimmed();
+    if (error) {
+        *error = isCancelled() ? QStringLiteral("MPD import cancelled")
+                               : QStringLiteral("MPD response line exceeds the size limit");
     }
-    if (response == QStringLiteral("OK\n") || response.endsWith(QStringLiteral("\nOK\n"))) {
-        response.chop(3);
-    }
-    return response.trimmed();
+    return {};
 }
