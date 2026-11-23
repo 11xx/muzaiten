@@ -430,7 +430,7 @@ private:
         std::shared_ptr<detail::GenerationLease> lease, bool paired = false,
         const std::function<bool()> &cancelled = {}, unsigned maxReadVmSteps = 0);
     CoreResult<CoreCommandOutcome> execute(const CoreCommand &command, const std::function<bool()> &cancelled,
-        bool &invalidated);
+        bool &invalidated, CoreCommandOutcome *unpublishedEnqueue = nullptr);
     CoreResult<bool> applyMpdImport(const MpdCatalogue::Step &step, const std::function<bool()> &cancelled);
     CoreResult<void> recordRatingJournal(const RatingMirrorClaim &claim, const QByteArray &manifest);
     CoreResult<void> fenceRatingPublication(const RatingMirrorClaim &claim, const std::function<void()> &publish);

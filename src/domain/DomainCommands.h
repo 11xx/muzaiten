@@ -260,6 +260,10 @@ struct BindingRunOutcome {
 };
 
 struct CoreCommandOutcome {
+    struct QueueOccurrence {
+        musicdata::Bytes body;
+        std::int64_t place = -1;
+    };
     // Absent when replaying a forwarded edit with no local acceptance receipt.
     std::optional<std::uint64_t> acceptedFrontier;
     bool changed, replayed;
@@ -276,7 +280,7 @@ struct CoreCommandOutcome {
     bool playlistChanged = false; // live notification, excluded from receipts
     bool queueSnapshotsChanged = false;
     bool queueChanged = false; // live notification, excluded from receipts
-    std::vector<musicdata::Bytes> committedQueueAppend = {}; // live projection, excluded from receipts
+    std::vector<QueueOccurrence> committedQueueAppend = {}; // live projection, excluded from receipts
     std::string committedQueueKey = {};
     bool catalogueChanged = false; // live notification, excluded from receipts
 };

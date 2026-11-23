@@ -452,6 +452,7 @@ private:
 
     StoreFile legacyHistoryFile() const;
     void recoverScrobbleDelivery();
+    void recoverSelectedSessionListens();
     QString backfillMeta(const QString &key) const;
     void setBackfillMeta(const QString &key, const QString &value);
     void publishBackfillPage(const QString &account, ScrobbleBackfill::Observations rows, ScrobbleBackfill::PageReply reply);

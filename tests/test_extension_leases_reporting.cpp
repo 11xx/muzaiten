@@ -24,6 +24,7 @@
 #include "playback/PlaybackBackend.h"
 #include "player/PlayerCore.h"
 #include "runtime/QueueSession.h"
+#include "runtime/RuntimeHost.h"
 #include "scrobble/HistoryWriter.h"
 #include "scrobble/ListenTracker.h"
 
@@ -188,7 +189,7 @@ bool touchFile(const QString &path, QByteArrayView data = {})
     return file.open(QIODevice::WriteOnly) && file.write(data.data(), data.size()) == data.size();
 }
 
-QVariant outboxQuery(const QString &path, const QString &statement)
+QVariant outboxQuery(const QString &path, const QString &statement, const QVariantList &arguments = {})
 {
     const auto connection = QUuid::createUuid().toString(QUuid::Id128);
     QVariant result;
@@ -198,12 +199,45 @@ QVariant outboxQuery(const QString &path, const QString &statement)
         db.setConnectOptions(u"QSQLITE_BUSY_TIMEOUT=500"_s);
         if (db.open()) {
             QSqlQuery query(db);
-            if (query.exec(statement)) result = query.next() ? query.value(0) : QVariant(true);
+            if (query.prepare(statement)) {
+                for (const auto &argument : arguments) query.addBindValue(argument);
+                if (query.exec()) result = query.next() ? query.value(0) : QVariant(true);
+            }
         }
     }
     QSqlDatabase::removeDatabase(connection);
     return result;
 }
+
+QString selectedDatabase(const AppPaths::Profile &profile, const GenerationId &generation, const QString &name)
+{
+    return QDir(profile.data).filePath(u"generations/"_s + QString::fromStdString(generation.text()) + u'/' + name);
+}
+
+class WitnessFault {
+public:
+    explicit WitnessFault(const QString &database) : m_path(database + u".accepted"_s) {}
+    ~WitnessFault() { if (m_blocked) restore(); }
+
+    bool block()
+    {
+        if (!QFile::rename(m_path, m_path + u".saved"_s)) return false;
+        m_blocked = true;
+        return QDir().mkdir(m_path);
+    }
+
+    bool restore()
+    {
+        if (QFileInfo(m_path).isDir() && !QDir().rmdir(m_path)) return false;
+        if (!QFile::rename(m_path + u".saved"_s, m_path)) return false;
+        m_blocked = false;
+        return true;
+    }
+
+private:
+    QString m_path;
+    bool m_blocked = false;
+};
 
 struct HostFixture {
     QTemporaryDir dir;
@@ -420,6 +454,7 @@ private slots:
     void nativeAdvanceRequiresDurableStart();
     void nativeLoopbackDeliveryRefusesRedirects();
     void nativeShutdownCorrelatesAcceptedHistory();
+    void selectedHistoryRecoversCommittedSessionCorrelation();
     void outboxDurabilityLocalFailureStopsAdmissionUpstreamOutageContinues();
     void disableBehaviorAndBoundedShutdown();
     void libraryReadAndCommandTypedScopedAndIdempotent();
@@ -1170,6 +1205,137 @@ void ExtensionLeasesReportingTest::nativeShutdownCorrelatesAcceptedHistory()
     QVERIFY(outboxQuery(fx.paths.outboxPath, u"SELECT listen_id FROM session_listens"_s).toString().startsWith(u"legacy:"_s));
 }
 
+void ExtensionLeasesReportingTest::selectedHistoryRecoversCommittedSessionCorrelation()
+{
+    const auto id = u"example.selected-history"_s;
+    HostFixture fx;
+    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto restoreEnv = qScopeGuard([&] { qputenv("MUZAITEN_STATE_ROOT", previous); });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.dir.path()));
+    const auto stores = StoreGeneration::select();
+    fx.paths = ExtensionHost::defaultPaths(stores.profile());
+    QVERIFY(QDir().mkpath(fx.paths.manifestDirs.first()));
+    QVERIFY(fx.addE1b(id));
+    const auto generation = GenerationId::mint();
+    const auto path = HistoryPath::checked(stores.profile(), generation);
+    QVERIFY(path);
+    {
+        std::optional<CoreResult<void>> ready;
+        DomainCoordinator seed(*path, DomainOpen::InitializePair, [&](auto result) { ready = std::move(result); });
+        QTRY_VERIFY(ready.has_value());
+        QVERIFY(*ready);
+        bool closed = false;
+        seed.close([&] { closed = true; });
+        QTRY_VERIFY(closed);
+    }
+
+    const auto historyFile = selectedDatabase(stores.profile(), generation, u"history.sqlite"_s);
+    const auto acceptedHistory = historyFile + u".accepted"_s;
+    const auto priorWitness = readRawFile(acceptedHistory);
+    QVERIFY(!priorWitness.isEmpty());
+    const auto stageCount = u"SELECT count(*) FROM scrobble_meta WHERE key LIKE 'session-listen/%'"_s;
+    const auto mappingCount = u"SELECT count(*) FROM session_listens"_s;
+    QString playbackSession, connection, occurrence, listen, deliveryFile;
+    ScrobbleDeliveryPath deliveryPath;
+    WitnessFault witness(historyFile);
+    const auto backend = [] { return new FakeBackend; };
+    {
+        RuntimeHost runtime(RuntimeHost::Mode::Inline, backend);
+        QSignalSpy environment(&runtime, &RuntimeHost::environmentReady);
+        QSignalSpy stopped(&runtime, &RuntimeHost::stopped);
+        runtime.start(stores, generation);
+        QTRY_VERIFY(runtime.isReady());
+        deliveryPath = environment.first().first().value<RuntimeEnvironment>().scrobbleDelivery;
+        deliveryFile = deliveryPath.file.path();
+        auto *app = runtime.inlineRuntime();
+        QVERIFY(app);
+        auto *host = app->extensionHost();
+        QTRY_VERIFY(host->isStorageHealthy());
+        QVERIFY(host->setEnabled(id, true, false, {u"connections"_s, u"lease"_s}));
+        QVERIFY(host->handleIpc(u"extensions-connect"_s, {{u"id"_s, id}}).value(u"ok"_s).toBool());
+        QTRY_VERIFY(std::ranges::any_of(host->extensions(), [&](const auto &extension) {
+            return extension.id == id && std::ranges::any_of(extension.connections, [](const auto &account) {
+                return account.connected;
+            });
+        }));
+        app->player()->resetQueue({makeExtTrack(id, u"selected"_s)});
+        app->player()->playAt(0);
+        QTRY_COMPARE(app->backend()->state(), PlaybackBackend::State::Playing);
+        playbackSession = app->player()->currentPlaybackSessionId();
+        connection = app->player()->activeSource().connectionId;
+        occurrence = app->player()->currentTrack().queueOccurrenceId;
+        QVERIFY(!playbackSession.isEmpty() && !connection.isEmpty());
+
+        QVERIFY(witness.block());
+        QSignalSpy notices(app, &AppCore::notice);
+        emit app->listenTracker()->listenReached(app->player()->currentTrack(), 1700000100);
+        QTRY_VERIFY(std::ranges::any_of(notices, [](const auto &args) {
+            return args.first().toString().startsWith(u"Listening history write failed"_s);
+        }));
+        listen = outboxQuery(historyFile, u"SELECT listen_id FROM ops_command WHERE kind='native-listen'"_s).toString();
+        QVERIFY(listen.startsWith(u"listen_"_s));
+        QCOMPARE(outboxQuery(fx.paths.outboxPath, mappingCount).toInt(), 0);
+        QCOMPARE(outboxQuery(deliveryFile, stageCount).toInt(), 1);
+        {
+            const auto snapshot = HistoryStore::open(*path);
+            QVERIFY(snapshot);
+            const auto row = snapshot->find(listen.toStdString());
+            QVERIFY(row && *row);
+            const auto &body = (*row)->body;
+            const auto portable = QByteArrayView(reinterpret_cast<const char *>(body.data()), static_cast<qsizetype>(body.size()));
+            QVERIFY(!portable.contains(playbackSession.toUtf8()));
+            QVERIFY(!portable.contains(connection.toUtf8()));
+        }
+        runtime.shutdown();
+        QTRY_COMPARE(stopped.size(), 1);
+        QVERIFY(!stopped.first().first().toBool());
+    }
+    QVERIFY(witness.restore());
+    QCOMPARE(readRawFile(acceptedHistory), priorWitness);
+
+    // A staged association without a native receipt has no delivery effect.
+    {
+        ScrobbleDeliveryStore delivery(deliveryPath);
+        QVERIFY(delivery.isOpen());
+        QVERIFY(delivery.stageSessionListen({QString::fromStdString(TypeId::mint("listen").format()),
+            id, u"rejected-session"_s, {}, {}, connection}));
+    }
+    QVERIFY(outboxQuery(fx.paths.outboxPath, uR"(CREATE TRIGGER reject_mapping BEFORE INSERT ON session_listens
+        BEGIN SELECT RAISE(ABORT,'fixture correlation write fault'); END)"_s).isValid());
+    for (int restart = 0; restart < 3; ++restart) {
+        const bool outboxFault = restart == 0;
+        RuntimeHost runtime(RuntimeHost::Mode::Inline, backend);
+        QSignalSpy stopped(&runtime, &RuntimeHost::stopped);
+        QSignalSpy notices(&runtime, &RuntimeHost::notice);
+        runtime.start(stores, generation);
+        QTRY_VERIFY(runtime.isReady());
+        QVERIFY(readRawFile(acceptedHistory) != priorWitness);
+        if (outboxFault) {
+            QTRY_VERIFY(std::ranges::any_of(notices, [](const auto &args) {
+                return args.first().toString().startsWith(u"Listening history write failed"_s);
+            }));
+            QCOMPARE(outboxQuery(fx.paths.outboxPath, mappingCount).toInt(), 0);
+            QCOMPARE(outboxQuery(deliveryFile, u"SELECT count(*) FROM scrobble_meta WHERE generation_id=? AND key=?"_s,
+                {QString::fromStdString(generation.text()), u"session-listen/"_s + listen}).toInt(), 1);
+        } else {
+            QTRY_COMPARE(outboxQuery(fx.paths.outboxPath, mappingCount).toInt(), 1);
+            QTRY_COMPARE(outboxQuery(deliveryFile, stageCount).toInt(), 0);
+            QCOMPARE(outboxQuery(fx.paths.outboxPath, u"SELECT session FROM session_listens"_s).toString(), playbackSession);
+            QCOMPARE(outboxQuery(fx.paths.outboxPath, u"SELECT listen_id FROM session_listens"_s).toString(), listen);
+            QCOMPARE(outboxQuery(fx.paths.outboxPath, u"SELECT connection_id FROM session_listens"_s).toString(), connection);
+            QCOMPARE(outboxQuery(historyFile, u"SELECT count(*) FROM ops_command WHERE kind='native-listen'"_s).toInt(), 1);
+        }
+        runtime.shutdown();
+        QTRY_COMPARE(stopped.size(), 1);
+        if (outboxFault) QVERIFY(outboxQuery(fx.paths.outboxPath, u"DROP TRIGGER reject_mapping"_s).isValid());
+        if (restart == 1) {
+            // The outbox may have committed before the pending row could be retired.
+            ScrobbleDeliveryStore delivery(deliveryPath);
+            QVERIFY(delivery.stageSessionListen({listen, id, playbackSession, {}, occurrence, connection}));
+        }
+    }
+}
+
 void ExtensionLeasesReportingTest::outboxDurabilityLocalFailureStopsAdmissionUpstreamOutageContinues()
 {
     // Part A: Failed local outbox storage MUST stop admission of new reportable playback.
@@ -1419,7 +1585,7 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
     const std::string rec2 = TypeId::mint("recording").format();
     const std::string file1 = TypeId::mint("file").format();
 
-    const auto submitSync = [&](CoreCommand cmd) -> CoreResult<CoreCommandOutcome> {
+    const auto submitSync = [&](muzaiten::domain::CoreCommand cmd) -> CoreResult<CoreCommandOutcome> {
         std::optional<CoreResult<CoreCommandOutcome>> out;
         auto req = coordinator.submit(this, std::move(cmd), [&](CoreResult<CoreCommandOutcome> r) { out = std::move(r); });
         if (!req) return std::unexpected(req.error());
@@ -1759,6 +1925,77 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
         }
     }
     QVERIFY(sawLocator);
+
+    const auto coreFile = selectedDatabase(profile, gen, u"core.sqlite"_s);
+    const auto nativeOrder = [&] {
+        QStringList order;
+        for (const auto &track : player.queue()) order.append(track.queueOccurrenceId);
+        return order;
+    };
+    const auto storedOrder = [&] {
+        QStringList order;
+        auto store = CoreStore::open(*corePathRes);
+        if (store) {
+            const auto current = store->currentQueue();
+            if (current && *current) for (const auto &row : (*current)->occurrences)
+                order.append(QString::fromStdString(std::string(textMember(row.body, "id"))));
+        }
+        return order;
+    };
+    {
+        const auto before = nativeOrder();
+        QCOMPARE(storedOrder(), before);
+        auto interrupted = enqueuePayload;
+        interrupted.insert(u"operation_id"_s, u"op-lost-publication"_s);
+        {
+            const auto store = CoreStore::open(*corePathRes);
+            QVERIFY(store);
+            const auto initial = store->installation();
+            QVERIFY(initial);
+            interrupted.insert(u"expected_revision"_s, static_cast<qint64>(initial->frontier));
+        }
+        WitnessFault fault(coreFile);
+        QVERIFY(fault.block());
+        const auto failed = fx.callAction(id, u"lib-command"_s, interrupted);
+        const auto committed = storedOrder();
+        QCOMPARE(committed.size(), before.size() + 2);
+        QCOMPARE(committed.sliced(0, before.size()), before);
+        QCOMPARE(nativeOrder(), committed);
+        QCOMPARE(failed.value(u"error"_s).toObject().value(u"code"_s).toString(), u"storage_unavailable"_s);
+        QVERIFY(fault.restore());
+
+        player.moveRows({static_cast<int>(committed.size() - 1)}, 0);
+        player.removeRows({static_cast<int>(committed.size() - 1)});
+        const auto edited = nativeOrder();
+        QCOMPARE(edited.front(), committed.back());
+        QVERIFY(!edited.contains(committed.at(committed.size() - 2)));
+
+        // Replay while the timer still owes the native remove and reorder.
+        const auto exact = fx.callAction(id, u"lib-command"_s, interrupted).value(u"result"_s).toObject();
+        QVERIFY(exact.value(u"replayed"_s).toBool());
+        QCOMPARE(exact.value(u"occurrences"_s).toArray(),
+            (QJsonArray{committed.at(committed.size() - 2), committed.back()}));
+        QCOMPARE(nativeOrder(), edited);
+        saved->reset();
+        session.flushCoreQueue([saved](bool ok) { *saved = ok; });
+        QTRY_VERIFY(saved->has_value());
+        QVERIFY(**saved);
+        QCOMPARE(storedOrder(), edited);
+
+        const auto installed = CoreStore::open(*corePathRes);
+        QVERIFY(installed);
+        const auto liveRevision = installed->installation();
+        QVERIFY(liveRevision);
+        const auto rejected = fx.callAction(id, u"lib-command"_s, {
+            {u"operation_id"_s, u"op-definitive-rejection"_s}, {u"command"_s, u"enqueue"_s},
+            {u"expected_revision"_s, static_cast<qint64>(liveRevision->frontier)},
+            {u"args"_s, QJsonObject{{u"items"_s, QJsonArray{QJsonObject{{u"item"_s, u"foreign"_s},
+                {u"listing"_s, QString::fromStdString(foreignListing)}, {u"title"_s, u"Foreign"_s}}}}}},
+        });
+        QCOMPARE(rejected.value(u"error"_s).toObject().value(u"code"_s).toString(), u"scope_denied"_s);
+        QCOMPARE(nativeOrder(), edited);
+        QCOMPARE(storedOrder(), edited);
+    }
 
     bool closed = false;
     coordinator.close([&] { closed = true; });

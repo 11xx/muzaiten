@@ -165,6 +165,7 @@ public:
     void appendAndPlay(const Track &track);
     void playTracksNext(const QVector<Track> &tracks);
     void appendTracks(const QVector<Track> &tracks);
+    void restoreEnqueuedTracks(const QVector<std::pair<qsizetype, Track>> &placements);
     // Radio's batch-append path: appends each track through the SAME
     // aboutToInjectLibraryTrack signal a single JIT pick uses, one emission per
     // track, then updates the queue once. Deliberately distinct from

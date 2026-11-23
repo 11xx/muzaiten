@@ -65,7 +65,10 @@ public:
 
     // Admission failures are synchronous. An admitted command gets exactly
     // one outcome if its requester and coordinator are still alive.
-    CoreResult<DomainRequest> submit(QObject *requester, CoreCommand command, CoreReply reply);
+    // Queue projection observes durable effects even when their publication fails.
+    using QueueProjection = std::function<void(const CoreCommandOutcome *)>;
+    CoreResult<DomainRequest> submit(QObject *requester, CoreCommand command, CoreReply reply,
+        QueueProjection projectEnqueue = {});
     CoreResult<DomainRequest> submit(QObject *requester, ListenCommand command, ListenReply reply);
     CoreResult<DomainRequest> submit(QObject *requester, HistoryRuntimeRecord event, Ready reply);
     CoreResult<DomainRequest> appendHistoryObservations(QObject *requester, std::vector<CatalogueItem> records,

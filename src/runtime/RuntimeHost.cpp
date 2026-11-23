@@ -336,6 +336,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                     state->waitingForCatalogue = false;
                     if (!state->stopping && state->core && state->core->m_coreScanStore) {
                         state->core->recoverScrobbleDelivery();
+                        state->core->recoverSelectedSessionListens();
                         state->core->reconfigureScrobblers();
                         QTimer::singleShot(20000, state->core.data(), &AppCore::maybeAutoResumeListenBrainzBackfill);
                         state->core->restoreQueueSession();

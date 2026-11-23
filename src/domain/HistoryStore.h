@@ -99,6 +99,7 @@ public:
 
     CoreResult<HistoryInstallation> installation() const;
     CoreResult<std::optional<Holding>> find(std::string_view id) const;
+    CoreResult<bool> hasNativeListenReceipt(std::string_view id) const;
     CoreResult<ListenPage> listens(std::string_view history, unsigned limit,
         const std::optional<ListenCursor> &after = {}) const;
     CoreResult<std::vector<Holding>> lineages(std::string_view kind, unsigned limit) const;

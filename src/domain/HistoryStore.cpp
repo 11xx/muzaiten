@@ -319,6 +319,14 @@ CoreResult<std::optional<Holding>> HistoryStore::find(std::string_view id) const
     return storeResult([&] { return findHistory(connection().sql, id); });
 }
 
+CoreResult<bool> HistoryStore::hasNativeListenReceipt(std::string_view id) const
+{
+    return storeResult([&] {
+        Query row(connection().sql, "SELECT 1 FROM ops_command WHERE client_id=?1 AND listen_id=?1 AND kind='native-listen'", id);
+        return row.next();
+    });
+}
+
 CoreResult<ListenPage> HistoryStore::listens(std::string_view history, unsigned limit,
     const std::optional<ListenCursor> &after) const
 {

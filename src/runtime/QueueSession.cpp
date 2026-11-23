@@ -631,6 +631,8 @@ void QueueSession::refreshCoreSnapshots()
 
 bool QueueSession::submitCore(muzaiten::domain::CoreCommand command, bool current)
 {
+    const auto *queue = std::get_if<QueueCommand>(&command.body);
+    const bool replacesCurrent = current && queue && std::holds_alternative<ReplaceCurrentQueue>(queue->body);
     const auto report = [this, current](const CoreError &error) {
         if (current) {
             m_savedStructureFingerprint.clear();
@@ -639,9 +641,15 @@ bool QueueSession::submitCore(muzaiten::domain::CoreCommand command, bool curren
         emit failed(QString::fromStdString(error.detail));
         if (current && error.code == CoreErrorCode::Busy) scheduleQueueStateSave();
     };
-    const auto admitted = m_core->submit(this, std::move(command), [this, report, current](auto result) {
+    const auto admitted = m_core->submit(this, std::move(command), [this, report, current, replacesCurrent](auto result) {
         if (!result) report(result.error());
-        else if (current) m_coreSaveFailed = false;
+        else if (current) {
+            m_coreSaveFailed = false;
+            if (replacesCurrent) {
+                m_knownCoreOccurrences.clear();
+                for (const auto &id : result->occurrenceIds) m_knownCoreOccurrences.insert(QString::fromStdString(id));
+            }
+        }
     });
     if (!admitted) report(admitted.error());
     return admitted.has_value();
@@ -655,15 +663,27 @@ void QueueSession::beginExtensionEnqueue()
 void QueueSession::finishExtensionEnqueue(const CoreCommandOutcome *outcome, bool playNext)
 {
     Q_ASSERT(m_pendingExtensionEnqueues > 0);
-    if (outcome && !outcome->committedQueueAppend.empty()) {
+    const bool replayForOtherQueue = outcome && outcome->replayed
+        && QString::fromStdString(outcome->committedQueueKey) != m_queueId;
+    if (outcome && !outcome->committedQueueAppend.empty() && !replayForOtherQueue) {
         QSet<QString> present;
         for (const auto &track : m_player.queue()) present.insert(track.queueOccurrenceId);
         QVector<Track> tracks;
-        for (const auto &body : outcome->committedQueueAppend) {
-            auto track = queueOccurrenceTrack(decodeRecord(body));
-            if (!present.contains(track.queueOccurrenceId)) tracks.append(std::move(track));
+        QVector<std::pair<qsizetype, Track>> placements;
+        for (const auto &row : outcome->committedQueueAppend) {
+            auto track = queueOccurrenceTrack(decodeRecord(row.body));
+            if (track.path.isEmpty()) continue;
+            if (present.contains(track.queueOccurrenceId)) {
+                m_knownCoreOccurrences.insert(track.queueOccurrenceId);
+                continue;
+            }
+            // A previously projected row missing from the live queue is a native removal.
+            if (outcome->replayed && m_knownCoreOccurrences.contains(track.queueOccurrenceId)) continue;
+            m_knownCoreOccurrences.insert(track.queueOccurrenceId);
+            if (outcome->replayed) placements.append({static_cast<qsizetype>(row.place), std::move(track)});
+            else tracks.append(std::move(track));
         }
-        if (!tracks.isEmpty()) {
+        if (!tracks.isEmpty() || !placements.isEmpty()) {
             const bool matchesCommittedBase = !m_deferredQueueSave && !m_coreSaveFailed
                 && QString::fromStdString(outcome->committedQueueKey) == m_queueId
                 && m_queueSourceKind == QStringLiteral("queue")
@@ -671,7 +691,8 @@ void QueueSession::finishExtensionEnqueue(const CoreCommandOutcome *outcome, boo
                 && m_coreCursor == std::pair{m_player.queueIndex(), m_player.playNextInsertIndex()};
             markQueueAsSpontaneous(m_queueId.isEmpty() ? QString::fromStdString(outcome->committedQueueKey) : m_queueId);
             const bool wasSuppressed = std::exchange(m_suppressPlaylistMirror, true);
-            if (playNext && m_player.queueIndex() >= 0) m_player.playTracksNext(tracks);
+            if (!placements.isEmpty()) m_player.restoreEnqueuedTracks(placements);
+            else if (playNext && m_player.queueIndex() >= 0) m_player.playTracksNext(tracks);
             else m_player.appendTracks(tracks);
             m_suppressPlaylistMirror = wasSuppressed;
             if (matchesCommittedBase) {
@@ -833,6 +854,7 @@ void QueueSession::loadQueueState()
             for (const auto &row : (*current)->occurrences)
                 tracks.append(hydrateQueueTrack(*core, index, m_coreSourceRoots, row.body, preferences));
             m_player.resetQueue(tracks, static_cast<int>(meta.currentIndex), static_cast<int>(meta.playNextIndex));
+            for (const auto &track : m_player.queue()) m_knownCoreOccurrences.insert(track.queueOccurrenceId);
             m_saveTimer->stop();
             m_savedStructureFingerprint = currentQueueStructureFingerprint();
             m_coreCursor = std::pair{m_player.queueIndex(), m_player.playNextInsertIndex()};

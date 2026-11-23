@@ -489,7 +489,8 @@ void DomainCoordinator::notifyCatalogueChange()
     if (catalogueReceiver && catalogueObserver) catalogueObserver();
 }
 
-CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreCommand command, CoreReply reply)
+CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreCommand command, CoreReply reply,
+    QueueProjection projectEnqueue)
 {
     assertFrontend();
     if (phase != Phase::Ready || pendingCore >= maxPending)
@@ -501,21 +502,25 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreComm
     // FIFO preserves frontier fences. At most two scan batches can be
     // ahead of an accepted interactive command.
     auto invalidated = std::make_shared<bool>(false);
+    auto unpublished = projectEnqueue ? std::make_shared<CoreCommandOutcome>() : nullptr;
     const bool affectsBindings = std::holds_alternative<AdmitCatalogue>(command.body)
         || std::holds_alternative<SetOriginTrust>(command.body) || std::holds_alternative<AdmitObservation>(command.body)
         || std::holds_alternative<SplitRatingBinding>(command.body) || std::holds_alternative<ProposeListingLink>(command.body);
-    reply = [this, reply = std::move(reply), affectsBindings](CoreResult<CoreCommandOutcome> result) {
+    reply = [this, reply = std::move(reply), affectsBindings, unpublished, projectEnqueue = std::move(projectEnqueue)]
+        (CoreResult<CoreCommandOutcome> result) {
         if (result && !result->replayed) {
             if (affectsBindings && result->changed) notifyBindingEvidence();
             if (result->catalogueChanged) notifyCatalogueChange();
             if (result->queueChanged && queueReceiver && queueObserver) queueObserver(result->queueSnapshotsChanged);
             if (result->playlistChanged && playlistReceiver && playlistObserver) playlistObserver();
         }
+        if (projectEnqueue)
+            projectEnqueue(result ? &*result : (unpublished->committedQueueKey.empty() ? nullptr : unpublished.get()));
         if (reply) reply(std::move(result));
     };
     return dispatch<CoreCommandOutcome>(lanes->core, requester,
-        [command = std::move(command), invalidated](CoreStore &store, const std::function<bool()> &stop) {
-            return store.execute(command, stop, *invalidated);
+        [command = std::move(command), invalidated, unpublished](CoreStore &store, const std::function<bool()> &stop) {
+            return store.execute(command, stop, *invalidated, unpublished.get());
         }, std::move(reply), pendingCore, *bytes, invalidated);
 }
 

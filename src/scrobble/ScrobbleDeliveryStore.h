@@ -4,6 +4,8 @@
 #include "scrobble/ListenHistoryStore.h"
 
 #include <memory>
+#include <expected>
+#include <optional>
 #include <QVariant>
 
 struct ScrobbleDeliveryPath {
@@ -24,6 +26,9 @@ public:
         qint64 listenedAtSecs;
         Track track;
     };
+    struct SessionListen {
+        QString listen, extension, session, recording, occurrence, connection;
+    };
 
     explicit ScrobbleDeliveryStore(const ScrobbleDeliveryPath &path);
     ~ScrobbleDeliveryStore();
@@ -41,6 +46,9 @@ public:
     bool accept(const QString &listenId);
     bool discard(const QString &listenId);
     QStringList staged(int limit) const;
+    bool stageSessionListen(const SessionListen &row);
+    std::expected<std::optional<SessionListen>, QString> nextSessionListen() const;
+    bool retireSessionListen(const QString &listen);
     QList<Listen> unsent(const QString &destination, int limit) const;
     bool markSent(const QString &destination, const QStringList &ids);
     int count(const QString &destination, bool sent) const;
@@ -55,7 +63,7 @@ private:
     bool execute(QSqlQuery &query, const QString &sql, const QVariantList &values = {}) const;
     int erase(const QString &condition, const QString &id);
 
-    QString m_connection, m_generation;
+    QString m_connection, m_generation, m_sessionListenRun;
     QSqlDatabase m_db;
     bool m_ready = false;
     mutable QString m_error;

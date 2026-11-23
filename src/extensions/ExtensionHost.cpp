@@ -955,10 +955,11 @@ public:
         const bool playNext = parsed->playNext;
         const auto finishEnqueue = parsed->commandName == u"enqueue"_s ? queueBridge.finishEnqueue : nullptr;
         if (finishEnqueue && queueBridge.beginEnqueue) queueBridge.beginEnqueue();
+        muzaiten::domain::DomainCoordinator::QueueProjection project;
+        if (finishEnqueue) project = [finishEnqueue, playNext](const auto *outcome) { finishEnqueue(outcome, playNext); };
         const auto submitted = catalogueOwner->submit(q, std::move(command),
-            [this, id, generation, scoped, parsed = std::move(*parsed), incoming, reply, finishEnqueue]
+            [this, id, generation, scoped, parsed = std::move(*parsed), incoming, reply]
             (muzaiten::domain::CoreResult<muzaiten::domain::CoreCommandOutcome> result) mutable {
-                if (finishEnqueue) finishEnqueue(result ? &*result : nullptr, parsed.playNext);
                 if (!incoming->active()) return;
                 auto *current = find(id);
                 if (!current || !live(*current, generation)
@@ -972,7 +973,7 @@ public:
                 }
                 current->idleSince = now();
                 reply(ExtensionLibrary::formatCommandReply(parsed, *result, scoped), {});
-            });
+            }, std::move(project));
         if (!submitted) {
             if (finishEnqueue) finishEnqueue(nullptr, playNext);
             reply({}, ExtensionLibrary::mapCoreError(submitted.error()));

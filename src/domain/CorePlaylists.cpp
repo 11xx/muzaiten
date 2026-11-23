@@ -577,7 +577,7 @@ void appendCurrentQueue(const Database &db, const AppendQueueOccurrences &edit, 
             if (!listingOwnedBy(db, edit.extension, edit.connection, bound))
                 fail(CoreErrorCode::Rejected, "scope_denied");
         }
-        outcome.committedQueueAppend.push_back(saveOccurrence(db, row, holdIdentity(db, occurrence), value));
+        outcome.committedQueueAppend.push_back({saveOccurrence(db, row, holdIdentity(db, occurrence), value)});
         seen.insert(occurrence);
         all.insert(occurrence);
         minted.push_back(std::move(occurrence));
@@ -618,6 +618,25 @@ void appendCurrentQueue(const Database &db, const AppendQueueOccurrences &edit, 
 }
 
 } // namespace
+
+void projectReplayedQueueAppend(const Database &db, CoreCommandOutcome &outcome)
+{
+    if (!outcome.playlistId) return;
+    Query current(db, R"(SELECT d.playlist_rid,d.queue_key FROM ops_queue_doc d JOIN identity i ON i.rid=d.playlist_rid
+        WHERE d.role='current' AND d.retired=0 AND i.public_id=?1)", *outcome.playlistId);
+    if (!current.next()) return;
+    outcome.committedQueueKey = current.text(1);
+    std::map<RowId, Bytes> byPlace;
+    for (const auto &id : outcome.occurrenceIds) {
+        Query row(db, R"(SELECT o.place,o.body FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid
+            WHERE i.public_id=?1 AND o.playlist_rid=?2 AND o.current=1)", id, current.integer(0));
+        if (row.next()) {
+            const auto body = row.bytes(1);
+            byPlace.emplace(row.integer(0), Bytes(body.begin(), body.end()));
+        }
+    }
+    for (auto &[place, body] : byPlace) outcome.committedQueueAppend.push_back({std::move(body), place});
+}
 
 Bytes queueFingerprint(const QueueCommand &command, std::optional<std::uint64_t> frontier)
 {

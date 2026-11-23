@@ -5,15 +5,19 @@
 
 #include <QFile>
 #include <QJsonDocument>
+#include <QJsonObject>
 #include <QScopeGuard>
 #include <QSqlError>
 #include <QSqlQuery>
+#include <QUuid>
 
 #include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
 
 namespace {
+
+const QString sessionListenPrefix = QStringLiteral("session-listen/");
 
 QByteArray submissionSnapshot(const Track &track)
 {
@@ -32,7 +36,7 @@ QByteArray submissionSnapshot(const Track &track)
 
 ScrobbleDeliveryStore::ScrobbleDeliveryStore(const ScrobbleDeliveryPath &path)
     : m_connection(QStringLiteral("scrobble-delivery-%1").arg(reinterpret_cast<quintptr>(this))),
-      m_generation(path.generation)
+      m_generation(path.generation), m_sessionListenRun(QUuid::createUuid().toString(QUuid::WithoutBraces))
 {
     if (path.isEmpty() || m_generation.isEmpty()) return;
     // Set the file mode before SQLite opens it and derives its sidecar modes.
@@ -145,6 +149,41 @@ QStringList ScrobbleDeliveryStore::staged(int limit) const
         WHERE generation_id=? AND ready=0 ORDER BY listen_id LIMIT ?)"), {m_generation, limit}))
         while (query.next()) ids.append(query.value(0).toString());
     return ids;
+}
+
+bool ScrobbleDeliveryStore::stageSessionListen(const SessionListen &row)
+{
+    const QJsonObject value{{QStringLiteral("extension"), row.extension}, {QStringLiteral("session"), row.session},
+        {QStringLiteral("recording"), row.recording}, {QStringLiteral("occurrence"), row.occurrence},
+        {QStringLiteral("connection"), row.connection}, {QStringLiteral("run"), m_sessionListenRun}};
+    return setMetaValue(sessionListenPrefix + row.listen, QString::fromUtf8(QJsonDocument(value).toJson(QJsonDocument::Compact)));
+}
+
+std::expected<std::optional<ScrobbleDeliveryStore::SessionListen>, QString> ScrobbleDeliveryStore::nextSessionListen() const
+{
+    QSqlQuery query(m_db);
+    if (!execute(query, QStringLiteral(R"(SELECT key,value FROM scrobble_meta
+        WHERE generation_id=? AND key>=? AND key<? AND json_extract(value,'$.run') IS NOT ? ORDER BY key LIMIT 1)"),
+        {m_generation, sessionListenPrefix, QStringLiteral("session-listen0"), m_sessionListenRun})) return std::unexpected(m_error);
+    if (!query.next()) {
+        if (query.lastError().isValid()) return std::unexpected(query.lastError().text());
+        return std::nullopt;
+    }
+    const auto body = QJsonDocument::fromJson(query.value(1).toByteArray()).object();
+    SessionListen row{query.value(0).toString().sliced(sessionListenPrefix.size()),
+        body.value(QStringLiteral("extension")).toString(), body.value(QStringLiteral("session")).toString(),
+        body.value(QStringLiteral("recording")).toString(), body.value(QStringLiteral("occurrence")).toString(),
+        body.value(QStringLiteral("connection")).toString()};
+    if (row.listen.isEmpty() || row.extension.isEmpty() || row.session.isEmpty())
+        return std::unexpected(QStringLiteral("Invalid staged session and listen association"));
+    return row;
+}
+
+bool ScrobbleDeliveryStore::retireSessionListen(const QString &listen)
+{
+    QSqlQuery query(m_db);
+    return execute(query, QStringLiteral("DELETE FROM scrobble_meta WHERE generation_id=? AND key=?"),
+        {m_generation, sessionListenPrefix + listen});
 }
 
 QList<ScrobbleDeliveryStore::Listen> ScrobbleDeliveryStore::unsent(const QString &destination, int limit) const

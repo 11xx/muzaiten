@@ -1097,6 +1097,20 @@ void PlayerCore::appendTracks(const QVector<Track> &tracks)
     emit queueChanged();
 }
 
+void PlayerCore::restoreEnqueuedTracks(const QVector<std::pair<qsizetype, Track>> &placements)
+{
+    m_backend->stabilizeGaplessHandoff();
+    for (const auto &[place, track] : placements) {
+        const auto index = std::clamp(place, qsizetype{0}, m_queue.size());
+        m_queue.insert(index, track);
+        if (index <= m_queueIndex) ++m_queueIndex;
+        if (index < m_playNextInsertIndex) ++m_playNextInsertIndex;
+    }
+    resetShuffleState();
+    prepareNext();
+    emit queueChanged();
+}
+
 void PlayerCore::injectTracks(const QVector<Track> &tracks)
 {
     m_backend->stabilizeGaplessHandoff();

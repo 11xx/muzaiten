@@ -53,6 +53,35 @@ void AppCore::recoverScrobbleDelivery()
     }
 }
 
+void AppCore::recoverSelectedSessionListens()
+{
+    if (m_shutdownStarted) return;
+    const auto snapshot = muzaiten::domain::HistoryStore::open(*m_selectedHistory);
+    if (!snapshot) {
+        historyFailed(QString::fromStdString(snapshot.error().detail));
+        return;
+    }
+    for (;;) {
+        auto staged = m_delivery->nextSessionListen();
+        if (!staged) return historyFailed(staged.error());
+        if (!*staged) return;
+        const auto &row = **staged;
+        const auto accepted = snapshot->hasNativeListenReceipt(row.listen.toStdString());
+        if (!accepted) return historyFailed(QString::fromStdString(accepted.error().detail));
+        if (!*accepted) {
+            if (!m_delivery->retireSessionListen(row.listen)) return historyFailed(m_delivery->lastError());
+            continue;
+        }
+        m_extensions->correlateSessionListen(row.extension, row.session, row.listen, row.recording, row.occurrence, row.connection,
+            [this, id = row.listen](bool ok, const QString &problem) {
+                if (!ok) return historyFailed(problem);
+                if (!m_delivery->retireSessionListen(id)) return historyFailed(m_delivery->lastError());
+                recoverSelectedSessionListens();
+            });
+        return;
+    }
+}
+
 void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const QStringList &owed,
     std::function<void()> accepted)
 {
@@ -124,27 +153,36 @@ void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const Q
     const auto id = QString::fromStdString(command.id);
     const QString sessionId = m_player ? m_player->currentPlaybackSessionId() : QString{};
     const QString connectionId = m_player ? m_player->activeSource().connectionId : QString{};
-    const QString recordingId = QString::fromStdString(command.recording);
+    std::optional<ScrobbleDeliveryStore::SessionListen> sessionListen;
+    if (const auto ref = MediaRef::fromUri(track.path); ref && !sessionId.isEmpty() && m_extensions) {
+        sessionListen.emplace(id, ref->extensionId, sessionId, QString::fromStdString(command.recording),
+            track.queueOccurrenceId, connectionId);
+        if (!m_delivery->stageSessionListen(*sessionListen)) return historyFailed(m_delivery->lastError());
+    }
     const bool staged = m_delivery->owe({id, startedAt, track}, owed, false) >= 0;
     if (!staged) historyFailed(m_delivery->lastError());
     ++m_pendingSelectedListens;
-    const auto done = [this, id, track, sessionId, connectionId, recordingId, accepted = std::move(accepted), staged](CoreResult<NativeListenOutcome> result) {
+    const auto done = [this, id, sessionListen, accepted = std::move(accepted), staged](CoreResult<NativeListenOutcome> result) {
         const auto drained = qScopeGuard([this] {
             if (--m_pendingSelectedListens == 0) {
                 if (auto finished = std::exchange(m_selectedListensDrained, {})) finished();
             }
         });
         if (!result) {
-            // A failed acknowledgement can follow a durable commit. Startup
-            // resolves any staged rows against the History holding.
+            // Publication can fail after commit. Startup checks the native
+            // receipt before making a staged delivery visible.
             historyFailed(QString::fromStdString(result.error().detail));
             return;
         }
         if (m_playingListenId == id) m_acceptedPlayingListenId = id;
-        if (const auto ref = MediaRef::fromUri(track.path); ref && !sessionId.isEmpty() && m_extensions) {
-            if (m_player) m_player->attachListenId(sessionId, id);
-            m_extensions->correlateSessionListen(ref->extensionId, sessionId, id,
-                recordingId, track.queueOccurrenceId, connectionId);
+        if (sessionListen) {
+            const auto &row = *sessionListen;
+            if (m_player) m_player->attachListenId(row.session, id);
+            m_extensions->correlateSessionListen(row.extension, row.session, id, row.recording, row.occurrence, row.connection,
+                [this, id](bool ok, const QString &problem) {
+                    if (!ok) return historyFailed(problem);
+                    if (!m_delivery->retireSessionListen(id)) historyFailed(m_delivery->lastError());
+                });
         }
         if (staged && !m_delivery->accept(id)) {
             historyFailed(m_delivery->lastError());
@@ -155,6 +193,7 @@ void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const Q
     auto sent = m_catalogueOwner->submit(this, std::move(command), done);
     if (!sent) {
         m_delivery->discard(id);
+        if (sessionListen) m_delivery->retireSessionListen(id);
         done(std::unexpected(sent.error()));
         return;
     }

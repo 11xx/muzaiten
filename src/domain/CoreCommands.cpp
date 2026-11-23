@@ -1034,6 +1034,8 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
                     WHERE i.public_id=?1 LIMIT 1 OFFSET ?2)", command.id, static_cast<RowId>(outcome.revisions.size()));
                 if (extra.next()) readHeldEdit(db, extra.integer(0), current, act, cancelled);
             }
+            if (queue && std::holds_alternative<AppendQueueOccurrences>(queue->body))
+                projectReplayedQueueAppend(db, outcome);
             return outcome;
         }
     }

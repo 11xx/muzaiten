@@ -701,6 +701,9 @@ it excludes seek jumps and spurious gapless transition position resets, and is
 not physical audible-output proof. Output-device switches preserve the logical
 session and accumulated rendered progress. Completed listens correlate with the
 active outbox session in `session_listens` so plays are not double-counted.
+For selected History, a private pending association is retained until the
+outbox commits it. Recovery looks for the selected generation's native listen
+receipt before publishing the mapping.
 
 Events are committed to the separate `state/extensions.sqlite` (schema 3) before
 delivery. Local storage durability is distinct from extension acceptance and
@@ -775,7 +778,10 @@ interfaces over the bidirectional pipe (SQL is never exposed):
     non-secret `artwork` references and `source_attribution` onto Core and live
     queue occurrences while rejecting stream URLs and credentials. Committed
     occurrences enter the native queue even when the helper cancels before
-    receiving its receipt. An exact replay returns the original occurrence IDs.
+    receiving its receipt or paired-store publication fails. A publication
+    failure is reported as `storage_unavailable`. An exact replay returns the
+    original occurrence IDs and reconciles only rows still in the current
+    queue, preserving intervening native edits.
   - `propose-link`: attaches private non-secret `evidence` and creates a
     `listing-of` link from an owned listing to a held recording strictly in
     `candidate` state (never auto-accepted).

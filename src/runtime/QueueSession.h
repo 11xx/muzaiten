@@ -2,6 +2,7 @@
 #include <QByteArray>
 #include <QObject>
 #include <QJsonObject>
+#include <QSet>
 #include <QStringList>
 #include <QVector>
 #include "domain/DomainCommands.h"
@@ -88,6 +89,7 @@ private:
     std::optional<std::vector<std::string>> m_coreSourceRoots;
     std::optional<std::pair<int, int>> m_coreCursor;
     bool m_coreSaveFailed = false;
+    QSet<QString> m_knownCoreOccurrences;
     int m_pendingExtensionEnqueues = 0;
     bool m_deferredQueueSave = false;
     bool m_restored = false;

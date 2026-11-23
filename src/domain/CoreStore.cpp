@@ -1635,7 +1635,7 @@ CoreCommandOutcome executeCoreCommand(const Database &, const CoreCommand &, con
 }
 
 CoreResult<CoreCommandOutcome> CoreStore::execute(const CoreCommand &command,
-    const std::function<bool()> &cancelled, bool &invalidated)
+    const std::function<bool()> &cancelled, bool &invalidated, CoreCommandOutcome *unpublishedEnqueue)
 {
     return storeResult([&] {
         if (!db || !db->writable) fail(CoreErrorCode::WrongOwner, "Core command requires the owner");
@@ -1646,7 +1646,10 @@ CoreResult<CoreCommandOutcome> CoreStore::execute(const CoreCommand &command,
             beforeCommit = [&] { verifyBindingSources(db->sql, command.id); };
         auto outcome = detail::executeCoreCommand(db->sql, command, cancelled, invalidated,
             [&](Transaction &tx, const CatalogueCommit &commit) { db->sources.commit(tx, commit, cancelled, beforeCommit); });
-        PairProtocol::publish(*this);
+        auto published = storeResult([&] { PairProtocol::publish(*this); });
+        if (!published && unpublishedEnqueue && !outcome.committedQueueKey.empty())
+            *unpublishedEnqueue = std::move(outcome);
+        if (!published) throw Failure{std::move(published.error())};
         return outcome;
     });
 }

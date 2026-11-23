@@ -745,6 +745,7 @@ QString mapCoreError(const CoreError &error)
     case CoreErrorCode::Unheld: return u"unknown_subject"_s;
     case CoreErrorCode::Busy: return u"extension_busy"_s;
     case CoreErrorCode::Unopened:
+    case CoreErrorCode::UnsafePath:
     case CoreErrorCode::Storage:
     case CoreErrorCode::RecoveryRequired:
     case CoreErrorCode::MigrationRequired: return u"storage_unavailable"_s;
