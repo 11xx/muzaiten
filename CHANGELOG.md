@@ -38,12 +38,16 @@
     host invalidation (`lease.invalidated`, sign-out, connection change,
     quality change, disable), explicit service advance and long-pause
     revalidation, and active-lease liveness. Resolutions keep the occurrence's
-    account and quality policy. Canceled resolutions release late leases.
+    account and quality policy. Revocation and quality changes withdraw
+    service streams waiting for output or starting playback. Canceled or
+    timed-out resolutions release matching late leases.
   - Commit reportable starts before opening playback and acknowledge only
     rows delivered in the current account binding. Durable events carry a
-    session-local correlation. Normal shutdown correlates accepted listens.
-  - Bound library read windows and replies. Preserve committed enqueues
-    across helper cancellation, replay and native autosave.
+    session-local correlation. Selected History recovers listen correlations
+    after an interrupted storage acknowledgement.
+  - Bound library read windows and replies, retire canceled queued reads, and
+    report ownership lookup failures. Preserve committed enqueues across
+    interrupted acknowledgements, helper cancellation, replay and autosave.
   - Upgraded `state/extensions.sqlite` cleanly to schema 3 (atomic 1->2->3 and
     2->3 migrations with unacknowledged-row preservation verification),
     recording connection, occurrence, lease, rendition, failed-resolve facts,

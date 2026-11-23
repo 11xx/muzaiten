@@ -17,8 +17,10 @@ public:
         explicit Incoming(qint64 deadlineMs);
         bool active() const;
         qint64 remainingMs() const;
-        std::atomic<bool> canceled = false;
+        void retire();
+        std::function<void()> onRetired; // process thread only
     private:
+        std::atomic<bool> canceled = false;
         qint64 deadline;
     };
     using IncomingReply = std::function<void(QJsonObject, QString)>;

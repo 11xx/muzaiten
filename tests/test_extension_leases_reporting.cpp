@@ -45,6 +45,7 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
+#include <QThreadPool>
 #include <QTest>
 #include <QUuid>
 
@@ -54,6 +55,7 @@
 #include <memory>
 #include <optional>
 #include <utility>
+#include <sqlite3.h>
 
 using namespace Qt::StringLiterals;
 using namespace muzaiten::domain;
@@ -238,6 +240,34 @@ private:
     QString m_path;
     bool m_blocked = false;
 };
+
+struct QueueReadBarrier {
+    std::atomic_bool armed = false;
+    std::atomic_bool blocked = false;
+    QSemaphore entered, resume;
+};
+
+std::atomic<QueueReadBarrier *> queueReadBarrier;
+
+int holdQueueRead(unsigned event, void *, void *statement, void *)
+{
+    if (event != SQLITE_TRACE_STMT) return 0;
+    auto *gate = queueReadBarrier.load();
+    const auto *sql = sqlite3_sql(static_cast<sqlite3_stmt *>(statement));
+    if (gate && sql && QByteArrayView(sql).startsWith("SELECT playlist_rid FROM ops_queue_doc WHERE role='current'")
+        && gate->armed.exchange(false)) {
+        gate->blocked = true;
+        gate->entered.release();
+        gate->resume.tryAcquire(1, 5000);
+        gate->blocked = false;
+    }
+    return 0;
+}
+
+int traceQueueRead(sqlite3 *db, char **, const sqlite3_api_routines *)
+{
+    return sqlite3_trace_v2(db, SQLITE_TRACE_STMT, holdQueueRead, nullptr);
+}
 
 struct HostFixture {
     QTemporaryDir dir;
@@ -458,6 +488,7 @@ private slots:
     void outboxDurabilityLocalFailureStopsAdmissionUpstreamOutageContinues();
     void disableBehaviorAndBoundedShutdown();
     void libraryReadAndCommandTypedScopedAndIdempotent();
+    void libraryReadRetiresQueuedAndRunningWork();
     void redactionReservedCapabilitiesAndV1Compatibility();
 };
 
@@ -1927,6 +1958,20 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
     QVERIFY(sawLocator);
 
     const auto coreFile = selectedDatabase(profile, gen, u"core.sqlite"_s);
+    const auto listingBodyQuery = u"SELECT body FROM record WHERE rid=(SELECT rid FROM identity WHERE public_id=?)"_s;
+    const auto updateListing = u"UPDATE record SET body=? WHERE rid=(SELECT rid FROM identity WHERE public_id=?)"_s;
+    const auto ownedId = QString::fromStdString(ownedListing);
+    {
+        const auto originalBody = outboxQuery(coreFile, listingBodyQuery, {ownedId}).toByteArray();
+        QVERIFY(!originalBody.isEmpty());
+        QVERIFY(outboxQuery(coreFile, updateListing, {QByteArray(65 * 1024, '\0'), ownedId}).isValid());
+        auto restoreListing = qScopeGuard([&] { outboxQuery(coreFile, updateListing, {originalBody, ownedId}); });
+        const auto refused = fx.callAction(id, u"lib-read"_s, {{u"query"_s, u"queue-occurrences"_s}, {u"limit"_s, 1}});
+        QVERIFY(!refused.contains(u"result"_s));
+        QCOMPARE(refused.value(u"error"_s).toObject().value(u"code"_s).toString(), u"resource_limit"_s);
+        QVERIFY(outboxQuery(coreFile, updateListing, {originalBody, ownedId}).isValid());
+        restoreListing.dismiss();
+    }
     const auto nativeOrder = [&] {
         QStringList order;
         for (const auto &track : player.queue()) order.append(track.queueOccurrenceId);
@@ -2002,6 +2047,89 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
     QVERIFY(QTest::qWaitFor([&] { return closed; }, 5000));
     const auto refused = fx.callAction(id, u"lib-command"_s, proposePayload);
     QCOMPARE(refused.value(u"error"_s).toObject().value(u"code"_s).toString(), u"storage_unavailable"_s);
+}
+
+void ExtensionLeasesReportingTest::libraryReadRetiresQueuedAndRunningWork()
+{
+    const auto id = u"example.cancel-read"_s;
+    HostFixture fx;
+    QVERIFY(fx.addE1b(id));
+    QVERIFY(fx.start());
+    auto profile = AppPaths::Profile{};
+    profile.root = QFileInfo(fx.dir.path()).canonicalFilePath();
+    profile.data = fx.dir.filePath(u"core-data"_s);
+    profile.state = fx.dir.filePath(u"core-state"_s);
+    profile.cache = fx.dir.filePath(u"core-cache"_s);
+    profile.config = fx.dir.filePath(u"core-config"_s);
+    for (const auto &dir : {profile.data, profile.state, profile.cache, profile.config}) {
+        QVERIFY(QDir().mkpath(dir));
+        QVERIFY(QFile::setPermissions(dir, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+    }
+    const auto path = HistoryPath::checked(profile, GenerationId::mint());
+    QVERIFY(path);
+    std::optional<CoreResult<void>> ready;
+    DomainCoordinator owner(*path, DomainOpen::InitializePair, [&](auto result) { ready = std::move(result); });
+    QTRY_VERIFY(ready.has_value());
+    QVERIFY(*ready);
+    fx.host->bindCatalogueOwner(owner);
+    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"library.read"_s}));
+
+    const QJsonObject query{{u"query"_s, u"queue-occurrences"_s}};
+    const auto error = [](const QJsonObject &reply) { return reply.value(u"error"_s).toObject().value(u"code"_s).toString(); };
+    auto *pool = QThreadPool::globalInstance();
+    {
+        auto blocker = std::make_shared<QueueReadBarrier>();
+        const auto initialThreads = pool->maxThreadCount();
+        const auto release = qScopeGuard([&] { blocker->resume.release(); pool->setMaxThreadCount(initialThreads); });
+        pool->setMaxThreadCount(1);
+        pool->start([blocker] {
+            blocker->entered.release();
+            blocker->resume.tryAcquire(1, 5000);
+        });
+        QVERIFY(blocker->entered.tryAcquire(1, 1000));
+        auto canceled = query;
+        canceled.insert(u"_cancel"_s, true);
+        QCOMPARE(error(fx.callAction(id, u"lib-read"_s, canceled)), u"canceled"_s);
+        QCOMPARE(error(fx.callAction(id, u"lib-read"_s, canceled)), u"canceled"_s);
+    }
+    QVERIFY(fx.callAction(id, u"lib-read"_s, query).contains(u"result"_s));
+
+    QueueReadBarrier gate;
+    queueReadBarrier = &gate;
+    const auto stopTrace = qScopeGuard([&] {
+        gate.resume.release();
+        pool->waitForDone(5000);
+        queueReadBarrier = nullptr;
+        sqlite3_cancel_auto_extension(reinterpret_cast<void (*)()>(traceQueueRead));
+    });
+    QCOMPARE(sqlite3_auto_extension(reinterpret_cast<void (*)()>(traceQueueRead)), SQLITE_OK);
+    const auto cancelRunning = [&](const QString &marker) {
+        QTimer notify;
+        bool hit = false;
+        connect(&notify, &QTimer::timeout, this, [&] {
+            if (gate.entered.tryAcquire()) {
+                hit = touchFile(QDir(fx.stateDir(id)).filePath(marker));
+                notify.stop();
+            }
+        });
+        notify.start(1);
+        gate.armed = true;
+        auto canceled = query;
+        canceled.insert(u"_cancel_marker"_s, marker);
+        const auto reply = fx.callAction(id, u"lib-read"_s, canceled);
+        return hit ? error(reply) : u"worker-did-not-enter"_s;
+    };
+    QCOMPARE(cancelRunning(u"cancel-active-read"_s), u"canceled"_s);
+    QCOMPARE(error(fx.callAction(id, u"lib-read"_s, query)), u"extension_busy"_s);
+    gate.resume.release();
+    QTRY_VERIFY(fx.callAction(id, u"lib-read"_s, query).contains(u"result"_s));
+    QCOMPARE(cancelRunning(u"cancel-before-shutdown"_s), u"canceled"_s);
+    bool clean = false;
+    QVERIFY(fx.close(std::chrono::milliseconds(1000), &clean));
+    QVERIFY(clean);
+    QVERIFY(gate.blocked);
+    gate.resume.release();
+    QVERIFY(pool->waitForDone(5000));
 }
 
 void ExtensionLeasesReportingTest::redactionReservedCapabilitiesAndV1Compatibility()

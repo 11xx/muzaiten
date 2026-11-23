@@ -26,6 +26,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QPointer>
+#include <QPromise>
 #include <QRegularExpression>
 #include <QSet>
 #include <QThread>
@@ -166,6 +167,57 @@ QString normalizeLeaseInvalidationReason(const QString &raw)
 }
 using namespace Qt::StringLiterals;
 
+namespace {
+
+using LibraryReadResult = std::expected<ExtensionLibrary::ReadResponse, QString>;
+
+// The queued owner belongs to whichever side takes the runnable out of the
+// pool. A running read keeps its slot until its bounded work has exited.
+class LibraryReadJob final : public QRunnable, public std::enable_shared_from_this<LibraryReadJob> {
+public:
+    using Work = std::function<LibraryReadResult(const std::atomic_bool &)>;
+
+    explicit LibraryReadJob(Work work) : m_work(std::move(work)) { setAutoDelete(false); }
+
+    QFuture<LibraryReadResult> start()
+    {
+        m_queuedOwner = shared_from_this();
+        m_result.start();
+        QThreadPool::globalInstance()->start(this);
+        return m_result.future();
+    }
+
+    void run() override
+    {
+        const auto running = std::move(m_queuedOwner);
+        m_result.addResult(m_work(m_permit));
+        m_result.finish();
+    }
+
+    void cancel()
+    {
+        m_permit = false;
+        if (!QThreadPool::globalInstance()->tryTake(this)) return;
+        m_removed = true;
+        m_queuedOwner.reset();
+        m_work = {};
+        m_result.addResult(LibraryReadResult(std::unexpected(u"canceled"_s)));
+        m_result.finish();
+    }
+
+    bool permitted() const { return m_permit; }
+    bool removed() const { return m_removed; }
+
+private:
+    Work m_work;
+    QPromise<LibraryReadResult> m_result;
+    std::shared_ptr<LibraryReadJob> m_queuedOwner;
+    std::atomic_bool m_permit = true;
+    bool m_removed = false;
+};
+
+}
+
 class ExtensionHost::Impl {
 public:
     struct Entry {
@@ -205,7 +257,7 @@ public:
         QVector<PendingScopedRequest> pendingScoped;
         QHash<QString, ExtensionLibrary::CursorState> libraryCursors;
         QVector<QString> libraryCursorOrder;
-        std::shared_ptr<std::atomic_bool> libraryRead;
+        std::shared_ptr<LibraryReadJob> libraryRead;
         QTimer *disableStopTimer = nullptr;
     };
     struct CataloguePending {
@@ -273,7 +325,7 @@ public:
     QPointer<muzaiten::domain::DomainCoordinator> catalogueOwner;
     ExtensionQueueBridge queueBridge;
     QThreadPool artworkWorker;
-    bool libraryReadPending = false;
+    std::shared_ptr<LibraryReadJob> libraryRead;
     quint64 nextNavigation = 0;
     Async::RequestId nextRequest = 0;
     QString error;
@@ -444,7 +496,7 @@ public:
     }
     static void clearLibraryCursors(Entry &entry)
     {
-        if (entry.libraryRead) *entry.libraryRead = false;
+        if (entry.libraryRead) entry.libraryRead->cancel();
         entry.libraryCursors.clear();
         entry.libraryCursorOrder.clear();
     }
@@ -853,7 +905,7 @@ public:
             reply({}, parsed.error());
             return;
         }
-        if (libraryReadPending) {
+        if (libraryRead && !libraryRead->removed()) {
             reply({}, u"extension_busy"_s);
             return;
         }
@@ -877,24 +929,32 @@ public:
         const auto corePath = catalogueOwner->ratingCorePath();
         const QString id = entry.manifest.status.id;
         entry.idleSince = now();
-        libraryReadPending = true;
-        const auto permit = entry.libraryRead = std::make_shared<std::atomic_bool>(true);
-        using Output = std::expected<ExtensionLibrary::ReadResponse, QString>;
-        auto *watch = new QFutureWatcher<Output>(q);
-        QObject::connect(watch, &QFutureWatcher<Output>::finished, q,
+        const QDeadlineTimer deadline(750, Qt::PreciseTimer);
+        const auto job = libraryRead = entry.libraryRead = std::make_shared<LibraryReadJob>(
+            [corePath, id, connId, request = *parsed, position, allowFileLocators,
+             liveQueue = std::move(liveQueue), incoming, deadline](const std::atomic_bool &permit) {
+                return ExtensionLibrary::executeRead(corePath, id, connId, request, position, allowFileLocators,
+                    liveQueue, [&] { return !permit || !incoming->active() || deadline.hasExpired(); });
+            });
+        incoming->onRetired = [weak = std::weak_ptr(job)] {
+            if (const auto active = weak.lock()) active->cancel();
+        };
+        auto *watch = new QFutureWatcher<LibraryReadResult>(q);
+        QObject::connect(watch, &QFutureWatcher<LibraryReadResult>::finished, q,
             [this, id, generation, scoped, connId, connGen, queryDigest = parsed->queryDigest,
-             incoming, permit, watch, reply = std::move(reply)]() mutable {
+             incoming, job, watch, reply = std::move(reply)]() mutable {
                 watch->deleteLater();
                 auto result = watch->future().takeResult();
                 auto *current = find(id);
-                libraryReadPending = false;
-                if (current && current->libraryRead == permit) current->libraryRead.reset();
+                if (libraryRead == job) libraryRead.reset();
+                if (current && current->libraryRead == job) current->libraryRead.reset();
+                incoming->onRetired = {};
                 if (shuttingDown) {
                     checkShutdown();
                     return;
                 }
                 if (!incoming->active()) return;
-                if (!*permit || !current || !live(*current, generation)
+                if (!job->permitted() || !current || !live(*current, generation)
                     || (scoped && (current->binding != scoped || current->opening || current->removing))) {
                     reply({}, QStringLiteral("stale_connection"));
                     return;
@@ -921,13 +981,7 @@ public:
                 current->idleSince = now();
                 reply(std::move(response), {});
             });
-        const QDeadlineTimer deadline(750, Qt::PreciseTimer);
-        watch->setFuture(QtConcurrent::run(
-            [corePath, id, connId, request = std::move(*parsed), position, allowFileLocators,
-             liveQueue = std::move(liveQueue), incoming, permit, deadline]() {
-                return ExtensionLibrary::executeRead(corePath, id, connId, request, position, allowFileLocators,
-                    liveQueue, [incoming, permit, deadline] { return !*permit || !incoming->active() || deadline.hasExpired(); });
-            }));
+        watch->setFuture(job->start());
     }
     void requestLibraryCommand(Entry &entry, quint64 generation, const QJsonObject &params,
                                const std::shared_ptr<ExtensionProcess::Incoming> &incoming,

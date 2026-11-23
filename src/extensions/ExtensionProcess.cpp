@@ -11,6 +11,7 @@
 #include <QStringDecoder>
 #include <algorithm>
 #include <chrono>
+#include <utility>
 
 namespace {
 constexpr qsizetype lineLimit = 1024 * 1024;
@@ -55,6 +56,11 @@ QString requestError(const QString &method, const QJsonObject &error, const std:
 ExtensionProcess::Incoming::Incoming(qint64 deadlineMs) : deadline(now() + deadlineMs) {}
 qint64 ExtensionProcess::Incoming::remainingMs() const { return std::max<qint64>(0, deadline - now()); }
 bool ExtensionProcess::Incoming::active() const { return !canceled && remainingMs() > 0; }
+void ExtensionProcess::Incoming::retire()
+{
+    canceled = true;
+    if (auto retired = std::exchange(onRetired, {})) retired();
+}
 
 ExtensionProcess::ExtensionProcess(ExtensionManifest manifest, QString data, QString state,
                                    QString cache, QObject *parent)
@@ -274,7 +280,7 @@ void ExtensionProcess::tick()
 }
 void ExtensionProcess::clearIncoming()
 {
-    for (const auto &incoming : std::as_const(m_incoming)) incoming->canceled = true;
+    for (const auto &incoming : std::as_const(m_incoming)) incoming->retire();
     m_incoming.clear();
 }
 void ExtensionProcess::finishIncoming(qint64 id, QJsonObject value, QString code)
@@ -282,7 +288,7 @@ void ExtensionProcess::finishIncoming(qint64 id, QJsonObject value, QString code
     const auto incoming = m_incoming.take(id);
     if (!incoming) return;
     if (!incoming->active() && code != QStringLiteral("canceled")) code = QStringLiteral("timeout");
-    incoming->canceled = true;
+    incoming->retire();
     remember(m_incomingRetired, id);
     QJsonObject reply{{QStringLiteral("v"), 1}, {QStringLiteral("type"), QStringLiteral("reply")}, {QStringLiteral("id"), id}};
     if (code.isEmpty()) reply.insert(QStringLiteral("result"), value);

@@ -239,6 +239,7 @@ class E1bFixture:
             req_params = dict(inp)
             capture = req_params.pop("_capture", False)
             cancel = req_params.pop("_cancel", False)
+            cancel_marker = req_params.pop("_cancel_marker", "")
             if not req_params.pop("_omit_connection", False) and self.connection:
                 req_params.setdefault("connection", self.connection[0])
                 req_params.setdefault("generation", self.connection[1])
@@ -252,6 +253,9 @@ class E1bFixture:
                 self.reply_ok(req_id, {**self.scope_fields(), "kind": "message", "text": text})
 
             read_id = self.send_request("library.read", req_params, done)
+            if cancel_marker:
+                self.wait_for_marker(cancel_marker)
+                cancel = True
             if cancel:
                 emit({"type": "cancel", "id": read_id})
             return

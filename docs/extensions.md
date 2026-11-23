@@ -153,7 +153,8 @@ Core, History, settings, queue snapshots or the outbox). Muzaiten releases
 leases on track end, stop, skip, replacement, disable or shutdown, revalidates
 prepared leases before explicit service advances and active leases after long
 pauses, and honors per-track rendition policies without treating album-advertised
-quality as a per-track entitlement.
+quality as a per-track entitlement. Revocation and quality changes withdraw
+service streams waiting for output or starting playback.
 
 Muzaiten commits a start to `state/extensions.sqlite` (schema 3) before opening
 reportable playback. Reports remain eligible for redelivery until the helper
@@ -166,13 +167,17 @@ events without contacting the disabled helper while unrelated local playback
 continues. Normal shutdown correlates accepted listens before closing the
 outbox and performs a bounded drain for already-running ready
 helpers and keeps unacknowledged rows for restart.
+Selected History recovers pending listen correlations from its native receipts
+after a storage interruption.
 
 With explicit optional capability grants (`library.read`, `library.command`,
 and separately approved `library.files` for local file locators), a helper can
 query accepted sources, personal ratings/preferences and owned queue
 occurrences through typed paged calls, enqueue items with artwork references
 and attribution, or propose candidate listing-to-recording links (which always
-land as candidates and are never auto-accepted).
+land as candidates and are never auto-accepted). The native queue retains
+committed entries across a failed acknowledgement and preserves native edits
+on retry.
 
 Provider clients own their credentials and service-specific behavior and can
 be distributed independently. Muzaiten includes no Qobuz client. Separating

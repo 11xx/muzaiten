@@ -112,10 +112,25 @@ With the `media.resolve` and `lease` grants, `media.resolve` additionally takes 
 
 Before a prepared handoff or resuming after a long pause, the host rechecks time and context and calls `lease.check` with the lease, connection, generation and occurrence. A valid response supplies its current expiry. An expired, released, replaced or wrong-context lease returns `lease_unavailable`. A prepared service source opens by explicit advance after a current successful check or fresh resolution for the qualifying occurrence. A quality change cancels older resolutions and requires a paused source to resolve again before resuming. Dropping an unrelated queue item preserves the active occurrence and lease. An active lease prevents idle stop. The host sends `lease.release` on terminal use. A helper may invalidate a lease early with a scoped notification. The host rejects late replies from an old process or play session.
 
+Revocation or quality supersession withdraws a service transport waiting for
+output or starting. Explicit Play resolves it against the current policy.
+Cleanup for a matching late resolve takes the expired request's slot before
+the timeout callback can submit more work.
+
 The durable `playback.session` event keeps its existing stream sequence and immutable session/event identity. New events additionally identify the actual connection and generation, occurrence, session-local lease correlation and rendition. Keep the delivery URL transient. Preparing a next track generates no rendered-progress fact. The host commits a zero-progress start to the outbox before it opens reportable service playback. The persisted lease correlation is generated locally for that session. History drains accepted listens through correlation before the outbox closes. A local append failure blocks admission of new reportable service playback until storage recovers. The helper acknowledges cumulatively only after it durably accepts the corresponding events. The host commits that acknowledgement against the delivered sequences in the current binding. A crash between commit and acknowledgement replays the identical event. Reusing its identity with changed content is a conflict. A helper's upstream outcome may remain unknown after sending. Host acknowledgement and redelivery convey no provider-side retry policy.
+
+Selected History recovery uses the generation's native listen receipt and a
+private pending association. The pending association retires after the outbox
+commits the mapping.
 
 ## Commands, destinations and reserved capabilities
 
 `library.read` takes a typed query scoped to approved listings or owned queue occurrences, a bounded page size and cursor. Core scan windows, graph expansion, and encoded replies are bounded. Cancellation retires the read. Account-bound occurrences need matching account metadata or independently verified listing ownership. File locators require a separately approved `library.files` grant. `library.command` takes a stable operation ID, command, expected revision and typed arguments. Enqueue and candidate-link proposals use the same coordinator as native UI. Committed appends reconcile with native queue edits before autosave. A replay returns the previous result for the same act. A changed payload under a used ID or a stale expected revision is refused. Granting catalogue browse alone cannot create a library mutation. The host-owned native destination renders versioned pages with text, headers, lists/grids and declared actions. It owns focus, accessibility and authorization.
+
+The read worker removes canceled queued work and holds its running slot until
+work exits. An ownership lookup error fails the page before a continuation can
+advance. An enqueue may affect the native queue even when publication of its
+receipt fails. A replay reconciles current occurrences and preserves native
+removals and ordering.
 
 Playlist publication, custom surfaces and metadata tag writing are reserved for separate contracts and acceptance. Only a delivered method may appear in the granted set. A universal UI renderer and a shared artwork store are independent of the first native destination.

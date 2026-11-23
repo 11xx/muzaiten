@@ -156,19 +156,17 @@ QString coreText(const Value *body, std::string_view field)
     return QString::fromUtf8(view.data(), static_cast<qsizetype>(view.size()));
 }
 
-bool ownsOccurrence(const QString &extensionId, const QString &connectionId, const QString &rowExtension,
+CoreResult<bool> ownsOccurrence(const QString &extensionId, const QString &connectionId, const QString &rowExtension,
                     const QString &rowConnection, const QString &listing, const CoreStore &core)
 {
     if ((!rowExtension.isEmpty() && rowExtension != extensionId)
         || (!rowConnection.isEmpty() && rowConnection != connectionId)) return false;
-    if (!listing.isEmpty()) {
-        const auto owned = core.ownsListing(extensionId.toStdString(), connectionId.toStdString(), listing.toStdString());
-        return owned && *owned;
-    }
+    if (!listing.isEmpty())
+        return core.ownsListing(extensionId.toStdString(), connectionId.toStdString(), listing.toStdString());
     return rowExtension == extensionId && rowConnection == connectionId;
 }
 
-QJsonObject occurrenceJsonFromCore(const CorePlaylistOccurrence &row, const QString &extensionId,
+CoreResult<QJsonObject> occurrenceJsonFromCore(const CorePlaylistOccurrence &row, const QString &extensionId,
                                    const QString &connectionId, const CoreStore &core)
 {
     const Value &body = row.body;
@@ -185,8 +183,10 @@ QJsonObject occurrenceJsonFromCore(const CorePlaylistOccurrence &row, const QStr
         || (!listingField.isEmpty() && listingField != effectiveListing)) return {};
     const auto ref = MediaRef::fromUri(mediaUri);
     if (!mediaUri.isEmpty() && (!ref || ref->extensionId != extensionId)) return {};
-    if (!ownsOccurrence(extensionId, connectionId, extField.isEmpty() && ref ? ref->extensionId : extField,
-                        connField, effectiveListing, core)) return {};
+    const auto owned = ownsOccurrence(extensionId, connectionId, extField.isEmpty() && ref ? ref->extensionId : extField,
+        connField, effectiveListing, core);
+    if (!owned) return std::unexpected(owned.error());
+    if (!*owned) return {};
     const QString itemId = ref ? ref->item : QString{};
 
     const Value *display = member(body, "display");
@@ -218,12 +218,15 @@ QJsonObject occurrenceJsonFromCore(const CorePlaylistOccurrence &row, const QStr
     return entry;
 }
 
-QJsonObject occurrenceJsonFromTrack(const Track &track, qsizetype position, const QString &extensionId,
+CoreResult<QJsonObject> occurrenceJsonFromTrack(const Track &track, qsizetype position, const QString &extensionId,
                                     const QString &connectionId, const CoreStore &core)
 {
     const auto ref = MediaRef::fromUri(track.path);
-    if (!ref || !ownsOccurrence(extensionId, connectionId, ref->extensionId, track.extensionConnectionId,
-                               track.extensionListingId, core)) return {};
+    if (!ref) return {};
+    const auto owned = ownsOccurrence(extensionId, connectionId, ref->extensionId, track.extensionConnectionId,
+        track.extensionListingId, core);
+    if (!owned) return std::unexpected(owned.error());
+    if (!*owned) return {};
     QJsonObject entry{
         {u"occurrence"_s, track.queueOccurrenceId},
         {u"position"_s, static_cast<qint64>(position)},
@@ -398,7 +401,8 @@ std::expected<ReadResponse, QString> executeRead(const CorePath &corePath, const
                 if (cancelled()) return std::unexpected(u"canceled"_s);
                 if (++visited > queueWindow) return continuation();
                 auto item = occurrenceJsonFromCore(row, extensionId, connectionId, *core);
-                if (!item.isEmpty() && !append(std::move(item))) return continuation();
+                if (!item) return std::unexpected(readError(item.error()));
+                if (!item->isEmpty() && !append(std::move(*item))) return continuation();
                 response.next.queuePlace = row.place + 1;
             }
         } else {
@@ -406,7 +410,8 @@ std::expected<ReadResponse, QString> executeRead(const CorePath &corePath, const
             for (auto i = position.queuePlace; i < end; ++i) {
                 if (cancelled()) return std::unexpected(u"canceled"_s);
                 auto item = occurrenceJsonFromTrack(liveQueueFallback.at(i), i, extensionId, connectionId, *core);
-                if (!item.isEmpty() && !append(std::move(item))) return continuation();
+                if (!item) return std::unexpected(readError(item.error()));
+                if (!item->isEmpty() && !append(std::move(*item))) return continuation();
                 response.next.queuePlace = i + 1;
             }
             if (end < liveQueueFallback.size()) return continuation();

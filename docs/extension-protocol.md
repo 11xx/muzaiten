@@ -754,8 +754,8 @@ interfaces over the bidirectional pipe (SQL is never exposed):
   may have fewer items or be empty with a non-null `next`. The host bounds the
   scanned window, graph expansion and encoded page bytes. Oversized projections
   return `resource_limit`. A broad personal subject lookup can require an
-  explicit listing scope. Cancellation and binding retirement stop active
-  reads.
+  explicit listing scope. Cancellation and binding retirement remove queued
+  reads and interrupt running reads within their work bounds.
   - `sources`: returns accepted sources for listings owned by the calling
     extension and connection (unowned listings fail with `scope_denied`; foreign
     private listings are omitted). Local file `locator` paths are returned only
@@ -768,7 +768,8 @@ interfaces over the bidirectional pipe (SQL is never exposed):
   - `queue-occurrences`: returns current queue occurrences owned by the calling
     extension and connection. Account-bound rows without stored account
     metadata require an independently owned listing. Local, foreign and
-    ambiguous rows are omitted.
+    ambiguous rows are omitted. An ownership lookup failure fails the page
+    before returning items or a continuation.
 - **`library.command` (helper -> host, requires `library.command` grant):**
   accepts `{connection?, generation?, operation_id, command, expected_revision, args}`
   and routes through `DomainCoordinator` with `expected_revision` matching Core
