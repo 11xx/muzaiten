@@ -42,6 +42,8 @@
   - Commit reportable starts before opening playback and acknowledge only
     rows delivered in the current account binding. Durable events carry a
     session-local correlation. Normal shutdown correlates accepted listens.
+  - Bound library read windows and replies. Preserve committed enqueues
+    across helper cancellation, replay and native autosave.
   - Upgraded `state/extensions.sqlite` cleanly to schema 3 (atomic 1->2->3 and
     2->3 migrations with unacknowledged-row preservation verification),
     recording connection, occurrence, lease, rendition, failed-resolve facts,

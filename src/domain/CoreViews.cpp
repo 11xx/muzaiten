@@ -13,7 +13,7 @@ using Scope = AssertionTrust::Scope;
 }
 
 CoreView::CoreView(const Database &database, const CoreViewOptions &options)
-    : budget(options.cancelled), db(database), trust([&] {
+    : budget(options.cancelled, options.maxRows, options.maxBytes), db(database), trust([&] {
         checkTrust(options.trust);
         return GraphTrust(options.trust);
     }())

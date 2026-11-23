@@ -36,6 +36,8 @@ public:
     void loadQueueState();
     void saveQueueState();
     void flushCoreQueue(std::function<void(bool)> done);
+    void beginExtensionEnqueue();
+    void finishExtensionEnqueue(const muzaiten::domain::CoreCommandOutcome *outcome, bool playNext);
     void scheduleQueueStateSave(bool immediate = false);
     QJsonObject queueSnapshotObject(const QString &, const QString & = {}) const;
     QJsonObject loadQueueSnapshotsRoot() const;
@@ -86,6 +88,8 @@ private:
     std::optional<std::vector<std::string>> m_coreSourceRoots;
     std::optional<std::pair<int, int>> m_coreCursor;
     bool m_coreSaveFailed = false;
+    int m_pendingExtensionEnqueues = 0;
+    bool m_deferredQueueSave = false;
     bool m_restored = false;
     bool m_suppressPlaylistMirror = false;
     // Empty until the first successful load or admitted structural save.

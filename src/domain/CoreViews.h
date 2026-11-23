@@ -21,6 +21,8 @@ struct AssertionTrust {
 struct CoreViewOptions {
     AssertionTrust trust;
     std::function<bool()> cancelled;
+    std::size_t maxRows = 262144;
+    std::size_t maxBytes = 32 * 1024 * 1024;
 };
 
 // A page is selected by the caller. Order and repeated IDs are preserved.

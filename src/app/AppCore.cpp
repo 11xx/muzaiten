@@ -464,13 +464,9 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     m_player->setMediaResolver(&m_extensions->resolver());
     m_extensions->setQueueBridge({
         .currentQueue = [this]() { return m_player ? m_player->queue() : QVector<Track>{}; },
-        .enqueueTracks = [this](const QVector<Track> &tracks, bool playNext) {
-            if (m_shutdownStarted || tracks.isEmpty() || !m_player || !m_queueSession) return;
-            m_queueSession->markQueueAsSpontaneous();
-            m_queueSession->setPlaylistMirrorSuppressed(true);
-            if (playNext) m_player->playTracksNext(tracks);
-            else m_player->appendTracks(tracks);
-            m_queueSession->setPlaylistMirrorSuppressed(false);
+        .beginEnqueue = [this] { m_queueSession->beginExtensionEnqueue(); },
+        .finishEnqueue = [this](const auto *outcome, bool playNext) {
+            m_queueSession->finishExtensionEnqueue(outcome, playNext);
         },
     });
     connect(m_player, &PlayerCore::playbackSessionEvent, m_extensions, &ExtensionHost::recordSessionEvent);

@@ -1213,18 +1213,23 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
     QVERIFY(coordReady->has_value());
     fx.host->bindCatalogueOwner(coordinator);
 
+    const std::string ownedListing = TypeId::mint("listing").format();
+    const std::string foreignListing = TypeId::mint("listing").format();
     auto *backend = new FakeBackend();
     PlayerCore player(backend);
-    // Put a local track and a foreign extension track in live queue before testing queue-occurrences.
-    Track localRow; localRow.path = u"/tmp/private-local.flac"_s; localRow.title = u"Private Local"_s;
+    Database library(u"fixture-library"_s);
+    PlaylistDatabase playlists(u"fixture-playlists"_s);
+    QueueSession session(player, library, playlists, *fx.settings, nullptr, false);
+    session.bindCore(coordinator);
+    session.loadQueueState();
+    Track localRow; localRow.path = u"/fixture/private-local.flac"_s; localRow.title = u"Private Local"_s;
     Track foreignRow = makeExtTrack(foreignId, u"foreign-item"_s, u"Foreign Track"_s);
-    player.resetQueue({localRow, foreignRow});
+    Track ambiguous = makeExtTrack(id, u"ambiguous"_s, u"Ambiguous"_s, QString::fromStdString(foreignListing));
+    player.resetQueue({localRow, foreignRow, ambiguous});
     fx.host->setQueueBridge({
         .currentQueue = [&] { return player.queue(); },
-        .enqueueTracks = [&](const QVector<Track> &tracks, bool playNext) {
-            if (playNext) player.playTracksNext(tracks);
-            else player.appendTracks(tracks);
-        },
+        .beginEnqueue = [&] { session.beginExtensionEnqueue(); },
+        .finishEnqueue = [&](const auto *outcome, bool playNext) { session.finishExtensionEnqueue(outcome, playNext); },
     });
 
     // Enable with connections only first (NO library.read / library.command / library.files).
@@ -1238,8 +1243,6 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
     // - file1 (locator: /music/secret/track1.flac) -> accepted file-of -> rec1
     // - foreignListing (instance: example.foreign/other-conn/track/recording) -> accepted listing-of -> rec2
     // - rec1 rating=80, preference=like; rec2 rating=60
-    const std::string ownedListing = TypeId::mint("listing").format();
-    const std::string foreignListing = TypeId::mint("listing").format();
     const std::string rec1 = TypeId::mint("recording").format();
     const std::string rec2 = TypeId::mint("recording").format();
     const std::string file1 = TypeId::mint("file").format();
@@ -1331,6 +1334,42 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
     // 2. Grant library.read + library.command (WITHOUT library.files).
     QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"library.read"_s, u"library.command"_s}));
 
+    // Keep the live fallback in use until the bounded-read witnesses finish.
+    session.beginExtensionEnqueue();
+    const auto fallback = fx.callAction(id, u"lib-read"_s, {{u"query"_s, u"queue-occurrences"_s}});
+    QVERIFY(fallback.contains(u"result"_s));
+    QVERIFY(fallback.value(u"result"_s).toObject().value(u"items"_s).toArray().isEmpty());
+
+    const QVector<Track> originalQueue = player.queue();
+    auto large = makeExtTrack(id, u"large"_s, QString(12000, u'界'));
+    large.extensionConnectionId = fx.activeConnection(id)->ref.id;
+    QVector<Track> queue(128, ambiguous);
+    queue.append(QVector<Track>(64, large));
+    player.resetQueue(queue);
+    const auto pageLog = QDir(fx.stateDir(id)).filePath(u"library-pages.jsonl"_s);
+    const QJsonObject queueRead{{u"query"_s, u"queue-occurrences"_s}, {u"limit"_s, 64}, {u"_capture"_s, true}};
+    fx.callAction(id, u"lib-read"_s, queueRead);
+    QCOMPARE(readJsonl(pageLog).size(), 1);
+    const auto emptyPage = readJsonl(pageLog).last().value(u"result"_s).toObject();
+    QVERIFY(emptyPage.value(u"items"_s).toArray().isEmpty());
+    QVERIFY(!emptyPage.value(u"next"_s).toString().isEmpty());
+    auto continuation = queueRead;
+    continuation.insert(u"cursor"_s, emptyPage.value(u"next"_s));
+    fx.callAction(id, u"lib-read"_s, continuation);
+    QCOMPARE(readJsonl(pageLog).size(), 2);
+    const auto bigPage = readJsonl(pageLog).last().value(u"result"_s).toObject();
+    const auto bigItems = bigPage.value(u"items"_s).toArray();
+    QVERIFY(!bigItems.isEmpty() && bigItems.size() < 64);
+    QVERIFY(QJsonDocument(bigPage).toJson(QJsonDocument::Compact).size() < 530 * 1024);
+    QVERIFY(!bigPage.value(u"next"_s).toString().isEmpty());
+    const auto canceledRead = fx.callAction(id, u"lib-read"_s, {{u"query"_s, u"queue-occurrences"_s}, {u"_cancel"_s, true}});
+    QCOMPARE(canceledRead.value(u"error"_s).toObject().value(u"code"_s).toString(), u"canceled"_s);
+    player.resetQueue(originalQueue);
+    session.finishExtensionEnqueue(nullptr, false);
+    auto saved = std::make_shared<std::optional<bool>>();
+    session.flushCoreQueue([saved](bool ok) { *saved = ok; });
+    QVERIFY(QTest::qWaitFor([saved] { return saved->value_or(false); }));
+
     // Raw SQL / invalid query refused.
     const auto badQuery = fx.callAction(id, u"lib-read"_s, {{u"query"_s, u"SELECT * FROM entity"_s}});
     QCOMPARE(badQuery.value(u"error"_s).toObject().value(u"code"_s).toString(), u"invalid_library_request"_s);
@@ -1407,18 +1446,47 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
             QJsonObject{{u"item"_s, u"q2"_s}, {u"title"_s, u"Enqueued 2"_s}, {u"artist"_s, u"Art 2"_s}},
         }}}},
     };
-    const auto enqOk = fx.callAction(id, u"lib-command"_s, enqueuePayload);
-    QVERIFY2(enqOk.contains(u"result"_s), QJsonDocument(enqOk).toJson(QJsonDocument::Compact).constData());
-    const auto enqRes = enqOk.value(u"result"_s).toObject();
-    QCOMPARE(enqRes.value(u"replayed"_s).toBool(), false);
+    // Cancel through the wire after the production coordinator reports the
+    // commit, before the command's live projection callback can execute.
+    const auto cancelMarker = QDir(fx.stateDir(id)).filePath(u"cancel-enqueue"_s);
+    const auto cancelReply = QDir(fx.stateDir(id)).filePath(u"enqueue-cancel-reply"_s);
+    bool canceledAtCommit = false;
+    coordinator.observeQueueChanges(&session, [&](bool snapshots) {
+        if (snapshots || canceledAtCommit) return;
+        QVERIFY(touchFile(cancelMarker));
+        QVERIFY(QTest::qWaitFor([&] { return QFileInfo::exists(cancelReply); }, 1800));
+        canceledAtCommit = true;
+        // A native save can run here while the durable append is waiting to
+        // reach the player. It must wait until the new rows join the live copy.
+        session.saveQueueState();
+    });
+    auto canceledPayload = enqueuePayload;
+    canceledPayload.insert(u"_cancel_after_commit"_s, true);
+    const auto canceled = fx.callAction(id, u"lib-command"_s, canceledPayload);
+    QVERIFY(canceledAtCommit);
+    QCOMPARE(canceled.value(u"error"_s).toObject().value(u"code"_s).toString(), u"canceled"_s);
+    QCOMPARE(player.queue().size(), 5);
+    const auto replay = fx.callAction(id, u"lib-command"_s, enqueuePayload);
+    QVERIFY2(replay.contains(u"result"_s), QJsonDocument(replay).toJson(QJsonDocument::Compact).constData());
+    const auto enqRes = replay.value(u"result"_s).toObject();
+    QVERIFY(enqRes.value(u"replayed"_s).toBool());
     const auto occIds = enqRes.value(u"occurrences"_s).toArray();
     QCOMPARE(occIds.size(), 2);
-    // Live PlayerCore received mirrored tracks with identical portable occurrence IDs, artwork ref, attribution!
-    QCOMPARE(player.queue().size(), 4);
-    QCOMPARE(player.queue().at(2).queueOccurrenceId, occIds.at(0).toString());
-    QCOMPARE(player.queue().at(2).extensionArtworkRef, u"art-q1"_s);
-    QCOMPARE(player.queue().at(2).sourceAttribution, u"Label One"_s);
-    QCOMPARE(player.queue().at(3).queueOccurrenceId, occIds.at(1).toString());
+    QCOMPARE(player.queue().size(), 5);
+    QCOMPARE(player.queue().at(3).queueOccurrenceId, occIds.at(0).toString());
+    QCOMPARE(player.queue().at(3).extensionArtworkRef, u"art-q1"_s);
+    QCOMPARE(player.queue().at(3).sourceAttribution, u"Label One"_s);
+    QCOMPARE(player.queue().at(4).queueOccurrenceId, occIds.at(1).toString());
+    saved->reset();
+    session.flushCoreQueue([saved](bool ok) { *saved = ok; });
+    QVERIFY(QTest::qWaitFor([saved] { return saved->value_or(false); }));
+    {
+        const auto store = CoreStore::open(*corePathRes);
+        QVERIFY(store.has_value());
+        const auto current = store->currentQueue();
+        QVERIFY(current && *current);
+        QCOMPARE((*current)->occurrences.size(), 5);
+    }
 
     // queue-occurrences read with limit=1 + cursor paging returns ONLY our 2 owned occurrences (excludes local & foreign).
     const auto page1 = fx.callAction(id, u"lib-read"_s, {{u"query"_s, u"queue-occurrences"_s}, {u"limit"_s, 1}});
@@ -1444,7 +1512,7 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
     QCOMPARE(reusedCursor.value(u"error"_s).toObject().value(u"code"_s).toString(), u"stale_cursor"_s);
 
     // 4. library.command propose-link: lands strictly as Candidate with evidence, NEVER auto-accepted!
-    const qint64 rev1 = enqRes.value(u"revision"_s).toInteger();
+    const qint64 rev1 = p2Res.value(u"revision"_s).toInteger();
     const QJsonObject proposePayload{
         {u"operation_id"_s, u"op-link-1"_s}, {u"command"_s, u"propose-link"_s}, {u"expected_revision"_s, rev1},
         {u"args"_s, QJsonObject{
@@ -1523,6 +1591,8 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
     bool closed = false;
     coordinator.close([&] { closed = true; });
     QVERIFY(QTest::qWaitFor([&] { return closed; }, 5000));
+    const auto refused = fx.callAction(id, u"lib-command"_s, proposePayload);
+    QCOMPARE(refused.value(u"error"_s).toObject().value(u"code"_s).toString(), u"storage_unavailable"_s);
 }
 
 void ExtensionLeasesReportingTest::redactionReservedCapabilitiesAndV1Compatibility()

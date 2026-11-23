@@ -450,6 +450,8 @@ struct CoreStore::Connection {
     bool writable;
     bool witnessAdvanced = false;
     int version = schemaVersion;
+    std::function<bool()> readCancelled;
+    unsigned readStepsLeft = 0;
 };
 
 CoreStore::CoreStore(std::unique_ptr<Connection> connection) : db(std::move(connection)) {}
@@ -462,8 +464,14 @@ CoreResult<CoreStore> CoreStore::open(const CorePath &path)
     return open(path, CoreOpen::ReadSnapshot, {});
 }
 
+CoreResult<CoreStore> CoreStore::openBoundedSnapshot(const CorePath &path,
+    const std::function<bool()> &cancelled, unsigned maxVmSteps)
+{
+    return open(path, CoreOpen::ReadSnapshot, {}, false, cancelled, maxVmSteps);
+}
+
 CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode,
-    std::shared_ptr<GenerationLease> lease, bool forcePaired, const std::function<bool()> &cancelled)
+    std::shared_ptr<GenerationLease> lease, bool forcePaired, const std::function<bool()> &cancelled, unsigned maxReadVmSteps)
 {
     return storeResult([&] {
         const bool writable = mode == CoreOpen::WriteExisting || mode == CoreOpen::Initialize;
@@ -502,6 +510,17 @@ CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode,
             fail(CoreErrorCode::Busy, "Core requires journal recovery by its owner");
         auto connection = std::make_unique<Connection>(path, std::move(lease), writable, readOnlyWal);
         const auto &sql = connection->sql;
+        if (maxReadVmSteps) {
+            connection->readCancelled = cancelled;
+            connection->readStepsLeft = maxReadVmSteps / 256;
+            sql.check(sqlite3_busy_timeout(sql.get(), 0));
+            sqlite3_progress_handler(sql.get(), 256, [](void *context) {
+                auto &snapshot = *static_cast<Connection *>(context);
+                if (snapshot.readStepsLeft == 0 || (snapshot.readCancelled && snapshot.readCancelled())) return 1;
+                --snapshot.readStepsLeft;
+                return 0;
+            }, connection.get());
+        }
         if (state == FileState::Empty) {
             initialize(sql, path.generation);
         } else {
@@ -831,6 +850,31 @@ CoreResult<std::optional<CoreQueueDocument>> CoreStore::currentQueue() const
         auto documents = readQueues(db->sql, "current", {});
         if (documents.empty()) return std::nullopt;
         return std::move(documents.front());
+    });
+}
+
+CoreResult<std::optional<std::vector<CorePlaylistOccurrence>>> CoreStore::currentQueuePage(
+    std::int64_t firstPlace, unsigned limit) const
+{
+    return storeResult([&]() -> std::optional<std::vector<CorePlaylistOccurrence>> {
+        if (!db || db->version < queueSchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Queue store is unavailable");
+        if (firstPlace < 0 || limit == 0 || limit > 129)
+            fail(CoreErrorCode::Rejected, "Invalid queue read window");
+        Query queue(db->sql, "SELECT playlist_rid FROM ops_queue_doc WHERE role='current' AND retired=0");
+        if (!queue.next()) return std::nullopt;
+        Query rows(db->sql, R"(SELECT occurrence_rid,place,body FROM occurrence
+            WHERE playlist_rid=?1 AND current=1 AND place>=?2 ORDER BY place LIMIT ?3)",
+            queue.integer(0), firstPlace, static_cast<RowId>(limit));
+        std::vector<CorePlaylistOccurrence> page;
+        while (rows.next()) {
+            if (db->readCancelled && db->readCancelled()) fail(CoreErrorCode::Cancelled, "Core read was cancelled");
+            const auto body = rows.bytes(2);
+            if (body.size() > 64 * 1024)
+                fail(CoreErrorCode::ResourceRefused, "Queue occurrence exceeds the projection limit");
+            page.push_back({rows.integer(0), rows.integer(1), musicdata::decodeRecord(body, 256 * 1024)});
+        }
+        return page;
     });
 }
 
@@ -2015,17 +2059,20 @@ CoreResult<bool> CoreStore::ownsListing(std::string_view extension, std::string_
         std::optional<Transaction> snapshot;
         if (db->writable) snapshot.emplace(db->sql, false);
         if (db->version >= observationSchemaVersion) {
-            Query obs(db->sql, R"(SELECT 1 FROM ops_observation_identity
-                WHERE public_id=?1 AND record_kind='listing' AND extension=?2 AND (?3='' OR account=?3) LIMIT 1)",
-                listing, extension, connection);
-            if (obs.next()) return true;
+            Query obs(db->sql, R"(SELECT extension,account FROM ops_observation_identity
+                WHERE public_id=?1 AND record_kind='listing')", listing);
+            if (obs.next()) return obs.text(0) == extension && obs.text(1) == connection;
         }
         Query rec(db->sql, R"(SELECT r.body FROM identity i JOIN entity e USING(rid) JOIN record r USING(rid)
             WHERE i.public_id=?1 AND e.kind='listing')", listing);
         if (!rec.next()) return false;
-        const auto body = musicdata::decodeRecord(rec.bytes(0));
+        const auto bytes = rec.bytes(0);
+        if (db->readCancelled && bytes.size() > 64 * 1024)
+            fail(CoreErrorCode::ResourceRefused, "Listing exceeds the projection limit");
+        const auto body = musicdata::decodeRecord(bytes, db->readCancelled ? 256 * 1024 : CatalogueBatch::maxBytes);
         const auto instance = musicdata::textMember(body, "instance");
-        if (instance.empty()) return false;
+        if (instance.empty() || (connection.empty() && musicdata::textMember(body, "scope") == "account"))
+            return false;
         std::string expectedPrefix(extension);
         expectedPrefix.push_back('/');
         if (!connection.empty()) {
@@ -2036,38 +2083,65 @@ CoreResult<bool> CoreStore::ownsListing(std::string_view extension, std::string_
     });
 }
 
-CoreResult<std::vector<std::string>> CoreStore::ownedListings(std::string_view extension,
-    std::string_view connection) const
+CoreResult<std::vector<std::string>> CoreStore::listingCandidates(std::string_view after, unsigned limit) const
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
-        if (extension.empty()) return std::vector<std::string>{};
-        std::optional<Transaction> snapshot;
-        if (db->writable) snapshot.emplace(db->sql, false);
-        std::set<std::string> listings;
-        if (db->version >= observationSchemaVersion) {
-            Query obs(db->sql, R"(SELECT public_id FROM ops_observation_identity
-                WHERE record_kind='listing' AND extension=?1 AND (?2='' OR account=?2)
-                ORDER BY public_id)", extension, connection);
-            while (obs.next()) listings.emplace(obs.text(0));
+        if (limit == 0 || limit > 129) fail(CoreErrorCode::Rejected, "Invalid listing read window");
+        // Seek on public_id across both portable and observed listings.
+        Query rows(db->sql, R"(SELECT i.public_id FROM identity i CROSS JOIN entity e USING(rid)
+            WHERE i.public_id>?1 AND i.public_id>='listing_' AND i.public_id<'listing`'
+                AND e.kind='listing' ORDER BY i.public_id LIMIT ?2)", after, static_cast<RowId>(limit));
+        std::vector<std::string> listings;
+        while (rows.next()) listings.emplace_back(rows.text(0));
+        return listings;
+    });
+}
+
+CoreResult<std::optional<std::string>> CoreStore::listingForResolvedSubject(std::string_view extension,
+    std::string_view connection, std::string_view subject, const CoreViewOptions &options) const
+{
+    return storeResult([&]() -> std::optional<std::string> {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        db->requireAssertions();
+        if (extension.empty() || !coreCatalogueOwnerKind(musicdata::prefix(subject))) return std::nullopt;
+        checkIdentity(subject);
+        GraphBudget budget(options.cancelled, options.maxRows, options.maxBytes);
+        const auto group = readCanonical(db->sql, AliasRelation::SameAs, subject, GraphTrust(options.trust), budget);
+        std::set<RowId> targets;
+        for (const auto &member : group.members) {
+            budget.step();
+            const auto row = identityRow(db->sql, member);
+            if (!row) continue;
+            targets.insert(*row);
+            if (musicdata::prefix(member) == "recording") {
+                Query tracks(db->sql, R"(SELECT from_rid FROM link_key
+                    WHERE to_rid=?1 AND relation='plays-recording' AND state=3)", *row);
+                while (tracks.next()) {
+                    budget.step();
+                    targets.insert(tracks.integer(0));
+                }
+            }
+            if (db->version >= observationSchemaVersion) {
+                Query sibling(db->sql, R"(SELECT l.public_id FROM ops_observation_identity s
+                    JOIN ops_observation_identity l ON l.extension=s.extension AND l.account=s.account
+                      AND l.service=s.service AND l.item=s.item AND l.opaque_key=s.opaque_key
+                      AND l.subject_kind=s.subject_kind AND l.record_kind='listing'
+                    WHERE s.public_id=?1 AND s.extension=?2 AND s.account=?3 AND s.record_kind<>'listing'
+                    LIMIT 1)", member, extension, connection);
+                if (sibling.next()) return std::string(sibling.text(0));
+            }
         }
-        std::string expectedPrefix(extension);
-        expectedPrefix.push_back('/');
-        if (!connection.empty()) {
-            expectedPrefix.append(connection);
-            expectedPrefix.push_back('/');
+        for (const auto target : targets) {
+            Query listings(db->sql, R"(SELECT i.public_id FROM link_key k JOIN identity i ON i.rid=k.from_rid
+                WHERE k.to_rid=?1 AND k.relation='listing-of' AND k.state=3)", target);
+            while (listings.next()) {
+                budget.step();
+                const std::string id(listings.text(0));
+                if (checkedResult(ownsListing(extension, connection, id))) return id;
+            }
         }
-        Query recs(db->sql, R"(SELECT i.public_id,r.body FROM entity e
-            JOIN identity i USING(rid) JOIN record r USING(rid)
-            WHERE e.kind='listing' ORDER BY i.public_id)");
-        while (recs.next()) {
-            const std::string id(recs.text(0));
-            if (listings.contains(id)) continue;
-            const auto body = musicdata::decodeRecord(recs.bytes(1));
-            const auto instance = musicdata::textMember(body, "instance");
-            if (instance.starts_with(expectedPrefix)) listings.insert(id);
-        }
-        return std::vector<std::string>(listings.begin(), listings.end());
+        return std::nullopt;
     });
 }
 
@@ -2084,7 +2158,7 @@ CoreResult<std::vector<std::string>> CoreStore::listingResolvedSubjects(std::str
         std::optional<Transaction> snapshot;
         if (db->writable) snapshot.emplace(db->sql, false);
         checkTrust(options.trust);
-        GraphBudget budget(options.cancelled);
+        GraphBudget budget(options.cancelled, options.maxRows, options.maxBytes);
         const GraphTrust trust(options.trust);
         std::set<std::string> subjects;
         const auto addCanonical = [&](std::string_view id) {

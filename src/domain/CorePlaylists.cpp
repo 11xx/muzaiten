@@ -50,18 +50,19 @@ Value checkedOccurrence(const PlaylistOccurrenceInput &input, std::string_view i
     return value;
 }
 
-void saveOccurrence(const Database &db, RowId playlist, RowId occurrence, const Value &value)
+Bytes saveOccurrence(const Database &db, RowId playlist, RowId occurrence, const Value &value)
 {
     const auto reference = [&](std::string_view field) -> std::optional<RowId> {
         const auto id = textMember(value, field);
         if (id.empty()) return std::nullopt;
         return holdIdentity(db, id);
     };
-    const auto bytes = encodeRecord(value);
+    auto bytes = encodeRecord(value);
     write(db, R"(INSERT INTO occurrence VALUES(?1,?2,0,NULL,?3,?4,?5,?6)
         ON CONFLICT(occurrence_rid) DO UPDATE SET recording_rid=excluded.recording_rid,
         bound_to_rid=excluded.bound_to_rid,status=excluded.status,body=excluded.body)",
         occurrence, playlist, reference("recording"), reference("bound_to"), textMember(value, "status"), ByteView(bytes));
+    return bytes;
 }
 
 struct SavedRevision {
@@ -485,16 +486,15 @@ bool listingOwnedBy(const Database &db, std::string_view extension, std::string_
     std::string_view listing)
 {
     if (extension.empty() || prefix(listing) != "listing") return false;
-    Query obs(db, R"(SELECT 1 FROM ops_observation_identity
-        WHERE public_id=?1 AND record_kind='listing' AND extension=?2 AND (?3='' OR account=?3) LIMIT 1)",
-        listing, extension, connection);
-    if (obs.next()) return true;
+    Query obs(db, R"(SELECT extension,account FROM ops_observation_identity
+        WHERE public_id=?1 AND record_kind='listing')", listing);
+    if (obs.next()) return obs.text(0) == extension && obs.text(1) == connection;
     Query rec(db, R"(SELECT r.body FROM identity i JOIN entity e USING(rid) JOIN record r USING(rid)
         WHERE i.public_id=?1 AND e.kind='listing')", listing);
     if (!rec.next()) return false;
     const auto body = decodeRecord(rec.bytes(0));
     const auto instance = textMember(body, "instance");
-    if (instance.empty()) return false;
+    if (instance.empty() || (connection.empty() && textMember(body, "scope") == "account")) return false;
     std::string expected(extension);
     expected.push_back('/');
     if (!connection.empty()) {
@@ -577,7 +577,7 @@ void appendCurrentQueue(const Database &db, const AppendQueueOccurrences &edit, 
             if (!listingOwnedBy(db, edit.extension, edit.connection, bound))
                 fail(CoreErrorCode::Rejected, "scope_denied");
         }
-        saveOccurrence(db, row, holdIdentity(db, occurrence), value);
+        outcome.committedQueueAppend.push_back(saveOccurrence(db, row, holdIdentity(db, occurrence), value));
         seen.insert(occurrence);
         all.insert(occurrence);
         minted.push_back(std::move(occurrence));
@@ -612,6 +612,7 @@ void appendCurrentQueue(const Database &db, const AppendQueueOccurrences &edit, 
         saved_at=excluded.saved_at,radio_session=excluded.radio_session)",
         row, key, metadata.name, metadata.currentIndex, metadata.playNextIndex,
         metadata.sourceKind, source, metadata.sourceName, metadata.savedAt, metadata.radioSession);
+    outcome.committedQueueKey = key;
     outcome.playlistId = std::move(id);
     outcome.occurrenceIds = std::move(minted);
 }

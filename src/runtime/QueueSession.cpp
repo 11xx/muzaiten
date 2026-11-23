@@ -647,6 +647,43 @@ bool QueueSession::submitCore(muzaiten::domain::CoreCommand command, bool curren
     return admitted.has_value();
 }
 
+void QueueSession::beginExtensionEnqueue()
+{
+    ++m_pendingExtensionEnqueues;
+}
+
+void QueueSession::finishExtensionEnqueue(const CoreCommandOutcome *outcome, bool playNext)
+{
+    Q_ASSERT(m_pendingExtensionEnqueues > 0);
+    if (outcome && !outcome->committedQueueAppend.empty()) {
+        QSet<QString> present;
+        for (const auto &track : m_player.queue()) present.insert(track.queueOccurrenceId);
+        QVector<Track> tracks;
+        for (const auto &body : outcome->committedQueueAppend) {
+            auto track = queueOccurrenceTrack(decodeRecord(body));
+            if (!present.contains(track.queueOccurrenceId)) tracks.append(std::move(track));
+        }
+        if (!tracks.isEmpty()) {
+            const bool matchesCommittedBase = !m_deferredQueueSave && !m_coreSaveFailed
+                && QString::fromStdString(outcome->committedQueueKey) == m_queueId
+                && m_queueSourceKind == QStringLiteral("queue")
+                && m_savedStructureFingerprint == currentQueueStructureFingerprint()
+                && m_coreCursor == std::pair{m_player.queueIndex(), m_player.playNextInsertIndex()};
+            markQueueAsSpontaneous(m_queueId.isEmpty() ? QString::fromStdString(outcome->committedQueueKey) : m_queueId);
+            const bool wasSuppressed = std::exchange(m_suppressPlaylistMirror, true);
+            if (playNext && m_player.queueIndex() >= 0) m_player.playTracksNext(tracks);
+            else m_player.appendTracks(tracks);
+            m_suppressPlaylistMirror = wasSuppressed;
+            if (matchesCommittedBase) {
+                m_savedStructureFingerprint = currentQueueStructureFingerprint();
+                m_coreCursor = std::pair{m_player.queueIndex(), m_player.playNextInsertIndex()};
+            }
+        }
+    }
+    if (--m_pendingExtensionEnqueues == 0 && std::exchange(m_deferredQueueSave, false))
+        scheduleQueueStateSave();
+}
+
 void QueueSession::saveCoreQueueState()
 {
     const auto fingerprint = currentQueueStructureFingerprint();
@@ -843,6 +880,10 @@ void QueueSession::saveQueueState()
     m_saveTimer->stop();
     if (!m_legacyPlaylists && !m_core) return;
     if (m_core) {
+        if (m_pendingExtensionEnqueues) {
+            m_deferredQueueSave = true;
+            return;
+        }
         if (!m_coreCursor && m_player.queue().isEmpty()) return;
         ensureCurrentQueueIdentity();
         saveCoreQueueState();

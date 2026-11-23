@@ -738,6 +738,12 @@ interfaces over the bidirectional pipe (SQL is never exposed):
   `query` (`"sources"`, `"personal"`, or `"queue-occurrences"`), bounded `limit`
   (`1..64`, default `50`), opaque single-use host `cursor`, and connection scope
   when `connections` is granted. Replies carry `{connection?, generation?, revision, items, next}`.
+  The cursor belongs to that account, request scope and Core revision. A page
+  may have fewer items or be empty with a non-null `next`. The host bounds the
+  scanned window, graph expansion and encoded page bytes. Oversized projections
+  return `resource_limit`. A broad personal subject lookup can require an
+  explicit listing scope. Cancellation and binding retirement stop active
+  reads.
   - `sources`: returns accepted sources for listings owned by the calling
     extension and connection (unowned listings fail with `scope_denied`; foreign
     private listings are omitted). Local file `locator` paths are returned only
@@ -748,8 +754,9 @@ interfaces over the bidirectional pipe (SQL is never exposed):
     canonical subjects those listings resolve to (unowned subjects fail with
     `scope_denied`).
   - `queue-occurrences`: returns current queue occurrences owned by the calling
-    extension and connection, excluding local and other-extension rows and never
-    exposing stream URLs, tokens, or local file hints.
+    extension and connection. Account-bound rows without stored account
+    metadata require an independently owned listing. Local, foreign and
+    ambiguous rows are omitted.
 - **`library.command` (helper -> host, requires `library.command` grant):**
   accepts `{connection?, generation?, operation_id, command, expected_revision, args}`
   and routes through `DomainCoordinator` with `expected_revision` matching Core
@@ -757,7 +764,9 @@ interfaces over the bidirectional pipe (SQL is never exposed):
   (`replayed: true` on exact replay, `command_conflict` on changed payload).
   - `enqueue`: appends or plays-next up to 200 items/listings, propagating
     non-secret `artwork` references and `source_attribution` onto Core and live
-    queue occurrences while rejecting stream URLs and credentials.
+    queue occurrences while rejecting stream URLs and credentials. Committed
+    occurrences enter the native queue even when the helper cancels before
+    receiving its receipt. An exact replay returns the original occurrence IDs.
   - `propose-link`: attaches private non-secret `evidence` and creates a
     `listing-of` link from an owned listing to a held recording strictly in
     `candidate` state (never auto-accepted).

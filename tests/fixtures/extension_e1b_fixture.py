@@ -232,27 +232,41 @@ class E1bFixture:
         inp = params.get("input") or {}
         if action == "lib-read":
             req_params = dict(inp)
+            capture = req_params.pop("_capture", False)
+            cancel = req_params.pop("_cancel", False)
             if not req_params.pop("_omit_connection", False) and self.connection:
                 req_params.setdefault("connection", self.connection[0])
                 req_params.setdefault("generation", self.connection[1])
 
             def done(reply):
-                self.reply_ok(req_id, {**self.scope_fields(), "kind": "message",
-                                       "text": json.dumps(reply, separators=(",", ":"))})
+                if capture:
+                    append_jsonl(self.state_dir / "library-pages.jsonl", reply)
+                    text = "{}"
+                else:
+                    text = json.dumps(reply, separators=(",", ":"))
+                self.reply_ok(req_id, {**self.scope_fields(), "kind": "message", "text": text})
 
-            self.send_request("library.read", req_params, done)
+            read_id = self.send_request("library.read", req_params, done)
+            if cancel:
+                emit({"type": "cancel", "id": read_id})
             return
         if action == "lib-command":
             req_params = dict(inp)
+            cancel_after_commit = req_params.pop("_cancel_after_commit", False)
             if not req_params.pop("_omit_connection", False) and self.connection:
                 req_params.setdefault("connection", self.connection[0])
                 req_params.setdefault("generation", self.connection[1])
 
             def done(reply):
+                if cancel_after_commit:
+                    (self.state_dir / "enqueue-cancel-reply").touch()
                 self.reply_ok(req_id, {**self.scope_fields(), "kind": "message",
                                        "text": json.dumps(reply, separators=(",", ":"))})
 
-            self.send_request("library.command", req_params, done)
+            command_id = self.send_request("library.command", req_params, done)
+            if cancel_after_commit:
+                self.wait_for_marker("cancel-enqueue")
+                emit({"type": "cancel", "id": command_id})
             return
         if action == "invalidate-lease":
             data = {**self.scope_fields(), "reason": inp.get("reason", "revoked")}

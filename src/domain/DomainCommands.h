@@ -276,6 +276,8 @@ struct CoreCommandOutcome {
     bool playlistChanged = false; // live notification, excluded from receipts
     bool queueSnapshotsChanged = false;
     bool queueChanged = false; // live notification, excluded from receipts
+    std::vector<musicdata::Bytes> committedQueueAppend = {}; // live projection, excluded from receipts
+    std::string committedQueueKey = {};
     bool catalogueChanged = false; // live notification, excluded from receipts
 };
 

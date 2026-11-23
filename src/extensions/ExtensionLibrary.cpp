@@ -15,8 +15,6 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <map>
-#include <set>
 
 using namespace Qt::StringLiterals;
 
@@ -158,13 +156,21 @@ QString coreText(const Value *body, std::string_view field)
     return QString::fromUtf8(view.data(), static_cast<qsizetype>(view.size()));
 }
 
-QJsonObject occurrenceJsonFromCore(const CorePlaylistOccurrence &row,
-                                   const QString &extensionId,
-                                   const QString &connectionId,
-                                   const CoreStore &core,
-                                   bool &owned)
+bool ownsOccurrence(const QString &extensionId, const QString &connectionId, const QString &rowExtension,
+                    const QString &rowConnection, const QString &listing, const CoreStore &core)
 {
-    owned = false;
+    if ((!rowExtension.isEmpty() && rowExtension != extensionId)
+        || (!rowConnection.isEmpty() && rowConnection != connectionId)) return false;
+    if (!listing.isEmpty()) {
+        const auto owned = core.ownsListing(extensionId.toStdString(), connectionId.toStdString(), listing.toStdString());
+        return owned && *owned;
+    }
+    return rowExtension == extensionId && rowConnection == connectionId;
+}
+
+QJsonObject occurrenceJsonFromCore(const CorePlaylistOccurrence &row, const QString &extensionId,
+                                   const QString &connectionId, const CoreStore &core)
+{
     const Value &body = row.body;
     const Value *qFields = member(member(member(body, "extensions"), "org.muzaiten"), "queue");
     const QString id = coreText(&body, "id");
@@ -174,33 +180,14 @@ QJsonObject occurrenceJsonFromCore(const CorePlaylistOccurrence &row,
     const QString connField = coreText(qFields, "extension_connection");
     const QString mediaUri = coreText(qFields, "media_uri");
     const QString listingField = coreText(qFields, "extension_listing");
-    const QString effectiveListing = !boundTo.isEmpty() && boundTo.startsWith(u"listing_"_s)
-        ? boundTo : listingField;
-
-    bool matchesExtension = false;
-    QString itemId;
-    if (!mediaUri.isEmpty()) {
-        if (const auto ref = MediaRef::fromUri(mediaUri)) {
-            if (ref->extensionId == extensionId) {
-                matchesExtension = true;
-                itemId = ref->item;
-            } else {
-                return {};
-            }
-        }
-    }
-    if (!matchesExtension && !extField.isEmpty()) {
-        if (extField == extensionId) matchesExtension = true;
-        else return {};
-    }
-    if (!matchesExtension && !effectiveListing.isEmpty()) {
-        const auto owns = core.ownsListing(extensionId.toStdString(), connectionId.toStdString(),
-                                           effectiveListing.toStdString());
-        if (owns && *owns) matchesExtension = true;
-    }
-    if (!matchesExtension) return {};
-    if (!connectionId.isEmpty() && !connField.isEmpty() && connField != connectionId) return {};
-    owned = true;
+    const QString effectiveListing = boundTo.startsWith(u"listing_"_s) ? boundTo : listingField;
+    if (!coreText(qFields, "local_hint").isEmpty()
+        || (!listingField.isEmpty() && listingField != effectiveListing)) return {};
+    const auto ref = MediaRef::fromUri(mediaUri);
+    if (!mediaUri.isEmpty() && (!ref || ref->extensionId != extensionId)) return {};
+    if (!ownsOccurrence(extensionId, connectionId, extField.isEmpty() && ref ? ref->extensionId : extField,
+                        connField, effectiveListing, core)) return {};
+    const QString itemId = ref ? ref->item : QString{};
 
     const Value *display = member(body, "display");
     QJsonObject entry{
@@ -231,16 +218,12 @@ QJsonObject occurrenceJsonFromCore(const CorePlaylistOccurrence &row,
     return entry;
 }
 
-QJsonObject occurrenceJsonFromTrack(const Track &track, qsizetype position,
-                                    const QString &extensionId, const QString &connectionId, bool &owned)
+QJsonObject occurrenceJsonFromTrack(const Track &track, qsizetype position, const QString &extensionId,
+                                    const QString &connectionId, const CoreStore &core)
 {
-    owned = false;
     const auto ref = MediaRef::fromUri(track.path);
-    if (!ref || ref->extensionId != extensionId) return {};
-    if (!connectionId.isEmpty() && !track.extensionConnectionId.isEmpty()
-        && track.extensionConnectionId != connectionId)
-        return {};
-    owned = true;
+    if (!ref || !ownsOccurrence(extensionId, connectionId, ref->extensionId, track.extensionConnectionId,
+                               track.extensionListingId, core)) return {};
     QJsonObject entry{
         {u"occurrence"_s, track.queueOccurrenceId},
         {u"position"_s, static_cast<qint64>(position)},
@@ -362,176 +345,190 @@ std::expected<ReadRequest, QString> parseReadRequest(const QJsonObject &params, 
     return req;
 }
 
-std::expected<ReadResponse, QString> executeRead(const CorePath &corePath,
-                                                 const QString &extensionId,
-                                                 const QString &connectionId,
-                                                 const ReadRequest &request,
-                                                 qsizetype offset,
-                                                 bool allowFileLocators,
-                                                 const QVector<Track> &liveQueueFallback)
+std::expected<ReadResponse, QString> executeRead(const CorePath &corePath, const QString &extensionId,
+                                                 const QString &connectionId, const ReadRequest &request,
+                                                 ReadPosition position, bool allowFileLocators,
+                                                 const QVector<Track> &liveQueueFallback,
+                                                 const std::function<bool()> &cancelled)
 {
-    auto core = CoreStore::open(corePath);
-    if (!core) return std::unexpected(u"storage_unavailable"_s);
+    constexpr int listingWindow = 32;
+    constexpr int queueWindow = 128;
+    constexpr int maxExpandedRows = 256;
+    constexpr qsizetype maxRowBytes = 64 * 1024;
+    constexpr qsizetype maxPageBytes = 512 * 1024;
+    const auto readError = [&](const CoreError &error) {
+        if (error.code == CoreErrorCode::Cancelled && !cancelled()) return u"resource_limit"_s;
+        return mapCoreError(error);
+    };
+    if (cancelled()) return std::unexpected(u"canceled"_s);
+    auto core = CoreStore::openBoundedSnapshot(corePath, cancelled, 500000);
+    if (!core) return std::unexpected(readError(core.error()));
     const auto install = core->installation();
-    if (!install) return std::unexpected(u"storage_unavailable"_s);
-
+    if (!install) return std::unexpected(readError(install.error()));
+    const CoreViewOptions options{{}, cancelled, 4096, 1024 * 1024};
     const std::string ext = extensionId.toStdString();
     const std::string conn = connectionId.toStdString();
-    QVector<QJsonObject> allRows;
-
-    if (request.query == ReadRequest::Query::Sources) {
-        std::vector<std::string> listings;
-        if (!request.listings.isEmpty()) {
-            listings.reserve(static_cast<std::size_t>(request.listings.size()));
-            for (const auto &listing : request.listings) {
-                const auto owned = core->ownsListing(ext, conn, listing.toStdString());
-                if (!owned) return std::unexpected(mapCoreError(owned.error()));
-                if (!*owned) return std::unexpected(u"scope_denied"_s);
-                listings.push_back(listing.toStdString());
-            }
-        } else {
-            const auto owned = core->ownedListings(ext, conn);
-            if (!owned) return std::unexpected(mapCoreError(owned.error()));
-            listings = *owned;
-        }
-        std::sort(listings.begin(), listings.end());
-        listings.erase(std::unique(listings.begin(), listings.end()), listings.end());
-
-        for (const auto &listing : listings) {
-            const auto resolved = core->listingResolvedSubjects(ext, conn, listing);
-            if (!resolved) return std::unexpected(mapCoreError(resolved.error()));
-            std::set<std::string> recordings;
-            for (const auto &subject : *resolved) {
-                if (prefix(subject) == "recording") recordings.insert(subject);
-            }
-            for (const auto &recording : recordings) {
-                const auto sources = core->recordingSources(recording);
-                if (!sources) return std::unexpected(mapCoreError(sources.error()));
-                for (const auto &src : *sources) {
-                    if (src.kind == RecordingSourceKind::Listing && src.privateSource) {
-                        const auto ownsSrc = core->ownsListing(ext, conn, src.id);
-                        if (!ownsSrc || !*ownsSrc) continue;
-                    }
-                    QJsonObject row{
-                        {u"listing"_s, QString::fromStdString(listing)},
-                        {u"recording"_s, QString::fromStdString(recording)},
-                        {u"source"_s, QString::fromStdString(src.id)},
-                        {u"kind"_s, src.kind == RecordingSourceKind::File ? u"file"_s : u"listing"_s},
-                        {u"private"_s, src.privateSource},
-                    };
-                    QJsonArray targets;
-                    for (const auto &binding : src.bindings) {
-                        QJsonObject targetObj{{u"target"_s, QString::fromStdString(binding.target)}};
-                        if (binding.release)
-                            targetObj.insert(u"release"_s, QString::fromStdString(*binding.release));
-                        targets.append(targetObj);
-                    }
-                    row.insert(u"bindings"_s, targets);
-                    if (src.kind == RecordingSourceKind::File && allowFileLocators && request.includeFileLocators) {
-                        const auto loc = core->fileLocator(src.id);
-                        if (loc && *loc && !(*loc)->empty())
-                            row.insert(u"locator"_s, QString::fromStdString(**loc));
-                    }
-                    allRows.append(std::move(row));
-                }
-            }
-        }
-    } else if (request.query == ReadRequest::Query::Personal) {
-        std::vector<std::pair<std::string, std::string>> subjectPairs; // (listing, subject)
-        if (!request.subjects.isEmpty()) {
-            const auto owned = core->ownedListings(ext, conn);
-            if (!owned) return std::unexpected(mapCoreError(owned.error()));
-            std::map<std::string, std::string> allowedSubjects; // subject -> listing
-            for (const auto &listing : *owned) {
-                const auto resolved = core->listingResolvedSubjects(ext, conn, listing);
-                if (!resolved) continue;
-                for (const auto &subject : *resolved)
-                    allowedSubjects.try_emplace(subject, listing);
-            }
-            for (const auto &requested : request.subjects) {
-                const std::string key = requested.toStdString();
-                const auto it = allowedSubjects.find(key);
-                if (it == allowedSubjects.end())
-                    return std::unexpected(u"scope_denied"_s);
-                subjectPairs.emplace_back(it->second, key);
-            }
-        } else {
-            std::vector<std::string> listings;
-            if (!request.listings.isEmpty()) {
-                for (const auto &listing : request.listings) {
-                    const auto owned = core->ownsListing(ext, conn, listing.toStdString());
-                    if (!owned) return std::unexpected(mapCoreError(owned.error()));
-                    if (!*owned) return std::unexpected(u"scope_denied"_s);
-                    listings.push_back(listing.toStdString());
-                }
-            } else {
-                const auto owned = core->ownedListings(ext, conn);
-                if (!owned) return std::unexpected(mapCoreError(owned.error()));
-                listings = *owned;
-            }
-            std::set<std::pair<std::string, std::string>> seen;
-            for (const auto &listing : listings) {
-                const auto resolved = core->listingResolvedSubjects(ext, conn, listing);
-                if (!resolved) return std::unexpected(mapCoreError(resolved.error()));
-                for (const auto &subject : *resolved) {
-                    if (seen.emplace(listing, subject).second)
-                        subjectPairs.emplace_back(listing, subject);
-                }
-            }
-        }
-
-        // Batch personalViews calls within maxCoreViewPage chunks.
-        for (std::size_t base = 0; base < subjectPairs.size(); base += maxCoreViewPage) {
-            const std::size_t count = std::min(maxCoreViewPage, subjectPairs.size() - base);
-            std::vector<std::string> batch;
-            batch.reserve(count);
-            for (std::size_t i = 0; i < count; ++i) batch.push_back(subjectPairs[base + i].second);
-            const auto views = core->personalViews(install->listener, batch);
-            if (!views) return std::unexpected(mapCoreError(views.error()));
-            for (std::size_t i = 0; i < views->size(); ++i) {
-                const auto &view = (*views)[i];
-                QJsonObject ratingObj{{u"state"_s, personalStateName(view.active.state)}};
-                if (view.active.score)
-                    ratingObj.insert(u"score"_s, static_cast<int>(*view.active.score));
-                QJsonObject prefObj{{u"state"_s, personalStateName(view.preference.state)}};
-                if (view.preference.value) {
-                    prefObj.insert(u"value"_s, *view.preference.value == Preference::Like
-                        ? u"like"_s : u"dislike"_s);
-                }
-                allRows.append(QJsonObject{
-                    {u"listing"_s, QString::fromStdString(subjectPairs[base + i].first)},
-                    {u"subject"_s, QString::fromStdString(view.subject)},
-                    {u"canonical_subject"_s, QString::fromStdString(view.ratings.canonicalSubject)},
-                    {u"rating"_s, ratingObj},
-                    {u"preference"_s, prefObj},
-                });
-            }
-        }
-    } else {
-        const auto current = core->currentQueue();
-        if (!current) return std::unexpected(mapCoreError(current.error()));
-        if (*current) {
-            for (const auto &occ : (*current)->occurrences) {
-                bool owned = false;
-                auto entry = occurrenceJsonFromCore(occ, extensionId, connectionId, *core, owned);
-                if (owned) allRows.append(std::move(entry));
-            }
-        } else {
-            for (qsizetype i = 0; i < liveQueueFallback.size(); ++i) {
-                bool owned = false;
-                auto entry = occurrenceJsonFromTrack(liveQueueFallback.at(i), i, extensionId, connectionId, owned);
-                if (owned) allRows.append(std::move(entry));
-            }
-        }
-    }
-
     ReadResponse response;
     response.revision = install->frontier;
-    const qsizetype start = std::clamp<qsizetype>(offset, 0, allRows.size());
-    const qsizetype end = std::min<qsizetype>(allRows.size(), start + request.limit);
-    for (qsizetype i = start; i < end; ++i) response.items.append(allRows.at(i));
-    response.hasMore = end < allRows.size();
-    response.nextOffset = end;
+    if (position.revision && *position.revision != response.revision) return std::unexpected(u"stale_cursor"_s);
+    response.next = position;
+    response.next.revision = response.revision;
+    qsizetype bytes = 0;
+    bool oversized = false;
+    const auto append = [&](QJsonObject row) {
+        if (response.items.size() >= request.limit) return false;
+        const auto size = QJsonDocument(row).toJson(QJsonDocument::Compact).size() + 1;
+        if (size > maxRowBytes) { oversized = true; return false; }
+        if (bytes + size > maxPageBytes) return false;
+        response.items.append(std::move(row));
+        bytes += size;
+        return true;
+    };
+    const auto continuation = [&]() -> std::expected<ReadResponse, QString> {
+        if (oversized) return std::unexpected(u"resource_limit"_s);
+        response.hasMore = true;
+        return response;
+    };
+    if (request.query == ReadRequest::Query::QueueOccurrences) {
+        const auto page = core->currentQueuePage(position.queuePlace, queueWindow + 1);
+        if (!page) return std::unexpected(readError(page.error()));
+        if (*page) {
+            int visited = 0;
+            for (const auto &row : **page) {
+                if (cancelled()) return std::unexpected(u"canceled"_s);
+                if (++visited > queueWindow) return continuation();
+                auto item = occurrenceJsonFromCore(row, extensionId, connectionId, *core);
+                if (!item.isEmpty() && !append(std::move(item))) return continuation();
+                response.next.queuePlace = row.place + 1;
+            }
+        } else {
+            const auto end = std::min(liveQueueFallback.size(), position.queuePlace + queueWindow);
+            for (auto i = position.queuePlace; i < end; ++i) {
+                if (cancelled()) return std::unexpected(u"canceled"_s);
+                auto item = occurrenceJsonFromTrack(liveQueueFallback.at(i), i, extensionId, connectionId, *core);
+                if (!item.isEmpty() && !append(std::move(item))) return continuation();
+                response.next.queuePlace = i + 1;
+            }
+            if (end < liveQueueFallback.size()) return continuation();
+        }
+        return response;
+    }
+
+    using SubjectPair = std::pair<std::string, std::string>;
+    const auto personal = [&](const SubjectPair &pair) -> std::expected<QJsonObject, QString> {
+        const auto views = core->personalViews(install->listener, std::span(&pair.second, 1), {}, options);
+        if (!views) return std::unexpected(readError(views.error()));
+        const auto &view = views->front();
+        QJsonObject rating{{u"state"_s, personalStateName(view.active.state)}};
+        if (view.active.score) rating.insert(u"score"_s, static_cast<int>(*view.active.score));
+        QJsonObject preference{{u"state"_s, personalStateName(view.preference.state)}};
+        if (view.preference.value)
+            preference.insert(u"value"_s, *view.preference.value == Preference::Like ? u"like"_s : u"dislike"_s);
+        return QJsonObject{
+            {u"listing"_s, QString::fromStdString(pair.first)}, {u"subject"_s, QString::fromStdString(view.subject)},
+            {u"canonical_subject"_s, QString::fromStdString(view.ratings.canonicalSubject)},
+            {u"rating"_s, rating}, {u"preference"_s, preference},
+        };
+    };
+
+    if (!request.subjects.isEmpty()) {
+        std::vector<SubjectPair> subjects;
+        for (const auto &requested : request.subjects) {
+            if (cancelled()) return std::unexpected(u"canceled"_s);
+            auto id = requested.toStdString();
+            const auto listing = core->listingForResolvedSubject(ext, conn, id, options);
+            if (!listing) return std::unexpected(readError(listing.error()));
+            if (!*listing) return std::unexpected(u"scope_denied"_s);
+            subjects.emplace_back(**listing, std::move(id));
+        }
+        for (auto i = position.offset; i < request.subjects.size(); ++i) {
+            auto row = personal(subjects[static_cast<std::size_t>(i)]);
+            if (!row) return std::unexpected(row.error());
+            if (!append(std::move(*row))) return continuation();
+            ++response.next.offset;
+        }
+        return response;
+    }
+
+    std::vector<std::string> candidates;
+    if (request.listings.isEmpty()) {
+        const auto page = core->listingCandidates(position.afterListing.toStdString(), listingWindow + 1);
+        if (!page) return std::unexpected(readError(page.error()));
+        candidates = *page;
+    } else {
+        // Validate the complete explicit scope before emitting any part of it.
+        for (const auto &listing : request.listings) {
+            const auto id = listing.toStdString();
+            const auto owned = core->ownsListing(ext, conn, id);
+            if (!owned) return std::unexpected(readError(owned.error()));
+            if (!*owned) return std::unexpected(u"scope_denied"_s);
+            if (listing > position.afterListing) candidates.push_back(id);
+        }
+        std::ranges::sort(candidates);
+        candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+    }
+
+    int visited = 0;
+    for (const auto &listing : candidates) {
+        if (cancelled()) return std::unexpected(u"canceled"_s);
+        if (++visited > listingWindow || response.items.size() >= request.limit) return continuation();
+        const auto owned = core->ownsListing(ext, conn, listing);
+        if (!owned) return std::unexpected(readError(owned.error()));
+        if (*owned) {
+            const auto subjects = core->listingResolvedSubjects(ext, conn, listing, options);
+            if (!subjects) return std::unexpected(readError(subjects.error()));
+            if (subjects->size() > maxExpandedRows) return std::unexpected(u"resource_limit"_s);
+            qsizetype count = 0;
+            if (request.query == ReadRequest::Query::Personal) {
+                for (const auto &subject : *subjects) {
+                    if (count++ < response.next.offset) continue;
+                    auto row = personal({listing, subject});
+                    if (!row) return std::unexpected(row.error());
+                    if (!append(std::move(*row))) return continuation();
+                    ++response.next.offset;
+                }
+            } else {
+                for (const auto &recording : *subjects) {
+                    if (prefix(recording) != "recording") continue;
+                    const auto sources = core->recordingSources(recording, options);
+                    if (!sources) return std::unexpected(readError(sources.error()));
+                    for (const auto &src : *sources) {
+                        if (cancelled()) return std::unexpected(u"canceled"_s);
+                        if (src.kind == RecordingSourceKind::Listing && src.privateSource) {
+                            const auto owns = core->ownsListing(ext, conn, src.id);
+                            if (!owns) return std::unexpected(readError(owns.error()));
+                            if (!*owns) continue;
+                        }
+                        if (count >= maxExpandedRows) return std::unexpected(u"resource_limit"_s);
+                        if (count++ < response.next.offset) continue;
+                        if (src.bindings.size() > maxPageLimit) return std::unexpected(u"resource_limit"_s);
+                        QJsonArray bindings;
+                        for (const auto &binding : src.bindings) {
+                            QJsonObject target{{u"target"_s, QString::fromStdString(binding.target)}};
+                            if (binding.release) target.insert(u"release"_s, QString::fromStdString(*binding.release));
+                            bindings.append(target);
+                        }
+                        QJsonObject row{
+                            {u"listing"_s, QString::fromStdString(listing)},
+                            {u"recording"_s, QString::fromStdString(recording)},
+                            {u"source"_s, QString::fromStdString(src.id)},
+                            {u"kind"_s, src.kind == RecordingSourceKind::File ? u"file"_s : u"listing"_s},
+                            {u"private"_s, src.privateSource}, {u"bindings"_s, bindings},
+                        };
+                        if (src.kind == RecordingSourceKind::File && allowFileLocators && request.includeFileLocators) {
+                            const auto loc = core->fileLocator(src.id);
+                            if (!loc) return std::unexpected(readError(loc.error()));
+                            if (*loc && !(*loc)->empty()) row.insert(u"locator"_s, QString::fromStdString(**loc));
+                        }
+                        if (!append(std::move(row))) return continuation();
+                        ++response.next.offset;
+                    }
+                }
+            }
+        }
+        response.next.afterListing = QString::fromStdString(listing);
+        response.next.offset = 0;
+    }
     return response;
 }
 
@@ -591,7 +588,6 @@ std::expected<ParsedCommand, QString> parseCommandRequest(const QString &extensi
         cmd.connection = connectionId.toStdString();
         cmd.playNext = parsed.playNext;
         cmd.occurrences.reserve(static_cast<std::size_t>(items.size()));
-        parsed.enqueueTracks.reserve(items.size());
 
         for (const auto &entryVal : items) {
             if (!entryVal.isObject()) return std::unexpected(u"invalid_library_request"_s);
@@ -704,32 +700,6 @@ std::expected<ParsedCommand, QString> parseCommandRequest(const QString &extensi
             auto encoded = encodeRecord(body);
             cmd.occurrences.push_back({{}, {std::move(encoded)}});
 
-            Track track;
-            track.path = mediaUri;
-            track.title = title;
-            track.artistName = artist;
-            track.albumArtistName = albumArtist;
-            track.albumTitle = album;
-            track.date = date;
-            track.codec = codec;
-            track.durationMs = durationMs;
-            track.trackNumber = static_cast<int>(trackNumber);
-            track.discNumber = static_cast<int>(discNumber);
-            track.sampleRateHz = static_cast<int>(sampleRate);
-            track.bitDepth = static_cast<int>(bitDepth);
-            track.channels = static_cast<int>(channels);
-            track.extensionListingId = listing;
-            track.extensionConnectionId = connectionId;
-            track.extensionArtworkRef = artRef;
-            track.extensionArtworkSha256 = artSha;
-            track.extensionArtworkWidth = static_cast<int>(artW);
-            track.extensionArtworkHeight = static_cast<int>(artH);
-            track.sourceAttribution = attribution;
-            if (!recording.isEmpty()) {
-                auto &cat = track.localCatalogue.emplace();
-                cat.recording = recording;
-            }
-            parsed.enqueueTracks.append(std::move(track));
         }
         parsed.coreCommand.body = QueueCommand{std::move(cmd)};
         return parsed;
@@ -779,6 +749,7 @@ QString mapCoreError(const CoreError &error)
     case CoreErrorCode::RecoveryRequired:
     case CoreErrorCode::MigrationRequired: return u"storage_unavailable"_s;
     case CoreErrorCode::Cancelled: return u"canceled"_s;
+    case CoreErrorCode::ResourceRefused: return u"resource_limit"_s;
     default: return u"invalid_library_request"_s;
     }
 }

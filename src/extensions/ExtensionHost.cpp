@@ -205,7 +205,7 @@ public:
         QVector<PendingScopedRequest> pendingScoped;
         QHash<QString, ExtensionLibrary::CursorState> libraryCursors;
         QVector<QString> libraryCursorOrder;
-        int activeLibraryReads = 0;
+        std::shared_ptr<std::atomic_bool> libraryRead;
         QTimer *disableStopTimer = nullptr;
     };
     struct CataloguePending {
@@ -273,7 +273,7 @@ public:
     QPointer<muzaiten::domain::DomainCoordinator> catalogueOwner;
     ExtensionQueueBridge queueBridge;
     QThreadPool artworkWorker;
-    QThreadPool libraryWorker;
+    bool libraryReadPending = false;
     quint64 nextNavigation = 0;
     Async::RequestId nextRequest = 0;
     QString error;
@@ -345,7 +345,6 @@ public:
           })
     {
         artworkWorker.setMaxThreadCount(1);
-        libraryWorker.setMaxThreadCount(1);
         for (auto manifest : ExtensionManifestReader::discover(paths.manifestDirs)) {
             Entry entry;
             entry.manifest = std::move(manifest);
@@ -445,6 +444,7 @@ public:
     }
     static void clearLibraryCursors(Entry &entry)
     {
+        if (entry.libraryRead) *entry.libraryRead = false;
         entry.libraryCursors.clear();
         entry.libraryCursorOrder.clear();
     }
@@ -853,7 +853,11 @@ public:
             reply({}, parsed.error());
             return;
         }
-        qsizetype offset = 0;
+        if (libraryReadPending) {
+            reply({}, u"extension_busy"_s);
+            return;
+        }
+        ExtensionLibrary::ReadPosition position;
         const QString connId = scoped ? scoped->id : QString{};
         const qint64 connGen = scoped ? scoped->generation : 0;
         if (!parsed->cursor.isEmpty()) {
@@ -864,7 +868,7 @@ public:
                 reply({}, QStringLiteral("stale_cursor"));
                 return;
             }
-            offset = state.offset;
+            position = state.position;
         }
         QVector<Track> liveQueue;
         if (parsed->query == ExtensionLibrary::ReadRequest::Query::QueueOccurrences && queueBridge.currentQueue)
@@ -873,22 +877,24 @@ public:
         const auto corePath = catalogueOwner->ratingCorePath();
         const QString id = entry.manifest.status.id;
         entry.idleSince = now();
-        ++entry.activeLibraryReads;
+        libraryReadPending = true;
+        const auto permit = entry.libraryRead = std::make_shared<std::atomic_bool>(true);
         using Output = std::expected<ExtensionLibrary::ReadResponse, QString>;
         auto *watch = new QFutureWatcher<Output>(q);
         QObject::connect(watch, &QFutureWatcher<Output>::finished, q,
             [this, id, generation, scoped, connId, connGen, queryDigest = parsed->queryDigest,
-             incoming, watch, reply = std::move(reply)]() mutable {
+             incoming, permit, watch, reply = std::move(reply)]() mutable {
                 watch->deleteLater();
                 auto result = watch->future().takeResult();
                 auto *current = find(id);
-                if (current && current->activeLibraryReads > 0) --current->activeLibraryReads;
+                libraryReadPending = false;
+                if (current && current->libraryRead == permit) current->libraryRead.reset();
                 if (shuttingDown) {
                     checkShutdown();
                     return;
                 }
                 if (!incoming->active()) return;
-                if (!current || !live(*current, generation)
+                if (!*permit || !current || !live(*current, generation)
                     || (scoped && (current->binding != scoped || current->opening || current->removing))) {
                     reply({}, QStringLiteral("stale_connection"));
                     return;
@@ -906,7 +912,7 @@ public:
                         const QString evicted = current->libraryCursorOrder.takeFirst();
                         current->libraryCursors.remove(evicted);
                     }
-                    current->libraryCursors.insert(cursor, {generation, connId, connGen, queryDigest, result->nextOffset});
+                    current->libraryCursors.insert(cursor, {generation, connId, connGen, queryDigest, result->next});
                     current->libraryCursorOrder.append(cursor);
                     response.insert(QStringLiteral("next"), cursor);
                 } else {
@@ -915,10 +921,12 @@ public:
                 current->idleSince = now();
                 reply(std::move(response), {});
             });
-        watch->setFuture(QtConcurrent::run(&libraryWorker,
-            [corePath, id, connId, request = std::move(*parsed), offset, allowFileLocators,
-             liveQueue = std::move(liveQueue)]() {
-                return ExtensionLibrary::executeRead(corePath, id, connId, request, offset, allowFileLocators, liveQueue);
+        const QDeadlineTimer deadline(750, Qt::PreciseTimer);
+        watch->setFuture(QtConcurrent::run(
+            [corePath, id, connId, request = std::move(*parsed), position, allowFileLocators,
+             liveQueue = std::move(liveQueue), incoming, permit, deadline]() {
+                return ExtensionLibrary::executeRead(corePath, id, connId, request, position, allowFileLocators,
+                    liveQueue, [incoming, permit, deadline] { return !*permit || !incoming->active() || deadline.hasExpired(); });
             }));
     }
     void requestLibraryCommand(Entry &entry, quint64 generation, const QJsonObject &params,
@@ -943,33 +951,30 @@ public:
             return;
         }
         entry.idleSince = now();
-        auto sharedParsed = std::make_shared<ExtensionLibrary::ParsedCommand>(std::move(*parsed));
-        auto coreCommand = sharedParsed->coreCommand;
-        const auto submitted = catalogueOwner->submit(q, std::move(coreCommand),
-            [this, id, generation, scoped, sharedParsed, incoming, reply = std::move(reply)]
+        auto command = std::move(parsed->coreCommand);
+        const bool playNext = parsed->playNext;
+        const auto finishEnqueue = parsed->commandName == u"enqueue"_s ? queueBridge.finishEnqueue : nullptr;
+        if (finishEnqueue && queueBridge.beginEnqueue) queueBridge.beginEnqueue();
+        const auto submitted = catalogueOwner->submit(q, std::move(command),
+            [this, id, generation, scoped, parsed = std::move(*parsed), incoming, reply, finishEnqueue]
             (muzaiten::domain::CoreResult<muzaiten::domain::CoreCommandOutcome> result) mutable {
+                if (finishEnqueue) finishEnqueue(result ? &*result : nullptr, parsed.playNext);
                 if (!incoming->active()) return;
                 auto *current = find(id);
                 if (!current || !live(*current, generation)
                     || (scoped && (current->binding != scoped || current->opening || current->removing))) {
-                    reply({}, QStringLiteral("stale_connection"));
+                    reply({}, u"stale_connection"_s);
                     return;
                 }
                 if (!result) {
                     reply({}, ExtensionLibrary::mapCoreError(result.error()));
                     return;
                 }
-                if (sharedParsed->commandName == QStringLiteral("enqueue") && !result->replayed
-                    && queueBridge.enqueueTracks && result->occurrenceIds.size() == static_cast<std::size_t>(sharedParsed->enqueueTracks.size())) {
-                    auto tracks = sharedParsed->enqueueTracks;
-                    for (qsizetype i = 0; i < tracks.size(); ++i)
-                        tracks[i].queueOccurrenceId = QString::fromStdString(result->occurrenceIds[static_cast<std::size_t>(i)]);
-                    queueBridge.enqueueTracks(tracks, sharedParsed->playNext);
-                }
                 current->idleSince = now();
-                reply(ExtensionLibrary::formatCommandReply(*sharedParsed, *result, scoped), {});
+                reply(ExtensionLibrary::formatCommandReply(parsed, *result, scoped), {});
             });
         if (!submitted) {
+            if (finishEnqueue) finishEnqueue(nullptr, playNext);
             reply({}, ExtensionLibrary::mapCoreError(submitted.error()));
         }
     }
@@ -1018,6 +1023,7 @@ public:
             reply({}, QStringLiteral("stale_connection")); return;
         }
         entry->opening = incoming;
+        clearLibraryCursors(*entry);
         invalidateCatalogue(*entry, u"stale_connection"_s);
         invalidateSecretBinding(*entry);
         invalidateSignIn(*entry);
@@ -2143,7 +2149,7 @@ public:
             if (status.outboxBacklog > 0 && status.granted.contains(QStringLiteral("playback.report")) && eligible(entry)) { start(entry); deliver(id); }
             if (entry.process && entry.process->ready() && entry.process->idle() && status.outboxBacklog == 0
                 && entry.pendingWrites == 0 && entry.delivered.isEmpty() && entry.leases.isEmpty()
-                && entry.pendingScoped.isEmpty() && entry.activeLibraryReads == 0
+                && entry.pendingScoped.isEmpty() && !entry.libraryRead
                 && (!entry.signIn || !entry.signIn->active())
                 && std::ranges::none_of(artwork, [&](const auto &job) { return job.done && job.session.extension == id; })
                 && (entry.activeWork == 0 || entry.activeUntil.hasExpired()) && nowMs - entry.idleSince >= timing.idleMs)
@@ -2199,12 +2205,10 @@ public:
             outbox.shutdown([this] { outboxClosed = true; storageHealthy = false; checkShutdown(); });
         }
         bool running = false;
-        int libraryReads = 0;
         for (auto &[id, entry] : entries) {
             if (entry.process && entry.process->running()) running = true;
-            libraryReads += entry.activeLibraryReads;
         }
-        if (outboxClosed && !running && secrets.idle() && artwork.isEmpty() && libraryReads == 0) {
+        if (outboxClosed && !running && secrets.idle() && artwork.isEmpty()) {
             finishShutdown(correlationsDrained && shutdownStorageClean);
             return;
         }
@@ -2243,7 +2247,7 @@ ExtensionHost::~ExtensionHost()
 {
     for (const auto &navigation : std::as_const(d->catalogue)) QObject::disconnect(navigation.destroyed);
     for (const auto &job : std::as_const(d->artwork)) job.permit->canceled = true;
-    d->libraryWorker.waitForDone();
+    for (auto &[id, entry] : d->entries) d->clearLibraryCursors(entry);
     d->secrets.stop();
     for (auto &[id, entry] : d->entries) {
         delete entry.disableStopTimer;
@@ -2738,6 +2742,7 @@ void ExtensionHost::shutdown(std::chrono::milliseconds budget, std::function<voi
         return;
     }
     d->shuttingDown = true;
+    for (auto &[id, entry] : d->entries) d->clearLibraryCursors(entry);
     for (const auto &route : d->catalogueRoutes.keys()) d->failCatalogueRoute(route, 0, u"extension_unavailable"_s);
     d->secrets.stop();
     d->maintenance.stop();

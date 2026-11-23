@@ -19,7 +19,8 @@
 
 struct ExtensionQueueBridge {
     std::function<QVector<Track>()> currentQueue;
-    std::function<void(const QVector<Track> &tracks, bool playNext)> enqueueTracks;
+    std::function<void()> beginEnqueue;
+    std::function<void(const muzaiten::domain::CoreCommandOutcome *, bool playNext)> finishEnqueue;
 };
 
 namespace ExtensionLibrary {
@@ -29,12 +30,19 @@ inline constexpr int defaultPageLimit = 50;
 inline constexpr int maxEnqueueItems = 200;
 inline constexpr qsizetype maxCursorsPerExtension = 64;
 
+struct ReadPosition {
+    QString afterListing;
+    qsizetype offset = 0;
+    qsizetype queuePlace = 0;
+    std::optional<quint64> revision;
+};
+
 struct CursorState {
     quint64 processGeneration = 0;
     QString connectionId;
     qint64 connectionGeneration = 0;
     QByteArray queryDigest;
-    qsizetype offset = 0;
+    ReadPosition position;
 };
 
 struct ReadRequest {
@@ -52,14 +60,13 @@ struct ReadResponse {
     quint64 revision = 0;
     QJsonArray items;
     bool hasMore = false;
-    qsizetype nextOffset = 0;
+    ReadPosition next;
 };
 
 struct ParsedCommand {
     QString operationId;
     QString commandName;
     muzaiten::domain::CoreCommand coreCommand;
-    QVector<Track> enqueueTracks;
     bool playNext = false;
 };
 
@@ -69,9 +76,10 @@ std::expected<ReadResponse, QString> executeRead(const muzaiten::domain::CorePat
                                                  const QString &extensionId,
                                                  const QString &connectionId,
                                                  const ReadRequest &request,
-                                                 qsizetype offset,
+                                                 ReadPosition position,
                                                  bool allowFileLocators,
-                                                 const QVector<Track> &liveQueueFallback);
+                                                 const QVector<Track> &liveQueueFallback,
+                                                 const std::function<bool()> &cancelled);
 
 std::expected<ParsedCommand, QString> parseCommandRequest(const QString &extensionId,
                                                           const QString &connectionId,

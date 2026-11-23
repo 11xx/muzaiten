@@ -699,16 +699,15 @@ bool listingOwnedByExtension(const Database &db, std::string_view extension, std
     std::string_view listing)
 {
     if (extension.empty() || prefix(listing) != "listing") return false;
-    Query obs(db, R"(SELECT 1 FROM ops_observation_identity
-        WHERE public_id=?1 AND record_kind='listing' AND extension=?2 AND (?3='' OR account=?3) LIMIT 1)",
-        listing, extension, connection);
-    if (obs.next()) return true;
+    Query obs(db, R"(SELECT extension,account FROM ops_observation_identity
+        WHERE public_id=?1 AND record_kind='listing')", listing);
+    if (obs.next()) return obs.text(0) == extension && obs.text(1) == connection;
     Query rec(db, R"(SELECT r.body FROM identity i JOIN entity e USING(rid) JOIN record r USING(rid)
         WHERE i.public_id=?1 AND e.kind='listing')", listing);
     if (!rec.next()) return false;
     const auto body = decodeRecord(rec.bytes(0));
     const auto instance = textMember(body, "instance");
-    if (instance.empty()) return false;
+    if (instance.empty() || (connection.empty() && textMember(body, "scope") == "account")) return false;
     std::string expected(extension);
     expected.push_back('/');
     if (!connection.empty()) {

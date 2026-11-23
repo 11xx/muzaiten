@@ -31,7 +31,9 @@ struct GraphChanges {
 
 class GraphBudget {
 public:
-    explicit GraphBudget(const std::function<bool()> &cancelled = {}) : stop(cancelled) {}
+    explicit GraphBudget(const std::function<bool()> &cancelled = {},
+                         std::size_t maxRows = 262144, std::size_t maxBytes = CatalogueBatch::maxBytes)
+        : stop(cancelled), remainingRows(maxRows), remainingBytes(maxBytes) {}
     void step(std::size_t count = 1);
     void bytes(std::size_t count);
     musicdata::Value decode(musicdata::ByteView body);
@@ -39,8 +41,8 @@ public:
 
 private:
     std::function<bool()> stop;
-    std::size_t remainingRows = 262144;
-    std::size_t remainingBytes = CatalogueBatch::maxBytes;
+    std::size_t remainingRows;
+    std::size_t remainingBytes;
 };
 
 struct GraphHead {

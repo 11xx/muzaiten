@@ -284,6 +284,8 @@ struct LocalEdition {
 class CoreStore {
 public:
     static CoreResult<CoreStore> open(const CorePath &path);
+    static CoreResult<CoreStore> openBoundedSnapshot(const CorePath &path,
+        const std::function<bool()> &cancelled, unsigned maxVmSteps);
     ~CoreStore();
     CoreStore(CoreStore &&) noexcept;
     CoreStore &operator=(CoreStore &&) noexcept;
@@ -364,6 +366,8 @@ public:
     CoreResult<void> visitMpdTracks(const std::function<bool(const Track &)> &visit) const;
 
     CoreResult<std::optional<CoreQueueDocument>> currentQueue() const;
+    CoreResult<std::optional<std::vector<CorePlaylistOccurrence>>> currentQueuePage(
+        std::int64_t firstPlace, unsigned limit) const;
     CoreResult<std::vector<CoreQueueDocument>> savedQueues() const;
     CoreResult<std::optional<CoreQueueDocument>> queueDocument(std::string_view keyOrId) const;
     CoreResult<std::vector<CorePlaylist>> playlists() const;
@@ -397,8 +401,9 @@ public:
         const CoreViewOptions &options = {}) const;
     CoreResult<bool> ownsListing(std::string_view extension, std::string_view connection,
         std::string_view listing) const;
-    CoreResult<std::vector<std::string>> ownedListings(std::string_view extension,
-        std::string_view connection) const;
+    CoreResult<std::vector<std::string>> listingCandidates(std::string_view after, unsigned limit) const;
+    CoreResult<std::optional<std::string>> listingForResolvedSubject(std::string_view extension,
+        std::string_view connection, std::string_view subject, const CoreViewOptions &options) const;
     CoreResult<std::vector<std::string>> listingResolvedSubjects(std::string_view extension,
         std::string_view connection, std::string_view listing, const CoreViewOptions &options = {}) const;
     CoreResult<std::optional<std::string>> fileLocator(std::string_view fileId) const;
@@ -423,7 +428,7 @@ private:
     friend class HistoryStore;
     static CoreResult<CoreStore> open(const CorePath &path, CoreOpen mode,
         std::shared_ptr<detail::GenerationLease> lease, bool paired = false,
-        const std::function<bool()> &cancelled = {});
+        const std::function<bool()> &cancelled = {}, unsigned maxReadVmSteps = 0);
     CoreResult<CoreCommandOutcome> execute(const CoreCommand &command, const std::function<bool()> &cancelled,
         bool &invalidated);
     CoreResult<bool> applyMpdImport(const MpdCatalogue::Step &step, const std::function<bool()> &cancelled);
