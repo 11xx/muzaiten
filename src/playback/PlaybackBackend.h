@@ -100,6 +100,11 @@ public:
     virtual void setVolume(double volume0To1) = 0;
     virtual State state() const = 0;
     virtual bool hasSource() const = 0;
+    // A held or starting transport can still open before it reports Playing.
+    virtual bool sourceStartPending() const
+    {
+        return hasSource() && (state() == State::Buffering || state() == State::Stopped);
+    }
     virtual qint64 position() const = 0;
     virtual qint64 duration() const = 0;
     // Resolve the boundary before a queue/policy mutation changes the identity

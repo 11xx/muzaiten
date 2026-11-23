@@ -198,7 +198,14 @@ void ExtensionProcess::finish(qint64 id, Async::Status status, QJsonObject value
     result.request = pending.caller;
     result.status = status;
     if (status == Async::Status::Ok) result.value = std::move(value);
-    else result.error = {std::move(code), QStringLiteral("Extension request did not complete")};
+    else {
+        // Cleanup replaces the retired wire request before the callback can
+        // claim its slot for another resolve.
+        if (code == QStringLiteral("timeout") && pending.method == QStringLiteral("media.resolve")
+            && m_manifest.status.granted.contains(QStringLiteral("lease")))
+            releaseAbandonedMedia(pending.params, value);
+        result.error = {std::move(code), QStringLiteral("Extension request did not complete")};
+    }
     if (pending.done) pending.done(std::move(result));
 }
 void ExtensionProcess::terminate(qint64 id, Async::Status status, const QString &code)
@@ -386,10 +393,7 @@ void ExtensionProcess::receive(const QJsonObject &message)
         const auto pending = m_pending.value(id);
         if (!pending.sent) { fail(QStringLiteral("extension_protocol_error")); return; }
         if (now() >= pending.deadline) {
-            finish(id, Async::Status::Failed, {}, QStringLiteral("timeout"));
-            if (pending.method == QStringLiteral("media.resolve")
-                && m_manifest.status.granted.contains(QStringLiteral("lease")))
-                releaseAbandonedMedia(pending.params, value);
+            finish(id, Async::Status::Failed, value, QStringLiteral("timeout"));
             return;
         }
         const bool success = message.contains(QStringLiteral("result"));

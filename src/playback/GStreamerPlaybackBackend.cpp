@@ -892,6 +892,12 @@ void GStreamerPlaybackBackend::stop()
     publishOutputStatus();
 }
 
+bool GStreamerPlaybackBackend::sourceStartPending() const
+{
+    return PlaybackBackend::sourceStartPending() || m_waitingForOutput
+        || (m_waitingForTargetState && m_targetState == State::Playing);
+}
+
 void GStreamerPlaybackBackend::seek(qint64 positionMs)
 {
     assertRuntimeEntry();

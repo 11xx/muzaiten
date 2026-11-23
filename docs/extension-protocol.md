@@ -666,7 +666,13 @@ An occurrence's recorded account must match the active or retained account
 before resolution. An account reopen can update the generation for that same
 account. After a canceled media request, the helper releases any allocated
 lease, or the host sends `lease.release` if it receives a matching success
-within the cancellation window.
+within the cancellation window. A matching success first read after its deadline
+also releases the lease. That release takes the retired request's slot before
+the timeout callback runs.
+
+If revocation or a quality change affects a stream waiting for output or
+starting playback, the host withdraws the pending transport. The next explicit
+play resolves against current lease and quality policy.
 
 The host never persists the handle URL or lease secret, or exposes them in IPC,
 MPRIS, notices, track metadata, host logs, or technical information. Raw

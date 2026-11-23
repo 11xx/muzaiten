@@ -315,6 +315,7 @@ private:
     void releasePreparedLease();
     void revalidatePreparedLease();
     void revalidateAndResumeActive(qint64 resumePositionMs, bool playing);
+    void withdrawPendingServiceSource();
     void onLeaseInvalidated(const QString &extensionId, const QString &leaseId, const QString &reason);
     qint64 nowMs() const;
     bool sourceUsable(const PlayableSource &source) const;
@@ -346,6 +347,7 @@ private:
     qint64 m_pausedAtMs = 0;
     qint64 m_pausedPositionMs = 0;
     bool m_activeLeaseInvalidated = false;
+    std::optional<qint64> m_withdrawnServicePosition;
     bool m_preparedLeaseInvalidated = false;
     bool m_preparedLeaseChecked = false;
     struct ServiceStart {

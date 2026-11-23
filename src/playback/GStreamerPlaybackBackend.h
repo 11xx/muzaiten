@@ -37,6 +37,7 @@ public:
     void setVolume(double volume0To1) override;
     State state() const override;
     bool hasSource() const override;
+    bool sourceStartPending() const override;
     qint64 position() const override;
     qint64 duration() const override;
     void stabilizeGaplessHandoff() override;

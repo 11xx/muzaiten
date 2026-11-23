@@ -90,6 +90,8 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
         } else if (state == PlaybackBackend::State::Paused) {
             if (m_pausedAtMs == 0) m_pausedAtMs = nowMs();
             m_pausedPositionMs = std::max<qint64>(0, m_backend->position());
+        } else if (state == PlaybackBackend::State::Buffering) {
+            if (m_activeLeaseInvalidated || m_pendingServiceResume) withdrawPendingServiceSource();
         } else if (state == PlaybackBackend::State::Stopped) {
             m_pausedAtMs = 0;
         }
@@ -146,11 +148,12 @@ void PlayerCore::setQualityPolicy(QualityPolicy policy)
         revalidateAndResumeActive(pending->position, pending->playing);
         return;
     }
-    if (!isExtensionMedia(m_currentTrack.path) || !m_backend->hasSource()) return;
-    if (m_backend->state() == PlaybackBackend::State::Playing) {
+    if (!isExtensionMedia(m_currentTrack.path) || m_activeSource.url.isEmpty()) return;
+    if (m_backend->state() == PlaybackBackend::State::Playing && !m_backend->sourceStartPending()) {
         revalidateAndResumeActive(std::max<qint64>(0, m_backend->position()), true);
     } else {
         ++m_startGeneration;
+        withdrawPendingServiceSource();
         releaseActiveLease();
         m_activeSource.url.clear();
         m_activeLeaseInvalidated = true;
@@ -211,6 +214,17 @@ void PlayerCore::revalidatePreparedLease()
     if (!*completed) m_preparedCheckRequest = request;
 }
 
+void PlayerCore::withdrawPendingServiceSource()
+{
+    if (!isExtensionMedia(m_currentTrack.path)) return;
+    if (m_pendingServiceStart || currentOccurrenceId() != m_currentTrack.queueOccurrenceId) return;
+    if (!m_backend->sourceStartPending() && m_backend->hasSource()) return;
+    if (m_withdrawnServicePosition || m_activeSource.url.isEmpty()) return;
+    if (!m_backend->hasSource()) ++m_startGeneration;
+    m_withdrawnServicePosition = std::max<qint64>(0, m_backend->position());
+    m_backend->stop();
+}
+
 void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing)
 {
     if (!m_mediaResolver || m_queueIndex < 0 || m_queueIndex >= m_queue.size()) return;
@@ -239,7 +253,8 @@ void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing
             }
             guard->m_resolveRequest = 0;
             guard->m_pendingServiceResume.reset();
-            if (!result.ok() || !guard->sourceUsable(*result.value) || !sourceMatchesOccurrence(*result.value, track)) {
+            if (!result.ok() || !guard->sourceUsable(*result.value) || !sourceMatchesOccurrence(*result.value, track)
+                || !resolver->sourceIsCurrent(*result.value)) {
                 if (result.ok() && result.value->lease.valid() && resolver)
                     resolver->releaseLease(result.value->lease);
                 const QString code = !result.ok() && !result.error.code.isEmpty()
@@ -255,6 +270,7 @@ void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing
                 emit guard->trackStartSkipped(track, QStringLiteral("Extension stream lease could not be revalidated"));
                 return;
             }
+            guard->m_withdrawnServicePosition.reset();
             guard->m_activeSource = *result.value;
             guard->m_activeLeaseInvalidated = false;
             applySourceMetadata(guard->m_currentTrack, guard->m_activeSource);
@@ -263,10 +279,12 @@ void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing
             guard->m_backend->setSourceIdentity(track.path, guard->m_activeSource.url);
             if (playing) {
                 guard->consumePendingStagedStart();
+                if (generation != guard->m_startGeneration) return;
                 guard->m_backend->play(guard->m_activeSource.url);
             } else {
                 guard->m_backend->loadPaused(guard->m_activeSource.url);
             }
+            if (generation != guard->m_startGeneration) return;
             if (resumePositionMs > 0) guard->m_backend->seek(resumePositionMs);
             guard->m_sessionTracker->finishOutputSwitch(resumePositionMs);
             guard->m_pausedAtMs = playing ? 0 : guard->nowMs();
@@ -308,6 +326,9 @@ void PlayerCore::onLeaseInvalidated(const QString &extensionId, const QString &l
 
     if (reason == QStringLiteral("extension_exited")) {
         // Helper failure or upstream outage must never stop active playback.
+        if (m_backend->state() != PlaybackBackend::State::Playing || m_backend->sourceStartPending()) {
+            withdrawPendingServiceSource();
+        }
         m_activeSource.lease = {};
         m_activeLeaseInvalidated = true;
         return;
@@ -334,8 +355,10 @@ void PlayerCore::onLeaseInvalidated(const QString &extensionId, const QString &l
     // Extension-originated invalidation of an active lease (revoked/expired/etc.).
     m_activeSource.lease = {};
     m_activeLeaseInvalidated = true;
-    if (m_backend->state() == PlaybackBackend::State::Playing) {
+    if (m_backend->state() == PlaybackBackend::State::Playing && !m_backend->sourceStartPending()) {
         revalidateAndResumeActive(std::max<qint64>(0, m_backend->position()), true);
+    } else {
+        withdrawPendingServiceSource();
     }
 }
 
@@ -394,6 +417,7 @@ void PlayerCore::cancelMediaResolution()
     ++m_prepareNextGeneration;
     m_pendingServiceStart.reset();
     m_pendingServiceResume.reset();
+    m_withdrawnServicePosition.reset();
     const auto start = std::exchange(m_resolveRequest, 0);
     const auto prepared = std::exchange(m_prepareResolveRequest, 0);
     const auto check = std::exchange(m_leaseCheckRequest, 0);
@@ -662,7 +686,7 @@ void PlayerCore::startResolvedTrack(const Track &track, const PlayableSource &so
     } else {
         m_backend->play(source.url);
     }
-    prepareNext();
+    if (startGeneration == m_startGeneration && !m_withdrawnServicePosition) prepareNext();
 }
 
 void PlayerCore::resolveDsdTakeover(bool accepted)
@@ -817,9 +841,7 @@ void PlayerCore::togglePlayPause()
         return;
     }
     if (!m_backend->hasSource()) {
-        if (!m_queue.isEmpty()) {
-            playAt(m_queueIndex >= 0 ? m_queueIndex : 0);
-        }
+        play();
         return;
     }
 
@@ -844,6 +866,10 @@ void PlayerCore::consumePendingStagedStart()
 
 void PlayerCore::play()
 {
+    if (m_withdrawnServicePosition && currentOccurrenceId() == m_currentTrack.queueOccurrenceId) {
+        if (!m_pendingServiceResume) revalidateAndResumeActive(*m_withdrawnServicePosition, true);
+        return;
+    }
     if (m_backend->state() == PlaybackBackend::State::Error) {
         if (m_queueIndex >= 0 && m_queueIndex < m_queue.size()) {
             playAt(m_queueIndex);

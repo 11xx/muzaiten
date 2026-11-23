@@ -115,7 +115,7 @@ class E1bFixture:
             return
 
         # Per-track entitlements: album-advertised hi-res does NOT entitle track-cd-on-hires-album.
-        if item == "track-hires":
+        if item in {"track-hires", "native-delayed"}:
             hires = {"codec": "flac", "sample_rate_hz": 96000, "bit_depth": 24, "channels": 2}
             cd = {"codec": "flac", "sample_rate_hz": 44100, "bit_depth": 16, "channels": 2}
             actual = cd if (mode == "strict" and requested.get("bit_depth") == 16) else hires
@@ -145,6 +145,9 @@ class E1bFixture:
         elif item in {"native-http", "native-redirect"}:
             endpoint = (self.state_dir / "fixture-http").read_text(encoding="utf-8").strip()
             url = f"http://localhost:{endpoint}/{item}"
+        elif item == "native-delayed":
+            endpoint = (self.state_dir / "fixture-http").read_text(encoding="utf-8").strip()
+            url = f"http://127.0.0.1:{endpoint}/{item}/{self.next_lease}/{actual.get('bit_depth', 0)}"
         elif self.fault == "bad-url":
             url = "http://198.51.100.10/unencrypted?token=LEAKED_BAD_URL"
         elif item == "track-gateway":
@@ -164,7 +167,7 @@ class E1bFixture:
             "format": actual,
             "report_context": report_context,
         }
-        if item in {"track-gateway", "native-http", "native-redirect"}:
+        if item in {"track-gateway", "native-http", "native-redirect", "native-delayed"}:
             handle["delivery_kind"] = "loopback-gateway"
 
         result = {
@@ -189,10 +192,12 @@ class E1bFixture:
             self.next_lease += 1
             self.leases[token] = (self.connection, occurrence, expires_at)
             result["lease"] = token
-            if self.fault == "hold-first-resolve" and self.next_lease == 2:
+            if self.fault in {"hold-first-resolve", "duplicate-late-success"} and self.next_lease == 2:
                 self.wait_for_marker("complete-resolve")
 
         self.reply_ok(req_id, result)
+        if self.fault == "duplicate-late-success" and self.next_lease == 2:
+            self.reply_ok(req_id, result)
         if self.fault == "crash-after-resolve":
             sys.exit(2)
 
