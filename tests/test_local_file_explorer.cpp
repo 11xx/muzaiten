@@ -38,6 +38,8 @@
 #include "ui/MusicExplorerView.h"
 #include "ui/PlaylistAddDialog.h"
 #include "ui/PlaylistView.h"
+#include "ui/PlayerBar.h"
+#include "ui/StarRating.h"
 #include "ui/QueueScreen.h"
 #include "ui/SearchResultsModel.h"
 #include "ui/SearchView.h"
@@ -552,6 +554,7 @@ private slots:
     void coreFlagsParity();
     void coreRadioParity();
     void portableControls();
+    void personalRatingControls();
     void remoteMetadataRedaction();
     void coreHistoryDesktop();
 };
@@ -2710,6 +2713,351 @@ void LocalFileExplorerTest::remoteMetadataRedaction()
     service.setTrack(track);
     QCOMPARE(service.metadata().value(u"xesam:url"_s).toString(), track.path);
     QVERIFY(!service.currentTrackJson().contains(u"private-token"_s));
+}
+
+// Actual player and row actions retain the selected Core subject. Presentation,
+// preference edits and reopening preserve the exact rating and its media bytes.
+void LocalFileExplorerTest::personalRatingControls()
+{
+    using domain::PersonalState;
+    using domain::Preference;
+    QTemporaryDir state, media, legacy;
+    QVERIFY(state.isValid() && media.isValid() && legacy.isValid());
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const QScopeGuard restore([priorRoot] { qputenv("MUZAITEN_STATE_ROOT", priorRoot); });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    QVERIFY(initializePair(stores.profile(), generation));
+    const auto pair = domain::HistoryPath::checked(stores.profile(), generation);
+    QVERIFY(pair);
+
+    EditionFixture edition;
+    const auto a = media.filePath(u"01-opening.wav"_s);
+    const auto b = media.filePath(u"02-second-medium.wav"_s);
+    edition.firstCopies = {a};
+    edition.second = b;
+    constexpr auto mbid = "f22ea1d5-1d91-4eda-a5c5-ba0573f2d9c4";
+    QVERIFY(taggedAudio(a, mbid, "Same opening", "1/1", "1/2"));
+    QVERIFY(taggedAudio(b, mbid, "Second medium", "1/1", "2/2"));
+    QVERIFY(seedEditions(stores.profile(), generation, media.path(), {edition}));
+    const auto factory = [] { return new RuntimeTest::InertPlayback; };
+    {
+        NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
+        QVERIFY(desktop.start({}, 10000, &generation));
+        desktop.client()->post([&](AppCore &core) {
+            QVERIFY(core.database()->saveScanRoot(scanRoot(media.path())));
+            QVERIFY(core.database()->upsertTrack(decoy(a)));
+            QVERIFY(core.database()->setUserTrackRating(a, 20));
+        });
+        QVERIFY(desktop.drain());
+        QVERIFY(awaitScan(desktop, media.path()));
+        QVERIFY(desktop.shutdown());
+    }
+
+    const auto first = edition.recording1.toStdString();
+    const auto second = edition.recording2.toStdString();
+    const auto held = [&](const std::string &subject) {
+        const auto core = domain::CoreStore::open(pair->corePath());
+        const auto install = core->installation();
+        const std::array subjects{subject};
+        auto view = core->personalViews(install->listener, subjects);
+        return std::move(view->front());
+    };
+    const auto installation = [&] {
+        return *domain::CoreStore::open(pair->corePath())->installation();
+    }();
+    const auto importedOrigin = mintId("origin");
+    const auto add = [&](domain::DomainCoordinator &owner, const std::string &subject, auto value) {
+        return submitRadioFixture<domain::CoreCommandOutcome>(owner, domain::CoreCommand{md::TypeId::mint("edit").format(),
+            domain::EditAnnotation{installation.listener, subject, 200, value}, {}});
+    };
+    QVERIFY(seedRadioFixture(*pair, [&](auto &owner) {
+        return add(owner, first, domain::RatingEdit{85})
+            && add(owner, first, domain::PreferenceEdit{Preference::Dislike});
+    }));
+    const auto startingRevision = held(first).active.revision;
+    const auto initialDislike = held(first).preference.group.current;
+    QFile original(a);
+    QVERIFY(original.open(QIODevice::ReadOnly));
+    const auto bytes = original.readAll();
+    original.close();
+    const auto mediaBytes = [&] {
+        QFile file(a);
+        if (!file.open(QIODevice::ReadOnly)) return QByteArray();
+        return file.readAll();
+    };
+
+    const auto show = [&](NavigationFixture &desktop) {
+        QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+        desktop.showWindow();
+        desktop.window()->resize(1160, 760);
+        desktop.window()->activateWindow();
+        auto *table = desktop.window()->findChild<TrackTable *>();
+        auto *grid = desktop.window()->findChild<AlbumGrid *>();
+        QVERIFY(table && grid);
+        QTRY_COMPARE(grid->rowCount(), 1);
+        grid->setCurrentRow(0);
+        grid->activateCurrentAlbum();
+        QTRY_COMPARE(table->rowCount(), 2);
+        QCOMPARE(panelTrack(table, 0).localCatalogue->recording, edition.recording1);
+        QCOMPARE(panelTrack(table, 1).localCatalogue->recording, edition.recording2);
+        const QVector tracks{panelTrack(table, 0), panelTrack(table, 1)};
+        desktop.client()->post([tracks](AppCore &core) {
+            core.player()->resetQueue(tracks);
+            core.player()->playAt(0, false, true);
+        });
+        QTRY_COMPARE(desktop.client()->player()->currentTrack().path, a);
+    };
+    const auto ratingStrip = [](NavigationFixture &desktop) {
+        return desktop.window()->findChild<QWidget *>(u"playerRating"_s);
+    };
+    const auto personalButton = [](NavigationFixture &desktop, const QString &name) {
+        return desktop.window()->findChild<QToolButton *>(name);
+    };
+    const auto triggerMenu = [](QAbstractItemView *view, QModelIndex row, const QString &submenu,
+        const QString &action, std::function<void()> beforeTrigger = {}) {
+        bool triggered = false;
+        QTimer wait;
+        wait.setInterval(10);
+        QObject::connect(&wait, &QTimer::timeout, view, [&] {
+            auto *popup = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (!popup) return;
+            const auto sections = popup->actions();
+            for (auto *entry : sections) {
+                if (entry->text() != submenu || !entry->menu()) continue;
+                for (auto *target : entry->menu()->actions()) {
+                    if (target->text() != action) continue;
+                    wait.stop();
+                    if (beforeTrigger) beforeTrigger();
+                    target->trigger();
+                    triggered = true;
+                    popup->close();
+                    return;
+                }
+            }
+        });
+        QTimer timeout;
+        timeout.setSingleShot(true);
+        QObject::connect(&timeout, &QTimer::timeout, view, [] {
+            if (auto *popup = QApplication::activePopupWidget()) popup->close();
+        });
+        timeout.start(4000);
+        wait.start();
+        view->customContextMenuRequested(view->visualRect(row).center());
+        return triggered;
+    };
+
+    {
+        NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
+        show(desktop);
+        auto *heart = personalButton(desktop, u"playerPreference"_s);
+        auto *clear = personalButton(desktop, u"playerClearDislike"_s);
+        auto *strip = ratingStrip(desktop);
+        QVERIFY(heart && clear && strip);
+        QTRY_VERIFY(heart->isVisible());
+        desktop.window()->repaint();
+        desktop.releaseWindow();
+        desktop.showWindow();
+        heart = personalButton(desktop, u"playerPreference"_s);
+        clear = personalButton(desktop, u"playerClearDislike"_s);
+        strip = ratingStrip(desktop);
+        QTRY_VERIFY(heart->isVisible());
+        auto flushed = std::make_shared<std::atomic_bool>(false);
+        desktop.client()->post([flushed](AppCore &core) {
+            core.m_catalogueOwner->flush(&core, [flushed](bool ok) { flushed->store(ok); });
+        });
+        QTRY_VERIFY(flushed->load());
+        QCOMPARE(held(first).preference.group.current, initialDislike);
+        QVERIFY(held(first).preference.value == Preference::Dislike);
+        QTRY_VERIFY(clear->isVisible());
+        QCOMPARE(clear->accessibleName(), u"Clear dislike"_s);
+        QCOMPARE(heart->accessibleName(), u"Like"_s);
+        QVERIFY2(strip->toolTip().contains(u"85/100"_s), qPrintable(strip->toolTip()));
+        QVERIFY(saveShot(desktop.window(), u"01-exact-score-and-held-dislike"_s));
+
+        auto *details = personalButton(desktop, u"playerPersonalDetails"_s);
+        QVERIFY(details && details->isVisible());
+        QTest::mouseClick(details, Qt::LeftButton);
+        auto *inspector = desktop.window()->findChild<QDialog *>(u"personalAnnotationDetails"_s);
+        QVERIFY(inspector && inspector->isVisible());
+        QVERIFY(std::ranges::any_of(inspector->findChildren<QLabel *>(), [](auto *label) {
+            return label->text().contains(u"85/100"_s);
+        }));
+        QVERIFY(saveShot(inspector, u"02-exact-rating-inspector"_s));
+        inspector->reject();
+        QTest::mouseClick(heart, Qt::LeftButton);
+        QTRY_VERIFY(held(first).preference.value == Preference::Like);
+        QCOMPARE(held(first).active.revision, startingRevision);
+        QCOMPARE(mediaBytes(), bytes);
+        QVERIFY(desktop.shutdown());
+    }
+
+    {
+        NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
+        show(desktop);
+        auto *heart = personalButton(desktop, u"playerPreference"_s);
+        QTRY_COMPARE(heart->accessibleName(), u"Clear like"_s);
+        auto *table = desktop.window()->findChild<TrackTable *>();
+        QVERIFY(triggerMenu(table, table->model()->index(0, 0), u"Rating && preference"_s, u"Dislike"_s,
+            [&] {
+                desktop.client()->player()->playAt(1, false, true);
+                QTRY_COMPARE(desktop.client()->player()->currentTrack().path, b);
+                table->setCurrentRow(1);
+            }));
+        QTRY_VERIFY(held(first).preference.value == Preference::Dislike);
+        QCOMPARE(held(second).preference.state, PersonalState::Unobserved);
+        QCOMPARE(held(first).active.revision, startingRevision);
+        QCOMPARE(mediaBytes(), bytes);
+        QVERIFY(desktop.shutdown());
+    }
+
+    {
+        NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
+        show(desktop);
+        auto *clear = personalButton(desktop, u"playerClearDislike"_s);
+        QTRY_VERIFY(clear->isVisible());
+        QTest::mouseClick(clear, Qt::LeftButton);
+        QTRY_COMPARE(held(first).preference.state, PersonalState::Cleared);
+        QCOMPARE(held(first).active.revision, startingRevision);
+        QCOMPARE(mediaBytes(), bytes);
+        QVERIFY(desktop.shutdown());
+    }
+
+    QCOMPARE(held(first).preference.state, PersonalState::Cleared);
+    const auto alternate = mintId("annotation");
+    const auto withheld = mintId("annotation");
+    const auto competingPreference = mintId("annotation");
+    QVERIFY(seedRadioFixture(*pair, [&](auto &owner) {
+        domain::AdmitCatalogue batch;
+        batch.origin = importedOrigin.toStdString();
+        const auto append = [&](QJsonObject body) {
+            const auto bytes = QJsonDocument(body).toJson(QJsonDocument::Compact) + '\n';
+            batch.records.push_back({md::RecordKind::Annotation, md::buildTwinRecord(bytes.toStdString())});
+        };
+        const auto listener = QString::fromStdString(installation.listener);
+        append({{"id", alternate}, {"origin", importedOrigin}, {"subject", edition.recording1}, {"listener", listener},
+            {"kind", "rating/1"}, {"at", 100}, {"state", "set"}, {"value", 40}, {"supersedes", QJsonArray{}}});
+        append({{"id", competingPreference}, {"origin", importedOrigin}, {"subject", edition.recording1}, {"listener", listener},
+            {"kind", "preference/1"}, {"at", 100}, {"state", "set"}, {"value", "like"}, {"supersedes", QJsonArray{}}});
+        append({{"id", withheld}, {"origin", importedOrigin}, {"subject", edition.recording2}, {"listener", listener},
+            {"kind", "preference/1"}, {"at", 100}, {"state", "set"}, {"value", QJsonObject{{"$withheld", "personal"}}},
+            {"supersedes", QJsonArray{}}});
+        return submitRadioFixture<domain::CoreCommandOutcome>(owner, radioFixtureCommand(std::move(batch)))
+            && submitRadioFixture<domain::CoreCommandOutcome>(owner, radioFixtureCommand(
+                domain::SetOriginTrust{importedOrigin.toStdString(), domain::UserTrust::Grant}));
+    }));
+    QVERIFY(held(first).ratings.conflict());
+    QVERIFY(held(first).preference.group.conflict());
+    QCOMPARE(held(second).preference.state, PersonalState::Withheld);
+
+    std::optional<std::string> resolution;
+    {
+        NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
+        show(desktop);
+        auto *details = personalButton(desktop, u"playerPersonalDetails"_s);
+        QTRY_VERIFY(details->isVisible() && details->text() == u"Rating conflict"_s);
+        const auto strip = ratingStrip(desktop);
+        QTest::mouseClick(strip, Qt::LeftButton, Qt::NoModifier, QPoint(30, 11));
+        QVERIFY(desktop.drain());
+        QVERIFY(held(first).ratings.conflict());
+        QTRY_VERIFY(details->isVisible() && details->text() == u"Rating conflict"_s);
+        QTest::mouseClick(details, Qt::LeftButton);
+        QTRY_VERIFY(desktop.window()->findChild<QDialog *>(u"personalAnnotationDetails"_s));
+        auto *inspector = desktop.window()->findChild<QDialog *>(u"personalAnnotationDetails"_s);
+        QTRY_VERIFY(inspector->isVisible());
+        const auto tables = inspector->findChildren<QTreeWidget *>();
+        QCOMPARE(tables.size(), 2);
+        auto *heads = tables.front();
+        QCOMPARE(heads->topLevelItemCount(), 2);
+        QCOMPARE(tables.back()->topLevelItemCount(), 2);
+        QTreeWidgetItem *chosen = nullptr;
+        QStringList origins;
+        for (int row = 0; row < heads->topLevelItemCount(); ++row) {
+            auto *item = heads->topLevelItem(row);
+            origins << item->text(1);
+            if (item->text(2) == alternate) chosen = item;
+        }
+        QVERIFY(origins.contains(importedOrigin) && origins.contains(QString::fromStdString(installation.writerOrigin)));
+        QVERIFY(chosen);
+        heads->setCurrentItem(chosen);
+        QVERIFY(saveShot(inspector, u"03-rating-conflict-heads"_s));
+        desktop.client()->player()->playAt(1, false, true);
+        QTRY_COMPARE(desktop.client()->player()->currentTrack().path, b);
+        QTRY_VERIFY(details->isVisible() && details->text() == u"Withheld"_s);
+        for (auto *button : inspector->findChildren<QPushButton *>()) {
+            if (button->text() == u"Resolve rating with selected value") {
+                QTest::mouseClick(button, Qt::LeftButton);
+                break;
+            }
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(!held(first).ratings.conflict(), 5000);
+        QCOMPARE(held(first).active.score, std::optional<unsigned>(40));
+        QCOMPARE(held(second).active.state, PersonalState::Unobserved);
+        QCOMPARE(held(second).preference.state, PersonalState::Withheld);
+        resolution = held(first).ratings.heads.front().edit;
+        QVERIFY(resolution);
+        {
+            const auto core = domain::CoreStore::open(pair->corePath());
+            const auto intents = core->ratingIntents(*resolution);
+            QVERIFY(intents && !intents->empty());
+        }
+        QVERIFY(held(first).preference.group.conflict());
+        desktop.client()->player()->playAt(0, false, true);
+        QTRY_COMPARE(desktop.client()->player()->currentTrack().path, a);
+        QTRY_VERIFY(details->isVisible() && details->text() == u"Preference conflict"_s);
+        QTest::mouseClick(details, Qt::LeftButton);
+        auto *preferenceInspector = desktop.window()->findChild<QDialog *>(u"personalAnnotationDetails"_s);
+        QVERIFY(preferenceInspector && preferenceInspector->isVisible());
+        for (auto *button : preferenceInspector->findChildren<QPushButton *>()) {
+            if (button->text() == u"Resolve by clearing preference") {
+                QTest::mouseClick(button, Qt::LeftButton);
+                break;
+            }
+        }
+        QTRY_COMPARE(held(first).preference.state, PersonalState::Cleared);
+        QCOMPARE(held(first).ratings.heads.front().edit, resolution);
+        auto *grid = desktop.window()->findChild<AlbumGrid *>();
+        QVERIFY(triggerMenu(grid, grid->model()->index(0, 0), u"Release rating"_s, u"70/100"_s));
+        QTRY_COMPARE(held(edition.release.toStdString()).active.score, std::optional<unsigned>(70));
+        QCOMPARE(held(first).active.score, std::optional<unsigned>(40));
+        QVERIFY(desktop.shutdown());
+    }
+    {
+        NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
+        show(desktop);
+        auto *strip = ratingStrip(desktop);
+        QTRY_VERIFY(strip->toolTip().contains(u"40/100"_s));
+        QCOMPARE(held(first).ratings.heads.front().edit, resolution);
+        QCOMPARE(held(first).preference.state, PersonalState::Cleared);
+        QCOMPARE(held(edition.release.toStdString()).active.score, std::optional<unsigned>(70));
+        QCOMPARE(radioQuery(desktop, [a](AppCore &core) { return core.database()->trackRatingSnapshot(a).userRating0To100; }), 20);
+        desktop.client()->player()->playAt(1, false, true);
+        QTRY_COMPARE(desktop.client()->player()->currentTrack().path, b);
+        auto *details = personalButton(desktop, u"playerPersonalDetails"_s);
+        QTRY_VERIFY(details->isVisible() && details->text() == u"Withheld"_s);
+        QVERIFY(retagAudio(b, "Changed after selection"));
+        QTest::mouseClick(strip, Qt::LeftButton, Qt::NoModifier, QPoint(49, 11));
+        QTRY_VERIFY(desktop.window()->statusBar()->currentMessage().contains(u"selected file changed"_s, Qt::CaseInsensitive));
+        QCOMPARE(held(second).active.state, PersonalState::Unobserved);
+        QVERIFY(desktop.shutdown());
+    }
+
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(legacy.path()));
+    NavigationFixture ordinary(factory, RuntimeHost::Mode::Threaded);
+    QVERIFY(ordinary.start());
+    ordinary.client()->post([a](AppCore &core) {
+        auto track = decoy(a);
+        QVERIFY(core.database()->upsertTrack(track));
+        core.player()->resetQueue({track});
+        core.player()->playAt(0, false, true);
+    });
+    ordinary.showWindow();
+    QTRY_COMPARE(ordinary.client()->player()->currentTrack().path, a);
+    QVERIFY(!personalButton(ordinary, u"playerPreference"_s)->isVisible());
+    QTest::mouseClick(ratingStrip(ordinary), Qt::LeftButton, Qt::NoModifier, QPoint(49, 11));
+    QTRY_COMPARE(radioQuery(ordinary, [a](AppCore &core) { return core.database()->trackRatingSnapshot(a).userRating0To100; }), 50);
+    QVERIFY(ordinary.shutdown());
 }
 
 void LocalFileExplorerTest::portableControls()
