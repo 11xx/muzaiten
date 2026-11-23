@@ -422,7 +422,8 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         scanStore = std::make_unique<LegacyScanStore>(m_stores.library(false), *m_database, m_stores.playlists(false));
     }
     m_scanService = new ScanService(std::move(scanStore), *m_state, this);
-    m_importService = new ImportService(m_stores.library(false), scanner ? StoreFile{} : m_stores.playlists(false), this);
+    m_importService = new ImportService(m_stores.library(false), scanner ? StoreFile{} : m_stores.playlists(false),
+        scanner != nullptr, this);
     m_ratingSyncService = new RatingSyncService(m_stores.library(false), *m_database, *m_player, this, scanner != nullptr);
     m_analysisService = new AnalysisService(m_stores.library(false), m_stores.settings(false), featuresPath(), this);
     connect(m_scanService, &ScanService::notice, this, &AppCore::notice);

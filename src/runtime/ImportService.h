@@ -12,6 +12,7 @@ class QThread;
 class MpdImportWorker;
 class PlaylistParseWorker;
 class PlaylistDatabase;
+namespace muzaiten::domain { class DomainCoordinator; }
 
 struct MpdImportRequest {
     QString configPath;
@@ -25,8 +26,9 @@ Q_DECLARE_METATYPE(MpdImportRequest)
 class ImportService final : public QObject {
     Q_OBJECT
 public:
-    ImportService(StoreFile databasePath, StoreFile playlistDatabasePath, QObject *parent = nullptr);
+    ImportService(StoreFile databasePath, StoreFile playlistDatabasePath, bool selectedMpd, QObject *parent = nullptr);
     ~ImportService() override;
+    void bindCore(muzaiten::domain::DomainCoordinator &owner) { m_mpdOwner = &owner; }
     bool mpdRunning() const;
     bool dropRunning() const;
     bool idle() const;
@@ -53,6 +55,7 @@ private:
     void maybeStopped();
     StoreFile m_databasePath;
     StoreFile m_playlistDatabasePath;
+    const bool m_selectedMpd;
     QThread *m_mpdThread = nullptr;
     MpdImportWorker *m_mpdWorker = nullptr;
     QThread *m_dropThread = nullptr;
@@ -62,6 +65,6 @@ private:
     QSet<qint64> m_importing;
     bool m_dropBusy = false;
     bool m_dropRetiring = false;
-    bool m_mpdCanceled = false;
+    muzaiten::domain::DomainCoordinator *m_mpdOwner = nullptr;
     bool m_stopping = false;
 };

@@ -17,7 +17,6 @@ using namespace muzaiten::domain;
 using namespace LocalCatalogue;
 
 SelectedSearchSource::SelectedSearchSource(const Database &profile, const CorePath &path)
-    : m_profile(profile)
 {
     auto core = CoreStore::open(path);
     if (!core) throw std::runtime_error(core.error().detail);
@@ -25,16 +24,18 @@ SelectedSearchSource::SelectedSearchSource(const Database &profile, const CorePa
     if (!revision) throw std::runtime_error(revision.error().detail);
     m_core = std::make_unique<CoreStore>(std::move(*core));
     m_roots = configuredLocalRoots(profile, {});
-    m_mpdDirectory = profile.setting(QStringLiteral("mpd.musicDirectory"));
+    const auto mpdRevision = m_core->mpdCatalogueRevision();
+    if (!mpdRevision) throw std::runtime_error(mpdRevision.error().detail);
     QByteArray scope;
     QDataStream stream(&scope, QIODevice::WriteOnly);
     stream.setVersion(QDataStream::Qt_6_0);
-    stream << bool(m_roots) << m_mpdDirectory;
+    stream << bool(m_roots) << *mpdRevision;
     if (m_roots) {
         std::ranges::sort(*m_roots);
         for (const auto &root : *m_roots) stream << QByteArray(root.data(), root.size());
     }
-    m_signature = IndexCache::currentSignature(profile, true);
+    m_signature = IndexCache::sourceSignature(QString::fromStdString(revision->writerOrigin),
+        AppPaths::dataDir(path.profilePaths(), false), 0);
     m_signature.coreGeneration = QString::fromStdString(revision->localGeneration);
     m_signature.coreWriterOrigin = QString::fromStdString(revision->writerOrigin);
     m_signature.coreScopeDigest = QString::fromLatin1(QCryptographicHash::hash(scope, QCryptographicHash::Sha256).toHex());
@@ -73,20 +74,19 @@ QVector<SearchRecord> SelectedSearchSource::read(const std::function<bool()> &ca
         }
     }
     if (!batch.isEmpty()) foldBatch();
-    auto mpd = m_profile.beginTrackSearchStream(true);
-    while (!cancelled() && mpd->nextBatch(3000, batch)) {
-        if (records.size() + batch.size() > 300000)
+    const auto mpd = m_core->visitMpdTracks([&](const Track &track) {
+        if (cancelled()) return false;
+        if (records.size() + batch.size() >= 300000)
             throw std::runtime_error("The selected search index exceeds the record limit");
-        if (!m_mpdDirectory.isEmpty()) {
-            for (auto &record : batch) {
-                if (QDir::isRelativePath(record.path))
-                    record.path = QDir::cleanPath(QDir(m_mpdDirectory).filePath(record.path));
-                record.normPath = Fold::foldSegments(record.path);
-            }
-        }
-        records.append(std::move(batch));
-    }
-    if (!mpd->lastError().isEmpty()) throw std::runtime_error(mpd->lastError().toStdString());
+        auto record = recordFromTrack(track);
+        record.source = TrackSource::Mpd;
+        batch.push_back(std::move(record));
+        if (batch.size() == 3000) foldBatch();
+        return true;
+    });
+    if (!mpd) throw std::runtime_error(mpd.error().detail);
+    if (cancelled()) return {};
+    if (!batch.isEmpty()) foldBatch();
     return records;
 }
 

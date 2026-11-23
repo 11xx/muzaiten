@@ -3,8 +3,8 @@
 namespace MpdCatalogue::Sql {
 
 inline constexpr const char *schema[] = {
-    R"(CREATE TABLE IF NOT EXISTS mpd_import_batches(batch TEXT PRIMARY KEY NOT NULL))",
-    R"(CREATE TABLE IF NOT EXISTS mpd_import_tracks(
+    R"(CREATE TABLE mpd_import_batches(batch TEXT PRIMARY KEY NOT NULL))",
+    R"(CREATE TABLE mpd_import_tracks(
         batch TEXT NOT NULL REFERENCES mpd_import_batches(batch),
         uri TEXT NOT NULL, title TEXT, artist_name TEXT, album_artist_name TEXT, album_title TEXT,
         track_number INTEGER, disc_number INTEGER, duration_ms INTEGER, date TEXT,
@@ -12,13 +12,13 @@ inline constexpr const char *schema[] = {
         musicbrainz_recording_id TEXT, musicbrainz_release_track_id TEXT,
         payload_bytes INTEGER NOT NULL,
         PRIMARY KEY(batch, uri)))",
-    R"(CREATE INDEX IF NOT EXISTS mpd_import_browse
+    R"(CREATE INDEX mpd_import_browse
         ON mpd_import_tracks(batch, album_artist_name, album_title))",
-    R"(CREATE TABLE IF NOT EXISTS mpd_catalogues(
+    R"(CREATE TABLE mpd_catalogues(
         id INTEGER PRIMARY KEY, source TEXT UNIQUE NOT NULL,
         batch TEXT UNIQUE NOT NULL REFERENCES mpd_import_batches(batch),
         music_directory TEXT NOT NULL, config_path TEXT NOT NULL))",
-    R"(CREATE VIEW IF NOT EXISTS published_mpd_catalogue AS
+    R"(CREATE VIEW published_mpd_catalogue AS
         SELECT c.id AS catalogue_id, c.source, c.music_directory, t.*
         FROM mpd_catalogues c JOIN mpd_import_tracks t ON t.batch = c.batch)",
 };

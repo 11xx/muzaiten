@@ -87,6 +87,8 @@ public:
         (bind(++index, args), ...);
     }
 
+    void bindText(int index, std::string_view value) { bind(index, value); }
+
     bool next()
     {
         const int status = sqlite3_step(statement.get());

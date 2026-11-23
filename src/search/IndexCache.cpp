@@ -214,14 +214,19 @@ QString defaultPath()
 
 CacheSignature currentSignature(const Database &db, bool mpdOnly)
 {
-    const auto state = db.searchContentState(mpdOnly);
+    auto state = db.searchContentState(mpdOnly);
+    return sourceSignature(std::move(state.databaseId), std::move(state.databasePath), state.revision);
+}
+
+CacheSignature sourceSignature(QString databaseId, QString databasePath, qint64 revision)
+{
     CacheSignature sig;
     sig.formatVersion  = kFormatVersion;
     sig.foldVersion    = Fold::cacheSignature();
     sig.schemaVersion  = Schema::currentVersion;
-    sig.databaseId = state.databaseId;
-    sig.databasePath = state.databasePath;
-    sig.contentRevision = state.revision;
+    sig.databaseId = std::move(databaseId);
+    sig.databasePath = std::move(databasePath);
+    sig.contentRevision = revision;
     return sig;
 }
 

@@ -769,11 +769,21 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         updateOutputIndicator();
     });
     connect(m_core, &CoreClient::importMpdProgress, this, [this](int imported, int total) {
-        statusBar()->showMessage(QStringLiteral("Importing MPD metadata: %1 / %2 tracks").arg(imported).arg(total));
+        const auto message = total > 0 ? QStringLiteral("Importing MPD metadata: %1 / %2 tracks").arg(imported).arg(total)
+                                       : QStringLiteral("Importing MPD metadata: %1 tracks").arg(imported);
+        statusBar()->showMessage(message);
     });
-    connect(m_core, &CoreClient::importMpdFinished, this, [this](int count, const QString &error, bool) {
-        if (!error.isEmpty()) QMessageBox::warning(this, QStringLiteral("MPD import"), error);
-        else statusBar()->showMessage(QStringLiteral("Imported %1 MPD tracks").arg(count), 10000);
+    connect(m_core, &CoreClient::importMpdFinished, this, [this](int count, const QString &error, bool cancelled) {
+        if (cancelled) {
+            statusBar()->showMessage(QStringLiteral("MPD import cancelled"), 10000);
+        } else if (!error.isEmpty()) {
+            auto *warning = new QMessageBox(QMessageBox::Warning, QStringLiteral("MPD import"), error,
+                QMessageBox::Ok, this);
+            warning->setAttribute(Qt::WA_DeleteOnClose);
+            warning->open();
+        } else {
+            statusBar()->showMessage(QStringLiteral("Imported %1 MPD tracks").arg(count), 10000);
+        }
         loadExistingLibrary();
         if (m_searchView) m_searchView->invalidateIndex(databasePath());
     });
@@ -1542,7 +1552,7 @@ void MainWindow::onArtworkMissing(const QString &token, quint64 generation)
 
 void MainWindow::loadExistingLibrary()
 {
-    readLibrary([](LibraryReader::Stores &stores) { return stores.library.mpdSourceId(); }, [this](qint64 id) {
+    readLibrary([](LibraryReader::Stores &stores) { return stores.mpdSourceId(); }, [this](qint64 id) {
         m_mpdSourceId = id;
         m_artistSidebar->setMpdAvailable(id > 0);
         if (m_librarySource == LibrarySource::Mpd && id <= 0) m_librarySource = LibrarySource::Local;
@@ -1629,7 +1639,7 @@ void MainWindow::refreshArtists()
     } else {
         readLibrary(m_artistRequests, [source, guessed](LibraryReader::Stores &stores) {
             stores.library.setGuessedPlaceholdersVisible(guessed);
-            return source == LibrarySource::Mpd ? stores.library.mpdAlbumArtists() : stores.library.albumArtists();
+            return source == LibrarySource::Mpd ? stores.mpdAlbumArtists() : stores.library.albumArtists();
         }, loaded);
     }
 }
@@ -1796,7 +1806,7 @@ void MainWindow::refreshAlbumGrid(bool freshLoad)
     } else {
         readLibrary(m_albumRequests, [source, artist, musicDir, guessed](LibraryReader::Stores &stores) {
             stores.library.setGuessedPlaceholdersVisible(guessed);
-            return source == LibrarySource::Mpd ? stores.library.mpdAlbumsForArtist(artist, musicDir) : stores.library.albumsForArtist(artist);
+            return source == LibrarySource::Mpd ? stores.mpdAlbumsForArtist(artist, musicDir) : stores.library.albumsForArtist(artist);
         }, loaded);
     }
 }
@@ -1835,7 +1845,7 @@ void MainWindow::refreshTrackTable()
     } else {
         readLibrary(m_trackRequests, [source, artist, albums, musicDir, guessed](LibraryReader::Stores &stores) {
             stores.library.setGuessedPlaceholdersVisible(guessed);
-            return source == LibrarySource::Mpd ? stores.library.mpdTracksForArtist(artist, musicDir, albums) : stores.library.tracksForArtist(artist, albums);
+            return source == LibrarySource::Mpd ? stores.mpdTracksForArtist(artist, musicDir, albums) : stores.library.tracksForArtist(artist, albums);
         }, loaded);
     }
 }
@@ -2315,7 +2325,7 @@ MusicExplorerView *MainWindow::ensureMusicExplorerView()
                 [loaded](auto rows) mutable { loaded(std::move(rows.tracks)); });
         } else {
             readLibrary(context, [artist, title, mpd, musicDir](LibraryReader::Stores &stores) {
-                return mpd ? stores.library.mpdTracksForArtist(artist, musicDir, title) : stores.library.tracksForArtist(artist, title);
+                return mpd ? stores.mpdTracksForArtist(artist, musicDir, {title}) : stores.library.tracksForArtist(artist, title);
             }, loaded);
         }
     });
@@ -6380,7 +6390,7 @@ void MainWindow::readArtistTracks(const QString &artist, const QStringList &albu
     const bool guessed = guessedPlaceholdersEnabled();
     readLibrary([artist, albums, source, musicDir, guessed](LibraryReader::Stores &stores) {
         stores.library.setGuessedPlaceholdersVisible(guessed);
-        return source == LibrarySource::Mpd ? stores.library.mpdTracksForArtist(artist, musicDir, albums) : stores.library.tracksForArtist(artist, albums);
+        return source == LibrarySource::Mpd ? stores.mpdTracksForArtist(artist, musicDir, albums) : stores.library.tracksForArtist(artist, albums);
     }, [this, done = std::move(done)](QVector<Track> tracks) mutable { loadTrackAnnotations(tracks, m_bulkAnnotationRequests); done(std::move(tracks)); });
 }
 

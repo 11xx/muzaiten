@@ -4,6 +4,10 @@
 
 ### Added
 
+- Isolated Core profiles import and browse MPD metadata within the selected
+  generation. MPD imports keep the previous catalog available until the
+  replacement is complete and allow other library edits during import.
+
 - The app and CLI accept an existing Core and History pair under an explicit
   isolated state root. Portable recording, file and occurrence IDs are
   available in status, queue and search replies. Queue jumps can require the

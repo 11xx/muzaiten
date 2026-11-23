@@ -20,7 +20,8 @@ inline constexpr int ratingIntentSchemaVersion = 12;
 inline constexpr int catalogueRevisionSchemaVersion = 13;
 inline constexpr int playlistSchemaVersion = 14;
 inline constexpr int queueSchemaVersion = 15;
-inline constexpr int schemaVersion = queueSchemaVersion;
+inline constexpr int mpdSchemaVersion = 16;
+inline constexpr int schemaVersion = mpdSchemaVersion;
 
 inline constexpr const char *queueSchema[] = {
     R"(CREATE TABLE ops_queue_doc(

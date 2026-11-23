@@ -511,6 +511,30 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreComm
         }, std::move(reply), pendingCore, *bytes, invalidated);
 }
 
+CoreResult<DomainRequest> DomainCoordinator::submitMpdImport(QObject *requester, MpdCatalogue::Step step,
+    std::shared_ptr<const std::atomic_bool> cancelled, std::function<void(CoreResult<bool>)> reply)
+{
+    assertFrontend();
+    if (phase != Phase::Ready || pendingCore >= maxPending)
+        return std::unexpected(admissionError(phase == Phase::Ready, pendingCore >= maxPending));
+    qsizetype bytes = 0;
+    if (const auto *stage = std::get_if<MpdCatalogue::Stage>(&step)) {
+        const auto tooLarge = CoreError{CoreErrorCode::ResourceRefused, "MPD batch exceeds the writer limit"};
+        if (stage->tracks.size() > MpdCatalogue::batchRows) return std::unexpected(tooLarge);
+        for (const auto &track : stage->tracks) {
+            bytes += MpdCatalogue::bytes(track);
+            if (bytes > MpdCatalogue::batchBytes) return std::unexpected(tooLarge);
+        }
+    }
+    const auto stagedBytes = static_cast<std::size_t>(bytes);
+    if (stagedBytes && (pendingScans >= maxPendingScans || stagedBytes > maxPendingScanBytes - pendingScanBytes))
+        return std::unexpected(admissionError(true, true));
+    return dispatch<bool>(lanes->core, requester,
+        [step = std::move(step), cancelled = std::move(cancelled)](CoreStore &store, const auto &stop) {
+            return store.applyMpdImport(step, [&] { return (cancelled && cancelled->load()) || stop(); });
+        }, std::move(reply), pendingCore, stagedBytes);
+}
+
 CoreResult<DomainRequest> DomainCoordinator::finishRatingRetirement(QObject *requester, std::int64_t intent,
     std::string attempt, Ready reply)
 {

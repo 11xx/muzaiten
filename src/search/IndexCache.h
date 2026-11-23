@@ -58,6 +58,7 @@ QString defaultPath();
 
 // The signature describing the DB's search row set as it stands now.
 CacheSignature currentSignature(const Database &db, bool mpdOnly = false);
+CacheSignature sourceSignature(QString databaseId, QString databasePath, qint64 revision);
 QString mismatchReason(const CacheSignature &cached, const CacheSignature &current);
 
 // How the writer cuts records into chunks: a chunk closes at `records`

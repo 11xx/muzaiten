@@ -1,3 +1,4 @@
+#include "MpdLoopbackFixture.h"
 #include "NavigationFixture.h"
 #include "core/ScanReadWitness.h"
 #include "db/Database.h"
@@ -17,6 +18,7 @@
 #include "domain/DomainCoordinator.h"
 #include "musicdata/Twin.h"
 #include "musicdata/TypeId.h"
+#include "runtime/ImportService.h"
 #include "runtime/QueueSession.h"
 #include "scrobble/ListenTracker.h"
 #include "scrobble/PlayEventRecorder.h"
@@ -92,6 +94,39 @@ namespace domain = muzaiten::domain;
 
 namespace {
 
+QAction *mpdImportAction(MainWindow *window)
+{
+    for (auto *action : window->findChildren<QAction *>()) {
+        if (action->text() == u"Import MPD library metadata"_s) return action;
+    }
+    return nullptr;
+}
+
+void configureMpd(NavigationFixture &desktop, const MpdLoopbackFixture &fixture, const QString &root)
+{
+    desktop.client()->post([root, port = fixture.port()](AppCore &core) {
+        QVERIFY(core.database()->setSetting(u"mpd.host"_s, u"127.0.0.1"_s));
+        QVERIFY(core.database()->setSetting(u"mpd.port"_s, QString::number(port)));
+        QVERIFY(core.database()->setSetting(u"mpd.musicDirectory"_s, root));
+        QVERIFY(core.database()->setSetting(u"mpd.configPath"_s, u"private-mpd.conf"_s));
+    });
+    QVERIFY(desktop.drain());
+}
+
+bool importMpdFixture(NavigationFixture &desktop, const QString &root, QByteArray listing)
+{
+    MpdLoopbackFixture fixture;
+    auto *action = mpdImportAction(desktop.window());
+    if (!action || !fixture.listen()) return false;
+    configureMpd(desktop, fixture, root);
+    QSignalSpy finished(desktop.client(), &CoreClient::importMpdFinished);
+    action->trigger();
+    if (!QTest::qWaitFor([&] { return fixture.requested(); }, 3000)) return false;
+    fixture.send(listing + "OK\n");
+    return QTest::qWaitFor([&] { return finished.size() == 1; }, 3000)
+        && finished.front().at(0).toInt() == 1 && finished.front().at(1).toString().isEmpty();
+}
+
 bool taggedAudio(const QString &path, const char *release, const char *title = "Shared title", const char *position = "2/4",
     const char *medium = "1/2")
 {
@@ -146,7 +181,11 @@ bool initializePair(const AppPaths::Profile &profile, const domain::GenerationId
     if (!path) return false;
     std::optional<domain::CoreResult<void>> ready;
     domain::DomainCoordinator owner(*path, domain::DomainOpen::InitializePair, [&](auto value) { ready = std::move(value); });
-    if (!QTest::qWaitFor([&] { return ready.has_value(); }, 10000) || !*ready) return false;
+    if (!QTest::qWaitFor([&] { return ready.has_value(); }, 10000)) return false;
+    if (!*ready) {
+        qWarning().noquote() << QString::fromStdString(ready->error().detail);
+        return false;
+    }
     bool closed = false;
     owner.close([&] { closed = true; });
     return QTest::qWaitFor([&] { return closed; }, 10000);
@@ -479,6 +518,19 @@ int installTrace(sqlite3 *db, char **, const sqlite3_api_routines *)
     return SQLITE_OK;
 }
 
+QByteArray mpdRejectionFile;
+
+int installMpdRejection(sqlite3 *db, char **error, const sqlite3_api_routines *)
+{
+    if (QByteArrayView(sqlite3_db_filename(db, "main")) != QByteArrayView(mpdRejectionFile)
+        || sqlite3_db_readonly(db, "main") != 0) return SQLITE_OK;
+    return sqlite3_exec(db, R"(CREATE TEMP TRIGGER fixture_mpd_reject BEFORE INSERT ON main.mpd_import_tracks
+        WHEN NEW.uri='reject.flac' BEGIN SELECT RAISE(ABORT,'fixture rejected MPD batch'); END)",
+        nullptr, nullptr, error);
+}
+
+const auto mpdRejection = reinterpret_cast<void (*)()>(installMpdRejection);
+
 const auto instrument = reinterpret_cast<void (*)()>(installTrace);
 
 } // namespace
@@ -492,6 +544,7 @@ private slots:
     void freshAlbum_data();
     void freshAlbum();
     void selectedSearch();
+    void selectedMpdImport();
     void corePlaylistParity();
     void coreQueueParity();
     void coreQueueDesktop();
@@ -1122,13 +1175,16 @@ void LocalFileExplorerTest::selectedCataloguePanels()
             MpdTrack mpd;
             mpd.uri = u"edition-a/opening.wav"_s;
             mpd.artistName = u"MPD performer"_s;
-            mpd.albumArtistName = u"MPD artist"_s;
+            mpd.albumArtistName = u"Legacy MPD decoy"_s;
             mpd.albumTitle = u"MPD release"_s;
-            mpd.title = u"MPD row"_s;
+            mpd.title = u"Legacy MPD row"_s;
             QVERIFY(core.database()->upsertMpdTrack(source, mpd));
         });
         QVERIFY(desktop.drain());
         desktop.showWindow();
+        QVERIFY(importMpdFixture(desktop, root,
+            "file: edition-a/opening.wav\nTitle: MPD row\nArtist: MPD performer\n"
+            "AlbumArtist: MPD artist\nAlbum: MPD release\n"));
         auto *window = desktop.window();
         window->resize(1160, 760);
         window->activateWindow();
@@ -1498,6 +1554,270 @@ void LocalFileExplorerTest::freshAlbum()
     QVERIFY(desktop.shutdown());
 }
 
+// The menu action, browse and writer share the selected Core generation.
+// Staged rows stay hidden through a rejected batch, cancellation and reopening.
+void LocalFileExplorerTest::selectedMpdImport()
+{
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
+    const QScopeGuard restore([previous] { qputenv("MUZAITEN_STATE_ROOT", previous); });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    QVERIFY(initializePair(stores.profile(), generation));
+    const auto path = domain::HistoryPath::checked(stores.profile(), generation);
+    QVERIFY(path);
+    const auto coreFile = QDir(stores.profile().data).filePath(
+        u"generations/%1/core.sqlite"_s.arg(QString::fromStdString(generation.text())));
+    mpdRejectionFile = QFile::encodeName(coreFile);
+    QCOMPARE(sqlite3_auto_extension(mpdRejection), SQLITE_OK);
+    const QScopeGuard clearRejection([] { sqlite3_cancel_auto_extension(mpdRejection); });
+    const auto localRoot = media.filePath(u"Local"_s);
+    const auto localFile = QDir(localRoot).filePath(u"unrelated.wav"_s);
+    const auto mpdRoot = media.filePath(u"Server"_s);
+    QVERIFY(taggedAudio(localFile, nullptr, "Unrelated local title"));
+    const auto albumTitles = [&](const QString &artist) -> QStringList {
+        auto core = domain::CoreStore::open(path->corePath());
+        if (!core) return {};
+        auto tracks = core->mpdTracksForArtist(artist, {});
+        if (!tracks) return {};
+        QStringList titles;
+        for (const auto &track : *tracks) titles.push_back(track.title);
+        return titles;
+    };
+    const auto rating = [&](const Track &track) {
+        auto core = domain::CoreStore::open(path->corePath());
+        if (!core || !track.localCatalogue) return -2;
+        const auto installation = core->installation();
+        if (!installation) return -2;
+        const std::array subjects{track.localCatalogue->recording.toStdString()};
+        const auto views = core->personalViews(installation->listener, subjects);
+        return views && views->front().active.score ? int(*views->front().active.score) : -1;
+    };
+    const auto stagedRows = [&](const QString &artist) {
+        sqlite3 *db = nullptr;
+        const auto opened = sqlite3_open_v2(QFile::encodeName(coreFile).constData(), &db, SQLITE_OPEN_READONLY, nullptr);
+        const QScopeGuard close([&] { sqlite3_close(db); });
+        if (opened != SQLITE_OK) return -1;
+        sqlite3_stmt *query = nullptr;
+        if (sqlite3_prepare_v2(db, R"(SELECT count(*) FROM mpd_import_tracks t WHERE t.album_artist_name=?
+            AND NOT EXISTS(SELECT 1 FROM mpd_catalogues c WHERE c.batch=t.batch))", -1, &query, nullptr) != SQLITE_OK)
+            return -1;
+        const QScopeGuard finalize([&] { sqlite3_finalize(query); });
+        const auto text = artist.toUtf8();
+        sqlite3_bind_text(query, 1, text.constData(), static_cast<int>(text.size()), SQLITE_TRANSIENT);
+        return sqlite3_step(query) == SQLITE_ROW ? sqlite3_column_int(query, 0) : -1;
+    };
+    const QStringList oldTitles{u"Previous 1"_s};
+    Track local;
+    {
+        NavigationFixture desktop({}, RuntimeHost::Mode::Threaded);
+        QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+        desktop.client()->post([&](AppCore &core) {
+            QVERIFY(core.database()->saveScanRoot(scanRoot(localRoot)));
+            QVERIFY(core.database()->upsertTrack(decoy(localFile)));
+            const auto source = core.database()->upsertMediaSource(u"mpd"_s, u"local"_s, u"/legacy-decoy"_s, {});
+            QVERIFY(source > 0);
+            MpdTrack shadow;
+            shadow.uri = u"shadow.flac"_s;
+            shadow.title = u"Legacy MPD decoy"_s;
+            shadow.albumArtistName = u"Shadow artist"_s;
+            QVERIFY(core.database()->upsertMpdTrack(source, shadow));
+        });
+        QVERIFY(desktop.drain());
+        desktop.showWindow();
+        auto *sidebar = desktop.window()->findChild<ArtistSidebar *>();
+        auto *tabs = sidebar ? sidebar->findChild<QTabBar *>() : nullptr;
+        auto *table = desktop.window()->findChild<TrackTable *>();
+        auto *action = mpdImportAction(desktop.window());
+        QVERIFY(sidebar && tabs && table && action);
+        QVERIFY(awaitScan(desktop, localRoot));
+        QTRY_COMPARE(table->rowCount(), 1);
+        local = panelTrack(table, 0);
+        QVERIFY(local.localFile && local.localCatalogue);
+        QVERIFY(!tabs->isTabEnabled(1));
+
+        QSignalSpy finished(desktop.client(), &CoreClient::importMpdFinished);
+        QSignalSpy progress(desktop.client(), &CoreClient::importMpdProgress);
+        MpdLoopbackFixture initial;
+        QVERIFY(initial.listen());
+        configureMpd(desktop, initial, mpdRoot);
+        action->trigger();
+        QTRY_VERIFY(initial.requested());
+        initial.send(MpdLoopbackFixture::listing(u"Previous artist"_s, 1, u"Previous"_s) + "OK\n");
+        QTRY_COMPARE(finished.size(), 1);
+        QCOMPARE(finished.front().at(0).toInt(), 1);
+        QCOMPARE(finished.front().at(1).toString(), QString());
+        QTRY_VERIFY(tabs->isTabEnabled(1));
+        tabs->setCurrentIndex(1);
+        QTRY_COMPARE(sidebar->currentArtistName(), u"Previous artist"_s);
+        QTRY_COMPARE(panelTrack(table, 0).title, u"Previous 1"_s);
+        QCOMPARE(panelTrack(table, 0).path, QDir(mpdRoot).filePath(u"Previous/1.flac"_s));
+        QVERIFY(!panelTrack(table, 0).localFile);
+        QVERIFY(!panelTrack(table, 0).localCatalogue);
+
+        MpdLoopbackFixture rejected;
+        QVERIFY(rejected.listen());
+        configureMpd(desktop, rejected, mpdRoot);
+        progress.clear();
+        action->trigger();
+        QTRY_VERIFY(rejected.requested());
+        rejected.send(MpdLoopbackFixture::listing(u"Rejected artist"_s, 520, u"Rejected"_s));
+        QTRY_VERIFY_WITH_TIMEOUT(!progress.isEmpty(), 3000);
+        QCOMPARE(progress.front().at(0).toInt(), 512);
+        QCOMPARE(stagedRows(u"Rejected artist"_s), 512);
+        QCOMPARE(albumTitles(u"Previous artist"_s), oldTitles);
+        QVERIFY(albumTitles(u"Rejected artist"_s).isEmpty());
+        QCOMPARE(panelTrack(table, 0).title, u"Previous 1"_s);
+
+        tabs->setCurrentIndex(0);
+        QTRY_COMPARE(panelTrack(table, 0).title, u"Unrelated local title"_s);
+        QElapsedTimer edit;
+        edit.start();
+        table->trackRatingChanged(local, 63);
+        QTRY_COMPARE_WITH_TIMEOUT(rating(local), 63, 1500);
+        const auto editMs = edit.elapsed();
+        QVERIFY(finished.size() == 1);
+        QVERIFY(editMs < 1000);
+        qInfo() << "Selected Core rating committed during staged import, ms" << editMs;
+
+        QTimer dismiss;
+        connect(&dismiss, &QTimer::timeout, desktop.window(), [] {
+            if (auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) dialog->accept();
+        });
+        dismiss.start(10);
+        rejected.send("file: reject.flac\nTitle: Rejected insert\nOK\n");
+        QTRY_COMPARE(finished.size(), 2);
+        QVERIFY(finished.back().at(1).toString().contains(u"fixture rejected MPD batch"_s));
+        QVERIFY(!finished.back().at(2).toBool());
+        QCOMPARE(stagedRows(u"Rejected artist"_s), 512);
+        QCOMPARE(albumTitles(u"Previous artist"_s), oldTitles);
+        QVERIFY(albumTitles(u"Rejected artist"_s).isEmpty());
+
+        MpdLoopbackFixture cancelled;
+        QVERIFY(cancelled.listen());
+        configureMpd(desktop, cancelled, mpdRoot);
+        progress.clear();
+        action->trigger();
+        QTRY_VERIFY(cancelled.requested());
+        cancelled.send(MpdLoopbackFixture::listing(u"Cancelled artist"_s, 520, u"Cancelled"_s));
+        QTRY_VERIFY_WITH_TIMEOUT(!progress.isEmpty(), 3000);
+        desktop.client()->post([](AppCore &core) { core.importService()->cancelMpd(); });
+        QTRY_COMPARE(finished.size(), 3);
+        QCOMPARE(finished.back().at(0).toInt(), 0);
+        QCOMPARE(finished.back().at(1).toString(), QString());
+        QVERIFY(finished.back().at(2).toBool());
+        QCOMPARE(albumTitles(u"Previous artist"_s), oldTitles);
+        QVERIFY(albumTitles(u"Cancelled artist"_s).isEmpty());
+        QCOMPARE(stagedRows(u"Cancelled artist"_s), 512);
+        QVERIFY(desktop.shutdown());
+    }
+    {
+        std::optional<domain::CoreResult<void>> ready;
+        domain::DomainCoordinator owner(*path, domain::DomainOpen::ExistingPair, [&](auto value) { ready = std::move(value); });
+        QTRY_VERIFY(ready.has_value());
+        QVERIFY(*ready);
+        MpdTrack other;
+        other.uri = u"unrelated.flac"_s;
+        other.title = u"Other source track"_s;
+        other.albumArtistName = u"Other source"_s;
+        const auto write = [&](MpdCatalogue::Step step) {
+            std::optional<domain::CoreResult<bool>> result;
+            const auto admitted = owner.submitMpdImport(this, std::move(step), {},
+                [&](auto value) { result = std::move(value); });
+            return admitted && QTest::qWaitFor([&] { return result.has_value(); }, 5000) && *result;
+        };
+        QVERIFY(write(MpdCatalogue::Stage{u"other-fixture-batch"_s, {other}}));
+        QVERIFY(write(MpdCatalogue::Publish{u"other-fixture-batch"_s, u"other"_s, media.path(), {}}));
+        bool closed = false;
+        owner.close([&] { closed = true; });
+        QTRY_VERIFY(closed);
+    }
+    {
+        NavigationFixture desktop({}, RuntimeHost::Mode::Threaded);
+        QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+        desktop.showWindow();
+        auto *sidebar = desktop.window()->findChild<ArtistSidebar *>();
+        auto *tabs = sidebar ? sidebar->findChild<QTabBar *>() : nullptr;
+        auto *table = desktop.window()->findChild<TrackTable *>();
+        auto *action = mpdImportAction(desktop.window());
+        QVERIFY(sidebar && tabs && table && action);
+        QCOMPARE(albumTitles(u"Previous artist"_s), oldTitles);
+        QVERIFY(albumTitles(u"Cancelled artist"_s).isEmpty());
+        QVERIFY(albumTitles(u"Rejected artist"_s).isEmpty());
+        QCOMPARE(stagedRows(u"Cancelled artist"_s), 512);
+        QTRY_VERIFY(panelTrack(table, 0).localFile && panelTrack(table, 0).localCatalogue);
+        QCOMPARE(panelTrack(table, 0).localFile->id, local.localFile->id);
+        QCOMPARE(panelTrack(table, 0).localCatalogue->recording, local.localCatalogue->recording);
+        QCOMPARE(rating(local), 63);
+
+        MpdLoopbackFixture retry;
+        QVERIFY(retry.listen());
+        configureMpd(desktop, retry, mpdRoot);
+        QSignalSpy finished(desktop.client(), &CoreClient::importMpdFinished);
+        QSignalSpy progress(desktop.client(), &CoreClient::importMpdProgress);
+        action->trigger();
+        QTRY_VERIFY(retry.requested());
+        const int configured = qEnvironmentVariableIntValue("MUZAITEN_MPD_PROBE_ROWS");
+        const int count = configured > 512 ? configured : 1200;
+        const auto listing = MpdLoopbackFixture::listing(u"Replacement artist"_s, count, u"Replacement"_s);
+        QElapsedTimer elapsed;
+        elapsed.start();
+        retry.send(listing);
+        QTRY_VERIFY_WITH_TIMEOUT(!progress.isEmpty(), 3000);
+        QCOMPARE(albumTitles(u"Previous artist"_s), oldTitles);
+        retry.send("OK\n");
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 3000);
+        QCOMPARE(finished.front().at(0).toInt(), count);
+        QCOMPARE(finished.front().at(1).toString(), QString());
+        struct rusage usage {};
+        getrusage(RUSAGE_SELF, &usage);
+        qInfo() << "Selected Core MPD" << count << "rows, import ms" << elapsed.elapsed()
+                << "WAL bytes" << QFileInfo(coreFile + u"-wal"_s).size() << "peak RSS KiB" << usage.ru_maxrss;
+
+        QTRY_VERIFY(tabs->isTabEnabled(1));
+        tabs->setCurrentIndex(1);
+        QVERIFY(QTest::qWaitFor([&] { return sidebar->selectArtist(u"Replacement artist"_s); }, 3000));
+        sidebar->activateCurrentArtist();
+        QTRY_COMPARE(panelTrack(table, 0).title, u"Replacement 1"_s);
+        QCOMPARE(panelTrack(table, 0).path, QDir(mpdRoot).filePath(u"Replacement/1.flac"_s));
+        QCOMPARE(panelTrack(table, 0).durationMs, 12345);
+        QCOMPARE(panelTrack(table, 0).trackNumber, 1);
+        QCOMPARE(panelTrack(table, 0).discNumber, 2);
+        QCOMPARE(panelTrack(table, 0).date, u"2024-11-02"_s);
+        QCOMPARE(panelTrack(table, 0).musicBrainz.recordingId, u"00000000-0000-4000-8000-000000000004"_s);
+        QCOMPARE(panelTrack(table, 0).musicBrainz.trackId, u"00000000-0000-4000-8000-000000000005"_s);
+        QVERIFY(!panelTrack(table, 0).localFile);
+        QVERIFY(!panelTrack(table, 0).localCatalogue);
+        QCOMPARE(panelTrack(table, 0).effectiveRating0To100, Rating::unset);
+        QVERIFY(albumTitles(u"Previous artist"_s).isEmpty());
+        QCOMPARE(stagedRows(u"Cancelled artist"_s), 0);
+        QVERIFY(albumTitles(u"Shadow artist"_s).isEmpty());
+        QCOMPARE(albumTitles(u"Other source"_s), QStringList{u"Other source track"_s});
+
+        MpdLoopbackFixture failed;
+        QVERIFY(failed.listen());
+        configureMpd(desktop, failed, mpdRoot);
+        action->trigger();
+        QTRY_VERIFY(failed.requested());
+        failed.send("ACK [5@0] {listallinfo} fixture listing denied\n");
+        QTRY_COMPARE(finished.size(), 2);
+        QTRY_VERIFY(qobject_cast<QMessageBox *>(QApplication::activeModalWidget()));
+        QVERIFY(desktop.shutdown());
+    }
+    const auto store = domain::CoreStore::open(path->corePath());
+    QVERIFY(store);
+    const auto reopened = store->mpdTracksForArtist(u"Replacement artist"_s, {});
+    QVERIFY(reopened && !reopened->isEmpty());
+    QCOMPARE(reopened->front().albumTitle, u"Imported album"_s);
+    QCOMPARE(reopened->front().artistName, u"Performer"_s);
+    QCOMPARE(reopened->front().musicBrainz.artistId, u"00000000-0000-4000-8000-000000000001"_s);
+    QCOMPARE(reopened->front().musicBrainz.albumArtistId, u"00000000-0000-4000-8000-000000000002"_s);
+    QCOMPARE(reopened->front().musicBrainz.releaseId, u"00000000-0000-4000-8000-000000000003"_s);
+    QCOMPARE(rating(local), 63);
+}
+
 void LocalFileExplorerTest::selectedSearch()
 {
     QTemporaryDir state, media;
@@ -1572,11 +1892,13 @@ void LocalFileExplorerTest::selectedSearch()
             QVERIFY(source > 0);
             MpdTrack track;
             track.uri = file;
-            track.title = u"MPD Finale"_s;
+            track.title = u"Legacy MPD Finale decoy"_s;
             QVERIFY(core.database()->upsertMpdTrack(source, track));
         });
         QVERIFY(desktop.drain());
         desktop.showWindow();
+        QVERIFY(importMpdFixture(desktop, root, "file: " + file.toUtf8()
+            + "\nTitle: MPD Finale\nAlbumArtist: MPD Artist\nAlbum: MPD release\n"));
         QVERIFY(awaitScan(desktop, root));
         auto *table = desktop.window()->findChild<TrackTable *>();
         QVERIFY(table);

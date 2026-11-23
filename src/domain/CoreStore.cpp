@@ -2,6 +2,9 @@
 #include "domain/CorePlaylists.h"
 
 #include "app/StorePathChecks.h"
+#include "core/Album.h"
+#include "core/Artist.h"
+#include "core/Track.h"
 #include "core/ScanReadWitness.h"
 #include "domain/CoreSchema.h"
 #include "core/ScanReadWitness.h"
@@ -23,8 +26,11 @@
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
+#include "mpd/MpdCatalogueSql.h"
 
+#include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QUrl>
 
 #include <algorithm>
@@ -204,7 +210,8 @@ enum class FileState {
     Commands = commandSchemaVersion, Pair = pairSchemaVersion, Observation = observationSchemaVersion,
     Sources = sourceSchemaVersion, FilePlacement = placementSchemaVersion, FileCapture = captureSchemaVersion,
     ScannerSource = scannerSourceSchemaVersion, FileBinding = bindingSchemaVersion, RatingIntent = ratingIntentSchemaVersion,
-    CatalogueRevision = catalogueRevisionSchemaVersion, Playlist = playlistSchemaVersion, Queue = queueSchemaVersion
+    CatalogueRevision = catalogueRevisionSchemaVersion, Playlist = playlistSchemaVersion, Queue = queueSchemaVersion,
+    Mpd = mpdSchemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -231,6 +238,7 @@ FileState diskFile(const fs::path &file)
     case catalogueRevisionSchemaVersion: return FileState::CatalogueRevision;
     case playlistSchemaVersion: return FileState::Playlist;
     case queueSchemaVersion: return FileState::Queue;
+    case mpdSchemaVersion: return FileState::Mpd;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -271,6 +279,8 @@ int verifyInstallation(const Database &db, const GenerationId &generation)
         definitions.insert(std::begin(playlistSchema), std::end(playlistSchema));
     if (version >= queueSchemaVersion)
         definitions.insert(std::begin(queueSchema), std::end(queueSchema));
+    if (version >= mpdSchemaVersion)
+        definitions.insert(std::begin(MpdCatalogue::Sql::schema), std::end(MpdCatalogue::Sql::schema));
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
@@ -350,8 +360,10 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
     if (version < catalogueRevisionSchemaVersion) installCatalogueRevision(db);
     if (version < playlistSchemaVersion)
         for (const auto *definition : playlistSchema) db.exec(definition);
-    if (version < queueSchemaVersion) {
+    if (version < queueSchemaVersion)
         for (const auto *definition : queueSchema) db.exec(definition);
+    if (version < mpdSchemaVersion) {
+        for (const auto *definition : MpdCatalogue::Sql::schema) db.exec(definition);
         if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     }
@@ -381,6 +393,7 @@ void initialize(const Database &db, const GenerationId &generation)
         installCatalogueRevision(db);
         for (const auto *definition : playlistSchema) db.exec(definition);
         for (const auto *definition : queueSchema) db.exec(definition);
+        for (const auto *definition : MpdCatalogue::Sql::schema) db.exec(definition);
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
         const auto listener = TypeId::mint("listener").format();
         const auto origin = TypeId::mint("origin").format();
@@ -1647,6 +1660,200 @@ CoreResult<LocalCatalogueRevision> CoreStore::localCatalogueRevision() const
             CROSS JOIN ops_catalogue_revision c WHERE core_meta.singleton=1 AND c.singleton=1)");
         if (!row.next()) fail(CoreErrorCode::Storage, "Core catalogue revision is missing");
         return LocalCatalogueRevision{std::string(row.text(0)), std::string(row.text(1)), row.integer(2)};
+    });
+}
+
+namespace {
+
+std::string mpdField(const QString &value) { return value.toStdString(); }
+RowId mpdField(qint64 value) { return value; }
+
+QString mpdText(const Query &row, int column)
+{
+    const auto text = row.text(column);
+    return QString::fromUtf8(text.data(), static_cast<qsizetype>(text.size()));
+}
+
+QString mpdPath(const QString &uri, const QString &directory)
+{
+    return QDir::isAbsolutePath(uri) ? uri : QDir::cleanPath(QDir(directory).filePath(uri));
+}
+
+constexpr std::string_view mpdTrackSelect = R"(SELECT uri, music_directory, title, artist_name,
+    album_artist_name, album_title, track_number, disc_number, duration_ms, date,
+    musicbrainz_artist_id, musicbrainz_album_artist_id, musicbrainz_album_id, musicbrainz_recording_id,
+    musicbrainz_release_track_id FROM published_mpd_catalogue)";
+
+Track mpdTrack(const Query &row)
+{
+    Track track;
+    track.path = mpdPath(mpdText(row, 0), mpdText(row, 1));
+    const QFileInfo file(track.path);
+    track.parentDir = file.absolutePath();
+    track.filename = file.fileName();
+    track.title = mpdText(row, 2);
+    track.artistName = mpdText(row, 3);
+    track.albumArtistName = mpdText(row, 4);
+    track.albumTitle = mpdText(row, 5);
+    track.trackNumber = static_cast<int>(row.integer(6));
+    track.discNumber = static_cast<int>(row.integer(7));
+    track.durationMs = row.integer(8);
+    track.date = mpdText(row, 9);
+    track.musicBrainz.artistId = mpdText(row, 10);
+    track.musicBrainz.albumArtistId = mpdText(row, 11);
+    track.musicBrainz.releaseId = mpdText(row, 12);
+    track.musicBrainz.recordingId = mpdText(row, 13);
+    track.musicBrainz.trackId = mpdText(row, 14);
+    return track;
+}
+
+}
+
+CoreResult<bool> CoreStore::applyMpdImport(const MpdCatalogue::Step &step, const std::function<bool()> &cancelled)
+{
+    return storeResult([&] {
+        if (!db || !db->writable) fail(CoreErrorCode::WrongOwner, "MPD import requires the selected Core writer");
+        if (cancelled()) fail(CoreErrorCode::Cancelled, "MPD import cancelled");
+        Transaction tx(db->sql);
+        namespace MpdSql = MpdCatalogue::Sql;
+        bool more = false;
+        const auto *publication = std::get_if<MpdCatalogue::Publish>(&step);
+        if (const auto *stage = std::get_if<MpdCatalogue::Stage>(&step)) {
+            const auto batch = stage->batch.toStdString();
+            if (Query(db->sql, "SELECT 1 FROM mpd_catalogues WHERE batch=?", batch).next())
+                fail(CoreErrorCode::StaleRevision, "An MPD batch has already been published");
+            write(db->sql, MpdSql::beginBatch, batch);
+            for (const auto &track : stage->tracks) {
+                std::apply([&](const auto &...field) {
+                    write(db->sql, MpdSql::stage, batch, mpdField(field)..., RowId(MpdCatalogue::bytes(track)));
+                }, MpdCatalogue::fields(track));
+            }
+        } else if (publication) {
+            const auto batch = publication->batch.toStdString();
+            write(db->sql, MpdSql::beginBatch, batch);
+            write(db->sql, MpdSql::publish, batch, publication->source.toStdString(),
+                publication->musicDirectory.toStdString(), publication->configPath.toStdString());
+            recordStamp(db->sql);
+        } else {
+            std::string retired;
+            {
+                Query row(db->sql, MpdSql::retiredBatch);
+                if (row.next()) retired = row.text(0);
+            }
+            if (!retired.empty()) {
+                write(db->sql, MpdSql::pruneTracks, retired, RowId(MpdCatalogue::batchRows), RowId(MpdCatalogue::batchBytes));
+                write(db->sql, MpdSql::pruneBatch, retired, retired);
+                more = true;
+            }
+        }
+        if (cancelled()) fail(CoreErrorCode::Cancelled, "MPD import cancelled");
+        tx.commit();
+        if (publication) {
+            const auto witnessed = storeResult([&] { PairProtocol::publish(*this); });
+            if (!witnessed)
+                fail(CoreErrorCode::RecoveryRequired, "MPD catalogue committed but could not be acknowledged. "
+                    + witnessed.error().detail);
+        }
+        return more;
+    });
+}
+
+CoreResult<qint64> CoreStore::mpdSourceId() const
+{
+    return storeResult([&]() -> qint64 {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < mpdSchemaVersion) return 0;
+        Query row(db->sql, "SELECT id FROM mpd_catalogues ORDER BY id LIMIT 1");
+        return row.next() ? row.integer(0) : 0;
+    });
+}
+
+CoreResult<QString> CoreStore::mpdCatalogueRevision() const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < mpdSchemaVersion) return QString{};
+        Query row(db->sql, "SELECT group_concat(batch, ',') FROM (SELECT batch FROM mpd_catalogues ORDER BY id)");
+        if (!row.next()) fail(CoreErrorCode::Storage, "MPD catalogue revision is missing");
+        return mpdText(row, 0);
+    });
+}
+
+CoreResult<QVector<Artist>> CoreStore::mpdAlbumArtists() const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        QVector<Artist> artists;
+        if (db->version < mpdSchemaVersion) return artists;
+        Query rows(db->sql, R"(SELECT album_artist_name, COUNT(DISTINCT album_title)
+            FROM published_mpd_catalogue WHERE album_artist_name != ''
+            GROUP BY album_artist_name ORDER BY lower(album_artist_name))");
+        while (rows.next()) {
+            Artist artist;
+            artist.name = mpdText(rows, 0);
+            artist.albumCount = static_cast<int>(rows.integer(1));
+            artists.push_back(std::move(artist));
+        }
+        return artists;
+    });
+}
+
+CoreResult<QVector<Album>> CoreStore::mpdAlbumsForArtist(const QString &artist) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        QVector<Album> albums;
+        if (db->version < mpdSchemaVersion) return albums;
+        Query rows(db->sql, R"(SELECT album_title, MIN(date), COUNT(*), MIN(uri),
+            (SELECT music_directory FROM published_mpd_catalogue p
+                WHERE p.album_artist_name=r.album_artist_name AND p.album_title IS r.album_title
+                ORDER BY uri, catalogue_id LIMIT 1)
+            FROM published_mpd_catalogue r WHERE album_artist_name=?
+            GROUP BY album_title ORDER BY lower(album_title))", artist.toStdString());
+        while (rows.next()) {
+            Album album;
+            album.title = mpdText(rows, 0);
+            album.albumArtistName = artist;
+            album.date = mpdText(rows, 1);
+            album.trackCount = static_cast<int>(rows.integer(2));
+            album.representativeDir = QFileInfo(mpdPath(mpdText(rows, 3), mpdText(rows, 4))).absolutePath();
+            albums.push_back(std::move(album));
+        }
+        return albums;
+    });
+}
+
+CoreResult<QVector<Track>> CoreStore::mpdTracksForArtist(const QString &artist, const QStringList &albums) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        QVector<Track> tracks;
+        if (db->version < mpdSchemaVersion) return tracks;
+        auto filters = albums;
+        filters.removeAll(QString());
+        std::string sql(mpdTrackSelect);
+        sql += " WHERE album_artist_name=?";
+        if (!filters.isEmpty()) {
+            sql += " AND album_title IN (?";
+            for (qsizetype i = 1; i < filters.size(); ++i) sql += ",?";
+            sql += ")";
+        }
+        sql += " ORDER BY lower(album_title), disc_number, track_number, lower(title), catalogue_id, uri";
+        Query rows(db->sql, sql, artist.toStdString());
+        for (qsizetype i = 0; i < filters.size(); ++i)
+            rows.bindText(static_cast<int>(i + 2), filters[i].toStdString());
+        while (rows.next()) tracks.push_back(mpdTrack(rows));
+        return tracks;
+    });
+}
+
+CoreResult<void> CoreStore::visitMpdTracks(const std::function<bool(const Track &)> &visit) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < mpdSchemaVersion) return;
+        Query rows(db->sql, mpdTrackSelect);
+        while (rows.next() && visit(mpdTrack(rows))) {}
     });
 }
 

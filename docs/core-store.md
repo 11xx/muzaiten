@@ -682,3 +682,13 @@ a playlist-sourced queue also appends to that Core playlist unless the
 operation is temporary. Detaching keeps the current rows and clears the
 playlist link. Default profiles use the legacy queue settings and playlist
 database.
+
+## MPD catalogue
+
+Schema 16 holds MPD imports as local metadata. The active batch pointer is
+independent for each source. The writer stages bounded batches and commits
+the pointer and source configuration together after the server finishes
+listing. Browse and search read only published batches and resolve relative
+URIs against the directory captured for that source. Later imports reclaim
+unpublished and superseded batches in bounded transactions. MPD metadata
+carries no scanner placement, portable recording binding or file authority.

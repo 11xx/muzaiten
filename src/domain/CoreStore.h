@@ -7,6 +7,7 @@
 #include "domain/FilePlacements.h"
 #include "domain/RatingIntents.h"
 #include "musicdata/RecordShape.h"
+#include "mpd/MpdCatalogue.h"
 
 #include <atomic>
 #include <expected>
@@ -18,6 +19,10 @@
 #include <string>
 #include <variant>
 #include <vector>
+
+struct Album;
+struct Artist;
+struct Track;
 
 namespace ExtensionCatalogue { struct ObservationIdentity; }
 
@@ -350,6 +355,14 @@ public:
     // Includes committed private writer operations that leave the catalogue frontier unchanged.
     CoreResult<std::string> committedWriteStamp() const;
     CoreResult<LocalCatalogueRevision> localCatalogueRevision() const;
+
+    CoreResult<qint64> mpdSourceId() const;
+    CoreResult<QString> mpdCatalogueRevision() const;
+    CoreResult<QVector<Artist>> mpdAlbumArtists() const;
+    CoreResult<QVector<Album>> mpdAlbumsForArtist(const QString &artist) const;
+    CoreResult<QVector<Track>> mpdTracksForArtist(const QString &artist, const QStringList &albums) const;
+    CoreResult<void> visitMpdTracks(const std::function<bool(const Track &)> &visit) const;
+
     CoreResult<std::optional<CoreQueueDocument>> currentQueue() const;
     CoreResult<std::vector<CoreQueueDocument>> savedQueues() const;
     CoreResult<std::optional<CoreQueueDocument>> queueDocument(std::string_view keyOrId) const;
@@ -406,6 +419,7 @@ private:
         const std::function<bool()> &cancelled = {});
     CoreResult<CoreCommandOutcome> execute(const CoreCommand &command, const std::function<bool()> &cancelled,
         bool &invalidated);
+    CoreResult<bool> applyMpdImport(const MpdCatalogue::Step &step, const std::function<bool()> &cancelled);
     CoreResult<void> recordRatingJournal(const RatingMirrorClaim &claim, const QByteArray &manifest);
     CoreResult<void> fenceRatingPublication(const RatingMirrorClaim &claim, const std::function<void()> &publish);
     CoreResult<void> settleRatingPublication(std::int64_t intent, std::string_view attempt, RatingIntentState state,

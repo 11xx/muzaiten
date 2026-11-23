@@ -72,6 +72,9 @@ public:
         std::function<void(CoreResult<HistoryCommit>)> reply);
     CoreResult<DomainRequest> submit(QObject *requester, CrossStoreCommand command, CrossReply reply);
 
+    CoreResult<DomainRequest> submitMpdImport(QObject *requester, MpdCatalogue::Step step,
+        std::shared_ptr<const std::atomic_bool> cancelled, std::function<void(CoreResult<bool>)> reply);
+
     CoreResult<DomainRequest> finishRatingRetirement(QObject *requester, std::int64_t intent, std::string attempt, Ready reply);
     CoreResult<DomainRequest> recordRatingJournal(QObject *requester, RatingMirrorClaim claim, QByteArray manifest, Ready reply);
     CoreResult<DomainRequest> fenceRatingPublication(QObject *requester, RatingMirrorClaim claim,

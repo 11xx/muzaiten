@@ -173,11 +173,11 @@ Async::RequestId LibraryReader::enqueue(QObject *context, Async::Revision revisi
                                        std::function<void(Stores &)> work, Completion done)
 {
     return m_impl->workers.submit(context, revision,
-        [work = std::move(work)](ReadStores &owned) {
+        [work = std::move(work), catalogue = m_catalogue](ReadStores &owned) {
             owned.openLegacy();
             SqlUtil::ErrorCapture failures;
             Stores stores{owned.library, owned.playlists, *owned.history, owned.featureStore(),
-                owned.paths.selectedHistory.get(), owned.delivery.get()};
+                owned.paths.selectedHistory.get(), owned.delivery.get(), catalogue.get()};
             work(stores);
             if (!failures.error().isEmpty())
                 throw std::runtime_error(failures.error().toStdString());
@@ -457,6 +457,31 @@ void LibraryReader::localFileDetails(QObject *context, Track track,
         }, [value, done = std::move(done)](auto id, auto completedRevision, auto status, auto error) {
             done(localResult(id, completedRevision, status, std::move(error), std::move(*value)));
         });
+}
+
+qint64 LibraryReader::Stores::mpdSourceId() const
+{
+    if (!selectedCatalogue) return library.mpdSourceId();
+    return requireRead(requireRead(CoreStore::open(*selectedCatalogue)).mpdSourceId());
+}
+
+QVector<Artist> LibraryReader::Stores::mpdAlbumArtists() const
+{
+    if (!selectedCatalogue) return library.mpdAlbumArtists();
+    return requireRead(requireRead(CoreStore::open(*selectedCatalogue)).mpdAlbumArtists());
+}
+
+QVector<Album> LibraryReader::Stores::mpdAlbumsForArtist(const QString &artist, const QString &musicDirectory) const
+{
+    if (!selectedCatalogue) return library.mpdAlbumsForArtist(artist, musicDirectory);
+    return requireRead(requireRead(CoreStore::open(*selectedCatalogue)).mpdAlbumsForArtist(artist));
+}
+
+QVector<Track> LibraryReader::Stores::mpdTracksForArtist(const QString &artist, const QString &musicDirectory,
+    const QStringList &albums) const
+{
+    if (!selectedCatalogue) return library.mpdTracksForArtist(artist, musicDirectory, albums);
+    return requireRead(requireRead(CoreStore::open(*selectedCatalogue)).mpdTracksForArtist(artist, albums));
 }
 
 void LibraryReader::localCatalogue(QObject *context, Async::Revision revision, CatalogueQuery query,

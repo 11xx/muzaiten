@@ -10,8 +10,10 @@ metadata in bounded transactions, leaving the writer available to scans and
 other library edits between batches. Browse and search see the previous
 complete catalog until the server finishes listing and the import commits its
 publication. Cancellation, rejected batches and interrupted imports leave
-that catalog readable after restart. The import reads the MPD server and
-writes metadata only to muzaiten's database.
+that catalog readable after restart. An explicitly selected isolated profile
+publishes MPD metadata in its Core generation, with the source directory used
+at import. The import reads the MPD server and writes metadata only to
+muzaiten's database.
 
 muzaiten must assume the user's music library is irreplaceable.
 

@@ -379,6 +379,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                         if (receiver) emit receiver->queueSnapshotsChanged(snapshots);
                     }, Qt::QueuedConnection);
                 }, Qt::DirectConnection);
+                core.importService()->bindCore(*owner);
                 core.ratingSyncService()->bindCoreOwner(*owner);
                 core.extensionHost()->bindCatalogueOwner(*owner);
                 core.m_coreScanStore->bind(*owner);

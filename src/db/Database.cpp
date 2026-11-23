@@ -971,24 +971,33 @@ bool Database::migrate()
 
     if (!ensureSearchRevision()) return false;
     if (!execSql(query, QStringLiteral("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(19, datetime('now'))"), &m_lastError)) return false;
-    for (const char *definition : MpdCatalogue::Sql::schema) {
-        if (!execSql(query, QString::fromLatin1(definition), &m_lastError)) return false;
-    }
-    if (!execSql(query, QStringLiteral(R"(
-        CREATE VIEW IF NOT EXISTS visible_mpd_tracks AS
-        SELECT s.id AS source_id, t.uri, t.title, t.artist_name, t.album_artist_name,
-            t.album_title, t.track_number, t.disc_number, t.duration_ms, t.date
-        FROM published_mpd_catalogue t JOIN media_sources s ON s.kind='mpd' AND s.name=t.source
-        UNION ALL
-        SELECT t.source_id, t.uri, t.title, t.artist_name, t.album_artist_name,
-            t.album_title, t.track_number, t.disc_number, t.duration_ms, t.date
-        FROM mpd_tracks t
-        WHERE t.source_id NOT IN (
-            SELECT s.id FROM media_sources s JOIN mpd_catalogues c ON s.name=c.source WHERE s.kind='mpd')
-    )"), &m_lastError)
-        || !execSql(query, QStringLiteral(
-            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(20, datetime('now'))"), &m_lastError))
+    if (!execSql(query, QStringLiteral("SELECT 1 FROM schema_migrations WHERE version=20"), &m_lastError)) return false;
+    const bool mpdSchemaInstalled = query.next();
+    if (query.lastError().isValid()) {
+        m_lastError = query.lastError().text();
         return false;
+    }
+    query.finish();
+    if (!mpdSchemaInstalled) {
+        for (const char *definition : MpdCatalogue::Sql::schema) {
+            if (!execSql(query, QString::fromLatin1(definition), &m_lastError)) return false;
+        }
+        if (!execSql(query, QStringLiteral(R"(
+            CREATE VIEW IF NOT EXISTS visible_mpd_tracks AS
+            SELECT s.id AS source_id, t.uri, t.title, t.artist_name, t.album_artist_name,
+                t.album_title, t.track_number, t.disc_number, t.duration_ms, t.date
+            FROM published_mpd_catalogue t JOIN media_sources s ON s.kind='mpd' AND s.name=t.source
+            UNION ALL
+            SELECT t.source_id, t.uri, t.title, t.artist_name, t.album_artist_name,
+                t.album_title, t.track_number, t.disc_number, t.duration_ms, t.date
+            FROM mpd_tracks t
+            WHERE t.source_id NOT IN (
+                SELECT s.id FROM media_sources s JOIN mpd_catalogues c ON s.name=c.source WHERE s.kind='mpd')
+        )"), &m_lastError)
+            || !execSql(query, QStringLiteral(
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(20, datetime('now'))"), &m_lastError))
+            return false;
+    }
 
     return migration.commit();
 }

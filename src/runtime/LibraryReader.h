@@ -46,6 +46,13 @@ public:
         FeatureStore &features;
         const muzaiten::domain::HistoryPath *selectedHistory = nullptr;
         ScrobbleDeliveryStore *delivery = nullptr;
+        const muzaiten::domain::CorePath *selectedCatalogue = nullptr;
+
+        qint64 mpdSourceId() const;
+        QVector<Artist> mpdAlbumArtists() const;
+        QVector<Album> mpdAlbumsForArtist(const QString &artist, const QString &musicDirectory) const;
+        QVector<Track> mpdTracksForArtist(const QString &artist, const QString &musicDirectory,
+            const QStringList &albums) const;
 
         QList<ListenHistoryStore::HistoryRow> historyRows(int limit) const;
         int totalListens() const;
