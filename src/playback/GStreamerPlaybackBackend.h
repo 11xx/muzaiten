@@ -100,7 +100,8 @@ private:
     void commitSinkStartedGaplessAdvanceIfNeeded();
     void invalidateGaplessAdvanceLocked();
     void removeAudioSinkProbe();
-    void loadUri(const QString &uri, State targetState, qint64 positionMs = -1);
+    bool loadUri(const QString &uri, State targetState, qint64 positionMs = -1);
+    bool authorizeSourceOpen(const QString &uri, State targetState, qint64 positionMs);
     // Issue a flushing seek and arm the in-flight bookkeeping (watchdog +
     // coalescing). Callers must have ruled out the soft-pause/handoff cases.
     void issueSeek(qint64 positionMs);
@@ -120,7 +121,7 @@ private:
     // Deterministic recovery: drop the pipeline to READY and reload the audible
     // uri at |positionMs|, preserving the prepared gapless next. Used when a
     // seek lands in the undefined about-to-finish window or never completes.
-    void reloadCurrentAtPosition(qint64 positionMs, State targetState,
+    bool reloadCurrentAtPosition(qint64 positionMs, State targetState,
                                  bool preservePreparedNext = true);
     // One bounded attempt to survive a pipeline error (bad frame near EOS,
     // transient decode failure) by reloading the current source in place.
@@ -199,6 +200,9 @@ private:
 
     PlaybackProfile m_profile;
     QStringList m_redactedSourceUris;
+    QString m_nextServiceUri;
+    bool m_serviceSource = false;
+    quint64 m_sourceRevision = 0;
     // The active top-level pipeline. Normally a playbin; in native-DSD mode it is
     // instead the hand-built DSD passthrough GstPipeline. Keeping the single
     // handle lets every generic operation (state, seek, bus, position) stay

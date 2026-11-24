@@ -82,13 +82,15 @@ public:
     // cannot distinguish the two; backends that can should override.
     virtual void loadPaused(const QUrl &url) { play(url); pause(); }
     virtual void prepareNext(const QUrl &url) = 0;
-    // Registers an ephemeral resolved address for diagnostic redaction. The
-    // stable identity belongs to the queue; the resolved URL is never published.
+    // Registers an ephemeral resolved address for diagnostic redaction and
+    // identifies service sources whose opens require the owner's authority.
     virtual void setSourceIdentity(const QString &stableMediaUri, const QUrl &resolvedUrl)
     {
         Q_UNUSED(stableMediaUri);
         Q_UNUSED(resolvedUrl);
     }
+    using ServiceSourceCheck = std::function<bool(const QUrl &)>;
+    void setServiceSourceCheck(ServiceSourceCheck check) { m_serviceSourceCheck = std::move(check); }
     virtual void setGaplessStopPending(bool pending)
     {
         Q_UNUSED(pending);
@@ -163,6 +165,7 @@ public:
 
 protected:
     void noteTransportRequest() { ++m_transportRequests; }
+    bool serviceSourceMayOpen(const QUrl &url) const { return m_serviceSourceCheck && m_serviceSourceCheck(url); }
 
 signals:
     void stateChanged(PlaybackBackend::State state);
@@ -172,6 +175,7 @@ signals:
     void preparedTrackStarted();
     void finished();
     void errorOccurred(QString message);
+    void serviceSourceOpenBlocked(qint64 positionMs, bool playing);
     void technicalInfoChanged(QString text);
     void outputStatusChanged();
     // A mixer moved playback off the preferred endpoint while that endpoint
@@ -181,6 +185,7 @@ signals:
 
 private:
     quint64 m_transportRequests = 0;
+    ServiceSourceCheck m_serviceSourceCheck;
 };
 
 Q_DECLARE_METATYPE(OutputEndpoint)

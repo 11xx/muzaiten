@@ -689,6 +689,13 @@ GStreamer debug output is outside the host's redaction boundary.
 A terminal revalidation error ends the playback session. Playing that
 occurrence again requires a fresh start and its durable admission.
 
+Opening a service stream requires a current handle for the occurrence, account
+and selected rendition. The host checks this before initial open and after an
+endpoint wait, released pause or stream recovery. This applies to handles
+issued without a `lease` token. An already-open stream can continue while its
+replacement resolves. If it must reopen, the host waits for fresh authority
+and restores the position in the active session.
+
 The report's `lease` is a host-generated correlation stable for the session.
 Lease control uses the helper's separate live token. For reportable playback
 the `started` event is the durable admission to open the source. It begins

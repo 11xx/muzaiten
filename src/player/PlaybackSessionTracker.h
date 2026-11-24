@@ -29,6 +29,7 @@ public:
     void updateSource(const PlayableSource &source);
     void finishOutputSwitch(qint64 positionMs);
     bool inOutputSwitch() const { return m_outputSwitch; }
+    bool hasSession() const { return m_staged && !m_admitting; }
     QString currentSessionId() const { return m_started && !m_admitting ? m_event.sessionId : QString(); }
     bool attachListenId(const QString &sessionId, const QString &listenId);
     void stateChanged(PlaybackBackend::State state);

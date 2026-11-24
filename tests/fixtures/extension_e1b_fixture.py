@@ -48,6 +48,7 @@ class E1bFixture:
         self.next_out_id = 1
         self.pending_out = {}  # out_id -> callback
         self.next_lease = 1
+        self.next_delayed_source = 1
         self.leases = {}  # token -> (conn_tuple, occurrence, expires_at_ms)
         self.account = args.account
         self.fault = args.fault or ""
@@ -147,7 +148,8 @@ class E1bFixture:
             url = f"http://localhost:{endpoint}/{item}"
         elif item == "native-delayed":
             endpoint = (self.state_dir / "fixture-http").read_text(encoding="utf-8").strip()
-            url = f"http://127.0.0.1:{endpoint}/{item}/{self.next_lease}/{actual.get('bit_depth', 0)}"
+            url = f"http://127.0.0.1:{endpoint}/{item}/{self.next_delayed_source}/{actual.get('bit_depth', 0)}"
+            self.next_delayed_source += 1
         elif self.fault == "bad-url":
             url = "http://198.51.100.10/unencrypted?token=LEAKED_BAD_URL"
         elif item == "track-gateway":

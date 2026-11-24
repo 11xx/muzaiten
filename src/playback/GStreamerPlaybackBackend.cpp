@@ -293,6 +293,7 @@ void GStreamerPlaybackBackend::setProfile(const PlaybackProfile &profile)
     const bool rebuild = (m_playbin == nullptr) || outputConfigDiffers(m_profile, profile);
     if (rebuild) {
         noteTransportRequest();
+        ++m_sourceRevision;
         observeRouteBeforeClose();
     }
     const bool preferenceChanged = m_profile.mode != profile.mode
@@ -322,7 +323,7 @@ void GStreamerPlaybackBackend::setProfile(const PlaybackProfile &profile)
     // Apply the read-ahead change live against the current source.
     if (m_profile.readAheadMb <= 0) {
         stopReadAhead();
-    } else if (m_readAheadFd < 0) {
+    } else if (m_readAheadFd < 0 && !m_serviceSource) {
         QString uri;
         {
             QMutexLocker locker(&m_mutex);
@@ -362,9 +363,12 @@ void GStreamerPlaybackBackend::play(const QUrl &url)
         return;
     }
     noteTransportRequest();
+    ++m_sourceRevision;
+    const QString uri = uriForUrl(url);
+    m_serviceSource = std::exchange(m_nextServiceUri, {}) == uri;
     m_deferredDsdUri.clear();
     observeRouteBeforeClose();
-    if (m_pendingOutputMode == OutputMode::NativeDsd) {
+    if (m_pendingOutputMode == OutputMode::NativeDsd && !m_serviceSource) {
         playDsd(url, State::Playing);
         return;
     }
@@ -385,14 +389,15 @@ void GStreamerPlaybackBackend::play(const QUrl &url)
     m_lastRecoveryPositionMs = -1;
     gst_element_set_state(m_playbin, GST_STATE_READY);
     resetTimeline();
-    loadUri(uriForUrl(url), State::Playing);
+    if (!loadUri(uri, State::Playing)) return;
     // State updates arrive over the bus, which only poll() drains — make sure
     // the timer is live before the first message lands.  Don't publish Playing
     // here: a source that fails to preroll must surface as Error, not flash
     // Playing first.  handleMessage forwards the real transition (m_targetState
     // filters the READY/PAUSED hops on the way there).
     m_pollTimer.start();
-    startReadAhead(url);
+    if (m_serviceSource) stopReadAhead();
+    else startReadAhead(url);
 }
 
 void GStreamerPlaybackBackend::loadPaused(const QUrl &url)
@@ -407,9 +412,12 @@ void GStreamerPlaybackBackend::loadPaused(const QUrl &url)
         return;
     }
     noteTransportRequest();
+    ++m_sourceRevision;
+    const QString uri = uriForUrl(url);
+    m_serviceSource = std::exchange(m_nextServiceUri, {}) == uri;
     m_deferredDsdUri.clear();
     observeRouteBeforeClose();
-    if (m_pendingOutputMode == OutputMode::NativeDsd) {
+    if (m_pendingOutputMode == OutputMode::NativeDsd && !m_serviceSource) {
         playDsd(url, State::Paused);
         return;
     }
@@ -427,10 +435,11 @@ void GStreamerPlaybackBackend::loadPaused(const QUrl &url)
     m_lastRecoveryPositionMs = -1;
     gst_element_set_state(m_playbin, GST_STATE_READY);
     resetTimeline();
-    loadUri(uriForUrl(url), State::Paused);
+    if (!loadUri(uri, State::Paused)) return;
     // As in play(): wait for the bus to confirm the preroll instead of
     // publishing Paused for a source that may turn out to be unplayable.
-    startReadAhead(url);
+    if (m_serviceSource) stopReadAhead();
+    else startReadAhead(url);
 }
 
 void GStreamerPlaybackBackend::setOutputMode(OutputMode mode, const QString &dsdDevice)
@@ -594,10 +603,28 @@ void GStreamerPlaybackBackend::playDsd(const QUrl &url, State targetState)
     startReadAhead(url);
 }
 
-void GStreamerPlaybackBackend::loadUri(const QString &uri, State targetState, qint64 positionMs)
+bool GStreamerPlaybackBackend::authorizeSourceOpen(const QString &uri, State targetState, qint64 positionMs)
+{
+    if (!m_serviceSource || serviceSourceMayOpen(QUrl::fromEncoded(uri.toUtf8()))) return true;
+
+    // Drop the URI and pending bus transitions before the player can resolve
+    // again. A later start or stop supersedes this recovery request.
+    const auto revision = m_sourceRevision + 1;
+    stop();
+    QMetaObject::invokeMethod(this, [this, revision, targetState, positionMs] {
+        if (revision == m_sourceRevision)
+            emit serviceSourceOpenBlocked(std::max<qint64>(0, positionMs), targetState == State::Playing);
+    }, Qt::QueuedConnection);
+    return false;
+}
+
+bool GStreamerPlaybackBackend::loadUri(const QString &uri, State targetState, qint64 positionMs)
 {
     clearNativePositionRestore();
     clearSeekInFlight();
+    const bool direct = m_profile.mode == QStringLiteral("bit-perfect");
+    const bool waiting = direct ? !prepareDirectOpen() : mustWaitForOutput();
+    if (!authorizeSourceOpen(uri, targetState, positionMs)) return false;
     {
         QMutexLocker locker(&m_mutex);
         m_currentUri = uri;
@@ -607,8 +634,7 @@ void GStreamerPlaybackBackend::loadUri(const QString &uri, State targetState, qi
         g_object_set(G_OBJECT(m_playbin), "uri", uri.toUtf8().constData(), nullptr);
     }
 
-    const bool direct = m_profile.mode == QStringLiteral("bit-perfect");
-    if (direct ? !prepareDirectOpen() : mustWaitForOutput()) {
+    if (waiting) {
         // Hold the source in READY, exactly like a soft pause, so the
         // output's return (or a later resume) opens it at this position.
         m_softPaused = true;
@@ -624,7 +650,7 @@ void GStreamerPlaybackBackend::loadUri(const QString &uri, State targetState, qi
         }
         updateState(m_resumeOnOutput ? State::Buffering : State::Paused);
         publishOutputStatus();
-        return;
+        return true;
     }
     m_waitingForOutput = false;
     m_waitingForDirect = false;
@@ -644,12 +670,14 @@ void GStreamerPlaybackBackend::loadUri(const QString &uri, State targetState, qi
         }
     }
     m_pollTimer.start();
+    return true;
 }
 
 void GStreamerPlaybackBackend::setSourceIdentity(const QString &stableMediaUri, const QUrl &resolvedUrl)
 {
     assertRuntimeEntry();
     const QString uri = QString::fromUtf8(resolvedUrl.toEncoded());
+    m_nextServiceUri = stableMediaUri.startsWith(QStringLiteral("muzaiten-ext:")) ? uri : QString();
     QStringList liveUris;
     {
         const QMutexLocker locker(&m_mutex);
@@ -667,7 +695,7 @@ void GStreamerPlaybackBackend::prepareNext(const QUrl &url)
 {
     assertRuntimeEntry();
     QString uri;
-    if (!url.isEmpty() && acceptsSource(url)) {
+    if (!url.isEmpty() && acceptsSource(url) && uriForUrl(url) != m_nextServiceUri) {
         uri = uriForUrl(url);
         // Pull the next track's head into the page cache now so the gapless
         // hand-off doesn't stall on a cold read; the persistent sliding window
@@ -740,7 +768,7 @@ void GStreamerPlaybackBackend::pauseInternal(bool release)
             : std::max<qint64>(0, m_positionMs);
         // about-to-finish has already handed playbin the successor URI. Restore
         // the still-audible source before pausing and keep that successor armed.
-        reloadCurrentAtPosition(handoffPositionMs, State::Paused);
+        if (!reloadCurrentAtPosition(handoffPositionMs, State::Paused)) return;
     }
 
     if (release) {
@@ -784,7 +812,7 @@ void GStreamerPlaybackBackend::resume()
         playDsd(QUrl::fromEncoded(uri.toUtf8()), State::Playing);
         return;
     }
-    if (m_playbin == nullptr) {
+    if (m_playbin == nullptr || !hasSource()) {
         return;
     }
 
@@ -833,6 +861,7 @@ void GStreamerPlaybackBackend::resume()
             publishOutputStatus();
             return;
         }
+        if (!authorizeSourceOpen(m_playingUri, State::Playing, m_resumePositionMs)) return;
         m_waitingForOutput = false;
         m_waitingForDirect = false;
         m_resumeOnOutput = false;
@@ -852,6 +881,9 @@ void GStreamerPlaybackBackend::stop()
 {
     assertRuntimeEntry();
     noteTransportRequest();
+    ++m_sourceRevision;
+    m_serviceSource = false;
+    m_nextServiceUri.clear();
     observeRouteBeforeClose();
     m_deferredDsdUri.clear();
     m_softPaused = false;
@@ -1063,14 +1095,14 @@ bool GStreamerPlaybackBackend::tryRecoverFromStreamError()
     const qint64 positionMs = m_seekInFlight && m_lastSeekMs >= 0
         ? m_lastSeekMs
         : std::max<qint64>(0, m_positionMs);
-    if (uri == m_lastRecoveryUri && std::abs(positionMs - m_lastRecoveryPositionMs) < 3000) {
-        return false;
-    }
-    m_lastRecoveryUri = uri;
-    m_lastRecoveryPositionMs = positionMs;
     const State target = m_targetState == State::Paused || m_state == State::Paused
         ? State::Paused
         : State::Playing;
+    if (uri == m_lastRecoveryUri && std::abs(positionMs - m_lastRecoveryPositionMs) < 3000) {
+        return !authorizeSourceOpen(uri, target, positionMs);
+    }
+    m_lastRecoveryUri = uri;
+    m_lastRecoveryPositionMs = positionMs;
     reloadCurrentAtPosition(positionMs, target);
     return true;
 }
@@ -1091,7 +1123,7 @@ void GStreamerPlaybackBackend::handleSeekWatchdogTimeout()
                             m_state == State::Paused ? State::Paused : State::Playing);
 }
 
-void GStreamerPlaybackBackend::reloadCurrentAtPosition(qint64 positionMs, State targetState,
+bool GStreamerPlaybackBackend::reloadCurrentAtPosition(qint64 positionMs, State targetState,
                                                        bool preservePreparedNext)
 {
     QString uri;
@@ -1107,18 +1139,19 @@ void GStreamerPlaybackBackend::reloadCurrentAtPosition(qint64 positionMs, State 
         invalidateGaplessAdvanceLocked();
     }
     if (uri.isEmpty()) {
-        return;
+        return false;
     }
     clearSeekInFlight();
     observeRouteBeforeClose();
     // playbin only picks up a new uri from READY; this restarts the source
     // cleanly, which is exactly the point of the recovery.
     gst_element_set_state(m_playbin, GST_STATE_READY);
-    loadUri(uri, targetState, positionMs);
+    if (!loadUri(uri, targetState, positionMs)) return false;
     {
         QMutexLocker locker(&m_mutex);
         m_preparedUri = nextUri;
     }
+    return true;
 }
 
 void GStreamerPlaybackBackend::setVolume(double volume0To1)
@@ -1988,6 +2021,8 @@ void GStreamerPlaybackBackend::commitGaplessAdvance(quint64 generation)
         m_gaplessStartQueued = false;
         m_playingUri = m_currentUri;
     }
+    m_serviceSource = false;
+    ++m_sourceRevision;
 
     // Publish a clean per-track timeline before PlayerCore presents the new row.
     // The next poll refines the position from the sink clock, normally within

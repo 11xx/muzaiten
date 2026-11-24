@@ -316,6 +316,8 @@ private:
     void releasePreparedLease();
     void revalidatePreparedLease();
     void revalidateAndResumeActive(qint64 resumePositionMs, bool playing);
+    bool canOpenServiceSource(const QUrl &url) const;
+    void recoverServiceSource(qint64 positionMs, bool playing);
     void withdrawPendingServiceSource();
     void onLeaseInvalidated(const QString &extensionId, const QString &leaseId, const QString &reason);
     qint64 nowMs() const;

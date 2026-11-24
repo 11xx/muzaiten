@@ -946,10 +946,14 @@ void ExtensionLeasesReportingTest::nativeDelayedServiceSource_data()
     QTest::addColumn<bool>("outputAvailable");
     QTest::addColumn<bool>("changeQuality");
     QTest::addColumn<bool>("sharedEndpointLoss");
-    QTest::newRow("revoke-held") << false << false << false;
-    QTest::newRow("supersede-held") << false << true << false;
-    QTest::newRow("supersede-preroll") << true << true << false;
-    QTest::newRow("revoke-after-endpoint-loss") << true << false << true;
+    QTest::addColumn<bool>("expiresWhileHeld");
+    QTest::addColumn<bool>("grantLease");
+    QTest::newRow("revoke-held") << false << false << false << false << true;
+    QTest::newRow("supersede-held") << false << true << false << false << true;
+    QTest::newRow("supersede-preroll") << true << true << false << false << true;
+    QTest::newRow("revoke-after-endpoint-loss") << true << false << true << false << true;
+    QTest::newRow("expired-direct-return") << false << false << false << true << true;
+    QTest::newRow("expired-shared-return-without-lease") << true << false << true << true << false;
 }
 
 void ExtensionLeasesReportingTest::nativeDelayedServiceSource()
@@ -957,11 +961,15 @@ void ExtensionLeasesReportingTest::nativeDelayedServiceSource()
     QFETCH(bool, outputAvailable);
     QFETCH(bool, changeQuality);
     QFETCH(bool, sharedEndpointLoss);
+    QFETCH(bool, expiresWhileHeld);
+    QFETCH(bool, grantLease);
     const auto id = u"example.delayed"_s;
     HostFixture fx;
     QVERIFY(fx.addE1b(id));
     QVERIFY(fx.start());
-    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
+    QStringList grants{u"connections"_s};
+    if (grantLease) grants.append(u"lease"_s);
+    QVERIFY(fx.enableAndConnect(id, grants));
     QTcpServer origin;
     QVERIFY(origin.listen(QHostAddress::LocalHost));
     const auto wav = readRawFile(QDir(fx.paths.dataRoot).filePath(id + u"/fixture.wav"_s));
@@ -988,8 +996,10 @@ void ExtensionLeasesReportingTest::nativeDelayedServiceSource()
     backend->setDirectDeviceCheck([&](const auto &, const auto &) {
         return PlaybackBackend::DirectDevice{outputAvailable, u"hw:0"_s, u"Fixture"_s};
     });
+    qint64 clock = QDateTime::currentMSecsSinceEpoch();
     PlayerCore player(backend);
     player.setMediaResolver(&fx.host->resolver());
+    player.setClock([&] { return clock; });
     player.setQualityPolicy({QualityPolicy::Mode::Strict, {.codec = u"flac"_s, .bitDepth = 16}});
     connect(&player, &PlayerCore::playbackSessionEvent, fx.host.get(), &ExtensionHost::recordSessionEvent);
     QSignalSpy finished(backend, &PlaybackBackend::finished);
@@ -1016,7 +1026,15 @@ void ExtensionLeasesReportingTest::nativeDelayedServiceSource()
     }
     const auto session = player.currentPlaybackSessionId();
     QVERIFY(!session.isEmpty());
-    if (changeQuality) {
+    if (expiresWhileHeld) {
+        QCOMPARE(player.activeSource().lease.valid(), grantLease);
+        clock = player.activeSource().expiresAtMs + 1;
+        // The producer of the next handle uses wall time. Only the old
+        // handle's expiry needs the advanced clock at the reopen boundary.
+        connect(backend, &PlaybackBackend::serviceSourceOpenBlocked, this, [&] {
+            clock = QDateTime::currentMSecsSinceEpoch();
+        });
+    } else if (changeQuality) {
         player.setQualityPolicy({QualityPolicy::Mode::Strict, {.codec = u"flac"_s, .bitDepth = 24}});
     } else {
         fx.callAction(id, u"invalidate-lease"_s, {{u"lease"_s, u"lease-1"_s}});
@@ -1025,17 +1043,19 @@ void ExtensionLeasesReportingTest::nativeDelayedServiceSource()
     outputAvailable = true;
     if (sharedEndpointLoss) backend->handleEndpointAdded(endpoint);
     else backend->retryDirectDevice();
-    QTest::qWait(100);
-    QCOMPARE(opened.size(), startsInPreroll ? 1 : 0);
-    QVERIFY(!audioRequest);
-    QVERIFY(!backend->hasSource());
-    QCOMPARE(finished.size(), 0);
-
-    player.play();
+    if (!expiresWhileHeld) {
+        QTest::qWait(100);
+        QCOMPARE(opened.size(), startsInPreroll ? 1 : 0);
+        QVERIFY(!audioRequest);
+        QVERIFY(!backend->hasSource());
+        QCOMPARE(finished.size(), 0);
+        player.play();
+    }
     QTRY_VERIFY(audioRequest);
+    QCOMPARE(opened.size(), startsInPreroll ? 2 : 1);
     const auto rendition = changeQuality ? QByteArray("24") : QByteArray("16");
     QVERIFY(opened.back().contains("/native-delayed/2/" + rendition));
-    QCOMPARE(player.activeSource().lease.leaseId, u"lease-2"_s);
+    QCOMPARE(player.activeSource().lease.leaseId, grantLease ? u"lease-2"_s : QString());
     QCOMPARE(player.currentPlaybackSessionId(), session);
     audioRequest->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: audio/wav\r\nContent-Length: "
                        + QByteArray::number(wav.size()) + "\r\n\r\n" + wav);

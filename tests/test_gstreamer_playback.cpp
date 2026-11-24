@@ -4,6 +4,7 @@
 #define private public
 #include "playback/GStreamerPlaybackBackend.h"
 #undef private
+#include "core/MediaRef.h"
 #include "playback/OutputEndpointMonitor.h"
 #include "playback/QtPlaybackBackend.h"
 #include "player/PlayerCore.h"
@@ -11,6 +12,7 @@
 #include <QDataStream>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QUrl>
@@ -54,6 +56,42 @@ bool writeToneWav(const QString &path, double frequencyHz, int durationMs)
     return out.status() == QDataStream::Ok;
 }
 
+class DelayedServiceResolver final : public MediaResolver {
+public:
+    QUrl original, replacement;
+    bool grantLease = false;
+    qint64 now = 1000;
+    int resolutions = 0;
+    QList<PlaybackSessionEvent> admissions;
+    std::function<void()> replace;
+
+    Async::RequestId resolve(const Track &track, ResolvePurpose purpose, Done done) override
+    {
+        const auto id = static_cast<Async::RequestId>(++resolutions);
+        PlayableSource source;
+        source.url = purpose == ResolvePurpose::Revalidate ? replacement : original;
+        source.extensionId = QStringLiteral("example.native");
+        source.expiresAtMs = now + 60000;
+        if (grantLease) {
+            source.lease = {source.extensionId, QString::number(id), track.queueOccurrenceId,
+                {}, 0, 1, source.expiresAtMs};
+        }
+        auto resolved = [id, source, done = std::move(done)] {
+            done({id, 0, Async::Status::Ok, source, {}});
+        };
+        if (purpose == ResolvePurpose::Revalidate) replace = std::move(resolved);
+        else resolved();
+        return id;
+    }
+    void cancel(Async::RequestId) override { replace = {}; }
+    bool requiresPlaybackAdmission(const Track &) const override { return true; }
+    void admitPlayback(const PlaybackSessionEvent &event, AdmissionDone done) override
+    {
+        admissions.append(event);
+        done(true, {});
+    }
+};
+
 } // namespace
 
 class GStreamerPlaybackTest final : public QObject {
@@ -68,6 +106,92 @@ private slots:
     void cleanupTestCase()
     {
         qunsetenv("MUZAITEN_DEMO_SILENT_AUDIO");
+    }
+
+    void streamErrorWhileReplacementIsPending_data()
+    {
+        QTest::addColumn<bool>("grantLease");
+        QTest::newRow("leased") << true;
+        QTest::newRow("optional-lease") << false;
+    }
+
+    void streamErrorWhileReplacementIsPending()
+    {
+        QFETCH(bool, grantLease);
+        QTemporaryDir dir;
+        DelayedServiceResolver resolver;
+        resolver.grantLease = grantLease;
+        resolver.original = QUrl::fromLocalFile(dir.filePath(QStringLiteral("first.wav")));
+        resolver.replacement = QUrl::fromLocalFile(dir.filePath(QStringLiteral("replacement.wav")));
+        QVERIFY(writeToneWav(resolver.original.toLocalFile(), 440.0, 8000));
+        QVERIFY(writeToneWav(resolver.replacement.toLocalFile(), 660.0, 8000));
+        struct Opens {
+            QMutex mutex;
+            QList<QUrl> urls;
+        } opens;
+        auto *backend = new GStreamerPlaybackBackend;
+        const auto observe = g_signal_connect(backend->m_playbin, "source-setup",
+            G_CALLBACK(+[](GstElement *, GstElement *source, gpointer data) {
+                auto &seen = *static_cast<Opens *>(data);
+                if (!GST_IS_URI_HANDLER(source)) return;
+                const auto uri = gst_uri_handler_get_uri(GST_URI_HANDLER(source));
+                const QMutexLocker lock(&seen.mutex);
+                seen.urls.append(QUrl::fromEncoded(uri));
+                g_free(uri);
+            }), &opens);
+        PlayerCore player(backend);
+        const auto disconnectSource = qScopeGuard([=] { g_signal_handler_disconnect(backend->m_playbin, observe); });
+        const auto opened = [&] {
+            const QMutexLocker lock(&opens.mutex);
+            return opens.urls;
+        };
+        player.setClock([&] { return resolver.now; });
+        player.setMediaResolver(&resolver);
+        QSignalSpy reports(&player, &PlayerCore::playbackSessionEvent);
+        QSignalSpy errors(backend, &PlaybackBackend::errorOccurred);
+        Track track;
+        track.path = MediaRef{QStringLiteral("example.native"), QStringLiteral("item")}.toUri();
+        player.resetQueue({track});
+        player.playAt(0);
+        QTRY_COMPARE(backend->state(), PlaybackBackend::State::Playing);
+        QTRY_VERIFY(backend->position() >= 400);
+        QCOMPARE(opened(), QList{resolver.original});
+        QCOMPARE(resolver.admissions.size(), 1);
+        const auto session = resolver.admissions.front().sessionId;
+        QCOMPARE(player.currentPlaybackSessionId(), session);
+
+        player.setQualityPolicy({QualityPolicy::Mode::Strict, {.bitDepth = 24}});
+        QVERIFY(resolver.replace);
+        QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
+        const auto held = backend->position();
+        auto *error = g_error_new_literal(GST_STREAM_ERROR, GST_STREAM_ERROR_DECODE, "synthetic stream failure");
+        QVERIFY(gst_element_post_message(backend->m_playbin,
+            gst_message_new_error(GST_OBJECT(backend->m_playbin), error, nullptr)));
+        g_error_free(error);
+        backend->pollBus();
+        QVERIFY(!backend->hasSource());
+        QCoreApplication::processEvents();
+        QCOMPARE(opened(), QList{resolver.original});
+        QCOMPARE(resolver.resolutions, 2);
+        QCOMPARE(errors.size(), 0);
+        QCOMPARE(player.currentPlaybackSessionId(), session);
+
+        std::exchange(resolver.replace, {})();
+        QTRY_COMPARE(backend->state(), PlaybackBackend::State::Playing);
+        QTRY_VERIFY(backend->position() >= held + 200);
+        QCOMPARE(opened(), (QList{resolver.original, resolver.replacement}));
+        QCOMPARE(player.currentPlaybackSessionId(), session);
+        QCOMPARE(resolver.admissions.size(), 1);
+        player.stop();
+        QCOMPARE(errors.size(), 0);
+        QList<PlaybackSessionEvent> terminals;
+        for (const auto &report : reports) {
+            const auto event = report.front().value<PlaybackSessionEvent>();
+            if (event.kind == PlaybackSessionEvent::Kind::Ended) terminals.append(event);
+        }
+        QCOMPARE(terminals.size(), 1);
+        QCOMPARE(terminals.front().sessionId, session);
+        QCOMPARE(terminals.front().endReason, PlaybackSessionEvent::EndReason::Stopped);
     }
 
     void releasingPauseRestoresPositionOnTheCorrectSinkState_data()

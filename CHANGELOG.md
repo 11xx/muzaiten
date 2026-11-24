@@ -38,8 +38,10 @@
     host invalidation (`lease.invalidated`, sign-out, connection change,
     quality change, disable), explicit service advance and long-pause
     revalidation, and active-lease liveness. Resolutions keep the occurrence's
-    account and quality policy. Revocation and quality changes withdraw
-    service streams waiting for output or starting playback. Canceled or
+    account and quality policy. Endpoint return and stream recovery verify
+    service handles at reopen, including handles issued without a lease.
+    Revocation and quality changes withdraw service streams waiting for
+    output or starting playback. Canceled or
     timed-out resolutions release matching late leases.
   - Commit reportable starts before opening playback and acknowledge only
     rows delivered in the current account binding. Durable events carry a
@@ -77,7 +79,7 @@
   Playback can use an eligible alternative local copy when the original is
   unavailable.
 - An in-flight stream start follows its queue occurrence through edits.
-  Gapless playback checks the prepared stream lease again at handoff.
+  Service successors advance through the player's authority checks.
 
 - An explicitly selected isolated Core generation stores playlists with
   stable occurrence IDs, saved order history, live recording ratings and

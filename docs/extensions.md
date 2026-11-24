@@ -154,7 +154,10 @@ leases on track end, stop, skip, replacement, disable or shutdown, revalidates
 prepared leases before explicit service advances and active leases after long
 pauses, and honors per-track rendition policies without treating album-advertised
 quality as a per-track entitlement. Revocation and quality changes withdraw
-service streams waiting for output or starting playback.
+service streams waiting for output or starting playback. Endpoint return and
+stream recovery check the current handle before opening, even for services
+without a lease grant. If the handle has expired, Muzaiten resolves it again
+and resumes from the held position when fresh authority is available.
 
 Muzaiten commits a start to `state/extensions.sqlite` (schema 3) before opening
 reportable playback. Reports remain eligible for redelivery until the helper
