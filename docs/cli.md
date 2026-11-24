@@ -573,6 +573,9 @@ pair in an isolated process using `MUZAITEN_STATE_ROOT` set to the destination a
 `MUZAITEN_STORE_GENERATION` set to the returned `installed.installation`.
 
 The command publishes the complete profile via a no-replace directory rename.
-Cancellation before the rename leaves the destination absent. An abrupt process
-exit can leave a hidden staging directory in the destination's parent. A retry
-can build a new pair there or return the already published outcome.
+Cancellation before the rename leaves the destination absent. Before allocating
+the staged pair, the restore records its exact staging directory, device, inode
+and minted generation under the destination parent lock. A subsequent retry
+reclaims only that verified interrupted stage while preserving already published
+destinations and unrelated sibling directories, then builds a fresh pair or
+returns the published outcome.
