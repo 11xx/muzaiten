@@ -389,6 +389,12 @@
 
 ### Fixed
 
+- ListenBrainz backfill preserves same-second provider observations across
+  both store generations, including rows that share a timestamp, artist and
+  title with a local listen. Legacy History 9 retains prior rows with their
+  original local IDs. Backfill replays overlapping pages without duplicating
+  identified observations or scheduling outgoing scrobbles.
+
 - The isolated scanner marks a missing or unexpectedly empty source
   unavailable without removing its placements. Playback can use an
   eligible alternative, and a healthy unchanged return needs no tag reread.

@@ -339,7 +339,8 @@ void AppCore::publishBackfillPage(const QString &account, ScrobbleBackfill::Obse
                 {QStringLiteral("provider"), service}, {QStringLiteral("account"), account},
                 {QStringLiteral("row"), row.providerRow}, {QStringLiteral("listened_at"), row.listenedAtSecs},
                 {QStringLiteral("title"), row.title}, {QStringLiteral("artist"), row.artist},
-                {QStringLiteral("album"), row.album}, {QStringLiteral("recording_mbid"), row.mbRecordingId}
+                {QStringLiteral("album"), row.album}, {QStringLiteral("recording_mbid"), row.mbRecordingId},
+                {QStringLiteral("source_row"), QJsonDocument::fromJson(row.providerEvidence).object()}
             }).toJson(QJsonDocument::Compact);
             const Bytes provider(providerJson.cbegin(), providerJson.cend());
             auto evidence = backfillEvidence(backfillId("evidence", coordinate), id, "provider-row/1",
@@ -384,8 +385,8 @@ void AppCore::setBackfillMeta(const QString &key, const QString &value)
 {
     if (m_delivery) {
         if (!m_delivery->setMetaValue(key, value)) historyFailed(m_delivery->lastError());
-    } else if (m_listenHistory) {
-        m_listenHistory->setMetaValue(key, value);
+    } else if (m_listenHistory && !m_listenHistory->setMetaValue(key, value)) {
+        historyFailed(m_listenHistory->lastError());
     }
 }
 

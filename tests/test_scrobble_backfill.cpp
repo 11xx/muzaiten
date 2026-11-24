@@ -1,13 +1,31 @@
+#include "RuntimeFixture.h"
+#include "db/Database.h"
+#include "domain/DomainCoordinator.h"
+#include "domain/HistoryStore.h"
+#include "musicdata/ReaderRules.h"
 #include "scrobble/BackfillParse.h"
 #include "scrobble/ListenHistoryStore.h"
+#include "scrobble/ListenTracker.h"
 #include "scrobble/ScrobbleBackfill.h"
 
+#include <QDir>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QScopeGuard>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
+#include <QUrlQuery>
+
+#include <algorithm>
 #include <QtTest>
 
 using ImportedListen = ListenHistoryStore::ImportedListen;
 using PlaycountBaseline = ListenHistoryStore::PlaycountBaseline;
 using LibraryIndex = ScrobbleBackfill::LibraryIndex;
+using namespace Qt::StringLiterals;
+namespace domain = muzaiten::domain;
+namespace musicdata = muzaiten::musicdata;
 
 class TestScrobbleBackfill final : public QObject {
     Q_OBJECT
@@ -30,7 +48,10 @@ private slots:
 
     // Store
     void importedRoundTripAndDedupe();
-    void importedCrossDedupSkipsOwnScrobbles();
+    void localTupleDoesNotEraseAnImport();
+    void importedCoordinatesAreScopedAndAtomic();
+    void nativeBackfill_data();
+    void nativeBackfill();
     void playcountBaselineUpsert();
     void metaCursorRoundTrip();
     void metaCanceledFlagRoundTrip();
@@ -95,6 +116,7 @@ void TestScrobbleBackfill::lbPageMalformed()
     QVERIFY(!BackfillParse::parseListenBrainzPage("not json").ok);
     QVERIFY(!BackfillParse::parseListenBrainzPage("{}").ok);
     QVERIFY(!BackfillParse::parseListenBrainzPage("[]").ok);
+    QVERIFY(!BackfillParse::parseListenBrainzPage(R"({"payload":{}})").ok);
 }
 
 void TestScrobbleBackfill::lbPageDropsIncompleteRows()
@@ -234,13 +256,13 @@ void TestScrobbleBackfill::importedRoundTripAndDedupe()
     QCOMPARE(store.importedListenCount(ListenHistoryStore::ListenBrainz), 3);
 }
 
-void TestScrobbleBackfill::importedCrossDedupSkipsOwnScrobbles()
+void TestScrobbleBackfill::localTupleDoesNotEraseAnImport()
 {
     QTemporaryDir dir;
     ListenHistoryStore store(dir.filePath(QStringLiteral("history.sqlite")));
     QVERIFY(store.isOpen());
 
-    // The user's own scrobble that muzaiten submitted lives in `listens`.
+    // A local listen and a service observation can share a tuple.
     Track track;
     track.path = QStringLiteral("/music/mine.flac");
     track.title = QStringLiteral("Mine");
@@ -248,12 +270,42 @@ void TestScrobbleBackfill::importedCrossDedupSkipsOwnScrobbles()
     QVERIFY(store.recordListen(track, 5000, {ListenHistoryStore::LastFm, ListenHistoryStore::ListenBrainz}) > 0);
 
     QList<ImportedListen> rows{
-        makeImported(5000, QStringLiteral("Me"), QStringLiteral("Mine")),   // echo of own scrobble
+        makeImported(5000, QStringLiteral("Me"), QStringLiteral("Mine")),
         makeImported(6000, QStringLiteral("Other"), QStringLiteral("Song")), // genuinely new
     };
-    QCOMPARE(store.recordImportedListens(rows), 1);
-    QCOMPARE(store.importedListenCount(ListenHistoryStore::ListenBrainz), 1);
+    QCOMPARE(store.recordImportedListens(rows), 2);
+    QCOMPARE(store.importedListenCount(ListenHistoryStore::ListenBrainz), 2);
     QCOMPARE(store.playcountBaselines(ListenHistoryStore::ListenBrainz).size(), 0);
+}
+
+void TestScrobbleBackfill::importedCoordinatesAreScopedAndAtomic()
+{
+    QTemporaryDir dir;
+    const auto file = dir.filePath(u"history.sqlite"_s);
+    auto old = makeImported(1000, u"Artist"_s, u"Title"_s);
+    auto first = old;
+    first.providerAccount = u"first"_s;
+    first.providerRow = u"id:event"_s;
+    auto neighbor = first;
+    neighbor.providerAccount = u"neighbor"_s;
+    auto otherProvider = first;
+    otherProvider.source = u"other-source"_s;
+    const QList rows{old, first, neighbor, otherProvider};
+    {
+        ListenHistoryStore store(file);
+        QCOMPARE(store.recordImportedListens(rows), 4);
+        QCOMPARE(store.importedListenCount(ListenHistoryStore::ListenBrainz), 3);
+
+        auto valid = first;
+        valid.providerRow = u"id:next"_s;
+        auto invalid = first;
+        invalid.providerRow.clear();
+        QCOMPARE(store.recordImportedListens({valid, invalid}), -1);
+        QCOMPARE(store.importedListenCount(ListenHistoryStore::ListenBrainz), 3);
+    }
+    ListenHistoryStore reopened(file);
+    QCOMPARE(reopened.recordImportedListens(rows), 0);
+    QCOMPARE(reopened.importedListenCount(u"other-source"_s), 1);
 }
 
 void TestScrobbleBackfill::playcountBaselineUpsert()
@@ -406,5 +458,284 @@ void TestScrobbleBackfill::matchUnmatchedStaysEmpty()
                                              QStringLiteral("Unknown"), QStringLiteral("Nope")).isEmpty());
 }
 
-QTEST_MAIN(TestScrobbleBackfill)
+namespace {
+
+constexpr qint64 collisionTime = 1700000000;
+
+QJsonObject providerRow(const QString &id, qint64 time, QString msid = u"same-recording"_s,
+                       int inserted = 1)
+{
+    QJsonObject row{{"listened_at", time}, {"recording_msid", msid}, {"inserted_at", inserted},
+        {"track_metadata", QJsonObject{{"artist_name", "Fixture artist"}, {"track_name", "Fixture track"},
+            {"release_name", "Fixture release"}, {"additional_info", QJsonObject{{"token", "discard-this"}}}}}};
+    if (!id.isEmpty()) row["listen_id"] = id;
+    return row;
+}
+
+struct ListenPages {
+    QString account = u"first-account"_s;
+    bool reverse = false;
+    QList<qint64> cursors;
+    int outbound = 0;
+
+    QByteArray answer(QByteArray request)
+    {
+        if (request.startsWith("POST ")) {
+            ++outbound;
+            return "{}";
+        }
+        if (request.contains("/validate-token"))
+            return QJsonDocument(QJsonObject{{"valid", true}, {"user_name", account}}).toJson();
+        if (request.contains("/listen-count")) return R"({"payload":{"count":102}})";
+        if (request.contains("/lastfm"))
+            return R"({"toptracks":{"@attr":{"page":"1","totalPages":"1"},"track":[
+                {"name":"Fixture track","artist":{"name":"Fixture artist"},"playcount":"7"}]}})";
+        const QUrl url = QUrl::fromEncoded(request.split(' ').value(1));
+        const auto cursor = QUrlQuery(url).queryItemValue(u"max_ts"_s).toLongLong();
+        cursors.append(cursor);
+
+        const auto alpha = providerRow(u"alpha"_s, collisionTime);
+        auto beta = providerRow(u"beta"_s, collisionTime);
+        auto betaMetadata = beta["track_metadata"].toObject();
+        betaMetadata["mbid_mapping"] = QJsonObject{{"recording_mbid", QJsonValue::Null}};
+        beta["track_metadata"] = betaMetadata;
+        const auto anonymous = providerRow({}, collisionTime);
+        const auto otherRecording = providerRow({}, collisionTime, u"other-recording"_s);
+        auto ambiguous = providerRow({}, collisionTime);
+        ambiguous.remove("recording_msid");
+        ambiguous.remove("inserted_at");
+        QList<QJsonObject> rows;
+        if (cursor == 0 && account == u"first-account"_s) {
+            for (int n = 0; n < 94; ++n)
+                rows.append(providerRow(u"f%1"_s.arg(n), collisionTime + 10));
+            rows.append({alpha, beta, anonymous, anonymous, otherRecording, ambiguous});
+            if (reverse) std::ranges::reverse(rows);
+        } else if (cursor == collisionTime + 1) {
+            // The provider may repeat an explicit ID with changed metadata.
+            auto changedBeta = beta;
+            changedBeta["track_metadata"] = QJsonObject{{"artist_name", "Fixture artist"},
+                {"track_name", "Updated title"}};
+            auto otherInsertion = anonymous;
+            otherInsertion["inserted_at"] = 2.5;
+            rows = {otherRecording, beta, anonymous, changedBeta, alpha, ambiguous,
+                otherInsertion, providerRow(u"older"_s, collisionTime - 1)};
+        } else if (cursor == 0) {
+            rows = {alpha};
+        }
+        QJsonArray array;
+        for (const auto &row : rows) array.append(row);
+        return QJsonDocument(QJsonObject{{"payload", QJsonObject{{"listens", array}}}}).toJson();
+    }
+};
+
+bool seedHistoricalImport(const QString &file)
+{
+    if (!QDir().mkpath(QFileInfo(file).absolutePath())) return false;
+    const QString connection = u"history-v8-fixture"_s;
+    const auto remove = qScopeGuard([&] { QSqlDatabase::removeDatabase(connection); });
+    auto db = QSqlDatabase::addDatabase(u"QSQLITE"_s, connection);
+    db.setDatabaseName(file);
+    if (!db.open()) return false;
+    QSqlQuery query(db);
+    return query.exec(u"CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"_s)
+        && query.exec(u"INSERT INTO meta VALUES ('schemaVersion','8')"_s)
+        && query.exec(u"CREATE TABLE imported_listens (id INTEGER PRIMARY KEY, source TEXT NOT NULL, "
+            "listened_at INTEGER NOT NULL, title TEXT NOT NULL, artist TEXT NOT NULL, album TEXT, "
+            "mb_recording_id TEXT, matched_track_path TEXT, UNIQUE(source, listened_at, artist, title))"_s)
+        && query.exec(u"INSERT INTO imported_listens VALUES (41,'listenbrainz',1700000000,'Fixture track',"
+            "'Fixture artist','Old release',NULL,'/synthetic-media/01.flac')"_s);
+}
+
+}
+
+void TestScrobbleBackfill::nativeBackfill_data()
+{
+    QTest::addColumn<bool>("selected");
+    QTest::newRow("legacy") << false;
+    QTest::newRow("selected") << true;
+}
+
+void TestScrobbleBackfill::nativeBackfill()
+{
+    QFETCH(bool, selected);
+    const auto evidence = qEnvironmentVariable("MUZAITEN_BACKFILL_EVIDENCE");
+    QTemporaryDir profile(evidence.isEmpty() ? QDir::temp().filePath(u"muzaiten-backfill-XXXXXX"_s)
+                                             : QDir(evidence).filePath(u"backfill-XXXXXX"_s));
+    QVERIFY(profile.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(profile.path()));
+    const auto stores = StoreGeneration::select();
+    const auto legacy = stores.history(false).path();
+    const auto generation = domain::GenerationId::mint();
+    std::optional<domain::HistoryPath> historyPath;
+    if (selected) {
+        const auto pair = domain::HistoryPath::checked(stores.profile(), generation);
+        QVERIFY(pair);
+        historyPath = *pair;
+        std::optional<domain::CoreResult<void>> ready;
+        domain::DomainCoordinator owner(*historyPath, domain::DomainOpen::InitializePair,
+            [&](auto result) { ready = std::move(result); });
+        QTRY_VERIFY(ready && *ready);
+        bool closed = false;
+        owner.close([&] { closed = true; });
+        QTRY_VERIFY(closed);
+    } else {
+        QVERIFY(seedHistoricalImport(legacy));
+        if (!evidence.isEmpty()) QVERIFY(QFile::copy(legacy, profile.filePath(u"prior-history8.sqlite"_s)));
+        ListenHistoryStore before(legacy, ListenHistoryStore::Access::ReadOnly);
+        QVERIFY(before.isOpen());
+        QCOMPARE(before.importedListenCount(ListenHistoryStore::ListenBrainz), 1);
+    }
+
+    ListenPages pages;
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost));
+    connect(&server, &QTcpServer::newConnection, &server, [&] {
+        auto *socket = server.nextPendingConnection();
+        auto input = std::make_shared<QByteArray>();
+        connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+        connect(socket, &QTcpSocket::readyRead, socket, [&, socket, input] {
+            input->append(socket->readAll());
+            if (!input->contains("\r\n\r\n")) return;
+            const auto body = pages.answer(input->left(input->indexOf("\r\n")));
+            socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
+                + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+            socket->disconnectFromHost();
+        });
+    });
+    const auto endpoint = u"http://127.0.0.1:%1"_s.arg(server.serverPort());
+    const auto setup = [&](AppCore &core) {
+        auto *worker = core.m_scrobbleBackfill;
+        QMetaObject::invokeMethod(worker, [worker, endpoint] { worker->setEndpoints(endpoint, endpoint + u"/lastfm"_s); });
+        core.database()->setSetting(ScrobbleSessions::legacyKey(ScrobbleDestinationConfig::listenBrainzId()),
+            u"fixture-backfill-token"_s);
+        core.database()->setSetting(u"lastfm.apiKey"_s, u"fixture-key"_s);
+        ScrobbleDestinationSet disabled = ScrobbleDestinationConfig::defaults();
+        for (auto &destination : disabled.items) destination.enabled = false;
+        core.setScrobbleDestinations(disabled);
+    };
+    const auto start = [&](RuntimeFixture &runtime) {
+        return runtime.start(setup, 10000, selected ? &generation : nullptr);
+    };
+    const auto status = [](RuntimeFixture &runtime) { return runtime.core().backfillStatus(); };
+    const auto carrierCount = [&] {
+        if (!selected) {
+            ListenHistoryStore history(legacy, ListenHistoryStore::Access::ReadOnly);
+            return history.importedListenCount(ListenHistoryStore::ListenBrainz);
+        }
+        const auto history = domain::HistoryStore::open(*historyPath);
+        return history ? static_cast<int>(history->importedListenCount().value_or(0)) : 0;
+    };
+    const auto oldRows = selected ? 0 : 1;
+    {
+        RuntimeFixture runtime;
+        QVERIFY2(start(runtime), qPrintable(runtime.startupError()));
+        Track track;
+        track.path = u"/synthetic-media/01.flac"_s;
+        track.title = u"Fixture track"_s;
+        track.artistName = u"Fixture artist"_s;
+        track.durationMs = 120000;
+        if (!selected) QVERIFY(runtime.core().database()->upsertTrack(track));
+        runtime.core().listenTracker()->listenReached(track, collisionTime);
+        if (!selected) QVERIFY(runtime.flushHistory());
+        QCOMPARE(runtime.core().startBackfill(u"listenbrainz"_s), u"started"_s);
+        QTRY_COMPARE(status(runtime).reachedTs, collisionTime + 1);
+        QCOMPARE(carrierCount(), 100 + oldRows);
+        QVERIFY(runtime.shutdown());
+    }
+    QCOMPARE(pages.cursors, QList<qint64>{0});
+
+    {
+        RuntimeFixture runtime;
+        QVERIFY2(start(runtime), qPrintable(runtime.startupError()));
+        QCOMPARE(runtime.core().startBackfill(u"listenbrainz"_s), u"started"_s);
+        QTRY_VERIFY(!status(runtime).running);
+        QCOMPARE(pages.cursors, (QList<qint64>{0, collisionTime + 1, collisionTime - 1}));
+        QCOMPARE(status(runtime).inserted, 2);
+        QCOMPARE(carrierCount(), 102 + oldRows);
+
+        pages.cursors.clear();
+        pages.reverse = true;
+        QCOMPARE(runtime.core().resetBackfill(u"listenbrainz"_s), u"reset"_s);
+        QCOMPARE(runtime.core().startBackfill(u"listenbrainz"_s), u"started"_s);
+        QTRY_VERIFY(!status(runtime).running);
+        QCOMPARE(status(runtime).inserted, 0);
+        QCOMPARE(pages.cursors, (QList<qint64>{0, collisionTime + 1, collisionTime - 1}));
+
+        pages.cursors.clear();
+        pages.account = u"neighbor-account"_s;
+        QCOMPARE(runtime.core().startBackfill(u"listenbrainz"_s), u"started"_s);
+        QTRY_VERIFY(!status(runtime).running);
+        QCOMPARE(pages.cursors, (QList<qint64>{0, collisionTime}));
+        QCOMPARE(status(runtime).inserted, 1);
+        QCOMPARE(carrierCount(), 103 + oldRows);
+
+        bool ready = false;
+        runtime.core().m_scrobbleSessions->store(ScrobbleDestinationConfig::lastFmId(),
+            ExtensionSecretBackend::SessionMemory, ScrobbleSessions::secret(u"fixture-session"_s),
+            [&](auto result) { ready = result == ScrobbleSessions::Result::Ok; }, {}, u"lastfm-account"_s);
+        QTRY_VERIFY(ready);
+        QCOMPARE(runtime.core().startBackfill(u"lastfm"_s), u"started"_s);
+        QTRY_VERIFY(!status(runtime).running);
+        QCOMPARE(carrierCount(), 103 + oldRows);
+        QVERIFY(runtime.shutdown());
+    }
+
+    QCOMPARE(pages.outbound, 0);
+    if (selected) {
+        const auto history = domain::HistoryStore::open(*historyPath);
+        QVERIFY(history);
+        QCOMPARE(history->listenCount().value(), 104u);
+        QCOMPARE(history->nativeListenCount().value(), 1u);
+        QCOMPARE(history->lineages("imported", 10).value().size(), 3u);
+        const auto deliveryPath = ScrobbleDeliveryPath{stores.scrobbleDelivery(), QString::fromStdString(generation.text())};
+        ScrobbleDeliveryStore delivery(deliveryPath);
+        QVERIFY(delivery.isOpen());
+        std::size_t rowsAtCollision = 0, aggregates = 0, ambiguousRows = 0, decimalRows = 0, nullRows = 0;
+        for (const auto &lineage : history->lineages("imported", 10).value()) {
+            aggregates += history->evidenceFor(*lineage.id, "aggregate-count/1", 10).value().size();
+            for (const auto &record : history->listens(*lineage.id, 128).value().records) {
+                const auto evidenceRows = history->evidenceFor(*record.id, "provider-row/1", 10).value();
+                QCOMPARE(evidenceRows.size(), 1u);
+                QVERIFY(delivery.deliveries(QString::fromStdString(*record.id)).isEmpty());
+                const auto decoded = musicdata::decodeRecord(evidenceRows.front().body);
+                const auto *bytes = musicdata::get<musicdata::Bytes>(musicdata::member(decoded, "value"));
+                QVERIFY(bytes);
+                const auto facts = QJsonDocument::fromJson(QByteArray(reinterpret_cast<const char *>(bytes->data()), bytes->size())).object();
+                const auto source = facts["source_row"].toObject();
+                QVERIFY(!source.isEmpty());
+                QVERIFY(!source.contains("additional_info"));
+                if (source["inserted_at"].toDouble() == 2.5) ++decimalRows;
+                if (source["recording_mbid"].isNull()) ++nullRows;
+                if (!source.contains("recording_msid")) {
+                    ++ambiguousRows;
+                    QVERIFY(!source.contains("listen_id") && !source.contains("inserted_at"));
+                }
+                if (source["listened_at"].toInteger() == collisionTime) {
+                    ++rowsAtCollision;
+                    QCOMPARE(source["track_name"].toString(), u"Fixture track"_s);
+                }
+            }
+        }
+        QCOMPARE(rowsAtCollision, 8u);
+        QCOMPARE(ambiguousRows, 1u);
+        QCOMPARE(decimalRows, 1u);
+        QCOMPARE(nullRows, 1u);
+        QCOMPARE(aggregates, 1u);
+    } else {
+        ListenHistoryStore history(legacy, ListenHistoryStore::Access::ReadOnly);
+        QVERIFY(history.isOpen());
+        QCOMPARE(history.metaValue(u"schemaVersion"_s), u"9"_s);
+        QCOMPARE(history.historyRows(10).size(), 1);
+        QVERIFY(history.historyRows(10).front().deliveries.isEmpty());
+        const auto baseline = history.playcountBaselines(ListenHistoryStore::LastFm);
+        QCOMPARE(baseline.size(), 1);
+        QCOMPARE(baseline.front().count, 7);
+    }
+    if (!evidence.isEmpty()) {
+        profile.setAutoRemove(false);
+        qInfo().noquote() << profile.path();
+    }
+}
+
+QTEST_GUILESS_MAIN(TestScrobbleBackfill)
 #include "test_scrobble_backfill.moc"

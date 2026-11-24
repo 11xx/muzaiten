@@ -64,6 +64,7 @@ class WalCheckpointer;
 // AppCore and its returned services are confined to the owning runtime thread.
 class AppCore final : public QObject {
     friend class LocalFileExplorerTest;
+    friend class TestScrobbleBackfill;
     Q_OBJECT
 
 public:

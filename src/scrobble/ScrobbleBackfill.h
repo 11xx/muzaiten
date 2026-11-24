@@ -76,7 +76,7 @@ public:
 public slots:
     // Import full ListenBrainz history: validate token -> username, then page
     // /1/user/{name}/listens downward by max_ts from the persisted cursor (or
-    // now). Cheap to re-run: INSERT OR IGNORE + cross-dedup make it incremental.
+    // now). Replaying a page preserves the first observation for each coordinate.
     void startListenBrainzImport(const QString &token, const StoreFile &history,
                                  const ScrobbleBackfill::LibraryIndex &index, ScrobblePermit permit = {});
     // Sync Last.fm play counts: page user.getTopTracks(period=overall) and upsert
@@ -110,14 +110,15 @@ private:
     void requestListenBrainzListenCount();
     void requestListenBrainzPage();
     void handleListenBrainzPage();
-    void finishListenBrainzPage(int processed, int inserted, qint64 cursor, int nextDelay);
+    void finishListenBrainzPage(int processed, int inserted, qint64 cursor, bool full, int nextDelay);
 
     // Last.fm flow.
     void requestLastFmPage();
     void handleLastFmPage();
     void finishLastFmPage(int processed, int inserted, qint64 now);
     QString metaValue(const QString &key) const;
-    void setMetaValue(const QString &key, const QString &value);
+    bool setMetaValue(const QString &key, const QString &value);
+    void finishListenBrainzImport(bool reachedKnownHistory);
     void publishPage(Observations rows, std::function<void(int)> completed);
 
     // Rate-limit gap (ms) before the next request, honoring LB response headers

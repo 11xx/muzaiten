@@ -193,8 +193,8 @@ ListenHistoryStore::ListenHistoryStore(const QString &path, Access access)
         SqlUtil::Query query(m_db);
         query.exec(QStringLiteral("PRAGMA query_only=ON"));
         if (!query.exec(QStringLiteral("SELECT value FROM meta WHERE key = 'schemaVersion'")) || !query.next()
-            || query.value(0).toInt() != currentSchemaVersion) {
-            m_lastError = QStringLiteral("Listening history schema is not current");
+            || (query.value(0).toInt() != 8 && query.value(0).toInt() != currentSchemaVersion)) {
+            m_lastError = QStringLiteral("Unsupported listening history schema");
             return;
         }
         m_ready = true;
@@ -349,27 +349,45 @@ ListenHistoryStore::ListenHistoryStore(const QString &path, Access access)
         return;
     }
 
-    // Scrobbler backfill (Stage 0b). Historical listens pulled from a service
-    // (ListenBrainz full export, Last.fm import) land here, NOT in `listens`.
-    // Being a separate table is load-bearing: these rows have no `owed_*`/
-    // `sent_*` flags, so the scrobble-backlog drain can never pick them up and
-    // re-scrobble history muzaiten only mirrored back from the service.
+    const auto imported = QStringLiteral("imported_listens");
+    const bool migrateImports = SqlUtil::tableHasColumn(m_db, imported, QStringLiteral("id"))
+        && !SqlUtil::tableHasColumn(m_db, imported, QStringLiteral("provider_row"));
+    if (migrateImports && !create.exec(QStringLiteral(
+        "ALTER TABLE imported_listens RENAME TO old_imported_listens"))) {
+        m_lastError = create.lastError().text();
+        return;
+    }
+    // Provider observations live apart from local listens and delivery obligations.
     if (!create.exec(QStringLiteral(
         "CREATE TABLE IF NOT EXISTS imported_listens ("
         " id INTEGER PRIMARY KEY,"
-        " source TEXT NOT NULL,"              // 'listenbrainz' | 'lastfm'
-        " listened_at INTEGER NOT NULL,"      // epoch secs
+        " source TEXT NOT NULL,"
+        " listened_at INTEGER NOT NULL,"
         " title TEXT NOT NULL,"
         " artist TEXT NOT NULL,"
         " album TEXT,"
         " mb_recording_id TEXT,"
-        " matched_track_path TEXT,"           // resolved library track; NULL when unmatched
-        " UNIQUE(source, listened_at, artist, title))"))) {
+        " matched_track_path TEXT,"
+        " provider_account TEXT,"
+        " provider_row TEXT,"
+        " provider_evidence BLOB,"
+        " CHECK((provider_account IS NULL) = (provider_row IS NULL)),"
+        " UNIQUE(source, provider_account, provider_row))"))) {
+        m_lastError = create.lastError().text();
+        return;
+    }
+    if (migrateImports && (!create.exec(QStringLiteral(
+        "INSERT INTO imported_listens(id, source, listened_at, title, artist, album, mb_recording_id, matched_track_path) "
+        "SELECT id, source, listened_at, title, artist, album, mb_recording_id, matched_track_path FROM old_imported_listens"))
+        || !create.exec(QStringLiteral("DROP TABLE old_imported_listens")))) {
         m_lastError = create.lastError().text();
         return;
     }
     if (!create.exec(QStringLiteral(
-        "CREATE INDEX IF NOT EXISTS idx_imported_listens_track ON imported_listens(matched_track_path, listened_at)"))) {
+        "CREATE INDEX IF NOT EXISTS idx_imported_listens_track ON imported_listens(matched_track_path, listened_at)"))
+        || !create.exec(QStringLiteral(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_imported_listens_unkeyed "
+        "ON imported_listens(source, listened_at, artist, title) WHERE provider_row IS NULL"))) {
         m_lastError = create.lastError().text();
         return;
     }
@@ -1125,43 +1143,26 @@ int ListenHistoryStore::forgetTrackBehavior(const QStringList &paths, bool inclu
 int ListenHistoryStore::recordImportedListens(const QList<ImportedListen> &rows)
 {
     MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::recordImportedListens");
-    if (!m_db.isOpen() || rows.isEmpty()) {
-        return 0;
-    }
-
-    // Cross-dedup lookup: does an identical (listened_at, artist, title) row
-    // already exist in `listens`? Those are the user's own scrobbles muzaiten
-    // submitted, so importing the service's echo of them would double-count.
-    SqlUtil::Query existing(m_db);
-    existing.prepare(QStringLiteral(
-        "SELECT 1 FROM listens WHERE listened_at = ? AND artist = ? AND title = ? LIMIT 1"));
+    if (!m_db.isOpen()) return -1;
+    if (rows.isEmpty()) return 0;
 
     SqlUtil::Query insert(m_db);
-    insert.prepare(QStringLiteral(
-        "INSERT OR IGNORE INTO imported_listens"
-        "(source, listened_at, title, artist, album, mb_recording_id, matched_track_path) "
-        "VALUES(?, ?, ?, ?, ?, ?, ?)"));
+    if (!insert.prepare(QStringLiteral(
+        "INSERT INTO imported_listens"
+        "(source, listened_at, title, artist, album, mb_recording_id, matched_track_path,"
+        " provider_account, provider_row, provider_evidence) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING"))) {
+        m_lastError = insert.lastError().text();
+        return -1;
+    }
 
     int inserted = 0;
     SqlUtil::Savepoint transaction(m_db, &m_lastError);
-    if (!transaction.active()) return 0;
+    if (!transaction.active()) return -1;
     for (const ImportedListen &row : rows) {
         const QString title = row.title.trimmed();
         const QString artist = row.artist.trimmed();
         if (row.source.isEmpty() || row.listenedAtSecs <= 0 || title.isEmpty() || artist.isEmpty()) {
-            continue;
-        }
-
-        existing.addBindValue(row.listenedAtSecs);
-        existing.addBindValue(artist);
-        existing.addBindValue(title);
-        if (!existing.exec()) {
-            m_lastError = existing.lastError().text();
-            return 0;
-        }
-        const bool ownScrobble = existing.next();
-        existing.finish();
-        if (ownScrobble) {
             continue;
         }
 
@@ -1177,13 +1178,21 @@ int ListenHistoryStore::recordImportedListens(const QList<ImportedListen> &rows)
         insert.addBindValue(row.matchedTrackPath.isEmpty()
                                 ? QVariant(QMetaType(QMetaType::QString))
                                 : QVariant(row.matchedTrackPath));
+        const bool keyed = !row.providerAccount.isEmpty();
+        if (keyed != !row.providerRow.isEmpty()) {
+            m_lastError = QStringLiteral("An imported listen needs both a provider account and row coordinate");
+            return -1;
+        }
+        insert.addBindValue(keyed ? row.providerAccount : QString());
+        insert.addBindValue(keyed ? row.providerRow : QString());
+        insert.addBindValue(row.providerEvidence);
         if (!insert.exec()) {
             m_lastError = insert.lastError().text();
-            return 0;
+            return -1;
         }
         if (insert.numRowsAffected() > 0) ++inserted;
     }
-    if (!transaction.commit()) return 0;
+    if (!transaction.commit()) return -1;
     return inserted;
 }
 
@@ -1293,22 +1302,17 @@ QHash<QString, ListenHistoryStore::TrackAffinityRow> ListenHistoryStore::trackAf
         }
     }
 
-    // Local listens by resolved path.
+    // Affinity uses one signal per path and coarse tuple. Local, imported
+    // and overlapping account observations remain independent in storage.
     SqlUtil::Query listens(m_db);
     if (listens.exec(QStringLiteral(
-            "SELECT path, COUNT(*) FROM listens WHERE path IS NOT NULL AND path <> '' GROUP BY path"))) {
+            "SELECT path, COUNT(*) FROM ("
+            " SELECT path, listened_at, artist, title FROM listens WHERE path IS NOT NULL AND path <> ''"
+            " UNION SELECT matched_track_path, listened_at, artist, title FROM imported_listens"
+            " WHERE matched_track_path IS NOT NULL AND matched_track_path <> ''"
+            ") GROUP BY path"))) {
         while (listens.next()) {
             affinities[listens.value(0).toString()].listenCount += listens.value(1).toInt();
-        }
-    }
-
-    // Imported listens by matched library path (unmatched rows carry NULL).
-    SqlUtil::Query imported(m_db);
-    if (imported.exec(QStringLiteral(
-            "SELECT matched_track_path, COUNT(*) FROM imported_listens "
-            "WHERE matched_track_path IS NOT NULL AND matched_track_path <> '' GROUP BY matched_track_path"))) {
-        while (imported.next()) {
-            affinities[imported.value(0).toString()].listenCount += imported.value(1).toInt();
         }
     }
 
@@ -1340,11 +1344,11 @@ QString ListenHistoryStore::metaValue(const QString &key) const
     return query.value(0).toString();
 }
 
-void ListenHistoryStore::setMetaValue(const QString &key, const QString &value)
+bool ListenHistoryStore::setMetaValue(const QString &key, const QString &value)
 {
     MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::setMetaValue");
     if (!m_db.isOpen()) {
-        return;
+        return false;
     }
     SqlUtil::Query query(m_db);
     query.prepare(QStringLiteral(
@@ -1357,5 +1361,7 @@ void ListenHistoryStore::setMetaValue(const QString &key, const QString &value)
     // Normalize to a non-null empty string so "clear" round-trips through
     // metaValue() as "" like the rest of this API documents.
     query.addBindValue(value.isNull() ? QString(QLatin1String("")) : value);
-    query.exec();
+    if (query.exec()) return true;
+    m_lastError = query.lastError().text();
+    return false;
 }

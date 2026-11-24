@@ -727,7 +727,7 @@ void TestListenHistory::schemaVersionIsCurrent()
     ListenHistoryStore store(dir.filePath(QStringLiteral("history.sqlite")));
     QVERIFY(store.isOpen());
 
-    QCOMPARE(store.metaValue(QStringLiteral("schemaVersion")), QStringLiteral("8"));
+    QCOMPARE(store.metaValue(QStringLiteral("schemaVersion")), QStringLiteral("9"));
 }
 
 void TestListenHistory::destinationsDeliverIndependently()
