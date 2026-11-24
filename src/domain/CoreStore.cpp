@@ -1209,6 +1209,112 @@ CoreResult<void> CoreStore::visitBridgedLocalFile(std::string_view file, std::st
     });
 }
 
+namespace {
+// The persisted projection is ordered by recording. Keep a compact inverse
+// lookup until the placement scan can consume each file's witnesses.
+class LocalCatalogueMemberships {
+public:
+    struct Text {
+        std::uint32_t offset = 0, size = 0;
+    };
+
+private:
+    struct Entry {
+        Text file, canonical, recording, target, release, links, plays;
+    };
+
+public:
+    Text retain(std::string_view value)
+    {
+        if (value.empty()) return {};
+        const auto start = spanStart();
+        append(value);
+        return spanFrom(start);
+    }
+
+    void add(Text file, Text canonical, std::string_view recording, const SourceBinding &binding)
+    {
+        const auto target = retain(binding.target);
+        auto original = target;
+        if (recording == view(canonical)) original = canonical;
+        else if (recording != binding.target) original = retain(recording);
+        const auto release = binding.release ? retain(*binding.release) : Text{};
+        const auto links = retainIds(binding.links);
+        const auto plays = retainIds(binding.playsRecording);
+        entries.push_back({file, canonical, original, target, release, links, plays});
+        checkStorage();
+    }
+
+    void sort()
+    {
+        std::ranges::sort(entries, {}, [this](const Entry &entry) {
+            return std::tuple(view(entry.file), entry.file.offset, entry.target.offset);
+        });
+    }
+
+    std::vector<LocalCatalogueFile::Membership> forFile(std::string_view file) const
+    {
+        using Membership = LocalCatalogueFile::Membership;
+        std::vector<Membership> result;
+        const auto key = [this](const Entry &entry) { return view(entry.file); };
+        auto entry = std::ranges::lower_bound(entries, file, {}, key);
+        while (entry != entries.end() && key(*entry) == file) {
+            SourceBinding binding{std::string(view(entry->target)), ids(entry->links), ids(entry->plays), {}};
+            if (entry->release.size) binding.release.emplace(view(entry->release));
+            result.push_back({std::string(view(entry->canonical)), std::string(view(entry->recording)), std::move(binding)});
+            ++entry;
+        }
+        return result;
+    }
+
+private:
+    static constexpr std::size_t limit = 96 * 1024 * 1024;
+
+    void checkStorage() const
+    {
+        if (bytes.capacity() + entries.capacity() * sizeof(Entry) > limit)
+            fail(CoreErrorCode::ResourceRefused, "Local source memberships exceed the browse memory limit");
+    }
+
+    void append(std::string_view value)
+    {
+        if (value.size() > limit - static_cast<std::size_t>(bytes.size()))
+            fail(CoreErrorCode::ResourceRefused, "Local source memberships exceed the browse memory limit");
+        bytes.append(value.data(), static_cast<qsizetype>(value.size()));
+    }
+
+    std::uint32_t spanStart() const { return static_cast<std::uint32_t>(bytes.size()); }
+    Text spanFrom(std::uint32_t start) const { return {start, spanStart() - start}; }
+
+    std::string_view view(Text text) const { return {bytes.constData() + text.offset, text.size}; }
+
+    Text retainIds(const std::vector<std::string> &values)
+    {
+        const auto start = spanStart();
+        for (const auto &id : values) {
+            if (id.contains('\0')) fail(CoreErrorCode::Storage, "Invalid local source witness ID");
+            append(id);
+            append(std::string_view("\0", 1));
+        }
+        return spanFrom(start);
+    }
+
+    std::vector<std::string> ids(Text text) const
+    {
+        std::vector<std::string> result;
+        for (auto list = view(text); !list.empty();) {
+            const auto end = list.find('\0');
+            result.emplace_back(list.substr(0, end));
+            list.remove_prefix(end + 1);
+        }
+        return result;
+    }
+
+    QByteArray bytes;
+    std::vector<Entry> entries;
+};
+} // namespace
+
 CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<std::string>> &enabledRoots,
     const std::function<void(LocalCatalogueFile)> &visit, const std::function<bool()> &cancelled) const
 {
@@ -1218,56 +1324,78 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
         if (db->version < scannerSourceSchemaVersion)
             fail(CoreErrorCode::MigrationRequired, "Local catalogue browsing requires a Core schema upgrade");
         DirectoryReadCancellation cancel(db->sql, cancelled);
+        cancel.check();
+        if (enabledRoots && enabledRoots->empty()) return;
         const auto &sql = db->sql;
+        std::vector<std::string> prefixes;
+        if (enabledRoots) {
+            prefixes.reserve(enabledRoots->size());
+            for (const auto &root : *enabledRoots) prefixes.push_back(directoryPrefix(root));
+        }
         const auto inScope = [&](std::string_view path) {
-            return !enabledRoots || std::ranges::any_of(*enabledRoots, [&](const auto &root) {
-                return path.starts_with(directoryPrefix(root));
+            return !enabledRoots || std::ranges::any_of(prefixes, [&](const auto &prefix) {
+                return path.starts_with(prefix);
             });
         };
-        std::map<std::string, std::vector<LocalCatalogueFile::Membership>, std::less<>> memberships;
-        std::size_t bytes = 0;
-        const auto charge = [&](std::size_t size) {
-            bytes += size;
-            if (bytes > 96 * 1024 * 1024)
-                fail(CoreErrorCode::ResourceRefused, "Local source memberships exceed the browse memory limit");
-        };
+        LocalCatalogueMemberships memberships;
+        Query play(sql, R"(SELECT k.to_term FROM identity i JOIN link l ON l.rid=i.rid
+            JOIN link_key k ON k.k=l.k WHERE i.public_id=?1)");
         visitSourceGroups(sql, [&](IndexedRecordingSources group) {
-            for (auto &source : group.sources) {
+            LocalCatalogueMemberships::Text canonical;
+            for (const auto &source : group.sources) {
                 const auto *address = std::get_if<LocalSourceAddress>(&source.address);
                 if (!address || address->managedPresent != true || !inScope(address->locator)) continue;
-                for (auto &binding : source.accepted.bindings) {
-                    charge(sizeof(LocalCatalogueFile::Membership) + group.canonical.size() + source.accepted.id.size()
-                        + binding.target.size() + binding.release.value_or("").size());
-                    for (const auto &link : binding.links) charge(sizeof(std::string) + link.size());
-                    for (const auto &link : binding.playsRecording) charge(sizeof(std::string) + link.size());
-                    std::string recording = binding.target;
+                if (canonical.size == 0) canonical = memberships.retain(group.canonical);
+                const auto file = memberships.retain(source.accepted.id);
+                for (const auto &binding : source.accepted.bindings) {
+                    cancel.check();
                     if (binding.release) {
                         if (binding.playsRecording.empty())
                             fail(CoreErrorCode::Storage, "Accepted slot lacks its recording witness");
-                        Query play(sql, R"(SELECT k.to_term FROM identity i JOIN link l ON l.rid=i.rid
-                            JOIN link_key k ON k.k=l.k WHERE i.public_id=?1)", binding.playsRecording.front());
+                        play.bindText(1, binding.playsRecording.front());
                         if (!play.next()) fail(CoreErrorCode::Storage, "Accepted recording witness is missing");
-                        recording = play.text(0);
+                        memberships.add(file, canonical, play.text(0), binding);
+                        play.reset();
+                    } else {
+                        memberships.add(file, canonical, binding.target, binding);
                     }
-                    memberships[source.accepted.id].push_back({group.canonical, std::move(recording), std::move(binding)});
                 }
             }
         }, cancelled);
+        cancel.check();
+        memberships.sort();
         const auto captureJoin = directoryFileSql(db->version).captureJoin;
         Query rows(sql, R"(SELECT r.absolute_path,p.relative_path,i.public_id,p.version,p.mtime_seconds,
             c.recording,c.evidence,c.subject_evidence,i.rid,c.track FROM ops_file_root r
             CROSS JOIN ops_file_placement p ON p.root=r.root
             JOIN identity i ON i.rid=p.file_rid LEFT JOIN ops_file_capture c ON )" + captureJoin
             + " WHERE " + std::string(availableRoot) + " AND " + std::string(eligiblePlacement));
+        Query record(sql, R"(SELECT r.body FROM identity i JOIN record r ON r.rid=i.rid WHERE i.public_id=?1)");
         const auto fields = [&](std::string_view evidence) {
-            Query record(sql, R"(SELECT r.body FROM identity i JOIN record r ON r.rid=i.rid
-                WHERE i.public_id=?1)", evidence);
-            if (!record.next()) return Value{};
-            auto body = decodeRecord(record.bytes(0));
+            record.bindText(1, evidence);
+            auto body = record.next() ? decodeRecord(record.bytes(0)) : Value{};
+            record.reset();
             if (auto *value = editMember(body, "value"))
                 if (auto *result = editMember(*value, "fields")) return std::move(*result);
             return Value{};
         };
+        Query provisional(sql, R"(SELECT e.public_id FROM identity t
+            JOIN track owner ON owner.track_rid=t.rid
+            JOIN identity e ON e.rid=owner.release_rid
+            JOIN ops_file_slot_assertion scanned ON scanned.track_rid=t.rid AND scanned.file_rid=?2
+            JOIN link_head h ON h.rid=scanned.revision_rid
+            JOIN link_key k ON k.k=h.k AND k.state=3
+            WHERE t.public_id=?1 AND NOT EXISTS (
+                SELECT 1 FROM track other WHERE other.release_rid=owner.release_rid AND other.track_rid<>t.rid
+            ) AND NOT EXISTS (
+                SELECT 1 FROM link_key binding JOIN link_head head ON head.k=binding.k
+                JOIN link accepted ON accepted.rid=head.rid AND accepted.state='accepted'
+                WHERE binding.to_rid=t.rid AND binding.relation='file-of' AND binding.state=3
+                    AND head.rid<>scanned.revision_rid
+            ))");
+        Query bare(sql, R"(SELECT r.body FROM identity i JOIN record r ON r.rid=i.rid
+            WHERE i.public_id=?1 AND r.kind='release'
+            AND NOT EXISTS (SELECT 1 FROM track t WHERE t.release_rid=i.rid))");
         while (rows.next()) {
             cancel.check();
             auto path = nativeFilePath(rows.text(0), rows.text(1));
@@ -1286,37 +1414,25 @@ CoreResult<void> CoreStore::visitLocalCatalogue(const std::optional<std::vector<
                 }
                 if (items(member(file.releaseFields, "credits")).empty())
                     file.performerFields = fields(rows.text(6));
-                if (auto node = memberships.extract(file.file)) file.memberships = std::move(node.mapped());
+                file.memberships = memberships.forFile(file.file);
                 // A scanner-created slot has a private assertion on this exact
                 // file. Any independently accepted head or held copy makes the
                 // release a concrete choice, regardless of the writer origin.
                 if (!rows.null(9)) {
-                    Query provisional(sql, R"(SELECT e.public_id FROM identity t
-                        JOIN track owner ON owner.track_rid=t.rid
-                        JOIN identity e ON e.rid=owner.release_rid
-                        JOIN ops_file_slot_assertion scanned ON scanned.track_rid=t.rid AND scanned.file_rid=?2
-                        JOIN link_head h ON h.rid=scanned.revision_rid
-                        JOIN link_key k ON k.k=h.k AND k.state=3
-                        WHERE t.public_id=?1 AND NOT EXISTS (
-                            SELECT 1 FROM track other WHERE other.release_rid=owner.release_rid AND other.track_rid<>t.rid
-                        ) AND NOT EXISTS (
-                            SELECT 1 FROM link_key binding JOIN link_head head ON head.k=binding.k
-                            JOIN link accepted ON accepted.rid=head.rid AND accepted.state='accepted'
-                            WHERE binding.to_rid=t.rid AND binding.relation='file-of' AND binding.state=3
-                                AND head.rid<>scanned.revision_rid
-                        ))", rows.text(9), rows.integer(8));
+                    provisional.bindText(1, rows.text(9));
+                    provisional.bindInteger(2, rows.integer(8));
                     file.scannerEdition = provisional.next() && provisional.text(0) == file.observedRelease;
+                    provisional.reset();
                 } else if (!file.observedRelease.empty()) {
                     // Without a witnessed position the scanner holds only a
                     // bare release and file-scoped evidence, with no layout.
-                    Query bare(sql, R"(SELECT r.body FROM identity i JOIN record r ON r.rid=i.rid
-                        WHERE i.public_id=?1 AND r.kind='release'
-                        AND NOT EXISTS (SELECT 1 FROM track t WHERE t.release_rid=i.rid))", file.observedRelease);
+                    bare.bindText(1, file.observedRelease);
                     if (bare.next()) {
                         const auto release = decodeRecord(bare.bytes(0));
                         const auto *attributes = get<Value::Map>(&release);
                         file.scannerEdition = attributes && attributes->size() == 1 && member(release, "id");
                     }
+                    bare.reset();
                 }
 
             }

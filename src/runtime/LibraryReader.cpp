@@ -307,8 +307,12 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             return track.localCatalogue && !track.localCatalogue->albumKey.isEmpty();
         });
     if (needsBrowse
-        && (owned.browse.revision != revision || owned.browse.roots != roots || owned.browse.showPlaceholders != query.showPlaceholders))
-        owned.browse = makeBrowseIndex(core, std::move(revision), roots, query.showPlaceholders, cancelled);
+        && (owned.browse.revision != revision || owned.browse.roots != roots || owned.browse.showPlaceholders != query.showPlaceholders)) {
+        owned.browse = {};
+        auto refreshed = makeBrowseIndex(core, std::move(revision), roots, query.showPlaceholders, cancelled);
+        if (cancelled()) return {};
+        owned.browse = std::move(refreshed);
+    }
 
     LibraryReader::CatalogueRows result;
     if (query.page == Page::Artists) {
@@ -323,25 +327,24 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
     QSet<QString> acceptedKeys;
     const auto append = [&](const BrowseAlbum &album, const Track *expected) {
         const auto start = result.tracks.size();
-        QSet<QString> acceptedSlots;
+        QSet<QByteArray> acceptedSlots;
         for (const auto &source : album.sources) {
             if (cancelled()) return;
-            const auto &identity = source.identity;
-            if (query.oneFilePerSlot && !identity.slot.isEmpty() && acceptedSlots.contains(identity.slot)) continue;
-            if (expected && (!expected->localFile || expected->localFile->id != source.file
-                || expected->path != source.path || expected->localCatalogue != identity)) continue;
+            if (query.oneFilePerSlot && !source.slot.isEmpty() && acceptedSlots.contains(source.slot)) continue;
+            if (expected && (!expected->localFile || expected->localFile->id.toUtf8() != source.file
+                || expected->path != source.path || expected->localCatalogue != album.identity(source))) continue;
             requireRead(core.visitLocalFile(QFile::encodeName(source.path).toStdString(),
                 {source.file.toStdString(), source.version}, [&](const LocalDirectoryFile &file) {
                     if (file.pending && query.oneFilePerSlot) return;
                     if (expected
                         && (expected->localFile->observed != file.observed || expected->localFile->placementVersion != file.placementVersion))
                         return;
-                    auto track = projectBrowseFile(file, source, album.display);
-                    applyLocalRating(core, track, identity.recording, cancelled);
+                    auto track = projectBrowseFile(file, source, album);
+                    applyLocalRating(core, track, track.localCatalogue->recording, cancelled);
                     if (acceptedKeys.contains(track.selectionKey())) return;
                     budget.accept(sizeof(Track) + 6 * source.path.size() + std::max<qint64>(file.archiveSize, 0));
                     acceptedKeys.insert(track.selectionKey());
-                    if (!identity.slot.isEmpty()) acceptedSlots.insert(identity.slot);
+                    if (!source.slot.isEmpty()) acceptedSlots.insert(source.slot);
                     result.tracks.push_back(std::move(track));
                 }));
         }

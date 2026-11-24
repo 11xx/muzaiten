@@ -32,6 +32,13 @@ retained CTest inventory. `make test-release` runs the publication-labelled
 checks, including installed CLI behavior, package notices, the draft corpus,
 synthetic bridge conversion, and the multi-format file-publication matrix.
 
+The `test_large_catalogue_projection` specialist check reads artists and
+albums from over 100,000 synthetic Core placements, checks the full track
+count across the album summaries, and hydrates a two-track release through
+the same reader. It reports cold artist latency and peak process RSS. Its
+SQLite trace checks zero hydrated media rows for summaries and exactly two
+for the warm release read.
+
 ### Optional Mahaf exchange
 
 The [roundtrip specimen](../tests/musicdata/fixtures/mahaf-roundtrip-v1/README.md)

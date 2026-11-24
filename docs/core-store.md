@@ -425,12 +425,15 @@ including when the visible labels match.
 
 The read worker keeps an in-memory projection of artists, editions and file
 coordinates for one selected installation, catalogue revision and enabled
-source scope. Enumeration reads the persisted accepted-source projection and
+source scope and placeholder setting. Artist and album summaries share their
+keys across placements. The projection stores file coordinates and accepted
+witness IDs compactly and expands them into track identities when a caller
+reads tracks. Enumeration reads the persisted accepted-source projection and
 current observation fields without opening audio files or decompressing tag
-archives. A warm release lookup hydrates only its source rows. A committed
-catalogue or placement change schedules a refresh and supersedes older UI
-requests. The projection is reconstructed from a current Core snapshot
-after restart or a scope change.
+archives. Album summaries and track reads reuse the projection while its
+revision and scope match. A warm release lookup hydrates only its source rows.
+A committed catalogue or placement change schedules a refresh and supersedes
+older UI requests. Each rebuild uses a single current Core snapshot.
 
 Core schema 13 stores a single catalogue revision row. Catalogue and file
 changes advance it in the transaction that owns the change. Scan bookkeeping,

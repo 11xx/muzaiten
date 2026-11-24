@@ -451,6 +451,8 @@
 
 ### Fixed
 
+- The local artist sidebar can display large scanned libraries. Album and
+  track navigation preserve the selected release and file identities.
 - Loading queue flags uses the library reader so Play, Pause and local
   commands remain available while the window opens.
 

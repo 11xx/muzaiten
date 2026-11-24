@@ -62,8 +62,8 @@ QVector<SearchRecord> SelectedSearchSource::read(const std::function<bool()> &ca
                 const auto visited = m_core->visitLocalFile(QFile::encodeName(source.path).toStdString(),
                     {source.file.toStdString(), source.version}, [&](const LocalDirectoryFile &file) {
                         if (file.pending || file.archive.empty()) return;
-                        auto track = projectBrowseFile(file, source, album.display);
-                        applyLocalRating(*m_core, track, source.identity.recording, cancelled);
+                        auto track = projectBrowseFile(file, source, album);
+                        applyLocalRating(*m_core, track, track.localCatalogue->recording, cancelled);
                         if (records.size() + batch.size() >= 300000)
                             throw std::runtime_error("The selected search index exceeds the record limit");
                         batch.push_back(recordFromTrack(track));

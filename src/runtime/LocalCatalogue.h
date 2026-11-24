@@ -14,16 +14,20 @@ namespace muzaiten::domain { struct PlaylistOccurrenceInput; }
 namespace LocalCatalogue {
 struct BrowseFile {
     QString path;
-    QString file;
+    QByteArray file, slot;
     qint64 version;
     int medium, position;
     QString title;
-    LocalCatalogueIdentity identity;
+    QByteArray evidence;
 };
 
 struct BrowseAlbum {
     Album display;
+    QString artistKey;
+    QStringList commonAlbumArtists;
     QVector<BrowseFile> sources;
+
+    LocalCatalogueIdentity identity(const BrowseFile &source) const;
 };
 
 struct BrowseArtist {
@@ -44,7 +48,8 @@ std::optional<std::vector<std::string>> configuredLocalRoots(const Database &lib
 std::pair<Track, MetadataBlob::FullMetadata> projectLocalFile(const muzaiten::domain::LocalDirectoryFile &file, const QString &path);
 BrowseIndex makeBrowseIndex(muzaiten::domain::CoreStore &core, muzaiten::domain::LocalCatalogueRevision revision,
     std::optional<std::vector<std::string>> roots, bool showPlaceholders, const std::function<bool()> &cancelled);
-Track projectBrowseFile(const muzaiten::domain::LocalDirectoryFile &file, const BrowseFile &source, const Album &album);
+Track projectBrowseFile(const muzaiten::domain::LocalDirectoryFile &file, const BrowseFile &source,
+    const BrowseAlbum &album);
 void applyLocalRating(const muzaiten::domain::CoreStore &core, Track &track, const QString &recording,
     const std::function<bool()> &cancelled);
 

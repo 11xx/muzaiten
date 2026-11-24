@@ -92,6 +92,8 @@ public:
     }
 
     void bindText(int index, std::string_view value) { bind(index, value); }
+    void bindInteger(int index, RowId value) { bind(index, value); }
+    void reset() { db.check(sqlite3_reset(statement.get())); }
 
     bool next()
     {

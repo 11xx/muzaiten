@@ -493,7 +493,7 @@ int traceDirectory(unsigned event, void *context, void *statement, void *)
     if (catalogueTrace.measure && QByteArrayView(sqlite3_db_filename(db, "main")).endsWith("/core.sqlite")) {
         if (event == SQLITE_TRACE_PROFILE) {
             ++catalogueTrace.sql;
-            catalogueTrace.vm += sqlite3_stmt_status(sql, SQLITE_STMTSTATUS_VM_STEP, 0);
+            catalogueTrace.vm += sqlite3_stmt_status(sql, SQLITE_STMTSTATUS_VM_STEP, 1);
             if (query.startsWith("SELECT r.absolute_path,p.relative_path,i.public_id")) ++catalogueTrace.enumerations;
         } else if (media && event == SQLITE_TRACE_ROW) {
             ++catalogueTrace.mediaRows;
@@ -569,6 +569,7 @@ private slots:
     void selectedCataloguePanels();
     void freshAlbum_data();
     void freshAlbum();
+    void largeCatalogueProjection();
     void selectedSearch();
     void selectedMpdImport();
     void corePlaylistParity();
@@ -1692,6 +1693,133 @@ void LocalFileExplorerTest::freshAlbum()
     QVERIFY(desktop.shutdown());
 }
 
+void LocalFileExplorerTest::largeCatalogueProjection()
+{
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
+    const QScopeGuard restore([previous] { qputenv("MUZAITEN_STATE_ROOT", previous); });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    QVERIFY(initializePair(stores.profile(), generation));
+    const auto path = domain::CorePath::checked(stores.profile(), generation);
+    QVERIFY(path);
+    const auto root = media.filePath(u"Library"_s);
+    const auto opening = root + u"/Selected/01.wav"_s;
+    const auto finale = root + u"/Selected/02.wav"_s;
+    QVERIFY(taggedAudio(opening, "", "Opening", "1/2", "1/1"));
+    QVERIFY(taggedAudio(finale, "", "Finale", "2/2", "1/1"));
+    QVERIFY(taggedAudio(root + u"/Template/template.wav"_s, "", "Template", "1/1", nullptr));
+    {
+        NavigationFixture desktop({}, RuntimeHost::Mode::Threaded);
+        QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+        desktop.client()->post([root](AppCore &core) { QVERIFY(core.database()->saveScanRoot(scanRoot(root))); });
+        QVERIFY(desktop.drain());
+        QVERIFY(awaitScan(desktop, root));
+        QVERIFY(desktop.shutdown());
+    }
+
+    // Synthetic copies exercise summary cardinality. The narrow read below
+    // hydrates real scanner captures with a native placement and slot witness.
+    {
+        const auto coreFile = QDir(stores.profile().data).filePath(
+            u"generations/"_s + QString::fromStdString(generation.text()) + u"/core.sqlite"_s);
+        sqlite3 *db = nullptr;
+        const int opened = sqlite3_open_v2(QFile::encodeName(coreFile).constData(), &db, SQLITE_OPEN_READWRITE, nullptr);
+        const QScopeGuard close([&] { sqlite3_close(db); });
+        QCOMPARE(opened, SQLITE_OK);
+        const auto seeded = sqlite3_exec(db, R"(
+            BEGIN IMMEDIATE;
+            CREATE TEMP TABLE fixture_files AS
+                WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<100000)
+                SELECT 'file_00000000000000000000'||printf('%06d',n) AS id,
+                    printf('Many/%04d/%0210d/%06d.wav',(n-1)/100,0,n) AS relative_path
+                FROM numbers;
+            CREATE TEMP TABLE fixture_capture AS
+                SELECT p.root,c.* FROM ops_file_placement p JOIN ops_file_capture c ON c.file_rid=p.file_rid
+                WHERE p.relative_path='Template/template.wav' AND c.track IS NULL;
+            INSERT INTO identity(public_id,required_kind) SELECT id,'file' FROM fixture_files;
+            INSERT INTO ops_file_placement(root,relative_path,file_rid,version,byte_size,
+                mtime_seconds,mtime_nanoseconds,present,pending)
+                SELECT c.root,f.relative_path,i.rid,c.version,c.byte_size,c.mtime_seconds,c.mtime_nanoseconds,1,0
+                FROM fixture_files f JOIN identity i ON i.public_id=f.id CROSS JOIN fixture_capture c;
+            INSERT INTO ops_file_capture(file_rid,version,byte_size,mtime_seconds,mtime_nanoseconds,recording,
+                track,assignments,evidence,archive,archive_size,comparable,subject_evidence,observed_at)
+                SELECT p.file_rid,c.version,c.byte_size,c.mtime_seconds,c.mtime_nanoseconds,c.recording,
+                    c.track,c.assignments,c.evidence,c.archive,c.archive_size,c.comparable,c.subject_evidence,c.observed_at
+                FROM fixture_capture c JOIN ops_file_placement p ON p.root=c.root
+                WHERE p.relative_path GLOB 'Many/*';
+            COMMIT;
+        )", nullptr, nullptr, nullptr);
+        QVERIFY2(seeded == SQLITE_OK, sqlite3_errmsg(db));
+        QCOMPARE(sqlite3_changes(db), 100000);
+    }
+
+    QCOMPARE(sqlite3_auto_extension(instrument), SQLITE_OK);
+    const QScopeGuard untrace([] { sqlite3_cancel_auto_extension(instrument); });
+    catalogueTrace.enumerations = 0;
+    catalogueTrace.mediaRows = 0;
+    catalogueTrace.measure = true;
+    const QScopeGuard stop([] { catalogueTrace.measure = false; });
+    LibraryReader reader({stores.library(), stores.playlists(), stores.history(), stores.features()},
+        std::make_shared<const domain::CorePath>(*path), nullptr);
+    QObject requester;
+    Async::Revision revision = 0;
+    using Page = LibraryReader::CatalogueQuery::Page;
+    using Reply = Async::Result<LibraryReader::CatalogueRows>;
+    const auto read = [&](LibraryReader::CatalogueQuery query) {
+        auto reply = std::make_shared<std::optional<Reply>>();
+        reader.localCatalogue(&requester, ++revision, std::move(query), [reply](auto rows) { *reply = std::move(rows); });
+        if (!QTest::qWaitFor([&] { return reply->has_value(); }, 45000))
+            return Reply{.error = {u"timeout"_s, u"Catalogue read timed out"_s}};
+        return std::move(**reply);
+    };
+
+    QElapsedTimer clock;
+    clock.start();
+    const auto artists = read({Page::Artists});
+    QVERIFY2(artists.ok(), qPrintable(artists.error.message));
+    QCOMPARE(artists.value->artists.size(), 1);
+    QCOMPARE(artists.value->artists.first().albumCount, 1002);
+    QCOMPARE(catalogueTrace.enumerations.load(), 1);
+    QCOMPARE(catalogueTrace.mediaRows.load(), 0);
+    struct rusage use {};
+    getrusage(RUSAGE_SELF, &use);
+    qInfo() << "Large synthetic catalogue first artist" << clock.elapsed() << "ms, peak RSS KiB" << use.ru_maxrss;
+
+    const auto &artist = artists.value->artists.first();
+    const auto albums = read({Page::Albums, artist.browseId});
+    QVERIFY2(albums.ok(), qPrintable(albums.error.message));
+    QCOMPARE(albums.value->albums.size(), 1002);
+    int total = 0;
+    QString albumKey;
+    for (const auto &album : albums.value->albums) {
+        total += album.trackCount;
+        if (album.representativeDir == root + u"/Selected"_s) albumKey = album.browseId;
+    }
+    QCOMPARE(total, 100003);
+    QVERIFY(!albumKey.isEmpty());
+    QCOMPARE(catalogueTrace.mediaRows.load(), 0);
+
+    const auto tracks = read({Page::Tracks, artist.browseId, {albumKey}});
+    QVERIFY2(tracks.ok(), qPrintable(tracks.error.message));
+    QCOMPARE(tracks.value->tracks.size(), 2);
+    QCOMPARE(tracks.value->tracks.at(0).path, opening);
+    QCOMPARE(tracks.value->tracks.at(1).path, finale);
+    for (qsizetype i = 0; i < 2; ++i) {
+        const auto &track = tracks.value->tracks.at(i);
+        QCOMPARE(track.discNumber, 1);
+        QCOMPARE(track.trackNumber, i + 1);
+        QVERIFY(track.localCatalogue && !track.localCatalogue->slot.isEmpty());
+        QVERIFY(!track.localCatalogue->sourceLinks.isEmpty() && !track.localCatalogue->playLinks.isEmpty());
+    }
+    QCOMPARE(catalogueTrace.enumerations.load(), 1);
+    QCOMPARE(catalogueTrace.mediaRows.load(), 2);
+}
+
+// The menu action, browse and writer share the selected Core generation.
+// Staged rows stay hidden through a rejected batch, cancellation and reopening.
 void LocalFileExplorerTest::selectedMpdImport()
 {
     QTemporaryDir state, media;
