@@ -97,6 +97,9 @@ and are not restored after restart.
 
 ## Settings worth knowing
 
+- The artist sidebar shows a loading message during its first read. If the
+  read fails, the sidebar displays the error. A completed empty listing shows
+  **No artists in this library.**
 - `Library > Source directories…` — scan-enabled and library-visible roots;
   `Library > Link roots…` maps stored paths to local mounts.
 - `Library > Audio analysis ▸` — run the audio analyzer, choose

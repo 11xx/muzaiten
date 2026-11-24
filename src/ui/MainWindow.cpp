@@ -1635,7 +1635,7 @@ void MainWindow::readLocalCatalogue(QObject *context, LibraryReader::CatalogueQu
             if (ephemeral) request->deleteLater();
             if (epoch != m_catalogueEpoch || !browsingLocalCatalogue()) return;
             if (result.ok()) done(std::move(*result.value));
-            else if (result.status == Async::Status::Failed) showStorageError(result.error.message);
+            else if (result.status == Async::Status::Failed) showLibraryReadError(request, result.error.message);
         });
 }
 
@@ -1645,6 +1645,7 @@ void MainWindow::refreshArtists()
         if (m_catalogueRefresh) m_catalogueRefresh->stop();
         if (m_mainView != MainView::LibraryPanels && m_mainView != MainView::LibraryMusicExplorer) return;
     }
+    m_artistSidebar->setEmptyMessage(QStringLiteral("Loading artists…"));
     const auto source = m_librarySource;
     const bool guessed = guessedPlaceholdersEnabled();
     const auto loaded = [this, source](QVector<Artist> artists) {
@@ -6450,6 +6451,13 @@ void MainWindow::openAddToPlaylistDialog(const QVector<Track> &tracks)
             syncPlaylistBackedQueue(*id);
         });
     });
+}
+
+void MainWindow::showLibraryReadError(QObject *request, const QString &message)
+{
+    if (request == m_artistRequests)
+        m_artistSidebar->setEmptyMessage(QStringLiteral("Could not load artists. %1").arg(message));
+    showStorageError(message);
 }
 
 void MainWindow::showStorageError(const QString &message)

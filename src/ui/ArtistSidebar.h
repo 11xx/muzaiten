@@ -8,6 +8,7 @@
 #include <QVector>
 
 class Artist;
+class QLabel;
 class QListView;
 class QStandardItemModel;
 class QTabBar;
@@ -18,6 +19,7 @@ class ArtistSidebar final : public QWidget {
 public:
     explicit ArtistSidebar(QWidget *parent = nullptr);
 
+    void setEmptyMessage(const QString &message);
     void setArtists(const QVector<Artist> &artists);
     // reveal=false selects without scrolling the item into view, so a background
     // refresh can re-establish selection without disturbing the user's scroll.
@@ -59,6 +61,7 @@ protected:
 private:
     void restyleChrome();
     QTabBar *m_tabBar = nullptr;
+    QLabel *m_emptyMessage = nullptr;
     QListView *m_view = nullptr;
     QStandardItemModel *m_model = nullptr;
     bool m_showAlbumCount = true;

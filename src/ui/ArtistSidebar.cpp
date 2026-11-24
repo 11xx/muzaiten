@@ -12,6 +12,7 @@
 #include <QFrame>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLabel>
 #include <QListView>
 #include <QMenu>
 #include <QPainter>
@@ -133,7 +134,11 @@ ArtistSidebar::ArtistSidebar(QWidget *parent)
     connect(m_tabBar, &QTabBar::currentChanged, this, &ArtistSidebar::librarySourceChanged);
 
     m_model = new QStandardItemModel(this);
-    m_model->appendRow(new QStandardItem(QStringLiteral("Choose a library directory")));
+    m_emptyMessage = new QLabel(QStringLiteral("Loading artists…"), this);
+    m_emptyMessage->setObjectName(QStringLiteral("ArtistListStatus"));
+    m_emptyMessage->setTextFormat(Qt::PlainText);
+    m_emptyMessage->setWordWrap(true);
+    layout->addWidget(m_emptyMessage);
 
     m_view = new QListView(this);
     m_view->setObjectName(QStringLiteral("ArtistList"));
@@ -152,6 +157,12 @@ ArtistSidebar::ArtistSidebar(QWidget *parent)
     });
     connect(m_view, &QListView::customContextMenuRequested, this, &ArtistSidebar::showContextMenu);
     restyleChrome();
+}
+
+void ArtistSidebar::setEmptyMessage(const QString &message)
+{
+    m_emptyMessage->setVisible(m_model->rowCount() == 0);
+    if (m_model->rowCount() == 0) m_emptyMessage->setText(message);
 }
 
 void ArtistSidebar::setArtists(const QVector<Artist> &artists)
@@ -173,6 +184,7 @@ void ArtistSidebar::setArtists(const QVector<Artist> &artists)
         item->setData(m_showAlbumCount, Qt::UserRole + 2);
         m_model->appendRow(item);
     }
+    setEmptyMessage(QStringLiteral("No artists in this library."));
     applyRowHeight();
 
     if (!previousArtist.isEmpty() && selectArtist(previousArtist, /*reveal=*/false)) {

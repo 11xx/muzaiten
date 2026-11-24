@@ -104,10 +104,10 @@ private:
     void readLibrary(QObject *context, Work work, Done done)
     {
         m_libraryReader->read(context, ++m_readRevisions[context], std::move(work),
-            [this, done = std::move(done)](auto result) mutable {
+            [this, context, done = std::move(done)](auto result) mutable {
                 if (result.ok()) done(std::move(*result.value));
                 else if (result.status == Async::Status::Failed)
-                    showStorageError(result.error.message);
+                    showLibraryReadError(context, result.error.message);
             });
     }
     template <typename Work, typename Done>
@@ -129,6 +129,7 @@ private:
         bool resolveSelectedRecordings = false);
     void writeLibrary(LibraryWriter::StoreMask stores,
                       std::function<bool(LibraryWriter::Stores &, QString &)> work, std::function<void()> done = {});
+    void showLibraryReadError(QObject *request, const QString &message);
     void showStorageError(const QString &message);
     void loadTrackAnnotations(const QVector<Track> &tracks, QObject *context);
     void loadTrackAnnotationsForPaths(const QStringList &paths, QObject *context);
