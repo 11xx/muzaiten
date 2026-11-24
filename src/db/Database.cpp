@@ -370,7 +370,7 @@ bool Database::open(const QString &path)
     pragma.exec(QStringLiteral("PRAGMA cache_size=-%1").arg(kInteractiveCacheKiB));
 
     if (!migrate()
-        || !execSql(pragma, QStringLiteral("SELECT 1 FROM sqlite_schema "
+        || !execSql(pragma, QStringLiteral("SELECT 1 FROM sqlite_master "
                                           "WHERE type = 'index' AND name = 'idx_tracks_missing_path'"), &m_lastError)) {
         return false;
     }
