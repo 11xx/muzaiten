@@ -56,6 +56,9 @@ add_test(NAME test_extension_destination COMMAND test_extension_destination jour
     artworkCache artworkJourney artworkOwnership artworkVisibleWindow)
 set_tests_properties(test_extension_destination PROPERTIES
     TIMEOUT 50 ENVIRONMENT "MUZAITEN_DESTINATION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_destination_fixture.py")
+add_test(NAME test_now_playing_artwork COMMAND test_extension_destination nowPlayingArtwork)
+set_tests_properties(test_now_playing_artwork PROPERTIES TIMEOUT 50 ENVIRONMENT
+    "MUZAITEN_DESTINATION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_destination_fixture.py;MUZAITEN_DEMO_SILENT_AUDIO=1")
 
 add_executable(test_extension_sign_in test_extension_sign_in.cpp)
 target_link_libraries(test_extension_sign_in PRIVATE muzaiten_app muzaiten_ui_app Qt6::Network Qt6::Test)
