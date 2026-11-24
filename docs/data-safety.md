@@ -238,6 +238,16 @@ possibly incomplete or unsynced. The export never removes whatever occupies the
 name at that point, so a file another process placed there survives. A later
 export without `--replace` refuses that file.
 
+### Local analysis retention and loss
+
+Keeping `features.sqlite` and its SQLite sidecars with the profile preserves
+source-qualified local analysis across Core and History selection. The file
+may contain local paths, content keys, audio fingerprints and embeddings.
+MLB, MZT and MHM do not carry that database. If it is lost, the file inventory,
+content groups, fingerprints, embeddings and neighbor graph must be rebuilt.
+A v1 scalar pack can restore compatible scalar measurements for matching
+representative decode hashes after the destination has indexed its files.
+
 ### Local scalar feature-pack files
 
 `muzaiten-features pack export|import FILE` exchanges local
@@ -378,6 +388,46 @@ Application-owned state belongs under XDG locations:
 Any future feature that writes to the library must stay explicit, previewed,
 narrowly scoped, verified after write, and tested against disposable fixture
 files before it is enabled for a real library.
+
+## Recovery points for an isolated installation
+
+The desktop asks where to keep recovery points when an explicitly selected
+Core and History installation has no saved choice. Pick a location and
+Muzaiten creates a private **Muzaiten Recovery** directory there. Using the
+music folder puts the recovery points on the same volume as the music.
+Losing or disconnecting that volume affects both. **No recovery folder**
+remembers your decision. Closing the chooser leaves the decision open.
+**Settings → Recovery folder…** lets you choose another location or stop
+automatic recovery. Points in the previous folder stay available.
+
+Muzaiten pins a settled Core and History cut, then writes and verifies the
+archive while the writers continue. Changes are grouped after two seconds
+of quiet. During continuous changes the next attempt becomes due after
+60 seconds, with one operation in progress at a time. The completion time
+belongs to the last verified publication. **Current** means that cut matches
+the live Core, History and paired frontiers. An old point can still be current.
+A failed or cancelled operation leaves its previously verified point in
+place. When the selected volume returns, the app checks it before resuming.
+
+When a folder chain reaches its segment limit, the writer tries a standalone
+root and then a consolidated child with a verified ancestor prefix. A
+candidate must verify against its exact ancestors before it can become
+current. If rollover is refused, the previous chain remains recoverable.
+**Export one file…** verifies a standalone bundle at a new path and refuses
+to replace an existing file. It reports a refusal when the selected content
+requires ancestor material.
+
+**Restore…** verifies the points in a recovery folder and identifies each by
+installation, generation and SHA-256. Choosing a prefix requires accepting
+the later material it omits. Restoring to a new isolated installation creates
+and reopens a writable pair. Restoring to an existing closed isolated
+installation previews the resulting history, genre curation and any listener
+reconciliation before creating a new generation there. The prior generation
+stays in place. **Inspect surviving store…** compares a closed copy of a
+single store with the chosen point and reports the cut relation and
+uncertainties. Keep the original store and its sidecars. A verified archive
+has passed archive checks. A writable pair is verified separately when
+restored, subject to disk, staging and record limits.
 
 ## Legacy recovery specimen
 

@@ -71,9 +71,9 @@ null value.
 
 Offline search, genre reports, taste exports and radio learning use the
 selected catalogue and History. Selected search JSON includes portable
-recording, file, release and slot IDs when available. Duplicate groups
-combine the analysis store's group membership with files from the selected
-catalogue. `pin-copy` and `unpin-copy` edit the selected Core store and require
+recording, file, release and slot IDs when available. Duplicate groups and
+semantic search use source-qualified audio analysis with files from the
+selected catalogue. `pin-copy` and `unpin-copy` edit the selected Core store and require
 exclusive write access to that pair.
 
 ### Portable library data
@@ -174,8 +174,10 @@ once the session's background preparation finishes: `radio: started` /
 `mix: started` when it replaced the queue, `radio: unknown-artist`,
 `mix: empty-pool` or `radio: unavailable-taste-seed` when it could not start,
 and `canceled` when a later start or `stop-radio` replaced it first.
-`start-radio` answers at once, since its seed starts playing immediately. The tuning, learning, genre, and alias commands run client-side,
-with no running app needed. `radio-weights` edits the named profiles in
+`start-radio` answers at once, since its seed starts playing immediately.
+Tuning, learning, and genre curation also work offline. With a selected Core
+generation, genre edits use the active owner when the desktop is running.
+`radio-weights` edits the named profiles in
 `radio-profiles.json`: `set` changes the active
 profile, `save` snapshots it under a name, `apply` selects a profile, and
 `list` and `remove` manage saved profiles. Changes take effect when muzaiten
@@ -500,7 +502,9 @@ isolated Core and History generation. Use an existing owner-only folder and the
 same isolated environment used for offline library commands. The desktop owner
 must be closed to let the offline command acquire the generation lease.
 The command prints the published frontiers, generation digests and capture metrics
-as JSON. An unchanged cut reuses its existing manifest.
+as JSON. An unchanged cut reuses its existing manifest. Genre alias edits and
+radio exclusion edits in the selected generation can advance the Core frontier
+on their own.
 
 `advance` keeps its capture inventory in local, temporary SQLite storage. Each
 lineage has one owned publication slot. The next writer reclaims interrupted
@@ -529,5 +533,133 @@ lossless standalone root before publication can advance.
 
 `muzaitenctl checkpoint verify /absolute/private-folder INSTALLATION CORE_ORIGIN HISTORY_ORIGIN`
 uses the lineage in the publication reply to verify the exact chain from a
-fresh process. Neither source database is required. Resource refusal exits
-with status 3. The checkpoint commands provide read and publication operations.
+fresh process. Neither source database is required.
+
+`muzaitenctl checkpoint discover /absolute/private-folder` finds published
+lineages with no profile or source databases. Its JSON lists each installation
+and pair of origins, the state of its current manifest, and the best verified
+points. A point includes its exact tip generation and MLB trailer SHA-256,
+Core, History and pair frontiers, and capture time. `local_listener: null`
+means the verified headers did not identify the listener.
+
+A `current` point verifies through the current manifest. A `retained` point
+verifies through a complete previous manifest. A `prefix` point verifies an
+earlier cut in a manifest's chain and has no separate completion time. When
+the current chain is damaged, `unverified_current_suffix` identifies the
+segments from the first failure onward. A point's `unrecovered_suffix` lists
+the segments beyond that selected tip through `suffix_through`. A `null`
+suffix means the available manifests cannot establish the difference. Several
+points can appear when their verified cuts cannot be ordered.
+
+To identify a point explicitly, pass its lineage and `tip` values to
+`muzaitenctl checkpoint inspect /absolute/private-folder INSTALLATION CORE_ORIGIN HISTORY_ORIGIN GENERATION SHA256`.
+Inspection verifies the requested generation and lowercase digest again.
+Discovery and inspection only read the recovery folder. They exit with
+status 3 on a resource limit, 4 if publication changed the folder during
+the read, and 130 on cancellation. Inspection exits with status 1 if the
+requested point cannot be verified.
+
+Use the exact inspected choice to restore your own library into an isolated
+profile. The destination must be absent and its parent must be an existing
+owner-only directory. Use a path outside the source folder and the running
+profile.
+
+```sh
+muzaitenctl checkpoint restore /private/recovery INSTALLATION CORE_ORIGIN HISTORY_ORIGIN \
+  GENERATION SHA256 /private/rehearsal/restored OPERATION_ID --own-library
+```
+
+Use `--accept-prefix` when the choice omits a known or reported suffix. Supply
+`--listener LISTENER_ID` for a checkpoint whose verified headers do not identify
+the local listener. Choose a stable operation ID for this destination using
+letters, digits, hyphens or underscores. If the reply is lost, repeat the same command to recover its original receipt and installed IDs.
+The installed generation and listener appear in the JSON reply. Select the new
+pair in an isolated process using `MUZAITEN_STATE_ROOT` set to the destination and
+`MUZAITEN_STORE_GENERATION` set to the returned `installed.installation`.
+
+Restore verifies the selected chain against the checkpoint budgets, including
+512 MiB of serialized input, 2 GiB of decoded input and a 1,280 MiB verifier
+memory budget. It stages the entire chain in a temporary SQLite database
+with a shared 2 GiB limit for records, identity witnesses and indexes.
+Writable admission uses records of up to 1 MiB and requires additional
+space for the staged Core and History pair. A verified point can still
+exceed a restore stage or writable admission limit.
+
+The command publishes the complete profile via a no-replace directory rename
+and writes `data/generations/selected.cbor` pointing to the installed
+generation. Cancellation before the rename leaves the destination absent.
+Before allocating the staged pair, the restore records its exact staging
+directory, device, inode and minted generation under the destination parent
+lock. A subsequent retry reclaims only that verified interrupted stage while
+preserving already published destinations and unrelated sibling directories,
+then builds a fresh pair or returns the published outcome.
+
+To preview restoring a verified checkpoint into an existing isolated profile
+without modifying either the source or destination:
+
+```sh
+muzaitenctl checkpoint preview /private/recovery INSTALLATION CORE_ORIGIN HISTORY_ORIGIN \
+  GENERATION SHA256 /private/rehearsal/profile [--prior-generation LOCALGEN] [--accept-prefix] [--listener LISTENER_ID]
+```
+
+Preview is strictly read-only. When `--prior-generation` is omitted, it reads
+`data/generations/selected.cbor`. The JSON output reports the current local
+listener, whether the verified source header identifies its local listener
+(`source_listener_known` and `source_listener`, which is `null` when unknown),
+all observed local and source listeners with roles (`local`, `source_local`,
+`foreign` or `unknown`), personal ratings and preferences (distinguishing
+equal scores, competing heads and causal resolution), foreign annotations that
+stay outside local ownership, and listen counts. The `genre_curation` field
+shows which radio genre aliases and exclusions the activated library will use.
+A checkpoint that captured those settings supplies its complete set, including
+an explicit clear. `replace_prior` means this set differs from the existing
+library’s set. A checkpoint that omitted the setting preserves the existing
+set (`keep_prior`), or reports `uncaptured` if neither library has one.
+
+To activate a verified checkpoint into an existing isolated profile as a fresh
+generation while preserving the prior generation untouched:
+
+```sh
+muzaitenctl checkpoint activate /private/recovery INSTALLATION CORE_ORIGIN HISTORY_ORIGIN \
+  GENERATION SHA256 /private/rehearsal/profile PRIOR_GENERATION OPERATION_ID --own-library \
+  [--link-listeners | --keep-separate] [--accept-prefix] [--listener LISTENER_ID]
+```
+
+Activation pins the exact source digest, prior generation and operation ID.
+When the source and local listeners differ or the source listener is unknown,
+the caller must explicitly confirm `--link-listeners` (adding `--listener ID`
+when the source header omits its local listener) or `--keep-separate`. Only an
+explicit `--link-listeners` confirmation mints an accepted `same-listener`
+link, and foreign listeners remain strictly separate. Activation refuses with
+exit status 4 while a running `muzaiten` instance holds `state/muzaiten.lock`
+or a coordinator holds the prior generation lease, and refuses stale
+confirmations whose `PRIOR_GENERATION` no longer matches `selected.cbor`.
+An exact retry with the same pinned arguments and `OPERATION_ID` replays the
+published activation receipt. Open the activated generation in an isolated
+process by setting `MUZAITEN_STATE_ROOT` to the profile and
+`MUZAITEN_STORE_GENERATION=selected` (or the returned `installed.installation`).
+
+To inspect a single surviving `core.sqlite` or `history.sqlite` file against a
+verified checkpoint cut without activating a profile or modifying the surviving
+store, run:
+
+```sh
+muzaitenctl checkpoint survivor /private/recovery INSTALLATION CORE_ORIGIN HISTORY_ORIGIN \
+  GENERATION SHA256 /private/survivor/core.sqlite [--expect core|history] [--accept-prefix] \
+  [--max-changes N] [--max-pending N] [--scratch /private/scratch] [--lease /private/gen.lock]
+```
+
+The command requires no active profile and no selected writable pair. It refuses
+active writers before creating any temporary copy, builds a private closed
+working copy in disk-backed scratch storage (`--scratch`, or a private
+`muzaiten-survivor-scratch` folder under `XDG_CACHE_HOME` / `~/.cache`), and
+never writes, adopts or splices the surviving store (`splice_permitted` is
+always `false`). The JSON report matches `checkpoint inspect` for the selected
+cut, reports `relation` (`at_cut`, `ahead_of_cut`, `behind_cut`,
+`conflicting_lineage` or `divergent`), summarizes exact change and in-flight
+totals independent of sample caps, and omits private write-acknowledgement
+tokens and raw commands. Pass `--accept-prefix` when the selected cut omits a
+later suffix. Exit status is `0` on completion, `1` on verification, path or
+argument refusal, `3` on a resource or output-cap limit, `4` when an active
+writer owns or mutates the surviving store, and `130` on cancellation. See
+[checkpoint-survivor.md](checkpoint-survivor.md) for the full comparison rules.

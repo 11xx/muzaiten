@@ -156,6 +156,19 @@ try {
     return std::unexpected(CoreError{CoreErrorCode::Storage, failure.what()});
 }
 
+std::unique_ptr<FeatureStore> analysis(const FeatureStore &store, const Files &files)
+{
+    QList<FeatureStore::SelectedFile> selected;
+    selected.reserve(files.size());
+    for (const auto &file : files) {
+        const auto &track = file.track;
+        const auto &identity = track.localFile;
+        if (identity && identity->placementVersion > 0)
+            selected.push_back({track.path, identity->observed});
+    }
+    return store.forSelectedFiles(selected);
+}
+
 bool flag(const CoreStore &core, const Track &track, RadioAnnotation key)
 {
     if (!track.localFile || !track.localCatalogue) return false;

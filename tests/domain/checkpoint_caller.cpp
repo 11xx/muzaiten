@@ -1,11 +1,13 @@
 #include "ProcessCoordinator.h"
 
 #include "domain/Checkpoint.h"
+#include "domain/CheckpointRestore.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 #include "musicdata/Twin.h"
 
 #include <QCoreApplication>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSemaphore>
@@ -388,9 +390,36 @@ void bench(DomainCoordinator &owner, const std::filesystem::path &directory, uns
     std::cout << lineage.installation << ' ' << lineage.coreOrigin << ' ' << lineage.historyOrigin << '\n';
 }
 
+void restoreControl(int argc, char **argv)
+{
+    require(argc == 11, "Expected source, destination, control, lineage, point and listener");
+    const auto digest = QByteArray::fromHex(argv[9]);
+    RestoreCheckpoint request{argv[1], argv[2], {argv[5], argv[6], argv[7]}, {argv[8], {}},
+        "restore-control", argv[10]};
+    require(digest.size() == std::ssize(request.point.digest), "Expected a checkpoint digest");
+    std::ranges::copy(digest, request.point.digest.begin());
+    CheckpointLimits limits;
+    const bool cancel = std::string_view(argv[4]) == "cancel";
+    if (!cancel) limits.scratchBytes = std::stoull(argv[4]);
+    const auto owner = request.destination.parent_path() / ".muzaiten-restore.owner";
+    const auto result = restoreCheckpoint(request, limits, [&] {
+        return cancel && std::filesystem::exists(owner);
+    });
+    if (result) throw std::runtime_error("Restore control unexpectedly published a destination");
+    require(result.error().code == (cancel ? CoreErrorCode::Cancelled : CoreErrorCode::ResourceRefused),
+        result.error().detail.c_str());
+    require(!std::filesystem::exists(request.destination) && !std::filesystem::exists(owner),
+        "Restore control left a partial destination");
+    std::cout << result.error().detail << '\n';
+}
+
 int run(int argc, char **argv)
 {
     require(argc >= 4, "Expected isolated root, generation and command");
+    if (std::string_view(argv[3]) == "restore-control") {
+        restoreControl(argc, argv);
+        return 0;
+    }
     qputenv("MUZAITEN_STATE_ROOT", argv[1]);
     const auto path = take(HistoryPath::checked(AppPaths::resolveProfile(), take(GenerationId::parse(argv[2]))));
     const std::string_view command(argv[3]);
@@ -428,6 +457,36 @@ int run(int argc, char **argv)
         const auto places = take(store.playlistOccurrences(argv[4]));
         require(places.size() == 1, "Expected a playlist with exactly one place");
         std::cout << textMember(places.front().body, "id") << '\n';
+    } else if (command == "restored") {
+        const auto core = take(CoreStore::open(path.corePath()));
+        const auto history = take(HistoryStore::open(path));
+        const auto current = take(core.currentQueue());
+        QJsonObject report{{"listens", qint64(take(history.listenCount()))},
+            {"saved", qint64(take(core.savedQueues()).size())},
+            {"outside", bool(take(core.find(secondRecording)))},
+            {"sources", qint64(take(core.recordingSources(recordingId)).size())},
+            {"pending", bool(take(history.nextNativeListenAssociation(take(history.installation()).frontier)))}};
+        if (current) {
+            QJsonArray places;
+            const auto page = take(core.currentQueuePage(0, 16));
+            require(page.has_value(), "Restored current queue did not reopen");
+            for (const auto &place : *page)
+                places.append(QString::fromStdString(std::string(textMember(place.body, "id"))));
+            report.insert("current", QJsonObject{{"index", qint64(current->metadata.currentIndex)},
+                {"next", qint64(current->metadata.playNextIndex)}, {"places", places}});
+        }
+        if (argc == 5) {
+            if (std::string_view(argv[4]).starts_with("occurrence_")) {
+                report.insert("held_place", take(core.holdsOccurrence(argv[4])));
+            } else {
+                const auto place = take(history.listenOccurrence(argv[4]));
+                report.insert("occurrence", place ? QJsonValue(QString::fromStdString(*place)) : QJsonValue::Null);
+            }
+        }
+        std::cout << QJsonDocument(report).toJson(QJsonDocument::Compact).constData() << '\n';
+    } else if (command == "edit-restored-rating") {
+        const auto state = take(take(CoreStore::open(path.corePath())).installation());
+        edit(*owner, TypeId::mint("edit").format(), EditAnnotation{state.listener, recordingId, 100'000, RatingEdit{87}});
     } else if (command == "revoke") {
         edit(*owner, "revoke-trust", SetOriginTrust{actor, UserTrust::Revoke});
     } else if (command == "scale") {
@@ -436,6 +495,17 @@ int run(int argc, char **argv)
     } else if (command == "bench") {
         require(argc == 6, "Expected bench folder and run count");
         bench(*owner, argv[4], static_cast<unsigned>(std::stoul(argv[5])));
+    } else if (command == "rollover") {
+        require(argc == 5, "Expected output folder");
+        const auto outcome = take(await<CheckpointOutcome>([&](auto done) {
+            take(checkpoint(*owner, owner.get(), argv[4], CheckpointMode::Rollover, std::move(done)));
+        }));
+        std::cout << (outcome.published ? "published" : "reused") << ' ' << outcome.manifest.segments.size() << '\n';
+    } else if (command == "export-file") {
+        require(argc == 5, "Expected export file");
+        take(await<CheckpointFileExportOutcome>([&](auto done) {
+            take(exportCheckpointFile(*owner, owner.get(), argv[4], std::move(done)));
+        }));
     } else if (command == "interrupt" || command == "pause") {
         require(argc == 6, "Expected interruption folder and phase");
         const auto phase = static_cast<CheckpointPhase>(std::stoi(argv[5]));

@@ -126,6 +126,11 @@ Carrier traverseDocument(std::istream &input, StructureOptions options, RecordVi
     std::optional<std::uint64_t> *remaining)
 try {
     FrameReader reader(input, options.decodedBudget);
+    struct BudgetReport {
+        FrameReader &reader;
+        std::optional<std::uint64_t> *remaining;
+        ~BudgetReport() { if (remaining) *remaining = reader.remainingDecodedBudget(); }
+    } budget{reader, remaining};
     if (visitor)
         visitor->begin(reader.carrier());
     Ordering ordering(reader.carrier());
@@ -171,8 +176,6 @@ try {
         g_checksum_get_digest(hash.get(), digest.data(), &size);
         visitor->finish(digest);
     }
-    if (remaining)
-        *remaining = reader.remainingDecodedBudget();
     return reader.carrier();
 } catch (const std::bad_alloc &) {
     throw CodecError("RESOURCE-REFUSED");

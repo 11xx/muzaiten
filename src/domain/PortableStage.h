@@ -14,6 +14,9 @@ class PortableStage final : private musicdata::RecordVisitor {
 public:
     explicit PortableStage(const ImportPortable &command, const PortableStop &stop);
 
+    using VerifiedRead = std::function<void(musicdata::RecordVisitor &)>;
+    PortableStage(const VerifiedRead &read, std::uint64_t scratchBytes);
+
     const Database &rows() const { return staging; }
     musicdata::Carrier carrier() const { return format; }
     const musicdata::Digest &digest() const { return tip; }
@@ -27,6 +30,7 @@ private:
     void charge(std::size_t bytes);
     void flush();
 
+    const bool ownCheckpoint = false;
     Database staging{{}, true};
     std::optional<Transaction> batch;
     musicdata::Carrier format = musicdata::Carrier::Mzt;

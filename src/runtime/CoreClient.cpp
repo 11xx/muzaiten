@@ -163,6 +163,7 @@ CoreClient::CoreClient(RuntimeHost &host, QObject *parent)
     connect(&host, &RuntimeHost::scanProgress, this, &CoreClient::scanProgress);
     connect(&host, &RuntimeHost::scanFinished, this, &CoreClient::scanFinished);
     connect(&host, &RuntimeHost::localCatalogueChanged, this, &CoreClient::localCatalogueChanged);
+    connect(&host, &RuntimeHost::recoveryFolderChanged, this, &CoreClient::recoveryFolderChanged);
     connect(&host, &RuntimeHost::scanBusyChanged, this, &CoreClient::scanBusyChanged);
     connect(&host, &RuntimeHost::libraryChanged, this, &CoreClient::libraryChanged);
     connect(&host, &RuntimeHost::playlistsChanged, this, &CoreClient::playlistsChanged);
@@ -290,6 +291,25 @@ void CoreClient::exportPortable(QObject *context, muzaiten::domain::ExportPortab
         return QJsonObject{};
     }, [finish](Async::Result<QJsonObject> result) {
         if (!result.ok()) finish({{QStringLiteral("error"), QStringLiteral("Portable export is unavailable")}});
+    });
+}
+
+void CoreClient::editGenreSettings(QObject *context, muzaiten::domain::GenreSettingsEdit edit,
+    std::function<void(QString)> done)
+{
+    const auto finish = [context = QPointer(context), done = std::move(done)](QString error) {
+        if (!context) return;
+        QMetaObject::invokeMethod(context, [context, done, error = std::move(error)] {
+            if (context) done(error);
+        }, Qt::QueuedConnection);
+    };
+    query(context, [edit = std::move(edit), finish](AppCore &core) mutable {
+        core.editGenreSettings(std::move(edit), &core, [finish](auto result) {
+            finish(result ? QString{} : QString::fromStdString(result.error().detail));
+        });
+        return QJsonObject{};
+    }, [finish](Async::Result<QJsonObject> result) {
+        if (!result.ok()) finish(result.error.message);
     });
 }
 

@@ -1,4 +1,5 @@
 #include "reco/TasteProfile.h"
+#include "reco/GenreCuration.h"
 
 #include "core/FoldKey.h"
 #include "core/GenreTags.h"
@@ -33,6 +34,8 @@ bool libraryCandidates(const StoreFile &libraryFile, const QString &featuresPath
     }
     QVector<TrackScorer::Candidate> &tracks = *candidates;
     tracks.clear();
+    FeatureStore rawFeatures(featuresPath);
+    std::unique_ptr<FeatureStore> selectedFeatures;
     {
         Database library(QStringLiteral("taste-export-%1").arg(QUuid::createUuid().toString()));
         const auto unreadable = [error](const QString &reason) {
@@ -44,11 +47,16 @@ bool libraryCandidates(const StoreFile &libraryFile, const QString &featuresPath
         }
         QVector<RadioCandidateRow> rows;
         QSet<QString> noLearn;
+        muzaiten::domain::GenreSettings settings;
         if (selected) {
             auto core = SelectedRadioLibrary::CoreStore::open(*selected);
             if (!core) return unreadable(QString::fromStdString(core.error().detail));
+            auto selectedSettings = core->genreSettings();
+            if (!selectedSettings) return unreadable(QString::fromStdString(selectedSettings.error().detail));
+            settings = std::move(*selectedSettings);
             auto files = SelectedRadioLibrary::read(*core, library);
             if (!files) return unreadable(QString::fromStdString(files.error().detail));
+            selectedFeatures = SelectedRadioLibrary::analysis(rawFeatures, *files);
             for (const auto &file : *files) {
                 if (!SelectedRadioLibrary::flag(*core, file.track, SelectedRadioLibrary::RadioAnnotation::NoLearn))
                     rows.push_back(SelectedRadioLibrary::candidateRow(file));
@@ -57,9 +65,9 @@ bool libraryCandidates(const StoreFile &libraryFile, const QString &featuresPath
             QString reason;
             if (!library.libraryRadioRows(&rows, &reason)) return unreadable(reason);
             noLearn = library.flaggedPaths(Database::TrackFlag::NoLearn);
+            settings = GenreCuration::legacySettings(library);
         }
-        const auto aliases = library.genreAliases();
-        const auto ignored = library.ignoredRadioGenres();
+        const auto &[aliases, ignored] = settings;
         tracks.reserve(rows.size());
         for (const RadioCandidateRow &row : rows) {
             if (noLearn.contains(row.path)) {
@@ -78,7 +86,7 @@ bool libraryCandidates(const StoreFile &libraryFile, const QString &featuresPath
             tracks.append(track);
         }
     }
-    FeatureStore features(featuresPath);
+    const auto &features = selectedFeatures ? *selectedFeatures : rawFeatures;
     QStringList paths;
     paths.reserve(tracks.size());
     for (const auto &track : tracks) {

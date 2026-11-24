@@ -163,6 +163,8 @@ public:
         std::function<void(QJsonObject)> done);
     void exportPortable(QObject *context, muzaiten::domain::ExportPortable command,
         std::function<void(QJsonObject)> done);
+    void editGenreSettings(QObject *context, muzaiten::domain::GenreSettingsEdit edit,
+        std::function<void(QString)> done);
     void submitPlaylist(QObject *context, muzaiten::domain::PlaylistCommand command,
         std::function<void(QString, QStringList, QString)> done);
     void openCatalogue(QUuid route, quint64 serial, QString extension, QString destination);
@@ -187,6 +189,7 @@ signals:
     void scanProgress(ScanProgress value);
     void scanFinished(ScanOutcome value);
     void localCatalogueChanged();
+    void recoveryFolderChanged();
     void scanBusyChanged(bool busy);
     void libraryChanged();
     void playlistsChanged();

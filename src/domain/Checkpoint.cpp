@@ -8,10 +8,11 @@
 #include <QDateTime>
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <fcntl.h>
-#include <fstream>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <tuple>
 #include <unistd.h>
 
 namespace muzaiten::domain {
@@ -25,6 +26,9 @@ namespace fs = std::filesystem;
 
 constexpr auto maxSegments = 16u;
 constexpr auto manifestLimit = 32u * 1024;
+constexpr auto maxDiscoveryEntries = 32768u;
+constexpr auto maxDiscoveryLineages = 256u;
+constexpr auto maxDiscoveryManifests = 4096u;
 constexpr auto manifestName = "current.cbor";
 constexpr auto pendingBaseName = ".base";
 
@@ -90,6 +94,20 @@ fs::path privateDirectory(const fs::path &path)
         || info.st_uid != geteuid() || (info.st_mode & 077) || fs::canonical(path) != path)
         fail(CoreErrorCode::UnsafePath, "Checkpoint directory must be absolute, canonical and private");
     return path;
+}
+
+CheckpointDirectoryIdentity directoryIdentity(const fs::path &path)
+{
+    struct stat info{};
+    if (::lstat(path.c_str(), &info) != 0 || !S_ISDIR(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 077))
+        fail(CoreErrorCode::UnsafePath, "Checkpoint directory identity is unavailable");
+    return {info.st_dev, info.st_ino};
+}
+
+void requireDirectory(const fs::path &path, const CheckpointDirectoryIdentity &expected)
+{
+    if (directoryIdentity(privateDirectory(path)) != expected)
+        fail(CoreErrorCode::UnsafePath, "The selected checkpoint directory was replaced");
 }
 
 void checkIdentity(std::string_view id, std::string_view expected)
@@ -176,9 +194,11 @@ std::optional<CheckpointManifest> readManifest(const fs::path &path, const Check
 {
     const Descriptor input(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
     if (input.fd < 0 && errno == ENOENT) return std::nullopt;
+    if (input.fd < 0 && errno == ELOOP) fail(CoreErrorCode::RecoveryRequired, "Checkpoint manifest is a symlink");
     if (input.fd < 0) ioFailure("Cannot open checkpoint manifest");
     struct stat info{};
-    if (::fstat(input.fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_uid != geteuid()
+    if (::fstat(input.fd, &info) != 0) ioFailure("Cannot inspect checkpoint manifest");
+    if (!S_ISREG(info.st_mode) || info.st_uid != geteuid()
         || (info.st_mode & 077) || info.st_size <= 0 || info.st_size > manifestLimit)
         fail(CoreErrorCode::RecoveryRequired, "Checkpoint manifest is unsafe or oversized");
     Bytes raw(info.st_size);
@@ -186,7 +206,8 @@ std::optional<CheckpointManifest> readManifest(const fs::path &path, const Check
     while (n != raw.size()) {
         const auto count = ::read(input.fd, raw.data() + n, raw.size() - n);
         if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) ioFailure("Cannot read checkpoint manifest");
+        if (count < 0) ioFailure("Cannot read checkpoint manifest");
+        if (count == 0) fail(CoreErrorCode::RecoveryRequired, "Checkpoint manifest is truncated");
         n += count;
     }
     const auto body = decodeRecord(raw, manifestLimit * 8);
@@ -398,9 +419,51 @@ TransformOptions readerSettings(const CheckpointLimits &limits, const std::funct
     return options;
 }
 
+struct VerifiedHeader {
+    PairedCut cut{};
+    std::uint64_t capturedAtMs = 0;
+    std::string listener;
+};
+
+auto frontiers(const PairedCut &cut)
+{
+    return std::array{cut.coreFrontier, cut.historyFrontier, cut.applied};
+}
+
+bool precedes(const PairedCut &left, const PairedCut &right)
+{
+    return left.coreFrontier <= right.coreFrontier && left.historyFrontier <= right.historyFrontier
+        && left.applied <= right.applied;
+}
+
+bool matchesHeader(const CheckpointManifest &manifest, const VerifiedHeader &header)
+{
+    return frontiers(manifest.cut) == frontiers(header.cut) && manifest.capturedAtMs == header.capturedAtMs;
+}
+
+std::string_view frontierMark(const Value &entry, std::string_view store)
+{
+    const auto *fields = get<Value::Map>(&entry);
+    if (!fields || fields->size() != 2 || textMember(entry, "store") != store)
+        fail(CoreErrorCode::RecoveryRequired, "Checkpoint segment has the wrong source frontier");
+    return textMember(entry, "watermark");
+}
+
+std::uint64_t frontierNumber(const Value &entry, std::string_view store)
+{
+    const auto mark = frontierMark(entry, store);
+    if (mark.empty()) fail(CoreErrorCode::RecoveryRequired, "Checkpoint segment has the wrong source frontier");
+    std::uint64_t value{};
+    const auto [end, error] = std::from_chars(mark.data(), mark.data() + mark.size(), value);
+    if (error != std::errc{} || end != mark.data() + mark.size() || std::to_string(value) != mark)
+        fail(CoreErrorCode::RecoveryRequired, "Checkpoint segment has the wrong source frontier");
+    return value;
+}
+
 class CheckChain final : public RecordVisitor {
 public:
-    CheckChain(const CheckpointManifest &expected, RecordVisitor *observer) : manifest(expected), capture(observer) {}
+    CheckChain(const CheckpointManifest &expected, RecordVisitor *observer, const std::function<bool()> &cancelled)
+        : manifest(expected), capture(observer), stop(cancelled) {}
 
     void begin(Carrier carrier) override
     {
@@ -410,27 +473,32 @@ public:
 
     void record(Carrier carrier, RecordKind kind, const Value &body, ByteView raw) override
     {
-        const auto &point = manifest.segments.at(index);
+        cancel(stop);
+        const auto &point = manifest.segments.at(headers.size());
         if (kind == Header) {
+            pending.listener = headers.empty() ? std::string{} : headers.back().listener;
             const auto *extensions = member(body, "extensions");
             if (member(extensions, checkpointListenerMember)) {
                 const auto id = textMember(*extensions, checkpointListenerMember);
                 checkIdentity(id, "listener");
-                if ((!localListener.empty() && localListener != id)
+                if ((!pending.listener.empty() && pending.listener != id)
                     || (!manifest.localListener.empty() && manifest.localListener != id))
                     fail(CoreErrorCode::RecoveryRequired, "Checkpoint chain has conflicting local listener identities");
-                localListener = id;
+                pending.listener = id;
             }
             if (textMember(body, "generation") != point.generation || textMember(body, "profile") != "private"
                 || textMember(body, "origin") != manifest.lineage.coreOrigin)
                 fail(CoreErrorCode::RecoveryRequired, "Checkpoint segment has the wrong generation or origin");
             const auto &frontier = items(member(body, "frontier"));
-            if (frontier.size() != 6 || textMember(frontier[3], "watermark") != manifest.lineage.installation
-                || textMember(frontier[4], "watermark") != manifest.lineage.coreOrigin
-                || textMember(frontier[5], "watermark") != manifest.lineage.historyOrigin
-                || (index + 1 == manifest.segments.size()
-                    && (encodeRecord(*member(body, "frontier")) != encodeRecord(checkpointFrontier(manifest))
-                        || number(body, "created_at") != manifest.capturedAtMs)))
+            if (frontier.size() != 6 || frontierMark(frontier[3], "installation") != manifest.lineage.installation
+                || frontierMark(frontier[4], "core-origin") != manifest.lineage.coreOrigin
+                || frontierMark(frontier[5], "history-origin") != manifest.lineage.historyOrigin)
+                fail(CoreErrorCode::RecoveryRequired, "Checkpoint segment has the wrong source frontier");
+            const auto pair = frontierNumber(frontier[2], "pair");
+            pending.cut = {frontierNumber(frontier[0], "core"), frontierNumber(frontier[1], "history"), pair, pair, pair, 0, {}};
+            pending.capturedAtMs = number(body, "created_at");
+            if ((!headers.empty() && !precedes(headers.back().cut, pending.cut))
+                || (headers.size() + 1 == manifest.segments.size() && !matchesHeader(manifest, pending)))
                 fail(CoreErrorCode::RecoveryRequired, "Checkpoint segment has the wrong source frontier");
         }
         if (capture) capture->record(carrier, kind, body, raw);
@@ -438,47 +506,100 @@ public:
 
     void finish(const Digest &digest) override
     {
-        if (manifest.segments.at(index).digest != digest)
+        cancel(stop);
+        if (manifest.segments.at(headers.size()).digest != digest)
             fail(CoreErrorCode::RecoveryRequired, "Checkpoint segment trailer differs from its manifest");
-        ++index;
+        headers.push_back(pending);
         if (capture) capture->finish(digest);
     }
 
-    std::size_t checked() const { return index; }
-    const std::string &listener() const { return localListener; }
+    void historyMeaning(std::string_view id, const Digest &meaning) override
+    {
+        if (capture) capture->historyMeaning(id, meaning);
+    }
+
+    std::vector<VerifiedHeader> headers;
 
 private:
     const CheckpointManifest &manifest;
     RecordVisitor *capture;
-    std::size_t index = 0;
-    std::string localListener;
+    const std::function<bool()> &stop;
+    VerifiedHeader pending;
 };
 
-std::string verifyChain(const fs::path &directory, const CheckpointManifest &manifest, TransformContext &context,
-    OutputStage *staged = nullptr, RecordVisitor *capture = nullptr, const CheckpointManifest *compacting = nullptr)
+class SegmentInput final : public std::streambuf {
+public:
+    explicit SegmentInput(const fs::path &file) : input(::open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK))
+    {
+        if (input.fd < 0) {
+            if (errno == ENOENT || errno == ELOOP)
+                fail(CoreErrorCode::RecoveryRequired, "Checkpoint segment is missing or unsafe");
+            ioFailure("Cannot open checkpoint segment");
+        }
+        struct stat info{};
+        if (::fstat(input.fd, &info) != 0) ioFailure("Cannot inspect checkpoint segment");
+        if (!S_ISREG(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 077))
+            fail(CoreErrorCode::RecoveryRequired, "Checkpoint segment is missing or unsafe");
+    }
+
+private:
+    int_type underflow() override
+    {
+        ssize_t count;
+        do {
+            count = ::read(input.fd, bytes.data(), bytes.size());
+        } while (count < 0 && errno == EINTR);
+        if (count < 0) throw CodecError("FRAME-IO");
+        if (count == 0) return traits_type::eof();
+        setg(bytes.data(), bytes.data(), bytes.data() + count);
+        return traits_type::to_int_type(*gptr());
+    }
+
+    Descriptor input;
+    std::array<char, 16384> bytes;
+};
+
+void readChain(const fs::path &directory, const CheckpointManifest &manifest, std::size_t length,
+    TransformContext &context, CheckChain &verify, OutputStage *staged = nullptr,
+    std::optional<std::uint64_t> *remainingDecoded = nullptr)
 {
-    CheckChain verify(manifest, capture);
-    TransformInput input(context);
-    std::optional<CountedInput> stagedInput;
+    std::optional<SegmentInput> input;
+    std::optional<CountedInput> counted;
     std::istream stream(nullptr);
+    (void)readObserved(length - 1, context.options.reader, [&](std::size_t i) -> std::istream & {
+        context.checkpoint();
+        stream.exceptions(std::ios::goodbit);
+        stream.rdbuf(nullptr);
+        counted.reset();
+        std::streambuf *source;
+        if (staged && i + 1 == length) {
+            source = staged->rewind().rdbuf();
+        } else {
+            input.emplace(segmentPath(directory, manifest.segments[i]));
+            source = &*input;
+        }
+        counted.emplace(*source, context.report.serializedBytes, context.options.limits.serializedBytes, context.options.cancelled);
+        stream.rdbuf(&*counted);
+        stream.exceptions(std::ios::badbit);
+        return stream;
+    }, &verify, true, remainingDecoded);
+}
+
+struct CandidateClosure {};
+
+std::string verifyChain(const fs::path &directory, const CheckpointManifest &manifest, TransformContext &context,
+    OutputStage *staged = nullptr, RecordVisitor *capture = nullptr, const CheckpointManifest *compacting = nullptr,
+    bool tryClosure = false, std::optional<std::uint64_t> *remainingDecoded = nullptr)
+{
+    CheckChain verify(manifest, capture, context.options.cancelled);
     const auto lastVerified = [&] {
-        if (!verify.checked()) return std::string();
-        return ". Last verified segment is " + pointLabel(manifest.segments[verify.checked() - 1]);
+        if (verify.headers.empty()) return std::string();
+        return ". Last verified segment is " + pointLabel(manifest.segments[verify.headers.size() - 1]);
     };
     try {
-        (void)readObserved(manifest.segments.size() - 1, context.options.reader, [&](std::size_t i) -> std::istream & {
-            if (staged && i + 1 == manifest.segments.size()) {
-                stagedInput.emplace(*staged->rewind().rdbuf(), context.report.serializedBytes,
-                    context.options.limits.serializedBytes, context.options.cancelled);
-                stream.rdbuf(&*stagedInput);
-                stream.exceptions(std::ios::badbit);
-                return stream;
-            }
-            const auto file = segmentPath(directory, manifest.segments[i]);
-            checkPrivateFile(file);
-            return input.open(file);
-        }, &verify, true);
+        readChain(directory, manifest, manifest.segments.size(), context, verify, staged, remainingDecoded);
     } catch (const BundleChainError &error) {
+        if (tryClosure && error.cause == "MLB-CLOSURE") throw CandidateClosure{};
         if (compacting && error.cause == "MLB-CLOSURE")
             fail(CoreErrorCode::RecoveryRequired,
                 "Cannot compact checkpoint losslessly (MLB-CLOSURE). Verified chain retained at "
@@ -488,8 +609,327 @@ std::string verifyChain(const fs::path &directory, const CheckpointManifest &man
         if (failure.error.code != CoreErrorCode::RecoveryRequired) throw;
         fail(CoreErrorCode::RecoveryRequired, failure.error.detail + lastVerified());
     }
-    return verify.listener();
+    return verify.headers.back().listener;
 }
+
+class DirectoryView {
+public:
+    explicit DirectoryView(const fs::path &path) : directory(privateDirectory(path))
+    {
+        if (::lstat(directory.c_str(), &initial) != 0) ioFailure("Cannot inspect checkpoint directory");
+    }
+
+    void confirm() const
+    {
+        struct stat current{};
+        if (::lstat(directory.c_str(), &current) != 0 && errno != ENOENT)
+            ioFailure("Cannot recheck checkpoint directory");
+        const auto stamp = [](const struct stat &info) {
+            return std::tuple{info.st_dev, info.st_ino, info.st_mtim.tv_sec, info.st_mtim.tv_nsec,
+                info.st_ctim.tv_sec, info.st_ctim.tv_nsec};
+        };
+        if (stamp(current) != stamp(initial))
+            fail(CoreErrorCode::Busy, "Checkpoint directory changed during inspection. Retry discovery");
+    }
+
+    fs::path directory;
+
+private:
+    struct stat initial{};
+};
+
+bool validIdentity(std::string_view text, std::string_view type)
+{
+    try {
+        checkIdentity(text, type);
+        return true;
+    } catch (const CodecError &) {
+        return false;
+    } catch (const Failure &) {
+        return false;
+    }
+}
+
+std::optional<CheckpointLineage> lineageNamed(std::string_view name)
+{
+    const auto first = name.find("_origin_");
+    if (first == name.npos) return std::nullopt;
+    const auto second = name.find("_origin_", first + 1);
+    if (second == name.npos) return std::nullopt;
+    const auto installation = name.substr(0, first);
+    const auto core = name.substr(first + 1, second - first - 1);
+    const auto history = name.substr(second + 1);
+    if (!GenerationId::parse(installation) || !validIdentity(core, "origin") || !validIdentity(history, "origin"))
+        return std::nullopt;
+    return CheckpointLineage{std::string(installation), std::string(core), std::string(history)};
+}
+
+bool samePoint(const BundleRecoveryPoint &left, const BundleRecoveryPoint &right)
+{
+    return left.generation == right.generation && left.digest == right.digest;
+}
+
+bool beginsWith(std::span<const BundleRecoveryPoint> series, std::span<const BundleRecoveryPoint> prefix)
+{
+    return series.size() >= prefix.size() && std::ranges::equal(series.first(prefix.size()), prefix, samePoint);
+}
+
+CheckpointRecoveryPoint recoveryPoint(const CheckpointManifest &manifest, std::size_t length,
+    const VerifiedHeader &header, CheckpointPointKind kind, const std::optional<CheckpointManifest> &current)
+{
+    CheckpointManifest selected = manifest;
+    selected.segments.resize(length);
+    selected.cut = header.cut;
+    selected.localListener = header.listener;
+    selected.capturedAtMs = header.capturedAtMs;
+    if (kind == CheckpointPointKind::Prefix) selected.completedAtMs = 0;
+    const auto *through = current && beginsWith(current->segments, selected.segments) ? &*current
+        : kind == CheckpointPointKind::Prefix ? &manifest : nullptr;
+    if (!through) return {std::move(selected), kind, std::nullopt, {}};
+    return {std::move(selected), kind, through->segments.back(),
+        {through->segments.begin() + length, through->segments.end()}};
+}
+
+bool preferredTo(const CheckpointRecoveryPoint &left, const CheckpointRecoveryPoint &right)
+{
+    if (samePoint(left.manifest.segments.back(), right.manifest.segments.back()))
+        return left.kind != CheckpointPointKind::Prefix || right.kind == CheckpointPointKind::Prefix;
+    if (beginsWith(left.manifest.segments, right.manifest.segments)) return true;
+    const auto &a = left.manifest.cut;
+    const auto &b = right.manifest.cut;
+    return precedes(b, a) && frontiers(a) != frontiers(b);
+}
+
+void keepBest(std::vector<CheckpointRecoveryPoint> &points, CheckpointRecoveryPoint candidate)
+{
+    if (std::ranges::any_of(points, [&](const auto &saved) { return preferredTo(saved, candidate); })) return;
+    std::erase_if(points, [&](const auto &saved) { return preferredTo(candidate, saved); });
+    points.push_back(std::move(candidate));
+}
+
+struct ChainCheck {
+    std::vector<VerifiedHeader> headers;
+    std::string issue;
+};
+
+class Discovery {
+public:
+    Discovery(const CheckpointLimits &limits, const std::function<bool()> &stop)
+        : settings(readerSettings(limits, stop)), context(settings), remainingDecoded(limits.decodedBytes) {}
+
+    CheckpointRecoveryScan scan(const fs::path &directory, CheckpointDiscovery mode)
+    {
+        const DirectoryView root(directory);
+        std::vector<CheckpointLineage> lineages;
+        for (const auto &entry : fs::directory_iterator(root.directory)) {
+            visit();
+            if (auto lineage = lineageNamed(entry.path().filename().string());
+                lineage && entry.symlink_status().type() == fs::file_type::directory) {
+                if (lineages.size() == maxDiscoveryLineages)
+                    fail(CoreErrorCode::ResourceRefused, "Checkpoint discovery lineage limit exceeded");
+                lineages.push_back(std::move(*lineage));
+            }
+        }
+        std::ranges::sort(lineages);
+        CheckpointRecoveryScan result;
+        for (const auto &lineage : lineages) {
+            auto found = scanLineage(root.directory, lineage, mode);
+            if (found.current != CheckpointRecoveryLineage::Current::Missing || !found.currentIssue.empty()
+                || !found.points.empty())
+                result.lineages.push_back(std::move(found));
+        }
+        root.confirm();
+        context.checkpoint();
+        result.serializedBytes = context.report.serializedBytes;
+        result.decodedBytes = *settings.reader.structure.decodedBudget - *remainingDecoded;
+        result.segmentsVerified = segmentsVerified;
+        return result;
+    }
+
+    CheckpointRecoveryPoint exact(const fs::path &directory, const CheckpointLineage &lineage,
+        const BundleRecoveryPoint &wanted)
+    {
+        const DirectoryView root(directory);
+        const DirectoryView source(namespaceFor(root.directory, lineage));
+        const auto current = manifestAt(source.directory / manifestName, lineage);
+        const auto verify = [&](const CheckpointManifest &manifest, CheckpointPointKind kind)
+            -> std::optional<CheckpointRecoveryPoint> {
+            const auto match = std::ranges::find_if(manifest.segments, [&](const auto &point) { return samePoint(wanted, point); });
+            if (match == manifest.segments.end()) return std::nullopt;
+            const auto length = static_cast<std::size_t>(match - manifest.segments.begin() + 1);
+            const auto checked = check(source.directory, manifest, length);
+            if (!checked.issue.empty()) return std::nullopt;
+            if (length != manifest.segments.size()) kind = CheckpointPointKind::Prefix;
+            return recoveryPoint(manifest, length, checked.headers.back(), kind, current.manifest);
+        };
+
+        std::optional<CheckpointRecoveryPoint> selected;
+        if (current.manifest && samePoint(current.manifest->segments.back(), wanted))
+            selected = verify(*current.manifest, CheckpointPointKind::Current);
+        if (!selected) {
+            const auto retained = manifestAt(source.directory / (wanted.generation + ".cbor"), lineage, wanted.generation);
+            if (retained.manifest) selected = verify(*retained.manifest, CheckpointPointKind::Retained);
+        }
+        if (!selected && current.manifest && !samePoint(current.manifest->segments.back(), wanted))
+            selected = verify(*current.manifest, CheckpointPointKind::Current);
+        if (!selected) {
+            for (const auto &retained : archives(source.directory, lineage).manifests) {
+                if (retained.segments.back().generation == wanted.generation) continue;
+                selected = verify(retained, CheckpointPointKind::Retained);
+                if (selected) break;
+            }
+        }
+        source.confirm();
+        root.confirm();
+        context.checkpoint();
+        if (!selected) fail(CoreErrorCode::RecoveryRequired, "Requested checkpoint generation and digest did not verify");
+        return std::move(*selected);
+    }
+
+private:
+    struct ManifestRead {
+        std::optional<CheckpointManifest> manifest;
+        std::string issue;
+    };
+
+    struct Archives {
+        std::vector<CheckpointManifest> manifests;
+        bool found = false;
+    };
+
+    void visit()
+    {
+        context.checkpoint();
+        if (++entries > maxDiscoveryEntries)
+            fail(CoreErrorCode::ResourceRefused, "Checkpoint discovery directory entry limit exceeded");
+    }
+
+    ManifestRead manifestAt(const fs::path &file, const CheckpointLineage &lineage, std::string_view expectedTip = {})
+    {
+        context.checkpoint();
+        if (++manifestReads > maxDiscoveryManifests)
+            fail(CoreErrorCode::ResourceRefused, "Checkpoint discovery manifest limit exceeded");
+        const auto read = result([&] { return readManifest(file, lineage); });
+        if (!read) {
+            if (read.error().code != CoreErrorCode::Rejected && read.error().code != CoreErrorCode::RecoveryRequired)
+                throw Failure{read.error()};
+            return {std::nullopt, read.error().detail};
+        }
+        if (*read && !expectedTip.empty() && (*read)->segments.back().generation != expectedTip)
+            return {std::nullopt, "Retained manifest filename does not match its checkpoint generation"};
+        return {std::move(*read), {}};
+    }
+
+    Archives archives(const fs::path &directory, const CheckpointLineage &lineage)
+    {
+        Archives found;
+        for (const auto &entry : fs::directory_iterator(directory)) {
+            visit();
+            const auto &path = entry.path();
+            if (path.extension() != ".cbor") continue;
+            const auto stem = path.stem().string();
+            if (!validIdentity(stem, "generation")) continue;
+            found.found = true;
+            if (auto read = manifestAt(path, lineage, stem); read.manifest)
+                found.manifests.push_back(std::move(*read.manifest));
+        }
+        // Read descendants first so a verified chain can prove its retained prefixes.
+        std::ranges::sort(found.manifests, [](const auto &a, const auto &b) {
+            return a.segments.size() > b.segments.size();
+        });
+        return found;
+    }
+
+    ChainCheck check(const fs::path &directory, const CheckpointManifest &manifest, std::size_t length)
+    {
+        CheckChain verifier(manifest, nullptr, settings.cancelled);
+        std::string issue;
+        try {
+            readChain(directory, manifest, length, context, verifier, nullptr, &remainingDecoded);
+        } catch (const BundleChainError &error) {
+            if (error.cause == "FRAME-IO") fail(CoreErrorCode::Storage, "Checkpoint segment I/O failed");
+            issue = "Checkpoint chain refused (" + error.cause + ")";
+        } catch (const Failure &failure) {
+            if (failure.error.code != CoreErrorCode::RecoveryRequired) throw;
+            issue = failure.error.detail;
+        }
+        segmentsVerified += verifier.headers.size();
+        return {std::move(verifier.headers), std::move(issue)};
+    }
+
+    ChainCheck checkWithPrefix(const fs::path &directory, const CheckpointManifest &manifest)
+    {
+        auto checked = check(directory, manifest, manifest.segments.size());
+        if (checked.issue.empty() || checked.headers.empty()) return checked;
+        // Observer records from a failed read locate the boundary. Only a
+        // successful strict read through that boundary certifies the prefix.
+        auto prefix = check(directory, manifest, checked.headers.size());
+        if (!prefix.issue.empty())
+            fail(CoreErrorCode::Busy, "Checkpoint prefix changed during inspection. Retry discovery");
+        return {std::move(prefix.headers), std::move(checked.issue)};
+    }
+
+    CheckpointRecoveryLineage scanLineage(const fs::path &root, const CheckpointLineage &lineage, CheckpointDiscovery mode)
+    {
+        using Current = CheckpointRecoveryLineage::Current;
+        const DirectoryView source(namespaceFor(root, lineage));
+        CheckpointRecoveryLineage found{lineage, Current::Missing, {}, std::nullopt, {}};
+        auto current = manifestAt(source.directory / manifestName, lineage);
+        found.currentIssue = std::move(current.issue);
+        ChainCheck verified;
+        if (current.manifest) {
+            verified = checkWithPrefix(source.directory, *current.manifest);
+            found.unverifiedCurrentSuffix.emplace(current.manifest->segments.begin() + verified.headers.size(),
+                current.manifest->segments.end());
+            found.currentIssue = std::move(verified.issue);
+            if (found.currentIssue.empty()) {
+                found.current = Current::Verified;
+                found.points.push_back(recoveryPoint(*current.manifest, verified.headers.size(), verified.headers.back(),
+                    CheckpointPointKind::Current, current.manifest));
+                if (mode == CheckpointDiscovery::IncludeEarlier) {
+                    for (auto length = verified.headers.size() - 1; length > 0; --length)
+                        found.points.push_back(recoveryPoint(*current.manifest, length, verified.headers[length - 1],
+                            CheckpointPointKind::Prefix, current.manifest));
+                }
+                source.confirm();
+                return found;
+            }
+            if (!verified.headers.empty())
+                found.points.push_back(recoveryPoint(*current.manifest, verified.headers.size(), verified.headers.back(),
+                    CheckpointPointKind::Prefix, current.manifest));
+        }
+        if (!found.currentIssue.empty()) found.current = Current::Damaged;
+
+        const auto retained = archives(source.directory, lineage);
+        const auto *cachedManifest = current.manifest ? &*current.manifest : nullptr;
+        for (const auto &manifest : retained.manifests) {
+            context.checkpoint();
+            const auto length = manifest.segments.size();
+            if (cachedManifest && beginsWith(std::span(cachedManifest->segments).first(verified.headers.size()), manifest.segments)) {
+                const auto &header = verified.headers[length - 1];
+                if (matchesHeader(manifest, header))
+                    keepBest(found.points, recoveryPoint(manifest, length, header, CheckpointPointKind::Retained, current.manifest));
+                continue;
+            }
+            auto checked = checkWithPrefix(source.directory, manifest);
+            if (checked.headers.empty()) continue;
+            const auto kind = checked.issue.empty() ? CheckpointPointKind::Retained : CheckpointPointKind::Prefix;
+            keepBest(found.points, recoveryPoint(manifest, checked.headers.size(), checked.headers.back(), kind, current.manifest));
+            cachedManifest = &manifest;
+            verified = std::move(checked);
+        }
+        if (found.points.empty() && found.current == Current::Missing && retained.found)
+            found.currentIssue = "No retained checkpoint manifest or prefix verified";
+        std::ranges::sort(found.points, {}, [](const auto &point) { return point.manifest.segments.back().generation; });
+        source.confirm();
+        return found;
+    }
+
+    TransformOptions settings;
+    TransformContext context;
+    std::optional<std::uint64_t> remainingDecoded;
+    std::size_t entries = 0, manifestReads = 0, segmentsVerified = 0;
+};
 
 bool advanced(const PairedCut &cut, const PairedCut &previous)
 {
@@ -503,6 +943,7 @@ bool advanced(const PairedCut &cut, const PairedCut &previous)
 struct Publication {
     fs::path root;
     CheckpointMode mode;
+    CheckpointDirectoryIdentity rootIdentity{};
     CheckpointLimits limits;
     CheckpointProgress progress;
     CheckpointOutcome outcome;
@@ -513,6 +954,7 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
 {
     auto &next = work.outcome.manifest;
     auto &metrics = work.outcome.metrics;
+    requireDirectory(work.root, work.rootIdentity);
     const auto directory = namespaceFor(work.root, next.lineage);
     makeNamespace(work.root, directory);
     const Descriptor lock(::open((directory / ".writer").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
@@ -543,6 +985,7 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
     pending.reclaim(prior);
     const auto priorVerify = Clock::now() - verifyStart;
     const bool compact = work.mode == CheckpointMode::Compact;
+    const bool rollover = work.mode == CheckpointMode::Rollover && prior && prior->segments.size() == maxSegments;
     if (compact && !prior) fail(CoreErrorCode::Unopened, "There is no published checkpoint to compact");
     if (compact) {
         // Compaction preserves the published cut and takes its installation's
@@ -561,34 +1004,82 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
                 work.outcome.manifest = *prior;
                 return;
             }
-            if (prior->segments.size() == maxSegments)
+            if (!rollover && prior->segments.size() == maxSegments)
                 fail(CoreErrorCode::ResourceRefused, "Checkpoint chain reached 16 segments. Verified chain retained at "
                     + pointLabel(prior->segments.back()) + ". Advancing requires a lossless standalone root");
             next.segments = prior->segments;
         }
     }
 
-    next.segments.push_back({TypeId::mint("generation").format(), {}});
-    auto &tip = next.segments.back();
-    TransformContext stageContext(settings);
-    OutputStage stage(segmentPath(pending.folder(), tip), stageContext);
-    tip.digest = inventory.writeDocument(stage.output(), compact ? CheckpointInventory::Previous : CheckpointInventory::Held,
-        next, next.segments.size() > 1 ? &next.segments[next.segments.size() - 2] : nullptr, metrics, stop);
+    const auto generation = TypeId::mint("generation").format();
+    auto stagingSettings = settings;
+    std::optional<TransformContext> stageContext;
+    std::optional<std::uint64_t> remainingDecoded(work.limits.decodedBytes);
+    std::uint64_t rejectedBytes = 0;
+    const auto stageAndVerify = [&](bool tryClosure) {
+        next.segments.push_back({generation, {}});
+        const auto &tip = next.segments.back();
+        const auto candidate = segmentPath(pending.folder(), tip);
+        stagingSettings.limits.stageBytes = settings.limits.stageBytes - rejectedBytes;
+        stageContext.emplace(stagingSettings);
+        auto stage = std::make_unique<OutputStage>(candidate, *stageContext);
+        next.segments.back().digest = inventory.writeDocument(stage->output(),
+            compact ? CheckpointInventory::Previous : CheckpointInventory::Held, next,
+            next.segments.size() > 1 ? &next.segments[next.segments.size() - 2] : nullptr, metrics, stop);
+        TransformContext verification(settings);
+        verifyChain(directory, next, verification, stage.get(), nullptr, compact ? &*prior : nullptr,
+            tryClosure, rollover ? &remainingDecoded : nullptr);
+        return stage;
+    };
     const auto candidateVerify = Clock::now();
-    TransformContext verification(settings);
-    verifyChain(directory, next, verification, &stage, nullptr, compact ? &*prior : nullptr);
+    std::unique_ptr<OutputStage> stage;
+    if (rollover) {
+        // Reserve room for the next dirty cut. Every candidate is verified
+        // against the exact retained ancestor prefix it names.
+        for (std::size_t prefix = 0; prefix < maxSegments - 1; ++prefix) {
+            cancel(stop);
+            next.segments.assign(prior->segments.begin(), prior->segments.begin() + prefix);
+            if (prefix) {
+                inventory.resetPrevious();
+                TransformContext previous(settings);
+                inventory.replay([&](auto &observer) {
+                    CheckChain check(*prior, &observer, stop);
+                    readChain(directory, *prior, prefix, previous, check, nullptr, &remainingDecoded);
+                });
+                (void)inventory.compareAdvance(stop);
+            }
+            try {
+                stage = stageAndVerify(true);
+                break;
+            } catch (const CandidateClosure &) {
+                rejectedBytes += stageContext->report.stagedBytes;
+            }
+        }
+        if (!stage)
+            fail(CoreErrorCode::RecoveryRequired, "Cannot roll over checkpoint losslessly. Verified chain retained at "
+                + pointLabel(prior->segments.back()));
+    } else {
+        stage = stageAndVerify(false);
+    }
     metrics.verify = std::chrono::duration_cast<std::chrono::milliseconds>(priorVerify + (Clock::now() - candidateVerify));
-    metrics.serializedBytes = stageContext.report.stagedBytes;
+    metrics.serializedBytes = stageContext->report.stagedBytes;
+    const auto &tip = next.segments.back();
     metrics.scratchBytes = std::max(metrics.scratchBytes, inventory.bytes());
+    requireDirectory(work.root, work.rootIdentity);
     if (prior) retainManifest(directory, pending.folder(), *prior, stop);
     if (work.progress) work.progress(CheckpointPhase::BeforeSegment);
     cancel(stop);
-    stage.publish();
+    requireDirectory(work.root, work.rootIdentity);
+    stage->publish();
     if (work.progress) work.progress(CheckpointPhase::SegmentStaged);
+    requireDirectory(work.root, work.rootIdentity);
     pending.linkSegment(tip, prior);
     if (work.progress) work.progress(CheckpointPhase::SegmentDurable);
     next.completedAtMs = now();
-    writeManifest(directory, pending.folder(), next, stop, work.progress);
+    writeManifest(directory, pending.folder(), next, stop, [&](CheckpointPhase phase) {
+        if (work.progress) work.progress(phase);
+        requireDirectory(work.root, work.rootIdentity);
+    });
     work.outcome.published = true;
     pending.reclaim(next);
 }
@@ -597,12 +1088,15 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
 
 CoreResult<DomainRequest> checkpoint(DomainCoordinator &owner, QObject *requester, fs::path directory,
     CheckpointMode mode, std::function<void(CoreResult<CheckpointOutcome>)> reply, CheckpointLimits limits,
-    CheckpointProgress progress)
+    CheckpointProgress progress, std::optional<CheckpointDirectoryIdentity> expectedDirectory)
 {
     const auto initialized = result([&] {
         checkLimits(limits);
         auto work = std::make_shared<Publication>();
         work->root = privateDirectory(directory);
+        work->rootIdentity = directoryIdentity(work->root);
+        if (expectedDirectory && work->rootIdentity != *expectedDirectory)
+            fail(CoreErrorCode::UnsafePath, "The selected checkpoint directory was replaced");
         work->mode = mode;
         work->limits = limits;
         work->progress = std::move(progress);
@@ -614,7 +1108,7 @@ CoreResult<DomainRequest> checkpoint(DomainCoordinator &owner, QObject *requeste
         [work](const PairedRead &read, const auto &stop) {
             return result([&] {
                 work->outcome.manifest.capturedAtMs = now();
-                if (work->mode == CheckpointMode::Advance && work->progress)
+                if (work->mode != CheckpointMode::Compact && work->progress)
                     work->progress(CheckpointPhase::Pinned);
                 work->inventory = std::make_unique<CheckpointInventory>(work->limits.scratchBytes);
                 work->inventory->capture(read, work->outcome.manifest, work->mode, work->limits, work->outcome.metrics, stop);
@@ -630,7 +1124,70 @@ CoreResult<DomainRequest> checkpoint(DomainCoordinator &owner, QObject *requeste
                 writeCheckpoint(*work, cut, stop);
                 work->inventory.reset();
             });
-        }, mode == CheckpointMode::Advance ? PairReadAccounting::WalGrowth : PairReadAccounting::Timing);
+        }, mode == CheckpointMode::Compact ? PairReadAccounting::Timing : PairReadAccounting::WalGrowth);
+}
+
+CoreResult<DomainRequest> exportCheckpointFile(DomainCoordinator &owner, QObject *requester, fs::path outputFile,
+    std::function<void(CoreResult<CheckpointFileExportOutcome>)> reply, CheckpointLimits limits)
+{
+    struct Export {
+        CheckpointFileExportOutcome outcome;
+        std::unique_ptr<CheckpointInventory> inventory;
+    };
+    auto work = std::make_shared<Export>();
+    const auto valid = result([&] {
+        checkLimits(limits);
+        if (!outputFile.is_absolute() || outputFile.filename().empty()
+            || fs::canonical(outputFile.parent_path()) != outputFile.parent_path())
+            fail(CoreErrorCode::UnsafePath, "The export folder must be absolute and canonical");
+        struct stat occupied{};
+        if (::lstat(outputFile.c_str(), &occupied) == 0)
+            fail(CoreErrorCode::Storage, "The export path is already occupied");
+        if (errno != ENOENT) ioFailure("Cannot inspect the export path");
+        work->outcome.file = std::move(outputFile);
+    });
+    if (!valid) return std::unexpected(valid.error());
+    return owner.readPair(requester,
+        [work, limits](const PairedRead &read, const auto &stop) {
+            return result([&] {
+                work->outcome.manifest.capturedAtMs = now();
+                work->inventory = std::make_unique<CheckpointInventory>(limits.scratchBytes);
+                work->inventory->capture(read, work->outcome.manifest, CheckpointMode::Advance, limits,
+                    work->outcome.metrics, stop);
+            });
+        },
+        [work, reply = std::move(reply)](CoreResult<PairedCut> cut) {
+            if (cut) reply(std::move(work->outcome));
+            else reply(std::unexpected(std::move(cut.error())));
+        },
+        [work, limits](const PairedCut &cut, const auto &stop) {
+            return result([&] {
+                auto &out = work->outcome;
+                out.manifest.cut = cut;
+                out.manifest.segments.push_back({TypeId::mint("generation").format(), {}});
+                const auto settings = readerSettings(limits, stop);
+                TransformContext writing(settings);
+                OutputStage stage(out.file, writing);
+                auto &inventory = *work->inventory;
+                // Export may not translate a held occurrence into the legacy
+                // fallback when its definition needs a recovery ancestor.
+                if (inventory.requiresOccurrenceAncestor())
+                    fail(CoreErrorCode::RecoveryRequired, "Cannot export one file losslessly. A listen needs an earlier occurrence definition");
+                inventory.placeListenWitnesses(stop);
+                out.manifest.segments.back().digest = inventory.writeDocument(
+                    stage.output(), CheckpointInventory::Held, out.manifest, nullptr, out.metrics, stop);
+                TransformContext verification(settings);
+                try {
+                    verifyChain({}, out.manifest, verification, &stage, nullptr, nullptr, true);
+                } catch (const CandidateClosure &) {
+                    fail(CoreErrorCode::RecoveryRequired, "Cannot export one file losslessly. The checkpoint needs an ancestor");
+                }
+                stage.publish();
+                if (!syncDirectory(out.file.parent_path())) ioFailure("Cannot sync the export folder");
+                out.metrics.serializedBytes = writing.report.stagedBytes;
+                out.manifest.completedAtMs = now();
+            });
+        }, PairReadAccounting::WalGrowth);
 }
 
 CoreResult<CheckpointManifest> verifyCheckpoint(const fs::path &directory, const CheckpointLineage &lineage,
@@ -645,6 +1202,45 @@ CoreResult<CheckpointManifest> verifyCheckpoint(const fs::path &directory, const
         TransformContext context(settings);
         manifest->localListener = verifyChain(root, *manifest, context);
         return std::move(*manifest);
+    });
+}
+
+CoreResult<void> readCheckpointSelection(const std::filesystem::path &directory,
+    const CheckpointManifest &manifest, RecordVisitor &visitor, CheckpointLimits limits,
+    const std::function<bool()> &cancelled)
+{
+    return result([&] {
+        checkLimits(limits);
+        const DirectoryView root(directory);
+        const DirectoryView source(namespaceFor(root.directory, manifest.lineage));
+        const auto settings = readerSettings(limits, cancelled);
+        TransformContext context(settings);
+        const auto listener = verifyChain(source.directory, manifest, context, nullptr, &visitor);
+        if (listener != manifest.localListener)
+            fail(CoreErrorCode::RecoveryRequired, "Checkpoint listener differs from the verified selection");
+        source.confirm();
+        root.confirm();
+        context.checkpoint();
+    });
+}
+
+CoreResult<CheckpointRecoveryScan> discoverCheckpoints(const fs::path &directory,
+    CheckpointLimits limits, const std::function<bool()> &cancelled, CheckpointDiscovery mode)
+{
+    return result([&] {
+        checkLimits(limits);
+        return Discovery(limits, cancelled).scan(directory, mode);
+    });
+}
+
+CoreResult<CheckpointRecoveryPoint> inspectCheckpoint(const fs::path &directory,
+    const CheckpointLineage &lineage, const BundleRecoveryPoint &point, CheckpointLimits limits,
+    const std::function<bool()> &cancelled)
+{
+    return result([&] {
+        checkLimits(limits);
+        checkIdentity(point.generation, "generation");
+        return Discovery(limits, cancelled).exact(directory, lineage, point);
     });
 }
 

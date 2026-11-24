@@ -8,6 +8,7 @@
 #include "scanner/ArtworkCache.h"
 #include "ui/MainWindow.h"
 #include "ui/PlaylistImportDialog.h"
+#include "ui/RecoveryFolderDialog.h"
 #include "ui/StallProbe.h"
 
 #include <QApplication>
@@ -137,6 +138,10 @@ void DesktopShell::showWindow()
     m_window->show();
     m_window->raise();
     m_window->activateWindow();
+    if (!m_recoveryOffered && m_client->environment().localCatalogue && qApp->property("muzaiten.demoScreensDir").toString().isEmpty()) {
+        m_recoveryOffered = true;
+        RecoveryFolderDialog::offer(*m_client, m_window);
+    }
     updateTray();
 }
 void DesktopShell::releaseWindow()

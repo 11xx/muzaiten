@@ -4,16 +4,37 @@
 
 ### Added
 
+- A selected Core library can reuse source-qualified local audio analysis
+  after migration, including after verified moves and supported WAVE retags.
+  Radio and semantic search omit incompatible embeddings and neighbors.
+
 - Moving a track in an imported playlist and undoing the move preserve its
   full source history and original occurrence IDs.
 
 - The player bar and right sidebar show the active service queue item's
   verified cover, including when the service catalogue is closed.
 
+- The selected isolated desktop can keep recovery points in a folder chosen
+  from **Settings → Recovery folder…**. The dialog reports the last verified
+  cut, unavailable storage, and newer work awaiting protection. It also
+  exports standalone recovery files and opens verified points for inspection
+  or restore into an isolated installation.
 - Isolated Core and History generations support private, verified recovery
   checkpoints. The offline CLI can advance and verify a chain and compact it
   when the holdings fit a standalone root. Interrupted attempts are reclaimed
   on retry, and a compaction refusal preserves the verified recovery point.
+- The offline checkpoint CLI installs a verified own-library selection into a
+  fresh isolated pair. It preserves the local listener, predecessor trust,
+  queue cursors, listen occurrence witnesses, and unapplied order proposals.
+- The offline checkpoint CLI previews and activates a verified checkpoint onto
+  an existing isolated profile as a new generation (`checkpoint preview` and
+  `checkpoint activate`). Preview reports local, source, foreign and unknown
+  listeners, ratings, preferences and conflicts without mutating either store.
+  Activation requires explicit listener reconciliation confirmation, preserves
+  the prior generation and descendant trust withdrawals, excludes active
+  runtimes via profile and generation locks, reclaims interrupted owned stages
+  on retry, and atomically switches `data/generations/selected.cbor` for
+  explicit opt-in `MUZAITEN_STORE_GENERATION=selected` startup.
 - Isolated Core and History profiles import draft 4 playlist, history and
   library files through the desktop or `muzaitenctl import`. Imports preserve
   portable IDs, repeated occurrences and listens, and listener-specific
@@ -29,6 +50,22 @@
 - Selected playlist and history exports follow their indexed holdings before
   loading record bodies, so unrelated catalogue data does not exhaust their
   export budget.
+
+- Selected generations keep their own genre aliases and radio exclusions.
+  Private checkpoints preserve those settings, including removals, for
+  own-library restore.
+
+- `muzaitenctl checkpoint discover` and `checkpoint inspect` identify verified
+  recovery points even when both original stores are missing. Discovery shows
+  the available lineages, retained points or intact prefixes after damage,
+  and which later segments could not be verified.
+- `muzaitenctl checkpoint survivor` inspects a single surviving Core or History
+  database read-only against a verified checkpoint cut without activating a
+  profile or splicing the survivor. It preserves source bytes via an isolated
+  closed working copy, compares protected holdings, playlists, trust, portable
+  passages, proposals and genre settings, and reports exact counts, bounded
+  samples and recovery uncertainties without exposing private write tokens or
+  raw commands.
 
 - In isolated Core profiles, the player bar and track menu offer like,
   dislike and clear. Rating tooltips and details show exact scores, and
@@ -454,6 +491,15 @@
 
 ### Developer tooling
 
+- Optional build-time Last.fm application credentials (`MUZAITEN_LASTFM_API_KEY`
+  and `MUZAITEN_LASTFM_SHARED_SECRET`) are now read only from the configure
+  environment (never `-D` cache arguments or `CMakeCache.txt`), written to an
+  owner-only `private/LastFmBuildCredentials.h` header consumed exclusively by
+  `muzaiten_lastfm_credentials` without `ccache`, and cleared from build and
+  packaging environments after configure. Reconfiguring an older build directory
+  scrubs legacy cached credential entries and any legacy public generated header
+  while preserving unrelated cache variables, and exposes only a boolean status
+  (`MUZAITEN_LASTFM_DEFAULT_CREDENTIALS_CONFIGURED`) to cache diagnostics.
 - `bench_search --synthesize FILE --tracks N` writes a deterministic
   mixed-script library, and `--cold-build` and `--refresh` profile a cold
   index build and a background refresh against such a copy.

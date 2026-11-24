@@ -35,11 +35,12 @@ public:
         std::shared_ptr<const muzaiten::domain::HistoryPath> selected);
 
     const Database *library() const { return m_library; }
-    const FeatureStore *features() const { return m_features; }
+    const FeatureStore *features() const;
 
     bool isOpen() const;
     QString error() const;
     qint64 revision() const;
+    muzaiten::domain::CoreResult<muzaiten::domain::GenreSettings> genreSettings() const;
     Track trackForPath(const QString &path) const;
     QVector<Track> randomTracks(int count, const QSet<QString> &excludePaths) const;
     QVector<Track> tracksForArtist(const QString &artist) const;

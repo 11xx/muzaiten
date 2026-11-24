@@ -94,6 +94,51 @@ def records(rows, kind):
     return [row[kind] for row in rows if kind in row]
 
 
+def discovery_witness(app, second, third):
+    folder = app.folder.with_name("recovery-only")
+    shutil.copytree(app.folder, folder, symlinks=True)
+    namespace = folder / "_".join(lineage(third))
+    absent = folder.with_name("no-original-stores")
+    env = dict(os.environ, MUZAITEN_STATE_ROOT=str(absent), MUZAITEN_STORE_GENERATION="unavailable")
+
+    def discover():
+        report = json.loads(run(ctl, "checkpoint", "discover", folder, env=env))
+        found, = report["lineages"]
+        assert lineage(found) == lineage(third)
+        recovered, = found["points"]
+        return report, found, recovered
+
+    def inspect(tip, **expected):
+        return run(ctl, "checkpoint", "inspect", folder, *lineage(third), tip["generation"], tip["sha256"],
+                   env=env, **expected)
+
+    report, found, recovered = discover()
+    assert found["current"] == "verified" and found["unverified_current_suffix"] == []
+    assert recovered["kind"] == "current" and recovered["tip"] == point(third)
+    assert report["metrics"]["segments_verified"] == len(third["segments"])
+    assert json.loads(inspect(point(third))) == recovered
+
+    # A real segment under the wrong final name cannot stand in for the missing link.
+    tip_file = namespace / (point(third)["generation"] + ".mlb")
+    shutil.copyfile(namespace / (point(second)["generation"] + ".mlb"), tip_file)
+    suffix = [point(third)]
+    _, found, recovered = discover()
+    assert found["current"] == "damaged"
+    assert found["unverified_current_suffix"] == suffix, "discovery hid the damaged checkpoint suffix"
+    assert recovered["kind"] == "retained" and recovered["unrecovered_suffix"] == suffix
+    assert all(recovered[key] == value for key, value in second.items() if key not in ("metrics", "published"))
+    assert json.loads(inspect(point(second))) == recovered
+    inspect(point(third), status=1, contains="generation and digest did not verify")
+
+    (namespace / (point(second)["generation"] + ".cbor")).unlink()
+    _, _, recovered = discover()
+    assert recovered["kind"] == "prefix" and recovered["completed_at_ms"] is None
+    assert recovered["tip"] == point(second) and recovered["unrecovered_suffix"] == suffix
+    assert json.loads(inspect(point(second))) == recovered
+    inspect(dict(point(second), sha256="0" * 64), status=1, contains="generation and digest did not verify")
+    assert not absent.exists()
+
+
 def fixture(root):
     folder = root / "output"
     folder.mkdir(mode=0o700)
@@ -154,6 +199,7 @@ def fixture(root):
     assert len(third["segments"]) == 3 and len(records(later, "listen")) == 1
     assert records(later, "recording")[0]["title"] == "Concurrent edit"
     assert app.verify(first)["segments"] == third["segments"]
+    discovery_witness(app, second, third)
     chain = effective([root_rows, delta, later])
     assert chain[1][app.active] == effective([root_rows])[1][app.active]
     assert any(entry == ["origin_00000000000000000000000001", "user"]
@@ -260,7 +306,88 @@ def fixture(root):
     run(codec, "extract", *app.with_base(compact), app.retired, root / "retired.mzt",
         "--profile", "muzaiten", status=1, contains="MLB-EXTRACT")
     run(codec, "extract", *app.with_base(compact), app.active, root / "active.mzt", "--profile", "muzaiten")
+    standalone = root / "recovery-file.mlb"
+    app.call("export-file", standalone)
+    run(codec, standalone, "--profile", "muzaiten")
+    private_bytes = standalone.read_bytes()
+    app.call("export-file", standalone, status=1, contains="already occupied")
+    assert standalone.read_bytes() == private_bytes
     print("Verified isolated paired root, disclosure and retirements, held cut, delta chain and compact root")
+
+
+def restore_pair(app, summary, target, operation, *options, **expected):
+    tip = point(summary)
+    text = run(ctl, "checkpoint", "restore", app.folder, *lineage(summary), tip["generation"], tip["sha256"],
+               target, operation, "--own-library", *options, env=app.env, **expected)
+    return json.loads(text) if text else None
+
+
+def restored_cut(root):
+    folder = root / "restore-source"
+    folder.mkdir(mode=0o700)
+    app = Installation(root / "still-active", folder)
+    place = app.call("retiring-place", app.retired).strip()
+    first_listen = app.call("listen-place", place).strip()
+    base = app.write()
+    app.call("mutate", app.retired)
+    second_listen = app.call("listen-place", place).strip()
+    selected = app.write()
+    target = root / "reopened"
+    restore_pair(app, base, target, "prefix", status=1, contains="Acknowledge the prefix")
+    assert not target.exists()
+
+    control = root / "restore-controls"
+    control.mkdir(mode=0o700)
+    tip = point(selected)
+    published = [app.directory(selected) / "current.cbor", *app.files(selected)]
+    before = [file.read_bytes() for file in published]
+    for mode, detail in [("4096", "Checkpoint restore scratch limit is too small"), ("cancel", "cancelled")]:
+        outcome = run(caller, folder, control / "restored", "restore-control", mode,
+                      *lineage(selected), tip["generation"], tip["sha256"], selected["local_listener"])
+        assert detail in outcome and not list(control.iterdir()), outcome
+        assert [file.read_bytes() for file in published] == before
+
+    result = restore_pair(app, selected, target, "full")
+    assert result["tip"] == point(selected)
+    assert result["local_listener"] == selected["local_listener"]
+    assert result["source"] == {key: selected[key] for key in ("installation", "core_origin", "history_origin")}
+    installed = result["installed"]
+    assert not (set(lineage(result["source"])) & set(lineage(installed)))
+    assert not result["replayed"]
+    assert restore_pair(app, selected, target, "full") == dict(result, replayed=True)
+    restore_pair(app, base, target, "full", "--accept-prefix", status=1, contains="another operation or selection")
+
+    def read_restored(listen):
+        return json.loads(run(caller, target, installed["installation"], "restored", listen))
+
+    for listen in (first_listen, second_listen):
+        state = read_restored(listen)
+        assert state["listens"] == 4 and state["occurrence"] == place
+        assert state["current"]["index"] == 1 and state["current"]["next"] == 3
+        assert len(state["current"]["places"]) == 3 and state["saved"] == 0
+        assert state["outside"] and not state["sources"] and not state["pending"]
+
+    assert app.verify(selected)["segments"] == selected["segments"]
+    assert app.write()["segments"] == selected["segments"]
+
+    # A new root after retirement carries a sidecar-only witness. A restore
+    # must retain its usable place while keeping the original body immutable.
+    app.folder = root / "restore-standalone"
+    app.folder.mkdir(mode=0o700)
+    standalone = app.write()
+    target = root / "reopened-standalone"
+    installed = restore_pair(app, standalone, target, "standalone")["installed"]
+    assert read_restored(second_listen)["occurrence"] == place
+    backup = root / "restored-reexport"
+    backup.mkdir(mode=0o700)
+    env = dict(os.environ, MUZAITEN_STATE_ROOT=str(target), MUZAITEN_STORE_GENERATION=installed["installation"])
+    independent = json.loads(run(ctl, "checkpoint", "advance", backup, env=env))
+    segment = backup / "_".join(lineage(independent)) / (point(independent)["generation"] + ".mlb")
+    rows = [json.loads(line) for line in run(codec, "dump", segment, "--profile", "muzaiten").splitlines()]
+    assert "occurrence" not in next(row for row in records(rows, "listen") if row["id"] == second_listen)
+    assert any(row["kind"] == "org.muzaiten.recovery-listen-occurrence/1"
+               and row.get("about") == [second_listen] and row.get("value") == place
+               for row in records(rows, "ext"))
 
 
 def disclosed_listen_places(root):
@@ -292,14 +419,26 @@ def disclosed_listen_places(root):
     app.write()
     compacted = app.write("compact")
     assert app.verify(compacted)["segments"] == compacted["segments"]
-    for point in (disclosed, compacted):
-        rows = app.dump(point)
+    for saved in (disclosed, compacted):
+        rows = app.dump(saved)
         assert carried in records(rows, "listen")
         # A private witness keeps the disclosed ID where its target has no wire definition.
         assert any(ext.get("about") == [external["id"]] and ext.get("value") == missing_place
                    for ext in records(rows, "ext") if ext["kind"] == "org.muzaiten.recovery-listen-occurrence/1")
-        if len(point["segments"]) == 1:
+        if len(saved["segments"]) == 1:
             assert dict(external, occurrence=marker) in records(rows, "listen")
+
+    target = root / "reopened-withholding"
+    installed = restore_pair(app, compacted, target, "withholding")["installed"]
+    retained = json.loads(run(caller, target, installed["installation"], "restored", external["id"]))
+    assert retained["occurrence"] == missing_place
+    folder = root / "reexport-withholding"
+    folder.mkdir(mode=0o700)
+    env = dict(os.environ, MUZAITEN_STATE_ROOT=str(target), MUZAITEN_STORE_GENERATION=installed["installation"])
+    written = json.loads(run(ctl, "checkpoint", "advance", folder, env=env))
+    segment = folder / "_".join(lineage(written)) / (point(written)["generation"] + ".mlb")
+    restored_rows = [json.loads(line) for line in run(codec, "dump", segment, "--profile", "muzaiten").splitlines()]
+    assert dict(external, occurrence=marker) in records(restored_rows, "listen")
 
 
 def uncompactable(root):
@@ -337,6 +476,12 @@ def uncompactable(root):
         assert advanced["segments"][:-1] == previous["segments"] and len(advanced["segments"]) == depth
         previous = advanced
     assert app.verify(first)["segments"] == previous["segments"]
+    recovery = json.loads(run(ctl, "checkpoint", "discover", folder))
+    recovered, = recovery["lineages"][0]["points"]
+    assert recovered["tip"] == point(previous) and recovered["kind"] == "current"
+    assert recovery["metrics"]["segments_verified"] == 16
+    assert recovery["metrics"]["serialized_bytes"] == sum(file.stat().st_size for file in app.files(previous))
+    print("Verified sixteen retirement-chain segments in one pass", json.dumps(recovery["metrics"], sort_keys=True))
     assert not app.write()["published"]
     before = current.read_bytes()
     app.call("append")
@@ -344,6 +489,24 @@ def uncompactable(root):
     assert current.read_bytes() == before and app.verify(first)["segments"] == previous["segments"]
     assert app.dump(retired)
     print("Retained an uncompactable retirement chain, advanced through 16 segments and refused the next dirty cut")
+
+    # An occurrence referenced by a listen must remain resolvable through
+    # retirement, rollover and a later append. Standalone export refuses.
+    export_file = root / "unrepresentable.mlb"
+    app.call("export-file", export_file, status=1, contains="Cannot export one file losslessly")
+    assert not export_file.exists() and current.read_bytes() == before
+    assert app.call("rollover", folder).strip() == "published 2"
+    rolled = app.verify(first)
+    assert rolled["segments"][0] == first["segments"][0]
+    assert rolled["history_frontier"] == str(int(previous["history_frontier"]) + 1)
+    app.call("append")
+    dirty = app.write()
+    assert dirty["segments"][:-1] == rolled["segments"] and len(dirty["segments"]) == 3
+    assert app.verify(first)["segments"] == dirty["segments"]
+    reopened = restore_pair(app, dirty, root / "rolled-installation", "rolled-retired")
+    restored = run(caller, root / "rolled-installation", reopened["installed"]["installation"], "restored", first_listen)
+    assert json.loads(restored)["occurrence"] == place
+    print("Verified rollover under its original ancestor, another dirty cut and a reopened restored pair")
 
 
 def interrupted_first_root(root):
@@ -385,11 +548,89 @@ def concurrent_publishers(root):
     assert other.verify(other_root)["segments"] == other_root["segments"]
 
 
+def used_activation_and_reconciliation(root):
+    # Source installation A with a rating, a preference, and a foreign rating.
+    folder_a = root / "used-src-a"
+    folder_a.mkdir(mode=0o700)
+    app_a = Installation(root / "used-prof-a", folder_a)
+    app_a.call("edit-restored-rating")
+    sum_a = app_a.write()
+    tip_a = point(sum_a)
+    listener_a = sum_a["local_listener"]
+
+    # Existing used installation B with its own distinct listener and rating on RECORDING.
+    folder_b = root / "used-src-b"
+    folder_b.mkdir(mode=0o700)
+    app_b = Installation(root / "used-prof-b", folder_b)
+    app_b.call("edit-restored-rating")
+    listener_b = run(core, app_b.profile, app_b.generation, "meta").split()[1]
+    assert listener_a != listener_b
+
+    # Preview is read-only and reports equal scores + competing heads + distinct listeners.
+    env_b = dict(os.environ, MUZAITEN_STATE_ROOT=str(app_b.profile))
+    preview = json.loads(run(
+        ctl, "checkpoint", "preview", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        app_b.profile, "--prior-generation", app_b.generation, env=env_b,
+    ))
+    assert preview["local_listener"] == listener_b and preview["source_listener"] == listener_a
+    assert preview["source_listener_known"] and not preview["already_linked"]
+    assert preview["requires_reconciliation_choice"] and preview["link_eligible"]
+    rating = next(row for row in preview["ratings"] if row["subject"] == RECORDING)
+    assert rating["equal_score"] and rating["outcome"] == "equal" and rating["linked_conflict"]
+    assert rating["local_score"] == 87 and rating["source_score"] == 87
+
+    # Activation refuses without an explicit listener reconciliation choice.
+    base_act = [ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+                app_b.profile, app_b.generation]
+    run(*base_act, "op-missing-choice", "--own-library", env=env_b, status=1, contains="--link-listeners or --keep-separate")
+
+    # Separate copy verifies --keep-separate keeps listeners unlinked.
+    sep_profile = root / "used-prof-sep"
+    shutil.copytree(app_b.profile, sep_profile)
+    sep = json.loads(run(
+        ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        sep_profile, app_b.generation, "op-sep", "--own-library", "--keep-separate",
+        env=dict(os.environ, MUZAITEN_STATE_ROOT=str(sep_profile)),
+    ))
+    assert sep["reconciliation"] == "keep-separate" and sep["reconciled_listener"] is None
+    sep_canon = run(core, sep_profile, sep["installed"]["installation"], "canonical", "same-listener", listener_b)
+    assert f"member {listener_a}" not in sep_canon
+
+    # Active lease on the prior generation refuses activation with exit code 4 (Busy).
+    with subprocess.Popen([caller, app_b.profile, app_b.generation, "pause", folder_b, "1"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as held:
+        try:
+            assert select.select([held.stdout], [], [], 15)[0] and held.stdout.readline() == b"paused\n"
+            run(*base_act, "op-busy", "--own-library", "--link-listeners", env=env_b, status=4)
+        finally:
+            held.kill()
+            held.communicate(timeout=15)
+
+    # Confirmed --link-listeners activates a fresh generation, preserves prior, replays, and rejects stale confirmation.
+    linked = json.loads(run(*base_act, "op-link", "--own-library", "--link-listeners", env=env_b))
+    assert linked["reconciliation"] == "link" and linked["reconciled_listener"] == listener_a and not linked["replayed"]
+    new_gen = linked["installed"]["installation"]
+    assert new_gen != app_b.generation and (app_b.profile / "data/generations" / app_b.generation / "core.sqlite").is_file()
+    assert json.loads(run(*base_act, "op-link", "--own-library", "--link-listeners", env=env_b)) == dict(linked, replayed=True)
+    run(*base_act, "op-stale", "--own-library", "--link-listeners", env=env_b, status=1, contains="stale")
+    linked_canon = run(core, app_b.profile, new_gen, "canonical", "same-listener", listener_b)
+    assert f"member {listener_a}" in linked_canon and f"member {listener_b}" in linked_canon
+
+    # Explicit MUZAITEN_STORE_GENERATION=selected opens the activated generation for checkpoint advance.
+    sel_folder = root / "used-selected-advance"
+    sel_folder.mkdir(mode=0o700)
+    sel_env = dict(os.environ, MUZAITEN_STATE_ROOT=str(app_b.profile), MUZAITEN_STORE_GENERATION="selected")
+    advanced = json.loads(run(ctl, "checkpoint", "advance", sel_folder, env=sel_env))
+    assert advanced["installation"] == new_gen
+
+
 with TemporaryDirectory(prefix="checkpoint-") as temporary:
     root = Path(temporary)
     fixture(root)
     if not landing:
+        restored_cut(root)
         disclosed_listen_places(root)
         uncompactable(root)
         interrupted_first_root(root)
         concurrent_publishers(root)
+        used_activation_and_reconciliation(root)

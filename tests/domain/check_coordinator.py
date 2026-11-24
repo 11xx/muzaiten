@@ -138,7 +138,7 @@ def migration(client):
             objects = db.execute("SELECT type,name FROM sqlite_master WHERE sql IS NOT NULL AND "
                                  "(name GLOB 'ops_*' OR name GLOB 'history_by_*' OR name GLOB 'history_count_*' "
                                  "OR name GLOB 'history_runtime*' OR name GLOB 'history_timeline*' OR name GLOB 'mpd_*'"
-                                 " OR name IN ('published_mpd_catalogue','history_lineage_listener','history_link_target') OR name IN ('playlist','occurrence','playlist_history'))").fetchall()
+                                 " OR name IN ('published_mpd_catalogue','history_lineage_listener','history_link_target','history_recovery_occurrence') OR name IN ('playlist','occurrence','playlist_history'))").fetchall()
             with db:
                 for kind, name in objects:
                     if name == "ops_command" and version == 1:
@@ -153,9 +153,9 @@ def migration(client):
     assert client.owner("open").split() == [listener, origin]
     assert state(client.file, *queries) == previous
     assert state(client.file, "PRAGMA user_version", "SELECT * FROM ops_command", "PRAGMA foreign_key_check") == [
-        [(18,)], [], []]
+        [(20,)], [], []]
     assert state(client.history, "PRAGMA user_version", "SELECT * FROM history_runtime", "PRAGMA foreign_key_check") == [
-        [(7,)], [], []]
+        [(8,)], [], []]
     print("Core 3 and History 1 upgraded under lease with original Core rows, trust, frontier and pair identities")
 
 

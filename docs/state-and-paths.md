@@ -207,9 +207,18 @@ An experimental generation request requires an explicit combined root from
 be separate from the ordinary XDG and config-defined profile. Category
 overrides, explicit analyzer store paths, database files and sidecars must
 resolve inside the isolated root, including through existing symlinks.
-A selected `localgen_…` must name an existing Core and History pair.
-Selection refuses unverifiable paths or unavailable generations before
-opening the pair or starting runtime workers.
+A selected `localgen_…` must name an existing Core and History pair. Setting
+`MUZAITEN_STORE_GENERATION=selected` resolves the private canonical CBOR
+pointer `data/generations/selected.cbor` inside the isolated root to its
+activated `localgen_…` pair. Selection refuses unverifiable paths, symlinked
+pointers or unavailable generations before opening the pair or starting runtime
+workers. Unset `MUZAITEN_STORE_GENERATION` and explicit `legacy` continue to
+select the legacy stores.
+
+`features.sqlite` remains in the profile's data directory when a Core and
+History pair is selected. The selected reader admits analysis only for files
+whose current placement and source evidence agree. See
+[Selected library source evidence](features-schema.md#selected-library-source-evidence).
 
 Portable admission operates within the selected pair. Core schema 17 adds
 import receipts, original order meanings and inspectable order proposals to
@@ -220,6 +229,17 @@ rollback super-journal and restores the regular WAL mode before the writer
 queues continue. A pinned read can defer publication. Ordinary imports
 carry foreign assertions with their original trust scope and keep recovery
 configuration inert.
+
+The selected desktop stores its recovery choice in
+`state/recovery-<installation>.json` under the isolated profile. The file
+holds the explicit opt-out or the chosen folder, its identity marker, and
+the last reported verified cut. The recovery folder is outside application
+data, cache, state and configuration. Its private marker lets the app
+distinguish the chosen folder from an empty directory left at a disconnected
+mount point. The marker and folder must be accessible before any write.
+This choice belongs to the local installation and is outside portable
+exports and checkpoint payloads. A newly restored generation has its own
+choice.
 
 Semantic policy lives in `state.sqlite` under
 `analysis.semantic.enabled` (default `false`),

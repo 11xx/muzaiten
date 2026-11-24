@@ -4,7 +4,11 @@
 #include "domain/CoreSql.h"
 #include "musicdata/TransformRecords.h"
 
+class QJsonObject;
+
 namespace muzaiten::domain::detail {
+
+QJsonObject checkpointEventBody(const QJsonObject &source);
 
 inline constexpr auto checkpointListenerMember = "org.muzaiten.recovery-listener.v1";
 
@@ -17,6 +21,7 @@ public:
         CheckpointMetrics &metrics, const std::function<bool()> &cancelled);
 
     void replay(const std::function<void(musicdata::RecordVisitor &)> &read);
+    void resetPrevious();
     void begin(musicdata::Carrier) override;
     void record(musicdata::Carrier, musicdata::RecordKind kind, const musicdata::Value &body,
         musicdata::ByteView raw) override;
@@ -25,6 +30,7 @@ public:
     musicdata::Digest writeDocument(std::ostream &output, Side side, const CheckpointManifest &manifest,
         const musicdata::BundleRecoveryPoint *base, CheckpointMetrics &metrics, const std::function<bool()> &cancelled);
     std::uint64_t bytes() const;
+    bool requiresOccurrenceAncestor() const;
     void placeListenWitnesses(const std::function<bool()> &cancelled);
     bool compareAdvance(const std::function<bool()> &cancelled);
 

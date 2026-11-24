@@ -1,5 +1,7 @@
 #include "domain/PortableImport.h"
 
+#include "domain/CheckpointRestoreRecords.h"
+#include "domain/CheckpointGenreSettings.h"
 #include "domain/CoreGraph.h"
 #include "domain/CorePlaylists.h"
 #include "domain/HistoryRecords.h"
@@ -56,7 +58,7 @@ void recordMeanings(const Database &db, const PortableStage &stage, const Portab
 void recordOccurrenceOwners(const Database &db, const PortableStage &stage, const PortableStop &stop)
 {
     Query records(stage.rows(), R"(SELECT o.id,s.owner FROM incoming o JOIN incoming s ON s.position=o.section
-        WHERE o.kind IN (?1,?2) ORDER BY o.position)", RowId(Occurrence), RowId(Former));
+        WHERE o.kind IN (?1,?2))", RowId(Occurrence), RowId(Former));
     while (records.next()) {
         checkCancelled(stop);
         Query previous(db, R"(SELECT owner FROM ops_portable_occurrence_owner WHERE id=?1
@@ -149,7 +151,7 @@ void recordExtensionSources(const Database &db, const PortableStage &stage, cons
 }
 
 void admitRows(const Database &db, const PortableStage &stage, const PortableStop &stop,
-    CatalogueCommit &catalogue, PortableImportOutcome &result)
+    CatalogueCommit &catalogue, PortableImportOutcome &result, bool ownRestore)
 {
     GraphBudget graph(stop, 4'000'000);
     std::set<std::string> listenIds;
@@ -201,7 +203,7 @@ void admitRows(const Database &db, const PortableStage &stage, const PortableSto
             }
             const bool history = kind == History || kind == Listen ||
                 ((kind == Link || kind == Annotation || kind == Evidence) && isHistoryOwner(stage, std::string(rows.text(1)), graph));
-            if (kind == Listen) {
+            if (kind == Listen && !ownRestore) {
                 const auto body = decodeRecord(raw);
                 listenIds.emplace(textMember(body, "id"));
             }
@@ -222,7 +224,7 @@ void admitRows(const Database &db, const PortableStage &stage, const PortableSto
 void retainSections(const Database &db, const PortableStage &stage, const PortableStop &stop)
 {
     Query rows(stage.rows(), R"(SELECT d.digest,i.position,i.kind,i.body FROM incoming i JOIN segments d USING(segment)
-        WHERE i.section<>0 AND (i.kind=?1 OR i.kind BETWEEN ?2 AND ?3) ORDER BY i.position)",
+        WHERE i.section<>0 AND (i.kind=?1 OR i.kind BETWEEN ?2 AND ?3))",
         RowId(Header), RowId(Section), RowId(Binding));
     while (rows.next()) {
         checkCancelled(stop);
@@ -233,7 +235,7 @@ void retainSections(const Database &db, const PortableStage &stage, const Portab
 }
 
 void admitSections(const Database &db, const PortableStage &stage, const PortableStop &stop,
-    CatalogueCommit &catalogue, PortableImportOutcome &result)
+    CatalogueCommit &catalogue, PortableImportOutcome &result, bool ownRestore)
 {
     const auto carrier = stage.carrier();
     Query sections(stage.rows(), R"(SELECT i.position,i.segment,i.body,s.digest,h.body FROM incoming i
@@ -252,8 +254,9 @@ void admitSections(const Database &db, const PortableStage &stage, const Portabl
                     setMember(header, field, decodeRecord(encodeRecord(*value)));
             setMember(header, "format", stringValue("mzt"));
         }
+        const bool restoreQueue = ownRestore && member(member(header, "extensions"), "org.muzaiten.recovery-queue.v1");
         const auto outcome = admitPortableOrder(db, stage.rows(), carrier, header, sections.integer(0),
-            sections.bytes(3), stage.digest(), stop);
+            sections.bytes(3), stage.digest(), stop, restoreQueue);
         if (outcome == PortableOrderOutcome::Current) ++result.playlists;
         if (outcome == PortableOrderOutcome::Proposal) ++result.proposals;
         changed |= outcome != PortableOrderOutcome::Unchanged;
@@ -319,20 +322,34 @@ bool portableHasHistory(const PortableStage &stage)
 
 PortableImportOutcome admitPortable(const Database &core, const PortableStage &stage,
     std::string_view historyOrigin, std::uint64_t historyPosition, bool attached,
-    CatalogueCommit &catalogue, const PortableStop &stop)
+    CatalogueCommit &catalogue, const PortableStop &stop, const OwnCheckpoint *restore)
 {
     const auto installation = readInstallation(core);
     PortableImportOutcome result{stage.carrier(), 0, 0, 0, installation.frontier, historyPosition};
     catalogue.frontier = installation.frontier;
     validateLocalAuthorship(core, stage, installation.writerOrigin, historyOrigin, attached, stop);
+    if (restore) {
+        if (!attached || stage.carrier() != Carrier::Mlb || installation.frontier != 0 || historyPosition != 0)
+            fail(CoreErrorCode::WrongOwner, "Own-library restore requires a fresh pair");
+        restoreCheckpointIdentity(core, stage, *restore, stop);
+    }
     recordMeanings(core, stage, stop);
     recordOccurrenceOwners(core, stage, stop);
     retainSections(core, stage, stop);
-    admitRows(core, stage, stop, catalogue, result);
-    recordExtensionSources(core, stage, stop, catalogue);
-    admitSections(core, stage, stop, catalogue, result);
+    admitRows(core, stage, stop, catalogue, result, restore != nullptr);
+    if (!restore) recordExtensionSources(core, stage, stop, catalogue);
+    admitSections(core, stage, stop, catalogue, result, restore != nullptr);
+    if (restore) {
+        const auto curation = selectCheckpointGenreSettings(stage, restore->prior ? restore->prior->core : nullptr, stop);
+        installCheckpointGenreSettings(core, curation);
+        restoreCheckpointRecords(core, stage, *restore, catalogue, result, stop);
+        if (restore->prior) {
+            mergePriorGeneration(core, *restore, catalogue, result, stop);
+            reconcileListener(core, *restore, catalogue, stop);
+        }
+    }
     result.coreFrontier = catalogue.frontier;
-    write(core, "INSERT INTO ops_portable_import VALUES(?1,?2,?3,?4,?5,?6,?7)", ByteView(stage.digest()),
+    if (!restore) write(core, "INSERT INTO ops_portable_import VALUES(?1,?2,?3,?4,?5,?6,?7)", ByteView(stage.digest()),
         RowId(result.carrier), RowId(result.playlists), RowId(result.proposals), RowId(result.listens),
         RowId(result.coreFrontier), RowId(result.historyFrontier));
     return result;

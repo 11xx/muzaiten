@@ -72,8 +72,9 @@ unsigned verifySchema(const Database &sql)
         definitions.insert(std::begin(historyRuntimeSchema), std::end(historyRuntimeSchema));
     if (version >= timelineHistorySchemaVersion)
         definitions.insert(std::begin(historyTimelineSchema), std::end(historyTimelineSchema));
-    if (version >= historySchemaVersion)
+    if (version >= selectionHistorySchemaVersion)
         definitions.insert(std::begin(historySelectionIndexes), std::end(historySelectionIndexes));
+    if (version >= historySchemaVersion) definitions.insert(recoveryOccurrenceSchema);
     Query objects(sql, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next())
@@ -138,6 +139,12 @@ void installTimelineIndex(const Database &sql)
 void installSelectionIndexes(const Database &sql)
 {
     for (const auto *definition : historySelectionIndexes) sql.exec(definition);
+    sql.exec(("PRAGMA user_version=" + std::to_string(selectionHistorySchemaVersion)).c_str());
+}
+
+void installRecoveryOccurrence(const Database &sql)
+{
+    sql.exec(recoveryOccurrenceSchema);
     sql.exec(("PRAGMA user_version=" + std::to_string(historySchemaVersion)).c_str());
 }
 
@@ -150,6 +157,7 @@ void initialize(const Database &sql, const CoreInstallation &partner)
     installRuntimeSchema(sql);
     installTimelineIndex(sql);
     installSelectionIndexes(sql);
+    installRecoveryOccurrence(sql);
     write(sql, "INSERT INTO history_meta VALUES(1,?1,?2,?3,?4,0,NULL)",
         partner.localGeneration, partner.listener, TypeId::mint("origin").format(), partner.writerOrigin);
     sql.exec(("PRAGMA application_id=" + std::to_string(historyApplicationId)).c_str());
@@ -328,7 +336,8 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
                     else if (version < singletonHistorySchemaVersion) upgradeCountSchema(sql);
                     if (version < runtimeHistorySchemaVersion) installRuntimeSchema(sql);
                     if (version < timelineHistorySchemaVersion) installTimelineIndex(sql);
-                    installSelectionIndexes(sql);
+                    if (version < selectionHistorySchemaVersion) installSelectionIndexes(sql);
+                    installRecoveryOccurrence(sql);
                     migration.commit();
                 }
             }
@@ -348,6 +357,22 @@ void HistoryStore::refreshCounts(std::uint64_t sequence, const std::function<boo
         // The paired writer fence primes Core's WAL before the History
         // projection opens a peer snapshot, including during startup.
         return checkedResult(CoreStore::open(opened.path.core, CoreOpen::PeerSnapshot, opened.lease));
+    });
+}
+
+CoreResult<std::optional<std::string>> HistoryStore::listenOccurrence(std::string_view listen) const
+{
+    return storeResult([&]() -> std::optional<std::string> {
+        checkIdentity(listen, "listen");
+        const auto &sql = connection().sql;
+        const auto held = findHistory(sql, listen);
+        if (!held) return std::nullopt;
+        const auto body = decodeRecord(held->body);
+        const auto occurrence = textMember(body, "occurrence");
+        if (!occurrence.empty()) return std::string(occurrence);
+        if (pragma(sql, "PRAGMA user_version") < historySchemaVersion) return std::nullopt;
+        Query retained(sql, "SELECT occurrence FROM history_recovery_occurrence WHERE listen=?1", listen);
+        return retained.next() ? std::optional(std::string(retained.text(0))) : std::nullopt;
     });
 }
 

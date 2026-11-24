@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 4.0)
 
+include(cmake/LastFmBuildCredentials.cmake)
 include(cmake/MuzaitenVersion.cmake)
 
 project(muzaiten
@@ -24,15 +25,6 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 # in __FILE__ alike, so an object does not depend on where its checkout lives
 # and a compiler cache can hand it to every other checkout.
 add_compile_options($<$<CXX_COMPILER_ID:GNU,Clang>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=>)
-
-# Embedded default Last.fm credentials, injected at build time so secrets
-# never live in the source tree. Distributed builds pass real values with
-# -DMUZAITEN_LASTFM_API_KEY=... -DMUZAITEN_LASTFM_SHARED_SECRET=...; an empty
-# default leaves Last.fm inactive until the user configures their own. They
-# reach the code through one generated header, so only the files that use them
-# depend on their values.
-set(MUZAITEN_LASTFM_API_KEY "" CACHE STRING "Embedded default Last.fm API key")
-set(MUZAITEN_LASTFM_SHARED_SECRET "" CACHE STRING "Embedded default Last.fm shared secret")
 
 include(CheckPIESupported)
 check_pie_supported()
@@ -172,11 +164,6 @@ configure_file(
     ${CMAKE_CURRENT_BINARY_DIR}/generated/Version.cpp
     @ONLY
 )
-configure_file(
-    src/scrobble/LastFmBuildCredentials.h.in
-    ${CMAKE_CURRENT_BINARY_DIR}/generated/LastFmBuildCredentials.h
-    @ONLY
-)
 
 set(MUZAITEN_SOURCES
     src/app/main.cpp
@@ -199,6 +186,7 @@ set(MUZAITEN_SOURCES
     src/db/SettingsStore.cpp
     src/db/SqlUtil.cpp
     src/db/WalCheckpointer.cpp
+    src/features/AnalysisSource.cpp
     src/features/FeatureStore.cpp
     src/features/FeatureStoreLock.cpp
     src/features/QualityRank.cpp
@@ -302,6 +290,8 @@ set(MUZAITEN_SOURCES
     src/ui/LinkRootsDialog.cpp
     src/ui/ListeningHistoryPanel.cpp
     src/ui/MainWindow.cpp
+    src/ui/RecoveryFolderDialog.cpp
+    src/ui/CheckpointRestoreDialog.cpp
     src/ui/ScanController.cpp
     src/ui/ScrobblersPanel.cpp
     src/ui/ScrobblingDialog.cpp
@@ -578,6 +568,7 @@ set(MUZAITEN_DB_SOURCES
 set(MUZAITEN_SQL_SOURCES src/db/SqlUtil.cpp src/db/WalCheckpointer.cpp)
 
 set(MUZAITEN_FEATURES_SOURCES
+    src/features/AnalysisSource.cpp
     src/features/FeatureStore.cpp
     src/features/FeatureStoreLock.cpp
     src/features/ProviderClient.cpp
@@ -786,6 +777,8 @@ set(MUZAITEN_UI_APP_SOURCES
     src/ui/ArtistSidebar.cpp
     src/ui/FileExplorerView.cpp
     src/ui/MainWindow.cpp
+    src/ui/RecoveryFolderDialog.cpp
+    src/ui/CheckpointRestoreDialog.cpp
     src/ui/PlayerBar.cpp
     src/ui/QueueSnapshotStore.cpp
     src/ui/RadioCustomizationDialog.cpp
@@ -813,6 +806,7 @@ endif()
 
 set(MUZAITEN_RUNTIME_SOURCES
     src/app/PortableIpc.cpp
+    src/app/RecoveryFolder.cpp
     src/app/AppCore.cpp
     src/app/SelectedHistory.cpp
     src/app/RadioPreparation.cpp
@@ -915,6 +909,24 @@ add_library(muzaiten_version STATIC "${CMAKE_CURRENT_BINARY_DIR}/generated/Versi
 set_target_properties(muzaiten_version PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 target_include_directories(muzaiten_version PRIVATE src)
 
+# Sole consumer of the private generated Last.fm credential header. Disabling
+# the compiler launcher keeps credential-bearing objects out of shared ccache.
+add_library(muzaiten_lastfm_credentials STATIC src/scrobble/LastFmCredentials.cpp)
+set_target_properties(muzaiten_lastfm_credentials PROPERTIES
+    AUTOMOC OFF
+    AUTOUIC OFF
+    AUTORCC OFF
+    CXX_COMPILER_LAUNCHER ""
+)
+target_include_directories(muzaiten_lastfm_credentials
+    PUBLIC src
+    PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/private"
+)
+target_compile_features(muzaiten_lastfm_credentials PUBLIC cxx_std_26)
+target_compile_options(muzaiten_lastfm_credentials PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+)
+
 add_library(muzaiten_store_paths STATIC
     src/app/AppPaths.cpp src/app/StorePathChecks.cpp src/domain/CorePath.cpp)
 set_target_properties(muzaiten_store_paths PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
@@ -924,6 +936,7 @@ target_link_libraries(muzaiten_store_paths PUBLIC Qt6::Core PRIVATE muzaiten_mus
 add_library(muzaiten_domain STATIC
     src/domain/CoreStore.cpp
     src/domain/CoreCommands.cpp
+    src/domain/CheckpointGenreSettings.cpp
     src/domain/CorePlaylists.cpp
     src/domain/RatingIntents.cpp
     src/domain/RatingPublicationProof.cpp
@@ -935,6 +948,10 @@ add_library(muzaiten_domain STATIC
     src/domain/DomainCoordinator.cpp
     src/domain/PairProtocol.cpp
     src/domain/Checkpoint.cpp
+    src/domain/CheckpointRestore.cpp
+    src/domain/CheckpointRestoreRecords.cpp
+    src/domain/CheckpointSurvivor.cpp
+    src/domain/CheckpointSurvivorJson.cpp
     src/domain/CheckpointInventory.cpp
     src/domain/PortableStage.cpp
     src/domain/PortableImport.cpp
@@ -1071,7 +1088,7 @@ target_link_libraries(muzaiten_runtime PUBLIC
     muzaiten_reco muzaiten_scanner muzaiten_scrobble muzaiten_search
     Qt6::Core Qt6::Concurrent Qt6::DBus Qt6::Network Qt6::Sql
     PkgConfig::GSTREAMER PkgConfig::TAGLIB PkgConfig::ZSTD
-    PRIVATE muzaiten_version PkgConfig::SECRET PkgConfig::SODIUM PNG::PNG JPEG::JPEG muzaiten_domain
+    PRIVATE muzaiten_version muzaiten_lastfm_credentials PkgConfig::SECRET PkgConfig::SODIUM PNG::PNG JPEG::JPEG muzaiten_domain
 )
 
 add_library(muzaiten_artwork STATIC ${MUZAITEN_ARTWORK_SOURCES})
@@ -1211,6 +1228,7 @@ target_link_libraries(muzaiten_ui_app PUBLIC
         muzaiten_playlist
         muzaiten_reco
         muzaiten_scanner
+        muzaiten_lastfm_credentials
         muzaiten_scrobble
         muzaiten_search
 )
@@ -1265,7 +1283,7 @@ add_library(muzaiten_cli STATIC src/cli/SearchCli.cpp)
 muzaiten_configure_library(muzaiten_cli)
 target_link_libraries(muzaiten_cli PUBLIC muzaiten_catalogue_search Qt6::Core)
 
-add_executable(muzaitenctl src/cli/MuzaitenCtl.cpp src/cli/PortableCli.cpp)
+add_executable(muzaitenctl src/cli/MuzaitenCtl.cpp src/cli/PortableCli.cpp src/cli/CheckpointSurvivorCli.cpp)
 muzaiten_configure_executable(muzaitenctl)
 target_link_libraries(muzaitenctl PRIVATE
     muzaiten_version

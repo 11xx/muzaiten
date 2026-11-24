@@ -88,6 +88,11 @@ command data refuses. Two genuine plays have distinct IDs even if their
 remaining data agrees. A failed or cancelled commit retains no act or
 command receipt.
 
+Own-library recovery keeps completed listens under their original IDs.
+`HistoryStore::listenOccurrence` returns a standard occurrence field or a
+verified private witness retained by schema 8. The lookup keeps the canonical
+listen body intact. A later disclosure must agree with the saved witness.
+
 The History SQLite `ops_command` table is installation state. Portable
 record reads expose the History facts. The replay compares the exact
 canonical listen body before applying an optional frontier precondition.

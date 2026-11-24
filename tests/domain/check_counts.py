@@ -409,7 +409,7 @@ def schema2(pair):
     assert [path.read_bytes() for path in paths] == witnesses
     assert old == _history_rows(pair.history, statements)
     with closing(sqlite3.connect(pair.history)) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (7,)
+        assert db.execute("PRAGMA user_version").fetchone() == (8,)
     assert pair.single("listen", A2, "-", R, 1234).split()[1] == "1"
 
 
@@ -420,8 +420,8 @@ def schema3(pair):
             tables = db.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' "
                 "AND name NOT GLOB 'ops_file_*' AND name NOT GLOB 'ops_binding_*' AND name NOT GLOB 'sqlite_*' "
-                "AND name NOT GLOB 'history_count_*' AND name NOT GLOB 'history_timeline*' AND name!='history_runtime' AND name!='ops_source_group' "
-                "AND name NOT GLOB 'ops_rating_*' AND name NOT GLOB 'ops_portable_*' AND name NOT GLOB 'mpd_*' AND name NOT IN ('ops_catalogue_revision','playlist','occurrence','playlist_history','ops_queue_doc')"
+                "AND name NOT GLOB 'history_count_*' AND name NOT GLOB 'history_timeline*' AND name NOT IN ('history_runtime','history_recovery_occurrence','ops_source_group') "
+                "AND name NOT GLOB 'ops_rating_*' AND name NOT GLOB 'ops_portable_*' AND name NOT GLOB 'mpd_*' AND name NOT IN ('ops_catalogue_revision','ops_genre_settings','playlist','occurrence','playlist_history','ops_queue_doc')"
             ).fetchall()
             return {table: db.execute(f'SELECT * FROM "{table}" ORDER BY 1').fetchall() for table, in tables}
 
@@ -444,11 +444,11 @@ def schema3(pair):
     assert pair.view("binding", listen=A5)["entry"]["recording"] == R
     assert old == [private_rows(path) for path in stores]
     assert original == [path.read_bytes() for path in witnesses]
-    for path, version in zip(stores, (18, 7), strict=True):
+    for path, version in zip(stores, (20, 8), strict=True):
         with closing(sqlite3.connect(path)) as db:
             assert db.execute("PRAGMA user_version").fetchone() == (version,)
             if path == pair.file:
-                for table in ("ops_rating_act", "ops_rating_intent", "ops_rating_publication", "ops_queue_doc"):
+                for table in ("ops_rating_act", "ops_rating_intent", "ops_rating_publication", "ops_queue_doc", "ops_genre_settings"):
                     assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
     assert pair.single("listen", identity("listen", 90), "-", R, 1234).split()[1] == "1"
     pair.verify()

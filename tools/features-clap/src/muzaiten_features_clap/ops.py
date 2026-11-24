@@ -107,18 +107,30 @@ def scan(
         )
         representatives = db.representative_groups(conn, limit=limit)
         existing = db.existing_embedding_groups(conn, generation_id)
+        recorded = db.embedding_sources(conn, generation_id)
         embedded = 0
-        pending = [
-            representative
-            for representative in representatives
-            if representative.content_group_id not in existing
-        ]
+
+        def reusable(source: db.Representative) -> bool:
+            if source.content_group_id not in existing:
+                return False
+            proof = recorded.get(source.content_group_id)
+            if source.source_version is None:
+                return proof is None
+            if proof is None or not source.source_is_current():
+                return False
+            path, version, key = proof
+            return (path == str(source.path) and version == source.source_version) or bool(key and key == source.source_key)
+
+        pending = [representative for representative in representatives if not reusable(representative)]
         if progress is not None:
             progress(0, len(pending))
         split_api = _split_audio_api(embedder)
         batches = [pending[start : start + batch_size] for start in range(0, len(pending), batch_size)]
 
-        def write_batch(batch: Sequence[db.Representative], vectors: Sequence[Sequence[float]]) -> None:
+        def current_sources(batch: Sequence[db.Representative]) -> set[int]:
+            return {item.content_group_id for item in batch if item.source_is_current()}
+
+        def write_batch(batch: Sequence[db.Representative], vectors: Sequence[Sequence[float]], sources: set[int]) -> None:
             nonlocal embedded
             if len(vectors) != len(batch):
                 raise RuntimeError(
@@ -131,6 +143,8 @@ def scan(
                     generation_id,
                     vector,
                 )
+                if representative.content_group_id in sources and representative.source_is_current():
+                    db.record_embedding_source(conn, generation_id, representative)
                 embedded += 1
             # Each batch is a durable resume point: a later decode/model failure
             # leaves completed work available for the next scan to skip.
@@ -142,36 +156,34 @@ def scan(
             for batch in batches:
                 if canceled is not None and canceled():
                     raise InterruptedError("semantic scan canceled")
+                sources = current_sources(batch)
                 write_batch(
                     batch,
                     embedder.embed_audio_paths(
                         [item.path for item in batch],
                         [item.duration_ms for item in batch],
                     ),
+                    sources,
                 )
         elif batches:
             decode, infer = split_api
             if canceled is not None and canceled():
                 raise InterruptedError("semantic scan canceled")
+            def decode_batch(batch: Sequence[db.Representative]):
+                sources = current_sources(batch)
+                audio = decode([item.path for item in batch], [item.duration_ms for item in batch])
+                return audio, sources
+
             with ThreadPoolExecutor(max_workers=1) as lookahead:
-                decoded = lookahead.submit(
-                    decode,
-                    [item.path for item in batches[0]],
-                    [item.duration_ms for item in batches[0]],
-                )
+                decoded = lookahead.submit(decode_batch, batches[0])
                 for index, batch in enumerate(batches):
                     if canceled is not None and canceled():
                         raise InterruptedError("semantic scan canceled")
-                    waveforms = decoded.result()
+                    waveforms, sources = decoded.result()
                     if index + 1 < len(batches):
-                        next_batch = batches[index + 1]
-                        decoded = lookahead.submit(
-                            decode,
-                            [item.path for item in next_batch],
-                            [item.duration_ms for item in next_batch],
-                        )
+                        decoded = lookahead.submit(decode_batch, batches[index + 1])
                     vectors = [db.normalize_vector(vector) for vector in infer(waveforms)]
-                    write_batch(batch, vectors)
+                    write_batch(batch, vectors, sources)
         skipped = len(representatives) - len(pending)
         if limit is None and embedded + skipped == len(representatives):
             db.complete_generation(conn, generation_id)
