@@ -162,21 +162,23 @@ bool ScrobbleDeliveryStore::stageSessionListen(const SessionListen &row)
 std::expected<std::optional<ScrobbleDeliveryStore::SessionListen>, QString> ScrobbleDeliveryStore::nextSessionListen() const
 {
     QSqlQuery query(m_db);
+    query.setForwardOnly(true);
     if (!execute(query, QStringLiteral(R"(SELECT key,value FROM scrobble_meta
-        WHERE generation_id=? AND key>=? AND key<? AND json_extract(value,'$.run') IS NOT ? ORDER BY key LIMIT 1)"),
-        {m_generation, sessionListenPrefix, QStringLiteral("session-listen0"), m_sessionListenRun})) return std::unexpected(m_error);
-    if (!query.next()) {
-        if (query.lastError().isValid()) return std::unexpected(query.lastError().text());
-        return std::nullopt;
+        WHERE generation_id=? AND key>=? AND key<? ORDER BY key)"),
+        {m_generation, sessionListenPrefix, QStringLiteral("session-listen0")})) return std::unexpected(m_error);
+    while (query.next()) {
+        const auto body = QJsonDocument::fromJson(query.value(1).toByteArray()).object();
+        if (body.value(QStringLiteral("run")).toString() == m_sessionListenRun) continue;
+        SessionListen row{query.value(0).toString().sliced(sessionListenPrefix.size()),
+            body.value(QStringLiteral("extension")).toString(), body.value(QStringLiteral("session")).toString(),
+            body.value(QStringLiteral("recording")).toString(), body.value(QStringLiteral("occurrence")).toString(),
+            body.value(QStringLiteral("connection")).toString()};
+        if (row.listen.isEmpty() || row.extension.isEmpty() || row.session.isEmpty())
+            return std::unexpected(QStringLiteral("Invalid staged session and listen association"));
+        return row;
     }
-    const auto body = QJsonDocument::fromJson(query.value(1).toByteArray()).object();
-    SessionListen row{query.value(0).toString().sliced(sessionListenPrefix.size()),
-        body.value(QStringLiteral("extension")).toString(), body.value(QStringLiteral("session")).toString(),
-        body.value(QStringLiteral("recording")).toString(), body.value(QStringLiteral("occurrence")).toString(),
-        body.value(QStringLiteral("connection")).toString()};
-    if (row.listen.isEmpty() || row.extension.isEmpty() || row.session.isEmpty())
-        return std::unexpected(QStringLiteral("Invalid staged session and listen association"));
-    return row;
+    if (query.lastError().isValid()) return std::unexpected(query.lastError().text());
+    return std::nullopt;
 }
 
 bool ScrobbleDeliveryStore::retireSessionListen(const QString &listen)
