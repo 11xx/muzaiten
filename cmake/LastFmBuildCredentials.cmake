@@ -36,6 +36,7 @@ endfunction()
 set(_muzaiten_lastfm_cli_rejected "")
 set(_muzaiten_lastfm_cli_conflict "")
 set(_muzaiten_lastfm_scrubbed_legacy FALSE)
+file(REMOVE "${CMAKE_CURRENT_BINARY_DIR}/generated/LastFmBuildCredentials.h")
 
 foreach(_var IN ITEMS MUZAITEN_LASTFM_API_KEY MUZAITEN_LASTFM_SHARED_SECRET)
     if(DEFINED CACHE{${_var}})
@@ -99,6 +100,8 @@ endif()
 
 set(_muzaiten_lastfm_api_key "$ENV{MUZAITEN_LASTFM_API_KEY}")
 set(_muzaiten_lastfm_shared_secret "$ENV{MUZAITEN_LASTFM_SHARED_SECRET}")
+unset(ENV{MUZAITEN_LASTFM_API_KEY})
+unset(ENV{MUZAITEN_LASTFM_SHARED_SECRET})
 
 set(_muzaiten_lastfm_has_key FALSE)
 if(NOT "${_muzaiten_lastfm_api_key}" STREQUAL "")
@@ -146,12 +149,6 @@ endif()
 
 set(_muzaiten_lastfm_private_dir "${CMAKE_CURRENT_BINARY_DIR}/private")
 set(_muzaiten_lastfm_private_header "${_muzaiten_lastfm_private_dir}/LastFmBuildCredentials.h")
-set(_muzaiten_lastfm_legacy_header "${CMAKE_CURRENT_BINARY_DIR}/generated/LastFmBuildCredentials.h")
-
-if(EXISTS "${_muzaiten_lastfm_legacy_header}")
-    file(REMOVE "${_muzaiten_lastfm_legacy_header}")
-endif()
-
 file(MAKE_DIRECTORY "${_muzaiten_lastfm_private_dir}")
 file(CHMOD "${_muzaiten_lastfm_private_dir}"
     PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
@@ -186,4 +183,3 @@ endif()
 unset(_muzaiten_lastfm_configured)
 unset(_muzaiten_lastfm_private_dir)
 unset(_muzaiten_lastfm_private_header)
-unset(_muzaiten_lastfm_legacy_header)

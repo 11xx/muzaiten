@@ -86,6 +86,11 @@ reconfigure while preserving unrelated cache variables. Because credentials are
 not cached in `CMakeCache.txt`, reconfiguring without setting both environment
 variables (or setting both empty) resets the generated header to empty defaults.
 
+For a one-off configured build, set both variables in the shell environment.
+Make rejects populated credential assignments after the `make` command name
+because GNU Make forwards command-line assignments to child processes.
+Empty assignments are supported for a build that disables embedded defaults.
+
 ### Build artifacts and safe diagnostics
 
 In a configured build, credential material is confined to specific compilation

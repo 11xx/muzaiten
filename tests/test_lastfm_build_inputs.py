@@ -339,10 +339,15 @@ class LastFmBuildInputsTest(unittest.TestCase):
 
         # 2. Reject partial environment pairs without echoing values.
         part_key = make_sentinel("PART_KEY")
+        partial_build = self.root / "build-err-key-only"
+        old_header = partial_build / "generated/LastFmBuildCredentials.h"
+        old_header.parent.mkdir(parents=True)
+        old_header.write_text(part_key)
         r_key_only = self.run_cmake_configure(
-            ROOT, self.root / "build-err-key-only", env_extra={"MUZAITEN_LASTFM_API_KEY": part_key}
+            ROOT, partial_build, env_extra={"MUZAITEN_LASTFM_API_KEY": part_key}
         )
         self.assertNotEqual(r_key_only.returncode, 0)
+        self.assertFalse(old_header.exists())
         self.assertIn("Incomplete Last.fm build credentials", r_key_only.stderr)
         self.assertEqual(count_hits_text(r_key_only.stdout + r_key_only.stderr, [part_key]), 0)
 
@@ -457,18 +462,29 @@ sys.exit(subprocess.call([{CMAKE!r}, *sys.argv[1:]]))
         self.assertEqual(scan_tree_excluding(b_make, sentinels, set()), {})
         self.assertIn("MUZAITEN_LASTFM_DEFAULT_CREDENTIALS_CONFIGURED:BOOL=OFF", (b_make / "CMakeCache.txt").read_text())
 
-        # 3. `make configure MUZAITEN_LASTFM_API_KEY= MUZAITEN_LASTFM_SHARED_SECRET=` overrides .env to empty.
+        # An explicit empty build environment must take precedence over maintainer defaults.
         r_make_empty = subprocess.run(
-            ["make", "configure", f"BUILD_DIR={b_make}", "COMPILER_CACHE=",
-             "MUZAITEN_LASTFM_API_KEY=", "MUZAITEN_LASTFM_SHARED_SECRET="],
+            ["make", "configure", f"BUILD_DIR={b_make}", "COMPILER_CACHE="],
             cwd=view,
-            env=self.clean_env({"PATH": spy_path, "SPY_LOG": str(self.root / "spy-make-empty.log")}),
+            env=self.clean_env({"PATH": spy_path, "SPY_LOG": str(self.root / "spy-make-empty.log"),
+                                "MUZAITEN_LASTFM_API_KEY": "", "MUZAITEN_LASTFM_SHARED_SECRET": ""}),
             capture_output=True,
             text=True,
             timeout=60,
         )
         self.assertEqual(r_make_empty.returncode, 0, r_make_empty.stderr)
         self.assertEqual(scan_tree_excluding(b_make, sentinels, set()), {})
+
+        # Reject populated Make arguments before any tool can inherit them in MAKEFLAGS.
+        refused_log = self.root / "spy-make-refused.log"
+        refused = subprocess.run(["make", "configure", f"BUILD_DIR={b_make}",
+                                  f"MUZAITEN_LASTFM_API_KEY={s_key}"], cwd=view,
+                                 env=self.clean_env({"PATH": spy_path, "SPY_LOG": str(refused_log)}),
+                                 capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("through the environment or .env", refused.stderr)
+        self.assertFalse(refused_log.exists())
+        self.assertEqual(count_hits_text(refused.stdout + refused.stderr, sentinels), 0)
 
         # 4. `packaging/build-release.sh` with synthetic .env (stopped at --build): no argv/cache/build-env leaks.
         b_rel = self.root / "build-release"

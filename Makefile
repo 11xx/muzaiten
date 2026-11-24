@@ -1,5 +1,18 @@
 .DEFAULT_GOAL := help
 
+# GNU Make forwards command-line assignments to child processes in MAKEFLAGS.
+lastfm_argument = $(and $(filter command,$(origin $(1))),$(value $(1)))
+ifneq ($(strip $(call lastfm_argument,MUZAITEN_LASTFM_API_KEY) $(call lastfm_argument,MUZAITEN_LASTFM_SHARED_SECRET)),)
+$(error Supply Last.fm build credentials through the environment or .env)
+endif
+
+# A caller can disable embedding even when .env contains maintainer defaults.
+ifeq ($(origin MUZAITEN_LASTFM_API_KEY),environment)
+override MUZAITEN_LASTFM_API_KEY := $(value MUZAITEN_LASTFM_API_KEY)
+endif
+ifeq ($(origin MUZAITEN_LASTFM_SHARED_SECRET),environment)
+override MUZAITEN_LASTFM_SHARED_SECRET := $(value MUZAITEN_LASTFM_SHARED_SECRET)
+endif
 -include .env
 
 .PHONY: help configure build rebuild prepare-landing test test-all test-release smoke run dev demo-screens install uninstall clean distclean
