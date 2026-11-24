@@ -16,7 +16,7 @@ Use an existing Muzaiten build and a Mahaf CLI with MZT 1 draft 4 support.
 Set `MAHAF` to the absolute executable path and `MUSIC_DATA` to a clean Music
 Data checkout at `be04ae5e6d184604845b54be22df8ace4ba75ade`. The
 optional check uses Bubblewrap, D-Bus, Xvfb, xauth, and xdotool to run the
-desktop on a private display and move a row by its keyboard shortcut.
+desktop on a private display, move a row and undo that move with the keyboard.
 
 ```sh
 cmake -S . -B build -DMUZAITEN_LASTFM_API_KEY= -DMUZAITEN_LASTFM_SHARED_SECRET=

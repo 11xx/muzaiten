@@ -71,13 +71,13 @@ def history_by_id(document):
     }
 
 
-def move_first_row_down():
+def playlist_row_key(key):
     window, = run("xdotool", "search", "--onlyvisible", "--name", "^Muzaiten").decode().splitlines()
     run("xdotool", "windowmove", window, "0", "0", "windowsize", window, "1200", "800",
         "windowfocus", window, "key", "5")
     # The private Xvfb screen and fresh profile give the first table row a fixed position.
     run("xdotool", "sleep", "0.5", "mousemove", "--window", window, "420", "120", "click", "1",
-        "key", "--delay", "100", "shift+n")
+        "key", "--delay", "100", key)
 
 
 @contextmanager
@@ -301,17 +301,20 @@ def exchange(args, scratch):
         shared = projected(withdrawn, sharing)
         receive("sharing", sharing, shared, "sharing")
 
-        move_first_row_down()
+        playlist_row_key("shift+n")
         reordered = output / "locally-reordered.mzt"
         local_order = [places[1], places[0], *places[2:]]
-        for attempt in range(20):
-            command("export", "playlist", playlist, reordered)
-            after_reorder = read_twin(run(native, "dump", reordered))
-            if rows(after_reorder, "occurrence") == local_order:
-                break
-            assert attempt < 19, "Desktop did not commit the requested order of the two repeated occurrences"
-            reordered.unlink()
-            time.sleep(0.05)
+
+        def export_order(path, expected):
+            for attempt in range(20):
+                command("export", "playlist", playlist, path)
+                if rows(read_twin(run(native, "dump", path)), "occurrence") == expected:
+                    return
+                assert attempt < 19, "Desktop did not commit the requested occurrence order"
+                path.unlink()
+                time.sleep(0.05)
+
+        export_order(reordered, local_order)
         after_reorder = check(reordered)
         preserved = history_by_id(withdrawn_rows)
         history_after = history_by_id(after_reorder)
@@ -335,9 +338,20 @@ def exchange(args, scratch):
         command("export", "playlist", playlist, final)
         assert check(final) == check(reordered)
 
+        playlist_row_key("u")
+        undone = output / "undone.mzt"
+        export_order(undone, rows(withdrawn_rows, "occurrence"))
+        undo_rows = check(undone)
+        undone_history = history_by_id(undo_rows)
+        inverse = undone_history["revision"].pop()
+        assert undone_history == history_by_id(after_reorder)
+        assert inverse["cause"] == "undo" and inverse["order"] == preserved["revision"][-1]["order"]
+        assert inverse["restored"] == len(preserved["revision"]) - 1
+        receive("undone", undone, undo_rows)
+
     reopened = output / "reopened.mzt"
     command("export", "playlist", playlist, reopened)
-    assert check(reopened) == check(reordered)
+    assert check(reopened) == undo_rows
 
     with desktop(build, scratch / "shared-profile", output / "shared-desktop.log") as (command, _):
         assert command("import", sender_shared)["playlists"] == 1

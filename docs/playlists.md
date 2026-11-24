@@ -48,6 +48,7 @@ can fill in playlist and occurrence details while preserving saved history.
 A full source history can enrich an orders-only history that it contains.
 A manual reorder of a playlist with full source history adds a local revision
 and preserves earlier orders, source observations, and occurrence identities.
+Pressing `u` restores the previous order and records which revision was restored.
 A competing history remains available for inspection alongside the saved order.
 **Inspect imported orders…** shows a proposed sequence alongside the current
 playlist. Imported listens appear in Listening History with

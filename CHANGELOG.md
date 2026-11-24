@@ -4,6 +4,9 @@
 
 ### Added
 
+- Moving a track in an imported playlist and undoing the move preserve its
+  full source history and original occurrence IDs.
+
 - The player bar and right sidebar show the active service queue item's
   verified cover, including when the service catalogue is closed.
 
