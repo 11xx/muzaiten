@@ -924,6 +924,7 @@ target_link_libraries(muzaiten_store_paths PUBLIC Qt6::Core PRIVATE muzaiten_mus
 add_library(muzaiten_domain STATIC
     src/domain/CoreStore.cpp
     src/domain/CoreCommands.cpp
+    src/domain/CheckpointGenreSettings.cpp
     src/domain/CorePlaylists.cpp
     src/domain/RatingIntents.cpp
     src/domain/RatingPublicationProof.cpp

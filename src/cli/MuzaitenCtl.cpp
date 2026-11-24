@@ -1842,26 +1842,11 @@ int runGenreReport(QStringList arguments, bool json)
     if (selected) {
         const auto core = CoreStore::open(*selected);
         if (!core) return fail(QString::fromStdString(core.error().detail));
-        const auto files = SelectedRadioLibrary::read(*core, db);
-        if (!files) return fail(QString::fromStdString(files.error().detail));
-        QHash<QString, int> counts;
-        QHash<QString, QSet<QString>> artists;
-        for (const auto &file : *files) {
-            const QSet<QString> genres(file.foldedGenres.begin(), file.foldedGenres.end());
-            if (!genres.isEmpty()) ++taggedTrackTotal;
-            for (const auto &genre : genres) {
-                ++counts[genre];
-                if (!file.track.artistName.isEmpty()) artists[genre].insert(file.track.artistName);
-            }
-        }
-        rows = GenreCuration::buildReportRows(db, counts, taggedTrackTotal, [&](const QString &genre) {
-            auto sample = artists.value(genre).values();
-            std::ranges::sort(sample, [](const QString &left, const QString &right) {
-                const int order = left.compare(right, Qt::CaseInsensitive);
-                return order ? order < 0 : left < right;
-            });
-            return sample.mid(0, 3);
-        });
+        const auto settings = core->genreSettings();
+        if (!settings) return fail(QString::fromStdString(settings.error().detail));
+        auto report = GenreCuration::buildReportRows(*core, db, *settings, &taggedTrackTotal);
+        if (!report) return fail(QString::fromStdString(report.error().detail));
+        rows = std::move(*report);
     } else {
         rows = GenreCuration::buildReportRows(db, &taggedTrackTotal);
     }
@@ -2420,6 +2405,81 @@ int runUnpinCopy(QStringList arguments, bool json)
     return 0;
 }
 
+template<class Read>
+auto legacyGenreSettings(const StoreGeneration &generation, Read read)
+{
+    using Result = decltype(read(std::declval<Database &>()));
+    const auto library = generation.library();
+    if (!QFile::exists(library.path())) {
+        return Result(std::unexpected(QStringLiteral("library database not found at %1").arg(library.path())));
+    }
+    Database db(QStringLiteral("muzaitenctl-genre-settings-") + QUuid::createUuid().toString());
+    if (!db.open(library.path())) return Result(std::unexpected(db.lastError()));
+    return read(db);
+}
+
+std::expected<GenreSettings, QString> readGenreSettings(const StoreGeneration &generation)
+{
+    if (const auto selected = generation.selectedCore()) {
+        const auto core = CoreStore::open(*selected);
+        if (!core) return std::unexpected(QString::fromStdString(core.error().detail));
+        auto settings = core->genreSettings();
+        if (!settings) return std::unexpected(QString::fromStdString(settings.error().detail));
+        return std::move(*settings);
+    }
+    return legacyGenreSettings(generation, [](Database &db) -> std::expected<GenreSettings, QString> {
+        return GenreCuration::legacySettings(db);
+    });
+}
+
+std::expected<QString, QString> editGenreSettings(const StoreGeneration &generation, GenreSettingsEdit edit,
+    const QString &action, const QString &term, const QString &canonical = {})
+{
+    const auto selected = generation.selectedHistory();
+    if (!selected) {
+        return legacyGenreSettings(generation, [&](Database &db) -> std::expected<QString, QString> {
+            QString error;
+            auto saved = GenreCuration::editLegacySettings(db, edit, error);
+            if (saved.isEmpty()) return std::unexpected(error);
+            return saved;
+        });
+    }
+
+    QLocalSocket socket;
+    socket.connectToServer(IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), false)));
+    if (socket.waitForConnected(connectTimeoutMs)) {
+        const QJsonObject args{{QStringLiteral("store_generation"), QString::fromStdString(selected->corePath().generationId().text())},
+            {QStringLiteral("action"), action}, {QStringLiteral("term"), term}, {QStringLiteral("canonical"), canonical}};
+        const QJsonObject request{{QStringLiteral("command"), QStringLiteral("genre-settings-edit")}, {QStringLiteral("args"), args}};
+        socket.write(QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
+        while (!socket.canReadLine()) {
+            if (!socket.waitForReadyRead(replyTimeoutMs))
+                return std::unexpected(QStringLiteral("No genre settings reply from muzaiten"));
+        }
+        const auto reply = QJsonDocument::fromJson(socket.readLine()).object();
+        if (!reply.value(QStringLiteral("ok")).toBool())
+            return std::unexpected(reply.value(QStringLiteral("error")).toString(QStringLiteral("Invalid genre settings reply")));
+        return reply.value(QStringLiteral("term")).toString();
+    }
+    if (socket.error() != QLocalSocket::ServerNotFoundError && socket.error() != QLocalSocket::ConnectionRefusedError)
+        return std::unexpected(socket.errorString());
+
+    QEventLoop loop;
+    CoreResult<QString> result;
+    DomainCoordinator owner(*selected, DomainOpen::ExistingPair, [&](CoreResult<void> opened) {
+        const auto finish = [&](CoreResult<QString> saved) {
+            result = std::move(saved);
+            owner.close([&] { loop.quit(); });
+        };
+        if (!opened) return finish(std::unexpected(opened.error()));
+        const auto sent = owner.submit(&loop, std::move(edit), finish);
+        if (!sent) finish(std::unexpected(sent.error()));
+    });
+    loop.exec();
+    if (!result) return std::unexpected(QString::fromStdString(result.error().detail));
+    return std::move(*result);
+}
+
 int runRadioGenre(QStringList arguments, bool json)
 {
     if (arguments.isEmpty()) {
@@ -2435,23 +2495,13 @@ int runRadioGenre(QStringList arguments, bool json)
     if (verb != QLatin1String("list") && arguments.size() != 1) {
         return fail(QStringLiteral("radio-genre %1 needs exactly one genre").arg(verb));
     }
-    const auto library = StoreGeneration::process().library();
-    if (!QFile::exists(library.path())) {
-        return fail(QStringLiteral("library database not found at %1").arg(library.path()));
-    }
-
-    Database db(QStringLiteral("muzaitenctl-radio-genre-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    if (!db.open(library.path())) {
-        return fail(db.lastError());
-    }
-
+    const auto generation = StoreGeneration::process();
     QTextStream out(stdout);
     out.setEncoding(QStringConverter::Utf8);
     if (verb == QLatin1String("list")) {
-        QStringList ignored;
-        for (const QString &genre : db.ignoredRadioGenres()) {
-            ignored.push_back(genre);
-        }
+        const auto settings = readGenreSettings(generation);
+        if (!settings) return fail(settings.error());
+        QStringList ignored = settings->ignored.values();
         ignored.sort(Qt::CaseInsensitive);
         if (json) {
             QJsonArray array;
@@ -2467,15 +2517,12 @@ int runRadioGenre(QStringList arguments, bool json)
         return 0;
     }
 
-    QString genreError;
-    const QString canonical = GenreCuration::canonicalGenreInput(db, arguments.first(), &genreError);
-    if (!genreError.isEmpty()) {
-        return fail(QStringLiteral("radio-genre %1 needs a non-empty genre").arg(verb));
-    }
+    const auto genre = GenreTags::folded(arguments.first());
+    if (genre.isEmpty()) return fail(QStringLiteral("radio-genre %1 needs a non-empty genre").arg(verb));
     const bool ignored = verb == QLatin1String("ignore");
-    if (!db.setRadioGenreIgnored(canonical, ignored)) {
-        return fail(db.lastError());
-    }
+    const auto saved = editGenreSettings(generation, EditIgnoredRadioGenre{genre, ignored, true}, verb, genre);
+    if (!saved) return fail(saved.error());
+    const auto &canonical = *saved;
     if (json) {
         out << QString::fromUtf8(QJsonDocument(QJsonObject{
             {QStringLiteral("ok"), true},
@@ -2507,20 +2554,13 @@ int runGenreAlias(QStringList arguments, bool json)
     if (verb == QLatin1String("set") && arguments.size() != 2) {
         return fail(QStringLiteral("genre-alias set needs exactly alias and canonical arguments"));
     }
-    const auto library = StoreGeneration::process().library();
-    if (!QFile::exists(library.path())) {
-        return fail(QStringLiteral("library database not found at %1").arg(library.path()));
-    }
-
-    Database db(QStringLiteral("muzaitenctl-genre-alias-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    if (!db.open(library.path())) {
-        return fail(db.lastError());
-    }
-
+    const auto generation = StoreGeneration::process();
     QTextStream out(stdout);
     out.setEncoding(QStringConverter::Utf8);
     if (verb == QLatin1String("list")) {
-        const QHash<QString, QString> aliases = db.genreAliases();
+        const auto settings = readGenreSettings(generation);
+        if (!settings) return fail(settings.error());
+        const auto &aliases = settings->aliases;
         QStringList keys = aliases.keys();
         keys.sort(Qt::CaseInsensitive);
         if (json) {
@@ -2545,9 +2585,8 @@ int runGenreAlias(QStringList arguments, bool json)
         return fail(QStringLiteral("genre-alias %1 needs a non-empty alias").arg(verb));
     }
     if (verb == QLatin1String("remove")) {
-        if (!db.removeGenreAlias(alias)) {
-            return fail(db.lastError());
-        }
+        const auto saved = editGenreSettings(generation, EditGenreAlias{alias, std::nullopt}, verb, alias);
+        if (!saved) return fail(saved.error());
         if (json) {
             out << QString::fromUtf8(QJsonDocument(QJsonObject{
                 {QStringLiteral("ok"), true},
@@ -2564,9 +2603,9 @@ int runGenreAlias(QStringList arguments, bool json)
     if (!validation.ok()) {
         return fail(validation.error);
     }
-    if (!db.setGenreAlias(validation.aliasFolded, validation.canonicalFolded)) {
-        return fail(db.lastError());
-    }
+    const auto saved = editGenreSettings(generation, EditGenreAlias{validation.aliasFolded, validation.canonicalFolded},
+        verb, validation.aliasFolded, validation.canonicalFolded);
+    if (!saved) return fail(saved.error());
     if (json) {
         out << QString::fromUtf8(QJsonDocument(QJsonObject{
             {QStringLiteral("ok"), true},

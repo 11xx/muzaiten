@@ -1,6 +1,7 @@
 #include "domain/PortableImport.h"
 
 #include "domain/CheckpointRestoreRecords.h"
+#include "domain/CheckpointGenreSettings.h"
 #include "domain/CoreGraph.h"
 #include "domain/CorePlaylists.h"
 #include "domain/HistoryRecords.h"
@@ -338,7 +339,10 @@ PortableImportOutcome admitPortable(const Database &core, const PortableStage &s
     admitRows(core, stage, stop, catalogue, result, restore != nullptr);
     if (!restore) recordExtensionSources(core, stage, stop, catalogue);
     admitSections(core, stage, stop, catalogue, result, restore != nullptr);
-    if (restore) restoreCheckpointRecords(core, stage, *restore, catalogue, result, stop);
+    if (restore) {
+        restoreCheckpointGenreSettings(core, stage, stop);
+        restoreCheckpointRecords(core, stage, *restore, catalogue, result, stop);
+    }
     result.coreFrontier = catalogue.frontier;
     if (!restore) write(core, "INSERT INTO ops_portable_import VALUES(?1,?2,?3,?4,?5,?6,?7)", ByteView(stage.digest()),
         RowId(result.carrier), RowId(result.playlists), RowId(result.proposals), RowId(result.listens),

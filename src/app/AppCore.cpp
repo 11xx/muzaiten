@@ -2726,7 +2726,9 @@ AppCore::TasteRadioStart AppCore::startTasteRadio(const QString &name, RadioStar
     }
     // Alias canonicalization renormalizes shares, which can lengthen a seed
     // accepted near the bound past it. Say so instead of reporting the seed absent.
-    if (TasteProfiles::exceedsBound(TasteProfiles::withAliases(profiles[name], m_database->genreAliases()))) {
+    const auto settings = radioSources().genreSettings();
+    if (!settings) return TasteRadioStart::Unavailable;
+    if (TasteProfiles::exceedsBound(TasteProfiles::withAliases(profiles[name], settings->aliases))) {
         return TasteRadioStart::TooLarge;
     }
     return startPoolRadio(QStringLiteral("taste"), &profiles[name], name, std::move(hooks))
@@ -2908,6 +2910,18 @@ bool AppCore::trackFlag(const QString &trackPath, const QString &flag) const
         return false;
     }
     return radioSources().trackFlag(trackPath, *parsed);
+}
+
+void AppCore::editGenreSettings(muzaiten::domain::GenreSettingsEdit edit, QObject *requester,
+    std::function<void(muzaiten::domain::CoreResult<QString>)> reply)
+{
+    using namespace muzaiten::domain;
+    if (!m_catalogueOwner || m_shutdownStarted) {
+        reply(std::unexpected(CoreError{CoreErrorCode::Unopened, "The selected genre settings owner is unavailable"}));
+        return;
+    }
+    auto submitted = m_catalogueOwner->submit(requester, std::move(edit), reply);
+    if (!submitted) reply(std::unexpected(submitted.error()));
 }
 
 bool AppCore::setTrackFlagForSong(const QString &trackPath, const QString &flag, bool on)
@@ -3571,6 +3585,30 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
     if (command == QLatin1String("portable-prepare") || command == QLatin1String("portable-import")
         || command == QLatin1String("portable-export") || command == QLatin1String("portable-match"))
         return handlePortableIpc(command, args);
+    if (command == QLatin1String("genre-settings-edit")) {
+        using namespace muzaiten::domain;
+        if (!args.contains(QStringLiteral("store_generation")))
+            return error(QStringLiteral("Select the running Core generation"));
+        GenreSettingsEdit edit;
+        const auto term = args.value(QStringLiteral("term")).toString();
+        const auto action = args.value(QStringLiteral("action")).toString();
+        if (action == QLatin1String("set")) {
+            edit = EditGenreAlias{term, args.value(QStringLiteral("canonical")).toString()};
+        } else if (action == QLatin1String("remove")) {
+            edit = EditGenreAlias{term, std::nullopt};
+        } else if (action == QLatin1String("ignore") || action == QLatin1String("unignore")) {
+            edit = EditIgnoredRadioGenre{term, action == QLatin1String("ignore"), true};
+        } else {
+            return error(QStringLiteral("Invalid genre settings action"));
+        }
+        const auto reply = m_ipc->deferReply();
+        if (!reply) return error(QStringLiteral("Genre settings require a running IPC owner"));
+        editGenreSettings(std::move(edit), this, [reply, error](CoreResult<QString> result) {
+            reply(result ? QJsonObject{{QStringLiteral("term"), *result}}
+                         : error(QString::fromStdString(result.error().detail)));
+        });
+        return {};
+    }
     if (command.startsWith(QStringLiteral("extensions-"))) {
         return m_extensions->handleIpc(command, args);
     }

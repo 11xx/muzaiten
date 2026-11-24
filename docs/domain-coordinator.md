@@ -604,6 +604,13 @@ listen bodies. The native listen lookup resolves a concrete standard field
 first, then uses its validated sidecar. A withheld field and its private
 recovery witness can coexist. Draft-4 checkpoints preserve both forms.
 
+Core schema 20 holds genre aliases and ignored radio genres for the selected
+generation. A fresh restore adopts the last complete genre settings payload
+in the verified chain. A payload with empty lists represents explicit
+removal. A chain with no payload has no genre settings to apply. The legacy
+library owns its own separate genre settings. Ordinary import and sharing
+carry no operational genre configuration.
+
 The fresh pair adopts the checkpoint's queue documents and cursors. Scoped
 passages retain their source digests and original bodies. Each proposed order
 is stored under its original playlist and digest. Runtime observations are

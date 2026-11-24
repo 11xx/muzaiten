@@ -342,8 +342,10 @@ listener's preferences. See
 Scanned genre tags are matched through a folded, alias-canonicalized
 vocabulary. `Radio > Genre curation…` edits aliases (`clássica` →
 `classical`), radio-ignored genres (`soundtrack`), and shows the full
-vocabulary with track counts for context. CLI equivalents: `genre-alias`,
-`radio-genre`, `genre-report`.
+vocabulary with track counts for context. The corresponding CLI commands are
+`genre-alias`, `radio-genre`, and `genre-report`. Each selected Core generation
+has its own aliases and exclusions. Its private recovery checkpoint carries
+them for own-library restore. The legacy library keeps separate settings.
 
 ## Audio analysis (content-aware tier)
 

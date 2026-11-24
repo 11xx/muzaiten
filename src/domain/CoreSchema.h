@@ -24,7 +24,13 @@ inline constexpr int mpdSchemaVersion = 16;
 inline constexpr int portableSchemaVersion = 17;
 inline constexpr int portableProvenanceSchemaVersion = 18;
 inline constexpr int restoreProposalSchemaVersion = 19;
-inline constexpr int schemaVersion = restoreProposalSchemaVersion;
+inline constexpr int genreSettingsSchemaVersion = 20;
+inline constexpr int schemaVersion = genreSettingsSchemaVersion;
+
+inline constexpr auto genreSettingsSchema = R"(CREATE TABLE ops_genre_settings(
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    body BLOB NOT NULL
+))";
 
 inline constexpr auto restoreProposalSchema = R"(CREATE TABLE ops_portable_proposal_carrier(
     playlist_rid INTEGER NOT NULL,

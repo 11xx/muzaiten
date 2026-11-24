@@ -170,8 +170,10 @@ once the session's background preparation finishes: `radio: started` /
 `mix: started` when it replaced the queue, `radio: unknown-artist`,
 `mix: empty-pool` or `radio: unavailable-taste-seed` when it could not start,
 and `canceled` when a later start or `stop-radio` replaced it first.
-`start-radio` answers at once, since its seed starts playing immediately. The tuning, learning, genre, and alias commands run client-side,
-with no running app needed. `radio-weights` edits the named profiles in
+`start-radio` answers at once, since its seed starts playing immediately.
+Tuning, learning, and genre curation also work offline. With a selected Core
+generation, genre edits use the active owner when the desktop is running.
+`radio-weights` edits the named profiles in
 `radio-profiles.json`: `set` changes the active
 profile, `save` snapshots it under a name, `apply` selects a profile, and
 `list` and `remove` manage saved profiles. Changes take effect when muzaiten
@@ -495,7 +497,9 @@ isolated Core and History generation. Use an existing owner-only folder and the
 same isolated environment used for offline library commands. The desktop owner
 must be closed to let the offline command acquire the generation lease.
 The command prints the published frontiers, generation digests and capture metrics
-as JSON. An unchanged cut reuses its existing manifest.
+as JSON. An unchanged cut reuses its existing manifest. Genre alias edits and
+radio exclusion edits in the selected generation can advance the Core frontier
+on their own.
 
 `advance` keeps its capture inventory in local, temporary SQLite storage. Each
 lineage has one owned publication slot. The next writer reclaims interrupted

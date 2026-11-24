@@ -7,6 +7,8 @@
 #include "core/Track.h"
 #include "core/ScanReadWitness.h"
 #include "domain/CoreSchema.h"
+#include "domain/CheckpointGenreSettings.h"
+#include "domain/HistoryRecords.h"
 #include "core/ScanReadWitness.h"
 #include "domain/FilePlacementsSql.h"
 #include "domain/FileCapturesSql.h"
@@ -223,7 +225,7 @@ enum class FileState {
     ScannerSource = scannerSourceSchemaVersion, FileBinding = bindingSchemaVersion, RatingIntent = ratingIntentSchemaVersion,
     CatalogueRevision = catalogueRevisionSchemaVersion, Playlist = playlistSchemaVersion, Queue = queueSchemaVersion,
     Mpd = mpdSchemaVersion, Portable = portableSchemaVersion, PortableProvenance = portableProvenanceSchemaVersion,
-    RestoreProposal = restoreProposalSchemaVersion
+    RestoreProposal = restoreProposalSchemaVersion, GenreSettings = genreSettingsSchemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -254,6 +256,7 @@ FileState diskFile(const fs::path &file)
     case portableSchemaVersion: return FileState::Portable;
     case portableProvenanceSchemaVersion: return FileState::PortableProvenance;
     case restoreProposalSchemaVersion: return FileState::RestoreProposal;
+    case genreSettingsSchemaVersion: return FileState::GenreSettings;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -301,6 +304,7 @@ int verifyInstallation(const Database &db, const GenerationId &generation)
     if (version >= portableProvenanceSchemaVersion)
         definitions.insert(std::begin(portableProvenanceSchema), std::end(portableProvenanceSchema));
     if (version >= restoreProposalSchemaVersion) definitions.insert(restoreProposalSchema);
+    if (version >= genreSettingsSchemaVersion) definitions.insert(genreSettingsSchema);
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
@@ -404,6 +408,7 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
             SELECT p.playlist_rid,p.digest,i.carrier FROM ops_portable_proposal p
             JOIN ops_portable_import i USING(digest))");
     }
+    if (version < genreSettingsSchemaVersion) db.exec(genreSettingsSchema);
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     tx.commit();
 }
@@ -435,6 +440,7 @@ void initialize(const Database &db, const GenerationId &generation)
         for (const auto *definition : portableSchema) db.exec(definition);
         for (const auto *definition : portableProvenanceSchema) db.exec(definition);
         db.exec(restoreProposalSchema);
+        db.exec(genreSettingsSchema);
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
         const auto listener = TypeId::mint("listener").format();
         const auto origin = TypeId::mint("origin").format();
@@ -1749,6 +1755,29 @@ CoreResult<bool> CoreStore::fileBindingWorkReady(const ApplyFileBindings &policy
                 UNION ALL SELECT 1 FROM ops_binding_restore WHERE ?4 AND status='pending' LIMIT 1)",
                 RowId(policy.fileTags), RowId(policy.recordingMbids),
                 RowId(policy.localMoves && !policy.roots.empty()), RowId(policy.restoredBindings && !policy.roots.empty())).next();
+    });
+}
+
+CoreResult<GenreSettings> CoreStore::genreSettings() const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < genreSettingsSchemaVersion) return GenreSettings{};
+        return readGenreSettings(db->sql).value_or(GenreSettings{});
+    });
+}
+
+CoreResult<QString> CoreStore::editGenreSettings(const GenreSettingsEdit &edit, const std::function<bool()> &cancelled)
+{
+    return storeResult([&] {
+        if (!db || !db->writable) fail(CoreErrorCode::WrongOwner, "Genre settings require the selected Core writer");
+        checkCancelled(cancelled);
+        Transaction tx(db->sql);
+        auto term = detail::editGenreSettings(db->sql, edit);
+        checkCancelled(cancelled);
+        tx.commit();
+        PairProtocol::publish(*this);
+        return term;
     });
 }
 
