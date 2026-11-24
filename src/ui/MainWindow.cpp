@@ -2564,6 +2564,9 @@ PlaylistView *MainWindow::ensurePlaylistView()
     connect(m_playlistView, &PlaylistView::playlistNotice, this, [this](const QString &text) {
         statusBar()->showMessage(text, 5000);
     });
+    connect(m_playlistView, &PlaylistView::clearPlaylistNoticeRequested, this, [this](const QString &text) {
+        if (statusBar()->currentMessage() == text) statusBar()->clearMessage();
+    });
     connect(m_playlistView, &PlaylistView::corePlayRequested, this, [this](const QVector<Track> &tracks, int start, qint64 source) {
         const auto id = m_playlistView->corePlaylistId(source);
         if (id.isEmpty()) replaceQueueWithTracks(tracks, start);

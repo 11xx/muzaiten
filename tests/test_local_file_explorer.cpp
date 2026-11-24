@@ -3225,6 +3225,8 @@ void LocalFileExplorerTest::portableImportDesktop()
             if (!guidance.isEmpty())
                 QVERIFY(desktop.window()->statusBar()->currentMessage().contains(guidance));
             if (!accept) return;
+            if (entry == u"refuse")
+                QVERIFY(!desktop.window()->statusBar()->currentMessage().contains(u"one portable file"_s));
             QDragMoveEvent move(QPointF(target), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
             QApplication::sendEvent(view, &move);
             QVERIFY(move.isAccepted());

@@ -3668,9 +3668,15 @@ void PlaylistView::dragEnterEvent(QDragEnterEvent *event)
 {
     const bool portable = usesCorePlaylists();
     const auto drop = playlistDrop(event->mimeData(), portable);
-    if (!drop.refusal.isEmpty()) emit playlistNotice(drop.refusal);
+    if (!drop.refusal.isEmpty()) {
+        m_dropRefusal = drop.refusal;
+        emit playlistNotice(m_dropRefusal);
+    }
     if (!acceptPlaylistDrop(*event, drop)) return;
 
+    if (!m_dropRefusal.isEmpty()) {
+        emit clearPlaylistNoticeRequested(std::exchange(m_dropRefusal, {}));
+    }
     m_dropHint->setText(portable ? QStringLiteral("Drop to import portable data")
                                 : QStringLiteral("Drop to import as new playlists"));
     m_dropHint->setGeometry(rect().adjusted(6, 6, -6, -6));

@@ -188,6 +188,7 @@ signals:
     void coreRatingRequested(Track track, int rating);
     void corePropertiesRequested(Track track);
     void playlistNotice(QString text);
+    void clearPlaylistNoticeRequested(const QString &message);
     // The item paths currently displayed, so the owner can resolve their taste
     // flags before the context menu needs them.
     void itemPathsLoaded(const QStringList &paths);
@@ -347,6 +348,7 @@ private:
     ResponsiveColumnLayout *m_columnLayout = nullptr;
     class StarRatingDelegate *m_ratingDelegate = nullptr;
     QLabel *m_header = nullptr;
+    QString m_dropRefusal;
     QLabel *m_dropHint = nullptr;  // overlay shown while an importable drag hovers
     bool m_queueIsPlaylistSourced = false;
     QString m_nowPlayingPath;             // path of the currently-playing track
