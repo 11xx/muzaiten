@@ -187,7 +187,9 @@ scrobble backfill. Full reference: [docs/cli.md](docs/cli.md).
 
 - App ID is `org.11xx.muzaiten` when a matching desktop entry is installed;
   development launches without one skip portal app-ID registration.
-- Distribution builds may embed default Last.fm credentials at build time
-  (`MUZAITEN_LASTFM_API_KEY` / `MUZAITEN_LASTFM_SHARED_SECRET`); they are
-  XOR-obfuscated, never in source, and users can always supply their own —
-  see [docs/distribution.md](docs/distribution.md).
+- Distribution builds may embed default Last.fm credentials at configure time
+  via the `MUZAITEN_LASTFM_API_KEY` and `MUZAITEN_LASTFM_SHARED_SECRET`
+  environment variables (or a local `.env` with `make` / `build-release.sh`);
+  they are kept out of `CMakeCache.txt`, XOR-obfuscated in the binary, never in
+  source, and users can always supply their own — see
+  [docs/distribution.md](docs/distribution.md).

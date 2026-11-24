@@ -3,15 +3,17 @@
 # Build an optimized muzaiten binary and package it as a distributable tarball
 # (used for GitHub release artifacts and the muzaiten-bin AUR package).
 #
-# Last.fm credentials are injected here at build time and never committed.
+# Last.fm credentials are supplied at configure time and never committed.
 # Provide them via the environment or a local .env file:
 #
 #     MUZAITEN_LASTFM_API_KEY=...  MUZAITEN_LASTFM_SHARED_SECRET=...  ./packaging/build-release.sh
 #
-# An empty value simply leaves Last.fm inactive until the user configures their
-# own key in the app. See docs/distribution.md for the key-embedding threat
-# model — the values are compile-time XOR-obfuscated but recoverable, so only
-# the maintainer-built -bin/release artifacts should carry real keys.
+# They are passed to CMake only through the configure environment (never as -D
+# cache arguments) and cleared before compilation and packaging. Leaving both
+# empty ships without default credentials until the user configures their own in
+# the app. See docs/distribution.md for the key-embedding threat model — the
+# compiled values are XOR-obfuscated but recoverable, so only maintainer-built
+# -bin/release artifacts should carry real keys.
 set -euo pipefail
 
 # Hidden dev option (intentionally absent from usage below): after building the
@@ -111,6 +113,13 @@ version_options=()
 [[ "$DEV_PKGBUILD" == 1 ]] || version_options+=(--release)
 version="$(python3 tools/version.py "${version_options[@]}")"
 
+# Preserve explicit caller environment values (including explicit empty values)
+# over a local .env file while still loading .env when unset in the environment.
+caller_has_lastfm_key="${MUZAITEN_LASTFM_API_KEY+set}"
+caller_lastfm_key="${MUZAITEN_LASTFM_API_KEY-}"
+caller_has_lastfm_secret="${MUZAITEN_LASTFM_SHARED_SECRET+set}"
+caller_lastfm_secret="${MUZAITEN_LASTFM_SHARED_SECRET-}"
+
 # Load .env (KEY=VALUE lines) if present, without echoing secrets.
 if [[ -f .env ]]; then
     set -a
@@ -119,26 +128,41 @@ if [[ -f .env ]]; then
     set +a
 fi
 
+if [[ -n "$caller_has_lastfm_key" ]]; then
+    MUZAITEN_LASTFM_API_KEY="$caller_lastfm_key"
+fi
+if [[ -n "$caller_has_lastfm_secret" ]]; then
+    MUZAITEN_LASTFM_SHARED_SECRET="$caller_lastfm_secret"
+fi
+unset caller_has_lastfm_key caller_lastfm_key caller_has_lastfm_secret caller_lastfm_secret
+
 BUILD_DIR="${BUILD_DIR:-build-release}"
 PREFIX="${PREFIX:-/usr}"
 JOBS="${JOBS:-$(nproc)}"
 : "${MUZAITEN_LASTFM_API_KEY:=}"
 : "${MUZAITEN_LASTFM_SHARED_SECRET:=}"
 
+if [[ -n "$MUZAITEN_LASTFM_API_KEY" && -z "$MUZAITEN_LASTFM_SHARED_SECRET" ]] \
+   || [[ -z "$MUZAITEN_LASTFM_API_KEY" && -n "$MUZAITEN_LASTFM_SHARED_SECRET" ]]; then
+    echo "error: set both MUZAITEN_LASTFM_API_KEY and MUZAITEN_LASTFM_SHARED_SECRET, or leave both empty" >&2
+    exit 2
+fi
+
 if [[ -n "$MUZAITEN_LASTFM_API_KEY" ]]; then
-    echo ">> Embedding a Last.fm API key (obfuscated)."
+    echo ">> Embedding Last.fm application credentials (obfuscated)."
 else
-    echo ">> No Last.fm key provided; the build will ship without default credentials."
+    echo ">> No Last.fm credentials provided; the build will ship without default credentials."
 fi
 
 echo ">> Configuring release build in '$BUILD_DIR'"
+MUZAITEN_LASTFM_API_KEY="$MUZAITEN_LASTFM_API_KEY" \
+MUZAITEN_LASTFM_SHARED_SECRET="$MUZAITEN_LASTFM_SHARED_SECRET" \
 cmake -S . -B "$BUILD_DIR" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON \
     -DCMAKE_EXE_LINKER_FLAGS="-Wl,-z,relro,-z,now" \
-    -DBUILD_TESTING=OFF \
-    -DMUZAITEN_LASTFM_API_KEY="$MUZAITEN_LASTFM_API_KEY" \
-    -DMUZAITEN_LASTFM_SHARED_SECRET="$MUZAITEN_LASTFM_SHARED_SECRET"
+    -DBUILD_TESTING=OFF
+unset MUZAITEN_LASTFM_API_KEY MUZAITEN_LASTFM_SHARED_SECRET
 
 echo ">> Building"
 build_options=()

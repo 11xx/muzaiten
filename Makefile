@@ -1,5 +1,18 @@
 .DEFAULT_GOAL := help
 
+# GNU Make forwards command-line assignments to child processes in MAKEFLAGS.
+lastfm_argument = $(and $(filter command,$(origin $(1))),$(value $(1)))
+ifneq ($(strip $(call lastfm_argument,MUZAITEN_LASTFM_API_KEY) $(call lastfm_argument,MUZAITEN_LASTFM_SHARED_SECRET)),)
+$(error Supply Last.fm build credentials through the environment or .env)
+endif
+
+# A caller can disable embedding even when .env contains maintainer defaults.
+ifeq ($(origin MUZAITEN_LASTFM_API_KEY),environment)
+override MUZAITEN_LASTFM_API_KEY := $(value MUZAITEN_LASTFM_API_KEY)
+endif
+ifeq ($(origin MUZAITEN_LASTFM_SHARED_SECRET),environment)
+override MUZAITEN_LASTFM_SHARED_SECRET := $(value MUZAITEN_LASTFM_SHARED_SECRET)
+endif
 -include .env
 
 .PHONY: help configure build rebuild prepare-landing test test-all test-release smoke run dev demo-screens install uninstall clean distclean
@@ -105,9 +118,11 @@ help:
 		'  DEMO_PNG_QUANTIZER_FLAGS="--force --skip-if-larger --ext .png --strip --speed 1 --quality 0-90"' \
 		'  DEMO_PNG_OPTIMIZER=oxipng' \
 		'  DEMO_PNG_OPTIMIZER_FLAGS="-o 4 --strip safe"' \
-		'  MUZAITEN_LASTFM_API_KEY=...' \
+		'  MUZAITEN_LASTFM_API_KEY=...     (set in .env or environment; passed via env, not CMake cache)' \
 		'  MUZAITEN_LASTFM_SHARED_SECRET=...'
 
+configure: export MUZAITEN_LASTFM_API_KEY ?=
+configure: export MUZAITEN_LASTFM_SHARED_SECRET ?=
 configure:
 	@if [ -f "$(BUILD_DIR)/CMakeCache.txt" ]; then \
 		prog=$$(sed -n 's/^CMAKE_MAKE_PROGRAM:[^=]*=//p' "$(BUILD_DIR)/CMakeCache.txt"); \
@@ -121,9 +136,7 @@ configure:
 		$(if $(NINJA),-DCMAKE_MAKE_PROGRAM="$(NINJA)") \
 		$(if $(CMAKE_BUILD_TYPE),-DCMAKE_BUILD_TYPE="$(CMAKE_BUILD_TYPE)") \
 		$(if $(LINKER_TYPE),-DCMAKE_LINKER_TYPE="$(LINKER_TYPE)") \
-		-DCMAKE_CXX_COMPILER_LAUNCHER="$(if $(COMPILER_CACHE),$(COMPILER_CACHE);base_dir=$(CURDIR))" \
-		-DMUZAITEN_LASTFM_API_KEY="$(MUZAITEN_LASTFM_API_KEY)" \
-		-DMUZAITEN_LASTFM_SHARED_SECRET="$(MUZAITEN_LASTFM_SHARED_SECRET)"
+		-DCMAKE_CXX_COMPILER_LAUNCHER="$(if $(COMPILER_CACHE),$(COMPILER_CACHE);base_dir=$(CURDIR))"
 
 # Configure leaves a marker behind when the compiler, Qt, or a packaged
 # dependency differs from the recorded fingerprint; the objects may predate
@@ -135,9 +148,11 @@ prepare-landing: export CMAKE_BUILD_PARALLEL_LEVEL := 2
 build prepare-landing: configure
 	@if [ -f "$(BUILD_DIR)/toolchain-changed.stamp" ]; then \
 		rm -f "$(BUILD_DIR)/toolchain-changed.stamp"; \
-		$(CMAKE) --build $(BUILD_DIR) --clean-first $(BUILD_TARGETS); \
+		env -u MUZAITEN_LASTFM_API_KEY -u MUZAITEN_LASTFM_SHARED_SECRET \
+			$(CMAKE) --build $(BUILD_DIR) --clean-first $(BUILD_TARGETS); \
 	else \
-		$(CMAKE) --build $(BUILD_DIR) $(BUILD_TARGETS); \
+		env -u MUZAITEN_LASTFM_API_KEY -u MUZAITEN_LASTFM_SHARED_SECRET \
+			$(CMAKE) --build $(BUILD_DIR) $(BUILD_TARGETS); \
 	fi
 
 rebuild: clean build
@@ -164,13 +179,14 @@ run:
 # Dev launcher: MUZAITEN_DEV_STATE points all dirs at ./dev-state (CWD-relative),
 # so data/state/cache are isolated in the repo and shared across every build dir.
 dev: build
-	MUZAITEN_DEV_STATE=1 ./$(APP) --verbose
+	env -u MUZAITEN_LASTFM_API_KEY -u MUZAITEN_LASTFM_SHARED_SECRET MUZAITEN_DEV_STATE=1 ./$(APP) --verbose
 
 # Captures still PNGs plus an animated PNG (02-search.png, an APNG) for the search
 # demo. The runner detects APNG chunks and optimizes only static images, since
 # still-image optimizers can flatten animations to their first frame.
 demo-screens: build
-	@env MUZAITEN_DEMO_THEMES="$(DEMO_THEMES)" \
+	@env -u MUZAITEN_LASTFM_API_KEY -u MUZAITEN_LASTFM_SHARED_SECRET \
+		MUZAITEN_DEMO_THEMES="$(DEMO_THEMES)" \
 		DEMO_OPTIMIZE_PNG="$(DEMO_OPTIMIZE_PNG)" DEMO_PNG_LOSSY="$(DEMO_PNG_LOSSY)" \
 		DEMO_PNG_QUANTIZER="$(DEMO_PNG_QUANTIZER)" DEMO_PNG_QUANTIZER_FLAGS="$(DEMO_PNG_QUANTIZER_FLAGS)" \
 		DEMO_PNG_OPTIMIZER="$(DEMO_PNG_OPTIMIZER)" DEMO_PNG_OPTIMIZER_FLAGS="$(DEMO_PNG_OPTIMIZER_FLAGS)" \
