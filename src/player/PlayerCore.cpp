@@ -265,6 +265,7 @@ void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing
                     guard->m_backend->stop();
                     return;
                 }
+                guard->m_withdrawnServicePosition.reset();
                 guard->m_sessionTracker->end(PlaybackSessionEvent::EndReason::Error, code);
                 guard->m_backend->stop();
                 emit guard->trackStartSkipped(track, QStringLiteral("Extension stream lease could not be revalidated"));

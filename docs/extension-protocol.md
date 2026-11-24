@@ -686,6 +686,9 @@ GStreamer debug output is outside the host's redaction boundary.
 {"v":1,"type":"ack","seq":1042}
 ```
 
+A terminal revalidation error ends the playback session. Playing that
+occurrence again requires a fresh start and its durable admission.
+
 The report's `lease` is a host-generated correlation stable for the session.
 Lease control uses the helper's separate live token. For reportable playback
 the `started` event is the durable admission to open the source. It begins
