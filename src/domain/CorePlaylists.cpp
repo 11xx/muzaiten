@@ -113,6 +113,126 @@ Value encodeOrder(const Order &order, const Order &previous, const std::map<std:
     return {std::move(segments)};
 }
 
+void publishRevision(const Database &db, RowId row, Value &header, std::string_view revision,
+    std::string_view history, std::uint64_t now, bool retire)
+{
+    setMember(header, "history", stringValue(history));
+    setMember(header, "profile", stringValue("private"));
+    eraseMember(header, "projection");
+    eraseMember(header, "base_revision");
+    setMember(header, "revision", stringValue(revision));
+    setMember(header, "updated_at", number(now));
+    checkRecordShape(RecordKind::Header, header, Carrier::Mzt, ValueProfile::Muzaiten);
+    const auto bytes = encodeRecord(header);
+    write(db, "UPDATE playlist SET retired=?2,current_revision=?3,updated_at=?4,header=?5 WHERE playlist_rid=?1",
+        row, RowId(retire), revision, RowId(now), ByteView(bytes));
+}
+
+void remapHistoryPlaces(RecordKind kind, Value &body, const std::vector<std::size_t> &positions)
+{
+    const auto remap = [&](Value &place) { place = number(positions.at(uintValue(place))); };
+    const auto remapField = [&](Value &record, std::string_view field) {
+        if (auto *place = editMember(record, field)) remap(*place);
+    };
+    const auto array = [&](std::string_view field) -> Value::Array & {
+        auto *value = editMember(body, field);
+        auto *entries = value ? std::get_if<Value::Array>(&value->data) : nullptr;
+        if (!entries) fail(CoreErrorCode::Storage, "Invalid saved playlist history");
+        return *entries;
+    };
+    const auto remapArray = [&](std::string_view field) {
+        for (auto &entry : array(field)) {
+            // A span addresses the previous revision's sequence.
+            if (!get<Value::Array>(&entry)) remap(entry);
+        }
+    };
+    using enum RecordKind;
+    switch (kind) {
+    case Version: remapArray("observed"); break;
+    case Revision:
+        remapArray("order");
+        remapField(body, "occurrence");
+        remapField(body, "below");
+        break;
+    case Trace: remapField(body, "occurrence"); break;
+    case Proposal:
+        for (auto &change : array("changes")) {
+            remapField(change, "occurrence");
+            remapField(change, "below");
+        }
+        break;
+    case Baseline: remapArray("order"); break;
+    default: break;
+    }
+}
+
+void saveFullOrderChange(const Database &db, RowId row, Value &header, const Order &order,
+    const Order &previous, const Order &oldPlaces, bool undo, const std::function<bool()> &cancelled)
+{
+    std::map<std::string, std::size_t> places;
+    for (std::size_t i = 0; i < order.size(); ++i) places.emplace(order[i], i);
+    for (std::size_t i = order.size(); i < oldPlaces.size(); ++i) places.emplace(oldPlaces[i], i);
+    std::vector<std::size_t> positions;
+    positions.reserve(oldPlaces.size());
+    for (const auto &id : oldPlaces) positions.push_back(places.at(id));
+
+    // Reserve the new sequence before rewriting. Trace rows follow place order.
+    write(db, "UPDATE playlist_history SET seq=-1-seq WHERE playlist_rid=?1", row);
+    RowId revisionEnd = 0;
+    std::size_t revisionCount = 0;
+    std::optional<std::size_t> restored;
+    Order historicalOrder;
+    for (RowId seq = 0;; ++seq) {
+        if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Playlist command cancelled");
+        const auto oldSeq = -1 - seq;
+        RecordKind kind;
+        Value body;
+        {
+            Query saved(db, "SELECT kind,body FROM playlist_history WHERE playlist_rid=?1 AND seq=?2", row, oldSeq);
+            if (!saved.next()) break;
+            kind = recordKind(saved.text(0));
+            body = decodeRecord(saved.bytes(1));
+        }
+        if (kind == RecordKind::Revision) {
+            if (undo) {
+                historicalOrder = decodeOrder(body, historicalOrder, oldPlaces);
+                if (historicalOrder == order) restored = revisionCount;
+            }
+            ++revisionCount;
+            revisionEnd = seq + 1;
+        }
+        remapHistoryPlaces(kind, body, positions);
+        RowId target = seq;
+        if (kind == RecordKind::Trace)
+            target = revisionEnd + 1 + static_cast<RowId>(uintValue(*member(body, "occurrence")));
+        else if (kind > RecordKind::Trace)
+            ++target;
+        write(db, "UPDATE playlist_history SET seq=?3,body=?4 WHERE playlist_rid=?1 AND seq=?2",
+            row, oldSeq, target, encodeRecord(body));
+    }
+    if (!revisionEnd || Query(db, "SELECT 1 FROM playlist_history WHERE playlist_rid=?1 AND seq<0", row).next())
+        fail(CoreErrorCode::Storage, "Invalid saved playlist history sequence");
+
+    const auto now = static_cast<std::uint64_t>(QDateTime::currentSecsSinceEpoch());
+    const auto revision = TypeId::mint("revision").format();
+    auto body = object();
+    setMember(body, "id", stringValue(revision));
+    if (undo) {
+        if (!restored) fail(CoreErrorCode::Rejected, "Order is not a saved playlist revision");
+        setMember(body, "cause", stringValue("undo"));
+        setMember(body, "restored", number(*restored));
+    } else {
+        setMember(body, "cause", stringValue("reorder"));
+        setMember(body, "sort", stringValue("org.muzaiten.manual"));
+    }
+    setMember(body, "at", number(now));
+    setMember(body, "order", encodeOrder(order, previous, places));
+    checkRecordShape(RecordKind::Revision, body, Carrier::Mzt, ValueProfile::Muzaiten);
+    write(db, "INSERT INTO playlist_history VALUES(?1,?2,'revision',?3,?4)", row, revisionEnd,
+        revision, encodeRecord(body));
+    publishRevision(db, row, header, revision, "full", now, false);
+}
+
 void saveRevision(const Database &db, RowId row, Value &header, Order order, const Order &oldPlaces,
     const std::set<std::string> &all, bool retire, bool undo, const std::function<bool()> &cancelled)
 {
@@ -168,16 +288,7 @@ void saveRevision(const Database &db, RowId row, Value &header, Order order, con
         previous = &saved.order;
     }
 
-    setMember(header, "history", stringValue("orders"));
-    setMember(header, "profile", stringValue("private"));
-    eraseMember(header, "projection");
-    eraseMember(header, "base_revision");
-    setMember(header, "revision", stringValue(revision));
-    setMember(header, "updated_at", number(now));
-    checkRecordShape(RecordKind::Header, header, Carrier::Mzt, ValueProfile::Muzaiten);
-    const auto bytes = encodeRecord(header);
-    write(db, "UPDATE playlist SET retired=?2,current_revision=?3,updated_at=?4,header=?5 WHERE playlist_rid=?1",
-        row, RowId(retire), revision, RowId(now), ByteView(bytes));
+    publishRevision(db, row, header, revision, "orders", now, retire);
 }
 
 Value newPlaylistHeader(std::string_view id, std::string_view kind, const CreatePlaylist &create)
@@ -586,6 +697,8 @@ CoreCommandOutcome writePlaylist(const Database &db, const PlaylistCommand &comm
             if (rows.integer(1)) order.push_back(oldPlaces.back());
         }
         const auto original = order;
+        const bool fullHistory = textMember(header, "history") == "full";
+        const bool undo = std::holds_alternative<RestorePlaylistOccurrences>(command.body);
         bool retire = false;
         const auto checkOrder = [&](const Order &requested, bool exact) {
             const std::set<std::string> distinct(requested.begin(), requested.end());
@@ -622,7 +735,7 @@ CoreCommandOutcome writePlaylist(const Database &db, const PlaylistCommand &comm
                     fail(CoreErrorCode::Rejected, "Invalid playlist occurrence removal");
             },
             [&](const ReorderPlaylistOccurrences &edit) { checkOrder(edit.order, true); order = edit.order; },
-            [&](const RestorePlaylistOccurrences &edit) { checkOrder(edit.order, false); order = edit.order; },
+            [&](const RestorePlaylistOccurrences &edit) { checkOrder(edit.order, fullHistory); order = edit.order; },
         }, command.body);
         if (order != original) {
             write(db, "UPDATE occurrence SET current=0,place=NULL WHERE playlist_rid=?1 AND current=1", row);
@@ -630,8 +743,10 @@ CoreCommandOutcome writePlaylist(const Database &db, const PlaylistCommand &comm
                 write(db, "UPDATE occurrence SET current=1,place=?2 WHERE occurrence_rid=?1",
                     *identityRow(db, order[place]), static_cast<RowId>(place));
         }
-        saveRevision(db, row, header, std::move(order), oldPlaces, all, retire,
-            std::holds_alternative<RestorePlaylistOccurrences>(command.body), cancelled);
+        if (fullHistory && (undo || std::holds_alternative<ReorderPlaylistOccurrences>(command.body)))
+            saveFullOrderChange(db, row, header, order, original, oldPlaces, undo, cancelled);
+        else
+            saveRevision(db, row, header, std::move(order), oldPlaces, all, retire, undo, cancelled);
         outcome.playlistId = std::string(id);
     }
     outcome.playlistChanged = true;

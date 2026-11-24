@@ -32,6 +32,13 @@ retained CTest inventory. `make test-release` runs the publication-labelled
 checks, including installed CLI behavior, package notices, the draft corpus,
 synthetic bridge conversion, and the multi-format file-publication matrix.
 
+### Optional Mahaf exchange
+
+The [roundtrip specimen](../tests/musicdata/fixtures/mahaf-roundtrip-v1/README.md)
+uses the Mahaf CLI, Muzaiten desktop and CLI, and pinned Music Data reference
+tools. It checks the portable playlist IDs and their source history across real
+store commits, a local reorder, and the default sharing projection.
+
 A proposed landing witness should name a bad user-visible outcome and show
 that the check fails on that defect. Keep the setup small enough to run in the
 existing serial budget. Use the focused suites for rendering variants,
