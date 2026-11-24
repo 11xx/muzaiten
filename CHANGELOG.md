@@ -41,6 +41,13 @@
   recovery points even when both original stores are missing. Discovery shows
   the available lineages, retained points or intact prefixes after damage,
   and which later segments could not be verified.
+- `muzaitenctl checkpoint survivor` inspects a single surviving Core or History
+  database read-only against a verified checkpoint cut without activating a
+  profile or splicing the survivor. It preserves source bytes via an isolated
+  closed working copy, compares protected holdings, playlists, trust, portable
+  passages, proposals and genre settings, and reports exact counts, bounded
+  samples and recovery uncertainties without exposing private write tokens or
+  raw commands.
 
 - In isolated Core profiles, the player bar and track menu offer like,
   dislike and clear. Rating tooltips and details show exact scores, and

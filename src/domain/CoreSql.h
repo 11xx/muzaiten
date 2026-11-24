@@ -76,6 +76,7 @@ private:
 };
 
 RowId pragma(const Database &db, const char *sql);
+void verifyCoreSchemaObjects(const Database &db, RowId version);
 
 class Query {
 public:
