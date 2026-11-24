@@ -119,6 +119,60 @@ def states(file, *, legacy=False):
 
 
 class LegacyDelivery(unittest.TestCase):
+    def test_ordinary_desktop_follows_confirmed_library(self):
+        with cutover.LegacyCutover().fixture() as case:
+            env = dict(case.env)
+            for key in ("MUZAITEN_STATE_ROOT", "MUZAITEN_DEV_STATE", "MUZAITEN_STORE_GENERATION",
+                        "MUZAITEN_DATA_DIR", "MUZAITEN_STATE_DIR", "MUZAITEN_CONFIG_DIR", "MUZAITEN_CACHE_DIR"):
+                env.pop(key, None)
+            for category in ("data", "state", "config", "cache"):
+                parent = case.root / ("xdg-" + category)
+                parent.mkdir()
+                env["XDG_" + category.upper() + "_HOME"] = str(parent)
+                source = case.root / category
+                target = parent / "muzaiten"
+                if source.exists():
+                    source.rename(target)
+                else:
+                    target.mkdir()
+            case.env = env
+            case.data = Path(env["XDG_DATA_HOME"]) / "muzaiten"
+            case.state = Path(env["XDG_STATE_HOME"]) / "muzaiten"
+            with prep.connect(case.state / "state.sqlite") as db, db:
+                db.execute("INSERT OR REPLACE INTO settings VALUES('view.fixture','retained','2000-01-01')")
+            music = case.root / "music"
+            music.mkdir()
+            with prep.connect(case.data / "library.sqlite") as db, db:
+                db.execute("INSERT INTO scan_roots(path,scan_enabled,created_at) VALUES(?,1,datetime('now'))",
+                           (str(music),))
+            preview = case.prepare("ordinary")
+            generation = preview["generation"]
+            self.assertTrue(preview["reviewable"])
+            self.assertEqual(case.cutover("confirm")["selected"], generation)
+            private_state = case.data / "generations" / generation / "bridge-runtime/state/state.sqlite"
+            with prep.connect(private_state) as db:
+                self.assertEqual(db.execute("SELECT value FROM settings WHERE key='view.fixture'").fetchone(),
+                                 ("retained",))
+            with prep.connect(private_state.parent.parent / "data/library.sqlite") as db:
+                self.assertEqual(db.execute("SELECT scan_enabled FROM scan_roots WHERE path=?",
+                                            (str(music),)).fetchone(), (1,))
+            pointer = case.data / "generations/selected.cbor"
+            held = pointer.with_suffix(".held")
+            pointer.rename(held)
+            try:
+                failure = case.run_cli(prep.APP, "--check-storage", env=env, expected=2)
+                self.assertIn("interrupted legacy adoption", failure.stderr + failure.stdout)
+            finally:
+                held.rename(pointer)
+            with runtime(case, env, generation):
+                refused = case.run_cli(*case.command, "inspect", expected=2)
+                self.assertFalse(json.loads(refused.stdout)["ok"])
+            self.assertEqual(case.cutover("rollback")["selected"], "legacy")
+            refused = case.run_cli(*case.command, "facts", expected=2)
+            self.assertFalse(json.loads(refused.stdout)["ok"])
+            self.assertEqual(case.cutover("resume")["selected"], generation)
+            self.assertTrue(json.loads(case.run_cli(*case.command, "facts").stdout)["ok"])
+
     def test_unknown_reply_remains_pending(self):
         release = threading.Event()
         with cutover.LegacyCutover().fixture() as case, loopback(release) as (port, events):

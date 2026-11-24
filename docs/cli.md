@@ -20,7 +20,8 @@ when the transport reports it.
 
 ## Inspect a legacy library
 
-The isolated desktop offers **Settings → Legacy library adoption…**. The
+The desktop offers **Settings → Legacy library adoption…** for ordinary and
+isolated installations. The
 player closes before the adoption dialog opens. To open the dialog directly
 with your player already closed, use `muzaiten --state-root /path/to/profile
 --legacy-adoption`. The dialog uses the same offline operations as the CLI.
@@ -130,9 +131,15 @@ library since rollback stay there. The desktop offers **Open saved review…**
 and **Review resume…** for this journey. A repeated `confirm` after rollback
 reports the rollback. One bridge adoption is supported per installation.
 
+For the normal installation, run the same inspect, prepare and confirm commands
+without a state-root override. The reviewed pair is published under the normal
+data directory. Launch `muzaiten` or `muzaitenctl` with no selector to use it.
+Rollback returns ordinary startup to legacy. The ordinary installation retains
+its configured scan policy, view settings and extension credential namespace.
+
 The adopted runtime starts with its own library and settings databases.
-It keeps the visible library roots and waits for an explicit scan before
-qualifying media placement. Confirmed adoption retains the installation's
+Isolated rehearsals keep the visible roots and wait for an explicit scan
+before qualifying media placement. Confirmed adoption retains the installation's
 scrobbler destinations and follows its existing private credential routes.
 The shared installation ledger preserves acknowledgements across rollback
 and resume. `legacy-bridge facts` shows retained album ratings and aggregate
@@ -168,7 +175,8 @@ muzaitenctl queue <index-or-occurrence-id> [--revision <revision>]
 For an explicitly isolated profile with an existing Core and History pair,
 set `MUZAITEN_STATE_ROOT` and `MUZAITEN_STORE_GENERATION=localgen_…` to the
 same values for the app and CLI. The generation must belong to that state
-root. An ordinary profile uses legacy storage. `status --json` reports the
+root. The ordinary profile uses its confirmed selection or legacy storage
+before adoption and after rollback. `status --json` reports the
 selected `generation`.
 
 ```sh

@@ -199,10 +199,11 @@ and `--state` paths.
 ### Store generation
 
 Each process selects its profile once. Runtime workers open their own
-connections using that selection. The default and explicit
-`MUZAITEN_STORE_GENERATION=legacy` both use the SQLite stores described here.
+connections using that selection. Before adoption, ordinary startup uses the legacy SQLite stores. Confirming the
+legacy bridge selects Core and History for ordinary desktop and CLI launches.
+Explicit `MUZAITEN_STORE_GENERATION=legacy` addresses the retained legacy stores.
 
-An experimental generation request requires an explicit combined root from
+A separate test installation uses an explicit combined root from
 `MUZAITEN_STATE_ROOT`, `--state-root` or the dev-state shortcut. The root must
 be separate from the ordinary XDG and config-defined profile. Category
 overrides, explicit analyzer store paths, database files and sidecars must
@@ -212,8 +213,9 @@ A selected `localgen_…` must name an existing Core and History pair. Setting
 pointer `data/generations/selected.cbor` inside the isolated root to its
 activated `localgen_…` pair. Selection refuses unverifiable paths, symlinked
 pointers or unavailable generations before opening the pair or starting runtime
-workers. Unset `MUZAITEN_STORE_GENERATION` and explicit `legacy` continue to
-select the legacy stores.
+workers. On the ordinary installation a confirmed selection lives at
+`<data>/generations/selected.cbor`. Rollback makes the legacy stores active
+for the next launch and retains the adopted generation.
 
 `features.sqlite` remains in the profile's data directory when a Core and
 History pair is selected. The selected reader admits analysis only for files

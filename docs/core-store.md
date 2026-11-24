@@ -14,11 +14,11 @@ command supersedes heads on the original listener and subject key.
 
 ## Path and installation
 
-`CorePath::checked` takes a selected isolated profile and a locally minted
+`CorePath::checked` takes a selected installation profile and a locally minted
 or validated `localgen` UUIDv7 TypeID. It resolves
 `<selected data>/generations/<localgen>/core.sqlite` within the private
 profile. The generation ID is one component. An explicit file, if supplied,
-must name that exact file. The factory rejects ordinary profile overlap,
+must name that exact file. An explicitly isolated profile must be separate from ordinary storage. The factory rejects
 category escape and aliases, and checks the database and SQLite sidecars
 before open. A writer that initializes missing directories checks the path
 again before seeding the file.

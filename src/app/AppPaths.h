@@ -28,6 +28,8 @@ struct Profile {
     bool dataUsesConfig = false;
     bool stateUsesConfig = false;
     bool cacheUsesConfig = false;
+
+    QString installationPath() const { return root.isEmpty() ? data : root; }
 };
 
 // Resolve without creating anything. The ordinary profile ignores explicit

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <unistd.h>
+#include <vector>
 
 namespace StorePaths {
 namespace fs = std::filesystem;
@@ -46,6 +47,31 @@ bool within(const fs::path &path, const fs::path &root)
 Refusal::Refusal(QString location, QString message)
     : std::runtime_error(message.toStdString()), path(std::move(location))
 {
+}
+
+fs::path ordinaryDataRoot(const AppPaths::Profile &profile)
+{
+    const auto ordinary = AppPaths::ordinaryProfile();
+    if (!profile.root.isEmpty() || profile.data != ordinary.data || profile.state != ordinary.state ||
+        profile.cache != ordinary.cache || profile.config != ordinary.config)
+        throw Refusal(profile.data, QStringLiteral("Library adoption requires the configured installation paths"));
+
+    std::vector<fs::path> roots;
+    for (const auto &name : {profile.data, profile.state, profile.cache, profile.config}) {
+        const auto path = resolvedPath(name);
+        if (!path.has_filename() || absolute(name) != path ||
+            std::ranges::any_of(roots, [&](const auto &other) { return within(path, other) || within(other, path); }))
+            throw Refusal(name, QStringLiteral("Library adoption requires distinct, direct installation directories"));
+        struct stat info{};
+        if (::lstat(path.c_str(), &info) == 0) {
+            if (!S_ISDIR(info.st_mode) || info.st_uid != ::geteuid() || (info.st_mode & (S_IWGRP | S_IWOTH)))
+                throw Refusal(name, QStringLiteral("The installation directory must be owned by the current user"));
+        } else if (errno != ENOENT) {
+            throw Refusal(name, QStringLiteral("Cannot inspect the installation directory"));
+        }
+        roots.push_back(path);
+    }
+    return roots.front();
 }
 
 fs::path isolatedRoot(const AppPaths::Profile &profile)

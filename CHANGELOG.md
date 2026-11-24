@@ -4,6 +4,9 @@
 
 ### Added
 
+- A confirmed migration selects the existing installation’s Core and History for
+  ordinary desktop and CLI launches. Rollback returns both to legacy storage.
+
 - `muzaitenctl legacy-bridge inspect` checks a closed legacy profile and
   reports its schema versions and row counts, including committed WAL rows,
   before any migration or activation.

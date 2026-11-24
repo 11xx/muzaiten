@@ -1179,13 +1179,14 @@ void verifyMedia(const LegacyPreparation &request, const QString &digest, const 
         fail(CoreErrorCode::StaleRevision, "The recorded media observations differ from the reviewed cut");
 }
 
-void copyLibraryScope(const Capture &source, const QString &runtimeLibrary, const CaptureOptions &options)
+void copyLibraryScope(const Capture &source, const QString &runtimeLibrary, bool ordinaryInstallation,
+    const CaptureOptions &options)
 {
     const Database legacy(StorePaths::absolute(source.path(Store::Library)), false);
     const Database runtime(StorePaths::absolute(runtimeLibrary), true);
     Transaction transaction(runtime);
     runtime.exec("DELETE FROM scan_roots");
-    Query roots(legacy, R"(SELECT path,name,library_enabled,created_at,updated_at FROM scan_roots ORDER BY id)");
+    Query roots(legacy, R"(SELECT path,name,library_enabled,created_at,updated_at,scan_enabled FROM scan_roots ORDER BY id)");
     while (roots.next()) {
         checkCancelled(options.stopped);
         const auto path = localPath(roots.text(0));
@@ -1193,7 +1194,23 @@ void copyLibraryScope(const Capture &source, const QString &runtimeLibrary, cons
         const auto name = roots.null(1) ? std::nullopt : std::optional(roots.text(1));
         const auto updated = roots.null(4) ? std::nullopt : std::optional(roots.text(4));
         write(runtime, "INSERT INTO scan_roots(path,name,scan_enabled,library_enabled,created_at,updated_at)"
-            " VALUES(?1,?2,0,?3,?4,?5)", path, name, roots.integer(2), roots.text(3), updated);
+            " VALUES(?1,?2,?6,?3,?4,?5)", path, name, roots.integer(2), roots.text(3), updated,
+            ordinaryInstallation ? roots.integer(5) : 0);
+    }
+    transaction.commit();
+}
+
+void copyInstallationSettings(const Capture &source, const QString &runtimeState, const CaptureOptions &options)
+{
+    const Database original(StorePaths::absolute(source.path(Store::State)), false);
+    const Database destination(StorePaths::absolute(runtimeState), true);
+    Transaction transaction(destination);
+    Query settings(original, "SELECT key,value,updated_at FROM settings WHERE key NOT IN ('queue.state','queue.snapshots')");
+    while (settings.next()) {
+        checkCancelled(options.stopped);
+        write(destination, "INSERT INTO settings(key,value,updated_at) VALUES(?1,?2,?3)"
+            " ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            settings.text(0), settings.text(1), settings.text(2));
     }
     transaction.commit();
 }

@@ -18,6 +18,7 @@ public:
 std::filesystem::path absolute(const QString &path);
 std::filesystem::path resolvedPath(const QString &path);
 bool within(const std::filesystem::path &path, const std::filesystem::path &root);
+std::filesystem::path ordinaryDataRoot(const AppPaths::Profile &profile);
 std::filesystem::path isolatedRoot(const AppPaths::Profile &profile);
 std::filesystem::path contained(const QString &path, const std::filesystem::path &root);
 std::optional<struct stat> privateFile(const std::filesystem::path &path);

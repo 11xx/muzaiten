@@ -14,7 +14,7 @@ namespace {
 
 constexpr auto kAppSubdir = "muzaiten";
 constexpr auto kConfigFileName = "muzaiten.conf";
-const Profile *processProfile = nullptr;
+std::optional<Profile> processProfile;
 
 QString ensure(const QString &dir, bool create)
 {
@@ -150,7 +150,7 @@ Profile resolveProfile()
 void useProcessProfile(const Profile &profile)
 {
     Q_ASSERT(!processProfile);
-    processProfile = &profile;
+    processProfile = profile;
 }
 
 QString requestedDataDir()

@@ -1241,7 +1241,7 @@ QJsonObject legacyInput(const LegacyPreparation &command, const struct stat &wor
         {"source_identity", QString::fromStdString(command.sourceIdentity)},
         {"source_digest", QString::fromStdString(command.sourceDigest)},
         {"media_root", QString::fromStdString(command.mediaRoot)},
-        {"home", command.home.root}, {"workspace_identity", directoryIdentity(workspace)}};
+        {"home", command.home.installationPath()}, {"workspace_identity", directoryIdentity(workspace)}};
 }
 
 QByteArray legacyJson(const QJsonObject &body)

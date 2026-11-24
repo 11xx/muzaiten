@@ -20,13 +20,14 @@ public:
 
     // Call at the executable's profile boundary, after parsing path overrides
     // and before any I/O. Both success and refusal are fixed for the process.
-    enum class DomainSelection { Enabled, Unavailable };
+    enum class DomainSelection { Enabled, Unavailable, LegacyBridge };
     static StoreGeneration process(const QStringList &explicitStorePaths = {},
                                    DomainSelection domain = DomainSelection::Enabled);
 
     // In-process fixtures with independently managed profiles.
     static StoreGeneration select();
     void checkIsolatedProfile() const;
+    void checkAdoptionProfile() const;
     static QString legacyAdoptionAnchor(const AppPaths::Profile &profile, const QString &generation);
     std::optional<AppPaths::Profile> legacyContinuityProfile() const;
     QString legacySourceIdentity() const;

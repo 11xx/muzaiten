@@ -444,7 +444,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     connect(m_analysisService, &AnalysisService::statusChanged, this, [this](const AnalysisStatus &status) {
         m_analysisRunning = status.running;
     });
-    m_extensions = new ExtensionHost(ExtensionHost::defaultPaths(m_stores.runtimeProfile()), *m_state, this);
+    m_extensions = new ExtensionHost(ExtensionHost::defaultPaths(m_stores.profile().root.isEmpty() ? m_stores.profile() : m_stores.runtimeProfile()), *m_state, this);
     auto &settings = scrobbleSettings();
     ScrobbleSessions::RetainedSettings retained;
     if (m_deliveryPath.legacyBridge) retained = [this](const QString &key) {

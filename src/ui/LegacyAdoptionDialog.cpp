@@ -122,7 +122,7 @@ Dialog::Dialog(AppPaths::Profile appProfile) : profile(std::move(appProfile))
     setWindowTitle(u"Adopt legacy library"_s);
     resize(720, 600);
     auto *layout = new QVBoxLayout(this);
-    auto *path = new QLabel(this->profile.root, this);
+    auto *path = new QLabel(this->profile.installationPath(), this);
     path->setTextFormat(Qt::PlainText);
     path->setTextInteractionFlags(Qt::TextSelectableByMouse);
     path->setWordWrap(true);
@@ -238,7 +238,7 @@ void Dialog::browseWorkspace()
 {
     const auto parent = QFileDialog::getExistingDirectory(this, u"Choose the parent of a private review workspace"_s, workspace);
     if (parent.isEmpty()) return;
-    const auto suffix = QCryptographicHash::hash(profile.root.toUtf8(), QCryptographicHash::Sha256).toHex().left(12);
+    const auto suffix = QCryptographicHash::hash(profile.installationPath().toUtf8(), QCryptographicHash::Sha256).toHex().left(12);
     const auto directory = QDir(QFileInfo(parent).canonicalFilePath()).filePath(u"muzaiten-legacy-%1"_s.arg(QString::fromLatin1(suffix)));
     const auto native = QFile::encodeName(directory);
     struct stat info{};
@@ -274,7 +274,7 @@ void Dialog::readReceipt()
     const auto id = input.value(u"operation"_s).toString();
     const QFileInfo folder(leaf.absolutePath());
     if (report.value(u"schema"_s) != u"muzaiten-legacy-preparation/2"_s ||
-        input.value(u"home"_s) != profile.root || leaf.fileName() != u"legacy-preparation.json"_s ||
+        input.value(u"home"_s) != profile.installationPath() || leaf.fileName() != u"legacy-preparation.json"_s ||
         folder.fileName() != u"prepared-"_s + id || folder.isSymLink()) {
         status->setText(u"This review belongs to a different library or workspace."_s);
         return;
@@ -406,7 +406,7 @@ void Dialog::openLibrary()
     const auto selected = generation();
     if (selected.isEmpty()) return;
     QProcess application;
-    application.setProcessEnvironment(processEnvironment(selected));
+    application.setProcessEnvironment(processEnvironment(profile.root.isEmpty() ? QString() : selected));
     application.setProgram(QCoreApplication::applicationFilePath());
     if (application.startDetached()) accept();
     else status->setText(u"Could not launch the selected library."_s);

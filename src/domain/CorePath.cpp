@@ -48,6 +48,10 @@ void checkPrivateDirectories(const fs::path &root, const fs::path &directory)
 
 std::pair<fs::path, fs::path> checkedProfileData(const AppPaths::Profile &profile)
 {
+    if (profile.root.isEmpty()) {
+        const auto data = StorePaths::ordinaryDataRoot(profile);
+        return {data, data};
+    }
     const auto root = StorePaths::isolatedRoot(profile);
     checkedDirectory(profile.root, root);
     const auto data = checkedDirectory(profile.data, root);

@@ -83,7 +83,8 @@ int runLegacyBridge(QStringList arguments, bool json)
     std::signal(SIGTERM, interrupt);
     options.stopped = [] { return cancelled != 0; };
     try {
-        const auto generation = StoreGeneration::process();
+        const auto generation = StoreGeneration::process({}, readingFacts ? StoreGeneration::DomainSelection::Enabled
+            : StoreGeneration::DomainSelection::LegacyBridge);
         if (readingFacts) {
             const auto selected = generation.selectedHistory();
             if (!selected)
@@ -102,7 +103,7 @@ int runLegacyBridge(QStringList arguments, bool json)
                 QStringLiteral("legacy-source")}, json);
         }
         if (!inspecting) {
-            generation.checkIsolatedProfile();
+            generation.checkAdoptionProfile();
             const auto workspace = arguments.at(0);
             const auto operation = arguments.at(1);
             const auto digest = arguments.at(2);
@@ -164,12 +165,13 @@ int runLegacyBridge(QStringList arguments, bool json)
                     if (!library.open(libraryPath))
                         StartupStorage::fail(QStringLiteral("bridge runtime"), libraryPath, library.lastError());
                 }
-                LegacySource::copyLibraryScope(*source, libraryPath, options);
+                LegacySource::copyLibraryScope(*source, libraryPath, profile.root.isEmpty(), options);
                 const auto delivery = QDir(runtime.state).filePath(QStringLiteral("scrobble-delivery.sqlite"));
                 StorePaths::checkDatabase(delivery, root, true);
                 LegacySource::stageDeliveryContinuity(*source, command, libraryPath, generation.inputFile(delivery), options);
                 SettingsStore settings(statePath);
                 if (!settings.isOpen()) StartupStorage::fail(QStringLiteral("bridge runtime"), statePath, settings.lastError());
+                if (profile.root.isEmpty()) LegacySource::copyInstallationSettings(*source, statePath, options);
             };
             const auto prepared = preparing ? prepareLegacyPair(command,
                 [&] { return LegacySource::convert(*source, command, options); }, fence, options.stopped)

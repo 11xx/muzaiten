@@ -144,7 +144,7 @@ int MuzaitenApplication::run() try
     if (property("muzaiten.legacyAdoption").toBool()) {
         qputenv("MUZAITEN_STORE_GENERATION", "legacy");
         const auto profile = StoreGeneration::process();
-        profile.checkIsolatedProfile();
+        profile.checkAdoptionProfile();
         return LegacyAdoptionDialog::run(profile.profile());
     }
     const auto generation = StoreGeneration::process();
@@ -175,12 +175,12 @@ int MuzaitenApplication::run() try
     std::function<void()> start;
     start = [this, &start, &result, &restarting, &generation, &adopting, demoScreensDir] {
         auto *shell = new DesktopShell(this);
-        if (!generation.profile().root.isEmpty() && demoScreensDir.isEmpty()) {
+        if (demoScreensDir.isEmpty()) {
             try {
-                generation.checkIsolatedProfile();
+                generation.checkAdoptionProfile();
                 shell->enableLegacyAdoption();
             } catch (const StoreGeneration::Refusal &) {
-                // The offline operation is available only for isolated profiles.
+                // Mixed path overrides do not identify a single adoption source.
             }
         }
         connect(shell, &DesktopShell::legacyAdoptionRequested, this, [&adopting] { adopting = true; });
