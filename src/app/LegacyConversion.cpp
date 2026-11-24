@@ -1,0 +1,964 @@
+#include "app/LegacyConversion.h"
+
+#include "app/StorePathChecks.h"
+#include "core/FileRatingObservation.h"
+#include "core/ScanReadWitness.h"
+#include "db/LegacyRating.h"
+#include "domain/CheckpointInventory.h"
+#include "domain/HistoryRecords.h"
+#include "musicdata/ReaderRules.h"
+#include "musicdata/TypeId.h"
+#include "scanner/TagReader.h"
+
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QSet>
+#include <QUrl>
+#include <QTimeZone>
+#include <QUuid>
+#include <QVariant>
+
+#include <algorithm>
+#include <array>
+#include <fcntl.h>
+#include <limits>
+#include <unistd.h>
+
+namespace LegacySource {
+namespace {
+
+using namespace muzaiten;
+using namespace muzaiten::domain;
+using namespace muzaiten::domain::detail;
+using namespace muzaiten::musicdata;
+using enum RecordKind;
+
+constexpr auto legacyKey = "org.muzaiten.legacy-source.v1";
+constexpr auto queueKey = "org.muzaiten.recovery-queue.v1";
+constexpr auto stageBytes = 512ULL << 20;
+constexpr auto metadataBytes = 4 << 20;
+constexpr auto ratingReadLimit = 32LL << 20;
+
+Value fields(std::initializer_list<std::pair<std::string_view, Value>> entries)
+{
+    auto value = object();
+    for (const auto &[key, entry] : entries) setMember(value, key, decodeRecord(encodeRecord(entry)));
+    return value;
+}
+
+Value number(RowId value)
+{
+    return value < 0 ? Value{Negative{static_cast<std::uint64_t>(-(value + 1))}}
+                     : Value{static_cast<std::uint64_t>(value)};
+}
+
+Value nullableNumber(const Query &row, int col)
+{
+    return row.null(col) ? Value{} : number(row.integer(col));
+}
+
+Value yes(bool value) { return Value{value}; }
+Value text(std::string_view value) { return stringValue(value); }
+Value array(std::initializer_list<Value> values)
+{
+    Value::Array items;
+    for (const auto &value : values) items.push_back(decodeRecord(encodeRecord(value)));
+    return Value{std::move(items)};
+}
+
+std::string hex(const Digest &hash)
+{
+    return QByteArray(reinterpret_cast<const char *>(hash.data()), hash.size()).toHex().toStdString();
+}
+
+std::string coordinate(std::string_view kind, RowId row)
+{
+    return std::string(kind) + ':' + std::to_string(row);
+}
+
+std::string unavailable(std::string_view original)
+{
+    return "unavailable:" + hex(valueDigest(text(original)));
+}
+
+std::string localPath(std::string_view value)
+{
+    const auto raw = QByteArray(value.data(), static_cast<qsizetype>(value.size()));
+    auto path = QString::fromUtf8(raw);
+    if (path.toUtf8() != raw || path.contains(QChar(u'\0'))) return {};
+    if (path.startsWith(QLatin1String("file:"), Qt::CaseInsensitive)) {
+        const auto url = QUrl::fromEncoded(raw, QUrl::StrictMode);
+        if (!url.isValid() || !url.isLocalFile() || url.hasFragment() || url.hasQuery() ||
+            (!url.host().isEmpty() && url.host() != QLatin1String("localhost")))
+            return {};
+        auto local = url;
+        local.setHost(QString());
+        path = local.toLocalFile();
+    }
+    if (!path.startsWith(u'/') || path.startsWith(QLatin1String("//")) || path.contains(QChar(u'\0'))) return {};
+    return QDir::cleanPath(path).toStdString();
+}
+
+std::string locator(std::string_view path)
+{
+    return QUrl::fromLocalFile(QString::fromUtf8(path.data(), static_cast<qsizetype>(path.size())))
+        .toEncoded().toStdString();
+}
+
+QJsonObject jsonObject(std::string_view bytes)
+{
+    if (bytes.size() > metadataBytes) fail(CoreErrorCode::ResourceRefused, "Legacy JSON exceeds its record limit");
+    const auto doc = QJsonDocument::fromJson(QByteArray(bytes.data(), static_cast<qsizetype>(bytes.size())));
+    if (!doc.isObject()) fail(CoreErrorCode::Rejected, "Invalid legacy JSON object");
+    return doc.object();
+}
+
+RowId milliseconds(RowId seconds)
+{
+    if (seconds < 0 || seconds > std::numeric_limits<RowId>::max() / 1000)
+        fail(CoreErrorCode::Rejected, "Invalid legacy History timestamp");
+    return seconds * 1000;
+}
+
+RowId sqliteTime(std::string_view timestamp)
+{
+    auto time = QDateTime::fromString(QString::fromUtf8(timestamp.data(), timestamp.size()),
+        QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+    if (!time.isValid()) fail(CoreErrorCode::Rejected, "Invalid legacy SQLite timestamp");
+    return time.date().startOfDay(QTimeZone::utc()).toMSecsSinceEpoch() + QTime(0, 0).msecsTo(time.time());
+}
+
+void verifyClosure(const Database &db, const PortableStop &stop)
+{
+    sqlite3_limit(db.get(), SQLITE_LIMIT_LENGTH, 8 << 20);
+    sqlite3_progress_handler(db.get(), 1000, [](void *context) {
+        const auto &cancelled = *static_cast<const PortableStop *>(context);
+        return cancelled && cancelled() ? 1 : 0;
+    }, const_cast<PortableStop *>(&stop));
+    if (Query(db, "PRAGMA foreign_key_check").next())
+        fail(CoreErrorCode::Rejected, "Legacy store has an orphaned SQLite relation");
+}
+
+std::optional<RowId> rating(const Query &row, int col)
+{
+    if (row.null(col)) return {};
+    const auto score = row.integer(col);
+    if (score < 0 || score > 100) fail(CoreErrorCode::Rejected, "Invalid legacy rating score");
+    return score;
+}
+
+class Assignments {
+public:
+    Assignments(const std::filesystem::path &root, const std::filesystem::path &scratch)
+        : db(open(root, scratch))
+    {
+        db.exec(R"sql(
+            PRAGMA cache_size=-8192; PRAGMA temp_store=FILE; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
+            PRAGMA max_page_count=131072; PRAGMA temp.max_page_count=131072;
+            CREATE TABLE IF NOT EXISTS legacy_source(singleton INTEGER PRIMARY KEY CHECK(singleton=1), identity TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS preparation(operation TEXT PRIMARY KEY, digest TEXT NOT NULL,
+                media_root TEXT NOT NULL) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS assigned(kind TEXT NOT NULL, coordinate TEXT NOT NULL,
+                id TEXT NOT NULL UNIQUE, PRIMARY KEY(kind,coordinate)) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS media_witness(cut TEXT NOT NULL,path TEXT NOT NULL,
+                device TEXT NOT NULL,inode TEXT NOT NULL,bytes INTEGER NOT NULL,mtime INTEGER NOT NULL,
+                mtime_ns INTEGER,ctime INTEGER NOT NULL,ctime_ns INTEGER NOT NULL,
+                PRIMARY KEY(cut,path)) WITHOUT ROWID;
+            CREATE TEMP TABLE sources(path TEXT NOT NULL PRIMARY KEY, recording TEXT NOT NULL, file TEXT NOT NULL) WITHOUT ROWID;
+            CREATE TEMP TABLE heads(path TEXT NOT NULL, id TEXT NOT NULL, score INTEGER,
+                PRIMARY KEY(path,id)) WITHOUT ROWID;
+            CREATE TEMP TABLE previous(path TEXT NOT NULL PRIMARY KEY, id TEXT NOT NULL, score INTEGER) WITHOUT ROWID;
+            CREATE TEMP TABLE snapshots(path TEXT NOT NULL PRIMARY KEY, score INTEGER) WITHOUT ROWID;
+            CREATE TEMP TABLE pending(path TEXT NOT NULL PRIMARY KEY, score INTEGER NOT NULL, status TEXT NOT NULL) WITHOUT ROWID;
+            CREATE TEMP TABLE seen(kind TEXT NOT NULL, coord TEXT NOT NULL, PRIMARY KEY(kind,coord)) WITHOUT ROWID;
+        )sql");
+    }
+
+    void bind(const LegacyPreparation &request)
+    {
+        Query selected(db, "SELECT identity FROM legacy_source WHERE singleton=1");
+        if (selected.next() && selected.text(0) != request.sourceIdentity)
+            fail(CoreErrorCode::WrongOwner, "Workspace lineage belongs to a different legacy profile");
+        write(db, "INSERT OR IGNORE INTO legacy_source VALUES(1,?1)", request.sourceIdentity);
+        Query previous(db, "SELECT digest,media_root FROM preparation WHERE operation=?1", request.operation);
+        if (previous.next() && (previous.text(0) != request.sourceDigest || previous.text(1) != request.mediaRoot))
+            fail(CoreErrorCode::WrongOwner, "Legacy preparation operation belongs to another cut or media root");
+        write(db, "INSERT OR IGNORE INTO preparation VALUES(?1,?2,?3)", request.operation,
+            request.sourceDigest, request.mediaRoot);
+    }
+
+    std::string id(std::string_view kind, std::string_view key) const
+    {
+        Query held(db, "SELECT id FROM assigned WHERE kind=?1 AND coordinate=?2", kind, key);
+        if (held.next()) return std::string(held.text(0));
+        auto fresh = TypeId::mint(kind).format();
+        write(db, "INSERT INTO assigned VALUES(?1,?2,?3)", kind, key, fresh);
+        return fresh;
+    }
+
+    Database db;
+
+private:
+    static Database open(const std::filesystem::path &root, const std::filesystem::path &scratch)
+    {
+        const auto file = root / ".legacy-lineage.sqlite";
+        const QString name = QFile::decodeName(file.c_str());
+        const auto scope = StorePaths::resolvedPath(QFile::decodeName(root.c_str()));
+        StorePaths::checkDatabase(name, scope, true);
+        for (const auto *suffix : {"", "-journal", "-wal", "-shm"}) {
+            const auto info = StorePaths::privateFile(file.native() + suffix);
+            if (info && (info->st_mode & 077)) fail(CoreErrorCode::UnsafePath, "Legacy lineage files must be private");
+        }
+        if (!QFile::exists(name)) {
+            const auto pending = scratch / "lineage.sqlite";
+            QFile fresh(QFile::decodeName(pending.c_str()));
+            if (!fresh.open(QIODevice::WriteOnly | QIODevice::NewOnly,
+                    QFileDevice::ReadOwner | QFileDevice::WriteOwner))
+                fail(CoreErrorCode::UnsafePath, "Cannot create private legacy lineage registry");
+            fresh.close();
+            {
+                Database initial(pending, true);
+                initial.exec(R"(PRAGMA page_size=4096; PRAGMA journal_mode=DELETE;
+                    PRAGMA synchronous=FULL; PRAGMA application_id=1297763394)");
+            }
+            if (::renameat2(AT_FDCWD, pending.c_str(), AT_FDCWD, file.c_str(), RENAME_NOREPLACE) != 0)
+                fail(CoreErrorCode::UnsafePath, "Cannot publish private legacy lineage registry");
+        }
+        Database registry(file, true);
+        constexpr auto applicationId = 1297763394; // MZLB
+        if (pragma(registry, "PRAGMA application_id") != applicationId)
+            fail(CoreErrorCode::WrongOwner, "Existing file is not a legacy preparation registry");
+        return registry;
+    }
+};
+
+struct HoldingIds {
+    std::string recording, file;
+};
+
+class Converter {
+public:
+    Converter(const Capture &capture, const LegacyPreparation &command, const PortableStop &cancelled)
+        : source(capture), request(command), stop(cancelled),
+          assignments(command.workspace, native(capture, Store::Library).parent_path()),
+          library(native(capture, Store::Library), false), playlists(native(capture, Store::Playlists), false),
+          history(native(capture, Store::History), false), state(native(capture, Store::State), false)
+    {
+        for (const auto *db : {&library, &playlists, &history, &state}) verifyClosure(*db, stop);
+        if (Query(playlists, R"(SELECT 1 FROM playlist_items p WHERE NOT EXISTS(
+                SELECT 1 FROM playlists l WHERE l.id=p.playlist_id))").next() ||
+            Query(history, R"(SELECT 1 FROM listen_deliveries d WHERE NOT EXISTS(
+                SELECT 1 FROM listens l WHERE l.id=d.listen_id))").next())
+            fail(CoreErrorCode::Rejected, "Legacy store has a relation without its owning row");
+        if (!request.mediaRoot.empty() && !Query(library,
+                "SELECT 1 FROM scan_roots WHERE path=?1 AND library_enabled=1", request.mediaRoot).next())
+            fail(CoreErrorCode::UnsafePath, "Media root is not an admitted legacy library root");
+    }
+
+    LegacyPreparedRecords run();
+    void trackRows();
+    void ratings();
+    void playlistRows();
+    void queueRows();
+    void historyRows();
+    void playEvents();
+    void deliveryRows();
+
+private:
+    static std::filesystem::path native(const Capture &source, Store store)
+    {
+        return StorePaths::absolute(source.path(store));
+    }
+
+    std::string id(std::string_view kind, std::string_view key) const
+    {
+        return assignments.id(kind, key);
+    }
+
+    void emitRecord(RecordKind kind, const Value &value)
+    {
+        checkCancelled(stop);
+        try {
+            checkRecordShape(kind, value, Carrier::Mlb, ValueProfile::Muzaiten);
+            checkSemanticRecord(kind, value);
+        } catch (const CodecError &error) {
+            fail(CoreErrorCode::Rejected, "Legacy " + std::string(recordName(kind)) + " " +
+                std::string(textMember(value, "kind")) + " does not match its record shape (" + error.what() + ')');
+        }
+        visitor->record(Carrier::Mlb, kind, value, {});
+    }
+
+    std::string entity(RecordKind kind, std::string_view key, Value body, bool byContent = false)
+    {
+        const auto identity = byContent ? id(recordName(kind), std::string(key) + ':' + hex(valueDigest(body)))
+                                        : id(recordName(kind), key);
+        setMember(body, "id", text(identity));
+        emitRecord(kind, body);
+        return identity;
+    }
+
+    void evidence(std::string_view subject, std::string_view kind, Value value, RowId at = 0)
+    {
+        auto body = fields({{"subject", text(subject)}, {"kind", text(kind)}, {"value", std::move(value)},
+            {"origin", text(origin)}, {"class", text("private")}, {"method", text("native-bridge")},
+            {"at", number(at)}, {"attribution", object()}});
+        entity(Evidence, kind, std::move(body), true);
+    }
+
+    void extension(std::string_view kind, Value value)
+    {
+        emitRecord(Ext, fields({{"kind", text(kind)}, {"class", text("private")}, {"value", std::move(value)}}));
+    }
+
+    std::string annotation(std::string_view subject, std::string_view kind, std::string_view key,
+        RowId at, Value value, const std::string &parent = {}, bool edit = false)
+    {
+        auto body = fields({{"listener", text(listener)}, {"subject", text(subject)}, {"kind", text(kind)},
+            {"at", number(at)}, {"origin", text(origin)}, {"state", text(get<std::monostate>(&value) ? "cleared" : "set")},
+            {"supersedes", parent.empty() ? array({}) : array({text(parent)})}});
+        if (!get<std::monostate>(&value)) setMember(body, "value", std::move(value));
+        if (kind.starts_with("org.muzaiten.")) setMember(body, "class", text("personal"));
+        if (edit) setMember(body, "edit", text(id("edit", key)));
+        return entity(Annotation, key, std::move(body), true);
+    }
+
+    void link(std::string_view from, std::string_view to, std::string_view relation, std::string_view stateValue)
+    {
+        entity(Link, relation, fields({{"from", text(from)}, {"to", text(to)}, {"relation", text(relation)},
+            {"state", text(stateValue)}, {"at", number(0)}, {"origin", text(origin)}, {"supersedes", array({})},
+            {"rule", text("org.muzaiten.legacy-bridge/1")}}), true);
+    }
+
+    HoldingIds lookup(std::string_view path) const
+    {
+        Query found(assignments.db, "SELECT recording,file FROM sources WHERE path=?1", path);
+        return found.next() ? HoldingIds{std::string(found.text(0)), std::string(found.text(1))} : HoldingIds{};
+    }
+
+    std::string heldSubject(std::string_view original)
+    {
+        auto path = localPath(original);
+        if (path.empty()) path = unavailable(original);
+        auto found = lookup(path);
+        if (!found.recording.empty()) return found.recording;
+        const auto recording = entity(Recording, path, fields({{"title", text("Unavailable legacy recording")}}));
+        write(assignments.db, "INSERT INTO sources VALUES(?1,?2,'')", path, recording);
+        const auto reference = localPath(original);
+        note("orphaned_recording", reference.empty() ? recording : reference);
+        return recording;
+    }
+
+    void note(QString reason, std::string_view original)
+    {
+        counts.insert(reason, counts[reason].toInteger() + 1);
+        if (examples.size() < 64)
+            examples.append(QJsonObject{{"reason", reason},
+                {"reference", QString::fromUtf8(original.data(), static_cast<qsizetype>(std::min<std::size_t>(original.size(), 4096)))}});
+    }
+
+    void once(std::string_view kind, std::string_view key)
+    {
+        write(assignments.db, "INSERT OR IGNORE INTO seen VALUES(?1,?2)", kind, key);
+        if (!sqlite3_changes(assignments.db.get())) fail(CoreErrorCode::Rejected, "Conflicting equivalent legacy coordinates");
+    }
+
+    Value occurrence(std::string_view key, std::string_view original, Value display,
+        std::string_view status, Value details);
+    void queue(const QJsonObject &body, const QJsonObject &cursor, std::string_view role, qsizetype ordinal = 0);
+    void recoveredEvent(std::string_view kind, std::string_view key, RowId sequence, const QJsonObject &body);
+
+    const Capture &source;
+    const LegacyPreparation &request;
+    const PortableStop &stop;
+    Assignments assignments;
+    const Database library, playlists, history, state;
+    RecordVisitor *visitor = nullptr;
+    std::string origin, listener;
+    QJsonObject counts;
+    QJsonArray examples, routes;
+};
+
+LegacyPreparedRecords Converter::run()
+{
+    Transaction registry(assignments.db);
+    assignments.bind(request);
+    origin = id("origin", "legacy");
+    listener = id("listener", "legacy-owner");
+    const auto generation = id("generation", request.sourceDigest);
+    const auto scratch = native(source, Store::Library).parent_path() / "conversion.sqlite";
+    QFile stageFile(QFile::decodeName(scratch.c_str()));
+    if (!stageFile.open(QIODevice::WriteOnly | QIODevice::NewOnly, QFileDevice::ReadOwner | QFileDevice::WriteOwner))
+        fail(CoreErrorCode::UnsafePath, "Cannot create the private conversion stage");
+    stageFile.close();
+    auto stage = std::make_unique<PortableStage>([&](RecordVisitor &sink) {
+        visitor = &sink;
+        sink.begin(Carrier::Mlb);
+        emitRecord(Header, fields({{"format", text("mlb")}, {"draft", number(4)}, {"version", number(1)},
+            {"origin", text(origin)}, {"generation", text(generation)}, {"profile", text("private")},
+            {"inventory", fields({{"listeners", array({text(listener)})}, {"collections", array({})},
+                {"histories", array({})}, {"playlists", array({})}})},
+            {"coverage", fields({{"current_state", text("partial")}, {"causal_history", text("partial")}})},
+            {"omissions", array({fields({{"kind", text("other")}})})}}));
+        trackRows();
+        ratings();
+        historyRows();
+        playEvents();
+        deliveryRows();
+        playlistRows();
+        queueRows();
+        sink.finish(valueDigest(text(request.sourceDigest)));
+        visitor = nullptr;
+    }, stageBytes, scratch);
+    registry.commit();
+    return {std::move(stage), listener, origin, {{"source", source.preview()}, {"source_generation", QString::fromStdString(generation)},
+        {"reasons", counts}, {"examples", examples}, {"delivery", routes},
+        {"omitted", QJsonObject{
+            {"album_ratings", static_cast<qint64>(pragma(library, "SELECT count(*) FROM user_album_ratings"))},
+            {"playcount_baselines", static_cast<qint64>(pragma(history, "SELECT count(*) FROM playcount_baselines"))},
+        }},
+        {"mpd_catalogue", QStringLiteral("Omitted rebuildable catalogue. Published and unpublished rows remain separate in the source counts.")}}};
+}
+
+void Converter::trackRows()
+{
+    Query rows(library, R"(SELECT t.path,t.title,t.filename,t.duration_ms,t.file_size,t.file_mtime,
+        t.codec,t.musicbrainz_recording_id,t.rating_0_100,t.rating_source,t.missing,
+        t.artist_name,t.album_title,t.id FROM tracks t ORDER BY t.id)");
+    while (rows.next()) {
+        checkCancelled(stop);
+        const auto path = localPath(rows.text(0));
+        if (path.empty()) {
+            note("non_local_track", coordinate("track", rows.integer(13)));
+            continue;
+        }
+        once("track", path);
+        auto recordingBody = fields({{"title", text(rows.text(1).empty() ? rows.text(2) : rows.text(1))}});
+        if (rows.integer(3) > 0) setMember(recordingBody, "duration_ms", number(rows.integer(3)));
+        const auto recording = entity(Recording, path, std::move(recordingBody));
+        const auto file = entity(File, path, fields({{"locator", text(locator(path))},
+            {"size", number(rows.integer(4))}, {"mtime", number(rows.integer(5))},
+            {"format", fields({{"org.muzaiten.codec", text(rows.text(6).empty() ? "unknown" : rows.text(6))}})}}));
+        write(assignments.db, "INSERT INTO sources VALUES(?1,?2,?3)", path, recording, file);
+        link(file, recording, "file-of", "accepted");
+        if (!rows.text(7).empty()) {
+            const auto claimed = std::string(rows.text(7));
+            evidence(recording, "org.muzaiten.stated-recording-key/1", text(claimed));
+            const auto uuid = QUuid(QString::fromStdString(claimed));
+            if (!uuid.isNull()) link(recording, "musicbrainz-recording:" +
+                uuid.toString(QUuid::WithoutBraces).toStdString(), "identified-by", "candidate");
+        }
+        auto columns = fields({{"path", text(path)}, {"title", text(rows.text(1))},
+            {"artist_name", text(rows.text(11))}, {"album_title", text(rows.text(12))},
+            {"missing", yes(rows.integer(10) != 0)}, {"rating_0_100", nullableNumber(rows, 8)},
+            {"rating_source", text(rows.text(9))}});
+        evidence(recording, "org.muzaiten.library-row/1",
+            fields({{"table", text("library.tracks")}, {"columns", std::move(columns)}}));
+    }
+}
+
+void Converter::ratings()
+{
+    Query events(history, R"(SELECT id,track_path,occurred_at,old_user_rating,old_effective_rating,new_rating,
+        source_surface,playing_track_path,playing_source,radio_active FROM rating_events ORDER BY id)");
+    while (events.next()) {
+        checkCancelled(stop);
+        const auto raw = events.text(1);
+        const auto subject = heldSubject(raw);
+        const auto native = localPath(raw);
+        const auto path = native.empty() ? unavailable(raw) : native;
+        const auto score = rating(events, 5);
+        const auto old = rating(events, 3);
+        const auto at = milliseconds(events.integer(2));
+        const auto key = coordinate("rating-event", events.integer(0));
+        Query previous(assignments.db, "SELECT id,score FROM previous WHERE path=?1", path);
+        const auto parent = previous.next() && rating(previous, 1) == old ? std::string(previous.text(0)) : "";
+        const auto revision = annotation(subject, "rating/1", key, at, nullableNumber(events, 5), parent, true);
+        if (!parent.empty()) write(assignments.db, "DELETE FROM heads WHERE path=?1 AND id=?2", path, parent);
+        write(assignments.db, "INSERT INTO heads VALUES(?1,?2,?3)", path, revision, score);
+        write(assignments.db, "INSERT INTO previous VALUES(?1,?2,?3) ON CONFLICT(path) DO UPDATE SET id=excluded.id,score=excluded.score",
+            path, revision, score);
+        auto context = fields({{"old_explicit", nullableNumber(events, 3)}, {"old_effective", nullableNumber(events, 4)},
+            {"surface", text(events.text(6))}, {"radio", yes(events.integer(9) != 0)}});
+        if (!events.null(8)) setMember(context, "playing_source", text(events.text(8)));
+        evidence(revision, "rating-context/1", std::move(context), at);
+        if (!events.null(7))
+            evidence(revision, "org.muzaiten.legacy-rating-event/1",
+                fields({{"row", number(events.integer(0))}, {"playing_path", text(localPath(events.text(7)))}}), at);
+    }
+
+    Query snapshots(library, "SELECT track_path,rating_0_100,updated_at FROM user_track_ratings ORDER BY track_path");
+    while (snapshots.next()) {
+        const auto raw = snapshots.text(0);
+        const auto native = localPath(raw);
+        const auto path = native.empty() ? unavailable(raw) : native;
+        const auto subject = heldSubject(raw);
+        once("rating-snapshot", path);
+        const auto score = rating(snapshots, 1);
+        write(assignments.db, "INSERT INTO snapshots VALUES(?1,?2)", path, score);
+        const auto at = sqliteTime(snapshots.text(2));
+        if (score && !Query(assignments.db, "SELECT 1 FROM heads WHERE path=?1 AND score=?2", path, score).next()) {
+            if (Query(assignments.db, "SELECT 1 FROM heads WHERE path=?1", path).next()) note("snapshot_disagrees", path);
+            const auto revision = annotation(subject, "rating/1", "snapshot:" + path, at, number(*score));
+            write(assignments.db, "INSERT INTO heads VALUES(?1,?2,?3)", path, revision, score);
+        }
+        evidence(subject, "org.muzaiten.legacy-rating-snapshot/1",
+            fields({{"path", text(native)}, {"score", nullableNumber(snapshots, 1)}}), at);
+    }
+
+    Query pending(library, "SELECT track_path,rating_0_100,status,updated_at FROM pending_track_rating_writes ORDER BY track_path");
+    while (pending.next()) {
+        const auto raw = pending.text(0);
+        const auto native = localPath(raw);
+        const auto path = native.empty() ? unavailable(raw) : native;
+        const auto subject = heldSubject(raw);
+        once("pending-rating", path);
+        const auto score = rating(pending, 1);
+        if (!score) fail(CoreErrorCode::Rejected, "Legacy pending mirror has no rating");
+        write(assignments.db, "INSERT INTO pending VALUES(?1,?2,?3)", path, *score, pending.text(2));
+        evidence(subject, "org.muzaiten.legacy-pending-rating/1",
+            fields({{"path", text(native)}, {"score", number(*score)}, {"status", text(pending.text(2))}}),
+            sqliteTime(pending.text(3)));
+        if (!Query(assignments.db, "SELECT 1 FROM snapshots WHERE path=?1 AND score=?2", path, *score).next())
+            note("pending_disagrees", path);
+    }
+
+    Query flags(library, "SELECT track_path,never_radio,no_learn,updated_at FROM user_track_flags ORDER BY track_path");
+    while (flags.next()) {
+        const auto subject = heldSubject(flags.text(0));
+        once("flags", subject);
+        const auto at = sqliteTime(flags.text(3));
+        annotation(subject, "org.muzaiten.never-radio/1", "no-radio:" + subject, at, yes(flags.integer(1) != 0));
+        annotation(subject, "org.muzaiten.no-learn/1", "no-learn:" + subject, at, yes(flags.integer(2) != 0));
+    }
+    if (Query(library, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='content_group_pins'").next()) {
+        Query pins(library, "SELECT content_group_id,pinned_path,updated_at FROM content_group_pins ORDER BY content_group_id");
+        while (pins.next()) {
+            const auto file = lookup(localPath(pins.text(1))).file;
+            if (file.empty()) { note("content_pin_without_file", pins.text(1)); continue; }
+            annotation(file, "org.muzaiten.content-pin/1", coordinate("pin", pins.integer(0)),
+                sqliteTime(pins.text(2)), yes(true));
+        }
+    }
+
+    Query tracks(library, R"(SELECT t.path,t.rating_0_100,t.rating_source,t.file_size,t.file_mtime,t.scan_error,
+        m.raw_size, m.data, u.rating_0_100, p.status
+        FROM tracks t LEFT JOIN track_metadata m ON m.track_id=t.id
+        LEFT JOIN user_track_ratings u ON u.track_path=t.path
+        LEFT JOIN pending_track_rating_writes p ON p.track_path=t.path ORDER BY t.id)");
+    while (tracks.next()) {
+        checkCancelled(stop);
+        const auto path = localPath(tracks.text(0));
+        const auto held = lookup(path);
+        if (held.file.empty()) continue;
+        const auto scanned = rating(tracks, 1);
+        Query current(assignments.db, "SELECT score FROM snapshots WHERE path=?1", path);
+        const auto score = current.next() ? rating(current, 0) : std::nullopt;
+        Query mirror(assignments.db, "SELECT status FROM pending WHERE path=?1", path);
+        const bool hasMirror = mirror.next();
+        const auto nativeUser = rating(tracks, 8);
+        const auto legacy = LegacyRating::effective(static_cast<int>(scanned.value_or(Rating::unset)),
+            nativeUser.has_value(), static_cast<int>(nativeUser.value_or(Rating::unset)),
+            QString::fromStdString(std::string(tracks.text(9))));
+        Query heads(assignments.db, "SELECT count(*), min(score), count(score) FROM heads WHERE path=?1", path);
+        heads.next();
+        const auto headCount = heads.integer(0);
+        if (headCount > 1) note("competing_rating_heads", path);
+        if (headCount && heads.integer(2) == headCount && !score) note("absent_snapshot_unexplained", path);
+        auto disposition = fields({{"path", text(path)}, {"scanned", scanned ? number(*scanned) : Value{}},
+            {"legacy_effective", legacy >= 0 ? number(legacy) : Value{}}});
+
+        MetadataBlob::FullMetadata metadata;
+        bool observed = false;
+        if (!tracks.null(7)) {
+            const auto raw = tracks.bytes(7);
+            if (raw.size() > metadataBytes)
+                fail(CoreErrorCode::ResourceRefused, "Legacy tag archive exceeds its record limit");
+            auto archive = MetadataBlob::decodeChecked(
+                QByteArray(reinterpret_cast<const char *>(raw.data()), static_cast<qsizetype>(raw.size())),
+                tracks.integer(6), metadataBytes);
+            if (archive) { metadata = std::move(*archive); observed = metadata.rawRatingFields; }
+        }
+        const auto root = std::filesystem::path(request.mediaRoot);
+        if (!observed && (scanned || headCount || hasMirror) && !root.empty() && tracks.text(5).empty() &&
+            StorePaths::within(std::filesystem::path(path), root) && path != request.mediaRoot) {
+            const auto stamp = scanPathWitness(path);
+            if (stamp && stamp->signature.size == tracks.integer(3) && stamp->signature.mtimeSeconds == tracks.integer(4)
+                && stamp->signature.size <= ratingReadLimit) {
+                Track track;
+                const auto verified = TagReader().readObserved(path, stamp->signature, track, metadata, true);
+                if (verified && *verified == *stamp) {
+                    observed = metadata.rawRatingFields;
+                    write(assignments.db, "INSERT OR REPLACE INTO media_witness VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                        id("generation", request.sourceDigest), path, std::to_string(verified->device),
+                        std::to_string(verified->inode), verified->signature.size, verified->signature.mtimeSeconds,
+                        verified->signature.mtimeNanoseconds, verified->ctimeSeconds, RowId(verified->ctimeNanoseconds));
+                } else {
+                    metadata = {};
+                }
+            }
+        }
+        const auto raw = observeFileRating(metadata);
+        const auto addRaw = [&](std::string_view key, const std::optional<QStringList> &values, Value &out) {
+            if (!values) return;
+            Value::Array items;
+            for (const auto &value : *values) items.push_back(text(value.toStdString()));
+            setMember(out, key, Value{std::move(items)});
+        };
+        if (raw.fields.rating || raw.fields.fmps) {
+            auto observations = fields({{"scale", text(tracks.text(2))}, {"native_observed", yes(observed)}});
+            addRaw("RATING", raw.fields.rating, observations);
+            addRaw("FMPS_RATING", raw.fields.fmps, observations);
+            if (observed && raw.value) setMember(observations, "exact", number(*raw.value));
+            evidence(held.file, "org.muzaiten.raw-rating/1", std::move(observations));
+        }
+        if (observed && raw.value && tracks.text(2) == "musicbee-compatible") {
+            if (!headCount && !hasMirror && scanned == std::min(100, ((*raw.value + 5) / 10) * 10)) {
+                annotation(held.recording, "rating/1", "tag-observation:" + path, 0, number(*raw.value));
+                setMember(disposition, "exact_from_tag", number(*raw.value));
+            } else if (headCount && heads.integer(2) < headCount) {
+                note("stale_tag_after_clear", path);
+            } else if (headCount && (headCount > 1 || heads.integer(1) != *raw.value)) {
+                note(hasMirror ? "tag_disagrees" : "write_completion_unknown", path);
+            } else if (!headCount) {
+                note("tag_scan_disagrees", path);
+            }
+        } else if (raw.fields.rating || raw.fields.fmps) {
+            note("unknown_tag_scale", path);
+        } else if (scanned || headCount || hasMirror) {
+            note("raw_tag_unavailable", path);
+        }
+        evidence(held.recording, "org.muzaiten.rating-reconstruction/1", std::move(disposition));
+    }
+}
+
+Value Converter::occurrence(std::string_view key, std::string_view original, Value display,
+    std::string_view status, Value details)
+{
+    const auto path = localPath(original);
+    const auto held = lookup(path);
+    if (status == "resolved" && held.file.empty()) {
+        status = "unresolved";
+        note("unavailable_occurrence_source", path.empty() ? key : path);
+    }
+    auto row = fields({{"id", text(id("occurrence", key))}, {"display", std::move(display)},
+        {"recording", status == "resolved" ? text(held.recording) : Value{}},
+        {"status", text(status)}});
+    if (status == "resolved") setMember(row, "bound_to", text(held.file));
+    if (!path.empty()) setMember(details, "path", text(path));
+    setMember(row, "extensions", fields({{legacyKey, std::move(details)}}));
+    return row;
+}
+
+void Converter::playlistRows()
+{
+    const bool scanMissing = source.preview()["stores"].toObject()["playlists"].toInt() == 5;
+    Query lists(playlists, "SELECT id,name,comment FROM playlists ORDER BY id");
+    while (lists.next()) {
+        const auto key = coordinate("playlist", lists.integer(0));
+        auto section = fields({{"playlist", text(id("playlist", key))},
+            {"revision", text(id("revision", key + ':' + request.sourceDigest))}, {"kind", text("playlist")},
+            {"name", text(lists.text(1))}});
+        if (!lists.null(2)) setMember(section, "description", text(lists.text(2)));
+        emitRecord(Section, section);
+        Query items(playlists, std::string(R"(SELECT id,ordinal,track_path,title_snapshot,artist_snapshot,album_snapshot,
+            duration_ms,status,comment,)") + (scanMissing ? "scan_missing" : "NULL") +
+            " FROM playlist_items WHERE playlist_id=?1 ORDER BY ordinal,id", lists.integer(0));
+        std::optional<RowId> previous;
+        while (items.next()) {
+            if (previous && *previous == items.integer(1))
+                fail(CoreErrorCode::Rejected, "Legacy playlist has duplicate ordinals");
+            previous = items.integer(1);
+            const auto status = items.text(7);
+            if (!oneOf(status, "matched|approximate|missing|pending|multi"))
+                fail(CoreErrorCode::Rejected, "Unrecognized legacy playlist item state");
+            auto display = object();
+            for (const auto &[col, name] : {std::pair{3, "title"}, {4, "artist"}, {5, "album"}})
+                if (!items.null(col)) setMember(display, name, text(items.text(col)));
+            if (items.integer(6) > 0) setMember(display, "duration_ms", number(items.integer(6)));
+            auto details = fields({{"row", number(items.integer(0))}, {"ordinal", number(items.integer(1))},
+                {"status", text(status)}});
+            if (!items.null(8)) setMember(details, "comment", text(items.text(8)));
+            if (!items.null(9)) setMember(details, "scan_missing", yes(items.integer(9) == 1));
+            emitRecord(Occurrence, occurrence(coordinate("playlist-item", items.integer(0)), items.text(2),
+                std::move(display), status == "missing" ? "missing" :
+                (status == "matched" || status == "approximate") ? "resolved" : "unresolved", std::move(details)));
+        }
+    }
+}
+
+void Converter::queue(const QJsonObject &body, const QJsonObject &cursor, std::string_view role, qsizetype ordinal)
+{
+    const bool live = role == "current";
+    const auto legacyId = body[live ? "queueId" : "id"].toString().toStdString();
+    const auto name = body["name"].toString().toStdString();
+    const auto heldKey = role == "saved" ? name : legacyId;
+    const auto key = "queue:" + std::string(role) + ':' +
+        (heldKey.empty() ? "ordinal:" + std::to_string(ordinal) : "key:" + heldKey);
+    once("queue", key);
+    const auto playlistId = id("playlist", key);
+    QJsonArray tracks;
+    for (const auto &entry : body["tracks"].toArray()) {
+        if (entry.toObject()["path"].toString().isEmpty()) note("empty_queue_place", key);
+        else tracks.append(entry);
+    }
+    auto current = cursor["index"].toInteger(-1);
+    auto next = cursor["playNextInsertIndex"].toInteger(current + 1);
+    current = std::clamp<qint64>(current, -1, tracks.size() - 1);
+    next = current < 0 ? -1 : std::clamp<qint64>(next, current + 1, tracks.size());
+    auto sourceKind = body[live ? "queueSourceKind" : "sourceKind"].toString().toStdString();
+    if (!oneOf(sourceKind, "queue|album|playlist")) sourceKind = "queue";
+    const auto sourceId = body[live ? "queueSourcePlaylistId" : "sourcePlaylistId"];
+    const auto playlist = sourceId.isString() ? sourceId.toString().toLongLong() : sourceId.toInteger();
+    auto metadata = fields({{"role", text(role)}, {"key", text(playlistId)},
+        {"name", text(name)}, {"current_index", number(current)}, {"play_next_index", number(next)},
+        {"source_kind", text(sourceKind)}, {"source_name", text(body[live ? "queueSourceName" : "sourceName"].toString().toStdString())},
+        {"saved_at", number(body["savedAt"].toInteger())},
+        {"ring_sequence", number(body["savedAt"].toInteger() > 0 ? body["savedAt"].toInteger() : 0)},
+        {"radio_session", text(role == "radio" ? legacyId : std::string{})}});
+    if (playlist) {
+        if (Query(playlists, "SELECT 1 FROM playlists WHERE id=?1", playlist).next())
+            setMember(metadata, "source_playlist", text(id("playlist", coordinate("playlist", playlist))));
+        else note("orphaned_queue_playlist", key);
+    }
+    auto section = fields({{"playlist", text(playlistId)},
+        {"revision", text(id("revision", key + ':' + request.sourceDigest))}, {"kind", text("queue")},
+        {"extensions", fields({{queueKey, std::move(metadata)}, {legacyKey, fields({{"queue_id", text(legacyId)}})}})}});
+    if (!name.empty()) setMember(section, "name", text(name));
+    emitRecord(Section, section);
+    for (qsizetype i = 0; i < tracks.size(); ++i) {
+        const auto track = tracks[i].toObject();
+        const auto path = track["path"].toString().toStdString();
+        auto display = object();
+        for (const auto &[captured, field] : {std::pair{"title", "title"}, {"artistName", "artist"}, {"albumTitle", "album"}})
+            if (track[captured].isString()) setMember(display, field, text(track[captured].toString().toStdString()));
+        const auto duration = track["durationMs"].toVariant().toLongLong();
+        if (duration > 0) setMember(display, "duration_ms", number(duration));
+        emitRecord(Occurrence, occurrence(key + ':' + std::to_string(i) + ':' + localPath(path), path,
+            std::move(display), track["missing"].toBool() ? "missing" : "resolved", object()));
+    }
+}
+
+void Converter::queueRows()
+{
+    const auto read = [&](std::string_view key) -> std::optional<QJsonObject> {
+        Query setting(state, "SELECT value FROM settings WHERE key=?1", key);
+        return setting.next() ? std::optional(jsonObject(setting.text(0))) : std::nullopt;
+    };
+    const auto structure = read("queue.state");
+    const auto cursor = read("queue.cursor");
+    if (structure) {
+        const bool currentCursor = cursor && !structure->value("queueId").toString().isEmpty()
+            && cursor->value("queueId") == structure->value("queueId");
+        if (cursor && !currentCursor) note("stale_queue_cursor", "queue.cursor");
+        queue(*structure, currentCursor ? *cursor : *structure, "current");
+    } else if (cursor) note("orphaned_queue_cursor", "queue.cursor");
+    if (const auto saved = read("queue.snapshots")) {
+        for (auto it = saved->constBegin(); it != saved->constEnd(); ++it) {
+            const auto category = it.key().toStdString();
+            if (!oneOf(category, "saved|backlog|radioBacklog|previous")) note("unknown_queue_category", category);
+        }
+        const auto named = saved->value("saved").toArray();
+        for (qsizetype i = 0; i < named.size(); ++i) {
+            const auto body = named[i].toObject();
+            if (!body.isEmpty()) queue(body, body, "saved", i);
+        }
+        QSet<QString> ordinary, radio;
+        qsizetype slot = 0;
+        const auto append = [&](const QJsonObject &body, bool forceRadio) {
+            if (body.isEmpty()) return;
+            const bool isRadio = forceRadio || body["source"].toString().trimmed() == "radio";
+            auto &seen = isRadio ? radio : ordinary;
+            const auto legacyId = body["id"].toString();
+            if (!legacyId.isEmpty() && seen.contains(legacyId)) return;
+            if (!legacyId.isEmpty()) seen.insert(legacyId);
+            queue(body, body, isRadio ? "radio" : "auto", slot++);
+        };
+        for (const auto &value : saved->value("radioBacklog").toArray()) append(value.toObject(), true);
+        append(saved->value("previous").toObject(), false);
+        for (const auto &value : saved->value("backlog").toArray()) append(value.toObject(), false);
+    }
+}
+
+void Converter::historyRows()
+{
+    const auto stamp = [](RowId secs) {
+        return fields({{"utc", number(milliseconds(secs))}, {"precision", text("second")}, {"anchor", text("start")}});
+    };
+    const auto sourceOf = [&](Value &body, std::string_view path) {
+        const auto held = lookup(localPath(path));
+        if (!held.recording.empty()) setMember(body, "recording", text(held.recording));
+        if (!held.file.empty()) setMember(body, "source", fields({{"file", text(held.file)}}));
+    };
+    const auto show = [](const Query &rows, int first) {
+        auto display = object();
+        for (const auto &[offset, name] : {std::pair{0, "title"}, {1, "artist"}, {2, "album"}})
+            if (!rows.null(first + offset)) setMember(display, name, text(rows.text(first + offset)));
+        return display;
+    };
+    const auto stream = entity(History, "listens", fields({{"listener", text(listener)}, {"kind", text("bridge")}}));
+    Query local(history, "SELECT id,listened_at,title,artist,album,path,duration_ms FROM listens ORDER BY id");
+    while (local.next()) {
+        auto display = show(local, 2);
+        if (local.integer(6) > 0) setMember(display, "duration_ms", number(local.integer(6)));
+        auto body = fields({{"history", text(stream)}, {"origin", text(origin)}, {"witness", text("bridge")},
+            {"at", stamp(local.integer(1))}, {"display", std::move(display)}});
+        sourceOf(body, local.text(5));
+        if (!local.text(5).empty() && !member(body, "recording"))
+            note("unmatched_history_source", coordinate("listen", local.integer(0)));
+        entity(Listen, coordinate("listen", local.integer(0)), std::move(body));
+    }
+
+    Query providers(history, "SELECT DISTINCT source FROM imported_listens ORDER BY source");
+    while (providers.next()) {
+        const auto provider = std::string(providers.text(0));
+        const auto imported = entity(History, "imported:" + provider,
+            fields({{"listener", text(listener)}, {"kind", text("imported")}}));
+        Query rows(history, R"(SELECT id,listened_at,title,artist,album,matched_track_path,mb_recording_id
+            FROM imported_listens WHERE source=?1 ORDER BY id)", provider);
+        while (rows.next()) {
+            auto body = fields({{"history", text(imported)}, {"origin", text(origin)}, {"witness", text("provider-row")},
+                {"at", stamp(rows.integer(1))}, {"display", show(rows, 2)}});
+            sourceOf(body, rows.text(5));
+            if (!rows.text(5).empty() && !member(body, "recording"))
+                note("unmatched_history_source", coordinate("imported-listen", rows.integer(0)));
+            const auto listen = entity(Listen, coordinate("imported-listen", rows.integer(0)), std::move(body));
+            evidence(listen, "org.muzaiten.legacy-import/1", fields({{"provider", text(provider)},
+                {"source_row", number(rows.integer(0))}, {"stated_recording_key", text(rows.text(6))}}),
+                milliseconds(rows.integer(1)));
+        }
+    }
+}
+
+void Converter::recoveredEvent(std::string_view kind, std::string_view key, RowId sequence, const QJsonObject &body)
+{
+    const auto event = id("evidence", key);
+    const auto json = QJsonDocument(checkpointEventBody(body)).toJson(QJsonDocument::Compact);
+    extension("org.muzaiten.recovery-event-" + hex(valueDigest(text(event))) + "/1",
+        fields({{"sequence", number(sequence)}, {"id", text(event)}, {"kind", text(kind)},
+            {"json", Value{Bytes(json.begin(), json.end())}}}));
+}
+
+void Converter::playEvents()
+{
+    RowId sequence = 0;
+    const auto pathField = [&](std::string_view path) {
+        return QString::fromStdString(localPath(path));
+    };
+    const auto qs = [](std::string_view string) {
+        return QString::fromUtf8(string.data(), static_cast<qsizetype>(string.size()));
+    };
+    Query plays(history, R"(SELECT id,started_at,ended_at,played_ms,duration_ms,
+        CASE WHEN completion IS NOT NULL THEN printf('%!.26g',completion) END,outcome,
+        user_initiated,source,shuffle_mode,track_path,previous_track_path,session_id,track_json FROM play_events ORDER BY id)");
+    while (plays.next()) {
+        auto track = jsonObject(plays.text(13));
+        track.insert("path", pathField(plays.text(10)));
+        track.remove("recording");
+        track.remove("file");
+        const auto held = lookup(localPath(plays.text(10)));
+        if (!held.recording.empty()) track.insert("recording", qs(held.recording));
+        if (!held.file.empty()) track.insert("file", qs(held.file));
+        const auto prior = lookup(localPath(plays.text(11)));
+        auto body = QJsonObject{{"started_at", plays.integer(1)}, {"played_ms", plays.integer(3)},
+            {"outcome", qs(plays.text(6))}, {"user_initiated", plays.integer(7) != 0}, {"source", qs(plays.text(8))},
+            {"shuffle_mode", qs(plays.text(9))}, {"previous", pathField(plays.text(11))},
+            {"previous_recording", qs(prior.recording)}, {"session_id", qs(plays.text(12))}, {"track", track}};
+        if (!plays.null(2)) body.insert("ended_at", plays.integer(2));
+        if (!plays.null(4)) body.insert("duration_ms", plays.integer(4));
+        if (!plays.null(5)) body.insert("completion", qs(plays.text(5)).toDouble());
+        recoveredEvent("play-event/1", coordinate("play-event", plays.integer(0)), ++sequence, body);
+    }
+    Query removals(history, "SELECT id,occurred_at,track_path,was_radio_pick,was_unheard,radio_active FROM queue_removals ORDER BY id");
+    while (removals.next()) {
+        const auto held = lookup(localPath(removals.text(2)));
+        recoveredEvent("org.muzaiten.queue-removal/1", coordinate("queue-removal", removals.integer(0)), ++sequence,
+            {{"occurred_at", removals.integer(1)}, {"recording", qs(held.recording)},
+                {"paths", QJsonArray{pathField(removals.text(2))}}, {"was_radio_pick", removals.integer(3) != 0},
+                {"was_unheard", removals.integer(4) != 0}, {"radio_active", removals.integer(5) != 0}});
+    }
+    Query picks(history, R"(SELECT id,occurred_at,track_path,session_kind,exploration,weights_json,
+        components_json,printf('%!.26g',score) FROM radio_picks ORDER BY id)");
+    while (picks.next()) {
+        const auto held = lookup(localPath(picks.text(2)));
+        const auto components = QJsonDocument::fromJson(qs(picks.text(6)).toUtf8()).array();
+        recoveredEvent("org.muzaiten.radio-pick/1", coordinate("radio-pick", picks.integer(0)), ++sequence,
+            {{"occurred_at", picks.integer(1)}, {"recording", qs(held.recording)},
+                {"paths", QJsonArray{pathField(picks.text(2))}}, {"session_kind", qs(picks.text(3))},
+                {"exploration", picks.integer(4)}, {"weights", jsonObject(picks.text(5))},
+                {"components", components}, {"score", qs(picks.text(7)).toDouble()}});
+    }
+}
+
+void Converter::deliveryRows()
+{
+    const bool routeTable = Query(library,
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scrobbler_session_routes'").next();
+    Query migration(history, "SELECT value FROM meta WHERE key='deliveriesMigratedFromLegacyFlags'");
+    const bool migrated = migration.next();
+    if (migrated && migration.text(0) != "1")
+        fail(CoreErrorCode::Rejected, "Unrecognized legacy delivery migration marker");
+    const auto sourceCut = id("generation", request.sourceDigest);
+    assignments.db.exec(R"(CREATE TABLE IF NOT EXISTS delivery_preview(
+        cut TEXT NOT NULL, listen_id TEXT NOT NULL, destination TEXT NOT NULL, marked_sent INTEGER NOT NULL,
+        route TEXT NOT NULL, PRIMARY KEY(cut,listen_id,destination)) WITHOUT ROWID)");
+    write(assignments.db, "DELETE FROM delivery_preview WHERE cut=?1", sourceCut);
+    const auto remember = [&](RowId row, std::string_view target, bool sent) {
+        checkCancelled(stop);
+        const auto listenerId = id("listen", coordinate("listen", row));
+        std::string mode = sent ? "legacy-marked" : "needs-local-credential";
+        if (!sent) {
+            const auto key = target == "lastfm" ? "lastfm.sessionKey" : target == "listenbrainz" ? "listenbrainz.token"
+                : "scrobble.destination." + std::string(target) + ".token";
+            if (Query(library, "SELECT 1 FROM app_settings WHERE key=?1 AND value<>''", key).next())
+                mode = "legacy-route";
+            if (routeTable) {
+                Query route(library, "SELECT backend FROM scrobbler_session_routes WHERE id=?1", target);
+                if (route.next()) {
+                    const auto backend = route.text(0);
+                    if (backend == "keyring" || backend == "passphrase") mode = "protected-slot";
+                    else if (backend == "session-memory") mode = "session-only-restart";
+                    else if (backend == "disconnected") mode = "disconnected";
+                    else mode = "unknown-private-route";
+                }
+            }
+        }
+        write(assignments.db, "INSERT INTO delivery_preview VALUES(?1,?2,?3,?4,?5)", sourceCut,
+            listenerId, target, RowId(sent), mode);
+    };
+    Query delivery(history, "SELECT listen_id,destination_id,sent FROM listen_deliveries ORDER BY listen_id,destination_id");
+    while (delivery.next()) remember(delivery.integer(0), delivery.text(1), delivery.integer(2) != 0);
+    if (!migrated) {
+        for (const auto &[target, flags] : {std::pair{"lastfm", "l.owed_lastfm,l.sent_lastfm"},
+                {"listenbrainz", "l.owed_listenbrainz,l.sent_listenbrainz"}}) {
+            Query fallback(history, std::string("SELECT l.id,") + flags + " FROM listens l WHERE NOT EXISTS("
+                "SELECT 1 FROM listen_deliveries d WHERE d.listen_id=l.id AND d.destination_id=?1)", target);
+            while (fallback.next())
+                if (fallback.integer(1)) remember(fallback.integer(0), target, fallback.integer(2) != 0);
+        }
+    }
+    Query countsByRoute(assignments.db, R"(SELECT destination,route,marked_sent,count(*) FROM delivery_preview
+        WHERE cut=?1 GROUP BY destination,route,marked_sent ORDER BY destination,route LIMIT 65)", sourceCut);
+    while (countsByRoute.next()) {
+        if (routes.size() == 64) {
+            note("additional_destination_groups", "private lineage delivery_preview");
+            break;
+        }
+        routes.append(QJsonObject{{"destination", QString::fromStdString(std::string(countsByRoute.text(0)))},
+            {"route", QString::fromStdString(std::string(countsByRoute.text(1)))}, {"sent", countsByRoute.integer(2) != 0},
+            {"count", countsByRoute.integer(3)}, {"execution", QStringLiteral("deferred")}});
+    }
+}
+
+} // namespace
+
+muzaiten::domain::LegacyPreparedRecords convert(const Capture &source,
+    const muzaiten::domain::LegacyPreparation &request, const CaptureOptions &options)
+{
+    checkCancelled(options.stopped);
+    return Converter(source, request, options.stopped).run();
+}
+
+} // namespace LegacySource

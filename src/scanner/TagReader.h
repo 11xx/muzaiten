@@ -17,7 +17,8 @@ public:
 
     // An isolated capture is attributed to the native file descriptor read.
     std::optional<ScanReadWitness> readObserved(const std::string &nativePath,
-        const ScanFileSignature &expected, Track &track, MetadataBlob::FullMetadata &fullMetadata) const;
+        const ScanFileSignature &expected, Track &track, MetadataBlob::FullMetadata &fullMetadata,
+        bool rejectSymlinkAncestors = false) const;
 
     // Project fields from the property map recorded by an isolated capture.
     static void applyCapturedTags(Track &track, const MetadataBlob::FullMetadata &capture);

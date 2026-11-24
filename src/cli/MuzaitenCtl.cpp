@@ -115,6 +115,7 @@ void printUsage()
         "  pin-copy <group-id> <path> | unpin-copy <group-id>\n"
         "                          prefer one library copy for radio playback\n"
         "  legacy-bridge inspect [--scratch DIRECTORY]  inspect a closed legacy profile\n"
+        "  legacy-bridge prepare WORKSPACE OPERATION DIGEST [--media-root DIRECTORY]\n"
         "  checkpoint advance|compact <private-folder>\n"
         "  checkpoint verify <private-folder> <installation> <core-origin> <history-origin>\n"
         "  checkpoint discover <private-folder>\n"

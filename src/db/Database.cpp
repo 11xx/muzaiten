@@ -1,4 +1,5 @@
 #include "db/Database.h"
+#include "db/LegacyRating.h"
 #include "db/SettingsMirror.h"
 #include "core/ThreadGuard.h"
 
@@ -219,20 +220,6 @@ constexpr char kTrackSelectFrom[] =
 
 constexpr char kRatingOverlayStatusesSql[] = "'pending', 'failed', 'blocked_no_writable_path'";
 
-bool ratingOverlayActive(const QString &status)
-{
-    return status == QStringLiteral("pending") || status == QStringLiteral("failed")
-        || status == QStringLiteral("blocked_no_writable_path");
-}
-
-int resolveEffectiveRating(int scanned, bool hasUser, int user, const QString &status)
-{
-    if (ratingOverlayActive(status) && hasUser) {
-        return user;
-    }
-    return scanned >= 0 ? scanned : (hasUser ? user : Rating::unset);
-}
-
 QString effectiveRatingSql(const QString &scannedColumn,
                            const QString &userColumn,
                            const QString &statusColumn)
@@ -272,7 +259,7 @@ Track readTrackRow(const QSqlQuery &query)
     track.durationMs      = query.value(9).toLongLong();
     track.rating0To100    = query.value(10).isNull() ? Rating::unset : query.value(10).toInt();
     track.hasUserRating   = !query.value(11).isNull();
-    track.effectiveRating0To100 = resolveEffectiveRating(track.rating0To100,
+    track.effectiveRating0To100 = LegacyRating::effective(track.rating0To100,
                                                         track.hasUserRating,
                                                         query.value(11).toInt(),
                                                         query.value(16).toString());
@@ -321,7 +308,7 @@ RadioCandidateRow readRadioCandidateRow(const QSqlQuery &query)
     row.year = parseLeadingYear(!original.isEmpty() ? original : query.value(9).toString());
     const int scannedRating = query.value(10).isNull() ? Rating::unset : query.value(10).toInt();
     row.hasUserRating = !query.value(11).isNull();
-    row.effectiveRating0To100 = resolveEffectiveRating(scannedRating,
+    row.effectiveRating0To100 = LegacyRating::effective(scannedRating,
                                                       row.hasUserRating,
                                                       query.value(11).toInt(),
                                                       query.value(12).toString());
@@ -2085,7 +2072,7 @@ Database::TrackRatingSnapshot Database::trackRatingSnapshot(const QString &track
     const int scannedRating = query.value(0).isNull() ? -1 : query.value(0).toInt();
     snapshot.hasUserRating = !query.value(1).isNull();
     snapshot.userRating0To100 = snapshot.hasUserRating ? query.value(1).toInt() : -1;
-    snapshot.effectiveRating0To100 = resolveEffectiveRating(scannedRating,
+    snapshot.effectiveRating0To100 = LegacyRating::effective(scannedRating,
                                                             snapshot.hasUserRating,
                                                             snapshot.userRating0To100,
                                                             query.value(2).toString());

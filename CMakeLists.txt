@@ -172,6 +172,7 @@ set(MUZAITEN_SOURCES
     src/app/RadioPreparation.cpp
     src/app/StartupStorage.cpp
     src/app/LegacySource.cpp
+    src/app/LegacyConversion.cpp
     src/app/DemoScreens.cpp
     src/app/MuzaitenApplication.cpp
     src/core/GenreTags.cpp
@@ -806,6 +807,7 @@ set(MUZAITEN_RUNTIME_SOURCES
     src/app/RadioPreparation.cpp
     src/app/StartupStorage.cpp
     src/app/LegacySource.cpp
+    src/app/LegacyConversion.cpp
     src/runtime/AnalysisService.cpp
     src/runtime/CoreClient.cpp
     src/runtime/ImportService.cpp

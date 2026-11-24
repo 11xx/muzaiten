@@ -8,6 +8,10 @@
   reports its schema versions and row counts, including committed WAL rows,
   before any migration or activation.
 
+- `muzaitenctl legacy-bridge prepare` converts an explicitly inspected legacy
+  cut into a private, writable Core and History pair and reports rating
+  evidence, omissions, and deferred deliveries without selecting the pair.
+
 - Moving a track in an imported playlist and undoing the move preserve its
   full source history and original occurrence IDs.
 

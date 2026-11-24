@@ -15,7 +15,8 @@ public:
     explicit PortableStage(const ImportPortable &command, const PortableStop &stop);
 
     using VerifiedRead = std::function<void(musicdata::RecordVisitor &)>;
-    PortableStage(const VerifiedRead &read, std::uint64_t scratchBytes);
+    PortableStage(const VerifiedRead &read, std::uint64_t scratchBytes,
+        const std::filesystem::path &scratchFile = {});
 
     const Database &rows() const { return staging; }
     musicdata::Carrier carrier() const { return format; }

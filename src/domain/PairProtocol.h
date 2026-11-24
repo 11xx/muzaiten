@@ -35,6 +35,7 @@ struct PairProtocol {
         const PortableStage &stage, const PortableStop &stop, const OwnCheckpoint *restore = nullptr);
     static void restoreFresh(const HistoryPath &path, const PortableStage &stage, const OwnCheckpoint &choice,
         const PortableStop &stop);
+    static void verifyWritable(const HistoryPath &path, const PortableStop &stop);
     static void restoreUsed(const HistoryPath &path, const PortableStage &stage, const OwnCheckpoint &choice,
         const PortableStop &stop, const std::function<void()> &onStageCreated = {});
     static PairedCut cut(const CoreStore &core, const HistoryStore &history);

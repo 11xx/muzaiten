@@ -1,4 +1,7 @@
 #include "scanner/TagReader.h"
+
+#include <linux/openat2.h>
+#include <sys/syscall.h>
 #include "core/MediaRef.h"
 #include "core/ScanReadWitness.h"
 
@@ -246,14 +249,19 @@ Track TagReader::read(const QString &path, MetadataBlob::FullMetadata *fullMetad
 }
 
 std::optional<ScanReadWitness> TagReader::readObserved(const std::string &nativePath,
-    const ScanFileSignature &expected, Track &track, MetadataBlob::FullMetadata &metadata) const
+    const ScanFileSignature &expected, Track &track, MetadataBlob::FullMetadata &metadata,
+    bool rejectSymlinkAncestors) const
 {
     const QByteArray native(nativePath.data(), static_cast<qsizetype>(nativePath.size()));
     const auto path = QString::fromUtf8(native);
     if (path.toUtf8() != native || isExtensionMedia(path)) return {};
     const auto selected = scanPathWitness(nativePath);
     if (!selected || selected->signature != expected) return {};
-    const int fd = open(native.constData(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    constexpr auto flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+    const open_how how{flags, 0, RESOLVE_NO_SYMLINKS};
+    const int fd = rejectSymlinkAncestors
+        ? static_cast<int>(syscall(SYS_openat2, AT_FDCWD, native.constData(), &how, sizeof how))
+        : open(native.constData(), flags);
     if (fd < 0) return {};
     struct Close {
         int fd;

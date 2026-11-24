@@ -55,8 +55,9 @@ try {
     fail(CoreErrorCode::ResourceRefused, "Portable import exceeds its staging memory limit");
 }
 
-PortableStage::PortableStage(const VerifiedRead &read, std::uint64_t scratchBytes)
-    : ownCheckpoint(true)
+PortableStage::PortableStage(const VerifiedRead &read, std::uint64_t scratchBytes,
+    const std::filesystem::path &scratchFile)
+    : ownCheckpoint(true), staging(scratchFile, true)
 {
     if (scratchBytes < 64 * 1024)
         fail(CoreErrorCode::ResourceRefused, "Checkpoint restore scratch limit is too small");

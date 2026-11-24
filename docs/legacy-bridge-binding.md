@@ -225,3 +225,32 @@ scan, playlist, history and save paths.
 [Music-data codec](music-data-codec.md) documents the file readers and extract.
 [Domain coordinator](domain-coordinator.md) documents the restore writer's
 paired-store boundary.
+
+## Production preparation
+
+[`legacy-bridge prepare`](cli.md#prepare-an-isolated-legacy-conversion)
+consumes a closed capture of library 19 or 20, playlists 4 or 5, History 8
+and settings 1. SQLite foreign-key checks and explicit ownership checks
+cover playlist parents and delivery parents. A missing media locator
+retains the occurrence or history row with its available evidence.
+
+The workspace binds assigned IDs to one source profile, independently of
+the cut digest. A cut records its capture and operation identity and the
+generation and writer identities of the reopened pair. A guarded live tag
+read records its file witness in the private workspace. Captured raw values,
+legacy display values, rating revisions and pending mirrors have separate
+evidence. An absent pending row establishes no completed write. Stated
+MusicBrainz keys remain candidates, and distinct files keep their IDs.
+Legacy ratings and flags supply their own assertions. A listen, skip or
+numeric rating supplies no explicit like or dislike.
+
+The isolated pair retains ordered playlist and queue occurrences, queue
+cursors, imported-listen provenance, separate play events, rating context
+and radio flags. The preview counts omitted album ratings and aggregate
+playcount baselines. MPD catalogue rows are rebuildable and omitted from
+the pair. The report counts published and unpublished batches separately.
+Source playlist web locators remain in the legacy profile.
+
+The private workspace retains destination references and reported route
+states by original listen. Prepare admits zero executable delivery work.
+Credentials and protected route slots remain with the original installation.

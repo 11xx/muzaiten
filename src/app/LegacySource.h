@@ -34,6 +34,7 @@ public:
     ~Capture();
     QString path(Store store) const;
     const QJsonObject &preview() const;
+    const QString &originIdentity() const;
 
 private:
     friend std::unique_ptr<Capture> capture(const StoreGeneration &, const CaptureOptions &);

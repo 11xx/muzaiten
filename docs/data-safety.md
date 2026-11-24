@@ -379,8 +379,19 @@ Any future feature that writes to the library must stay explicit, previewed,
 narrowly scoped, verified after write, and tested against disposable fixture
 files before it is enabled for a real library.
 
-## Legacy recovery specimen
+## Legacy library preparation
 
-The [synthetic legacy bridge binding](legacy-bridge-binding.md) specifies
-the test-only capture and restore boundary and the private state that remains
-with the original installation.
+The offline preparation command holds the application and SQLite source
+locks across the four-store capture. It writes to a private workspace and
+publishes the isolated pair after reopening and validating both stores. Keep
+the workspace private. It contains local paths, listening and rating history,
+and the assigned identities used across preparations of the same profile.
+
+The preview identifies pending tag mirrors and deferred delivery routes. The
+original installation retains credentials, protected slots, and its active
+route state. Preparation queues zero tag writes and zero deliveries. If a
+source file, database or destination cannot be verified, the report describes
+the refusal or the evidence gap before any activation.
+
+See [the preparation command](cli.md#prepare-an-isolated-legacy-conversion)
+and [the binding and evidence rules](legacy-bridge-binding.md#production-preparation).

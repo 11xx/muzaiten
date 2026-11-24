@@ -161,6 +161,11 @@ public:
     }
 
     qint64 size() const { return m_original.st_size; }
+    QByteArray identity() const
+    {
+        return QByteArray::number(qulonglong(m_original.st_dev)) + ':' +
+               QByteArray::number(qulonglong(m_original.st_ino));
+    }
 
     void checkUnchanged() const
     {
@@ -388,7 +393,8 @@ private:
             !S_ISREG(info.st_mode) || info.st_uid != ::geteuid() || info.st_size != 0 ||
             info.st_nlink != 1 || (info.st_mode & 077))
             fail(QStringLiteral("The existing scratch cut has no valid Muzaiten ownership marker"));
-        QStringList known;
+        QStringList known{QStringLiteral("conversion.sqlite"), QStringLiteral("lineage.sqlite"),
+            QStringLiteral("lineage.sqlite-journal")};
         for (Store store : stores) {
             for (const auto &suffix : {QString(), QStringLiteral("-wal"), QStringLiteral("-shm"), QStringLiteral("-journal")})
                 known.append(mainName(store) + suffix);
@@ -521,11 +527,13 @@ int ReadStore::version(bool allowEmpty) const
     switch (m_store) {
     case Store::Library:
         table("schema_migrations", "version, applied_at");
-        table("tracks", "id, path, title, artist_name, file_size, file_mtime, scanned_at, "
-                        "rating_0_100, rating_source, missing, missing_since, musicbrainz_recording_id");
+        table("tracks", "id, path, title, artist_name, album_title, filename, duration_ms, codec, "
+                        "file_size, file_mtime, scanned_at, scan_error, rating_0_100, rating_source, "
+                        "missing, missing_since, musicbrainz_recording_id");
         table("scan_roots", "path, scan_enabled, library_enabled");
         table("track_metadata", "track_id, format, raw_size, data");
         table("user_track_ratings", "track_path, rating_0_100, updated_at");
+        table("user_album_ratings", "album_artist_name, album_title, rating_0_100, updated_at");
         table("pending_track_rating_writes", "track_path, rating_0_100, status, last_error, updated_at");
         table("user_track_flags", "track_path, never_radio, no_learn, updated_at");
         table("app_settings", "key, value, updated_at");
@@ -654,6 +662,7 @@ void inspectForStartup(Store store, const QString &path, const QString &scratchP
 struct Capture::Data {
     std::unique_ptr<Scratch> scratch;
     QJsonObject preview;
+    QString originIdentity;
 };
 
 Capture::Capture() : m_data(std::make_unique<Data>()) {}
@@ -661,6 +670,7 @@ Capture::~Capture() = default;
 
 QString Capture::path(Store store) const { return m_data->scratch->path(store); }
 const QJsonObject &Capture::preview() const { return m_data->preview; }
+const QString &Capture::originIdentity() const { return m_data->originIdentity; }
 
 std::unique_ptr<Capture> capture(const StoreGeneration &generation, const CaptureOptions &options)
 {
@@ -703,8 +713,13 @@ std::unique_ptr<Capture> capture(const StoreGeneration &generation, const Captur
     cut->m_data->scratch = std::make_unique<Scratch>(parent, QStringLiteral("legacy-bridge"), bytes);
     QJsonObject copies;
     QCryptographicHash digest(QCryptographicHash::Sha256);
+    QCryptographicHash identity(QCryptographicHash::Sha256);
     for (const auto &store : locked) {
         const auto hashes = store.copy(cut->path(store.store), options);
+        identity.addData(QFile::encodeName(store.path));
+        identity.addData(QByteArrayView("\0", 1));
+        identity.addData(store.main.identity());
+        identity.addData(QByteArrayView("\0", 1));
         for (const auto &key : {QStringLiteral("main_sha256"), QStringLiteral("wal_sha256")})
             digest.addData(hashes.value(key).toString(QString(64, QLatin1Char('-'))).toLatin1());
         copies.insert(name(store.store), hashes);
@@ -722,6 +737,7 @@ std::unique_ptr<Capture> capture(const StoreGeneration &generation, const Captur
         counts.insert(name(store), db.counts(version));
     }
     checkCancel(options);
+    cut->m_data->originIdentity = QString::fromLatin1(identity.result().toHex());
     cut->m_data->preview = {{QStringLiteral("schema"), QStringLiteral("muzaiten-legacy-source/1")},
         {QStringLiteral("ok"), true}, {QStringLiteral("copy_bytes"), bytes},
         {QStringLiteral("source_digest"), QString::fromLatin1(digest.result().toHex())},

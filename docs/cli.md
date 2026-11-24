@@ -52,6 +52,42 @@ twice their combined size plus 64 MiB. A later inspection reclaims its
 private cut after a forced process death by checking the cut's ownership
 marker. An unrecognized nonempty cut is left intact and reported.
 
+## Prepare an isolated legacy conversion
+
+Inspect the closed profile, then pass the reported `source_digest` to
+`prepare`. Use an empty or previously used private workspace on a local
+filesystem, separate from the profile and media, and choose an operation ID
+for this cut.
+
+```sh
+mkdir -m 700 /path/to/workspace
+export MUZAITEN_STATE_ROOT=/path/to/profile MUZAITEN_STORE_GENERATION=legacy
+muzaitenctl --json legacy-bridge inspect
+muzaitenctl --json legacy-bridge prepare /path/to/workspace rehearsal SOURCE_DIGEST
+```
+
+Preparation captures the source again and refuses if the cut has changed. It
+reopens a writable Core and History pair in `prepared-rehearsal` and reports
+its generation, row counts, rating discrepancies, omissions, and deferred
+delivery routes. The original profile and current selection stay in place.
+The result is an isolated profile. To inspect it with a command that
+supports Core, pass its output path as `MUZAITEN_STATE_ROOT` and the returned
+generation ID as `MUZAITEN_STORE_GENERATION`.
+
+Repeat the same workspace, operation, digest and media root to reopen the
+same result after an interruption or lost reply. Inspect again and use a
+different operation ID when the cut changes. Keep the workspace to reuse
+assigned IDs across cuts of the same source. An occupied destination or
+lineage belonging to another source is refused.
+
+Use `--media-root DIRECTORY` for guarded tag reads from an admitted local
+library root. The root must be an absolute direct path. Preparation reads
+tags only when a rating needs evidence and the file matches the recorded
+scan signature. It leaves ambiguous ratings visible and reports missing
+evidence. Plan space for the captured database and WAL files, the private
+record stage and lineage registry, and the prepared stores. The stage and
+lineage database each have a 512 MiB limit.
+
 ## Transport and queue
 
 ```sh

@@ -1,4 +1,8 @@
 #include "domain/CheckpointRestore.h"
+#include "domain/LegacyPreparation.h"
+
+#include <QJsonDocument>
+#include <QJsonArray>
 
 #include "domain/CheckpointRestoreRecords.h"
 #include "domain/CoreGraph.h"
@@ -29,6 +33,7 @@ using namespace musicdata;
 namespace fs = std::filesystem;
 
 constexpr auto receiptName = "checkpoint-restore.cbor";
+constexpr auto legacyReceiptName = "legacy-preparation.json";
 constexpr auto activationReceiptName = "activation-receipt.cbor";
 constexpr auto selectedName = "selected.cbor";
 constexpr auto selectedTempName = ".selected.cbor.tmp";
@@ -273,7 +278,7 @@ void removeOwnedFreshStage(int parentFd, const FreshStageOwner &owner)
     const auto lockName = owner.generation + ".lock";
     removeOwnedDirectoryContents(stageFd.fd, [&](std::string_view topName, bool topDir, int topFd) {
         if (!topDir) {
-            if (topName != receiptName)
+            if (topName != receiptName && topName != legacyReceiptName)
                 fail(CoreErrorCode::UnsafePath, "Unexpected file in interrupted restore stage");
             return;
         }
@@ -1170,6 +1175,143 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
     return outcome;
 }
 
+}
+
+CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &command,
+    const PrepareLegacyRecords &records, const PortableStop &stop)
+{
+    return storeResult([&] {
+        checkOperationId(command.operation);
+        const auto destination = command.workspace / ("prepared-" + command.operation);
+        checkIsolatedDestination(destination, command.workspace / ".legacy-lineage.sqlite", false);
+        const Descriptor parent(::open(command.workspace.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+        const auto workspaceOwner = privateDirectory(parent.fd);
+        if (::flock(parent.fd, LOCK_EX | LOCK_NB) != 0)
+            fail(CoreErrorCode::Busy, "Legacy preparation workspace is busy");
+        const auto leaf = destination.filename().string();
+        const QJsonObject input{
+            {"operation", QString::fromStdString(command.operation)},
+            {"source_identity", QString::fromStdString(command.sourceIdentity)},
+            {"source_digest", QString::fromStdString(command.sourceDigest)},
+            {"media_root", QString::fromStdString(command.mediaRoot)},
+            {"workspace_identity", QStringLiteral("%1:%2").arg(qulonglong(workspaceOwner.st_dev)).arg(qulonglong(workspaceOwner.st_ino))},
+        };
+        const auto complete = [&](const fs::path &root, const GenerationId &generation, QJsonObject result) {
+            const auto path = checkedResult(HistoryPath::checked(profileAt(root), generation));
+            PairProtocol::verifyWritable(path, stop);
+            const auto [core, history] = reopen(root, generation, true);
+            if (core.listener != result["listener"].toString().toStdString() || core.listener != history.listener ||
+                core.writerOrigin != result["core_origin"].toString().toStdString() ||
+                history.writerOrigin != result["history_origin"].toString().toStdString())
+                fail(CoreErrorCode::WrongOwner, "The prepared pair differs from its receipt");
+            const auto store = checkedResult(HistoryStore::open(path));
+            const auto reopenedCore = checkedResult(CoreStore::open(path.corePath()));
+            const auto &coreSql = PairProtocol::sql(reopenedCore);
+            const auto &historySql = PairProtocol::sql(store);
+            const auto count = [](const Database &db, const char *query) {
+                return static_cast<qint64>(pragma(db, query));
+            };
+            result.insert("reopened_history", QJsonObject{
+                {"listens", count(historySql, "SELECT count(*) FROM history_listen")},
+                {"imported", static_cast<qint64>(checkedResult(store.importedListenCount()))},
+                {"play_events", count(historySql, "SELECT count(*) FROM history_runtime WHERE kind='play-event/1'")},
+                {"radio_picks", count(historySql, "SELECT count(*) FROM history_runtime WHERE kind='org.muzaiten.radio-pick/1'")},
+                {"queue_removals", count(historySql, "SELECT count(*) FROM history_runtime WHERE kind='org.muzaiten.queue-removal/1'")},
+            });
+            result.insert("reopened_core", QJsonObject{
+                {"recordings", count(coreSql, "SELECT count(*) FROM record WHERE kind='recording'")},
+                {"files", count(coreSql, "SELECT count(*) FROM record WHERE kind='file'")},
+                {"playlists", count(coreSql, "SELECT count(*) FROM playlist WHERE kind='playlist' AND retired=0")},
+                {"queues", count(coreSql, "SELECT count(*) FROM ops_queue_doc WHERE retired=0")},
+                {"occurrences", count(coreSql, "SELECT count(*) FROM occurrence WHERE current=1")},
+                {"rating_contexts", count(coreSql, "SELECT count(*) FROM evidence WHERE kind='rating-context/1'")},
+            });
+
+            Query recordedSubjects(coreSql, "SELECT i.public_id FROM record r JOIN identity i USING(rid)"
+                " WHERE r.kind='recording' ORDER BY r.rid LIMIT 24");
+            std::vector<std::string> subjects;
+            while (recordedSubjects.next()) subjects.emplace_back(recordedSubjects.text(0));
+            QJsonArray reviews;
+            for (const auto &view : checkedResult(reopenedCore.personalViews(core.listener, subjects))) {
+                auto row = QJsonObject{{"recording", QString::fromStdString(view.subject)},
+                    {"cleared", view.active.state == PersonalState::Cleared},
+                    {"conflict", view.ratings.conflict()}, {"heads", static_cast<qint64>(view.ratings.heads.size())}};
+                if (view.active.score) row.insert("value", static_cast<int>(*view.active.score));
+                const auto observations = checkedResult(reopenedCore.evidenceFor(view.subject,
+                    "org.muzaiten.rating-reconstruction/1", 1));
+                if (!observations.empty()) {
+                    const auto held = decodeRecord(observations.front().body);
+                    const auto *value = member(held, "value");
+                    if (value) {
+                        const auto original = textMember(*value, "path");
+                        row.insert("path", QString::fromUtf8(original.data(), static_cast<qsizetype>(original.size())));
+                        if (const auto *score = get<std::uint64_t>(member(*value, "legacy_effective")))
+                            row.insert("legacy_effective", static_cast<qint64>(*score));
+                    }
+                }
+                reviews.append(row);
+            }
+            result.insert("rating_sample", reviews);
+            result.insert("output", QFile::decodeName(destination.c_str()));
+            result.insert("ok", true);
+            return result;
+        };
+        const bool reclaimed = reclaimFreshStage(parent.fd);
+        if (reclaimed) sync(parent.fd);
+        const Descriptor existing(::openat(parent.fd, leaf.c_str(),
+            O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+        if (existing.fd >= 0) {
+            privateDirectory(existing.fd);
+            const auto raw = readPrivateFileAt(existing.fd, legacyReceiptName, 1024 * 1024,
+                CoreErrorCode::WrongOwner, "Invalid legacy preparation receipt");
+            if (!raw) fail(CoreErrorCode::WrongOwner, "Legacy preparation destination is occupied");
+            auto saved = QJsonDocument::fromJson(QByteArray(reinterpret_cast<const char *>(raw->data()),
+                static_cast<qsizetype>(raw->size()))).object();
+            if (saved["schema"].toString() != QStringLiteral("muzaiten-legacy-preparation/1") ||
+                saved["input"].toObject() != input)
+                fail(CoreErrorCode::WrongOwner, "Legacy preparation destination belongs to another cut or operation");
+            const auto generation = checkedResult(GenerationId::parse(saved["generation"].toString().toStdString()));
+            saved.insert("replayed", true);
+            return complete(destination, generation, std::move(saved));
+        }
+        if (errno != ENOENT) fail(CoreErrorCode::UnsafePath, "Legacy preparation destination is unsafe");
+
+        auto converted = records();
+        checkCancelled(stop);
+        const auto generation = GenerationId::mint();
+        OwnedFreshStage staging(parent.fd, command.workspace, leaf, generation, command.operation);
+        const auto &root = staging.path();
+        const auto path = checkedResult(HistoryPath::checked(profileAt(root), generation));
+        PairProtocol::restoreFresh(path, *converted.stage, {converted.listener, converted.origin}, stop);
+        converted.stage.reset();
+        const auto [core, history] = reopen(root, generation, false);
+        QJsonObject receipt{
+            {"schema", QStringLiteral("muzaiten-legacy-preparation/1")}, {"input", input},
+            {"generation", QString::fromStdString(generation.text())},
+            {"listener", QString::fromStdString(converted.listener)},
+            {"source_origin", QString::fromStdString(converted.origin)},
+            {"core_origin", QString::fromStdString(core.writerOrigin)},
+            {"history_origin", QString::fromStdString(history.writerOrigin)},
+            {"preview", converted.preview}, {"replayed", false},
+        };
+        auto result = complete(root, generation, receipt);
+        const auto raw = QJsonDocument(receipt).toJson(QJsonDocument::Compact);
+        const Descriptor directory(::open(root.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+        privateDirectory(directory.fd);
+        writePrivateFileAt(directory.fd, legacyReceiptName,
+            {reinterpret_cast<const std::uint8_t *>(raw.constData()), static_cast<std::size_t>(raw.size())},
+            "Cannot write legacy preparation receipt");
+        for (const auto *sub : {"state", "cache", "config"})
+            createPrivateDirectories(root / sub);
+        syncTree(root, stop);
+        checkCancelled(stop);
+        if (::renameat2(parent.fd, root.filename().c_str(), parent.fd, leaf.c_str(), RENAME_NOREPLACE) != 0)
+            ioFailure("Cannot publish prepared legacy profile");
+        staging.markPublished();
+        sync(parent.fd);
+        clearFreshStageOwner(parent.fd, true);
+        return result;
+    });
 }
 
 CoreResult<CheckpointRestoreOutcome> restoreCheckpoint(const RestoreCheckpoint &command,

@@ -836,6 +836,19 @@ PortableImportOutcome PairProtocol::importPortable(CoreStore &core, const Histor
     return outcome;
 }
 
+void PairProtocol::verifyWritable(const HistoryPath &path, const PortableStop &stop)
+{
+    checkCancelled(stop);
+    const auto owner = GenerationLease::acquire(path.corePath(), false);
+    const auto core = checkedResult(CoreStore::open(path.corePath(), CoreOpen::WriteExisting, owner, true, stop));
+    const auto installation = checkedResult(core.installation());
+    const auto history = checkedResult(HistoryStore::open(path, HistoryOpen::WriteExisting, owner, &installation));
+    if (!cut(core, history).complete())
+        fail(CoreErrorCode::RecoveryRequired, "Reopened legacy stores do not form a settled pair");
+    const Transaction coreWrite(sql(core));
+    const Transaction historyWrite(sql(history));
+}
+
 void PairProtocol::restoreFresh(const HistoryPath &path, const PortableStage &stage, const OwnCheckpoint &choice,
     const PortableStop &stop)
 {
