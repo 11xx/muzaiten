@@ -14,6 +14,15 @@
   annotations. Imported listens appear in Listening History as imported. The desktop and CLI export playlist, listener history and
   whole-library files. Existing playlist orders can retain incoming proposals.
   Recording matches require explicit acceptance and can be withdrawn.
+- Private selected exports keep portable extension records with their
+  subjects. Private recovery checkpoints preserve the source scope of
+  imported extensions and retain unapplied orders with their occurrences.
+- Compatible disclosures can enrich the same playlist revision without
+  creating an order proposal. Account-qualified matches can be inspected from
+  either recording, with separate choices for distinct service keys.
+- Selected playlist and history exports follow their indexed holdings before
+  loading record bodies, so unrelated catalogue data does not exhaust their
+  export budget.
 
 - In isolated Core profiles, the player bar and track menu offer like,
   dislike and clear. Rating tooltips and details show exact scores, and

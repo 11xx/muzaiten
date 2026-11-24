@@ -100,10 +100,16 @@ from the root to the tip's immediate predecessor.
 An import receipt reports the number of current playlist sections, order
 proposals and distinct listens in the admitted document. An exact retry
 returns the original receipt with `replayed` set. An order proposal leaves
-the selected playlist sequence intact. `proposals` lists proposals for a
+the selected playlist sequence intact. A compatible disclosure of the same
+revision and ordered occurrence IDs can fill in missing metadata.
+`proposals` lists proposals for a
 playlist and reads up to 128 occurrences at a time starting at a zero-based
 position. A refusal has a machine-readable `code` when requested with
 `--json`.
+
+Pass the exact `basis` from `matches --json` when accepting a match.
+An account basis identifies the full service coordinate and its accepted
+assertion revisions. The display label gives the service, account and key.
 
 History export selects all lineages for the listener unless you give one
 or more `--history` options. Whole-library exports are root bundles.
@@ -502,7 +508,10 @@ has since been removed. A checkpoint carries that ID in the standard listen
 field if the segment or a verified ancestor defines the place. If the capture
 has no portable definition, it retains the identity in a recovery extension
 in the private carrier. Previously published sidecar-only listens retain their
-original encoding when the chain advances or compacts.
+original encoding when the chain advances or compacts. Private checkpoints
+also hold scoped portable extension passages and unapplied playlist proposals.
+The [recovery carrier contract](music-data-codec.md#private-muzaiten-recovery-extensions)
+describes how to decode their original identities and source coordinates.
 
 `muzaitenctl checkpoint compact /absolute/private-folder` consolidates the
 published chain into a standalone root when the effective holdings can be

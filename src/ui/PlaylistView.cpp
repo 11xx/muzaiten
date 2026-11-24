@@ -3075,10 +3075,11 @@ void PlaylistView::inspectPortableMatches(const QString &recording)
         }
         QStringList labels;
         for (const auto &option : *options) {
+            const auto &label = option.label.empty() ? option.basis : option.label;
             labels.push_back(option.withdraw ? QStringLiteral("Withdraw match with %1 (%2)")
-                .arg(QString::fromStdString(option.other), QString::fromStdString(option.basis))
+                .arg(QString::fromStdString(option.other), QString::fromStdString(label))
                 : QStringLiteral("Accept match with %1 (%2)")
-                .arg(QString::fromStdString(option.other), QString::fromStdString(option.basis)));
+                .arg(QString::fromStdString(option.other), QString::fromStdString(label)));
         }
         bool confirmed = false;
         const auto action = QInputDialog::getItem(this, QStringLiteral("Recording matches"),

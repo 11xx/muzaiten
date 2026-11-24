@@ -9,6 +9,7 @@ struct PortableMatch {
     std::string other;
     std::string basis;
     bool withdraw = false;
+    std::string label;
 };
 
 CoreResult<std::vector<PortableMatch>> portableMatches(const CorePath &path, std::string_view recording);

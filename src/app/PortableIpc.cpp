@@ -80,7 +80,7 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
         if (recording.size() > 128 || other.size() > 128 || basis.size() > 256)
             return error(CoreErrorCode::ResourceRefused, "Portable match request is too large");
         matchPortable(requester, {recording.toStdString(), other.toStdString(), basis.toStdString(),
-            args.value(QStringLiteral("withdraw")).toBool()}, m_ipc->deferReply());
+            args.value(QStringLiteral("withdraw")).toBool(), {}}, m_ipc->deferReply());
         return {};
     }
 

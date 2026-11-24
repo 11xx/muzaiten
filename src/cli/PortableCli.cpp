@@ -204,6 +204,7 @@ int runPortableMatches(QStringList arguments, bool json, bool decision)
             offers.push_back(QJsonObject{{QStringLiteral("recording"), QString::fromStdString(item.recording)},
                 {QStringLiteral("other"), QString::fromStdString(item.other)},
                 {QStringLiteral("basis"), QString::fromStdString(item.basis)},
+                {QStringLiteral("label"), QString::fromStdString(item.label.empty() ? item.basis : item.label)},
                 {QStringLiteral("withdraw"), item.withdraw}});
         }
         return printResult({{QStringLiteral("matches"), offers}}, json);
@@ -233,7 +234,7 @@ int runPortableMatches(QStringList arguments, bool json, bool decision)
             owner.close([&] { loop.quit(); });
         };
         if (!opened) return close(IpcSocket::portableError(opened.error()));
-        const PortableMatch choice{arguments[1].toStdString(), arguments[2].toStdString(), arguments[3].toStdString(), withdraw};
+        const PortableMatch choice{arguments[1].toStdString(), arguments[2].toStdString(), arguments[3].toStdString(), withdraw, {}};
         auto command = portableMatchCommand(selected->corePath(), choice);
         if (!command) return close(IpcSocket::portableError(command.error()));
         const auto revision = QString::fromStdString(command->id);

@@ -10,7 +10,6 @@
 #include <algorithm>
 #include <map>
 #include <set>
-#include <tuple>
 
 namespace muzaiten::domain {
 namespace {
@@ -51,15 +50,6 @@ void proofs(const Database &db, Proofs &found, std::string_view id, RowId key, s
     }
 }
 
-using ServiceKey = std::tuple<std::string, std::string, std::string>;
-
-std::optional<ServiceKey> accountKey(const Value &body)
-{
-    const auto service = textMember(body, "service"), key = textMember(body, "key"), instance = textMember(body, "instance");
-    if (textMember(body, "scope") != "account" || service.empty() || key.empty() || instance.empty()) return {};
-    return ServiceKey{std::string(service), std::string(instance), std::string(key)};
-}
-
 struct Offer {
     PortableMatch display;
     Identifiers evidence;
@@ -73,10 +63,10 @@ std::vector<Offer> offers(const Database &db, std::string_view recording)
         fail(CoreErrorCode::Unheld, "Recording is unavailable");
     GraphBudget budget({}, 65536);
     std::vector<Offer> result;
-    const auto offer = [&](const std::string &other, std::string basis, Identifiers evidence) {
+    const auto offer = [&](const std::string &other, std::string basis, Identifiers evidence, std::string label = {}) {
         if (other == recording) return;
         if (result.size() >= 128) fail(CoreErrorCode::ResourceRefused, "Too many recording matches");
-        result.push_back({{std::string(recording), other, std::move(basis)}, std::move(evidence)});
+        result.push_back({{std::string(recording), other, std::move(basis), false, std::move(label)}, std::move(evidence)});
     };
     const auto direction = [&](std::string_view other) {
         return LinkKey{std::string(std::min(recording, other)), "same-as",
@@ -111,35 +101,55 @@ std::vector<Offer> offers(const Database &db, std::string_view recording)
         offer(other->first, std::string(term), std::move(evidence));
     }
 
-    // Account-scoped keys carry a concrete installation instance. The
-    // installed graph supplies accepted source links and the private
-    // ownership witness, so equal keys from foreign accounts cannot qualify.
-    Query sourceKeys(db, R"(SELECT k.k,r.rid,r.body FROM link_key k JOIN record r ON r.rid=k.from_rid
-        WHERE k.to_rid=?1 AND k.relation='listing-of' AND k.state=3 AND r.kind='listing')", *row);
+    // Start from either endpoint. At least one accepted edge for the
+    // exact coordinate must start at a listing issued by this installation.
+    Query sourceKeys(db, R"(SELECT DISTINCT s.service,s.instance,s.opaque_key
+        FROM link_key k INDEXED BY link_to CROSS JOIN ops_portable_listing_key s ON s.rid=k.from_rid
+        WHERE k.to_rid=?1 AND k.relation='listing-of' AND k.state=3 ORDER BY 1,2,3)", *row);
     while (sourceKeys.next()) {
         budget.step();
-        const auto sourceRow = sourceKeys.integer(1);
-        const auto local = accountKey(budget.decode(sourceKeys.bytes(2)));
-        if (!local || !Query(db, R"(SELECT 1 FROM ops_observation_identity
-                WHERE public_id=(SELECT public_id FROM identity WHERE rid=?1) AND record_kind='listing' LIMIT 1)", sourceRow).next()) continue;
-        Query matched(db, R"(SELECT l.k,r.rid,r.body,t.public_id FROM link_key l JOIN record r ON r.rid=l.from_rid
-            JOIN identity t ON t.rid=l.to_rid JOIN entity e ON e.rid=t.rid
-            WHERE l.relation='listing-of' AND l.state=3 AND r.kind='listing' AND e.kind='recording')") ;
+        const auto service = sourceKeys.text(0);
+        const auto instance = sourceKeys.text(1);
+        const auto key = sourceKeys.text(2);
+        Query matched(db, R"(SELECT l.k,t.public_id,o.account FROM ops_portable_listing_key s
+            CROSS JOIN link_key l ON l.from_rid=s.rid AND l.relation='listing-of' AND l.state=3
+            CROSS JOIN entity e ON e.rid=l.to_rid AND e.kind='recording'
+            CROSS JOIN identity t ON t.rid=e.rid CROSS JOIN identity q ON q.rid=s.rid
+            LEFT JOIN ops_observation_identity o ON o.public_id=q.public_id AND o.record_kind='listing'
+                AND o.service=s.service AND o.opaque_key=s.opaque_key
+                AND o.extension || '/' || o.account || '/' || o.item || '/recording'=s.instance
+            WHERE s.service=?1 AND s.instance=?2 AND s.opaque_key=?3)", service, instance, key);
         Proofs candidates;
+        bool local = false;
         while (matched.next()) {
             budget.step();
-            if (accountKey(budget.decode(matched.bytes(2))) != local) continue;
-            auto &claims = candidates[std::string(matched.text(3))];
-            for (const auto &head : storedHeads(db, {RecordKind::Link, matched.integer(0)}, budget))
-                if (head.state == "accepted") claims.insert(head.id);
+            for (const auto &head : storedHeads(db, {RecordKind::Link, matched.integer(0)}, budget)) {
+                if (head.state != "accepted" || head.privateDerived) continue;
+                candidates[std::string(matched.text(1))].insert(head.id);
+                local |= !matched.null(2);
+            }
         }
-        if (candidates.size() != 2 || !candidates.contains(std::string(recording))) continue;
+        if (!local || candidates.size() != 2 || !candidates.contains(std::string(recording))) continue;
         const auto first = candidates.begin(), last = std::next(first);
         const auto &other = first->first == recording ? *last : *first;
         if (!independent(other.first)) continue;
         Identifiers evidence = first->second;
         evidence.insert(last->second.begin(), last->second.end());
-        offer(other.first, "Account source on " + std::get<0>(*local), std::move(evidence));
+
+        Sha256 identity;
+        for (const auto coordinate : {service, instance, key}) {
+            identity.addIndex(coordinate.size());
+            identity.addText(coordinate);
+        }
+        for (const auto &link : evidence) identity.addText(link);
+        constexpr char digits[] = "0123456789abcdef";
+        std::string basis = "account:";
+        for (const auto byte : identity.finish()) {
+            basis.push_back(digits[byte >> 4]);
+            basis.push_back(digits[byte & 15]);
+        }
+        std::string label = std::string(service) + " / " + std::string(instance) + " / " + std::string(key);
+        offer(other.first, std::move(basis), std::move(evidence), std::move(label));
     }
 
     const auto installation = readInstallation(db);
@@ -156,7 +166,7 @@ std::vector<Offer> offers(const Database &db, std::string_view recording)
         if (std::ranges::count_if(heads, [](const auto &head) { return head.state == "accepted"; }) != 1) continue;
         const auto other = revs.text(1) == recording ? revs.text(2) : revs.text(1);
         if (result.size() >= 128) fail(CoreErrorCode::ResourceRefused, "Too many recording matches");
-        result.push_back({{std::string(recording), std::string(other), std::string(textMember(body, "id")), true}, {}});
+        result.push_back({{std::string(recording), std::string(other), std::string(textMember(body, "id")), true, {}}, {}});
     }
     return result;
 }
@@ -174,7 +184,8 @@ CoreResult<std::vector<PortableMatch>> portableMatches(const CorePath &path, std
 {
     return storeResult([&] {
         const auto store = checkedResult(CoreStore::open(path));
-        auto choices = offers(PairProtocol::sql(store), recording);
+        const auto &db = PairProtocol::sql(store);
+        auto choices = offers(db, recording);
         std::vector<PortableMatch> result;
         for (auto &item : choices) result.push_back(std::move(item.display));
         return result;

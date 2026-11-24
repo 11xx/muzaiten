@@ -43,8 +43,10 @@ In the playlist selector's context menu, **Import portable data…** opens
 an MZT playlist, an MHM history export or an MLB library bundle. For an
 incremental bundle, add the preceding segments from the root to the
 immediate predecessor. Imported queue documents are available as saved
-queues. **Inspect imported orders…** shows a proposed sequence alongside
-the current playlist. Imported listens appear in Listening History with
+queues. A compatible disclosure of the same revision and occurrence order
+can fill in playlist and occurrence details while preserving saved history.
+**Inspect imported orders…** shows a proposed sequence alongside the current
+playlist. Imported listens appear in Listening History with
 their original listen IDs and an **Imported** delivery status.
 
 Use **Export…** on the selected playlist for its MZT file. **Export listener
@@ -56,8 +58,9 @@ storage and stay on this installation.
 Exports create new files at the selected destination.
 
 On a recording row, **Inspect recording matches…** shows a qualified
-identifier or account-scoped source with the two assigned recording IDs.
-Choose the accept or withdraw action in that dialog. Occurrences and listens
+identifier or account-qualified source with the two assigned recording IDs.
+Both endpoints can open the same match. Account sources show their service,
+account and item key. Choose the accept or withdraw action in that dialog. Occurrences and listens
 keep their original recording IDs. The match changes how the library
 presents the recordings together.
 
