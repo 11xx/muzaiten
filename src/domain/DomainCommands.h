@@ -293,7 +293,10 @@ struct ListenCommand {
     musicdata::Bytes display = {};
     std::string occurrence = {};
     QByteArray snapshot = {};
+    std::optional<NativeListenAssociation> association = {};
 };
+
+struct RetireNativeListenAssociation { std::string listen; };
 
 // Two scoped passages from one admitted observation. The explicit recording
 // is a required local witness. Other cross-store references retain wire scope.

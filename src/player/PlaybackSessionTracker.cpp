@@ -147,9 +147,17 @@ PlaybackSessionEvent PlaybackSessionTracker::prepareDurableStart()
 void PlaybackSessionTracker::publishDurableStart(const PlaybackSessionEvent &event)
 {
     m_admitting = false;
+    m_admittedConnection = event.connectionId;
     auto published = event;
     published.alreadyDurable = true;
     emit eventReady(published);
+}
+
+std::optional<PlaybackReportScope> PlaybackSessionTracker::admittedReportScope(const Track &track) const
+{
+    if (!m_admittedConnection || !m_started || m_event.trackPath != track.path
+        || m_event.occurrenceId != track.queueOccurrenceId) return std::nullopt;
+    return PlaybackReportScope{m_event.sessionId, *m_admittedConnection};
 }
 
 void PlaybackSessionTracker::discardDurableStart()
@@ -323,6 +331,7 @@ void PlaybackSessionTracker::end(PlaybackSessionEvent::EndReason reason, const Q
         emitEvent(PlaybackSessionEvent::Kind::Ended);
     }
     m_started = false;
+    m_admittedConnection.reset();
     m_admitting = false;
     m_staged = false;
     m_awaitingGaplessBaseline = false;

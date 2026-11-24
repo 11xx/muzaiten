@@ -55,10 +55,21 @@ void AppCore::recoverScrobbleDelivery()
 
 void AppCore::recoverSelectedSessionListens()
 {
+    using namespace muzaiten::domain;
     if (m_shutdownStarted) return;
-    const auto snapshot = muzaiten::domain::HistoryStore::open(*m_selectedHistory);
-    if (!snapshot) {
-        historyFailed(QString::fromStdString(snapshot.error().detail));
+    const auto snapshot = HistoryStore::open(*m_selectedHistory);
+    if (!snapshot) return historyFailed(QString::fromStdString(snapshot.error().detail));
+    if (!m_startupListenFrontier) {
+        const auto installed = snapshot->installation();
+        if (!installed) return historyFailed(QString::fromStdString(installed.error().detail));
+        // Only the startup owner has reconciled these receipts with its write
+        // witness. Live writes publish their association after acknowledgement.
+        m_startupListenFrontier = installed->frontier;
+    }
+    const auto pending = snapshot->nextNativeListenAssociation(*m_startupListenFrontier);
+    if (!pending) return historyFailed(QString::fromStdString(pending.error().detail));
+    if (*pending) {
+        publishSelectedSessionListen(QString::fromStdString((*pending)->listen), (*pending)->scope, true);
         return;
     }
     for (;;) {
@@ -82,12 +93,42 @@ void AppCore::recoverSelectedSessionListens()
     }
 }
 
+void AppCore::finishSelectedListen()
+{
+    if (--m_pendingSelectedListens == 0) {
+        if (auto finished = std::exchange(m_selectedListensDrained, {})) finished();
+    }
+}
+
+void AppCore::publishSelectedSessionListen(const QString &id, const muzaiten::domain::NativeListenAssociation &scope,
+    bool recovering)
+{
+    using namespace muzaiten::domain;
+    ++m_pendingSelectedListens;
+    const auto retired = [this, recovering](CoreResult<void> result) {
+        if (!result) historyFailed(QString::fromStdString(result.error().detail));
+        finishSelectedListen();
+        if (result && recovering) recoverSelectedSessionListens();
+    };
+    m_extensions->correlateSessionListen(QString::fromStdString(scope.extension), QString::fromStdString(scope.session), id,
+        QString::fromStdString(scope.recording), QString::fromStdString(scope.occurrence), QString::fromStdString(scope.connection),
+        [this, id, retired](bool ok, const QString &problem) {
+            if (!ok) {
+                historyFailed(problem);
+                finishSelectedListen();
+                return;
+            }
+            const auto sent = m_catalogueOwner->submit(this, RetireNativeListenAssociation{id.toStdString()}, retired);
+            if (!sent) retired(std::unexpected(sent.error()));
+        });
+}
+
 void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const QStringList &owed,
     std::function<void()> accepted)
 {
     using namespace muzaiten::domain;
     using namespace muzaiten::musicdata;
-    if (!m_catalogueOwner) return;
+    if (!m_catalogueOwner) return historyFailed(QStringLiteral("History writer is unavailable"));
     ListenCommand command{TypeId::mint("listen").format(), {}, {}, {}, {}};
     auto at = object();
     setMember(at, "utc", Value{static_cast<std::uint64_t>(startedAt) * 1000});
@@ -151,38 +192,27 @@ void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const Q
     }
     command.snapshot = QJsonDocument(ListenHistoryStore::trackSnapshot(track)).toJson(QJsonDocument::Compact);
     const auto id = QString::fromStdString(command.id);
-    const QString sessionId = m_player ? m_player->currentPlaybackSessionId() : QString{};
-    const QString connectionId = m_player ? m_player->activeSource().connectionId : QString{};
-    std::optional<ScrobbleDeliveryStore::SessionListen> sessionListen;
-    if (const auto ref = MediaRef::fromUri(track.path); ref && !sessionId.isEmpty() && m_extensions) {
-        sessionListen.emplace(id, ref->extensionId, sessionId, QString::fromStdString(command.recording),
-            track.queueOccurrenceId, connectionId);
-        if (!m_delivery->stageSessionListen(*sessionListen)) return historyFailed(m_delivery->lastError());
+    if (const auto ref = MediaRef::fromUri(track.path); ref && m_player && m_extensions) {
+        if (const auto scope = m_player->admittedReportScope(track)) {
+            command.association.emplace(ref->extensionId.toStdString(), scope->sessionId.toStdString(),
+                command.recording, track.queueOccurrenceId.toStdString(), scope->connectionId.toStdString());
+        }
     }
     const bool staged = m_delivery->owe({id, startedAt, track}, owed, false) >= 0;
     if (!staged) historyFailed(m_delivery->lastError());
     ++m_pendingSelectedListens;
-    const auto done = [this, id, sessionListen, accepted = std::move(accepted), staged](CoreResult<NativeListenOutcome> result) {
-        const auto drained = qScopeGuard([this] {
-            if (--m_pendingSelectedListens == 0) {
-                if (auto finished = std::exchange(m_selectedListensDrained, {})) finished();
-            }
-        });
+    const auto done = [this, id, association = command.association, accepted = std::move(accepted), staged](CoreResult<NativeListenOutcome> result) {
+        const auto drained = qScopeGuard([this] { finishSelectedListen(); });
         if (!result) {
-            // Publication can fail after commit. Startup checks the native
-            // receipt before making a staged delivery visible.
+            // An ambiguous write leaves the private effects for recovery at
+            // the next acknowledged History cut.
             historyFailed(QString::fromStdString(result.error().detail));
             return;
         }
         if (m_playingListenId == id) m_acceptedPlayingListenId = id;
-        if (sessionListen) {
-            const auto &row = *sessionListen;
-            if (m_player) m_player->attachListenId(row.session, id);
-            m_extensions->correlateSessionListen(row.extension, row.session, id, row.recording, row.occurrence, row.connection,
-                [this, id](bool ok, const QString &problem) {
-                    if (!ok) return historyFailed(problem);
-                    if (!m_delivery->retireSessionListen(id)) historyFailed(m_delivery->lastError());
-                });
+        if (association) {
+            if (m_player) m_player->attachListenId(QString::fromStdString(association->session), id);
+            publishSelectedSessionListen(id, *association);
         }
         if (staged && !m_delivery->accept(id)) {
             historyFailed(m_delivery->lastError());
@@ -193,7 +223,6 @@ void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const Q
     auto sent = m_catalogueOwner->submit(this, std::move(command), done);
     if (!sent) {
         m_delivery->discard(id);
-        if (sessionListen) m_delivery->retireSessionListen(id);
         done(std::unexpected(sent.error()));
         return;
     }

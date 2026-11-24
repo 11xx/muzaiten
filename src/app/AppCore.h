@@ -26,7 +26,7 @@
 #include <memory>
 #include <optional>
 
-namespace muzaiten::domain { class HistoryPath; class DomainCoordinator; }
+namespace muzaiten::domain { class HistoryPath; class DomainCoordinator; struct NativeListenAssociation; }
 namespace ExtensionCatalogue { struct ActionSelection; }
 class CoreScanStore;
 
@@ -448,11 +448,15 @@ private:
     QString m_playingListenId, m_acceptedPlayingListenId;
     bool m_historyStorageFailed = false;
     unsigned m_pendingSelectedListens = 0;
+    std::optional<std::uint64_t> m_startupListenFrontier;
     std::function<void()> m_selectedListensDrained;
 
     StoreFile legacyHistoryFile() const;
     void recoverScrobbleDelivery();
     void recoverSelectedSessionListens();
+    void publishSelectedSessionListen(const QString &id, const muzaiten::domain::NativeListenAssociation &scope,
+        bool recovering = false);
+    void finishSelectedListen();
     QString backfillMeta(const QString &key) const;
     void setBackfillMeta(const QString &key, const QString &value);
     void publishBackfillPage(const QString &account, ScrobbleBackfill::Observations rows, ScrobbleBackfill::PageReply reply);

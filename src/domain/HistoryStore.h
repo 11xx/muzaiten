@@ -60,6 +60,15 @@ struct ListenPage {
     std::optional<ListenCursor> next;
 };
 
+struct NativeListenAssociation {
+    std::string extension, session, recording, occurrence, connection;
+};
+
+struct PendingNativeListenAssociation {
+    std::string listen;
+    NativeListenAssociation scope;
+};
+
 struct NativeListen {
     std::string_view id; // client-minted listen TypeID
     std::string_view recording;
@@ -69,6 +78,7 @@ struct NativeListen {
     musicdata::ByteView display = {};
     std::string_view occurrence = {};
     QByteArray snapshot = {};
+    std::optional<NativeListenAssociation> association = {};
 };
 
 struct HistoryRuntimeRecord {
@@ -100,6 +110,8 @@ public:
     CoreResult<HistoryInstallation> installation() const;
     CoreResult<std::optional<Holding>> find(std::string_view id) const;
     CoreResult<bool> hasNativeListenReceipt(std::string_view id) const;
+    // Uses the accepted startup frontier to exclude live writes awaiting acknowledgement.
+    CoreResult<std::optional<PendingNativeListenAssociation>> nextNativeListenAssociation(std::uint64_t through) const;
     CoreResult<ListenPage> listens(std::string_view history, unsigned limit,
         const std::optional<ListenCursor> &after = {}) const;
     CoreResult<std::vector<Holding>> lineages(std::string_view kind, unsigned limit) const;
@@ -130,6 +142,7 @@ private:
     // The cancellation callback must not re-enter the store.
     CoreResult<NativeListenOutcome> append(const NativeListen &command, const std::function<bool()> &cancelled = {},
         std::optional<std::uint64_t> expectedFrontier = {}, bool witnessed = false, bool *retryCoreWitness = nullptr);
+    CoreResult<void> retireNativeListenAssociation(std::string_view id, const std::function<bool()> &cancelled);
 
     CoreResult<void> appendRuntime(const HistoryRuntimeRecord &event, const std::function<bool()> &cancelled);
     CoreResult<HistoryCommit> appendObservations(std::span<const HistoryRecord> records, const std::function<bool()> &cancelled);

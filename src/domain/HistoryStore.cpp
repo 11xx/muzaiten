@@ -177,6 +177,26 @@ std::optional<NativeListenOutcome> previousListen(const Database &sql, std::stri
         static_cast<std::uint64_t>(row.integer(4)), true};
 }
 
+constexpr std::string_view associationKind = "native-listen-association";
+constexpr std::string_view associationPrefix = "native-listen-association/";
+
+Value associationBody(const NativeListenAssociation &scope)
+{
+    if (scope.extension.empty() || scope.session.empty())
+        fail(CoreErrorCode::Rejected, "Missing private native listen association scope");
+    auto body = object();
+    const auto put = [&](std::string_view key, const std::string &value) {
+        if (value.size() > 256) fail(CoreErrorCode::ResourceRefused, "Native listen association exceeds its limit");
+        setMember(body, key, stringValue(value));
+    };
+    put("extension", scope.extension);
+    put("session", scope.session);
+    put("recording", scope.recording);
+    put("occurrence", scope.occurrence);
+    put("connection", scope.connection);
+    return body;
+}
+
 std::string nativeHistory(const Database &sql, const HistoryInstallation &meta)
 {
     Query row(sql, "SELECT native_history FROM history_meta WHERE singleton=1");
@@ -327,6 +347,27 @@ CoreResult<bool> HistoryStore::hasNativeListenReceipt(std::string_view id) const
     });
 }
 
+CoreResult<std::optional<PendingNativeListenAssociation>> HistoryStore::nextNativeListenAssociation(std::uint64_t through) const
+{
+    return storeResult([&]() -> std::optional<PendingNativeListenAssociation> {
+        const auto &sql = connection().sql;
+        if (pragma(sql, "PRAGMA user_version") < historySchemaVersion) return std::nullopt;
+        Query row(sql, R"(SELECT c.listen_id,a.body FROM history_runtime a
+            LEFT JOIN ops_command c ON substr(a.event_id,1,length(?1))=?1
+                AND c.client_id=substr(a.event_id,length(?1)+1)
+                AND c.client_id=c.listen_id AND c.kind='native-listen'
+            WHERE a.kind=?2 AND (c.accepted_frontier<=?3 OR c.client_id IS NULL)
+            ORDER BY a.sequence DESC LIMIT 1)", associationPrefix, associationKind, static_cast<RowId>(through));
+        if (!row.next()) return std::nullopt;
+        if (row.null(0)) fail(CoreErrorCode::Storage, "Private native listen association has no listen receipt");
+        const auto body = decodeRecord(row.bytes(1), CatalogueBatch::maxRecordBytes);
+        const auto read = [&](std::string_view key) { return std::string(textMember(body, key)); };
+        NativeListenAssociation scope{read("extension"), read("session"), read("recording"), read("occurrence"), read("connection")};
+        associationBody(scope);
+        return PendingNativeListenAssociation{std::string(row.text(0)), std::move(scope)};
+    });
+}
+
 CoreResult<ListenPage> HistoryStore::listens(std::string_view history, unsigned limit,
     const std::optional<ListenCursor> &after) const
 {
@@ -378,6 +419,8 @@ CoreResult<NativeListenOutcome> HistoryStore::append(const NativeListen &command
         auto actBody = nativeBody(command);
         if (!command.snapshot.isEmpty())
             setMember(actBody, "snapshot", stringValue(command.snapshot.toStdString()));
+        if (command.association)
+            setMember(actBody, "private-association", associationBody(*command.association));
         const auto act = encodeRecord(actBody);
         checkCancelled(cancelled);
         // An exact retry usually needs only this point read in History.
@@ -419,6 +462,11 @@ CoreResult<NativeListenOutcome> HistoryStore::append(const NativeListen &command
             write(owner.sql, "INSERT INTO history_runtime(event_id,kind,body) VALUES(?1,'native-snapshot',?2)",
                 command.id, snapshot);
         }
+        if (command.association) {
+            const auto pending = encodeRecord(*member(actBody, "private-association"));
+            write(owner.sql, "INSERT INTO history_runtime(event_id,kind,body) VALUES(?1,?2,?3)",
+                std::string(associationPrefix) + std::string(command.id), associationKind, ByteView(pending));
+        }
         const auto frontier = historyFrontier(owner.sql, true);
         write(owner.sql, "INSERT INTO ops_command VALUES(?1,'native-listen',?2,?1,?3,?4)", command.id,
             ByteView(act), history, static_cast<RowId>(frontier));
@@ -431,6 +479,21 @@ CoreResult<NativeListenOutcome> HistoryStore::append(const NativeListen &command
             PairProtocol::publish(*this);
         }
         return outcome;
+    });
+}
+
+CoreResult<void> HistoryStore::retireNativeListenAssociation(std::string_view id, const std::function<bool()> &cancelled)
+{
+    return storeResult([&] {
+        checkIdentity(id, "listen");
+        const auto &sql = connection(true).sql;
+        Transaction tx(sql);
+        write(sql, "DELETE FROM history_runtime WHERE event_id=?1 AND kind=?2",
+            std::string(associationPrefix) + std::string(id), associationKind);
+        if (sqlite3_changes(sql.get())) recordStamp(sql);
+        checkCancelled(cancelled);
+        tx.commit();
+        PairProtocol::publish(*this);
     });
 }
 

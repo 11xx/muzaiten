@@ -712,9 +712,11 @@ it excludes seek jumps and spurious gapless transition position resets, and is
 not physical audible-output proof. Output-device switches preserve the logical
 session and accumulated rendered progress. Completed listens correlate with the
 active outbox session in `session_listens` so plays are not double-counted.
-For selected History, a private pending association is retained until the
-outbox commits it. Recovery looks for the selected generation's native listen
-receipt before publishing the mapping.
+Selected History commits each native listen independently of extension
+storage. A listen from a durably admitted reporting session carries a private
+association for the admitted account. History keeps that association until
+the outbox commits it. Recovery uses the selected generation's native
+receipt and the original listen ID.
 
 Events are committed to the separate `state/extensions.sqlite` (schema 3) before
 delivery. Local storage durability is distinct from extension acceptance and

@@ -624,7 +624,8 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ListenCo
     };
     auto attempt = std::make_shared<Attempt>();
     const auto append = [command = std::move(command), attempt, stop](HistoryStore &store, bool allowRetry) {
-        attempt->result = store.append({command.id, command.recording, command.at, command.source, command.display, command.occurrence, command.snapshot},
+        attempt->result = store.append({command.id, command.recording, command.at, command.source, command.display,
+            command.occurrence, command.snapshot, command.association},
             stop, command.expectedFrontier, true, allowRetry ? &attempt->retryCoreWitness : nullptr);
     };
     ++pendingHistory;
@@ -659,6 +660,17 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ListenCo
         }, finish);
     });
     return DomainRequest(cancelled);
+}
+
+CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, RetireNativeListenAssociation command, Ready reply)
+{
+    assertFrontend();
+    if (phase != Phase::Ready || pendingHistory >= maxPending)
+        return std::unexpected(admissionError(phase == Phase::Ready, pendingHistory >= maxPending));
+    return dispatch<void>(lanes->history, requester,
+        [id = std::move(command.listen)](HistoryStore &store, const auto &stop) {
+            return store.retireNativeListenAssociation(id, stop);
+        }, std::move(reply), pendingHistory);
 }
 
 CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, HistoryRuntimeRecord event, Ready reply)

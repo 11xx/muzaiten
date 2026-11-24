@@ -168,6 +168,11 @@ QString PlayerCore::currentPlaybackSessionId() const
     return m_sessionTracker->currentSessionId();
 }
 
+std::optional<PlaybackReportScope> PlayerCore::admittedReportScope(const Track &track) const
+{
+    return m_sessionTracker->admittedReportScope(track);
+}
+
 void PlayerCore::attachListenId(const QString &sessionId, const QString &listenId)
 {
     m_sessionTracker->attachListenId(sessionId, listenId);

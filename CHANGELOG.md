@@ -45,8 +45,9 @@
     timed-out resolutions release matching late leases.
   - Commit reportable starts before opening playback and acknowledge only
     rows delivered in the current account binding. Durable events carry a
-    session-local correlation. Selected History recovers listen correlations
-    after an interrupted storage acknowledgement.
+    session-local correlation. Selected History records completed listens
+    during extension metadata outages. Listens from durably admitted sessions
+    carry a private correlation for recovery after an interrupted write.
   - Bound library read windows and replies, retire canceled queued reads, and
     report ownership lookup failures. Preserve committed enqueues across
     interrupted acknowledgements, helper cancellation, replay and autosave.

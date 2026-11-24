@@ -372,7 +372,7 @@ void closeWhileScanning(DomainCoordinator &owner)
     require(sawCancellation, "Close released the lease before an active scan returned");
 }
 
-void retryWitness(DomainCoordinator &owner, const std::filesystem::path &root,
+void retryWitness(DomainCoordinator &owner, const HistoryPath &path, const std::filesystem::path &root,
     std::string_view generation, std::string listen, std::string recording)
 {
     const auto witness = root / "data" / "generations" / generation / "history.sqlite.accepted";
@@ -381,7 +381,8 @@ void retryWitness(DomainCoordinator &owner, const std::filesystem::path &root,
     std::filesystem::rename(witness, saved);
     std::filesystem::create_directory(witness);
     const auto at = buildTwinRecord("{\"utc\":1234,\"anchor\":\"start\",\"precision\":\"millisecond\"}\n");
-    const ListenCommand command{std::move(listen), std::move(recording), at, {}, {}};
+    ListenCommand command{std::move(listen), std::move(recording), at, {}, {}};
+    command.association.emplace("example.native", "synthetic-session", command.recording, "synthetic-occurrence", "account-a");
     const auto failed = await<CoreResult<NativeListenOutcome>>([&](auto done) {
         take(owner.submit(nullptr, command, std::move(done)));
     });
@@ -390,6 +391,24 @@ void retryWitness(DomainCoordinator &owner, const std::filesystem::path &root,
     require(!failed && failed.error().code == CoreErrorCode::UnsafePath, "Expected a refused witness publication");
     const auto retry = submit<NativeListenOutcome>(owner, command);
     require(retry.replayed && retry.id == command.id, "Native retry did not recover its original act");
+    {
+        const auto snapshot = take(HistoryStore::open(path));
+        require(!take(snapshot.nextNativeListenAssociation(retry.acceptedFrontier - 1)),
+            "Association escaped the accepted History frontier");
+        const auto pending = take(snapshot.nextNativeListenAssociation(retry.acceptedFrontier));
+        require(pending && pending->listen == command.id && pending->scope.connection == "account-a",
+            "Native retry did not recover its original association");
+    }
+    submit<void>(owner, RetireNativeListenAssociation{command.id});
+    require(submit<NativeListenOutcome>(owner, command).replayed, "Retirement changed the exact native receipt");
+    require(!take(take(HistoryStore::open(path)).nextNativeListenAssociation(retry.acceptedFrontier)),
+        "An exact retry republished a retired association");
+    command.association->connection = "account-b";
+    const auto changed = await<CoreResult<NativeListenOutcome>>([&](auto done) {
+        take(owner.submit(nullptr, command, std::move(done)));
+    });
+    require(!changed && changed.error().code == CoreErrorCode::Rejected,
+        "A changed association was treated as an exact retry");
     std::cout << "retried " << retry.acceptedFrontier << '\n';
 }
 
@@ -571,7 +590,7 @@ int run(int argc, char **argv)
         blockedWitness(*owner, path, argv[1], argv[2], op, argv[4], argv[5]);
     } else if (op == "retry-witness") {
         require(argc == 6, "Expected listen and recording IDs");
-        retryWitness(*owner, argv[1], argv[2], argv[4], argv[5]);
+        retryWitness(*owner, path, argv[1], argv[2], argv[4], argv[5]);
     } else if (op == "failed-first-pin" || op == "failed-pin" || op == "cancel-pin"
         || op == "drop-pin" || op == "close-pin") {
         auto interest = std::make_unique<QObject>();

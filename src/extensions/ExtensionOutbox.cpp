@@ -281,26 +281,21 @@ public:
         lastError.clear();
         if (entry.extension.isEmpty() || entry.session.isEmpty() || entry.listenId.isEmpty()) return false;
         QSqlQuery existing(db);
-        existing.prepare(QStringLiteral("SELECT listen_id FROM session_listens WHERE extension_id=? AND session=?"));
+        existing.prepare(QStringLiteral("SELECT extension_id,session,listen_id,recording_id,occurrence_id,connection_id"
+            " FROM session_listens WHERE (extension_id=? AND session=?) OR listen_id=?"));
         existing.addBindValue(entry.extension);
         existing.addBindValue(entry.session);
+        existing.addBindValue(entry.listenId);
         if (!existing.exec()) return false;
         if (existing.next()) {
-            if (existing.value(0).toString() == entry.listenId) return true;
+            if (existing.value(0).toString() == entry.extension && existing.value(1).toString() == entry.session
+                && existing.value(2).toString() == entry.listenId && existing.value(3).toString() == entry.recordingId
+                && existing.value(4).toString() == entry.occurrenceId && existing.value(5).toString() == entry.connectionId) return true;
             lastError = QStringLiteral("listen_correlation_conflict");
             return false;
         }
+        if (existing.lastError().isValid()) return false;
         existing.finish();
-        QSqlQuery byListen(db);
-        byListen.prepare(QStringLiteral("SELECT extension_id,session FROM session_listens WHERE listen_id=?"));
-        byListen.addBindValue(entry.listenId);
-        if (!byListen.exec()) return false;
-        if (byListen.next()) {
-            if (byListen.value(0).toString() == entry.extension && byListen.value(1).toString() == entry.session) return true;
-            lastError = QStringLiteral("listen_correlation_conflict");
-            return false;
-        }
-        byListen.finish();
         QSqlQuery ins(db);
         ins.prepare(QStringLiteral("INSERT INTO session_listens(extension_id,session,listen_id,recording_id,occurrence_id,connection_id,created_ms)"
                                    " VALUES(?,?,?,?,?,?,?)"));

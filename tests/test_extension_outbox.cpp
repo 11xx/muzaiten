@@ -576,12 +576,12 @@ void ExtensionOutboxTest::sessionListenCorrelationIsIdempotentAndRejectsConflict
     Box box(path);
     QVERIFY(box.initialize()->ok);
 
-    const auto correlate = [&](const QString &listenId) {
+    const auto correlate = [&](const QString &listenId, const QString &connection = QStringLiteral("conn-1")) {
         auto done = std::make_shared<Completion>();
         box.outbox->correlateListen({QStringLiteral("example.a"), QStringLiteral("sess-1"), listenId,
             QStringLiteral("recording_01h00000000000000000000000"),
             QStringLiteral("occurrence_01h00000000000000000000000"),
-            QStringLiteral("conn-1"), 5000},
+            connection, 5000},
             [done](bool ok, QString err) { done->ok = ok; done->error = std::move(err); done->done = true; });
         awaitCallback([&] { return done->done; });
         return done;
@@ -593,6 +593,9 @@ void ExtensionOutboxTest::sessionListenCorrelationIsIdempotentAndRejectsConflict
     const auto conflict = correlate(QStringLiteral("listen_01h00000000000000000000002"));
     QVERIFY(!conflict->ok);
     QCOMPARE(conflict->error, QStringLiteral("listen_correlation_conflict"));
+    const auto wrongAccount = correlate(QStringLiteral("listen_01h00000000000000000000001"), QStringLiteral("conn-2"));
+    QVERIFY(!wrongAccount->ok);
+    QCOMPARE(wrongAccount->error, QStringLiteral("listen_correlation_conflict"));
     QVERIFY(box.close());
 
     Box reopened(path);

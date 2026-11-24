@@ -92,6 +92,7 @@ public:
     QString currentOccurrenceId() const;
     quint64 queueRevision() const { return m_queueRevision; }
     QString currentPlaybackSessionId() const;
+    std::optional<PlaybackReportScope> admittedReportScope(const Track &track) const;
     const PlayableSource &activeSource() const { return m_activeSource; }
     void attachListenId(const QString &sessionId, const QString &listenId);
     void resumeCurrentAfterOutputSwitch(int index, qint64 positionMs, bool playing);

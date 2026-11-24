@@ -170,8 +170,9 @@ events without contacting the disabled helper while unrelated local playback
 continues. Normal shutdown correlates accepted listens before closing the
 outbox and performs a bounded drain for already-running ready
 helpers and keeps unacknowledged rows for restart.
-Selected History recovers pending listen correlations from its native receipts
-after a storage interruption.
+Selected History records completed listens independently of extension storage.
+It recovers pending correlations for durably admitted reporting sessions from
+its native receipts after a storage interruption.
 
 With explicit optional capability grants (`library.read`, `library.command`,
 and separately approved `library.files` for local file locators), a helper can

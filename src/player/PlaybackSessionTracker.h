@@ -31,6 +31,7 @@ public:
     bool inOutputSwitch() const { return m_outputSwitch; }
     bool hasSession() const { return m_staged && !m_admitting; }
     QString currentSessionId() const { return m_started && !m_admitting ? m_event.sessionId : QString(); }
+    std::optional<PlaybackReportScope> admittedReportScope(const Track &track) const;
     bool attachListenId(const QString &sessionId, const QString &listenId);
     void stateChanged(PlaybackBackend::State state);
     void sample(qint64 positionMs);
@@ -43,6 +44,7 @@ private:
     void emitEvent(PlaybackSessionEvent::Kind kind);
     void applySource(const PlayableSource &source);
     PlaybackSessionEvent m_event;
+    std::optional<QString> m_admittedConnection;
     PlaybackBackend::State m_state = PlaybackBackend::State::Stopped;
     QElapsedTimer m_clock;
     QElapsedTimer m_gaplessElapsed;

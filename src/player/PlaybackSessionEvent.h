@@ -6,6 +6,10 @@
 #include <QMetaType>
 #include <QString>
 
+struct PlaybackReportScope {
+    QString sessionId, connectionId;
+};
+
 struct PlaybackSessionEvent {
     enum class Kind { Started, Paused, Resumed, Seeked, StallStarted, StallEnded, Progress, Ended };
     enum class EndReason { None, Natural, Skipped, Stopped, Replaced, Error, Shutdown, Interrupted, ResolveFailed, Disabled };

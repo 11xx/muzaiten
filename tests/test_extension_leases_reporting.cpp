@@ -485,6 +485,8 @@ private slots:
     void nativeLoopbackDeliveryRefusesRedirects();
     void nativeShutdownCorrelatesAcceptedHistory();
     void selectedHistoryRecoversCommittedSessionCorrelation();
+    void selectedHistoryOwnsTheListen_data();
+    void selectedHistoryOwnsTheListen();
     void outboxDurabilityLocalFailureStopsAdmissionUpstreamOutageContinues();
     void disableBehaviorAndBoundedShutdown();
     void libraryReadAndCommandTypedScopedAndIdempotent();
@@ -1285,6 +1287,7 @@ void ExtensionLeasesReportingTest::selectedHistoryRecoversCommittedSessionCorrel
     const auto priorWitness = readRawFile(acceptedHistory);
     QVERIFY(!priorWitness.isEmpty());
     const auto stageCount = u"SELECT count(*) FROM scrobble_meta WHERE key LIKE 'session-listen/%'"_s;
+    const auto pendingCount = u"SELECT count(*) FROM history_runtime WHERE kind='native-listen-association'"_s;
     const auto mappingCount = u"SELECT count(*) FROM session_listens"_s;
     QString playbackSession, connection, occurrence, listen, deliveryFile;
     ScrobbleDeliveryPath deliveryPath;
@@ -1326,7 +1329,8 @@ void ExtensionLeasesReportingTest::selectedHistoryRecoversCommittedSessionCorrel
         listen = outboxQuery(historyFile, u"SELECT listen_id FROM ops_command WHERE kind='native-listen'"_s).toString();
         QVERIFY(listen.startsWith(u"listen_"_s));
         QCOMPARE(outboxQuery(fx.paths.outboxPath, mappingCount).toInt(), 0);
-        QCOMPARE(outboxQuery(deliveryFile, stageCount).toInt(), 1);
+        QCOMPARE(outboxQuery(deliveryFile, stageCount).toInt(), 0);
+        QCOMPARE(outboxQuery(historyFile, pendingCount).toInt(), 1);
         {
             const auto snapshot = HistoryStore::open(*path);
             QVERIFY(snapshot);
@@ -1366,11 +1370,11 @@ void ExtensionLeasesReportingTest::selectedHistoryRecoversCommittedSessionCorrel
                 return args.first().toString().startsWith(u"Listening history write failed"_s);
             }));
             QCOMPARE(outboxQuery(fx.paths.outboxPath, mappingCount).toInt(), 0);
-            QCOMPARE(outboxQuery(deliveryFile, u"SELECT count(*) FROM scrobble_meta WHERE generation_id=? AND key=?"_s,
-                {QString::fromStdString(generation.text()), u"session-listen/"_s + listen}).toInt(), 1);
+            QCOMPARE(outboxQuery(historyFile, pendingCount).toInt(), 1);
         } else {
             QTRY_COMPARE(outboxQuery(fx.paths.outboxPath, mappingCount).toInt(), 1);
             QTRY_COMPARE(outboxQuery(deliveryFile, stageCount).toInt(), 0);
+            QTRY_COMPARE(outboxQuery(historyFile, pendingCount).toInt(), 0);
             QCOMPARE(outboxQuery(fx.paths.outboxPath, u"SELECT session FROM session_listens"_s).toString(), playbackSession);
             QCOMPARE(outboxQuery(fx.paths.outboxPath, u"SELECT listen_id FROM session_listens"_s).toString(), listen);
             QCOMPARE(outboxQuery(fx.paths.outboxPath, u"SELECT connection_id FROM session_listens"_s).toString(), connection);
@@ -1385,6 +1389,123 @@ void ExtensionLeasesReportingTest::selectedHistoryRecoversCommittedSessionCorrel
             QVERIFY(delivery.stageSessionListen({listen, id, playbackSession, {}, occurrence, connection}));
         }
     }
+}
+
+void ExtensionLeasesReportingTest::selectedHistoryOwnsTheListen_data()
+{
+    QTest::addColumn<bool>("grantReports");
+    QTest::addColumn<bool>("refuseHistory");
+    QTest::newRow("metadata-fault-without-report-grant") << false << false;
+    QTest::newRow("metadata-fault-after-durable-report-start") << true << false;
+    QTest::newRow("history-refuses-before-commit") << true << true;
+}
+
+void ExtensionLeasesReportingTest::selectedHistoryOwnsTheListen()
+{
+    QFETCH(bool, grantReports);
+    QFETCH(bool, refuseHistory);
+    const auto id = u"example.native-listen"_s;
+    HostFixture fx;
+    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto restoreEnv = qScopeGuard([&] { qputenv("MUZAITEN_STATE_ROOT", previous); });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.dir.path()));
+    const auto stores = StoreGeneration::select();
+    fx.paths = ExtensionHost::defaultPaths(stores.profile());
+    QVERIFY(QDir().mkpath(fx.paths.manifestDirs.first()));
+    QJsonArray required{u"actions"_s, u"media.resolve"_s};
+    if (grantReports) required.append(u"playback.report"_s);
+    QVERIFY(fx.addE1b(id, {}, required));
+    const auto generation = GenerationId::mint();
+    const auto path = HistoryPath::checked(stores.profile(), generation);
+    QVERIFY(path);
+    {
+        std::optional<CoreResult<void>> ready;
+        DomainCoordinator seed(*path, DomainOpen::InitializePair, [&](auto result) { ready = std::move(result); });
+        QTRY_VERIFY(ready && *ready);
+        bool closed = false;
+        seed.close([&] { closed = true; });
+        QTRY_VERIFY(closed);
+    }
+
+    const auto historyFile = selectedDatabase(stores.profile(), generation, u"history.sqlite"_s);
+    const auto count = u"SELECT count(*) FROM ops_command WHERE kind='native-listen'"_s;
+    const auto first = u"SELECT listen_id FROM ops_command WHERE kind='native-listen'"_s;
+    const auto mappings = u"SELECT count(*) FROM session_listens"_s;
+    const auto pending = u"SELECT count(*) FROM history_runtime WHERE kind='native-listen-association'"_s;
+    const auto writeFault = u"SELECT count(*) FROM sqlite_master WHERE name='refuse_session_stage'"_s;
+    const auto backend = [] { return new FakeBackend; };
+    QString delivery, listen, session, connection;
+    {
+        RuntimeHost runtime(RuntimeHost::Mode::Inline, backend);
+        QSignalSpy environment(&runtime, &RuntimeHost::environmentReady);
+        QSignalSpy stopped(&runtime, &RuntimeHost::stopped);
+        runtime.start(stores, generation);
+        QTRY_VERIFY(runtime.isReady());
+        delivery = environment.first().first().value<RuntimeEnvironment>().scrobbleDelivery.file.path();
+        auto *app = runtime.inlineRuntime();
+        auto *host = app->extensionHost();
+        QTRY_VERIFY(host->isStorageHealthy());
+        QVERIFY(host->setEnabled(id, true, false, {u"connections"_s}));
+        QVERIFY(host->handleIpc(u"extensions-connect"_s, {{u"id"_s, id}}).value(u"ok"_s).toBool());
+        QTRY_VERIFY(std::ranges::any_of(host->extensions(), [&](const auto &extension) {
+            return extension.id == id && std::ranges::any_of(extension.connections, [](const auto &account) {
+                return account.connected;
+            });
+        }));
+        app->player()->resetQueue({makeExtTrack(id, u"selected"_s)});
+        app->player()->playAt(0);
+        QTRY_COMPARE(app->backend()->state(), PlaybackBackend::State::Playing);
+        auto *transport = static_cast<FakeBackend *>(app->backend());
+        transport->advancePosition(1);
+        transport->advancePosition(2);
+        session = app->player()->currentPlaybackSessionId();
+        connection = app->player()->activeSource().connectionId;
+        QVERIFY(!session.isEmpty() && !connection.isEmpty());
+        QVERIFY(!app->player()->activeSource().lease.valid());
+        QVERIFY(outboxQuery(delivery, uR"(CREATE TRIGGER refuse_session_stage BEFORE INSERT ON scrobble_meta
+            WHEN NEW.key LIKE 'session-listen/%'
+            BEGIN SELECT RAISE(ABORT,'fixture metadata write failure'); END)"_s).isValid());
+
+        sqlite3 *writer = nullptr;
+        const auto releaseLock = qScopeGuard([&] { if (writer) sqlite3_close(writer); });
+        if (refuseHistory) {
+            QCOMPARE(sqlite3_open_v2(QFile::encodeName(historyFile).constData(), &writer, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+            QCOMPARE(sqlite3_exec(writer, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr), SQLITE_OK);
+        }
+        QSignalSpy notices(app, &AppCore::notice);
+        emit app->listenTracker()->listenReached(app->player()->currentTrack(), 1700000100);
+        if (refuseHistory) {
+            QTRY_VERIFY(std::ranges::any_of(notices, [](const auto &args) {
+                return args.first().toString().startsWith(u"Listening history write failed"_s);
+            }));
+            QCOMPARE(sqlite3_exec(writer, "ROLLBACK", nullptr, nullptr, nullptr), SQLITE_OK);
+        } else {
+            QTRY_COMPARE(outboxQuery(historyFile, count).toInt(), 1);
+            listen = outboxQuery(historyFile, first).toString();
+            QVERIFY(listen.startsWith(u"listen_"_s));
+        }
+        runtime.shutdown();
+        QTRY_COMPARE(stopped.size(), 1);
+        QCOMPARE(stopped.first().first().toBool(), !refuseHistory);
+    }
+
+    RuntimeHost runtime(RuntimeHost::Mode::Inline, backend);
+    QSignalSpy stopped(&runtime, &RuntimeHost::stopped);
+    runtime.start(stores, generation);
+    QTRY_VERIFY(runtime.isReady());
+    QCOMPARE(outboxQuery(delivery, writeFault).toInt(), 1);
+    QCOMPARE(outboxQuery(historyFile, count).toInt(), refuseHistory ? 0 : 1);
+    if (!refuseHistory) QCOMPARE(outboxQuery(historyFile, first).toString(), listen);
+    QCOMPARE(outboxQuery(historyFile, pending).toInt(), 0);
+    QCOMPARE(outboxQuery(fx.paths.outboxPath, mappings).toInt(), grantReports && !refuseHistory ? 1 : 0);
+    if (grantReports && !refuseHistory) {
+        QCOMPARE(outboxQuery(fx.paths.outboxPath, u"SELECT listen_id FROM session_listens"_s).toString(), listen);
+        QCOMPARE(outboxQuery(fx.paths.outboxPath, u"SELECT session FROM session_listens"_s).toString(), session);
+        QCOMPARE(outboxQuery(fx.paths.outboxPath, u"SELECT connection_id FROM session_listens"_s).toString(), connection);
+    }
+    runtime.shutdown();
+    QTRY_COMPARE(stopped.size(), 1);
+    QVERIFY(stopped.first().first().toBool());
 }
 
 void ExtensionLeasesReportingTest::outboxDurabilityLocalFailureStopsAdmissionUpstreamOutageContinues()

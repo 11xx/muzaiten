@@ -90,6 +90,17 @@ The History SQLite `ops_command` table is installation state. Portable
 record reads expose the History facts. The replay compares the exact
 canonical listen body before applying an optional frontier precondition.
 
+For a durably admitted extension playback session, the owner commits a
+private association in the same transaction as the listen and receipt. It
+uses the original session and account and stays outside portable records and
+exports. The History owner retires the pending association after the outbox
+commits it. On restart, the owner reconciles the selected generation's write
+witness before recovering acknowledged listens and their pending associations.
+Associations staged in scrobble metadata are recovered against the original
+native receipt in the same generation. An orphaned stage has no delivery
+effect. A failure before the History transaction commits leaves nothing to
+deliver. An interrupted acknowledgement can be replayed with the exact ID
+and command data.
 
 ## Desktop playback and imports
 
