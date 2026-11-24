@@ -15,6 +15,7 @@ seed, core, ctl, codec, desktop = map(Path, sys.argv[1:6])
 options = sys.argv[6:]
 frontier_only = options == ["--frontier-only"]
 restore_consumer = Path(options[1]) if options[:1] == ["--restore-consumer"] else ctl
+reference = Path(options[1]) if options[:1] == ["--reference"] else None
 os.umask(0o077)
 kind = "org.muzaiten.recovery-genre-settings/1"
 unrelated = "private-marker-genre-fixture-unrelated"
@@ -73,9 +74,17 @@ def inspect(paths, payload):
     args = paths[-1], *ancestry(paths), "--profile", "muzaiten"
     run(codec, *args)
     output = run(codec, "dump", *args)
-    matches = [row["ext"] for row in map(json.loads, output.splitlines()) if row.get("ext", {}).get("kind") == kind]
-    assert matches == ([] if payload is None else [{"kind": kind, "class": "private", "value": payload}]), matches
-    assert unrelated not in output and all(unrelated.encode() not in path.read_bytes() for path in paths)
+    outputs = [output]
+    if reference:
+        profile = reference.parents[1] / "profiles/org.muzaiten"
+        run(reference, "check", paths[-1], *ancestry(paths), "--profile", profile)
+        outputs.append(run(reference, "dump", paths[-1], *ancestry(paths)))
+    expected = [] if payload is None else [{"kind": kind, "class": "private", "value": payload}]
+    for twin in outputs:
+        matches = [row["ext"] for row in map(json.loads, twin.splitlines()) if row.get("ext", {}).get("kind") == kind]
+        assert matches == expected, matches
+        assert unrelated not in twin
+    assert all(unrelated.encode() not in path.read_bytes() for path in paths)
 
 
 def restore(folder, point, target, expected, *, present=True, retired=False):
