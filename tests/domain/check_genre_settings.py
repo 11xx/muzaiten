@@ -95,21 +95,22 @@ def restore(folder, point, target, expected, *, present=True, retired=False):
     return env_for(target, installed)
 
 
-def live_edit(root, env, other):
-    with (root / "desktop.log").open("wb") as log, subprocess.Popen([desktop], env=env, stdout=log, stderr=log) as app:
+def live_edit(log_path, env, other=None):
+    with log_path.open("wb") as log, subprocess.Popen([desktop], env=env, stdout=log, stderr=log) as app:
         try:
             for _ in range(100):
                 status = subprocess.run([ctl, "--json", "status"], capture_output=True, env=env, timeout=3)
                 if status.returncode == 0:
                     break
-                assert app.poll() is None, (root / "desktop.log").read_text()
+                assert app.poll() is None, log_path.read_text()
                 time.sleep(0.04)
             else:
                 raise AssertionError("Desktop owner unavailable")
             assert cli(env, "radio-genre", "ignore", " ÉLECTRO   POP ")["genre"] == "electronic"
-            wrong = subprocess.run([ctl, "genre-alias", "set", "wrong", "owner"], env=other,
-                                   text=True, capture_output=True, timeout=5)
-            assert wrong.returncode == 1 and "different store generation" in wrong.stderr, wrong
+            if other:
+                wrong = subprocess.run([ctl, "genre-alias", "set", "wrong", "owner"], env=other,
+                                       text=True, capture_output=True, timeout=5)
+                assert wrong.returncode == 1 and "different store generation" in wrong.stderr, wrong
         finally:
             app.terminate()
             app.wait(timeout=15)
@@ -160,7 +161,7 @@ with TemporaryDirectory(prefix="checkpoint-genres-") as scratch:
     cli(env, "radio-genre", "unignore", "synth pop")
     cli(env, "radio-genre", "unignore", "BOSSA")
     cli(env, "genre-alias", "remove", "Bossa")
-    live_edit(root, env, other)
+    live_edit(root / "source-desktop.log", env, other)
     selection(other, {"aliases": [["sibling alias", "sibling target"]], "ignored": ["sibling noise"]})
     selection(legacy, legacy_settings)
     selection(env, edited)
@@ -200,7 +201,9 @@ with TemporaryDirectory(prefix="checkpoint-genres-") as scratch:
 
     source.rename(root / "disconnected")
     assert not source.exists()
-    restore(checkpoints, second, root / "delta", edited, retired=True)
+    delta_env = restore(checkpoints, second, root / "delta", edited, retired=True)
+    live_edit(root / "restored-desktop.log", delta_env)
+    selection(delta_env, edited)
     restore(checkpoints, compact, root / "compact", edited, retired=True)
     restore(old, absent, root / "uncaptured", empty, present=False)
     restored = restore(checkpoints, cleared, root / "cleared", empty)
