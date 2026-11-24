@@ -6,6 +6,7 @@
 #include "runtime/LocalCatalogue.h"
 #include "scanner/LibraryScanner.h"
 
+#include <QDir>
 #include <QFileInfo>
 #include <QUrl>
 #include <algorithm>
@@ -89,6 +90,19 @@ QStringList stringList(const Value *value)
     for (const auto &item : items(value)) result.push_back(display(asText(item)));
     return result;
 }
+
+bool bridgeRowForPath(const Value &columns, const QString &path)
+{
+    return path == display(textMember(columns, "path")) && textMember(columns, "scan_error").empty()
+        && integer(columns, "missing") == 0 && integer(columns, "metadata_scanned") == 1;
+}
+
+bool inLibraryRoots(std::string_view native, const std::optional<std::vector<std::string>> &roots)
+{
+    return !roots || std::ranges::any_of(*roots, [&](const auto &root) {
+        return native.starts_with(root == "/" ? root : root + '/');
+    });
+}
 }
 
 CoreResult<Files> read(const CoreStore &core, const Database &config)
@@ -124,15 +138,10 @@ try {
         const auto url = QUrl::fromEncoded(QByteArrayView(locator.data(), locator.size()).toByteArray(), QUrl::StrictMode);
         if (!url.isLocalFile() || !url.host().isEmpty()) return;
         const auto path = url.toLocalFile();
-        if (files.contains(path) || path != display(textMember(columns, "path"))
-            || !LibraryScanner::isSupportedAudioFile(path) || integer(columns, "missing") != 0
-            || integer(columns, "metadata_scanned") != 1) return;
+        if (files.contains(path) || !LibraryScanner::isSupportedAudioFile(path) || !bridgeRowForPath(columns, path)) return;
         const auto native = QFile::encodeName(path).toStdString();
-        if (roots && std::ranges::none_of(*roots, [&](const auto &root) {
-            return native.starts_with(root == "/" ? root : root + '/');
-        })) return;
+        if (!inLibraryRoots(native, roots)) return;
         auto track = bridgeTrack(columns, path, file);
-        if (!track.scanError.isEmpty()) return;
         setIdentity(track, recording, nullptr);
         if (const auto canonical = core.canonical(AliasRelation::SameAs, recording))
             track.localCatalogue->canonicalRecording = display(canonical->canonical);
@@ -169,14 +178,46 @@ std::unique_ptr<FeatureStore> analysis(const FeatureStore &store, const Files &f
     return store.forSelectedFiles(selected);
 }
 
-bool flag(const CoreStore &core, const Track &track, RadioAnnotation key)
+CoreResult<std::string> observedRecording(const CoreStore &core, const Track &track,
+    const std::optional<std::vector<std::string>> &roots)
 {
-    if (!track.localFile || !track.localCatalogue) return false;
-    const auto installation = core.installation();
-    if (!installation) return false;
-    const auto subject = key == RadioAnnotation::ContentPin ? track.localFile->id : track.localCatalogue->observedRecording;
+    const auto &path = track.path;
+    if (!path.startsWith(u'/') || path.contains(u'\0') || QDir::cleanPath(path) != path
+        || !LibraryScanner::isSupportedAudioFile(path))
+        return std::string{};
+    const auto native = QFile::encodeName(path).toStdString();
+    if (LocalCatalogue::representablePath(native) != path || !inLibraryRoots(native, roots)) return std::string{};
+
+    auto recording = core.currentObservedRecordingForPath(native);
+    if (!recording || !recording->empty()) return recording;
+
+    const auto tryFile = [&](std::string_view file) -> CoreResult<void> {
+        if (prefix(file) != "file") return {};
+        return core.visitBridgedLocalFile(file, native, [&](std::string_view subject, const Value &columns) {
+            if (bridgeRowForPath(columns, path)) *recording = subject;
+        });
+    };
+    if (track.localFile) {
+        const auto fallback = tryFile(track.localFile->id.toStdString());
+        if (!fallback) return std::unexpected(fallback.error());
+        if (!recording->empty()) return recording;
+    }
+    if (!track.queueOccurrenceBody.isEmpty()) {
+        const auto &bytes = track.queueOccurrenceBody;
+        const auto occurrence = decodeRecord(ByteView{
+            reinterpret_cast<const std::uint8_t *>(bytes.constData()), static_cast<std::size_t>(bytes.size())});
+        const auto fallback = tryFile(textMember(occurrence, "bound_to"));
+        if (!fallback) return std::unexpected(fallback.error());
+    }
+    return recording;
+}
+
+bool flag(const CoreStore &core, const CoreInstallation &installation, std::string_view subject, RadioAnnotation key)
+{
+    auto annotation = AnnotationKey{installation.listener, std::string(subject), std::string(radioAnnotationKind(key))};
     const auto exact = [&](const std::string &listener) -> std::optional<bool> {
-        const auto heads = core.annotationHeads({listener, subject.toStdString(), std::string(radioAnnotationKind(key))});
+        annotation.listener = listener;
+        const auto heads = core.annotationHeads(annotation);
         if (!heads || heads->ids.empty()) return std::nullopt;
         for (const auto &id : heads->ids) {
             const auto held = core.find(id);
@@ -187,13 +228,22 @@ bool flag(const CoreStore &core, const Track &track, RadioAnnotation key)
         }
         return false;
     };
-    if (const auto own = exact(installation->listener)) return *own;
-    const auto listeners = core.canonical(AliasRelation::SameListener, installation->listener);
+    if (const auto own = exact(installation.listener)) return *own;
+    const auto listeners = core.canonical(AliasRelation::SameListener, installation.listener);
     if (listeners) {
         for (const auto &listener : listeners->members)
-            if (listener != installation->listener && exact(listener).value_or(false)) return true;
+            if (listener != installation.listener && exact(listener).value_or(false)) return true;
     }
     return false;
+}
+
+bool flag(const CoreStore &core, const Track &track, RadioAnnotation key)
+{
+    if (!track.localFile || !track.localCatalogue) return false;
+    const auto installation = core.installation();
+    if (!installation) return false;
+    const auto &subject = key == RadioAnnotation::ContentPin ? track.localFile->id : track.localCatalogue->observedRecording;
+    return flag(core, *installation, subject.toStdString(), key);
 }
 
 RadioCandidateRow candidateRow(const File &file)

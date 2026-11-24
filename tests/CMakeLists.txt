@@ -994,6 +994,8 @@ add_test(NAME test_core_playlist_parity COMMAND test_local_file_explorer corePla
 add_test(NAME test_core_queue_parity COMMAND test_local_file_explorer coreQueueParity)
 add_test(NAME test_core_history_parity COMMAND test_local_file_explorer coreHistoryParity)
 add_test(NAME test_core_flags_parity COMMAND test_local_file_explorer coreFlagsParity)
+add_test(NAME test_portable_track_annotations COMMAND test_local_file_explorer portableTrackAnnotationsRequireAcceptedFile)
+set_tests_properties(test_portable_track_annotations PROPERTIES TIMEOUT 40)
 add_test(NAME test_core_radio_parity COMMAND test_local_file_explorer coreRadioParity)
 add_library(test_portable_sql_guard SHARED fixtures/portable_sql_guard.cpp)
 set_target_properties(test_portable_sql_guard PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)

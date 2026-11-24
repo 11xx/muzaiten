@@ -69,6 +69,9 @@ content, MusicBrainz recording ID and folded tags. Content pins select a
 preferred file when it is still eligible. Changes to flags and pins
 invalidate an in-flight radio library snapshot.
 
+Queue and search menus load taste flags for their current tracks in the
+background while playback remains available.
+
 Radio checks the accepted recording for a user rating, then checks the
 file's observed recording if there is no rating decision. If neither has
 a rating decision, radio uses the file's captured tag. A cleared rating

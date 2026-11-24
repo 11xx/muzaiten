@@ -19,6 +19,10 @@ using Files = QMap<QString, File>;
 
 muzaiten::domain::CoreResult<Files> read(const CoreStore &core, const Database &config);
 std::unique_ptr<FeatureStore> analysis(const FeatureStore &store, const Files &files);
+muzaiten::domain::CoreResult<std::string> observedRecording(const CoreStore &core, const Track &track,
+    const std::optional<std::vector<std::string>> &roots);
+bool flag(const CoreStore &core, const muzaiten::domain::CoreInstallation &installation,
+    std::string_view subject, RadioAnnotation key);
 bool flag(const CoreStore &core, const Track &track, RadioAnnotation key);
 RadioCandidateRow candidateRow(const File &file);
 }

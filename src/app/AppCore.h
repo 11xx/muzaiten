@@ -215,10 +215,11 @@ public:
     // was started.
     bool refreshRadioPicksBelow(int queueRow);
     QString radioPickReason(const QString &path) const;
+    QHash<QString, QString> radioPickReasonsForPaths(const QSet<QString> &paths) const;
     bool trackFlag(const QString &trackPath, const QString &flag) const;
     void editGenreSettings(muzaiten::domain::GenreSettingsEdit edit, QObject *requester,
         std::function<void(muzaiten::domain::CoreResult<QString>)> reply);
-    bool setTrackFlagForSong(const QString &trackPath, const QString &flag, bool on);
+    bool setTrackFlagForSong(const QString &trackPath, const QString &flag, bool on, QStringList *changedPaths = nullptr);
     int forgetTrackBehaviorForSong(const QString &trackPath, bool includeImportedListens);
     bool recordRatingEvent(const Track &track,
                            bool hadOldUserRating,

@@ -129,6 +129,13 @@ public:
 
     Async::RequestId tracksForPaths(QObject *context, Async::Revision revision, QStringList paths,
         std::function<void(Async::Result<QVector<Track>>)> done);
+    struct TrackFlags {
+        bool neverRadio = false;
+        bool noLearn = false;
+    };
+    using TrackFlagBatch = QHash<QString, TrackFlags>;
+    void trackFlags(QObject *context, Async::Revision revision, QVector<Track> tracks,
+        std::function<void(Async::Result<TrackFlagBatch>)> done);
     Async::RequestId playlistItems(QObject *context, Async::Revision revision, qint64 playlistId,
         std::function<void(Async::Result<QVector<PlaylistItem>>)> done);
     struct PlaylistSnapshot {

@@ -465,9 +465,17 @@ private:
     quint64 m_extensionsGeneration = 0;
     quint64 m_catalogueEpoch = 0;
     QTimer *m_catalogueRefresh = nullptr;
-    QHash<QObject *, quint64> m_annotationGenerations;
+    struct AnnotationLoad {
+        QObject *receiver;
+        Async::Revision revision = 0;
+    };
+    QHash<QObject *, AnnotationLoad> m_annotationLoads;
     quint64 m_flagWriteEpoch = 0;
-    QHash<QString, quint64> m_trackFlagWrites;
+    struct FlagWrite {
+        quint64 edit = 0;
+        quint64 committed = 0;
+    };
+    QHash<QString, QHash<QString, FlagWrite>> m_trackFlagWrites;
     QHash<QString, QHash<QString, bool>> m_trackFlags;
     QHash<QString, QString> m_pickReasons;
     QVector<Album> m_visibleAlbums;

@@ -3381,11 +3381,28 @@ private slots:
         QVERIFY(coreRuntime.drain());
         QTRY_VERIFY(window.cachedTrackFlag(flaggedPath, QStringLiteral("never_radio")));
 
+        window.m_trackFlags.remove(flaggedPath);
         QObject thirdContext;
         window.loadTrackAnnotations({flagged}, &thirdContext);
         window.applyTrackFlag(plain, QStringLiteral("no_learn"), true);
         QVERIFY(coreRuntime.drain());
         QTRY_VERIFY(window.cachedTrackFlag(flaggedPath, QStringLiteral("never_radio")));
+    }
+
+    void trackAnnotationsSupersedeWithEmptySelection()
+    {
+        NavigationFixture coreRuntime;
+        QVERIFY2(coreRuntime.start(), qPrintable(coreRuntime.startupError()));
+        Track flagged;
+        flagged.path = QStringLiteral("/virtual/library/flagged.wav");
+        QVERIFY(coreRuntime.core().database()->setTrackFlag(flagged.path, Database::TrackFlag::NeverRadio, true));
+
+        auto window = coreRuntime.makeWindow();
+        QObject context;
+        window->loadTrackAnnotations({flagged}, &context);
+        window->loadTrackAnnotations({}, &context);
+        QVERIFY(coreRuntime.drain());
+        QVERIFY(!window->cachedTrackFlag(flagged.path, QStringLiteral("never_radio")));
     }
 
     void revealSelectsPlayingTrackAfterArtistChange_data()

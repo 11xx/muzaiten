@@ -2997,6 +2997,17 @@ QString AppCore::radioPickReason(const QString &path) const
     return sentence + QLatin1Char('\n') + breakdown;
 }
 
+QHash<QString, QString> AppCore::radioPickReasonsForPaths(const QSet<QString> &paths) const
+{
+    QHash<QString, QString> reasons;
+    if (!m_radioSession) return reasons;
+    for (const auto &path : paths) {
+        const auto reason = radioPickReason(path);
+        if (!reason.isEmpty()) reasons.insert(path, reason);
+    }
+    return reasons;
+}
+
 bool AppCore::trackFlag(const QString &trackPath, const QString &flag) const
 {
     if (m_database == nullptr) {
@@ -3021,7 +3032,7 @@ void AppCore::editGenreSettings(muzaiten::domain::GenreSettingsEdit edit, QObjec
     if (!submitted) reply(std::unexpected(submitted.error()));
 }
 
-bool AppCore::setTrackFlagForSong(const QString &trackPath, const QString &flag, bool on)
+bool AppCore::setTrackFlagForSong(const QString &trackPath, const QString &flag, bool on, QStringList *changedPaths)
 {
     if (m_database == nullptr) {
         return false;
@@ -3062,6 +3073,7 @@ bool AppCore::setTrackFlagForSong(const QString &trackPath, const QString &flag,
             loop.quit();
         });
         if (sent && !finished) loop.exec();
+        if (committed && changedPaths) *changedPaths = paths;
         return committed;
     }
     for (const QString &path : paths) {
@@ -3069,6 +3081,7 @@ bool AppCore::setTrackFlagForSong(const QString &trackPath, const QString &flag,
             return false;
         }
     }
+    if (changedPaths) *changedPaths = paths;
     return true;
 }
 

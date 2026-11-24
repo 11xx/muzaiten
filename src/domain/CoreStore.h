@@ -316,7 +316,11 @@ public:
     CoreResult<void> visitBridgedLocalFiles(
         const std::function<void(std::string_view file, std::string_view locator, std::string_view recording,
             const musicdata::Value &columns)> &visit) const;
+    CoreResult<void> visitBridgedLocalFile(std::string_view file, std::string_view nativePath,
+        const std::function<void(std::string_view recording, const musicdata::Value &columns)> &visit) const;
     CoreResult<std::string> observedRecordingForPath(std::string_view path) const;
+    // Returns the observed recording of a live captured placement, or an empty ID.
+    CoreResult<std::string> currentObservedRecordingForPath(std::string_view path) const;
     CoreResult<LocalEdition> localEdition(std::string_view release, const CoreViewOptions &options) const;
     CoreResult<std::string> localArtistCanonical(std::string_view artist) const;
 

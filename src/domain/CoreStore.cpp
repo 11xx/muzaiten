@@ -41,6 +41,7 @@
 #include <fcntl.h>
 #include <map>
 #include <set>
+#include <tuple>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -751,12 +752,19 @@ bool hasDirectoryFiles(const Database &db, std::string_view directory, const Dir
     });
 }
 
-void visitDirectoryFile(const Query &row, std::string_view path, const std::function<void(const LocalDirectoryFile &)> &visit)
+std::optional<ScanReadWitness> matchingFileWitness(const Query &row, std::string_view path, int signature, int witness)
 {
     const auto live = scanPathWitness(std::string(path));
-    if (!live || live->signature.size != row.integer(3) || live->signature.mtimeSeconds != row.integer(4)
-        || (!row.null(5) && live->signature.mtimeNanoseconds != row.integer(5))) return;
-    if (const auto captured = storedFileWitness(row, 10, live->signature); captured && *captured != *live) return;
+    if (!live || live->signature.size != row.integer(signature) || live->signature.mtimeSeconds != row.integer(signature + 1)
+        || (!row.null(signature + 2) && live->signature.mtimeNanoseconds != row.integer(signature + 2))) return {};
+    if (const auto captured = storedFileWitness(row, witness, live->signature); captured && *captured != *live) return {};
+    return live;
+}
+
+void visitDirectoryFile(const Query &row, std::string_view path, const std::function<void(const LocalDirectoryFile &)> &visit)
+{
+    const auto live = matchingFileWitness(row, path, 3, 10);
+    if (!live) return;
 
     const auto comparable = row.bytes(9);
     const auto measurements = comparable.empty() ? musicdata::Value{} : musicdata::decodeRecord(comparable);
@@ -773,13 +781,19 @@ struct DirectoryFileSql {
     std::string columns, captureJoin;
 };
 
+std::string directoryWitnessColumns(int version)
+{
+    return version == scannerSourceSchemaVersion ? "NULL,NULL,NULL,NULL"
+        : "w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds";
+}
+
 DirectoryFileSql directoryFileSql(int version)
 {
-    std::string columns = directoryFileColumns;
+    auto columns = std::string(directoryFileColumns) + "," + directoryWitnessColumns(version) + ",c.recording ";
     const std::string join(currentCapture);
     if (version == scannerSourceSchemaVersion)
-        return {columns + ",NULL,NULL,NULL,NULL,c.recording ", join + " AND c.version=p.version"};
-    return {columns + ",w.file_device,w.file_inode,w.ctime_seconds,w.ctime_nanoseconds,c.recording ",
+        return {std::move(columns), join + " AND c.version=p.version"};
+    return {std::move(columns),
         join + R"( AND (c.version=p.version OR EXISTS (
             SELECT 1 FROM ops_binding_content prior WHERE prior.file_rid=c.file_rid
             AND prior.version=c.version AND prior.file_device IS NOT NULL))
@@ -899,6 +913,27 @@ CoreResult<void> CoreStore::visitLocalFile(std::string_view path, const FilePlac
             + " AND " + std::string(availableRoot), file.file, file.version);
         if (row.next() && nativeFilePath(row.text(15), row.text(0)) == path)
             visitDirectoryFile(row, path, visit);
+    });
+}
+
+CoreResult<std::string> CoreStore::currentObservedRecordingForPath(std::string_view path) const
+{
+    return storeResult([&]() -> std::string {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < scannerSourceSchemaVersion) return {};
+        checkScanPath(path, true);
+        const auto fileSql = directoryFileSql(db->version);
+        const auto select = "SELECT p.byte_size,p.mtime_seconds,p.mtime_nanoseconds," + directoryWitnessColumns(db->version)
+            + R"(,c.recording FROM ops_file_root r
+            CROSS JOIN ops_file_placement p ON p.root=r.root
+            JOIN ops_file_capture c ON )" + fileSql.captureJoin
+            + " WHERE r.absolute_path=?1 AND p.relative_path=?2 AND " + std::string(eligiblePlacement)
+            + " AND " + std::string(availableRoot);
+        for (auto slash = path.rfind('/'); slash != path.npos; slash = slash ? path.rfind('/', slash - 1) : path.npos) {
+            Query row(db->sql, select, path.substr(0, slash ? slash : 1), path.substr(slash + 1));
+            if (row.next() && matchingFileWitness(row, path, 0, 3)) return std::string(row.text(7));
+        }
+        return {};
     });
 }
 
@@ -1116,6 +1151,23 @@ CoreResult<std::string> CoreStore::observedRecordingForPath(std::string_view pat
     });
 }
 
+namespace {
+void visitBridgedTrackRows(const Database &db, std::string_view recording,
+    const std::function<void(const musicdata::Value &)> &visit)
+{
+    using namespace musicdata;
+    Query rows(db, R"(SELECT r.body FROM identity i
+        JOIN evidence e ON e.subject_rid=i.rid JOIN record r ON r.rid=e.rid
+        WHERE i.public_id=?1 AND e.kind='org.muzaiten.library-row/1')", recording);
+    while (rows.next()) {
+        const auto body = decodeRecord(rows.bytes(0));
+        const auto *value = member(body, "value");
+        if (!value || textMember(*value, "table") != "library.tracks") continue;
+        if (const auto *columns = member(*value, "columns")) visit(*columns);
+    }
+}
+}
+
 CoreResult<void> CoreStore::visitBridgedLocalFiles(
     const std::function<void(std::string_view, std::string_view, std::string_view, const musicdata::Value &)> &visit) const
 {
@@ -1128,19 +1180,32 @@ CoreResult<void> CoreStore::visitBridgedLocalFiles(
                 if (!address || address->managedPresent.has_value()) continue;
                 for (const auto &binding : source.accepted.bindings) {
                     if (binding.release) continue;
-                    Query rows(db->sql, R"(SELECT r.body FROM identity i
-                        JOIN evidence e ON e.subject_rid=i.rid JOIN record r ON r.rid=e.rid
-                        WHERE i.public_id=?1 AND e.kind='org.muzaiten.library-row/1')", binding.target);
-                    while (rows.next()) {
-                        const auto body = decodeRecord(rows.bytes(0));
-                        const auto *value = member(body, "value");
-                        if (!value || textMember(*value, "table") != "library.tracks") continue;
-                        if (const auto *columns = member(*value, "columns"))
-                            visit(source.accepted.id, address->locator, binding.target, *columns);
-                    }
+                    visitBridgedTrackRows(db->sql, binding.target, [&](const Value &columns) {
+                        visit(source.accepted.id, address->locator, binding.target, columns);
+                    });
                 }
             }
         }, {});
+    });
+}
+
+CoreResult<void> CoreStore::visitBridgedLocalFile(std::string_view file, std::string_view nativePath,
+    const std::function<void(std::string_view, const musicdata::Value &)> &visit) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < assertionSchemaVersion) return;
+        const auto heldLocator = checkedResult(fileLocator(file));
+        if (!heldLocator) return;
+        const auto url = QUrl::fromEncoded(QByteArray::fromStdString(*heldLocator), QUrl::StrictMode);
+        if (!url.isLocalFile() || !url.host().isEmpty() || QFile::encodeName(url.toLocalFile()).toStdString() != nativePath) return;
+        if (db->version >= placementSchemaVersion && Query(db->sql, R"(SELECT 1 FROM identity i
+            JOIN ops_file_placement p ON p.file_rid=i.rid WHERE i.public_id=?1)", file).next()) return;
+        for (const auto &[key, heads] : checkedResult(fileBindingHeads(file))) {
+            const auto &target = std::get<EntityTarget>(key.to).id;
+            if (heads.state != LinkState::Accepted || musicdata::prefix(target) != "recording") continue;
+            visitBridgedTrackRows(db->sql, target, [&](const musicdata::Value &columns) { visit(target, columns); });
+        }
     });
 }
 

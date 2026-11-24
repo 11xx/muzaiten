@@ -534,7 +534,7 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         return m_pickReasons.value(path);
     });
     m_rightSidebar->setTrackFlagResolver([this](const Track &track, const QString &flag) {
-        return !track.localCatalogue && cachedTrackFlag(track.path, flag);
+        return cachedTrackFlag(track.path, flag);
     });
 
     m_rootSplitter->addWidget(m_artistSidebar);
@@ -1462,6 +1462,7 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
 
 MainWindow::~MainWindow()
 {
+    for (const auto &load : std::as_const(m_annotationLoads)) delete load.receiver;
     cancelSemanticStatusRequest();
 }
 
@@ -2071,7 +2072,7 @@ QueueScreen *MainWindow::ensureQueueScreen()
         return m_pickReasons.value(path);
     });
     m_queueScreen->setTrackFlagResolver([this](const Track &track, const QString &flag) {
-        return !track.localCatalogue && cachedTrackFlag(track.path, flag);
+        return cachedTrackFlag(track.path, flag);
     });
     m_queueScreen->applyViewSettingsJson(m_state->setting(QStringLiteral("queueScreen.view")));
     m_queueScreen->setKeyBindingProfileName(m_state->setting(QStringLiteral("queueScreen.keyBindingProfile"),
@@ -2126,7 +2127,7 @@ SearchView *MainWindow::ensureSearchView()
     m_searchView->setRankConfig(Search::RankConfig::fromJsonString(m_librarySettings->setting(QStringLiteral("search.ranking"))));
     m_searchView->setQueueIsPlaylistSourced(queueIsPlaylistSourced());
     m_searchView->setTrackFlagResolver([this](const Track &track, const QString &flag) {
-        return !track.localCatalogue && cachedTrackFlag(track.path, flag);
+        return cachedTrackFlag(track.path, flag);
     });
     connect(m_searchView, &SearchView::resultPathsLoaded, this, [this](const QStringList &paths) {
         loadTrackAnnotationsForPaths(paths, m_searchView);
@@ -5584,13 +5585,24 @@ void MainWindow::startArtistRadio(const QString &artist)
 void MainWindow::applyTrackFlag(const Track &track, const QString &flag, bool on)
 {
     if (track.path.isEmpty()) return;
-    const QString path = track.path;
-    m_trackFlagWrites[path] = ++m_flagWriteEpoch;
-    m_core->queryValue(this, [path, flag, on](AppCore &core) { return core.setTrackFlagForSong(path, flag, on); },
-        [this, path, flag, on](Async::Result<bool> result) {
-            if (!result.ok() || !*result.value) { statusBar()->showMessage(QStringLiteral("Could not update taste control"), 4000); return; }
+    const auto edit = ++m_flagWriteEpoch;
+    m_core->queryValue(this, [path = track.path, flag, on](AppCore &core) {
+        QStringList changedPaths;
+        if (!core.setTrackFlagForSong(path, flag, on, &changedPaths)) return QStringList{};
+        return changedPaths;
+    }, [this, edit, flag, on](Async::Result<QStringList> result) {
+        if (!result.ok() || result.value->isEmpty()) {
+            statusBar()->showMessage(QStringLiteral("Could not update taste control"), 4000);
+            return;
+        }
+        const auto committed = ++m_flagWriteEpoch;
+        for (const auto &path : *result.value) {
+            auto &write = m_trackFlagWrites[path][flag];
+            if (edit < write.edit) continue;
+            write = {edit, committed};
             m_trackFlags[path][flag] = on;
-        });
+        }
+    });
 }
 
 
@@ -6470,41 +6482,56 @@ bool MainWindow::cachedTrackFlag(const QString &path, const QString &flag) const
 }
 void MainWindow::loadTrackAnnotations(const QVector<Track> &tracks, QObject *context)
 {
-    QStringList paths;
-    paths.reserve(tracks.size());
-    for (const auto &track : tracks) paths.append(track.path);
-    loadTrackAnnotationsForPaths(paths, context);
+    if (!context) return;
+    auto load = m_annotationLoads.find(context);
+    if (load == m_annotationLoads.end()) {
+        // A view's metadata reads and annotation reads have independent revisions.
+        auto *receiver = new QObject(this);
+        load = m_annotationLoads.insert(context, {receiver});
+        connect(context, &QObject::destroyed, receiver, [this, context, receiver] {
+            m_annotationLoads.remove(context);
+            delete receiver;
+        });
+    }
+    auto *receiver = load->receiver;
+    const auto revision = ++load->revision;
+    if (tracks.isEmpty()) {
+        m_libraryReader->supersede(receiver, revision);
+        if (context == m_queueAnnotationRequests) m_pickReasons.clear();
+        return;
+    }
+    const auto writeEpoch = m_flagWriteEpoch;
+    m_libraryReader->trackFlags(receiver, revision, tracks, [this, writeEpoch](auto result) {
+        if (!result.ok()) return;
+        for (auto it = result.value->cbegin(); it != result.value->cend(); ++it) {
+            const auto writes = m_trackFlagWrites.value(it.key());
+            const auto merge = [&](const QString &flag, bool on) {
+                if (writes.value(flag).committed <= writeEpoch) m_trackFlags[it.key()][flag] = on;
+            };
+            merge(QStringLiteral("never_radio"), it->neverRadio);
+            merge(QStringLiteral("no_learn"), it->noLearn);
+        }
+    });
+
+    if (context != m_queueAnnotationRequests) return;
+    QSet<QString> paths;
+    for (const auto &track : tracks)
+        if (!track.path.isEmpty()) paths.insert(track.path);
+    m_core->queryValue(receiver, [paths = std::move(paths)](AppCore &core) {
+        return core.radioPickReasonsForPaths(paths);
+    }, [this, context, revision](Async::Result<QHash<QString, QString>> result) {
+        const auto current = m_annotationLoads.constFind(context);
+        if (result.ok() && current != m_annotationLoads.cend() && current->revision == revision)
+            m_pickReasons = std::move(*result.value);
+    });
 }
 
 void MainWindow::loadTrackAnnotationsForPaths(const QStringList &paths, QObject *context)
 {
-    if (paths.isEmpty() || context == nullptr) return;
-    const quint64 generation = ++m_annotationGenerations[context];
-    const quint64 writeEpoch = m_flagWriteEpoch;
-    const auto selected = m_core->environment().selectedHistory;
-    m_core->queryValue(context, [paths, selected](AppCore &core) {
-        const auto sources = selected ? RadioSources(core.database(), nullptr, selected)
-                                      : RadioSources(core.database(), nullptr, nullptr);
-        const auto neverRadio = sources.flaggedPaths(Database::TrackFlag::NeverRadio);
-        const auto noLearn = sources.flaggedPaths(Database::TrackFlag::NoLearn);
-        QJsonObject result;
-        for (const auto &path : paths) {
-            result.insert(path, QJsonObject{
-                {QStringLiteral("never_radio"), neverRadio.contains(path)},
-                {QStringLiteral("no_learn"), noLearn.contains(path)},
-                {QStringLiteral("reason"), core.radioPickReason(path)},
-            });
-        }
-        return result;
-    }, [this, context, generation, writeEpoch](Async::Result<QJsonObject> result) {
-        if (!result.ok() || generation != m_annotationGenerations.value(context)) return;
-        for (auto it = result.value->begin(); it != result.value->end(); ++it) {
-            const auto flags = it.value().toObject();
-            m_pickReasons[it.key()] = flags.value(QStringLiteral("reason")).toString();
-            if (m_trackFlagWrites.value(it.key()) > writeEpoch) continue;
-            for (auto flag = flags.begin(); flag != flags.end(); ++flag) if (flag.value().isBool()) m_trackFlags[it.key()][flag.key()] = flag.value().toBool();
-        }
-    });
+    QVector<Track> tracks;
+    tracks.reserve(paths.size());
+    for (const auto &path : paths) tracks.emplaceBack().path = path;
+    loadTrackAnnotations(tracks, context);
 }
 void MainWindow::validateCatalogueTracks(const QVector<Track> &tracks, std::function<void(QVector<Track>)> done,
     bool resolveSelectedRecordings)

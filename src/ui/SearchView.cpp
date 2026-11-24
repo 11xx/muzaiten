@@ -180,6 +180,9 @@ void SearchView::setupUi(int idleReleaseMs)
 
     connect(m_resultList, &QListView::doubleClicked, this, &SearchView::onDoubleClicked);
     connect(m_resultList, &QListView::customContextMenuRequested, this, &SearchView::showContextMenu);
+    connect(m_model, &QAbstractItemModel::modelReset, this, [this] {
+        if (m_model->rowCount() == 0) emit resultPathsLoaded({});
+    });
 
     // Mirror the model's current index into the delegate so the cursor row is
     // always highlighted, even while the search box keeps keyboard focus.
@@ -612,9 +615,9 @@ void SearchView::onResultsReady(quint64 queryId, QVector<Search::ScoredResult> r
         paths.reserve(m_model->rowCount());
         for (int row = 0; row < m_model->rowCount(); ++row) {
             const Track track = trackAt(m_model->index(row, 0));
-            if (!track.path.isEmpty() && !track.localFile) paths.push_back(track.path);
+            if (!track.path.isEmpty()) paths.push_back(track.path);
         }
-        emit resultPathsLoaded(paths);
+        if (m_model->rowCount() != 0) emit resultPathsLoaded(paths);
 
         // Keyboard navigation starts at the first result without a mark.
         if (m_model->rowCount() > 0) {

@@ -10,12 +10,14 @@
 #include "domain/HistoryStore.h"
 #include "features/FeatureStore.h"
 #include "musicdata/ReaderRules.h"
+#include "reco/SelectedRadioLibrary.h"
 #include "scrobble/ListenHistoryStore.h"
 
 #include <QFileInfo>
 #include <QHash>
 #include <QJsonDocument>
 #include <QMap>
+#include <QScopeGuard>
 #include <QSet>
 #include <QUuid>
 #include <algorithm>
@@ -688,6 +690,46 @@ Async::RequestId LibraryReader::tracksForPaths(QObject *context, Async::Revision
     return read(context, revision, [paths = std::move(paths)](Stores &stores) {
         return stores.library.tracksForPaths(paths);
     }, std::move(done));
+}
+
+void LibraryReader::trackFlags(QObject *context, Async::Revision revision, QVector<Track> tracks,
+    std::function<void(Async::Result<TrackFlagBatch>)> done)
+{
+    auto value = std::make_shared<TrackFlagBatch>();
+    m_impl->workers.submitCancellable(context, revision,
+        [path = m_catalogue, value, tracks = std::move(tracks)](ReadStores &owned, const auto &cancelled) {
+            if (!path) {
+                if (!owned.library.beginTransaction())
+                    throw AsyncStoreRejection(owned.library.lastError().toStdString());
+                const auto rollback = qScopeGuard([&] { owned.library.rollbackTransaction(); });
+                SqlUtil::ErrorCapture errors;
+                for (const auto &track : tracks) {
+                    if (cancelled()) return;
+                    if (track.path.isEmpty() || value->contains(track.path)) continue;
+                    value->insert(track.path, {owned.library.trackFlag(track.path, Database::TrackFlag::NeverRadio),
+                        owned.library.trackFlag(track.path, Database::TrackFlag::NoLearn)});
+                }
+                if (!errors.error().isEmpty()) throw AsyncStoreRejection(errors.error().toStdString());
+                return;
+            }
+
+            const auto core = requireRead(CoreStore::open(*path));
+            const auto installation = requireRead(core.installation());
+            const auto roots = configuredLocalRoots(owned.library, {});
+            QSet<QString> resolved;
+            for (const auto &track : tracks) {
+                if (cancelled()) return;
+                if (track.path.isEmpty() || resolved.contains(track.path)) continue;
+                const auto subject = requireRead(SelectedRadioLibrary::observedRecording(core, track, roots));
+                auto &flags = (*value)[track.path];
+                if (subject.empty()) continue;
+                flags.neverRadio = SelectedRadioLibrary::flag(core, installation, subject, RadioAnnotation::NeverRadio);
+                flags.noLearn = SelectedRadioLibrary::flag(core, installation, subject, RadioAnnotation::NoLearn);
+                resolved.insert(track.path);
+            }
+        }, [value, done = std::move(done)](auto id, auto completedRevision, auto status, auto error) {
+            done(localResult(id, completedRevision, status, std::move(error), std::move(*value)));
+        });
 }
 
 Async::RequestId LibraryReader::playlistItems(QObject *context, Async::Revision revision,

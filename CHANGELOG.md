@@ -451,6 +451,9 @@
 
 ### Fixed
 
+- Loading queue flags uses the library reader so Play, Pause and local
+  commands remain available while the window opens.
+
 - A directory read error reports the affected path and allows readable files
   to finish indexing. Playing a pending Library Explorer file reads its
   metadata and starts the selected file after verification.

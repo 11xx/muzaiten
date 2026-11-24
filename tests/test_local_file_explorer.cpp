@@ -86,6 +86,7 @@
 #include <QToolButton>
 #include <QTimer>
 #include <QTreeWidget>
+#include <QUrl>
 #include <QUuid>
 #include <algorithm>
 #include <array>
@@ -451,6 +452,8 @@ QByteArray legacyHistoryFile;
 std::atomic<int> legacyHistoryStatements = 0;
 std::atomic_bool traceLegacyRadio = false;
 std::atomic<int> legacyRadioStatements = 0;
+std::atomic_bool pauseQueueAnnotationRead = false;
+QSemaphore queueAnnotationEntered, queueAnnotationRelease;
 
 int traceDirectory(unsigned event, void *context, void *statement, void *)
 {
@@ -464,6 +467,16 @@ int traceDirectory(unsigned event, void *context, void *statement, void *)
         && QByteArrayView(sqlite3_db_filename(db, "main")) == QByteArrayView(legacyHistoryFile))
         ++legacyHistoryStatements;
     const QByteArrayView query(sqlite3_sql(sql));
+    if (event == SQLITE_TRACE_STMT && pauseQueueAnnotationRead) {
+        const bool bulkOnRuntime = query == "SELECT canonical,body FROM ops_source_group"
+            && QThread::currentThread()->objectName() == u"muzaiten-runtime"_s;
+        const bool pointRead = query.startsWith("SELECT p.byte_size,p.mtime_seconds,p.mtime_nanoseconds,")
+            && query.contains("r.absolute_path=?1 AND p.relative_path=?2");
+        if ((bulkOnRuntime || pointRead) && pauseQueueAnnotationRead.exchange(false)) {
+            queueAnnotationEntered.release();
+            (void)queueAnnotationRelease.tryAcquire(1, 10000);
+        }
+    }
     if (event == SQLITE_TRACE_STMT && traceLegacyRadio
         && QByteArrayView(sqlite3_db_filename(db, "main")).endsWith("/library.sqlite")
         && query.contains("tracks")) qInfo().noquote() << "Legacy radio SQL" << query;
@@ -564,6 +577,7 @@ private slots:
     void checkpointQueueListens();
     void coreHistoryParity();
     void coreFlagsParity();
+    void portableTrackAnnotationsRequireAcceptedFile();
     void coreRadioParity();
     void portableControls();
     void portableImportDesktop_data();
@@ -1678,8 +1692,6 @@ void LocalFileExplorerTest::freshAlbum()
     QVERIFY(desktop.shutdown());
 }
 
-// The menu action, browse and writer share the selected Core generation.
-// Staged rows stay hidden through a rejected batch, cancellation and reopening.
 void LocalFileExplorerTest::selectedMpdImport()
 {
     QTemporaryDir state, media;
@@ -2786,6 +2798,58 @@ void LocalFileExplorerTest::coreFlagsParity()
     const auto beforeRevision = revision();
     QVERIFY(beforeRevision >= 0);
     const auto before = flags();
+
+    // Hold the annotation read itself. A runtime barrier must complete while
+    // it is held, and a second copy's flags must still follow its own recording.
+    desktop.showWindow();
+    desktop.window()->showDemoQueue({});
+    auto *screen = desktop.window()->findChild<QueueScreen *>();
+    QVERIFY(screen);
+    auto *queue = screen->findChild<QTableView *>();
+    QVERIFY(queue);
+    auto release = qScopeGuard([] { pauseQueueAnnotationRead = false; queueAnnotationRelease.release(); });
+    pauseQueueAnnotationRead = true;
+    Track queued;
+    queued.path = a;
+    queued.title = u"Chorus"_s;
+    queued.localCatalogue.emplace().recording = QString::fromStdString(aRecording);
+    desktop.client()->player()->resetQueue({queued});
+    QVERIFY(QTest::qWaitFor([] { return queueAnnotationEntered.tryAcquire(); }, 5000));
+    QVERIFY2(desktop.drain(2000), "The runtime did not respond while the queue annotation read was held");
+    queueAnnotationRelease.release();
+    release.dismiss();
+
+    const auto menuFlag = [](QAbstractItemView *view, int row, const QString &label) {
+        QRect rect;
+        for (int column = 0; column < view->model()->columnCount() && !rect.isValid(); ++column)
+            rect = view->visualRect(view->model()->index(row, column));
+        if (!rect.isValid()) return false;
+        const auto checked = std::make_shared<bool>(false);
+        QTimer::singleShot(0, view, [checked, label] {
+            auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (!menu) return;
+            for (auto *action : menu->actions())
+                if (action->text() == label) *checked = action->isChecked();
+            menu->close();
+        });
+        view->customContextMenuRequested(rect.center());
+        return *checked;
+    };
+    QTRY_VERIFY(menuFlag(queue, 0, u"Never play on radio"_s));
+
+    QVERIFY(triggerShortcut(desktop.window(), u"4"_s));
+    auto *search = desktop.window()->findChild<SearchView *>();
+    QVERIFY(search);
+    auto *box = search->findChild<QLineEdit *>();
+    auto *results = search->findChild<QListView *>();
+    QVERIFY(box && results);
+    box->setText(u"title:chorus"_s);
+    QTRY_COMPARE(results->model()->rowCount(), 2);
+    const auto first = results->model()->index(0, 0).data(SearchResultsModel::SearchRecordRole).value<Search::SearchRecord>();
+    const int copy = first.path == b ? 0 : 1;
+    QTRY_VERIFY(menuFlag(results, copy, u"Don't learn from this"_s));
+    QVERIFY(!menuFlag(results, copy, u"Never play on radio"_s));
+
     const auto updated = radioQuery(desktop, [b](AppCore &core) { return core.setTrackFlagForSong(b, u"never_radio"_s, false); });
     QCOMPARE((QJsonObject{{"per_file_after_reopen", before}, {"song_write_succeeded", updated},
         {"after_song_write", flags()}}), expected);
@@ -2794,6 +2858,89 @@ void LocalFileExplorerTest::coreFlagsParity()
     QVERIFY(!QFileInfo::exists(stores.history(false).path()));
     QCOMPARE(legacyHistoryStatements.load(), 0);
     QCOMPARE(legacyRadioStatements.load(), 0);
+}
+
+void LocalFileExplorerTest::portableTrackAnnotationsRequireAcceptedFile()
+{
+    QTemporaryDir state;
+    QVERIFY(state.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    const auto pair = domain::HistoryPath::checked(stores.profile(), generation);
+    QVERIFY(pair && initializePair(stores.profile(), generation));
+    const auto core = domain::CoreStore::open(pair->corePath());
+    QVERIFY(core);
+    const auto installation = core->installation();
+    QVERIFY(installation);
+    const auto origin = QString::fromStdString(installation->writerOrigin);
+    const auto listener = QString::fromStdString(installation->listener);
+    const auto foreign = mintId("origin");
+    const auto accepted = state.filePath(u"accepted.wav"_s);
+    const auto untrusted = state.filePath(u"untrusted.wav"_s);
+    const auto acceptedFile = mintId("file");
+    const auto untrustedFile = mintId("file");
+    const auto recording = mintId("recording");
+    const auto encode = [](const QJsonObject &body) {
+        return md::buildTwinRecord((QJsonDocument(body).toJson(QJsonDocument::Compact) + '\n').toStdString());
+    };
+    QVERIFY(seedRadioFixture(*pair, [&](auto &owner) {
+        domain::AdmitCatalogue batch;
+        batch.origin = installation->writerOrigin;
+        const auto append = [&](auto kind, const QJsonObject &body) { batch.records.push_back({kind, encode(body)}); };
+        using enum md::RecordKind;
+        append(Recording, {{"id", recording}, {"title", "Portable copy"}});
+        for (const auto &[file, path] : {std::pair{acceptedFile, accepted}, std::pair{untrustedFile, untrusted}}) {
+            append(File, {{"id", file}, {"locator", QString::fromLatin1(QUrl::fromLocalFile(path).toEncoded())},
+                {"size", 1}, {"mtime", 0}});
+            append(Evidence, {{"id", mintId("evidence")}, {"subject", recording}, {"origin", origin},
+                {"kind", "org.muzaiten.library-row/1"}, {"at", 0}, {"class", "private"},
+                {"method", "native-bridge"}, {"attribution", QJsonObject{}},
+                {"value", QJsonObject{{"table", "library.tracks"},
+                    {"columns", QJsonObject{{"path", path}, {"metadata_scanned", 1}, {"missing", 0}}}}}});
+        }
+        const auto binding = [&](const QString &file, const QString &writer) {
+            return QJsonObject{{"id", mintId("link")}, {"from", file}, {"to", recording}, {"relation", "file-of"},
+                {"state", "accepted"}, {"at", 0}, {"origin", writer}, {"supersedes", QJsonArray{}}};
+        };
+        append(Link, binding(acceptedFile, origin));
+        domain::AdmitCatalogue peer;
+        peer.origin = foreign.toStdString();
+        peer.records.push_back({Link, encode(binding(untrustedFile, foreign))});
+        peer.records.push_back({Annotation, encode({{"id", mintId("annotation")}, {"listener", listener},
+            {"subject", recording}, {"kind", "org.muzaiten.no-learn/1"}, {"origin", foreign},
+            {"at", 0}, {"state", "set"}, {"value", true}, {"class", "personal"}, {"supersedes", QJsonArray{}}})});
+        return submitRadioFixture<domain::CoreCommandOutcome>(owner, radioFixtureCommand(std::move(batch)))
+            && submitRadioFixture<domain::CoreCommandOutcome>(owner, radioFixtureCommand(std::move(peer)))
+            && submitRadioFixture<domain::CoreCommandOutcome>(owner, radioFixtureCommand(
+                domain::EditRadioAnnotations{domain::RadioAnnotation::NeverRadio, 1, {{recording.toStdString(), true}}}));
+    }));
+
+    NavigationFixture desktop([] { return new RuntimeTest::InertPlayback; }, RuntimeHost::Mode::Threaded);
+    QVERIFY(desktop.start({}, 10000, &generation));
+    const auto occurrence = encode({{"bound_to", acceptedFile}, {"recording", recording}});
+    Track queued;
+    queued.path = accepted;
+    queued.queueOccurrenceBody = QByteArray(reinterpret_cast<const char *>(occurrence.data()),
+        static_cast<qsizetype>(occurrence.size()));
+    Track rejected;
+    rejected.path = untrusted;
+    rejected.localFile.emplace().id = untrustedFile;
+    Track wrongLocator;
+    wrongLocator.path = state.filePath(u"elsewhere.wav"_s);
+    wrongLocator.localFile.emplace().id = acceptedFile;
+    QObject context;
+    std::optional<Async::Result<LibraryReader::TrackFlagBatch>> read;
+    desktop.reader()->trackFlags(&context, 1, {queued, rejected, wrongLocator},
+        [&](auto result) { read = std::move(result); });
+    QTRY_VERIFY(read.has_value());
+    QVERIFY2(read->ok(), qPrintable(read->error.message));
+    QCOMPARE(read->value->size(), 3);
+    QVERIFY(read->value->value(accepted).neverRadio);
+    QVERIFY(!read->value->value(accepted).noLearn);
+    QVERIFY(!read->value->value(untrusted).neverRadio);
+    QVERIFY(!read->value->value(wrongLocator.path).neverRadio);
+    QVERIFY(desktop.shutdown());
 }
 
 void LocalFileExplorerTest::remoteMetadataRedaction()
