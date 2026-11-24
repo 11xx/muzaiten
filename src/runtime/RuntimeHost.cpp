@@ -298,10 +298,12 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             QObject::connect(core.scanService(), &ScanService::tracksMarkedMissing, host, &RuntimeHost::tracksMarkedMissing, Qt::QueuedConnection);
             QObject::connect(core.importService(), &ImportService::mpdProgress, host, &RuntimeHost::importMpdProgress, Qt::QueuedConnection);
             QObject::connect(core.importService(), &ImportService::mpdFinished, host, &RuntimeHost::importMpdFinished, Qt::QueuedConnection);
-            QObject::connect(core.importService(), &ImportService::playlistsCreated, host, &RuntimeHost::importPlaylistsCreated, Qt::QueuedConnection);
-            QObject::connect(core.importService(), &ImportService::playlistItemsAppended, host, &RuntimeHost::importPlaylistItemsAppended, Qt::QueuedConnection);
-            QObject::connect(core.importService(), &ImportService::playlistFinished, host, &RuntimeHost::importPlaylistFinished, Qt::QueuedConnection);
-            QObject::connect(core.importService(), &ImportService::dropFinished, host, &RuntimeHost::importDropFinished, Qt::QueuedConnection);
+            if (!pair) {
+                QObject::connect(core.importService(), &ImportService::playlistsCreated, host, &RuntimeHost::importPlaylistsCreated, Qt::QueuedConnection);
+                QObject::connect(core.importService(), &ImportService::playlistItemsAppended, host, &RuntimeHost::importPlaylistItemsAppended, Qt::QueuedConnection);
+                QObject::connect(core.importService(), &ImportService::playlistFinished, host, &RuntimeHost::importPlaylistFinished, Qt::QueuedConnection);
+                QObject::connect(core.importService(), &ImportService::dropFinished, host, &RuntimeHost::importDropFinished, Qt::QueuedConnection);
+            }
             QObject::connect(core.ratingSyncService(), &RatingSyncService::ratingChanged, host, &RuntimeHost::ratingChanged, Qt::QueuedConnection);
             QObject::connect(core.ratingSyncService(), &RatingSyncService::queueChanged, host, &RuntimeHost::ratingQueueChanged, Qt::QueuedConnection);
             QObject::connect(core.ratingSyncService(), &RatingSyncService::progress, host, &RuntimeHost::ratingProgress, Qt::QueuedConnection);

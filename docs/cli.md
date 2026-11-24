@@ -92,7 +92,11 @@ muzaitenctl match withdraw <recording-id> <other-recording-id> <accepted-link-id
 ```
 
 Imports and exports use the selected isolated Core and History generation.
-They work offline when the pair is unowned. When the desktop is running,
+Import accepts MZT playlists, MHM history exports and MLB library bundles.
+Use Mahaf to convert a foreign playlist to MZT before importing it.
+[Mahaf](https://github.com/11xx/mahaf)
+
+Import and export work offline when the pair is unowned. When the desktop is running,
 it owns the operation. The CLI stages input in a private transfer and sends
 the transfer reference over the local socket. Give bundle bases in order
 from the root to the tip's immediate predecessor.
@@ -483,8 +487,9 @@ the exact keys, NULL handling, report fields and rejection rules.
 - `muzaiten-features` — native audio analysis plus optional semantic-provider
   orchestration. See [semantic-analysis.md](semantic-analysis.md), [radio.md](radio.md), and
   [features-schema.md](features-schema.md).
-- `muzaiten-import` — playlist conversion (`convert`/`youtube`
-  subcommands). See [playlist-import-jsonl.md](playlist-import-jsonl.md).
+- `muzaiten-import` prepares playlist JSONL for the legacy generation.
+  Its subcommands are `convert` and `youtube`.
+  [Legacy playlist JSONL](playlist-import-jsonl.md)
 - `muzaiten-features-clap` — optional protocol provider installed separately.
   It is not a human-facing CLI; invoke it through `muzaiten-features`.
 

@@ -3,15 +3,13 @@
 #include "app/StoreFile.h"
 
 // Parses and matches dropped playlists over worker-owned SQL connections.
-// Persistent mode commits bounded item batches before publishing value updates.
+// Commits bounded item batches before publishing value updates.
 // Cancellation preserves every committed batch.
 
 #include "playlist/PlaylistImport.h"
 #include "core/Playlist.h"
-#include "playlist/PlaylistImportWorker.h"  // PlaylistImportMatch
 #include "search/SearchIndex.h"
 
-#include <QMetaType>
 #include <QMutex>
 #include <QObject>
 #include <QSet>
@@ -23,16 +21,9 @@
 class Database;
 class PlaylistDatabase;
 
-// One placeholder playlist plus the entries to resolve into it.
-struct DropImportJob {
-    qint64 playlistId = 0;
-    QVector<PlaylistImport::ImportEntry> entries;
-};
-
 class PlaylistDropImportWorker : public QObject {
     Q_OBJECT
 public:
-    explicit PlaylistDropImportWorker(StoreFile dbPath, QObject *parent = nullptr);
     PlaylistDropImportWorker(StoreFile dbPath, StoreFile playlistDbPath, QObject *parent = nullptr);
     ~PlaylistDropImportWorker() override;
 
@@ -43,23 +34,22 @@ public:
     // skip it if it hasn't started yet), leaving the rest of the batch running.
     void skipPlaylist(qint64 playlistId);
 
-public slots:
-    // Builds the exclude-filtered index once and resolves entries in order.
-    // With a playlist store, itemsCommitted follows each committed batch;
-    // otherwise itemMatched carries each match without writing it.
-    void run(QVector<DropImportJob> jobs);
     void runFiles(QStringList paths);
 
 signals:
-    void indexBuilding();
     void playlistsCreated(QVector<Playlist> playlists);
     void itemsCommitted(qint64 playlistId, QVector<PlaylistItem> items);
-    void itemMatched(qint64 playlistId, PlaylistImportMatch match);
     void playlistFinished(qint64 playlistId);
     void finished(bool interrupted);
     void error(QString message);
 
 private:
+    struct Job {
+        qint64 playlistId;
+        QVector<PlaylistImport::ImportEntry> entries;
+    };
+
+    void run(const QVector<Job> &jobs);
     bool ensureIndex();
     bool isSkipped(qint64 playlistId);
     bool ensurePlaylists();
@@ -75,6 +65,3 @@ private:
     QMutex m_skipMutex;
     QSet<qint64> m_skip;  // playlists to stop filling individually
 };
-
-Q_DECLARE_METATYPE(DropImportJob)
-Q_DECLARE_METATYPE(QVector<DropImportJob>)

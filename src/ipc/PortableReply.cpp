@@ -23,8 +23,11 @@ QJsonObject portableError(const CoreError &error)
     case RecoveryRequired: code = "recovery-required"; break;
     default: break;
     }
-    return {{QStringLiteral("code"), QString::fromLatin1(code)},
-        {QStringLiteral("error"), QString::fromStdString(error.detail)}};
+    auto message = QString::fromStdString(error.detail);
+    if (error.code == Rejected && error.detail == "FRAME-MAGIC") {
+        message += QStringLiteral(". Use Mahaf to convert foreign playlists to MZT.");
+    }
+    return {{QStringLiteral("code"), QString::fromLatin1(code)}, {QStringLiteral("error"), message}};
 }
 
 QJsonObject portableReceipt(const PortableImportOutcome &result)

@@ -30,7 +30,6 @@ struct SavedQueuePlaylistEntry;
 class PlaylistImportDialog;
 class PlaylistView;
 struct PlaylistImportMatch;
-struct DropImportJob;
 namespace PlaylistImport { struct ImportHeader; }
 class AlbumGrid;
 class ArtistSidebar;
@@ -387,11 +386,10 @@ private:
     void commitImportItems(qint64 playlistId, const QVector<PlaylistImportMatch> &matches,
                            const PlaylistImport::ImportHeader &header,
                            const QHash<int, QString> &resolved);
-    PlaylistItem playlistItemFromImportMatch(const PlaylistImportMatch &match);
     void cancelDropImport();
     void onDropImportPlaylistFinished(qint64 playlistId);
     void stopPlaylistImport(qint64 playlistId);
-    void finishDropImport(bool interrupted);
+    void finishDropImport(bool interrupted, const QString &error);
     void openPlaylistEditModal(qint64 playlistId, qint64 itemId, const QString &query);
     void resolvePlaylistMultiMatches(qint64 playlistId);
     void openAddToPlaylistDialog(const QVector<Track> &tracks);

@@ -68,7 +68,6 @@
 #include "ui/RankingDialog.h"
 #include "ui/RightSidebar.h"
 #include "ui/PlaylistAddDialog.h"
-#include "playlist/PlaylistDropImportWorker.h"
 #include "ui/PlaylistImportDialog.h"
 #include "ui/PlaylistView.h"
 #include "ui/RadioCustomizationDialog.h"
@@ -807,22 +806,24 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         loadExistingLibrary();
         if (m_searchView) m_searchView->invalidateIndex(databasePath());
     });
-    connect(m_core, &CoreClient::importPlaylistsCreated, this, [this](const QVector<Playlist> &playlists) {
-        for (const Playlist &playlist : playlists) m_dropImportPlaylists.insert(playlist.id);
-        const bool selectFirst = m_dropImportSelectNext;
-        m_dropImportSelectNext = false;
-        if (m_playlistView) {
-            m_playlistView->reloadPlaylists();
-            m_playlistView->setImportingPlaylists(m_dropImportPlaylists);
-            if (selectFirst && !playlists.isEmpty()) m_playlistView->selectPlaylist(playlists.first().id);
-        }
-    });
-    connect(m_core, &CoreClient::importPlaylistItemsAppended, this, [this](qint64 id, const QVector<PlaylistItem> &items) {
-        if (m_playlistView) m_playlistView->appendImportedItems(id, items);
-        syncPlaylistBackedQueue(id);
-    });
-    connect(m_core, &CoreClient::importPlaylistFinished, this, &MainWindow::onDropImportPlaylistFinished);
-    connect(m_core, &CoreClient::importDropFinished, this, &MainWindow::finishDropImport);
+    if (!m_libraryReader->readsLocalCatalogue()) {
+        connect(m_core, &CoreClient::importPlaylistsCreated, this, [this](const QVector<Playlist> &playlists) {
+            for (const Playlist &playlist : playlists) m_dropImportPlaylists.insert(playlist.id);
+            const bool selectFirst = m_dropImportSelectNext;
+            m_dropImportSelectNext = false;
+            if (m_playlistView) {
+                m_playlistView->reloadPlaylists();
+                m_playlistView->setImportingPlaylists(m_dropImportPlaylists);
+                if (selectFirst && !playlists.isEmpty()) m_playlistView->selectPlaylist(playlists.first().id);
+            }
+        });
+        connect(m_core, &CoreClient::importPlaylistItemsAppended, this, [this](qint64 id, const QVector<PlaylistItem> &items) {
+            if (m_playlistView) m_playlistView->appendImportedItems(id, items);
+            syncPlaylistBackedQueue(id);
+        });
+        connect(m_core, &CoreClient::importPlaylistFinished, this, &MainWindow::onDropImportPlaylistFinished);
+        connect(m_core, &CoreClient::importDropFinished, this, &MainWindow::finishDropImport);
+    }
     connect(m_core, &CoreClient::semanticStatusFinished, this, [this](quint64 generation, const QJsonObject &status, const QString &error) {
         finishSemanticStatusRequest(generation, m_semanticStatusForDownload, status, error);
     });
@@ -2648,11 +2649,13 @@ PlaylistView *MainWindow::ensurePlaylistView()
     });
     connect(m_playlistView, &PlaylistView::startRadioRequested, this, &MainWindow::startRadioFromSeeds);
     connect(m_playlistView, &PlaylistView::addSongRequested, this, &MainWindow::openPlaylistAddModal);
-    connect(m_playlistView, &PlaylistView::importRequested, this, &MainWindow::openPlaylistImportDialog);
-    connect(m_playlistView, &PlaylistView::importNewRequested, this, &MainWindow::importAsNewPlaylist);
-    connect(m_playlistView, &PlaylistView::playlistFilesDropped, this, &MainWindow::importDroppedFiles);
-    connect(m_playlistView, &PlaylistView::stopPlaylistImportRequested, this, &MainWindow::stopPlaylistImport);
-    connect(m_playlistView, &PlaylistView::importInterruptRequested, this, &MainWindow::cancelDropImport);
+    if (!m_libraryReader->readsLocalCatalogue()) {
+        connect(m_playlistView, &PlaylistView::importRequested, this, &MainWindow::openPlaylistImportDialog);
+        connect(m_playlistView, &PlaylistView::importNewRequested, this, &MainWindow::importAsNewPlaylist);
+        connect(m_playlistView, &PlaylistView::playlistFilesDropped, this, &MainWindow::importDroppedFiles);
+        connect(m_playlistView, &PlaylistView::stopPlaylistImportRequested, this, &MainWindow::stopPlaylistImport);
+        connect(m_playlistView, &PlaylistView::importInterruptRequested, this, &MainWindow::cancelDropImport);
+    }
     connect(m_playlistView, &PlaylistView::editItemRequested, this, &MainWindow::openPlaylistEditModal);
     connect(m_playlistView, &PlaylistView::resolveMultiMatchesRequested, this, &MainWindow::resolvePlaylistMultiMatches);
     connect(m_playlistView, &PlaylistView::playlistItemsChanged, this, &MainWindow::syncPlaylistBackedQueue);
@@ -5955,10 +5958,6 @@ void MainWindow::openPlaylistAddModal(qint64 playlistId)
 
 void MainWindow::openPlaylistImportDialog(qint64 id)
 {
-    if (m_libraryReader->readsLocalCatalogue()) {
-        statusBar()->showMessage(QStringLiteral("Import is unavailable for Core playlists"), 5000);
-        return;
-    }
     if (id <= 0) return;
     readLibrary([id](LibraryReader::Stores &stores) { return stores.playlists.playlist(id); }, [this, id](Playlist playlist) {
         PlaylistImportDialog dialog(databasePath(), playlist.name, this);
@@ -5975,8 +5974,6 @@ void MainWindow::commitImportResults(qint64 playlistId, const PlaylistImportDial
 namespace {
 
 // Fill a playlist item from a matcher outcome (the auto-resolved, no-triage path).
-// Shared by the bulk commit and the live drop-import so a streamed item looks
-// exactly like one the dialog would have produced.
 void fillItemFromOutcome(PlaylistItem &item, const PlaylistImportMatch &match)
 {
     const QString fallbackComment =
@@ -6045,14 +6042,6 @@ void applyImportProvenance(PlaylistItem &item, const PlaylistImportMatch &match)
 }
 
 } // namespace
-
-PlaylistItem MainWindow::playlistItemFromImportMatch(const PlaylistImportMatch &match)
-{
-    PlaylistItem item;
-    fillItemFromOutcome(item, match);
-    applyImportProvenance(item, match);
-    return item;
-}
 
 void MainWindow::commitImportItems(qint64 playlistId, const QVector<PlaylistImportMatch> &matches,
                                    const PlaylistImport::ImportHeader &header, const QHash<int, QString> &resolved)
@@ -6143,10 +6132,6 @@ void MainWindow::commitImportItems(qint64 playlistId, const QVector<PlaylistImpo
 
 void MainWindow::importAsNewPlaylist()
 {
-    if (m_libraryReader->readsLocalCatalogue()) {
-        statusBar()->showMessage(QStringLiteral("Import is unavailable for Core playlists"), 5000);
-        return;
-    }
     PlaylistImportDialog dialog(databasePath(), QStringLiteral("new playlist"), this);
     if (dialog.exec() != QDialog::Accepted) return;
     const auto header = dialog.header();
@@ -6169,10 +6154,6 @@ void MainWindow::importAsNewPlaylist()
 
 void MainWindow::importDroppedFiles(const QStringList &paths)
 {
-    if (m_libraryReader->readsLocalCatalogue()) {
-        statusBar()->showMessage(QStringLiteral("Import is unavailable for Core playlists"), 5000);
-        return;
-    }
     if (paths.isEmpty()) return;
     const bool running = !m_dropImportPlaylists.isEmpty();
     m_dropImportSelectNext = true;
@@ -6202,15 +6183,19 @@ void MainWindow::onDropImportPlaylistFinished(qint64 playlistId)
 void MainWindow::cancelDropImport() { m_core->post([](AppCore &core) { core.importService()->cancelDrops(); }); }
 
 
-void MainWindow::finishDropImport(bool interrupted)
+void MainWindow::finishDropImport(bool interrupted, const QString &error)
 {
     m_dropImportPlaylists.clear();
     m_dropImportSelectNext = false;
     if (m_playlistView) m_playlistView->setImportingPlaylists({});
-    statusBar()->showMessage(interrupted
-        ? QStringLiteral("Import interrupted, partial playlists kept.")
-        : QStringLiteral("Import complete. Resolve multi/pending via the 'e' edit modal."),
-        6000);
+    if (!error.isEmpty()) {
+        statusBar()->showMessage(QStringLiteral("Could not finish importing playlists. %1. Any partial playlists were kept.").arg(error), 10000);
+    } else {
+        statusBar()->showMessage(interrupted
+            ? QStringLiteral("Import interrupted, partial playlists kept.")
+            : QStringLiteral("Import complete. Resolve multi/pending via the 'e' edit modal."),
+            6000);
+    }
 }
 
 

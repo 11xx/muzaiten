@@ -721,7 +721,7 @@ private:
 PlaylistView::PlaylistView(QWidget *parent, int idleReleaseMs)
     : QWidget(parent)
 {
-    setAcceptDrops(true);  // drop importable files → one new playlist per file
+    setAcceptDrops(true);
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
 
@@ -818,7 +818,7 @@ PlaylistView::PlaylistView(QWidget *parent, int idleReleaseMs)
 
     // Affordance shown only while an importable file is dragged over the view, so
     // the user sees this page accepts the drop. Hidden (zero cost) otherwise.
-    m_dropHint = new QLabel(QStringLiteral("Drop to import as new playlist(s)"), this);
+    m_dropHint = new QLabel(this);
     m_dropHint->setAlignment(Qt::AlignCenter);
     m_dropHint->setAttribute(Qt::WA_TransparentForMouseEvents);
     m_dropHint->setObjectName(QStringLiteral("PlaylistDropHint"));
@@ -1854,8 +1854,18 @@ void PlaylistView::addSongToCurrentPlaylist()
 
 void PlaylistView::importIntoCurrentPlaylist()
 {
-    if (!currentSelectionIsSavedQueue() && m_currentPlaylistId > 0) {
+    if (!usesCorePlaylists() && !currentSelectionIsSavedQueue() && m_currentPlaylistId > 0) {
         emit importRequested(m_currentPlaylistId);
+    }
+}
+
+void PlaylistView::addPlaylistImportAction(QMenu &menu)
+{
+    if (usesCorePlaylists()) {
+        menu.addAction(QStringLiteral("Import portable data…"), this, &PlaylistView::importPortableData);
+    } else {
+        auto *action = menu.addAction(QStringLiteral("Import into this playlist…"), this, &PlaylistView::importIntoCurrentPlaylist);
+        action->setEnabled(!currentSelectionIsSavedQueue() && m_currentPlaylistId > 0);
     }
 }
 
@@ -2049,13 +2059,10 @@ void PlaylistView::showPlaylistMenu(const QPoint &pos)
     QAction *addSong = menu.addAction(QStringLiteral("Add song…"));
     addSong->setEnabled(!savedQueue && m_currentPlaylistId > 0);
     connect(addSong, &QAction::triggered, this, &PlaylistView::addSongToCurrentPlaylist);
-    QAction *importAction = menu.addAction(QStringLiteral("Import into this playlist…"));
-    importAction->setEnabled(!savedQueue && m_currentPlaylistId > 0);
-    connect(importAction, &QAction::triggered, this, &PlaylistView::importIntoCurrentPlaylist);
-    QAction *importNew = menu.addAction(QStringLiteral("Import playlist…"));
-    connect(importNew, &QAction::triggered, this, &PlaylistView::importNewRequested);
-    if (usesCorePlaylists()) {
-        menu.addAction(QStringLiteral("Import portable data…"), this, &PlaylistView::importPortableData);
+    addPlaylistImportAction(menu);
+    if (!usesCorePlaylists()) {
+        menu.addAction(QStringLiteral("Import playlist…"), this, &PlaylistView::importNewRequested);
+    } else {
         auto *orders = menu.addAction(QStringLiteral("Inspect imported orders…"), this, &PlaylistView::inspectPortableOrders);
         orders->setEnabled(!savedQueue && m_currentPlaylistId > 0);
         menu.addAction(QStringLiteral("Export listener history…"), this, &PlaylistView::exportPortableHistory);
@@ -2099,9 +2106,7 @@ void PlaylistView::showItemMenu(const QPoint &pos)
         QAction *addSong = menu.addAction(QStringLiteral("Add song…"));
         addSong->setEnabled(!savedQueue && m_currentPlaylistId > 0);
         connect(addSong, &QAction::triggered, this, &PlaylistView::addSongToCurrentPlaylist);
-        QAction *importAction = menu.addAction(QStringLiteral("Import into this playlist…"));
-        importAction->setEnabled(!savedQueue && m_currentPlaylistId > 0);
-        connect(importAction, &QAction::triggered, this, &PlaylistView::importIntoCurrentPlaylist);
+        addPlaylistImportAction(menu);
         QAction *playPlaylist = menu.addAction(QStringLiteral("Play playlist"));
         playPlaylist->setEnabled(hasPlayableCollection);
         connect(playPlaylist, &QAction::triggered, this, &PlaylistView::playCurrentPlaylist);
@@ -3096,11 +3101,16 @@ void PlaylistView::inspectPortableMatches(const QString &recording)
 
 void PlaylistView::importPortableData()
 {
-    using namespace muzaiten::domain;
-    if (!m_coreClient) return;
+    if (!usesCorePlaylists() || !m_coreClient) return;
     const auto selected = QFileDialog::getOpenFileName(this, QStringLiteral("Import portable data"), {},
         QStringLiteral("Portable music data (*.mzt *.mhm *.mlb)"));
-    if (selected.isEmpty()) return;
+    if (!selected.isEmpty()) importPortableFile(selected);
+}
+
+void PlaylistView::importPortableFile(const QString &selected)
+{
+    using namespace muzaiten::domain;
+    if (!usesCorePlaylists() || !m_coreClient) return;
     ImportPortable command{QFile::encodeName(selected).constData(), {}};
     if (selected.endsWith(QStringLiteral(".mlb"), Qt::CaseInsensitive)) {
         QDialog chain(this);
@@ -3139,7 +3149,10 @@ void PlaylistView::importPortableData()
             emit playlistNotice(error);
             return;
         }
-        reloadPlaylists();
+        if (result.value(QStringLiteral("replayed")).toBool()) {
+            emit playlistNotice(QStringLiteral("This portable document is already imported."));
+            return;
+        }
         emit playlistNotice(QStringLiteral("Imported %1 playlists, %2 order proposals, %3 listens")
             .arg(result.value(QStringLiteral("playlists")).toInteger())
             .arg(result.value(QStringLiteral("proposals")).toInteger())
@@ -3475,7 +3488,8 @@ bool PlaylistView::eventFilter(QObject *watched, QEvent *event)
             exportCurrentPlaylist();
             return true;
         case Qt::Key_I:
-            importIntoCurrentPlaylist();
+            if (usesCorePlaylists()) importPortableData();
+            else importIntoCurrentPlaylist();
             return true;
         default:
             break;
@@ -3606,68 +3620,88 @@ void PlaylistView::changeEvent(QEvent *event)
 }
 
 namespace {
-// Local importable files (extensions PlaylistImport::parseFile understands).
-QStringList importableDroppedPaths(const QMimeData *mime)
-{
+
+struct PlaylistDrop {
     QStringList paths;
-    if (mime == nullptr || !mime->hasUrls()) {
-        return paths;
-    }
-    static const QStringList exts = {QStringLiteral("jsonl"), QStringLiteral("ndjson"),
-                                     QStringLiteral("json"),  QStringLiteral("m3u"),
-                                     QStringLiteral("m3u8"),  QStringLiteral("csv"),
-                                     QStringLiteral("txt")};
-    for (const QUrl &url : mime->urls()) {
-        if (!url.isLocalFile()) {
-            continue;
+    QString refusal;
+};
+
+PlaylistDrop playlistDrop(const QMimeData *mime, bool portable)
+{
+    if (!mime || !mime->hasUrls()) return {};
+
+    // Foreign suffixes recognized by the legacy file importer.
+    static const QStringList foreignSuffixes = {QStringLiteral("jsonl"), QStringLiteral("ndjson"),
+        QStringLiteral("json"), QStringLiteral("m3u"), QStringLiteral("m3u8"),
+        QStringLiteral("csv"), QStringLiteral("txt")};
+    static const QStringList portableSuffixes = {QStringLiteral("mzt"), QStringLiteral("mhm"), QStringLiteral("mlb")};
+    const auto urls = mime->urls();
+    QStringList paths;
+    for (const auto &url : urls) {
+        const auto local = url.toLocalFile();
+        const auto suffix = QFileInfo(local).suffix().toLower();
+        if (portable && (!url.isLocalFile() || foreignSuffixes.contains(suffix))) {
+            return {{}, QStringLiteral("Use Mahaf to convert foreign playlists to MZT, then import the MZT file here.")};
         }
-        const QString local = url.toLocalFile();
-        if (exts.contains(QFileInfo(local).suffix().toLower())) {
-            paths << local;
-        }
+        if ((portable ? portableSuffixes : foreignSuffixes).contains(suffix)) paths << local;
     }
-    return paths;
+    if (portable && !paths.isEmpty() && urls.size() != 1) {
+        return {{}, QStringLiteral("Drop one portable file at a time (MZT, MHM or MLB).")};
+    }
+    return {std::move(paths), {}};
 }
+
+bool acceptPlaylistDrop(QDropEvent &event, const PlaylistDrop &drop)
+{
+    if (drop.paths.isEmpty() || !(event.possibleActions() & Qt::CopyAction)) {
+        event.ignore();
+        return false;
+    }
+    event.setDropAction(Qt::CopyAction);
+    event.accept();
+    return true;
+}
+
 } // namespace
 
 void PlaylistView::dragEnterEvent(QDragEnterEvent *event)
 {
-    if (!importableDroppedPaths(event->mimeData()).isEmpty()) {
-        event->acceptProposedAction();
-        if (m_dropHint != nullptr) {
-            m_dropHint->setGeometry(rect().adjusted(6, 6, -6, -6));
-            m_dropHint->raise();
-            m_dropHint->show();
-        }
-    }
+    const bool portable = usesCorePlaylists();
+    const auto drop = playlistDrop(event->mimeData(), portable);
+    if (!drop.refusal.isEmpty()) emit playlistNotice(drop.refusal);
+    if (!acceptPlaylistDrop(*event, drop)) return;
+
+    m_dropHint->setText(portable ? QStringLiteral("Drop to import portable data")
+                                : QStringLiteral("Drop to import as new playlists"));
+    m_dropHint->setGeometry(rect().adjusted(6, 6, -6, -6));
+    m_dropHint->raise();
+    m_dropHint->show();
 }
 
 void PlaylistView::dragMoveEvent(QDragMoveEvent *event)
 {
-    if (!importableDroppedPaths(event->mimeData()).isEmpty()) {
-        event->acceptProposedAction();
-    }
+    if (!acceptPlaylistDrop(*event, playlistDrop(event->mimeData(), usesCorePlaylists())))
+        m_dropHint->hide();
 }
 
 void PlaylistView::dragLeaveEvent(QDragLeaveEvent *event)
 {
     Q_UNUSED(event);
-    if (m_dropHint != nullptr) {
-        m_dropHint->hide();
-    }
+    m_dropHint->hide();
 }
 
 void PlaylistView::dropEvent(QDropEvent *event)
 {
-    if (m_dropHint != nullptr) {
-        m_dropHint->hide();
+    m_dropHint->hide();
+    const bool portable = usesCorePlaylists();
+    const auto drop = playlistDrop(event->mimeData(), portable);
+    if (!acceptPlaylistDrop(*event, drop)) return;
+
+    if (portable) {
+        QTimer::singleShot(0, this, [this, file = drop.paths.front()] { importPortableFile(file); });
+    } else {
+        emit playlistFilesDropped(drop.paths);
     }
-    const QStringList paths = importableDroppedPaths(event->mimeData());
-    if (paths.isEmpty()) {
-        return;
-    }
-    event->acceptProposedAction();
-    emit playlistFilesDropped(paths);
 }
 
 void PlaylistView::resizeEvent(QResizeEvent *event)

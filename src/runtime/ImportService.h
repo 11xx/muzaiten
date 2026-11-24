@@ -3,15 +3,13 @@
 #include "app/StoreFile.h"
 
 #include "core/Playlist.h"
-#include "playlist/PlaylistDropImportWorker.h"
 #include <QObject>
-#include <QPointer>
 #include <QSet>
+#include <QStringList>
 
 class QThread;
 class MpdImportWorker;
-class PlaylistParseWorker;
-class PlaylistDatabase;
+class PlaylistDropImportWorker;
 namespace muzaiten::domain { class DomainCoordinator; }
 
 struct MpdImportRequest {
@@ -34,7 +32,6 @@ public:
     bool idle() const;
     void importMpd(MpdImportRequest request);
     void importDroppedFiles(QStringList paths);
-    void importDroppedPlaylists(QVector<DropImportJob> jobs);
     void stopPlaylistImport(qint64 playlistId);
     void cancelMpd();
     void cancelDrops();
@@ -45,23 +42,22 @@ signals:
     void playlistsCreated(QVector<Playlist> playlists);
     void playlistItemsAppended(qint64 playlistId, QVector<PlaylistItem> items);
     void playlistFinished(qint64 playlistId);
-    void dropFinished(bool interrupted);
+    void dropFinished(bool interrupted, const QString &error);
     void notice(QString message, int timeoutMs);
     void stopped();
 private:
     void startDropWorker();
-    void runDrops(QVector<DropImportJob> jobs);
     void finishDrops(bool interrupted);
     void maybeStopped();
     StoreFile m_databasePath;
-    StoreFile m_playlistDatabasePath;
+    StoreFile m_legacyPlaylistDatabasePath;
     const bool m_selectedMpd;
     QThread *m_mpdThread = nullptr;
     MpdImportWorker *m_mpdWorker = nullptr;
     QThread *m_dropThread = nullptr;
     PlaylistDropImportWorker *m_dropWorker = nullptr;
-    QVector<DropImportJob> m_pendingJobs;
     QStringList m_pendingFiles;
+    QString m_dropError;
     QSet<qint64> m_importing;
     bool m_dropBusy = false;
     bool m_dropRetiring = false;
