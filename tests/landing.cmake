@@ -27,6 +27,8 @@ landing_witness(scoped-sign-in "${CMAKE_COMMAND}" -E env "MUZAITEN_AUTH_FIXTURE=
 landing_witness(report-retention test_extension_outbox failedAckDoesNotClaimDurabilityOrClearBacklog)
 landing_witness(paired-recovery "${CMAKE_COMMAND}" -E env MZT_PAIR_TEST_CASES=crashes
     ${py} "${s}/domain/check_paired.py" test_domain_paired_caller test_domain_coordinator_caller test_domain_core_caller)
+landing_witness(checkpoint-recovery ${py} "${s}/domain/check_checkpoint.py"
+    test_domain_checkpoint_caller test_domain_core_caller muzaitenctl mdm-conform --landing)
 landing_witness(private-sharing "${Python3_EXECUTABLE}" -BE "${s}/musicdata/check_transforms.py"
     mdm-conform test_musicdata_codec "${MUZAITEN_MUSICDATA_CONTRACT}" - share)
 landing_witness(rating-publication ${py} "${s}/scanner/check_rating_publication.py" test_domain_source_index --landing)

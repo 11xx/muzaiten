@@ -1,0 +1,448 @@
+#include "ProcessCoordinator.h"
+
+#include "domain/Checkpoint.h"
+#include "musicdata/TransformRecords.h"
+#include "musicdata/TypeId.h"
+
+#include <QCoreApplication>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSemaphore>
+#include <QTimer>
+
+#include <algorithm>
+#include <csignal>
+#include <iostream>
+#include <sys/resource.h>
+#include <unistd.h>
+
+using namespace muzaiten::domain;
+using namespace muzaiten::musicdata;
+using enum RecordKind;
+
+namespace {
+
+constexpr auto recordingId = "recording_00000000000000000000000001";
+constexpr auto secondRecording = "recording_00000000000000000000000002";
+constexpr auto fileId = "file_00000000000000000000000001";
+constexpr auto linkA = "link_00000000000000000000000001";
+constexpr auto linkB = "link_00000000000000000000000002";
+constexpr auto actor = "origin_00000000000000000000000001";
+
+void require(bool condition, const char *detail)
+{
+    if (!condition) throw std::runtime_error(detail);
+}
+
+template<class T>
+T take(CoreResult<T> value)
+{
+    if (!value) throw value.error();
+    if constexpr (!std::is_void_v<T>) return std::move(*value);
+}
+
+template<class T, class Start>
+CoreResult<T> await(Start start)
+{
+    QEventLoop loop;
+    std::optional<CoreResult<T>> result;
+    start([&](CoreResult<T> value) { result.emplace(std::move(value)); loop.quit(); });
+    QTimer::singleShot(180'000, &loop, &QEventLoop::quit);
+    if (!result) loop.exec();
+    require(result.has_value(), "Checkpoint fixture timed out");
+    return std::move(*result);
+}
+
+template<class T, class Command>
+T submit(DomainCoordinator &owner, Command command)
+{
+    return take(await<T>([&](auto done) { take(owner.submit(&owner, std::move(command), std::move(done))); }));
+}
+
+Value number(std::uint64_t n) { return {n}; }
+
+CatalogueItem recording(std::string_view id, std::string_view title = {})
+{
+    auto value = object();
+    setMember(value, "id", stringValue(id));
+    if (title.empty())
+        setMember(value, "title", withholding("public"));
+    else
+        setMember(value, "title", stringValue(title));
+    return {Recording, encodeRecord(value)};
+}
+
+CatalogueItem file()
+{
+    auto body = object();
+    setMember(body, "id", stringValue(fileId));
+    setMember(body, "locator", stringValue("file:///synthetic/not-present.flac"));
+    return {File, encodeRecord(body)};
+}
+
+CatalogueItem metadata(std::string_view id, std::string_view title, std::uint64_t observed)
+{
+    auto value = object();
+    setMember(value, "id", stringValue(id));
+    setMember(value, "subject", stringValue(recordingId));
+    setMember(value, "kind", stringValue("private-metadata/1"));
+    setMember(value, "class", stringValue("private"));
+    setMember(value, "method", stringValue("observed"));
+    setMember(value, "origin", stringValue(actor));
+    setMember(value, "at", number(observed));
+    setMember(value, "attribution", object());
+    auto source = object();
+    setMember(source, "file", stringValue(fileId));
+    auto fields = object();
+    setMember(fields, "title", stringValue(title));
+    auto observation = object();
+    setMember(observation, "source", std::move(source));
+    setMember(observation, "fields", std::move(fields));
+    setMember(value, "value", std::move(observation));
+    return {Evidence, encodeRecord(value)};
+}
+
+CatalogueItem claim(std::string_view id, std::string_view parent)
+{
+    auto body = object();
+    setMember(body, "id", stringValue(id));
+    setMember(body, "at", number(100));
+    setMember(body, "origin", stringValue(actor));
+    setMember(body, "relation", stringValue("same-as"));
+    setMember(body, "from", stringValue(recordingId));
+    setMember(body, "to", stringValue(secondRecording));
+    setMember(body, "state", stringValue("candidate"));
+    Value::Array parents;
+    parents.push_back(stringValue(parent));
+    setMember(body, "supersedes", Value{std::move(parents)});
+    return {Link, encodeRecord(body)};
+}
+
+CoreCommand admit(std::string command, std::vector<CatalogueItem> items)
+{
+    AdmitCatalogue batch;
+    batch.records = std::move(items);
+    return {std::move(command), std::move(batch), {}};
+}
+
+CoreCommandOutcome edit(DomainCoordinator &owner, std::string id, auto body)
+{
+    return submit<CoreCommandOutcome>(owner, CoreCommand{std::move(id), std::move(body), {}});
+}
+
+PlaylistOccurrenceInput occurrence(std::string_view title, bool resolved)
+{
+    auto body = object();
+    auto display = object();
+    setMember(display, "title", stringValue(title));
+    setMember(body, "display", std::move(display));
+    setMember(body, "status", stringValue(resolved ? "resolved" : "missing"));
+    setMember(body, "recording", resolved ? stringValue(recordingId) : Value{});
+    auto fields = object();
+    setMember(fields, "org.muzaiten.cue-in-ms", number(1234));
+    setMember(body, "extensions", std::move(fields));
+    return {encodeRecord(body)};
+}
+
+ListenCommand listen(std::uint64_t t)
+{
+    auto at = object();
+    setMember(at, "utc", number(t));
+    setMember(at, "precision", stringValue("millisecond"));
+    setMember(at, "anchor", stringValue("start"));
+    return {.id = TypeId::mint("listen").format(), .recording = recordingId,
+        .at = encodeRecord(at), .source = {}, .expectedFrontier = {}, .display = {}, .occurrence = {},
+        .snapshot = QByteArrayLiteral(R"({"path":"https://synthetic.invalid/play?credential=unsafe","token":"scratch-token"})")};
+}
+
+void seed(DomainCoordinator &owner)
+{
+    submit<CoreCommandOutcome>(owner, admit("seed-holdings", {recording(recordingId),
+        recording(secondRecording, "Unplayed and unavailable"),
+        file(), metadata("evidence_00000000000000000000000001", "First private observation", 1000),
+        claim(linkA, linkB), claim(linkB, linkA)}));
+    const auto one = occurrence("Same recording", true);
+    const auto missing = occurrence("Unavailable", false);
+    const auto retired = edit(owner, "make-retired", PlaylistCommand{CreatePlaylist{
+        .name = "Retire me", .description = {}, .occurrences = {one}}});
+    const auto active = edit(owner, "make-active", PlaylistCommand{CreatePlaylist{
+        .name = "Keep me", .description = {}, .occurrences = {one, missing, one}}});
+    edit(owner, "remove-middle", PlaylistCommand{RemovePlaylistOccurrences{*active.playlistId, {active.occurrenceIds[1]}}});
+    const std::vector<QueueOccurrenceInput> inputs{{{}, one}, {{}, one}, {{}, missing}};
+    QueueMetadata queue{.key = "queue:current", .name = "Current queue", .currentIndex = 0, .playNextIndex = 1,
+        .sourcePlaylist = {}, .sourceName = {}, .radioSession = {}};
+    const auto current = edit(owner, "make-queue", QueueCommand{ReplaceCurrentQueue{queue, inputs}});
+    queue.key = "queue:saved";
+    queue.name = "Saved queue";
+    const auto saved = edit(owner, "save-queue", QueueCommand{SaveNamedQueue{queue, inputs}});
+    submit<NativeListenOutcome>(owner, listen(10));
+    auto lineage = object();
+    const auto history = TypeId::mint("history").format();
+    setMember(lineage, "id", stringValue(history));
+    setMember(lineage, "listener", stringValue(TypeId::mint("listener").format()));
+    setMember(lineage, "kind", stringValue("native"));
+    auto archived = object();
+    const auto command = listen(11);
+    setMember(archived, "id", stringValue(command.id));
+    setMember(archived, "at", decodeRecord(command.at));
+    setMember(archived, "history", stringValue(history));
+    setMember(archived, "origin", stringValue(actor));
+    setMember(archived, "recording", stringValue(recordingId));
+    setMember(archived, "witness", stringValue("native-player"));
+    setMember(archived, "occurrence", stringValue(retired.occurrenceIds.front()));
+    AdmitCatalogue corroboration;
+    corroboration.records.push_back(recording(recordingId));
+    const auto stored = submit<CrossStoreOutcome>(owner, CrossStoreCommand{"fixture-linked-listen", {
+        .catalogue = std::move(corroboration), .requiredRecording = recordingId,
+        .history = {{History, encodeRecord(lineage)}, {Listen, encodeRecord(archived)}}}});
+    require(stored.historyChanged && !stored.quarantine, "Cannot seed held occurrence witness");
+    submit<void>(owner, HistoryRuntimeRecord{"fixture-play-event", "play-event/1",
+        QByteArrayLiteral(R"({"started_at":10,"track":{"title":"Retained","path":"https://synthetic.invalid/live?token=redacted"},"token":"fixture-live-token"})")});
+    std::cout << *retired.playlistId << '\n' << *active.playlistId << '\n'
+        << *current.playlistId << '\n' << *saved.playlistId << '\n';
+}
+
+void mutate(DomainCoordinator &owner, std::string_view playlist)
+{
+    const auto disclose = admit("disclose-title", {recording(recordingId, "Disclosed title"),
+        metadata("evidence_00000000000000000000000002", "Second private observation", 3000)});
+    submit<CoreCommandOutcome>(owner, disclose);
+    require(submit<CoreCommandOutcome>(owner, disclose).replayed, "Retry did not return original disclosure");
+    edit(owner, "retire-playlist", PlaylistCommand{UpdatePlaylist{std::string(playlist), {}, {}, true}});
+    edit(owner, "retire-queue", QueueCommand{RemoveQueueSnapshots{{"queue:saved"}}});
+    edit(owner, "update-cursor", QueueCommand{UpdateQueueCursor{"queue:current", 1, 3}});
+    edit(owner, "grant-trust", SetOriginTrust{actor, UserTrust::Grant});
+}
+
+CheckpointOutcome concurrent(DomainCoordinator &owner, const std::filesystem::path &directory,
+    std::string_view mode)
+{
+    QSemaphore resume;
+    std::chrono::steady_clock::time_point start;
+    int acknowledgements = 0;
+    std::optional<CoreError> writerError;
+    std::filesystem::path inaccessible;
+    std::optional<DomainRequest> request;
+    CheckpointLimits limits;
+    if (mode == "time-limit") limits.pinnedTime = std::chrono::milliseconds(0);
+    if (mode == "wal-limit") limits.walGrowthBytes = 0;
+    if (mode == "memory-limit") limits.verifierBytes = 1;
+    if (mode == "standard-limit") limits.verifierBytes = 128ULL << 20;
+    if (mode == "scratch-limit") limits.scratchBytes = 4 * 1024;
+    if (mode == "byte-limit") limits.serializedBytes = 0;
+    auto outcome = await<CheckpointOutcome>([&](auto done) {
+        request = take(checkpoint(owner, &owner, directory, CheckpointMode::Advance, std::move(done), limits,
+            [&](CheckpointPhase phase) {
+                if (mode == "sync-error" && phase == CheckpointPhase::ManifestVisible) {
+                    for (const auto &entry : std::filesystem::directory_iterator(directory)) {
+                        if (!entry.path().filename().string().starts_with("localgen_")) continue;
+                        inaccessible = entry.path();
+                        using std::filesystem::perms;
+                        std::filesystem::permissions(inaccessible, perms::owner_exec);
+                        break;
+                    }
+                }
+                if (mode == "disk-limit" && phase == CheckpointPhase::SegmentDurable) {
+                    std::signal(SIGXFSZ, SIG_IGN);
+                    struct rlimit fileLimit{0, 0};
+                    require(::setrlimit(RLIMIT_FSIZE, &fileLimit) == 0, "Cannot inject a full destination");
+                }
+                if (phase != CheckpointPhase::Pinned || (mode != "race" && mode != "wal-limit" && mode != "cancel")) return;
+                QMetaObject::invokeMethod(&owner, [&] {
+                    start = std::chrono::steady_clock::now();
+                    if (mode == "cancel") {
+                        request->cancel();
+                        resume.release();
+                        return;
+                    }
+                    const auto acknowledged = [&](auto reply) {
+                        if (!reply) writerError = reply.error();
+                        if (++acknowledgements != 2) return;
+                        const auto waited = std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - start).count();
+                        std::cout << "writer_ack_us " << waited << '\n';
+                        resume.release();
+                    };
+                    std::vector<CatalogueItem> rows;
+                    if (mode == "wal-limit") {
+                        for (int i = 0; i < 48; ++i) {
+                            const std::string title(56 * 1024, 'X');
+                            rows.push_back(recording(TypeId::mint("recording").format(), title));
+                        }
+                    } else {
+                        rows.push_back(recording("recording_00000000000000000000000003", "Concurrent edit"));
+                    }
+                    const auto command = mode == "wal-limit" ? "concurrent-wal-grow" : "concurrent-append";
+                    take(owner.submit(&owner, admit(command, std::move(rows)), acknowledged));
+                    take(owner.submit(&owner, listen(20), acknowledged));
+                }, Qt::QueuedConnection);
+                require(resume.tryAcquire(1, 15'000), "Paired writer did not complete while snapshots were pinned");
+            }));
+    });
+    if (writerError) throw *writerError;
+    if (mode == "race") return take(std::move(outcome));
+    if (mode == "sync-error") {
+        require(!inaccessible.empty(), "Did not reach the manifest sync");
+        std::filesystem::permissions(inaccessible, std::filesystem::perms::owner_all);
+        require(!outcome && outcome.error().code == CoreErrorCode::Storage &&
+            outcome.error().detail.contains("manifest is visible"), "Manifest sync uncertainty was not reported");
+        return {};
+    }
+    const auto expected = mode == "cancel" ? CoreErrorCode::Cancelled : CoreErrorCode::ResourceRefused;
+    require(!outcome && outcome.error().code == expected,
+        outcome ? "Checkpoint returned false protection" : outcome.error().detail.c_str());
+    std::cout << "refused " << outcome.error().detail << '\n';
+    return {};
+}
+
+void seedHistory(DomainCoordinator &owner, const HistoryInstallation &meta, std::uint64_t total)
+{
+    const auto history = TypeId::mint("history").format();
+    auto lineage = object();
+    setMember(lineage, "id", stringValue(history));
+    setMember(lineage, "listener", stringValue(meta.listener));
+    setMember(lineage, "kind", stringValue("imported"));
+    std::vector<CatalogueItem> batch{{History, encodeRecord(lineage)}};
+    for (std::uint64_t n = 0; n < total; ++n) {
+        auto body = object();
+        auto at = object();
+        setMember(at, "utc", number(1000 + n));
+        setMember(at, "anchor", stringValue("start"));
+        setMember(at, "precision", stringValue("millisecond"));
+        setMember(body, "at", std::move(at));
+        setMember(body, "id", stringValue(TypeId::mint("listen").format()));
+        setMember(body, "history", stringValue(history));
+        setMember(body, "recording", stringValue(recordingId));
+        setMember(body, "origin", stringValue(meta.writerOrigin));
+        setMember(body, "witness", stringValue("provider-row"));
+        batch.push_back({Listen, encodeRecord(body)});
+        if (batch.size() < 2048 && n + 1 != total) continue;
+        take(await<HistoryCommit>([&](auto done) {
+            take(owner.appendHistoryObservations(&owner, std::move(batch), std::move(done)));
+        }));
+        batch.clear();
+    }
+}
+
+void bench(DomainCoordinator &owner, const std::filesystem::path &directory, unsigned runs)
+{
+    using Clock = std::chrono::steady_clock;
+    std::vector<long long> samples;
+    std::uint64_t sequence = 1'000'000;
+    std::vector<CheckpointOutcome> completed;
+    bool measure = false, pending = false;
+    QObject requester;
+    QTimer timer;
+    timer.setInterval(5);
+    QObject::connect(&timer, &QTimer::timeout, &owner, [&] {
+        if (pending) return;
+        const auto start = Clock::now();
+        pending = true;
+        take(owner.submit(&requester, listen(sequence++), [&, start](auto reply) {
+            take(std::move(reply));
+            pending = false;
+            if (measure) samples.push_back(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count());
+        }));
+    });
+    const auto wait = [](int ms) {
+        QEventLoop loop;
+        QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+        loop.exec();
+    };
+    const auto print = [&](std::string_view name) {
+        require(!samples.empty(), "No writer acknowledgements");
+        std::ranges::sort(samples);
+        std::cout << name << " samples=" << samples.size() << " median_us=" << samples[samples.size() / 2]
+            << " p99_us=" << samples[(samples.size() * 99 - 1) / 100] << " max_us=" << samples.back() << '\n';
+        samples.clear();
+    };
+    timer.start();
+    measure = true;
+    wait(1000);
+    print("idle");
+    auto lastCompletion = Clock::now();
+    for (unsigned i = 0; i < runs; ++i) {
+        const auto started = Clock::now();
+        auto saved = take(await<CheckpointOutcome>([&](auto done) {
+            take(checkpoint(owner, &owner, directory, CheckpointMode::Advance, std::move(done)));
+        }));
+        const auto ended = Clock::now();
+        require(saved.published, "Continuous mutation run did not publish a generation");
+        const auto ms = [](auto span) { return std::chrono::duration_cast<std::chrono::milliseconds>(span).count(); };
+        const auto &m = saved.metrics;
+        std::cout << "generation " << saved.manifest.segments.back().generation
+            << " duration_ms=" << ms(ended - started) << " completion_gap_ms=" << ms(ended - lastCompletion)
+            << " snapshot_age_ms=" << saved.manifest.completedAtMs - saved.manifest.capturedAtMs
+            << " drain_ms=" << m.drain.count() << " pin_ms=" << m.pin.count() << " snapshot_ms=" << m.snapshot.count()
+            << " materialize_ms=" << m.materialize.count()
+            << " verify_ms=" << m.verify.count() << " wal_bytes=" << m.walGrowthBytes
+            << " scratch_bytes=" << m.scratchBytes << " decoded_bytes=" << m.decodedBytes
+            << " serialized_bytes=" << m.serializedBytes << '\n';
+        lastCompletion = ended;
+        completed.push_back(std::move(saved));
+        print("during");
+    }
+    timer.stop();
+    const auto &lineage = completed.back().manifest.lineage;
+    std::cout << lineage.installation << ' ' << lineage.coreOrigin << ' ' << lineage.historyOrigin << '\n';
+}
+
+int run(int argc, char **argv)
+{
+    require(argc >= 4, "Expected isolated root, generation and command");
+    qputenv("MUZAITEN_STATE_ROOT", argv[1]);
+    const auto path = take(HistoryPath::checked(AppPaths::resolveProfile(), take(GenerationId::parse(argv[2]))));
+    const std::string_view command(argv[3]);
+    muzaiten::test::ProcessCoordinator owner;
+    take(await<void>([&](auto ready) {
+        owner = muzaiten::test::makeProcessCoordinator(path,
+            command == "seed" ? DomainOpen::InitializePair : DomainOpen::ExistingPair, std::move(ready));
+    }));
+    if (command == "seed") {
+        seed(*owner);
+    } else if (command == "mutate") {
+        require(argc == 5, "Expected retired playlist");
+        mutate(*owner, argv[4]);
+    } else if (command == "append") {
+        submit<NativeListenOutcome>(*owner, listen(30));
+    } else if (command == "revoke") {
+        edit(*owner, "revoke-trust", SetOriginTrust{actor, UserTrust::Revoke});
+    } else if (command == "scale") {
+        require(argc == 5, "Expected scale count");
+        seedHistory(*owner, take(take(HistoryStore::open(path)).installation()), std::stoull(argv[4]));
+    } else if (command == "bench") {
+        require(argc == 6, "Expected bench folder and run count");
+        bench(*owner, argv[4], static_cast<unsigned>(std::stoul(argv[5])));
+    } else if (command == "interrupt") {
+        require(argc == 6, "Expected interruption folder and phase");
+        const auto phase = static_cast<CheckpointPhase>(std::stoi(argv[5]));
+        take(await<CheckpointOutcome>([&](auto done) {
+            take(checkpoint(*owner, owner.get(), argv[4], CheckpointMode::Advance, std::move(done), {},
+                [phase](CheckpointPhase at) { if (at == phase) ::kill(::getpid(), SIGKILL); }));
+        }));
+        throw std::runtime_error("Checkpoint did not stop at the requested boundary");
+    } else {
+        require(argc == 5, "Expected output folder");
+        const auto saved = concurrent(*owner, argv[4], command);
+        if (saved.published) {
+            std::cout << saved.manifest.segments.back().generation << ' ' << saved.manifest.cut.coreFrontier
+                << ' ' << saved.manifest.cut.historyFrontier << '\n';
+        }
+    }
+    return 0;
+}
+
+}
+
+int main(int argc, char **argv)
+{
+    QCoreApplication app(argc, argv);
+    try {
+        return run(argc, argv);
+    } catch (const CoreError &error) {
+        std::cerr << error.detail << '\n';
+    } catch (const std::exception &error) {
+        std::cerr << error.what() << '\n';
+    }
+    return 1;
+}

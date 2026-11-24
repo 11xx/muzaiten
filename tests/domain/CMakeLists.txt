@@ -95,3 +95,12 @@ muzaiten_configure_executable(test_domain_playlists)
 target_link_libraries(test_domain_playlists PRIVATE muzaiten_domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB)
 add_test(NAME test_domain_playlists COMMAND test_domain_playlists)
 add_test(NAME test_domain_queues COMMAND test_domain_playlists --queues)
+
+add_executable(test_domain_checkpoint_caller checkpoint_caller.cpp)
+set_target_properties(test_domain_checkpoint_caller PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+muzaiten_configure_executable(test_domain_checkpoint_caller)
+target_link_libraries(test_domain_checkpoint_caller PRIVATE muzaiten_domain PkgConfig::GLIB)
+add_test(NAME test_domain_checkpoint
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_checkpoint.py"
+        "$<TARGET_FILE:test_domain_checkpoint_caller>" "$<TARGET_FILE:test_domain_core_caller>"
+        "$<TARGET_FILE:muzaitenctl>" "$<TARGET_FILE:mdm-conform>")
