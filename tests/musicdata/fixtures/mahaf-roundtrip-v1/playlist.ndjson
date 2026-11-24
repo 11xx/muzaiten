@@ -1,0 +1,28 @@
+{"header":{"format":"mzt","version":1,"draft":4,"profile":"private","kind":"playlist","playlist":"playlist_00000000000000000000000001","revision":"revision_00000000000000000000000003","name":"Synthetic repeat","origin":"origin_00000000000000000000000001","history":"full","sources":[{"locator":"https://example.invalid/source-a"},{"locator":"https://example.invalid/source-b"}]}}
+{"recording":{"id":"recording_00000000000000000000000001","title":"First Light"}}
+{"recording":{"id":"recording_00000000000000000000000002","title":"First Light"}}
+{"recording":{"id":"recording_00000000000000000000000003","title":"First Light"}}
+{"file":{"id":"file_00000000000000000000000001","locator":"file:///tmp/x1b-source.wav"}}
+{"evidence":{"id":"evidence_00000000000000000000000001","kind":"authority-resolution/1","subject":"recording_00000000000000000000000001","origin":"origin_00000000000000000000000001","at":0,"method":"observed","attribution":{},"value":{"requested":"musicbrainz-recording:7e848978-ddb3-43f9-914a-a45359b0a56d","resolved":"musicbrainz-recording:7e848978-ddb3-43f9-914a-a45359b0a56d","outcome":"same"}}}
+{"evidence":{"id":"evidence_00000000000000000000000002","kind":"authority-resolution/1","subject":"recording_00000000000000000000000002","origin":"origin_00000000000000000000000001","at":0,"method":"observed","attribution":{},"value":{"requested":"musicbrainz-recording:7e848978-ddb3-43f9-914a-a45359b0a56d","resolved":"musicbrainz-recording:7e848978-ddb3-43f9-914a-a45359b0a56d","outcome":"same"}}}
+{"evidence":{"id":"evidence_00000000000000000000000003","at":0,"kind":"provider-row/1","subject":"recording_00000000000000000000000001","method":"observed","attribution":{"key":"example.catalogue/track:42","scope":"private"},"value":{"$bytes":"7b22726f77223a34327d"}}}
+{"link":{"id":"link_00000000000000000000000001","origin":"origin_00000000000000000000000001","at":0,"supersedes":[],"state":"accepted","relation":"identified-by","to":"musicbrainz-recording:7e848978-ddb3-43f9-914a-a45359b0a56d","from":"recording_00000000000000000000000001","cites":["evidence_00000000000000000000000001"]}}
+{"link":{"id":"link_00000000000000000000000002","origin":"origin_00000000000000000000000001","at":0,"supersedes":[],"state":"accepted","relation":"identified-by","to":"musicbrainz-recording:7e848978-ddb3-43f9-914a-a45359b0a56d","from":"recording_00000000000000000000000002","cites":["evidence_00000000000000000000000002"]}}
+{"occurrence":{"id":"occurrence_00000000000000000000000001","recording":"recording_00000000000000000000000001","status":"resolved","display":{"title":"First Light","artist":"Aster Vale"},"source":{"source":0,"row":"a-1"},"bound_to":"file_00000000000000000000000001"}}
+{"occurrence":{"id":"occurrence_00000000000000000000000002","recording":"recording_00000000000000000000000001","status":"resolved","display":{"title":"First Light","artist":"Aster Vale"},"source":{"source":1,"row":"b-9"}}}
+{"occurrence":{"id":"occurrence_00000000000000000000000003","recording":"recording_00000000000000000000000002","status":"resolved","display":{"title":"First Light","artist":"Aster Vale"},"source":{"source":0,"row":"a-3"}}}
+{"occurrence":{"id":"occurrence_00000000000000000000000004","recording":"recording_00000000000000000000000003","status":"resolved","display":{"title":"First Light","artist":"Aster Vale"},"source":{"source":1,"row":"b-2"}}}
+{"former":{"id":"occurrence_00000000000000000000000005","recording":"recording_00000000000000000000000003","status":"resolved","display":{"title":"Former place"},"source":{"source":1,"row":"b-5"}}}
+{"version":{"id":"version_00000000000000000000000001","sources":[0,1],"observed":[3,0,1,2,4]}}
+{"version":{"id":"version_00000000000000000000000002","sources":[0,1],"after_revision":0,"observed":[0,1,2,3,4]}}
+{"revision":{"id":"revision_00000000000000000000000001","cause":"first-source-version","order":[3,0,1,2,4],"version":0}}
+{"revision":{"id":"revision_00000000000000000000000002","cause":"move","order":[[1,3],[0,1],[4,1]],"occurrence":3,"below":2}}
+{"revision":{"id":"revision_00000000000000000000000003","cause":"remove","order":[[0,4]],"occurrence":4}}
+{"trace":{"occurrence":0,"episodes":[{"id":"episode_00000000000000000000000001","version":0}],"added_at":[{"episode":0,"version":0,"position":2,"text":"Synthetic date"}]}}
+{"trace":{"occurrence":1,"episodes":[{"id":"episode_00000000000000000000000002","version":0}]}}
+{"trace":{"occurrence":2,"episodes":[{"id":"episode_00000000000000000000000003","version":0}]}}
+{"trace":{"occurrence":3,"episodes":[{"id":"episode_00000000000000000000000004","version":0}]}}
+{"trace":{"occurrence":4,"episodes":[{"id":"episode_00000000000000000000000005","version":0,"closed":2}]}}
+{"baseline":{"order":[3,0,1,2,4]}}
+{"proposal":{"id":"proposal_00000000000000000000000001","version":1,"base":0,"changes":[{"kind":"move","occurrence":3,"below":2}]}}
+{"binding":{"service":"example.catalogue","account":"private-account","key":"private-playlist"}}
