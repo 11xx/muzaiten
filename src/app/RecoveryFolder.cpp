@@ -141,7 +141,6 @@ RecoveryFolder::RecoveryFolder(DomainCoordinator &owner, AppPaths::Profile profi
     connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, &RecoveryFolder::destinationChanged);
     QDBusConnection::systemBus().connect(u"org.freedesktop.login1"_s, u"/org/freedesktop/login1"_s,
         u"org.freedesktop.login1.Manager"_s, u"PrepareForSleep"_s, this, SLOT(prepareForSleep(bool)));
-    m_owner.observeDurableFrontiers(this, [this](const Cut &cut) { observe(cut); });
     try {
         if (StorePaths::privateFile(StorePaths::absolute(m_choiceFile))) {
             QFile file(m_choiceFile);
@@ -158,7 +157,10 @@ RecoveryFolder::RecoveryFolder(DomainCoordinator &owner, AppPaths::Profile profi
         m_error = QString::fromUtf8(failure.what());
     }
     watchDestination();
-    if (!pathOf(m_choice).isEmpty()) markDirty(true);
+    if (!pathOf(m_choice).isEmpty()) {
+        m_owner.observeDurableFrontiers(this, [this](const Cut &cut) { observe(cut); });
+        markDirty(true);
+    }
 }
 
 RecoveryFolder::~RecoveryFolder() { stop(); }
@@ -203,6 +205,8 @@ QString RecoveryFolder::choose(const QString &parent)
             {u"identity"_s, identity}};
         if (!save(choice)) return u"Cannot save the recovery folder choice."_s;
         m_choice = choice;
+        m_owner.observeDurableFrontiers(this, [this](const Cut &cut) { observe(cut); });
+        m_live = m_owner.currentCut();
         m_lastPoint = {};
         m_verified.reset();
         m_error.clear();
@@ -222,6 +226,7 @@ QString RecoveryFolder::decline()
     const QJsonObject choice{{u"decision"_s, u"declined"_s}};
     if (!save(choice)) return u"Cannot save the recovery folder choice."_s;
     m_choice = choice;
+    m_owner.observeDurableFrontiers(nullptr, {});
     m_lastPoint = {};
     m_verified.reset();
     m_firstDirty.reset();

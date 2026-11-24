@@ -131,8 +131,8 @@ public:
     // the owner. Null while the generation has no ready writer.
     std::shared_ptr<const SourceIndex> sourceIndex() const;
     std::optional<DomainIdentity> identity() const;
-    // Merges monotone writer acknowledgements for dirty observation.
-    // Only readPair pins and validates a cut suitable for publication.
+    // A frontend with an observer merges writer acknowledgements for dirty
+    // observation. Only readPair pins and validates a publication cut.
     std::optional<PairedCut> currentCut() const;
 
     void observeBindingEvidence(QObject *receiver, std::function<void()> observe);
