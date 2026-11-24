@@ -838,7 +838,8 @@ void Converter::playlistRows()
                 fail(CoreErrorCode::Rejected, "Legacy playlist has duplicate ordinals");
             previous = items.integer(1);
             const auto status = items.text(7);
-            if (!oneOf(status, "matched|approximate|missing|pending|multi"))
+            const bool resolved = oneOf(status, "matched|approx|approximate");
+            if (!resolved && !oneOf(status, "missing|pending|multi"))
                 fail(CoreErrorCode::Rejected, "Unrecognized legacy playlist item state");
             auto display = object();
             for (const auto &[col, name] : {std::pair{3, "title"}, {4, "artist"}, {5, "album"}})
@@ -850,7 +851,7 @@ void Converter::playlistRows()
             if (!items.null(9)) setMember(details, "scan_missing", yes(items.integer(9) == 1));
             emitRecord(Occurrence, occurrence(coordinate("playlist-item", items.integer(0)), items.text(2),
                 std::move(display), status == "missing" ? "missing" :
-                (status == "matched" || status == "approximate") ? "resolved" : "unresolved", std::move(details)));
+                resolved ? "resolved" : "unresolved", std::move(details)));
         }
     }
 }

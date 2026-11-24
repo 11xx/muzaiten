@@ -76,6 +76,8 @@ class PrepareLegacy(unittest.TestCase):
         return json.loads(reply.stdout)
 
     def test_reopened_pair_and_stable_retry(self):
+        with connect(self.data / "playlists.sqlite") as db, db:
+            self.assertEqual(db.execute("UPDATE playlist_items SET status='approx' WHERE ordinal=0").rowcount, 1)
         with connect(self.state / "state.sqlite") as db, db:
             (raw,) = db.execute("SELECT value FROM settings WHERE key='queue.snapshots'").fetchone()
             snapshots = json.loads(raw)

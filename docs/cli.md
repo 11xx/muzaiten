@@ -59,6 +59,10 @@ marker. An unrecognized nonempty cut is left intact and reported.
 
 ## Prepare an isolated legacy conversion
 
+A matched or approximate playlist entry keeps its binding when its original
+file is present in the converted catalogue. An unavailable source stays
+unresolved, with the original match status in the private occurrence data.
+
 Inspect the closed profile, then pass the reported `source_digest` to
 `prepare`. Use an empty or previously used private workspace on a local
 filesystem, separate from the profile and media, and choose an operation ID

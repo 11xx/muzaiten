@@ -446,7 +446,8 @@
 
 ### Fixed
 
-- Legacy library preparation can stage up to 2 GiB of converted records on disk.
+- Legacy library preparation can stage up to 2 GiB of converted records on disk
+  and preserves entries written as approximate matches by the playlist database.
 
 - ListenBrainz backfill preserves same-second provider observations across
   both store generations, including rows that share a timestamp, artist and
