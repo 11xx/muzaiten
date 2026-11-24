@@ -1015,6 +1015,12 @@ set_tests_properties(test_local_file_explorer PROPERTIES TIMEOUT 90)
 set_tests_properties(test_core_playlist_parity test_core_queue_parity test_core_history_parity test_core_flags_parity test_core_radio_parity PROPERTIES TIMEOUT 40
     ENVIRONMENT "MUZAITEN_PARITY_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/legacy_parity/expected.json")
 
+add_executable(test_recovery_directory test_recovery_directory.cpp)
+target_link_libraries(test_recovery_directory PRIVATE muzaiten_runtime muzaiten_domain Qt6::Test)
+target_compile_features(test_recovery_directory PRIVATE cxx_std_26)
+add_test(NAME test_recovery_directory COMMAND test_recovery_directory)
+set_tests_properties(test_recovery_directory PROPERTIES TIMEOUT 30)
+
 
 add_executable(test_semantic_status_navigation
     test_semantic_status_navigation.cpp

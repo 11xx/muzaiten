@@ -27,7 +27,7 @@ namespace {
 
 void showError(QWidget *parent, const QString &error)
 {
-    auto *message = new QMessageBox(QMessageBox::Warning, u"Recovery folder"_s, error, QMessageBox::Close, parent);
+    auto *message = new QMessageBox(QMessageBox::Warning, u"Recovery directory"_s, error, QMessageBox::Close, parent);
     message->setTextFormat(Qt::PlainText);
     message->setAttribute(Qt::WA_DeleteOnClose);
     message->open();
@@ -61,10 +61,10 @@ void choose(CoreClient &core, QWidget *parent, const QString &path)
 
 void chooseLocation(CoreClient &core, QWidget *parent, const QString &initial)
 {
-    auto *chooser = new QFileDialog(parent, u"Choose where to put Muzaiten Recovery"_s, initial);
+    auto *chooser = new QFileDialog(parent, u"Choose a parent directory for Muzaiten Recovery"_s, initial);
     chooser->setAttribute(Qt::WA_DeleteOnClose);
     chooser->setFileMode(QFileDialog::Directory);
-    chooser->setOption(QFileDialog::ShowDirsOnly);
+    chooser->setOptions(QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
     QObject::connect(chooser, &QFileDialog::fileSelected, parent, [&core, parent](const QString &path) {
         choose(core, parent, path);
     });
@@ -128,8 +128,9 @@ void RecoveryFolderDialog::offer(CoreClient &core, QWidget *window)
         const auto music = result.value->value(u"music"_s).toString(
             QStandardPaths::writableLocation(QStandardPaths::MusicLocation));
         const bool musicAvailable = !music.isEmpty() && QFileInfo(music).isDir();
-        auto *prompt = new QMessageBox(QMessageBox::Question, u"Choose a recovery folder?"_s,
-            u"Muzaiten can keep verified recovery points for this installation. Choose where to create the private Muzaiten Recovery folder."_s,
+        auto *prompt = new QMessageBox(QMessageBox::Question, u"Choose a recovery directory?"_s,
+            u"Muzaiten can keep verified recovery points for this installation. "
+            "Choose an existing directory to hold the private Muzaiten Recovery directory."_s,
             QMessageBox::NoButton, window);
         prompt->setObjectName(u"recoveryFirstChoice"_s);
         prompt->setTextFormat(Qt::PlainText);
@@ -137,8 +138,8 @@ void RecoveryFolderDialog::offer(CoreClient &core, QWidget *window)
         if (musicAvailable)
             prompt->setInformativeText(u"You can use %1. If that volume is lost or disconnected, both your music and recovery points will be unavailable."_s.arg(music));
         auto *browse = prompt->addButton(u"Choose location…"_s, QMessageBox::AcceptRole);
-        auto *musicButton = musicAvailable ? prompt->addButton(u"Use music folder"_s, QMessageBox::ActionRole) : nullptr;
-        auto *decline = prompt->addButton(u"No recovery folder"_s, QMessageBox::ActionRole);
+        auto *musicButton = musicAvailable ? prompt->addButton(u"Use music directory"_s, QMessageBox::ActionRole) : nullptr;
+        auto *decline = prompt->addButton(u"No recovery directory"_s, QMessageBox::ActionRole);
         auto *later = prompt->addButton(u"Ask later"_s, QMessageBox::RejectRole);
         prompt->setEscapeButton(later);
         prompt->setDefaultButton(browse);
@@ -160,7 +161,7 @@ void RecoveryFolderDialog::open(CoreClient &core, QWidget *window)
     }
     auto *dialog = new QDialog(window);
     dialog->setObjectName(u"recoveryFolderDialog"_s);
-    dialog->setWindowTitle(u"Recovery folder"_s);
+    dialog->setWindowTitle(u"Recovery directory"_s);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     auto *layout = new QVBoxLayout(dialog);
     auto *form = new QFormLayout;
@@ -175,7 +176,7 @@ void RecoveryFolderDialog::open(CoreClient &core, QWidget *window)
     auto *exportStatus = text(dialog);
     layout->addWidget(detail);
     layout->addWidget(exportStatus);
-    form->addRow(u"Folder"_s, folder);
+    form->addRow(u"Directory"_s, folder);
     form->addRow(u"Status"_s, freshness);
     form->addRow(u"Last verified point"_s, point);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, dialog);
@@ -223,7 +224,7 @@ void RecoveryFolderDialog::open(CoreClient &core, QWidget *window)
             dialog->setProperty("recoveryPath", path);
             folder->setText(path.isEmpty() ? u"Automatic recovery is off"_s : path);
             if (path.isEmpty()) freshness->clear();
-            else if (unavailable) freshness->setText(newer ? u"Folder unavailable. Newer work is unprotected."_s : u"Folder unavailable."_s);
+            else if (unavailable) freshness->setText(newer ? u"Directory unavailable. Newer work is unprotected."_s : u"Directory unavailable."_s);
             else if (busy && !exporting) freshness->setText(u"Creating and verifying a recovery point…"_s);
             else if (current) freshness->setText(u"Current"_s);
             else if (cancelled) freshness->setText(newer ? u"Checkpoint cancelled. Newer work is unprotected."_s : u"Checkpoint cancelled."_s);

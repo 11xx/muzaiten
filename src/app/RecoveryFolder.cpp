@@ -50,23 +50,40 @@ bool overlapsProfile(const fs::path &folder, const AppPaths::Profile &profile)
 
 CheckpointDirectoryIdentity directoryIdentity(const fs::path &folder, bool writable)
 {
-    if (!folder.is_absolute() || StorePaths::resolvedPath(nativeName(folder)) != folder)
-        throw StorePaths::Refusal(nativeName(folder), u"The recovery folder uses an alias."_s);
+    const auto name = nativeName(folder);
     struct stat info {};
     if (::lstat(folder.c_str(), &info) != 0)
-        throw StorePaths::Refusal(nativeName(folder), u"The recovery folder is unavailable."_s);
+        throw StorePaths::Refusal(name, u"The recovery directory at %1 is unavailable. "
+            "Reconnect its volume or choose another location."_s.arg(name));
+    if (S_ISLNK(info.st_mode) || !folder.is_absolute() || StorePaths::resolvedPath(name) != folder)
+        throw StorePaths::Refusal(name, u"The recovery directory path %1 uses a symbolic link. "
+            "Choose another location."_s.arg(name));
     if (!S_ISDIR(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 077))
-        throw StorePaths::Refusal(nativeName(folder), u"The recovery folder must be a private directory owned by you."_s);
-    if (writable && (::access(folder.c_str(), W_OK | X_OK) != 0 || QStorageInfo(nativeName(folder)).isReadOnly()))
-        throw StorePaths::Refusal(nativeName(folder), u"The recovery folder is read-only."_s);
+        throw StorePaths::Refusal(name, u"%1 must be a private directory owned by you. "
+            "Check its type, ownership and permissions or choose another location."_s.arg(name));
+    if (writable && (::access(folder.c_str(), W_OK | X_OK) != 0 || QStorageInfo(name).isReadOnly()))
+        throw StorePaths::Refusal(name, u"The recovery directory at %1 is read-only. "
+            "Check its permissions or choose a writable location."_s.arg(name));
     return {info.st_dev, info.st_ino};
+}
+
+std::optional<struct stat> recoveryMarkerFile(const fs::path &path)
+{
+    try {
+        return StorePaths::privateFile(path);
+    } catch (const StorePaths::Refusal &) {
+        const auto name = nativeName(path);
+        throw StorePaths::Refusal(name, u"Cannot safely read the recovery identity file at %1. "
+            "Check its type, ownership and permissions or choose another location."_s.arg(name));
+    }
 }
 
 QString folderMarker(const fs::path &folder, bool create)
 {
     const auto path = folder / ".muzaiten-recovery-folder";
     const auto name = nativeName(path);
-    if (!StorePaths::privateFile(path) && create) {
+    auto info = recoveryMarkerFile(path);
+    if (!info && create) {
         const auto identity = QUuid::createUuid().toString(QUuid::WithoutBraces).toLatin1();
         const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd >= 0) {
@@ -75,25 +92,27 @@ QString folderMarker(const fs::path &folder, bool create)
             ::close(fd);
             if (!saved) {
                 ::unlink(path.c_str());
-                throw StorePaths::Refusal(name, u"Cannot record the recovery folder identity."_s);
+                throw StorePaths::Refusal(name, u"Cannot record the recovery directory identity."_s);
             }
             const int parent = ::open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
             const bool synced = parent >= 0 && ::fsync(parent) == 0;
             if (parent >= 0) ::close(parent);
             if (!synced)
-                throw StorePaths::Refusal(name, u"Cannot sync the recovery folder identity."_s);
+                throw StorePaths::Refusal(name, u"Cannot sync the recovery directory identity."_s);
         } else if (errno != EEXIST) {
-            throw StorePaths::Refusal(name, u"Cannot record the recovery folder identity."_s);
+            throw StorePaths::Refusal(name, u"Cannot record the recovery directory identity."_s);
         }
+        info = recoveryMarkerFile(path);
     }
-    if (const auto info = StorePaths::privateFile(path); info && info->st_size == 36) {
+    if (info && info->st_size == 36) {
         QFile file(name);
         if (file.open(QIODevice::ReadOnly)) {
             const auto identity = QString::fromLatin1(file.read(37));
             if (!QUuid::fromString(identity).isNull()) return identity;
         }
     }
-    throw StorePaths::Refusal(name, u"The selected recovery folder is unavailable. Reconnect it or choose another folder."_s);
+    throw StorePaths::Refusal(name, u"The recovery directory identity is missing or invalid at %1. "
+        "Reconnect the original volume or choose another location."_s.arg(name));
 }
 
 bool outsideAppStorage(const fs::path &path, const AppPaths::Profile &profile)
@@ -195,20 +214,24 @@ bool RecoveryFolder::save(const QJsonObject &choice)
 QString RecoveryFolder::choose(const QString &parent)
 {
     if (m_stopped || m_job) return u"Wait for the current recovery operation to finish."_s;
+    if (parent.isEmpty()) return u"Choose an existing directory for Muzaiten Recovery."_s;
+    std::error_code error;
+    const auto location = fs::canonical(StorePaths::absolute(parent), error);
+    if (error || !fs::is_directory(location, error))
+        return u"Cannot open %1 as a directory. "
+            "Reconnect its volume or choose another existing directory."_s.arg(parent);
     try {
-        const auto location = StorePaths::resolvedPath(parent);
-        if (StorePaths::absolute(parent).lexically_normal() != location)
-            return u"Choose the folder directly, without a symbolic link."_s;
         const auto folder = location / "Muzaiten Recovery";
         if (!outsideAppStorage(folder, m_profile))
             return u"Choose a location outside application data, cache, state and configuration."_s;
         if (::mkdir(folder.c_str(), 0700) != 0 && errno != EEXIST)
-            return u"Cannot create the recovery folder in this location."_s;
+            return u"Cannot create the recovery directory at %1. "
+                "Check permissions and free space or choose another location."_s.arg(nativeName(folder));
         (void)directoryIdentity(folder, true);
         const auto identity = folderMarker(folder, true);
         const QJsonObject choice{{u"decision"_s, u"enabled"_s}, {u"folder"_s, nativeName(folder)},
             {u"identity"_s, identity}, {u"stateDirectory"_s, nativeName(StorePaths::resolvedPath(m_profile.state))}};
-        if (!save(choice)) return u"Cannot save the recovery folder choice."_s;
+        if (!save(choice)) return u"Cannot save the recovery directory choice."_s;
         m_choice = choice;
         m_fileVersions.clear();
         m_owner.observeDurableFrontiers(this, [this](const Cut &cut) { observe(cut); });
@@ -230,7 +253,7 @@ QString RecoveryFolder::decline()
 {
     if (m_stopped || m_job) return u"Wait for the current recovery operation to finish."_s;
     const QJsonObject choice{{u"decision"_s, u"declined"_s}};
-    if (!save(choice)) return u"Cannot save the recovery folder choice."_s;
+    if (!save(choice)) return u"Cannot save the recovery directory choice."_s;
     m_choice = choice;
     m_fileVersions.clear();
     m_owner.observeDurableFrontiers(nullptr, {});
@@ -296,9 +319,11 @@ CoreResult<CheckpointDirectoryIdentity> RecoveryFolder::destination() const
     try {
         const auto identity = directoryIdentity(folder, true);
         if (!outsideAppStorage(folder, m_profile))
-            return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "The recovery folder overlaps application storage"});
+            return std::unexpected(CoreError{CoreErrorCode::UnsafePath,
+                "The recovery directory overlaps application storage. Choose another location."});
         if (folderMarker(folder, false) == m_choice.value(u"identity"_s).toString()) return identity;
-        return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "The selected recovery folder was replaced. Reconnect it or choose another folder."});
+        return std::unexpected(CoreError{CoreErrorCode::UnsafePath,
+            "The selected recovery directory was replaced. Reconnect its volume or choose another location."});
     } catch (const StorePaths::Refusal &failure) {
         return std::unexpected(CoreError{CoreErrorCode::UnsafePath, failure.what()});
     }
@@ -464,7 +489,7 @@ QString RecoveryFolder::exportFile(const QString &path)
             return u"Choose an export location outside application data, cache, state and configuration."_s;
         const auto folder = pathOf(m_choice);
         if (!folder.isEmpty() && StorePaths::within(canonical, StorePaths::absolute(folder)))
-            return u"Choose an export location outside the automatic recovery folder."_s;
+            return u"Choose an export location outside the automatic recovery directory."_s;
     } catch (const StorePaths::Refusal &failure) {
         return QString::fromUtf8(failure.what());
     }

@@ -780,7 +780,7 @@ PlayerBar::PlayerBar(QWidget *parent)
     };
 
     auto *settingsMenu = new QMenu(QStringLiteral("Settings"), this);
-    m_recoveryFolder = settingsMenu->addAction(QStringLiteral("Recovery folder…"), this, &PlayerBar::recoveryFolderRequested);
+    m_recoveryFolder = settingsMenu->addAction(QStringLiteral("Recovery directory…"), this, &PlayerBar::recoveryFolderRequested);
     m_recoveryFolder->setVisible(false);
     m_legacyAdoption = settingsMenu->addAction(QStringLiteral("Legacy library adoption…"), this, &PlayerBar::legacyAdoptionRequested);
     m_legacyAdoption->setVisible(false);

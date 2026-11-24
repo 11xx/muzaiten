@@ -48,7 +48,7 @@ bool needsPrefixChoice(const CheckpointRecoveryPoint &point)
 
 QString describePoint(const CheckpointRecoveryPoint &point)
 {
-    const auto kind = point.kind == CheckpointPointKind::Current ? u"Current in folder"_s
+    const auto kind = point.kind == CheckpointPointKind::Current ? u"Current in directory"_s
         : point.kind == CheckpointPointKind::Retained ? u"Retained"_s : u"Earlier prefix"_s;
     const auto &m = point.manifest;
     return u"%1 · %2 · Core %3, History %4"_s.arg(kind,
@@ -161,7 +161,7 @@ private:
 RestoreDialog::RestoreDialog(QWidget *parent, const QString &initial) : QDialog(parent)
 {
     setObjectName(u"checkpointRestoreDialog"_s);
-    setWindowTitle(u"Restore from recovery folder"_s);
+    setWindowTitle(u"Restore from recovery directory"_s);
     setAttribute(Qt::WA_DeleteOnClose);
     auto *layout = new QVBoxLayout(this);
     auto *form = new QFormLayout;
@@ -174,7 +174,7 @@ RestoreDialog::RestoreDialog(QWidget *parent, const QString &initial) : QDialog(
     exact->setTextFormat(Qt::PlainText);
     exact->setWordWrap(true);
     exact->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    form->addRow(u"Recovery folder"_s, folder);
+    form->addRow(u"Recovery directory"_s, folder);
     form->addRow(u"Verified point"_s, choices);
     form->addRow(exact);
     acceptPrefix = new QCheckBox(u"Use this earlier point and omit the later changes"_s, this);
@@ -184,14 +184,14 @@ RestoreDialog::RestoreDialog(QWidget *parent, const QString &initial) : QDialog(
     layout->addWidget(details);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
     layout->addWidget(buttons);
-    browse = buttons->addButton(u"Choose recovery folder…"_s, QDialogButtonBox::ActionRole);
+    browse = buttons->addButton(u"Choose recovery directory…"_s, QDialogButtonBox::ActionRole);
     fresh = buttons->addButton(u"Restore to new installation…"_s, QDialogButtonBox::ActionRole);
     used = buttons->addButton(u"Preview existing installation…"_s, QDialogButtonBox::ActionRole);
     survivor = buttons->addButton(u"Inspect surviving store…"_s, QDialogButtonBox::ActionRole);
     cancel = buttons->addButton(u"Cancel operation"_s, QDialogButtonBox::ActionRole);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     connect(browse, &QPushButton::clicked, this, [this] {
-        const auto path = QFileDialog::getExistingDirectory(this, u"Choose a recovery folder"_s, folder->text());
+        const auto path = QFileDialog::getExistingDirectory(this, u"Choose a recovery directory"_s, folder->text());
         if (!path.isEmpty()) discover(path);
     });
     connect(fresh, &QPushButton::clicked, this, [this] { pickFresh(); });
@@ -225,7 +225,7 @@ void RestoreDialog::discover(const QString &path)
                 choices->addItem(describePoint(points.back()));
             }
         }
-        if (points.empty()) issues << u"No recovery point verified in this folder."_s;
+        if (points.empty()) issues << u"No recovery point verified in this directory."_s;
         else issues << u"Select a verified point to inspect or restore into an isolated installation."_s;
         details->setPlainText(issues.join(u'\n'));
     });
@@ -257,7 +257,7 @@ void RestoreDialog::updateControls()
 void RestoreDialog::pickFresh()
 {
     const auto &point = points[static_cast<std::size_t>(choices->currentIndex())];
-    const auto destination = QFileDialog::getSaveFileName(this, u"Name a new isolated installation folder"_s, {},
+    const auto destination = QFileDialog::getSaveFileName(this, u"Name a new isolated installation directory"_s, {},
         {}, nullptr, QFileDialog::DontConfirmOverwrite);
     if (destination.isEmpty()) return;
     QString listener;

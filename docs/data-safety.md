@@ -392,13 +392,16 @@ files before it is enabled for a real library.
 ## Recovery points for an isolated installation
 
 The desktop asks where to keep recovery points when an explicitly selected
-Core and History installation has no saved choice. Pick a location and
-Muzaiten creates a private **Muzaiten Recovery** directory there. Using the
-music folder puts the recovery points on the same volume as the music.
-Losing or disconnecting that volume affects both. **No recovery folder**
-remembers your decision. Closing the chooser leaves the decision open.
-**Settings → Recovery folder…** lets you choose another location or stop
-automatic recovery. Points in the previous folder stay available.
+Core and History installation has no saved choice. Pick an existing directory
+and Muzaiten creates a private **Muzaiten Recovery** directory there. If the
+selected path uses a symbolic link, Muzaiten saves the resolved destination.
+The **Muzaiten Recovery** directory itself must have a direct path and be
+private and owned by you. **Use music directory** puts the recovery points on
+the same volume as the music. Losing or disconnecting that volume affects
+both. **No recovery directory** remembers your decision. Closing the chooser
+leaves the decision open.
+**Settings → Recovery directory…** lets you choose another location or stop
+automatic recovery. Points in the previous directory stay available.
 
 Muzaiten pins a settled Core and History cut, then writes and verifies the
 archive while the writers continue. Changes are grouped after two seconds
@@ -409,8 +412,8 @@ the live Core, History and paired frontiers. An old point can still be current.
 A failed or cancelled operation leaves its previously verified point in
 place. When the selected volume returns, the app checks it before resuming.
 
-When a folder chain reaches its segment limit, the writer tries a standalone
-root and then a consolidated child with a verified ancestor prefix. A
+When a checkpoint chain reaches its segment limit, the writer tries a
+standalone root and then a consolidated child with a verified ancestor prefix. A
 candidate must verify against its exact ancestors before it can become
 current. If rollover is refused, the previous chain remains recoverable.
 **Export one file…** verifies a standalone bundle at a new path and refuses
@@ -418,13 +421,14 @@ to replace an existing file. It reports a refusal when the selected content
 requires ancestor material.
 
 Automatic publication uses consent saved for this installation’s state
-directory. Opening a copy at another location prompts for its own folder.
+directory. Opening a copy at another location prompts for its own recovery
+directory.
 
 The desktop watches the verified manifest and its segments. If a file is removed,
 replaced or edited, the status leaves **Current** until the chain verifies
 again. The last successful verification time remains visible during a failure.
 
-**Restore…** verifies the points in a recovery folder and identifies each by
+**Restore…** verifies the points in a recovery directory and identifies each by
 installation, generation and SHA-256. Choosing a prefix requires accepting
 the later material it omits. Restoring to a new isolated installation creates
 and reopens a writable pair. Restoring to an existing closed isolated
@@ -432,7 +436,7 @@ installation previews the resulting history, genre curation and any listener
 reconciliation before creating a new generation there. The prior generation
 stays in place. A restore into a legacy adoption also previews the adoption
 that owns the successor. Restored data does not grant delivery authority
-or copy the prior generation's recovery-folder consent.
+or copy the prior generation's recovery choice.
 **Inspect surviving store…** compares a closed copy of a
 single store with the chosen point and reports the cut relation and
 uncertainties. Keep the original store and its sidecars. A verified archive
