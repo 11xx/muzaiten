@@ -3,6 +3,7 @@
 #include "domain/Checkpoint.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
+#include "musicdata/Twin.h"
 
 #include <QCoreApplication>
 #include <QJsonDocument>
@@ -403,6 +404,14 @@ int run(int argc, char **argv)
     } else if (command == "mutate") {
         require(argc == 5, "Expected retired playlist");
         mutate(*owner, argv[4]);
+    } else if (command == "observe-listen") {
+        require(argc == 6, "Expected an observation ID and listen body");
+        AdmitCatalogue context;
+        context.records.push_back(recording(recordingId));
+        const auto accepted = submit<CrossStoreOutcome>(*owner, CrossStoreCommand{argv[4], {
+            .catalogue = std::move(context), .requiredRecording = recordingId,
+            .history = {{Listen, buildTwinRecord(std::string(argv[5]) + '\n')}}}});
+        require(accepted.historyChanged && !accepted.quarantine, "Listen observation was not admitted");
     } else if (command == "append") {
         submit<NativeListenOutcome>(*owner, listen(30));
     } else if (command == "listen-place") {

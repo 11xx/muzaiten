@@ -521,7 +521,10 @@ section bodies as archival data. The standard listen occurrence identifies a
 place defined in the current segment or a verified ancestor. The personal
 `org.muzaiten.recovery-listen-occurrence/1` extension preserves the identity
 when the place has no such definition. An existing sidecar-only listen keeps
-its original body when a lineage advances or compacts.
+its original body when a lineage advances or compacts. A withheld occurrence
+can be disclosed in the standard field once the chain defines the place.
+When a place has no wire definition, a private fallback can carry its ID
+while the standard field retains its withholding marker.
 
 The private MLB header member `extensions.org.muzaiten.recovery-listener.v1`
 identifies the installation's own listener, even when every listen or rating

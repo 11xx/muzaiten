@@ -476,6 +476,8 @@ void CheckpointInventory::placeListenWitnesses(const std::function<bool()> &canc
     // retires. An immutable listen published with just its legacy fallback
     // keeps that encoding when its lineage advances.
     Transaction tx(db);
+    const bool hasPriorFallbacks = Query(db, R"(SELECT 1 FROM fact WHERE side=1 AND kind=17
+        AND ext='org.muzaiten.recovery-listen-occurrence/1' LIMIT 1)").next();
     Query rows(db, R"(SELECT link.id,link.place,cur.raw,old.raw,p.id
         FROM listen_place link
         JOIN fact cur ON cur.side=0 AND cur.kind=?1 AND cur.key=link.id
@@ -486,21 +488,31 @@ void CheckpointInventory::placeListenWitnesses(const std::function<bool()> &canc
         const auto id = rows.text(0);
         const auto place = rows.text(1);
         const bool existing = !rows.null(3);
-        if (!existing && !rows.null(4)) continue;
+        const bool defined = !rows.null(4);
+        if (!existing && defined) continue;
+
+        auto previous = existing ? decodeRecord(rows.bytes(3)) : object();
+        auto *priorListen = editMember(previous, "listen");
+        auto *priorPlace = priorListen ? editMember(*priorListen, "occurrence") : nullptr;
+        const bool compatibleField = marked(priorPlace) || text(priorPlace) == place;
+        const bool useStandardField = defined && (!existing || compatibleField);
+        if (useStandardField && !hasPriorFallbacks) continue;
+
         auto fallback = occurrenceFallback(id, place);
-        if (existing) {
-            const auto previous = decodeRecord(rows.bytes(3));
-            const auto witness = textMember(*member(previous, "listen"), "occurrence");
-            if (witness == place) continue;
-            if (!witness.empty() || !Query(db, "SELECT 1 FROM fact WHERE side=1 AND kind=?1 AND key=?2",
-                    rank(Ext), "#" + hex(valueDigest(fallback))).next())
-                fail(CoreErrorCode::RecoveryRequired, "A protected listen has a different occurrence witness");
-        }
-        const auto extension = encodeNamed(Ext, fallback);
-        shared(Held, Ext, fallback, extension);
+        const bool hadFallback = existing && hasPriorFallbacks && Query(db, "SELECT 1 FROM fact WHERE side=1 AND kind=?1 AND key=?2",
+            rank(Ext), "#" + hex(valueDigest(fallback))).next();
+        const bool legacyOmission = !priorPlace && hadFallback;
+        if (existing && !compatibleField && !legacyOmission)
+            fail(CoreErrorCode::RecoveryRequired, "A protected listen has a different occurrence witness");
+
+        if (hadFallback || !useStandardField)
+            shared(Held, Ext, fallback, encodeNamed(Ext, fallback));
+        if (useStandardField) continue;
+
         auto current = decodeRecord(rows.bytes(2));
         auto &listen = *editMember(current, "listen");
-        eraseMember(listen, "occurrence");
+        if (marked(priorPlace)) setMember(listen, "occurrence", std::move(*priorPlace));
+        else eraseMember(listen, "occurrence");
         const auto raw = encodeNamed(Listen, listen);
         write(db, "UPDATE fact SET raw=?1 WHERE side=0 AND kind=?2 AND key=?3", ByteView(raw), rank(Listen), id);
     }

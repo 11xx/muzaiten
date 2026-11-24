@@ -263,6 +263,45 @@ def fixture(root):
     print("Verified isolated paired root, disclosure and retirements, held cut, delta chain and compact root")
 
 
+def disclosed_listen_places(root):
+    folder = root / "disclosure-recovery"
+    folder.mkdir(mode=0o700)
+    app = Installation(root / "disclosure-profile", folder)
+    seed = app.dump(app.write())
+    original = next(row for row in records(seed, "listen") if "occurrence" in row)
+    marker = {"$withheld": "private"}
+    retired_section = next(i for i, row in enumerate(seed) if row.get("section", {}).get("playlist") == app.retired)
+    missing_place = next(r["occurrence"]["id"] for r in seed[retired_section + 1:] if "occurrence" in r)
+    app.call("mutate", app.retired)
+    app.folder = root / "after-retirement"
+    app.folder.mkdir(mode=0o700)
+    carried = dict(original, id="listen_00000000000000000000000041")
+    external = dict(original, id="listen_00000000000000000000000042")
+    for listen in (carried, external):
+        app.call("observe-listen", "withhold-" + listen["id"], json.dumps(dict(listen, occurrence=marker)))
+    withheld = app.write()
+    withheld_listens = records(app.dump(withheld), "listen")
+    for listen in (carried, external):
+        assert dict(listen, occurrence=marker) in withheld_listens
+
+    app.call("observe-listen", "disclose-carried", json.dumps(carried))
+    app.call("observe-listen", "disclose-external", json.dumps(dict(external, occurrence=missing_place)))
+    disclosed = app.write()
+    assert disclosed["segments"][:-1] == withheld["segments"]
+    app.call("append")
+    app.write()
+    compacted = app.write("compact")
+    assert app.verify(compacted)["segments"] == compacted["segments"]
+    for point in (disclosed, compacted):
+        rows = app.dump(point)
+        assert carried in records(rows, "listen")
+        # A private witness keeps the disclosed ID where its target has no wire definition.
+        assert any(ext.get("about") == [external["id"]] and ext.get("value") == missing_place
+                   for ext in records(rows, "ext") if ext["kind"] == "org.muzaiten.recovery-listen-occurrence/1")
+        if len(point["segments"]) == 1:
+            assert dict(external, occurrence=marker) in records(rows, "listen")
+
+
 def uncompactable(root):
     folder = root / "nonrepresentable"
     folder.mkdir(mode=0o700)
@@ -350,6 +389,7 @@ with TemporaryDirectory(prefix="checkpoint-") as temporary:
     root = Path(temporary)
     fixture(root)
     if not landing:
+        disclosed_listen_places(root)
         uncompactable(root)
         interrupted_first_root(root)
         concurrent_publishers(root)
