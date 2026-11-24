@@ -417,6 +417,10 @@ current. If rollover is refused, the previous chain remains recoverable.
 to replace an existing file. It reports a refusal when the selected content
 requires ancestor material.
 
+The desktop watches the verified manifest and its segments. If a file is removed,
+replaced or edited, the status leaves **Current** until the chain verifies
+again. The last successful verification time remains visible during a failure.
+
 **Restore…** verifies the points in a recovery folder and identifies each by
 installation, generation and SHA-256. Choosing a prefix requires accepting
 the later material it omits. Restoring to a new isolated installation creates

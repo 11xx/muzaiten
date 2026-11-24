@@ -1,5 +1,6 @@
 #include "domain/Checkpoint.h"
 
+#include "core/ScanReadWitness.h"
 #include "domain/CheckpointInventory.h"
 #include "musicdata/DocumentReadInternal.h"
 #include "musicdata/TransformIO.h"
@@ -950,6 +951,19 @@ struct Publication {
     std::unique_ptr<CheckpointInventory> inventory;
 };
 
+auto checkpointFileVersions(const fs::path &directory, const CheckpointManifest &manifest)
+{
+    std::map<fs::path, ScanReadWitness> files;
+    const auto observe = [&](const fs::path &path) {
+        const auto version = scanPathWitness(path.native());
+        if (!version) fail(CoreErrorCode::RecoveryRequired, "A checkpoint file is unavailable");
+        files.emplace(path, *version);
+    };
+    observe(directory / manifestName);
+    for (const auto &segment : manifest.segments) observe(segmentPath(directory, segment));
+    return files;
+}
+
 void writeCheckpoint(Publication &work, const PairedCut &cut, const std::function<bool()> &stop)
 {
     auto &next = work.outcome.manifest;
@@ -974,10 +988,13 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
     auto &inventory = *work.inventory;
     const auto verifyStart = Clock::now();
     if (prior) {
+        work.outcome.verifiedFiles = checkpointFileVersions(directory, *prior);
         TransformContext previous(settings);
         inventory.replay([&](auto &observer) {
             prior->localListener = verifyChain(directory, *prior, previous, nullptr, &observer);
         });
+        if (checkpointFileVersions(directory, *prior) != work.outcome.verifiedFiles)
+            fail(CoreErrorCode::RecoveryRequired, "Checkpoint files changed during verification");
         if (!prior->localListener.empty() && prior->localListener != next.localListener)
             fail(CoreErrorCode::RecoveryRequired, "The published checkpoint belongs to a different listener");
     }
@@ -1082,6 +1099,14 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
     });
     work.outcome.published = true;
     pending.reclaim(next);
+    auto published = checkpointFileVersions(directory, next);
+    for (const auto &segment : next.segments) {
+        const auto path = segmentPath(directory, segment);
+        const auto priorVersion = work.outcome.verifiedFiles.find(path);
+        if (priorVersion != work.outcome.verifiedFiles.end() && priorVersion->second != published.at(path))
+            fail(CoreErrorCode::RecoveryRequired, "A retained checkpoint segment changed during publication");
+    }
+    work.outcome.verifiedFiles = std::move(published);
 }
 
 }

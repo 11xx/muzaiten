@@ -1,4 +1,5 @@
 #include "app/RecoveryFolder.h"
+#include "core/ScanReadWitness.h"
 
 #include "app/StorePathChecks.h"
 #include "domain/CoreStore.h"
@@ -139,6 +140,7 @@ RecoveryFolder::RecoveryFolder(DomainCoordinator &owner, AppPaths::Profile profi
     m_timer.setTimerType(Qt::PreciseTimer);
     connect(&m_timer, &QTimer::timeout, this, &RecoveryFolder::start);
     connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, &RecoveryFolder::destinationChanged);
+    connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, &RecoveryFolder::destinationChanged);
     QDBusConnection::systemBus().connect(u"org.freedesktop.login1"_s, u"/org/freedesktop/login1"_s,
         u"org.freedesktop.login1.Manager"_s, u"PrepareForSleep"_s, this, SLOT(prepareForSleep(bool)));
     try {
@@ -205,6 +207,7 @@ QString RecoveryFolder::choose(const QString &parent)
             {u"identity"_s, identity}};
         if (!save(choice)) return u"Cannot save the recovery folder choice."_s;
         m_choice = choice;
+        m_fileVersions.clear();
         m_owner.observeDurableFrontiers(this, [this](const Cut &cut) { observe(cut); });
         m_live = m_owner.currentCut();
         m_lastPoint = {};
@@ -226,6 +229,7 @@ QString RecoveryFolder::decline()
     const QJsonObject choice{{u"decision"_s, u"declined"_s}};
     if (!save(choice)) return u"Cannot save the recovery folder choice."_s;
     m_choice = choice;
+    m_fileVersions.clear();
     m_owner.observeDurableFrontiers(nullptr, {});
     m_lastPoint = {};
     m_verified.reset();
@@ -240,6 +244,15 @@ QString RecoveryFolder::decline()
 
 void RecoveryFolder::watchDestination()
 {
+    QStringList files;
+    for (const auto &[file, version] : m_fileVersions)
+        if (version) files.append(nativeName(file));
+    const auto watchedFiles = m_watcher.files();
+    for (const auto &entry : watchedFiles)
+        if (!files.contains(entry)) m_watcher.removePath(entry);
+    for (const auto &file : files)
+        if (!watchedFiles.contains(file)) m_watcher.addPath(file);
+
     const auto path = pathOf(m_choice);
     if (path.isEmpty()) {
         if (!m_watcher.directories().isEmpty()) m_watcher.removePaths(m_watcher.directories());
@@ -263,6 +276,10 @@ void RecoveryFolder::watchDestination()
         directory = QFileInfo(directory).absolutePath();
     QStringList wanted{directory};
     if (QFileInfo(path).isDir()) wanted.append(path);
+    if (!m_fileVersions.empty()) {
+        const auto lineage = nativeName(m_fileVersions.begin()->first.parent_path());
+        if (QFileInfo(lineage).isDir()) wanted.append(lineage);
+    }
     const auto watched = m_watcher.directories();
     for (const auto &entry : watched)
         if (!wanted.contains(entry)) m_watcher.removePath(entry);
@@ -284,18 +301,35 @@ CoreResult<CheckpointDirectoryIdentity> RecoveryFolder::destination() const
     }
 }
 
+bool RecoveryFolder::refreshFileVersions()
+{
+    bool changed = false;
+    for (auto &[file, version] : m_fileVersions) {
+        const auto observed = scanPathWitness(file.native());
+        if (observed != version) {
+            version = observed;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
 void RecoveryFolder::destinationChanged()
 {
     if (m_stopped || pathOf(m_choice).isEmpty()) return;
     const auto selected = destination();
-    if (selected && m_unavailable) {
+    if (selected) {
+        const bool changedFiles = refreshFileVersions();
+        // A rename can retire a file watch after the directory event has
+        // already reported its replacement.
+        watchDestination();
+        if (!changedFiles && !m_unavailable) return;
         m_verified.reset();
         m_unavailable = false;
         m_error.clear();
-        watchDestination();
         markDirty(true);
         emit changed();
-    } else if (!selected) {
+    } else {
         m_timer.stop();
         const auto error = QString::fromStdString(selected.error().detail);
         const bool changedStatus = !m_unavailable || m_error != error;
@@ -377,6 +411,17 @@ void RecoveryFolder::finish(CoreResult<CheckpointOutcome> result)
 {
     m_job.reset();
     if (m_stopped) return;
+    if (result) {
+        m_fileVersions.clear();
+        for (const auto &[file, version] : result->verifiedFiles) m_fileVersions.emplace(file, version);
+        watchDestination();
+        if (refreshFileVersions()) {
+            result = std::unexpected(CoreError{CoreErrorCode::RecoveryRequired, "Checkpoint files changed after verification"});
+            m_verified.reset();
+            watchDestination();
+            markDirty();
+        }
+    }
     if (result) {
         m_verified = result->manifest.cut;
         m_lastPoint = pointStatus(result->manifest);
