@@ -15,6 +15,7 @@ struct ReaderOptions {
     StructureOptions structure;
     std::size_t retainedBudget = 128 * 1024 * 1024;
     std::optional<RevisionIdentity> currentRevision;
+    std::function<bool()> cancelled;
 };
 
 struct ClaimDiagnostic {

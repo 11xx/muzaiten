@@ -32,6 +32,7 @@ private:
     std::streambuf &source;
     std::uint64_t &count;
     std::uint64_t limit;
+    bool first = true;
     const std::function<bool()> &cancelled;
     std::array<char, 16384> buffer;
 };

@@ -86,6 +86,7 @@ add_library(muzaiten_musicdata STATIC
     src/musicdata/SharingProjection.cpp
     src/musicdata/ReaderRules.cpp
     src/musicdata/PlaylistHistory.cpp
+    src/musicdata/PortableInput.cpp
     src/musicdata/Twin.cpp
     src/musicdata/TypeId.cpp
     "${MUZAITEN_MUSICDATA_SCHEMA}"
@@ -933,6 +934,7 @@ add_library(muzaiten_domain STATIC
     src/domain/PairProtocol.cpp
     src/domain/Checkpoint.cpp
     src/domain/CheckpointInventory.cpp
+    src/domain/PortableStage.cpp
     src/domain/Catalogue.cpp
     src/domain/CoreAssertions.cpp
     src/domain/CoreViews.cpp
