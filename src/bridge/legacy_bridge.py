@@ -361,6 +361,62 @@ def map_history(builder, history):
     return result
 
 
+def map_imported_history(builder, history):
+    streams = {}
+    summary = {"keyed_rows": 0, "unkeyed_rows": 0, "aggregate_rows": 0}
+
+    def stream(key, kind):
+        if key not in streams:
+            streams[key] = builder.add("history", list(key), listener=builder.listener, kind=kind)
+        return streams[key]
+
+    def matched(path):
+        return builder.paths.get(local_path(path)) if path else None
+
+    for row in rows(history, "SELECT * FROM imported_listens ORDER BY id"):
+        columns = dict(row)
+        source = row["source"]
+        account = columns.get("provider_account")
+        coordinate = columns.get("provider_row")
+        if account is not None and coordinate is not None:
+            lineage = stream(("provider-import", source, account), "imported")
+            key = ["provider-import", source, account, coordinate]
+            witness = "provider-row"
+            summary["keyed_rows"] += 1
+        else:
+            lineage = stream(("legacy-import", source), "bridge")
+            key = ["imported_listens", row["id"]]
+            witness = "bridge"
+            summary["unkeyed_rows"] += 1
+            for field in ("provider_account", "provider_row", "provider_evidence"):
+                if columns.get(field) is None:
+                    columns.pop(field, None)
+        if columns.get("provider_evidence") is not None:
+            columns["provider_evidence"] = {"$bytes": columns["provider_evidence"].hex()}
+        utc = row["listened_at"] * 1000
+        display = {name: row[name] for name in ("title", "artist", "album") if row[name] is not None}
+        source_file = matched(row["matched_track_path"])
+        fields = {"recording": source_file["recording"]} if source_file else {}
+        listen = builder.add("listen", key, history=lineage, origin=builder.origin, witness=witness,
+                             at={"utc": utc, "precision": "second", "anchor": "start"}, display=display, **fields)
+        builder.evidence(listen, "org.muzaiten.native-row/1",
+                         {"table": "imported_listens", "rowid": row["id"], "columns": columns}, at=utc)
+
+    for row in rows(history, "SELECT * FROM playcount_baselines ORDER BY source, artist, title"):
+        lineage = stream(("legacy-aggregate", row["source"]), "bridge")
+        utc = row["synced_at"] * 1000
+        value = {"source": row["source"], "artist": row["artist"], "title": row["title"],
+                 "count": row["count"], "synced_at": utc}
+        if row["mb_recording_id"]:
+            value["recording_mbid"] = row["mb_recording_id"]
+        source_file = matched(row["matched_track_path"])
+        if source_file:
+            value["recording"] = source_file["recording"]
+        builder.evidence(lineage, "aggregate-count/1", value, at=utc)
+        summary["aggregate_rows"] += 1
+    return summary
+
+
 def delivery_preview(library, history, listens):
     optional = library.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='scrobbler_session_routes'").fetchone()
     routes = {row["id"]: row["backend"] for row in rows(library, "SELECT * FROM scrobbler_session_routes")} if optional else {}
@@ -411,6 +467,7 @@ def convert(args):
         playlist_ids = map_playlists(builder, playlists)
         map_state(builder, state, playlist_ids)
         listens = map_history(builder, history)
+        imported_history = map_imported_history(builder, history)
         delivery = delivery_preview(library, history, listens)
     staged = args.work / "sealed.mlb"
     document = "".join(twin(record) + "\n" for record in builder.document()).encode()
@@ -422,7 +479,7 @@ def convert(args):
     os.link(staged, args.output)
     staged.unlink()
     return {"source": files, "ratings": ratings, "identities": builder.paths, "mbid_candidates": candidates,
-            "delivery": delivery,
+            "delivery": delivery, "imported_history": imported_history,
             "digest": digest}
 
 

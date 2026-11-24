@@ -136,7 +136,15 @@ def open_copies(stack, copy):
         if name == "library.sqlite" and actual == "18":
             raise ValueError("library schema 18 requires a preparatory release on a separately verified copy")
         playlist_v4 = name == "playlists.sqlite" and actual == "4"
-        require(actual == str(expected) or playlist_v4, f"unsupported schema: {name} {actual}")
+        history_v9 = name == "history.sqlite" and actual == "9"
+        require(actual == str(expected) or playlist_v4 or history_v9, f"unsupported schema: {name} {actual}")
+        if name == "history.sqlite":
+            columns = [row[1] for row in db.execute("PRAGMA table_info(imported_listens)")]
+            expected_columns = ["id", "source", "listened_at", "title", "artist", "album",
+                                "mb_recording_id", "matched_track_path"]
+            if history_v9:
+                expected_columns += ["provider_account", "provider_row", "provider_evidence"]
+            require(columns == expected_columns, f"unsupported history import layout: {actual}")
         db.row_factory = sqlite3.Row
         stores[name] = db
     return tuple(stores.values())

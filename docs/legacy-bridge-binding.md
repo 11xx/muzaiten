@@ -12,7 +12,7 @@ lifetime.
 | --- | --- | --- |
 | `Database` | Library 19 from `schema_migrations` | Local tracks, file links, rating snapshots, scan observations, pending mirrors, and track flags. |
 | `PlaylistDatabase` | Playlists 4 or 5 from `schema_migrations` | Native playlist rows and ordered occurrences, including a missing item and repeated membership. |
-| `ListenHistoryStore` | History 8 from `meta.schemaVersion` | Completed listens, playback events, rating acts and their context. Delivery rows have a separate private preview. |
+| `ListenHistoryStore` | History 8 or 9 from `meta.schemaVersion` | Completed listens, playback events, rating acts, provider observations, and aggregate playcounts. Delivery rows have a separate private preview. |
 | `SettingsStore` | State 1 from `meta.schemaVersion` | Current queue structure and cursor, saved queue snapshots and their source playlist. |
 
 The private occurrence extension retains each source playlist row. A schema 5
@@ -50,6 +50,15 @@ rows keeps their occurrence IDs and produces a different playlist revision.
 Queue slots lack row IDs, so their occurrence identity includes their
 position and original file coordinate. The local destination generation has
 a separate identity.
+
+## Imported history
+
+A keyed History 9 row retains its source, account, provider coordinate and
+private evidence as a byte string containing UTF-8 JSON. History 8 rows and upgraded rows with empty coordinates
+retain their database row IDs in a bridge lineage. They carry the available
+display and recording evidence. The number and provenance of rows discarded
+before capture are unknown. An imported row or aggregate baseline creates
+zero delivery rows. Baselines remain private evidence on a history lineage.
 
 ## Rating reconstruction
 
