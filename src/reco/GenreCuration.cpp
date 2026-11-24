@@ -2,6 +2,7 @@
 
 #include "core/GenreTags.h"
 #include "db/Database.h"
+#include "reco/SelectedRadioLibrary.h"
 
 #include <QHash>
 #include <QRegularExpression>
@@ -55,38 +56,39 @@ AliasValidation validateAlias(const QString &alias, const QString &canonical)
     return result;
 }
 
-QString canonicalGenreInput(Database &db, const QString &genre, QString *error)
+muzaiten::domain::GenreSettings legacySettings(const Database &db)
 {
-    if (error != nullptr) {
-        error->clear();
-    }
-    const QString folded = GenreTags::folded(genre);
-    const QString canonical = GenreTags::canonical(folded, db.genreAliases());
-    if (canonical.isEmpty()) {
-        if (error != nullptr) {
-            *error = QStringLiteral("Genre is required");
+    return {db.genreAliases(), db.ignoredRadioGenres()};
+}
+
+QString editLegacySettings(Database &db, const muzaiten::domain::GenreSettingsEdit &edit, QString &error)
+{
+    using namespace muzaiten::domain;
+    if (const auto *alias = std::get_if<EditGenreAlias>(&edit)) {
+        if ((!alias->previousAlias.isEmpty() && alias->previousAlias != alias->alias
+                && !db.removeGenreAlias(alias->previousAlias))
+            || !(alias->canonical ? db.setGenreAlias(alias->alias, *alias->canonical) : db.removeGenreAlias(alias->alias))) {
+            error = db.lastError();
+            return {};
         }
+        return alias->alias;
+    }
+    const auto &change = std::get<EditIgnoredRadioGenre>(edit);
+    const auto folded = GenreTags::folded(change.genre);
+    const auto canonical = change.resolveAlias ? GenreTags::canonical(folded, db.genreAliases()) : folded;
+    if (!db.setRadioGenreIgnored(canonical, change.ignored)) {
+        error = db.lastError();
         return {};
     }
     return canonical;
 }
 
-QVector<ReportRow> buildReportRows(Database &db, int *taggedTrackTotal)
-{
-    int total = 0;
-    const QHash<QString, int> counts = db.genreTrackCounts(&total);
-    if (taggedTrackTotal != nullptr) {
-        *taggedTrackTotal = total;
-    }
+namespace {
 
-    return buildReportRows(db, counts, total, [&db](const QString &genre) { return db.sampleArtistsForGenre(genre, 3); });
-}
-
-QVector<ReportRow> buildReportRows(const Database &db, const QHash<QString, int> &counts, int total,
+QVector<ReportRow> report(const muzaiten::domain::GenreSettings &settings, const QHash<QString, int> &counts, int total,
     const std::function<QStringList(const QString &)> &sampleArtists)
 {
-    const QHash<QString, QString> aliases = db.genreAliases();
-    const QSet<QString> ignored = db.ignoredRadioGenres();
+    const auto &[aliases, ignored] = settings;
     QHash<QString, int> canonicalDf;
     for (auto it = counts.cbegin(); it != counts.cend(); ++it) {
         const QString canonical = GenreTags::canonical(it.key(), aliases);
@@ -160,6 +162,45 @@ QVector<ReportRow> buildReportRows(const Database &db, const QHash<QString, int>
         return QString::compare(a.genre, b.genre, Qt::CaseInsensitive) < 0;
     });
     return rows;
+}
+
+}
+
+QVector<ReportRow> buildReportRows(Database &db, int *taggedTrackTotal)
+{
+    int total = 0;
+    const auto counts = db.genreTrackCounts(&total);
+    if (taggedTrackTotal) *taggedTrackTotal = total;
+    return report(legacySettings(db), counts, total, [&db](const QString &genre) {
+        return db.sampleArtistsForGenre(genre, 3);
+    });
+}
+
+muzaiten::domain::CoreResult<QVector<ReportRow>> buildReportRows(const muzaiten::domain::CoreStore &core,
+    const Database &library, const muzaiten::domain::GenreSettings &settings, int *taggedTrackTotal)
+{
+    const auto files = SelectedRadioLibrary::read(core, library);
+    if (!files) return std::unexpected(files.error());
+    int total = 0;
+    QHash<QString, int> counts;
+    QHash<QString, QSet<QString>> artists;
+    for (const auto &file : *files) {
+        const QSet<QString> genres(file.foldedGenres.begin(), file.foldedGenres.end());
+        if (!genres.isEmpty()) ++total;
+        for (const auto &genre : genres) {
+            ++counts[genre];
+            if (!file.track.artistName.isEmpty()) artists[genre].insert(file.track.artistName);
+        }
+    }
+    if (taggedTrackTotal) *taggedTrackTotal = total;
+    return report(settings, counts, total, [&](const QString &genre) {
+        auto sample = artists.value(genre).values();
+        std::ranges::sort(sample, [](const QString &left, const QString &right) {
+            const int order = left.compare(right, Qt::CaseInsensitive);
+            return order ? order < 0 : left < right;
+        });
+        return sample.mid(0, 3);
+    });
 }
 
 } // namespace GenreCuration

@@ -126,3 +126,9 @@ add_test(NAME test_domain_portable_scopes
         "$<TARGET_FILE:muzaitenctl>" "$<TARGET_FILE:test_domain_paired_caller>"
         "$<TARGET_FILE:test_domain_core_caller>" "$<TARGET_FILE:mdm-conform>" "$<TARGET_FILE:test_musicdata_codec>")
 set_tests_properties(test_domain_portable_scopes PROPERTIES TIMEOUT 120)
+
+add_test(NAME test_domain_checkpoint_genre_settings
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_genre_settings.py"
+        "$<TARGET_FILE:test_domain_checkpoint_caller>" "$<TARGET_FILE:test_domain_core_caller>"
+        "$<TARGET_FILE:muzaitenctl>" "$<TARGET_FILE:mdm-conform>" "$<TARGET_FILE:muzaiten>")
+set_tests_properties(test_domain_checkpoint_genre_settings PROPERTIES TIMEOUT 40)

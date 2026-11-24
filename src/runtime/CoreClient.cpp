@@ -293,6 +293,25 @@ void CoreClient::exportPortable(QObject *context, muzaiten::domain::ExportPortab
     });
 }
 
+void CoreClient::editGenreSettings(QObject *context, muzaiten::domain::GenreSettingsEdit edit,
+    std::function<void(QString)> done)
+{
+    const auto finish = [context = QPointer(context), done = std::move(done)](QString error) {
+        if (!context) return;
+        QMetaObject::invokeMethod(context, [context, done, error = std::move(error)] {
+            if (context) done(error);
+        }, Qt::QueuedConnection);
+    };
+    query(context, [edit = std::move(edit), finish](AppCore &core) mutable {
+        core.editGenreSettings(std::move(edit), &core, [finish](auto result) {
+            finish(result ? QString{} : QString::fromStdString(result.error().detail));
+        });
+        return QJsonObject{};
+    }, [finish](Async::Result<QJsonObject> result) {
+        if (!result.ok()) finish(result.error.message);
+    });
+}
+
 void CoreClient::submitPlaylist(QObject *context, muzaiten::domain::PlaylistCommand command,
     std::function<void(QString, QStringList, QString)> done)
 {

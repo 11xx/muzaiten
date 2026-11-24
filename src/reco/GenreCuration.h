@@ -1,5 +1,7 @@
 #pragma once
 
+#include "domain/CoreStore.h"
+
 #include <functional>
 
 #include <QVector>
@@ -29,9 +31,10 @@ struct ReportRow {
 };
 
 AliasValidation validateAlias(const QString &alias, const QString &canonical);
-QString canonicalGenreInput(Database &db, const QString &genre, QString *error = nullptr);
+muzaiten::domain::GenreSettings legacySettings(const Database &db);
+QString editLegacySettings(Database &db, const muzaiten::domain::GenreSettingsEdit &edit, QString &error);
 QVector<ReportRow> buildReportRows(Database &db, int *taggedTrackTotal = nullptr);
-QVector<ReportRow> buildReportRows(const Database &db, const QHash<QString, int> &counts, int total,
-    const std::function<QStringList(const QString &)> &sampleArtists);
+muzaiten::domain::CoreResult<QVector<ReportRow>> buildReportRows(const muzaiten::domain::CoreStore &core,
+    const Database &library, const muzaiten::domain::GenreSettings &settings, int *taggedTrackTotal = nullptr);
 
 } // namespace GenreCuration

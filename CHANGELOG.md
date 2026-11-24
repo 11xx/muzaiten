@@ -33,6 +33,10 @@
   loading record bodies, so unrelated catalogue data does not exhaust their
   export budget.
 
+- Selected generations keep their own genre aliases and radio exclusions.
+  Private checkpoints preserve those settings, including removals, for
+  own-library restore.
+
 - `muzaitenctl checkpoint discover` and `checkpoint inspect` identify verified
   recovery points even when both original stores are missing. Discovery shows
   the available lineages, retained points or intact prefixes after damage,

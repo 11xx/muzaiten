@@ -4245,7 +4245,7 @@ void MainWindow::jumpToTrackInfoAlbum(const QString &artistName, const QString &
     }
 }
 
-void MainWindow::showGenreCuration() { GenreCurationDialog dialog(m_libraryReader, m_libraryWriter, this); dialog.exec(); }
+void MainWindow::showGenreCuration() { GenreCurationDialog dialog(m_libraryReader, m_libraryWriter, m_core, this); dialog.exec(); }
 
 
 void MainWindow::showRadioCustomization()

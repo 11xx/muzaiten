@@ -604,6 +604,13 @@ listen bodies. The native listen lookup resolves a concrete standard field
 first, then uses its validated sidecar. A withheld field and its private
 recovery witness can coexist. Draft-4 checkpoints preserve both forms.
 
+Core schema 20 holds genre aliases and ignored radio genres for the selected
+generation. A fresh restore adopts the last complete genre settings payload
+in the verified chain. A payload with empty lists represents explicit
+removal. A chain with no payload has no genre settings to apply. The legacy
+library owns its own separate genre settings. Ordinary import and sharing
+carry no operational genre configuration.
+
 The fresh pair adopts the checkpoint's queue documents and cursors. Scoped
 passages retain their source digests and original bodies. Each proposed order
 is stored under its original playlist and digest. Runtime observations are
@@ -613,6 +620,10 @@ Provider credentials, operational receipts, report associations and grants
 are outside the restored runtime state.
 
 Publication takes place after cold store reads, a settled paired cut check,
-and syncing the receipt, databases and staging directories. The destination
-parent is synced after a single no-replace rename. The pre-existing profile
-retains its own generation selection.
+and syncing the receipt, databases and staging directories. Before allocating
+the staged pair, the worker records exact staging ownership (directory leaf,
+device, inode and minted generation) under the parent lock and reclaims only
+an interrupted owned stage on the next attempt without scanning by prefix or
+touching unrelated siblings or published destinations. The destination parent
+is synced after a single no-replace rename and the ownership record is cleared.
+The pre-existing profile retains its own generation selection.

@@ -7,12 +7,14 @@
 #include "musicdata/TransformRecords.h"
 
 #include <QFile>
-#include <QTemporaryDir>
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace muzaiten::domain {
@@ -23,11 +25,15 @@ using namespace musicdata;
 namespace fs = std::filesystem;
 
 constexpr auto receiptName = "checkpoint-restore.cbor";
+constexpr auto stageOwnerName = ".muzaiten-restore.owner";
+constexpr auto stageOwnerTempName = ".muzaiten-restore.owner.tmp";
+constexpr std::string_view stagePrefix = ".muzaiten-restore-";
 
 struct Descriptor {
     explicit Descriptor(int descriptor) : fd(descriptor) {}
     ~Descriptor() { if (fd >= 0) ::close(fd); }
     Descriptor(const Descriptor &) = delete;
+    Descriptor &operator=(const Descriptor &) = delete;
     int fd;
 };
 
@@ -48,12 +54,331 @@ void sync(int fd)
     if (::fsync(fd) != 0) ioFailure("Cannot sync restored profile");
 }
 
-void privateDirectory(int fd)
+struct stat privateDirectory(int fd)
 {
     struct stat info{};
     if (::fstat(fd, &info) != 0 || !S_ISDIR(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 077))
         fail(CoreErrorCode::UnsafePath, "Restore requires a private directory owned by the caller");
+    return info;
 }
+
+void writePrivateFileAt(int directoryFd, const char *name, ByteView raw, const char *errorMessage)
+{
+    const Descriptor file(::openat(directoryFd, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
+    if (file.fd < 0) ioFailure(errorMessage);
+    for (std::size_t offset = 0; offset < raw.size();) {
+        const auto count = ::write(file.fd, raw.data() + offset, raw.size() - offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) ioFailure(errorMessage);
+        offset += static_cast<std::size_t>(count);
+    }
+    sync(file.fd);
+}
+
+std::optional<Bytes> readPrivateFileAt(int directoryFd, const char *name, std::size_t maxBytes, CoreErrorCode onUnsafe,
+    const char *unsafeMessage)
+{
+    const Descriptor file(::openat(directoryFd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+    if (file.fd < 0) {
+        if (errno == ENOENT) return std::nullopt;
+        fail(onUnsafe, unsafeMessage);
+    }
+    struct stat info{};
+    if (::fstat(file.fd, &info) != 0 || !S_ISREG(info.st_mode)
+        || info.st_uid != geteuid() || info.st_nlink != 1 || (info.st_mode & 077)
+        || info.st_size <= 0 || static_cast<std::uint64_t>(info.st_size) > maxBytes)
+        fail(onUnsafe, unsafeMessage);
+    Bytes raw(static_cast<std::size_t>(info.st_size));
+    for (std::size_t offset = 0; offset < raw.size();) {
+        const auto count = ::read(file.fd, raw.data() + offset, raw.size() - offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) fail(CoreErrorCode::Storage, "Cannot read restore metadata file");
+        offset += static_cast<std::size_t>(count);
+    }
+    return raw;
+}
+
+struct FreshStageOwner {
+    std::string stage, target, generation, operation;
+    std::uint64_t dev = 0, ino = 0;
+};
+
+Value freshStageOwnerValue(const FreshStageOwner &owner)
+{
+    auto body = object();
+    setMember(body, "version", Value{std::uint64_t(1)});
+    setMember(body, "kind", stringValue("fresh-profile"));
+    setMember(body, "stage", stringValue(owner.stage));
+    setMember(body, "dev", Value{owner.dev});
+    setMember(body, "ino", Value{owner.ino});
+    setMember(body, "target", stringValue(owner.target));
+    setMember(body, "generation", stringValue(owner.generation));
+    setMember(body, "operation", stringValue(owner.operation));
+    return body;
+}
+
+std::uint64_t requiredUnsigned(const Value &body, std::string_view key, const char *message)
+{
+    const auto *value = get<std::uint64_t>(member(body, key));
+    if (!value) fail(CoreErrorCode::UnsafePath, message);
+    return *value;
+}
+
+bool validLeafName(std::string_view name)
+{
+    return !name.empty() && name != "." && name != ".." && !name.contains('/');
+}
+
+FreshStageOwner decodeFreshStageOwner(ByteView raw)
+{
+    const auto saved = decodeRecord(raw, 32768);
+    FreshStageOwner owner{
+        std::string(textMember(saved, "stage")),
+        std::string(textMember(saved, "target")),
+        std::string(textMember(saved, "generation")),
+        std::string(textMember(saved, "operation")),
+        requiredUnsigned(saved, "dev", "Invalid restore staging owner device"),
+        requiredUnsigned(saved, "ino", "Invalid restore staging owner inode")
+    };
+    if (textMember(saved, "kind") != "fresh-profile" || !validLeafName(owner.stage)
+        || !owner.stage.starts_with(stagePrefix) || !validLeafName(owner.target)
+        || owner.operation.empty() || !GenerationId::parse(owner.generation)
+        || (owner.dev == 0) != (owner.ino == 0)
+        || !std::ranges::equal(encodeRecord(freshStageOwnerValue(owner)), raw))
+        fail(CoreErrorCode::UnsafePath, "Invalid restore staging ownership record");
+    return owner;
+}
+
+void writeFreshStageOwner(int parentFd, const FreshStageOwner &owner)
+{
+    const auto raw = encodeRecord(freshStageOwnerValue(owner));
+    writePrivateFileAt(parentFd, stageOwnerTempName, raw, "Cannot record restore staging ownership");
+    if (::renameat(parentFd, stageOwnerTempName, parentFd, stageOwnerName) != 0)
+        ioFailure("Cannot publish restore staging ownership");
+    sync(parentFd);
+}
+
+void clearFreshStageOwner(int parentFd, bool syncParent)
+{
+    if (::unlinkat(parentFd, stageOwnerName, 0) != 0 && errno != ENOENT)
+        ioFailure("Cannot remove restore staging ownership");
+    if (::unlinkat(parentFd, stageOwnerTempName, 0) != 0 && errno != ENOENT)
+        ioFailure("Cannot remove temporary restore staging ownership");
+    if (syncParent) sync(parentFd);
+}
+
+void checkOwnedFileStat(const struct stat &info, bool strictPrivate = false)
+{
+    const mode_t forbidden = strictPrivate ? 077 : (S_IWGRP | S_IWOTH);
+    if (!S_ISREG(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & forbidden) || info.st_nlink != 1)
+        fail(CoreErrorCode::UnsafePath, "Unexpected file in interrupted restore staging directory");
+}
+
+bool allowedGenerationFile(std::string_view name)
+{
+    for (const std::string_view base : {"core.sqlite", "history.sqlite"}) {
+        if (name == base) return true;
+        if (name.starts_with(base)) {
+            const auto suffix = name.substr(base.size());
+            if (suffix == "-wal" || suffix == "-shm" || suffix == "-journal" || suffix == ".lock"
+                || suffix == ".accepted" || suffix.starts_with(".accepted."))
+                return true;
+        }
+    }
+    return name == "activation-receipt.cbor";
+}
+
+void removeOwnedDirectoryContents(int directoryFd, const std::function<void(std::string_view, bool, int)> &visitChild)
+{
+    const int duplicate = ::dup(directoryFd);
+    if (duplicate < 0) ioFailure("Cannot enumerate restore staging directory");
+    DIR *stream = ::fdopendir(duplicate);
+    if (!stream) {
+        ::close(duplicate);
+        ioFailure("Cannot read restore staging directory");
+    }
+    struct Guard {
+        DIR *dir;
+        ~Guard() { ::closedir(dir); }
+    } guard{stream};
+
+    std::vector<std::pair<std::string, bool>> entries;
+    errno = 0;
+    while (auto *entry = ::readdir(stream)) {
+        const std::string_view name(entry->d_name);
+        if (name == "." || name == "..") continue;
+        struct stat info{};
+        if (::fstatat(directoryFd, entry->d_name, &info, AT_SYMLINK_NOFOLLOW) != 0)
+            ioFailure("Cannot inspect interrupted restore staging entry");
+        if (S_ISDIR(info.st_mode)) {
+            if (info.st_uid != geteuid() || (info.st_mode & 077))
+                fail(CoreErrorCode::UnsafePath, "Interrupted restore staging directory is not private");
+            entries.emplace_back(name, true);
+        } else {
+            checkOwnedFileStat(info);
+            entries.emplace_back(name, false);
+        }
+        errno = 0;
+    }
+    if (errno != 0) ioFailure("Cannot scan interrupted restore staging directory");
+    for (const auto &[name, isDir] : entries) {
+        if (isDir) {
+            const Descriptor child(::openat(directoryFd, name.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+            if (child.fd < 0) fail(CoreErrorCode::UnsafePath, "Cannot open interrupted restore staging subdirectory");
+            privateDirectory(child.fd);
+            visitChild(name, true, child.fd);
+            if (::unlinkat(directoryFd, name.c_str(), AT_REMOVEDIR) != 0)
+                ioFailure("Cannot remove interrupted restore staging subdirectory");
+        } else {
+            visitChild(name, false, -1);
+            if (::unlinkat(directoryFd, name.c_str(), 0) != 0)
+                ioFailure("Cannot remove interrupted restore staging file");
+        }
+    }
+}
+
+void removeOwnedGenerationDir(int generationFd)
+{
+    removeOwnedDirectoryContents(generationFd, [](std::string_view name, bool isDir, int) {
+        if (isDir || !allowedGenerationFile(name))
+            fail(CoreErrorCode::UnsafePath, "Unexpected entry in interrupted restore generation");
+    });
+}
+
+void removeOwnedFreshStage(int parentFd, const FreshStageOwner &owner)
+{
+    const Descriptor stageFd(::openat(parentFd, owner.stage.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    if (stageFd.fd < 0) {
+        if (errno == ENOENT) return;
+        fail(CoreErrorCode::UnsafePath, "Cannot open interrupted restore staging directory");
+    }
+    const auto info = privateDirectory(stageFd.fd);
+    if (owner.dev == 0 && owner.ino == 0) {
+        if (::unlinkat(parentFd, owner.stage.c_str(), AT_REMOVEDIR) != 0) {
+            if (errno == ENOTEMPTY || errno == EEXIST)
+                fail(CoreErrorCode::UnsafePath, "Interrupted restore staging directory is unexpectedly populated");
+            ioFailure("Cannot remove empty interrupted restore staging directory");
+        }
+        return;
+    }
+    if (static_cast<std::uint64_t>(info.st_dev) != owner.dev || static_cast<std::uint64_t>(info.st_ino) != owner.ino)
+        fail(CoreErrorCode::UnsafePath, "Restore staging directory does not match its ownership record");
+    const auto lockName = owner.generation + ".lock";
+    removeOwnedDirectoryContents(stageFd.fd, [&](std::string_view topName, bool topDir, int topFd) {
+        if (!topDir) {
+            if (topName != receiptName)
+                fail(CoreErrorCode::UnsafePath, "Unexpected file in interrupted restore stage");
+            return;
+        }
+        if (topName == "state" || topName == "cache" || topName == "config") {
+            removeOwnedDirectoryContents(topFd, [](std::string_view, bool, int) {
+                fail(CoreErrorCode::UnsafePath, "Unexpected entry in interrupted restore profile");
+            });
+            return;
+        }
+        if (topName != "data")
+            fail(CoreErrorCode::UnsafePath, "Unexpected directory in interrupted restore stage");
+        removeOwnedDirectoryContents(topFd, [&](std::string_view dataName, bool dataDir, int dataFd) {
+            if (!dataDir || dataName != "generations")
+                fail(CoreErrorCode::UnsafePath, "Unexpected entry in interrupted restore data directory");
+            removeOwnedDirectoryContents(dataFd, [&](std::string_view genName, bool genDir, int genFd) {
+                if (genDir) {
+                    if (genName != owner.generation)
+                        fail(CoreErrorCode::UnsafePath, "Unexpected generation in interrupted restore stage");
+                    removeOwnedGenerationDir(genFd);
+                } else if (genName != lockName && genName != "selected.cbor" && genName != ".selected.cbor.tmp") {
+                    fail(CoreErrorCode::UnsafePath, "Unexpected file in interrupted restore generations directory");
+                }
+            });
+        });
+    });
+    if (::unlinkat(parentFd, owner.stage.c_str(), AT_REMOVEDIR) != 0)
+        ioFailure("Cannot remove interrupted restore staging directory");
+}
+
+void removeTempOwnerIfPresent(int parentFd)
+{
+    struct stat info{};
+    if (::fstatat(parentFd, stageOwnerTempName, &info, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno == ENOENT) return;
+        ioFailure("Cannot inspect temporary restore staging ownership");
+    }
+    checkOwnedFileStat(info, true);
+    if (::unlinkat(parentFd, stageOwnerTempName, 0) != 0 && errno != ENOENT)
+        ioFailure("Cannot remove temporary restore staging ownership");
+}
+
+bool reclaimFreshStage(int parentFd)
+{
+    bool changed = false;
+    struct stat tempInfo{};
+    if (::fstatat(parentFd, stageOwnerTempName, &tempInfo, AT_SYMLINK_NOFOLLOW) == 0) {
+        removeTempOwnerIfPresent(parentFd);
+        changed = true;
+    } else if (errno != ENOENT) {
+        ioFailure("Cannot inspect temporary restore staging ownership");
+    }
+    const auto raw = readPrivateFileAt(parentFd, stageOwnerName, 4096, CoreErrorCode::UnsafePath,
+        "Invalid restore staging ownership file");
+    if (!raw) return changed;
+    const auto owner = decodeFreshStageOwner(*raw);
+    removeOwnedFreshStage(parentFd, owner);
+    clearFreshStageOwner(parentFd, false);
+    return true;
+}
+
+class OwnedFreshStage {
+public:
+    OwnedFreshStage(int parent, const fs::path &parentPath, const std::string &target,
+        const GenerationId &generation, const std::string &operation)
+        : parentFd(parent),
+          rootPath(parentPath / (std::string(stagePrefix) + generation.text())),
+          owner{rootPath.filename().string(), target, generation.text(), operation, 0, 0}
+    {
+        writeFreshStageOwner(parentFd, owner);
+        bool created = false;
+        try {
+            if (::mkdirat(parentFd, owner.stage.c_str(), 0700) != 0)
+                ioFailure("Cannot create private restore staging directory");
+            created = true;
+            const Descriptor fd(::openat(parentFd, owner.stage.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+            if (fd.fd < 0) ioFailure("Cannot inspect private restore staging directory");
+            const auto info = privateDirectory(fd.fd);
+            owner.dev = static_cast<std::uint64_t>(info.st_dev);
+            owner.ino = static_cast<std::uint64_t>(info.st_ino);
+            writeFreshStageOwner(parentFd, owner);
+        } catch (...) {
+            if (created) (void)::unlinkat(parentFd, owner.stage.c_str(), AT_REMOVEDIR);
+            try {
+                clearFreshStageOwner(parentFd, true);
+            } catch (...) {
+            }
+            throw;
+        }
+    }
+
+    ~OwnedFreshStage()
+    {
+        if (published) return;
+        try {
+            removeOwnedFreshStage(parentFd, owner);
+            clearFreshStageOwner(parentFd, true);
+        } catch (...) {
+        }
+    }
+
+    OwnedFreshStage(const OwnedFreshStage &) = delete;
+    OwnedFreshStage &operator=(const OwnedFreshStage &) = delete;
+
+    const fs::path &path() const { return rootPath; }
+    void markPublished() { published = true; }
+
+private:
+    int parentFd;
+    fs::path rootPath;
+    FreshStageOwner owner;
+    bool published = false;
+};
 
 bool overlaps(const fs::path &a, const fs::path &b)
 {
@@ -196,6 +521,7 @@ CheckpointRestoreOutcome restore(const RestoreCheckpoint &command, CheckpointLim
     privateDirectory(directory.fd);
     if (::flock(directory.fd, LOCK_EX | LOCK_NB) != 0)
         fail(CoreErrorCode::Busy, "Restore destination parent is busy");
+    const bool reclaimed = reclaimFreshStage(directory.fd);
     const auto leaf = command.destination.filename();
     struct stat existing{};
     if (::fstatat(directory.fd, leaf.c_str(), &existing, AT_SYMLINK_NOFOLLOW) == 0) {
@@ -204,6 +530,7 @@ CheckpointRestoreOutcome restore(const RestoreCheckpoint &command, CheckpointLim
         return outcome;
     }
     if (errno != ENOENT) ioFailure("Cannot inspect restore destination");
+    if (reclaimed) sync(directory.fd);
 
     const auto selection = checkedResult(inspectCheckpoint(command.source, command.lineage, command.point, limits, stop));
     if ((selection.kind == CheckpointPointKind::Prefix || !selection.unrecoveredSuffix.empty()) && !command.acceptPrefix)
@@ -221,10 +548,9 @@ CheckpointRestoreOutcome restore(const RestoreCheckpoint &command, CheckpointLim
             throw Failure{std::move(read.error())};
     });
     checkCancelled(stop);
-    QTemporaryDir staging(QFile::decodeName((parent / ".muzaiten-restore-XXXXXX").c_str()));
-    if (!staging.isValid()) ioFailure("Cannot create private restore staging directory");
-    const fs::path root = QFile::encodeName(staging.path()).toStdString();
     const auto generation = GenerationId::mint();
+    OwnedFreshStage staging(directory.fd, parent, leaf.string(), generation, command.operation);
+    const auto &root = staging.path();
     const auto path = checkedResult(HistoryPath::checked(profileAt(root), generation));
     PairProtocol::restoreFresh(path, stage, {listener, command.lineage.coreOrigin}, stop);
 
@@ -240,8 +566,9 @@ CheckpointRestoreOutcome restore(const RestoreCheckpoint &command, CheckpointLim
     checkCancelled(stop);
     if (::renameat2(directory.fd, root.filename().c_str(), directory.fd, leaf.c_str(), RENAME_NOREPLACE) != 0)
         ioFailure("Cannot publish restored profile");
-    staging.setAutoRemove(false);
+    staging.markPublished();
     sync(directory.fd);
+    clearFreshStageOwner(directory.fd, true);
     return outcome;
 }
 
