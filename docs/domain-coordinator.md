@@ -613,6 +613,10 @@ Provider credentials, operational receipts, report associations and grants
 are outside the restored runtime state.
 
 Publication takes place after cold store reads, a settled paired cut check,
-and syncing the receipt, databases and staging directories. The destination
-parent is synced after a single no-replace rename. The pre-existing profile
-retains its own generation selection.
+and syncing the receipt, databases and staging directories. Before allocating
+the staged pair, the worker records exact staging ownership (directory leaf,
+device, inode and minted generation) under the parent lock and reclaims only
+an interrupted owned stage on the next attempt without scanning by prefix or
+touching unrelated siblings or published destinations. The destination parent
+is synced after a single no-replace rename and the ownership record is cleared.
+The pre-existing profile retains its own generation selection.
