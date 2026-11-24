@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 4.0)
 
+include(cmake/LastFmBuildCredentials.cmake)
 include(cmake/MuzaitenVersion.cmake)
 
 project(muzaiten
@@ -24,15 +25,6 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 # in __FILE__ alike, so an object does not depend on where its checkout lives
 # and a compiler cache can hand it to every other checkout.
 add_compile_options($<$<CXX_COMPILER_ID:GNU,Clang>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=>)
-
-# Embedded default Last.fm credentials, injected at build time so secrets
-# never live in the source tree. Distributed builds pass real values with
-# -DMUZAITEN_LASTFM_API_KEY=... -DMUZAITEN_LASTFM_SHARED_SECRET=...; an empty
-# default leaves Last.fm inactive until the user configures their own. They
-# reach the code through one generated header, so only the files that use them
-# depend on their values.
-set(MUZAITEN_LASTFM_API_KEY "" CACHE STRING "Embedded default Last.fm API key")
-set(MUZAITEN_LASTFM_SHARED_SECRET "" CACHE STRING "Embedded default Last.fm shared secret")
 
 include(CheckPIESupported)
 check_pie_supported()
@@ -170,11 +162,6 @@ set(MUZAITEN_TOOLCHAIN_CONFIGURED "${MUZAITEN_TOOLCHAIN_ID}" CACHE INTERNAL
 configure_file(
     src/core/Version.cpp.in
     ${CMAKE_CURRENT_BINARY_DIR}/generated/Version.cpp
-    @ONLY
-)
-configure_file(
-    src/scrobble/LastFmBuildCredentials.h.in
-    ${CMAKE_CURRENT_BINARY_DIR}/generated/LastFmBuildCredentials.h
     @ONLY
 )
 
@@ -917,6 +904,24 @@ add_library(muzaiten_version STATIC "${CMAKE_CURRENT_BINARY_DIR}/generated/Versi
 set_target_properties(muzaiten_version PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 target_include_directories(muzaiten_version PRIVATE src)
 
+# Sole consumer of the private generated Last.fm credential header. Disabling
+# the compiler launcher keeps credential-bearing objects out of shared ccache.
+add_library(muzaiten_lastfm_credentials STATIC src/scrobble/LastFmCredentials.cpp)
+set_target_properties(muzaiten_lastfm_credentials PROPERTIES
+    AUTOMOC OFF
+    AUTOUIC OFF
+    AUTORCC OFF
+    CXX_COMPILER_LAUNCHER ""
+)
+target_include_directories(muzaiten_lastfm_credentials
+    PUBLIC src
+    PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/private"
+)
+target_compile_features(muzaiten_lastfm_credentials PUBLIC cxx_std_26)
+target_compile_options(muzaiten_lastfm_credentials PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+)
+
 add_library(muzaiten_store_paths STATIC
     src/app/AppPaths.cpp src/app/StorePathChecks.cpp src/domain/CorePath.cpp)
 set_target_properties(muzaiten_store_paths PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
@@ -1078,7 +1083,8 @@ target_link_libraries(muzaiten_runtime PUBLIC
     muzaiten_reco muzaiten_scanner muzaiten_scrobble muzaiten_search
     Qt6::Core Qt6::Concurrent Qt6::DBus Qt6::Network Qt6::Sql
     PkgConfig::GSTREAMER PkgConfig::TAGLIB PkgConfig::ZSTD
-    PRIVATE muzaiten_version PkgConfig::SECRET PkgConfig::SODIUM PNG::PNG JPEG::JPEG muzaiten_domain ${MUZAITEN_SQLITE_TARGET}
+    PRIVATE muzaiten_version muzaiten_lastfm_credentials PkgConfig::SECRET PkgConfig::SODIUM
+            PNG::PNG JPEG::JPEG muzaiten_domain ${MUZAITEN_SQLITE_TARGET}
 )
 
 add_library(muzaiten_artwork STATIC ${MUZAITEN_ARTWORK_SOURCES})
@@ -1218,6 +1224,7 @@ target_link_libraries(muzaiten_ui_app PUBLIC
         muzaiten_playlist
         muzaiten_reco
         muzaiten_scanner
+        muzaiten_lastfm_credentials
         muzaiten_scrobble
         muzaiten_search
 )
