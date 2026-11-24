@@ -9,7 +9,13 @@ inline constexpr unsigned componentHistorySchemaVersion = 3;
 inline constexpr unsigned singletonHistorySchemaVersion = 4;
 inline constexpr unsigned runtimeHistorySchemaVersion = 5;
 inline constexpr unsigned timelineHistorySchemaVersion = 6;
-inline constexpr unsigned historySchemaVersion = 7;
+inline constexpr unsigned selectionHistorySchemaVersion = 7;
+inline constexpr unsigned historySchemaVersion = 8;
+
+inline constexpr auto recoveryOccurrenceSchema = R"(CREATE TABLE history_recovery_occurrence(
+    listen TEXT PRIMARY KEY REFERENCES history_identity(public_id),
+    occurrence TEXT NOT NULL
+) WITHOUT ROWID)";
 
 inline constexpr const char *historySelectionIndexes[] = {
     "CREATE INDEX history_lineage_listener ON history_lineage(listener_id,rid)",

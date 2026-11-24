@@ -7,10 +7,11 @@
 
 #include "cli/SearchCli.h"
 #include "cli/PortableCli.h"
+#include "cli/CheckpointSurvivorCli.h"
 #include "app/StoreGeneration.h"
 #include "core/TrackJson.h"
 #include "domain/DomainCoordinator.h"
-#include "domain/Checkpoint.h"
+#include "domain/CheckpointRestore.h"
 #include "reco/SelectedRadioLibrary.h"
 #include <QEventLoop>
 #include <QSet>
@@ -56,6 +57,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <limits>
 
@@ -112,6 +114,18 @@ void printUsage()
         "                          prefer one library copy for radio playback\n"
         "  checkpoint advance|compact <private-folder>\n"
         "  checkpoint verify <private-folder> <installation> <core-origin> <history-origin>\n"
+        "  checkpoint discover <private-folder>\n"
+        "  checkpoint inspect <private-folder> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
+        "  checkpoint restore <private-folder> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
+        "      <new-private-root> <operation-id> --own-library [--accept-prefix] [--listener <id>]\n"
+        "  checkpoint survivor <private-folder> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
+        "      <survivor-db-file> [--expect core|history] [--accept-prefix] [--max-changes N] [--max-pending N]\n"
+        "      [--scratch <private-dir>] [--lease <lock-file>]\n"
+        "  checkpoint preview <private-folder> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
+        "      <existing-private-root> [--prior-generation <localgen>] [--accept-prefix] [--listener <id>]\n"
+        "  checkpoint activate <private-folder> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
+        "      <existing-private-root> <prior-generation> <operation-id> --own-library\n"
+        "      [--link-listeners | --keep-separate] [--accept-prefix] [--listener <id>]\n"
         "  radio-genre ignore <genre> | unignore <genre> | list\n"
         "                          curate radio-only ignored folded genres (works offline)\n"
         "  radio-weights get | set <json> | save <name> | apply <name> | list | remove <name>\n"
@@ -1837,26 +1851,11 @@ int runGenreReport(QStringList arguments, bool json)
     if (selected) {
         const auto core = CoreStore::open(*selected);
         if (!core) return fail(QString::fromStdString(core.error().detail));
-        const auto files = SelectedRadioLibrary::read(*core, db);
-        if (!files) return fail(QString::fromStdString(files.error().detail));
-        QHash<QString, int> counts;
-        QHash<QString, QSet<QString>> artists;
-        for (const auto &file : *files) {
-            const QSet<QString> genres(file.foldedGenres.begin(), file.foldedGenres.end());
-            if (!genres.isEmpty()) ++taggedTrackTotal;
-            for (const auto &genre : genres) {
-                ++counts[genre];
-                if (!file.track.artistName.isEmpty()) artists[genre].insert(file.track.artistName);
-            }
-        }
-        rows = GenreCuration::buildReportRows(db, counts, taggedTrackTotal, [&](const QString &genre) {
-            auto sample = artists.value(genre).values();
-            std::ranges::sort(sample, [](const QString &left, const QString &right) {
-                const int order = left.compare(right, Qt::CaseInsensitive);
-                return order ? order < 0 : left < right;
-            });
-            return sample.mid(0, 3);
-        });
+        const auto settings = core->genreSettings();
+        if (!settings) return fail(QString::fromStdString(settings.error().detail));
+        auto report = GenreCuration::buildReportRows(*core, db, *settings, &taggedTrackTotal);
+        if (!report) return fail(QString::fromStdString(report.error().detail));
+        rows = std::move(*report);
     } else {
         rows = GenreCuration::buildReportRows(db, &taggedTrackTotal);
     }
@@ -2087,18 +2086,36 @@ QString editCoreContentPin(const StoreGeneration &generation, const FeatureStore
     return error;
 }
 
+QJsonObject checkpointLineage(const CheckpointLineage &lineage)
+{
+    return {{QStringLiteral("installation"), QString::fromStdString(lineage.installation)},
+        {QStringLiteral("core_origin"), QString::fromStdString(lineage.coreOrigin)},
+        {QStringLiteral("history_origin"), QString::fromStdString(lineage.historyOrigin)}};
+}
+
+QJsonObject checkpointSegment(const muzaiten::musicdata::BundleRecoveryPoint &segment)
+{
+    const QByteArray digest(reinterpret_cast<const char *>(segment.digest.data()), segment.digest.size());
+    return {{QStringLiteral("generation"), QString::fromStdString(segment.generation)},
+        {QStringLiteral("sha256"), QString::fromLatin1(digest.toHex())}};
+}
+
+QJsonArray checkpointSegments(const std::vector<muzaiten::musicdata::BundleRecoveryPoint> &segments)
+{
+    QJsonArray output;
+    for (const auto &segment : segments) output.append(checkpointSegment(segment));
+    return output;
+}
+
+QJsonValue checkpointSuffix(const std::optional<std::vector<muzaiten::musicdata::BundleRecoveryPoint>> &suffix)
+{
+    return suffix ? QJsonValue(checkpointSegments(*suffix)) : QJsonValue::Null;
+}
+
 QJsonObject checkpointSummary(const CheckpointManifest &manifest)
 {
-    QJsonArray segments;
-    for (const auto &segment : manifest.segments) {
-        const QByteArray digest(reinterpret_cast<const char *>(segment.digest.data()), segment.digest.size());
-        segments.append(QJsonObject{{QStringLiteral("generation"), QString::fromStdString(segment.generation)},
-            {QStringLiteral("sha256"), QString::fromLatin1(digest.toHex())}});
-    }
-    return {
-        {QStringLiteral("installation"), QString::fromStdString(manifest.lineage.installation)},
-        {QStringLiteral("core_origin"), QString::fromStdString(manifest.lineage.coreOrigin)},
-        {QStringLiteral("history_origin"), QString::fromStdString(manifest.lineage.historyOrigin)},
+    auto output = checkpointLineage(manifest.lineage);
+    const QJsonObject details{
         {QStringLiteral("local_listener"), manifest.localListener.empty()
             ? QJsonValue::Null : QJsonValue(QString::fromStdString(manifest.localListener))},
         {QStringLiteral("core_frontier"), QString::number(manifest.cut.coreFrontier)},
@@ -2106,8 +2123,48 @@ QJsonObject checkpointSummary(const CheckpointManifest &manifest)
         {QStringLiteral("pair_frontier"), QString::number(manifest.cut.applied)},
         {QStringLiteral("captured_at_ms"), static_cast<qint64>(manifest.capturedAtMs)},
         {QStringLiteral("completed_at_ms"), static_cast<qint64>(manifest.completedAtMs)},
-        {QStringLiteral("segments"), segments}
+        {QStringLiteral("segments"), checkpointSegments(manifest.segments)}
     };
+    for (auto entry = details.constBegin(); entry != details.constEnd(); ++entry)
+        output.insert(entry.key(), entry.value());
+    return output;
+}
+
+QJsonObject recoveryPointSummary(const CheckpointRecoveryPoint &point)
+{
+    auto output = checkpointSummary(point.manifest);
+    constexpr const char *kinds[]{"current", "retained", "prefix"};
+    output.insert(QStringLiteral("kind"), QString::fromLatin1(kinds[static_cast<int>(point.kind)]));
+    output.insert(QStringLiteral("tip"), checkpointSegment(point.manifest.segments.back()));
+    output.insert(QStringLiteral("unrecovered_suffix"), point.suffixThrough
+        ? QJsonValue(checkpointSegments(point.unrecoveredSuffix)) : QJsonValue::Null);
+    output.insert(QStringLiteral("suffix_through"), point.suffixThrough
+        ? QJsonValue(checkpointSegment(*point.suffixThrough)) : QJsonValue::Null);
+    if (point.kind == CheckpointPointKind::Prefix)
+        output.insert(QStringLiteral("completed_at_ms"), QJsonValue::Null);
+    return output;
+}
+
+QJsonObject recoveryScanSummary(const CheckpointRecoveryScan &scan)
+{
+    QJsonArray lineages;
+    for (const auto &lineage : scan.lineages) {
+        constexpr const char *states[]{"verified", "missing", "damaged"};
+        auto output = checkpointLineage(lineage.lineage);
+        output.insert(QStringLiteral("current"), QString::fromLatin1(states[static_cast<int>(lineage.current)]));
+        if (!lineage.currentIssue.empty())
+            output.insert(QStringLiteral("issue"), QString::fromStdString(lineage.currentIssue));
+        output.insert(QStringLiteral("unverified_current_suffix"), checkpointSuffix(lineage.unverifiedCurrentSuffix));
+        QJsonArray points;
+        for (const auto &point : lineage.points) points.append(recoveryPointSummary(point));
+        output.insert(QStringLiteral("points"), points);
+        lineages.append(output);
+    }
+    return {{QStringLiteral("lineages"), lineages}, {QStringLiteral("metrics"), QJsonObject{
+        {QStringLiteral("serialized_bytes"), static_cast<qint64>(scan.serializedBytes)},
+        {QStringLiteral("decoded_bytes"), static_cast<qint64>(scan.decodedBytes)},
+        {QStringLiteral("segments_verified"), static_cast<qint64>(scan.segmentsVerified)}
+    }}};
 }
 
 int checkpointError(const CoreError &error)
@@ -2119,10 +2176,345 @@ int checkpointError(const CoreError &error)
     return fail(QString::fromStdString(error.detail));
 }
 
+int recoveryInspectionError(const CoreError &error)
+{
+    if (error.code != CoreErrorCode::Cancelled && error.code != CoreErrorCode::Busy)
+        return checkpointError(error);
+    fail(QString::fromStdString(error.detail));
+    return error.code == CoreErrorCode::Cancelled ? 130 : 4;
+}
+
+volatile std::sig_atomic_t recoveryInterrupted = 0;
+
+void interruptRecovery(int)
+{
+    recoveryInterrupted = 1;
+}
+
+bool installRecoveryCancellation()
+{
+    struct sigaction action{};
+    action.sa_handler = interruptRecovery;
+    sigemptyset(&action.sa_mask);
+    return sigaction(SIGINT, &action, nullptr) == 0 && sigaction(SIGTERM, &action, nullptr) == 0;
+}
+
+std::optional<muzaiten::musicdata::BundleRecoveryPoint> checkpointChoice(const QStringList &args)
+{
+    const auto encoded = args[6].toLatin1();
+    const auto digest = QByteArray::fromHex(encoded);
+    muzaiten::musicdata::BundleRecoveryPoint wanted{args[5].toStdString(), {}};
+    if (digest.size() != static_cast<qsizetype>(wanted.digest.size()) || digest.toHex() != encoded)
+        return std::nullopt;
+    std::ranges::copy(digest, wanted.digest.begin());
+    return wanted;
+}
+
+int runRecoveryInspection(const QStringList &args, const std::filesystem::path &directory)
+{
+    if (!installRecoveryCancellation())
+        return fail(QStringLiteral("Cannot install checkpoint cancellation handler"));
+    const auto stopped = [] { return recoveryInterrupted != 0; };
+    QJsonObject output;
+    if (args[0] == QLatin1String("discover")) {
+        const auto scan = discoverCheckpoints(directory, {}, stopped);
+        if (!scan) return recoveryInspectionError(scan.error());
+        output = recoveryScanSummary(*scan);
+    } else {
+        const CheckpointLineage lineage{args[2].toStdString(), args[3].toStdString(), args[4].toStdString()};
+        const auto wanted = checkpointChoice(args);
+        if (!wanted) return fail(QStringLiteral("Checkpoint SHA-256 must be 64 lowercase hexadecimal digits"));
+        const auto point = inspectCheckpoint(directory, lineage, *wanted, {}, stopped);
+        if (!point) return recoveryInspectionError(point.error());
+        output = recoveryPointSummary(*point);
+    }
+    if (stopped()) return recoveryInspectionError({CoreErrorCode::Cancelled, "Checkpoint inspection cancelled"});
+    std::printf("%s\n", QJsonDocument(output).toJson(QJsonDocument::Compact).constData());
+    return 0;
+}
+
+int runCheckpointRestore(QStringList args, const std::filesystem::path &source)
+{
+    if (args.size() < 10) return fail(QStringLiteral("Use checkpoint restore with an exact choice and --own-library"));
+    auto options = args.mid(9);
+    if (options.removeAll(QStringLiteral("--own-library")) != 1)
+        return fail(QStringLiteral("Confirm the source is your own library with --own-library"));
+    const auto prefix = options.removeAll(QStringLiteral("--accept-prefix"));
+    std::string listener;
+    if (options.size() == 2 && options[0] == QLatin1String("--listener")) {
+        listener = options[1].toStdString();
+        if (!listener.starts_with("listener_")) return fail(QStringLiteral("Invalid restore listener"));
+        options.clear();
+    }
+    if (!options.empty() || prefix > 1) return fail(QStringLiteral("Invalid checkpoint restore options"));
+    const auto point = checkpointChoice(args);
+    if (!point) return fail(QStringLiteral("Checkpoint SHA-256 must be 64 lowercase hexadecimal digits"));
+    if (!installRecoveryCancellation()) return fail(QStringLiteral("Cannot install checkpoint cancellation handler"));
+    const RestoreCheckpoint command{source, QFile::encodeName(args[7]).toStdString(),
+        {args[2].toStdString(), args[3].toStdString(), args[4].toStdString()}, *point,
+        args[8].toStdString(), std::move(listener), prefix == 1};
+    const auto result = restoreCheckpoint(command, {}, [] { return recoveryInterrupted != 0; });
+    if (!result) return recoveryInspectionError(result.error());
+    const QJsonObject output{
+        {QStringLiteral("operation"), QString::fromStdString(result->operation)},
+        {QStringLiteral("local_listener"), QString::fromStdString(result->listener)},
+        {QStringLiteral("source"), checkpointLineage(result->source)},
+        {QStringLiteral("tip"), checkpointSegment(result->point)},
+        {QStringLiteral("installed"), checkpointLineage(result->installed)},
+        {QStringLiteral("replayed"), result->replayed}
+    };
+    std::printf("%s\n", QJsonDocument(output).toJson(QJsonDocument::Compact).constData());
+    return 0;
+}
+
+QString personalStateName(PersonalState state)
+{
+    switch (state) {
+    case PersonalState::Unobserved: return QStringLiteral("unobserved");
+    case PersonalState::Set: return QStringLiteral("set");
+    case PersonalState::Cleared: return QStringLiteral("cleared");
+    case PersonalState::Erased: return QStringLiteral("erased");
+    case PersonalState::Withheld: return QStringLiteral("withheld");
+    }
+    return QStringLiteral("unobserved");
+}
+
+QString ratingReasonName(RatingReason reason)
+{
+    switch (reason) {
+    case RatingReason::None: return QStringLiteral("none");
+    case RatingReason::Causal: return QStringLiteral("causal");
+    case RatingReason::OriginPreference: return QStringLiteral("origin_preference");
+    case RatingReason::Time: return QStringLiteral("time");
+    case RatingReason::AllCleared: return QStringLiteral("all_cleared");
+    case RatingReason::NumberOverClear: return QStringLiteral("number_over_clear");
+    case RatingReason::Highest: return QStringLiteral("highest");
+    case RatingReason::Id: return QStringLiteral("id");
+    }
+    return QStringLiteral("none");
+}
+
+QJsonValue preferenceValueJson(const std::optional<Preference> &value)
+{
+    if (!value) return QJsonValue::Null;
+    return *value == Preference::Like ? QJsonValue(QStringLiteral("like")) : QJsonValue(QStringLiteral("dislike"));
+}
+
+QString reconciliationJsonName(ListenerReconciliation value)
+{
+    switch (value) {
+    case ListenerReconciliation::None: return QStringLiteral("none");
+    case ListenerReconciliation::Link: return QStringLiteral("link");
+    case ListenerReconciliation::KeepSeparate: return QStringLiteral("keep-separate");
+    }
+    return QStringLiteral("none");
+}
+
+QJsonArray restoreListenersJson(const std::vector<RestoreListenerSummary> &items)
+{
+    QJsonArray out;
+    for (const auto &item : items) {
+        out.append(QJsonObject{
+            {QStringLiteral("listener"), QString::fromStdString(item.listener)},
+            {QStringLiteral("role"), QString::fromStdString(item.role)},
+            {QStringLiteral("ratings"), static_cast<qint64>(item.ratings)},
+            {QStringLiteral("preferences"), static_cast<qint64>(item.preferences)},
+            {QStringLiteral("listens"), static_cast<qint64>(item.listens)},
+        });
+    }
+    return out;
+}
+
+int runCheckpointPreview(const QStringList &args, const std::filesystem::path &source)
+{
+    if (args.size() < 8)
+        return fail(QStringLiteral("Use checkpoint preview with an exact choice and existing private root"));
+    const auto point = checkpointChoice(args);
+    if (!point) return fail(QStringLiteral("Checkpoint SHA-256 must be 64 lowercase hexadecimal digits"));
+
+    QStringList options = args.mid(8);
+    bool acceptPrefix = false;
+    std::string priorGeneration, listener;
+    while (!options.isEmpty()) {
+        const auto opt = options.takeFirst();
+        if (opt == QLatin1String("--accept-prefix")) {
+            if (acceptPrefix) return fail(QStringLiteral("Duplicate --accept-prefix option"));
+            acceptPrefix = true;
+        } else if (opt == QLatin1String("--prior-generation")) {
+            if (options.isEmpty() || !priorGeneration.empty())
+                return fail(QStringLiteral("Invalid --prior-generation option"));
+            priorGeneration = options.takeFirst().toStdString();
+        } else if (opt == QLatin1String("--listener")) {
+            if (options.isEmpty() || !listener.empty())
+                return fail(QStringLiteral("Invalid --listener option"));
+            listener = options.takeFirst().toStdString();
+            if (!listener.starts_with("listener_")) return fail(QStringLiteral("Invalid preview listener"));
+        } else {
+            return fail(QStringLiteral("Invalid checkpoint preview option"));
+        }
+    }
+
+    if (!installRecoveryCancellation()) return fail(QStringLiteral("Cannot install checkpoint cancellation handler"));
+    const PreviewCheckpointRestore command{source, QFile::encodeName(args[7]).toStdString(),
+        {args[2].toStdString(), args[3].toStdString(), args[4].toStdString()}, *point,
+        std::move(priorGeneration), std::move(listener), acceptPrefix};
+    const auto result = previewCheckpointRestore(command, {}, [] { return recoveryInterrupted != 0; });
+    if (!result) return recoveryInspectionError(result.error());
+
+    constexpr const char *kinds[]{"current", "retained", "prefix"};
+    QJsonArray ratings;
+    for (const auto &row : result->ratings) {
+        ratings.append(QJsonObject{
+            {QStringLiteral("subject"), QString::fromStdString(row.subject)},
+            {QStringLiteral("local_state"), personalStateName(row.localState)},
+            {QStringLiteral("local_score"), row.localScore ? QJsonValue(static_cast<int>(*row.localScore)) : QJsonValue::Null},
+            {QStringLiteral("source_state"), personalStateName(row.sourceState)},
+            {QStringLiteral("source_score"), row.sourceScore ? QJsonValue(static_cast<int>(*row.sourceScore)) : QJsonValue::Null},
+            {QStringLiteral("linked_active_state"), personalStateName(row.linkedActiveState)},
+            {QStringLiteral("linked_active_score"), row.linkedActiveScore ? QJsonValue(static_cast<int>(*row.linkedActiveScore)) : QJsonValue::Null},
+            {QStringLiteral("linked_reason"), ratingReasonName(row.linkedReason)},
+            {QStringLiteral("linked_conflict"), row.linkedConflict},
+            {QStringLiteral("linked_competing_heads"), static_cast<qint64>(row.linkedCompetingHeads)},
+            {QStringLiteral("equal_score"), row.equalScore},
+            {QStringLiteral("outcome"), QString::fromStdString(row.outcome)},
+        });
+    }
+    QJsonArray preferences;
+    for (const auto &row : result->preferences) {
+        preferences.append(QJsonObject{
+            {QStringLiteral("subject"), QString::fromStdString(row.subject)},
+            {QStringLiteral("local_state"), personalStateName(row.localState)},
+            {QStringLiteral("local_value"), preferenceValueJson(row.localValue)},
+            {QStringLiteral("source_state"), personalStateName(row.sourceState)},
+            {QStringLiteral("source_value"), preferenceValueJson(row.sourceValue)},
+            {QStringLiteral("linked_state"), personalStateName(row.linkedState)},
+            {QStringLiteral("linked_value"), preferenceValueJson(row.linkedValue)},
+            {QStringLiteral("linked_conflict"), row.linkedConflict},
+            {QStringLiteral("linked_competing_heads"), static_cast<qint64>(row.linkedCompetingHeads)},
+            {QStringLiteral("outcome"), QString::fromStdString(row.outcome)},
+        });
+    }
+    QJsonArray foreign;
+    for (const auto &row : result->foreignAnnotations) {
+        foreign.append(QJsonObject{
+            {QStringLiteral("listener"), QString::fromStdString(row.listener)},
+            {QStringLiteral("subject"), QString::fromStdString(row.subject)},
+            {QStringLiteral("kind"), QString::fromStdString(row.kind)},
+            {QStringLiteral("state"), personalStateName(row.state)},
+            {QStringLiteral("score"), row.score ? QJsonValue(static_cast<int>(*row.score)) : QJsonValue::Null},
+            {QStringLiteral("preference"), preferenceValueJson(row.preference)},
+            {QStringLiteral("origin"), QString::fromStdString(row.origin)},
+        });
+    }
+
+    static constexpr const char *genreChoices[] = {"uncaptured", "keep_prior", "use_checkpoint", "replace_prior"};
+    const QJsonObject output{
+        {QStringLiteral("genre_curation"), QString::fromLatin1(genreChoices[static_cast<int>(result->genreCuration)])},
+        {QStringLiteral("prior_generation"), QString::fromStdString(result->priorGeneration)},
+        {QStringLiteral("local_listener"), QString::fromStdString(result->localListener)},
+        {QStringLiteral("source_listener"), result->sourceListener
+            ? QJsonValue(QString::fromStdString(*result->sourceListener)) : QJsonValue::Null},
+        {QStringLiteral("source_listener_known"), result->sourceListenerKnown},
+        {QStringLiteral("selected_source_listener"), result->selectedSourceListener
+            ? QJsonValue(QString::fromStdString(*result->selectedSourceListener)) : QJsonValue::Null},
+        {QStringLiteral("already_linked"), result->alreadyLinked},
+        {QStringLiteral("requires_reconciliation_choice"), result->requiresReconciliationChoice},
+        {QStringLiteral("link_eligible"), result->linkEligible},
+        {QStringLiteral("source"), checkpointLineage(result->source)},
+        {QStringLiteral("tip"), checkpointSegment(result->point)},
+        {QStringLiteral("kind"), QString::fromLatin1(kinds[static_cast<int>(result->pointKind)])},
+        {QStringLiteral("unrecovered_suffix"), checkpointSegments(result->unrecoveredSuffix)},
+        {QStringLiteral("local_listeners"), restoreListenersJson(result->localListeners)},
+        {QStringLiteral("source_listeners"), restoreListenersJson(result->sourceListeners)},
+        {QStringLiteral("ratings"), ratings},
+        {QStringLiteral("preferences"), preferences},
+        {QStringLiteral("foreign_annotations"), foreign},
+        {QStringLiteral("listens"), QJsonObject{
+            {QStringLiteral("prior"), static_cast<qint64>(result->priorListens)},
+            {QStringLiteral("source"), static_cast<qint64>(result->sourceListens)},
+            {QStringLiteral("merged"), static_cast<qint64>(result->mergedListens)},
+        }},
+    };
+    std::printf("%s\n", QJsonDocument(output).toJson(QJsonDocument::Compact).constData());
+    return 0;
+}
+
+int runCheckpointActivate(const QStringList &args, const std::filesystem::path &source)
+{
+    if (args.size() < 11)
+        return fail(QStringLiteral("Use checkpoint activate with an exact choice, destination, prior generation, operation ID and --own-library"));
+    const auto point = checkpointChoice(args);
+    if (!point) return fail(QStringLiteral("Checkpoint SHA-256 must be 64 lowercase hexadecimal digits"));
+
+    QStringList options = args.mid(10);
+    bool ownLibrary = false;
+    bool acceptPrefix = false;
+    bool sawLink = false;
+    bool sawKeepSeparate = false;
+    std::string listener;
+    while (!options.isEmpty()) {
+        const auto opt = options.takeFirst();
+        if (opt == QLatin1String("--own-library")) {
+            if (ownLibrary) return fail(QStringLiteral("Duplicate --own-library option"));
+            ownLibrary = true;
+        } else if (opt == QLatin1String("--accept-prefix")) {
+            if (acceptPrefix) return fail(QStringLiteral("Duplicate --accept-prefix option"));
+            acceptPrefix = true;
+        } else if (opt == QLatin1String("--link-listeners")) {
+            if (sawLink) return fail(QStringLiteral("Duplicate --link-listeners option"));
+            sawLink = true;
+        } else if (opt == QLatin1String("--keep-separate")) {
+            if (sawKeepSeparate) return fail(QStringLiteral("Duplicate --keep-separate option"));
+            sawKeepSeparate = true;
+        } else if (opt == QLatin1String("--listener")) {
+            if (options.isEmpty() || !listener.empty())
+                return fail(QStringLiteral("Invalid --listener option"));
+            listener = options.takeFirst().toStdString();
+            if (!listener.starts_with("listener_")) return fail(QStringLiteral("Invalid activation listener"));
+        } else {
+            return fail(QStringLiteral("Invalid checkpoint activate option"));
+        }
+    }
+    if (!ownLibrary) return fail(QStringLiteral("Confirm the source is your own library with --own-library"));
+    if (sawLink && sawKeepSeparate)
+        return fail(QStringLiteral("Choose either --link-listeners or --keep-separate, not both"));
+
+    const auto reconciliation = sawLink ? ListenerReconciliation::Link
+        : sawKeepSeparate ? ListenerReconciliation::KeepSeparate : ListenerReconciliation::None;
+    if (!installRecoveryCancellation()) return fail(QStringLiteral("Cannot install checkpoint cancellation handler"));
+    const ActivateCheckpointRestore command{source, QFile::encodeName(args[7]).toStdString(),
+        {args[2].toStdString(), args[3].toStdString(), args[4].toStdString()}, *point,
+        args[8].toStdString(), args[9].toStdString(), std::move(listener), reconciliation, acceptPrefix};
+    const auto result = activateCheckpointRestore(command, {}, [] { return recoveryInterrupted != 0; });
+    if (!result) return recoveryInspectionError(result.error());
+
+    const QJsonObject output{
+        {QStringLiteral("operation"), QString::fromStdString(result->operation)},
+        {QStringLiteral("prior_generation"), QString::fromStdString(result->priorGeneration)},
+        {QStringLiteral("local_listener"), QString::fromStdString(result->localListener)},
+        {QStringLiteral("reconciled_listener"), result->reconciledListener
+            ? QJsonValue(QString::fromStdString(*result->reconciledListener)) : QJsonValue::Null},
+        {QStringLiteral("reconciliation"), reconciliationJsonName(result->reconciliation)},
+        {QStringLiteral("source"), checkpointLineage(result->source)},
+        {QStringLiteral("tip"), checkpointSegment(result->point)},
+        {QStringLiteral("installed"), checkpointLineage(result->installed)},
+        {QStringLiteral("replayed"), result->replayed},
+    };
+    std::printf("%s\n", QJsonDocument(output).toJson(QJsonDocument::Compact).constData());
+    return 0;
+}
+
 int runCheckpoint(const QStringList &args)
 {
     const auto verb = args.value(0);
     const auto directory = std::filesystem::path(QFile::encodeName(args.value(1)).constData());
+    if (verb == QLatin1String("restore")) return runCheckpointRestore(args, directory);
+    if (verb == QLatin1String("survivor")) return runCheckpointSurvivor(args, directory);
+    if (verb == QLatin1String("preview")) return runCheckpointPreview(args, directory);
+    if (verb == QLatin1String("activate")) return runCheckpointActivate(args, directory);
+    if ((verb == QLatin1String("discover") && args.size() == 2)
+        || (verb == QLatin1String("inspect") && args.size() == 7))
+        return runRecoveryInspection(args, directory);
     QJsonObject output;
     if (verb == QLatin1String("verify") && args.size() == 5) {
         const CheckpointLineage lineage{args[2].toStdString(), args[3].toStdString(), args[4].toStdString()};
@@ -2159,7 +2551,7 @@ int runCheckpoint(const QStringList &args)
             {QStringLiteral("serialized_bytes"), static_cast<qint64>(metrics.serializedBytes)}
         });
     } else {
-        return fail(QStringLiteral("Use checkpoint advance, compact, or verify with the required arguments"));
+        return fail(QStringLiteral("Use checkpoint advance, compact, verify, discover, inspect, restore, preview, activate or survivor with the required arguments"));
     }
     std::printf("%s\n", QJsonDocument(output).toJson(QJsonDocument::Compact).constData());
     return 0;
@@ -2262,6 +2654,81 @@ int runUnpinCopy(QStringList arguments, bool json)
     return 0;
 }
 
+template<class Read>
+auto legacyGenreSettings(const StoreGeneration &generation, Read read)
+{
+    using Result = decltype(read(std::declval<Database &>()));
+    const auto library = generation.library();
+    if (!QFile::exists(library.path())) {
+        return Result(std::unexpected(QStringLiteral("library database not found at %1").arg(library.path())));
+    }
+    Database db(QStringLiteral("muzaitenctl-genre-settings-") + QUuid::createUuid().toString());
+    if (!db.open(library.path())) return Result(std::unexpected(db.lastError()));
+    return read(db);
+}
+
+std::expected<GenreSettings, QString> readGenreSettings(const StoreGeneration &generation)
+{
+    if (const auto selected = generation.selectedCore()) {
+        const auto core = CoreStore::open(*selected);
+        if (!core) return std::unexpected(QString::fromStdString(core.error().detail));
+        auto settings = core->genreSettings();
+        if (!settings) return std::unexpected(QString::fromStdString(settings.error().detail));
+        return std::move(*settings);
+    }
+    return legacyGenreSettings(generation, [](Database &db) -> std::expected<GenreSettings, QString> {
+        return GenreCuration::legacySettings(db);
+    });
+}
+
+std::expected<QString, QString> editGenreSettings(const StoreGeneration &generation, GenreSettingsEdit edit,
+    const QString &action, const QString &term, const QString &canonical = {})
+{
+    const auto selected = generation.selectedHistory();
+    if (!selected) {
+        return legacyGenreSettings(generation, [&](Database &db) -> std::expected<QString, QString> {
+            QString error;
+            auto saved = GenreCuration::editLegacySettings(db, edit, error);
+            if (saved.isEmpty()) return std::unexpected(error);
+            return saved;
+        });
+    }
+
+    QLocalSocket socket;
+    socket.connectToServer(IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), false)));
+    if (socket.waitForConnected(connectTimeoutMs)) {
+        const QJsonObject args{{QStringLiteral("store_generation"), QString::fromStdString(selected->corePath().generationId().text())},
+            {QStringLiteral("action"), action}, {QStringLiteral("term"), term}, {QStringLiteral("canonical"), canonical}};
+        const QJsonObject request{{QStringLiteral("command"), QStringLiteral("genre-settings-edit")}, {QStringLiteral("args"), args}};
+        socket.write(QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
+        while (!socket.canReadLine()) {
+            if (!socket.waitForReadyRead(replyTimeoutMs))
+                return std::unexpected(QStringLiteral("No genre settings reply from muzaiten"));
+        }
+        const auto reply = QJsonDocument::fromJson(socket.readLine()).object();
+        if (!reply.value(QStringLiteral("ok")).toBool())
+            return std::unexpected(reply.value(QStringLiteral("error")).toString(QStringLiteral("Invalid genre settings reply")));
+        return reply.value(QStringLiteral("term")).toString();
+    }
+    if (socket.error() != QLocalSocket::ServerNotFoundError && socket.error() != QLocalSocket::ConnectionRefusedError)
+        return std::unexpected(socket.errorString());
+
+    QEventLoop loop;
+    CoreResult<QString> result;
+    DomainCoordinator owner(*selected, DomainOpen::ExistingPair, [&](CoreResult<void> opened) {
+        const auto finish = [&](CoreResult<QString> saved) {
+            result = std::move(saved);
+            owner.close([&] { loop.quit(); });
+        };
+        if (!opened) return finish(std::unexpected(opened.error()));
+        const auto sent = owner.submit(&loop, std::move(edit), finish);
+        if (!sent) finish(std::unexpected(sent.error()));
+    });
+    loop.exec();
+    if (!result) return std::unexpected(QString::fromStdString(result.error().detail));
+    return std::move(*result);
+}
+
 int runRadioGenre(QStringList arguments, bool json)
 {
     if (arguments.isEmpty()) {
@@ -2277,23 +2744,13 @@ int runRadioGenre(QStringList arguments, bool json)
     if (verb != QLatin1String("list") && arguments.size() != 1) {
         return fail(QStringLiteral("radio-genre %1 needs exactly one genre").arg(verb));
     }
-    const auto library = StoreGeneration::process().library();
-    if (!QFile::exists(library.path())) {
-        return fail(QStringLiteral("library database not found at %1").arg(library.path()));
-    }
-
-    Database db(QStringLiteral("muzaitenctl-radio-genre-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    if (!db.open(library.path())) {
-        return fail(db.lastError());
-    }
-
+    const auto generation = StoreGeneration::process();
     QTextStream out(stdout);
     out.setEncoding(QStringConverter::Utf8);
     if (verb == QLatin1String("list")) {
-        QStringList ignored;
-        for (const QString &genre : db.ignoredRadioGenres()) {
-            ignored.push_back(genre);
-        }
+        const auto settings = readGenreSettings(generation);
+        if (!settings) return fail(settings.error());
+        QStringList ignored = settings->ignored.values();
         ignored.sort(Qt::CaseInsensitive);
         if (json) {
             QJsonArray array;
@@ -2309,15 +2766,12 @@ int runRadioGenre(QStringList arguments, bool json)
         return 0;
     }
 
-    QString genreError;
-    const QString canonical = GenreCuration::canonicalGenreInput(db, arguments.first(), &genreError);
-    if (!genreError.isEmpty()) {
-        return fail(QStringLiteral("radio-genre %1 needs a non-empty genre").arg(verb));
-    }
+    const auto genre = GenreTags::folded(arguments.first());
+    if (genre.isEmpty()) return fail(QStringLiteral("radio-genre %1 needs a non-empty genre").arg(verb));
     const bool ignored = verb == QLatin1String("ignore");
-    if (!db.setRadioGenreIgnored(canonical, ignored)) {
-        return fail(db.lastError());
-    }
+    const auto saved = editGenreSettings(generation, EditIgnoredRadioGenre{genre, ignored, true}, verb, genre);
+    if (!saved) return fail(saved.error());
+    const auto &canonical = *saved;
     if (json) {
         out << QString::fromUtf8(QJsonDocument(QJsonObject{
             {QStringLiteral("ok"), true},
@@ -2349,20 +2803,13 @@ int runGenreAlias(QStringList arguments, bool json)
     if (verb == QLatin1String("set") && arguments.size() != 2) {
         return fail(QStringLiteral("genre-alias set needs exactly alias and canonical arguments"));
     }
-    const auto library = StoreGeneration::process().library();
-    if (!QFile::exists(library.path())) {
-        return fail(QStringLiteral("library database not found at %1").arg(library.path()));
-    }
-
-    Database db(QStringLiteral("muzaitenctl-genre-alias-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    if (!db.open(library.path())) {
-        return fail(db.lastError());
-    }
-
+    const auto generation = StoreGeneration::process();
     QTextStream out(stdout);
     out.setEncoding(QStringConverter::Utf8);
     if (verb == QLatin1String("list")) {
-        const QHash<QString, QString> aliases = db.genreAliases();
+        const auto settings = readGenreSettings(generation);
+        if (!settings) return fail(settings.error());
+        const auto &aliases = settings->aliases;
         QStringList keys = aliases.keys();
         keys.sort(Qt::CaseInsensitive);
         if (json) {
@@ -2387,9 +2834,8 @@ int runGenreAlias(QStringList arguments, bool json)
         return fail(QStringLiteral("genre-alias %1 needs a non-empty alias").arg(verb));
     }
     if (verb == QLatin1String("remove")) {
-        if (!db.removeGenreAlias(alias)) {
-            return fail(db.lastError());
-        }
+        const auto saved = editGenreSettings(generation, EditGenreAlias{alias, std::nullopt}, verb, alias);
+        if (!saved) return fail(saved.error());
         if (json) {
             out << QString::fromUtf8(QJsonDocument(QJsonObject{
                 {QStringLiteral("ok"), true},
@@ -2406,9 +2852,9 @@ int runGenreAlias(QStringList arguments, bool json)
     if (!validation.ok()) {
         return fail(validation.error);
     }
-    if (!db.setGenreAlias(validation.aliasFolded, validation.canonicalFolded)) {
-        return fail(db.lastError());
-    }
+    const auto saved = editGenreSettings(generation, EditGenreAlias{validation.aliasFolded, validation.canonicalFolded},
+        verb, validation.aliasFolded, validation.canonicalFolded);
+    if (!saved) return fail(saved.error());
     if (json) {
         out << QString::fromUtf8(QJsonDocument(QJsonObject{
             {QStringLiteral("ok"), true},

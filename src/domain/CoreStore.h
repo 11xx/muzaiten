@@ -3,6 +3,7 @@
 #include "app/AppPaths.h"
 #include "core/FileRatingObservation.h"
 #include "domain/CoreViews.h"
+#include "domain/GenreSettings.h"
 #include "domain/SourceIndex.h"
 #include "domain/FilePlacements.h"
 #include "domain/RatingIntents.h"
@@ -359,6 +360,7 @@ public:
     // Includes committed private writer operations that leave the catalogue frontier unchanged.
     CoreResult<std::string> committedWriteStamp() const;
     CoreResult<LocalCatalogueRevision> localCatalogueRevision() const;
+    CoreResult<GenreSettings> genreSettings() const;
 
     CoreResult<qint64> mpdSourceId() const;
     CoreResult<QString> mpdCatalogueRevision() const;
@@ -433,6 +435,7 @@ private:
         const std::function<bool()> &cancelled = {}, unsigned maxReadVmSteps = 0);
     CoreResult<CoreCommandOutcome> execute(const CoreCommand &command, const std::function<bool()> &cancelled,
         bool &invalidated, CoreCommandOutcome *unpublishedEnqueue = nullptr);
+    CoreResult<QString> editGenreSettings(const GenreSettingsEdit &edit, const std::function<bool()> &cancelled);
     CoreResult<bool> applyMpdImport(const MpdCatalogue::Step &step, const std::function<bool()> &cancelled);
     CoreResult<void> recordRatingJournal(const RatingMirrorClaim &claim, const QByteArray &manifest);
     CoreResult<void> fenceRatingPublication(const RatingMirrorClaim &claim, const std::function<void()> &publish);

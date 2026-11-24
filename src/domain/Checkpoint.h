@@ -5,6 +5,8 @@
 
 #include <chrono>
 
+namespace muzaiten::musicdata { class RecordVisitor; }
+
 namespace muzaiten::domain {
 
 struct CheckpointLineage {
@@ -56,5 +58,42 @@ CoreResult<DomainRequest> checkpoint(DomainCoordinator &owner, QObject *requeste
 // Opens the manifest and verifies its exact chain without opening either store.
 CoreResult<CheckpointManifest> verifyCheckpoint(const std::filesystem::path &directory,
     const CheckpointLineage &lineage, CheckpointLimits limits = {});
+
+CoreResult<void> readCheckpointSelection(const std::filesystem::path &directory,
+    const CheckpointManifest &manifest, musicdata::RecordVisitor &visitor, CheckpointLimits limits,
+    const std::function<bool()> &cancelled);
+
+enum class CheckpointPointKind { Current, Retained, Prefix };
+
+struct CheckpointRecoveryPoint {
+    CheckpointManifest manifest;
+    CheckpointPointKind kind;
+    // Manifest tip that declares the omitted segments, when known.
+    std::optional<musicdata::BundleRecoveryPoint> suffixThrough;
+    std::vector<musicdata::BundleRecoveryPoint> unrecoveredSuffix;
+};
+
+struct CheckpointRecoveryLineage {
+    CheckpointLineage lineage;
+    enum class Current { Verified, Missing, Damaged } current = Current::Missing;
+    std::string currentIssue;
+    std::optional<std::vector<musicdata::BundleRecoveryPoint>> unverifiedCurrentSuffix;
+    std::vector<CheckpointRecoveryPoint> points;
+};
+
+struct CheckpointRecoveryScan {
+    std::vector<CheckpointRecoveryLineage> lineages;
+    std::uint64_t serializedBytes = 0, decodedBytes = 0;
+    std::size_t segmentsVerified = 0;
+};
+
+// Finds published lineages and their best verified points. An exact lookup
+// verifies only the named lineage and returns the requested point or an error.
+// Discovery budgets are shared across all reads in the request.
+CoreResult<CheckpointRecoveryScan> discoverCheckpoints(const std::filesystem::path &directory,
+    CheckpointLimits limits = {}, const std::function<bool()> &cancelled = {});
+CoreResult<CheckpointRecoveryPoint> inspectCheckpoint(const std::filesystem::path &directory,
+    const CheckpointLineage &lineage, const musicdata::BundleRecoveryPoint &point,
+    CheckpointLimits limits = {}, const std::function<bool()> &cancelled = {});
 
 }

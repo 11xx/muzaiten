@@ -1,8 +1,9 @@
 #include "domain/PairProtocol.h"
-#include "domain/binding/BindingWriter.h"
 
+#include "domain/GenerationLease.h"
 #include "domain/CoreGraph.h"
 #include "domain/HistoryRecords.h"
+#include "domain/binding/BindingWriter.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 
@@ -771,10 +772,10 @@ CrossStoreOutcome PairProtocol::execute(CoreStore &core, const HistoryCall &hist
 }
 
 PortableImportOutcome PairProtocol::importPortable(CoreStore &core, const HistoryCall &history,
-    const PortableStage &stage, const PortableStop &stop)
+    const PortableStage &stage, const PortableStop &stop, const OwnCheckpoint *choice)
 {
     const auto &db = sql(core);
-    if (const auto receipt = portableReceipt(db, stage)) {
+    if (const auto receipt = choice ? std::nullopt : portableReceipt(db, stage)) {
         recover(core, history, stop);
         return *receipt;
     }
@@ -820,7 +821,7 @@ PortableImportOutcome PairProtocol::importPortable(CoreStore &core, const Histor
         }
         Transaction tx(db);
         CatalogueCommit catalogue{};
-        outcome = admitPortable(db, stage, installation.writerOrigin, installation.frontier, attached, catalogue, stop);
+        outcome = admitPortable(db, stage, installation.writerOrigin, installation.frontier, attached, catalogue, stop, choice);
         recordStamp(db);
         if (outcome.historyFrontier != installation.frontier)
             write(db, "INSERT INTO imported_history.ops_stamp(token) VALUES(?1)", token());
@@ -833,6 +834,26 @@ PortableImportOutcome PairProtocol::importPortable(CoreStore &core, const Histor
     restore();
     recover(core, history);
     return outcome;
+}
+
+void PairProtocol::restoreFresh(const HistoryPath &path, const PortableStage &stage, const OwnCheckpoint &choice,
+    const PortableStop &stop)
+{
+    restoreUsed(path, stage, choice, stop, {});
+}
+
+void PairProtocol::restoreUsed(const HistoryPath &path, const PortableStage &stage, const OwnCheckpoint &choice,
+    const PortableStop &stop, const std::function<void()> &onStageCreated)
+{
+    auto owner = GenerationLease::acquire(path.corePath(), true);
+    auto core = checkedResult(CoreStore::open(path.corePath(), CoreOpen::Initialize, owner, true, stop));
+    if (onStageCreated) onStageCreated();
+    const auto installation = checkedResult(core.installation());
+    auto history = checkedResult(HistoryStore::open(path, HistoryOpen::InitializePair, owner, &installation));
+    const HistoryCall useHistory = [&](auto use) { use(history); };
+    start(core, useHistory);
+    owner->publishReaders();
+    (void)importPortable(core, useHistory, stage, stop, &choice);
 }
 
 PairedCut PairProtocol::cut(const CoreStore &core, const HistoryStore &history)

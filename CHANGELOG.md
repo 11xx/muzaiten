@@ -14,6 +14,18 @@
   checkpoints. The offline CLI can advance and verify a chain and compact it
   when the holdings fit a standalone root. Interrupted attempts are reclaimed
   on retry, and a compaction refusal preserves the verified recovery point.
+- The offline checkpoint CLI installs a verified own-library selection into a
+  fresh isolated pair. It preserves the local listener, predecessor trust,
+  queue cursors, listen occurrence witnesses, and unapplied order proposals.
+- The offline checkpoint CLI previews and activates a verified checkpoint onto
+  an existing isolated profile as a new generation (`checkpoint preview` and
+  `checkpoint activate`). Preview reports local, source, foreign and unknown
+  listeners, ratings, preferences and conflicts without mutating either store.
+  Activation requires explicit listener reconciliation confirmation, preserves
+  the prior generation and descendant trust withdrawals, excludes active
+  runtimes via profile and generation locks, reclaims interrupted owned stages
+  on retry, and atomically switches `data/generations/selected.cbor` for
+  explicit opt-in `MUZAITEN_STORE_GENERATION=selected` startup.
 - Isolated Core and History profiles import draft 4 playlist, history and
   library files through the desktop or `muzaitenctl import`. Imports preserve
   portable IDs, repeated occurrences and listens, and listener-specific
@@ -29,6 +41,22 @@
 - Selected playlist and history exports follow their indexed holdings before
   loading record bodies, so unrelated catalogue data does not exhaust their
   export budget.
+
+- Selected generations keep their own genre aliases and radio exclusions.
+  Private checkpoints preserve those settings, including removals, for
+  own-library restore.
+
+- `muzaitenctl checkpoint discover` and `checkpoint inspect` identify verified
+  recovery points even when both original stores are missing. Discovery shows
+  the available lineages, retained points or intact prefixes after damage,
+  and which later segments could not be verified.
+- `muzaitenctl checkpoint survivor` inspects a single surviving Core or History
+  database read-only against a verified checkpoint cut without activating a
+  profile or splicing the survivor. It preserves source bytes via an isolated
+  closed working copy, compares protected holdings, playlists, trust, portable
+  passages, proposals and genre settings, and reports exact counts, bounded
+  samples and recovery uncertainties without exposing private write tokens or
+  raw commands.
 
 - In isolated Core profiles, the player bar and track menu offer like,
   dislike and clear. Rating tooltips and details show exact scores, and

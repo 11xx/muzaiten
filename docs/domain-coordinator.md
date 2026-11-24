@@ -563,3 +563,105 @@ closure refusal, resource refusal, cancellation or pre-manifest I/O error
 preserves the prior published point. New dirty cuts can advance that point
 through sixteen segments. At that depth a dirty cut requires lossless
 compaction before advance can publish it.
+
+`discoverCheckpoints` and `inspectCheckpoint` read the recovery folder without
+opening a store or resolving an active generation. A current or retained
+manifest is the publication witness. Each accepted segment must pass the native
+MLB reader and match its manifest digest, generation, and three-part lineage.
+The verified prefix uses the cut, capture time and listener from the headers
+through its own tip. A completion time belongs to a complete manifest.
+Discovery prefers the verified current manifest. On damage it checks retained
+manifests and verified prefixes, comparing ancestry and all three frontiers.
+Exact inspection requires the installation, both origins, generation and
+digest within one published chain. A segment or staging file alone carries
+no publication authority.
+
+Discovery reads a healthy current chain once per lineage and reuses already
+verified prefix evidence when checking matching retained manifests. After a
+chain failure, a strict read ending at the intact prefix certifies that cut.
+A request admits up to 256 lineages, 32,768 directory entries and 4,096
+manifest reads. The serialized and decoded budgets are shared across MLB
+chain attempts, and the metrics count the admitted bytes and checked segments
+across those attempts. Each strict reader uses the checkpoint retention bound.
+Cancellation is checked while enumerating and reading, and a directory change
+during inspection asks the caller to retry. The reader leaves publication
+locks and files untouched.
+
+### Fresh isolated restore
+
+The restore worker verifies the selected manifest chain while sending its
+records into the same bounded staging tables as portable import. It loads a
+fresh paired generation in a private sibling directory. The Core and History
+stores have fresh writer origins and share the selected listener ID. Source
+Core trust continues with a predecessor basis, and explicit user grants from
+the selected checkpoint retain their user basis. The last trust payload in
+the verified chain supplies the effective grants.
+
+Core schema 19 records proposal carriers alongside orders so the restored
+proposals retain their source independently of import receipts. History
+schema 8 retains validated legacy occurrence witnesses alongside immutable
+listen bodies. The native listen lookup resolves a concrete standard field
+first, then uses its validated sidecar. A withheld field and its private
+recovery witness can coexist. Draft-4 checkpoints preserve both forms.
+
+Core schema 20 holds genre aliases and ignored radio genres for the selected
+generation. A fresh restore adopts the last complete genre settings payload
+in the verified chain. A payload with empty lists represents explicit
+removal. A chain with no payload has no genre settings to apply. The legacy
+library owns its own separate genre settings. Ordinary import and sharing
+carry no operational genre configuration.
+
+The fresh pair adopts the checkpoint's queue documents and cursors. Scoped
+passages retain their source digests and original bodies. Each proposed order
+is stored under its original playlist and digest. Runtime observations are
+restored through the checkpoint field allowlist. Source locators are portable
+evidence. Local media availability still requires a local placement witness.
+Provider credentials, operational receipts, report associations and grants
+are outside the restored runtime state.
+
+Publication takes place after cold store reads, a settled paired cut check,
+and syncing the receipt, databases and staging directories. Before allocating
+the staged pair, the worker records exact staging ownership (directory leaf,
+device, inode and minted generation) under the parent lock and reclaims only
+an interrupted owned stage on the next attempt without scanning by prefix or
+touching unrelated siblings or published destinations. The destination parent
+is synced after a single no-replace rename and the ownership record is cleared.
+The pre-existing profile retains its own generation selection.
+
+### Used-installation activation and listener reconciliation
+
+Activating a verified checkpoint onto an existing isolated profile preserves
+both the source checkpoint and the prior generation untouched. Preview runs
+strictly read-only against the prior pair and staged checkpoint in anonymous
+temporary databases, using `CoreView` and canonical alias resolution to report
+verified local and source listeners, unknown source identity, personal ratings
+and preferences (equal scores, competing heads and causal resolution), foreign
+annotations and listen totals.
+
+Activation requires exclusive ownership of the profile runtime lock
+(`state/muzaiten.lock`), the generations directory lock and the prior
+generation lease before creating a fresh `localgen_…` generation. It records
+provable staging ownership (`data/generations/.muzaiten-restore.owner`) before
+bulk allocation and reclaims only an interrupted unactivated stage on retry
+without deleting `selected.cbor`, the prior generation, active leased
+generations or unrelated siblings. The new generation merges facts, playlists,
+queues (preserving conflicting orders as inspectable proposals and demoting
+colliding active queues to saved queues), recovery witnesses and runtime
+observations from both the checkpoint and the prior generation, while
+preserving descendant trust withdrawals so revoked user grants are not
+re-introduced across multi-hop restores.
+
+Two distinct listeners are reconciled only on explicit `--link-listeners`
+confirmation, which mints an accepted `same-listener` link (`from < to`,
+superseding any prior heads on that key) authored by the new generation's Core
+origin. Refusing reconciliation (`--keep-separate`) keeps both listeners
+separate, and foreign listeners never enter the local listener's alias group.
+After cold verified reopen (`PRAGMA quick_check`, `PRAGMA foreign_key_check`,
+settled paired cut, identity and reconciliation verification), writing
+`activation-receipt.cbor` and syncing the generation tree, activation atomically
+replaces `data/generations/selected.cbor` and syncs `data/generations`. Pinning
+the source digest, prior generation and operation ID in `selected.cbor` and
+`activation-receipt.cbor` rejects stale confirmations and replays exact retries.
+Because delivery obligations, operational receipts and native listen
+associations stay out of the new generation, restarting `muzaiten` with
+`MUZAITEN_STORE_GENERATION=selected` produces no unsolicited external delivery.

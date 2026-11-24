@@ -9,6 +9,7 @@
 #include "features/QualityRank.h"
 #include "features/SongIdentity.h"
 #include "reco/AffinityPool.h"
+#include "reco/GenreCuration.h"
 #include "reco/ArtistRadio.h"
 #include "reco/RadioFilters.h"
 #include "reco/RadioMix.h"
@@ -163,6 +164,15 @@ QString RadioSources::error() const
     if (!m_selected) return {};
     if (!m_selected->core) return QString::fromStdString(m_selected->core.error().detail);
     return m_selected->readError;
+}
+
+muzaiten::domain::CoreResult<muzaiten::domain::GenreSettings> RadioSources::genreSettings() const
+{
+    if (!m_selected) return m_library ? GenreCuration::legacySettings(*m_library) : muzaiten::domain::GenreSettings{};
+    if (!m_selected->core) return std::unexpected(m_selected->core.error());
+    auto settings = m_selected->core->genreSettings();
+    if (!settings) m_selected->readError = QString::fromStdString(settings.error().detail);
+    return settings;
 }
 
 qint64 RadioSources::revision() const
@@ -938,8 +948,9 @@ SeededRadioInputs prepareSeededRadio(const RadioSources &sources, const QStringL
         return inputs;
     }
 
-    const QHash<QString, QString> genreAliases = library->genreAliases();
-    const QSet<QString> ignoredRadioGenres = library->ignoredRadioGenres();
+    const auto settings = sources.genreSettings();
+    if (!settings) return {};
+    const auto &[genreAliases, ignoredRadioGenres] = *settings;
     const QHash<QString, QString> resolvedSongKeys = sources.resolvedSongKeys();
     QStringList informativeGenres;
     QSet<QString> seenGenres;
@@ -972,8 +983,9 @@ PoolRadioStart preparePoolRadio(const RadioSources &sources, const PoolRadioRequ
         return start;
     }
 
-    const QHash<QString, QString> genreAliases = library->genreAliases();
-    const QSet<QString> ignoredRadioGenres = library->ignoredRadioGenres();
+    const auto settings = sources.genreSettings();
+    if (!settings) return {};
+    const auto &[genreAliases, ignoredRadioGenres] = *settings;
     const QHash<QString, QString> resolvedSongKeys = sources.resolvedSongKeys();
     QVector<TrackScorer::Candidate> pool = sources.fallbackPool(5000, genreAliases, ignoredRadioGenres, resolvedSongKeys);
     QHash<QString, TrackScorer::Affinity> affinities = sources.affinities(resolvedSongKeys);
@@ -1021,8 +1033,9 @@ ArtistRadioInputs prepareArtistRadio(const RadioSources &sources, const QString 
     if (artistTracks.isEmpty()) {
         return inputs;
     }
-    const QHash<QString, QString> genreAliases = library->genreAliases();
-    const QSet<QString> ignoredRadioGenres = library->ignoredRadioGenres();
+    const auto settings = sources.genreSettings();
+    if (!settings) return {};
+    const auto &[genreAliases, ignoredRadioGenres] = *settings;
     const QHash<QString, QString> resolvedSongKeys = sources.resolvedSongKeys();
     const QStringList seedGenresFolded = ArtistRadio::aggregateSeedGenres(
         sources.genreCountsForArtist(artistName), genreAliases, ignoredRadioGenres);
@@ -1052,8 +1065,9 @@ ShuffleRadioInputs prepareShuffleRadio(const RadioSources &sources, const QStrin
     if (library == nullptr) {
         return inputs;
     }
-    const QHash<QString, QString> genreAliases = library->genreAliases();
-    const QSet<QString> ignoredRadioGenres = library->ignoredRadioGenres();
+    const auto settings = sources.genreSettings();
+    if (!settings) return {};
+    const auto &[genreAliases, ignoredRadioGenres] = *settings;
     const QHash<QString, QString> resolvedSongKeys = sources.resolvedSongKeys();
     inputs.seed = currentPath.isEmpty() ? Track{} : sources.trackForPath(currentPath);
     const Track &seed = inputs.seed;
@@ -1095,8 +1109,9 @@ RestoredRadio prepareRestoredRadio(const RadioSources &sources, const RestoredRa
     const QString &anchorMode = request.anchorMode;
     const int exploration = request.exploration;
     const qint64 nowSecs = request.nowSecs;
-    const QHash<QString, QString> genreAliases = library->genreAliases();
-    const QSet<QString> ignoredRadioGenres = library->ignoredRadioGenres();
+    const auto settings = sources.genreSettings();
+    if (!settings) return {};
+    const auto &[genreAliases, ignoredRadioGenres] = *settings;
     const QHash<QString, QString> resolvedSongKeys = sources.resolvedSongKeys();
     std::shared_ptr<RadioSession> session;
 

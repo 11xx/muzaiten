@@ -929,6 +929,7 @@ target_link_libraries(muzaiten_store_paths PUBLIC Qt6::Core PRIVATE muzaiten_mus
 add_library(muzaiten_domain STATIC
     src/domain/CoreStore.cpp
     src/domain/CoreCommands.cpp
+    src/domain/CheckpointGenreSettings.cpp
     src/domain/CorePlaylists.cpp
     src/domain/RatingIntents.cpp
     src/domain/RatingPublicationProof.cpp
@@ -940,6 +941,10 @@ add_library(muzaiten_domain STATIC
     src/domain/DomainCoordinator.cpp
     src/domain/PairProtocol.cpp
     src/domain/Checkpoint.cpp
+    src/domain/CheckpointRestore.cpp
+    src/domain/CheckpointRestoreRecords.cpp
+    src/domain/CheckpointSurvivor.cpp
+    src/domain/CheckpointSurvivorJson.cpp
     src/domain/CheckpointInventory.cpp
     src/domain/PortableStage.cpp
     src/domain/PortableImport.cpp
@@ -1271,7 +1276,7 @@ add_library(muzaiten_cli STATIC src/cli/SearchCli.cpp)
 muzaiten_configure_library(muzaiten_cli)
 target_link_libraries(muzaiten_cli PUBLIC muzaiten_catalogue_search Qt6::Core)
 
-add_executable(muzaitenctl src/cli/MuzaitenCtl.cpp src/cli/PortableCli.cpp)
+add_executable(muzaitenctl src/cli/MuzaitenCtl.cpp src/cli/PortableCli.cpp src/cli/CheckpointSurvivorCli.cpp)
 muzaiten_configure_executable(muzaitenctl)
 target_link_libraries(muzaitenctl PRIVATE
     muzaiten_version

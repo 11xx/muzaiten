@@ -95,6 +95,9 @@ public:
     CoreResult<DomainRequest> submit(QObject *requester, ImportPortable command, PortableReply reply);
     CoreResult<DomainRequest> submit(QObject *requester, CrossStoreCommand command, CrossReply reply);
 
+    CoreResult<DomainRequest> submit(QObject *requester, GenreSettingsEdit edit,
+    std::function<void(CoreResult<QString>)> reply);
+
     CoreResult<DomainRequest> submitMpdImport(QObject *requester, MpdCatalogue::Step step,
         std::shared_ptr<const std::atomic_bool> cancelled, std::function<void(CoreResult<bool>)> reply);
 

@@ -1,4 +1,5 @@
 #include "reco/TasteProfile.h"
+#include "reco/GenreCuration.h"
 
 #include "core/FoldKey.h"
 #include "core/GenreTags.h"
@@ -44,9 +45,13 @@ bool libraryCandidates(const StoreFile &libraryFile, const QString &featuresPath
         }
         QVector<RadioCandidateRow> rows;
         QSet<QString> noLearn;
+        muzaiten::domain::GenreSettings settings;
         if (selected) {
             auto core = SelectedRadioLibrary::CoreStore::open(*selected);
             if (!core) return unreadable(QString::fromStdString(core.error().detail));
+            auto selectedSettings = core->genreSettings();
+            if (!selectedSettings) return unreadable(QString::fromStdString(selectedSettings.error().detail));
+            settings = std::move(*selectedSettings);
             auto files = SelectedRadioLibrary::read(*core, library);
             if (!files) return unreadable(QString::fromStdString(files.error().detail));
             for (const auto &file : *files) {
@@ -57,9 +62,9 @@ bool libraryCandidates(const StoreFile &libraryFile, const QString &featuresPath
             QString reason;
             if (!library.libraryRadioRows(&rows, &reason)) return unreadable(reason);
             noLearn = library.flaggedPaths(Database::TrackFlag::NoLearn);
+            settings = GenreCuration::legacySettings(library);
         }
-        const auto aliases = library.genreAliases();
-        const auto ignored = library.ignoredRadioGenres();
+        const auto &[aliases, ignored] = settings;
         tracks.reserve(rows.size());
         for (const RadioCandidateRow &row : rows) {
             if (noLearn.contains(row.path)) {

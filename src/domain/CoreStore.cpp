@@ -7,6 +7,8 @@
 #include "core/Track.h"
 #include "core/ScanReadWitness.h"
 #include "domain/CoreSchema.h"
+#include "domain/CheckpointGenreSettings.h"
+#include "domain/HistoryRecords.h"
 #include "core/ScanReadWitness.h"
 #include "domain/FilePlacementsSql.h"
 #include "domain/FileCapturesSql.h"
@@ -76,6 +78,54 @@ void Database::check(int status) const
         fail(CoreErrorCode::Busy, "Domain store is busy");
     if (status == SQLITE_NOTADB) fail(CoreErrorCode::WrongApplication, "File is not a domain database");
     fail(CoreErrorCode::Storage, get() ? sqlite3_errmsg(get()) : sqlite3_errstr(status));
+}
+
+void verifyCoreSchemaObjects(const Database &db, RowId version)
+{
+    std::set<std::string_view> definitions(std::begin(catalogueSchema), std::end(catalogueSchema));
+    if (version >= assertionSchemaVersion)
+        definitions.insert(std::begin(assertionSchema), std::end(assertionSchema));
+    if (version >= viewSchemaVersion)
+        definitions.insert(std::begin(viewSchema), std::end(viewSchema));
+    if (version >= commandSchemaVersion)
+        definitions.insert(std::begin(commandSchema), std::end(commandSchema));
+    if (version >= pairSchemaVersion)
+        definitions.insert(std::begin(corePairSchema), std::end(corePairSchema));
+    if (version >= observationSchemaVersion)
+        definitions.insert(std::begin(observationSchema), std::end(observationSchema));
+    if (version >= sourceSchemaVersion)
+        definitions.insert(sourceSchema);
+    if (version >= placementSchemaVersion)
+        definitions.insert(std::begin(filePlacementSchema), std::end(filePlacementSchema));
+    if (version >= captureSchemaVersion)
+        definitions.insert(std::begin(fileCaptureSchema), std::end(fileCaptureSchema));
+    if (version >= scannerSourceSchemaVersion)
+        definitions.insert(std::begin(scannerSourceSchema), std::end(scannerSourceSchema));
+    if (version >= bindingSchemaVersion)
+        definitions.insert(std::begin(bindingSchema), std::end(bindingSchema));
+    if (version >= ratingIntentSchemaVersion)
+        definitions.insert(std::begin(ratingIntentSchema), std::end(ratingIntentSchema));
+    if (version >= catalogueRevisionSchemaVersion)
+        definitions.insert(catalogueRevisionSchema);
+    if (version >= playlistSchemaVersion)
+        definitions.insert(std::begin(playlistSchema), std::end(playlistSchema));
+    if (version >= queueSchemaVersion)
+        definitions.insert(std::begin(queueSchema), std::end(queueSchema));
+    if (version >= mpdSchemaVersion)
+        definitions.insert(std::begin(MpdCatalogue::Sql::schema), std::end(MpdCatalogue::Sql::schema));
+    if (version >= portableSchemaVersion)
+        definitions.insert(std::begin(portableSchema), std::end(portableSchema));
+    if (version >= portableProvenanceSchemaVersion)
+        definitions.insert(std::begin(portableProvenanceSchema), std::end(portableProvenanceSchema));
+    if (version >= restoreProposalSchemaVersion) definitions.insert(restoreProposalSchema);
+    if (version >= genreSettingsSchemaVersion) definitions.insert(genreSettingsSchema);
+    Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
+        AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
+    while (objects.next()) {
+        if (!definitions.erase(objects.text(0)))
+            fail(CoreErrorCode::UnknownSchema, "Unexpected Core schema object");
+    }
+    if (!definitions.empty()) fail(CoreErrorCode::UnknownSchema, "Incomplete Core schema");
 }
 
 CoreInstallation readInstallation(const Database &db)
@@ -222,7 +272,8 @@ enum class FileState {
     Sources = sourceSchemaVersion, FilePlacement = placementSchemaVersion, FileCapture = captureSchemaVersion,
     ScannerSource = scannerSourceSchemaVersion, FileBinding = bindingSchemaVersion, RatingIntent = ratingIntentSchemaVersion,
     CatalogueRevision = catalogueRevisionSchemaVersion, Playlist = playlistSchemaVersion, Queue = queueSchemaVersion,
-    Mpd = mpdSchemaVersion, Portable = portableSchemaVersion, PortableProvenance = portableProvenanceSchemaVersion
+    Mpd = mpdSchemaVersion, Portable = portableSchemaVersion, PortableProvenance = portableProvenanceSchemaVersion,
+    RestoreProposal = restoreProposalSchemaVersion, GenreSettings = genreSettingsSchemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -252,6 +303,8 @@ FileState diskFile(const fs::path &file)
     case mpdSchemaVersion: return FileState::Mpd;
     case portableSchemaVersion: return FileState::Portable;
     case portableProvenanceSchemaVersion: return FileState::PortableProvenance;
+    case restoreProposalSchemaVersion: return FileState::RestoreProposal;
+    case genreSettingsSchemaVersion: return FileState::GenreSettings;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -263,59 +316,19 @@ int verifyInstallation(const Database &db, const GenerationId &generation)
     const auto version = pragma(db, "PRAGMA user_version");
     if (version < catalogueSchemaVersion || version > schemaVersion)
         fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
-    std::set<std::string_view> definitions(std::begin(catalogueSchema), std::end(catalogueSchema));
-    if (version >= assertionSchemaVersion)
-        definitions.insert(std::begin(assertionSchema), std::end(assertionSchema));
-    if (version >= viewSchemaVersion)
-        definitions.insert(std::begin(viewSchema), std::end(viewSchema));
-    if (version >= commandSchemaVersion)
-        definitions.insert(std::begin(commandSchema), std::end(commandSchema));
-    if (version >= pairSchemaVersion)
-        definitions.insert(std::begin(corePairSchema), std::end(corePairSchema));
-    if (version >= observationSchemaVersion)
-        definitions.insert(std::begin(observationSchema), std::end(observationSchema));
-    if (version >= sourceSchemaVersion)
-        definitions.insert(sourceSchema);
-    if (version >= placementSchemaVersion)
-        definitions.insert(std::begin(filePlacementSchema), std::end(filePlacementSchema));
-    if (version >= captureSchemaVersion)
-        definitions.insert(std::begin(fileCaptureSchema), std::end(fileCaptureSchema));
-    if (version >= scannerSourceSchemaVersion)
-        definitions.insert(std::begin(scannerSourceSchema), std::end(scannerSourceSchema));
-    if (version >= bindingSchemaVersion)
-        definitions.insert(std::begin(bindingSchema), std::end(bindingSchema));
-    if (version >= ratingIntentSchemaVersion)
-        definitions.insert(std::begin(ratingIntentSchema), std::end(ratingIntentSchema));
-    if (version >= catalogueRevisionSchemaVersion)
-        definitions.insert(catalogueRevisionSchema);
-    if (version >= playlistSchemaVersion)
-        definitions.insert(std::begin(playlistSchema), std::end(playlistSchema));
-    if (version >= queueSchemaVersion)
-        definitions.insert(std::begin(queueSchema), std::end(queueSchema));
-    if (version >= mpdSchemaVersion)
-        definitions.insert(std::begin(MpdCatalogue::Sql::schema), std::end(MpdCatalogue::Sql::schema));
-    if (version >= portableSchemaVersion)
-        definitions.insert(std::begin(portableSchema), std::end(portableSchema));
-    if (version >= portableProvenanceSchemaVersion)
-        definitions.insert(std::begin(portableProvenanceSchema), std::end(portableProvenanceSchema));
-    Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
-        AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
-    while (objects.next()) {
-        if (!definitions.erase(objects.text(0)))
-            fail(CoreErrorCode::UnknownSchema, "Unexpected Core schema object");
-    }
-    if (!definitions.empty()) fail(CoreErrorCode::UnknownSchema, "Incomplete Core schema");
+    verifyCoreSchemaObjects(db, version);
     const auto meta = readInstallation(db);
-    const auto validLocalId = [](std::string_view value, std::string_view prefix) {
+    const auto validLocalId = [](std::string_view value, std::string_view prefix, bool minted) {
         try {
             const auto id = TypeId::parse(value);
-            return id.prefix == prefix && id.uuid[6] >> 4 == 7 && id.uuid[8] >> 6 == 2;
+            return id.prefix == prefix && id.format() == value && (!minted || (id.uuid[6] >> 4 == 7 && id.uuid[8] >> 6 == 2));
         } catch (const musicdata::CodecError &) {
             return false;
         }
     };
-    if (meta.localGeneration != generation.text() || !validLocalId(meta.listener, "listener")
-        || !validLocalId(meta.writerOrigin, "origin")) {
+    if (meta.localGeneration != generation.text()
+        || !validLocalId(meta.listener, "listener", version < restoreProposalSchemaVersion)
+        || !validLocalId(meta.writerOrigin, "origin", true)) {
         fail(CoreErrorCode::UnknownSchema, "Invalid Core installation identity");
     }
     Query basis(db, R"(SELECT 1 FROM identity i JOIN principal_trust t ON t.origin_rid=i.rid
@@ -394,6 +407,13 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
         }
         if (version == portableSchemaVersion) recoverLegacyPortableExtensions(db, cancelled);
     }
+    if (version < restoreProposalSchemaVersion) {
+        db.exec(restoreProposalSchema);
+        db.exec(R"(INSERT INTO ops_portable_proposal_carrier
+            SELECT p.playlist_rid,p.digest,i.carrier FROM ops_portable_proposal p
+            JOIN ops_portable_import i USING(digest))");
+    }
+    if (version < genreSettingsSchemaVersion) db.exec(genreSettingsSchema);
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     tx.commit();
 }
@@ -405,32 +425,9 @@ void initialize(const Database &db, const GenerationId &generation)
     if (marker == 0) {
         if (pragma(db, "PRAGMA user_version") != 0 || pragma(db, "SELECT count(*) FROM sqlite_master") != 0)
             fail(CoreErrorCode::WrongApplication, "File belongs to another SQLite application");
-        for (const auto *definition : catalogueSchema) db.exec(definition);
-        installAssertions(db);
-        installViewIndexes(db);
-        for (const auto *definition : commandSchema) db.exec(definition);
-        for (const auto *definition : corePairSchema) db.exec(definition);
-        for (const auto *definition : observationSchema) db.exec(definition);
-        db.exec(sourceSchema);
-        for (const auto *definition : filePlacementSchema) db.exec(definition);
-        for (const auto *definition : fileCaptureSchema) db.exec(definition);
-        for (const auto *definition : scannerSourceSchema) db.exec(definition);
-        for (const auto *definition : bindingSchema) db.exec(definition);
-        setBindingInstallation(db);
-        for (const auto *definition : ratingIntentSchema) db.exec(definition);
-        installCatalogueRevision(db);
-        for (const auto *definition : playlistSchema) db.exec(definition);
-        for (const auto *definition : queueSchema) db.exec(definition);
-        for (const auto *definition : MpdCatalogue::Sql::schema) db.exec(definition);
-        for (const auto *definition : portableSchema) db.exec(definition);
-        for (const auto *definition : portableProvenanceSchema) db.exec(definition);
-        db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
         const auto listener = TypeId::mint("listener").format();
         const auto origin = TypeId::mint("origin").format();
-        write(db, "INSERT INTO core_meta VALUES(1,?1,?2,?3,0)", generation.text(), listener, origin);
-        write(db, "INSERT INTO identity(public_id,required_kind) VALUES(?1,'listener'),(?2,'origin')", listener, origin);
-        write(db, "INSERT INTO principal_trust VALUES(?1,'own-origin')", db.inserted());
-        db.exec(("PRAGMA application_id=" + std::to_string(applicationId)).c_str());
+        initializeCoreSchema(db, generation.text(), listener, origin);
     } else {
         const auto version = verifyInstallation(db, generation);
         if (version != schemaVersion)
@@ -461,6 +458,39 @@ std::vector<Holding> related(const Database &db, unsigned limit, const char *sql
         found.push_back(readHolding(rows));
     }
     return found;
+}
+}
+
+namespace detail {
+void initializeCoreSchema(const Database &db, std::string_view generation, std::string_view listener,
+    std::string_view origin, bool temporary)
+{
+    for (const auto *definition : catalogueSchema) db.exec(definition);
+    installAssertions(db);
+    installViewIndexes(db);
+    for (const auto *definition : commandSchema) db.exec(definition);
+    for (const auto *definition : corePairSchema) db.exec(definition);
+    for (const auto *definition : observationSchema) db.exec(definition);
+    db.exec(sourceSchema);
+    for (const auto *definition : filePlacementSchema) db.exec(definition);
+    for (const auto *definition : fileCaptureSchema) db.exec(definition);
+    for (const auto *definition : scannerSourceSchema) db.exec(definition);
+    for (const auto *definition : bindingSchema) db.exec(definition);
+    if (!temporary) setBindingInstallation(db);
+    for (const auto *definition : ratingIntentSchema) db.exec(definition);
+    installCatalogueRevision(db);
+    for (const auto *definition : playlistSchema) db.exec(definition);
+    for (const auto *definition : queueSchema) db.exec(definition);
+    for (const auto *definition : MpdCatalogue::Sql::schema) db.exec(definition);
+    for (const auto *definition : portableSchema) db.exec(definition);
+    for (const auto *definition : portableProvenanceSchema) db.exec(definition);
+    db.exec(restoreProposalSchema);
+    db.exec(genreSettingsSchema);
+    db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
+    write(db, "INSERT INTO core_meta VALUES(1,?1,?2,?3,0)", generation, listener, origin);
+    write(db, "INSERT INTO identity(public_id,required_kind) VALUES(?1,'listener'),(?2,'origin')", listener, origin);
+    write(db, "INSERT INTO principal_trust VALUES(?1,'own-origin')", db.inserted());
+    db.exec(("PRAGMA application_id=" + std::to_string(applicationId)).c_str());
 }
 }
 
@@ -1738,6 +1768,29 @@ CoreResult<bool> CoreStore::fileBindingWorkReady(const ApplyFileBindings &policy
                 UNION ALL SELECT 1 FROM ops_binding_restore WHERE ?4 AND status='pending' LIMIT 1)",
                 RowId(policy.fileTags), RowId(policy.recordingMbids),
                 RowId(policy.localMoves && !policy.roots.empty()), RowId(policy.restoredBindings && !policy.roots.empty())).next();
+    });
+}
+
+CoreResult<GenreSettings> CoreStore::genreSettings() const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < genreSettingsSchemaVersion) return GenreSettings{};
+        return readGenreSettings(db->sql).value_or(GenreSettings{});
+    });
+}
+
+CoreResult<QString> CoreStore::editGenreSettings(const GenreSettingsEdit &edit, const std::function<bool()> &cancelled)
+{
+    return storeResult([&] {
+        if (!db || !db->writable) fail(CoreErrorCode::WrongOwner, "Genre settings require the selected Core writer");
+        checkCancelled(cancelled);
+        Transaction tx(db->sql);
+        auto term = detail::editGenreSettings(db->sql, edit);
+        checkCancelled(cancelled);
+        tx.commit();
+        PairProtocol::publish(*this);
+        return term;
     });
 }
 

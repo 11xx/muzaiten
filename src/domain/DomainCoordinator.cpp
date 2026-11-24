@@ -1,4 +1,5 @@
 #include "domain/DomainCoordinator.h"
+#include "domain/CheckpointGenreSettings.h"
 #include "domain/CorePlaylists.h"
 #include "domain/binding/FileContentProof.h"
 #include "domain/binding/LocalBindingRestore.h"
@@ -523,6 +524,20 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreComm
         [command = std::move(command), invalidated, unpublished](CoreStore &store, const std::function<bool()> &stop) {
             return store.execute(command, stop, *invalidated, unpublished.get());
         }, std::move(reply), pendingCore, *bytes, invalidated);
+}
+
+CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, GenreSettingsEdit edit,
+    std::function<void(CoreResult<QString>)> reply)
+{
+    assertFrontend();
+    if (phase != Phase::Ready || pendingCore >= maxPending)
+        return std::unexpected(admissionError(phase == Phase::Ready, pendingCore >= maxPending));
+    auto bounded = detail::storeResult([&] { detail::boundGenreSettingsEdit(edit); });
+    if (!bounded) return std::unexpected(std::move(bounded.error()));
+    return dispatch<QString>(lanes->core, requester,
+        [edit = std::move(edit)](CoreStore &store, const auto &stop) {
+            return store.editGenreSettings(edit, stop);
+        }, std::move(reply), pendingCore);
 }
 
 CoreResult<DomainRequest> DomainCoordinator::submitMpdImport(QObject *requester, MpdCatalogue::Step step,

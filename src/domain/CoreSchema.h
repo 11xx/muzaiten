@@ -23,7 +23,22 @@ inline constexpr int queueSchemaVersion = 15;
 inline constexpr int mpdSchemaVersion = 16;
 inline constexpr int portableSchemaVersion = 17;
 inline constexpr int portableProvenanceSchemaVersion = 18;
-inline constexpr int schemaVersion = portableProvenanceSchemaVersion;
+inline constexpr int restoreProposalSchemaVersion = 19;
+inline constexpr int genreSettingsSchemaVersion = 20;
+inline constexpr int schemaVersion = genreSettingsSchemaVersion;
+
+inline constexpr auto genreSettingsSchema = R"(CREATE TABLE ops_genre_settings(
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    body BLOB NOT NULL
+))";
+
+inline constexpr auto restoreProposalSchema = R"(CREATE TABLE ops_portable_proposal_carrier(
+    playlist_rid INTEGER NOT NULL,
+    digest BLOB NOT NULL,
+    carrier INTEGER NOT NULL,
+    PRIMARY KEY(playlist_rid,digest),
+    FOREIGN KEY(playlist_rid,digest) REFERENCES ops_portable_proposal
+) WITHOUT ROWID)";
 
 inline constexpr const char *portableProvenanceSchema[] = {
     R"(CREATE TABLE ops_portable_scope(

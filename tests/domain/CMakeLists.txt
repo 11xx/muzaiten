@@ -105,6 +105,14 @@ add_test(NAME test_domain_checkpoint
         "$<TARGET_FILE:test_domain_checkpoint_caller>" "$<TARGET_FILE:test_domain_core_caller>"
         "$<TARGET_FILE:muzaitenctl>" "$<TARGET_FILE:mdm-conform>")
 
+add_executable(test_domain_survivor_caller survivor_caller.cpp)
+set_target_properties(test_domain_survivor_caller PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+muzaiten_configure_executable(test_domain_survivor_caller)
+target_link_libraries(test_domain_survivor_caller PRIVATE muzaiten_domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB)
+add_test(NAME test_domain_survivor
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_survivor.py"
+        "$<TARGET_FILE:test_domain_survivor_caller>" "$<TARGET_FILE:muzaitenctl>" "$<TARGET_FILE:mdm-conform>")
+
 add_test(NAME test_domain_portable
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_portable.py"
         "$<TARGET_FILE:muzaitenctl>" "$<TARGET_FILE:muzaiten>"
@@ -118,3 +126,9 @@ add_test(NAME test_domain_portable_scopes
         "$<TARGET_FILE:muzaitenctl>" "$<TARGET_FILE:test_domain_paired_caller>"
         "$<TARGET_FILE:test_domain_core_caller>" "$<TARGET_FILE:mdm-conform>" "$<TARGET_FILE:test_musicdata_codec>")
 set_tests_properties(test_domain_portable_scopes PROPERTIES TIMEOUT 120)
+
+add_test(NAME test_domain_checkpoint_genre_settings
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_genre_settings.py"
+        "$<TARGET_FILE:test_domain_checkpoint_caller>" "$<TARGET_FILE:test_domain_core_caller>"
+        "$<TARGET_FILE:muzaitenctl>" "$<TARGET_FILE:mdm-conform>" "$<TARGET_FILE:muzaiten>")
+set_tests_properties(test_domain_checkpoint_genre_settings PROPERTIES TIMEOUT 40)

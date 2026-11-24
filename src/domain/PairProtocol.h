@@ -32,7 +32,11 @@ struct PairProtocol {
     static CrossStoreOutcome execute(CoreStore &core, const HistoryCall &history,
         const CrossStoreCommand &command, const std::function<bool()> &cancelled);
     static PortableImportOutcome importPortable(CoreStore &core, const HistoryCall &history,
-        const PortableStage &stage, const PortableStop &stop);
+        const PortableStage &stage, const PortableStop &stop, const OwnCheckpoint *restore = nullptr);
+    static void restoreFresh(const HistoryPath &path, const PortableStage &stage, const OwnCheckpoint &choice,
+        const PortableStop &stop);
+    static void restoreUsed(const HistoryPath &path, const PortableStage &stage, const OwnCheckpoint &choice,
+        const PortableStop &stop, const std::function<void()> &onStageCreated = {});
     static PairedCut cut(const CoreStore &core, const HistoryStore &history);
     static CoreResult<std::vector<std::string>> effects(const HistoryStore &history,
         std::uint64_t sequence, std::string_view after, unsigned limit);

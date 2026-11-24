@@ -928,11 +928,12 @@ std::vector<ClaimDiagnostic> Segment::diagnostics() const
 }
 
 DocumentRead readSequence(std::size_t ancestorCount, ReaderOptions options, const auto &streamAt,
-    RecordVisitor *observer = nullptr, bool bundle = false)
+    RecordVisitor *observer = nullptr, bool bundle = false, std::optional<std::uint64_t> *remainingDecoded = nullptr)
 try {
     StrictRead state(options);
     state.observer = observer;
     bundle |= ancestorCount != 0;
+    auto &remaining = remainingDecoded ? *remainingDecoded : options.structure.decodedBudget;
     try {
         for (std::size_t index = 0; ; ++index) {
             Segment segment(state, options, bundle);
@@ -959,8 +960,8 @@ try {
                         observer->finish(digest);
                 }
             } forward(segment, observer);
-            const auto carrier = traverseDocument(streamAt(index), options.structure, &forward,
-                                                   &options.structure.decodedBudget);
+            options.structure.decodedBudget = remaining;
+            const auto carrier = traverseDocument(streamAt(index), options.structure, &forward, &remaining);
             if (index == ancestorCount)
                 return {carrier, segment.diagnostics()};
             ++state.segment;
@@ -979,9 +980,10 @@ try {
 }
 
 DocumentRead readObserved(std::size_t ancestorCount, ReaderOptions options,
-    const std::function<std::istream &(std::size_t)> &streamAt, RecordVisitor *observer, bool bundle)
+    const std::function<std::istream &(std::size_t)> &streamAt, RecordVisitor *observer, bool bundle,
+    std::optional<std::uint64_t> *remainingDecoded)
 {
-    return readSequence(ancestorCount, std::move(options), streamAt, observer, bundle);
+    return readSequence(ancestorCount, std::move(options), streamAt, observer, bundle, remainingDecoded);
 }
 
 void selectProjectionRecords(Carrier carrier, const Value &header, const ReaderOptions &options,

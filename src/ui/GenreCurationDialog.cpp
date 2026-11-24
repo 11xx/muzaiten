@@ -2,6 +2,7 @@
 
 #include "db/Database.h"
 #include "runtime/LibraryReader.h"
+#include "runtime/CoreClient.h"
 #include "runtime/LibraryWriter.h"
 
 #include <QAbstractItemView>
@@ -41,8 +42,8 @@ QString selectedTableText(const QTableWidget *table, int column)
 
 } // namespace
 
-GenreCurationDialog::GenreCurationDialog(LibraryReader *reader, LibraryWriter *writer, QWidget *parent)
-    : QDialog(parent)
+GenreCurationDialog::GenreCurationDialog(LibraryReader *reader, LibraryWriter *writer, CoreClient *core, QWidget *parent)
+    : QDialog(parent), m_core(core)
     , m_reader(reader)
     , m_writer(writer)
 {
@@ -229,13 +230,7 @@ void GenreCurationDialog::editAlias()
         showError(validation.error);
         return;
     }
-    mutate([validation, currentAlias](Database &db, QString &error) {
-        if (validation.aliasFolded != currentAlias && !db.removeGenreAlias(currentAlias)) {
-            error = db.lastError(); return false;
-        }
-        if (db.setGenreAlias(validation.aliasFolded, validation.canonicalFolded)) return true;
-        error = db.lastError(); return false;
-    });
+    mutate(muzaiten::domain::EditGenreAlias{validation.aliasFolded, validation.canonicalFolded, currentAlias});
 }
 
 void GenreCurationDialog::removeAlias()
@@ -247,10 +242,7 @@ void GenreCurationDialog::removeAlias()
     if (alias.isEmpty()) {
         return;
     }
-    mutate([alias](Database &db, QString &error) {
-        if (db.removeGenreAlias(alias)) return true;
-        error = db.lastError(); return false;
-    });
+    mutate(muzaiten::domain::EditGenreAlias{alias, std::nullopt});
 }
 
 void GenreCurationDialog::addIgnoredGenre()
@@ -264,12 +256,7 @@ void GenreCurationDialog::addIgnoredGenre()
     if (!ok) {
         return;
     }
-    mutate([genre](Database &db, QString &error) {
-        const QString canonical = GenreCuration::canonicalGenreInput(db, genre, &error);
-        if (!error.isEmpty()) return false;
-        if (db.setRadioGenreIgnored(canonical, true)) return true;
-        error = db.lastError(); return false;
-    });
+    mutate(muzaiten::domain::EditIgnoredRadioGenre{genre, true, true});
 }
 
 void GenreCurationDialog::removeIgnoredGenre()
@@ -278,10 +265,7 @@ void GenreCurationDialog::removeIgnoredGenre()
         return;
     }
     const QString genre = m_ignored->currentItem()->text();
-    mutate([genre](Database &db, QString &error) {
-        if (db.setRadioGenreIgnored(genre, false)) return true;
-        error = db.lastError(); return false;
-    });
+    mutate(muzaiten::domain::EditIgnoredRadioGenre{genre, false, false});
 }
 
 void GenreCurationDialog::setAlias(const QString &alias, const QString &canonical)
@@ -294,10 +278,7 @@ void GenreCurationDialog::setAlias(const QString &alias, const QString &canonica
         showError(validation.error);
         return;
     }
-    mutate([validation](Database &db, QString &error) {
-        if (db.setGenreAlias(validation.aliasFolded, validation.canonicalFolded)) return true;
-        error = db.lastError(); return false;
-    });
+    mutate(muzaiten::domain::EditGenreAlias{validation.aliasFolded, validation.canonicalFolded});
 }
 
 void GenreCurationDialog::showError(const QString &message)
@@ -313,9 +294,22 @@ void GenreCurationDialog::reload()
     setWindowTitle(QStringLiteral("Genre curation: loading"));
     m_reader->read(this, revision, [](LibraryReader::Stores &stores) {
         Snapshot value;
-        value.rows = GenreCuration::buildReportRows(stores.library);
-        value.aliases = stores.library.genreAliases();
-        for (const QString &genre : stores.library.ignoredRadioGenres()) value.ignored.push_back(genre);
+        muzaiten::domain::GenreSettings settings;
+        if (stores.selectedCatalogue) {
+            const auto core = muzaiten::domain::CoreStore::open(*stores.selectedCatalogue);
+            if (!core) throw std::runtime_error(core.error().detail);
+            auto current = core->genreSettings();
+            if (!current) throw std::runtime_error(current.error().detail);
+            auto rows = GenreCuration::buildReportRows(*core, stores.library, *current);
+            if (!rows) throw std::runtime_error(rows.error().detail);
+            value.rows = std::move(*rows);
+            settings = std::move(*current);
+        } else {
+            value.rows = GenreCuration::buildReportRows(stores.library);
+            settings = GenreCuration::legacySettings(stores.library);
+        }
+        value.aliases = std::move(settings.aliases);
+        value.ignored = settings.ignored.values();
         return value;
     }, [this, revision](Async::Result<Snapshot> result) {
         if (revision != m_revision) return;
@@ -328,11 +322,18 @@ void GenreCurationDialog::reload()
     });
 }
 
-void GenreCurationDialog::mutate(std::function<bool(Database &, QString &)> work)
+void GenreCurationDialog::mutate(muzaiten::domain::GenreSettingsEdit edit)
 {
+    if (m_core && m_core->environment().selectedHistory) {
+        m_core->editGenreSettings(this, std::move(edit), [this](const QString &error) {
+            if (!error.isEmpty()) showError(error);
+            else reload();
+        });
+        return;
+    }
     if (!m_writer) return;
-    m_writer->write(this, 0, LibraryWriter::Store::Library, [work = std::move(work)](LibraryWriter::Stores &stores, QString &error) {
-        return work(stores.library, error);
+    m_writer->write(this, 0, LibraryWriter::Store::Library, [edit = std::move(edit)](LibraryWriter::Stores &stores, QString &error) {
+        return !GenreCuration::editLegacySettings(stores.library, edit, error).isEmpty();
     }, [this](Async::Result<bool> result) {
         if (!result.ok()) { showError(result.error.message); return; }
         reload();
