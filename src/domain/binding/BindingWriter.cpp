@@ -1055,11 +1055,13 @@ void queueBindingChanges(const Database &db, const CoreInvalidation &changed)
             AND subject IN (SELECT x.normalized FROM identity i JOIN link_key k ON k.from_rid=i.rid
                 JOIN identifier_link x ON x.k=k.k WHERE i.public_id=?1))", id);
     };
-    for (const auto &member : changed.aliases) {
-        if (member.relation == AliasRelation::SameAs) dirtySubject(member.id);
-    }
-    for (const auto &id : changed.holdings) {
-        if (prefix(id) == "recording") dirtySubject(id);
+    if (Query(db, "SELECT 1 FROM ops_binding_work WHERE scope='recording' LIMIT 1").next()) {
+        for (const auto &member : changed.aliases) {
+            if (member.relation == AliasRelation::SameAs) dirtySubject(member.id);
+        }
+        for (const auto &id : changed.holdings) {
+            if (prefix(id) == "recording") dirtySubject(id);
+        }
     }
     for (const auto &link : changed.links) {
         if (link.relation == "file-of")
