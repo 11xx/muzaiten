@@ -37,8 +37,7 @@ public:
     void loadQueueState();
     void saveQueueState();
     void flushCoreQueue(std::function<void(bool)> done);
-    void beginExtensionEnqueue();
-    void finishExtensionEnqueue(const muzaiten::domain::CoreCommandOutcome *outcome, bool playNext);
+    std::function<void(const muzaiten::domain::CoreCommandOutcome *)> beginExtensionEnqueue(bool playNext);
     void scheduleQueueStateSave(bool immediate = false);
     QJsonObject queueSnapshotObject(const QString &, const QString & = {}) const;
     QJsonObject loadQueueSnapshotsRoot() const;
@@ -65,6 +64,8 @@ signals:
     void snapshotsChanged();
     void playlistItemsChanged();
 private:
+    void finishExtensionEnqueue(const muzaiten::domain::CoreCommandOutcome *outcome,
+                               bool playNext, const QString &admittedKey, quint64 admittedRevision);
     void syncQueueIdentity();
     void refreshCoreSnapshots();
     bool submitCore(muzaiten::domain::CoreCommand command, bool current = false);

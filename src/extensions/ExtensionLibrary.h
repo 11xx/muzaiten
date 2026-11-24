@@ -19,8 +19,8 @@
 
 struct ExtensionQueueBridge {
     std::function<QVector<Track>()> currentQueue;
-    std::function<void()> beginEnqueue;
-    std::function<void(const muzaiten::domain::CoreCommandOutcome *, bool playNext)> finishEnqueue;
+    using EnqueueCompletion = std::function<void(const muzaiten::domain::CoreCommandOutcome *)>;
+    std::function<EnqueueCompletion(bool playNext)> beginEnqueue;
 };
 
 namespace ExtensionLibrary {

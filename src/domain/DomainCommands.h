@@ -282,6 +282,7 @@ struct CoreCommandOutcome {
     bool queueChanged = false; // live notification, excluded from receipts
     std::vector<QueueOccurrence> committedQueueAppend = {}; // live projection, excluded from receipts
     std::string committedQueueKey = {};
+    bool createdCurrentQueue = false; // Live projection only.
     bool catalogueChanged = false; // live notification, excluded from receipts
 };
 

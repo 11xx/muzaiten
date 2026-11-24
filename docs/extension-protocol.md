@@ -783,7 +783,8 @@ interfaces over the bidirectional pipe (SQL is never exposed):
     receiving its receipt or paired-store publication fails. A publication
     failure is reported as `storage_unavailable`. An exact replay returns the
     original occurrence IDs and reconciles only rows still in the current
-    queue, preserving intervening native edits.
+    queue. Replacing the native queue during an enqueue keeps the replacement's
+    own rows and order, including when the first acknowledgement arrives late.
   - `propose-link`: attaches private non-secret `evidence` and creates a
     `listing-of` link from an owned listing to a held recording strictly in
     `candidate` state (never auto-accepted).

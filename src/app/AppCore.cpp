@@ -464,10 +464,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     m_player->setMediaResolver(&m_extensions->resolver());
     m_extensions->setQueueBridge({
         .currentQueue = [this]() { return m_player ? m_player->queue() : QVector<Track>{}; },
-        .beginEnqueue = [this] { m_queueSession->beginExtensionEnqueue(); },
-        .finishEnqueue = [this](const auto *outcome, bool playNext) {
-            m_queueSession->finishExtensionEnqueue(outcome, playNext);
-        },
+        .beginEnqueue = [this](bool playNext) { return m_queueSession->beginExtensionEnqueue(playNext); },
     });
     connect(m_player, &PlayerCore::playbackSessionEvent, m_extensions, &ExtensionHost::recordSessionEvent);
     connect(m_extensions, &ExtensionHost::notice, this, &AppCore::notice);

@@ -1597,8 +1597,7 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
     player.resetQueue({localRow, foreignRow, ambiguous});
     fx.host->setQueueBridge({
         .currentQueue = [&] { return player.queue(); },
-        .beginEnqueue = [&] { session.beginExtensionEnqueue(); },
-        .finishEnqueue = [&](const auto *outcome, bool playNext) { session.finishExtensionEnqueue(outcome, playNext); },
+        .beginEnqueue = [&](bool playNext) { return session.beginExtensionEnqueue(playNext); },
     });
 
     // Enable with connections only first (NO library.read / library.command / library.files).
@@ -1704,7 +1703,7 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
     QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"library.read"_s, u"library.command"_s}));
 
     // Keep the live fallback in use until the bounded-read witnesses finish.
-    session.beginExtensionEnqueue();
+    const auto finishReadFixture = session.beginExtensionEnqueue(false);
     const auto fallback = fx.callAction(id, u"lib-read"_s, {{u"query"_s, u"queue-occurrences"_s}});
     QVERIFY(fallback.contains(u"result"_s));
     QVERIFY(fallback.value(u"result"_s).toObject().value(u"items"_s).toArray().isEmpty());
@@ -1734,7 +1733,7 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
     const auto canceledRead = fx.callAction(id, u"lib-read"_s, {{u"query"_s, u"queue-occurrences"_s}, {u"_cancel"_s, true}});
     QCOMPARE(canceledRead.value(u"error"_s).toObject().value(u"code"_s).toString(), u"canceled"_s);
     player.resetQueue(originalQueue);
-    session.finishExtensionEnqueue(nullptr, false);
+    finishReadFixture(nullptr);
     auto saved = std::make_shared<std::optional<bool>>();
     session.flushCoreQueue([saved](bool ok) { *saved = ok; });
     QVERIFY(QTest::qWaitFor([saved] { return saved->value_or(false); }));
@@ -2041,6 +2040,36 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
         QCOMPARE(nativeOrder(), edited);
         QCOMPARE(storedOrder(), edited);
     }
+
+    // A completion for the outgoing queue must leave a native replacement intact.
+    const auto replacement = makeExtTrack(id, u"native-replacement"_s);
+    fx.host->setQueueBridge({
+        .currentQueue = [&] { return player.queue(); },
+        .beginEnqueue = [&](bool next) {
+            auto project = session.beginExtensionEnqueue(next);
+            return [&, project = std::move(project)](const CoreCommandOutcome *outcome) {
+                QVERIFY(outcome);
+                QCOMPARE(QString::fromStdString(outcome->committedQueueKey), session.queueId());
+                session.markQueueAsSpontaneous();
+                player.resetQueue({replacement});
+                project(outcome);
+            };
+        },
+    });
+    auto outgoing = enqueuePayload;
+    outgoing.insert(u"operation_id"_s, u"op-replaced-during-publication"_s);
+    const auto current = CoreStore::open(*corePathRes);
+    QVERIFY(current);
+    const auto installation = current->installation();
+    QVERIFY(installation);
+    outgoing.insert(u"expected_revision"_s, static_cast<qint64>(installation->frontier));
+    QVERIFY(fx.callAction(id, u"lib-command"_s, outgoing).contains(u"result"_s));
+    QCOMPARE(player.queue().size(), 1);
+    QCOMPARE(player.queue().first().path, replacement.path);
+    saved->reset();
+    session.flushCoreQueue([saved](bool ok) { *saved = ok; });
+    QTRY_VERIFY(saved->value_or(false));
+    QCOMPARE(storedOrder(), nativeOrder());
 
     bool closed = false;
     coordinator.close([&] { closed = true; });

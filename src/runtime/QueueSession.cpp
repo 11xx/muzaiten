@@ -655,17 +655,22 @@ bool QueueSession::submitCore(muzaiten::domain::CoreCommand command, bool curren
     return admitted.has_value();
 }
 
-void QueueSession::beginExtensionEnqueue()
+std::function<void(const CoreCommandOutcome *)> QueueSession::beginExtensionEnqueue(bool playNext)
 {
     ++m_pendingExtensionEnqueues;
+    return [this, playNext, key = m_queueId, revision = m_player.queueRevision()](const CoreCommandOutcome *outcome) {
+        finishExtensionEnqueue(outcome, playNext, key, revision);
+    };
 }
 
-void QueueSession::finishExtensionEnqueue(const CoreCommandOutcome *outcome, bool playNext)
+void QueueSession::finishExtensionEnqueue(const CoreCommandOutcome *outcome, bool playNext,
+    const QString &admittedKey, quint64 admittedRevision)
 {
     Q_ASSERT(m_pendingExtensionEnqueues > 0);
-    const bool replayForOtherQueue = outcome && outcome->replayed
-        && QString::fromStdString(outcome->committedQueueKey) != m_queueId;
-    if (outcome && !outcome->committedQueueAppend.empty() && !replayForOtherQueue) {
+    const bool initialize = outcome && outcome->createdCurrentQueue && m_queueId == admittedKey
+        && m_player.queueRevision() == admittedRevision;
+    if (outcome && !outcome->committedQueueAppend.empty()
+        && (QString::fromStdString(outcome->committedQueueKey) == m_queueId || initialize)) {
         QSet<QString> present;
         for (const auto &track : m_player.queue()) present.insert(track.queueOccurrenceId);
         QVector<Track> tracks;

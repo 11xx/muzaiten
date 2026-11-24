@@ -538,6 +538,7 @@ void appendCurrentQueue(const Database &db, const AppendQueueOccurrences &edit, 
         metadata.savedAt = existing.integer(10);
         metadata.radioSession = existing.text(11);
     } else {
+        outcome.createdCurrentQueue = true;
         id = TypeId::mint("playlist").format();
         row = holdIdentity(db, id);
         header = newPlaylistHeader(id, "queue", {.name = "Queue", .description = {}});
