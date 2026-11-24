@@ -107,6 +107,9 @@ public:
             identify(textMember(body, kind == Section ? "playlist" : "id"), i);
             if (kind == Release)
                 releaseTracks(body, [&](const Value &track) { identify(textMember(track, "id"), i); });
+            if (kind == Trace)
+                for (const auto &episode : items(member(body, "episodes")))
+                    identify(textMember(episode, "id"), i);
         }
         for (std::size_t i = 0; i < records.size(); ++i) {
             context.checkpoint();
@@ -376,6 +379,16 @@ void describePrivateHistory(Value &header, TransformRecords &records, TransformC
     const auto before = records.size();
     prune(records, header, Carrier::Mhm, context, true);
     historyHeader(header, records, std::nullopt, records.size() != before, context);
+}
+
+void prunePrivateBundleExtensions(const Value &header, TransformRecords &records, TransformContext &context)
+{
+    const ProjectionClosure closure(Carrier::Mlb, header, records, context, true);
+    std::size_t index = 0;
+    std::erase_if(records, [&](const TransformRecord &record) {
+        const auto keep = closure.keeps(index++);
+        return record.kind == Ext && !keep;
+    });
 }
 
 void projectSharingRecords(Carrier carrier, Value &header, TransformRecords &records, SharingOptions sharing,

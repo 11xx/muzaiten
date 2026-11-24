@@ -409,7 +409,7 @@ def schema2(pair):
     assert [path.read_bytes() for path in paths] == witnesses
     assert old == _history_rows(pair.history, statements)
     with closing(sqlite3.connect(pair.history)) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (6,)
+        assert db.execute("PRAGMA user_version").fetchone() == (7,)
     assert pair.single("listen", A2, "-", R, 1234).split()[1] == "1"
 
 
@@ -444,7 +444,7 @@ def schema3(pair):
     assert pair.view("binding", listen=A5)["entry"]["recording"] == R
     assert old == [private_rows(path) for path in stores]
     assert original == [path.read_bytes() for path in witnesses]
-    for path, version in zip(stores, (17, 6), strict=True):
+    for path, version in zip(stores, (18, 7), strict=True):
         with closing(sqlite3.connect(path)) as db:
             assert db.execute("PRAGMA user_version").fetchone() == (version,)
             if path == pair.file:

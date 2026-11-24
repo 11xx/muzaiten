@@ -8,7 +8,13 @@ inline constexpr unsigned pairedHistorySchemaVersion = 2;
 inline constexpr unsigned componentHistorySchemaVersion = 3;
 inline constexpr unsigned singletonHistorySchemaVersion = 4;
 inline constexpr unsigned runtimeHistorySchemaVersion = 5;
-inline constexpr unsigned historySchemaVersion = 6;
+inline constexpr unsigned timelineHistorySchemaVersion = 6;
+inline constexpr unsigned historySchemaVersion = 7;
+
+inline constexpr const char *historySelectionIndexes[] = {
+    "CREATE INDEX history_lineage_listener ON history_lineage(listener_id,rid)",
+    "CREATE INDEX history_link_target ON history_assertion_key(second,third,k) WHERE kind='link'",
+};
 
 inline constexpr const char *historyTimelineSchema[] = {
     R"(CREATE TABLE history_timeline(

@@ -70,8 +70,10 @@ unsigned verifySchema(const Database &sql)
         definitions.insert(std::begin(historySingletonCountSchema), std::end(historySingletonCountSchema));
     if (version >= runtimeHistorySchemaVersion)
         definitions.insert(std::begin(historyRuntimeSchema), std::end(historyRuntimeSchema));
-    if (version >= historySchemaVersion)
+    if (version >= timelineHistorySchemaVersion)
         definitions.insert(std::begin(historyTimelineSchema), std::end(historyTimelineSchema));
+    if (version >= historySchemaVersion)
+        definitions.insert(std::begin(historySelectionIndexes), std::end(historySelectionIndexes));
     Query objects(sql, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next())
@@ -130,6 +132,12 @@ void installTimelineIndex(const Database &sql)
     for (const auto *definition : historyTimelineSchema) sql.exec(definition);
     sql.exec(R"(INSERT INTO history_timeline SELECT l.rid,l.utc_order,l.public_id,1
         FROM ops_command n JOIN history_listen l ON l.public_id=n.listen_id WHERE n.kind='native-listen')");
+    sql.exec(("PRAGMA user_version=" + std::to_string(timelineHistorySchemaVersion)).c_str());
+}
+
+void installSelectionIndexes(const Database &sql)
+{
+    for (const auto *definition : historySelectionIndexes) sql.exec(definition);
     sql.exec(("PRAGMA user_version=" + std::to_string(historySchemaVersion)).c_str());
 }
 
@@ -141,6 +149,7 @@ void initialize(const Database &sql, const CoreInstallation &partner)
     installCountSchema(sql);
     installRuntimeSchema(sql);
     installTimelineIndex(sql);
+    installSelectionIndexes(sql);
     write(sql, "INSERT INTO history_meta VALUES(1,?1,?2,?3,?4,0,NULL)",
         partner.localGeneration, partner.listener, TypeId::mint("origin").format(), partner.writerOrigin);
     sql.exec(("PRAGMA application_id=" + std::to_string(historyApplicationId)).c_str());
@@ -318,7 +327,8 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
                     if (version < componentHistorySchemaVersion) installCountSchema(sql);
                     else if (version < singletonHistorySchemaVersion) upgradeCountSchema(sql);
                     if (version < runtimeHistorySchemaVersion) installRuntimeSchema(sql);
-                    installTimelineIndex(sql);
+                    if (version < timelineHistorySchemaVersion) installTimelineIndex(sql);
+                    installSelectionIndexes(sql);
                     migration.commit();
                 }
             }
@@ -567,7 +577,7 @@ CoreResult<std::vector<HistoryDisplayRow>> HistoryStore::recentListens(unsigned 
     return storeResult([&] {
         if (limit == 0 || limit > 5000) fail(CoreErrorCode::Rejected, "Invalid History lookup limit");
         const auto &sql = connection().sql;
-        if (pragma(sql, "PRAGMA user_version") < historySchemaVersion)
+        if (pragma(sql, "PRAGMA user_version") < timelineHistorySchemaVersion)
             fail(CoreErrorCode::MigrationRequired, "Listening history requires a timeline upgrade");
         Query rows(sql, R"(SELECT l.public_id,r.body,s.body,l.locally_recorded
             FROM history_timeline l INDEXED BY history_timeline_recent

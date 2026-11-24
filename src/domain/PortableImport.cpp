@@ -6,6 +6,7 @@
 #include "domain/PairProtocol.h"
 #include "domain/binding/BindingWriter.h"
 #include "musicdata/ReaderRules.h"
+#include "musicdata/RecordMerge.h"
 #include "musicdata/TransformRecords.h"
 
 #include <algorithm>
@@ -93,10 +94,58 @@ void validateLocalAuthorship(const Database &db, const PortableStage &stage, con
 
 bool portableConfiguration(const Value &body)
 {
-    const auto &targets = items(member(body, "about"));
-    return targets.empty() || std::ranges::any_of(targets, [](const Value &target) {
-        return !oneOf(prefix(asText(target)), "artist|work|release_group|release|recording|listing|connection|file|artwork|collection|member|track");
-    });
+    const auto name = textMember(body, "kind");
+    return items(member(body, "about")).empty() || name.starts_with("org.muzaiten.recovery-")
+        || name == "org.muzaiten.delivery-obligation/1";
+}
+
+void recordExtensionScope(const Database &db, ByteView digest, Carrier carrier, const Value &header)
+{
+    auto scope = object();
+    for (const auto field : {"playlist", "selection", "generation", "origin"})
+        if (const auto *value = member(header, field))
+            setMember(scope, field, decodeRecord(encodeRecord(*value)));
+    const auto format = carrier == Carrier::Mzt ? "mzt" : carrier == Carrier::Mhm ? "mhm" : "mlb";
+    write(db, "INSERT OR IGNORE INTO ops_portable_scope VALUES(?1,?2,?3)", digest, format, encodeRecord(scope));
+}
+
+bool recordExtensionSource(const Database &db, ByteView digest, RowId seq, const Value &body, ByteView raw)
+{
+    const auto id = textMember(body, "id");
+    Query held = id.empty()
+        ? Query(db, "SELECT rid FROM ext WHERE anonymous_digest=?1", valueDigest(body))
+        : Query(db, "SELECT e.rid FROM identity i JOIN ext e USING(rid) WHERE i.public_id=?1", id);
+    if (!held.next()) fail(CoreErrorCode::Storage, "Portable extension holding is missing");
+    write(db, "INSERT OR IGNORE INTO ops_portable_extension_source VALUES(?1,?2,?3,?4)",
+        digest, seq, held.integer(0), raw);
+    return sqlite3_changes(db.get()) != 0;
+}
+
+void recordExtensionSources(const Database &db, const PortableStage &stage, const PortableStop &stop,
+    CatalogueCommit &catalogue)
+{
+    Query rows(stage.rows(), R"(SELECT d.digest,i.position,i.body,h.body,i.segment
+        FROM incoming i JOIN segments d USING(segment)
+        JOIN incoming h ON h.segment=i.segment AND h.kind=?1
+        WHERE i.kind=?2 ORDER BY i.position)", RowId(Header), RowId(Ext));
+    RowId segment = 0;
+    bool changed = false;
+    while (rows.next()) {
+        checkCancelled(stop);
+        const auto raw = rows.bytes(2);
+        const auto body = decodeRecord(raw);
+        if (portableConfiguration(body)) continue;
+        const auto digest = rows.bytes(0);
+        if (segment != rows.integer(4)) {
+            segment = rows.integer(4);
+            recordExtensionScope(db, digest, stage.carrier(), decodeRecord(rows.bytes(3)));
+        }
+        changed |= recordExtensionSource(db, digest, rows.integer(1), body, raw);
+    }
+    if (changed) {
+        catalogue.changed = true;
+        catalogue.frontier = commitFrontier(db, true);
+    }
 }
 
 void admitRows(const Database &db, const PortableStage &stage, const PortableStop &stop,
@@ -217,6 +266,42 @@ void admitSections(const Database &db, const PortableStage &stage, const Portabl
 
 }
 
+void recoverLegacyPortableExtensions(const Database &db, const PortableStop &stop)
+{
+    Query rows(db, R"(SELECT e.digest,e.seq,e.carrier,e.body,h.body
+        FROM ops_portable_inert e LEFT JOIN ops_portable_import d ON d.digest=e.digest
+        LEFT JOIN ops_portable_inert h ON h.digest=e.digest AND h.kind='header' AND h.carrier=e.carrier
+        WHERE e.kind='ext' ORDER BY d.core_frontier,e.digest,e.seq)");
+    while (rows.next()) {
+        checkCancelled(stop);
+        const auto raw = rows.bytes(3);
+        auto body = decodeRecord(raw);
+        if (portableConfiguration(body)) continue;
+        if (const auto id = textMember(body, "id"); !id.empty()) {
+            Query previous(db, R"(SELECT r.body FROM identity i JOIN record r USING(rid)
+                WHERE i.public_id=?1 AND r.kind='ext')", id);
+            if (previous.next()) {
+                auto existing = decodeRecord(previous.bytes(0));
+                try {
+                    joinImmutableRecord(Ext, existing, body);
+                } catch (const CodecError &) {
+                    // The original inert row remains available when a
+                    // legacy receipt conflicts with an assigned holding.
+                    continue;
+                }
+                body = decodeRecord(raw);
+            }
+        }
+        const auto carrier = static_cast<Carrier>(rows.integer(2));
+        const auto header = rows.null(4) ? object() : decodeRecord(rows.bytes(4));
+        const CatalogueRecord record{Ext, raw};
+        (void)acceptCatalogue(db, {{carrier, textMember(header, "origin"), textMember(header, "generation"),
+            textMember(header, "playlist"), ValueProfile::Muzaiten, true}, std::span(&record, 1)}, stop);
+        recordExtensionScope(db, rows.bytes(0), carrier, header);
+        (void)recordExtensionSource(db, rows.bytes(0), rows.integer(1), body, raw);
+    }
+}
+
 std::optional<PortableImportOutcome> portableReceipt(const Database &core, const PortableStage &stage)
 {
     Query row(core, R"(SELECT carrier,playlists,proposals,listens,core_frontier,history_frontier
@@ -244,6 +329,7 @@ PortableImportOutcome admitPortable(const Database &core, const PortableStage &s
     recordOccurrenceOwners(core, stage, stop);
     retainSections(core, stage, stop);
     admitRows(core, stage, stop, catalogue, result);
+    recordExtensionSources(core, stage, stop, catalogue);
     admitSections(core, stage, stop, catalogue, result);
     result.coreFrontier = catalogue.frontier;
     write(core, "INSERT INTO ops_portable_import VALUES(?1,?2,?3,?4,?5,?6,?7)", ByteView(stage.digest()),

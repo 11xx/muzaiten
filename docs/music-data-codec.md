@@ -411,3 +411,33 @@ original streams and membership.
 The [legacy bridge binding](legacy-bridge-binding.md) describes the four
 legacy store inputs, the fixture's private root bundle, and the scope admitted
 to a fresh Core and History generation.
+
+
+## Private Muzaiten recovery extensions
+
+A selected-library checkpoint can carry these private draft-4 MLB extension
+kinds alongside the standard records. An ordinary import treats them as
+inert. A recovery consumer reads them from a verified chain in segment order.
+
+- `org.muzaiten.recovery-portable-passage/1` has the checkpoint Core origin
+  in `about`. The value carries the source segment's lowercase hexadecimal
+  `digest`, the wire `carrier`, a one-based `sequence` in the verified input
+  chain, and `scope` with any stated playlist, history selection, generation
+  and origin. The sequence counts the input records with trailers omitted.
+  `body` is the original extension map. Group by source digest
+  and sequence. A distinct observation may disclose an identified extension
+  under the same ID. The standard extension record can also appear when its
+  subjects resolve in the checkpoint.
+- `org.muzaiten.recovery-portable-order-proposal/1` has the held playlist ID
+  in `about`. Group by that playlist and the lowercase hexadecimal import
+  `digest`. Sequence `-1` holds the MZT-shaped header in `body`, with
+  the input `carrier` and the proposed `retired` flag beside it. The optional
+  `segment` gives the lowercase hexadecimal digest of the segment that held
+  the proposal when that coordinate was recorded. Zero-based
+  row sequences carry the original `record` kind and `body`. Occurrence
+  rows in sequence order form the unapplied proposal. Their identities
+  and source table indexes refer to this proposal's header.
+
+The proposal carries its own source and order and remains available beside
+the active playlist section. The private recovery payloads convey holdings
+and provenance. They grant no trust, account access or runnable operations.

@@ -246,6 +246,111 @@ Bytes playlistFingerprint(const PlaylistCommand &command, std::optional<std::uin
     return bytes;
 }
 
+namespace {
+
+bool concrete(const Value *value)
+{
+    return value && !marked(value) && !std::holds_alternative<std::monostate>(value->data);
+}
+
+bool sameValue(const Value *left, const Value *right)
+{
+    return left && right ? encodeRecord(*left) == encodeRecord(*right) : left == right;
+}
+
+int historyDepth(const Value &header)
+{
+    const auto mode = textMember(header, "history");
+    return mode == "full" ? 2 : mode == "orders" ? 1 : 0;
+}
+
+bool sameOrder(const Database &db, const Database &stage, RowId playlist, RowId start,
+    const std::function<void()> &checkStop)
+{
+    Query held(db, R"(SELECT i.public_id FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid
+        WHERE o.playlist_rid=?1 AND o.current=1 ORDER BY o.place)", playlist);
+    Query incoming(stage, "SELECT id FROM incoming WHERE section=?1 AND kind=?2 ORDER BY position",
+        start, RowId(RecordKind::Occurrence));
+    while (incoming.next()) {
+        checkStop();
+        if (!held.next() || held.text(0) != incoming.text(0)) return false;
+    }
+    return !held.next();
+}
+
+bool refinePortableOrder(const Database &db, const Database &stage, RowId playlist, RowId start,
+    Value &held, Value &incoming, const std::function<void()> &checkStop)
+{
+    using enum RecordKind;
+    const auto ignoredConflict = [](std::string_view, const Value &) {};
+    const auto *ordering = member(held, "ordering");
+    const bool compatibleOrdering = !concrete(ordering) || sameValue(ordering, member(incoming, "ordering"));
+    bool changed = joinEntityFields(held, incoming, ignoredConflict,
+        "format|version|draft|playlist|kind|revision|base_revision|profile|projection|history|sources|partial|losses|origin|requires");
+    const bool sameSources = sameValue(member(held, "sources"), member(incoming, "sources"));
+    if (!concrete(member(held, "sources")) && !sameSources) {
+        if (const auto *source = member(incoming, "sources"); concrete(source)) {
+            setMember(held, "sources", decodeRecord(encodeRecord(*source)));
+            changed = true;
+        }
+    }
+    const bool sourceCompatible = sameValue(member(held, "sources"), member(incoming, "sources"));
+    Query places(stage, R"(SELECT id,body FROM incoming WHERE section=?1 AND kind=?2 ORDER BY position)",
+        start, RowId(Occurrence));
+    while (places.next()) {
+        checkStop();
+        const auto id = places.text(0);
+        Query current(db, R"(SELECT o.occurrence_rid,o.body FROM identity i JOIN occurrence o ON o.occurrence_rid=i.rid
+            WHERE i.public_id=?1 AND o.playlist_rid=?2 AND o.current=1)", id, playlist);
+        if (!current.next()) fail(CoreErrorCode::Storage, "Selected portable occurrence is missing");
+        auto place = decodeRecord(current.bytes(1));
+        auto observation = decodeRecord(places.bytes(1));
+        const auto excluded = sourceCompatible ? "recording|status|display" : "recording|status|display|source";
+        if (joinEntityFields(place, observation, ignoredConflict, excluded)) {
+            checkRecordShape(Occurrence, place, Carrier::Mzt, ValueProfile::Muzaiten);
+            saveOccurrence(db, playlist, current.integer(0), place);
+            changed = true;
+        }
+    }
+
+    // A selected history carries its own order and source coordinates.
+    // Filling an absent passage leaves an existing undo chain intact.
+    if (historyDepth(held) == 0 && historyDepth(incoming) > 0 && sourceCompatible
+        && compatibleOrdering) {
+        Query rows(stage, R"(SELECT kind,id,body FROM incoming WHERE section=?1 AND kind>=?2 AND kind<=?3 ORDER BY position)",
+            start, RowId(Former), RowId(Binding));
+        for (RowId seq = 0; rows.next();) {
+            checkStop();
+            if (rows.integer(0) == RowId(Former)) {
+                saveOccurrence(db, playlist, holdIdentity(db, rows.text(1)), decodeRecord(rows.bytes(2)));
+            } else {
+                const auto id = rows.text(1);
+                if (!id.empty()) holdIdentity(db, id);
+                write(db, "INSERT INTO playlist_history VALUES(?1,?2,?3,?4,?5)", playlist, seq++,
+                    recordName(static_cast<RecordKind>(rows.integer(0))),
+                    id.empty() ? std::nullopt : std::optional(id), rows.bytes(2));
+            }
+        }
+        for (const auto field : {"history", "partial", "losses"}) {
+            if (auto *value = editMember(incoming, field))
+                setMember(held, field, std::move(*value));
+            else
+                eraseMember(held, field);
+        }
+        changed = true;
+    }
+    if (!changed) return false;
+    setMember(held, "profile", stringValue("private"));
+    eraseMember(held, "projection");
+    checkRecordShape(Header, held, Carrier::Mzt, ValueProfile::Muzaiten);
+    const auto timestamp = get<std::uint64_t>(member(held, "updated_at"));
+    const auto time = timestamp && *timestamp <= INT64_MAX ? static_cast<RowId>(*timestamp) : 0;
+    write(db, "UPDATE playlist SET header=?2,updated_at=?3 WHERE playlist_rid=?1", playlist, encodeRecord(held), time);
+    return true;
+}
+
+} // namespace
+
 PortableOrderOutcome admitPortableOrder(const Database &db, const Database &stage,
     Carrier carrier, Value &header, std::int64_t start, ByteView segment, ByteView digest,
     const std::function<bool()> &cancelled)
@@ -266,16 +371,25 @@ PortableOrderOutcome admitPortableOrder(const Database &db, const Database &stag
     const auto time = timestamp && *timestamp <= INT64_MAX ? static_cast<RowId>(*timestamp) : 0;
     const auto bytes = encodeRecord(header);
     const auto row = holdIdentity(db, id);
-    Query held(db, "SELECT kind,header FROM playlist WHERE playlist_rid=?1", row);
+    Query held(db, "SELECT kind,header,retired FROM playlist WHERE playlist_rid=?1", row);
     const bool exists = held.next();
     bool accept = !exists;
     if (exists) {
         if (held.text(0) != kind) fail(CoreErrorCode::WrongOwner, "Portable order has another document kind");
         if (kind == "queue" && Query(db, R"(SELECT 1 FROM ops_queue_doc WHERE playlist_rid=?1 AND role<>'saved')", row).next())
             fail(CoreErrorCode::WrongOwner, "Portable order refers to a runtime queue");
-        const auto previous = decodeRecord(held.bytes(1));
-        const auto oldRevision = encodeRecord(*member(previous, "revision"));
-        if (carrier == Carrier::Mlb) {
+        auto previous = decodeRecord(held.bytes(1));
+        const auto *old = member(previous, "revision");
+        const auto oldRevision = encodeRecord(*old);
+        const auto *base = member(header, "base_revision");
+        const bool precondition = !concrete(base) || sameValue(base, old);
+        if (retired == (held.integer(2) != 0) && precondition && oldRevision == revision
+            && sameOrder(db, stage, row, start, checkStop)) {
+            if (!refinePortableOrder(db, stage, row, start, previous, header, checkStop))
+                return PortableOrderOutcome::Unchanged;
+            return PortableOrderOutcome::Current;
+        }
+        if (carrier == Carrier::Mlb && precondition) {
             Query source(db, "SELECT revision,segment FROM ops_portable_order WHERE playlist_rid=?1", row);
             if (source.next()) {
                 if (std::ranges::equal(source.bytes(1), segment)) return PortableOrderOutcome::Unchanged;
@@ -289,6 +403,7 @@ PortableOrderOutcome admitPortableOrder(const Database &db, const Database &stag
 
     if (!accept) {
         write(db, "INSERT INTO ops_portable_proposal VALUES(?1,?2,?3,?4)", row, digest, ByteView(bytes), RowId(retired));
+        write(db, "INSERT INTO ops_portable_proposal_segment VALUES(?1,?2,?3)", row, digest, segment);
         Query records(stage, "SELECT kind,id,body FROM incoming WHERE section=?1 AND kind>?2 AND kind<?3 ORDER BY position",
             start, RowId(Section), RowId(Trailer));
         RowId seq = 0;
