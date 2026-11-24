@@ -72,10 +72,16 @@ public:
     };
 
     using LocalFileDetails = std::optional<std::pair<Track, MetadataBlob::FullMetadata>>;
+    struct PlaybackFile {
+        Track track;
+        bool pending;
+    };
     bool readsLocalCatalogue() const { return bool(m_catalogue); }
     void localDirectory(QObject *context, Async::Revision revision, QString directory,
         std::function<void(Async::Result<DirectoryRows>)> done);
     void localFileDetails(QObject *context, Track track, std::function<void(Async::Result<LocalFileDetails>)> done);
+    void localFileForPlayback(QObject *context, Async::Revision revision, Track track,
+        std::function<void(Async::Result<std::optional<PlaybackFile>>)> done);
 
     struct CatalogueQuery {
         enum class Page { Artists, Albums, Tracks };

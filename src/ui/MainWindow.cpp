@@ -479,6 +479,7 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     m_albumRequests = new QObject(this);
     m_trackRequests = new QObject(this);
     m_directoryRequests = new QObject(this);
+    m_libraryFilePlayRequests = new QObject(this);
     m_queueAnnotationRequests = new QObject(this);
     m_bulkAnnotationRequests = new QObject(this);
     m_viewStatePersistence = new ViewStatePersistence(*this);
@@ -610,6 +611,17 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         }
     });
     m_scanController = new ScanController(*this);
+    connect(m_core, &CoreClient::playbackIntentChanged, this, &MainWindow::cancelLibraryFilePlayback);
+    connect(m_core, &CoreClient::scanFinished, this, [this](const ScanOutcome &outcome) {
+        if (!m_libraryFilePlay || outcome.priorityRequest != m_libraryFilePlay->request) return;
+        if (outcome.canceled) {
+            refuseLibraryFilePlayback(QStringLiteral("The metadata read was canceled"));
+        } else if (!outcome.error.isEmpty()) {
+            refuseLibraryFilePlayback(outcome.error);
+        } else {
+            readLibraryFileForPlayback(true);
+        }
+    });
     m_ratingSyncController = new RatingSyncController(*this);
     connect(m_trackTable, &TrackTable::personalMenuRequested,
         m_ratingSyncController, &RatingSyncController::appendTrackPersonalMenu);
@@ -1515,6 +1527,7 @@ void MainWindow::changeEvent(QEvent *event)
 
 void MainWindow::persistViewState()
 {
+    cancelLibraryFilePlayback();
     cancelSemanticStatusRequest();
     saveAllViewSettings();
 }
@@ -1531,7 +1544,11 @@ void MainWindow::startScan(const QString &rootPath, int scanRootId) { m_scanCont
 void MainWindow::scanEnabledSourceDirectories() { m_scanController->scanEnabledSourceDirectories(); }
 void MainWindow::forceRescanEnabledSourceDirectories() { m_scanController->forceRescanEnabledSourceDirectories(); }
 void MainWindow::scanSourceRoots(const QVector<ScanRoot> &roots) { m_scanController->scanSourceRoots(roots); }
-void MainWindow::cancelScan() { m_scanController->cancelScan(); }
+void MainWindow::cancelScan()
+{
+    cancelLibraryFilePlayback();
+    m_scanController->cancelScan();
+}
 void MainWindow::scheduleIncrementalRefresh() { m_scanController->scheduleIncrementalRefresh(); }
 void MainWindow::flushIncrementalRefresh() { m_scanController->flushIncrementalRefresh(); }
 int MainWindow::scanProfileSetting() const { return m_scanController->scanProfileSetting(); }
@@ -2715,6 +2732,8 @@ bool showsSidebarAlbumArt(MainView view)
 
 void MainWindow::switchMainView(MainView view)
 {
+    if (m_mainView == MainView::LibraryFileExplorer && view != m_mainView && m_libraryFilePlay)
+        cancelLibraryFilePlayback();
     if (m_mainView == MainView::ExtensionCatalogue && view != m_mainView) m_catalogueView->leave();
     const bool wasBrowsing = showsSidebarAlbumArt(m_mainView);
     m_mainView = view;
@@ -3935,6 +3954,7 @@ void MainWindow::configureSourceDirectories()
         auto *context = new QObject(this);
         m_librarySourcesChanging = m_libraryReader->readsLocalCatalogue();
         if (m_librarySourcesChanging) {
+            cancelLibraryFilePlayback();
             if (browsingLocalCatalogue()) {
                 ++m_catalogueEpoch;
                 m_visibleAlbums.clear();
@@ -4733,6 +4753,7 @@ void MainWindow::importMpdLibraryMetadata()
 
 void MainWindow::onLibrarySourceChanged(int index)
 {
+    cancelLibraryFilePlayback();
     rememberCurrentSourceSelection();
     if (m_libraryReader->readsLocalCatalogue()) {
         ++m_catalogueEpoch;
@@ -5351,13 +5372,14 @@ void MainWindow::onPlayerIndexChanged(int index, bool userInitiated)
 
 void MainWindow::appendAndPlayTrack(const Track &track)
 {
+    cancelLibraryFilePlayback();
     if (track.localCatalogue) {
-        validateCatalogueTracks({track}, [this](QVector<Track> current) {
-            if (current.isEmpty()) return;
+        validateCatalogueTracks({track}, [this, intent = m_playbackIntent](QVector<Track> current) {
+            if (intent != m_playbackIntent || current.isEmpty()) return;
             const auto &file = current.first();
             if (file.sampleRateHz <= 0 && file.channels <= 0) {
-                ensureDirectoryScanned(file.parentDir);
-                statusBar()->showMessage(QStringLiteral("Reading this library file's metadata"), 5000);
+                statusBar()->showMessage(QStringLiteral("Could not play %1. No playable audio metadata is available")
+                    .arg(file.filename), 8000);
                 return;
             }
             m_player->appendAndPlay(file);
@@ -5365,17 +5387,68 @@ void MainWindow::appendAndPlayTrack(const Track &track)
         return;
     }
     if (track.localFile) {
-        withCurrentLocalFile(track, [this](Track file, auto) {
-            if (file.sampleRateHz <= 0 && file.channels <= 0) {
-                ensureDirectoryScanned(file.parentDir);
-                statusBar()->showMessage(QStringLiteral("Reading this library file's metadata"), 5000);
-                return;
-            }
-            m_player->appendAndPlay(file);
-        });
+        if (!m_libraryReader->readsLocalCatalogue() || m_librarySourcesChanging) {
+            statusBar()->showMessage(QStringLiteral("This library file is no longer available"), 8000);
+            return;
+        }
+        m_libraryFilePlay = LibraryFilePlay{QUuid::createUuid(), track};
+        readLibraryFileForPlayback(false);
         return;
     }
     m_player->appendAndPlay(track);
+}
+
+void MainWindow::readLibraryFileForPlayback(bool fillFinished)
+{
+    const auto request = m_libraryFilePlay->request;
+    m_libraryReader->localFileForPlayback(m_libraryFilePlayRequests, m_playbackIntent, m_libraryFilePlay->selection,
+        [this, request, fillFinished](auto result) {
+            if (!m_libraryFilePlay || m_libraryFilePlay->request != request) return;
+            if (!result.ok()) {
+                refuseLibraryFilePlayback(result.error.message.isEmpty()
+                    ? QStringLiteral("The library file could not be read") : result.error.message);
+                return;
+            }
+            if (!*result.value) {
+                refuseLibraryFilePlayback(QStringLiteral("This library file is no longer available"));
+                return;
+            }
+            auto &[file, pending] = **result.value;
+            if (!pending && (file.sampleRateHz > 0 || file.channels > 0)) {
+                cancelLibraryFilePlayback();
+                m_player->appendAndPlay(file);
+                return;
+            }
+            if (!pending || fillFinished) {
+                refuseLibraryFilePlayback(QStringLiteral("No playable audio metadata is available"));
+                return;
+            }
+            statusBar()->showMessage(QStringLiteral("Reading this library file's metadata"));
+            m_core->query(this, [request, path = file.path](AppCore &core) {
+                core.scanService()->requestPriorityMetadata(path, request);
+                return QJsonObject{};
+            }, [this, request](auto reply) {
+                if (!reply.ok() && m_libraryFilePlay && m_libraryFilePlay->request == request)
+                    refuseLibraryFilePlayback(QStringLiteral("The metadata read could not be started"));
+            });
+        });
+}
+
+void MainWindow::cancelLibraryFilePlayback()
+{
+    ++m_playbackIntent;
+    if (!m_libraryFilePlay) return;
+    m_libraryFilePlay.reset();
+    m_libraryReader->supersede(m_libraryFilePlayRequests, m_playbackIntent);
+    if (statusBar()->currentMessage() == QStringLiteral("Reading this library file's metadata"))
+        statusBar()->clearMessage();
+}
+
+void MainWindow::refuseLibraryFilePlayback(const QString &reason)
+{
+    const auto filename = m_libraryFilePlay->selection.filename;
+    cancelLibraryFilePlayback();
+    statusBar()->showMessage(QStringLiteral("Could not play %1. %2").arg(filename, reason), 8000);
 }
 
 void MainWindow::playNextTracks(const QVector<Track> &tracks)

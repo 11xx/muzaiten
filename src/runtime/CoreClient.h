@@ -222,6 +222,7 @@ signals:
     void playbackArtworkChanged();
     void snapshotChanged(PlayerSnapshot snapshot);
     void commandFinished(CommandReply reply);
+    void playbackIntentChanged();
     void notice(QString message, int timeoutMs);
     void radioLoadingChanged(bool loading);
     void showWindowRequested(); void releaseWindowRequested(quint64 showGeneration); void quitRequested();

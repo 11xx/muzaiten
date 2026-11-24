@@ -291,6 +291,12 @@ Untagged tracks show their complete filename, including extension; absent artist
 and album values appear as muted em dashes. These are display fallbacks and do
 not change the tags or stored metadata.
 
+When the Library Explorer uses a Core library, playing a file whose metadata
+is pending prioritizes that file and starts it automatically when the read
+succeeds. The status bar reports when the file cannot be played. Selecting
+another track for playback, using the transport controls, stopping the scan,
+or leaving the view cancels an outstanding play request.
+
 Selectable keybinding profiles from the explorer context menu:
 
 - **Vim-style**: `j/k/h/l` move, `gg`/`G` top/bottom, `Space` play, `a` add to playlist,

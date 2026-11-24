@@ -18,6 +18,7 @@
 #include <QSet>
 #include <QUuid>
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <tuple>
 
@@ -438,6 +439,43 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
     return result;
 }
 
+template<class Visit>
+void readSelectedFile(const CorePath &path, ReadStores &owned, const Track &track, bool acceptCompletedCapture,
+    const std::function<bool()> &cancelled, Visit visit)
+{
+    const auto native = QFile::encodeName(track.path).toStdString();
+    if (representablePath(native) != track.path) return;
+    const auto parentPath = QFileInfo(track.path).absolutePath();
+    const QFileInfo parent(parentPath);
+    if (!parent.isDir() || parent.isSymLink()) return;
+    const auto scope = configuredLocalRoots(owned.library, parentPath);
+    if (scope && std::ranges::none_of(*scope, [&](const auto &root) {
+        return native.starts_with(root == "/" ? root : root + '/');
+    })) return;
+    if (cancelled()) return;
+
+    auto core = requireRead(CoreStore::open(path));
+    const auto &selected = *track.localFile;
+    FilePlacementHandle handle{selected.id.toStdString(), selected.placementVersion};
+    bool found = false;
+    const auto project = [&](const LocalDirectoryFile &file) {
+        if (file.observed != selected.observed) return;
+        if (file.placementVersion != selected.placementVersion && (file.pending || file.archive.empty())) return;
+        found = true;
+        auto details = projectLocalFile(file, track.path);
+        const auto recording = track.localCatalogue ? track.localCatalogue->recording
+            : QString::fromUtf8(file.recording.data(), file.recording.size());
+        applyLocalRating(core, details.first, recording, cancelled);
+        visit(std::move(details), file.pending);
+    };
+    requireRead(core.visitLocalFile(native, handle, project));
+    // Completing the selected pending placement consumes exactly one version.
+    if (!found && acceptCompletedCapture && handle.version < std::numeric_limits<qint64>::max() && !cancelled()) {
+        ++handle.version;
+        requireRead(core.visitLocalFile(native, handle, project));
+    }
+}
+
 template<class T>
 Async::Result<T> localResult(Async::RequestId id, Async::Revision revision, Async::Status status, Async::Error error, T value)
 {
@@ -479,25 +517,23 @@ void LibraryReader::localFileDetails(QObject *context, Track track,
     auto value = std::make_shared<LocalFileDetails>();
     m_impl->workers.submitCancellable(context, 1,
         [path = m_catalogue, value, track = std::move(track)](ReadStores &owned, const auto &cancelled) {
-            const auto native = QFile::encodeName(track.path).toStdString();
-            if (representablePath(native) != track.path) return;
-            const auto parentPath = QFileInfo(track.path).absolutePath();
-            const QFileInfo parent(parentPath);
-            if (!parent.isDir() || parent.isSymLink()) return;
-            const auto scope = configuredLocalRoots(owned.library, parentPath);
-            if (scope && std::ranges::none_of(*scope, [&](const auto &root) {
-                return native.starts_with(root == "/" ? root : root + '/');
-            })) return;
-            if (cancelled()) return;
-            auto core = requireRead(CoreStore::open(*path));
-            requireRead(core.visitLocalFile(native, {track.localFile->id.toStdString(), track.localFile->placementVersion},
-                [&](const LocalDirectoryFile &file) {
-                    if (file.observed != track.localFile->observed) return;
-                    *value = projectLocalFile(file, track.path);
-                    const auto recording = track.localCatalogue ? track.localCatalogue->recording
-                        : QString::fromUtf8(file.recording.data(), file.recording.size());
-                    applyLocalRating(core, (*value)->first, recording, cancelled);
-                }));
+            readSelectedFile(*path, owned, track, false, cancelled,
+                [&](auto details, bool) { *value = std::move(details); });
+        }, [value, done = std::move(done)](auto id, auto completedRevision, auto status, auto error) {
+            done(localResult(id, completedRevision, status, std::move(error), std::move(*value)));
+        });
+}
+
+void LibraryReader::localFileForPlayback(QObject *context, Async::Revision revision, Track track,
+    std::function<void(Async::Result<std::optional<PlaybackFile>>)> done)
+{
+    Q_ASSERT(m_catalogue && track.localFile);
+    auto value = std::make_shared<std::optional<PlaybackFile>>();
+    m_impl->workers.submitCancellable(context, revision,
+        [path = m_catalogue, value, track = std::move(track)](ReadStores &owned, const auto &cancelled) {
+            const bool mayHaveBeenPending = track.sampleRateHz <= 0 && track.channels <= 0;
+            readSelectedFile(*path, owned, track, mayHaveBeenPending, cancelled,
+                [&](auto details, bool pending) { value->emplace(std::move(details.first), pending); });
         }, [value, done = std::move(done)](auto id, auto completedRevision, auto status, auto error) {
             done(localResult(id, completedRevision, status, std::move(error), std::move(*value)));
         });

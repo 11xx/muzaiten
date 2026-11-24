@@ -195,6 +195,24 @@ CoreClient::CoreClient(RuntimeHost &host, QObject *parent)
 
 Async::RequestId CoreClient::post(CoreCommand command)
 {
+    using Kind = CoreCommand::Kind;
+    switch (command.kind) {
+    case Kind::Play: case Kind::Pause: case Kind::TogglePlayPause: case Kind::Stop:
+    case Kind::Next: case Kind::Previous: case Kind::Seek: case Kind::SeekRelative:
+    case Kind::AppendAndPlay:
+    case Kind::ClearAll: case Kind::ResetQueue: case Kind::ReplaceAndPlay:
+    case Kind::StartRadio: case Kind::StartArtistRadio: case Kind::StartTasteRadio: case Kind::StartMix:
+        emit playbackIntentChanged();
+        break;
+    case Kind::PlayAt:
+        if (command.userInitiated) emit playbackIntentChanged();
+        break;
+    case Kind::PlayTracksNext:
+        if (m_snapshot.queue.currentIndex < 0 && !command.tracks.isEmpty()) emit playbackIntentChanged();
+        break;
+    default:
+        break;
+    }
     const auto request = ++m_nextRequest;
     if (m_host) m_host->enqueue(request, std::move(command));
     else QMetaObject::invokeMethod(this, [this, request] {

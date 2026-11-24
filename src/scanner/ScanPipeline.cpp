@@ -19,6 +19,7 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -186,13 +187,14 @@ void ScanPipeline::runScan()
     emit progress(0, 0, 0, QStringLiteral("enumerating"));
 
     const ThreadCounts threads = resolveThreads(m_rootPath, m_options);
-    std::atomic_bool incomplete = false;
+    bool incomplete = false;
     std::vector<std::string> toRead;
     QStringList missing;
     qint64 enumerated = 0;
     qint64 skipped = 0;
     {
-        DirectoryWalker walker({threads.walkers, m_options.lowPriority, &m_cancel, &incomplete});
+        DirectoryWalker::ReadIssue issue;
+        DirectoryWalker walker({threads.walkers, m_options.lowPriority, &m_cancel, &issue});
         const auto walkRoot = rootPath.toStdString();
         std::vector<DirectoryWalker::Found> found = walker.enumerate(walkRoot);
         enumerated = static_cast<qint64>(found.size());
@@ -210,6 +212,13 @@ void ScanPipeline::runScan()
                 unavailable);
             emit finished(enumerated, 0, 0, false);
             return;
+        }
+        incomplete = issue.count != 0;
+        if (incomplete) {
+            const auto reason = std::error_code(issue.error, std::generic_category()).message();
+            emit enumerationIncomplete(QStringLiteral("%1 could not be read (%2). Scan errors: %3. "
+                "Readable files will be indexed. Unseen library entries were kept.")
+                .arg(QFile::decodeName(issue.path.c_str()), QString::fromStdString(reason)).arg(issue.count));
         }
         if (found.empty() && (!m_fingerprints.isEmpty() || !placements.empty()) && !incomplete) {
             emit enumerationIncomplete(QStringLiteral("Source directory is unavailable (no audio files found). Missing-file detection was skipped"),
@@ -247,9 +256,6 @@ void ScanPipeline::runScan()
             if (observed && !m_cancel) {
                 std::ranges::sort(observed->observed, {}, &ScanFileChange::relativePath);
                 observer->completed(std::move(*observed));
-            }
-            if (incomplete) {
-                emit enumerationIncomplete(QStringLiteral("Some directories could not be read; missing-file detection was skipped"));
             }
             emit finished(enumerated, indexed, skipped, m_cancel);
             return;
@@ -298,6 +304,7 @@ void ScanPipeline::runScan()
                     placeholder.albumTitle = guessed.album;
                     placeholder.trackNumber = guessed.trackNumber;
                 }
+                if (incomplete) toRead.push_back(std::move(item.path));
                 placeholders.push_back(std::move(placeholder));
                 if (placeholders.size() >= chunkSize) {
                     if (!acquireDelivery()) {
@@ -319,7 +326,7 @@ void ScanPipeline::runScan()
                 }
             }
             if (!fingerprint.metadataScanned) {
-                // Existing placeholder: already visible; the background fill reads it.
+                if (incomplete) toRead.push_back(std::move(item.path));
                 continue;
             }
             if (m_options.forceFullRescan || fingerprint.mtime != item.observed.signature.mtimeSeconds
@@ -356,10 +363,6 @@ void ScanPipeline::runScan()
         drainDelivery();
     }
 
-    if (incomplete) {
-        qCWarning(scanPipelineLog) << "Directory enumeration was incomplete; missing-file detection was skipped";
-        emit enumerationIncomplete(QStringLiteral("Some directories could not be read; missing-file detection was skipped"));
-    }
     emit finished(enumerated, indexed, skipped, m_cancel);
 }
 
@@ -400,12 +403,13 @@ qint64 ScanPipeline::deliverFilePlacements(std::string_view root,
             reread = reread || (m_fileReads && (observed.retry
                 || (observed.captured && *observed.captured != item.observed)));
             if (!reread && observed.present && observed.signature == item.observed.signature) {
-                ++unchanged;
+                if (incomplete && observed.pending && m_fileReads) foreground.push_back(item.path);
+                else ++unchanged;
                 continue;
             }
             version = observed.version;
         }
-        if (m_fileReads && (reread || (version && !incomplete)))
+        if (m_fileReads && (reread || version || incomplete))
             foreground.push_back(item.path);
         if (!append({std::move(item.path), version, item.observed.signature, reread})) break;
     }

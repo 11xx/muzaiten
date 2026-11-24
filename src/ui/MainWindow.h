@@ -301,6 +301,9 @@ private:
     void clearPresentedTrack();
     void onPlayerIndexChanged(int index, bool userInitiated);
     void appendAndPlayTrack(const Track &track);
+    void readLibraryFileForPlayback(bool fillFinished);
+    void cancelLibraryFilePlayback();
+    void refuseLibraryFilePlayback(const QString &reason);
     void playNextTracks(const QVector<Track> &tracks);
     void addTracksToQueue(const QVector<Track> &tracks);
     void enqueueTracksFromUi(const QVector<Track> &tracks, QueueAddMode mode);
@@ -447,6 +450,13 @@ private:
     QObject *m_albumRequests = nullptr;
     QObject *m_trackRequests = nullptr;
     QObject *m_directoryRequests = nullptr;
+    struct LibraryFilePlay {
+        QUuid request;
+        Track selection;
+    };
+    std::optional<LibraryFilePlay> m_libraryFilePlay;
+    QObject *m_libraryFilePlayRequests = nullptr;
+    Async::Revision m_playbackIntent = 0;
     bool m_librarySourcesChanging = false;
     QObject *m_queueAnnotationRequests = nullptr;
     QObject *m_bulkAnnotationRequests = nullptr;

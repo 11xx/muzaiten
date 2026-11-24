@@ -325,6 +325,18 @@ void PlayerCoreTest::appendAndPlayJumpsToExistingEntry()
     QCOMPARE(m_core->queue().size(), 3);
     QCOMPARE(m_core->queueIndex(), 2);
     QCOMPARE(m_core->currentTrack().path, QStringLiteral("/c"));
+
+    auto selected = makeTrack("/original");
+    selected.localFile = LocalFileIdentity{QStringLiteral("file"), 2, {}};
+    auto restored = selected;
+    restored.queueOccurrenceBody = "restored";
+    m_core->resetQueue({restored});
+    m_core->setPathResolver([](const Track &entry) {
+        return entry.queueOccurrenceBody.isEmpty() ? entry.path : QStringLiteral("/alternate");
+    });
+    m_core->appendAndPlay(selected);
+    QCOMPARE(m_core->queue().size(), 2);
+    QCOMPARE(m_backend->playedUrls.last(), QUrl::fromLocalFile(selected.path));
 }
 
 void PlayerCoreTest::playTracksNextInsertsAfterCurrent()

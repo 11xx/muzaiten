@@ -1096,6 +1096,8 @@ void PlayerCore::appendAndPlay(const Track &track)
             if (!queued.localFile || queued.localFile->id != track.localFile->id) continue;
             if (queued.localCatalogue && track.localCatalogue
                 && queued.selectionKey() != track.selectionKey()) continue;
+            if (!track.localCatalogue && !queued.queueOccurrenceBody.isEmpty()
+                && (queued.localFile != track.localFile || resolvePath(queued) != track.path)) continue;
             if (queued.queueOccurrenceBody.isEmpty() && queued.localFile != track.localFile) {
                 auto refreshed = track;
                 refreshed.queueOccurrenceId = queued.queueOccurrenceId;

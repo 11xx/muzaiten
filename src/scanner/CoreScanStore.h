@@ -63,6 +63,7 @@ private:
     QHash<quint64, Request> m_inFlight;
     struct CaptureCounts { qint64 committed = 0, deferred = 0; };
     QHash<quint64, CaptureCounts> m_counts;
+    quint64 m_previousScan = 0, m_previousFill = 0;
     std::shared_ptr<std::atomic_uint64_t> m_contentBudget;
     bool m_reconcileQueued = false, m_evidenceChanged = false;
     bool m_stopped = false;

@@ -451,6 +451,10 @@
 
 ### Fixed
 
+- A directory read error reports the affected path and allows readable files
+  to finish indexing. Playing a pending Library Explorer file reads its
+  metadata and starts the selected file after verification.
+
 - Legacy library preparation can stage up to 2 GiB of converted records on disk
   and preserves entries written as approximate matches by the playlist database.
 

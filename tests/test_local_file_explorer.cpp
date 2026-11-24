@@ -95,6 +95,7 @@
 #include <sqlite3.h>
 #include <sys/resource.h>
 #include <tuple>
+#include <utility>
 #include <taglib/fileref.h>
 #include <taglib/tpropertymap.h>
 #include <unistd.h>
@@ -549,6 +550,8 @@ class LocalFileExplorerTest final : public QObject {
     Q_OBJECT
 private slots:
     void selectedDesktopJourney();
+    void pendingExplorerPlaybackRefusalAndSupersession_data();
+    void pendingExplorerPlaybackRefusalAndSupersession();
     void measuredNarrowAndWideReads();
     void selectedCataloguePanels();
     void freshAlbum_data();
@@ -681,14 +684,35 @@ void LocalFileExplorerTest::selectedDesktopJourney()
         }
         QVERIFY(saveShot(window, u"01-placeholder"_s));
         QSignalSpy activated(view, &FileExplorerView::trackActivated);
+        QSignalSpy dispatched(desktop.client()->player(), &PlayerClient::currentIndexChanged);
         QVERIFY(activate(tree, 1));
         QTRY_COMPARE(activated.size(), 1);
         const auto pending = qvariant_cast<Track>(activated.takeFirst().at(0));
         QCOMPARE(pending.path, first);
         QVERIFY(pending.localFile);
         QVERIFY(pending.title.isEmpty());
-        QTRY_VERIFY(window->statusBar()->currentMessage().contains(u"Reading this library file's metadata"_s));
-        QVERIFY(desktop.client()->player()->currentTrack().path != first);
+        // The pending row's single activation must start the exact file even
+        // with automatic fill paused. No directory fill or second click helps it.
+        QTRY_COMPARE(desktop.client()->player()->currentTrack().path, first);
+        const auto started = desktop.client()->player()->currentTrack();
+        QVERIFY(started.localFile);
+        QCOMPARE(started.localFile->id, pending.localFile->id);
+        QCOMPARE(started.localFile->placementVersion, pending.localFile->placementVersion + 1);
+        QCOMPARE(started.localFile->observed, pending.localFile->observed);
+        QCOMPARE(started.title, u"Shared title"_s);
+        QVERIFY(desktop.drain());
+        QCOMPARE(activated.size(), 0);
+        QCOMPARE(dispatched.size(), 1);
+        QCOMPARE(dispatched.front().at(1).toBool(), true);
+        QCOMPARE(desktop.client()->player()->queue().size(), 1);
+        {
+            const auto corePath = domain::CorePath::checked(profile, generation);
+            QVERIFY(corePath);
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto sibling = core->pendingFileRead(QFile::encodeName(second).toStdString());
+            QVERIFY(sibling && *sibling);
+        }
 
         desktop.client()->post([folder](AppCore &core) {
             core.scanService()->ensureDirectoryScanned(folder);
@@ -1016,6 +1040,91 @@ void LocalFileExplorerTest::selectedDesktopJourney()
         QTRY_VERIFY(closed.isNull());
     }
     QVERIFY(restarted.shutdown());
+}
+
+void LocalFileExplorerTest::pendingExplorerPlaybackRefusalAndSupersession_data()
+{
+    QTest::addColumn<bool>("stopPlayback");
+    QTest::newRow("newer-play") << false;
+    QTest::newRow("stop") << true;
+}
+
+void LocalFileExplorerTest::pendingExplorerPlaybackRefusalAndSupersession()
+{
+    QFETCH(bool, stopPlayback);
+    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
+    const QScopeGuard restore([previous] { qputenv("MUZAITEN_STATE_ROOT", previous); });
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    const auto profile = StoreGeneration::select().profile();
+    const auto generation = domain::GenerationId::mint();
+    QVERIFY(initializePair(profile, generation));
+    const auto old = media.filePath(u"02-delayed.wav"_s);
+    const auto latest = media.filePath(u"03-latest.wav"_s);
+    QVERIFY(taggedAudio(old, nullptr, "Delayed"));
+    QVERIFY(taggedAudio(latest, nullptr, "Latest"));
+    QFile broken(media.filePath(u"01-broken.wav"_s));
+    QVERIFY(broken.open(QIODevice::WriteOnly));
+    QVERIFY(broken.write("Invalid audio") > 0);
+    broken.close();
+
+    NavigationFixture desktop({}, RuntimeHost::Mode::Threaded);
+    QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+    const auto root = media.path();
+    std::function<void()> supersede;
+    QObject captureEvents;
+    connect(desktop.client(), &CoreClient::scanFinished, &captureEvents, [&](const ScanOutcome &outcome) {
+        if (!outcome.priorityRequest.isNull() && supersede) {
+            QCOMPARE(outcome.indexed, 1);
+            auto action = std::exchange(supersede, {});
+            action();
+        }
+    });
+    desktop.showWindow();
+    QVERIFY(awaitScan(desktop, root, true));
+    auto *window = desktop.window();
+    window->showDemoFileExplorer(true, root, {});
+    auto *view = libraryExplorer(window);
+    QVERIFY(view);
+    auto *tree = view->findChild<QTreeWidget *>();
+    QVERIFY(tree);
+    QTRY_COMPARE(labels(tree), (QStringList{u"01-broken.wav"_s, u"02-delayed.wav"_s, u"03-latest.wav"_s}));
+    QSignalSpy dispatched(desktop.client()->player(), &PlayerClient::currentIndexChanged);
+
+    // An unreadable pending file settles visibly and never enters the queue.
+    QVERIFY(activate(tree, 0));
+    QTRY_VERIFY(window->statusBar()->currentMessage().contains(u"Could not play 01-broken.wav"_s));
+    QVERIFY(dispatched.isEmpty());
+    QVERIFY(desktop.client()->player()->queue().isEmpty());
+
+    // Supersede the original Play after the read commits and before the
+    // window receives its completion. A refresh can replace the tree items.
+    const auto rows = [&] { return labels(tree); };
+    QTRY_VERIFY(rows().contains(u"02-delayed.wav"_s) && rows().contains(u"03-latest.wav"_s));
+    const auto newer = tree->topLevelItem(rows().indexOf(u"03-latest.wav"_s))->data(0, Qt::UserRole + 2).value<Track>();
+    QCOMPARE(newer.path, latest);
+    supersede = [&] {
+        if (stopPlayback) desktop.client()->player()->stop();
+        else view->trackActivated(newer);
+    };
+    QVERIFY(activate(tree, rows().indexOf(u"02-delayed.wav"_s)));
+    QTRY_VERIFY(!supersede);
+    if (stopPlayback) {
+        bool readerDrained = false;
+        QObject probe;
+        desktop.reader()->localDirectory(&probe, 1, root, [&](auto) { readerDrained = true; });
+        QTRY_VERIFY(readerDrained);
+        QVERIFY(desktop.drain());
+        QVERIFY(dispatched.isEmpty());
+        QVERIFY(desktop.client()->player()->queue().isEmpty());
+    } else {
+        QTRY_COMPARE(desktop.client()->player()->currentTrack().path, latest);
+        QVERIFY(desktop.drain());
+        QCOMPARE(dispatched.size(), 1);
+        QCOMPARE(desktop.client()->player()->queue().size(), 1);
+    }
+    QVERIFY(desktop.shutdown());
 }
 
 void LocalFileExplorerTest::measuredNarrowAndWideReads()

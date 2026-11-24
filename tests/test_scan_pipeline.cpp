@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include <QUuid>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -187,9 +188,47 @@ void ScanPipelineTest::unreadableDirectoryDoesNotMarkTracksMissing()
     QHash<QString, TrackFingerprint> fingerprints;
     fingerprints.insert(blocked + QStringLiteral("/known.flac"), {});
     ScanPipeline pipeline(root.path(), 0, fingerprints, {});
+    const auto good = root.filePath(QStringLiteral("readable.wav"));
+    writeWav(good, 44100, 16, 2, 32);
     QSignalSpy missing(&pipeline, &ScanPipeline::missingReady);
+    QSignalSpy warning(&pipeline, &ScanPipeline::enumerationIncomplete);
+    QSignalSpy tags(&pipeline, &ScanPipeline::batchReady);
     pipeline.run();
     QCOMPARE(missing.count(), 0);
+    QCOMPARE(tags.size(), 1);
+    QCOMPARE(tags.first().first().value<QVector<Track>>().first().path, good);
+    QCOMPARE(warning.size(), 1);
+    QVERIFY(warning.first().first().toString().contains(blocked));
+
+    // A partial Core scan can capture new and previously pending sightings,
+    // but cannot retire a placement behind the unreadable directory.
+    const auto second = root.filePath(QStringLiteral("new.wav"));
+    writeWav(second, 48000, 16, 2, 32);
+    const auto observed = DirectoryWalker({1, false}).enumerate(root.path().toStdString());
+    auto previous = std::ranges::find(observed, good.toStdString(), &DirectoryWalker::Found::path);
+    QVERIFY(previous != observed.end());
+    ScanPipeline::PlacementMap known{
+        {"readable.wav", {previous->observed.signature, 1, true, false, {}, true}},
+        {"unreadable/known.flac", {previous->observed.signature, 1, true, false, {}, true}}};
+    ScanPipeline::Options options;
+    options.delivery = std::make_shared<ScanDelivery>();
+    ScanPipeline core(root.path(), 0, {}, options);
+    std::vector<std::string> reads;
+    QStringList retired;
+    core.selectFilePlacements([&] { return known; }, [&](const std::vector<std::string> &paths) {
+        reads.insert(reads.end(), paths.begin(), paths.end());
+        return ScanPipeline::FileReadList{};
+    });
+    connect(&core, &ScanPipeline::fileScanStarted, [&] { options.delivery->release(); });
+    connect(&core, &ScanPipeline::filePlacementsReady, [&](const ScanFileChanges &changes) {
+        for (const auto &change : changes)
+            if (!change.signature) retired.append(QString::fromStdString(change.relativePath));
+        options.delivery->release();
+    });
+    core.run();
+    std::ranges::sort(reads);
+    QVERIFY(reads == (std::vector<std::string>{"new.wav", "readable.wav"}));
+    QVERIFY(retired.isEmpty());
 }
 
 void ScanPipelineTest::tagBatchesWaitForReceiverRelease_data()

@@ -987,7 +987,7 @@ target_link_libraries(test_local_file_explorer PRIVATE muzaiten_app muzaiten_ui_
     PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET})
 target_compile_features(test_local_file_explorer PRIVATE cxx_std_26)
 add_test(NAME test_local_file_explorer COMMAND test_local_file_explorer
-    selectedDesktopJourney measuredNarrowAndWideReads selectedCataloguePanels freshAlbum selectedSearch personalRatingControls)
+    selectedDesktopJourney pendingExplorerPlaybackRefusalAndSupersession measuredNarrowAndWideReads selectedCataloguePanels freshAlbum selectedSearch personalRatingControls)
 add_test(NAME test_selected_mpd_import COMMAND test_local_file_explorer selectedMpdImport)
 set_tests_properties(test_selected_mpd_import PROPERTIES TIMEOUT 60)
 add_test(NAME test_core_playlist_parity COMMAND test_local_file_explorer corePlaylistParity)

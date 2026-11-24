@@ -76,8 +76,13 @@ std::vector<DirectoryWalker::Found> DirectoryWalker::enumerate(const std::string
     const auto cancelled = [this]() {
         return m_config.cancel != nullptr && m_config.cancel->load();
     };
-    const auto incomplete = [this]() {
-        if (m_config.incomplete != nullptr) m_config.incomplete->store(true);
+    const auto report = [&](const std::string &path, int error) {
+        if (!m_config.issue) return;
+        std::lock_guard<std::mutex> lock(mutex);
+        if (m_config.issue->count++ == 0) {
+            m_config.issue->path = path;
+            m_config.issue->error = error;
+        }
     };
 
     const auto worker = [&](int index) {
@@ -106,7 +111,7 @@ std::vector<DirectoryWalker::Found> DirectoryWalker::enumerate(const std::string
                         errno = 0;
                         struct dirent *entry = readdir(dir);
                         if (entry == nullptr) {
-                            if (errno != 0) incomplete();
+                            if (errno != 0) report(dirPath, errno);
                             break;
                         }
                         if (cancelled()) {
@@ -126,7 +131,7 @@ std::vector<DirectoryWalker::Found> DirectoryWalker::enumerate(const std::string
                         const bool hasStat = type == DT_UNKNOWN;
                         if (hasStat) {
                             if (lstat(childPath.c_str(), &st) != 0) {
-                                incomplete();
+                                report(childPath, errno);
                                 continue;
                             }
                             if (S_ISLNK(st.st_mode)) {
@@ -146,8 +151,12 @@ std::vector<DirectoryWalker::Found> DirectoryWalker::enumerate(const std::string
                             if (suffix.empty() || audioExtensions.find(suffix) == audioExtensions.end()) {
                                 continue;
                             }
-                            if ((!hasStat && lstat(childPath.c_str(), &st) != 0) || !S_ISREG(st.st_mode)) {
-                                incomplete();
+                            if (!hasStat && lstat(childPath.c_str(), &st) != 0) {
+                                report(childPath, errno);
+                                continue;
+                            }
+                            if (!S_ISREG(st.st_mode)) {
+                                report(childPath, ESTALE);
                                 continue;
                             }
                             results.push_back({std::move(childPath), *scanReadWitness(st)});
@@ -156,8 +165,8 @@ std::vector<DirectoryWalker::Found> DirectoryWalker::enumerate(const std::string
                     }
                     closedir(dir);
                 } else {
+                    report(dirPath, errno);
                     if (fd >= 0) close(fd);
-                    incomplete();
                 }
             }
 

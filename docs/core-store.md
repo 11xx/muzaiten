@@ -392,6 +392,16 @@ its captured tags across the change in placement version. Browse metadata
 comes from that file's capture. File tags and coincident display names carry no binding or
 rating authority.
 
+If a scan encounters a directory I/O error, it reports the affected path
+and continues reading metadata for files it observed. Previously indexed
+files outside the readable part retain their presence and history. A later
+complete scan can determine which files are missing.
+
+Playing a pending file prioritizes metadata for that exact path. The player
+can use the first completed capture of the selected placement if its file ID
+and native observation still match. The window reports a refusal if the file
+changed or the reader could not obtain playable metadata.
+
 ## Isolated catalogue panels
 
 The artist sidebar, album grid, track table and Music Explorer use the

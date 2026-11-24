@@ -63,9 +63,8 @@ std::expected<QHash<QString, TrackFingerprint>, QString> CoreScanStore::fingerpr
 void CoreScanStore::configurePipeline(ScanPipeline *pipeline, const Run &run,
     const std::shared_ptr<ScanDelivery> &delivery)
 {
-    // Only current scan/fill runs can report receipts. Retain the other
-    // producer's counter while a canceled fill and a new directory overlap.
-    if (m_counts.size() >= 2) m_counts.remove(run.id - 2);
+    auto &previous = run.kind == Kind::Directory ? m_previousScan : m_previousFill;
+    m_counts.remove(std::exchange(previous, run.id));
     m_counts.insert(run.id, CaptureCounts{});
     if (enabled(QStringLiteral("local-move/1")) || enabled(QStringLiteral("restored-binding/1")))
         pipeline->selectContentBudget(m_contentBudget);
@@ -162,7 +161,7 @@ void CoreScanStore::configurePipeline(ScanPipeline *pipeline, const Run &run,
             after = page->back().relativePath;
             for (auto &file : *page)
                 states.emplace(std::move(file.relativePath),
-                    ScanFileState{file.signature, file.handle.version, file.present, file.retry, file.captured});
+                    ScanFileState{file.signature, file.handle.version, file.present, file.retry, file.captured, file.pending});
             if (page->size() < maxFilePlacementPage) return states;
         }
     }, [path = m_path, root, token](const std::vector<std::string> &paths)

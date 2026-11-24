@@ -18,11 +18,17 @@ public:
         ScanReadWitness observed;
     };
 
+    struct ReadIssue {
+        std::string path;
+        int error = 0;
+        std::size_t count = 0;
+    };
+
     struct Config {
         int threads = 4;
         bool lowPriority = true;
         const std::atomic_bool *cancel = nullptr;
-        std::atomic_bool *incomplete = nullptr;
+        ReadIssue *issue = nullptr;
     };
 
     explicit DirectoryWalker(Config config);
