@@ -477,5 +477,28 @@ lossless standalone root before publication can advance.
 
 `muzaitenctl checkpoint verify /absolute/private-folder INSTALLATION CORE_ORIGIN HISTORY_ORIGIN`
 uses the lineage in the publication reply to verify the exact chain from a
-fresh process. Neither source database is required. Resource refusal exits
-with status 3. The checkpoint commands provide read and publication operations.
+fresh process. Neither source database is required.
+
+`muzaitenctl checkpoint discover /absolute/private-folder` finds published
+lineages with no profile or source databases. Its JSON lists each installation
+and pair of origins, the state of its current manifest, and the best verified
+points. A point includes its exact tip generation and MLB trailer SHA-256,
+Core, History and pair frontiers, and capture time. `local_listener: null`
+means the verified headers did not identify the listener.
+
+A `current` point verifies through the current manifest. A `retained` point
+verifies through a complete previous manifest. A `prefix` point verifies an
+earlier cut in a manifest's chain and has no separate completion time. When
+the current chain is damaged, `unverified_current_suffix` identifies the
+segments from the first failure onward. A point's `unrecovered_suffix` lists
+the segments beyond that selected tip through `suffix_through`. A `null`
+suffix means the available manifests cannot establish the difference. Several
+points can appear when their verified cuts cannot be ordered.
+
+To identify a point explicitly, pass its lineage and `tip` values to
+`muzaitenctl checkpoint inspect /absolute/private-folder INSTALLATION CORE_ORIGIN HISTORY_ORIGIN GENERATION SHA256`.
+Inspection verifies the requested generation and lowercase digest again.
+Discovery and inspection only read the recovery folder. They exit with
+status 3 on a resource limit, 4 if publication changed the folder during
+the read, and 130 on cancellation. Inspection exits with status 1 if the
+requested point cannot be verified.

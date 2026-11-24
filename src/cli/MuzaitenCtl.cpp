@@ -55,6 +55,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <limits>
 
@@ -106,6 +107,8 @@ void printUsage()
         "                          prefer one library copy for radio playback\n"
         "  checkpoint advance|compact <private-folder>\n"
         "  checkpoint verify <private-folder> <installation> <core-origin> <history-origin>\n"
+        "  checkpoint discover <private-folder>\n"
+        "  checkpoint inspect <private-folder> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
         "  radio-genre ignore <genre> | unignore <genre> | list\n"
         "                          curate radio-only ignored folded genres (works offline)\n"
         "  radio-weights get | set <json> | save <name> | apply <name> | list | remove <name>\n"
@@ -2081,18 +2084,36 @@ QString editCoreContentPin(const StoreGeneration &generation, const FeatureStore
     return error;
 }
 
+QJsonObject checkpointLineage(const CheckpointLineage &lineage)
+{
+    return {{QStringLiteral("installation"), QString::fromStdString(lineage.installation)},
+        {QStringLiteral("core_origin"), QString::fromStdString(lineage.coreOrigin)},
+        {QStringLiteral("history_origin"), QString::fromStdString(lineage.historyOrigin)}};
+}
+
+QJsonObject checkpointSegment(const muzaiten::musicdata::BundleRecoveryPoint &segment)
+{
+    const QByteArray digest(reinterpret_cast<const char *>(segment.digest.data()), segment.digest.size());
+    return {{QStringLiteral("generation"), QString::fromStdString(segment.generation)},
+        {QStringLiteral("sha256"), QString::fromLatin1(digest.toHex())}};
+}
+
+QJsonArray checkpointSegments(const std::vector<muzaiten::musicdata::BundleRecoveryPoint> &segments)
+{
+    QJsonArray output;
+    for (const auto &segment : segments) output.append(checkpointSegment(segment));
+    return output;
+}
+
+QJsonValue checkpointSuffix(const std::optional<std::vector<muzaiten::musicdata::BundleRecoveryPoint>> &suffix)
+{
+    return suffix ? QJsonValue(checkpointSegments(*suffix)) : QJsonValue::Null;
+}
+
 QJsonObject checkpointSummary(const CheckpointManifest &manifest)
 {
-    QJsonArray segments;
-    for (const auto &segment : manifest.segments) {
-        const QByteArray digest(reinterpret_cast<const char *>(segment.digest.data()), segment.digest.size());
-        segments.append(QJsonObject{{QStringLiteral("generation"), QString::fromStdString(segment.generation)},
-            {QStringLiteral("sha256"), QString::fromLatin1(digest.toHex())}});
-    }
-    return {
-        {QStringLiteral("installation"), QString::fromStdString(manifest.lineage.installation)},
-        {QStringLiteral("core_origin"), QString::fromStdString(manifest.lineage.coreOrigin)},
-        {QStringLiteral("history_origin"), QString::fromStdString(manifest.lineage.historyOrigin)},
+    auto output = checkpointLineage(manifest.lineage);
+    const QJsonObject details{
         {QStringLiteral("local_listener"), manifest.localListener.empty()
             ? QJsonValue::Null : QJsonValue(QString::fromStdString(manifest.localListener))},
         {QStringLiteral("core_frontier"), QString::number(manifest.cut.coreFrontier)},
@@ -2100,8 +2121,48 @@ QJsonObject checkpointSummary(const CheckpointManifest &manifest)
         {QStringLiteral("pair_frontier"), QString::number(manifest.cut.applied)},
         {QStringLiteral("captured_at_ms"), static_cast<qint64>(manifest.capturedAtMs)},
         {QStringLiteral("completed_at_ms"), static_cast<qint64>(manifest.completedAtMs)},
-        {QStringLiteral("segments"), segments}
+        {QStringLiteral("segments"), checkpointSegments(manifest.segments)}
     };
+    for (auto entry = details.constBegin(); entry != details.constEnd(); ++entry)
+        output.insert(entry.key(), entry.value());
+    return output;
+}
+
+QJsonObject recoveryPointSummary(const CheckpointRecoveryPoint &point)
+{
+    auto output = checkpointSummary(point.manifest);
+    constexpr const char *kinds[]{"current", "retained", "prefix"};
+    output.insert(QStringLiteral("kind"), QString::fromLatin1(kinds[static_cast<int>(point.kind)]));
+    output.insert(QStringLiteral("tip"), checkpointSegment(point.manifest.segments.back()));
+    output.insert(QStringLiteral("unrecovered_suffix"), point.suffixThrough
+        ? QJsonValue(checkpointSegments(point.unrecoveredSuffix)) : QJsonValue::Null);
+    output.insert(QStringLiteral("suffix_through"), point.suffixThrough
+        ? QJsonValue(checkpointSegment(*point.suffixThrough)) : QJsonValue::Null);
+    if (point.kind == CheckpointPointKind::Prefix)
+        output.insert(QStringLiteral("completed_at_ms"), QJsonValue::Null);
+    return output;
+}
+
+QJsonObject recoveryScanSummary(const CheckpointRecoveryScan &scan)
+{
+    QJsonArray lineages;
+    for (const auto &lineage : scan.lineages) {
+        constexpr const char *states[]{"verified", "missing", "damaged"};
+        auto output = checkpointLineage(lineage.lineage);
+        output.insert(QStringLiteral("current"), QString::fromLatin1(states[static_cast<int>(lineage.current)]));
+        if (!lineage.currentIssue.empty())
+            output.insert(QStringLiteral("issue"), QString::fromStdString(lineage.currentIssue));
+        output.insert(QStringLiteral("unverified_current_suffix"), checkpointSuffix(lineage.unverifiedCurrentSuffix));
+        QJsonArray points;
+        for (const auto &point : lineage.points) points.append(recoveryPointSummary(point));
+        output.insert(QStringLiteral("points"), points);
+        lineages.append(output);
+    }
+    return {{QStringLiteral("lineages"), lineages}, {QStringLiteral("metrics"), QJsonObject{
+        {QStringLiteral("serialized_bytes"), static_cast<qint64>(scan.serializedBytes)},
+        {QStringLiteral("decoded_bytes"), static_cast<qint64>(scan.decodedBytes)},
+        {QStringLiteral("segments_verified"), static_cast<qint64>(scan.segmentsVerified)}
+    }}};
 }
 
 int checkpointError(const CoreError &error)
@@ -2113,10 +2174,58 @@ int checkpointError(const CoreError &error)
     return fail(QString::fromStdString(error.detail));
 }
 
+int recoveryInspectionError(const CoreError &error)
+{
+    if (error.code != CoreErrorCode::Cancelled && error.code != CoreErrorCode::Busy)
+        return checkpointError(error);
+    fail(QString::fromStdString(error.detail));
+    return error.code == CoreErrorCode::Cancelled ? 130 : 4;
+}
+
+volatile std::sig_atomic_t recoveryInterrupted = 0;
+
+void interruptRecovery(int)
+{
+    recoveryInterrupted = 1;
+}
+
+int runRecoveryInspection(const QStringList &args, const std::filesystem::path &directory)
+{
+    struct sigaction action{};
+    action.sa_handler = interruptRecovery;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGINT, &action, nullptr) != 0 || sigaction(SIGTERM, &action, nullptr) != 0)
+        return fail(QStringLiteral("Cannot install checkpoint cancellation handler"));
+    const auto stopped = [] { return recoveryInterrupted != 0; };
+    QJsonObject output;
+    if (args[0] == QLatin1String("discover")) {
+        const auto scan = discoverCheckpoints(directory, {}, stopped);
+        if (!scan) return recoveryInspectionError(scan.error());
+        output = recoveryScanSummary(*scan);
+    } else {
+        const CheckpointLineage lineage{args[2].toStdString(), args[3].toStdString(), args[4].toStdString()};
+        const auto encoded = args[6].toLatin1();
+        const auto digest = QByteArray::fromHex(encoded);
+        muzaiten::musicdata::BundleRecoveryPoint wanted{args[5].toStdString(), {}};
+        if (digest.size() != static_cast<qsizetype>(wanted.digest.size()) || digest.toHex() != encoded)
+            return fail(QStringLiteral("Checkpoint SHA-256 must be 64 lowercase hexadecimal digits"));
+        std::ranges::copy(digest, wanted.digest.begin());
+        const auto point = inspectCheckpoint(directory, lineage, wanted, {}, stopped);
+        if (!point) return recoveryInspectionError(point.error());
+        output = recoveryPointSummary(*point);
+    }
+    if (stopped()) return recoveryInspectionError({CoreErrorCode::Cancelled, "Checkpoint inspection cancelled"});
+    std::printf("%s\n", QJsonDocument(output).toJson(QJsonDocument::Compact).constData());
+    return 0;
+}
+
 int runCheckpoint(const QStringList &args)
 {
     const auto verb = args.value(0);
     const auto directory = std::filesystem::path(QFile::encodeName(args.value(1)).constData());
+    if ((verb == QLatin1String("discover") && args.size() == 2)
+        || (verb == QLatin1String("inspect") && args.size() == 7))
+        return runRecoveryInspection(args, directory);
     QJsonObject output;
     if (verb == QLatin1String("verify") && args.size() == 5) {
         const CheckpointLineage lineage{args[2].toStdString(), args[3].toStdString(), args[4].toStdString()};
@@ -2153,7 +2262,7 @@ int runCheckpoint(const QStringList &args)
             {QStringLiteral("serialized_bytes"), static_cast<qint64>(metrics.serializedBytes)}
         });
     } else {
-        return fail(QStringLiteral("Use checkpoint advance, compact, or verify with the required arguments"));
+        return fail(QStringLiteral("Use checkpoint advance, compact, verify, discover or inspect with the required arguments"));
     }
     std::printf("%s\n", QJsonDocument(output).toJson(QJsonDocument::Compact).constData());
     return 0;

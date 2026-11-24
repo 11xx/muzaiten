@@ -12,6 +12,11 @@
   when the holdings fit a standalone root. Interrupted attempts are reclaimed
   on retry, and a compaction refusal preserves the verified recovery point.
 
+- `muzaitenctl checkpoint discover` and `checkpoint inspect` identify verified
+  recovery points even when both original stores are missing. Discovery shows
+  the available lineages, retained points or intact prefixes after damage,
+  and which later segments could not be verified.
+
 - In isolated Core profiles, the player bar and track menu offer like,
   dislike and clear. Rating tooltips and details show exact scores, and
   conflict details show origins and let you choose how to resolve each

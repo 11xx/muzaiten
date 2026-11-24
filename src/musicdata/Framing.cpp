@@ -110,7 +110,7 @@ std::size_t checkZstd(std::size_t result)
     return result;
 }
 
-Bytes readFrame(std::istream &input, std::uint8_t firstByte, std::optional<std::uint64_t> remaining)
+Bytes readFrame(std::istream &input, std::uint8_t firstByte, std::optional<std::uint64_t> &remaining)
 {
     std::array<std::uint8_t, 14> header;
     header[0] = firstByte;
@@ -146,8 +146,11 @@ Bytes readFrame(std::istream &input, std::uint8_t firstByte, std::optional<std::
         throw CodecError("FRAME-EMPTY");
     if (declared > maxFrameBytes)
         throw CodecError("FRAME-OVER-BOUND");
-    if (remaining && declared > *remaining)
-        throw CodecError("RESOURCE-REFUSED");
+    if (remaining) {
+        if (declared > *remaining)
+            throw CodecError("RESOURCE-REFUSED");
+        *remaining -= declared;
+    }
 
     std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> decoder(ZSTD_createDCtx(), ZSTD_freeDCtx);
     if (!decoder)
@@ -245,8 +248,6 @@ std::optional<Bytes> FrameReader::nextFrame()
         while (!records.empty())
             records = records.subspan(recordSize(records));
     }
-    if (remaining)
-        *remaining -= bytes.size();
     failed = false;
     return bytes;
 }

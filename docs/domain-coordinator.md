@@ -563,3 +563,26 @@ closure refusal, resource refusal, cancellation or pre-manifest I/O error
 preserves the prior published point. New dirty cuts can advance that point
 through sixteen segments. At that depth a dirty cut requires lossless
 compaction before advance can publish it.
+
+`discoverCheckpoints` and `inspectCheckpoint` read the recovery folder without
+opening a store or resolving an active generation. A current or retained
+manifest is the publication witness. Each accepted segment must pass the native
+MLB reader and match its manifest digest, generation, and three-part lineage.
+The verified prefix uses the cut, capture time and listener from the headers
+through its own tip. A completion time belongs to a complete manifest.
+Discovery prefers the verified current manifest. On damage it checks retained
+manifests and verified prefixes, comparing ancestry and all three frontiers.
+Exact inspection requires the installation, both origins, generation and
+digest within one published chain. A segment or staging file alone carries
+no publication authority.
+
+Discovery reads a healthy current chain once per lineage and reuses already
+verified prefix evidence when checking matching retained manifests. After a
+chain failure, a strict read ending at the intact prefix certifies that cut.
+A request admits up to 256 lineages, 32,768 directory entries and 4,096
+manifest reads. The serialized and decoded budgets are shared across MLB
+chain attempts, and the metrics count the admitted bytes and checked segments
+across those attempts. Each strict reader uses the checkpoint retention bound.
+Cancellation is checked while enumerating and reading, and a directory change
+during inspection asks the caller to retry. The reader leaves publication
+locks and files untouched.

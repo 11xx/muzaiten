@@ -94,6 +94,51 @@ def records(rows, kind):
     return [row[kind] for row in rows if kind in row]
 
 
+def discovery_witness(app, second, third):
+    folder = app.folder.with_name("recovery-only")
+    shutil.copytree(app.folder, folder, symlinks=True)
+    namespace = folder / "_".join(lineage(third))
+    absent = folder.with_name("no-original-stores")
+    env = dict(os.environ, MUZAITEN_STATE_ROOT=str(absent), MUZAITEN_STORE_GENERATION="unavailable")
+
+    def discover():
+        report = json.loads(run(ctl, "checkpoint", "discover", folder, env=env))
+        found, = report["lineages"]
+        assert lineage(found) == lineage(third)
+        recovered, = found["points"]
+        return report, found, recovered
+
+    def inspect(tip, **expected):
+        return run(ctl, "checkpoint", "inspect", folder, *lineage(third), tip["generation"], tip["sha256"],
+                   env=env, **expected)
+
+    report, found, recovered = discover()
+    assert found["current"] == "verified" and found["unverified_current_suffix"] == []
+    assert recovered["kind"] == "current" and recovered["tip"] == point(third)
+    assert report["metrics"]["segments_verified"] == len(third["segments"])
+    assert json.loads(inspect(point(third))) == recovered
+
+    # A real segment under the wrong final name cannot stand in for the missing link.
+    tip_file = namespace / (point(third)["generation"] + ".mlb")
+    shutil.copyfile(namespace / (point(second)["generation"] + ".mlb"), tip_file)
+    suffix = [point(third)]
+    _, found, recovered = discover()
+    assert found["current"] == "damaged"
+    assert found["unverified_current_suffix"] == suffix, "discovery hid the damaged checkpoint suffix"
+    assert recovered["kind"] == "retained" and recovered["unrecovered_suffix"] == suffix
+    assert all(recovered[key] == value for key, value in second.items() if key not in ("metrics", "published"))
+    assert json.loads(inspect(point(second))) == recovered
+    inspect(point(third), status=1, contains="generation and digest did not verify")
+
+    (namespace / (point(second)["generation"] + ".cbor")).unlink()
+    _, _, recovered = discover()
+    assert recovered["kind"] == "prefix" and recovered["completed_at_ms"] is None
+    assert recovered["tip"] == point(second) and recovered["unrecovered_suffix"] == suffix
+    assert json.loads(inspect(point(second))) == recovered
+    inspect(dict(point(second), sha256="0" * 64), status=1, contains="generation and digest did not verify")
+    assert not absent.exists()
+
+
 def fixture(root):
     folder = root / "output"
     folder.mkdir(mode=0o700)
@@ -154,6 +199,7 @@ def fixture(root):
     assert len(third["segments"]) == 3 and len(records(later, "listen")) == 1
     assert records(later, "recording")[0]["title"] == "Concurrent edit"
     assert app.verify(first)["segments"] == third["segments"]
+    discovery_witness(app, second, third)
     chain = effective([root_rows, delta, later])
     assert chain[1][app.active] == effective([root_rows])[1][app.active]
     assert any(entry == ["origin_00000000000000000000000001", "user"]
@@ -337,6 +383,12 @@ def uncompactable(root):
         assert advanced["segments"][:-1] == previous["segments"] and len(advanced["segments"]) == depth
         previous = advanced
     assert app.verify(first)["segments"] == previous["segments"]
+    recovery = json.loads(run(ctl, "checkpoint", "discover", folder))
+    recovered, = recovery["lineages"][0]["points"]
+    assert recovered["tip"] == point(previous) and recovered["kind"] == "current"
+    assert recovery["metrics"]["segments_verified"] == 16
+    assert recovery["metrics"]["serialized_bytes"] == sum(file.stat().st_size for file in app.files(previous))
+    print("Verified sixteen retirement-chain segments in one pass", json.dumps(recovery["metrics"], sort_keys=True))
     assert not app.write()["published"]
     before = current.read_bytes()
     app.call("append")
