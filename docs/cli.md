@@ -36,7 +36,7 @@ Library schema 20 reports published MPD rows separately from unpublished
 batches. MPD catalogues are rebuildable.
 
 The supported library/playlist combinations are 19/4, 19/5, 20/4 and 20/5.
-Each requires History 8 and settings 1. An offline library command can
+Each requires History 8 or 9 and settings 1. An offline library command can
 upgrade the library to 20 while the playlists are still at 4.
 For library 18 from Muzaiten 2026.08.19, open and close a
 verified copy with Muzaiten 2026.10.11 before inspecting that copy. The
@@ -87,6 +87,44 @@ scan signature. It leaves ambiguous ratings visible and reports missing
 evidence. Plan space for the captured database and WAL files, the private
 record stage and lineage registry, and the prepared stores. The stage and
 lineage database each have a 512 MiB limit.
+
+### Confirm or roll back a prepared cut
+
+Close Muzaiten and offline tools. Use the same profile, workspace,
+operation, source digest and optional media root as in preparation. Pass the
+reported `preparation_digest` after reviewing the preview. Confirmation
+requires a preparation with `reviewable: true`, a legacy profile without
+a selected-generation pointer, and a workspace on the same filesystem.
+
+```sh
+export MUZAITEN_STATE_ROOT=/path/to/profile MUZAITEN_STORE_GENERATION=legacy
+muzaitenctl --json legacy-bridge confirm /path/to/workspace rehearsal SOURCE_DIGEST PREPARATION_DIGEST --prior legacy
+MUZAITEN_STORE_GENERATION=selected muzaitenctl --json legacy-bridge facts
+```
+
+Confirmation checks the source databases, recorded media observations, and
+both prepared stores again. Changed evidence or a different existing
+selector requires a fresh review. Use a new operation for preparations that
+were created without a `preparation_digest`. A successful confirmation
+moves the pair into the source profile and publishes its selection. Keep
+the workspace receipt for retry and rollback. Repeat the command after a
+lost reply to discover the selection.
+
+Use the same arguments with `rollback` to restore the legacy selection.
+Edits made after adoption remain in the retained Core and History
+generation. Open it by setting `MUZAITEN_STORE_GENERATION` to its exact ID.
+Use `resume` with the same arguments to select it again when the reviewed
+legacy cut and media observations still match. A repeated `confirm` after
+rollback reports the rollback. One bridge adoption is supported per
+installation. To recover an adopted library from a checkpoint, use
+`checkpoint restore` with a fresh profile.
+
+The adopted runtime starts with its own library and settings databases.
+It keeps the visible library roots and waits for an explicit scan before
+qualifying media placement. The original configuration and credentials
+stay with the legacy runtime.
+Delivery remains dormant. `legacy-bridge facts` shows retained album
+ratings and aggregate provider play counts, with an evidence ID for paging.
 
 ## Transport and queue
 

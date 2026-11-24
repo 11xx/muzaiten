@@ -269,7 +269,11 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     : QObject(parent), m_stores(std::move(generation))
 {
     const auto *scanner = selected ? &selected->corePath() : nullptr;
-    m_profileLease = std::make_unique<LegacySource::ProfileLease>(m_stores, true);
+    try {
+        m_profileLease = std::make_unique<LegacySource::ProfileLease>(m_stores, true);
+    } catch (const StoreGeneration::Refusal &failure) {
+        StartupStorage::fail(QStringLiteral("profile"), failure.path, QString::fromUtf8(failure.what()));
+    }
     const auto health = StartupStorage::inspect(m_stores, !scanner);
     if (!health.ok()) throw StartupStorage::Failure(health);
     if (selected) {
@@ -327,7 +331,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     if (m_walCheckpointer->watch(m_stores.library(false))) m_database->disableAutoCheckpoint();
     if (m_walCheckpointer->watch(m_stores.settings(false))) m_state->disableAutoCheckpoint();
     if (m_listenHistory && m_walCheckpointer->watch(legacyHistoryFile())) m_listenHistory->disableAutoCheckpoint();
-    AppPaths::writeDefaultConfigIfMissing(m_stores.profile());
+    AppPaths::writeDefaultConfigIfMissing(m_stores.runtimeProfile());
     m_radioProfileStore.load(m_database->setting(QStringLiteral("radio.scoringWeights")).toUtf8());
 
     m_features = std::make_unique<FeatureStore>(featuresPath());
@@ -390,11 +394,6 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     });
     m_player->setPathResolver([this, coreMode = bool(scanner)](const Track &track) {
         if (coreMode) {
-            // Bridge files have a held identity and no scanner placement.
-            if (track.localFile && track.localFile->placementVersion == 0) {
-                const auto held = radioSources().trackForPath(track.path);
-                return held.localFile == track.localFile && QFileInfo(track.path).isFile() ? track.path : QString{};
-            }
             return m_queueSession->corePlaybackPath(track);
         }
         if (track.path.isEmpty() || (track.localFile && track.sampleRateHz <= 0 && track.channels <= 0)) {
@@ -447,7 +446,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     connect(m_analysisService, &AnalysisService::statusChanged, this, [this](const AnalysisStatus &status) {
         m_analysisRunning = status.running;
     });
-    m_extensions = new ExtensionHost(ExtensionHost::defaultPaths(m_stores.profile()), *m_state, this);
+    m_extensions = new ExtensionHost(ExtensionHost::defaultPaths(m_stores.runtimeProfile()), *m_state, this);
     m_scrobbleSessions = std::make_unique<ScrobbleSessions>(*m_database, m_extensions->nativeSecrets(), databasePath());
     connect(m_extensions, &ExtensionHost::secretVaultChanged, this, [this] {
         const bool unlocked = m_extensions->secretVaultState().unlocked;
@@ -1003,7 +1002,7 @@ void AppCore::invalidateScrobbleDestination(const QString &id)
 
 void AppCore::reconfigureScrobblers()
 {
-    if (m_shutdownStarted || !m_listenBrainzHub || !m_lastFmScrobbler) return;
+    if (m_stores.legacyBridge() || m_shutdownStarted || !m_listenBrainzHub || !m_lastFmScrobbler) return;
     const auto previous = m_configuredScrobblers;
     m_configuredScrobblers = scrobbleDestinations();
     const bool uploadAllowed = !scrobbleOffline();
@@ -1137,6 +1136,7 @@ void AppCore::retryScrobbleCredential(const QString &id)
 
 void AppCore::testScrobbleCredential(const QString &id, quint64 requestId, const QString &apiRoot)
 {
+    if (m_stores.legacyBridge()) return;
     const auto destinations = scrobbleDestinations();
     const auto *destination = destinations.find(id);
     if (!destination || destination->type != ScrobbleDestination::Type::ListenBrainzCompatible
@@ -1157,6 +1157,10 @@ void AppCore::testScrobbleCredential(const QString &id, quint64 requestId, const
 
 void AppCore::startLastFmAuthentication(const QString &key, const QString &secret, ExtensionSecretBackend backend)
 {
+    if (m_stores.legacyBridge()) {
+        emit lastFmAuthenticationFailed(QStringLiteral("Scrobbling is dormant for this legacy adoption."));
+        return;
+    }
     const QString id = ScrobbleDestinationConfig::lastFmId();
     const auto status = m_scrobbleSessions->status(id);
     if (status.legacyActive) {
@@ -1286,6 +1290,7 @@ QString AppCore::listenHistoryPath() const
 
 bool AppCore::scrobbleOffline() const
 {
+    if (m_stores.legacyBridge()) return true;
     if (!qApp->property("muzaiten.demoScreensDir").toString().isEmpty()) return true;
     return m_database->setting(QStringLiteral("scrobble.offline"), QStringLiteral("false")) == QStringLiteral("true");
 }
@@ -3245,6 +3250,7 @@ ScrobbleBackfill::LibraryIndex AppCore::buildLibraryIndex() const
 
 QString AppCore::startBackfill(const QString &service)
 {
+    if (m_stores.legacyBridge()) return QStringLiteral("legacy-delivery-dormant");
     const QString normalized = service.trimmed().toLower();
     if (normalized != QLatin1String("listenbrainz") && normalized != QLatin1String("lastfm")) {
         return QStringLiteral("unknown-service");
@@ -3282,6 +3288,7 @@ QString AppCore::startBackfill(const QString &service)
 
 QString AppCore::startListenBrainzBackfill(bool manual)
 {
+    if (m_stores.legacyBridge()) return QStringLiteral("legacy-delivery-dormant");
     using Result = ScrobbleSessions::Result;
     const auto id = ScrobbleDestinationConfig::listenBrainzId();
     const auto permit = m_scrobbleSessions->epoch(id);

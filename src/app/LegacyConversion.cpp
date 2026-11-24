@@ -5,6 +5,7 @@
 #include "core/ScanReadWitness.h"
 #include "db/LegacyRating.h"
 #include "domain/CheckpointInventory.h"
+#include "domain/CheckpointGenreSettings.h"
 #include "domain/HistoryRecords.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TypeId.h"
@@ -24,7 +25,9 @@
 #include <algorithm>
 #include <array>
 #include <fcntl.h>
+#include <linux/openat2.h>
 #include <limits>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 namespace LegacySource {
@@ -116,6 +119,37 @@ QJsonObject jsonObject(std::string_view bytes)
     return doc.object();
 }
 
+Value providerEvidence(ByteView bytes)
+{
+    const auto raw = std::string_view(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+    if (raw.empty() || raw.size() > 16 * 1024 || QString::fromUtf8(raw).toUtf8() != QByteArrayView(raw))
+        fail(CoreErrorCode::Rejected, "Invalid imported History provider evidence");
+    const auto reported = jsonObject(raw);
+    qsizetype keys = 0;
+    bool quoted = false, escaped = false;
+    for (const char byte : raw) {
+        if (quoted) {
+            if (escaped) escaped = false;
+            else if (byte == '\\') escaped = true;
+            else if (byte == '"') quoted = false;
+        } else if (byte == '"') quoted = true;
+        else if (byte == ':') ++keys;
+        else if (byte == ' ' || byte == '\n' || byte == '\r' || byte == '\t')
+            fail(CoreErrorCode::Rejected, "Imported History provider evidence must be compact JSON");
+    }
+    if (reported.size() != keys || reported["listened_at"].toInteger() <= 0)
+        fail(CoreErrorCode::Rejected, "Imported History provider evidence has invalid keys or timestamp");
+    for (auto field = reported.constBegin(); field != reported.constEnd(); ++field) {
+        const auto name = field.key().toStdString();
+        if (!oneOf(name, "listen_id|listened_at|inserted_at|recording_msid|artist_name|track_name|release_name|recording_mbid"))
+            fail(CoreErrorCode::Rejected, "Unsupported imported History provider evidence field");
+        const auto value = field.value();
+        if (!value.isString() && !value.isDouble() && !value.isNull())
+            fail(CoreErrorCode::Rejected, "Unsupported imported History provider evidence value");
+    }
+    return Value{Bytes(bytes.begin(), bytes.end())};
+}
+
 RowId milliseconds(RowId seconds)
 {
     if (seconds < 0 || seconds > std::numeric_limits<RowId>::max() / 1000)
@@ -148,6 +182,38 @@ std::optional<RowId> rating(const Query &row, int col)
     const auto score = row.integer(col);
     if (score < 0 || score > 100) fail(CoreErrorCode::Rejected, "Invalid legacy rating score");
     return score;
+}
+
+QString mediaDigest(const Database &registry, const LegacyPreparation &request, const PortableStop &stop, bool verify)
+{
+    Sha256 hash;
+    Query witnesses(registry, R"(SELECT path,device,inode,bytes,mtime,mtime_ns,ctime,ctime_ns
+        FROM media_witness WHERE cut=?1 ORDER BY path)", request.operation);
+    while (witnesses.next()) {
+        checkCancelled(stop);
+        const auto path = std::string(witnesses.text(0));
+        const auto stamp = fields({{"path", text(path)}, {"device", text(witnesses.text(1))},
+            {"inode", text(witnesses.text(2))}, {"bytes", number(witnesses.integer(3))},
+            {"mtime", number(witnesses.integer(4))}, {"mtime_ns", nullableNumber(witnesses, 5)},
+            {"ctime", number(witnesses.integer(6))}, {"ctime_ns", number(witnesses.integer(7))}});
+        hash.add(encodeRecord(stamp));
+        if (!verify) continue;
+        if (request.mediaRoot.empty() || !StorePaths::within(path, request.mediaRoot))
+            fail(CoreErrorCode::UnsafePath, "A recorded media observation is outside its reviewed root");
+        const open_how how{O_PATH | O_CLOEXEC, 0, RESOLVE_NO_SYMLINKS};
+        const int fd = static_cast<int>(syscall(SYS_openat2, AT_FDCWD, path.c_str(), &how, sizeof how));
+        struct stat info{};
+        const auto current = fd >= 0 && ::fstat(fd, &info) == 0 ? scanReadWitness(info) : std::nullopt;
+        if (fd >= 0) ::close(fd);
+        if (!current || std::to_string(current->device) != witnesses.text(1) ||
+            std::to_string(current->inode) != witnesses.text(2) ||
+            current->signature.size != witnesses.integer(3) ||
+            current->signature.mtimeSeconds != witnesses.integer(4) ||
+            current->signature.mtimeNanoseconds != witnesses.integer(5) ||
+            current->ctimeSeconds != witnesses.integer(6) || current->ctimeNanoseconds != witnesses.integer(7))
+            fail(CoreErrorCode::StaleRevision, "An observed media file changed after preparation");
+    }
+    return QString::fromStdString(hex(hash.finish()));
 }
 
 class Assignments {
@@ -197,6 +263,11 @@ public:
         auto fresh = TypeId::mint(kind).format();
         write(db, "INSERT INTO assigned VALUES(?1,?2,?3)", kind, key, fresh);
         return fresh;
+    }
+
+    bool assigned(std::string_view kind, std::string_view key) const
+    {
+        return Query(db, "SELECT 1 FROM assigned WHERE kind=?1 AND coordinate=?2", kind, key).next();
     }
 
     Database db;
@@ -260,6 +331,8 @@ public:
 
     LegacyPreparedRecords run();
     void trackRows();
+    void aggregateFacts();
+    void genreSettings();
     void ratings();
     void playlistRows();
     void queueRows();
@@ -385,6 +458,7 @@ LegacyPreparedRecords Converter::run()
 {
     Transaction registry(assignments.db);
     assignments.bind(request);
+    write(assignments.db, "DELETE FROM media_witness WHERE cut=?1", request.operation);
     origin = id("origin", "legacy");
     listener = id("listener", "legacy-owner");
     const auto generation = id("generation", request.sourceDigest);
@@ -404,6 +478,8 @@ LegacyPreparedRecords Converter::run()
             {"omissions", array({fields({{"kind", text("other")}})})}}));
         trackRows();
         ratings();
+        aggregateFacts();
+        genreSettings();
         historyRows();
         playEvents();
         deliveryRows();
@@ -412,10 +488,11 @@ LegacyPreparedRecords Converter::run()
         sink.finish(valueDigest(text(request.sourceDigest)));
         visitor = nullptr;
     }, stageBytes, scratch);
+    const auto media = mediaDigest(assignments.db, request, stop, false);
     registry.commit();
     return {std::move(stage), listener, origin, {{"source", source.preview()}, {"source_generation", QString::fromStdString(generation)},
-        {"reasons", counts}, {"examples", examples}, {"delivery", routes},
-        {"omitted", QJsonObject{
+        {"reasons", counts}, {"examples", examples}, {"delivery", routes}, {"media_witness_digest", media},
+        {"retained_unresolved", QJsonObject{
             {"album_ratings", static_cast<qint64>(pragma(library, "SELECT count(*) FROM user_album_ratings"))},
             {"playcount_baselines", static_cast<qint64>(pragma(history, "SELECT count(*) FROM playcount_baselines"))},
         }},
@@ -426,7 +503,12 @@ void Converter::trackRows()
 {
     Query rows(library, R"(SELECT t.path,t.title,t.filename,t.duration_ms,t.file_size,t.file_mtime,
         t.codec,t.musicbrainz_recording_id,t.rating_0_100,t.rating_source,t.missing,
-        t.artist_name,t.album_title,t.id FROM tracks t ORDER BY t.id)");
+        t.artist_name,t.album_title,t.id,t.album_artist_name,t.date,t.original_date,
+        t.musicbrainz_release_id,t.musicbrainz_track_id,a.musicbrainz_release_group_id,t.scan_error,
+        t.metadata_scanned,t.track_number,t.disc_number,t.sample_rate_hz,t.bitrate_kbps,t.channels,t.bit_depth,
+        m.format,m.raw_size,m.data
+        FROM tracks t LEFT JOIN albums a ON a.id=t.album_id
+        LEFT JOIN track_metadata m ON m.track_id=t.id ORDER BY t.id)");
     while (rows.next()) {
         checkCancelled(stop);
         const auto path = localPath(rows.text(0));
@@ -450,13 +532,95 @@ void Converter::trackRows()
             if (!uuid.isNull()) link(recording, "musicbrainz-recording:" +
                 uuid.toString(QUuid::WithoutBraces).toStdString(), "identified-by", "candidate");
         }
-        auto columns = fields({{"path", text(path)}, {"title", text(rows.text(1))},
-            {"artist_name", text(rows.text(11))}, {"album_title", text(rows.text(12))},
-            {"missing", yes(rows.integer(10) != 0)}, {"rating_0_100", nullableNumber(rows, 8)},
-            {"rating_source", text(rows.text(9))}});
+        auto columns = fields({{"path", text(path)}, {"missing", number(rows.integer(10))},
+            {"rating_0_100", nullableNumber(rows, 8)}});
+        for (const auto &[col, key] : {std::pair{1, "title"}, {6, "codec"}, {7, "musicbrainz_recording_id"},
+                {9, "rating_source"}, {11, "artist_name"}, {12, "album_title"}, {14, "album_artist_name"},
+                {15, "date"}, {16, "original_date"}, {17, "musicbrainz_release_id"},
+                {18, "musicbrainz_track_id"}, {19, "musicbrainz_release_group_id"}, {20, "scan_error"}})
+            if (!rows.null(col)) setMember(columns, key, text(rows.text(col)));
+        for (const auto &[col, key] : {std::pair{3, "duration_ms"}, {4, "file_size"}, {5, "file_mtime"},
+                {21, "metadata_scanned"}, {22, "track_number"}, {23, "disc_number"}, {24, "sample_rate_hz"},
+                {25, "bitrate_kbps"}, {26, "channels"}, {27, "bit_depth"}})
+            if (!rows.null(col)) setMember(columns, key, number(rows.integer(col)));
+        Value::Array genres, media;
+        if (!rows.null(30) && rows.integer(28) == 1) {
+            const auto bytes = rows.bytes(30);
+            const auto decoded = MetadataBlob::decodeChecked(QByteArray(
+                reinterpret_cast<const char *>(bytes.data()), bytes.size()), rows.integer(29), metadataBytes);
+            if (decoded) {
+                for (auto it = decoded->tags.cbegin(); it != decoded->tags.cend(); ++it) {
+                    if (it.key().compare("GENRE", Qt::CaseInsensitive) == 0)
+                        for (const auto &tag : it.value()) genres.push_back(text(tag.toStdString()));
+                    if (it.key().compare("MEDIA", Qt::CaseInsensitive) == 0)
+                        for (const auto &tag : it.value()) media.push_back(text(tag.toStdString()));
+                }
+            } else note("tag_archive_unavailable", path);
+        }
+        if (genres.empty()) {
+            Query stored(library, "SELECT genre FROM track_genres WHERE track_id=?1 ORDER BY genre_folded", rows.integer(13));
+            while (stored.next()) genres.push_back(text(stored.text(0)));
+        }
+        if (!genres.empty()) setMember(columns, "genre_tags", Value{std::move(genres)});
+        if (!media.empty()) setMember(columns, "media_tags", Value{std::move(media)});
         evidence(recording, "org.muzaiten.library-row/1",
             fields({{"table", text("library.tracks")}, {"columns", std::move(columns)}}));
     }
+}
+
+void Converter::aggregateFacts()
+{
+    Query albums(library, R"(SELECT album_artist_name,album_title,rating_0_100,updated_at
+        FROM user_album_ratings ORDER BY album_artist_name,album_title)");
+    while (albums.next()) {
+        (void)rating(albums, 2);
+        evidence(listener, legacyAlbumRatingKind,
+            fields({{"album_artist", text(albums.text(0))}, {"album", text(albums.text(1))},
+                {"rating", nullableNumber(albums, 2)}, {"updated_at", text(albums.text(3))}}),
+            sqliteTime(albums.text(3)));
+    }
+    Query baselines(history, R"(SELECT source,artist,title,mb_recording_id,matched_track_path,count,synced_at
+        FROM playcount_baselines ORDER BY source,artist,title)");
+    std::string previousProvider, aggregateLineage;
+    while (baselines.next()) {
+        const auto provider = std::string(baselines.text(0));
+        if (aggregateLineage.empty() || provider != previousProvider) {
+            aggregateLineage = entity(History, "legacy-aggregate:" + provider,
+                fields({{"listener", text(listener)}, {"kind", text("imported")}}));
+            previousProvider = provider;
+        }
+        const auto at = milliseconds(baselines.integer(6));
+        if (baselines.integer(5) < 0) fail(CoreErrorCode::Rejected, "Negative legacy aggregate play count");
+        auto count = fields({{"source", text(provider)}, {"artist", text(baselines.text(1))},
+            {"title", text(baselines.text(2))}, {"count", number(baselines.integer(5))}, {"synced_at", number(at)}});
+        if (!baselines.null(3)) setMember(count, "recording_mbid", text(baselines.text(3)));
+        evidence(aggregateLineage, "aggregate-count/1", std::move(count), at);
+        const auto path = localPath(baselines.text(4));
+        auto fact = fields({{"provider", text(baselines.text(0))}, {"artist", text(baselines.text(1))},
+            {"title", text(baselines.text(2))}, {"count", number(baselines.integer(5))},
+            {"synced_at", number(baselines.integer(6))}});
+        if (!path.empty()) setMember(fact, "matched_path", text(path));
+        if (!baselines.null(3)) setMember(fact, "stated_recording_key", text(baselines.text(3)));
+        evidence(listener, legacyPlaycountKind, std::move(fact), at);
+    }
+}
+
+void Converter::genreSettings()
+{
+    Value::Array aliases, ignored;
+    Query rules(library, "SELECT alias_folded,canonical_folded FROM genre_aliases ORDER BY alias_folded");
+    while (rules.next()) {
+        if (aliases.size() == 1024) fail(CoreErrorCode::ResourceRefused, "Too many legacy genre aliases");
+        aliases.push_back(array({text(rules.text(0)), text(rules.text(1))}));
+    }
+    Query skips(library, "SELECT genre_folded FROM radio_ignored_genres ORDER BY genre_folded");
+    while (skips.next()) {
+        if (ignored.size() == 1024) fail(CoreErrorCode::ResourceRefused, "Too many legacy ignored genres");
+        ignored.push_back(text(skips.text(0)));
+    }
+    if (!aliases.empty() || !ignored.empty())
+        extension(checkpointGenreSettingsKind, fields({{"aliases", Value{std::move(aliases)}},
+            {"ignored", Value{std::move(ignored)}}}));
 }
 
 void Converter::ratings()
@@ -592,7 +756,7 @@ void Converter::ratings()
                 if (verified && *verified == *stamp) {
                     observed = metadata.rawRatingFields;
                     write(assignments.db, "INSERT OR REPLACE INTO media_witness VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                        id("generation", request.sourceDigest), path, std::to_string(verified->device),
+                        request.operation, path, std::to_string(verified->device),
                         std::to_string(verified->inode), verified->signature.size, verified->signature.mtimeSeconds,
                         verified->signature.mtimeNanoseconds, verified->ctimeSeconds, RowId(verified->ctimeNanoseconds));
                 } else {
@@ -808,26 +972,62 @@ void Converter::historyRows()
         sourceOf(body, local.text(5));
         if (!local.text(5).empty() && !member(body, "recording"))
             note("unmatched_history_source", coordinate("listen", local.integer(0)));
-        entity(Listen, coordinate("listen", local.integer(0)), std::move(body));
+        const auto listen = entity(Listen, coordinate("listen", local.integer(0)), std::move(body));
+        evidence(listen, "org.muzaiten.native-row/1", fields({{"table", text("listens")},
+            {"rowid", number(local.integer(0))}, {"columns", fields({{"path", text(localPath(local.text(5)))}})}}),
+            milliseconds(local.integer(1)));
     }
 
-    Query providers(history, "SELECT DISTINCT source FROM imported_listens ORDER BY source");
+    const bool hasCoordinates = source.preview()["stores"].toObject()["history"].toInt() == 9;
+    Query providers(history, hasCoordinates
+        ? "SELECT DISTINCT source,provider_account FROM imported_listens ORDER BY source,provider_account"
+        : "SELECT DISTINCT source,NULL FROM imported_listens ORDER BY source");
     while (providers.next()) {
         const auto provider = std::string(providers.text(0));
-        const auto imported = entity(History, "imported:" + provider,
-            fields({{"listener", text(listener)}, {"kind", text("imported")}}));
-        Query rows(history, R"(SELECT id,listened_at,title,artist,album,matched_track_path,mb_recording_id
-            FROM imported_listens WHERE source=?1 ORDER BY id)", provider);
+        const auto account = std::string(providers.text(1));
+        const bool qualified = !providers.null(1);
+        const auto lineage = qualified
+            ? "provider:" + hex(valueDigest(array({text(provider), text(account)}))) : "imported:" + provider;
+        const auto imported = entity(History, lineage,
+            fields({{"listener", text(listener)}, {"kind", text(qualified ? "imported" : "bridge")}}));
+        Query rows(history, std::string("SELECT id,listened_at,title,artist,album,matched_track_path,mb_recording_id") +
+            (hasCoordinates ? ",provider_account,provider_row,provider_evidence,typeof(provider_evidence)" : ",NULL,NULL,NULL,NULL") +
+            " FROM imported_listens WHERE source=?1" + (qualified ? " AND provider_account=?2" :
+                hasCoordinates ? " AND provider_account IS NULL" : "") + " ORDER BY id", provider);
+        if (qualified) rows.bindText(2, account);
         while (rows.next()) {
-            auto body = fields({{"history", text(imported)}, {"origin", text(origin)}, {"witness", text("provider-row")},
+            if (qualified == rows.null(8) || (!qualified && !rows.null(9)))
+                fail(CoreErrorCode::Rejected, "Imported History provider attribution is incomplete");
+            auto body = fields({{"history", text(imported)}, {"origin", text(origin)},
+                {"witness", text(qualified ? "provider-row" : "bridge")},
                 {"at", stamp(rows.integer(1))}, {"display", show(rows, 2)}});
             sourceOf(body, rows.text(5));
             if (!rows.text(5).empty() && !member(body, "recording"))
                 note("unmatched_history_source", coordinate("imported-listen", rows.integer(0)));
-            const auto listen = entity(Listen, coordinate("imported-listen", rows.integer(0)), std::move(body));
-            evidence(listen, "org.muzaiten.legacy-import/1", fields({{"provider", text(provider)},
-                {"source_row", number(rows.integer(0))}, {"stated_recording_key", text(rows.text(6))}}),
-                milliseconds(rows.integer(1)));
+            const auto previous = coordinate("imported-listen", rows.integer(0));
+            if (qualified && assignments.assigned("listen", previous))
+                fail(CoreErrorCode::WrongOwner, "Previously unkeyed History row claims a new provider identity");
+            const auto key = qualified
+                ? "provider-listen:" + hex(valueDigest(array({text(provider), text(account), text(rows.text(8))})))
+                : previous;
+            const auto listen = entity(Listen, key, std::move(body));
+            auto provenance = fields({{"provider", text(provider)}, {"source_row", number(rows.integer(0))},
+                {"stated_recording_key", text(rows.text(6))}, {"identity", text(qualified ? "provider-row" : "local-row")}});
+            for (const auto &[column, field] : {std::pair{7, "provider_account"}, {8, "provider_row"}}) {
+                if (rows.null(column)) continue;
+                const auto value = rows.text(column);
+                const auto decoded = QString::fromUtf8(value);
+                if (value.empty() || value.size() > 1024 || decoded.toUtf8() != QByteArrayView(value) ||
+                    decoded.contains(QChar::Null))
+                    fail(CoreErrorCode::Rejected, "Invalid imported History provider identity");
+                setMember(provenance, field, text(value));
+            }
+            if (!rows.null(9)) {
+                if (rows.text(10) != "blob")
+                    fail(CoreErrorCode::Rejected, "Imported History provider evidence must be stored as a BLOB");
+                setMember(provenance, "provider_evidence", providerEvidence(rows.bytes(9)));
+            }
+            evidence(listen, "org.muzaiten.legacy-import/1", std::move(provenance), milliseconds(rows.integer(1)));
         }
     }
 }
@@ -959,6 +1159,40 @@ muzaiten::domain::LegacyPreparedRecords convert(const Capture &source,
 {
     checkCancelled(options.stopped);
     return Converter(source, request, options.stopped).run();
+}
+
+void verifyMedia(const LegacyPreparation &request, const QString &digest, const CaptureOptions &options)
+{
+    const auto file = request.workspace / ".legacy-lineage.sqlite";
+    const auto name = QFile::decodeName(file.c_str());
+    StorePaths::checkDatabase(name, request.workspace, true);
+    const auto info = StorePaths::privateFile(file);
+    if (!info || (info->st_mode & 077))
+        fail(CoreErrorCode::WrongOwner, "The private lineage registry is unavailable");
+    const Database registry(file, false);
+    if (pragma(registry, "PRAGMA application_id") != 1297763394 ||
+        !Query(registry, "SELECT 1 FROM legacy_source WHERE identity=?1", request.sourceIdentity).next() ||
+        mediaDigest(registry, request, options.stopped, true) != digest)
+        fail(CoreErrorCode::StaleRevision, "The recorded media observations differ from the reviewed cut");
+}
+
+void copyLibraryScope(const Capture &source, const QString &runtimeLibrary, const CaptureOptions &options)
+{
+    const Database legacy(StorePaths::absolute(source.path(Store::Library)), false);
+    const Database runtime(StorePaths::absolute(runtimeLibrary), true);
+    Transaction transaction(runtime);
+    runtime.exec("DELETE FROM scan_roots");
+    Query roots(legacy, R"(SELECT path,name,library_enabled,created_at,updated_at FROM scan_roots ORDER BY id)");
+    while (roots.next()) {
+        checkCancelled(options.stopped);
+        const auto path = localPath(roots.text(0));
+        if (path.empty()) fail(CoreErrorCode::Rejected, "Legacy scan root has no local directory");
+        const auto name = roots.null(1) ? std::nullopt : std::optional(roots.text(1));
+        const auto updated = roots.null(4) ? std::nullopt : std::optional(roots.text(4));
+        write(runtime, "INSERT INTO scan_roots(path,name,scan_enabled,library_enabled,created_at,updated_at)"
+            " VALUES(?1,?2,0,?3,?4,?5)", path, name, roots.integer(2), roots.text(3), updated);
+    }
+    transaction.commit();
 }
 
 } // namespace LegacySource

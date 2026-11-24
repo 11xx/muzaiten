@@ -1,0 +1,246 @@
+"""Exercise explicit cutover through the native CLI and selected runtime."""
+
+from contextlib import closing, contextmanager
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_prepare as prep
+
+
+class LegacyCutover(unittest.TestCase):
+    setUp = prep.PrepareLegacy.setUp
+    run_cli = prep.PrepareLegacy.run_cli
+    digest = prep.PrepareLegacy.digest
+
+    def originals(self):
+        return {path: state for path, state in prep.fingerprint(self.root).items()
+                if path.startswith("data/media/") or path.split("/")[-1].split(".sqlite")[0]
+                in ("library", "playlists", "history", "state") and "/generations/" not in path}
+
+    def prepare(self, operation, media=None):
+        self.operation = operation
+        self.media = media
+        extra = ("--media-root", media) if media else ()
+        self.source_digest = self.digest()
+        self.receipt = json.loads(self.run_cli(*self.command, "prepare", self.workspace, operation,
+                                              self.source_digest, *extra).stdout)
+        return self.receipt
+
+    def cutover(self, verb, expected=0, digest=None):
+        arguments = [*self.command, verb, self.workspace, self.operation, self.source_digest,
+                     digest or self.receipt["preparation_digest"], "--prior", "legacy"]
+        if self.media:
+            arguments += ["--media-root", self.media]
+        return json.loads(self.run_cli(*arguments, expected=expected).stdout)
+
+    def selected(self, generation="selected"):
+        return dict(self.env, MUZAITEN_STORE_GENERATION=generation)
+
+    def pair_ids(self, data):
+        generation = self.receipt["generation"]
+        folder = Path(data) / "generations" / generation
+        def read(path):
+            return closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True))
+        with read(folder / "core.sqlite") as core, read(folder / "history.sqlite") as history:
+            return (core.execute("SELECT public_id FROM identity JOIN occurrence ON rid=occurrence_rid "
+                                 "WHERE current=1 ORDER BY public_id").fetchall(),
+                    history.execute("SELECT public_id FROM history_listen ORDER BY public_id").fetchall())
+
+    def test_selection_roundtrip(self):
+        before = self.originals()
+        receipt = self.prepare("cutover")
+        self.assertTrue(receipt["reviewable"])
+        generation = receipt["generation"]
+        prepared_data = Path(receipt["output"]) / "data"
+        ids = self.pair_ids(prepared_data)
+        self.assertEqual(tuple(map(len, ids)), (9, 2))
+        pointer = self.data / "generations/selected.cbor"
+        self.assertFalse(pointer.exists())
+        self.assertIn("reviewed digest", self.cutover("confirm", 2, digest="0" * 64)["issues"][0]["error"])
+        self.assertFalse(pointer.exists())
+        self.assertEqual(self.cutover("confirm")["selected"], generation)
+        self.assertEqual(self.pair_ids(self.data), ids)
+        self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
+        default = {key: value for key, value in self.env.items() if key != "MUZAITEN_STORE_GENERATION"}
+        self.assertEqual(json.loads(self.run_cli(*self.command, "inspect", env=default).stdout)["source_digest"],
+                         self.source_digest)
+
+        self.run_cli(prep.CTL, "--json", "genre-alias", "set", "after", "adoption", env=self.selected())
+        self.assertTrue(self.cutover("confirm")["replayed"])
+        self.assertEqual(self.cutover("rollback")["selected"], "legacy")
+        self.assertFalse(pointer.exists())
+        self.assertTrue(self.cutover("rollback")["replayed"])
+        self.assertTrue(self.cutover("confirm")["replayed"])
+        self.assertFalse(pointer.exists())
+        kept = json.loads(self.run_cli(prep.CTL, "--json", "genre-alias", "list",
+                                       env=self.selected(generation)).stdout)
+        self.assertEqual(kept, [{"alias": "after", "canonical": "adoption"}])
+        self.assertEqual(self.cutover("resume")["selected"], generation)
+        self.assertTrue(self.cutover("resume")["replayed"])
+        self.assertEqual(self.pair_ids(self.data), ids)
+        self.assertEqual(self.originals(), before)
+
+    def test_changed_source_preparation_and_writer_refuse(self):
+        receipt = self.prepare("changed")
+        root = Path(receipt["output"])
+        env = dict(self.selected(receipt["generation"]), MUZAITEN_STATE_ROOT=str(root))
+        self.run_cli(prep.CTL, "genre-alias", "set", "changed", "metadata", env=env)
+        error = self.cutover("confirm", 2)["issues"][0]["error"]
+        self.assertIn("changed after review", error)
+        self.assertFalse((self.data / "generations/selected.cbor").exists())
+
+        borrowed = self.prepare("borrowed")
+        entry = Path(borrowed["output"]) / "data/generations" / borrowed["generation"] / "unrelated"
+        entry.write_bytes(b"borrowed")
+        self.assertIn("borrowed entry", self.cutover("confirm", 2)["issues"][0]["error"])
+        self.assertEqual(entry.read_bytes(), b"borrowed")
+
+        self.prepare("source")
+        with prep.connect(self.library) as db, db:
+            db.execute("UPDATE tracks SET title='Edited after review' WHERE id=1")
+        self.assertIn("cut changed", self.cutover("confirm", 2)["issues"][0]["error"])
+        self.prepare("busy")
+        hold = """import sqlite3,sys
+db=sqlite3.connect(sys.argv[1])
+db.execute("BEGIN IMMEDIATE")
+print("owned",flush=True)
+sys.stdin.read()
+"""
+        with subprocess.Popen([sys.executable, "-c", hold, self.history], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as owner:
+            try:
+                self.assertEqual(owner.stdout.readline(), "owned\n")
+                self.assertIn("active SQLite connection", self.cutover("confirm", 2)["issues"][0]["error"])
+            finally:
+                owner.communicate(timeout=8)
+        self.assertFalse((self.data / "generations/selected.cbor").exists())
+
+    def test_existing_selector_is_preserved(self):
+        with LegacyCutover().fixture() as earlier:
+            old = earlier.prepare("earlier")
+            earlier.cutover("confirm")
+            self.assertTrue(self.prepare("before-pointer")["reviewable"])
+            previous = self.data / "generations"
+            previous.mkdir(mode=0o700)
+            selected = earlier.data / "generations"
+            shutil.copytree(selected / old["generation"], previous / old["generation"])
+            shutil.copy2(selected / "selected.cbor", previous)
+            before = prep.fingerprint(previous)
+            self.assertIn("current selector", self.cutover("confirm", 2)["issues"][0]["error"])
+            report = self.prepare("new")
+            self.assertEqual(report["prior_selector"], old["generation"])
+            self.assertFalse(report["reviewable"])
+            self.assertIn("prior selection", self.cutover("confirm", 2)["issues"][0]["error"])
+            self.assertEqual(prep.fingerprint(previous), before)
+
+    def test_historical_catalogue_and_private_facts(self):
+        media = self.data / "media"
+        one, two = media / "01.flac", media / "02.mp3"
+        bad = media / "03.opus"
+        placeholder = media / "04.wav"
+        with prep.connect(self.library) as lib, lib:
+            for n, path, release in ((1, one, "00000000-0000-4000-8000-000000000011"),
+                    (2, two, "00000000-0000-4000-8000-000000000012"), (3, bad, None), (4, placeholder, None)):
+                lib.execute("UPDATE tracks SET path=?,parent_dir=?,album_artist_name='Same Name',album_title='Same Title',"
+                            "musicbrainz_release_id=?,metadata_scanned=?,missing=?,scan_error=? WHERE id=?",
+                            (str(path), str(media), release, int(n != 4), int(n == 4), "read error" if n == 3 else None, n))
+            lib.executemany("INSERT INTO track_genres VALUES(?,?,?)",
+                            [(1, "Bridge Genre", "bridge genre"), (2, "Bridge Genre", "bridge genre"),
+                             (3, "Failed Genre", "failed genre"), (4, "Placeholder Genre", "placeholder genre")])
+            lib.execute("INSERT INTO user_album_ratings VALUES('Same Name','Same Title',74,'2024-01-02 03:04:05')")
+        with prep.connect(self.history) as history, history:
+            history.execute("""INSERT INTO playcount_baselines(source,artist,title,mb_recording_id,
+                matched_track_path,count,synced_at) VALUES('lastfm','Same Name','Song',
+                '00000000-0000-4000-8000-000000000001',?,17,1700000000)""", (str(one),))
+        before = self.originals()
+        digest = self.prepare("catalogue")
+        self.assertEqual(digest["preview"]["retained_unresolved"], {"album_ratings": 1, "playcount_baselines": 1})
+        self.assertEqual(digest["reopened_history"]["listens"], 2)
+        self.cutover("confirm")
+        history_path = self.data / "generations" / digest["generation"] / "history.sqlite"
+        with prep.connect(history_path) as history:
+            self.assertEqual(history.execute("""SELECT count(*) FROM history_evidence e
+                JOIN history_lineage l ON l.rid=e.subject_rid
+                WHERE e.kind='aggregate-count/1'""").fetchone(), (1,))
+        facts = json.loads(self.run_cli(prep.CTL, "--json", "legacy-bridge", "facts", env=self.selected()).stdout)
+        values = {fact["kind"]: fact["value"] for fact in facts["facts"]}
+        self.assertEqual(values["org.muzaiten.legacy-album-rating/1"]["rating"], 74)
+        self.assertEqual(values["org.muzaiten.legacy-playcount-baseline/1"]["count"], 17)
+        self.assertEqual(values["org.muzaiten.legacy-playcount-baseline/1"]["matched_path"], str(one))
+        self.assertEqual({row["stated_release"] for row in facts["edition_candidates"] if row["stated_release"]},
+                         {"00000000-0000-4000-8000-000000000011", "00000000-0000-4000-8000-000000000012"})
+        report = self.run_cli(prep.CTL, "--json", "genre-report", env=self.selected()).stdout
+        self.assertIn("bridge genre", report)
+        self.assertNotIn("failed genre", report)
+        self.assertNotIn("placeholder genre", report)
+        self.run_cli(prep.APP, "--demo-screens", self.root.parent / "screens", "--demo-size", "640x480",
+                     "--demo-file-explorer-system-path", self.root, env=self.selected())
+        runtime = self.data / "generations" / digest["generation"] / "bridge-runtime"
+        self.assertFalse((self.root / "config/muzaiten.conf").exists())
+        self.assertTrue((runtime / "config/muzaiten.conf").is_file())
+        with prep.connect(runtime / "state/scrobble-delivery.sqlite") as delivery:
+            self.assertEqual(delivery.execute("SELECT count(*) FROM scrobble_delivery").fetchone(), (0,))
+        self.assertEqual(self.originals(), before)
+
+        folder = self.root.parent / "checkpoint"
+        folder.mkdir(mode=0o700)
+        checkpoint = json.loads(self.run_cli(prep.CTL, "checkpoint", "advance", folder,
+                                             env=self.selected()).stdout)
+        tip = checkpoint["segments"][-1]
+        lineage = [checkpoint[key] for key in ("installation", "core_origin", "history_origin")]
+        pointer = self.data / "generations/selected.cbor"
+        reviewed = pointer.read_bytes()
+        refused = self.run_cli(prep.CTL, "checkpoint", "activate", folder, *lineage, tip["generation"],
+                               tip["sha256"], self.root, digest["generation"], "foreign-selector", "--own-library",
+                               expected=1, env=self.selected())
+        self.assertIn("managed by legacy-bridge", refused.stderr)
+        self.assertEqual(pointer.read_bytes(), reviewed)
+        recovered = self.root.parent / "recovered"
+        self.run_cli(prep.CTL, "checkpoint", "restore", folder, *lineage, tip["generation"],
+                     tip["sha256"], recovered, "recovery", "--own-library", env=self.selected())
+        restored_env = dict(self.selected(), MUZAITEN_STATE_ROOT=str(recovered))
+        restored = json.loads(self.run_cli(prep.CTL, "--json", "legacy-bridge", "facts",
+                                          env=restored_env).stdout)
+        self.assertEqual(restored, facts)
+
+        with LegacyCutover().fixture() as foreign:
+            other = foreign.prepare("foreign")
+            env = dict(foreign.selected(other["generation"]), MUZAITEN_STATE_ROOT=other["output"])
+            archive = folder / "_".join(lineage) / f'{tip["generation"]}.mlb'
+            self.run_cli(prep.CTL, "--json", "import", archive, env=env)
+            report = json.loads(self.run_cli(prep.CTL, "--json", "legacy-bridge", "facts", env=env).stdout)
+            self.assertEqual(report["facts"], [])
+
+    @contextmanager
+    def fixture(self):
+        self.setUp()
+        try:
+            yield self
+        finally:
+            self.doCleanups()
+
+    def test_media_observation_stales_confirmation(self):
+        media = self.data / "media"
+        path = media / "actual.flac"
+        prep.rated_flac(path, 85)
+        stat = path.stat()
+        with prep.connect(self.library) as lib, lib:
+            lib.execute("INSERT INTO scan_roots(path,created_at) VALUES(?,datetime('now'))", (str(media),))
+            lib.execute("UPDATE tracks SET path=?,file_size=?,file_mtime=?,codec='flac' WHERE id=7",
+                        (str(path), stat.st_size, int(stat.st_mtime)))
+        self.prepare("media", media)
+        path.chmod(0o600)
+        prep.rated_flac(path, 86)
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        self.assertIn("media file changed", self.cutover("confirm", 2)["issues"][0]["error"])
+
+
+if __name__ == "__main__":
+    unittest.main()

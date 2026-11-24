@@ -3,6 +3,7 @@
 
 #include <QJsonDocument>
 #include <QJsonArray>
+#include <QCryptographicHash>
 
 #include "domain/CheckpointRestoreRecords.h"
 #include "domain/CoreGraph.h"
@@ -11,6 +12,7 @@
 #include "domain/PairProtocol.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
+#include "musicdata/Twin.h"
 
 #include <QFile>
 #include <QLockFile>
@@ -488,9 +490,8 @@ void writeReceipt(const fs::path &root, const CheckpointRestoreOutcome &record)
     sync(file.fd);
 }
 
-std::pair<CoreInstallation, HistoryInstallation> reopen(const fs::path &root, const GenerationId &generation, bool checkPages)
+std::pair<CoreInstallation, HistoryInstallation> reopen(const HistoryPath &path, bool checkPages)
 {
-    const auto path = checkedResult(HistoryPath::checked(profileAt(root), generation));
     const auto core = checkedResult(CoreStore::open(path.corePath()));
     const auto history = checkedResult(HistoryStore::open(path));
     if (checkPages) {
@@ -503,6 +504,11 @@ std::pair<CoreInstallation, HistoryInstallation> reopen(const fs::path &root, co
     if (!PairProtocol::cut(core, history).complete())
         fail(CoreErrorCode::RecoveryRequired, "Restored stores do not form a settled pair");
     return {checkedResult(core.installation()), checkedResult(history.installation())};
+}
+
+std::pair<CoreInstallation, HistoryInstallation> reopen(const fs::path &root, const GenerationId &generation, bool checkPages)
+{
+    return reopen(checkedResult(HistoryPath::checked(profileAt(root), generation)), checkPages);
 }
 
 CheckpointRestoreOutcome replay(const RestoreCheckpoint &command)
@@ -1022,6 +1028,10 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
     if (::flock(generationsFd.fd, LOCK_EX | LOCK_NB) != 0)
         fail(CoreErrorCode::Busy, "Destination generations directory is busy");
 
+    if (readPrivateFileAt(generationsFd.fd, legacyAdoptionName, 1024 * 1024,
+            CoreErrorCode::WrongOwner, "Invalid legacy adoption receipt"))
+        fail(CoreErrorCode::WrongOwner, "Restore the checkpoint to a fresh profile. This profile is managed by legacy-bridge.");
+
     const auto selected = readOptionalSelected(profile);
     const bool reclaimed = reclaimUsedStage(generationsFd.fd, selected, command.priorGeneration);
     if (reclaimed) sync(generationsFd.fd);
@@ -1175,10 +1185,96 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
     return outcome;
 }
 
+QString directoryIdentity(const struct stat &info)
+{
+    return QStringLiteral("%1:%2").arg(qulonglong(info.st_dev)).arg(qulonglong(info.st_ino));
+}
+
+QJsonObject legacyInput(const LegacyPreparation &command, const struct stat &workspace)
+{
+    return {{"operation", QString::fromStdString(command.operation)},
+        {"source_identity", QString::fromStdString(command.sourceIdentity)},
+        {"source_digest", QString::fromStdString(command.sourceDigest)},
+        {"media_root", QString::fromStdString(command.mediaRoot)},
+        {"home", command.home.root}, {"workspace_identity", directoryIdentity(workspace)}};
+}
+
+QByteArray legacyJson(const QJsonObject &body)
+{
+    return QJsonDocument(body).toJson(QJsonDocument::Compact);
+}
+
+QString legacyDigest(ByteView raw)
+{
+    return QString::fromLatin1(QCryptographicHash::hash(QByteArrayView(
+        reinterpret_cast<const char *>(raw.data()), static_cast<qsizetype>(raw.size())),
+        QCryptographicHash::Sha256).toHex());
+}
+
+ByteView bytesOf(const QByteArray &raw)
+{
+    return {reinterpret_cast<const std::uint8_t *>(raw.constData()), static_cast<std::size_t>(raw.size())};
+}
+
+QJsonObject legacyReceipt(ByteView raw)
+{
+    return QJsonDocument::fromJson(QByteArrayView(reinterpret_cast<const char *>(raw.data()),
+        static_cast<qsizetype>(raw.size())).toByteArray()).object();
+}
+
+void publishLegacyFile(int fd, int scratch, const char *name, ByteView raw, const PortableStop &stop)
+{
+    writePrivateFileAt(scratch, legacySelectionStageName, raw, "Cannot stage legacy selection metadata");
+    checkCancelled(stop);
+    if (::renameat2(scratch, legacySelectionStageName, fd, name, RENAME_NOREPLACE) != 0)
+        ioFailure("Cannot publish legacy selection metadata");
+    sync(fd);
+}
+
+bool entryExists(int dir, const char *name)
+{
+    struct stat info{};
+    if (::fstatat(dir, name, &info, AT_SYMLINK_NOFOLLOW) == 0) return true;
+    if (errno == ENOENT) return false;
+    ioFailure("Cannot inspect legacy selection path");
+    return false;
+}
+
+std::optional<Bytes> readAdoption(int dir)
+{
+    return readPrivateFileAt(dir, legacyAdoptionName, 1024 * 1024, CoreErrorCode::WrongOwner,
+        "Invalid legacy adoption receipt");
+}
+
+void checkPreparedFootprint(int fd, bool moved)
+{
+    const int copy = ::dup(fd);
+    if (copy < 0) ioFailure("Cannot enumerate the prepared pair");
+    const auto close = [](DIR *directory) { ::closedir(directory); };
+    const std::unique_ptr<DIR, decltype(close)> entries(::fdopendir(copy), close);
+    if (!entries) {
+        ::close(copy);
+        ioFailure("Cannot enumerate the prepared pair");
+    }
+    errno = 0;
+    while (const auto *entry = ::readdir(entries.get())) {
+        const std::string_view name(entry->d_name);
+        if (name == "." || name == ".." || (moved && name == "bridge-runtime")) continue;
+        if (!allowedGenerationFile(name) || name == activationReceiptName)
+            fail(CoreErrorCode::WrongOwner, "Prepared generation contains a borrowed entry");
+        struct stat info{};
+        if (::fstatat(fd, entry->d_name, &info, AT_SYMLINK_NOFOLLOW) != 0)
+            ioFailure("Cannot inspect a prepared pair file");
+        checkOwnedFileStat(info);
+        errno = 0;
+    }
+    if (errno != 0) ioFailure("Cannot enumerate the prepared pair");
+}
+
 }
 
 CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &command,
-    const PrepareLegacyRecords &records, const PortableStop &stop)
+    const PrepareLegacyRecords &records, const LegacyPairFence &fence, const PortableStop &stop)
 {
     return storeResult([&] {
         checkOperationId(command.operation);
@@ -1189,12 +1285,12 @@ CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &command,
         if (::flock(parent.fd, LOCK_EX | LOCK_NB) != 0)
             fail(CoreErrorCode::Busy, "Legacy preparation workspace is busy");
         const auto leaf = destination.filename().string();
-        const QJsonObject input{
-            {"operation", QString::fromStdString(command.operation)},
-            {"source_identity", QString::fromStdString(command.sourceIdentity)},
-            {"source_digest", QString::fromStdString(command.sourceDigest)},
-            {"media_root", QString::fromStdString(command.mediaRoot)},
-            {"workspace_identity", QStringLiteral("%1:%2").arg(qulonglong(workspaceOwner.st_dev)).arg(qulonglong(workspaceOwner.st_ino))},
+        const auto input = legacyInput(command, workspaceOwner);
+        const auto seal = [&](const HistoryPath &path) {
+            const auto lease = GenerationLease::acquire(path.corePath(), false);
+            QString digest;
+            fence(path, [&](const QString &value) { digest = value; });
+            return digest;
         };
         const auto complete = [&](const fs::path &root, const GenerationId &generation, QJsonObject result) {
             const auto path = checkedResult(HistoryPath::checked(profileAt(root), generation));
@@ -1213,7 +1309,7 @@ CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &command,
             };
             result.insert("reopened_history", QJsonObject{
                 {"listens", count(historySql, "SELECT count(*) FROM history_listen")},
-                {"imported", static_cast<qint64>(checkedResult(store.importedListenCount()))},
+                {"imported", count(historySql, "SELECT count(*) FROM history_evidence WHERE kind='org.muzaiten.legacy-import/1'")},
                 {"play_events", count(historySql, "SELECT count(*) FROM history_runtime WHERE kind='play-event/1'")},
                 {"radio_picks", count(historySql, "SELECT count(*) FROM history_runtime WHERE kind='org.muzaiten.radio-pick/1'")},
                 {"queue_removals", count(historySql, "SELECT count(*) FROM history_runtime WHERE kind='org.muzaiten.queue-removal/1'")},
@@ -1267,12 +1363,17 @@ CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &command,
             if (!raw) fail(CoreErrorCode::WrongOwner, "Legacy preparation destination is occupied");
             auto saved = QJsonDocument::fromJson(QByteArray(reinterpret_cast<const char *>(raw->data()),
                 static_cast<qsizetype>(raw->size()))).object();
-            if (saved["schema"].toString() != QStringLiteral("muzaiten-legacy-preparation/1") ||
+            if (saved["schema"].toString() != QStringLiteral("muzaiten-legacy-preparation/2") ||
                 saved["input"].toObject() != input)
                 fail(CoreErrorCode::WrongOwner, "Legacy preparation destination belongs to another cut or operation");
             const auto generation = checkedResult(GenerationId::parse(saved["generation"].toString().toStdString()));
-            saved.insert("replayed", true);
-            return complete(destination, generation, std::move(saved));
+            auto result = complete(destination, generation, saved);
+            result.insert("replayed", true);
+            const auto path = checkedResult(HistoryPath::checked(profileAt(destination), generation));
+            result.insert("reviewable", saved["prior_selector"] == QStringLiteral("legacy") &&
+                seal(path) == saved["pair_seal"].toString());
+            result.insert("preparation_digest", legacyDigest(*raw));
+            return result;
         }
         if (errno != ENOENT) fail(CoreErrorCode::UnsafePath, "Legacy preparation destination is unsafe");
 
@@ -1286,7 +1387,7 @@ CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &command,
         converted.stage.reset();
         const auto [core, history] = reopen(root, generation, false);
         QJsonObject receipt{
-            {"schema", QStringLiteral("muzaiten-legacy-preparation/1")}, {"input", input},
+            {"schema", QStringLiteral("muzaiten-legacy-preparation/2")}, {"input", input},
             {"generation", QString::fromStdString(generation.text())},
             {"listener", QString::fromStdString(converted.listener)},
             {"source_origin", QString::fromStdString(converted.origin)},
@@ -1295,7 +1396,16 @@ CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &command,
             {"preview", converted.preview}, {"replayed", false},
         };
         auto result = complete(root, generation, receipt);
-        const auto raw = QJsonDocument(receipt).toJson(QJsonDocument::Compact);
+        const auto selected = readOptionalSelected(command.home);
+        const auto generationDir = root / "data" / "generations" / generation.text();
+        const Descriptor preparedDir(::open(generationDir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+        receipt.insert("generation_identity", directoryIdentity(privateDirectory(preparedDir.fd)));
+        receipt.insert("prior_selector", selected ? QString::fromStdString(selected->generation.text()) : QStringLiteral("legacy"));
+        receipt.insert("pair_seal", seal(path));
+        const auto raw = legacyJson(receipt);
+        for (const auto *key : {"generation_identity", "prior_selector", "pair_seal"}) result.insert(key, receipt[key]);
+        result.insert("reviewable", !selected);
+        result.insert("preparation_digest", legacyDigest(bytesOf(raw)));
         const Descriptor directory(::open(root.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
         privateDirectory(directory.fd);
         writePrivateFileAt(directory.fd, legacyReceiptName,
@@ -1311,6 +1421,181 @@ CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &command,
         sync(parent.fd);
         clearFreshStageOwner(parent.fd, true);
         return result;
+    });
+}
+
+CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, LegacyCutover action,
+    const QString &digest, const fs::path &publicationScratch, const LegacyPairFence &fence, const LegacyRecheck &recheck,
+    const PrepareLegacyRuntime &initializeRuntime, const PortableStop &stop)
+{
+    return storeResult([&] {
+        checkOperationId(command.operation);
+        const Descriptor workspace(::open(command.workspace.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+        const auto input = legacyInput(command, privateDirectory(workspace.fd));
+        if (::flock(workspace.fd, LOCK_EX | LOCK_NB) != 0)
+            fail(CoreErrorCode::Busy, "Legacy preparation workspace is busy");
+        const auto output = command.workspace / ("prepared-" + command.operation);
+        const Descriptor prepared(::open(output.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+        privateDirectory(prepared.fd);
+        const auto reviewed = readPrivateFileAt(prepared.fd, legacyReceiptName, 1024 * 1024,
+            CoreErrorCode::WrongOwner, "Invalid legacy preparation receipt");
+        if (!reviewed || legacyDigest(*reviewed) != digest)
+            fail(CoreErrorCode::StaleRevision, "Preparation differs from the reviewed digest");
+        const auto receipt = legacyReceipt(*reviewed);
+        if (receipt["schema"] != QStringLiteral("muzaiten-legacy-preparation/2") || receipt["input"].toObject() != input ||
+            receipt["prior_selector"] != QStringLiteral("legacy"))
+            fail(CoreErrorCode::WrongOwner, "Preparation belongs to another cut or prior selection");
+        const auto generation = checkedResult(GenerationId::parse(receipt["generation"].toString().toStdString()));
+        const auto target = checkedResult(HistoryPath::checked(command.home, generation));
+        const auto directory = checkedResult(HistoryPath::selectedFile(command.home)).parent_path();
+        if (action == LegacyCutover::Confirm) {
+            createPrivateDirectories(directory);
+            const Descriptor data(::open(directory.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+            if (data.fd < 0) ioFailure("Cannot open the legacy data directory");
+            sync(data.fd);
+        }
+        const Descriptor parent(::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+        const auto homeStat = privateDirectory(parent.fd);
+        const Descriptor scratch(::open(publicationScratch.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+        if (privateDirectory(scratch.fd).st_dev != homeStat.st_dev)
+            fail(CoreErrorCode::WrongOwner, "Legacy publication scratch uses a different filesystem");
+        if (::flock(parent.fd, LOCK_EX | LOCK_NB) != 0)
+            fail(CoreErrorCode::Busy, "Store generations are busy");
+        if (entryExists(parent.fd, stageOwnerName) || entryExists(parent.fd, stageOwnerTempName) ||
+            entryExists(parent.fd, selectedTempName))
+            fail(CoreErrorCode::Busy, "Finish the pending checkpoint selection operation first");
+
+        const auto adoption = readAdoption(parent.fd);
+        if (adoption && !std::ranges::equal(*adoption, *reviewed))
+            fail(CoreErrorCode::WrongOwner, "This installation already has another legacy adoption");
+        const auto selected = readOptionalSelected(command.home);
+        const auto selection = encodeRecord(selectedGenerationValue(generation.text(), command.operation));
+        constexpr auto rolledBack = ".legacy-rollback.cbor";
+        const auto rollback = readPrivateFileAt(parent.fd, rolledBack, 4096,
+            CoreErrorCode::WrongOwner, "Invalid legacy rollback receipt");
+        if ((selected && (!adoption || selected->generation.text() != generation.text() ||
+                selected->operation != command.operation || !selected->priorGeneration.empty())) ||
+            (rollback && (!adoption || selected || *rollback != selection)))
+            fail(CoreErrorCode::StaleRevision, "The current selector differs from the reviewed legacy adoption");
+        if (action != LegacyCutover::Confirm && (!adoption || (!selected && !rollback)))
+            fail(CoreErrorCode::Rejected, "Complete the original legacy confirmation first");
+
+        const auto generationDir = directory / generation.text();
+        const bool moved = entryExists(parent.fd, generation.text().c_str());
+        if (moved && !adoption) fail(CoreErrorCode::WrongOwner, "Legacy generation destination is occupied");
+        const auto original = output / "data" / "generations";
+        const auto currentPath = moved ? target : checkedResult(HistoryPath::checked(profileAt(output), generation));
+        const Descriptor held(::open((moved ? generationDir : original / generation.text()).c_str(),
+            O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+        const auto heldStat = privateDirectory(held.fd);
+        if (directoryIdentity(heldStat) != receipt["generation_identity"].toString() ||
+            homeStat.st_dev != heldStat.st_dev)
+            fail(CoreErrorCode::WrongOwner, "Prepared generation changed or uses a different filesystem");
+        const auto owner = GenerationLease::acquire(currentPath.corePath(), false);
+        owner->publishReaders();
+        const auto [core, history] = reopen(currentPath, false);
+        if (core.listener != receipt["listener"].toString().toStdString() ||
+            core.writerOrigin != receipt["core_origin"].toString().toStdString() ||
+            history.writerOrigin != receipt["history_origin"].toString().toStdString())
+            fail(CoreErrorCode::WrongOwner, "Prepared pair identities differ from the receipt");
+
+        const bool initial = !selected && !rollback;
+        const bool publish = (initial && action == LegacyCutover::Confirm) ||
+            (rollback && action == LegacyCutover::Resume);
+        const bool revert = selected && action == LegacyCutover::Rollback;
+        bool replayed = !publish && !revert;
+        if (!replayed) {
+            if (initial) checkPreparedFootprint(held.fd, moved);
+            const auto targetOwner = moved ? owner : GenerationLease::acquire(target.corePath(), true);
+            fence(currentPath, [&](const QString &actual) {
+                if (initial && actual != receipt["pair_seal"].toString())
+                    fail(CoreErrorCode::StaleRevision, "Prepared Core or History changed after review");
+                checkCancelled(stop);
+                recheck(publish ? receipt["preview"].toObject()["media_witness_digest"].toString() : QString());
+                if (!adoption) publishLegacyFile(parent.fd, scratch.fd, legacyAdoptionName, *reviewed, stop);
+                if (!moved) {
+                    const Descriptor from(::open(original.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+                    privateDirectory(from.fd);
+                    if (::renameat2(from.fd, generation.text().c_str(), parent.fd,
+                            generation.text().c_str(), RENAME_NOREPLACE) != 0)
+                        ioFailure("Cannot move the prepared pair into this installation");
+                    sync(from.fd);
+                    sync(parent.fd);
+                }
+                if (initial) {
+                    const auto runtime = profileAt(generationDir / "bridge-runtime");
+                    for (const auto &path : {runtime.root, runtime.data, runtime.state, runtime.cache, runtime.config}) {
+                        const auto native = StorePaths::absolute(path);
+                        if (StorePaths::resolvedPath(path) != native)
+                            fail(CoreErrorCode::UnsafePath, "Bridge runtime uses an aliased directory");
+                        createPrivateDirectories(native);
+                        const Descriptor fd(::open(native.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+                        privateDirectory(fd.fd);
+                        sync(fd.fd);
+                    }
+                    initializeRuntime(runtime);
+                    syncTree(StorePaths::absolute(runtime.root), stop);
+                    sync(held.fd);
+                }
+                checkCancelled(stop);
+                recheck(publish ? receipt["preview"].toObject()["media_witness_digest"].toString() : QString());
+                if (initial) publishLegacyFile(parent.fd, scratch.fd, selectedName, selection, stop);
+                else if (::renameat2(parent.fd, revert ? selectedName : rolledBack, parent.fd,
+                         revert ? rolledBack : selectedName, RENAME_NOREPLACE) != 0)
+                    ioFailure("Cannot change the legacy generation selector");
+                sync(parent.fd);
+            });
+        }
+        const bool active = (selected && !revert) || publish;
+        return QJsonObject{{"ok", true}, {"generation", receipt["generation"]}, {"replayed", replayed},
+            {"prior_selector", QStringLiteral("legacy")},
+            {"selected", active ? receipt["generation"] : QJsonValue(QStringLiteral("legacy"))},
+            {"delivery", QStringLiteral("dormant")},
+            {"retained_edits", QStringLiteral("Edits to the adopted pair remain in its explicit generation.")}};
+    });
+}
+
+CoreResult<QJsonObject> readLegacyFacts(const HistoryPath &path, std::string_view after)
+{
+    return storeResult([&] {
+        const auto core = checkedResult(CoreStore::open(path.corePath()));
+        const auto installation = checkedResult(core.installation());
+        Query rows(PairProtocol::sql(core), R"(SELECT i.public_id,r.body FROM evidence e
+            JOIN identity i ON i.rid=e.rid JOIN record r ON r.rid=e.rid
+            JOIN identity subject ON subject.rid=e.subject_rid
+            JOIN principal_trust trust ON trust.origin_rid=e.origin_rid
+            WHERE subject.public_id=?1 AND e.kind IN (?2,?3) AND trust.basis='predecessor' AND i.public_id>?4
+            ORDER BY i.public_id LIMIT 101)", installation.listener, legacyAlbumRatingKind, legacyPlaycountKind, after);
+        QJsonArray facts;
+        std::set<std::pair<QString, QString>> albumKeys;
+        QString next;
+        while (rows.next()) {
+            if (facts.size() == 100) break;
+            next = QString::fromStdString(std::string(rows.text(0)));
+            const auto twin = dumpTwinRecord(rows.bytes(1));
+            const auto fact = QJsonDocument::fromJson(QByteArray::fromStdString(twin)).object();
+            if (fact["kind"] == QString::fromLatin1(legacyAlbumRatingKind)) {
+                const auto key = fact["value"].toObject();
+                albumKeys.emplace(key["album_artist"].toString(), key["album"].toString());
+            }
+            facts.append(fact);
+        }
+        QJsonArray editionCandidates;
+        const auto display = [](std::string_view value) { return QString::fromUtf8(value.data(), value.size()); };
+        if (!albumKeys.empty()) {
+            auto listed = core.visitBridgedLocalFiles([&](auto file, auto, auto recording, const Value &columns) {
+                if (editionCandidates.size() >= 100) return;
+                const auto artist = display(textMember(columns, "album_artist_name"));
+                const auto title = display(textMember(columns, "album_title"));
+                if (!albumKeys.contains({artist, title})) return;
+                editionCandidates.append(QJsonObject{{"album_artist", artist}, {"album", title}, {"file", display(file)},
+                    {"path", display(textMember(columns, "path"))}, {"recording", display(recording)},
+                    {"stated_release", display(textMember(columns, "musicbrainz_release_id"))}});
+            });
+            if (!listed) throw Failure{std::move(listed.error())};
+        }
+        return QJsonObject{{"ok", true}, {"facts", facts}, {"edition_candidates", editionCandidates},
+            {"next", facts.size() == 100 ? next : QString()}};
     });
 }
 

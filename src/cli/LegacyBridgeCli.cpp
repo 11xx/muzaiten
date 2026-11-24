@@ -3,6 +3,9 @@
 #include "app/LegacySource.h"
 #include "app/LegacyConversion.h"
 #include "app/StoreGeneration.h"
+#include "db/Database.h"
+#include "db/SettingsStore.h"
+#include "domain/HistoryStore.h"
 
 #include <QDir>
 #include <QFile>
@@ -10,6 +13,7 @@
 #include <QRegularExpression>
 #include <QJsonDocument>
 #include <QTextStream>
+#include <QUuid>
 
 #include <csignal>
 #include <sys/stat.h>
@@ -40,17 +44,29 @@ int refuse(const StartupStorage::Report &report, bool json)
 
 int runLegacyBridge(QStringList arguments, bool json)
 {
+    using namespace muzaiten::domain;
     LegacySource::CaptureOptions options;
-    if (arguments.size() == 3 && arguments.at(1) == QLatin1String("--scratch") && !arguments.last().isEmpty()) {
+    const auto verb = arguments.isEmpty() ? QString() : arguments.takeFirst();
+    if (verb == QLatin1String("inspect") && arguments.size() == 2 &&
+        arguments.first() == QLatin1String("--scratch") && !arguments.last().isEmpty()) {
         options.scratchParent = QDir(arguments.takeLast()).absolutePath();
         arguments.removeLast();
     }
-    const bool preparing = arguments.size() >= 4 && arguments.first() == QLatin1String("prepare");
-    const bool hasMedia = arguments.size() == 6 && arguments.at(4) == QLatin1String("--media-root");
-    if (arguments != QStringList{QStringLiteral("inspect")} &&
-        (!preparing || (arguments.size() != 4 && !hasMedia))) {
+    const bool readingFacts = verb == QLatin1String("facts") && arguments.size() <= 1;
+    const bool preparing = verb == QLatin1String("prepare");
+    std::optional<LegacyCutover> action;
+    if (verb == QLatin1String("confirm")) action = LegacyCutover::Confirm;
+    if (verb == QLatin1String("rollback")) action = LegacyCutover::Rollback;
+    if (verb == QLatin1String("resume")) action = LegacyCutover::Resume;
+    const auto required = preparing ? 3 : 6;
+    const bool hasMedia = arguments.size() == required + 2 && arguments.at(required) == QLatin1String("--media-root");
+    const bool inspecting = verb == QLatin1String("inspect") && arguments.isEmpty();
+    if (!readingFacts && !inspecting && ((!preparing && !action) || (arguments.size() != required && !hasMedia) ||
+            (action && (arguments.at(4) != QLatin1String("--prior") || arguments.at(5) != QLatin1String("legacy"))))) {
         QTextStream(stderr) << "Usage: muzaitenctl [--json] legacy-bridge inspect [--scratch DIRECTORY]\n"
-            << "       muzaitenctl [--json] legacy-bridge prepare WORKSPACE OPERATION SOURCE_DIGEST [--media-root DIRECTORY]\n";
+            << "       muzaitenctl [--json] legacy-bridge prepare WORKSPACE OPERATION SOURCE_DIGEST [--media-root DIRECTORY]\n"
+            << "       muzaitenctl [--json] legacy-bridge confirm|rollback|resume WORKSPACE OPERATION SOURCE_DIGEST PREPARATION_DIGEST --prior legacy [--media-root DIRECTORY]\n"
+            << "       muzaitenctl [--json] legacy-bridge facts [AFTER_EVIDENCE_ID]\n";
         return 1;
     }
     cancelled = 0;
@@ -59,25 +75,41 @@ int runLegacyBridge(QStringList arguments, bool json)
     options.stopped = [] { return cancelled != 0; };
     try {
         const auto generation = StoreGeneration::process();
+        if (readingFacts) {
+            const auto selected = generation.selectedHistory();
+            if (!selected)
+                return refuse({{{verb, {}, QStringLiteral("Choose an explicit Core and History generation."), true}},
+                    QStringLiteral("legacy-source")}, json);
+            const auto facts = readLegacyFacts(*selected, arguments.value(0).toStdString());
+            if (!facts)
+                return refuse({{{verb, {}, QString::fromStdString(facts.error().detail), true}},
+                    QStringLiteral("legacy-source")}, json);
+            QTextStream(stdout) << QJsonDocument(*facts).toJson(json ? QJsonDocument::Compact : QJsonDocument::Indented) << '\n';
+            return 0;
+        }
         if (generation.selectedHistory()) {
             return refuse({{{QStringLiteral("profile"), generation.profile().root,
                 QStringLiteral("Choose the legacy profile with MUZAITEN_STORE_GENERATION=legacy."), true}},
                 QStringLiteral("legacy-source")}, json);
         }
-        if (preparing) {
-            using namespace muzaiten::domain;
-            const auto workspace = arguments.at(1);
-            const auto operation = arguments.at(2);
-            const auto digest = arguments.at(3);
-            const auto media = hasMedia ? arguments.at(5) : QString();
+        if (!inspecting) {
+            generation.checkIsolatedProfile();
+            const auto workspace = arguments.at(0);
+            const auto operation = arguments.at(1);
+            const auto digest = arguments.at(2);
+            const auto reviewed = action ? arguments.at(3) : QString();
+            const auto media = hasMedia ? arguments.last() : QString();
             const auto abort = [&](const QString &error) {
-                return refuse({{{QStringLiteral("prepare"), workspace, error, true}}, QStringLiteral("legacy-source")}, json);
+                return refuse({{{verb, workspace, error, true}}, QStringLiteral("legacy-source")}, json);
             };
             const auto directDirectory = [](const QString &directory) {
                 return QFileInfo(directory).isDir() && QFileInfo(directory).canonicalFilePath() == directory;
             };
-            if (!directDirectory(workspace) || (hasMedia && !directDirectory(media)) ||
-                !QRegularExpression(QStringLiteral("\\A[a-f0-9]{64}\\z")).match(digest).hasMatch() ||
+            const QRegularExpression sha(QStringLiteral("\\A[a-f0-9]{64}\\z"));
+            const bool mediaPath = action == LegacyCutover::Rollback
+                ? QDir::isAbsolutePath(media) && QDir::cleanPath(media) == media : directDirectory(media);
+            if (!directDirectory(workspace) || (hasMedia && !mediaPath) ||
+                !sha.match(digest).hasMatch() || (action && !sha.match(reviewed).hasMatch()) ||
                 !QRegularExpression(QStringLiteral("\\A[A-Za-z0-9_-]{1,128}\\z")).match(operation).hasMatch())
                 return abort(QStringLiteral("Prepare needs direct absolute directories, an operation ID and a source digest"));
             const auto directory = StorePaths::absolute(workspace);
@@ -94,13 +126,43 @@ int runLegacyBridge(QStringList arguments, bool json)
                 if (!dir.isEmpty() && coexists(dir))
                     return abort(QStringLiteral("Prepare workspace must be separate from the source profile and media"));
             options.scratchParent = workspace;
+            options.retainOwners = action.has_value();
             const auto source = LegacySource::capture(generation, options);
-            if (source->preview().value("source_digest").toString() != digest)
+            if (action != LegacyCutover::Rollback && source->preview().value("source_digest").toString() != digest)
                 return abort(QStringLiteral("Legacy source cut changed. Inspect it again before preparing."));
             const LegacyPreparation command{directory, operation.toStdString(),
-                source->originIdentity().toStdString(), digest.toStdString(), QFile::encodeName(media).toStdString()};
-            const auto prepared = prepareLegacyPair(command,
-                [&] { return LegacySource::convert(*source, command, options); }, options.stopped);
+                source->originIdentity().toStdString(), digest.toStdString(), QFile::encodeName(media).toStdString(), profile};
+            const LegacyPairFence fence = [&](const HistoryPath &path, const auto &use) {
+                const auto &core = path.corePath();
+                const QDir pair(QDir(core.profilePaths().data).filePath(
+                    QStringLiteral("generations/") + QString::fromStdString(core.generationId().text())));
+                LegacySource::withPairSeal(pair.filePath(QStringLiteral("core.sqlite")),
+                    pair.filePath(QStringLiteral("history.sqlite")), options, use);
+            };
+            const auto recheck = [&](const QString &mediaDigest) {
+                source->recheck();
+                if (!mediaDigest.isEmpty()) LegacySource::verifyMedia(command, mediaDigest, options);
+            };
+            const auto initialize = [&](const AppPaths::Profile &runtime) {
+                const auto libraryPath = QDir(runtime.data).filePath(QStringLiteral("library.sqlite"));
+                const auto statePath = QDir(runtime.state).filePath(QStringLiteral("state.sqlite"));
+                const auto root = StorePaths::absolute(runtime.root);
+                StorePaths::checkDatabase(libraryPath, root, true);
+                StorePaths::checkDatabase(statePath, root, true);
+                {
+                    Database library(QStringLiteral("legacy-cutover-") + QUuid::createUuid().toString());
+                    if (!library.open(libraryPath))
+                        StartupStorage::fail(QStringLiteral("bridge runtime"), libraryPath, library.lastError());
+                }
+                LegacySource::copyLibraryScope(*source, libraryPath, options);
+                SettingsStore settings(statePath);
+                if (!settings.isOpen()) StartupStorage::fail(QStringLiteral("bridge runtime"), statePath, settings.lastError());
+            };
+            const auto prepared = preparing ? prepareLegacyPair(command,
+                [&] { return LegacySource::convert(*source, command, options); }, fence, options.stopped)
+                : selectLegacyPair(command, *action, reviewed,
+                    StorePaths::absolute(QFileInfo(source->path(LegacySource::Store::Library)).absolutePath()),
+                    fence, recheck, initialize, options.stopped);
             if (!prepared) return abort(QString::fromStdString(prepared.error().detail));
             QTextStream(stdout) << QJsonDocument(*prepared).toJson(json ? QJsonDocument::Compact : QJsonDocument::Indented)
                 << '\n';

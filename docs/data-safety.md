@@ -397,9 +397,18 @@ publishes the isolated pair after reopening and validating both stores. Keep
 the workspace private. It contains local paths, listening and rating history,
 and the assigned identities used across preparations of the same profile.
 
+Confirmation holds the original profile and SQLite owners through selection
+publication. It checks the exact reviewed preparation, source, and media
+observations. The original four databases stay available for rollback.
+Selected runtime writes go to the adopted pair and its separate settings
+and runtime library. Rollback retains the adopted generation so later
+edits stay addressable by its ID.
+
 The preview identifies pending tag mirrors and deferred delivery routes. The
 original installation retains credentials, protected slots, and its active
-route state. Preparation queues zero tag writes and zero deliveries. If a
+route state. Preparation queues zero tag writes and zero deliveries. The
+adopted runtime keeps delivery dormant and requires a verified scanner
+placement to open a local file for playback. If a
 source file, database or destination cannot be verified, the report describes
 the refusal or the evidence gap before any activation.
 

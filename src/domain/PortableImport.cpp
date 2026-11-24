@@ -5,6 +5,7 @@
 #include "domain/CoreGraph.h"
 #include "domain/CorePlaylists.h"
 #include "domain/HistoryRecords.h"
+#include "domain/LegacyPreparation.h"
 #include "domain/PairProtocol.h"
 #include "domain/binding/BindingWriter.h"
 #include "musicdata/ReaderRules.h"
@@ -206,6 +207,11 @@ void admitRows(const Database &db, const PortableStage &stage, const PortableSto
             if (kind == Listen && !ownRestore) {
                 const auto body = decodeRecord(raw);
                 listenIds.emplace(textMember(body, "id"));
+            }
+            if (kind == Evidence && !ownRestore) {
+                const auto body = decodeRecord(raw);
+                const auto name = textMember(body, "kind");
+                if (name == legacyAlbumRatingKind || name == legacyPlaycountKind) continue;
             }
             if (kind == Ext && portableConfiguration(decodeRecord(raw))) {
                 write(db, "INSERT INTO ops_portable_inert VALUES(?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",

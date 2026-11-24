@@ -1,11 +1,20 @@
 #include "app/StoreGeneration.h"
+#include "app/LegacySource.h"
 #include "domain/HistoryStore.h"
+#include "domain/LegacyPreparation.h"
 
 #include <QDir>
 #include <QFileInfo>
 #include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
 
+#include <cerrno>
 #include <expected>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
 
@@ -57,6 +66,58 @@ void validateDarkProfile(const AppPaths::Profile &profile, const QStringList &ex
         contained(path, root);
     }
 }
+
+bool adoptedLegacyPair(const muzaiten::domain::HistoryPath &path)
+{
+    using namespace muzaiten::domain;
+    const auto &core = path.corePath();
+    const auto &profile = core.profilePaths();
+    const auto generation = QString::fromStdString(core.generationId().text());
+    const auto parent = QDir(profile.data).filePath(QStringLiteral("generations"));
+    const auto name = child(parent, legacyAdoptionName);
+    const auto ref = [name](const QString &reason) { return StoreGeneration::Refusal(name, reason); };
+    const int fd = ::open(QFile::encodeName(name).constData(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0 && errno == ENOENT) return false;
+    if (fd < 0) throw ref(QStringLiteral("Cannot verify the legacy adoption receipt"));
+    QFile file;
+    if (!file.open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle)) {
+        ::close(fd);
+        throw ref(QStringLiteral("Cannot read the legacy adoption receipt"));
+    }
+    struct stat stamp{};
+    if (::fstat(fd, &stamp) != 0 || !S_ISREG(stamp.st_mode) || stamp.st_uid != ::geteuid() ||
+        stamp.st_nlink != 1 || (stamp.st_mode & 077) || stamp.st_size <= 0 || stamp.st_size > 1024 * 1024)
+        throw ref(QStringLiteral("Invalid legacy adoption receipt"));
+    const auto receipt = QJsonDocument::fromJson(file.read(stamp.st_size)).object();
+    if (receipt["schema"] != QStringLiteral("muzaiten-legacy-preparation/2") ||
+        receipt["input"].toObject()["home"] != profile.root)
+        throw ref(QStringLiteral("Invalid legacy adoption receipt"));
+    if (receipt["generation"] != generation) return false;
+    const auto directory = QFile::encodeName(QDir(parent).filePath(generation));
+    if (::lstat(directory.constData(), &stamp) != 0 || !S_ISDIR(stamp.st_mode) || stamp.st_uid != ::geteuid() ||
+        (stamp.st_mode & 077) || receipt["generation_identity"] !=
+            QStringLiteral("%1:%2").arg(qulonglong(stamp.st_dev)).arg(qulonglong(stamp.st_ino)))
+        throw ref(QStringLiteral("Adopted legacy generation directory was replaced"));
+    return true;
+}
+}
+
+LegacySource::ProfileLease::ProfileLease(const StoreGeneration &generation, bool create)
+{
+    const auto path = AppPaths::stateDir(generation.profile(), create);
+    const int fd = ::open(QFile::encodeName(path).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0 && !create && errno == ENOENT) return;
+    if (fd >= 0 && ::flock(fd, LOCK_SH | LOCK_NB) == 0) {
+        m_fd = fd;
+        return;
+    }
+    if (fd >= 0) ::close(fd);
+    throw StoreGeneration::Refusal(path, QStringLiteral("Cannot acquire the profile lease. Close Muzaiten and offline tools."));
+}
+
+LegacySource::ProfileLease::~ProfileLease()
+{
+    if (m_fd >= 0) ::close(m_fd);
 }
 
 StoreGeneration StoreGeneration::select()
@@ -74,6 +135,7 @@ StoreGeneration StoreGeneration::select(const QStringList &explicitStorePaths, D
         if (domain == DomainSelection::Enabled) {
             std::optional<GenerationId> id;
             const bool pointer = request == QLatin1String("selected");
+            auto selectorLease = std::make_shared<LegacySource::ProfileLease>(StoreGeneration(profile), false);
             if (pointer) {
                 auto selected = HistoryPath::readSelectedGeneration(profile);
                 if (!selected) throw Refusal(profile.root, QString::fromStdString(selected.error().detail));
@@ -89,7 +151,18 @@ StoreGeneration StoreGeneration::select(const QStringList &explicitStorePaths, D
                     StorePaths::contained(QDir(profile.cache).filePath(QStringLiteral("search-index-%1.cache").arg(genName)),
                                           StorePaths::isolatedRoot(profile));
                     StoreGeneration selection(std::move(profile));
+                    if (adoptedLegacyPair(*path)) {
+                        const auto root = QDir(selection.m_profile.data).filePath(
+                            QStringLiteral("generations/") + genName + QStringLiteral("/bridge-runtime"));
+                        const auto native = StorePaths::contained(root, StorePaths::isolatedRoot(selection.m_profile));
+                        if (native != StorePaths::absolute(root))
+                            throw Refusal(root, QStringLiteral("The bridge runtime directory uses an alias"));
+                        selection.m_bridgeRuntime = AppPaths::Profile{root, child(root, "data"), child(root, "state"),
+                            child(root, "cache"), child(root, "config")};
+                        validateDarkProfile(*selection.m_bridgeRuntime, {});
+                    }
                     selection.m_selected = std::make_shared<const HistoryPath>(std::move(*path));
+                    selection.m_selectorLease = std::move(selectorLease);
                     return selection;
                 }
                 if (pointer)
@@ -113,7 +186,7 @@ StoreGeneration StoreGeneration::process(const QStringList &explicitStorePaths, 
     }();
     if (!selection) throw selection.error();
     static const bool bound = [] {
-        AppPaths::useProcessProfile(selection->profile());
+        AppPaths::useProcessProfile(selection->runtimeProfile());
         return true;
     }();
     Q_UNUSED(bound);
@@ -133,7 +206,7 @@ std::shared_ptr<const muzaiten::domain::CorePath> StoreGeneration::selectedCore(
 
 StoreFile StoreGeneration::library(bool create) const
 {
-    return StoreFile(child(AppPaths::dataDir(m_profile, create), libraryName));
+    return StoreFile(child(AppPaths::dataDir(runtimeProfile(), create), libraryName));
 }
 
 StoreFile StoreGeneration::playlists(bool create) const
@@ -148,13 +221,13 @@ StoreFile StoreGeneration::history(bool create) const
 
 StoreFile StoreGeneration::settings(bool create) const
 {
-    return StoreFile(child(AppPaths::stateDir(m_profile, create), settingsName));
+    return StoreFile(child(AppPaths::stateDir(runtimeProfile(), create), settingsName));
 }
 
 StoreFile StoreGeneration::scrobbleDelivery() const
 {
-    const auto root = StorePaths::isolatedRoot(m_profile);
-    const auto state = AppPaths::stateDir(m_profile, false);
+    const auto root = StorePaths::isolatedRoot(runtimeProfile());
+    const auto state = AppPaths::stateDir(runtimeProfile(), false);
     StorePaths::contained(state, root);
     const auto path = child(state, "scrobble-delivery.sqlite");
     StorePaths::checkDatabase(path, root, true);

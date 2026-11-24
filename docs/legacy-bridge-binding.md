@@ -229,7 +229,7 @@ paired-store boundary.
 ## Production preparation
 
 [`legacy-bridge prepare`](cli.md#prepare-an-isolated-legacy-conversion)
-consumes a closed capture of library 19 or 20, playlists 4 or 5, History 8
+consumes a closed capture of library 19 or 20, playlists 4 or 5, History 8 or 9
 and settings 1. SQLite foreign-key checks and explicit ownership checks
 cover playlist parents and delivery parents. A missing media locator
 retains the occurrence or history row with its available evidence.
@@ -246,10 +246,23 @@ numeric rating supplies no explicit like or dislike.
 
 The isolated pair retains ordered playlist and queue occurrences, queue
 cursors, imported-listen provenance, separate play events, rating context
-and radio flags. The preview counts omitted album ratings and aggregate
-playcount baselines. MPD catalogue rows are rebuildable and omitted from
-the pair. The report counts published and unpublished batches separately.
+and radio flags. The selected catalogue carries the legacy scan, missing,
+and error states, dates, stated identifiers, and captured genre and media
+tags. Historical tracks require verified scanner placement before use for
+playback or analysis. Album ratings and aggregate playcount baselines
+remain private evidence. The facts reader shows their original keys and
+values alongside any same-spelling candidate editions. A candidate has
+no assigned album rating. Baselines remain separate from listen events.
+MPD catalogue rows are rebuildable and omitted from the pair. The report
+counts published and unpublished batches separately.
 Source playlist web locators remain in the legacy profile.
+
+History 8 and unkeyed History 9 rows keep the original local row identity
+and a bridge witness. Qualified History 9 rows use the source, account,
+and provider row as their assignment coordinate. Rows with the same
+spelling and timestamp keep independent identities and recorded local
+matches. Private evidence carries the original bounded provider JSON
+as bytes, preserving fractional numbers and explicit nulls.
 
 The private workspace retains destination references and reported route
 states by original listen. Prepare admits zero executable delivery work.

@@ -11,6 +11,12 @@
 - `muzaitenctl legacy-bridge prepare` converts an explicitly inspected legacy
   cut into a private, writable Core and History pair and reports rating
   evidence, omissions, and deferred deliveries without selecting the pair.
+- `muzaitenctl legacy-bridge confirm` selects an exactly reviewed legacy cut
+  for an isolated profile. Rollback retains post-adoption edits, and the
+  selected facts report preserves legacy album ratings and aggregate
+  playcounts as private evidence.
+- History 9 bridge conversion preserves coincident provider observations and
+  their private evidence, including when accounts share a provider row ID.
 - A selected Core library can reuse source-qualified local audio analysis
   after migration, including after verified moves and supported WAVE retags.
   Radio and semantic search omit incompatible embeddings and neighbors.

@@ -7,8 +7,10 @@
 #include <QStringList>
 
 #include <memory>
+#include <optional>
 
 namespace muzaiten::domain { class CorePath; class HistoryPath; }
+namespace LegacySource { class ProfileLease; }
 
 // File handles and checked domain paths carry the selection across
 // threads; the adapters still open their connections on the calling thread.
@@ -39,10 +41,14 @@ public:
     QString features(bool create = true) const;
     QString artwork(bool create = true) const;
     const AppPaths::Profile &profile() const { return m_profile; }
+    const AppPaths::Profile &runtimeProfile() const { return m_bridgeRuntime ? *m_bridgeRuntime : m_profile; }
+    bool legacyBridge() const { return m_bridgeRuntime.has_value(); }
 
 private:
     static StoreGeneration select(const QStringList &explicitStorePaths, DomainSelection domain);
     explicit StoreGeneration(AppPaths::Profile profile) : m_profile(std::move(profile)) {}
     AppPaths::Profile m_profile;
+    std::optional<AppPaths::Profile> m_bridgeRuntime;
     std::shared_ptr<const muzaiten::domain::HistoryPath> m_selected;
+    std::shared_ptr<LegacySource::ProfileLease> m_selectorLease;
 };

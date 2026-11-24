@@ -1,14 +1,22 @@
 #pragma once
 
+#include "app/AppPaths.h"
 #include "domain/PortableStage.h"
 
 #include <QJsonObject>
 
 namespace muzaiten::domain {
 
+class HistoryPath;
+inline constexpr auto legacyAlbumRatingKind = "org.muzaiten.legacy-album-rating/1";
+inline constexpr auto legacyPlaycountKind = "org.muzaiten.legacy-playcount-baseline/1";
+inline constexpr auto legacyAdoptionName = ".legacy-adoption.json";
+inline constexpr auto legacySelectionStageName = "bridge-publication";
+
 struct LegacyPreparation {
     std::filesystem::path workspace;
     std::string operation, sourceIdentity, sourceDigest, mediaRoot;
+    AppPaths::Profile home;
 };
 
 struct LegacyPreparedRecords {
@@ -18,8 +26,17 @@ struct LegacyPreparedRecords {
 };
 
 using PrepareLegacyRecords = std::function<LegacyPreparedRecords()>;
+using LegacyPairFence = std::function<void(const HistoryPath &, const std::function<void(const QString &)> &)>;
+using LegacyRecheck = std::function<void(const QString &mediaDigest)>;
+using PrepareLegacyRuntime = std::function<void(const AppPaths::Profile &)>;
+enum class LegacyCutover { Confirm, Rollback, Resume };
 
 CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &request,
-    const PrepareLegacyRecords &records, const detail::PortableStop &stop);
+    const PrepareLegacyRecords &records, const LegacyPairFence &fence, const detail::PortableStop &stop);
+CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &request, LegacyCutover action,
+    const QString &preparationDigest, const std::filesystem::path &publicationScratch,
+    const LegacyPairFence &fence, const LegacyRecheck &recheck,
+    const PrepareLegacyRuntime &initializeRuntime, const detail::PortableStop &stop);
+CoreResult<QJsonObject> readLegacyFacts(const HistoryPath &path, std::string_view after);
 
 }

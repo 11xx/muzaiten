@@ -27,6 +27,7 @@ private:
 struct CaptureOptions {
     QString scratchParent;
     std::function<bool()> stopped;
+    bool retainOwners = false;
 };
 
 class Capture {
@@ -35,6 +36,7 @@ public:
     QString path(Store store) const;
     const QJsonObject &preview() const;
     const QString &originIdentity() const;
+    void recheck() const;
 
 private:
     friend std::unique_ptr<Capture> capture(const StoreGeneration &, const CaptureOptions &);
@@ -45,5 +47,7 @@ private:
 
 std::unique_ptr<Capture> capture(const StoreGeneration &generation, const CaptureOptions &options = {});
 void inspectForStartup(Store store, const QString &path, const QString &scratchParent);
+void withPairSeal(const QString &core, const QString &history, const CaptureOptions &options,
+    const std::function<void(const QString &)> &use);
 
 } // namespace LegacySource

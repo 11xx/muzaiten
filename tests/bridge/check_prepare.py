@@ -150,13 +150,14 @@ os._exit(0)
         with connect(stored / "history.sqlite") as db:
             self.assertEqual(db.execute(
                 "SELECT count(DISTINCT public_id),count(DISTINCT recording_id) FROM history_listen"
-                " WHERE witness='bridge'").fetchone(), (2, 1))
+                " WHERE witness='bridge' AND rid NOT IN (SELECT subject_rid FROM history_evidence"
+                " WHERE kind='org.muzaiten.legacy-import/1')").fetchone(), (2, 1))
 
         selected_env = dict(self.env, MUZAITEN_STATE_ROOT=str(output), MUZAITEN_STORE_GENERATION=generation)
         self.run_cli(CTL, "--json", "genre-alias", "set", "scene", "style", env=selected_env)
         reread = self.run_cli(CTL, "--json", "genre-alias", "list", env=selected_env)
         self.assertEqual(json.loads(reread.stdout), [dict(alias="scene", canonical="style")])
-        self.assertEqual(self.prepare("first", digest), first | {"replayed": True})
+        self.assertEqual(self.prepare("first", digest), first | {"replayed": True, "reviewable": False})
 
         with connect(self.library) as db, db:
             db.execute("UPDATE tracks SET title='Changed title' WHERE id=1")
@@ -167,6 +168,8 @@ os._exit(0)
         self.assertNotEqual(generation, second["generation"])
         second_ids = {row["path"]: row["recording"] for row in second["rating_sample"]}
         self.assertEqual(second_ids, {path: row["recording"] for path, row in admitted.items()})
+        self.run_cli(sys.executable, "-IB", Path(__file__).with_name("check_cutover.py"), CTL, APP, CONTRACT,
+                     "LegacyCutover.test_selection_roundtrip")
 
     def test_schema_twenty_and_guarded_tag_read(self):
         self.run_cli(CTL, "genre-alias", "list")
@@ -244,6 +247,95 @@ os._exit(0)
             db.execute("INSERT INTO listen_deliveries VALUES (999, 'lastfm', 0)")
         self.assertIn("owning row", self.prepare("orphan", self.digest(), 2)["issues"][0]["error"])
         self.assertFalse((self.workspace / "prepared-orphan").exists())
+
+    def test_cutover_and_selected_runtime(self):
+        self.run_cli(sys.executable, "-IB", Path(__file__).with_name("check_cutover.py"), CTL, APP, CONTRACT)
+
+    def test_schema_nine_imported_history_shape(self):
+        # Exercise admission and mapping independently of the producer.
+        with connect(self.history) as db, db:
+            db.execute("""INSERT INTO imported_listens(id,source,listened_at,artist,title,album)
+                VALUES(33,'listenbrainz',1700000500,'Same artist','Same title','Prior observation')""")
+        eight = self.prepare("eight", self.digest())
+        self.assertEqual(eight["reopened_history"]["imported"], 1)
+
+        def read(result):
+            path = Path(result["output"]) / "data/generations" / result["generation"] / "history.sqlite"
+            with connect(path) as db:
+                prior = db.execute("""SELECT l.public_id FROM history_listen l JOIN history_record r USING(rid)
+                    WHERE l.witness='bridge' AND instr(r.body,CAST('Prior observation' AS BLOB))>0""").fetchone()
+                keyed = db.execute("SELECT public_id,recording_id FROM history_listen"
+                                   " WHERE witness='provider-row' ORDER BY public_id").fetchall()
+                facts = [row[0] for row in db.execute("""SELECT r.body FROM history_evidence e JOIN history_record r USING(rid)
+                    WHERE e.kind='org.muzaiten.legacy-import/1'""")]
+            return prior, keyed, facts
+
+        original, _, _ = read(eight)
+        self.assertIsNotNone(original)
+        with connect(self.history) as db, db:
+            db.execute("UPDATE meta SET value='9' WHERE key='schemaVersion'")
+        refused = self.run_cli(*self.command, "inspect", expected=2)
+        self.assertIn("incompatible uniqueness", refused.stdout)
+        with connect(self.history) as db, db:
+            db.executescript("""
+                ALTER TABLE imported_listens RENAME TO previous_import;
+                CREATE TABLE imported_listens(id INTEGER PRIMARY KEY, source TEXT NOT NULL,
+                    listened_at INTEGER NOT NULL, title TEXT NOT NULL, artist TEXT NOT NULL, album TEXT,
+                    mb_recording_id TEXT, matched_track_path TEXT, provider_account TEXT,
+                    provider_row TEXT, provider_evidence BLOB,
+                    UNIQUE(source,provider_account,provider_row),
+                    CHECK((provider_account IS NULL) = (provider_row IS NULL)));
+                CREATE UNIQUE INDEX imported_local ON imported_listens(source,listened_at,artist,title)
+                    WHERE provider_row IS NULL;
+                INSERT INTO imported_listens SELECT *,NULL,NULL,NULL FROM previous_import;
+                DROP TABLE previous_import;
+            """)
+            db.executemany("""INSERT INTO imported_listens VALUES(?, 'listenbrainz', 1700000500,
+                'Same title', 'Same artist', ?, NULL, ?, ?, ?, ?)""", [
+                    (31, "Edition A", legacy_fixture.track(1), "synthetic-account", "producer-row-a",
+                     b'{"inserted_at":2.5,"listen_id":null,"listened_at":1700000500,"recording_mbid":null,"recording_msid":"00000000-0000-4000-8000-000000000031"}'),
+                    (32, "Edition B", legacy_fixture.track(2), "synthetic-account", "producer-row-b",
+                     b'{"listened_at":1700000500,"recording_msid":"00000000-0000-4000-8000-000000000032"}'),
+                    (34, "Other account", legacy_fixture.track(1), "other-account", "producer-row-a", None),
+                ])
+        result = self.prepare("nine", self.digest())
+        self.assertEqual(result["preview"]["source"]["stores"]["history"], 9)
+        self.assertEqual(result["reopened_history"]["imported"], 4)
+        prior, keyed, facts = read(result)
+        self.assertEqual(prior, original)
+        self.assertEqual(len(keyed), 3)
+        self.assertEqual(len({row[1] for row in keyed}), 2)
+        self.assertEqual(len(facts), 4)
+        self.assertEqual(sum(b"provider_account" in record for record in facts), 3)
+        self.assertEqual(sum(b"producer-row-a" in record for record in facts), 2)
+        self.assertEqual(sum(b"producer-row-b" in record for record in facts), 1)
+        self.assertTrue(any(b'"inserted_at":2.5,"listen_id":null' in record for record in facts))
+        with connect(self.history) as db, db:
+            db.execute("UPDATE imported_listens SET id=id+100 WHERE provider_row IS NOT NULL")
+        updated, reordered, _ = read(self.prepare("reordered", self.digest()))
+        self.assertEqual((updated, reordered), (original, keyed))
+        with connect(self.history) as db, db:
+            db.execute("UPDATE imported_listens SET provider_evidence=? WHERE id=131",
+                       (b'{"inserted_at":true,"listened_at":1700000500}',))
+        refusal = self.prepare("bad-evidence", self.digest(), 2)
+        self.assertIn("evidence value", refusal["issues"][0]["error"])
+        with connect(self.history) as db, db:
+            (ddl,) = db.execute("SELECT sql FROM sqlite_master WHERE name='imported_listens'").fetchone()
+            weak = ddl.replace("(provider_row IS NULL))", "(provider_row IS NULL) OR 1)")
+            self.assertNotEqual(ddl, weak)
+            db.execute("PRAGMA writable_schema=ON")
+            db.execute("UPDATE sqlite_master SET sql=? WHERE name='imported_listens'", (weak,))
+        refused = self.run_cli(*self.command, "inspect", expected=2)
+        self.assertIn("missing paired provider nullability", refused.stdout)
+        with connect(self.history) as db, db:
+            db.execute("PRAGMA writable_schema=ON")
+            db.execute("UPDATE sqlite_master SET sql=? WHERE name='imported_listens'", (ddl,))
+        with connect(self.history) as db, db:
+            db.execute("DROP INDEX imported_local")
+            db.execute("CREATE UNIQUE INDEX imported_local ON imported_listens(source,listened_at,artist,title)"
+                       " WHERE provider_account IS NULL")
+        refused = self.run_cli(*self.command, "inspect", expected=2)
+        self.assertIn("incompatible provider index", refused.stdout)
 
 
 if __name__ == "__main__":
