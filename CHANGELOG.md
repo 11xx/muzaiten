@@ -448,6 +448,15 @@
 
 ### Developer tooling
 
+- Optional build-time Last.fm application credentials (`MUZAITEN_LASTFM_API_KEY`
+  and `MUZAITEN_LASTFM_SHARED_SECRET`) are now read only from the configure
+  environment (never `-D` cache arguments or `CMakeCache.txt`), written to an
+  owner-only `private/LastFmBuildCredentials.h` header consumed exclusively by
+  `muzaiten_lastfm_credentials` without `ccache`, and cleared from build and
+  packaging environments after configure. Reconfiguring an older build directory
+  scrubs legacy cached credential entries and any legacy public generated header
+  while preserving unrelated cache variables, and exposes only a boolean status
+  (`MUZAITEN_LASTFM_DEFAULT_CREDENTIALS_CONFIGURED`) to cache diagnostics.
 - `bench_search --synthesize FILE --tracks N` writes a deterministic
   mixed-script library, and `--cold-build` and `--refresh` profile a cold
   index build and a background refresh against such a copy.
