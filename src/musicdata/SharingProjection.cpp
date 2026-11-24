@@ -52,12 +52,16 @@ void admitRecords(TransformRecords &records, Value &header, Carrier carrier, Sha
             ++context.report.omittedRecords;
             return true;
         };
-        if (carrier == Carrier::Mzt && kind >= Former && kind <= Binding)
+        if (carrier != Carrier::Mhm && kind >= Former && kind <= Binding)
             return omit();
-        if (!redactSharing(kind, body, carrier, profile, policy))
+        if (kind == Section) eraseMember(body, "history");
+        if (!redactSharing(kind, body, carrier, profile, policy)) {
+            requireRule(kind != Section && kind != Occurrence, "PRIV-SHARING-ORDER");
             return omit();
+        }
         if (derived.contains(textMember(body, "recording"))) {
-            if (kind == Occurrence || (kind == Listen && containsName(selection, textMember(body, "history"))))
+            if (kind == Occurrence || (kind == Listen && (carrier == Carrier::Mlb
+                    || containsName(selection, textMember(body, "history")))))
                 throw CodecError("PRIV-SHARING-PRIVATE-DERIVED");
             if (kind == Listen)
                 setMember(body, "recording", withholding("private"));
@@ -70,8 +74,10 @@ void admitRecords(TransformRecords &records, Value &header, Carrier carrier, Sha
         recordReferences(carrier, kind, body, [&](std::string_view id, ReferenceSlot) {
             usesDerived |= derived.contains(id);
         });
-        if (usesDerived)
+        if (usesDerived) {
+            requireRule(kind != Occurrence, "PRIV-SHARING-ORDER");
             return omit();
+        }
 
         if (kind == Occurrence && !get<Value::Array>(member(header, "sources"))) {
             if (auto *source = editMember(body, "source"); get<Value::Map>(source))
@@ -98,7 +104,7 @@ public:
         for (std::size_t i = 0; i < records.size(); ++i) {
             context.checkpoint();
             const auto [kind, body] = decodeNamed(records[i].bytes, context);
-            identify(textMember(body, "id"), i);
+            identify(textMember(body, kind == Section ? "playlist" : "id"), i);
             if (kind == Release)
                 releaseTracks(body, [&](const Value &track) { identify(textMember(track, "id"), i); });
         }
@@ -196,6 +202,8 @@ private:
     {
         if (carrier == Carrier::Mhm)
             return historyRecordKind(prefix(id));
+        if (carrier == Carrier::Mlb)
+            return !oneOf(prefix(id), "listener|origin|run|edit");
         return id != playlist;
     }
 
@@ -229,6 +237,9 @@ void prune(TransformRecords &records, const Value &header, Carrier carrier, Tran
         std::erase_if(records, [&](TransformRecord &record) {
             context.checkpoint();
             if (!closure.keeps(index++)) {
+                requireRule((record.kind != Occurrence && record.kind != Section)
+                    || (carrier != Carrier::Mlb && !strict), "PLAYLIST-CLOSURE");
+                requireRule(!strict || carrier != Carrier::Mzt || record.kind != Former, "PLAYLIST-CLOSURE");
                 ++context.report.omittedRecords;
                 return true;
             }
@@ -243,6 +254,7 @@ void prune(TransformRecords &records, const Value &header, Carrier carrier, Tran
             return false;
         });
     }
+    if (carrier == Carrier::Mlb) return;
     std::pmr::vector<ByteView> views(&context.memory);
     views.reserve(records.size());
     for (const auto &record : records)
@@ -250,8 +262,9 @@ void prune(TransformRecords &records, const Value &header, Carrier carrier, Tran
     std::pmr::vector<std::uint8_t> selected(records.size(), &context.memory);
     selectProjectionRecords(carrier, header, context.options.reader, views, selected, [&] { context.checkpoint(); });
     std::size_t index = 0;
-    std::erase_if(records, [&](const TransformRecord &) {
-        if (selected[index++])
+    std::erase_if(records, [&](const TransformRecord &record) {
+        const bool reachable = selected[index++];
+        if (reachable || (strict && carrier == Carrier::Mzt && record.kind >= Occurrence && record.kind <= Binding))
             return false;
         ++context.report.omittedRecords;
         return true;
@@ -351,6 +364,11 @@ Value historyScope(const ExportNames &listeners, const ExportNames &histories)
     setMember(result, "listeners", values(listeners));
     setMember(result, "histories", values(histories));
     return result;
+}
+
+void selectPrivatePlaylist(const Value &header, TransformRecords &records, TransformContext &context)
+{
+    prune(records, header, Carrier::Mzt, context, true);
 }
 
 void describePrivateHistory(Value &header, TransformRecords &records, TransformContext &context)

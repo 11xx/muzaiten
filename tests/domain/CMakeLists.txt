@@ -104,3 +104,11 @@ add_test(NAME test_domain_checkpoint
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_checkpoint.py"
         "$<TARGET_FILE:test_domain_checkpoint_caller>" "$<TARGET_FILE:test_domain_core_caller>"
         "$<TARGET_FILE:muzaitenctl>" "$<TARGET_FILE:mdm-conform>")
+
+add_test(NAME test_domain_portable
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_portable.py"
+        "$<TARGET_FILE:muzaitenctl>" "$<TARGET_FILE:muzaiten>"
+        "$<TARGET_FILE:test_domain_paired_caller>" "$<TARGET_FILE:test_domain_core_caller>"
+        "$<TARGET_FILE:mdm-conform>" "$<TARGET_FILE:test_musicdata_codec>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../musicdata/contract.tar.gz")
+set_tests_properties(test_domain_portable PROPERTIES TIMEOUT 120)

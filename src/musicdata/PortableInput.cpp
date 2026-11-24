@@ -2,7 +2,9 @@
 
 #include "TransformIO.h"
 
+#include <algorithm>
 #include <fcntl.h>
+#include <sstream>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -110,5 +112,55 @@ DocumentRead readPortableInput(const std::filesystem::path &tip,
         return stream;
     }, &bounded);
 }
+
+void copyPortableInput(const std::filesystem::path &source, const std::filesystem::path &destination,
+    std::uint64_t &remaining, const std::function<bool()> &cancelled, std::uint64_t mztBytes)
+{
+    RegularInput file;
+    file.open(source);
+    auto limit = remaining;
+    std::uint64_t copied = 0;
+    CountedInput counted(file, copied, limit, cancelled);
+    std::istream stream(&counted);
+    stream.exceptions(std::ios::badbit);
+    std::array<char, carrierLabelBytes> label{};
+    requireRule(bool(stream.read(label.data(), label.size())), "FRAME-TRUNCATED");
+    std::stringbuf bytes(std::string(label.data(), label.size()));
+    std::istream header(&bytes);
+    if (FrameReader(header).carrier() == Carrier::Mzt)
+        limit = std::min({limit, mztBytes, mztRouteSerializedLimit});
+    requireRule(file.size <= limit, "RESOURCE-REFUSED");
+    counted.restrictTo(limit);
+
+    const int fd = ::open(destination.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    requireRule(fd >= 0, "TRANSFORM-IO");
+    struct Output {
+        int fd;
+        const std::filesystem::path &destination;
+        bool keep = false;
+        ~Output() { if (fd >= 0) ::close(fd); if (!keep) ::unlink(destination.c_str()); }
+    } output{fd, destination};
+    const auto writeAll = [&](const char *data, std::size_t size) {
+        while (size) {
+            const auto written = ::write(fd, data, size);
+            if (written < 0 && errno == EINTR) continue;
+            requireRule(written > 0, "TRANSFORM-IO");
+            data += written;
+            size -= static_cast<std::size_t>(written);
+        }
+    };
+    writeAll(label.data(), label.size());
+    std::array<char, 65536> chunk;
+    do {
+        stream.read(chunk.data(), chunk.size());
+        writeAll(chunk.data(), static_cast<std::size_t>(stream.gcount()));
+    } while (stream);
+    const auto status = ::close(std::exchange(output.fd, -1));
+    requireRule(status == 0, "TRANSFORM-IO");
+    requireRule(!cancelled || !cancelled(), "CANCELLED");
+    remaining -= copied;
+    output.keep = true;
+}
+
 
 }

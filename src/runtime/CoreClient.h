@@ -157,6 +157,12 @@ public:
     // runs on context's thread and is dropped when context is destroyed.
     Async::RequestId post(std::function<void(AppCore &)> work);
     Async::RequestId barrier(QObject *context, std::function<void()> done);
+    void importPortable(QObject *context, muzaiten::domain::ImportPortable command,
+        std::function<void(QJsonObject)> done);
+    void matchPortable(QObject *context, muzaiten::domain::PortableMatch match,
+        std::function<void(QJsonObject)> done);
+    void exportPortable(QObject *context, muzaiten::domain::ExportPortable command,
+        std::function<void(QJsonObject)> done);
     void submitPlaylist(QObject *context, muzaiten::domain::PlaylistCommand command,
         std::function<void(QString, QStringList, QString)> done);
     void openCatalogue(QUuid route, quint64 serial, QString extension, QString destination);

@@ -98,6 +98,7 @@ Digest linkKey(const Value &body);
 Digest linkKey(std::string_view from, std::string_view relation, std::string_view to);
 
 bool oneOf(std::string_view value, std::string_view choices);
+std::string_view identifierSubjectKind(std::string_view key);
 std::string_view identifierNamespace(std::string_view key);
 std::string normalizeIdentifierNamespace(std::string_view name);
 std::optional<std::string> normalizeIdentifier(std::string_view spelling, bool query);

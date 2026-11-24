@@ -48,10 +48,12 @@
 #include "ui/TableViewState.h"
 #include "ui/StarRatingDelegate.h"
 #include "musicdata/ReaderRules.h"
+#include "musicdata/TransformRecords.h"
 
 #include <QDataStream>
 #include <QDir>
 #include <QFile>
+#include <QFileDialog>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -556,6 +558,7 @@ private slots:
     void coreFlagsParity();
     void coreRadioParity();
     void portableControls();
+    void portableImportDesktop();
     void personalRatingControls();
     void remoteMetadataRedaction();
     void coreHistoryDesktop();
@@ -3068,6 +3071,96 @@ void LocalFileExplorerTest::personalRatingControls()
     QTest::mouseClick(ratingStrip(ordinary), Qt::LeftButton, Qt::NoModifier, QPoint(49, 11));
     QTRY_COMPARE(radioQuery(ordinary, [a](AppCore &core) { return core.database()->trackRatingSnapshot(a).userRating0To100; }), 50);
     QVERIFY(ordinary.shutdown());
+}
+
+void LocalFileExplorerTest::portableImportDesktop()
+{
+    using namespace muzaiten::musicdata;
+    QTemporaryDir state, input;
+    QVERIFY(state.isValid() && input.isValid());
+    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
+    const QScopeGuard restore([previous] { qputenv("MUZAITEN_STATE_ROOT", previous); });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    QVERIFY(initializePair(stores.profile(), generation));
+    const auto file = input.filePath(u"import.mzt"_s);
+    const auto playlist = TypeId::mint("playlist").format();
+    const auto recording = TypeId::mint("recording").format();
+    const std::array ids{TypeId::mint("occurrence").format(), TypeId::mint("occurrence").format()};
+
+    TransformOptions settings;
+    TransformContext transform(settings);
+    TransformRecords records(&transform.memory);
+    auto header = object();
+    setMember(header, "format", stringValue("mzt"));
+    setMember(header, "version", Value{std::uint64_t{1}});
+    setMember(header, "draft", Value{std::uint64_t{4}});
+    setMember(header, "profile", stringValue("private"));
+    setMember(header, "kind", stringValue("playlist"));
+    setMember(header, "playlist", stringValue(playlist));
+    setMember(header, "name", stringValue("Portable selection"));
+    setMember(header, "revision", stringValue(TypeId::mint("revision").format()));
+    auto song = object();
+    setMember(song, "id", stringValue(recording));
+    setMember(song, "title", stringValue("Imported recording"));
+    records.emplace_back(RecordKind::Recording, encodeNamed(RecordKind::Recording, song), &transform.memory);
+    for (const auto &id : ids) {
+        auto occurrence = object();
+        auto display = object();
+        setMember(display, "title", stringValue("Imported recording"));
+        setMember(occurrence, "id", stringValue(id));
+        setMember(occurrence, "recording", stringValue(recording));
+        setMember(occurrence, "status", stringValue("resolved"));
+        setMember(occurrence, "display", std::move(display));
+        records.emplace_back(RecordKind::Occurrence, encodeNamed(RecordKind::Occurrence, occurrence), &transform.memory);
+    }
+    writeCheckedDocument(Carrier::Mzt, header, records, QFile::encodeName(file).constData(), transform, true);
+    {
+        NavigationFixture desktop({}, RuntimeHost::Mode::Threaded);
+        QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+        desktop.showWindow();
+        QVERIFY(triggerShortcut(desktop.window(), u"5"_s));
+        auto *view = desktop.window()->findChild<PlaylistView *>();
+        QVERIFY(view);
+        auto *list = view->findChild<QListWidget *>(u"PlaylistList"_s);
+        auto *table = view->findChild<QTableView *>(u"PlaylistItemTable"_s);
+        QVERIFY(list && table);
+
+        bool choseInput = false;
+        QTimer select;
+        select.setInterval(10);
+        connect(&select, &QTimer::timeout, this, [&] {
+            if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
+                dialog->selectFile(file);
+                choseInput = QMetaObject::invokeMethod(dialog, "accept");
+                select.stop();
+            }
+        });
+        select.start();
+        QTimer::singleShot(1500, &select, [&] {
+            select.stop();
+            if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) dialog->reject();
+        });
+        view->importPortableData();
+        QVERIFY(choseInput);
+        QTRY_VERIFY(list->item(0));
+        QCOMPARE(list->item(0)->text(), u"Portable selection"_s);
+        list->setCurrentRow(0);
+        QTRY_COMPARE(table->model()->rowCount(), 2);
+        QVERIFY(desktop.shutdown());
+    }
+    const auto path = domain::HistoryPath::checked(stores.profile(), generation);
+    QVERIFY(path);
+    const auto core = domain::CoreStore::open(path->corePath());
+    QVERIFY(core);
+    const auto holds = core->playlistOccurrences(playlist);
+    QVERIFY(holds);
+    QCOMPARE(holds->size(), ids.size());
+    for (std::size_t i = 0; i < holds->size(); ++i) {
+        QCOMPARE(std::string(textMember(holds->at(i).body, "id")), ids[i]);
+        QCOMPARE(std::string(textMember(holds->at(i).body, "recording")), recording);
+    }
 }
 
 void LocalFileExplorerTest::portableControls()

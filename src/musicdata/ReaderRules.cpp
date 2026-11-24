@@ -573,6 +573,12 @@ std::string normalizeIdentifierNamespace(std::string_view name)
     return barcodeAlias(name) ? "barcode" : std::string(name);
 }
 
+std::string_view identifierSubjectKind(std::string_view key)
+{
+    const auto *standard = ExternalKey(key).standard();
+    return standard ? standard->subject : std::string_view{};
+}
+
 std::optional<std::string> normalizeIdentifier(std::string_view spelling, bool query)
 {
     ExternalKey key(spelling);

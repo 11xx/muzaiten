@@ -37,6 +37,26 @@ Play, Add to queue and Play next use current local file selections.
 Import, export, taste controls and track radio are unavailable on Core
 playlist rows. Changes to the player queue are independent of the playlist.
 
+### Portable files in an isolated generation
+
+In the playlist selector's context menu, **Import portable data…** opens
+an MZT playlist, an MHM history export or an MLB library bundle. For an
+incremental bundle, add the preceding segments from the root to the
+immediate predecessor. Imported queue documents are available as saved
+queues. **Inspect imported orders…** shows a proposed sequence alongside
+the current playlist.
+
+Use **Export…** on the selected playlist for its MZT file. **Export listener
+history…** and **Export library bundle…** are available in the selector's
+context menu. Portable exports offer a public sharing copy.
+Exports create new files at the selected destination.
+
+On a recording row, **Inspect recording matches…** shows a qualified
+identifier or account-scoped source with the two assigned recording IDs.
+Choose the accept or withdraw action in that dialog. Occurrences and listens
+keep their original recording IDs. The match changes how the library
+presents the recordings together.
+
 ## Importing
 
 Add to an existing playlist or create a new one from:

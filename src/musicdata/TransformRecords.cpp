@@ -111,13 +111,14 @@ void sortExtensions(TransformRecords &records, TransformContext &context)
 {
     // ext is a suffix in both target carriers. Redaction can change its raw sort key.
     const auto start = std::ranges::find(records, Ext, &TransformRecord::kind);
+    const auto end = std::find_if(start, records.end(), [](const auto &entry) { return entry.kind != RecordKind::Ext; });
     struct Key {
         std::size_t index;
         std::pmr::string name;
         bool anonymous;
     };
     std::pmr::vector<Key> keys(&context.memory);
-    for (auto it = start; it != records.end(); ++it) {
+    for (auto it = start; it != end; ++it) {
         context.checkpoint();
         const auto &[kind, body] = decodeNamed(it->bytes, context);
         keys.push_back({static_cast<std::size_t>(it - records.begin()),
@@ -138,8 +139,8 @@ void sortExtensions(TransformRecords &records, TransformContext &context)
         }
         sorted.push_back(std::move(record));
     }
-    records.erase(start, records.end());
-    records.insert(records.end(), std::make_move_iterator(sorted.begin()), std::make_move_iterator(sorted.end()));
+    const auto position = records.erase(start, end);
+    records.insert(position, std::make_move_iterator(sorted.begin()), std::make_move_iterator(sorted.end()));
 }
 
 void writeCheckedDocument(Carrier carrier, Value &header, const TransformRecords &records,

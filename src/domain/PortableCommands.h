@@ -10,6 +10,15 @@ struct ImportPortable {
     std::shared_ptr<const std::atomic_bool> cancelled = {};
 };
 
+struct ExportPortable {
+    musicdata::Carrier carrier;
+    std::filesystem::path file;
+    std::string selection;
+    std::vector<std::string> histories = {};
+    bool sharing = false;
+    std::shared_ptr<const std::atomic_bool> cancelled = {};
+};
+
 struct PortableOrderProposal {
     std::string digest, revision;
     std::size_t occurrences;

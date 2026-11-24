@@ -1,0 +1,284 @@
+#include "cli/PortableCli.h"
+
+#include "app/StoreGeneration.h"
+#include "domain/DomainCoordinator.h"
+#include "domain/PortableMatch.h"
+#include "ipc/IpcSocket.h"
+#include "ipc/PortableReply.h"
+#include "musicdata/PortableInput.h"
+
+#include <QDir>
+#include <QEventLoop>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QLocalSocket>
+
+#include <cstdio>
+
+namespace {
+
+using namespace muzaiten::domain;
+using namespace muzaiten::musicdata;
+
+std::filesystem::path path(const QString &value) { return QFile::encodeName(value).constData(); }
+
+int printResult(QJsonObject result, bool json)
+{
+    const bool ok = !result.contains(QStringLiteral("error"));
+    result.insert(QStringLiteral("ok"), ok);
+    if (json || ok) {
+        const auto encoded = QJsonDocument(result).toJson(QJsonDocument::Compact);
+        std::printf("%s\n", encoded.constData());
+    } else {
+        std::fprintf(stderr, "muzaitenctl: %s\n", qPrintable(result.value(QStringLiteral("error")).toString()));
+    }
+    return ok ? 0 : 1;
+}
+
+QJsonObject request(QLocalSocket &socket, const char *verb, const QJsonObject &args)
+{
+    const QJsonObject payload{{QStringLiteral("command"), QString::fromLatin1(verb)}, {QStringLiteral("args"), args}};
+    socket.write(QJsonDocument(payload).toJson(QJsonDocument::Compact) + '\n');
+    while (!socket.canReadLine()) {
+        if (!socket.waitForReadyRead(300000))
+            return IpcSocket::portableError({CoreErrorCode::Storage, "No portable transfer reply from muzaiten"});
+    }
+    auto result = QJsonDocument::fromJson(socket.readLine(65536)).object();
+    if (result.isEmpty())
+        return IpcSocket::portableError({CoreErrorCode::Storage, "Invalid portable transfer reply"});
+    return result;
+}
+
+QJsonObject offline(const HistoryPath &selected, ImportPortable input)
+{
+    QEventLoop loop;
+    QJsonObject reply;
+    const auto finish = [&](const CoreResult<PortableImportOutcome> &result) {
+        reply = result ? IpcSocket::portableReceipt(*result) : IpcSocket::portableError(result.error());
+    };
+    DomainCoordinator owner(selected, DomainOpen::ExistingPair, [&](CoreResult<void> opened) {
+        if (!opened) {
+            finish(std::unexpected(opened.error()));
+            owner.close([&] { loop.quit(); });
+            return;
+        }
+        const auto submitted = owner.submit(&loop, std::move(input), [&](CoreResult<PortableImportOutcome> result) {
+            finish(result);
+            owner.close([&] { loop.quit(); });
+        });
+        if (!submitted) {
+            finish(std::unexpected(submitted.error()));
+            owner.close([&] { loop.quit(); });
+        }
+    });
+    loop.exec();
+    return reply;
+}
+
+QJsonObject live(QLocalSocket &socket, const HistoryPath &selected, const ImportPortable &input)
+{
+    QJsonObject args{{QStringLiteral("store_generation"), QString::fromStdString(selected.corePath().generationId().text())},
+        {QStringLiteral("ancestors"), qint64(input.ancestors.size())}};
+    const auto reply = request(socket, "portable-prepare", args);
+    if (reply.contains(QStringLiteral("error"))) return reply;
+    if (!reply.value(QStringLiteral("ok")).toBool() || !QDir::isAbsolutePath(reply.value(QStringLiteral("stage")).toString())
+        || reply.value(QStringLiteral("operation")).toString().isEmpty())
+        return IpcSocket::portableError({CoreErrorCode::Storage, "Invalid portable transfer reservation"});
+    const QDir directory(reply.value(QStringLiteral("stage")).toString());
+    const auto target = [&](std::size_t index) { return path(directory.filePath(QString::number(index))); };
+    std::uint64_t remaining = PortableInputLimits{}.chainBytes;
+    try {
+        for (std::size_t i = 0; i < input.ancestors.size(); ++i)
+            copyPortableInput(input.ancestors[i], target(i), remaining);
+        copyPortableInput(input.file, target(input.ancestors.size()), remaining);
+    } catch (const CodecError &error) {
+        const std::string_view rule = error.what();
+        const auto code = rule == "RESOURCE-REFUSED" ? CoreErrorCode::ResourceRefused
+            : rule == "FRAME-IO" || rule == "TRANSFORM-IO" ? CoreErrorCode::Storage : CoreErrorCode::Rejected;
+        return IpcSocket::portableError({code, error.what()});
+    }
+    args.remove(QStringLiteral("ancestors"));
+    args.insert(QStringLiteral("operation"), reply.value(QStringLiteral("operation")));
+    return request(socket, "portable-import", args);
+}
+
+}
+
+int runPortableImport(QStringList arguments, bool json)
+{
+    ImportPortable input;
+    if (!arguments.isEmpty()) input.file = path(arguments.takeFirst());
+    while (!arguments.isEmpty() && arguments.front() == QLatin1String("--base") && arguments.size() >= 2) {
+        arguments.removeFirst();
+        input.ancestors.push_back(path(arguments.takeFirst()));
+    }
+    if (input.file.empty() || !arguments.isEmpty())
+        return printResult(IpcSocket::portableError({CoreErrorCode::Rejected,
+            "Usage: muzaitenctl import FILE [--base ROOT --base PREDECESSOR ...]"}), json);
+    if (input.ancestors.size() > PortableInputLimits{}.ancestors)
+        return printResult(IpcSocket::portableError({CoreErrorCode::ResourceRefused, "Too many bundle ancestors"}), json);
+
+    const auto generation = StoreGeneration::process();
+    const auto selected = generation.selectedHistory();
+    if (!selected)
+        return printResult(IpcSocket::portableError({CoreErrorCode::Unopened,
+            "Select an isolated library to import portable data"}), json);
+
+    QLocalSocket socket;
+    socket.connectToServer(IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), true)));
+    if (socket.waitForConnected(2000)) return printResult(live(socket, *selected, input), json);
+    if (socket.error() != QLocalSocket::ServerNotFoundError && socket.error() != QLocalSocket::ConnectionRefusedError)
+        return printResult(IpcSocket::portableError({CoreErrorCode::Storage, socket.errorString().toStdString()}), json);
+    return printResult(offline(*selected, std::move(input)), json);
+}
+
+int runPortableExport(QStringList arguments, bool json)
+{
+    const bool sharing = arguments.removeAll(QStringLiteral("--sharing")) != 0;
+    const auto usage = [&] {
+        return printResult(IpcSocket::portableError({CoreErrorCode::Rejected,
+            "Usage: muzaitenctl export playlist ID FILE [--sharing], export history LISTENER FILE [--history ID ...] [--sharing], or export library FILE [--sharing]"}), json);
+    };
+    if (arguments.isEmpty()) return usage();
+    const auto kind = arguments.takeFirst();
+    const bool playlist = kind == QLatin1String("playlist"), history = kind == QLatin1String("history");
+    if ((!playlist && !history && kind != QLatin1String("library")) || arguments.size() < (playlist || history ? 2 : 1))
+        return usage();
+    const auto selection = playlist || history ? arguments.takeFirst() : QString{};
+    const auto file = QFileInfo(arguments.takeFirst()).absoluteFilePath();
+    ExportPortable output{playlist ? Carrier::Mzt : history ? Carrier::Mhm : Carrier::Mlb,
+        path(file), selection.toStdString(), {}, sharing};
+    QJsonArray histories;
+    while (history && !arguments.isEmpty() && arguments.front() == QLatin1String("--history") && arguments.size() >= 2) {
+        arguments.removeFirst();
+        const auto id = arguments.takeFirst();
+        histories.push_back(id);
+        output.histories.push_back(id.toStdString());
+    }
+    if (!arguments.isEmpty() || histories.size() > 128) return usage();
+
+    const auto generation = StoreGeneration::process();
+    const auto selected = generation.selectedHistory();
+    if (!selected) return printResult(IpcSocket::portableError({CoreErrorCode::Unopened,
+        "Select an isolated library to export portable data"}), json);
+    QLocalSocket socket;
+    socket.connectToServer(IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), true)));
+    if (socket.waitForConnected(2000)) {
+        const QJsonObject args{{QStringLiteral("store_generation"), QString::fromStdString(selected->corePath().generationId().text())},
+            {QStringLiteral("format"), playlist ? QStringLiteral("mzt") : history ? QStringLiteral("mhm") : QStringLiteral("mlb")},
+            {QStringLiteral("file"), file}, {QStringLiteral("selection"), selection}, {QStringLiteral("histories"), histories},
+            {QStringLiteral("sharing"), sharing}};
+        return printResult(request(socket, "portable-export", args), json);
+    }
+    if (socket.error() != QLocalSocket::ServerNotFoundError && socket.error() != QLocalSocket::ConnectionRefusedError)
+        return printResult(IpcSocket::portableError({CoreErrorCode::Storage, socket.errorString().toStdString()}), json);
+
+    QEventLoop loop;
+    QJsonObject reply;
+    DomainCoordinator owner(*selected, DomainOpen::ExistingPair, [&](CoreResult<void> opened) {
+        const auto finish = [&](const CoreResult<PairedCut> &result) {
+            reply = result ? QJsonObject{{QStringLiteral("written"), true}} : IpcSocket::portableError(result.error());
+            owner.close([&] { loop.quit(); });
+        };
+        if (!opened) return finish(std::unexpected(opened.error()));
+        const auto submitted = owner.submit(&loop, std::move(output), finish);
+        if (!submitted) finish(std::unexpected(submitted.error()));
+    });
+    loop.exec();
+    return printResult(reply, json);
+}
+
+int runPortableMatches(QStringList arguments, bool json, bool decision)
+{
+    const auto generation = StoreGeneration::process();
+    const auto selected = generation.selectedHistory();
+    if (!selected) return printResult(IpcSocket::portableError({CoreErrorCode::Unopened,
+        "Select an isolated library to inspect recording matches"}), json);
+    if (!decision && arguments.size() == 1) {
+        const auto result = portableMatches(selected->corePath(), arguments.front().toStdString());
+        if (!result) return printResult(IpcSocket::portableError(result.error()), json);
+        QJsonArray offers;
+        for (const auto &item : *result) {
+            offers.push_back(QJsonObject{{QStringLiteral("recording"), QString::fromStdString(item.recording)},
+                {QStringLiteral("other"), QString::fromStdString(item.other)},
+                {QStringLiteral("basis"), QString::fromStdString(item.basis)},
+                {QStringLiteral("withdraw"), item.withdraw}});
+        }
+        return printResult({{QStringLiteral("matches"), offers}}, json);
+    }
+    if (!decision || arguments.size() != 4 || (arguments.front() != QLatin1String("accept")
+            && arguments.front() != QLatin1String("withdraw")))
+        return printResult(IpcSocket::portableError({CoreErrorCode::Rejected,
+            "Usage: muzaitenctl matches RECORDING or muzaitenctl match accept|withdraw RECORDING OTHER BASIS"}), json);
+
+    const bool withdraw = arguments.front() == QLatin1String("withdraw");
+    QLocalSocket socket;
+    socket.connectToServer(IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), true)));
+    if (socket.waitForConnected(2000)) {
+        const QJsonObject args{{QStringLiteral("store_generation"), QString::fromStdString(selected->corePath().generationId().text())},
+            {QStringLiteral("recording"), arguments[1]}, {QStringLiteral("other"), arguments[2]},
+            {QStringLiteral("basis"), arguments[3]}, {QStringLiteral("withdraw"), withdraw}};
+        return printResult(request(socket, "portable-match", args), json);
+    }
+    if (socket.error() != QLocalSocket::ServerNotFoundError && socket.error() != QLocalSocket::ConnectionRefusedError)
+        return printResult(IpcSocket::portableError({CoreErrorCode::Storage, socket.errorString().toStdString()}), json);
+
+    QEventLoop loop;
+    QJsonObject reply;
+    DomainCoordinator owner(*selected, DomainOpen::ExistingPair, [&](CoreResult<void> opened) {
+        const auto close = [&](QJsonObject result) {
+            reply = std::move(result);
+            owner.close([&] { loop.quit(); });
+        };
+        if (!opened) return close(IpcSocket::portableError(opened.error()));
+        const PortableMatch choice{arguments[1].toStdString(), arguments[2].toStdString(), arguments[3].toStdString(), withdraw};
+        auto command = portableMatchCommand(selected->corePath(), choice);
+        if (!command) return close(IpcSocket::portableError(command.error()));
+        const auto revision = QString::fromStdString(command->id);
+        const auto sent = owner.submit(&loop, std::move(*command), [close, revision](CoreResult<CoreCommandOutcome> result) {
+            close(result ? QJsonObject{{QStringLiteral("revision"), revision}} : IpcSocket::portableError(result.error()));
+        });
+        if (!sent) close(IpcSocket::portableError(sent.error()));
+    });
+    loop.exec();
+    return printResult(reply, json);
+}
+
+int runPortableProposals(QStringList arguments, bool json)
+{
+    const auto generation = StoreGeneration::process();
+    const auto selected = generation.selectedCore();
+    if (!selected) return printResult(IpcSocket::portableError({CoreErrorCode::Unopened,
+        "Select an isolated library to inspect imported orders"}), json);
+    if (arguments.size() == 1) {
+        const auto result = portableOrderProposals(*selected, arguments.front().toStdString());
+        if (!result) return printResult(IpcSocket::portableError(result.error()), json);
+        QJsonArray entries;
+        for (const auto &item : *result) {
+            entries.push_back(QJsonObject{{QStringLiteral("digest"), QString::fromStdString(item.digest)},
+                {QStringLiteral("revision"), QString::fromStdString(item.revision)},
+                {QStringLiteral("occurrences"), qint64(item.occurrences)},
+                {QStringLiteral("retired"), item.retired}});
+        }
+        return printResult({{QStringLiteral("orders"), entries}}, json);
+    }
+    if (arguments.size() == 2 || arguments.size() == 3) {
+        bool valid = true;
+        const auto first = arguments.size() == 3 ? arguments[2].toULongLong(&valid) : 0;
+        if (valid) {
+            const auto result = portableProposalOrder(*selected, arguments[0].toStdString(), arguments[1].toStdString(), first);
+            if (!result) return printResult(IpcSocket::portableError(result.error()), json);
+            QJsonArray entries;
+            for (const auto &item : *result) {
+                entries.push_back(QJsonObject{{QStringLiteral("place"), qint64(item.place)},
+                    {QStringLiteral("occurrence"), QString::fromStdString(std::string(textMember(item.body, "id")))},
+                    {QStringLiteral("recording"), QString::fromStdString(std::string(textMember(item.body, "recording")))}});
+            }
+            return printResult({{QStringLiteral("occurrences"), entries}}, json);
+        }
+    }
+    return printResult(IpcSocket::portableError({CoreErrorCode::Rejected,
+        "Usage: muzaitenctl proposals PLAYLIST [DIGEST [FIRST]]"}), json);
+}

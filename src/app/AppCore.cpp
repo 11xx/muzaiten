@@ -3563,6 +3563,9 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         return error(QStringLiteral("The running instance has a different store generation"));
     if (m_shutdownStarted && command != QStringLiteral("status"))
         return error(QStringLiteral("Runtime is shutting down"));
+    if (command == QLatin1String("portable-prepare") || command == QLatin1String("portable-import")
+        || command == QLatin1String("portable-export") || command == QLatin1String("portable-match"))
+        return handlePortableIpc(command, args);
     if (command.startsWith(QStringLiteral("extensions-"))) {
         return m_extensions->handleIpc(command, args);
     }

@@ -91,6 +91,7 @@ public:
     CoreResult<DomainRequest> submit(QObject *requester, HistoryRuntimeRecord event, Ready reply);
     CoreResult<DomainRequest> appendHistoryObservations(QObject *requester, std::vector<CatalogueItem> records,
         std::function<void(CoreResult<HistoryCommit>)> reply);
+    CoreResult<DomainRequest> submit(QObject *requester, ExportPortable command, ReadReply reply);
     CoreResult<DomainRequest> submit(QObject *requester, ImportPortable command, PortableReply reply);
     CoreResult<DomainRequest> submit(QObject *requester, CrossStoreCommand command, CrossReply reply);
 

@@ -4,6 +4,7 @@
 
 #include "app/RadioPreparation.h"
 #include "core/Track.h"
+#include "domain/PortableCommands.h"
 #include "playback/PlaybackTypes.h"
 #include "reco/RadioProfile.h"
 #include "reco/TrackScorer.h"
@@ -26,7 +27,7 @@
 #include <memory>
 #include <optional>
 
-namespace muzaiten::domain { class HistoryPath; class DomainCoordinator; struct NativeListenAssociation; }
+namespace muzaiten::domain { class HistoryPath; class DomainCoordinator; struct NativeListenAssociation; struct PortableMatch; }
 namespace ExtensionCatalogue { struct ActionSelection; }
 class CoreScanStore;
 
@@ -44,6 +45,7 @@ class PlaybackBackend;
 class PlayerCore;
 class PlaylistDatabase;
 class QProcess;
+class QTemporaryDir;
 class RadioSession;
 class QueueSession;
 class OutputController;
@@ -118,6 +120,11 @@ public:
     ListenTracker       *listenTracker() const;
     PlayEventRecorder   *playEventRecorder() const;
     MprisService        *mpris() const;
+    void matchPortable(QObject *requester, muzaiten::domain::PortableMatch match, std::function<void(QJsonObject)> reply);
+    void exportPortable(QObject *requester, muzaiten::domain::ExportPortable command,
+        std::function<void(QJsonObject)> reply);
+    void importPortable(QObject *requester, muzaiten::domain::ImportPortable command,
+        std::function<void(muzaiten::domain::CoreResult<muzaiten::domain::PortableImportOutcome>)> reply);
     IpcServer           *ipc() const;
     // Resolves the direct output card by identity for playback and output policy.
     DirectDeviceResolver *directDevices() const { return m_directDevices; }
@@ -348,6 +355,11 @@ private:
     using AnnotationReply = std::function<void(QJsonObject)>;
     void editPortableAnnotation(const Track &track, QString recording, const QString &preference,
                                 int rating, AnnotationReply reply, std::function<bool()> stillCurrent = {});
+    QJsonObject handlePortableIpc(const QString &command, const QJsonObject &args);
+    std::shared_ptr<QTemporaryDir> m_portableTransfer;
+    std::weak_ptr<QTemporaryDir> m_portableActive;
+    QPointer<QObject> m_portableRequester;
+    int m_portableAncestors = 0;
     QJsonObject handleIpcCommand(const QString &command, const QJsonObject &args);
     QJsonObject ipcStatus() const;
     // Build the scrobbler-backfill match index from the library DB (folded

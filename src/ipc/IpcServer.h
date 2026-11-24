@@ -38,6 +38,7 @@ public:
     // requests on the same connection wait for it. Outside a handler call it
     // returns an empty Reply.
     Reply deferReply();
+    QObject *requester() const;
 
     // Listens at the given path, taking an
     // atomic per-state lock before removing any stale socket file. False +

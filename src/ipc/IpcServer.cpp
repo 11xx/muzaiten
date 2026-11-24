@@ -63,6 +63,11 @@ IpcServer::Reply IpcServer::deferReply()
     };
 }
 
+QObject *IpcServer::requester() const
+{
+    return m_handlerCall ? m_handlerCall->socket : nullptr;
+}
+
 void IpcServer::answer(QLocalSocket *socket, quint64 request, const QByteArray &reply)
 {
     const auto order = m_replyOrder.find(socket);

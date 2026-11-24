@@ -76,6 +76,44 @@ combine the analysis store's group membership with files from the selected
 catalogue. `pin-copy` and `unpin-copy` edit the selected Core store and require
 exclusive write access to that pair.
 
+### Portable library data
+
+```sh
+muzaitenctl --json import playlist.mzt
+muzaitenctl import history.mhm
+muzaitenctl import tip.mlb --base root.mlb --base previous.mlb
+muzaitenctl export playlist <playlist-id> playlist.mzt [--sharing]
+muzaitenctl export history <listener-id> history.mhm [--history <history-id>] [--sharing]
+muzaitenctl export library library.mlb [--sharing]
+muzaitenctl proposals <playlist-id> [<proposal-digest> [<first-place>]]
+muzaitenctl matches <recording-id>
+muzaitenctl match accept <recording-id> <other-recording-id> <basis>
+muzaitenctl match withdraw <recording-id> <other-recording-id> <accepted-link-id>
+```
+
+Imports and exports use the selected isolated Core and History generation.
+They work offline when the pair is unowned. When the desktop is running,
+it owns the operation. The CLI stages input in a private transfer and sends
+the transfer reference over the local socket. Give bundle bases in order
+from the root to the tip's immediate predecessor.
+
+An import receipt reports the number of current playlist sections, order
+proposals and distinct listens in the admitted document. An exact retry
+returns the original receipt with `replayed` set. An order proposal leaves
+the selected playlist sequence intact. `proposals` lists proposals for a
+playlist and reads up to 128 occurrences at a time starting at a zero-based
+position. A refusal has a machine-readable `code` when requested with
+`--json`.
+
+History export selects all lineages for the listener unless you give one
+or more `--history` options. Whole-library exports are root bundles.
+The sharing option applies the draft 4 public projection. Exports create a new file after native validation. Choose a
+new destination when a path already exists.
+
+`matches` shows the original recording IDs and the evidence basis for each
+offered action. Accepting or withdrawing a match is explicit and records a
+revision against those original IDs.
+
 ## Extensions
 
 ```sh

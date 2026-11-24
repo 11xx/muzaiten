@@ -1,0 +1,163 @@
+#include "app/AppCore.h"
+
+#include "domain/DomainCoordinator.h"
+#include "domain/PortableMatch.h"
+#include "ipc/IpcServer.h"
+#include "ipc/PortableReply.h"
+#include "musicdata/PortableInput.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QTemporaryDir>
+#include <QTimer>
+
+namespace {
+using namespace muzaiten::domain;
+constexpr auto prefix = "portable-transfer-";
+std::filesystem::path path(const QString &value) { return QFile::encodeName(value).constData(); }
+}
+
+void AppCore::importPortable(QObject *requester, ImportPortable command, DomainCoordinator::PortableReply reply)
+{
+    if (!m_catalogueOwner || !m_selectedHistory || m_shutdownStarted) {
+        reply(std::unexpected(CoreError{CoreErrorCode::Unopened, "Select an isolated library to import portable data"}));
+        return;
+    }
+    const auto submitted = m_catalogueOwner->submit(requester, std::move(command), reply);
+    if (!submitted) reply(std::unexpected(submitted.error()));
+}
+
+void AppCore::exportPortable(QObject *requester, ExportPortable command, std::function<void(QJsonObject)> reply)
+{
+    if (!m_catalogueOwner || !m_selectedHistory || m_shutdownStarted) {
+        reply(IpcSocket::portableError({CoreErrorCode::Unopened, "Select an isolated library to export portable data"}));
+        return;
+    }
+    const auto sent = m_catalogueOwner->submit(requester, std::move(command), [reply](CoreResult<PairedCut> result) {
+        reply(result ? QJsonObject{{QStringLiteral("written"), true}} : IpcSocket::portableError(result.error()));
+    });
+    if (!sent) reply(IpcSocket::portableError(sent.error()));
+}
+
+void AppCore::matchPortable(QObject *requester, PortableMatch match, std::function<void(QJsonObject)> reply)
+{
+    if (!m_catalogueOwner || !m_selectedHistory || m_shutdownStarted) {
+        reply(IpcSocket::portableError({CoreErrorCode::Unopened, "Select an isolated library to match recordings"}));
+        return;
+    }
+    auto command = portableMatchCommand(m_selectedHistory->corePath(), match);
+    if (!command) {
+        reply(IpcSocket::portableError(command.error()));
+        return;
+    }
+    const auto revision = QString::fromStdString(command->id);
+    const auto sent = m_catalogueOwner->submit(requester, std::move(*command), [reply, revision](CoreResult<CoreCommandOutcome> result) {
+        reply(result ? QJsonObject{{QStringLiteral("revision"), revision}} : IpcSocket::portableError(result.error()));
+    });
+    if (!sent) reply(IpcSocket::portableError(sent.error()));
+}
+
+QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject &args)
+{
+    const auto error = [](CoreErrorCode code, const char *message) {
+        return IpcSocket::portableError({code, message});
+    };
+    if (!m_catalogueOwner || !m_selectedHistory || !args.contains(QStringLiteral("store_generation")))
+        return error(CoreErrorCode::Unopened, "Select the same isolated library as the running application");
+    auto *requester = m_ipc->requester();
+    if (!requester) return error(CoreErrorCode::Unopened, "Portable transfer requires a live connection");
+
+    if (command == QLatin1String("portable-match")) {
+        const auto recording = args.value(QStringLiteral("recording")).toString();
+        const auto other = args.value(QStringLiteral("other")).toString();
+        const auto basis = args.value(QStringLiteral("basis")).toString();
+        if (recording.size() > 128 || other.size() > 128 || basis.size() > 256)
+            return error(CoreErrorCode::ResourceRefused, "Portable match request is too large");
+        matchPortable(requester, {recording.toStdString(), other.toStdString(), basis.toStdString(),
+            args.value(QStringLiteral("withdraw")).toBool()}, m_ipc->deferReply());
+        return {};
+    }
+
+    if (command == QLatin1String("portable-export")) {
+        using muzaiten::musicdata::Carrier;
+        const auto kind = args.value(QStringLiteral("format")).toString();
+        const auto file = args.value(QStringLiteral("file")).toString();
+        const auto selection = args.value(QStringLiteral("selection")).toString();
+        const auto histories = args.value(QStringLiteral("histories")).toArray();
+        if (!QDir::isAbsolutePath(file) || file.contains(QChar::Null) || file.size() > 4096
+            || selection.size() > 128 || histories.size() > 128
+            || (kind != QLatin1String("mzt") && kind != QLatin1String("mhm") && kind != QLatin1String("mlb")))
+            return error(CoreErrorCode::Rejected, "Invalid portable export selection");
+        ExportPortable output{kind == QLatin1String("mzt") ? Carrier::Mzt
+            : kind == QLatin1String("mhm") ? Carrier::Mhm : Carrier::Mlb,
+            path(file), selection.toStdString(), {}, args.value(QStringLiteral("sharing")).toBool()};
+        for (const auto &value : histories) {
+            if (value.toString().isEmpty() || value.toString().size() > 128)
+                return error(CoreErrorCode::Rejected, "Invalid portable history selection");
+            output.histories.push_back(value.toString().toStdString());
+        }
+        exportPortable(requester, std::move(output), m_ipc->deferReply());
+        return {};
+    }
+
+    if (command == QLatin1String("portable-prepare")) {
+        if (!m_portableActive.expired())
+            return error(CoreErrorCode::Busy, "A portable transfer is already active");
+        const auto count = args.value(QStringLiteral("ancestors")).toInt(-1);
+        if (count < 0 || std::size_t(count) > muzaiten::musicdata::PortableInputLimits{}.ancestors)
+            return error(CoreErrorCode::ResourceRefused, "Too many bundle ancestors");
+
+        QDir state(AppPaths::stateDir(m_stores.profile(), true));
+        // A killed instance can leave one spool. The socket owner is the
+        // only process that allocates a transfer directory in this profile.
+        for (const auto &name : state.entryList({QString::fromLatin1(prefix) + QLatin1Char('*')},
+                QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks)) {
+            if (!QDir(state.filePath(name)).removeRecursively())
+                return error(CoreErrorCode::Storage, "Cannot clear the interrupted portable transfer");
+        }
+        auto transfer = std::make_shared<QTemporaryDir>(state.filePath(QString::fromLatin1(prefix) + QStringLiteral("XXXXXX")));
+        if (!transfer->isValid())
+            return error(CoreErrorCode::Storage, "Cannot create a private portable transfer");
+        m_portableAncestors = count;
+        m_portableRequester = requester;
+        m_portableActive = m_portableTransfer = transfer;
+        const auto release = [this, owned = std::weak_ptr(transfer)] {
+            if (const auto transfer = owned.lock(); transfer && transfer == m_portableTransfer) {
+                m_portableTransfer.reset();
+                m_portableRequester.clear();
+            }
+        };
+        connect(requester, &QObject::destroyed, this, release);
+        QTimer::singleShot(std::chrono::minutes(5), this, release);
+        return {{QStringLiteral("stage"), transfer->path()},
+            {QStringLiteral("operation"), QFileInfo(transfer->path()).fileName()}};
+    }
+
+    if (!m_portableTransfer || requester != m_portableRequester
+        || args.value(QStringLiteral("operation")).toString() != QFileInfo(m_portableTransfer->path()).fileName())
+        return error(CoreErrorCode::WrongOwner, "Portable transfer does not belong to this connection");
+    ImportPortable input;
+    try {
+        const auto file = [&](int i) {
+            const auto name = path(m_portableTransfer->filePath(QString::number(i)));
+            const auto info = StorePaths::privateFile(name);
+            if (!info || (info->st_mode & 0077))
+                throw StorePaths::Refusal(QFile::decodeName(name.c_str()), QStringLiteral("Portable transfer file is missing or unsafe"));
+            return name;
+        };
+        for (int i = 0; i < m_portableAncestors; ++i) input.ancestors.push_back(file(i));
+        input.file = file(m_portableAncestors);
+    } catch (const StorePaths::Refusal &refusal) {
+        return IpcSocket::portableError({CoreErrorCode::UnsafePath, refusal.what()});
+    }
+    auto reply = m_ipc->deferReply();
+    m_portableRequester.clear();
+    importPortable(requester, std::move(input),
+        [transfer = std::exchange(m_portableTransfer, {}), reply = std::move(reply)](auto result) mutable {
+            transfer.reset();
+            reply(result ? IpcSocket::portableReceipt(*result) : IpcSocket::portableError(result.error()));
+        });
+    return {};
+}

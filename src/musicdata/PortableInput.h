@@ -19,4 +19,10 @@ DocumentRead readPortableInput(const std::filesystem::path &tip,
     std::span<const std::filesystem::path> ancestors, RecordVisitor &visitor,
     const std::function<bool()> &cancelled = {}, const PortableInputLimits &limits = {});
 
+// Copy a regular source to a new mode-0600 spool and debit the aggregate
+// serialized budget. The recipient independently validates the spool.
+void copyPortableInput(const std::filesystem::path &source, const std::filesystem::path &destination,
+    std::uint64_t &remaining, const std::function<bool()> &cancelled = {},
+    std::uint64_t mztBytes = mztRouteSerializedLimit);
+
 }

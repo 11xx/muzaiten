@@ -9,6 +9,7 @@
 #include "domain/GenerationLease.h"
 #include "domain/HistoryRecords.h"
 #include "domain/PairProtocol.h"
+#include "domain/PortableExport.h"
 #include "domain/SourceIndexWriter.h"
 
 #include <QPointer>
@@ -746,6 +747,13 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CrossSto
         if (life) propagate();
     });
     return DomainRequest(cancelled);
+}
+
+CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ExportPortable command, ReadReply reply)
+{
+    return readPair(requester, [command = std::move(command)](const PairedRead &read, const auto &stop) {
+        return detail::storeResult([&] { detail::exportPortable(read, command, stop); });
+    }, std::move(reply));
 }
 
 CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ImportPortable command, PortableReply reply)
