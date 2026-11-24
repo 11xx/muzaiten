@@ -199,6 +199,7 @@ set(MUZAITEN_SOURCES
     src/db/SettingsStore.cpp
     src/db/SqlUtil.cpp
     src/db/WalCheckpointer.cpp
+    src/features/AnalysisSource.cpp
     src/features/FeatureStore.cpp
     src/features/FeatureStoreLock.cpp
     src/features/QualityRank.cpp
@@ -578,6 +579,7 @@ set(MUZAITEN_DB_SOURCES
 set(MUZAITEN_SQL_SOURCES src/db/SqlUtil.cpp src/db/WalCheckpointer.cpp)
 
 set(MUZAITEN_FEATURES_SOURCES
+    src/features/AnalysisSource.cpp
     src/features/FeatureStore.cpp
     src/features/FeatureStoreLock.cpp
     src/features/ProviderClient.cpp

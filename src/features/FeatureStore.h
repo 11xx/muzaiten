@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/ScanFile.h"
+
 #include <QHash>
 #include <QList>
 #include <QPair>
@@ -7,6 +9,8 @@
 #include <QString>
 #include <QStringList>
 #include <QVector>
+
+#include <memory>
 
 class FeatureStore final {
 public:
@@ -50,7 +54,16 @@ public:
         bool valid() const { return id >= 0 && vectorDimension > 0; }
     };
 
+    struct SelectedFile {
+        QString path;
+        qint64 size, mtime;
+        std::optional<ScanReadWitness> captured;
+    };
+
     explicit FeatureStore(const QString &path);
+    // Owns a read snapshot of the analysis store and the qualified paths in
+    // one selected catalogue cut. Open a new view for the next request.
+    std::unique_ptr<FeatureStore> forSelectedFiles(const QList<SelectedFile> &files) const;
     ~FeatureStore();
 
     FeatureStore(const FeatureStore &) = delete;
@@ -75,9 +88,16 @@ public:
 
 private:
     void close();
+    bool selectedPathCurrent(const QString &path) const;
 
     QString m_connectionName;
     QSqlDatabase m_db;
     int m_schemaVersion = -1;
     bool m_connectionAdded = false;
+    struct SelectedPaths {
+        QHash<QString, qint64> byPath;
+        QHash<QString, ScanReadWitness> witnessed;
+        QHash<qint64, QStringList> byGroup;
+    };
+    std::optional<SelectedPaths> m_selected;
 };

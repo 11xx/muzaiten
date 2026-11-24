@@ -94,6 +94,41 @@ The native orchestrator creates the complete schema. The optional provider
 writes only generation-scoped embeddings and neighbors while the native parent
 holds the feature-store lock.
 
+## Selected library source evidence
+
+Schema 5 can carry private provenance tables alongside the analysis rows.
+`analysis_file_sources` records the version of each file observed during analysis
+and the DSP revision that produced its per-file scalars. The source version
+includes device, inode, size, and nanosecond modification and change times.
+`analysis_scalar_adoptions` binds an imported v1 scalar row to its matching
+representative and source version. `analysis_embedding_sources` records the representative path and source version
+for an embedding in a particular semantic generation. `analysis_neighbor_graph`
+identifies generations with a completed graph. Vector or graph row changes
+invalidate the corresponding evidence until the writer publishes it again.
+
+The selected library confirms the file against its current placement and the
+analyzer's evidence. If the file moved, a bounded content read can locate the
+same source. For ordinary stereo PCM16 WAVE, the content key covers every
+interleaved left and right sample, the frame count and sample rate, so a valid
+retag can qualify. For other formats the key covers the entire file. A content
+read is limited to 64 MiB per file and 256 MiB per view. A file with a verifiable
+unchanged version can qualify without reading its payload. File, scalar,
+embedding and graph evidence is read from one SQLite snapshot.
+
+The current representative must agree with the source used for the retained
+analysis. DSP rows use the per-file extractor and revision. A compatible scalar pack
+adoption applies while its matched representative is current. An embedding must
+have a known active model, checkpoint digest, feature revision and dimension.
+The radio reads compatible rows from the completed cosine graph, up to its
+recorded top-k, and omits neighbors whose selected files or embeddings fail
+qualification. The surviving graph is a candidate list for radio.
+
+Schema-5 stores without source observations remain readable in the legacy
+profile. An explicit refresh before selecting Core records source evidence for
+eligible files it analyzes. Existing model output with no source observation
+requires a semantic refresh to become eligible. Selecting a generation never
+starts either refresh or writes the analysis database.
+
 ## Meta Keys
 
 - `schema_version`: `5`.

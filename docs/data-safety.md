@@ -238,6 +238,16 @@ possibly incomplete or unsynced. The export never removes whatever occupies the
 name at that point, so a file another process placed there survives. A later
 export without `--replace` refuses that file.
 
+### Local analysis retention and loss
+
+Keeping `features.sqlite` and its SQLite sidecars with the profile preserves
+source-qualified local analysis across Core and History selection. The file
+may contain local paths, content keys, audio fingerprints and embeddings.
+MLB, MZT and MHM do not carry that database. If it is lost, the file inventory,
+content groups, fingerprints, embeddings and neighbor graph must be rebuilt.
+A v1 scalar pack can restore compatible scalar measurements for matching
+representative decode hashes after the destination has indexed its files.
+
 ### Local scalar feature-pack files
 
 `muzaiten-features pack export|import FILE` exchanges local

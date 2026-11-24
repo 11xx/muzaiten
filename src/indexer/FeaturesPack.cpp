@@ -352,7 +352,16 @@ void adopt(QSqlDatabase db, const QList<QPair<qint64, QJsonObject>> &rows)
         for (const QString &key : scalarKeys) {
             updates.append(key + QStringLiteral(" = excluded.") + key);
         }
-        QSqlQuery query(db);
+        const bool recordSource = db.tables().contains(QStringLiteral("analysis_scalar_adoptions"));
+        QSqlQuery source(db), query(db);
+        if (recordSource) {
+            source.prepare(QStringLiteral(
+                "INSERT OR REPLACE INTO analysis_scalar_adoptions(content_group_id, path, file_version)"
+                " SELECT f.content_group_id, f.path, s.file_version FROM files f"
+                " JOIN analysis_file_sources s ON s.path = f.path"
+                " WHERE f.content_group_id = ? AND f.decode_hash = ? AND f.status = 'ok'"
+                " AND f.path = (SELECT MIN(path) FROM files WHERE content_group_id = f.content_group_id AND status = 'ok')"));
+        }
         query.prepare(QStringLiteral(
             "INSERT INTO features(content_group_id, %1, extractor, version) "
             "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
@@ -368,6 +377,11 @@ void adopt(QSqlDatabase db, const QList<QPair<qint64, QJsonObject>> &rows)
             query.bindValue(10, row.second.value(QStringLiteral("extractor")).toString());
             query.bindValue(11, row.second.value(QStringLiteral("version")).toString());
             execute(query);
+            if (recordSource) {
+                source.bindValue(0, row.first);
+                source.bindValue(1, row.second.value(QStringLiteral("decode_hash")).toString());
+                execute(source);
+            }
         }
         if (!db.commit()) {
             fail(4, QStringLiteral("Could not commit feature pack import."));

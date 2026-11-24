@@ -1,4 +1,5 @@
 #include "app/StoreGeneration.h"
+#include "features/AnalysisSource.h"
 #include "features/FeatureStoreIndexes.h"
 #include "features/FeatureStoreLock.h"
 #include "features/ProviderClient.h"
@@ -230,6 +231,7 @@ struct TimingAccumulator {
 };
 
 struct FileAnalysis {
+    QString sourceVersion, sourceKey;
     Candidate candidate;
     qint64 durationMs = -1;
     QString decodeHash;
@@ -787,6 +789,36 @@ void initSchema(QSqlDatabase &database)
                           " extractor TEXT NOT NULL,"
                           " version TEXT NOT NULL)"));
 
+    execSql(database, QStringLiteral(
+        "CREATE TABLE IF NOT EXISTS analysis_file_sources("
+        " path TEXT PRIMARY KEY, file_version TEXT NOT NULL, content_key TEXT, scalar_version TEXT)"));
+    execSql(database, QStringLiteral(
+        "CREATE INDEX IF NOT EXISTS idx_analysis_source_key ON analysis_file_sources(content_key)"));
+    execSql(database, QStringLiteral(
+        "CREATE TRIGGER IF NOT EXISTS analysis_source_file_insert AFTER INSERT ON files"
+        " BEGIN DELETE FROM analysis_file_sources WHERE path = NEW.path; END"));
+    execSql(database, QStringLiteral(
+        "CREATE TRIGGER IF NOT EXISTS analysis_source_file_update"
+        " AFTER UPDATE OF path, mtime, size, decode_hash, analyzed_at, status ON files"
+        " BEGIN DELETE FROM analysis_file_sources WHERE path = OLD.path; END"));
+    execSql(database, QStringLiteral(
+        "CREATE TRIGGER IF NOT EXISTS analysis_source_file_delete AFTER DELETE ON files"
+        " BEGIN DELETE FROM analysis_file_sources WHERE path = OLD.path; END"));
+    for (const auto &operation : {QStringLiteral("update"), QStringLiteral("delete")}) {
+        execSql(database, QStringLiteral(
+            "CREATE TRIGGER IF NOT EXISTS analysis_source_scalar_%1 AFTER %1 ON file_features"
+            " BEGIN UPDATE analysis_file_sources SET scalar_version = NULL WHERE path = OLD.path; END")
+            .arg(operation));
+    }
+    execSql(database, QStringLiteral(
+        "CREATE TABLE IF NOT EXISTS analysis_scalar_adoptions("
+        " content_group_id INTEGER PRIMARY KEY, path TEXT NOT NULL, file_version TEXT NOT NULL)"));
+    for (const auto &operation : {QStringLiteral("update"), QStringLiteral("delete")}) {
+        execSql(database, QStringLiteral(
+            "CREATE TRIGGER IF NOT EXISTS analysis_scalar_adoption_%1 AFTER %1 ON features"
+            " BEGIN DELETE FROM analysis_scalar_adoptions WHERE content_group_id = OLD.content_group_id; END")
+            .arg(operation));
+    }
     initSemanticSchema(database);
     createStoreIndexes(database);
 
@@ -872,11 +904,14 @@ std::pair<std::vector<Candidate>, int> splitPending(QSqlDatabase &database,
         qint64 mtime = 0;
         qint64 size = 0;
         qint64 groupId = -1;
+        QString version;
+        bool ok = false;
     };
     QHash<QString, KnownFile> known;
     QSqlQuery existing(database);
     if (!existing.exec(QStringLiteral(
-            "SELECT path, mtime, size, content_group_id FROM files"))) {
+            "SELECT f.path, f.mtime, f.size, f.content_group_id, s.file_version, f.status = 'ok'"
+            " FROM files f LEFT JOIN analysis_file_sources s ON s.path = f.path"))) {
         fail(existing.lastError().text());
     }
     while (existing.next()) {
@@ -884,6 +919,7 @@ std::pair<std::vector<Candidate>, int> splitPending(QSqlDatabase &database,
             existing.value(1).toLongLong(),
             existing.value(2).toLongLong(),
             existing.value(3).isNull() ? -1 : existing.value(3).toLongLong(),
+            existing.value(4).toString(), existing.value(5).toBool(),
         });
     }
 
@@ -892,14 +928,15 @@ std::pair<std::vector<Candidate>, int> splitPending(QSqlDatabase &database,
     for (const Candidate &candidate : candidates) {
         const auto it = known.constFind(candidate.path);
         if (it != known.constEnd() && it->mtime == candidate.mtime && it->size == candidate.size) {
-            ++skipped;
-        } else {
-            Candidate pendingCandidate = candidate;
-            if (it != known.constEnd()) {
-                pendingCandidate.previousGroupId = it->groupId;
+            const auto current = AnalysisSource::observe(candidate.path);
+            if (!it->ok || (current && it->version == AnalysisSource::version(*current))) {
+                ++skipped;
+                continue;
             }
-            pending.push_back(std::move(pendingCandidate));
         }
+        Candidate pendingCandidate = candidate;
+        if (it != known.constEnd()) pendingCandidate.previousGroupId = it->groupId;
+        pending.push_back(std::move(pendingCandidate));
     }
     return {pending, skipped};
 }
@@ -1252,6 +1289,7 @@ private:
 
 struct StagedInput {
     QByteArray bytes; // compressed file bytes; empty when ffmpeg opens the path
+    std::optional<ScanReadWitness> source;
     qint64 granted = 0; // budget held for these bytes
     bool ready = false; // the reader is done with this candidate
 };
@@ -1332,7 +1370,12 @@ void stageCandidates(const std::vector<Candidate> &pending, std::atomic_size_t &
             break;
         }
         if (readable) {
+            struct stat before {}, after {};
+            const auto source = fstat(file.handle(), &before) == 0 ? scanReadWitness(before) : std::nullopt;
             input.bytes = file.readAll();
+            if (source && fstat(file.handle(), &after) == 0 && source == scanReadWitness(after)
+                && source == AnalysisSource::observe(candidate.path) && input.bytes.size() == source->signature.size)
+                input.source = source;
             input.granted = size;
             if (input.bytes.isEmpty()) {
                 staging.consume(input);
@@ -1350,10 +1393,12 @@ void analyzeAdmitted(FileAnalysis &analysis, DecodeAllowance &allowance, Staging
     const Candidate &candidate = analysis.candidate;
     try {
         const auto decodeStarted = std::chrono::steady_clock::now();
+        auto source = AnalysisSource::observe(candidate.path);
         DecodedAudio decoded;
         if (staged != nullptr && !staged->bytes.isEmpty()) {
             try {
                 decoded = decodeCanonical(candidate.path, true, allowance, &staged->bytes);
+                source = staged->source;
                 analysis.decodeInput = QStringLiteral("pipe");
             } catch (const DecodeInterrupted &) {
                 throw;
@@ -1374,6 +1419,15 @@ void analyzeAdmitted(FileAnalysis &analysis, DecodeAllowance &allowance, Staging
         analysis.timings.decodeMs = elapsedMs(decodeStarted) - decoded.hashMs;
         analysis.durationMs = decoded.durationMs;
         analysis.decodeHash = decoded.decodeHash;
+        if (source && source->signature.size == candidate.size
+            && source->signature.mtimeSeconds == candidate.mtime) {
+            qint64 budget = AnalysisSource::maxFileBytes + 4096;
+            const auto key = AnalysisSource::contentKey(candidate.path, *source, budget);
+            if (source == AnalysisSource::observe(candidate.path)) {
+                analysis.sourceVersion = AnalysisSource::version(*source);
+                analysis.sourceKey = key;
+            }
+        }
 
         const auto dspStarted = std::chrono::steady_clock::now();
         analysis.scalars = Dsp::analyze(decoded.samples(), Dsp::kSampleRateHz);
@@ -1573,6 +1627,21 @@ void upsertFile(QSqlDatabase &database, const FileAnalysis &analysis)
     query.addBindValue(analysis.chromaprint.isEmpty() ? QVariant() : QVariant(analysis.chromaprint));
     query.addBindValue(QDateTime::currentSecsSinceEpoch());
     query.addBindValue(analysis.status);
+    execPrepared(query);
+}
+
+void writeAnalysisSource(QSqlDatabase &database, const FileAnalysis &analysis)
+{
+    if (analysis.sourceVersion.isEmpty()) return;
+    QSqlQuery query(database);
+    prepareOrFail(query, QStringLiteral(
+        "INSERT INTO analysis_file_sources(path, file_version, content_key, scalar_version) VALUES(?, ?, ?, ?)"
+        " ON CONFLICT(path) DO UPDATE SET file_version = excluded.file_version,"
+        " content_key = excluded.content_key, scalar_version = excluded.scalar_version"));
+    query.addBindValue(analysis.candidate.path);
+    query.addBindValue(analysis.sourceVersion);
+    query.addBindValue(analysis.sourceKey.isEmpty() ? QVariant() : QVariant(analysis.sourceKey));
+    query.addBindValue(QLatin1String(Dsp::kDspVersion));
     execPrepared(query);
 }
 
@@ -2236,6 +2305,7 @@ struct FeatureFillResult {
 
 struct FeatureAnalysis {
     StaleRep representative;
+    QString sourceVersion;
     std::optional<Dsp::ScalarFeatures> scalars;
     bool failed = false;
     // A failure because the decoded stream passed the per-track ceiling.
@@ -2254,7 +2324,10 @@ FeatureAnalysis analyzeFeatureRepresentative(const StaleRep &representative,
     FeatureAnalysis analysis;
     analysis.representative = representative;
     try {
+        const auto source = AnalysisSource::observe(representative.path);
         analysis.scalars = scalarsForRepresentative(representative, extracted, analysis.timings, gate, limits);
+        if (source && source == AnalysisSource::observe(representative.path))
+            analysis.sourceVersion = AnalysisSource::version(*source);
     } catch (const DecodeCanceled &) {
         analysis.canceled = true;
     } catch (const DecodeOversized &) {
@@ -2596,8 +2669,10 @@ FeatureFillResult ensureFeatureRows(QSqlDatabase &database,
     // Decode fallback for representatives without a fresh per-file row —
     // and the backfill: every decoded representative gets its file_features
     // row written here, so the next version bump's refresh copies instead.
-    QSqlQuery fileUpsert(database);
+    QSqlQuery fileUpsert(database), sourceUpsert(database);
     prepareFileFeaturesUpsert(fileUpsert);
+    prepareOrFail(sourceUpsert, QStringLiteral(
+        "UPDATE analysis_file_sources SET scalar_version = ? WHERE path = ? AND file_version = ?"));
     const auto completion = [&](FeatureAnalysis &&analysis, int processed, int) {
         result.processed = copiesDone + processed;
         result.timings.add(analysis.timings);
@@ -2613,6 +2688,12 @@ FeatureFillResult ensureFeatureRows(QSqlDatabase &database,
             bindScalarRow(upsert, analysis.representative.groupId, analysis.scalars);
             execPrepared(upsert);
             upsertFileFeatures(fileUpsert, analysis.representative.path, analysis.scalars);
+            if (!analysis.sourceVersion.isEmpty()) {
+                sourceUpsert.bindValue(0, QLatin1String(Dsp::kDspVersion));
+                sourceUpsert.bindValue(1, analysis.representative.path);
+                sourceUpsert.bindValue(2, analysis.sourceVersion);
+                execPrepared(sourceUpsert);
+            }
             ++result.written;
         }
         maybeEmit(result.processed == result.total);
@@ -3160,6 +3241,7 @@ QJsonObject runNativeRefresh(const RefreshOptions &options)
         upsertFile(database, analysis);
         if (analysis.status == QLatin1String("ok")) {
             upsertFileFeatures(fileFeaturesUpsert, analysis.candidate.path, analysis.scalars);
+            writeAnalysisSource(database, analysis);
         }
         ++scanned;
         ++uncommitted;
@@ -3681,8 +3763,9 @@ ProviderOptions parseProviderOptions(QStringList arguments, bool queryCommand)
     if (queryCommand && options.text.trimmed().isEmpty()) {
         failWithCode(2, QStringLiteral("query needs non-empty text"));
     }
-    const auto generation = StoreGeneration::process({options.featuresPath, statePath}, StoreGeneration::DomainSelection::Unavailable);
-    if (options.featuresPath.isEmpty()) options.featuresPath = generation.features();
+    const auto domain = queryCommand ? StoreGeneration::DomainSelection::Enabled : StoreGeneration::DomainSelection::Unavailable;
+    const auto generation = StoreGeneration::process({options.featuresPath, statePath}, domain);
+    if (options.featuresPath.isEmpty()) options.featuresPath = generation.features(false);
     options.statePath = statePath.isEmpty() ? generation.settings() : generation.inputFile(statePath);
     return options;
 }
