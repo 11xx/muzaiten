@@ -604,7 +604,12 @@ listener, whether the verified source header identifies its local listener
 all observed local and source listeners with roles (`local`, `source_local`,
 `foreign` or `unknown`), personal ratings and preferences (distinguishing
 equal scores, competing heads and causal resolution), foreign annotations that
-stay outside local ownership, and listen counts.
+stay outside local ownership, and listen counts. The `genre_curation` field
+shows which radio genre aliases and exclusions the activated library will use.
+A checkpoint that captured those settings supplies its complete set, including
+an explicit clear. `replace_prior` means this set differs from the existing
+library’s set. A checkpoint that omitted the setting preserves the existing
+set (`keep_prior`), or reports `uncaptured` if neither library has one.
 
 To activate a verified checkpoint into an existing isolated profile as a fresh
 generation while preserving the prior generation untouched:

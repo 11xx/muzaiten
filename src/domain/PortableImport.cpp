@@ -340,7 +340,8 @@ PortableImportOutcome admitPortable(const Database &core, const PortableStage &s
     if (!restore) recordExtensionSources(core, stage, stop, catalogue);
     admitSections(core, stage, stop, catalogue, result, restore != nullptr);
     if (restore) {
-        restoreCheckpointGenreSettings(core, stage, stop);
+        const auto curation = selectCheckpointGenreSettings(stage, restore->prior ? restore->prior->core : nullptr, stop);
+        installCheckpointGenreSettings(core, curation);
         restoreCheckpointRecords(core, stage, *restore, catalogue, result, stop);
         if (restore->prior) {
             mergePriorGeneration(core, *restore, catalogue, result, stop);

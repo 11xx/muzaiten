@@ -79,7 +79,10 @@ struct RestoreForeignAnnotationPreview {
     std::string origin;
 };
 
+enum class RestoreGenreCuration { Uncaptured, KeepPrior, UseCheckpoint, ReplacePrior };
+
 struct CheckpointRestorePreview {
+    RestoreGenreCuration genreCuration = RestoreGenreCuration::Uncaptured;
     std::string priorGeneration;
     std::string localListener;
     std::optional<std::string> sourceListener;

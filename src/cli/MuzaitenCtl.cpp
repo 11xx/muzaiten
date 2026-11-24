@@ -2407,7 +2407,9 @@ int runCheckpointPreview(const QStringList &args, const std::filesystem::path &s
         });
     }
 
+    static constexpr const char *genreChoices[] = {"uncaptured", "keep_prior", "use_checkpoint", "replace_prior"};
     const QJsonObject output{
+        {QStringLiteral("genre_curation"), QString::fromLatin1(genreChoices[static_cast<int>(result->genreCuration)])},
         {QStringLiteral("prior_generation"), QString::fromStdString(result->priorGeneration)},
         {QStringLiteral("local_listener"), QString::fromStdString(result->localListener)},
         {QStringLiteral("source_listener"), result->sourceListener

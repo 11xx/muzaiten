@@ -1,5 +1,6 @@
 #include "domain/CheckpointRestoreRecords.h"
 
+#include "domain/CheckpointGenreSettings.h"
 #include "domain/CheckpointInventory.h"
 #include "domain/CoreGraph.h"
 #include "domain/CorePlaylists.h"
@@ -1077,6 +1078,7 @@ CheckpointRestorePreview evaluateRestorePreview(const Database &priorCore, const
     std::string_view explicitListener, const PortableStop &stop)
 {
     CheckpointRestorePreview preview;
+    preview.genreCuration = selectCheckpointGenreSettings(stage, &priorCore, stop).disposition;
     preview.priorGeneration = priorMeta.localGeneration;
     preview.localListener = priorMeta.listener;
     preview.source = selection.manifest.lineage;

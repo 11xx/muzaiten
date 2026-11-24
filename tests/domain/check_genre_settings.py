@@ -208,6 +208,25 @@ with TemporaryDirectory(prefix="checkpoint-genres-") as scratch:
     cleared = cli(env, "checkpoint", "advance", checkpoints)
     inspect(files(checkpoints, cleared), empty)
 
+    # An older backup can omit genre curation; a captured empty set is an explicit clear.
+    for label, folder, point, disposition, expected in (
+        ("absent", old, absent, "keep_prior", {"aliases": [["local", "target"]], "ignored": ["noise"]}),
+        ("cleared", checkpoints, cleared, "replace_prior", empty),
+    ):
+        used = root / ("used-" + label)
+        current = restore(old, absent, used, empty, present=False)
+        cli(current, "genre-alias", "set", "local", "target")
+        cli(current, "radio-genre", "ignore", "noise")
+        previous = current["MUZAITEN_STORE_GENERATION"]
+        tip = point["segments"][-1]
+        choice = (folder, *lineage(point), tip["generation"], tip["sha256"], used)
+        preview = cli(None, "checkpoint", "preview", *choice, "--prior-generation", previous)
+        activated = cli(None, "checkpoint", "activate", *choice, previous, "recover-genre",
+                        "--own-library", "--keep-separate")
+        selection(env_for(used, activated["installed"]["installation"]), expected)
+        assert preview["genre_curation"] == disposition
+        selection(current, {"aliases": [["local", "target"]], "ignored": ["noise"]})
+
     source.rename(root / "disconnected")
     assert not source.exists()
     delta_env = restore(checkpoints, second, root / "delta", edited, retired=True)

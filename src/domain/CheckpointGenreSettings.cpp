@@ -2,6 +2,7 @@
 
 #include "core/GenreTags.h"
 #include "domain/CoreGraph.h"
+#include "domain/CoreSchema.h"
 #include "domain/HistoryRecords.h"
 #include "domain/PairProtocol.h"
 #include "domain/PortableStage.h"
@@ -185,11 +186,11 @@ GenreSettings decodeCheckpointGenreSettings(const Value &ext)
     return decodeSettings(*body);
 }
 
-void restoreCheckpointGenreSettings(const Database &db, const PortableStage &stage,
+GenreRecoveryChoice selectCheckpointGenreSettings(const PortableStage &stage, const Database *prior,
     const std::function<bool()> &cancelled)
 {
     Query rows(stage.rows(), "SELECT body,segment FROM incoming WHERE kind=?1 ORDER BY position", RowId(RecordKind::Ext));
-    std::optional<Value> latest;
+    std::optional<GenreSettings> latest;
     std::optional<RowId> segment;
     while (rows.next()) {
         checkCancelled(cancelled);
@@ -197,10 +198,24 @@ void restoreCheckpointGenreSettings(const Database &db, const PortableStage &sta
         if (textMember(ext, "kind") != checkpointGenreSettingsKind) continue;
         if (segment == rows.integer(1))
             fail(CoreErrorCode::Rejected, "Invalid checkpoint genre settings extension");
-        latest = encodeSettings(decodeCheckpointGenreSettings(ext));
+        latest = decodeCheckpointGenreSettings(ext);
         segment = rows.integer(1);
     }
-    if (latest) save(db, *latest);
+    std::optional<GenreSettings> local;
+    if (prior && pragma(*prior, "PRAGMA user_version") >= genreSettingsSchemaVersion)
+        local = readGenreSettings(*prior);
+    if (latest) {
+        const auto disposition = local && *latest != *local
+            ? RestoreGenreCuration::ReplacePrior : RestoreGenreCuration::UseCheckpoint;
+        return {disposition, std::move(latest)};
+    }
+    if (local) return {RestoreGenreCuration::KeepPrior, std::move(local)};
+    return {RestoreGenreCuration::Uncaptured, std::nullopt};
+}
+
+void installCheckpointGenreSettings(const Database &db, const GenreRecoveryChoice &choice)
+{
+    if (choice.settings) save(db, encodeSettings(*choice.settings));
 }
 
 }
