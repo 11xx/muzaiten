@@ -1,4 +1,4 @@
-"""Exercise native opening and migration of populated Core schemas 12 through 15 pairs."""
+"""Exercise native opening and migration of populated Core schemas 12 through 16 pairs."""
 
 from contextlib import closing
 from hashlib import sha256
@@ -18,7 +18,18 @@ def run(*args):
 MPD_TABLES = {"mpd_import_batches", "mpd_import_tracks", "mpd_catalogues"}
 
 
-def strip_mpd(db):
+PORTABLE_TABLES = ("ops_portable_proposal_record", "ops_portable_proposal", "ops_portable_order",
+                   "ops_portable_import", "ops_portable_inert", "ops_portable_occurrence_owner", "ops_portable_meaning")
+
+
+def strip_portable(db):
+    for name in PORTABLE_TABLES:
+        db.execute(f"DROP TABLE {name}")
+
+
+def strip_mpd(db, *, portable=True):
+    if portable:
+        strip_portable(db)
     db.execute("DROP VIEW published_mpd_catalogue")
     for name in ("mpd_catalogues", "mpd_import_tracks", "mpd_import_batches"):
         db.execute(f"DROP TABLE {name}")
@@ -40,10 +51,13 @@ def snapshot(directory, core_version, *, ignore_catalogue=False, include_playlis
                     assert db.execute("SELECT * FROM ops_queue_doc").fetchall() == []
                 if not include_playlists:
                     assert all(db.execute(f"SELECT * FROM {table}").fetchall() == [] for table in installed & playlists)
-                assert installed & MPD_TABLES == (MPD_TABLES if version == 16 else set())
-                if version == 16:
+                assert installed & MPD_TABLES == (MPD_TABLES if version >= 16 else set())
+                if version >= 16:
                     assert all(db.execute(f"SELECT * FROM {table}").fetchall() == [] for table in MPD_TABLES)
-            tables = installed - {"ops_queue_doc"} - MPD_TABLES
+                assert installed & set(PORTABLE_TABLES) == (set(PORTABLE_TABLES) if version >= 17 else set())
+                if version >= 17:
+                    assert all(db.execute(f"SELECT * FROM {table}").fetchall() == [] for table in PORTABLE_TABLES)
+            tables = installed - {"ops_queue_doc"} - MPD_TABLES - set(PORTABLE_TABLES)
             if not include_playlists:
                 tables -= playlists
             if ignore_catalogue:
@@ -87,10 +101,10 @@ with TemporaryDirectory(prefix="mzt-catalogue-migration-") as scratch:
     assert core.read_bytes() == held_bytes
     assert snapshot(directory, 13) == before
     run(caller, "--rating-publication-stamp", profile, generation)
-    assert snapshot(directory, 16) == before
-    run(caller, "--binding-migration-read", profile, generation, "16")
-    assert snapshot(directory, 16) == before
-    print("Core 13 to 16 preserved every previous row and both accepted witnesses")
+    assert snapshot(directory, 17) == before
+    run(caller, "--binding-migration-read", profile, generation, "17")
+    assert snapshot(directory, 17) == before
+    print("Core 13 to 17 preserved every previous row and both accepted witnesses")
 
     with closing(sqlite3.connect(core)) as db, db:
         strip_mpd(db)
@@ -101,7 +115,7 @@ with TemporaryDirectory(prefix="mzt-catalogue-migration-") as scratch:
     run(caller, "--binding-migration-read", profile, generation, "12")
     assert snapshot(directory, 12, ignore_catalogue=True) == before
     run(caller, "--rating-publication-stamp", profile, generation)
-    assert snapshot(directory, 16, ignore_catalogue=True) == before
+    assert snapshot(directory, 17, ignore_catalogue=True) == before
     print("Core 12 upgrade preserved every previous row and both accepted witnesses")
 
     # A native writer seeds a valid draft-4 header, occurrence and history.
@@ -120,8 +134,8 @@ with TemporaryDirectory(prefix="mzt-catalogue-migration-") as scratch:
     run(caller, "--binding-migration-read", profile, generation, "14")
     assert core.read_bytes() == held_bytes
     run(caller, "--rating-publication-stamp", profile, generation)
-    assert snapshot(directory, 16, include_playlists=True) == before
-    print("Core 14 to 16 preserved every previous row and both accepted witnesses")
+    assert snapshot(directory, 17, include_playlists=True) == before
+    print("Core 14 to 17 preserved every previous row and both accepted witnesses")
 
     with closing(sqlite3.connect(core)) as db, db:
         strip_mpd(db)
@@ -131,14 +145,25 @@ with TemporaryDirectory(prefix="mzt-catalogue-migration-") as scratch:
     run(caller, "--binding-migration-read", profile, generation, "15")
     assert core.read_bytes() == held_bytes
     run(caller, "--rating-publication-stamp", profile, generation)
-    assert snapshot(directory, 16, include_playlists=True) == before
-    print("Core 15 to 16 added an empty MPD catalogue and preserved rows and accepted witnesses")
+    assert snapshot(directory, 17, include_playlists=True) == before
+    print("Core 15 to 17 added an empty MPD catalogue and preserved rows and accepted witnesses")
+
+    with closing(sqlite3.connect(core)) as db, db:
+        strip_portable(db)
+        db.execute("PRAGMA user_version=16")
+    before = snapshot(directory, 16, include_playlists=True)
+    held_bytes = core.read_bytes()
+    run(caller, "--binding-migration-read", profile, generation, "16")
+    assert core.read_bytes() == held_bytes
+    run(caller, "--rating-publication-stamp", profile, generation)
+    assert snapshot(directory, 17, include_playlists=True) == before
+    print("Core 16 to 17 added empty interchange tables and preserved all held rows and witnesses")
 
     # Offline selected search reads the existing profile before any writer upgrades it.
     library = profile / "data" / "library.sqlite"
     with closing(sqlite3.connect(library)) as db, db:
         db.execute("DROP VIEW visible_mpd_tracks")
-        strip_mpd(db)
+        strip_mpd(db, portable=False)
         db.execute("DELETE FROM schema_migrations WHERE version=20")
         assert db.execute("SELECT max(version) FROM schema_migrations").fetchone() == (19,)
     before = sha256(library.read_bytes()).digest()

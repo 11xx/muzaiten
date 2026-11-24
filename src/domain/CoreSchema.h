@@ -21,7 +21,57 @@ inline constexpr int catalogueRevisionSchemaVersion = 13;
 inline constexpr int playlistSchemaVersion = 14;
 inline constexpr int queueSchemaVersion = 15;
 inline constexpr int mpdSchemaVersion = 16;
-inline constexpr int schemaVersion = mpdSchemaVersion;
+inline constexpr int portableSchemaVersion = 17;
+inline constexpr int schemaVersion = portableSchemaVersion;
+
+inline constexpr const char *portableSchema[] = {
+    R"(CREATE TABLE ops_portable_import(
+        digest BLOB PRIMARY KEY,
+        carrier INTEGER NOT NULL,
+        playlists INTEGER NOT NULL,
+        proposals INTEGER NOT NULL,
+        listens INTEGER NOT NULL,
+        core_frontier INTEGER NOT NULL,
+        history_frontier INTEGER NOT NULL
+    ) WITHOUT ROWID)",
+    R"(CREATE TABLE ops_portable_order(
+        playlist_rid INTEGER PRIMARY KEY REFERENCES playlist,
+        revision BLOB NOT NULL,
+        segment BLOB NOT NULL
+    ))",
+    R"(CREATE TABLE ops_portable_proposal(
+        playlist_rid INTEGER NOT NULL REFERENCES playlist,
+        digest BLOB NOT NULL,
+        header BLOB NOT NULL,
+        retired INTEGER NOT NULL CHECK(retired IN (0,1)),
+        PRIMARY KEY(playlist_rid,digest)
+    ) WITHOUT ROWID)",
+    R"(CREATE TABLE ops_portable_proposal_record(
+        playlist_rid INTEGER NOT NULL,
+        digest BLOB NOT NULL,
+        seq INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        body BLOB NOT NULL,
+        PRIMARY KEY(playlist_rid,digest,seq),
+        FOREIGN KEY(playlist_rid,digest) REFERENCES ops_portable_proposal
+    ) WITHOUT ROWID)",
+    R"(CREATE TABLE ops_portable_inert(
+        digest BLOB NOT NULL,
+        seq INTEGER NOT NULL,
+        carrier INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        body BLOB NOT NULL,
+        PRIMARY KEY(digest,seq)
+    ) WITHOUT ROWID)",
+    R"(CREATE TABLE ops_portable_occurrence_owner(
+        id TEXT PRIMARY KEY,
+        owner TEXT NOT NULL
+    ) WITHOUT ROWID)",
+    R"(CREATE TABLE ops_portable_meaning(
+        id TEXT PRIMARY KEY,
+        digest BLOB NOT NULL
+    ) WITHOUT ROWID)",
+};
 
 inline constexpr const char *queueSchema[] = {
     R"(CREATE TABLE ops_queue_doc(

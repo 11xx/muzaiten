@@ -770,6 +770,71 @@ CrossStoreOutcome PairProtocol::execute(CoreStore &core, const HistoryCall &hist
     return outcome(event->ref, receipt, replayed);
 }
 
+PortableImportOutcome PairProtocol::importPortable(CoreStore &core, const HistoryCall &history,
+    const PortableStage &stage, const PortableStop &stop)
+{
+    const auto &db = sql(core);
+    if (const auto receipt = portableReceipt(db, stage)) {
+        recover(core, history, stop);
+        return *receipt;
+    }
+
+    checkCancelled(stop);
+    recover(core, history, stop);
+    const bool pairedCommit = portableHasHistory(stage);
+    HistoryInstallation installation;
+    std::string historyFile;
+    history([&](HistoryStore &other) {
+        installation = checkedResult(other.installation());
+        if (pairedCommit) historyFile = sqlite3_db_filename(sql(other).get(), "main");
+    });
+
+    // SQLite's super-journal covers separate databases on one connection in
+    // rollback mode. Writer queues are reserved through detach and WAL restore.
+    // A pinned external read may defer the operation before any rows change.
+    const auto rollbackMode = [](const Database &database, const char *setting) {
+        Query mode(database, setting);
+        if (!mode.next() || mode.text(0) != "delete")
+            fail(CoreErrorCode::Busy, "A pinned snapshot is using the selected library");
+    };
+    bool historyRollback = false, coreRollback = false, attached = false;
+    const auto restore = [&] {
+        if (attached) db.exec("DETACH DATABASE imported_history");
+        if (coreRollback) db.configureWal(true);
+        if (historyRollback)
+            history([](HistoryStore &other) { sql(other).configureWal(true); });
+    };
+    PortableImportOutcome outcome;
+    try {
+        if (pairedCommit) {
+            history([&](HistoryStore &other) {
+                rollbackMode(sql(other), "PRAGMA journal_mode=DELETE");
+            });
+            historyRollback = true;
+            rollbackMode(db, "PRAGMA journal_mode=DELETE");
+            coreRollback = true;
+            write(db, "ATTACH DATABASE ?1 AS imported_history", historyFile);
+            attached = true;
+            rollbackMode(db, "PRAGMA imported_history.journal_mode=DELETE");
+            db.exec("PRAGMA imported_history.synchronous=FULL");
+        }
+        Transaction tx(db);
+        CatalogueCommit catalogue{};
+        outcome = admitPortable(db, stage, installation.writerOrigin, installation.frontier, attached, catalogue, stop);
+        recordStamp(db);
+        if (outcome.historyFrontier != installation.frontier)
+            write(db, "INSERT INTO imported_history.ops_stamp(token) VALUES(?1)", token());
+        checkCancelled(stop);
+        core.commitSources(tx, catalogue, stop);
+    } catch (...) {
+        restore();
+        throw;
+    }
+    restore();
+    recover(core, history);
+    return outcome;
+}
+
 PairedCut PairProtocol::cut(const CoreStore &core, const HistoryStore &history)
 {
     // Reads verify the witnesses on the pinned copies as well. A file

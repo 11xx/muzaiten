@@ -42,6 +42,7 @@ struct HistoryBatch {
     musicdata::Carrier carrier;
     std::span<const HistoryRecord> records;
     musicdata::ValueProfile profile = musicdata::ValueProfile::Muzaiten;
+    bool verifiedDocument = false;
 };
 
 struct HistoryCommit {

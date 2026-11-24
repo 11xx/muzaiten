@@ -748,6 +748,72 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CrossSto
     return DomainRequest(cancelled);
 }
 
+CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ImportPortable command, PortableReply reply)
+{
+    assertFrontend();
+    Q_ASSERT(!requester || requester->thread() == thread());
+    if (phase != Phase::Ready || importing)
+        return std::unexpected(admissionError(phase == Phase::Ready, bool(importing)));
+    if (command.ancestors.size() > musicdata::PortableInputLimits{}.ancestors)
+        return std::unexpected(CoreError{CoreErrorCode::ResourceRefused, "Too many bundle ancestors"});
+
+    const auto cancel = importing = std::make_shared<std::atomic_bool>(false);
+    const auto stop = [cancel, external = command.cancelled] {
+        return cancel->load() || (external && external->load());
+    };
+    const QPointer interest(requester ? requester : this);
+    const auto disconnect = requester && requester != this
+        ? QObject::connect(requester, &QObject::destroyed, this, [cancel] { cancel->store(true); })
+        : QMetaObject::Connection{};
+    const auto finish = [this, life = QPointer(this), interest, disconnect, reply = std::move(reply)]
+        (CoreResult<PortableImportOutcome> result) {
+        if (!life) return;
+        QObject::disconnect(disconnect);
+        importing.reset();
+        if (result && !result->replayed) {
+            notifyBindingEvidence();
+            notifyCatalogueChange();
+            if (result->playlists || result->proposals) {
+                if (playlistReceiver && playlistObserver) playlistObserver();
+                if (queueReceiver && queueObserver) queueObserver(true);
+            }
+        }
+        if (interest && reply) reply(std::move(result));
+        if (life) propagate();
+    };
+
+    using Stage = std::unique_ptr<detail::PortableStage>;
+    const auto prepared = std::make_shared<CoreResult<Stage>>();
+    lanes->reader.submit(this, {}, [prepared, command = std::move(command), stop](ReaderLane &) {
+        *prepared = detail::storeResult([&] { return std::make_unique<detail::PortableStage>(command, stop); });
+    }, [this, life = QPointer(this), prepared, stop, finish]
+        (auto, auto, Async::Status status, const Async::Error &error) {
+        if (!life) return;
+        if (status != Async::Status::Ok) return finish(std::unexpected(dispatcherError(error)));
+        if (!*prepared) return finish(std::unexpected(prepared->error()));
+        if (phase != Phase::Ready || stop())
+            return finish(std::unexpected(CoreError{CoreErrorCode::Cancelled, "Portable import cancelled"}));
+        if (pendingCore >= maxPending || pendingHistory >= maxPending)
+            return finish(std::unexpected(admissionError(true, true)));
+        ++pendingCore;
+        ++pendingHistory;
+        const auto result = std::make_shared<CoreResult<PortableImportOutcome>>();
+        lanes->pair(this, [prepared, stop, result](CoreStore *core, const PairProtocol::HistoryCall &peer) {
+            *result = detail::storeResult([&] {
+                if (!core) detail::fail(CoreErrorCode::Unopened, "Core writer lane is unavailable");
+                return PairProtocol::importPortable(*core, peer, *prepared->value(), stop);
+            });
+        }, [this, life, result, finish](auto, auto, Async::Status completed, const Async::Error &failed) {
+            if (!life) return;
+            --pendingCore;
+            --pendingHistory;
+            if (completed == Async::Status::Ok) finish(std::move(*result));
+            else finish(std::unexpected(dispatcherError(failed)));
+        });
+    });
+    return DomainRequest(cancel);
+}
+
 void DomainCoordinator::propagate()
 {
     // Idle propagation must not reserve History while an unrelated Core
@@ -902,6 +968,7 @@ void DomainCoordinator::stop(CoreError reason)
     phase = Phase::Closing;
     openingCancelled->store(true);
     if (reading) reading->store(true);
+    if (importing) importing->store(true);
     openingError = std::move(reason);
     stoppingLanes = 3;
     const auto stopped = [this, life = QPointer(this)] { if (life) laneStopped(); };

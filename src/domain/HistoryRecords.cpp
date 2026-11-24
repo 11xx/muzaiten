@@ -260,7 +260,7 @@ void Admission::add(const HistoryRecord &record)
             const auto subject = textMember(value, "subject");
             const auto owner = intern(sql, subject);
             write(sql, "INSERT INTO history_evidence VALUES(?1,?2,?3)", row, owner, textMember(value, "kind"));
-            if (assertionSubject(prefix(subject))) evidenceOwners.emplace(row, owner);
+            if (!batch.verifiedDocument && assertionSubject(prefix(subject))) evidenceOwners.emplace(row, owner);
         }
     }
     indexHistoryProvenance(sql, record.kind, value);

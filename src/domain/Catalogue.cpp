@@ -148,7 +148,7 @@ void Admission::references(RecordKind kind, const Value &body)
 {
     recordReferences(source.carrier, kind, body, [&](std::string_view id, ReferenceSlot) {
         const auto expected = prefix(id);
-        requireCatalogue(!oneOf(expected, "history|listen|occurrence|playlist|queue|version|revision|proposal|episode"),
+        requireCatalogue(source.verifiedDocument || !oneOf(expected, "history|listen|occurrence|playlist|queue|version|revision|proposal|episode"),
             "Reference belongs to another store or document");
         intern(id, expected);
     });
@@ -256,6 +256,8 @@ void Admission::indexEvidence(RowId rid, const Value &body)
     const auto owner = textMember(body, "subject");
     const auto kind = textMember(body, "kind");
     const auto subject = [&] {
+        if (source.verifiedDocument && !coreCatalogueOwnerKind(prefix(owner)))
+            return intern(owner, prefix(owner));
         if (kind != "rating-context/1") return anchor(owner);
         Query row(db, R"(SELECT i.rid FROM identity i JOIN annotation a USING(rid) WHERE i.public_id=?1)", owner);
         requireCatalogue(row.next(), "Rating context requires a held Core annotation");

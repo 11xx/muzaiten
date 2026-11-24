@@ -1,14 +1,10 @@
 #pragma once
 
 #include "domain/CoreSql.h"
+#include "domain/PortableCommands.h"
 #include "musicdata/PortableInput.h"
 
 namespace muzaiten::domain {
-
-struct ImportPortable {
-    std::filesystem::path file;
-    std::vector<std::filesystem::path> ancestors;
-};
 
 namespace detail {
 

@@ -43,13 +43,17 @@ try {
     format = readPortableInput(command.file, command.ancestors, *this, stop).carrier;
     flush();
 } catch (const BundleChainError &error) {
-    fail(CoreErrorCode::InvalidAncestry, error.cause);
+    const auto code = error.cause == "MLB-CHAIN" ? CoreErrorCode::InvalidAncestry
+        : error.cause == "FRAME-IO" ? CoreErrorCode::Storage : CoreErrorCode::Rejected;
+    fail(code, error.cause);
 } catch (const CodecError &error) {
     const std::string_view rule(error.what());
     if (rule == "RESOURCE-REFUSED") fail(CoreErrorCode::ResourceRefused, error.what());
     if (rule == "CANCELLED") fail(CoreErrorCode::Cancelled, error.what());
     if (rule == "FRAME-IO") fail(CoreErrorCode::Storage, error.what());
     throw;
+} catch (const std::bad_alloc &) {
+    fail(CoreErrorCode::ResourceRefused, "Portable import exceeds its staging memory limit");
 }
 
 void PortableStage::begin(Carrier)

@@ -100,6 +100,7 @@ struct CatalogueSource {
     std::string_view exportGeneration;
     std::string_view playlist;
     musicdata::ValueProfile profile = musicdata::ValueProfile::Muzaiten;
+    bool verifiedDocument = false;
 };
 
 struct CatalogueBatch {

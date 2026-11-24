@@ -221,7 +221,7 @@ enum class FileState {
     Sources = sourceSchemaVersion, FilePlacement = placementSchemaVersion, FileCapture = captureSchemaVersion,
     ScannerSource = scannerSourceSchemaVersion, FileBinding = bindingSchemaVersion, RatingIntent = ratingIntentSchemaVersion,
     CatalogueRevision = catalogueRevisionSchemaVersion, Playlist = playlistSchemaVersion, Queue = queueSchemaVersion,
-    Mpd = mpdSchemaVersion
+    Mpd = mpdSchemaVersion, Portable = portableSchemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -249,6 +249,7 @@ FileState diskFile(const fs::path &file)
     case playlistSchemaVersion: return FileState::Playlist;
     case queueSchemaVersion: return FileState::Queue;
     case mpdSchemaVersion: return FileState::Mpd;
+    case portableSchemaVersion: return FileState::Portable;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -291,6 +292,8 @@ int verifyInstallation(const Database &db, const GenerationId &generation)
         definitions.insert(std::begin(queueSchema), std::end(queueSchema));
     if (version >= mpdSchemaVersion)
         definitions.insert(std::begin(MpdCatalogue::Sql::schema), std::end(MpdCatalogue::Sql::schema));
+    if (version >= portableSchemaVersion)
+        definitions.insert(std::begin(portableSchema), std::end(portableSchema));
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
@@ -375,6 +378,9 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
     if (version < mpdSchemaVersion) {
         for (const auto *definition : MpdCatalogue::Sql::schema) db.exec(definition);
         if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Core schema upgrade cancelled");
+    }
+    if (version < portableSchemaVersion) {
+        for (const auto *definition : portableSchema) db.exec(definition);
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     }
     tx.commit();
@@ -404,6 +410,7 @@ void initialize(const Database &db, const GenerationId &generation)
         for (const auto *definition : playlistSchema) db.exec(definition);
         for (const auto *definition : queueSchema) db.exec(definition);
         for (const auto *definition : MpdCatalogue::Sql::schema) db.exec(definition);
+        for (const auto *definition : portableSchema) db.exec(definition);
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
         const auto listener = TypeId::mint("listener").format();
         const auto origin = TypeId::mint("origin").format();

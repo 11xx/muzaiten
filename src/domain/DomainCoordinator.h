@@ -2,6 +2,7 @@
 
 #include "domain/DomainCommands.h"
 #include "domain/HistoryCounts.h"
+#include "domain/PortableCommands.h"
 
 #include <QObject>
 #include <QPointer>
@@ -70,6 +71,7 @@ public:
     using Ready = std::function<void(CoreResult<void>)>;
     using CoreReply = std::function<void(CoreResult<CoreCommandOutcome>)>;
     using ListenReply = std::function<void(CoreResult<NativeListenOutcome>)>;
+    using PortableReply = std::function<void(CoreResult<PortableImportOutcome>)>;
     using CrossReply = std::function<void(CoreResult<CrossStoreOutcome>)>;
     using Scan = std::function<CoreResult<void>(const PairedRead &, const std::function<bool()> &)>;
     using FinishRead = std::function<CoreResult<void>(const PairedCut &, const std::function<bool()> &)>;
@@ -89,6 +91,7 @@ public:
     CoreResult<DomainRequest> submit(QObject *requester, HistoryRuntimeRecord event, Ready reply);
     CoreResult<DomainRequest> appendHistoryObservations(QObject *requester, std::vector<CatalogueItem> records,
         std::function<void(CoreResult<HistoryCommit>)> reply);
+    CoreResult<DomainRequest> submit(QObject *requester, ImportPortable command, PortableReply reply);
     CoreResult<DomainRequest> submit(QObject *requester, CrossStoreCommand command, CrossReply reply);
 
     CoreResult<DomainRequest> submitMpdImport(QObject *requester, MpdCatalogue::Step step,
@@ -159,7 +162,7 @@ private:
     unsigned pendingCore = 0, pendingHistory = 0, pendingScans = 0;
     std::size_t pendingScanBytes = 0;
     bool propagationQueued = false, propagationNeeded = false;
-    std::shared_ptr<std::atomic_bool> reading;
+    std::shared_ptr<std::atomic_bool> reading, importing;
     std::vector<std::function<void()>> closeCallbacks;
     CoreError openingError{CoreErrorCode::Cancelled, "Generation owner closed during startup"};
 };
