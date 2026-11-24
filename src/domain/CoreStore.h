@@ -348,6 +348,7 @@ public:
     CoreResult<bool> hasOwnOriginTrust(std::string_view origin) const;
     CoreResult<std::optional<std::string>> observationIdentity(const ExtensionCatalogue::ObservationIdentity &key) const;
     CoreResult<std::optional<Holding>> find(std::string_view id) const;
+    CoreResult<bool> holdsOccurrence(std::string_view id) const;
     CoreResult<std::vector<Holding>> evidenceFor(std::string_view subject, std::string_view kind,
         unsigned limit) const;
     CoreResult<std::vector<Holding>> extensionsAbout(std::string_view subject, unsigned limit) const;

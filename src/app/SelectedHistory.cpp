@@ -151,7 +151,11 @@ void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const Q
         };
         if (track.localCatalogue)
             command.recording = held(track.localCatalogue->recording, "recording");
-        command.occurrence = held(track.queueOccurrenceId, "occurrence");
+        if (!track.queueOccurrenceId.isEmpty()) {
+            const auto id = track.queueOccurrenceId.toStdString();
+            if (const auto occurrence = core->holdsOccurrence(id); occurrence && *occurrence)
+                command.occurrence = id;
+        }
         auto source = object();
         if (track.localFile) {
             if (const auto file = held(track.localFile->id, "file"); !file.empty())

@@ -76,8 +76,10 @@ Citation lookup returns original target IDs in record order.
 The client mints a `listen` ID for each observed play. Submit a `ListenCommand` with that ID,
 canonical event time, and the track's display snapshot. An unassociated track
 can omit the recording. Each supplied recording, file, listing, connection or
-occurrence must be held in Core. History records the local listener's native lineage
-on its first successful play.
+occurrence must be held in Core. A former place or a place in a retired section
+remains a valid witness to completed playback. Live playback selection checks
+current membership separately. History records the local listener's native
+lineage on its first successful play.
 
 History commits the lineage if needed, listen, indexes, frontier and
 command outcome in one transaction. An exact retry returns the original

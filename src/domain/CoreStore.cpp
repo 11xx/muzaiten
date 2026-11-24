@@ -1586,6 +1586,20 @@ CoreResult<std::optional<Holding>> CoreStore::find(std::string_view id) const
     });
 }
 
+CoreResult<bool> CoreStore::holdsOccurrence(std::string_view id) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < playlistSchemaVersion) return false;
+        // Former places and places in retired sections still identify a
+        // historical witness. Playback selection checks current membership.
+        return Query(db->sql, R"(SELECT 1 FROM identity i
+            JOIN occurrence o ON o.occurrence_rid=i.rid
+            JOIN playlist p ON p.playlist_rid=o.playlist_rid
+            WHERE i.public_id=?1)", id).next();
+    });
+}
+
 CoreResult<std::vector<Holding>> CoreStore::evidenceFor(std::string_view subject, std::string_view kind,
     unsigned limit) const
 {

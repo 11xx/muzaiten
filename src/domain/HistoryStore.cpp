@@ -450,7 +450,11 @@ CoreResult<NativeListenOutcome> HistoryStore::append(const NativeListen &command
         checkRecordShape(RecordKind::Listen, body, command.occurrence.empty() ? Carrier::Mhm : Carrier::Mlb, ValueProfile::Muzaiten);
         checkSemanticRecord(RecordKind::Listen, body);
         if (!command.recording.empty()) checkHeld(core, command.recording, "recording");
-        if (!command.occurrence.empty()) checkHeld(core, command.occurrence, "occurrence");
+        if (!command.occurrence.empty()) {
+            checkIdentity(command.occurrence, "occurrence");
+            if (!checkedResult(core.holdsOccurrence(command.occurrence)))
+                fail(CoreErrorCode::Unheld, "Native listen needs a held Core occurrence");
+        }
         for (const auto kind : {"file", "listing", "connection"}) {
             if (const auto *id = get<std::string>(member(member(body, "source"), kind)))
                 checkHeld(core, *id, kind);
