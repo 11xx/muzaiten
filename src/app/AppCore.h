@@ -60,6 +60,7 @@ class QRandomGenerator;
 class QThread;
 class SettingsStore;
 class WalCheckpointer;
+class RecoveryFolder;
 
 // AppCore and its returned services are confined to the owning runtime thread.
 class AppCore final : public QObject {
@@ -102,6 +103,7 @@ public:
     void beginShutdown(std::function<void(bool)> done,
                        std::chrono::milliseconds budget = std::chrono::milliseconds(5000));
     void setFrontendAvailable(bool available);
+    RecoveryFolder *recoveryFolder() const { return m_recoveryFolder; }
     // Persists the queue and radio session a closing window owns.
     void saveWindowState();
     // Drops retained store pages once the frontend that asked for them is
@@ -324,6 +326,7 @@ public slots:
 private:
     friend class RuntimeHost;
     QPointer<muzaiten::domain::DomainCoordinator> m_catalogueOwner;
+    RecoveryFolder *m_recoveryFolder = nullptr;
 
     QStringList m_storageWarnings;
     // Counts the frontend shows the runtime has accepted; a release reports the

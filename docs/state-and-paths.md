@@ -225,6 +225,17 @@ queues continue. A pinned read can defer publication. Ordinary imports
 carry foreign assertions with their original trust scope and keep recovery
 configuration inert.
 
+The selected desktop stores its recovery choice in
+`state/recovery-<installation>.json` under the isolated profile. The file
+holds the explicit opt-out or the chosen folder, its identity marker, and
+the last reported verified cut. The recovery folder is outside application
+data, cache, state and configuration. Its private marker lets the app
+distinguish the chosen folder from an empty directory left at a disconnected
+mount point. The marker and folder must be accessible before any write.
+This choice belongs to the local installation and is outside portable
+exports and checkpoint payloads. A newly restored generation has its own
+choice.
+
 Semantic policy lives in `state.sqlite` under
 `analysis.semantic.enabled` (default `false`),
 `analysis.semantic.providerPath` (default automatic), and

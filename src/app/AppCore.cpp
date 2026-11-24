@@ -1,6 +1,7 @@
 #include "app/AppCore.h"
 
 #include "domain/DomainCoordinator.h"
+#include "app/RecoveryFolder.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
@@ -788,6 +789,7 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
 {
     if (m_shutdownStarted) return;
     m_shutdownStarted = true;
+    if (m_recoveryFolder) m_recoveryFolder->stop();
     m_scrobbleSessions->invalidateAll();
     m_quitting = true;
     ++m_radioRequestId;

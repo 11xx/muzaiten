@@ -10,6 +10,11 @@
 - The player bar and right sidebar show the active service queue item's
   verified cover, including when the service catalogue is closed.
 
+- The selected isolated desktop can keep recovery points in a folder chosen
+  from **Settings → Recovery folder…**. The dialog reports the last verified
+  cut, unavailable storage, and newer work awaiting protection. It also
+  exports standalone recovery files and opens verified points for inspection
+  or restore into an isolated installation.
 - Isolated Core and History generations support private, verified recovery
   checkpoints. The offline CLI can advance and verify a chain and compact it
   when the holdings fit a standalone root. Interrupted attempts are reclaimed

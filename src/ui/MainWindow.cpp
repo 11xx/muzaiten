@@ -1,4 +1,5 @@
 #include "ui/MainWindow.h"
+#include "ui/RecoveryFolderDialog.h"
 
 #include "domain/DomainCommands.h"
 #include "runtime/LocalCatalogue.h"
@@ -1179,6 +1180,10 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         m_state->setSetting(QStringLiteral("tray.alwaysVisible"), enabled ? QStringLiteral("true") : QStringLiteral("false"));
     });
     connect(m_playerBar, &PlayerBar::trackInfoPaneVisibleChanged, this, &MainWindow::applyTrackInfoPaneVisible);
+    m_playerBar->setRecoveryFolderAvailable(bool(m_core->environment().localCatalogue));
+    connect(m_playerBar, &PlayerBar::recoveryFolderRequested, this, [this] {
+        RecoveryFolderDialog::open(*m_core, this);
+    });
     connect(m_playerBar, &PlayerBar::trackInfoPaneSettingsRequested, this, &MainWindow::configureTrackInfoPanel);
     connect(m_playerBar, &PlayerBar::albumArtResolutionRequested, this, &MainWindow::configureAlbumArtResolution);
     connect(m_playerBar, &PlayerBar::artworkCacheRequested, this, &MainWindow::configureArtworkCache);

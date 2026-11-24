@@ -189,6 +189,7 @@ signals:
     void scanProgress(ScanProgress value);
     void scanFinished(ScanOutcome value);
     void localCatalogueChanged();
+    void recoveryFolderChanged();
     void scanBusyChanged(bool busy);
     void libraryChanged();
     void playlistsChanged();

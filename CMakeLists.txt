@@ -302,6 +302,8 @@ set(MUZAITEN_SOURCES
     src/ui/LinkRootsDialog.cpp
     src/ui/ListeningHistoryPanel.cpp
     src/ui/MainWindow.cpp
+    src/ui/RecoveryFolderDialog.cpp
+    src/ui/CheckpointRestoreDialog.cpp
     src/ui/ScanController.cpp
     src/ui/ScrobblersPanel.cpp
     src/ui/ScrobblingDialog.cpp
@@ -786,6 +788,8 @@ set(MUZAITEN_UI_APP_SOURCES
     src/ui/ArtistSidebar.cpp
     src/ui/FileExplorerView.cpp
     src/ui/MainWindow.cpp
+    src/ui/RecoveryFolderDialog.cpp
+    src/ui/CheckpointRestoreDialog.cpp
     src/ui/PlayerBar.cpp
     src/ui/QueueSnapshotStore.cpp
     src/ui/RadioCustomizationDialog.cpp
@@ -813,6 +817,7 @@ endif()
 
 set(MUZAITEN_RUNTIME_SOURCES
     src/app/PortableIpc.cpp
+    src/app/RecoveryFolder.cpp
     src/app/AppCore.cpp
     src/app/SelectedHistory.cpp
     src/app/RadioPreparation.cpp
