@@ -78,6 +78,9 @@ def verify_spool_scope(root, env):
         stranger.settimeout(3)
         uploader.connect(address)
         stranger.connect(address)
+        wrong_generation = request(stranger, "portable-prepare",
+                                   {"store_generation": "another-generation", "ancestors": 0})
+        assert wrong_generation["code"] == "wrong-owner"
         offer = request(uploader, "portable-prepare", args | {"ancestors": 0})
         assert offer["ok"]
         assert request(stranger, "portable-import", args | {"operation": offer["operation"]})["code"] == "wrong-owner"
@@ -103,7 +106,7 @@ def live_fixture(root, env, file, first, last, playlist_id, directory):
             verify_spool_scope(root, env)
             result = command(env, "import", file)
             assert result["playlists"] == 1 and not result["replayed"], result
-            assert not list((root / "state").glob("portable-transfer-*"))
+            assert not list((root / "state" / "portable-transfers").glob("portable-transfer-*"))
             output = directory / "live-export.mzt"
             command(env, "export", "playlist", playlist_id, output)
             verify(output)

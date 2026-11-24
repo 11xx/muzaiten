@@ -13,6 +13,10 @@
 #include <QTemporaryDir>
 #include <QTimer>
 
+#include <cerrno>
+#include <sys/stat.h>
+#include <unistd.h>
+
 namespace {
 using namespace muzaiten::domain;
 constexpr auto prefix = "portable-transfer-";
@@ -109,22 +113,41 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
         if (count < 0 || std::size_t(count) > muzaiten::musicdata::PortableInputLimits{}.ancestors)
             return error(CoreErrorCode::ResourceRefused, "Too many bundle ancestors");
 
-        QDir state(AppPaths::stateDir(m_stores.profile(), true));
-        // A killed instance can leave one spool. The socket owner is the
-        // only process that allocates a transfer directory in this profile.
-        for (const auto &name : state.entryList({QString::fromLatin1(prefix) + QLatin1Char('*')},
+        const QDir state(AppPaths::stateDir(m_stores.profile(), true));
+        const auto directory = state.filePath(QStringLiteral("portable-transfers"));
+        const auto name = path(directory);
+        if (::mkdir(name.c_str(), 0700) != 0 && errno != EEXIST)
+            return error(CoreErrorCode::Storage, "Cannot create the portable transfer directory");
+        struct stat info{};
+        if (::lstat(name.c_str(), &info) != 0 || !S_ISDIR(info.st_mode) || info.st_uid != geteuid()
+            || (info.st_mode & 0077))
+            return error(CoreErrorCode::UnsafePath, "Unsafe portable transfer directory");
+
+        // The socket owner is the only allocator under this directory.
+        // An interrupted transfer can leave its numbered payloads behind.
+        const QDir transfers(directory);
+        for (const auto &entry : transfers.entryList({QString::fromLatin1(prefix) + QStringLiteral("??????")},
                 QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks)) {
-            if (!QDir(state.filePath(name)).removeRecursively())
+            const QDir interrupted(transfers.filePath(entry));
+            for (const auto &file : interrupted.entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden)) {
+                bool numeric = false;
+                const auto number = file.fileName().toInt(&numeric);
+                if (!numeric || number < 0 || std::size_t(number) > muzaiten::musicdata::PortableInputLimits{}.ancestors
+                    || file.fileName() != QString::number(number) || !file.isFile() || file.isSymLink()
+                    || !QFile::remove(file.absoluteFilePath()))
+                    return error(CoreErrorCode::Storage, "Cannot clear the interrupted portable transfer");
+            }
+            if (!transfers.rmdir(entry))
                 return error(CoreErrorCode::Storage, "Cannot clear the interrupted portable transfer");
         }
-        auto transfer = std::make_shared<QTemporaryDir>(state.filePath(QString::fromLatin1(prefix) + QStringLiteral("XXXXXX")));
+        auto transfer = std::make_shared<QTemporaryDir>(transfers.filePath(QString::fromLatin1(prefix) + QStringLiteral("XXXXXX")));
         if (!transfer->isValid())
             return error(CoreErrorCode::Storage, "Cannot create a private portable transfer");
         m_portableAncestors = count;
         m_portableRequester = requester;
         m_portableActive = m_portableTransfer = transfer;
         const auto release = [this, owned = std::weak_ptr(transfer)] {
-            if (const auto transfer = owned.lock(); transfer && transfer == m_portableTransfer) {
+            if (const auto current = owned.lock(); current && current == m_portableTransfer) {
                 m_portableTransfer.reset();
                 m_portableRequester.clear();
             }

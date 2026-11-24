@@ -3559,8 +3559,12 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
 
     if (args.contains(QStringLiteral("store_generation"))
         && (!m_selectedHistory || args.value(QStringLiteral("store_generation")).toString()
-            != QString::fromStdString(m_selectedHistory->corePath().generationId().text())))
-        return error(QStringLiteral("The running instance has a different store generation"));
+            != QString::fromStdString(m_selectedHistory->corePath().generationId().text()))) {
+        auto mismatch = error(QStringLiteral("The running instance has a different store generation"));
+        if (command.startsWith(QLatin1String("portable-")))
+            mismatch.insert(QStringLiteral("code"), QStringLiteral("wrong-owner"));
+        return mismatch;
+    }
     if (m_shutdownStarted && command != QStringLiteral("status"))
         return error(QStringLiteral("Runtime is shutting down"));
     if (command == QLatin1String("portable-prepare") || command == QLatin1String("portable-import")
