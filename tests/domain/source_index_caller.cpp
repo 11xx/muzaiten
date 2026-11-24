@@ -1740,8 +1740,8 @@ void useRatingReview(ScanRuntime &runtime, const QString &file, const QString &a
     }
     const auto &environment = runtime.caller.environment();
     const LibraryReader::Paths paths{environment.libraryPath, environment.playlistPath,
-        environment.historyPath, environment.featuresPath};
-    LibraryReader reader(paths);
+        environment.historyPath, environment.featuresPath, environment.selectedHistory, environment.scrobbleDelivery};
+    LibraryReader reader(paths, environment.localCatalogue, nullptr);
     LibraryWriter writer(paths);
     ArtworkCache artwork(QDir(AppPaths::cacheDir()).filePath(u"artwork.sqlite"_s));
     bool readerStopped = false, writerStopped = false, artworkStopped = false;
