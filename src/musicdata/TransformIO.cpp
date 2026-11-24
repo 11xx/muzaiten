@@ -13,6 +13,13 @@ void checkCancellation(const std::function<bool()> &cancelled)
     requireRule(!cancelled || !cancelled(), "CANCELLED");
 }
 
+void checkOutputIo(bool ok)
+{
+    if (ok) return;
+    const int code = errno;
+    throw CodecError(code == ENOSPC || code == EDQUOT || code == EFBIG ? "RESOURCE-REFUSED" : "TRANSFORM-IO");
+}
+
 }
 
 void TransformContext::checkpoint() const
@@ -91,7 +98,7 @@ OutputStage::OutputStage(const std::filesystem::path &target, TransformContext &
         : destination.has_parent_path() ? destination.parent_path() : std::filesystem::path(".");
     auto pattern = (directory / ".mdm-stage-XXXXXX").string();
     const int fd = ::mkostemp(pattern.data(), O_CLOEXEC);
-    requireRule(fd >= 0, "TRANSFORM-IO");
+    checkOutputIo(fd >= 0);
     try {
         file = ::fdopen(fd, "w+b");
         requireRule(file != nullptr, "TRANSFORM-IO");
@@ -127,7 +134,7 @@ std::streamsize OutputStage::xsputn(const char *data, std::streamsize size)
     const auto &limits = context.options.limits;
     auto &written = context.report.stagedBytes;
     requireRule(!sealed && bytes <= limits.stageBytes - written, "RESOURCE-REFUSED");
-    requireRule(std::fwrite(data, 1, static_cast<std::size_t>(size), file) == bytes, "TRANSFORM-IO");
+    checkOutputIo(std::fwrite(data, 1, static_cast<std::size_t>(size), file) == bytes);
     written += bytes;
     return size;
 }
@@ -155,7 +162,7 @@ OutputStage::int_type OutputStage::underflow()
 void OutputStage::seal()
 {
     if (!sealed) {
-        requireRule(std::fflush(file) == 0, "TRANSFORM-IO");
+        checkOutputIo(std::fflush(file) == 0);
         sealed = true;
     }
 }
@@ -176,7 +183,7 @@ void OutputStage::publish(std::ostream *destinationStream)
     seal();
     context.checkpoint();
     if (!destinationStream)
-        requireRule(::fsync(::fileno(file)) == 0, "TRANSFORM-IO");
+        checkOutputIo(::fsync(::fileno(file)) == 0);
     if (destinationStream) {
         // No document or resource refusal can follow the start of stdout publication.
         rewind();
@@ -193,7 +200,7 @@ void OutputStage::publish(std::ostream *destinationStream)
         requireRule(bool(*destinationStream), "TRANSFORM-IO");
     }
     const auto closed = std::fclose(std::exchange(file, nullptr));
-    requireRule(closed == 0, "TRANSFORM-IO");
+    checkOutputIo(closed == 0);
     if (!destinationStream) {
         context.checkpoint();
         if (::link(temporary.c_str(), destination.c_str()) != 0)

@@ -1,0 +1,46 @@
+#pragma once
+
+#include "domain/Checkpoint.h"
+#include "domain/CoreSql.h"
+#include "musicdata/TransformRecords.h"
+
+namespace muzaiten::domain::detail {
+
+class CheckpointInventory final : public musicdata::RecordVisitor {
+public:
+    enum Side : RowId { Held, Previous };
+    CheckpointInventory(const std::filesystem::path &file, std::uint64_t budget);
+
+    CheckpointLineage capture(const PairedRead &read, CheckpointMode mode, const CheckpointLimits &limits,
+        CheckpointMetrics &metrics, const std::function<bool()> &cancelled, const CheckpointProgress &progress);
+
+    void replay(const std::function<void(musicdata::RecordVisitor &)> &read);
+    void begin(musicdata::Carrier) override;
+    void record(musicdata::Carrier, musicdata::RecordKind kind, const musicdata::Value &body,
+        musicdata::ByteView raw) override;
+    void finish(const musicdata::Digest &) override {}
+
+    musicdata::Digest writeDocument(std::ostream &output, Side side, const CheckpointManifest &manifest,
+        const musicdata::BundleRecoveryPoint *base, CheckpointMetrics &metrics, const std::function<bool()> &cancelled);
+    std::uint64_t bytes() const;
+    bool compareAdvance(const std::function<bool()> &cancelled);
+
+private:
+    void shared(Side side, musicdata::RecordKind kind, const musicdata::Value &body, musicdata::ByteView raw);
+    void section(Side side, std::string_view playlist, musicdata::RecordKind kind, RowId seq,
+        std::string_view order, musicdata::ByteView raw);
+    void holding(musicdata::RecordKind kind, std::string_view id, musicdata::ByteView body);
+    void rememberOccurrence(const musicdata::Value &listen);
+    void archivePlace(std::string_view playlist, musicdata::RecordKind kind, RowId seq, musicdata::ByteView raw);
+    void collectSections(const Database &core, const std::function<void()> &check);
+    void collectRuntime(const Database &history, const std::function<void()> &check);
+    void collectTrust(const Database &core, const std::function<void()> &check);
+
+    Database db;
+    std::string previousSection;
+    RowId previousSeq = 0;
+};
+
+musicdata::Value checkpointFrontier(const CheckpointManifest &manifest);
+
+}

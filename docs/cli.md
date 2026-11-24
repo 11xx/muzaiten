@@ -443,3 +443,21 @@ the exact keys, NULL handling, report fields and rejection rules.
   subcommands). See [playlist-import-jsonl.md](playlist-import-jsonl.md).
 - `muzaiten-features-clap` — optional protocol provider installed separately.
   It is not a human-facing CLI; invoke it through `muzaiten-features`.
+
+## Private recovery checkpoints
+
+`muzaitenctl checkpoint advance /absolute/private-folder` captures the selected
+isolated Core and History generation. Use an existing owner-only folder and the
+same isolated environment used for offline library commands. The desktop owner
+must be closed to let the offline command acquire the generation lease.
+The command prints the published frontiers, generation digests and capture metrics
+as JSON. An unchanged cut reuses its existing manifest.
+
+`muzaitenctl checkpoint compact /absolute/private-folder` consolidates the
+published chain into a standalone root. It preserves the protected cut and
+retains the prior immutable segments.
+
+`muzaitenctl checkpoint verify /absolute/private-folder INSTALLATION CORE_ORIGIN HISTORY_ORIGIN`
+uses the lineage in the publication reply to verify the exact chain from a
+fresh process. Neither source database is required. Resource refusal exits
+with status 3. The checkpoint commands provide read and publication operations.

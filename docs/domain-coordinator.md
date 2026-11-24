@@ -496,3 +496,51 @@ conflict. Catalogue exports carry no executable operation or authority.
 The runtime schedules work from edits, explicit resolution and startup.
 The paired owner serializes edits, claims, cancellations and the
 filesystem operation. Verifying audio bytes runs on the file lane.
+
+## Paired recovery checkpoints
+
+The isolated checkpoint caller reserves the paired writer queues through both
+snapshot pins. The bounded scan runs after admission resumes. It copies the
+pinned portable holdings into private indexed scratch, then closes both
+snapshots before encoding or verifying the MLB. A cut with unsettled or
+quarantined paired work refuses publication. Its frontier describes the
+holdings present at the cut. Subsequent writer acknowledgements can advance
+the live stores beyond that point.
+
+The private draft-4 MLB carries Core and History records, including source
+observations and their causal claims, active sections and explicit retirement
+markers. A section preserves occurrence IDs, duplicate recordings, display
+and cue fields, current order, former places and revision controls. The
+private section member `org.muzaiten.recovery-queue.v1` stores the queue role,
+key, display name, original source, cursor, save time and ring coordinates.
+Retired sections carry their identity and revision without a body. Private
+`org.muzaiten.recovery-retired-section-row/1` records retain their former
+section bodies as archival data. Personal
+`org.muzaiten.recovery-listen-occurrence/1` records retain playback's original
+occurrence IDs even when that section retires or no longer holds the place.
+
+The private configuration `org.muzaiten.recovery-trust/1` records installation
+trust bases as data. A later configuration replaces it by chain position.
+Personal `org.muzaiten.recovery-event-…/1` configurations carry selected
+play, queue-removal, radio-pick and forget-behavior observations in History
+sequence order. Their JSON data preserves known observation fields and
+keeps local path references. Playback URLs, credentials, private command
+receipts, raw native playback snapshots, delivery obligations, live source routing, caches and approval
+state are outside the inventory. Verifying a checkpoint grants no trust or
+delivery authority.
+
+Each installation and pair of writer origins has its own folder. The
+manifest names the exact segment chain and stores both source frontiers and
+the settled pair sequence. A segment becomes immutable after verification,
+file sync and no-replace publication. The directory is synced before the
+manifest is atomically replaced and synced. A failed directory sync at the
+manifest boundary is reported as uncertain and the visible manifest is
+reread. The previous manifest and its immutable segments remain available.
+
+Delta selection compares canonical bodies against the last verified chain,
+including changes at existing identities. Compaction verifies and publishes
+a standalone representation of the previously published cut, including its
+effective configuration and retirements. Its capture time stays with the
+source cut. Resource refusal, cancellation and pre-manifest I/O errors
+preserve the prior published point. A chain can contain up to sixteen
+segments before it requires compaction.

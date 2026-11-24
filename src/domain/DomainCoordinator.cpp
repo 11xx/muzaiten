@@ -776,7 +776,7 @@ CoreResult<std::optional<PairOperation>> PairedRead::operation(std::uint64_t seq
     return PairProtocol::operation(core, history, sequence);
 }
 
-CoreResult<DomainRequest> DomainCoordinator::readPair(QObject *requester, Scan scan, ReadReply reply)
+CoreResult<DomainRequest> DomainCoordinator::readPair(QObject *requester, Scan scan, ReadReply reply, FinishRead finish)
 {
     assertFrontend();
     Q_ASSERT(!requester || requester->thread() == thread());
@@ -787,6 +787,8 @@ CoreResult<DomainRequest> DomainCoordinator::readPair(QObject *requester, Scan s
     const auto cancelOnDestruction = requester && requester != this
         ? QObject::connect(requester, &QObject::destroyed, this, [cancelled] { cancelled->store(true); })
         : QMetaObject::Connection{};
+    using ReadClock = std::chrono::steady_clock;
+    const auto start = ReadClock::now();
     auto fence = std::make_shared<ReadFence>();
     auto drained = fence->drained.get_future().share();
     auto pinned = fence->pinned.get_future().share();
@@ -806,7 +808,7 @@ CoreResult<DomainRequest> DomainCoordinator::readPair(QObject *requester, Scan s
         pinned.wait();
     }, {}, [fence] { fence->resumed.set_value(); });
     lanes->reader.submit(this, {}, [path = selected, owner = generationLease.lock(), fence,
-        drained, resumed, scan = std::move(scan), stop, result](ReaderLane &) {
+        drained, resumed, scan = std::move(scan), finish = std::move(finish), stop, result, start](ReaderLane &) {
         struct Unpin {
             ReadFence &fence;
             void release() { fence.releasePin(); }
@@ -816,17 +818,26 @@ CoreResult<DomainRequest> DomainCoordinator::readPair(QObject *requester, Scan s
             if (!drained.get()) throw detail::Failure{drained.get().error()};
             if (!owner) detail::fail(CoreErrorCode::Unopened, "Paired read requires the generation owner");
             if (stop()) detail::fail(CoreErrorCode::Cancelled, "Paired read cancelled");
-            const auto core = detail::checkedResult(CoreStore::open(path.core));
-            const auto history = detail::checkedResult(HistoryStore::open(path));
-            const auto cut = PairProtocol::cut(core, history);
-            unpin.release();
-            resumed.wait();
+            const auto cut = [&] {
+                const auto pinStart = ReadClock::now();
+                const auto core = detail::checkedResult(CoreStore::open(path.core));
+                const auto history = detail::checkedResult(HistoryStore::open(path));
+                const auto position = PairProtocol::cut(core, history);
+                const PairedReadTiming timing{pinStart - start, ReadClock::now() - pinStart, pinStart};
+                unpin.release();
+                resumed.wait();
+                if (stop()) detail::fail(CoreErrorCode::Cancelled, "Paired read cancelled");
+                if (scan) {
+                    const auto scanned = scan(PairedRead(core, history, position, timing), stop);
+                    if (!scanned) throw detail::Failure{scanned.error()};
+                }
+                return position;
+            }();
             if (stop()) detail::fail(CoreErrorCode::Cancelled, "Paired read cancelled");
-            if (scan) {
-                const auto scanned = scan(PairedRead(core, history, cut), stop);
-                if (!scanned) throw detail::Failure{scanned.error()};
+            if (finish) {
+                const auto finished = finish(cut, stop);
+                if (!finished) throw detail::Failure{finished.error()};
             }
-            if (stop()) detail::fail(CoreErrorCode::Cancelled, "Paired read cancelled");
             return cut;
         });
     }, [this, life = QPointer(this), interest, result, fence, cancelOnDestruction, reply = std::move(reply)]

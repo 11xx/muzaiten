@@ -68,6 +68,7 @@ Database::Database(const std::filesystem::path &file, bool writable, bool readOn
 void Database::check(int status) const
 {
     if (status == SQLITE_OK) return;
+    if ((status & 0xff) == SQLITE_FULL) fail(CoreErrorCode::ResourceRefused, "Domain store disk limit exceeded");
     if (status == SQLITE_INTERRUPT) fail(CoreErrorCode::Cancelled, "Core read was cancelled");
     if ((status & 0xff) == SQLITE_BUSY || (status & 0xff) == SQLITE_LOCKED)
         fail(CoreErrorCode::Busy, "Domain store is busy");

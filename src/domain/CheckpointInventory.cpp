@@ -1,0 +1,629 @@
+#include "domain/CheckpointInventory.h"
+
+#include "domain/PairProtocol.h"
+
+#include "musicdata/RecordMerge.h"
+
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+
+#include <algorithm>
+#include <cerrno>
+#include <sys/stat.h>
+
+namespace muzaiten::domain::detail {
+namespace {
+
+using namespace musicdata;
+using enum RecordKind;
+using Clock = std::chrono::steady_clock;
+using Check = std::function<void()>;
+
+constexpr RowId rank(RecordKind kind) { return static_cast<RowId>(kind); }
+Value number(std::uint64_t n) { return {n}; }
+Value signedNumber(RowId n) { return n < 0 ? Value{Negative{std::uint64_t(-(n + 1))}} : number(n); }
+
+std::string hex(const Digest &digest)
+{
+    return QByteArray(reinterpret_cast<const char *>(digest.data()), digest.size()).toHex().toStdString();
+}
+
+std::string_view inventoryKey(RecordKind kind)
+{
+    switch (kind) {
+    case History: return "histories";
+    case Collection: return "collections";
+    case Section: return "playlists";
+    default: return {};
+    }
+}
+
+const std::array<std::string_view, 4> inventoryKeys{"listeners", "histories", "playlists", "collections"};
+
+std::filesystem::path seed(const std::filesystem::path &file)
+{
+    seedDatabase(file, true);
+    return file;
+}
+
+std::uint64_t walSize(const std::string &file)
+{
+    struct stat info{};
+    if (::stat(file.c_str(), &info) == 0) return static_cast<std::uint64_t>(info.st_size);
+    if (errno == ENOENT) return 0;
+    fail(CoreErrorCode::Storage, "Cannot measure checkpoint WAL");
+}
+
+struct ScanProgress {
+    const Database &db;
+    const Check &check;
+    std::exception_ptr failure;
+
+    ScanProgress(const Database &owner, const Check &checkpoint) : db(owner), check(checkpoint)
+    {
+        sqlite3_progress_handler(db.get(), 4096, [](void *raw) {
+            auto &self = *static_cast<ScanProgress *>(raw);
+            try {
+                self.check();
+                return 0;
+            } catch (...) {
+                self.failure = std::current_exception();
+                return 1;
+            }
+        }, this);
+    }
+    ~ScanProgress() { sqlite3_progress_handler(db.get(), 0, nullptr, nullptr); }
+};
+
+void cancel(const std::function<bool()> &cancelled)
+{
+    if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Checkpoint cancelled");
+}
+
+bool delivery(const Value &body)
+{
+    return textMember(body, "kind") == "org.muzaiten.delivery-obligation/1";
+}
+
+Value namedSection(ByteView raw, bool retired)
+{
+    auto body = decodeRecord(raw);
+    for (const auto *member : {"format", "version", "draft", "profile"})
+        eraseMember(body, member);
+    if (retired) {
+        setMember(body, "retired", Value{true});
+        eraseMember(body, "history");
+    }
+    return body;
+}
+
+void addQueueMetadata(Value &section, Query &row)
+{
+    if (row.null(4)) return;
+    auto queue = object();
+    for (const auto &[column, name] : {std::pair{4, "role"}, {5, "key"}, {6, "name"}, {9, "source_kind"},
+        {10, "source_playlist"}, {11, "source_name"}, {14, "radio_session"}}) {
+        if (!row.null(column)) setMember(queue, name, stringValue(row.text(column)));
+    }
+    for (const auto &[column, name] : {std::pair{7, "current_index"}, {8, "play_next_index"},
+        {12, "saved_at"}, {13, "ring_sequence"}})
+        setMember(queue, name, signedNumber(row.integer(column)));
+    if (!get<Value::Map>(member(section, "extensions"))) setMember(section, "extensions", object());
+    setMember(*editMember(section, "extensions"), "org.muzaiten.recovery-queue.v1", std::move(queue));
+}
+
+} // namespace
+
+CheckpointInventory::CheckpointInventory(const std::filesystem::path &file, std::uint64_t budget)
+    : db(seed(file), true)
+{
+    if (budget < 64 * 1024) fail(CoreErrorCode::ResourceRefused, "Checkpoint scratch limit is too small");
+    db.exec("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-8192; PRAGMA temp_store=FILE");
+    const auto pages = budget / pragma(db, "PRAGMA page_size");
+    db.exec(("PRAGMA max_page_count=" + std::to_string(pages)).c_str());
+    db.exec(R"(
+        CREATE TABLE fact(side INTEGER, kind INTEGER, key TEXT, ext TEXT NOT NULL, raw BLOB NOT NULL,
+            PRIMARY KEY(side,kind,key)) WITHOUT ROWID;
+        CREATE INDEX extension_order ON fact(side,ext,raw) WHERE kind=17;
+        CREATE TABLE section(side INTEGER, id TEXT, kind INTEGER, seq INTEGER, pos TEXT, raw BLOB NOT NULL,
+            PRIMARY KEY(side,id,kind,seq,pos)) WITHOUT ROWID;
+        CREATE TABLE changed(id TEXT PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE inventory(grouping TEXT, id TEXT, PRIMARY KEY(grouping,id)) WITHOUT ROWID;
+    )");
+    static_assert(rank(Ext) == 17 && rank(Section) == 18);
+}
+
+void CheckpointInventory::shared(Side side, RecordKind kind, const Value &body, ByteView raw)
+{
+    std::string key(textMember(body, "id"));
+    const auto extension = kind == Ext ? textMember(body, "kind") : std::string_view{};
+    if (key.empty())
+        key = items(member(body, "about")).empty() ? "." + std::string(extension) : "#" + hex(valueDigest(body));
+    Bytes merged;
+    if (side == Held && !textMember(body, "id").empty()) {
+        Query prior(db, "SELECT raw FROM fact WHERE side=?1 AND kind=?2 AND key=?3", side, rank(kind), key);
+        if (prior.next() && !std::ranges::equal(prior.bytes(0), raw)) {
+            auto earlier = decodeRecord(prior.bytes(0));
+            auto incoming = decodeRecord(raw);
+            auto &held = *editMember(earlier, recordName(kind));
+            auto &next = *editMember(incoming, recordName(kind));
+            joinImmutableRecord(kind, held, next);
+            merged = encodeNamed(kind, held);
+            raw = merged;
+        }
+    }
+    write(db, "INSERT INTO fact VALUES(?1,?2,?3,?4,?5) ON CONFLICT(side,kind,key) DO UPDATE SET raw=excluded.raw",
+        side, rank(kind), key, extension, raw);
+}
+
+void CheckpointInventory::rememberOccurrence(const Value &listen)
+{
+    const auto id = textMember(listen, "id");
+    auto data = object();
+    setMember(data, "kind", stringValue("org.muzaiten.recovery-listen-occurrence/1"));
+    setMember(data, "class", stringValue("personal"));
+    Value::Array about;
+    about.push_back(stringValue(id));
+    setMember(data, "about", Value{std::move(about)});
+    setMember(data, "value", stringValue(textMember(listen, "occurrence")));
+    const auto raw = encodeNamed(Ext, data);
+    shared(Held, Ext, data, raw);
+}
+
+void CheckpointInventory::archivePlace(std::string_view playlist, RecordKind kind, RowId seq, ByteView raw)
+{
+    auto archive = object();
+    setMember(archive, "kind", stringValue("org.muzaiten.recovery-retired-section-row/1"));
+    setMember(archive, "class", stringValue("private"));
+    Value::Array about;
+    about.push_back(stringValue(playlist));
+    setMember(archive, "about", Value{std::move(about)});
+    auto value = object();
+    setMember(value, "record", stringValue(recordName(kind)));
+    setMember(value, "sequence", signedNumber(seq));
+    setMember(value, "body", Value{Bytes(raw.begin(), raw.end())});
+    setMember(archive, "value", std::move(value));
+    const auto encoded = encodeNamed(Ext, archive);
+    shared(Held, Ext, archive, encoded);
+}
+
+void CheckpointInventory::holding(RecordKind kind, std::string_view id, ByteView body)
+{
+    if (kind <= Header || kind >= Section) fail(CoreErrorCode::Rejected, "Non-portable holding in checkpoint source");
+    if (kind != Ext && kind != Evidence) {
+        // Store bodies are canonical. Prefix the one-entry named map without
+        // allocating a value tree for every native listen.
+        Bytes raw;
+        constexpr std::string_view occurrenceKey = "occurrence";
+        const auto hasOccurrence = kind == Listen && std::ranges::search(body,
+            ByteView(reinterpret_cast<const std::uint8_t *>(occurrenceKey.data()), occurrenceKey.size())).begin() != body.end();
+        if (hasOccurrence) {
+            auto listen = decodeRecord(body);
+            if (!textMember(listen, "occurrence").empty()) {
+                rememberOccurrence(listen);
+                eraseMember(listen, "occurrence");
+            }
+            raw = encodeNamed(kind, listen);
+        } else {
+            raw = encodeRecord(stringValue(recordName(kind)));
+            raw.insert(raw.begin(), 0xa1);
+            raw.insert(raw.end(), body.begin(), body.end());
+        }
+        Query same(db, "SELECT raw FROM fact WHERE side=?1 AND kind=?2 AND key=?3", Held, rank(kind), id);
+        if (same.next() && !std::ranges::equal(same.bytes(0), raw))
+            fail(CoreErrorCode::Rejected, "Core and History disagree about the same holding");
+        write(db, "INSERT OR IGNORE INTO fact VALUES(?1,?2,?3,'',?4)", Held, rank(kind), id, ByteView(raw));
+        return;
+    }
+    auto value = decodeRecord(body);
+    if (kind == Evidence && delivery(value)) return;
+    const auto raw = encodeNamed(kind, value);
+    shared(Held, kind, value, raw);
+}
+
+void CheckpointInventory::section(Side side, std::string_view id, RecordKind kind, RowId seq,
+    std::string_view order, ByteView raw)
+{
+    write(db, "INSERT INTO section VALUES(?1,?2,?3,?4,?5,?6)", side, id, rank(kind), seq, order, raw);
+}
+
+void CheckpointInventory::collectSections(const Database &core, const Check &check)
+{
+    Query sections(core, R"(SELECT p.playlist_rid,i.public_id,p.retired,p.header,
+        q.role,q.queue_key,q.name,q.current_index,q.play_next_index,q.source_kind,q.source_playlist,
+        q.source_name,q.saved_at,q.ring_seq,q.radio_session
+        FROM playlist p JOIN identity i ON i.rid=p.playlist_rid LEFT JOIN ops_queue_doc q USING(playlist_rid))");
+    while (sections.next()) {
+        check();
+        const auto row = sections.integer(0);
+        const auto id = sections.text(1);
+        const bool retired = sections.integer(2);
+        auto header = namedSection(sections.bytes(3), retired);
+        addQueueMetadata(header, sections);
+        section(Held, id, Section, 0, {}, encodeNamed(Section, header));
+
+        Query places(core, R"(SELECT o.current,o.place,i.public_id,o.body
+            FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid WHERE o.playlist_rid=?1)", row);
+        while (places.next()) {
+            const auto kind = places.integer(0) ? Occurrence : Former;
+            if (retired) {
+                archivePlace(id, kind, places.null(1) ? -1 : places.integer(1), places.bytes(3));
+            } else {
+                auto body = decodeRecord(places.bytes(3));
+                section(Held, id, kind, places.integer(1), kind == Former ? places.text(2) : std::string_view{},
+                    encodeNamed(kind, body));
+            }
+        }
+        Query revisions(core, "SELECT seq,kind,body FROM playlist_history WHERE playlist_rid=?1", row);
+        while (revisions.next()) {
+            const auto kind = recordKind(revisions.text(1));
+            if (kind < Version || kind > Binding)
+                fail(CoreErrorCode::Rejected, "Unrecognized checkpoint playlist control");
+            if (retired) {
+                archivePlace(id, kind, revisions.integer(0), revisions.bytes(2));
+            } else {
+                auto body = decodeRecord(revisions.bytes(2));
+                section(Held, id, kind, revisions.integer(0), {}, encodeNamed(kind, body));
+            }
+        }
+    }
+}
+
+void CheckpointInventory::collectRuntime(const Database &history, const Check &check)
+{
+    const auto safePath = [](const QJsonValue &entry) {
+        const auto path = entry.toString();
+        return path.startsWith(u'/') || path.startsWith(QLatin1String("file:///"));
+    };
+    const auto select = [](const QJsonObject &source, std::initializer_list<const char *> keys) {
+        QJsonObject fields;
+        for (const auto *name : keys) {
+            const auto key = QString::fromLatin1(name);
+            const auto value = source.value(key);
+            if (!value.isUndefined() && !value.isObject() && !value.isArray()) fields.insert(key, value);
+        }
+        return fields;
+    };
+    Query rows(history, R"(SELECT sequence,event_id,kind,body FROM history_runtime
+        WHERE kind IN ('play-event/1','org.muzaiten.queue-removal/1','org.muzaiten.radio-pick/1',
+            'org.muzaiten.forget-behavior/1') ORDER BY sequence)");
+    while (rows.next()) {
+        check();
+        const auto bytes = rows.bytes(3);
+        if (bytes.size() > CatalogueBatch::maxRecordBytes)
+            fail(CoreErrorCode::ResourceRefused, "Checkpoint personal event exceeds its record budget");
+        const auto original = QJsonDocument::fromJson(QByteArray(reinterpret_cast<const char *>(bytes.data()), bytes.size()));
+        if (!original.isObject()) fail(CoreErrorCode::Rejected, "Invalid personal History event");
+        const auto source = original.object();
+        auto body = select(source, {"started_at", "ended_at", "played_ms", "duration_ms", "completion", "outcome",
+            "user_initiated", "source", "shuffle_mode", "previous_recording", "session_id", "occurred_at",
+            "recording", "observed_recording", "occurrence", "was_radio_pick", "was_unheard", "radio_active",
+            "session_kind", "exploration", "score", "include_imported"});
+        const auto previous = source.value(QStringLiteral("previous"));
+        if (safePath(previous)) body.insert(QStringLiteral("previous"), previous);
+        if (const auto paths = source.value(QStringLiteral("paths")); paths.isArray()) {
+            QJsonArray kept;
+            for (const auto &path : paths.toArray()) if (safePath(path)) kept.append(path);
+            body.insert(QStringLiteral("paths"), kept);
+        }
+        if (const auto entry = source.value(QStringLiteral("track")); entry.isObject()) {
+            const auto track = entry.toObject();
+            auto fields = select(track, {"title", "artist", "albumArtist", "album", "date", "originalDate",
+                "filename", "trackNumber", "trackTotal", "discNumber", "discTotal", "durationMs",
+                "mbArtistId", "mbAlbumArtistId", "mbReleaseId", "mbReleaseGroupId", "mbRecordingId",
+                "mbTrackId", "mbWorkId", "codec", "sampleRateHz", "bitrateKbps", "channels", "bitDepth",
+                "recording", "file"});
+            const auto path = track.value(QStringLiteral("path"));
+            if (safePath(path)) fields.insert(QStringLiteral("path"), path);
+            body.insert(QStringLiteral("track"), fields);
+        }
+        if (const auto weights = source.value(QStringLiteral("weights")); weights.isObject()) {
+            QJsonObject kept;
+            const auto entries = weights.toObject();
+            for (auto it = entries.constBegin(); it != entries.constEnd(); ++it)
+                if (it.value().isDouble()) kept.insert(it.key(), it.value());
+            body.insert(QStringLiteral("weights"), kept);
+        }
+        if (const auto components = source.value(QStringLiteral("components")); components.isArray()) {
+            QJsonArray kept;
+            for (const auto &entry : components.toArray())
+                if (entry.isObject()) kept.append(select(entry.toObject(), {"name", "value"}));
+            body.insert(QStringLiteral("components"), kept);
+        }
+        const auto json = QJsonDocument(body).toJson(QJsonDocument::Compact);
+        const auto eventId = stringValue(rows.text(1));
+        auto value = object();
+        setMember(value, "sequence", number(rows.integer(0)));
+        setMember(value, "id", stringValue(rows.text(1)));
+        setMember(value, "kind", stringValue(rows.text(2)));
+        setMember(value, "json", Value{Bytes(json.begin(), json.end())});
+        auto extension = object();
+        setMember(extension, "kind", stringValue("org.muzaiten.recovery-event-" + hex(valueDigest(eventId)) + "/1"));
+        setMember(extension, "class", stringValue("personal"));
+        setMember(extension, "value", std::move(value));
+        const auto raw = encodeNamed(Ext, extension);
+        shared(Held, Ext, extension, raw);
+    }
+}
+
+void CheckpointInventory::collectTrust(const Database &core, const Check &check)
+{
+    Query rows(core, R"(SELECT i.public_id,t.basis FROM principal_trust t JOIN identity i ON t.origin_rid=i.rid
+        ORDER BY i.public_id,t.basis LIMIT 16385)");
+    Value::Array entries;
+    while (rows.next()) {
+        check();
+        if (entries.size() == 16384) fail(CoreErrorCode::ResourceRefused, "Checkpoint trust inventory is too large");
+        entries.emplace_back(Value::Array{});
+        auto &pair = std::get<Value::Array>(entries.back().data);
+        pair.push_back(stringValue(rows.text(0)));
+        pair.push_back(stringValue(rows.text(1)));
+    }
+    auto data = object();
+    setMember(data, "kind", stringValue("org.muzaiten.recovery-trust/1"));
+    setMember(data, "class", stringValue("private"));
+    setMember(data, "value", Value{std::move(entries)});
+    const auto raw = encodeNamed(Ext, data);
+    shared(Held, Ext, data, raw);
+}
+
+CheckpointLineage CheckpointInventory::capture(const PairedRead &read, CheckpointMode mode, const CheckpointLimits &limits,
+    CheckpointMetrics &metrics, const std::function<bool()> &cancelled, const CheckpointProgress &progress)
+{
+    if (!read.cut.complete()) {
+        const auto &cut = read.cut;
+        fail(CoreErrorCode::RecoveryRequired, "Paired checkpoint cut is incomplete (Core "
+            + std::to_string(cut.coreFrontier) + ", History " + std::to_string(cut.historyFrontier)
+            + ", admitted " + std::to_string(cut.admitted) + ", settled " + std::to_string(cut.settled)
+            + ", applied " + std::to_string(cut.applied) + ", quarantined " + std::to_string(cut.quarantined) + ")");
+    }
+    const auto coreInstallation = checkedResult(read.core.installation());
+    const auto historyInstallation = checkedResult(read.history.installation());
+    CheckpointLineage lineage{coreInstallation.localGeneration, coreInstallation.writerOrigin, historyInstallation.writerOrigin};
+    if (mode == CheckpointMode::Compact) return lineage;
+    const auto &core = PairProtocol::sql(read.core);
+    const auto &history = PairProtocol::sql(read.history);
+    const std::string coreWal = std::string(sqlite3_db_filename(core.get(), "main")) + "-wal";
+    const std::string historyWal = std::string(sqlite3_db_filename(history.get(), "main")) + "-wal";
+    const auto coreStart = walSize(coreWal), historyStart = walSize(historyWal);
+    const auto start = Clock::now();
+    const auto deadline = read.timing.pinStarted + limits.pinnedTime;
+    metrics.drain = std::chrono::duration_cast<std::chrono::milliseconds>(read.timing.drain);
+    metrics.pin = std::chrono::duration_cast<std::chrono::milliseconds>(read.timing.pin);
+    const Check check = [&] {
+        cancel(cancelled);
+        const auto growth = [](auto now, auto before) { return now > before ? now - before : 0; };
+        metrics.walGrowthBytes = std::max(metrics.walGrowthBytes,
+            growth(walSize(coreWal), coreStart) + growth(walSize(historyWal), historyStart));
+        if (metrics.walGrowthBytes > limits.walGrowthBytes)
+            fail(CoreErrorCode::ResourceRefused, "Pinned checkpoint exceeded its WAL growth limit");
+        if (Clock::now() >= deadline)
+            fail(CoreErrorCode::ResourceRefused, "Pinned checkpoint exceeded its time limit");
+    };
+    ScanProgress coreProgress(core, check), historyProgress(history, check);
+    try {
+        if (progress) progress(CheckpointPhase::Pinned);
+        check();
+        Transaction tx(db);
+        const auto records = [&](const Database &source, std::string_view sql) {
+            Query rows(source, sql);
+            unsigned batch = 0;
+            while (rows.next()) {
+                if (++batch % 256 == 0) check();
+                holding(recordKind(rows.text(0)), rows.text(1), rows.bytes(2));
+            }
+        };
+        records(core, R"(SELECT r.kind,i.public_id,r.body FROM record r
+            CROSS JOIN identity i ON i.rid=r.rid ORDER BY r.rid)");
+        records(history, R"(SELECT r.kind,i.public_id,r.body FROM history_record r
+            CROSS JOIN history_identity i ON i.rid=r.rid ORDER BY r.rid)");
+        collectSections(core, check);
+        collectTrust(core, check);
+        collectRuntime(history, check);
+        tx.commit();
+        metrics.scratchBytes = bytes();
+        check();
+    } catch (...) {
+        if (coreProgress.failure) std::rethrow_exception(coreProgress.failure);
+        if (historyProgress.failure) std::rethrow_exception(historyProgress.failure);
+        throw;
+    }
+    const auto finished = Clock::now();
+    metrics.materialize = std::chrono::duration_cast<std::chrono::milliseconds>(finished - start);
+    metrics.snapshot = std::chrono::duration_cast<std::chrono::milliseconds>(finished - read.timing.pinStarted);
+    return lineage;
+}
+
+std::uint64_t CheckpointInventory::bytes() const
+{
+    return std::uint64_t(pragma(db, "PRAGMA page_count")) * pragma(db, "PRAGMA page_size");
+}
+
+void CheckpointInventory::replay(const std::function<void(RecordVisitor &)> &read)
+{
+    Transaction tx(db);
+    read(*this);
+    tx.commit();
+}
+
+void CheckpointInventory::begin(Carrier)
+{
+    previousSection.clear();
+}
+
+void CheckpointInventory::record(Carrier, RecordKind kind, const Value &body, ByteView raw)
+{
+    if (kind == Header || kind == Trailer) return;
+    if (kind == Section) {
+        previousSection = textMember(body, "playlist");
+        previousSeq = 0;
+        write(db, "DELETE FROM section WHERE side=?1 AND id=?2", Previous, previousSection);
+    }
+    if (!previousSection.empty()) {
+        // Use the wire order within each section record kind. Current and
+        // former occurrences must keep their coordinates for the controls.
+        section(Previous, previousSection, kind, previousSeq++, {}, raw);
+    } else {
+        if (immutableRecord(kind)) {
+            const auto id = textMember(body, "id");
+            Query prior(db, "SELECT raw FROM fact WHERE side=?1 AND kind=?2 AND key=?3", Previous, rank(kind), id);
+            if (!id.empty() && prior.next() && !std::ranges::equal(prior.bytes(0), raw)) {
+                auto earlier = decodeRecord(prior.bytes(0));
+                auto incoming = decodeRecord(raw);
+                auto &held = *editMember(earlier, recordName(kind));
+                auto &next = *editMember(incoming, recordName(kind));
+                joinImmutableRecord(kind, held, next);
+                auto merged = encodeNamed(kind, held);
+                shared(Previous, kind, held, merged);
+                return;
+            }
+        }
+        shared(Previous, kind, body, raw);
+    }
+}
+
+bool CheckpointInventory::compareAdvance(const std::function<bool()> &cancelled)
+{
+    // Missing rows must never be silently interpreted as deletion. Whole
+    // sections represent retirement explicitly, including evicted queues.
+    if (Query(db, R"(SELECT 1 FROM fact old WHERE old.side=1 AND NOT EXISTS
+        (SELECT 1 FROM fact cur WHERE cur.side=0 AND cur.kind=old.kind AND cur.key=old.key) LIMIT 1)").next() ||
+        Query(db, R"(SELECT 1 FROM section old WHERE old.side=1 AND old.kind=18 AND NOT EXISTS
+        (SELECT 1 FROM section cur WHERE cur.side=0 AND cur.id=old.id AND cur.kind=18) LIMIT 1)").next())
+        fail(CoreErrorCode::RecoveryRequired, "The store has lost previously protected holdings");
+
+    // Section coordinates differ between the snapshot and the wire observer.
+    // Compare each stream in its original order, using the canonical records.
+    Query sections(db, "SELECT id FROM section WHERE side=0 AND kind=18 ORDER BY id");
+    while (sections.next()) {
+        cancel(cancelled);
+        const auto id = sections.text(0);
+        constexpr auto sql = "SELECT raw FROM section WHERE side=?1 AND id=?2 ORDER BY kind,seq,pos";
+        Query current(db, sql, Held, id), previous(db, sql, Previous, id);
+        bool differs = false;
+        while (current.next()) {
+            cancel(cancelled);
+            if (!previous.next() || !std::ranges::equal(current.bytes(0), previous.bytes(0))) {
+                differs = true;
+                break;
+            }
+        }
+        if (differs || previous.next()) write(db, "INSERT INTO changed VALUES(?1)", id);
+    }
+    return Query(db, "SELECT 1 FROM changed LIMIT 1").next() || Query(db, R"(
+        SELECT 1 FROM fact cur WHERE cur.side=0 AND NOT EXISTS
+        (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.raw=cur.raw)
+        LIMIT 1)").next();
+}
+
+Value checkpointFrontier(const CheckpointManifest &manifest)
+{
+    auto watermark = [&](std::string_view store, std::string_view mark) {
+        auto entry = object();
+        setMember(entry, "store", stringValue(store));
+        setMember(entry, "watermark", stringValue(mark));
+        return entry;
+    };
+    Value::Array result;
+    result.push_back(watermark("core", std::to_string(manifest.cut.coreFrontier)));
+    result.push_back(watermark("history", std::to_string(manifest.cut.historyFrontier)));
+    result.push_back(watermark("pair", std::to_string(manifest.cut.applied)));
+    result.push_back(watermark("installation", manifest.lineage.installation));
+    result.push_back(watermark("core-origin", manifest.lineage.coreOrigin));
+    result.push_back(watermark("history-origin", manifest.lineage.historyOrigin));
+    return {std::move(result)};
+}
+
+Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const CheckpointManifest &manifest,
+    const BundleRecoveryPoint *base, CheckpointMetrics &metrics, const std::function<bool()> &cancelled)
+{
+    // All shared ordering is by primary key or the partial extension index.
+    // Section rows use their own current/former and revision coordinates.
+    constexpr auto sharedRows = R"(SELECT cur.kind,cur.raw FROM fact cur
+        WHERE cur.side=?1 AND cur.kind<17 AND (NOT ?2 OR NOT EXISTS
+            (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.raw=cur.raw))
+        ORDER BY cur.kind,cur.key)";
+    constexpr auto extensions = R"(SELECT cur.kind,cur.raw FROM fact cur
+        WHERE cur.side=?1 AND cur.kind=17 AND (NOT ?2 OR NOT EXISTS
+            (SELECT 1 FROM fact old WHERE old.side=1 AND old.kind=cur.kind AND old.key=cur.key AND old.raw=cur.raw))
+        ORDER BY cur.ext,cur.raw)";
+    constexpr auto sectionRows = R"(SELECT kind,raw FROM section cur WHERE side=?1
+        AND (NOT ?2 OR EXISTS (SELECT 1 FROM changed WHERE id=cur.id)) ORDER BY id,kind,seq,pos)";
+    const RowId delta = base != nullptr;
+    const auto inventory = [&](std::string_view group, std::string_view id) {
+        write(db, "INSERT OR IGNORE INTO inventory VALUES(?1,?2)", group, id);
+    };
+    db.exec("DELETE FROM inventory");
+    {
+        Transaction tx(db);
+        Query rows(db, sharedRows, side, delta);
+        while (rows.next()) {
+            cancel(cancelled);
+            const auto kind = static_cast<RecordKind>(rows.integer(0));
+            if (kind != History && kind != Annotation && kind != Link && kind != Collection) continue;
+            const auto record = decodeRecord(rows.bytes(1));
+            const auto &body = *member(record, recordName(kind));
+            if (const auto group = inventoryKey(kind); !group.empty())
+                inventory(group, textMember(body, "id"));
+            if (kind == History || kind == Annotation)
+                inventory("listeners", textMember(body, "listener"));
+            if (kind == Link && textMember(body, "relation") == "same-listener") {
+                inventory("listeners", textMember(body, "from"));
+                inventory("listeners", textMember(body, "to"));
+            }
+        }
+        Query sections(db, R"(SELECT id FROM section cur WHERE side=?1 AND kind=18
+            AND (NOT ?2 OR EXISTS (SELECT 1 FROM changed WHERE id=cur.id)))", side, delta);
+        while (sections.next()) inventory("playlists", sections.text(0));
+        tx.commit();
+    }
+    auto header = object();
+    setMember(header, "format", stringValue("mlb"));
+    setMember(header, "version", number(1));
+    setMember(header, "draft", number(4));
+    setMember(header, "profile", stringValue("private"));
+    setMember(header, "generation", stringValue(manifest.segments.back().generation));
+    setMember(header, "frontier", checkpointFrontier(manifest));
+    setMember(header, "origin", stringValue(manifest.lineage.coreOrigin));
+    setMember(header, "created_at", number(manifest.capturedAtMs));
+    if (base) {
+        auto parent = object();
+        setMember(parent, "generation", stringValue(base->generation));
+        setMember(parent, "sha256", Value{Bytes(base->digest.begin(), base->digest.end())});
+        setMember(header, "base", std::move(parent));
+    }
+    auto coverage = object();
+    setMember(coverage, "current_state", stringValue("complete"));
+    setMember(coverage, "causal_history", stringValue("partial"));
+    setMember(header, "coverage", std::move(coverage));
+    auto lists = object();
+    std::size_t inventorySize = 0;
+    for (const auto group : inventoryKeys) {
+        Value::Array ids;
+        Query rows(db, "SELECT id FROM inventory WHERE grouping=?1 ORDER BY id", group);
+        while (rows.next()) {
+            cancel(cancelled);
+            inventorySize += rows.text(0).size() + 2;
+            if (inventorySize > maxFrameBytes / 2)
+                fail(CoreErrorCode::ResourceRefused, "Checkpoint header inventory exceeds its frame budget");
+            ids.push_back(stringValue(rows.text(0)));
+        }
+        setMember(lists, group, Value{std::move(ids)});
+    }
+    setMember(header, "inventory", std::move(lists));
+    DocumentWriter writer(output, Carrier::Mlb);
+    writer.add(Header, encodeNamed(Header, header));
+    for (const auto *sql : {sharedRows, extensions, sectionRows}) {
+        Query rows(db, sql, side, delta);
+        while (rows.next()) {
+            cancel(cancelled);
+            writer.add(static_cast<RecordKind>(rows.integer(0)), rows.bytes(1));
+        }
+    }
+    const auto digest = writer.finish();
+    metrics.decodedBytes = writer.decodedBytes();
+    return digest;
+}
+
+}

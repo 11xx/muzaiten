@@ -931,6 +931,8 @@ add_library(muzaiten_domain STATIC
     src/domain/GenerationLease.cpp
     src/domain/DomainCoordinator.cpp
     src/domain/PairProtocol.cpp
+    src/domain/Checkpoint.cpp
+    src/domain/CheckpointInventory.cpp
     src/domain/Catalogue.cpp
     src/domain/CoreAssertions.cpp
     src/domain/CoreViews.cpp

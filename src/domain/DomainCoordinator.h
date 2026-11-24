@@ -6,6 +6,7 @@
 #include <QObject>
 #include <QPointer>
 #include <atomic>
+#include <chrono>
 
 namespace muzaiten::domain {
 
@@ -23,6 +24,11 @@ private:
     std::shared_ptr<std::atomic_bool> cancelled;
 };
 
+struct PairedReadTiming {
+    std::chrono::steady_clock::duration drain, pin;
+    std::chrono::steady_clock::time_point pinStarted;
+};
+
 // Borrowed by a scan on the coordinator's reader lane. Each store is pinned
 // at the advertised cut. The references expire when the scan returns.
 class PairedRead {
@@ -30,6 +36,7 @@ public:
     const CoreStore &core;
     const HistoryStore &history;
     const PairedCut &cut;
+    const PairedReadTiming timing;
 
     CoreResult<std::vector<std::string>> affectedListens(std::uint64_t sequence,
         std::string_view after = {}, unsigned limit = 1000) const;
@@ -43,8 +50,8 @@ public:
 
 private:
     friend class DomainCoordinator;
-    PairedRead(const CoreStore &coreStore, const HistoryStore &historyStore, const PairedCut &position)
-        : core(coreStore), history(historyStore), cut(position) {}
+    PairedRead(const CoreStore &coreStore, const HistoryStore &historyStore, const PairedCut &position, PairedReadTiming cost)
+        : core(coreStore), history(historyStore), cut(position), timing(cost) {}
     PairedRead(const PairedRead &) = delete;
 };
 
@@ -58,6 +65,7 @@ public:
     using ListenReply = std::function<void(CoreResult<NativeListenOutcome>)>;
     using CrossReply = std::function<void(CoreResult<CrossStoreOutcome>)>;
     using Scan = std::function<CoreResult<void>(const PairedRead &, const std::function<bool()> &)>;
+    using FinishRead = std::function<CoreResult<void>(const PairedCut &, const std::function<bool()> &)>;
     using ReadReply = std::function<void(CoreResult<PairedCut>)>;
 
     DomainCoordinator(HistoryPath path, DomainOpen mode, Ready ready);
@@ -91,7 +99,8 @@ public:
     // Reserves both writer queues through both snapshots' first table reads.
     // The optional scan runs off the frontend with writers free to proceed.
     // A second scan while this one is outstanding receives Busy.
-    CoreResult<DomainRequest> readPair(QObject *requester, Scan scan, ReadReply reply);
+    // Finish runs on the reader lane after both snapshots close.
+    CoreResult<DomainRequest> readPair(QObject *requester, Scan scan, ReadReply reply, FinishRead finish = {});
 
     // Fences admitted work on each lane, independently. Close first stops
     // admission, then drains work and releases the generation lease.

@@ -9,6 +9,7 @@
 #include "app/StoreGeneration.h"
 #include "core/TrackJson.h"
 #include "domain/DomainCoordinator.h"
+#include "domain/Checkpoint.h"
 #include "reco/SelectedRadioLibrary.h"
 #include <QEventLoop>
 #include <QSet>
@@ -103,6 +104,8 @@ void printUsage()
         "  duplicate-groups [--min-size N]  inspect features.sqlite duplicate groups\n"
         "  pin-copy <group-id> <path> | unpin-copy <group-id>\n"
         "                          prefer one library copy for radio playback\n"
+        "  checkpoint advance|compact <private-folder>\n"
+        "  checkpoint verify <private-folder> <installation> <core-origin> <history-origin>\n"
         "  radio-genre ignore <genre> | unignore <genre> | list\n"
         "                          curate radio-only ignored folded genres (works offline)\n"
         "  radio-weights get | set <json> | save <name> | apply <name> | list | remove <name>\n"
@@ -2078,6 +2081,82 @@ QString editCoreContentPin(const StoreGeneration &generation, const FeatureStore
     return error;
 }
 
+QJsonObject checkpointSummary(const CheckpointManifest &manifest)
+{
+    QJsonArray segments;
+    for (const auto &segment : manifest.segments) {
+        const QByteArray digest(reinterpret_cast<const char *>(segment.digest.data()), segment.digest.size());
+        segments.append(QJsonObject{{QStringLiteral("generation"), QString::fromStdString(segment.generation)},
+            {QStringLiteral("sha256"), QString::fromLatin1(digest.toHex())}});
+    }
+    return {
+        {QStringLiteral("installation"), QString::fromStdString(manifest.lineage.installation)},
+        {QStringLiteral("core_origin"), QString::fromStdString(manifest.lineage.coreOrigin)},
+        {QStringLiteral("history_origin"), QString::fromStdString(manifest.lineage.historyOrigin)},
+        {QStringLiteral("core_frontier"), QString::number(manifest.cut.coreFrontier)},
+        {QStringLiteral("history_frontier"), QString::number(manifest.cut.historyFrontier)},
+        {QStringLiteral("pair_frontier"), QString::number(manifest.cut.applied)},
+        {QStringLiteral("captured_at_ms"), static_cast<qint64>(manifest.capturedAtMs)},
+        {QStringLiteral("completed_at_ms"), static_cast<qint64>(manifest.completedAtMs)},
+        {QStringLiteral("segments"), segments}
+    };
+}
+
+int checkpointError(const CoreError &error)
+{
+    if (error.code == CoreErrorCode::ResourceRefused) {
+        fail(QStringLiteral("RESOURCE-REFUSED: %1").arg(QString::fromStdString(error.detail)));
+        return 3;
+    }
+    return fail(QString::fromStdString(error.detail));
+}
+
+int runCheckpoint(const QStringList &args)
+{
+    const auto verb = args.value(0);
+    const auto directory = std::filesystem::path(QFile::encodeName(args.value(1)).constData());
+    QJsonObject output;
+    if (verb == QLatin1String("verify") && args.size() == 5) {
+        const CheckpointLineage lineage{args[2].toStdString(), args[3].toStdString(), args[4].toStdString()};
+        const auto manifest = verifyCheckpoint(directory, lineage);
+        if (!manifest) return checkpointError(manifest.error());
+        output = checkpointSummary(*manifest);
+    } else if ((verb == QLatin1String("advance") || verb == QLatin1String("compact")) && args.size() == 2) {
+        const auto path = StoreGeneration::process().selectedHistory();
+        if (!path) return fail(QStringLiteral("Checkpoint publication requires a selected isolated generation"));
+        const auto mode = verb == QLatin1String("compact") ? CheckpointMode::Compact : CheckpointMode::Advance;
+        QEventLoop loop;
+        CoreResult<CheckpointOutcome> written = std::unexpected(CoreError{CoreErrorCode::Unopened, "Checkpoint producer is unopened"});
+        DomainCoordinator owner(*path, DomainOpen::ExistingPair, [&](CoreResult<void> opened) {
+            const auto complete = [&](CoreResult<CheckpointOutcome> result) {
+                written = std::move(result);
+                owner.close([&] { loop.quit(); });
+            };
+            if (!opened) return complete(std::unexpected(opened.error()));
+            const auto started = checkpoint(owner, &loop, directory, mode, complete);
+            if (!started) complete(std::unexpected(started.error()));
+        });
+        loop.exec();
+        if (!written) return checkpointError(written.error());
+        output = checkpointSummary(written->manifest);
+        const auto &metrics = written->metrics;
+        output.insert(QStringLiteral("published"), written->published);
+        output.insert(QStringLiteral("metrics"), QJsonObject{
+            {QStringLiteral("drain_ms"), static_cast<qint64>(metrics.drain.count())}, {QStringLiteral("pin_ms"), static_cast<qint64>(metrics.pin.count())},
+            {QStringLiteral("snapshot_ms"), static_cast<qint64>(metrics.snapshot.count())},
+            {QStringLiteral("materialize_ms"), static_cast<qint64>(metrics.materialize.count())}, {QStringLiteral("verify_ms"), static_cast<qint64>(metrics.verify.count())},
+            {QStringLiteral("wal_growth_bytes"), static_cast<qint64>(metrics.walGrowthBytes)},
+            {QStringLiteral("scratch_bytes"), static_cast<qint64>(metrics.scratchBytes)},
+            {QStringLiteral("decoded_bytes"), static_cast<qint64>(metrics.decodedBytes)},
+            {QStringLiteral("serialized_bytes"), static_cast<qint64>(metrics.serializedBytes)}
+        });
+    } else {
+        return fail(QStringLiteral("Use checkpoint advance, compact, or verify with the required arguments"));
+    }
+    std::printf("%s\n", QJsonDocument(output).toJson(QJsonDocument::Compact).constData());
+    return 0;
+}
+
 int runPinCopy(QStringList arguments, bool json)
 {
     if (arguments.size() != 2) {
@@ -2401,6 +2480,9 @@ int main(int argc, char **argv) try
 
     // `search` is handled entirely client-side (opens the library DB directly),
     // so it works without a running instance and never touches the socket.
+    if (command == QLatin1String("checkpoint")) {
+        return runCheckpoint(arguments);
+    }
     if (command == QLatin1String("search")) {
         return runSearch(arguments, json);
     }

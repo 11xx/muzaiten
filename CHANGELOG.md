@@ -4,6 +4,10 @@
 
 ### Added
 
+- Isolated Core and History generations support private, verified recovery
+  checkpoints. The offline CLI can advance a chain, compact it into a
+  standalone root and verify it without the source stores.
+
 - In isolated Core profiles, the player bar and track menu offer like,
   dislike and clear. Rating tooltips and details show exact scores, and
   conflict details show origins and let you choose how to resolve each
