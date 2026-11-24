@@ -6,10 +6,6 @@
 #include "musicdata/TypeId.h"
 
 #include <QDateTime>
-#include <QFile>
-#include <QSaveFile>
-#include <QTemporaryDir>
-
 #include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
@@ -30,6 +26,7 @@ namespace fs = std::filesystem;
 constexpr auto maxSegments = 16u;
 constexpr auto manifestLimit = 32u * 1024;
 constexpr auto manifestName = "current.cbor";
+constexpr auto pendingBaseName = ".base";
 
 class Descriptor {
 public:
@@ -223,24 +220,140 @@ fs::path segmentPath(const fs::path &directory, const BundleRecoveryPoint &point
     return directory / (point.generation + ".mlb");
 }
 
-void writeManifest(const fs::path &directory, const CheckpointManifest &manifest,
+bool inspect(const fs::path &path, struct stat &info)
+{
+    if (::lstat(path.c_str(), &info) == 0) return true;
+    if (errno == ENOENT) return false;
+    ioFailure("Cannot inspect checkpoint publication");
+}
+
+void removeStage(const fs::path &path)
+{
+    if (::unlink(path.c_str()) != 0) ioFailure("Cannot reclaim checkpoint staging file");
+}
+
+std::string_view tipGeneration(const std::optional<CheckpointManifest> &manifest)
+{
+    return manifest ? std::string_view(manifest->segments.back().generation) : "empty";
+}
+
+std::string pointLabel(const BundleRecoveryPoint &point)
+{
+    const QByteArray digest(reinterpret_cast<const char *>(point.digest.data()), point.digest.size());
+    return point.generation + " (SHA-256 " + digest.toHex().toStdString() + ")";
+}
+
+class PendingPublication {
+public:
+    explicit PendingPublication(const fs::path &target)
+        : directory(target), path(target / ".checkpoint-pending-v1")
+    {
+        if (::mkdir(path.c_str(), 0700) != 0 && errno != EEXIST)
+            ioFailure("Cannot create checkpoint staging directory");
+        privateDirectory(path);
+        const auto marker = path / ".owner";
+        const auto owner = "muzaiten-checkpoint-v1-" + target.filename().string();
+        struct stat info{};
+        if (!inspect(marker, info)) {
+            if (!fs::is_empty(path))
+                fail(CoreErrorCode::UnsafePath, "Unowned checkpoint staging directory");
+            if (::symlink(owner.c_str(), marker.c_str()) != 0)
+                ioFailure("Cannot mark checkpoint staging directory");
+        } else if (!S_ISLNK(info.st_mode) || info.st_uid != geteuid() || fs::read_symlink(marker) != owner) {
+            fail(CoreErrorCode::UnsafePath, "Invalid checkpoint staging owner");
+        }
+        if (!syncDirectory(path) || !syncDirectory(directory))
+            ioFailure("Cannot sync checkpoint staging ownership");
+    }
+
+    const fs::path &folder() const { return path; }
+
+    void linkSegment(const BundleRecoveryPoint &point, const std::optional<CheckpointManifest> &base) const
+    {
+        const auto candidate = segmentPath(path, point);
+        const auto published = segmentPath(directory, point);
+        // Keep a durable hard-link witness until the manifest selects this
+        // segment. It identifies exactly which file an interrupted writer owns.
+        if (::symlink(tipGeneration(base).data(), (path / pendingBaseName).c_str()) != 0)
+            ioFailure("Cannot mark the pending checkpoint base");
+        if (!syncDirectory(path) || !syncDirectory(directory))
+            ioFailure("Cannot sync the pending checkpoint segment");
+        if (::link(candidate.c_str(), published.c_str()) != 0)
+            ioFailure("Cannot publish immutable checkpoint segment");
+        if (!syncDirectory(directory)) ioFailure("Cannot sync immutable checkpoint segment");
+    }
+
+    void reclaim(const std::optional<CheckpointManifest> &current) const
+    {
+        fs::path candidate;
+        std::optional<std::string> base;
+        std::vector<fs::path> owned;
+        for (const auto &entry : fs::directory_iterator(path)) {
+            const auto file = entry.path();
+            const auto name = file.filename().string();
+            if (name == ".owner") continue;
+            if (owned.size() == 5)
+                fail(CoreErrorCode::UnsafePath, "Unexpected number of checkpoint staging files");
+            if (name == pendingBaseName) {
+                struct stat info{};
+                if (!inspect(file, info) || !S_ISLNK(info.st_mode) || info.st_uid != geteuid())
+                    fail(CoreErrorCode::UnsafePath, "Invalid pending checkpoint base");
+                base = fs::read_symlink(file).string();
+                if (*base != "empty") checkIdentity(*base, "generation");
+                owned.push_back(file);
+                continue;
+            }
+            checkPrivateFile(file);
+            if (file.extension() == ".mlb" && candidate.empty()) {
+                checkIdentity(file.stem().string(), "generation");
+                candidate = file;
+            } else if (name != "manifest" && name != "previous.cbor" && !name.starts_with(".mdm-stage-")) {
+                fail(CoreErrorCode::UnsafePath, "Unexpected file in checkpoint staging directory");
+            }
+            owned.push_back(file);
+        }
+        if (!candidate.empty()) {
+            const auto generation = candidate.stem();
+            const auto published = directory / candidate.filename();
+            const bool selected = current && std::ranges::any_of(current->segments, [&](const auto &point) {
+                return generation == point.generation;
+            });
+            struct stat archive{}, linked{}, staged{};
+            if (base && *base == tipGeneration(current) && !selected
+                && !inspect(directory / (generation.string() + ".cbor"), archive)
+                && inspect(published, linked) && inspect(candidate, staged)
+                && linked.st_dev == staged.st_dev && linked.st_ino == staged.st_ino) {
+                removeStage(published);
+                if (!syncDirectory(directory)) ioFailure("Cannot sync discarded checkpoint segment");
+            }
+        }
+        for (const auto &file : owned) removeStage(file);
+        if (!owned.empty() && !syncDirectory(path)) ioFailure("Cannot sync reclaimed checkpoint staging");
+    }
+
+private:
+    fs::path directory, path;
+};
+
+void writeManifest(const fs::path &directory, const fs::path &pending, const CheckpointManifest &manifest,
     const std::function<bool()> &cancelled, const CheckpointProgress &progress)
 {
     const auto path = directory / manifestName;
+    const auto staged = pending / "manifest";
     const auto raw = encodeRecord(manifestValue(manifest));
-    QSaveFile file(QFile::decodeName(path.c_str()));
-    const auto failed = [&](std::string_view operation) {
-        if (file.error() == QFileDevice::ResourceError)
-            fail(CoreErrorCode::ResourceRefused, std::string(operation));
-        ioFailure(operation);
-    };
-    if (!file.open(QIODevice::WriteOnly) || !file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)
-        || file.write(reinterpret_cast<const char *>(raw.data()), raw.size()) != static_cast<qint64>(raw.size())
-        || !file.flush() || ::fsync(file.handle()) != 0)
-        failed("Cannot stage checkpoint manifest");
+    const Descriptor file(::open(staged.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
+    if (file.fd < 0) ioFailure("Cannot stage checkpoint manifest");
+    std::size_t n = 0;
+    while (n != raw.size()) {
+        const auto count = ::write(file.fd, raw.data() + n, raw.size() - n);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) ioFailure("Cannot write checkpoint manifest");
+        n += count;
+    }
+    if (::fsync(file.fd) != 0) ioFailure("Cannot sync staged checkpoint manifest");
     if (progress) progress(CheckpointPhase::BeforeManifest);
     cancel(cancelled);
-    if (!file.commit()) failed("Cannot replace checkpoint manifest");
+    if (::rename(staged.c_str(), path.c_str()) != 0) ioFailure("Cannot replace checkpoint manifest");
     if (progress) progress(CheckpointPhase::ManifestVisible);
     if (!syncDirectory(directory)) {
         // The rename may be visible even when its persistence is uncertain.
@@ -252,7 +365,7 @@ void writeManifest(const fs::path &directory, const CheckpointManifest &manifest
     }
 }
 
-void retainManifest(const fs::path &directory, const CheckpointManifest &manifest,
+void retainManifest(const fs::path &directory, const fs::path &pending, const CheckpointManifest &manifest,
     const std::function<bool()> &stop)
 {
     const auto file = directory / (manifest.segments.back().generation + ".cbor");
@@ -266,9 +379,11 @@ void retainManifest(const fs::path &directory, const CheckpointManifest &manifes
     settings.cancelled = stop;
     settings.limits.stageBytes = settings.limits.outputBytes = manifestLimit;
     TransformContext context(settings);
-    OutputStage stage(file, context);
+    const auto staged = pending / "previous.cbor";
+    OutputStage stage(staged, context);
     stage.output().write(reinterpret_cast<const char *>(raw.data()), static_cast<std::streamsize>(raw.size()));
     stage.publish();
+    if (::link(staged.c_str(), file.c_str()) != 0) ioFailure("Cannot retain previous checkpoint manifest");
     if (!syncDirectory(directory)) ioFailure("Cannot sync retained checkpoint manifest");
 }
 
@@ -340,7 +455,7 @@ private:
 };
 
 std::string verifyChain(const fs::path &directory, const CheckpointManifest &manifest, TransformContext &context,
-    OutputStage *staged = nullptr, RecordVisitor *capture = nullptr)
+    OutputStage *staged = nullptr, RecordVisitor *capture = nullptr, const CheckpointManifest *compacting = nullptr)
 {
     CheckChain verify(manifest, capture);
     TransformInput input(context);
@@ -348,9 +463,7 @@ std::string verifyChain(const fs::path &directory, const CheckpointManifest &man
     std::istream stream(nullptr);
     const auto lastVerified = [&] {
         if (!verify.checked()) return std::string();
-        const auto &point = manifest.segments[verify.checked() - 1];
-        const QByteArray digest(reinterpret_cast<const char *>(point.digest.data()), point.digest.size());
-        return ". Last verified segment is " + point.generation + " (SHA-256 " + digest.toHex().toStdString() + ")";
+        return ". Last verified segment is " + pointLabel(manifest.segments[verify.checked() - 1]);
     };
     try {
         (void)readObserved(manifest.segments.size() - 1, context.options.reader, [&](std::size_t i) -> std::istream & {
@@ -366,6 +479,10 @@ std::string verifyChain(const fs::path &directory, const CheckpointManifest &man
             return input.open(file);
         }, &verify, true);
     } catch (const BundleChainError &error) {
+        if (compacting && error.cause == "MLB-CLOSURE")
+            fail(CoreErrorCode::RecoveryRequired,
+                "Cannot compact checkpoint losslessly (MLB-CLOSURE). Verified chain retained at "
+                + pointLabel(compacting->segments.back()));
         fail(CoreErrorCode::RecoveryRequired, "Checkpoint chain refused (" + error.cause + ")" + lastVerified());
     } catch (const Failure &failure) {
         if (failure.error.code != CoreErrorCode::RecoveryRequired) throw;
@@ -389,7 +506,6 @@ struct Publication {
     CheckpointLimits limits;
     CheckpointProgress progress;
     CheckpointOutcome outcome;
-    std::unique_ptr<QTemporaryDir> scratch;
     std::unique_ptr<CheckpointInventory> inventory;
 };
 
@@ -401,6 +517,10 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
     makeNamespace(work.root, directory);
     const Descriptor lock(::open((directory / ".writer").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
     if (lock.fd < 0) ioFailure("Cannot open checkpoint writer lock");
+    struct stat lockInfo{};
+    if (::fstat(lock.fd, &lockInfo) != 0 || !S_ISREG(lockInfo.st_mode) || lockInfo.st_uid != geteuid()
+        || (lockInfo.st_mode & 077))
+        fail(CoreErrorCode::UnsafePath, "Invalid checkpoint writer lock");
     if (::flock(lock.fd, LOCK_EX | LOCK_NB) != 0)
         fail(CoreErrorCode::Busy, "Another writer is publishing this checkpoint lineage");
 
@@ -419,6 +539,8 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
         if (!prior->localListener.empty() && prior->localListener != next.localListener)
             fail(CoreErrorCode::RecoveryRequired, "The published checkpoint belongs to a different listener");
     }
+    PendingPublication pending(directory);
+    pending.reclaim(prior);
     const auto priorVerify = Clock::now() - verifyStart;
     const bool compact = work.mode == CheckpointMode::Compact;
     if (compact && !prior) fail(CoreErrorCode::Unopened, "There is no published checkpoint to compact");
@@ -429,6 +551,7 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
         next.capturedAtMs = prior->capturedAtMs;
     } else {
         next.cut = cut;
+        inventory.placeListenWitnesses(stop);
         if (prior) {
             const bool changed = advanced(cut, prior->cut);
             const bool different = inventory.compareAdvance(stop);
@@ -439,7 +562,8 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
                 return;
             }
             if (prior->segments.size() == maxSegments)
-                fail(CoreErrorCode::ResourceRefused, "Checkpoint chain needs compaction before advancing");
+                fail(CoreErrorCode::ResourceRefused, "Checkpoint chain reached 16 segments. Verified chain retained at "
+                    + pointLabel(prior->segments.back()) + ". Advancing requires a lossless standalone root");
             next.segments = prior->segments;
         }
     }
@@ -447,24 +571,26 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
     next.segments.push_back({TypeId::mint("generation").format(), {}});
     auto &tip = next.segments.back();
     TransformContext stageContext(settings);
-    OutputStage stage(segmentPath(directory, tip), stageContext);
+    OutputStage stage(segmentPath(pending.folder(), tip), stageContext);
     tip.digest = inventory.writeDocument(stage.output(), compact ? CheckpointInventory::Previous : CheckpointInventory::Held,
         next, next.segments.size() > 1 ? &next.segments[next.segments.size() - 2] : nullptr, metrics, stop);
     const auto candidateVerify = Clock::now();
     TransformContext verification(settings);
-    verifyChain(directory, next, verification, &stage);
+    verifyChain(directory, next, verification, &stage, nullptr, compact ? &*prior : nullptr);
     metrics.verify = std::chrono::duration_cast<std::chrono::milliseconds>(priorVerify + (Clock::now() - candidateVerify));
     metrics.serializedBytes = stageContext.report.stagedBytes;
     metrics.scratchBytes = std::max(metrics.scratchBytes, inventory.bytes());
-    if (prior) retainManifest(directory, *prior, stop);
+    if (prior) retainManifest(directory, pending.folder(), *prior, stop);
     if (work.progress) work.progress(CheckpointPhase::BeforeSegment);
     cancel(stop);
     stage.publish();
-    if (!syncDirectory(directory)) ioFailure("Cannot sync immutable checkpoint segment");
+    if (work.progress) work.progress(CheckpointPhase::SegmentStaged);
+    pending.linkSegment(tip, prior);
     if (work.progress) work.progress(CheckpointPhase::SegmentDurable);
     next.completedAtMs = now();
-    writeManifest(directory, next, stop, work.progress);
+    writeManifest(directory, pending.folder(), next, stop, work.progress);
     work.outcome.published = true;
+    pending.reclaim(next);
 }
 
 }
@@ -490,10 +616,7 @@ CoreResult<DomainRequest> checkpoint(DomainCoordinator &owner, QObject *requeste
                 work->outcome.manifest.capturedAtMs = now();
                 if (work->mode == CheckpointMode::Advance && work->progress)
                     work->progress(CheckpointPhase::Pinned);
-                work->scratch = std::make_unique<QTemporaryDir>(QFile::decodeName((work->root / ".capture-XXXXXX").c_str()));
-                if (!work->scratch->isValid()) ioFailure("Cannot create private checkpoint scratch");
-                const auto file = fs::path(QFile::encodeName(work->scratch->filePath(QStringLiteral("inventory.sqlite"))).constData());
-                work->inventory = std::make_unique<CheckpointInventory>(file, work->limits.scratchBytes);
+                work->inventory = std::make_unique<CheckpointInventory>(work->limits.scratchBytes);
                 work->inventory->capture(read, work->outcome.manifest, work->mode, work->limits, work->outcome.metrics, stop);
             });
         },
@@ -506,7 +629,6 @@ CoreResult<DomainRequest> checkpoint(DomainCoordinator &owner, QObject *requeste
             return result([&] {
                 writeCheckpoint(*work, cut, stop);
                 work->inventory.reset();
-                work->scratch.reset();
             });
         }, mode == CheckpointMode::Advance ? PairReadAccounting::WalGrowth : PairReadAccounting::Timing);
 }

@@ -48,6 +48,7 @@ Database::Database(const std::filesystem::path &file, bool writable, bool readOn
 {
     sqlite3 *connection = nullptr;
     int flags = writable ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY;
+    if (file.empty() && writable) flags |= SQLITE_OPEN_CREATE;
 #ifdef SQLITE_OPEN_NOFOLLOW
     flags |= SQLITE_OPEN_NOFOLLOW;
 #endif

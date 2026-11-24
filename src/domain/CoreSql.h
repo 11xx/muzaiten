@@ -62,6 +62,8 @@ void seedDatabase(const std::filesystem::path &file, bool exclusive = false);
 
 class Database {
 public:
+    // SQLite owns the local, delete-on-close backing file of a temporary database.
+    Database() : Database({}, true) {}
     explicit Database(const std::filesystem::path &file, bool writable, bool readOnlyWal = false);
     void check(int status) const;
     void exec(const char *sql) const { check(sqlite3_exec(handle.get(), sql, nullptr, nullptr, nullptr)); }

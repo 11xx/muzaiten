@@ -11,7 +11,7 @@ inline constexpr auto checkpointListenerMember = "org.muzaiten.recovery-listener
 class CheckpointInventory final : public musicdata::RecordVisitor {
 public:
     enum Side : RowId { Held, Previous };
-    CheckpointInventory(const std::filesystem::path &file, std::uint64_t budget);
+    explicit CheckpointInventory(std::uint64_t budget);
 
     void capture(const PairedRead &read, CheckpointManifest &manifest, CheckpointMode mode, const CheckpointLimits &limits,
         CheckpointMetrics &metrics, const std::function<bool()> &cancelled);
@@ -25,6 +25,7 @@ public:
     musicdata::Digest writeDocument(std::ostream &output, Side side, const CheckpointManifest &manifest,
         const musicdata::BundleRecoveryPoint *base, CheckpointMetrics &metrics, const std::function<bool()> &cancelled);
     std::uint64_t bytes() const;
+    void placeListenWitnesses(const std::function<bool()> &cancelled);
     bool compareAdvance(const std::function<bool()> &cancelled);
 
 private:
@@ -32,7 +33,6 @@ private:
     void section(Side side, std::string_view playlist, musicdata::RecordKind kind, RowId seq,
         std::string_view order, musicdata::ByteView raw);
     void holding(musicdata::RecordKind kind, std::string_view id, musicdata::ByteView body);
-    void rememberOccurrence(const musicdata::Value &listen);
     void archivePlace(std::string_view playlist, musicdata::RecordKind kind, RowId seq, musicdata::ByteView raw);
     void collectSections(const Database &core, const std::function<void()> &check);
     void collectRuntime(const Database &history, const std::function<void()> &check);

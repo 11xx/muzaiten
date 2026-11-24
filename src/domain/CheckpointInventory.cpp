@@ -39,12 +39,6 @@ std::string_view inventoryKey(RecordKind kind)
 
 const std::array<std::string_view, 4> inventoryKeys{"listeners", "histories", "playlists", "collections"};
 
-std::filesystem::path seed(const std::filesystem::path &file)
-{
-    seedDatabase(file, true);
-    return file;
-}
-
 struct ScanProgress {
     const Database &db;
     const Check &check;
@@ -76,6 +70,18 @@ bool delivery(const Value &body)
     return textMember(body, "kind") == "org.muzaiten.delivery-obligation/1";
 }
 
+Value occurrenceFallback(std::string_view listen, std::string_view occurrence)
+{
+    auto extension = object();
+    setMember(extension, "kind", stringValue("org.muzaiten.recovery-listen-occurrence/1"));
+    setMember(extension, "class", stringValue("personal"));
+    Value::Array about;
+    about.push_back(stringValue(listen));
+    setMember(extension, "about", Value{std::move(about)});
+    setMember(extension, "value", stringValue(occurrence));
+    return extension;
+}
+
 Value namedSection(ByteView raw, bool retired)
 {
     auto body = decodeRecord(raw);
@@ -105,8 +111,7 @@ void addQueueMetadata(Value &section, Query &row)
 
 } // namespace
 
-CheckpointInventory::CheckpointInventory(const std::filesystem::path &file, std::uint64_t budget)
-    : db(seed(file), true)
+CheckpointInventory::CheckpointInventory(std::uint64_t budget)
 {
     if (budget < 64 * 1024) fail(CoreErrorCode::ResourceRefused, "Checkpoint scratch limit is too small");
     db.exec("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-8192; PRAGMA temp_store=FILE");
@@ -120,6 +125,8 @@ CheckpointInventory::CheckpointInventory(const std::filesystem::path &file, std:
             PRIMARY KEY(side,id,kind,seq,pos)) WITHOUT ROWID;
         CREATE TABLE changed(id TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE inventory(grouping TEXT, id TEXT, PRIMARY KEY(grouping,id)) WITHOUT ROWID;
+        CREATE TABLE place(id TEXT PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE listen_place(id TEXT PRIMARY KEY, place TEXT NOT NULL) WITHOUT ROWID;
     )");
     static_assert(rank(Ext) == 17 && rank(Section) == 18);
 }
@@ -145,20 +152,6 @@ void CheckpointInventory::shared(Side side, RecordKind kind, const Value &body, 
     }
     write(db, "INSERT INTO fact VALUES(?1,?2,?3,?4,?5) ON CONFLICT(side,kind,key) DO UPDATE SET raw=excluded.raw",
         side, rank(kind), key, extension, raw);
-}
-
-void CheckpointInventory::rememberOccurrence(const Value &listen)
-{
-    const auto id = textMember(listen, "id");
-    auto data = object();
-    setMember(data, "kind", stringValue("org.muzaiten.recovery-listen-occurrence/1"));
-    setMember(data, "class", stringValue("personal"));
-    Value::Array about;
-    about.push_back(stringValue(id));
-    setMember(data, "about", Value{std::move(about)});
-    setMember(data, "value", stringValue(textMember(listen, "occurrence")));
-    const auto raw = encodeNamed(Ext, data);
-    shared(Held, Ext, data, raw);
 }
 
 void CheckpointInventory::archivePlace(std::string_view playlist, RecordKind kind, RowId seq, ByteView raw)
@@ -190,10 +183,9 @@ void CheckpointInventory::holding(RecordKind kind, std::string_view id, ByteView
             ByteView(reinterpret_cast<const std::uint8_t *>(occurrenceKey.data()), occurrenceKey.size())).begin() != body.end();
         if (hasOccurrence) {
             auto listen = decodeRecord(body);
-            if (!textMember(listen, "occurrence").empty()) {
-                rememberOccurrence(listen);
-                eraseMember(listen, "occurrence");
-            }
+            const auto place = textMember(listen, "occurrence");
+            if (!place.empty())
+                write(db, "INSERT OR IGNORE INTO listen_place VALUES(?1,?2)", id, place);
             raw = encodeNamed(kind, listen);
         } else {
             raw = encodeRecord(stringValue(recordName(kind)));
@@ -240,6 +232,7 @@ void CheckpointInventory::collectSections(const Database &core, const Check &che
             if (retired) {
                 archivePlace(id, kind, places.null(1) ? -1 : places.integer(1), places.bytes(3));
             } else {
+                write(db, "INSERT OR IGNORE INTO place VALUES(?1)", places.text(2));
                 auto body = decodeRecord(places.bytes(3));
                 section(Held, id, kind, places.integer(1), kind == Former ? places.text(2) : std::string_view{},
                     encodeNamed(kind, body));
@@ -447,6 +440,8 @@ void CheckpointInventory::begin(Carrier)
 void CheckpointInventory::record(Carrier, RecordKind kind, const Value &body, ByteView raw)
 {
     if (kind == Header || kind == Trailer) return;
+    if (kind == Occurrence || kind == Former)
+        write(db, "INSERT OR IGNORE INTO place VALUES(?1)", textMember(body, "id"));
     if (kind == Section) {
         previousSection = textMember(body, "playlist");
         previousSeq = 0;
@@ -473,6 +468,43 @@ void CheckpointInventory::record(Carrier, RecordKind kind, const Value &body, By
         }
         shared(Previous, kind, body, raw);
     }
+}
+
+void CheckpointInventory::placeListenWitnesses(const std::function<bool()> &cancelled)
+{
+    // Definitions in a verified ancestor remain available after a section
+    // retires. An immutable listen published with just its legacy fallback
+    // keeps that encoding when its lineage advances.
+    Transaction tx(db);
+    Query rows(db, R"(SELECT link.id,link.place,cur.raw,old.raw,p.id
+        FROM listen_place link
+        JOIN fact cur ON cur.side=0 AND cur.kind=?1 AND cur.key=link.id
+        LEFT JOIN fact old ON old.side=1 AND old.kind=?1 AND old.key=link.id
+        LEFT JOIN place p ON p.id=link.place ORDER BY link.id)", rank(Listen));
+    while (rows.next()) {
+        cancel(cancelled);
+        const auto id = rows.text(0);
+        const auto place = rows.text(1);
+        const bool existing = !rows.null(3);
+        if (!existing && !rows.null(4)) continue;
+        auto fallback = occurrenceFallback(id, place);
+        if (existing) {
+            const auto previous = decodeRecord(rows.bytes(3));
+            const auto witness = textMember(*member(previous, "listen"), "occurrence");
+            if (witness == place) continue;
+            if (!witness.empty() || !Query(db, "SELECT 1 FROM fact WHERE side=1 AND kind=?1 AND key=?2",
+                    rank(Ext), "#" + hex(valueDigest(fallback))).next())
+                fail(CoreErrorCode::RecoveryRequired, "A protected listen has a different occurrence witness");
+        }
+        const auto extension = encodeNamed(Ext, fallback);
+        shared(Held, Ext, fallback, extension);
+        auto current = decodeRecord(rows.bytes(2));
+        auto &listen = *editMember(current, "listen");
+        eraseMember(listen, "occurrence");
+        const auto raw = encodeNamed(Listen, listen);
+        write(db, "UPDATE fact SET raw=?1 WHERE side=0 AND kind=?2 AND key=?3", ByteView(raw), rank(Listen), id);
+    }
+    tx.commit();
 }
 
 bool CheckpointInventory::compareAdvance(const std::function<bool()> &cancelled)

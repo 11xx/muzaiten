@@ -3,6 +3,8 @@
 import json
 import os
 from pathlib import Path
+import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -43,8 +45,9 @@ class Installation:
     def call(self, *args, **kwargs):
         return run(caller, self.profile, self.generation, *args, **kwargs)
 
-    def write(self, verb="advance"):
-        return json.loads(run(ctl, "checkpoint", verb, self.folder, env=self.env))
+    def write(self, verb="advance", **kwargs):
+        reply = run(ctl, "checkpoint", verb, self.folder, env=self.env, **kwargs)
+        return json.loads(reply) if reply else None
 
     def verify(self, summary, **kwargs):
         # Verification works without the selected generation or either source DB.
@@ -107,10 +110,9 @@ def fixture(root):
         RECORDING, "recording_00000000000000000000000002"}
     assert any(r["title"] == {"$withheld": "public"} for r in records(root_rows, "recording"))
     assert len(records(root_rows, "listen")) == 2
-    retired_places = effective([root_rows])[1][app.retired]
-    recorded_place = records(retired_places, "occurrence")[0]["id"]
-    assert [r["value"] for r in records(root_rows, "ext")
-            if r["kind"] == "org.muzaiten.recovery-listen-occurrence/1"] == [recorded_place]
+    active_places = effective([root_rows])[1][app.active]
+    recorded_place = records(active_places, "occurrence")[0]["id"]
+    assert [r["occurrence"] for r in records(root_rows, "listen") if "occurrence" in r] == [recorded_place]
     assert len(records(root_rows, "former")) == 1
     assert len(records(root_rows, "link")) == 2
     diagnostics = json.loads(run(codec, app.files(first)[0], "--profile", "muzaiten"))["diagnostics"]
@@ -185,12 +187,31 @@ def fixture(root):
             temporary.rename(b)
         assert app.verify(first)["segments"] == third["segments"]
 
-        for phase in (1, 2, 3):
+        directory = app.directory(third)
+        pending = directory / ".checkpoint-pending-v1"
+        original_segments = set(app.files(third))
+        foreign = {
+            folder / ".capture-user" / "inventory.sqlite": b"foreign inventory",
+            directory / ".mdm-stage-user": b"foreign stage",
+            directory / "generation_00000000000000000000000001.mlb": b"foreign segment",
+        }
+        for file, data in foreign.items():
+            file.parent.mkdir(mode=0o700, exist_ok=True)
+            file.write_bytes(data)
+        for phase in (1, 1, 5, 2, 3):
             app.call("interrupt", folder, str(phase), status=-signal.SIGKILL)
             assert current_file.read_bytes() == before and app.verify(first)["segments"] == third["segments"]
+            assert app.dump(first) == root_rows and app.dump(third) == later
+            assert set(folder.glob(".capture-*/inventory.sqlite")) == {folder / ".capture-user" / "inventory.sqlite"}
+            files = list(pending.iterdir())
+            assert len(files) <= 6
+            staged_bytes = sum(file.stat().st_size for file in files if not file.is_symlink())
+            print(f"phase={phase} staged_files={len(files) - 1} staged_bytes={staged_bytes}", flush=True)
+            assert len(set(directory.glob("*.mlb")) - original_segments - set(foreign)) == (phase in (2, 3))
         app.call("interrupt", folder, "4", status=-signal.SIGKILL)
         fourth = app.verify(first)
         assert len(fourth["segments"]) == 4 and fourth["segments"][:-1] == third["segments"]
+        assert (directory / (point(third)["generation"] + ".cbor")).read_bytes() == before
         fourth_rows = app.dump(fourth)
         app.call("append")
         app.call("sync-error", folder)
@@ -199,6 +220,11 @@ def fixture(root):
         assert (app.directory(fifth) / (point(fourth)["generation"] + ".cbor")).is_file()
         confirmed = app.write()
         assert not confirmed["published"] and confirmed["segments"] == fifth["segments"]
+        assert {file.name for file in pending.iterdir()} == {".owner"}
+        assert set(directory.glob("*.mlb")) == original_segments | set(app.files(fifth)) | {
+            file for file in foreign if file.suffix == ".mlb"
+        }
+        assert all(file.read_bytes() == data for file, data in foreign.items())
         chain = effective([root_rows, delta, later, fourth_rows, app.dump(fifth)])
         third = fifth
 
@@ -207,11 +233,19 @@ def fixture(root):
         run(ctl, "checkpoint", "advance", unwritable, env=app.env, status=1, contains="Cannot create")
         legacy = dict(app.env, MUZAITEN_STORE_GENERATION="legacy")
         run(ctl, "checkpoint", "advance", folder, env=legacy, status=1, contains="requires a selected isolated generation")
-        other = Installation(root / "other-profile", folder, app.generation)
-        other_root = other.write()
-        assert other.verify(other_root)["segments"] == other_root["segments"]
-        assert lineage(other_root)[0] == lineage(first)[0] and lineage(other_root)[1:] != lineage(first)[1:]
         assert app.verify(first)["segments"] == third["segments"]
+
+        duplicate_place = records(active_places, "occurrence")[1]["id"]
+        assert duplicate_place != recorded_place
+        app.call("remove-place", app.active, recorded_place)
+        repeated = [(app.call("listen-place", place).strip(), place)
+                    for place in (duplicate_place, recorded_place, duplicate_place)]
+        third = app.write()
+        assert {(row["id"], row["occurrence"]) for row in records(app.dump(third), "listen")} == set(repeated)
+        assert not records(app.dump(third), "recording")
+        assert any(row["id"] == recorded_place for row in records(app.dump(third), "former"))
+        chain = effective([app.dump(dict(third, segments=third["segments"][:i]))
+                           for i in range(1, len(third["segments"]) + 1)])
 
     compact = app.write("compact")
     assert len(compact["segments"]) == 1 and compact["published"]
@@ -229,5 +263,93 @@ def fixture(root):
     print("Verified isolated paired root, disclosure and retirements, held cut, delta chain and compact root")
 
 
+def uncompactable(root):
+    folder = root / "nonrepresentable"
+    folder.mkdir(mode=0o700)
+    app = Installation(root / "other", folder)
+    place = app.call("retiring-place", app.retired).strip()
+    first_listen = app.call("listen-place", place).strip()
+    first = app.write()
+    assert any(row["id"] == first_listen and row["occurrence"] == place
+               for row in records(app.dump(first), "listen"))
+    app.call("mutate", app.retired)
+    listen = app.call("listen-place", place).strip()
+    retired = app.write()
+    assert [(row["id"], row["occurrence"]) for row in records(app.dump(retired), "listen")] == [(listen, place)]
+    app.folder = root / "without-ancestor"
+    app.folder.mkdir(mode=0o700)
+    standalone = app.write()
+    standalone_rows = app.dump(standalone)
+    witnessed = {first_listen, listen}
+    assert not any("occurrence" in row for row in records(standalone_rows, "listen") if row["id"] in witnessed)
+    assert {row["about"][0] for row in records(standalone_rows, "ext") if
+            row["kind"] == "org.muzaiten.recovery-listen-occurrence/1" and row["value"] == place} == witnessed
+    assert app.verify(standalone)["segments"] == standalone["segments"]
+    app.folder = folder
+    current = app.directory(retired) / "current.cbor"
+    before = current.read_bytes()
+    app.write("compact", status=1, contains="Cannot compact checkpoint losslessly (MLB-CLOSURE)")
+    assert current.read_bytes() == before
+    assert app.verify(first)["segments"] == retired["segments"]
+    previous = retired
+    for depth in range(3, 17):
+        app.call("append")
+        advanced = app.write()
+        assert advanced["segments"][:-1] == previous["segments"] and len(advanced["segments"]) == depth
+        previous = advanced
+    assert app.verify(first)["segments"] == previous["segments"]
+    assert not app.write()["published"]
+    before = current.read_bytes()
+    app.call("append")
+    app.write(status=3, contains="Checkpoint chain reached 16 segments")
+    assert current.read_bytes() == before and app.verify(first)["segments"] == previous["segments"]
+    assert app.dump(retired)
+    print("Retained an uncompactable retirement chain, advanced through 16 segments and refused the next dirty cut")
+
+
+def interrupted_first_root(root):
+    folder = root / "interrupted-first-root"
+    folder.mkdir(mode=0o700)
+    app = Installation(root / "first-profile", folder)
+    app.call("interrupt", folder, "2", status=-signal.SIGKILL)
+    orphans = list(folder.glob("*/generation_*.mlb"))
+    assert len(orphans) == 1 and not list(folder.glob("*/current.cbor"))
+    saved = app.write()
+    assert saved["published"] and app.verify(saved)["segments"] == saved["segments"]
+    assert not orphans[0].exists() and list(folder.glob("*/generation_*.mlb")) == app.files(saved)
+
+
+def concurrent_publishers(root):
+    folder = root / "shared-destination"
+    folder.mkdir(mode=0o700)
+    app = Installation(root / "sharing-profile", folder)
+    first = app.write()
+    app.call("append")
+    duplicate = root / "duplicate-profile"
+    shutil.copytree(app.profile, duplicate)
+    same_lineage = dict(app.env, MUZAITEN_STATE_ROOT=str(duplicate))
+    other = Installation(root / "other-profile", folder, app.generation)
+    with subprocess.Popen([caller, app.profile, app.generation, "pause", folder, "1"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as held:
+        try:
+            assert select.select([held.stdout], [], [], 15)[0] and held.stdout.readline() == b"paused\n"
+            run(ctl, "checkpoint", "advance", folder, env=same_lineage, status=1, contains="Another writer")
+            other_root = other.write()
+            assert other.verify(other_root)["segments"] == other_root["segments"]
+            assert lineage(other_root)[0] == lineage(first)[0] and lineage(other_root)[1:] != lineage(first)[1:]
+        finally:
+            held.kill()
+            held.communicate(timeout=15)
+    assert app.verify(first)["segments"] == first["segments"]
+    after = app.write()
+    assert after["segments"][:-1] == first["segments"]
+    assert other.verify(other_root)["segments"] == other_root["segments"]
+
+
 with TemporaryDirectory(prefix="checkpoint-") as temporary:
-    fixture(Path(temporary))
+    root = Path(temporary)
+    fixture(root)
+    if not landing:
+        uncompactable(root)
+        interrupted_first_root(root)
+        concurrent_publishers(root)

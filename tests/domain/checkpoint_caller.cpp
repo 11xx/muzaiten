@@ -189,7 +189,7 @@ void seed(DomainCoordinator &owner)
     setMember(archived, "origin", stringValue(actor));
     setMember(archived, "recording", stringValue(recordingId));
     setMember(archived, "witness", stringValue("native-player"));
-    setMember(archived, "occurrence", stringValue(retired.occurrenceIds.front()));
+    setMember(archived, "occurrence", stringValue(active.occurrenceIds.front()));
     AdmitCatalogue corroboration;
     corroboration.records.push_back(recording(recordingId));
     const auto stored = submit<CrossStoreOutcome>(owner, CrossStoreCommand{"fixture-linked-listen", {
@@ -405,6 +405,20 @@ int run(int argc, char **argv)
         mutate(*owner, argv[4]);
     } else if (command == "append") {
         submit<NativeListenOutcome>(*owner, listen(30));
+    } else if (command == "listen-place") {
+        require(argc == 5, "Expected occurrence identity");
+        auto play = listen(31);
+        play.occurrence = argv[4];
+        std::cout << submit<NativeListenOutcome>(*owner, std::move(play)).id << '\n';
+    } else if (command == "remove-place") {
+        require(argc == 6, "Expected playlist and occurrence identity");
+        edit(*owner, "remove-held-place", PlaylistCommand{RemovePlaylistOccurrences{argv[4], {argv[5]}}});
+    } else if (command == "retiring-place") {
+        require(argc == 5, "Expected playlist identity");
+        const auto store = take(CoreStore::open(path.corePath()));
+        const auto places = take(store.playlistOccurrences(argv[4]));
+        require(places.size() == 1, "Expected a playlist with exactly one place");
+        std::cout << textMember(places.front().body, "id") << '\n';
     } else if (command == "revoke") {
         edit(*owner, "revoke-trust", SetOriginTrust{actor, UserTrust::Revoke});
     } else if (command == "scale") {
@@ -413,14 +427,19 @@ int run(int argc, char **argv)
     } else if (command == "bench") {
         require(argc == 6, "Expected bench folder and run count");
         bench(*owner, argv[4], static_cast<unsigned>(std::stoul(argv[5])));
-    } else if (command == "interrupt") {
+    } else if (command == "interrupt" || command == "pause") {
         require(argc == 6, "Expected interruption folder and phase");
         const auto phase = static_cast<CheckpointPhase>(std::stoi(argv[5]));
         take(await<CheckpointOutcome>([&](auto done) {
             take(checkpoint(*owner, owner.get(), argv[4], CheckpointMode::Advance, std::move(done), {},
-                [phase](CheckpointPhase at) { if (at == phase) ::kill(::getpid(), SIGKILL); }));
+                [phase, command](CheckpointPhase at) {
+                    if (at != phase) return;
+                    if (command == "interrupt") ::kill(::getpid(), SIGKILL);
+                    std::cout << "paused" << std::endl;
+                    require(std::cin.get() == '\n', "Checkpoint pause was interrupted");
+                }));
         }));
-        throw std::runtime_error("Checkpoint did not stop at the requested boundary");
+        require(command == "pause", "Checkpoint did not stop at the requested boundary");
     } else {
         require(argc == 5, "Expected output folder");
         const auto saved = concurrent(*owner, argv[4], command);

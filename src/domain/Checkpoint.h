@@ -23,7 +23,7 @@ struct CheckpointManifest {
 };
 
 enum class CheckpointMode { Advance, Compact };
-enum class CheckpointPhase { Pinned, BeforeSegment, SegmentDurable, BeforeManifest, ManifestVisible };
+enum class CheckpointPhase { Pinned, BeforeSegment, SegmentDurable, BeforeManifest, ManifestVisible, SegmentStaged };
 using CheckpointProgress = std::function<void(CheckpointPhase)>;
 
 struct CheckpointLimits {

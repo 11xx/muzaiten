@@ -5,8 +5,9 @@
 ### Added
 
 - Isolated Core and History generations support private, verified recovery
-  checkpoints. The offline CLI can advance a chain, compact it into a
-  standalone root and verify it without the source stores.
+  checkpoints. The offline CLI can advance and verify a chain and compact it
+  when the holdings fit a standalone root. Interrupted attempts are reclaimed
+  on retry, and a compaction refusal preserves the verified recovery point.
 
 - In isolated Core profiles, the player bar and track menu offer like,
   dislike and clear. Rating tooltips and details show exact scores, and
@@ -75,6 +76,8 @@
 
 - Explicitly selected isolated Core generations store completed listens, play
   events and record-only playback telemetry in their paired History store.
+  Completed listens preserve the held queue occurrence, including a place
+  removed during playback.
   The Listening History panel uses portable listen IDs for per-destination
   scrobble delivery. ListenBrainz backfill preserves distinct provider rows
   and Last.fm counts remain aggregates.

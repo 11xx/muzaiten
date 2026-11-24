@@ -501,7 +501,7 @@ filesystem operation. Verifying audio bytes runs on the file lane.
 
 The isolated checkpoint caller reserves the paired writer queues through both
 snapshot pins. The bounded scan runs after admission resumes. It copies the
-pinned portable holdings into private indexed scratch, then closes both
+pinned portable holdings into a local temporary SQLite database, then closes both
 snapshots before encoding or verifying the MLB. A checkpoint samples both WAL
 file sizes while the writers are still fenced, so the growth budget includes
 writes acknowledged during scratch setup. A cut with unsettled or
@@ -517,9 +517,11 @@ private section member `org.muzaiten.recovery-queue.v1` stores the queue role,
 key, display name, original source, cursor, save time and ring coordinates.
 Retired sections carry their identity and revision without a body. Private
 `org.muzaiten.recovery-retired-section-row/1` records retain their former
-section bodies as archival data. Personal
-`org.muzaiten.recovery-listen-occurrence/1` records retain playback's original
-occurrence IDs even when that section retires or no longer holds the place.
+section bodies as archival data. The standard listen occurrence identifies a
+place defined in the current segment or a verified ancestor. The personal
+`org.muzaiten.recovery-listen-occurrence/1` extension preserves the identity
+when the place has no such definition. An existing sidecar-only listen keeps
+its original body when a lineage advances or compacts.
 
 The private MLB header member `extensions.org.muzaiten.recovery-listener.v1`
 identifies the installation's own listener, even when every listen or rating
@@ -541,14 +543,20 @@ Each installation and pair of writer origins has its own folder. The
 manifest names the exact segment chain and stores both source frontiers and
 the settled pair sequence. A segment becomes immutable after verification,
 file sync and no-replace publication. The directory is synced before the
-manifest is atomically replaced and synced. A failed directory sync at the
-manifest boundary is reported as uncertain and the visible manifest is
-reread. The previous manifest and its immutable segments remain available.
+manifest is atomically replaced and synced. An interrupted publisher leaves at
+most one attempt in the lineage's owned staging directory. The next publisher
+holds the lineage lock while it checks the verified manifest and reclaims the
+attempt. A durable staging link identifies an unselected candidate at the
+original base. A failed directory sync at the manifest boundary is reported as
+uncertain and the visible manifest is reread. The previous manifest and its
+immutable segments remain available.
 
 Delta selection compares canonical bodies against the last verified chain,
 including changes at existing identities. Compaction verifies and publishes
-a standalone representation of the previously published cut, including its
-effective configuration and retirements. Its capture time stays with the
-source cut. Resource refusal, cancellation and pre-manifest I/O errors
-preserve the prior published point. A chain can contain up to sixteen
-segments before it requires compaction.
+a standalone representation of the previously published cut where the current
+draft can represent the effective configuration, retirements and references in
+one document. Its capture time stays with the source cut. A standalone
+closure refusal, resource refusal, cancellation or pre-manifest I/O error
+preserves the prior published point. New dirty cuts can advance that point
+through sixteen segments. At that depth a dirty cut requires lossless
+compaction before advance can publish it.

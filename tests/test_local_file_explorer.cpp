@@ -551,6 +551,7 @@ private slots:
     void corePlaylistParity();
     void coreQueueParity();
     void coreQueueDesktop();
+    void checkpointQueueListens();
     void coreHistoryParity();
     void coreFlagsParity();
     void coreRadioParity();
@@ -4167,6 +4168,119 @@ void LocalFileExplorerTest::coreHistoryDesktop()
         QCOMPARE(snapshot->importedListenCount().value_or(0), 2);
     }
     QVERIFY(!QFileInfo::exists(stores.history(false).path()));
+}
+
+void LocalFileExplorerTest::checkpointQueueListens()
+{
+    namespace md = muzaiten::musicdata;
+    QTemporaryDir state, media, recovery;
+    QVERIFY(state.isValid() && media.isValid() && recovery.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    const auto history = domain::HistoryPath::checked(stores.profile(), generation);
+    QVERIFY(history && initializePair(stores.profile(), generation));
+    const auto path = media.filePath(u"Repeated.wav"_s);
+    QVERIFY(taggedAudio(path, nullptr));
+    NavigationFixture desktop([] { return new RuntimeTest::InertPlayback; }, RuntimeHost::Mode::Threaded);
+    QVERIFY(desktop.start({}, 10000, &generation));
+    desktop.client()->post([root = media.path()](AppCore &core) { core.database()->saveScanRoot(scanRoot(root)); });
+    QVERIFY(desktop.drain());
+    QVERIFY(awaitScan(desktop, media.path()));
+    const auto selection = [&] {
+        const auto core = domain::CoreStore::open(history->corePath());
+        return core ? core->ratingSelection(QFile::encodeName(path).toStdString()).value_or(std::nullopt)
+                    : std::optional<domain::RatingSelection>{};
+    }();
+    QVERIFY(selection);
+    Track track;
+    track.path = path;
+    track.title = u"Repeated"_s;
+    track.durationMs = 1000;
+    track.localCatalogue.emplace().recording = QString::fromStdString(selection->recording);
+    auto *player = desktop.client()->player();
+    player->resetQueue({track, track});
+    const auto savedQueueSize = [&] {
+        const auto core = domain::CoreStore::open(history->corePath());
+        const auto queue = core ? core->currentQueue().value_or(std::nullopt) : std::nullopt;
+        return queue ? queue->occurrences.size() : std::size_t{0};
+    };
+    const auto saveQueue = [&] {
+        desktop.client()->post([](AppCore &core) { core.queueSession()->saveQueueState(); });
+    };
+    saveQueue();
+    QTRY_COMPARE(savedQueueSize(), std::size_t{2});
+    QTRY_COMPARE(player->queue().size(), 2);
+    const auto first = player->queue()[0].queueOccurrenceId;
+    const auto second = player->queue()[1].queueOccurrenceId;
+    QVERIFY(!first.isEmpty() && !second.isEmpty() && first != second);
+    const auto count = [&] {
+        const auto snapshot = domain::HistoryStore::open(*history);
+        return snapshot ? snapshot->nativeListenCount().value_or(0) : 0;
+    };
+    player->playAt(0);
+    QTRY_COMPARE(count(), 1);
+    player->playAt(1);
+    QTRY_COMPARE(count(), 2);
+    // Replacing the queue can remove the place while the opened source keeps
+    // playing. The completed play keeps the original witness.
+    const auto remaining = player->queue()[1];
+    player->playAt(0);
+    player->resetQueue({remaining}, 0);
+    saveQueue();
+    QTRY_COMPARE(savedQueueSize(), std::size_t{1});
+    QCOMPARE(count(), 2);
+    QTRY_COMPARE(count(), 3);
+    QVERIFY(desktop.shutdown());
+
+    const auto snapshot = domain::HistoryStore::open(*history);
+    QVERIFY(snapshot);
+    const auto rows = snapshot->recentNativeListens(10);
+    QVERIFY(rows && rows->size() == 3);
+    QHash<QString, QString> expected;
+    QStringList places;
+    for (const auto &row : *rows) {
+        const auto body = md::decodeRecord(row.listen.body);
+        const auto occurrence = QString::fromStdString(std::string(md::textMember(body, "occurrence")));
+        places.push_back(occurrence);
+        QCOMPARE(md::textMember(body, "recording"), selection->recording);
+        expected.insert(QString::fromStdString(*row.listen.id), occurrence);
+    }
+    QCOMPARE(expected.size(), 3);
+    QCOMPARE(places.count(first), 2);
+    QCOMPARE(places.count(second), 1);
+
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert(u"MUZAITEN_STORE_GENERATION"_s, QString::fromStdString(generation.text()));
+    const QDir build(QDir(QCoreApplication::applicationDirPath()).absoluteFilePath(u".."_s));
+    QProcess publish;
+    publish.setProcessEnvironment(environment);
+    publish.start(build.filePath(u"muzaitenctl"_s), {u"checkpoint"_s, u"advance"_s, recovery.path()});
+    QVERIFY(publish.waitForFinished(15000));
+    QVERIFY2(publish.exitCode() == 0, publish.readAllStandardError().constData());
+    const auto manifest = QJsonDocument::fromJson(publish.readAllStandardOutput()).object();
+    const auto segments = manifest.value(u"segments"_s).toArray();
+    QCOMPARE(segments.size(), 1);
+    const auto lineage = manifest.value(u"installation"_s).toString() + u'_' +
+        manifest.value(u"core_origin"_s).toString() + u'_' + manifest.value(u"history_origin"_s).toString();
+    const auto segment = recovery.filePath(lineage + u'/' +
+        segments.first().toObject().value(u"generation"_s).toString() + u".mlb"_s);
+    QProcess read;
+    read.start(build.filePath(u"mdm-conform"_s), {u"dump"_s, segment, u"--profile"_s, u"muzaiten"_s});
+    QVERIFY(read.waitForFinished(15000));
+    QVERIFY2(read.exitCode() == 0, read.readAllStandardError().constData());
+    QHash<QString, QString> published;
+    bool foundFormer = false;
+    for (const auto &line : read.readAllStandardOutput().split('\n')) {
+        const auto row = QJsonDocument::fromJson(line).object();
+        const auto listen = row.value(u"listen"_s).toObject();
+        if (!listen.isEmpty())
+            published.insert(listen.value(u"id"_s).toString(), listen.value(u"occurrence"_s).toString());
+        if (row.value(u"former"_s).toObject().value(u"id"_s).toString() == first)
+            foundFormer = true;
+    }
+    QVERIFY(foundFormer);
+    QCOMPARE(published, expected);
 }
 
 void LocalFileExplorerTest::coreQueueDesktop()

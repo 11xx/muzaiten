@@ -453,9 +453,27 @@ must be closed to let the offline command acquire the generation lease.
 The command prints the published frontiers, generation digests and capture metrics
 as JSON. An unchanged cut reuses its existing manifest.
 
+`advance` keeps its capture inventory in local, temporary SQLite storage. Each
+lineage has one owned publication slot. The next writer reclaims interrupted
+staging under the lineage lock. A candidate becomes the current recovery point
+when the manifest selects it. Prior published segments and manifest archives
+stay available.
+
+Completed native listens keep the held occurrence ID even when its queue place
+has since been removed. A checkpoint carries that ID in the standard listen
+field if the segment or a verified ancestor defines the place. If the capture
+has no portable definition, it retains the identity in a recovery extension
+in the private carrier. Previously published sidecar-only listens retain their
+original encoding when the chain advances or compacts.
+
 `muzaitenctl checkpoint compact /absolute/private-folder` consolidates the
-published chain into a standalone root. It preserves the protected cut and
-retains the prior immutable segments.
+published chain into a standalone root when the effective holdings can be
+represented in one draft-4 document. Some references to retired sections need
+the ancestor that defined their target. If standalone verification fails for
+that reason, the command reports the refusal and retains the verified chain.
+Further changes can be published until the chain reaches 16 segments. At that
+limit an unchanged cut can reuse the manifest and a dirty cut requires a
+lossless standalone root before publication can advance.
 
 `muzaitenctl checkpoint verify /absolute/private-folder INSTALLATION CORE_ORIGIN HISTORY_ORIGIN`
 uses the lineage in the publication reply to verify the exact chain from a
