@@ -1,0 +1,2318 @@
+#include "domain/CheckpointSurvivor.h"
+
+#include "app/StorePathChecks.h"
+#include "domain/CheckpointInventory.h"
+#include "domain/CorePlaylists.h"
+#include "domain/CoreSchema.h"
+#include "domain/CoreSql.h"
+#include "domain/HistoryCountSchema.h"
+#include "domain/HistorySchema.h"
+#include "domain/PairSchema.h"
+#include "mpd/MpdCatalogueSql.h"
+#include "musicdata/ReaderRules.h"
+#include "musicdata/RecordMerge.h"
+#include "musicdata/TransformRecords.h"
+#include "musicdata/TypeId.h"
+
+#include <QByteArray>
+#include <QDir>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QTemporaryDir>
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <charconv>
+#include <cstring>
+#include <fcntl.h>
+#include <limits>
+#include <map>
+#include <set>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <tuple>
+#include <unistd.h>
+
+namespace muzaiten::domain {
+namespace {
+
+using namespace detail;
+using namespace musicdata;
+using enum RecordKind;
+namespace fs = std::filesystem;
+
+constexpr std::size_t maxWitnessBytes = 512;
+constexpr std::size_t maxReportedPendingListens = 64;
+constexpr std::size_t maxChangedFieldNames = 8;
+constexpr auto trustKind = "org.muzaiten.recovery-trust/1";
+constexpr auto archiveKind = "org.muzaiten.recovery-retired-section-row/1";
+constexpr auto occurrenceKind = "org.muzaiten.recovery-listen-occurrence/1";
+constexpr auto passageKind = "org.muzaiten.recovery-portable-passage/1";
+constexpr auto proposalKind = "org.muzaiten.recovery-portable-order-proposal/1";
+constexpr auto queueKey = "org.muzaiten.recovery-queue.v1";
+constexpr std::string_view eventPrefix = "org.muzaiten.recovery-event-";
+
+class Descriptor {
+public:
+    Descriptor() = default;
+    explicit Descriptor(int handle) : fd(handle) {}
+    ~Descriptor()
+    {
+        if (fd >= 0) ::close(fd);
+    }
+    Descriptor(const Descriptor &) = delete;
+    Descriptor &operator=(const Descriptor &) = delete;
+    Descriptor(Descriptor &&other) noexcept : fd(other.fd) { other.fd = -1; }
+    Descriptor &operator=(Descriptor &&other) noexcept
+    {
+        if (this != &other) {
+            if (fd >= 0) ::close(fd);
+            fd = other.fd;
+            other.fd = -1;
+        }
+        return *this;
+    }
+
+    int fd = -1;
+};
+
+[[noreturn]] void ioFailure(std::string_view operation)
+{
+    const int code = errno;
+    fail(code == ENOSPC || code == EDQUOT || code == EFBIG ? CoreErrorCode::ResourceRefused : CoreErrorCode::Storage,
+        std::string(operation));
+}
+
+void checkStop(const std::function<bool()> &cancelled)
+{
+    if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Survivor inspection cancelled");
+}
+
+void checkLimits(const CheckpointLimits &limits)
+{
+    const CheckpointLimits maximum;
+    if (limits.pinnedTime < std::chrono::milliseconds::zero() || limits.pinnedTime > maximum.pinnedTime
+        || limits.walGrowthBytes > maximum.walGrowthBytes || limits.scratchBytes > maximum.scratchBytes
+        || limits.decodedBytes > maximum.decodedBytes || limits.serializedBytes > maximum.serializedBytes
+        || limits.verifierBytes > maximum.verifierBytes)
+        fail(CoreErrorCode::ResourceRefused, "Survivor inspection limit exceeds the isolated caller budget");
+    if (limits.scratchBytes < 64 * 1024)
+        fail(CoreErrorCode::ResourceRefused, "Survivor inspection scratch limit is too small");
+}
+
+bool overlaps(const fs::path &a, const fs::path &b)
+{
+    return StorePaths::within(a, b) || StorePaths::within(b, a);
+}
+
+fs::path requirePrivateDirectory(const fs::path &path, std::string_view label)
+{
+    struct stat info {};
+    if (!path.is_absolute() || ::lstat(path.c_str(), &info) != 0 || !S_ISDIR(info.st_mode)
+        || info.st_uid != geteuid() || (info.st_mode & 0077) != 0 || fs::canonical(path) != path)
+        fail(CoreErrorCode::UnsafePath, std::string(label) + " must be an absolute, canonical, private directory");
+    return path;
+}
+
+std::optional<struct stat> inspectPrivateRegular(const fs::path &path, std::string_view label)
+{
+    struct stat info {};
+    if (::lstat(path.c_str(), &info) != 0) {
+        if (errno == ENOENT) return std::nullopt;
+        if (errno == ELOOP) fail(CoreErrorCode::UnsafePath, std::string(label) + " uses a symbolic link");
+        ioFailure("Cannot inspect survivor file");
+    }
+    if (!S_ISREG(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 0077) != 0 || info.st_nlink != 1)
+        fail(CoreErrorCode::UnsafePath, std::string(label) + " must be a private regular file with one link");
+    return info;
+}
+
+void checkNotOrdinaryProfile(const fs::path &path)
+{
+    const auto xdg = AppPaths::xdgProfile();
+    const auto ordinary = AppPaths::ordinaryProfile();
+    for (const auto &entry : {xdg.data, xdg.state, xdg.cache, xdg.config,
+             ordinary.data, ordinary.state, ordinary.cache}) {
+        if (entry.isEmpty()) continue;
+        const auto target = StorePaths::resolvedPath(entry);
+        if (overlaps(path, target))
+            fail(CoreErrorCode::UnsafePath, "Survivor path overlaps the ordinary profile");
+    }
+}
+
+struct StatStamp {
+    bool present = false;
+    dev_t device = 0;
+    ino_t inode = 0;
+    off_t size = 0;
+    std::int64_t mtimeSec = 0;
+    std::int64_t mtimeNsec = 0;
+    std::int64_t ctimeSec = 0;
+    std::int64_t ctimeNsec = 0;
+
+    bool operator==(const StatStamp &) const = default;
+};
+
+StatStamp statStamp(const fs::path &path, bool allowDir = false)
+{
+    struct stat info {};
+    if (::lstat(path.c_str(), &info) != 0) {
+        if (errno == ENOENT) return {};
+        if (errno == ELOOP) fail(CoreErrorCode::UnsafePath, "Survivor path uses a symbolic link");
+        ioFailure("Cannot inspect survivor footprint");
+    }
+    if (allowDir) {
+        if (!S_ISDIR(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 0077) != 0)
+            fail(CoreErrorCode::UnsafePath, "Survivor directory is not private");
+    } else {
+        if (!S_ISREG(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 0077) != 0 || info.st_nlink != 1)
+            fail(CoreErrorCode::UnsafePath, "Survivor sidecar is not a private regular file");
+    }
+    return {true, info.st_dev, info.st_ino, info.st_size,
+        static_cast<std::int64_t>(info.st_mtim.tv_sec), static_cast<std::int64_t>(info.st_mtim.tv_nsec),
+        static_cast<std::int64_t>(info.st_ctim.tv_sec), static_cast<std::int64_t>(info.st_ctim.tv_nsec)};
+}
+
+struct SourceFootprint {
+    StatStamp directory;
+    StatStamp db;
+    StatStamp wal;
+    StatStamp shm;
+    StatStamp journal;
+    StatStamp witness;
+
+    bool operator==(const SourceFootprint &) const = default;
+};
+
+SourceFootprint captureFootprint(const fs::path &dbPath)
+{
+    const auto base = dbPath.native();
+    return {
+        statStamp(dbPath.parent_path(), true),
+        statStamp(dbPath),
+        statStamp(base + "-wal"),
+        statStamp(base + "-shm"),
+        statStamp(base + "-journal"),
+        statStamp(base + ".accepted"),
+    };
+}
+
+Descriptor acquireExistingLease(const fs::path &lockPath)
+{
+    Descriptor fd(::open(lockPath.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+    if (fd.fd < 0) {
+        if (errno == ENOENT) return {};
+        if (errno == ELOOP) fail(CoreErrorCode::UnsafePath, "Survivor lease file is a symbolic link");
+        ioFailure("Cannot open survivor lease file");
+    }
+    struct stat info {};
+    if (::fstat(fd.fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_uid != geteuid()
+        || (info.st_mode & 0077) != 0 || info.st_nlink != 1)
+        fail(CoreErrorCode::UnsafePath, "Unsafe survivor lease file");
+    int status = 0;
+    do {
+        status = ::flock(fd.fd, LOCK_EX | LOCK_NB);
+    } while (status != 0 && errno == EINTR);
+    if (status != 0) {
+        if (errno == EWOULDBLOCK || errno == EAGAIN)
+            fail(CoreErrorCode::Busy, "Surviving store has an active writer; close it before inspecting");
+        ioFailure("Cannot check survivor writer lease");
+    }
+    struct stat named {};
+    if (::lstat(lockPath.c_str(), &named) != 0 || named.st_dev != info.st_dev || named.st_ino != info.st_ino)
+        fail(CoreErrorCode::UnsafePath, "Survivor lease file was replaced during inspection");
+    return fd;
+}
+
+void checkPosixWriteLock(int fd, off_t start, off_t len, std::string_view detail)
+{
+    struct flock probe {};
+    probe.l_type = F_RDLCK;
+    probe.l_whence = SEEK_SET;
+    probe.l_start = start;
+    probe.l_len = len;
+    if (::fcntl(fd, F_GETLK, &probe) != 0)
+        ioFailure("Cannot check SQLite writer locks on surviving store");
+    if (probe.l_type != F_UNLCK)
+        fail(CoreErrorCode::Busy, std::string(detail));
+}
+
+Descriptor openPrivateReadOnly(const fs::path &path, struct stat &info, std::string_view label)
+{
+    Descriptor fd(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+    if (fd.fd < 0) {
+        if (errno == ELOOP) fail(CoreErrorCode::UnsafePath, std::string(label) + " is a symbolic link");
+        if (errno == ENOENT) fail(CoreErrorCode::Unopened, std::string(label) + " does not exist");
+        ioFailure("Cannot open surviving store file");
+    }
+    if (::fstat(fd.fd, &info) != 0) ioFailure("Cannot inspect surviving store file");
+    if (!S_ISREG(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 0077) != 0 || info.st_nlink != 1)
+        fail(CoreErrorCode::UnsafePath, std::string(label) + " must be a private regular file with one link");
+    return fd;
+}
+
+std::uint32_t readBe32(const std::uint8_t *data)
+{
+    return (std::uint32_t(data[0]) << 24) | (std::uint32_t(data[1]) << 16)
+        | (std::uint32_t(data[2]) << 8) | std::uint32_t(data[3]);
+}
+
+std::uint32_t readLe32(const std::uint8_t *data)
+{
+    return std::uint32_t(data[0]) | (std::uint32_t(data[1]) << 8)
+        | (std::uint32_t(data[2]) << 16) | (std::uint32_t(data[3]) << 24);
+}
+
+struct CheckedHeader {
+    SurvivorStoreKind store;
+    unsigned version;
+};
+
+CheckedHeader checkPhysicalHeader(int fd, off_t size, const std::optional<SurvivorStoreKind> &expectedStore)
+{
+    if (size == 0) fail(CoreErrorCode::Unopened, "Surviving store file is empty");
+    std::array<std::uint8_t, 100> header {};
+    std::size_t received = 0;
+    while (received < header.size()) {
+        const auto count = ::pread(fd, header.data() + received, header.size() - received,
+            static_cast<off_t>(received));
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0) ioFailure("Cannot read surviving store header");
+        if (count == 0) fail(CoreErrorCode::WrongApplication, "Surviving file is not a SQLite domain store");
+        received += static_cast<std::size_t>(count);
+    }
+    constexpr std::string_view magic("SQLite format 3\0", 16);
+    if (!std::ranges::equal(magic, std::span(header).first(16),
+            [](char a, std::uint8_t b) { return static_cast<std::uint8_t>(a) == b; }))
+        fail(CoreErrorCode::WrongApplication, "Surviving file is not a SQLite database");
+    const auto appId = readBe32(header.data() + 68);
+    const auto version = readBe32(header.data() + 60);
+    SurvivorStoreKind store;
+    if (appId == static_cast<std::uint32_t>(applicationId)) {
+        store = SurvivorStoreKind::Core;
+        if (version < static_cast<unsigned>(catalogueSchemaVersion)
+            || version > static_cast<unsigned>(schemaVersion))
+            fail(CoreErrorCode::UnknownSchema, "Unsupported surviving Core schema version");
+    } else if (appId == historyApplicationId) {
+        store = SurvivorStoreKind::History;
+        if (version < initialHistorySchemaVersion || version > historySchemaVersion)
+            fail(CoreErrorCode::UnknownSchema, "Unsupported surviving History schema version");
+    } else {
+        fail(CoreErrorCode::WrongApplication, "Surviving database belongs to another SQLite application");
+    }
+    if (expectedStore && *expectedStore != store)
+        fail(CoreErrorCode::WrongApplication, "Surviving database store kind does not match the requested store");
+    return {store, version};
+}
+
+void copyDescriptor(int sourceFd, off_t expectedSize, const fs::path &destination,
+    const std::function<bool()> &cancelled)
+{
+    Descriptor target(::open(destination.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
+    if (target.fd < 0) ioFailure("Cannot create closed working copy file");
+    std::array<std::uint8_t, 65536> buffer {};
+    off_t offset = 0;
+    while (offset < expectedSize) {
+        checkStop(cancelled);
+        const auto chunk = static_cast<std::size_t>(std::min<off_t>(
+            expectedSize - offset, static_cast<off_t>(buffer.size())));
+        const auto readCount = ::pread(sourceFd, buffer.data(), chunk, offset);
+        if (readCount < 0 && errno == EINTR) continue;
+        if (readCount < 0) ioFailure("Cannot read surviving store file");
+        if (readCount == 0) fail(CoreErrorCode::Busy, "Surviving store shrank during copy");
+        std::size_t written = 0;
+        while (written < static_cast<std::size_t>(readCount)) {
+            const auto count = ::write(target.fd, buffer.data() + written,
+                static_cast<std::size_t>(readCount) - written);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) ioFailure("Cannot write closed working copy");
+            written += static_cast<std::size_t>(count);
+        }
+        offset += readCount;
+    }
+    // Verify no extra bytes appeared past expectedSize on the opened inode.
+    std::uint8_t probe = 0;
+    ssize_t extra = 0;
+    do {
+        extra = ::pread(sourceFd, &probe, 1, expectedSize);
+    } while (extra < 0 && errno == EINTR);
+    if (extra < 0) ioFailure("Cannot verify surviving store end of file");
+    if (extra > 0) fail(CoreErrorCode::Busy, "Surviving store grew during copy");
+}
+
+struct RawWitnessFile {
+    bool present = false;
+    bool oversized = false;
+    QByteArray bytes;
+};
+
+RawWitnessFile readWitnessBytes(const fs::path &witnessPath)
+{
+    struct stat info {};
+    if (!inspectPrivateRegular(witnessPath, "Survivor accepted-write witness")) return {};
+    Descriptor fd = openPrivateReadOnly(witnessPath, info, "Survivor accepted-write witness");
+    if (info.st_size > static_cast<off_t>(maxWitnessBytes))
+        return {true, true, {}};
+    QByteArray data(static_cast<qsizetype>(info.st_size), '\0');
+    std::size_t received = 0;
+    while (received < static_cast<std::size_t>(info.st_size)) {
+        const auto count = ::pread(fd.fd, data.data() + received,
+            static_cast<std::size_t>(info.st_size) - received, static_cast<off_t>(received));
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0) ioFailure("Cannot read survivor accepted-write witness");
+        if (count == 0) fail(CoreErrorCode::Busy, "Survivor accepted-write witness changed during inspection");
+        received += static_cast<std::size_t>(count);
+    }
+    return {true, false, std::move(data)};
+}
+
+void walChecksum(const std::uint8_t *data, std::size_t length, bool bigEndianWords,
+    std::uint32_t &s0, std::uint32_t &s1)
+{
+    for (std::size_t i = 0; i < length; i += 8) {
+        const auto x0 = bigEndianWords ? readBe32(data + i) : readLe32(data + i);
+        const auto x1 = bigEndianWords ? readBe32(data + i + 4) : readLe32(data + i + 4);
+        s0 += x0 + s1;
+        s1 += x1 + s0;
+    }
+}
+
+void scanWorkingWal(const fs::path &walPath, SurvivorWalReport &report, const std::function<bool()> &cancelled)
+{
+    if (!report.walPresent || report.walBytes == 0) return;
+    Descriptor fd(::open(walPath.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    if (fd.fd < 0) ioFailure("Cannot open working WAL copy");
+    if (report.walBytes < 32) {
+        report.uncommittedWalTail = true;
+        return;
+    }
+    std::array<std::uint8_t, 32> header {};
+    if (::pread(fd.fd, header.data(), header.size(), 0) != 32)
+        ioFailure("Cannot read working WAL header");
+    const auto magic = readBe32(header.data());
+    if (magic != 0x377f0682u && magic != 0x377f0683u) return;
+    const bool bigEndianWords = (magic == 0x377f0683u);
+    if (readBe32(header.data() + 4) != 3007000u) return;
+    const auto pageSize = readBe32(header.data() + 8);
+    if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) != 0) return;
+    const auto salt1 = readBe32(header.data() + 16);
+    const auto salt2 = readBe32(header.data() + 20);
+    std::uint32_t s0 = 0, s1 = 0;
+    walChecksum(header.data(), 24, bigEndianWords, s0, s1);
+    if (s0 != readBe32(header.data() + 24) || s1 != readBe32(header.data() + 28)) return;
+
+    const std::size_t frameSize = 24u + pageSize;
+    std::vector<std::uint8_t> frame(frameSize);
+    std::uint64_t offset = 32;
+    std::uint64_t validFrames = 0;
+    while (offset < report.walBytes) {
+        checkStop(cancelled);
+        const auto remaining = report.walBytes - offset;
+        if (remaining < frameSize) {
+            if (remaining >= 16) {
+                std::array<std::uint8_t, 16> tail {};
+                if (::pread(fd.fd, tail.data(), tail.size(), static_cast<off_t>(offset)) == 16
+                    && readBe32(tail.data() + 8) == salt1 && readBe32(tail.data() + 12) == salt2)
+                    report.uncommittedWalTail = true;
+            }
+            break;
+        }
+        std::size_t readTotal = 0;
+        while (readTotal < frameSize) {
+            const auto count = ::pread(fd.fd, frame.data() + readTotal, frameSize - readTotal,
+                static_cast<off_t>(offset + readTotal));
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) ioFailure("Cannot read working WAL frame");
+            readTotal += static_cast<std::size_t>(count);
+        }
+        if (readBe32(frame.data() + 8) != salt1 || readBe32(frame.data() + 12) != salt2) break;
+        walChecksum(frame.data(), 8, bigEndianWords, s0, s1);
+        walChecksum(frame.data() + 24, pageSize, bigEndianWords, s0, s1);
+        if (s0 != readBe32(frame.data() + 16) || s1 != readBe32(frame.data() + 20)) break;
+        ++validFrames;
+        if (readBe32(frame.data() + 4) > 0) {
+            report.committedWalFrames = validFrames;
+            ++report.committedWalTransactions;
+        }
+        offset += frameSize;
+    }
+    if (validFrames > report.committedWalFrames) report.uncommittedWalTail = true;
+}
+
+bool validTypedId(std::string_view value, std::string_view expectedPrefix, bool requireV7)
+{
+    try {
+        const auto id = TypeId::parse(value);
+        return id.prefix == expectedPrefix && id.format() == value
+            && (!requireV7 || (id.uuid[6] >> 4 == 7 && id.uuid[8] >> 6 == 2));
+    } catch (const CodecError &) {
+        return false;
+    }
+}
+
+void verifyCoreSchemaAndMeta(const Database &db, unsigned headerVersion, SurvivorIdentity &identity)
+{
+    if (pragma(db, "PRAGMA application_id") != applicationId)
+        fail(CoreErrorCode::WrongApplication, "Surviving Core database has the wrong application ID");
+    const auto version = pragma(db, "PRAGMA user_version");
+    if (version < catalogueSchemaVersion || version > schemaVersion)
+        fail(CoreErrorCode::UnknownSchema, "Unsupported surviving Core schema");
+    if (static_cast<unsigned>(version) < headerVersion)
+        fail(CoreErrorCode::UnknownSchema, "Surviving Core WAL predates its checkpointed schema");
+
+    std::set<std::string_view> definitions(std::begin(catalogueSchema), std::end(catalogueSchema));
+    if (version >= assertionSchemaVersion) definitions.insert(std::begin(assertionSchema), std::end(assertionSchema));
+    if (version >= viewSchemaVersion) definitions.insert(std::begin(viewSchema), std::end(viewSchema));
+    if (version >= commandSchemaVersion) definitions.insert(std::begin(commandSchema), std::end(commandSchema));
+    if (version >= pairSchemaVersion) definitions.insert(std::begin(corePairSchema), std::end(corePairSchema));
+    if (version >= observationSchemaVersion) definitions.insert(std::begin(observationSchema), std::end(observationSchema));
+    if (version >= sourceSchemaVersion) definitions.insert(sourceSchema);
+    if (version >= placementSchemaVersion) definitions.insert(std::begin(filePlacementSchema), std::end(filePlacementSchema));
+    if (version >= captureSchemaVersion) definitions.insert(std::begin(fileCaptureSchema), std::end(fileCaptureSchema));
+    if (version >= scannerSourceSchemaVersion) definitions.insert(std::begin(scannerSourceSchema), std::end(scannerSourceSchema));
+    if (version >= bindingSchemaVersion) definitions.insert(std::begin(bindingSchema), std::end(bindingSchema));
+    if (version >= ratingIntentSchemaVersion) definitions.insert(std::begin(ratingIntentSchema), std::end(ratingIntentSchema));
+    if (version >= catalogueRevisionSchemaVersion) definitions.insert(catalogueRevisionSchema);
+    if (version >= playlistSchemaVersion) definitions.insert(std::begin(playlistSchema), std::end(playlistSchema));
+    if (version >= queueSchemaVersion) definitions.insert(std::begin(queueSchema), std::end(queueSchema));
+    if (version >= mpdSchemaVersion) definitions.insert(std::begin(MpdCatalogue::Sql::schema), std::end(MpdCatalogue::Sql::schema));
+    if (version >= portableSchemaVersion) definitions.insert(std::begin(portableSchema), std::end(portableSchema));
+    if (version >= portableProvenanceSchemaVersion) definitions.insert(std::begin(portableProvenanceSchema), std::end(portableProvenanceSchema));
+    if (version >= restoreProposalSchemaVersion) definitions.insert(restoreProposalSchema);
+
+    Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
+        AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
+    while (objects.next()) {
+        if (!definitions.erase(objects.text(0)))
+            fail(CoreErrorCode::UnknownSchema, "Unexpected surviving Core schema object");
+    }
+    if (!definitions.empty()) fail(CoreErrorCode::UnknownSchema, "Incomplete surviving Core schema");
+
+    const auto meta = readInstallation(db);
+    if (!GenerationId::parse(meta.localGeneration)
+        || !validTypedId(meta.listener, "listener", version < restoreProposalSchemaVersion)
+        || !validTypedId(meta.writerOrigin, "origin", true))
+        fail(CoreErrorCode::UnknownSchema, "Invalid surviving Core installation identity");
+    Query basis(db, R"(SELECT 1 FROM identity i JOIN principal_trust t ON t.origin_rid=i.rid
+        WHERE i.public_id=?1 AND t.basis='own-origin')", meta.writerOrigin);
+    if (!basis.next()) fail(CoreErrorCode::UnknownSchema, "Surviving Core is missing its local writer basis");
+
+    identity.store = SurvivorStoreKind::Core;
+    identity.installation = meta.localGeneration;
+    identity.localListener = meta.listener;
+    identity.coreOrigin = meta.writerOrigin;
+    identity.frontier = meta.frontier;
+    identity.schemaVersion = static_cast<int>(version);
+    if (version >= pairSchemaVersion) {
+        Query bound(db, "SELECT history_origin FROM ops_pair_progress WHERE singleton=1");
+        if (bound.next()) {
+            const auto peer = bound.text(0);
+            if (!validTypedId(peer, "origin", true) || peer == meta.writerOrigin)
+                fail(CoreErrorCode::UnknownSchema, "Surviving Core has an invalid paired History origin");
+            identity.historyOrigin = std::string(peer);
+        }
+    }
+}
+
+void verifyHistorySchemaAndMeta(const Database &db, unsigned headerVersion, SurvivorIdentity &identity)
+{
+    if (pragma(db, "PRAGMA application_id") != static_cast<RowId>(historyApplicationId))
+        fail(CoreErrorCode::WrongApplication, "Surviving History database has the wrong application ID");
+    const auto version = pragma(db, "PRAGMA user_version");
+    if (version < static_cast<RowId>(initialHistorySchemaVersion)
+        || version > static_cast<RowId>(historySchemaVersion))
+        fail(CoreErrorCode::UnknownSchema, "Unsupported surviving History schema");
+    if (static_cast<unsigned>(version) < headerVersion)
+        fail(CoreErrorCode::UnknownSchema, "Surviving History WAL predates its checkpointed schema");
+
+    std::set<std::string_view> definitions(std::begin(historySchema), std::end(historySchema));
+    if (version >= static_cast<RowId>(pairedHistorySchemaVersion))
+        definitions.insert(std::begin(historyPairSchema), std::end(historyPairSchema));
+    if (version >= static_cast<RowId>(componentHistorySchemaVersion))
+        definitions.insert(std::begin(historyCountSchema), std::end(historyCountSchema));
+    if (version == static_cast<RowId>(componentHistorySchemaVersion)) {
+        definitions.insert(historyCountComponentV3);
+        definitions.insert(historyCountScopeV3);
+    }
+    if (version >= static_cast<RowId>(singletonHistorySchemaVersion))
+        definitions.insert(std::begin(historySingletonCountSchema), std::end(historySingletonCountSchema));
+    if (version >= static_cast<RowId>(runtimeHistorySchemaVersion))
+        definitions.insert(std::begin(historyRuntimeSchema), std::end(historyRuntimeSchema));
+    if (version >= static_cast<RowId>(timelineHistorySchemaVersion))
+        definitions.insert(std::begin(historyTimelineSchema), std::end(historyTimelineSchema));
+    if (version >= static_cast<RowId>(selectionHistorySchemaVersion))
+        definitions.insert(std::begin(historySelectionIndexes), std::end(historySelectionIndexes));
+    if (version >= static_cast<RowId>(historySchemaVersion)) definitions.insert(recoveryOccurrenceSchema);
+
+    Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
+        AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
+    while (objects.next()) {
+        if (!definitions.erase(objects.text(0)))
+            fail(CoreErrorCode::UnknownSchema, "Unexpected surviving History schema object");
+    }
+    if (!definitions.empty()) fail(CoreErrorCode::UnknownSchema, "Incomplete surviving History schema");
+
+    Query meta(db, R"(SELECT local_generation,listener_id,writer_origin,core_writer_origin,frontier
+        FROM history_meta WHERE singleton=1)");
+    if (!meta.next() || meta.integer(4) < 0)
+        fail(CoreErrorCode::UnknownSchema, "Incomplete surviving History metadata");
+    const auto installation = std::string(meta.text(0));
+    const auto listener = std::string(meta.text(1));
+    const auto writerOrigin = std::string(meta.text(2));
+    const auto coreOrigin = std::string(meta.text(3));
+    if (!GenerationId::parse(installation) || !validTypedId(listener, "listener", false)
+        || !validTypedId(writerOrigin, "origin", true) || !validTypedId(coreOrigin, "origin", true)
+        || writerOrigin == coreOrigin)
+        fail(CoreErrorCode::UnknownSchema, "Invalid surviving History installation identity");
+
+    identity.store = SurvivorStoreKind::History;
+    identity.installation = installation;
+    identity.localListener = listener;
+    identity.coreOrigin = coreOrigin;
+    identity.historyOrigin = writerOrigin;
+    identity.frontier = static_cast<std::uint64_t>(meta.integer(4));
+    identity.schemaVersion = static_cast<int>(version);
+}
+
+std::optional<std::uint64_t> parseNonNegative(const QByteArray &field)
+{
+    if (field.isEmpty()) return std::nullopt;
+    std::uint64_t value = 0;
+    const auto *end = field.constData() + field.size();
+    const auto parsed = std::from_chars(field.constData(), end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) return std::nullopt;
+    if (value > static_cast<std::uint64_t>(std::numeric_limits<RowId>::max())) return std::nullopt;
+    return value;
+}
+
+std::optional<std::string> lookupStampToken(const Database &db, std::uint64_t serial)
+{
+    if (serial == 0) return std::string("baseline");
+    Query row(db, "SELECT token FROM ops_stamp WHERE serial=?1", static_cast<RowId>(serial));
+    return row.next() ? std::optional<std::string>(row.text(0)) : std::nullopt;
+}
+
+SurvivorWitnessReport inspectWitness(const Database &db, const SurvivorIdentity &identity, const RawWitnessFile &raw)
+{
+    SurvivorWitnessReport report;
+    report.filePresent = raw.present;
+    const bool hasStampTable = (identity.store == SurvivorStoreKind::Core && identity.schemaVersion >= pairSchemaVersion)
+        || (identity.store == SurvivorStoreKind::History && identity.schemaVersion >= static_cast<int>(pairedHistorySchemaVersion));
+    const auto expectedOrigin = identity.store == SurvivorStoreKind::Core
+        ? identity.coreOrigin : identity.historyOrigin.value_or(std::string{});
+    if (hasStampTable) {
+        const auto last = pragma(db, "SELECT COALESCE(max(serial),0) FROM ops_stamp");
+        report.committedStampSerial = last > 0 ? static_cast<std::uint64_t>(last) : 0;
+    }
+
+    if (!raw.present) {
+        if (report.committedStampSerial > 0) {
+            report.status = SurvivorWitnessStatus::Missing;
+            report.detail = "Accepted-write witness file is missing while ops_stamp has committed writes";
+        } else {
+            report.status = SurvivorWitnessStatus::BaselineAbsent;
+            report.detail = "No accepted-write witness file is present and ops_stamp has no entries";
+        }
+        return report;
+    }
+    if (!hasStampTable) {
+        report.status = SurvivorWitnessStatus::WitnessAheadOfStore;
+        report.detail = "Accepted-write witness exists while store schema predates ops_stamp";
+        return report;
+    }
+    if (raw.oversized) {
+        report.status = SurvivorWitnessStatus::Malformed;
+        report.detail = "Accepted-write witness file exceeds its maximum byte size";
+        return report;
+    }
+    const auto fields = raw.bytes.split('\n');
+    if ((fields.size() != 4 && fields.size() != 5) || !fields.back().isEmpty()) {
+        report.status = SurvivorWitnessStatus::Malformed;
+        report.detail = "Accepted-write witness file has an invalid line structure";
+        return report;
+    }
+    const auto fileOrigin = fields[0].toStdString();
+    const auto serial = parseNonNegative(fields[1]);
+    const auto token = fields[2].toStdString();
+    if (!serial || token.empty()) {
+        report.status = SurvivorWitnessStatus::Malformed;
+        report.detail = "Accepted-write witness serial or token is malformed";
+        return report;
+    }
+    report.acknowledgedSerial = *serial;
+    report.acknowledgedToken = token;
+    if (fields.size() == 5) {
+        const auto pin = fields[3].split(' ');
+        const auto peerSerial = pin.size() == 3 ? parseNonNegative(pin[1]) : std::nullopt;
+        if (pin.size() != 3 || pin[0].isEmpty() || !peerSerial || pin[2].isEmpty()) {
+            report.status = SurvivorWitnessStatus::Malformed;
+            report.detail = "Accepted-write witness companion pin is malformed";
+            return report;
+        }
+        report.peerPin = SurvivorPeerPin{pin[0].toStdString(), *peerSerial, pin[2].toStdString()};
+    }
+    if (fileOrigin != expectedOrigin) {
+        report.status = SurvivorWitnessStatus::OriginMismatch;
+        report.detail = "Accepted-write witness origin (" + fileOrigin
+            + ") differs from surviving store writer origin (" + expectedOrigin + ")";
+        return report;
+    }
+    if (*serial > report.committedStampSerial) {
+        report.status = SurvivorWitnessStatus::WitnessAheadOfStore;
+        report.detail = "Accepted-write witness serial " + std::to_string(*serial)
+            + " exceeds surviving store ops_stamp serial " + std::to_string(report.committedStampSerial)
+            + " (store may be rewound or missing WAL)";
+        return report;
+    }
+    const auto storedToken = lookupStampToken(db, *serial);
+    if (!storedToken || *storedToken != token) {
+        report.status = SurvivorWitnessStatus::TokenMismatch;
+        report.detail = "Surviving store ops_stamp token at serial " + std::to_string(*serial)
+            + " disagrees with accepted-write witness";
+        return report;
+    }
+    if (*serial < report.committedStampSerial) {
+        report.status = SurvivorWitnessStatus::UnacknowledgedCommits;
+        report.detail = "Surviving store has committed writes through stamp serial "
+            + std::to_string(report.committedStampSerial) + " beyond accepted witness serial "
+            + std::to_string(*serial);
+        return report;
+    }
+    report.status = SurvivorWitnessStatus::Matched;
+    report.detail = "Accepted-write witness matches committed store stamp serial " + std::to_string(*serial);
+    return report;
+}
+
+void inspectCorePairAndInFlight(const Database &db, int version, SurvivorPairState &pair,
+    SurvivorInFlightWork &inFlight, std::vector<std::string> &divergenceReasons)
+{
+    if (version >= pairSchemaVersion) {
+        const auto admitted = pragma(db, "SELECT COALESCE(max(seq),0) FROM ops_pair_event");
+        pair.admitted = admitted > 0 ? static_cast<std::uint64_t>(admitted) : 0;
+        Query prog(db, "SELECT settled,quarantined,first_quarantine FROM ops_pair_progress WHERE singleton=1");
+        if (prog.next()) {
+            pair.settled = static_cast<std::uint64_t>(std::max<RowId>(0, prog.integer(0)));
+            pair.quarantined = static_cast<std::uint64_t>(std::max<RowId>(0, prog.integer(1)));
+            if (!prog.null(2)) pair.firstQuarantine = std::string(prog.text(2));
+            Query ledger(db, R"(SELECT count(*),count(*) FILTER(WHERE seq<=?1 AND state!=0),
+                count(*) FILTER(WHERE state!=0),count(*) FILTER(WHERE state=2) FROM ops_pair_event)",
+                static_cast<RowId>(*pair.settled));
+            if (!ledger.next() || ledger.integer(0) != admitted
+                || ledger.integer(1) != static_cast<RowId>(*pair.settled)
+                || ledger.integer(2) != static_cast<RowId>(*pair.settled)
+                || ledger.integer(3) != static_cast<RowId>(*pair.quarantined))
+                divergenceReasons.push_back("Core pair event sequence has a hole or mismatched settlement");
+        } else if (admitted > 0) {
+            divergenceReasons.push_back("Core has pair events without ops_pair_progress");
+        }
+
+        Query pending(db, R"(SELECT seq,core_frontier,command_id,request FROM ops_pair_event
+            WHERE state=0 ORDER BY seq)");
+        while (pending.next()) {
+            SurvivorPendingPairEvent item;
+            item.sequence = static_cast<std::uint64_t>(pending.integer(0));
+            item.coreFrontier = static_cast<std::uint64_t>(std::max<RowId>(0, pending.integer(1)));
+            if (!pending.null(2)) item.commandId = std::string(pending.text(2));
+            if (!pending.null(3)) {
+                item.hasMixedObservation = true;
+                try {
+                    const auto request = decodeRecord(pending.bytes(3), 4 * CatalogueBatch::maxBytes);
+                    const auto &historyItems = items(member(request, "history"));
+                    item.pendingHistoryRecords = historyItems.size();
+                    for (const auto &entry : historyItems) {
+                        const auto *parts = get<Value::Array>(&entry);
+                        if (!parts || parts->size() != 2) continue;
+                        if (asText((*parts)[0]) != "listen") continue;
+                        const auto *raw = get<Bytes>(&(*parts)[1]);
+                        if (!raw) continue;
+                        const auto listenBody = decodeRecord(*raw, CatalogueBatch::maxRecordBytes);
+                        const auto listenId = textMember(listenBody, "id");
+                        if (!listenId.empty() && item.pendingListenIds.size() < maxReportedPendingListens)
+                            item.pendingListenIds.emplace_back(listenId);
+                    }
+                } catch (const CodecError &) {
+                    divergenceReasons.push_back("Pending Core pair event " + std::to_string(item.sequence)
+                        + " carries a malformed mixed-observation payload");
+                }
+            }
+            inFlight.pendingPairEvents.push_back(std::move(item));
+        }
+    }
+    if (version >= ratingIntentSchemaVersion) {
+        const auto unsettled = pragma(db, "SELECT count(*) FROM ops_rating_publication WHERE settled=0");
+        inFlight.unsettledRatingPublications = unsettled > 0 ? static_cast<std::uint64_t>(unsettled) : 0;
+    }
+}
+
+void inspectHistoryPairAndInFlight(const Database &db, int version, std::uint64_t frontier,
+    SurvivorPairState &pair, SurvivorInFlightWork &inFlight, std::vector<std::string> &divergenceReasons)
+{
+    if (version >= static_cast<int>(pairedHistorySchemaVersion)) {
+        const auto applied = pragma(db, "SELECT COALESCE(max(seq),0) FROM ops_pair_receipt");
+        const auto count = pragma(db, "SELECT count(*) FROM ops_pair_receipt");
+        pair.applied = applied > 0 ? static_cast<std::uint64_t>(applied) : 0;
+        if (applied != count) {
+            pair.receiptSequenceBroken = true;
+            divergenceReasons.push_back("History pair receipt sequence has a hole");
+        }
+        Query stats(db, R"(SELECT COALESCE(max(core_frontier),0),
+            COALESCE(max(history_frontier),0),
+            count(*) FILTER(WHERE diagnostic IS NOT NULL) FROM ops_pair_receipt)");
+        if (stats.next()) {
+            if (applied > 0)
+                pair.maxReceiptCoreFrontier = static_cast<std::uint64_t>(std::max<RowId>(0, stats.integer(0)));
+            const auto maxHistory = stats.integer(1);
+            if (maxHistory < 0 || static_cast<std::uint64_t>(maxHistory) > frontier)
+                divergenceReasons.push_back("History pair receipt exceeds surviving History frontier");
+            pair.receiptQuarantined = static_cast<std::uint64_t>(std::max<RowId>(0, stats.integer(2)));
+        }
+    }
+    if (version >= static_cast<int>(componentHistorySchemaVersion)) {
+        Query cut(db, "SELECT sequence,frontier,dirty FROM history_count_cut WHERE singleton=1");
+        if (cut.next()) {
+            const auto appliedSeq = static_cast<RowId>(pair.applied.value_or(0));
+            if (cut.integer(2) != 0 || cut.integer(0) != appliedSeq
+                || static_cast<std::uint64_t>(std::max<RowId>(0, cut.integer(1))) != frontier)
+                pair.countsDirty = true;
+        }
+    }
+    if (version >= static_cast<int>(runtimeHistorySchemaVersion)) {
+        Query pending(db, "SELECT count(*) FROM history_runtime WHERE kind='native-listen-association'");
+        if (pending.next() && pending.integer(0) > 0)
+            inFlight.pendingDeliveryAssociations = static_cast<std::uint64_t>(pending.integer(0));
+    }
+}
+
+std::string hexDigest(const Digest &digest)
+{
+    return QByteArray(reinterpret_cast<const char *>(digest.data()),
+        static_cast<qsizetype>(digest.size())).toHex().toStdString();
+}
+
+unsigned protectionRank(const Value &value)
+{
+    const auto label = text(std::get<Tag>(value.data).item.get());
+    if (label == "private") return 3;
+    if (label == "personal") return 2;
+    return label == "unclassified" ? 1 : 0;
+}
+
+bool isPureDisclosure(const Value &before, const Value &after)
+{
+    const auto *left = get<Value::Map>(&before);
+    const auto *right = get<Value::Map>(&after);
+    if (!left || !right) return false;
+    bool sawEnrichment = false;
+    for (const auto &[key, value] : *left) {
+        const auto name = asText(key);
+        const auto *next = member(after, name);
+        if (!next) return false;
+        if (encodeRecord(value) == encodeRecord(*next)) continue;
+        if (std::holds_alternative<std::monostate>(value.data) || marked(&value)) {
+            if (std::holds_alternative<std::monostate>(next->data)) return false;
+            if (marked(next) && (!marked(&value) || protectionRank(*next) <= protectionRank(value)))
+                return false;
+            sawEnrichment = true;
+        } else if (get<Value::Map>(&value) && get<Value::Map>(next)) {
+            if (!isPureDisclosure(value, *next)) return false;
+            sawEnrichment = true;
+        } else {
+            return false;
+        }
+    }
+    for (const auto &[key, value] : *right) {
+        const auto name = asText(key);
+        if (member(before, name)) continue;
+        if (std::holds_alternative<std::monostate>(value.data) || marked(&value)) return false;
+        sawEnrichment = true;
+    }
+    return sawEnrichment;
+}
+
+std::string describeMapDiff(const Value &before, const Value &after, bool disclosed)
+{
+    const auto *left = get<Value::Map>(&before);
+    const auto *right = get<Value::Map>(&after);
+    if (!left || !right) return disclosed ? "disclosed" : "updated";
+    std::vector<std::string> fields;
+    std::set<std::string> keys;
+    for (const auto &[k, _] : *left) keys.emplace(asText(k));
+    for (const auto &[k, _] : *right) keys.emplace(asText(k));
+    for (const auto &name : keys) {
+        const auto *a = member(before, name);
+        const auto *b = member(after, name);
+        if (a && b && encodeRecord(*a) == encodeRecord(*b)) continue;
+        if (fields.size() < maxChangedFieldNames) fields.push_back(name);
+    }
+    if (fields.empty()) return disclosed ? "disclosed" : "updated";
+    std::string summary = disclosed ? "disclosed fields: " : "changed fields: ";
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        if (i) summary += ", ";
+        summary += fields[i];
+    }
+    return summary;
+}
+
+Value signedValue(RowId n)
+{
+    return n < 0 ? Value{Negative{static_cast<std::uint64_t>(-(n + 1))}} : Value{static_cast<std::uint64_t>(n)};
+}
+
+void addQueueMetadata(Value &section, Query &row)
+{
+    if (row.null(4)) return;
+    auto queue = object();
+    for (const auto &[column, name] : {std::pair{4, "role"}, {5, "key"}, {6, "name"}, {9, "source_kind"},
+        {10, "source_playlist"}, {11, "source_name"}, {14, "radio_session"}}) {
+        if (!row.null(column)) setMember(queue, name, stringValue(row.text(column)));
+    }
+    for (const auto &[column, name] : {std::pair{7, "current_index"}, {8, "play_next_index"},
+        {12, "saved_at"}, {13, "ring_sequence"}})
+        setMember(queue, name, signedValue(row.integer(column)));
+    if (!get<Value::Map>(member(section, "extensions"))) setMember(section, "extensions", object());
+    setMember(*editMember(section, "extensions"), queueKey, std::move(queue));
+}
+
+RowId integerField(const Value &map, std::string_view key)
+{
+    const auto *entry = member(map, key);
+    if (const auto *n = get<std::uint64_t>(entry); n && *n <= static_cast<std::uint64_t>(INT64_MAX))
+        return static_cast<RowId>(*n);
+    if (const auto *n = get<Negative>(entry); n && n->argument <= static_cast<std::uint64_t>(INT64_MAX))
+        return -1 - static_cast<RowId>(n->argument);
+    fail(CoreErrorCode::RecoveryRequired, "Invalid recovery integer in verified checkpoint");
+}
+
+std::string extKey(const Value &body)
+{
+    const auto id = textMember(body, "id");
+    if (!id.empty()) return std::string(id);
+    const auto extKind = textMember(body, "kind");
+    return items(member(body, "about")).empty() ? "." + std::string(extKind) : "#" + hexDigest(valueDigest(body));
+}
+
+bool isRecoveryOrDeliveryExt(const Value &body)
+{
+    const auto extKind = textMember(body, "kind");
+    return extKind.starts_with("org.muzaiten.recovery-") || extKind == "org.muzaiten.delivery-obligation/1";
+}
+
+class ScratchCompare {
+public:
+    explicit ScratchCompare(std::uint64_t budget)
+    {
+        db.exec("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-8192; PRAGMA temp_store=FILE");
+        const auto pages = budget / static_cast<std::uint64_t>(pragma(db, "PRAGMA page_size"));
+        db.exec(("PRAGMA max_page_count=" + std::to_string(pages)).c_str());
+        db.exec(R"(
+            CREATE TABLE cut_incoming(
+                pos INTEGER PRIMARY KEY,
+                segment INTEGER NOT NULL,
+                kind INTEGER NOT NULL,
+                id TEXT NOT NULL,
+                owner TEXT NOT NULL,
+                body BLOB NOT NULL
+            );
+            CREATE INDEX cut_incoming_id ON cut_incoming(id,pos);
+
+            CREATE TABLE fact(
+                side INTEGER NOT NULL,
+                kind INTEGER NOT NULL,
+                key TEXT NOT NULL,
+                body BLOB NOT NULL,
+                PRIMARY KEY(side,kind,key)
+            ) WITHOUT ROWID;
+
+            CREATE TABLE section_row(
+                side INTEGER NOT NULL,
+                playlist TEXT NOT NULL,
+                kind INTEGER NOT NULL,
+                seq INTEGER NOT NULL,
+                pos TEXT NOT NULL,
+                body BLOB NOT NULL,
+                PRIMARY KEY(side,playlist,kind,seq,pos)
+            ) WITHOUT ROWID;
+
+            CREATE TABLE retired_row(
+                side INTEGER NOT NULL,
+                playlist TEXT NOT NULL,
+                kind INTEGER NOT NULL,
+                seq INTEGER NOT NULL,
+                body BLOB NOT NULL,
+                PRIMARY KEY(side,playlist,kind,seq,body)
+            ) WITHOUT ROWID;
+
+            CREATE TABLE cut_last_active(
+                playlist TEXT NOT NULL,
+                kind INTEGER NOT NULL,
+                seq INTEGER NOT NULL,
+                body BLOB NOT NULL,
+                PRIMARY KEY(playlist,kind,seq)
+            ) WITHOUT ROWID;
+
+            CREATE TABLE trust_entry(
+                side INTEGER NOT NULL,
+                origin TEXT NOT NULL,
+                basis TEXT NOT NULL,
+                PRIMARY KEY(side,origin,basis)
+            ) WITHOUT ROWID;
+
+            CREATE TABLE passage(
+                side INTEGER NOT NULL,
+                digest TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                body BLOB NOT NULL,
+                PRIMARY KEY(side,digest,seq)
+            ) WITHOUT ROWID;
+
+            CREATE TABLE proposal(
+                side INTEGER NOT NULL,
+                playlist TEXT NOT NULL,
+                digest TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                record_kind TEXT NOT NULL,
+                body BLOB NOT NULL,
+                PRIMARY KEY(side,playlist,digest,seq)
+            ) WITHOUT ROWID;
+
+            CREATE TABLE listen_fallback(
+                side INTEGER NOT NULL,
+                listen_id TEXT NOT NULL,
+                occurrence TEXT NOT NULL,
+                PRIMARY KEY(side,listen_id)
+            ) WITHOUT ROWID;
+
+            CREATE TABLE runtime_event(
+                side INTEGER NOT NULL,
+                event_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                body BLOB NOT NULL,
+                PRIMARY KEY(side,event_id)
+            ) WITHOUT ROWID;
+
+            CREATE TABLE cut_target(
+                id TEXT PRIMARY KEY
+            ) WITHOUT ROWID;
+        )");
+    }
+
+    enum Side : RowId { Cut = 0, Survivor = 1 };
+
+    Database db;
+};
+
+class CutCollector final : public RecordVisitor {
+public:
+    CutCollector(ScratchCompare &owner, const std::function<bool()> &stop)
+        : scratch(owner), cancelled(stop) {}
+
+    void begin(Carrier) override
+    {
+        ++segment;
+        currentSection.clear();
+        sectionSeq = 0;
+        activePlace = 0;
+        activeControl = 0;
+        currentSectionRetired = false;
+    }
+
+    void record(Carrier, RecordKind kind, const Value &body, ByteView) override
+    {
+        checkStop(cancelled);
+        if (kind == Header || kind == Trailer) return;
+        auto encoded = encodeRecord(body);
+        if (kind == Section) {
+            currentSection = std::string(textMember(body, "playlist"));
+            sectionSeq = 0;
+            activePlace = 0;
+            activeControl = 0;
+            const auto *retired = get<bool>(member(body, "retired"));
+            currentSectionRetired = (retired && *retired);
+            write(scratch.db, "DELETE FROM section_row WHERE side=0 AND playlist=?1", currentSection);
+            if (!currentSectionRetired)
+                write(scratch.db, "DELETE FROM cut_last_active WHERE playlist=?1", currentSection);
+            write(scratch.db, "INSERT OR IGNORE INTO cut_target VALUES(?1)", currentSection);
+            write(scratch.db, "INSERT INTO section_row VALUES(0,?1,?2,0,'',?3)",
+                currentSection, static_cast<RowId>(Section), ByteView(encoded));
+            return;
+        }
+        if (!currentSection.empty()) {
+            if (kind == Occurrence || kind == Former)
+                write(scratch.db, "INSERT OR IGNORE INTO cut_target VALUES(?1)", textMember(body, "id"));
+            if (kind == Trace) {
+                for (const auto &episode : items(member(body, "episodes")))
+                    write(scratch.db, "INSERT OR IGNORE INTO cut_target VALUES(?1)", textMember(episode, "id"));
+            } else if (kind >= Version && kind <= Binding) {
+                const auto recId = textMember(body, "id");
+                if (!recId.empty()) write(scratch.db, "INSERT OR IGNORE INTO cut_target VALUES(?1)", recId);
+            }
+            write(scratch.db, "INSERT INTO section_row VALUES(0,?1,?2,?3,'',?4)",
+                currentSection, static_cast<RowId>(kind), sectionSeq++, ByteView(encoded));
+            if (!currentSectionRetired) {
+                const RowId archivedSeq = kind == Occurrence ? activePlace++
+                    : kind == Former ? -1 : activeControl++;
+                write(scratch.db, "INSERT OR REPLACE INTO cut_last_active VALUES(?1,?2,?3,?4)",
+                    currentSection, static_cast<RowId>(kind), archivedSeq, ByteView(encoded));
+            }
+            return;
+        }
+
+        const auto id = textMember(body, "id");
+        if (!id.empty()) write(scratch.db, "INSERT OR IGNORE INTO cut_target VALUES(?1)", id);
+        if (kind == Release) {
+            for (const auto &medium : items(member(body, "media"))) {
+                for (const auto &track : items(member(medium, "tracks"))) {
+                    const auto tid = textMember(track, "id");
+                    if (!tid.empty()) write(scratch.db, "INSERT OR IGNORE INTO cut_target VALUES(?1)", tid);
+                }
+            }
+        }
+        std::string_view owner;
+        if (kind == Link) owner = textMember(body, "from");
+        else if (kind == Annotation || kind == Evidence) owner = textMember(body, "subject");
+        write(scratch.db, "INSERT INTO cut_incoming VALUES(?1,?2,?3,?4,?5,?6)",
+            ++pos, segment, static_cast<RowId>(kind), id, owner, ByteView(encoded));
+    }
+
+    void finish(const Digest &) override {}
+
+private:
+    ScratchCompare &scratch;
+    const std::function<bool()> &cancelled;
+    RowId segment = 0;
+    RowId pos = 0;
+    std::string currentSection;
+    RowId sectionSeq = 0;
+    RowId activePlace = 0;
+    RowId activeControl = 0;
+    bool currentSectionRetired = false;
+};
+
+bool isCutHistoryOwner(const Database &scratchDb, std::string owner)
+{
+    std::set<std::string> seen;
+    while (oneOf(prefix(owner), "link|annotation|evidence")) {
+        if (!seen.insert(owner).second) return false;
+        Query row(scratchDb, "SELECT owner FROM cut_incoming WHERE id=?1 ORDER BY pos DESC LIMIT 1", owner);
+        if (!row.next()) return false;
+        owner = std::string(row.text(0));
+    }
+    return oneOf(prefix(owner), "listen|history");
+}
+
+void upsertFact(const Database &scratchDb, ScratchCompare::Side side, RecordKind kind,
+    std::string_view key, ByteView body)
+{
+    Bytes merged;
+    if (immutableRecord(kind) && !key.empty() && key.front() != '#' && key.front() != '.') {
+        Query prior(scratchDb, "SELECT body FROM fact WHERE side=?1 AND kind=?2 AND key=?3",
+            static_cast<RowId>(side), static_cast<RowId>(kind), key);
+        if (prior.next() && !std::ranges::equal(prior.bytes(0), body)) {
+            auto earlier = decodeRecord(prior.bytes(0));
+            auto incoming = decodeRecord(body);
+            joinImmutableRecord(kind, earlier, incoming);
+            merged = encodeRecord(earlier);
+            body = merged;
+        }
+    }
+    write(scratchDb, R"(INSERT INTO fact VALUES(?1,?2,?3,?4)
+        ON CONFLICT(side,kind,key) DO UPDATE SET body=excluded.body)",
+        static_cast<RowId>(side), static_cast<RowId>(kind), key, body);
+}
+
+void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store, const std::function<bool()> &cancelled)
+{
+    Transaction tx(scratch.db);
+    Query rows(scratch.db, "SELECT segment,kind,id,owner,body FROM cut_incoming ORDER BY pos");
+    RowId latestTrustSegment = -1;
+    while (rows.next()) {
+        checkStop(cancelled);
+        const auto seg = rows.integer(0);
+        const auto kind = static_cast<RecordKind>(rows.integer(1));
+        const auto id = rows.text(2);
+        const auto owner = rows.text(3);
+        const auto raw = rows.bytes(4);
+
+        if (kind == Ext) {
+            const auto body = decodeRecord(raw);
+            const auto extName = textMember(body, "kind");
+            if (extName == trustKind) {
+                if (store == SurvivorStoreKind::Core && seg >= latestTrustSegment) {
+                    latestTrustSegment = seg;
+                    write(scratch.db, "DELETE FROM trust_entry WHERE side=0");
+                    for (const auto &entry : items(member(body, "value"))) {
+                        const auto &pair = items(&entry);
+                        if (pair.size() != 2) continue;
+                        write(scratch.db, "INSERT OR IGNORE INTO trust_entry VALUES(0,?1,?2)",
+                            asText(pair[0]), asText(pair[1]));
+                    }
+                }
+                continue;
+            }
+            if (extName == archiveKind) {
+                if (store == SurvivorStoreKind::Core) {
+                    const auto &about = items(member(body, "about"));
+                    const auto *payload = member(body, "value");
+                    if (about.size() == 1 && payload) {
+                        const auto *rowBytes = get<Bytes>(member(*payload, "body"));
+                        if (rowBytes) {
+                            const auto rowKind = recordKind(textMember(*payload, "record"));
+                            const auto seq = integerField(*payload, "sequence");
+                            write(scratch.db, "INSERT OR IGNORE INTO retired_row VALUES(0,?1,?2,?3,?4)",
+                                asText(about[0]), static_cast<RowId>(rowKind), seq, ByteView(*rowBytes));
+                        }
+                    }
+                }
+                continue;
+            }
+            if (extName == passageKind) {
+                if (store == SurvivorStoreKind::Core) {
+                    const auto *payload = member(body, "value");
+                    if (payload) {
+                        const auto dig = textMember(*payload, "digest");
+                        const auto seq = integerField(*payload, "sequence");
+                        const auto encoded = encodeRecord(*payload);
+                        write(scratch.db, R"(INSERT INTO passage VALUES(0,?1,?2,?3)
+                            ON CONFLICT(side,digest,seq) DO UPDATE SET body=excluded.body)",
+                            dig, seq, ByteView(encoded));
+                    }
+                }
+                continue;
+            }
+            if (extName == proposalKind) {
+                if (store == SurvivorStoreKind::Core) {
+                    const auto &about = items(member(body, "about"));
+                    const auto *payload = member(body, "value");
+                    if (about.size() == 1 && payload) {
+                        const auto dig = textMember(*payload, "digest");
+                        const auto seq = integerField(*payload, "sequence");
+                        const auto recKind = textMember(*payload, "record");
+                        const auto encoded = encodeRecord(*payload);
+                        write(scratch.db, R"(INSERT INTO proposal VALUES(0,?1,?2,?3,?4,?5)
+                            ON CONFLICT(side,playlist,digest,seq) DO UPDATE SET record_kind=excluded.record_kind,
+                            body=excluded.body)",
+                            asText(about[0]), dig, seq, recKind, ByteView(encoded));
+                    }
+                }
+                continue;
+            }
+            if (extName == occurrenceKind) {
+                if (store == SurvivorStoreKind::History) {
+                    const auto &about = items(member(body, "about"));
+                    const auto occ = textMember(body, "value");
+                    if (about.size() == 1 && !occ.empty()) {
+                        write(scratch.db, R"(INSERT INTO listen_fallback VALUES(0,?1,?2)
+                            ON CONFLICT(side,listen_id) DO UPDATE SET occurrence=excluded.occurrence)",
+                            asText(about[0]), occ);
+                    }
+                }
+                continue;
+            }
+            if (extName.starts_with(eventPrefix)) {
+                if (store == SurvivorStoreKind::History) {
+                    const auto *payload = member(body, "value");
+                    if (payload) {
+                        const auto eventId = textMember(*payload, "id");
+                        const auto eventKind = textMember(*payload, "kind");
+                        const auto seq = integerField(*payload, "sequence");
+                        const auto *jsonBytes = get<Bytes>(member(*payload, "json"));
+                        if (!eventId.empty() && jsonBytes) {
+                            write(scratch.db, R"(INSERT INTO runtime_event VALUES(0,?1,?2,?3,?4)
+                                ON CONFLICT(side,event_id) DO UPDATE SET seq=excluded.seq,
+                                kind=excluded.kind,body=excluded.body)",
+                                eventId, seq, eventKind, ByteView(*jsonBytes));
+                        }
+                    }
+                }
+                continue;
+            }
+            if (isRecoveryOrDeliveryExt(body)) continue;
+            if (store == SurvivorStoreKind::Core)
+                upsertFact(scratch.db, ScratchCompare::Cut, Ext, extKey(body), raw);
+            continue;
+        }
+
+        const bool historyOwned = kind == History || kind == Listen
+            || ((kind == Link || kind == Annotation
+                    || (kind == Evidence && textMember(decodeRecord(raw), "kind") != "rating-context/1"))
+                && isCutHistoryOwner(scratch.db, std::string(owner)));
+        if ((store == SurvivorStoreKind::History) != historyOwned) continue;
+        upsertFact(scratch.db, ScratchCompare::Cut, kind, id, raw);
+    }
+
+    if (store == SurvivorStoreKind::Core) {
+        // Fill retired_row from cut_last_active for older checkpoints that retired
+        // a section without emitting recovery-retired-section-row/1 records.
+        Query retiredSections(scratch.db, "SELECT playlist,body FROM section_row WHERE side=0 AND kind=?1",
+            static_cast<RowId>(Section));
+        while (retiredSections.next()) {
+            const auto playlist = retiredSections.text(0);
+            const auto header = decodeRecord(retiredSections.bytes(1));
+            const auto *retired = get<bool>(member(header, "retired"));
+            if (!retired || !*retired) continue;
+            Query already(scratch.db, "SELECT 1 FROM retired_row WHERE side=0 AND playlist=?1 LIMIT 1", playlist);
+            if (already.next()) continue;
+            write(scratch.db, R"(INSERT OR IGNORE INTO retired_row
+                SELECT 0,playlist,kind,seq,body FROM cut_last_active WHERE playlist=?1)", playlist);
+        }
+    }
+    tx.commit();
+}
+
+void collectCoreSurvivor(const Database &core, int version, ScratchCompare &scratch,
+    std::uint64_t survivorFrontier, std::uint64_t cutCoreFrontier, std::string_view coreOrigin,
+    const std::function<bool()> &cancelled)
+{
+    Transaction tx(scratch.db);
+    Query records(core, R"(SELECT r.kind,i.public_id,r.body FROM record r
+        CROSS JOIN identity i ON i.rid=r.rid ORDER BY r.rid)");
+    while (records.next()) {
+        checkStop(cancelled);
+        const auto kind = recordKind(records.text(0));
+        if (kind <= Header || kind >= Section) continue;
+        const auto id = records.text(1);
+        const auto raw = records.bytes(2);
+        if (kind == Evidence) {
+            const auto body = decodeRecord(raw);
+            if (textMember(body, "kind") == "org.muzaiten.delivery-obligation/1") continue;
+        }
+        if (kind == Ext) {
+            const auto body = decodeRecord(raw);
+            if (isRecoveryOrDeliveryExt(body)) continue;
+            // Match CheckpointInventory's target pruning when Core has not advanced
+            // beyond the cut so pre-cut unheld-target extensions do not look divergent.
+            const auto key = extKey(body);
+            bool hasUnheldCrossTarget = false;
+            for (const auto &target : items(member(body, "about"))) {
+                const auto t = asText(target);
+                if (t.starts_with("listener_") || t.starts_with("origin_")
+                    || t.starts_with("edit_") || t.starts_with("run_")) continue;
+                const bool inCut = Query(scratch.db, "SELECT 1 FROM cut_target WHERE id=?1", t).next();
+                const bool inCore = Query(core, R"(SELECT 1 FROM identity i
+                    WHERE i.public_id=?1 AND (
+                        EXISTS(SELECT 1 FROM record r WHERE r.rid=i.rid)
+                        OR EXISTS(SELECT 1 FROM playlist p WHERE p.playlist_rid=i.rid)
+                        OR EXISTS(SELECT 1 FROM occurrence o WHERE o.occurrence_rid=i.rid)
+                        OR EXISTS(SELECT 1 FROM track tk WHERE tk.track_rid=i.rid)
+                    ))", t).next();
+                if (!inCut && !inCore) hasUnheldCrossTarget = true;
+            }
+            if (hasUnheldCrossTarget && survivorFrontier <= cutCoreFrontier) {
+                const bool inCutFact = Query(scratch.db, "SELECT 1 FROM fact WHERE side=0 AND kind=?1 AND key=?2",
+                    static_cast<RowId>(Ext), key).next();
+                if (!inCutFact) continue;
+            }
+            upsertFact(scratch.db, ScratchCompare::Survivor, Ext, key, raw);
+            continue;
+        }
+        upsertFact(scratch.db, ScratchCompare::Survivor, kind, id, raw);
+    }
+
+    Query trust(core, R"(SELECT i.public_id,t.basis FROM principal_trust t
+        JOIN identity i ON t.origin_rid=i.rid ORDER BY i.public_id,t.basis)");
+    while (trust.next()) {
+        checkStop(cancelled);
+        write(scratch.db, "INSERT OR IGNORE INTO trust_entry VALUES(1,?1,?2)", trust.text(0), trust.text(1));
+    }
+
+    if (version >= playlistSchemaVersion) {
+        const auto sectionSql = version >= queueSchemaVersion
+            ? R"(SELECT p.playlist_rid,i.public_id,p.retired,p.header,
+                q.role,q.queue_key,q.name,q.current_index,q.play_next_index,q.source_kind,q.source_playlist,
+                q.source_name,q.saved_at,q.ring_seq,q.radio_session
+                FROM playlist p JOIN identity i ON i.rid=p.playlist_rid LEFT JOIN ops_queue_doc q USING(playlist_rid))"
+            : R"(SELECT p.playlist_rid,i.public_id,p.retired,p.header,
+                NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL
+                FROM playlist p JOIN identity i ON i.rid=p.playlist_rid)";
+        Query sections(core, sectionSql);
+        while (sections.next()) {
+            checkStop(cancelled);
+            const auto row = sections.integer(0);
+            const auto playlist = sections.text(1);
+            const bool retired = sections.integer(2) != 0;
+            auto header = portableBundleSection(decodeRecord(sections.bytes(3)), retired);
+            addQueueMetadata(header, sections);
+            const auto headerBytes = encodeRecord(header);
+            write(scratch.db, "INSERT INTO section_row VALUES(1,?1,?2,0,'',?3)",
+                playlist, static_cast<RowId>(Section), ByteView(headerBytes));
+
+            Query places(core, R"(SELECT o.current,o.place,i.public_id,o.body
+                FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid WHERE o.playlist_rid=?1)", row);
+            while (places.next()) {
+                checkStop(cancelled);
+                const auto kind = places.integer(0) ? Occurrence : Former;
+                const auto bodyBytes = places.bytes(3);
+                if (retired) {
+                    write(scratch.db, "INSERT OR IGNORE INTO retired_row VALUES(1,?1,?2,?3,?4)",
+                        playlist, static_cast<RowId>(kind), places.null(1) ? RowId(-1) : places.integer(1), bodyBytes);
+                } else {
+                    const auto seq = places.null(1) ? RowId(0) : places.integer(1);
+                    const auto order = kind == Former ? places.text(2) : std::string_view{};
+                    write(scratch.db, "INSERT INTO section_row VALUES(1,?1,?2,?3,?4,?5)",
+                        playlist, static_cast<RowId>(kind), seq, order, bodyBytes);
+                }
+            }
+            Query revisions(core, "SELECT seq,kind,body FROM playlist_history WHERE playlist_rid=?1", row);
+            while (revisions.next()) {
+                checkStop(cancelled);
+                const auto kind = recordKind(revisions.text(1));
+                const auto bodyBytes = revisions.bytes(2);
+                if (retired) {
+                    write(scratch.db, "INSERT OR IGNORE INTO retired_row VALUES(1,?1,?2,?3,?4)",
+                        playlist, static_cast<RowId>(kind), revisions.integer(0), bodyBytes);
+                } else {
+                    write(scratch.db, "INSERT INTO section_row VALUES(1,?1,?2,?3,'',?4)",
+                        playlist, static_cast<RowId>(kind), revisions.integer(0), bodyBytes);
+                }
+            }
+        }
+    }
+
+    if (version >= portableProvenanceSchemaVersion) {
+        (void)coreOrigin;
+        Query passages(core, R"(SELECT lower(hex(s.digest)),s.carrier,s.scope,p.seq,p.body
+            FROM ops_portable_scope s JOIN ops_portable_extension_source p USING(digest))");
+        while (passages.next()) {
+            checkStop(cancelled);
+            auto value = object();
+            setMember(value, "digest", stringValue(passages.text(0)));
+            setMember(value, "carrier", stringValue(passages.text(1)));
+            setMember(value, "scope", decodeRecord(passages.bytes(2)));
+            setMember(value, "sequence", signedValue(passages.integer(3)));
+            setMember(value, "body", decodeRecord(passages.bytes(4)));
+            const auto encoded = encodeRecord(value);
+            write(scratch.db, R"(INSERT INTO passage VALUES(1,?1,?2,?3)
+                ON CONFLICT(side,digest,seq) DO UPDATE SET body=excluded.body)",
+                passages.text(0), passages.integer(3), ByteView(encoded));
+        }
+
+        const auto proposalSql = version >= restoreProposalSchemaVersion
+            ? R"(SELECT i.public_id,lower(hex(p.digest)),p.header,p.retired,c.carrier,p.playlist_rid,
+                    p.digest,CASE WHEN g.segment IS NOT NULL THEN lower(hex(g.segment)) END
+                FROM ops_portable_proposal p JOIN identity i ON i.rid=p.playlist_rid
+                LEFT JOIN ops_portable_proposal_carrier c USING(playlist_rid,digest)
+                LEFT JOIN ops_portable_proposal_segment g USING(playlist_rid,digest))"
+            : R"(SELECT i.public_id,lower(hex(p.digest)),p.header,p.retired,imp.carrier,p.playlist_rid,
+                    p.digest,CASE WHEN g.segment IS NOT NULL THEN lower(hex(g.segment)) END
+                FROM ops_portable_proposal p JOIN identity i ON i.rid=p.playlist_rid
+                LEFT JOIN ops_portable_import imp ON imp.digest=p.digest
+                LEFT JOIN ops_portable_proposal_segment g USING(playlist_rid,digest))";
+        Query proposals(core, proposalSql);
+        while (proposals.next()) {
+            checkStop(cancelled);
+            const auto playlist = proposals.text(0);
+            const auto dig = proposals.text(1);
+            const auto makePayload = [&](std::string_view recKind, RowId seq, ByteView body) {
+                auto value = object();
+                setMember(value, "digest", stringValue(dig));
+                setMember(value, "record", stringValue(recKind));
+                setMember(value, "sequence", signedValue(seq));
+                setMember(value, "body", decodeRecord(body));
+                return value;
+            };
+            auto header = makePayload("header", -1, proposals.bytes(2));
+            setMember(header, "retired", Value{proposals.integer(3) != 0});
+            if (!proposals.null(4)) {
+                const auto carrier = static_cast<Carrier>(proposals.integer(4));
+                setMember(header, "carrier", stringValue(carrier == Carrier::Mzt ? "mzt" : "mlb"));
+            }
+            if (!proposals.null(7)) setMember(header, "segment", stringValue(proposals.text(7)));
+            const auto headerBytes = encodeRecord(header);
+            write(scratch.db, R"(INSERT INTO proposal VALUES(1,?1,?2,-1,'header',?3)
+                ON CONFLICT(side,playlist,digest,seq) DO UPDATE SET body=excluded.body)",
+                playlist, dig, ByteView(headerBytes));
+
+            Query rows(core, R"(SELECT kind,seq,body FROM ops_portable_proposal_record
+                WHERE playlist_rid=?1 AND digest=?2 ORDER BY seq)",
+                proposals.integer(5), proposals.bytes(6));
+            while (rows.next()) {
+                checkStop(cancelled);
+                auto rowVal = makePayload(rows.text(0), rows.integer(1), rows.bytes(2));
+                const auto encoded = encodeRecord(rowVal);
+                write(scratch.db, R"(INSERT INTO proposal VALUES(1,?1,?2,?3,?4,?5)
+                    ON CONFLICT(side,playlist,digest,seq) DO UPDATE SET record_kind=excluded.record_kind,
+                    body=excluded.body)",
+                    playlist, dig, rows.integer(1), rows.text(0), ByteView(encoded));
+            }
+        }
+    }
+    tx.commit();
+}
+
+void collectHistorySurvivor(const Database &history, int version, ScratchCompare &scratch,
+    const std::function<bool()> &cancelled)
+{
+    Transaction tx(scratch.db);
+    Query records(history, R"(SELECT r.kind,i.public_id,r.body FROM history_record r
+        CROSS JOIN history_identity i ON i.rid=r.rid ORDER BY r.rid)");
+    while (records.next()) {
+        checkStop(cancelled);
+        const auto kind = recordKind(records.text(0));
+        if (kind <= Header || kind >= Section) continue;
+        upsertFact(scratch.db, ScratchCompare::Survivor, kind, records.text(1), records.bytes(2));
+    }
+    if (version >= static_cast<int>(historySchemaVersion)) {
+        Query witnesses(history, "SELECT listen,occurrence FROM history_recovery_occurrence ORDER BY listen");
+        while (witnesses.next()) {
+            checkStop(cancelled);
+            write(scratch.db, R"(INSERT INTO listen_fallback VALUES(1,?1,?2)
+                ON CONFLICT(side,listen_id) DO UPDATE SET occurrence=excluded.occurrence)",
+                witnesses.text(0), witnesses.text(1));
+        }
+    }
+    if (version >= static_cast<int>(runtimeHistorySchemaVersion)) {
+        Query events(history, R"(SELECT sequence,event_id,kind,body FROM history_runtime
+            WHERE kind IN ('play-event/1','org.muzaiten.queue-removal/1','org.muzaiten.radio-pick/1',
+                'org.muzaiten.forget-behavior/1') ORDER BY sequence)");
+        while (events.next()) {
+            checkStop(cancelled);
+            const auto bytes = events.bytes(3);
+            const auto parsed = QJsonDocument::fromJson(QByteArray(
+                reinterpret_cast<const char *>(bytes.data()), static_cast<qsizetype>(bytes.size())));
+            if (!parsed.isObject())
+                fail(CoreErrorCode::RecoveryRequired, "Surviving History contains malformed runtime JSON");
+            const auto clean = QJsonDocument(checkpointEventBody(parsed.object())).toJson(QJsonDocument::Compact);
+            const ByteView view(reinterpret_cast<const std::uint8_t *>(clean.constData()),
+                static_cast<std::size_t>(clean.size()));
+            write(scratch.db, R"(INSERT INTO runtime_event VALUES(1,?1,?2,?3,?4)
+                ON CONFLICT(side,event_id) DO UPDATE SET seq=excluded.seq,kind=excluded.kind,body=excluded.body)",
+                events.text(1), events.integer(0), events.text(2), view);
+        }
+    }
+    tx.commit();
+}
+
+void recordChange(SurvivorInspectionReport &report, std::size_t maxChanges, SurvivorChange change)
+{
+    switch (change.kind) {
+    case SurvivorChangeKind::Added: ++report.summary.added; break;
+    case SurvivorChangeKind::Disclosed: ++report.summary.disclosed; break;
+    case SurvivorChangeKind::Changed: ++report.summary.changed; break;
+    case SurvivorChangeKind::Removed: ++report.summary.removed; break;
+    case SurvivorChangeKind::MissingFromSurvivor: ++report.summary.missingFromSurvivor; break;
+    case SurvivorChangeKind::OlderInSurvivor: ++report.summary.olderInSurvivor; break;
+    }
+    if (report.changes.size() < maxChanges) report.changes.push_back(std::move(change));
+    else report.summary.truncated = true;
+}
+
+bool listenEquivalentThroughFallback(const Database &scratchDb, std::string_view listenId,
+    ByteView cutBody, ByteView survivorBody)
+{
+    Query fallback(scratchDb, "SELECT occurrence FROM listen_fallback WHERE side=0 AND listen_id=?1", listenId);
+    if (!fallback.next()) return false;
+    auto normalized = decodeRecord(cutBody);
+    const auto *existingOcc = member(normalized, "occurrence");
+    if (existingOcc && !marked(existingOcc)) return false;
+    setMember(normalized, "occurrence", stringValue(fallback.text(0)));
+    return std::ranges::equal(encodeRecord(normalized), survivorBody);
+}
+
+void diffSharedFacts(const ScratchCompare &scratch, SurvivorStoreKind store,
+    SurvivorInspectionReport &report, std::size_t maxChanges, const std::function<bool()> &cancelled)
+{
+    // Present in survivor, absent in cut -> Added.
+    Query added(scratch.db, R"(SELECT s.kind,s.key FROM fact s
+        WHERE s.side=1 AND NOT EXISTS(
+            SELECT 1 FROM fact c WHERE c.side=0 AND c.kind=s.kind AND c.key=s.key)
+        ORDER BY s.kind,s.key)");
+    while (added.next()) {
+        checkStop(cancelled);
+        const auto kind = static_cast<RecordKind>(added.integer(0));
+        recordChange(report, maxChanges, {SurvivorItemCategory::Holding, SurvivorChangeKind::Added,
+            std::string(recordName(kind)), std::string(added.text(1)), "new holding beyond cut"});
+    }
+
+    // Present in both with differing canonical bytes -> Disclosed or Changed.
+    Query modified(scratch.db, R"(SELECT s.kind,s.key,c.body,s.body FROM fact s
+        JOIN fact c ON c.side=0 AND c.kind=s.kind AND c.key=s.key
+        WHERE s.side=1 AND c.body<>s.body ORDER BY s.kind,s.key)");
+    while (modified.next()) {
+        checkStop(cancelled);
+        const auto kind = static_cast<RecordKind>(modified.integer(0));
+        const auto id = modified.text(1);
+        const auto cutRaw = modified.bytes(2);
+        const auto survRaw = modified.bytes(3);
+        if (store == SurvivorStoreKind::History && kind == Listen
+            && listenEquivalentThroughFallback(scratch.db, id, cutRaw, survRaw))
+            continue;
+        const auto cutVal = decodeRecord(cutRaw);
+        const auto survVal = decodeRecord(survRaw);
+        const bool disclosed = isPureDisclosure(cutVal, survVal);
+        const bool olderInSurv = !disclosed && isPureDisclosure(survVal, cutVal);
+        const auto changeKind = disclosed ? SurvivorChangeKind::Disclosed
+            : olderInSurv ? SurvivorChangeKind::OlderInSurvivor : SurvivorChangeKind::Changed;
+        const auto detail = olderInSurv
+            ? "cut holds newer disclosure; " + describeMapDiff(survVal, cutVal, true)
+            : describeMapDiff(cutVal, survVal, disclosed);
+        recordChange(report, maxChanges, {SurvivorItemCategory::Holding, changeKind,
+            std::string(recordName(kind)), std::string(id), detail});
+    }
+
+    // Present in cut, absent in survivor -> MissingFromSurvivor.
+    Query missing(scratch.db, R"(SELECT c.kind,c.key FROM fact c
+        WHERE c.side=0 AND NOT EXISTS(
+            SELECT 1 FROM fact s WHERE s.side=1 AND s.kind=c.kind AND s.key=c.key)
+        ORDER BY c.kind,c.key)");
+    while (missing.next()) {
+        checkStop(cancelled);
+        const auto kind = static_cast<RecordKind>(missing.integer(0));
+        recordChange(report, maxChanges, {SurvivorItemCategory::Holding, SurvivorChangeKind::MissingFromSurvivor,
+            std::string(recordName(kind)), std::string(missing.text(1)),
+            "protected cut holding absent from survivor"});
+    }
+}
+
+void diffCoreSections(const ScratchCompare &scratch, SurvivorInspectionReport &report,
+    std::size_t maxChanges, const std::function<bool()> &cancelled)
+{
+    Query added(scratch.db, R"(SELECT s.playlist FROM section_row s
+        WHERE s.side=1 AND s.kind=?1 AND NOT EXISTS(
+            SELECT 1 FROM section_row c WHERE c.side=0 AND c.kind=?1 AND c.playlist=s.playlist)
+        ORDER BY s.playlist)", static_cast<RowId>(Section));
+    while (added.next()) {
+        checkStop(cancelled);
+        recordChange(report, maxChanges, {SurvivorItemCategory::Section, SurvivorChangeKind::Added,
+            "section", std::string(added.text(0)), "new playlist or queue beyond cut"});
+    }
+
+    Query missing(scratch.db, R"(SELECT c.playlist FROM section_row c
+        WHERE c.side=0 AND c.kind=?1 AND NOT EXISTS(
+            SELECT 1 FROM section_row s WHERE s.side=1 AND s.kind=?1 AND s.playlist=c.playlist)
+        ORDER BY c.playlist)", static_cast<RowId>(Section));
+    while (missing.next()) {
+        checkStop(cancelled);
+        recordChange(report, maxChanges, {SurvivorItemCategory::Section, SurvivorChangeKind::MissingFromSurvivor,
+            "section", std::string(missing.text(0)), "protected cut playlist or queue absent from survivor"});
+    }
+
+    Query shared(scratch.db, R"(SELECT s.playlist,c.body,s.body FROM section_row s
+        JOIN section_row c ON c.side=0 AND c.kind=?1 AND c.playlist=s.playlist
+        WHERE s.side=1 AND s.kind=?1 ORDER BY s.playlist)", static_cast<RowId>(Section));
+    while (shared.next()) {
+        checkStop(cancelled);
+        const auto playlist = std::string(shared.text(0));
+        const auto cutHeaderRaw = shared.bytes(1);
+        const auto survHeaderRaw = shared.bytes(2);
+        const bool headerDiff = !std::ranges::equal(cutHeaderRaw, survHeaderRaw);
+
+        const auto compareStream = [&](RowId kindLo, RowId kindHi) {
+            constexpr auto sql = R"(SELECT kind,body FROM section_row
+                WHERE side=?1 AND playlist=?2 AND kind BETWEEN ?3 AND ?4 ORDER BY kind,seq,pos)";
+            Query c(scratch.db, sql, RowId(0), playlist, kindLo, kindHi);
+            Query s(scratch.db, sql, RowId(1), playlist, kindLo, kindHi);
+            while (c.next()) {
+                if (!s.next() || c.integer(0) != s.integer(0) || !std::ranges::equal(c.bytes(1), s.bytes(1)))
+                    return true;
+            }
+            return s.next();
+        };
+        const bool placesDiff = compareStream(static_cast<RowId>(Occurrence), static_cast<RowId>(Former));
+        const bool historyDiff = compareStream(static_cast<RowId>(Version), static_cast<RowId>(Binding));
+
+        bool retiredArchiveDiff = false;
+        const auto survHeaderVal = decodeRecord(survHeaderRaw);
+        const auto cutHeaderVal = decodeRecord(cutHeaderRaw);
+        const auto *survRetired = get<bool>(member(survHeaderVal, "retired"));
+        const auto *cutRetired = get<bool>(member(cutHeaderVal, "retired"));
+        if (survRetired && *survRetired && cutRetired && *cutRetired) {
+            constexpr auto rSql = "SELECT kind,seq,body FROM retired_row WHERE side=?1 AND playlist=?2 ORDER BY kind,seq,body";
+            Query c(scratch.db, rSql, RowId(0), playlist);
+            Query s(scratch.db, rSql, RowId(1), playlist);
+            while (c.next()) {
+                if (!s.next() || c.integer(0) != s.integer(0) || c.integer(1) != s.integer(1)
+                    || !std::ranges::equal(c.bytes(2), s.bytes(2))) {
+                    retiredArchiveDiff = true;
+                    break;
+                }
+            }
+            if (!retiredArchiveDiff && s.next()) retiredArchiveDiff = true;
+        }
+
+        if (!headerDiff && !placesDiff && !historyDiff && !retiredArchiveDiff) continue;
+
+        std::vector<std::string> aspects;
+        if (headerDiff) {
+            const bool nowRetired = survRetired && *survRetired;
+            const bool wasRetired = cutRetired && *cutRetired;
+            if (nowRetired != wasRetired) aspects.push_back(nowRetired ? "retired" : "unretired");
+            const auto *cutQueue = member(member(cutHeaderVal, "extensions"), queueKey);
+            const auto *survQueue = member(member(survHeaderVal, "extensions"), queueKey);
+            if ((cutQueue != nullptr) != (survQueue != nullptr)
+                || (cutQueue && survQueue && encodeRecord(*cutQueue) != encodeRecord(*survQueue)))
+                aspects.push_back("queue-metadata");
+            aspects.push_back("header");
+        }
+        if (placesDiff) aspects.push_back("occurrences");
+        if (historyDiff) aspects.push_back("history");
+        if (retiredArchiveDiff) aspects.push_back("archived-rows");
+        std::string detail;
+        for (std::size_t i = 0; i < aspects.size(); ++i) {
+            if (i) detail += ", ";
+            detail += aspects[i];
+        }
+        recordChange(report, maxChanges, {SurvivorItemCategory::Section, SurvivorChangeKind::Changed,
+            "section", playlist, std::move(detail)});
+
+        // Compare all occurrence IDs (active, former, and retired archives) so
+        // added, missing, disclosed, and edited occurrences are surfaced directly.
+        std::map<std::string, Bytes> cutOccs, survOccs;
+        const auto loadAllPlaces = [&](RowId side, std::map<std::string, Bytes> &out) {
+            Query active(scratch.db, R"(SELECT body FROM section_row
+                WHERE side=?1 AND playlist=?2 AND kind IN (?3,?4))",
+                side, playlist, static_cast<RowId>(Occurrence), static_cast<RowId>(Former));
+            while (active.next()) {
+                const auto raw = active.bytes(0);
+                const auto val = decodeRecord(raw);
+                const auto occId = textMember(val, "id");
+                if (!occId.empty()) out.emplace(std::string(occId), Bytes(raw.begin(), raw.end()));
+            }
+            Query archived(scratch.db, R"(SELECT body FROM retired_row
+                WHERE side=?1 AND playlist=?2 AND kind IN (?3,?4))",
+                side, playlist, static_cast<RowId>(Occurrence), static_cast<RowId>(Former));
+            while (archived.next()) {
+                const auto raw = archived.bytes(0);
+                const auto val = decodeRecord(raw);
+                const auto occId = textMember(val, "id");
+                if (!occId.empty()) out.emplace(std::string(occId), Bytes(raw.begin(), raw.end()));
+            }
+        };
+        loadAllPlaces(0, cutOccs);
+        loadAllPlaces(1, survOccs);
+        for (const auto &[occId, survBody] : survOccs) {
+            const auto it = cutOccs.find(occId);
+            if (it == cutOccs.end()) {
+                recordChange(report, maxChanges, {SurvivorItemCategory::Section, SurvivorChangeKind::Added,
+                    "occurrence", occId, "new occurrence in " + playlist});
+                continue;
+            }
+            if (it->second == survBody) continue;
+            const auto cutVal = decodeRecord(it->second);
+            const auto survVal = decodeRecord(survBody);
+            const bool disclosed = isPureDisclosure(cutVal, survVal);
+            const bool olderInSurv = !disclosed && isPureDisclosure(survVal, cutVal);
+            const auto changeKind = disclosed ? SurvivorChangeKind::Disclosed
+                : olderInSurv ? SurvivorChangeKind::OlderInSurvivor : SurvivorChangeKind::Changed;
+            recordChange(report, maxChanges, {SurvivorItemCategory::Section, changeKind,
+                "occurrence", occId,
+                "in " + playlist + "; " + (olderInSurv ? describeMapDiff(survVal, cutVal, true)
+                    : describeMapDiff(cutVal, survVal, disclosed))});
+        }
+        for (const auto &[occId, _] : cutOccs) {
+            if (survOccs.contains(occId)) continue;
+            recordChange(report, maxChanges, {SurvivorItemCategory::Section, SurvivorChangeKind::MissingFromSurvivor,
+                "occurrence", occId, "protected occurrence absent from survivor in " + playlist});
+        }
+    }
+}
+
+void diffCoreTrust(const ScratchCompare &scratch, SurvivorInspectionReport &report,
+    std::size_t maxChanges, const std::function<bool()> &cancelled)
+{
+    Query added(scratch.db, R"(SELECT s.origin,s.basis FROM trust_entry s
+        WHERE s.side=1 AND NOT EXISTS(
+            SELECT 1 FROM trust_entry c WHERE c.side=0 AND c.origin=s.origin AND c.basis=s.basis)
+        ORDER BY s.origin,s.basis)");
+    while (added.next()) {
+        checkStop(cancelled);
+        recordChange(report, maxChanges, {SurvivorItemCategory::Trust, SurvivorChangeKind::Added,
+            "trust", std::string(added.text(0)), "basis=" + std::string(added.text(1))});
+    }
+    Query removed(scratch.db, R"(SELECT c.origin,c.basis FROM trust_entry c
+        WHERE c.side=0 AND NOT EXISTS(
+            SELECT 1 FROM trust_entry s WHERE s.side=1 AND s.origin=c.origin AND s.basis=c.basis)
+        ORDER BY c.origin,c.basis)");
+    while (removed.next()) {
+        checkStop(cancelled);
+        const auto basis = removed.text(1);
+        const auto kind = (basis == "user")
+            ? SurvivorChangeKind::Removed : SurvivorChangeKind::MissingFromSurvivor;
+        recordChange(report, maxChanges, {SurvivorItemCategory::Trust, kind,
+            "trust", std::string(removed.text(0)), "basis=" + std::string(basis)});
+    }
+}
+
+void diffCorePortable(const ScratchCompare &scratch, SurvivorInspectionReport &report,
+    std::size_t maxChanges, const std::function<bool()> &cancelled)
+{
+    Query addedPassages(scratch.db, R"(SELECT s.digest,s.seq FROM passage s
+        WHERE s.side=1 AND NOT EXISTS(
+            SELECT 1 FROM passage c WHERE c.side=0 AND c.digest=s.digest AND c.seq=s.seq)
+        ORDER BY s.digest,s.seq)");
+    while (addedPassages.next()) {
+        checkStop(cancelled);
+        recordChange(report, maxChanges, {SurvivorItemCategory::PortablePassage, SurvivorChangeKind::Added,
+            "portable-passage", std::string(addedPassages.text(0)) + "#" + std::to_string(addedPassages.integer(1)),
+            "new scoped portable passage"});
+    }
+    Query changedPassages(scratch.db, R"(SELECT s.digest,s.seq FROM passage s
+        JOIN passage c ON c.side=0 AND c.digest=s.digest AND c.seq=s.seq
+        WHERE s.side=1 AND s.body<>c.body ORDER BY s.digest,s.seq)");
+    while (changedPassages.next()) {
+        checkStop(cancelled);
+        recordChange(report, maxChanges, {SurvivorItemCategory::PortablePassage, SurvivorChangeKind::Changed,
+            "portable-passage", std::string(changedPassages.text(0)) + "#" + std::to_string(changedPassages.integer(1)),
+            "scoped portable passage changed"});
+    }
+    Query missingPassages(scratch.db, R"(SELECT c.digest,c.seq FROM passage c
+        WHERE c.side=0 AND NOT EXISTS(
+            SELECT 1 FROM passage s WHERE s.side=1 AND s.digest=c.digest AND s.seq=c.seq)
+        ORDER BY c.digest,c.seq)");
+    while (missingPassages.next()) {
+        checkStop(cancelled);
+        recordChange(report, maxChanges, {SurvivorItemCategory::PortablePassage, SurvivorChangeKind::MissingFromSurvivor,
+            "portable-passage", std::string(missingPassages.text(0)) + "#" + std::to_string(missingPassages.integer(1)),
+            "protected scoped portable passage absent from survivor"});
+    }
+
+    Query proposals(scratch.db, R"(SELECT DISTINCT playlist,digest FROM proposal ORDER BY playlist,digest)");
+    while (proposals.next()) {
+        checkStop(cancelled);
+        const auto playlist = std::string(proposals.text(0));
+        const auto digest = std::string(proposals.text(1));
+        const auto id = playlist + "@" + digest;
+        const bool inCut = Query(scratch.db, "SELECT 1 FROM proposal WHERE side=0 AND playlist=?1 AND digest=?2 LIMIT 1",
+            playlist, digest).next();
+        const bool inSurv = Query(scratch.db, "SELECT 1 FROM proposal WHERE side=1 AND playlist=?1 AND digest=?2 LIMIT 1",
+            playlist, digest).next();
+        if (inSurv && !inCut) {
+            recordChange(report, maxChanges, {SurvivorItemCategory::OrderProposal, SurvivorChangeKind::Added,
+                "order-proposal", id, "new unapplied order proposal"});
+        } else if (inCut && !inSurv) {
+            recordChange(report, maxChanges, {SurvivorItemCategory::OrderProposal, SurvivorChangeKind::MissingFromSurvivor,
+                "order-proposal", id, "protected order proposal absent from survivor"});
+        } else if (inCut && inSurv) {
+            constexpr auto sql = R"(SELECT seq,record_kind,body FROM proposal
+                WHERE side=?1 AND playlist=?2 AND digest=?3 ORDER BY seq)";
+            Query c(scratch.db, sql, RowId(0), playlist, digest);
+            Query s(scratch.db, sql, RowId(1), playlist, digest);
+            bool differs = false;
+            while (c.next()) {
+                if (!s.next() || c.integer(0) != s.integer(0) || c.text(1) != s.text(1)
+                    || !std::ranges::equal(c.bytes(2), s.bytes(2))) {
+                    differs = true;
+                    break;
+                }
+            }
+            if (differs || s.next()) {
+                recordChange(report, maxChanges, {SurvivorItemCategory::OrderProposal, SurvivorChangeKind::Changed,
+                    "order-proposal", id, "order proposal header or rows changed"});
+            }
+        }
+    }
+}
+
+void diffHistoryExtras(const ScratchCompare &scratch, SurvivorInspectionReport &report,
+    std::size_t maxChanges, const std::function<bool()> &cancelled)
+{
+    // Recovery occurrence witnesses beyond what the cut already carries (directly or as fallback).
+    Query survWitness(scratch.db, "SELECT listen_id,occurrence FROM listen_fallback WHERE side=1 ORDER BY listen_id");
+    while (survWitness.next()) {
+        checkStop(cancelled);
+        const auto listenId = survWitness.text(0);
+        const auto occ = survWitness.text(1);
+        Query cutFallback(scratch.db, "SELECT occurrence FROM listen_fallback WHERE side=0 AND listen_id=?1", listenId);
+        if (cutFallback.next()) {
+            if (cutFallback.text(0) != occ) {
+                recordChange(report, maxChanges, {SurvivorItemCategory::ListenOccurrenceWitness,
+                    SurvivorChangeKind::Changed, "recovery-listen-occurrence", std::string(listenId),
+                    "occurrence changed to " + std::string(occ)});
+            }
+            continue;
+        }
+        Query cutListen(scratch.db, "SELECT body FROM fact WHERE side=0 AND kind=?1 AND key=?2",
+            static_cast<RowId>(Listen), listenId);
+        if (cutListen.next() && textMember(decodeRecord(cutListen.bytes(0)), "occurrence") == occ)
+            continue;
+        recordChange(report, maxChanges, {SurvivorItemCategory::ListenOccurrenceWitness,
+            SurvivorChangeKind::Added, "recovery-listen-occurrence", std::string(listenId),
+            "occurrence=" + std::string(occ)});
+    }
+    Query cutWitness(scratch.db, "SELECT listen_id,occurrence FROM listen_fallback WHERE side=0 ORDER BY listen_id");
+    while (cutWitness.next()) {
+        checkStop(cancelled);
+        const auto listenId = cutWitness.text(0);
+        const auto occ = cutWitness.text(1);
+        if (Query(scratch.db, "SELECT 1 FROM listen_fallback WHERE side=1 AND listen_id=?1", listenId).next())
+            continue;
+        Query survListen(scratch.db, "SELECT body FROM fact WHERE side=1 AND kind=?1 AND key=?2",
+            static_cast<RowId>(Listen), listenId);
+        const bool hasListen = survListen.next();
+        if (hasListen && textMember(decodeRecord(survListen.bytes(0)), "occurrence") == occ)
+            continue;
+        // Missing listen itself is already reported by diffSharedFacts; report witness loss only if listen exists.
+        if (hasListen) {
+            recordChange(report, maxChanges, {SurvivorItemCategory::ListenOccurrenceWitness,
+                SurvivorChangeKind::MissingFromSurvivor, "recovery-listen-occurrence", std::string(listenId),
+                "protected occurrence witness absent from survivor"});
+        }
+    }
+
+    // Checkpointed runtime observation events.
+    Query addedEvents(scratch.db, R"(SELECT s.event_id,s.kind,s.seq FROM runtime_event s
+        WHERE s.side=1 AND NOT EXISTS(SELECT 1 FROM runtime_event c WHERE c.side=0 AND c.event_id=s.event_id)
+        ORDER BY s.seq,s.event_id)");
+    while (addedEvents.next()) {
+        checkStop(cancelled);
+        recordChange(report, maxChanges, {SurvivorItemCategory::RuntimeEvent, SurvivorChangeKind::Added,
+            std::string(addedEvents.text(1)), std::string(addedEvents.text(0)),
+            "sequence=" + std::to_string(addedEvents.integer(2))});
+    }
+    Query changedEvents(scratch.db, R"(SELECT s.event_id,s.kind,s.seq FROM runtime_event s
+        JOIN runtime_event c ON c.side=0 AND c.event_id=s.event_id
+        WHERE s.side=1 AND (s.seq<>c.seq OR s.kind<>c.kind OR s.body<>c.body)
+        ORDER BY s.seq,s.event_id)");
+    while (changedEvents.next()) {
+        checkStop(cancelled);
+        recordChange(report, maxChanges, {SurvivorItemCategory::RuntimeEvent, SurvivorChangeKind::Changed,
+            std::string(changedEvents.text(1)), std::string(changedEvents.text(0)),
+            "runtime observation changed at sequence=" + std::to_string(changedEvents.integer(2))});
+    }
+    Query missingEvents(scratch.db, R"(SELECT c.event_id,c.kind,c.seq FROM runtime_event c
+        WHERE c.side=0 AND NOT EXISTS(SELECT 1 FROM runtime_event s WHERE s.side=1 AND s.event_id=c.event_id)
+        ORDER BY c.seq,c.event_id)");
+    while (missingEvents.next()) {
+        checkStop(cancelled);
+        recordChange(report, maxChanges, {SurvivorItemCategory::RuntimeEvent, SurvivorChangeKind::MissingFromSurvivor,
+            std::string(missingEvents.text(1)), std::string(missingEvents.text(0)),
+            "protected runtime observation absent from survivor"});
+    }
+}
+
+void addUncertainty(SurvivorInspectionReport &report, SurvivorUncertaintyKind kind, std::string detail)
+{
+    report.uncertainties.push_back({kind, std::move(detail)});
+}
+
+void populateUncertainties(SurvivorInspectionReport &report, bool lineageMatched)
+{
+    const bool isCore = report.survivor.store == SurvivorStoreKind::Core;
+    if (report.peerFilePresent) {
+        addUncertainty(report, SurvivorUncertaintyKind::PeerFilePresentUninspected,
+            isCore ? "A companion history.sqlite file is present alongside Core but was not opened or spliced"
+                   : "A companion core.sqlite file is present alongside History but was not opened or spliced");
+    } else {
+        addUncertainty(report, SurvivorUncertaintyKind::PeerStoreUnavailable,
+            isCore ? "Companion History store is absent; post-cut listens and runtime events cannot be observed from Core alone"
+                   : "Companion Core store is absent; post-cut playlists, ratings, catalogue edits and trust changes cannot be observed from History alone");
+    }
+    if (report.witness.peerPin) {
+        addUncertainty(report, SurvivorUncertaintyKind::PeerWitnessUnverifiable,
+            "Accepted-write witness pins companion origin " + report.witness.peerPin->origin
+            + " at stamp serial " + std::to_string(report.witness.peerPin->serial)
+            + ", which cannot be verified without the companion store");
+    }
+    if (!report.survivor.historyOrigin) {
+        addUncertainty(report, SurvivorUncertaintyKind::PeerOriginUnbound,
+            "Surviving Core has no ops_pair_progress binding to a companion History origin");
+    }
+    if (report.witness.status == SurvivorWitnessStatus::UnacknowledgedCommits) {
+        addUncertainty(report, SurvivorUncertaintyKind::UnacknowledgedLocalCommits, report.witness.detail);
+    } else if (report.witness.status != SurvivorWitnessStatus::Matched
+        && report.witness.status != SurvivorWitnessStatus::BaselineAbsent) {
+        addUncertainty(report, SurvivorUncertaintyKind::WitnessInconsistent, report.witness.detail);
+    }
+    if (report.wal.uncommittedWalTail) {
+        addUncertainty(report, SurvivorUncertaintyKind::UncommittedWalTail,
+            "Retained WAL contained uncommitted trailing frames discarded during closed working-copy recovery");
+    }
+    if (report.wal.hotJournalRolledBack) {
+        addUncertainty(report, SurvivorUncertaintyKind::HotJournalRolledBack,
+            "Retained rollback journal was rolled back inside the closed working copy; uncommitted work was lost");
+    }
+    if (!report.inFlight.pendingPairEvents.empty()) {
+        addUncertainty(report, SurvivorUncertaintyKind::InFlightPairWork,
+            "Surviving Core holds " + std::to_string(report.inFlight.pendingPairEvents.size())
+            + " unsettled cross-store pair event(s); whether the missing History store applied them cannot be established");
+    }
+    if (isCore && report.pair.quarantined.value_or(0) > 0) {
+        addUncertainty(report, SurvivorUncertaintyKind::QuarantinedPairWork,
+            "Surviving Core records " + std::to_string(*report.pair.quarantined) + " quarantined paired operation(s)");
+    }
+    if (!isCore && lineageMatched && report.pair.applied.value_or(0) > report.cut.manifest.cut.applied) {
+        addUncertainty(report, SurvivorUncertaintyKind::InFlightPairWork,
+            "Surviving History applied pair receipt sequence " + std::to_string(*report.pair.applied)
+            + " beyond cut sequence " + std::to_string(report.cut.manifest.cut.applied)
+            + "; Core settlement and any further Core events cannot be established without Core");
+    }
+    if (!isCore && report.pair.receiptQuarantined.value_or(0) > 0) {
+        addUncertainty(report, SurvivorUncertaintyKind::QuarantinedPairWork,
+            "Surviving History records " + std::to_string(*report.pair.receiptQuarantined)
+            + " quarantined paired receipt(s)");
+    }
+    if (report.inFlight.unsettledRatingPublications > 0) {
+        addUncertainty(report, SurvivorUncertaintyKind::UnsettledRatingPublication,
+            "Surviving Core has " + std::to_string(report.inFlight.unsettledRatingPublications)
+            + " unsettled rating file publication manifest(s)");
+    }
+    if (report.inFlight.pendingDeliveryAssociations > 0) {
+        addUncertainty(report, SurvivorUncertaintyKind::PendingDeliveryAssociation,
+            "Surviving History retains " + std::to_string(report.inFlight.pendingDeliveryAssociations)
+            + " private pending delivery association(s); restore grants no external delivery authority");
+    }
+    if (report.pair.countsDirty) {
+        addUncertainty(report, SurvivorUncertaintyKind::DerivedCountsNotCurrent,
+            "Surviving History derived listen-count projection is dirty or behind its committed frontier");
+    }
+    if (report.cut.kind == CheckpointPointKind::Prefix || !report.cut.unrecoveredSuffix.empty()) {
+        addUncertainty(report, SurvivorUncertaintyKind::CheckpointPrefixSelected,
+            "Selected verified cut is a prefix with " + std::to_string(report.cut.unrecoveredSuffix.size())
+            + " unrecovered later segment(s); newer survivor changes may overlap those unverified segments");
+    }
+    if (report.cut.manifest.localListener.empty()) {
+        addUncertainty(report, SurvivorUncertaintyKind::CheckpointListenerUnknown,
+            "Selected checkpoint omits org.muzaiten.recovery-listener.v1; local listener match could not be verified from the cut header");
+    }
+    if (lineageMatched) {
+        addUncertainty(report, SurvivorUncertaintyKind::NonPortableChangesPossible,
+            isCore ? "Private Core operational state (file placements, captures, bindings, rating intents, delivery obligations) is outside checkpoint cuts"
+                   : "Private History operational state (display snapshots, command receipts, pending delivery associations) is outside checkpoint cuts");
+    }
+}
+
+SurvivorInspectionReport runInspection(const InspectSurvivor &request, CheckpointLimits limits,
+    const std::function<bool()> &cancelled)
+{
+    checkLimits(limits);
+    checkStop(cancelled);
+    if (request.survivorFile.empty() || !request.survivorFile.is_absolute() || !request.survivorFile.has_filename())
+        fail(CoreErrorCode::UnsafePath, "Survivor database path must be absolute and name a regular file");
+    const auto survivorDir = requirePrivateDirectory(request.survivorFile.parent_path(), "Survivor directory");
+    const auto survivorPath = survivorDir / request.survivorFile.filename();
+    if (survivorPath != request.survivorFile)
+        fail(CoreErrorCode::UnsafePath, "Survivor database path must be canonical");
+    const auto checkpointDir = requirePrivateDirectory(request.checkpointDirectory, "Checkpoint directory");
+    if (overlaps(survivorDir, checkpointDir))
+        fail(CoreErrorCode::UnsafePath, "Survivor directory overlaps the checkpoint directory");
+    checkNotOrdinaryProfile(survivorDir);
+
+    std::optional<fs::path> scratchBase;
+    if (request.scratchDirectory) {
+        scratchBase = requirePrivateDirectory(*request.scratchDirectory, "Scratch directory");
+        if (overlaps(*scratchBase, survivorDir) || overlaps(*scratchBase, checkpointDir))
+            fail(CoreErrorCode::UnsafePath, "Scratch directory overlaps the survivor or checkpoint directory");
+    }
+
+    // Check actual writer ownership before creating any closed working copy.
+    std::vector<fs::path> leaseCandidates;
+    if (request.leaseFile) {
+        if (!request.leaseFile->is_absolute() || !request.leaseFile->has_filename())
+            fail(CoreErrorCode::UnsafePath, "Explicit survivor lease path must be absolute");
+        leaseCandidates.push_back(*request.leaseFile);
+    } else if (GenerationId::parse(survivorDir.filename().string())) {
+        leaseCandidates.push_back(survivorDir.parent_path() / (survivorDir.filename().string() + ".lock"));
+    }
+    leaseCandidates.push_back(survivorPath.native() + ".lock");
+
+    std::vector<Descriptor> heldLeases;
+    for (const auto &candidate : leaseCandidates) {
+        auto lock = acquireExistingLease(candidate);
+        if (lock.fd >= 0) heldLeases.push_back(std::move(lock));
+    }
+
+    const auto beforeFootprint = captureFootprint(survivorPath);
+    if (!beforeFootprint.db.present)
+        fail(CoreErrorCode::Unopened, "Surviving store database file does not exist");
+
+    struct stat dbInfo {};
+    Descriptor dbFd = openPrivateReadOnly(survivorPath, dbInfo, "Survivor database");
+    checkPosixWriteLock(dbFd.fd, 0x40000000, 512,
+        "Surviving store has an active SQLite writer; close it before inspecting");
+    if (beforeFootprint.shm.present) {
+        struct stat shmInfo {};
+        Descriptor shmFd = openPrivateReadOnly(survivorPath.native() + "-shm", shmInfo, "Survivor SHM sidecar");
+        checkPosixWriteLock(shmFd.fd, 120, 3,
+            "Surviving store WAL has an active SQLite writer or checkpointer; close it before inspecting");
+    }
+
+    const auto checkedHeader = checkPhysicalHeader(dbFd.fd, dbInfo.st_size, request.expectedStore);
+    const std::uint64_t dbBytes = static_cast<std::uint64_t>(std::max<off_t>(0, beforeFootprint.db.size));
+    const std::uint64_t walBytes = static_cast<std::uint64_t>(std::max<off_t>(0, beforeFootprint.wal.size));
+    const std::uint64_t journalBytes = static_cast<std::uint64_t>(std::max<off_t>(0, beforeFootprint.journal.size));
+    if (dbBytes > limits.scratchBytes || walBytes > limits.scratchBytes - dbBytes
+        || journalBytes > limits.scratchBytes - dbBytes - walBytes)
+        fail(CoreErrorCode::ResourceRefused, "Surviving store footprint exceeds the scratch copy limit");
+
+    // Verify the checkpoint cut before allocating a working copy so bad cuts fail fast and cleanly.
+    auto cut = checkedResult(inspectCheckpoint(checkpointDir, request.lineage, request.point, limits, cancelled));
+    if ((cut.kind == CheckpointPointKind::Prefix || !cut.unrecoveredSuffix.empty()) && !request.acceptPrefix)
+        fail(CoreErrorCode::Rejected,
+            "Survivor inspection cut omits a checkpoint suffix. Acknowledge the prefix explicitly");
+
+    checkStop(cancelled);
+    const auto templateDir = scratchBase
+        ? QFile::decodeName((*scratchBase / ".muzaiten-survivor-XXXXXX").c_str())
+        : QDir::tempPath() + QStringLiteral("/.muzaiten-survivor-XXXXXX");
+    QTemporaryDir workArea(templateDir);
+    if (!workArea.isValid()) ioFailure("Cannot create private working directory for survivor inspection");
+    const fs::path workDir = QFile::encodeName(workArea.path()).toStdString();
+    if (::chmod(workDir.c_str(), 0700) != 0) ioFailure("Cannot tighten permissions on survivor working directory");
+
+    const auto workDbPath = workDir / "store.sqlite";
+    copyDescriptor(dbFd.fd, dbInfo.st_size, workDbPath, cancelled);
+    if (beforeFootprint.wal.present) {
+        struct stat walInfo {};
+        Descriptor walFd = openPrivateReadOnly(survivorPath.native() + "-wal", walInfo, "Survivor WAL");
+        copyDescriptor(walFd.fd, walInfo.st_size, workDbPath.native() + "-wal", cancelled);
+    }
+    if (beforeFootprint.journal.present) {
+        struct stat journalInfo {};
+        Descriptor journalFd = openPrivateReadOnly(survivorPath.native() + "-journal", journalInfo, "Survivor journal");
+        copyDescriptor(journalFd.fd, journalInfo.st_size, workDbPath.native() + "-journal", cancelled);
+    }
+    const auto rawWitness = readWitnessBytes(survivorPath.native() + ".accepted");
+
+    // Confirm nothing in the source directory changed while we copied it, then release leases.
+    const auto afterFootprint = captureFootprint(survivorPath);
+    if (!(beforeFootprint == afterFootprint))
+        fail(CoreErrorCode::Busy, "Surviving store changed while building its closed working copy");
+    dbFd = Descriptor{};
+    heldLeases.clear();
+
+    SurvivorInspectionReport report;
+    report.cut = std::move(cut);
+    report.splicePermitted = false;
+    report.closedWorkingCopyUsed = true;
+    const auto peerPath = survivorDir / (checkedHeader.store == SurvivorStoreKind::Core
+        ? "history.sqlite" : "core.sqlite");
+    struct stat peerStat {};
+    report.peerFilePresent = (::lstat(peerPath.c_str(), &peerStat) == 0);
+
+    report.wal.walPresent = beforeFootprint.wal.present;
+    report.wal.walBytes = walBytes;
+    report.wal.shmPresent = beforeFootprint.shm.present;
+    report.wal.journalPresent = beforeFootprint.journal.present;
+    report.wal.journalBytes = journalBytes;
+    report.wal.hotJournalRolledBack = (beforeFootprint.journal.present && journalBytes > 0);
+    if (beforeFootprint.wal.present)
+        scanWorkingWal(workDbPath.native() + "-wal", report.wal, cancelled);
+
+    checkStop(cancelled);
+    // Open the closed private working copy writable so SQLite recovers committed WAL
+    // frames and rolls back any hot journal without touching the original store.
+    const Database workingDb(workDbPath, true);
+    workingDb.exec("BEGIN");
+    {
+        Query quick(workingDb, "PRAGMA quick_check");
+        if (!quick.next() || quick.text(0) != "ok" || quick.next()
+            || Query(workingDb, "PRAGMA foreign_key_check").next())
+            fail(CoreErrorCode::RecoveryRequired, "Surviving store failed its SQLite integrity check");
+    }
+    if (checkedHeader.store == SurvivorStoreKind::Core)
+        verifyCoreSchemaAndMeta(workingDb, checkedHeader.version, report.survivor);
+    else
+        verifyHistorySchemaAndMeta(workingDb, checkedHeader.version, report.survivor);
+
+    report.witness = inspectWitness(workingDb, report.survivor, rawWitness);
+
+    if (checkedHeader.store == SurvivorStoreKind::Core)
+        inspectCorePairAndInFlight(workingDb, report.survivor.schemaVersion,
+            report.pair, report.inFlight, report.divergenceReasons);
+    else
+        inspectHistoryPairAndInFlight(workingDb, report.survivor.schemaVersion, report.survivor.frontier,
+            report.pair, report.inFlight, report.divergenceReasons);
+
+    // Check full lineage compatibility against the verified checkpoint cut.
+    const auto &cutLineage = report.cut.manifest.lineage;
+    if (report.survivor.installation != cutLineage.installation) {
+        report.lineageMismatches.push_back("installation differs: survivor=" + report.survivor.installation
+            + " cut=" + cutLineage.installation);
+    }
+    if (report.survivor.coreOrigin != cutLineage.coreOrigin) {
+        report.lineageMismatches.push_back("core_origin differs: survivor=" + report.survivor.coreOrigin
+            + " cut=" + cutLineage.coreOrigin);
+    }
+    if (report.survivor.historyOrigin && *report.survivor.historyOrigin != cutLineage.historyOrigin) {
+        report.lineageMismatches.push_back("history_origin differs: survivor=" + *report.survivor.historyOrigin
+            + " cut=" + cutLineage.historyOrigin);
+    }
+    if (!report.cut.manifest.localListener.empty()
+        && report.survivor.localListener != report.cut.manifest.localListener) {
+        report.lineageMismatches.push_back("local_listener differs: survivor=" + report.survivor.localListener
+            + " cut=" + report.cut.manifest.localListener);
+    }
+    if (report.witness.peerPin) {
+        const auto &expectedPeerOrigin = checkedHeader.store == SurvivorStoreKind::Core
+            ? cutLineage.historyOrigin : cutLineage.coreOrigin;
+        const auto &metaPeerOrigin = checkedHeader.store == SurvivorStoreKind::Core
+            ? report.survivor.historyOrigin : std::optional<std::string>(report.survivor.coreOrigin);
+        if (metaPeerOrigin) {
+            if (report.witness.peerPin->origin != *metaPeerOrigin) {
+                report.witness.status = SurvivorWitnessStatus::OriginMismatch;
+                report.witness.detail = "Accepted-write witness companion pin (" + report.witness.peerPin->origin
+                    + ") disagrees with store pair metadata (" + *metaPeerOrigin + ")";
+                report.divergenceReasons.push_back(report.witness.detail);
+            }
+        } else if (report.witness.peerPin->origin != expectedPeerOrigin) {
+            report.lineageMismatches.push_back("witness peer pin origin differs: witness="
+                + report.witness.peerPin->origin + " cut=" + expectedPeerOrigin);
+        }
+    }
+
+    if (!report.lineageMismatches.empty()) {
+        report.relation = SurvivorCutRelation::ConflictingLineage;
+        populateUncertainties(report, false);
+        return report;
+    }
+
+    // Lineage matches: replay the verified cut and compare against the survivor.
+    const auto compareBudget = limits.scratchBytes - dbBytes - walBytes - journalBytes;
+    if (compareBudget < 64 * 1024)
+        fail(CoreErrorCode::ResourceRefused, "Remaining scratch budget is too small to compare survivor contents");
+    ScratchCompare scratch(compareBudget);
+    {
+        Transaction tx(scratch.db);
+        CutCollector collector(scratch, cancelled);
+        if (auto read = readCheckpointSelection(checkpointDir, report.cut.manifest, collector, limits, cancelled); !read)
+            throw Failure{std::move(read.error())};
+        tx.commit();
+    }
+    projectCutForStore(scratch, report.survivor.store, cancelled);
+
+    if (checkedHeader.store == SurvivorStoreKind::Core) {
+        collectCoreSurvivor(workingDb, report.survivor.schemaVersion, scratch,
+            report.survivor.frontier, report.cut.manifest.cut.coreFrontier, report.survivor.coreOrigin, cancelled);
+        diffSharedFacts(scratch, SurvivorStoreKind::Core, report, request.maxReportedChanges, cancelled);
+        diffCoreSections(scratch, report, request.maxReportedChanges, cancelled);
+        diffCoreTrust(scratch, report, request.maxReportedChanges, cancelled);
+        diffCorePortable(scratch, report, request.maxReportedChanges, cancelled);
+    } else {
+        collectHistorySurvivor(workingDb, report.survivor.schemaVersion, scratch, cancelled);
+        diffSharedFacts(scratch, SurvivorStoreKind::History, report, request.maxReportedChanges, cancelled);
+        diffHistoryExtras(scratch, report, request.maxReportedChanges, cancelled);
+    }
+
+    // Classify witness, frontier, pair-sequence, and content consistency.
+    if (report.witness.status == SurvivorWitnessStatus::WitnessAheadOfStore
+        || report.witness.status == SurvivorWitnessStatus::TokenMismatch
+        || report.witness.status == SurvivorWitnessStatus::OriginMismatch
+        || report.witness.status == SurvivorWitnessStatus::Malformed
+        || report.witness.status == SurvivorWitnessStatus::Missing) {
+        report.divergenceReasons.push_back(report.witness.detail);
+    }
+
+    const bool hasForwardChange = (report.summary.added + report.summary.disclosed
+        + report.summary.changed + report.summary.removed) > 0;
+    const bool hasMissingOrOlder = (report.summary.missingFromSurvivor + report.summary.olderInSurvivor) > 0;
+    const auto cutStoreFrontier = checkedHeader.store == SurvivorStoreKind::Core
+        ? report.cut.manifest.cut.coreFrontier : report.cut.manifest.cut.historyFrontier;
+    const auto cutPairSeq = report.cut.manifest.cut.applied;
+    const bool isBehindFrontier = report.survivor.frontier < cutStoreFrontier;
+    const bool isBehindPair = (checkedHeader.store == SurvivorStoreKind::Core
+            && report.pair.admitted && *report.pair.admitted < cutPairSeq)
+        || (checkedHeader.store == SurvivorStoreKind::History
+            && report.pair.applied && *report.pair.applied < cutPairSeq);
+
+    // Detect changes that are impossible in an earlier snapshot of the same lineage:
+    // any non-revocable Added ID, any Disclosed record the cut lacks, or any
+    // incompatible Holding/RuntimeEvent/PortablePassage/ListenOccurrenceWitness change.
+    bool hasForwardOnlyEvidence = false;
+    for (const auto &ch : report.changes) {
+        if (ch.kind == SurvivorChangeKind::Disclosed) {
+            hasForwardOnlyEvidence = true;
+            break;
+        }
+        if (ch.kind == SurvivorChangeKind::Added) {
+            // User trust can be granted before S and revoked before C; all other IDs are monotonic.
+            if (!(ch.category == SurvivorItemCategory::Trust && ch.detail == "basis=user")) {
+                hasForwardOnlyEvidence = true;
+                break;
+            }
+        }
+        if (ch.kind == SurvivorChangeKind::Changed
+            && ch.category != SurvivorItemCategory::Section
+            && ch.category != SurvivorItemCategory::OrderProposal) {
+            hasForwardOnlyEvidence = true;
+            break;
+        }
+    }
+    if (!hasForwardOnlyEvidence && report.summary.truncated
+        && (report.summary.added > 0 || report.summary.disclosed > 0)) {
+        hasForwardOnlyEvidence = true;
+    }
+
+    if (report.survivor.frontier >= cutStoreFrontier && !isBehindPair && hasMissingOrOlder)
+        report.divergenceReasons.push_back("Surviving store is missing records or disclosures protected by the verified cut");
+    if (report.survivor.frontier == cutStoreFrontier && !isBehindPair && hasForwardChange)
+        report.divergenceReasons.push_back("Surviving store holdings differ from cut without advancing its frontier");
+    if ((isBehindFrontier || isBehindPair) && hasForwardOnlyEvidence)
+        report.divergenceReasons.push_back("Surviving store predates the cut yet holds newer or conflicting records");
+
+    if (checkedHeader.store == SurvivorStoreKind::Core) {
+        if (!report.survivor.historyOrigin || !report.pair.admitted || !report.pair.settled) {
+            report.divergenceReasons.push_back("Surviving Core lacks paired progress required by a paired checkpoint");
+        } else {
+            const auto admitted = *report.pair.admitted;
+            const auto settled = *report.pair.settled;
+            if (settled > admitted)
+                report.divergenceReasons.push_back("Surviving Core settled sequence exceeds admitted sequence");
+            if (report.survivor.frontier > cutStoreFrontier && admitted < cutPairSeq)
+                report.divergenceReasons.push_back("Surviving Core frontier advanced while pair sequence trails the cut");
+            if (report.survivor.frontier < cutStoreFrontier && settled > cutPairSeq)
+                report.divergenceReasons.push_back("Surviving Core settled pair sequence exceeds the cut at an earlier frontier");
+        }
+    } else {
+        if (!report.pair.applied) {
+            report.divergenceReasons.push_back("Surviving History lacks pair receipts required by a paired checkpoint");
+        } else {
+            const auto applied = *report.pair.applied;
+            if (report.survivor.frontier > cutStoreFrontier && applied < cutPairSeq)
+                report.divergenceReasons.push_back("Surviving History frontier advanced while applied sequence trails the cut");
+            if (report.survivor.frontier < cutStoreFrontier && applied > cutPairSeq)
+                report.divergenceReasons.push_back("Surviving History applied sequence exceeds the cut at an earlier frontier");
+            if (applied <= cutPairSeq && report.pair.maxReceiptCoreFrontier
+                && *report.pair.maxReceiptCoreFrontier > report.cut.manifest.cut.coreFrontier)
+                report.divergenceReasons.push_back("Surviving History pair receipt core frontier exceeds the cut at an earlier sequence");
+        }
+    }
+
+    if (!report.divergenceReasons.empty()) {
+        report.relation = SurvivorCutRelation::Divergent;
+    } else if (isBehindFrontier || isBehindPair) {
+        report.relation = SurvivorCutRelation::BehindCut;
+    } else if (report.survivor.frontier > cutStoreFrontier
+        || (checkedHeader.store == SurvivorStoreKind::Core && report.pair.admitted.value_or(0) > cutPairSeq)
+        || (checkedHeader.store == SurvivorStoreKind::History && report.pair.applied.value_or(0) > cutPairSeq)
+        || hasForwardChange
+        || !report.inFlight.pendingPairEvents.empty()
+        || report.inFlight.unsettledRatingPublications > 0
+        || report.inFlight.pendingDeliveryAssociations > 0
+        || report.witness.status == SurvivorWitnessStatus::UnacknowledgedCommits) {
+        report.relation = SurvivorCutRelation::AheadOfCut;
+    } else {
+        report.relation = SurvivorCutRelation::AtCut;
+    }
+
+    populateUncertainties(report, true);
+    return report;
+}
+
+} // namespace
+
+CoreResult<SurvivorInspectionReport> inspectSurvivor(const InspectSurvivor &request,
+    CheckpointLimits limits, const std::function<bool()> &cancelled)
+{
+    return storeResult([&] {
+        try {
+            return runInspection(request, limits, cancelled);
+        } catch (const BundleChainError &error) {
+            fail(CoreErrorCode::RecoveryRequired, "Checkpoint chain refused (" + error.cause + ")");
+        } catch (const CodecError &error) {
+            const std::string_view rule(error.what());
+            if (rule == "RESOURCE-REFUSED") fail(CoreErrorCode::ResourceRefused, "Survivor inspection resource limit exceeded");
+            if (rule == "CANCELLED") fail(CoreErrorCode::Cancelled, "Survivor inspection cancelled");
+            if (rule == "TRANSFORM-IO" || rule == "OUTPUT-EXISTS" || rule == "FRAME-IO")
+                fail(CoreErrorCode::Storage, "Survivor inspection I/O failed");
+            fail(CoreErrorCode::Rejected, std::string(rule));
+        } catch (const std::bad_alloc &) {
+            fail(CoreErrorCode::ResourceRefused, "Survivor inspection memory limit exceeded");
+        } catch (const fs::filesystem_error &) {
+            fail(CoreErrorCode::Storage, "Cannot access surviving store or checkpoint directory");
+        }
+    });
+}
+
+}

@@ -937,6 +937,7 @@ add_library(muzaiten_domain STATIC
     src/domain/Checkpoint.cpp
     src/domain/CheckpointRestore.cpp
     src/domain/CheckpointRestoreRecords.cpp
+    src/domain/CheckpointSurvivor.cpp
     src/domain/CheckpointInventory.cpp
     src/domain/PortableStage.cpp
     src/domain/PortableImport.cpp
