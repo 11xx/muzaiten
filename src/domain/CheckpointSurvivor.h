@@ -161,6 +161,7 @@ struct SurvivorChangeSummary {
     std::uint64_t missingFromSurvivor = 0;
     std::uint64_t olderInSurvivor = 0;
     bool truncated = false;
+    bool hasForwardOnlyEvidence = false;
     auto operator<=>(const SurvivorChangeSummary &) const = default;
 };
 

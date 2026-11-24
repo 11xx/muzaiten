@@ -8,7 +8,6 @@
 #include "domain/HistoryCountSchema.h"
 #include "domain/HistorySchema.h"
 #include "domain/PairSchema.h"
-#include "mpd/MpdCatalogueSql.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/RecordMerge.h"
 #include "musicdata/TransformRecords.h"
@@ -462,33 +461,7 @@ void verifyCoreSchemaAndMeta(const Database &db, unsigned headerVersion, Survivo
     if (static_cast<unsigned>(version) < headerVersion)
         fail(CoreErrorCode::UnknownSchema, "Surviving Core WAL predates its checkpointed schema");
 
-    std::set<std::string_view> definitions(std::begin(catalogueSchema), std::end(catalogueSchema));
-    if (version >= assertionSchemaVersion) definitions.insert(std::begin(assertionSchema), std::end(assertionSchema));
-    if (version >= viewSchemaVersion) definitions.insert(std::begin(viewSchema), std::end(viewSchema));
-    if (version >= commandSchemaVersion) definitions.insert(std::begin(commandSchema), std::end(commandSchema));
-    if (version >= pairSchemaVersion) definitions.insert(std::begin(corePairSchema), std::end(corePairSchema));
-    if (version >= observationSchemaVersion) definitions.insert(std::begin(observationSchema), std::end(observationSchema));
-    if (version >= sourceSchemaVersion) definitions.insert(sourceSchema);
-    if (version >= placementSchemaVersion) definitions.insert(std::begin(filePlacementSchema), std::end(filePlacementSchema));
-    if (version >= captureSchemaVersion) definitions.insert(std::begin(fileCaptureSchema), std::end(fileCaptureSchema));
-    if (version >= scannerSourceSchemaVersion) definitions.insert(std::begin(scannerSourceSchema), std::end(scannerSourceSchema));
-    if (version >= bindingSchemaVersion) definitions.insert(std::begin(bindingSchema), std::end(bindingSchema));
-    if (version >= ratingIntentSchemaVersion) definitions.insert(std::begin(ratingIntentSchema), std::end(ratingIntentSchema));
-    if (version >= catalogueRevisionSchemaVersion) definitions.insert(catalogueRevisionSchema);
-    if (version >= playlistSchemaVersion) definitions.insert(std::begin(playlistSchema), std::end(playlistSchema));
-    if (version >= queueSchemaVersion) definitions.insert(std::begin(queueSchema), std::end(queueSchema));
-    if (version >= mpdSchemaVersion) definitions.insert(std::begin(MpdCatalogue::Sql::schema), std::end(MpdCatalogue::Sql::schema));
-    if (version >= portableSchemaVersion) definitions.insert(std::begin(portableSchema), std::end(portableSchema));
-    if (version >= portableProvenanceSchemaVersion) definitions.insert(std::begin(portableProvenanceSchema), std::end(portableProvenanceSchema));
-    if (version >= restoreProposalSchemaVersion) definitions.insert(restoreProposalSchema);
-
-    Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
-        AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
-    while (objects.next()) {
-        if (!definitions.erase(objects.text(0)))
-            fail(CoreErrorCode::UnknownSchema, "Unexpected surviving Core schema object");
-    }
-    if (!definitions.empty()) fail(CoreErrorCode::UnknownSchema, "Incomplete surviving Core schema");
+    verifyCoreSchemaObjects(db, version);
 
     const auto meta = readInstallation(db);
     if (!GenerationId::parse(meta.localGeneration)
@@ -1495,6 +1468,14 @@ void recordChange(SurvivorInspectionReport &report, std::size_t maxChanges, Surv
     case SurvivorChangeKind::MissingFromSurvivor: ++report.summary.missingFromSurvivor; break;
     case SurvivorChangeKind::OlderInSurvivor: ++report.summary.olderInSurvivor; break;
     }
+    if (change.kind == SurvivorChangeKind::Disclosed
+        || (change.kind == SurvivorChangeKind::Added
+            && !(change.category == SurvivorItemCategory::Trust && change.detail == "basis=user"))
+        || (change.kind == SurvivorChangeKind::Changed
+            && change.category != SurvivorItemCategory::Section
+            && change.category != SurvivorItemCategory::OrderProposal)) {
+        report.summary.hasForwardOnlyEvidence = true;
+    }
     if (report.changes.size() < maxChanges) report.changes.push_back(std::move(change));
     else report.summary.truncated = true;
 }
@@ -2086,7 +2067,8 @@ SurvivorInspectionReport runInspection(const InspectSurvivor &request, Checkpoin
     report.wal.shmPresent = beforeFootprint.shm.present;
     report.wal.journalPresent = beforeFootprint.journal.present;
     report.wal.journalBytes = journalBytes;
-    report.wal.hotJournalRolledBack = (beforeFootprint.journal.present && journalBytes > 0);
+    const auto workingJournal = workDbPath.native() + "-journal";
+    const auto initialJournal = statStamp(workingJournal);
     if (beforeFootprint.wal.present)
         scanWorkingWal(workDbPath.native() + "-wal", report.wal, cancelled);
 
@@ -2101,6 +2083,10 @@ SurvivorInspectionReport runInspection(const InspectSurvivor &request, Checkpoin
             || Query(workingDb, "PRAGMA foreign_key_check").next())
             fail(CoreErrorCode::RecoveryRequired, "Surviving store failed its SQLite integrity check");
     }
+    // A clean PERSIST journal can remain nonempty. SQLite resolves a hot journal
+    // on its first read of the private copy.
+    report.wal.hotJournalRolledBack = initialJournal.present && initialJournal.size > 0
+        && !(initialJournal == statStamp(workingJournal));
     if (checkedHeader.store == SurvivorStoreKind::Core)
         verifyCoreSchemaAndMeta(workingDb, checkedHeader.version, report.survivor);
     else
@@ -2206,39 +2192,11 @@ SurvivorInspectionReport runInspection(const InspectSurvivor &request, Checkpoin
         || (checkedHeader.store == SurvivorStoreKind::History
             && report.pair.applied && *report.pair.applied < cutPairSeq);
 
-    // Detect changes that are impossible in an earlier snapshot of the same lineage:
-    // any non-revocable Added ID, any Disclosed record the cut lacks, or any
-    // incompatible Holding/RuntimeEvent/PortablePassage/ListenOccurrenceWitness change.
-    bool hasForwardOnlyEvidence = false;
-    for (const auto &ch : report.changes) {
-        if (ch.kind == SurvivorChangeKind::Disclosed) {
-            hasForwardOnlyEvidence = true;
-            break;
-        }
-        if (ch.kind == SurvivorChangeKind::Added) {
-            // User trust can be granted before S and revoked before C; all other IDs are monotonic.
-            if (!(ch.category == SurvivorItemCategory::Trust && ch.detail == "basis=user")) {
-                hasForwardOnlyEvidence = true;
-                break;
-            }
-        }
-        if (ch.kind == SurvivorChangeKind::Changed
-            && ch.category != SurvivorItemCategory::Section
-            && ch.category != SurvivorItemCategory::OrderProposal) {
-            hasForwardOnlyEvidence = true;
-            break;
-        }
-    }
-    if (!hasForwardOnlyEvidence && report.summary.truncated
-        && (report.summary.added > 0 || report.summary.disclosed > 0)) {
-        hasForwardOnlyEvidence = true;
-    }
-
     if (report.survivor.frontier >= cutStoreFrontier && !isBehindPair && hasMissingOrOlder)
         report.divergenceReasons.push_back("Surviving store is missing records or disclosures protected by the verified cut");
     if (report.survivor.frontier == cutStoreFrontier && !isBehindPair && hasForwardChange)
         report.divergenceReasons.push_back("Surviving store holdings differ from cut without advancing its frontier");
-    if ((isBehindFrontier || isBehindPair) && hasForwardOnlyEvidence)
+    if ((isBehindFrontier || isBehindPair) && report.summary.hasForwardOnlyEvidence)
         report.divergenceReasons.push_back("Surviving store predates the cut yet holds newer or conflicting records");
 
     if (checkedHeader.store == SurvivorStoreKind::Core) {

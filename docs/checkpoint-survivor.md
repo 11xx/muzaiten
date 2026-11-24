@@ -111,6 +111,8 @@ enrichments (withheld or omitted fields replaced by concrete values in the
 survivor), `OlderInSurvivor` (the verified cut holds newer disclosures than an
 earlier survivor), and general `Changed` updates.
 
+The change-detail limit controls how many examples are returned. The cut relation and change counts use the entire comparison. A nonempty rollback journal left by a clean close is distinguished from one recovered by SQLite on the private working copy.
+
 Uncertainties and in-flight work are always reported separately from
 established diffs: missing companion writes, unverifiable peer witness pins,
 unsettled cross-store operations, unacknowledged local commits, uncommitted

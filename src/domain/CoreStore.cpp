@@ -80,6 +80,54 @@ void Database::check(int status) const
     fail(CoreErrorCode::Storage, get() ? sqlite3_errmsg(get()) : sqlite3_errstr(status));
 }
 
+void verifyCoreSchemaObjects(const Database &db, RowId version)
+{
+    std::set<std::string_view> definitions(std::begin(catalogueSchema), std::end(catalogueSchema));
+    if (version >= assertionSchemaVersion)
+        definitions.insert(std::begin(assertionSchema), std::end(assertionSchema));
+    if (version >= viewSchemaVersion)
+        definitions.insert(std::begin(viewSchema), std::end(viewSchema));
+    if (version >= commandSchemaVersion)
+        definitions.insert(std::begin(commandSchema), std::end(commandSchema));
+    if (version >= pairSchemaVersion)
+        definitions.insert(std::begin(corePairSchema), std::end(corePairSchema));
+    if (version >= observationSchemaVersion)
+        definitions.insert(std::begin(observationSchema), std::end(observationSchema));
+    if (version >= sourceSchemaVersion)
+        definitions.insert(sourceSchema);
+    if (version >= placementSchemaVersion)
+        definitions.insert(std::begin(filePlacementSchema), std::end(filePlacementSchema));
+    if (version >= captureSchemaVersion)
+        definitions.insert(std::begin(fileCaptureSchema), std::end(fileCaptureSchema));
+    if (version >= scannerSourceSchemaVersion)
+        definitions.insert(std::begin(scannerSourceSchema), std::end(scannerSourceSchema));
+    if (version >= bindingSchemaVersion)
+        definitions.insert(std::begin(bindingSchema), std::end(bindingSchema));
+    if (version >= ratingIntentSchemaVersion)
+        definitions.insert(std::begin(ratingIntentSchema), std::end(ratingIntentSchema));
+    if (version >= catalogueRevisionSchemaVersion)
+        definitions.insert(catalogueRevisionSchema);
+    if (version >= playlistSchemaVersion)
+        definitions.insert(std::begin(playlistSchema), std::end(playlistSchema));
+    if (version >= queueSchemaVersion)
+        definitions.insert(std::begin(queueSchema), std::end(queueSchema));
+    if (version >= mpdSchemaVersion)
+        definitions.insert(std::begin(MpdCatalogue::Sql::schema), std::end(MpdCatalogue::Sql::schema));
+    if (version >= portableSchemaVersion)
+        definitions.insert(std::begin(portableSchema), std::end(portableSchema));
+    if (version >= portableProvenanceSchemaVersion)
+        definitions.insert(std::begin(portableProvenanceSchema), std::end(portableProvenanceSchema));
+    if (version >= restoreProposalSchemaVersion) definitions.insert(restoreProposalSchema);
+    if (version >= genreSettingsSchemaVersion) definitions.insert(genreSettingsSchema);
+    Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
+        AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
+    while (objects.next()) {
+        if (!definitions.erase(objects.text(0)))
+            fail(CoreErrorCode::UnknownSchema, "Unexpected Core schema object");
+    }
+    if (!definitions.empty()) fail(CoreErrorCode::UnknownSchema, "Incomplete Core schema");
+}
+
 CoreInstallation readInstallation(const Database &db)
 {
     Query row(db, "SELECT local_generation,listener_id,writer_origin,frontier FROM core_meta WHERE singleton=1");
@@ -268,50 +316,7 @@ int verifyInstallation(const Database &db, const GenerationId &generation)
     const auto version = pragma(db, "PRAGMA user_version");
     if (version < catalogueSchemaVersion || version > schemaVersion)
         fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
-    std::set<std::string_view> definitions(std::begin(catalogueSchema), std::end(catalogueSchema));
-    if (version >= assertionSchemaVersion)
-        definitions.insert(std::begin(assertionSchema), std::end(assertionSchema));
-    if (version >= viewSchemaVersion)
-        definitions.insert(std::begin(viewSchema), std::end(viewSchema));
-    if (version >= commandSchemaVersion)
-        definitions.insert(std::begin(commandSchema), std::end(commandSchema));
-    if (version >= pairSchemaVersion)
-        definitions.insert(std::begin(corePairSchema), std::end(corePairSchema));
-    if (version >= observationSchemaVersion)
-        definitions.insert(std::begin(observationSchema), std::end(observationSchema));
-    if (version >= sourceSchemaVersion)
-        definitions.insert(sourceSchema);
-    if (version >= placementSchemaVersion)
-        definitions.insert(std::begin(filePlacementSchema), std::end(filePlacementSchema));
-    if (version >= captureSchemaVersion)
-        definitions.insert(std::begin(fileCaptureSchema), std::end(fileCaptureSchema));
-    if (version >= scannerSourceSchemaVersion)
-        definitions.insert(std::begin(scannerSourceSchema), std::end(scannerSourceSchema));
-    if (version >= bindingSchemaVersion)
-        definitions.insert(std::begin(bindingSchema), std::end(bindingSchema));
-    if (version >= ratingIntentSchemaVersion)
-        definitions.insert(std::begin(ratingIntentSchema), std::end(ratingIntentSchema));
-    if (version >= catalogueRevisionSchemaVersion)
-        definitions.insert(catalogueRevisionSchema);
-    if (version >= playlistSchemaVersion)
-        definitions.insert(std::begin(playlistSchema), std::end(playlistSchema));
-    if (version >= queueSchemaVersion)
-        definitions.insert(std::begin(queueSchema), std::end(queueSchema));
-    if (version >= mpdSchemaVersion)
-        definitions.insert(std::begin(MpdCatalogue::Sql::schema), std::end(MpdCatalogue::Sql::schema));
-    if (version >= portableSchemaVersion)
-        definitions.insert(std::begin(portableSchema), std::end(portableSchema));
-    if (version >= portableProvenanceSchemaVersion)
-        definitions.insert(std::begin(portableProvenanceSchema), std::end(portableProvenanceSchema));
-    if (version >= restoreProposalSchemaVersion) definitions.insert(restoreProposalSchema);
-    if (version >= genreSettingsSchemaVersion) definitions.insert(genreSettingsSchema);
-    Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
-        AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
-    while (objects.next()) {
-        if (!definitions.erase(objects.text(0)))
-            fail(CoreErrorCode::UnknownSchema, "Unexpected Core schema object");
-    }
-    if (!definitions.empty()) fail(CoreErrorCode::UnknownSchema, "Incomplete Core schema");
+    verifyCoreSchemaObjects(db, version);
     const auto meta = readInstallation(db);
     const auto validLocalId = [](std::string_view value, std::string_view prefix, bool minted) {
         try {

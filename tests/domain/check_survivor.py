@@ -271,6 +271,9 @@ def test_survivor_suite(root: Path):
     revoke_profile = root / "core-revoke"
     shutil.copytree(profile, revoke_profile)
     run_json("revoke-trust", revoke_profile, gen)
+    revoked_cuts = root / "revoked-checkpoints"
+    revoked_cuts.mkdir(mode=0o700)
+    revoked = run_json("checkpoint", revoke_profile, gen, revoked_cuts, "advance")
     revoke_dir = gen_dir(revoke_profile, gen)
     remove_peer(revoke_dir, "history")
     rep_rev = run_json("inspect", revoke_dir / "core.sqlite", ckpt_dir, *lineage_args(cut2))
@@ -278,6 +281,32 @@ def test_survivor_suite(root: Path):
     assert rep_rev["summary"]["removed"] == 1 and rep_rev["summary"]["missing_from_survivor"] == 0
     assert any(c["category"] == "trust" and c["id"] == ACTOR_ORIGIN and c["kind"] == "removed"
                for c in rep_rev["changes"])
+
+    # A later revocation makes the earlier user grant a legitimate difference.
+    # Limiting returned details must preserve the earlier store's relation.
+    granted = gen_dir(profile, gen) / "core.sqlite"
+    for limit in (0, 32):
+        r = run_json("inspect", granted, revoked_cuts, *lineage_args(revoked), "--max-changes", limit)
+        assert r["relation"] == "behind_cut" and r["summary"]["added"] == 1, r
+
+    # Closing SQLite in PERSIST mode retains an invalidated, nonempty journal.
+    persist_dir = root / "clean-persistent-journal"
+    shutil.copytree(core_at_cut_dir, persist_dir)
+    persist_db = persist_dir / "core.sqlite"
+    con = sqlite3.connect(persist_db)
+    try:
+        assert con.execute("PRAGMA journal_mode=PERSIST").fetchone() == ("persist",)
+        con.execute("CREATE TABLE transient_probe(value)")
+        con.execute("DROP TABLE transient_probe")
+        con.commit()
+    finally:
+        con.close()
+    journal = persist_dir / "core.sqlite-journal"
+    assert journal.stat().st_size > 512 and journal.read_bytes()[:8] == bytes(8)
+    before = snapshot_tree(persist_dir)
+    clean = run_json("inspect", persist_db, cut1_ckpt, *lineage_args(cut1))
+    assert clean["wal"]["journal_present"] and not clean["wal"]["hot_journal_rolled_back"], clean["wal"]
+    assert snapshot_tree(persist_dir) == before
 
     # 4. Prefix-cut acknowledgement gate & prefix uncertainty.
     damaged_ckpt = root / "damaged-checkpoints"
