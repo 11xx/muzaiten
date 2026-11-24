@@ -152,6 +152,9 @@ RecoveryFolder::RecoveryFolder(DomainCoordinator &owner, AppPaths::Profile profi
             if (m_choice.value(u"decision"_s) != u"declined"_s
                 && (m_choice.value(u"decision"_s) != u"enabled"_s || pathOf(m_choice).isEmpty()))
                 throw StorePaths::Refusal(m_choiceFile, u"The saved recovery choice is invalid."_s);
+            if (m_choice.value(u"decision"_s) == u"enabled"_s
+                && m_choice.value(u"stateDirectory"_s).toString() != nativeName(StorePaths::resolvedPath(m_profile.state)))
+                m_choice = {};
             m_lastPoint = m_choice.value(u"last"_s).toObject();
         }
     } catch (const StorePaths::Refusal &failure) {
@@ -204,7 +207,7 @@ QString RecoveryFolder::choose(const QString &parent)
         (void)directoryIdentity(folder, true);
         const auto identity = folderMarker(folder, true);
         const QJsonObject choice{{u"decision"_s, u"enabled"_s}, {u"folder"_s, nativeName(folder)},
-            {u"identity"_s, identity}};
+            {u"identity"_s, identity}, {u"stateDirectory"_s, nativeName(StorePaths::resolvedPath(m_profile.state))}};
         if (!save(choice)) return u"Cannot save the recovery folder choice."_s;
         m_choice = choice;
         m_fileVersions.clear();

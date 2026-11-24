@@ -17,7 +17,8 @@
 - The selected isolated desktop can keep recovery points in a folder chosen
   from **Settings → Recovery folder…**. The dialog reports the last verified
   cut, unavailable storage, and newer work awaiting protection. It rechecks a
-  changed checkpoint before reporting it as current. The dialog also
+  changed checkpoint before reporting it as current. A copy opened at a
+  different installation path can choose its own destination. The dialog also
   exports standalone recovery files and opens verified points for inspection
   or restore into an isolated installation.
 - Isolated Core and History generations support private, verified recovery
