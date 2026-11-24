@@ -18,6 +18,7 @@
 #include <QUrl>
 #include <QtTest/QtTest>
 
+#include <algorithm>
 #include <cmath>
 
 #include <gst/gst.h>
@@ -177,9 +178,15 @@ private slots:
         QCOMPARE(errors.size(), 0);
         QCOMPARE(player.currentPlaybackSessionId(), session);
 
+        QSignalSpy positions(backend, &PlaybackBackend::positionChanged);
         std::exchange(resolver.replace, {})();
         QTRY_COMPARE(backend->state(), PlaybackBackend::State::Playing);
         QTRY_VERIFY(backend->position() >= held + 200);
+        const auto firstProgress = std::ranges::find_if(positions, [](const auto &sample) {
+            return sample.front().toLongLong() > 0;
+        });
+        QVERIFY(firstProgress != positions.end());
+        QVERIFY(firstProgress->front().toLongLong() >= held - 100);
         QCOMPARE(opened(), (QList{resolver.original, resolver.replacement}));
         QCOMPARE(player.currentPlaybackSessionId(), session);
         QCOMPARE(resolver.admissions.size(), 1);

@@ -982,6 +982,12 @@ void GStreamerPlaybackBackend::seek(qint64 positionMs)
         return;
     }
 
+    // A newly authorized service source must preroll before it can seek.
+    if (m_serviceSource && m_waitingForTargetState && positionMs > 0) {
+        queuePositionRestore(positionMs);
+        return;
+    }
+
     // Never stack flushing seeks (a slider scrub emits one per mouse move):
     // coalesce onto the in-flight one; ASYNC_DONE issues the latest target.
     if (m_seekInFlight) {
@@ -2087,7 +2093,7 @@ void GStreamerPlaybackBackend::pollBus()
 
 void GStreamerPlaybackBackend::pollPosition()
 {
-    if (m_playbin == nullptr || m_softPaused || m_nativePositionRestore) {
+    if (m_playbin == nullptr || m_softPaused || m_nativePositionRestore || m_pendingSeekMs > 0) {
         return;
     }
 
@@ -2298,7 +2304,8 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
                 }
             }
             m_pendingSeekMs = -1; // cleared once accepted so the seek's own ASYNC_DONE cannot reissue it
-            gst_element_set_state(m_playbin, GST_STATE_PLAYING);
+            if (m_targetState == State::Paused) publishObservedState(State::Paused);
+            else gst_element_set_state(m_playbin, GST_STATE_PLAYING);
         } else if (GST_MESSAGE_SRC(message) == GST_OBJECT(m_playbin)) {
             // The in-flight flushing seek completed; release the coalescing
             // latch and fire the newest queued target, if any arrived while

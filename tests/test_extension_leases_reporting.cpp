@@ -1002,7 +1002,8 @@ void ExtensionLeasesReportingTest::nativeDelayedServiceSource()
     PlayerCore player(backend);
     player.setMediaResolver(&fx.host->resolver());
     player.setClock([&] { return clock; });
-    player.setQualityPolicy({QualityPolicy::Mode::Strict, {.codec = u"flac"_s, .bitDepth = 16}});
+    const int initialDepth = grantLease ? 16 : 24;
+    player.setQualityPolicy({QualityPolicy::Mode::Strict, {.codec = u"flac"_s, .bitDepth = initialDepth}});
     connect(&player, &PlayerCore::playbackSessionEvent, fx.host.get(), &ExtensionHost::recordSessionEvent);
     QSignalSpy finished(backend, &PlaybackBackend::finished);
     player.resetQueue({makeExtTrack(id, u"native-delayed"_s)});
@@ -1010,7 +1011,7 @@ void ExtensionLeasesReportingTest::nativeDelayedServiceSource()
     QTRY_VERIFY(backend->hasSource());
     if (startsInPreroll) {
         QTRY_COMPARE(opened.size(), 1);
-        QVERIFY(opened.front().contains("/native-delayed/1/16"));
+        QVERIFY(opened.front().contains("/native-delayed/1/" + QByteArray::number(initialDepth)));
     } else {
         QCOMPARE(backend->state(), PlaybackBackend::State::Buffering);
         QVERIFY(opened.isEmpty());
@@ -1058,7 +1059,7 @@ void ExtensionLeasesReportingTest::nativeDelayedServiceSource()
     }
     QTRY_VERIFY(audioRequest);
     QCOMPARE(opened.size(), startsInPreroll ? 2 : 1);
-    const auto rendition = changeQuality ? QByteArray("24") : QByteArray("16");
+    const auto rendition = QByteArray::number(changeQuality ? 24 : initialDepth);
     QVERIFY(opened.back().contains("/native-delayed/2/" + rendition));
     QCOMPARE(player.activeSource().lease.leaseId, grantLease ? u"lease-2"_s : QString());
     QCOMPARE(player.currentPlaybackSessionId(), session);
