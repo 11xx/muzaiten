@@ -7,7 +7,22 @@ inline constexpr unsigned initialHistorySchemaVersion = 1;
 inline constexpr unsigned pairedHistorySchemaVersion = 2;
 inline constexpr unsigned componentHistorySchemaVersion = 3;
 inline constexpr unsigned singletonHistorySchemaVersion = 4;
-inline constexpr unsigned historySchemaVersion = 5;
+inline constexpr unsigned runtimeHistorySchemaVersion = 5;
+inline constexpr unsigned historySchemaVersion = 6;
+
+inline constexpr const char *historyTimelineSchema[] = {
+    R"(CREATE TABLE history_timeline(
+        rid INTEGER PRIMARY KEY REFERENCES history_listen,
+        utc_order BLOB NOT NULL,
+        public_id TEXT NOT NULL,
+        locally_recorded INTEGER NOT NULL CHECK(locally_recorded IN (0,1))
+    ))",
+    "CREATE INDEX history_timeline_recent ON history_timeline((utc_order<X'02') DESC,utc_order DESC,public_id DESC)",
+    R"(CREATE TRIGGER history_timeline_native AFTER INSERT ON ops_command
+        WHEN new.kind='native-listen' BEGIN
+        INSERT INTO history_timeline SELECT rid,utc_order,public_id,1 FROM history_listen WHERE public_id=new.listen_id;
+    END)",
+};
 
 inline constexpr const char *historyRuntimeSchema[] = {
     R"(CREATE TABLE history_runtime(

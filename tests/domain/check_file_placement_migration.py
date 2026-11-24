@@ -28,7 +28,7 @@ def run(args, *, expected=None, env=None):
     return result.stdout.strip()
 
 
-def state(directory, core_version, history_version=5):
+def state(directory, core_version, history_version=6):
     result = {}
     for store, version in (("core.sqlite", core_version), ("history.sqlite", history_version)):
         file = directory / store
@@ -48,8 +48,8 @@ def state(directory, core_version, history_version=5):
             if version == 17:
                 assert all(db.execute(f'SELECT count(*) FROM "{name}"').fetchone() == (0,) for name in added)
             if store == "history.sqlite":
-                assert ("history_runtime" in names) == (version == 5)
-                if version == 5:
+                assert ("history_runtime" in names) == (version >= 5)
+                if version >= 5:
                     assert db.execute("SELECT count(*) FROM history_runtime").fetchone() == (0,)
             binding = {name for name in names if name.startswith("ops_binding_")}
             if store == "core.sqlite" and version == 17:
@@ -57,7 +57,7 @@ def state(directory, core_version, history_version=5):
                 assert all(db.execute(f'SELECT count(*) FROM "{name}"').fetchone() == (0,)
                            for name in binding - {"ops_binding_installation"})
             result[store] = {name: sorted(db.execute(f'SELECT * FROM "{name}"').fetchall(), key=repr)
-                             for name in names - added - binding - {"ops_catalogue_revision", "history_runtime"}}
+                             for name in names - added - binding - {"ops_catalogue_revision", "history_runtime", "history_timeline"}}
         result[store]["witness"] = file.with_name(f"{store}.accepted").read_bytes()
     return result
 

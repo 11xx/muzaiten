@@ -11,7 +11,7 @@
 - Isolated Core and History profiles import draft 4 playlist, history and
   library files through the desktop or `muzaitenctl import`. Imports preserve
   portable IDs, repeated occurrences and listens, and listener-specific
-  annotations. The desktop and CLI export playlist, listener history and
+  annotations. Imported listens appear in Listening History as imported. The desktop and CLI export playlist, listener history and
   whole-library files. Existing playlist orders can retain incoming proposals.
   Recording matches require explicit acceptance and can be withdrawn.
 

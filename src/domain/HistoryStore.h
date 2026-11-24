@@ -92,6 +92,11 @@ struct NativeHistoryRow {
     QByteArray snapshot;
 };
 
+struct HistoryDisplayRow {
+    NativeHistoryRow entry;
+    bool locallyRecorded;
+};
+
 struct NativeListenOutcome {
     std::string id, history;
     std::uint64_t acceptedFrontier;
@@ -117,6 +122,8 @@ public:
         const std::optional<ListenCursor> &after = {}) const;
     CoreResult<std::vector<Holding>> lineages(std::string_view kind, unsigned limit) const;
     CoreResult<std::vector<NativeHistoryRow>> recentNativeListens(unsigned limit) const;
+    CoreResult<std::vector<HistoryDisplayRow>> recentListens(unsigned limit) const;
+    CoreResult<std::uint64_t> listenCount() const;
     CoreResult<std::uint64_t> nativeListenCount() const;
     CoreResult<std::uint64_t> importedListenCount() const;
     CoreResult<std::vector<HistoryRuntimeRecord>> recentRuntimeRecords(std::string_view kind, unsigned limit) const;

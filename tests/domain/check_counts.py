@@ -409,7 +409,7 @@ def schema2(pair):
     assert [path.read_bytes() for path in paths] == witnesses
     assert old == _history_rows(pair.history, statements)
     with closing(sqlite3.connect(pair.history)) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (5,)
+        assert db.execute("PRAGMA user_version").fetchone() == (6,)
     assert pair.single("listen", A2, "-", R, 1234).split()[1] == "1"
 
 
@@ -420,7 +420,7 @@ def schema3(pair):
             tables = db.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' "
                 "AND name NOT GLOB 'ops_file_*' AND name NOT GLOB 'ops_binding_*' AND name NOT GLOB 'sqlite_*' "
-                "AND name NOT GLOB 'history_count_*' AND name!='history_runtime' AND name!='ops_source_group' "
+                "AND name NOT GLOB 'history_count_*' AND name NOT GLOB 'history_timeline*' AND name!='history_runtime' AND name!='ops_source_group' "
                 "AND name NOT GLOB 'ops_rating_*' AND name NOT GLOB 'ops_portable_*' AND name NOT GLOB 'mpd_*' AND name NOT IN ('ops_catalogue_revision','playlist','occurrence','playlist_history','ops_queue_doc')"
             ).fetchall()
             return {table: db.execute(f'SELECT * FROM "{table}" ORDER BY 1').fetchall() for table, in tables}
@@ -444,7 +444,7 @@ def schema3(pair):
     assert pair.view("binding", listen=A5)["entry"]["recording"] == R
     assert old == [private_rows(path) for path in stores]
     assert original == [path.read_bytes() for path in witnesses]
-    for path, version in zip(stores, (17, 5), strict=True):
+    for path, version in zip(stores, (17, 6), strict=True):
         with closing(sqlite3.connect(path)) as db:
             assert db.execute("PRAGMA user_version").fetchone() == (version,)
             if path == pair.file:

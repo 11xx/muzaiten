@@ -409,7 +409,7 @@ def rewind_schema(root):
     pair.core("recording", row("recording"))
     with closing(sqlite3.connect(pair.history)) as db:
         with db:
-            objects = db.execute("SELECT type,name FROM sqlite_master WHERE name GLOB 'history_count_*' OR name GLOB 'history_runtime*'"
+            objects = db.execute("SELECT type,name FROM sqlite_master WHERE name GLOB 'history_count_*' OR name GLOB 'history_runtime*' OR name GLOB 'history_timeline*'"
                                  " ORDER BY CASE type WHEN 'table' THEN 1 ELSE 0 END").fetchall()
             for kind, name in objects:
                 db.execute(f"DROP {kind} IF EXISTS {name}")
@@ -417,7 +417,7 @@ def rewind_schema(root):
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     before = pair.history.read_bytes()
     pair.single("listen", A2, "-", R, 1234)
-    assert state(pair.history, "PRAGMA user_version") == [[(5,)]]
+    assert state(pair.history, "PRAGMA user_version") == [[(6,)]]
     pair.history.write_bytes(before)
     pair.call("read", fail="acknowledged write witness")
     assert state(pair.history, "PRAGMA user_version") == [[(2,)]]
@@ -432,6 +432,8 @@ def migrate_history4(root):
     cut = pair.cut()
     with closing(sqlite3.connect(pair.history)) as db:
         with db:
+            db.execute("DROP TRIGGER history_timeline_native")
+            db.execute("DROP TABLE history_timeline")
             db.execute("DROP TABLE history_runtime")
             db.execute("PRAGMA user_version=4")
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -439,13 +441,13 @@ def migrate_history4(root):
 
     def rows(path):
         with closing(sqlite3.connect(path)) as db:
-            names = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name!='history_runtime'")
+            names = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name!='history_runtime' AND name!='history_timeline'")
             return {name: db.execute(f'SELECT * FROM "{name}" ORDER BY 1').fetchall() for name, in names}
 
     before = [rows(path) for path in paths]
     stamps = [Path(f"{path}.accepted").read_bytes() for path in paths]
     assert pair.cut() == cut
-    assert state(pair.history, "PRAGMA user_version") == [[(5,)]]
+    assert state(pair.history, "PRAGMA user_version") == [[(6,)]]
     assert [rows(path) for path in paths] == before
     assert [Path(f"{path}.accepted").read_bytes() for path in paths] == stamps
     assert pair.single("listen", A2, "-", R, 1234).split()[:2] == [original.split()[0], "1"]
@@ -461,7 +463,7 @@ def migrate(root):
     prior = []
 
     def rows(db):
-        names = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'ops_*' AND name NOT GLOB 'history_count_*' AND name NOT GLOB 'mpd_*' AND name!='history_runtime' AND name NOT IN ('playlist','occurrence','playlist_history')")
+        names = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'ops_*' AND name NOT GLOB 'history_count_*' AND name NOT GLOB 'mpd_*' AND name!='history_runtime' AND name!='history_timeline' AND name NOT IN ('playlist','occurrence','playlist_history')")
         return {table: db.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall() for table, in names} | {
             "ops_command": db.execute("SELECT * FROM ops_command ORDER BY 1").fetchall()}
 
@@ -469,7 +471,7 @@ def migrate(root):
         with closing(sqlite3.connect(store)) as db:
             prior.append(rows(db))
             objects = db.execute("SELECT type,name FROM sqlite_master WHERE sql IS NOT NULL AND "
-                                 "(name GLOB 'ops_*' OR name GLOB 'history_by_*' OR name GLOB 'history_count_*' OR name GLOB 'history_runtime*' OR name GLOB 'mpd_*'"
+                                 "(name GLOB 'ops_*' OR name GLOB 'history_by_*' OR name GLOB 'history_count_*' OR name GLOB 'history_runtime*' OR name GLOB 'history_timeline*' OR name GLOB 'mpd_*'"
                                  " OR name='published_mpd_catalogue' OR name IN ('playlist','occurrence','playlist_history')) AND name!='ops_command'").fetchall()
             with db:
                 for kind, name in objects:
@@ -478,7 +480,7 @@ def migrate(root):
             db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         Path(f"{store}.accepted").unlink()
     assert pair.cut() == "cut 2 2 0 0 0 0 1"
-    for store, previous, version in zip((pair.file, pair.history), prior, (17, 5)):
+    for store, previous, version in zip((pair.file, pair.history), prior, (17, 6)):
         with closing(sqlite3.connect(store)) as db:
             assert rows(db) == previous
             assert db.execute("PRAGMA user_version").fetchone() == (version,)

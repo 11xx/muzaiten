@@ -35,9 +35,9 @@ def strip_mpd(db, *, portable=True):
         db.execute(f"DROP TABLE {name}")
 
 
-def snapshot(directory, core_version, *, ignore_catalogue=False, include_playlists=False):
+def snapshot(directory, core_version, *, history_version=6, ignore_catalogue=False, include_playlists=False):
     snapshot = {}
-    for name, version in (("core.sqlite", core_version), ("history.sqlite", 5)):
+    for name, version in (("core.sqlite", core_version), ("history.sqlite", history_version)):
         path = directory / name
         with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
             assert db.execute("PRAGMA user_version").fetchone() == (version,)
@@ -57,7 +57,9 @@ def snapshot(directory, core_version, *, ignore_catalogue=False, include_playlis
                 assert installed & set(PORTABLE_TABLES) == (set(PORTABLE_TABLES) if version >= 17 else set())
                 if version >= 17:
                     assert all(db.execute(f"SELECT * FROM {table}").fetchall() == [] for table in PORTABLE_TABLES)
-            tables = installed - {"ops_queue_doc"} - MPD_TABLES - set(PORTABLE_TABLES)
+            if name == "history.sqlite":
+                assert bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='history_timeline_recent'").fetchone()) == (version >= 6)
+            tables = installed - {"ops_queue_doc"} - MPD_TABLES - set(PORTABLE_TABLES) - {"history_timeline"}
             if not include_playlists:
                 tables -= playlists
             if ignore_catalogue:
@@ -151,13 +153,17 @@ with TemporaryDirectory(prefix="mzt-catalogue-migration-") as scratch:
     with closing(sqlite3.connect(core)) as db, db:
         strip_portable(db)
         db.execute("PRAGMA user_version=16")
-    before = snapshot(directory, 16, include_playlists=True)
+    with closing(sqlite3.connect(directory / "history.sqlite")) as db, db:
+        db.execute("DROP TRIGGER history_timeline_native")
+        db.execute("DROP TABLE history_timeline")
+        db.execute("PRAGMA user_version=5")
+    before = snapshot(directory, 16, history_version=5, include_playlists=True)
     held_bytes = core.read_bytes()
     run(caller, "--binding-migration-read", profile, generation, "16")
     assert core.read_bytes() == held_bytes
     run(caller, "--rating-publication-stamp", profile, generation)
     assert snapshot(directory, 17, include_playlists=True) == before
-    print("Core 16 to 17 added empty interchange tables and preserved all held rows and witnesses")
+    print("Core 16 / History 5 upgrade added interchange tables and a timeline index, preserving rows and witnesses")
 
     # Offline selected search reads the existing profile before any writer upgrades it.
     library = profile / "data" / "library.sqlite"

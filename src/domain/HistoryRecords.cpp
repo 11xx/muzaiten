@@ -391,6 +391,16 @@ HistoryCommit admitHistory(const Database &sql, const HistoryBatch &batch, const
         for (const auto &record : batch.records)
             if (kind == record.kind) admission.add(record);
     admission.finish();
+    if (batch.verifiedDocument) {
+        for (const auto &record : batch.records) {
+            if (record.kind != Listen) continue;
+            checkCancelled(cancelled);
+            const auto body = decodeRecord(record.body);
+            write(sql, R"(INSERT INTO history_timeline SELECT rid,utc_order,public_id,0 FROM history_listen
+                WHERE public_id=?1 ON CONFLICT(rid) DO NOTHING)", textMember(body, "id"));
+            admission.changed |= sqlite3_changes(sql.get()) != 0;
+        }
+    }
     const auto frontier = historyFrontier(sql, admission.changed);
     checkCancelled(cancelled);
     return {frontier, admission.changed};

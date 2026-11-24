@@ -213,7 +213,7 @@ opening the pair or starting runtime workers.
 
 Portable admission operates within the selected pair. Core schema 17 adds
 import receipts, original order meanings and inspectable order proposals to
-Core schema 16. History remains at schema 5. The strict reader verifies the
+Core schema 16. History schema 6 adds an indexed listening timeline to schema 5. The strict reader verifies the
 complete artifact or bundle chain in private staging. An import publishes
 its scoped facts and receipt atomically. A paired publication uses a SQLite
 rollback super-journal and restores the regular WAL mode before the writer

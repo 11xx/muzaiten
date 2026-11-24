@@ -44,7 +44,8 @@ an MZT playlist, an MHM history export or an MLB library bundle. For an
 incremental bundle, add the preceding segments from the root to the
 immediate predecessor. Imported queue documents are available as saved
 queues. **Inspect imported orders…** shows a proposed sequence alongside
-the current playlist.
+the current playlist. Imported listens appear in Listening History with
+their original listen IDs and an **Imported** delivery status.
 
 Use **Export…** on the selected playlist for its MZT file. **Export listener
 history…** and **Export library bundle…** are available in the selector's
