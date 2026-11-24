@@ -1106,8 +1106,22 @@ target_compile_features(test_radio_start_preparation PRIVATE cxx_std_26)
 add_test(NAME test_radio_start_preparation COMMAND test_radio_start_preparation)
 set_tests_properties(test_radio_start_preparation PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
 
+add_executable(test_lastfm_build_credentials test_lastfm_build_credentials.cpp)
+set_target_properties(test_lastfm_build_credentials PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+target_link_libraries(test_lastfm_build_credentials PRIVATE muzaiten_lastfm_credentials)
+target_compile_features(test_lastfm_build_credentials PRIVATE cxx_std_26)
+target_compile_options(test_lastfm_build_credentials PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+)
+add_test(NAME test_lastfm_build_credentials COMMAND test_lastfm_build_credentials)
+
+add_test(NAME test_lastfm_build_inputs
+    COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_lastfm_build_inputs.py)
+set_tests_properties(test_lastfm_build_inputs PROPERTIES TIMEOUT 120)
+
 add_test(NAME test_fold_han_notice
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_fold_han_notice.py)
 
 set_tests_properties(test_version test_cli_version test_fold_han_notice test_arch_provider_gate
+    test_lastfm_build_credentials test_lastfm_build_inputs
     PROPERTIES LABELS publication)
