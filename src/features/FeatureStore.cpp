@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <utility>
 
 namespace {
 
@@ -218,8 +219,7 @@ std::unique_ptr<FeatureStore> FeatureStore::forSelectedFiles(const QList<Selecte
         "SELECT 1 FROM analysis_file_sources WHERE content_key IS NOT NULL LIMIT 1")) && indexedContent.next();
     for (const auto &file : files) {
         const auto live = AnalysisSource::observe(file.path);
-        if (!live || (file.captured && live != file.captured) || live->signature.size != file.size
-            || live->signature.mtimeSeconds != file.mtime) continue;
+        if (!live || *live != file.captured) continue;
         auto group = qualifiedGroup(byPath, file.path, AnalysisSource::version(*live));
         if (group < 0 && matchMoves) {
             const auto content = AnalysisSource::contentKey(file.path, *live, budget);
@@ -480,7 +480,17 @@ QVector<float> FeatureStore::embeddingForGroup(qint64 groupId) const
 
 QHash<qint64, QVector<float>> FeatureStore::embeddingsForGroups(const QList<qint64> &groupIds) const
 {
-    MUZAITEN_ASSERT_NOT_GUI("FeatureStore::embeddingsForGroups");
+    return readEmbeddings(groupIds, false);
+}
+
+bool FeatureStore::hasUsableEmbedding() const
+{
+    return !readEmbeddings(contentGroupIds(), true).isEmpty();
+}
+
+QHash<qint64, QVector<float>> FeatureStore::readEmbeddings(const QList<qint64> &groupIds, bool firstOnly) const
+{
+    MUZAITEN_ASSERT_NOT_GUI("FeatureStore::readEmbeddings");
     QHash<qint64, QVector<float>> rows;
     if (!isOpen() || groupIds.isEmpty()) {
         return rows;
@@ -526,7 +536,8 @@ QHash<qint64, QVector<float>> FeatureStore::embeddingsForGroups(const QList<qint
             if (m_selected && pathsInGroup(group).isEmpty()) continue;
             QVector<float> embedding = embeddingFromBlob(query.value(2).toByteArray(), query.value(1).toInt());
             if (!embedding.isEmpty()) {
-                rows.insert(group, embedding);
+                rows.insert(group, std::move(embedding));
+                if (firstOnly) return rows;
             }
         }
     }

@@ -107,7 +107,8 @@ identifies generations with a completed graph. Vector or graph row changes
 invalidate the corresponding evidence until the writer publishes it again.
 
 The selected library confirms the file against its current placement and the
-analyzer's evidence. If the file moved, a bounded content read can locate the
+analyzer's evidence. A restored catalogue locator becomes eligible after a
+local scan verifies its placement. If the file moved, a bounded content read can locate the
 same source. For ordinary stereo PCM16 WAVE, the content key covers every
 interleaved left and right sample, the frame count and sample rate, so a valid
 retag can qualify. For other formats the key covers the entire file. A content
@@ -119,7 +120,8 @@ The current representative must agree with the source used for the retained
 analysis. DSP rows use the per-file extractor and revision. A compatible scalar pack
 adoption applies while its matched representative is current. An embedding must
 have a known active model, checkpoint digest, feature revision and dimension.
-The radio reads compatible rows from the completed cosine graph, up to its
+Text search requests a query vector only when the selected library has at least
+one usable audio embedding. The radio reads compatible rows from the completed cosine graph, up to its
 recorded top-k, and omits neighbors whose selected files or embeddings fail
 qualification. The surviving graph is a candidate list for radio.
 

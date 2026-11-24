@@ -166,7 +166,7 @@ void SemanticSearchDialog::submitQuery()
             if (!files) { read.error = QString::fromStdString(files.error().detail); return read; }
             const auto analysis = SelectedRadioLibrary::analysis(features, *files);
             read.identity = modelIdentity(*analysis);
-            if (!read.identity.valid() || analysis->contentGroupIds().isEmpty())
+            if (!read.identity.valid() || !analysis->hasUsableEmbedding())
                 read.error = tr("No qualified audio embeddings are available for the selected library.");
             return read;
         }

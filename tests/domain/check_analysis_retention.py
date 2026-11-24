@@ -145,6 +145,10 @@ with TemporaryDirectory(prefix="analysis-retention-") as scratch:
     generation = run(placement, "mint", env=env).stdout.strip()
     run(placement, profile, generation, "init", env=env)
     selected = env | {"MUZAITEN_STORE_GENERATION": generation}
+    # A bridge row names real, already analyzed media but has no placement on this installation.
+    run(fixture, "--seed-historical-file", a, env=selected)
+    no_placement = run(ctl, "--json", "semantic-search", "--query-vector-json", "[1,0]", "fixture", env=selected, code=1)
+    assert "No qualified audio embeddings" in no_placement.stderr, no_placement
     # New placements are filled after the foreground scan receipt. The native
     # scan caller drains those captures before it exits.
     run(fixture, "--scan-external", profile, generation, collection, "0", env=env)
@@ -314,6 +318,17 @@ with TemporaryDirectory(prefix="analysis-retention-") as scratch:
     assert "features.sqlite not found" in run(ctl, *query, env=selected, code=1).stderr
     assert not store.exists()
     shutil.copyfile(copied, store)
+    with closing(sqlite3.connect(store)) as unqualified, unqualified:
+        unqualified.execute("DELETE FROM analysis_embedding_sources")
+    scalar_only = read(b)
+    assert scalar_only["group"] == indexed[b.name][0] and not scalar_only["vector"], scalar_only
+    marker = root / "query-invocation"
+    provider = root / "synthetic-query-provider"
+    provider.write_text('#!/bin/sh\nprintf invoked > "$SYNTHETIC_QUERY_MARKER"\nexit 1\n')
+    provider.chmod(0o700)
+    refused = run(ctl, "--json", "semantic-search", "--no-cache", "fixture",
+                  env=selected | {"MUZAITEN_FEATURES_CLAP": str(provider), "SYNTHETIC_QUERY_MARKER": str(marker)}, code=1)
+    assert not marker.exists() and "No qualified audio embeddings" in refused.stderr, refused
     with closing(sqlite3.connect(store)) as unqualified, unqualified:
         unqualified.execute("DELETE FROM analysis_file_sources")
         assert unqualified.execute("SELECT COUNT(*) FROM embeddings").fetchone() == (3,)

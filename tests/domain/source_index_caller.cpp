@@ -18,6 +18,7 @@
 #include "features/FeatureStoreLock.h"
 
 #include <QLockFile>
+#include <QUrl>
 
 #include <QAction>
 #include <QDialog>
@@ -2238,6 +2239,36 @@ int ratingMigration(char **argv)
     return 0;
 }
 
+int seedHistoricalFile(const QString &path)
+{
+    using enum m::RecordKind;
+    const auto pair = StoreGeneration::process().selectedHistory();
+    require(bool(pair), "The historical file fixture needs a selected pair");
+    auto owner = open(*pair, d::DomainOpen::ExistingPair);
+    const auto origin = take(take(d::CoreStore::open(pair->corePath())).installation()).writerOrigin;
+    const auto recording = id("recording");
+    const auto fileId = id("file");
+    const auto witness = scanPathWitness(QFile::encodeName(path).toStdString());
+    require(bool(witness), "Missing synthetic media");
+    auto columns = object({{"path", text(path.toStdString())}, {"title", text("Historical copy")},
+        {"file_size", number(witness->signature.size)}, {"file_mtime", number(witness->signature.mtimeSeconds)},
+        {"metadata_scanned", number(1)}, {"missing", number(0)}});
+    write(*owner, "historical-file", {record(Recording, recording),
+        record(File, fileId, {{"locator", text(QUrl::fromLocalFile(path).toEncoded().toStdString())}}),
+        link(id("link"), origin, fileId, "file-of", recording),
+        record(Evidence, id("evidence"), {{"subject", text(recording)}, {"origin", text(origin)},
+            {"kind", text("org.muzaiten.library-row/1")}, {"at", number(1)}, {"method", text("native-bridge")},
+            {"class", text("private")}, {"attribution", m::object()},
+            {"value", object({{"table", text("library.tracks")}, {"columns", std::move(columns)}})}})});
+    unsigned rows = 0;
+    const auto reader = take(d::CoreStore::open(pair->corePath()));
+    take(reader.visitBridgedLocalFiles([&](auto file, auto, auto target, const auto &) {
+        if (file == fileId && target == recording) ++rows;
+    }));
+    require(rows == 1, "The historical catalogue row did not reach the selected reader");
+    return 0;
+}
+
 int retainedAnalysis(const QString &path)
 {
     const auto stores = StoreGeneration::process();
@@ -3631,6 +3662,7 @@ int main(int argc, char **argv)
         }
         if (argc == 5 && std::string_view(argv[1]) == "--rating-migration") return ratingMigration(argv);
         if (argc == 6 && std::string_view(argv[1]) == "--crash-rating") return crashRating(argv);
+        if (argc == 3 && std::string_view(argv[1]) == "--seed-historical-file") return seedHistoricalFile(QString::fromUtf8(argv[2]));
         if (argc == 3 && std::string_view(argv[1]) == "--read-retained-analysis") return retainedAnalysis(QString::fromUtf8(argv[2]));
         if (argc == 2 && std::string_view(argv[1]) == "--hold-analysis-writer") return holdAnalysisWriter();
         if (argc == 6 && std::string_view(argv[1]) == "--scan-external") return scanExternal(argv);

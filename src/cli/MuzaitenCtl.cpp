@@ -1760,7 +1760,7 @@ int runSemanticSearch(QStringList arguments, bool json)
         if (!available) return fail(QString::fromStdString(available.error().detail));
         files = std::move(*available);
         selectedFeatures = SelectedRadioLibrary::analysis(rawFeatures, files);
-        if (!selectedFeatures->activeSemanticGeneration().valid() || selectedFeatures->contentGroupIds().isEmpty())
+        if (!selectedFeatures->activeSemanticGeneration().valid() || !selectedFeatures->hasUsableEmbedding())
             return fail(QStringLiteral("No qualified audio embeddings are available for the selected library"));
     }
     auto &features = selectedFeatures ? *selectedFeatures : rawFeatures;

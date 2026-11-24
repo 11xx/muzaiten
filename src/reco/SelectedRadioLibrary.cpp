@@ -163,8 +163,8 @@ std::unique_ptr<FeatureStore> analysis(const FeatureStore &store, const Files &f
     for (const auto &file : files) {
         const auto &track = file.track;
         const auto &identity = track.localFile;
-        selected.push_back({track.path, track.fileSize, track.fileMtime,
-            identity && identity->placementVersion > 0 ? std::optional(identity->observed) : std::nullopt});
+        if (identity && identity->placementVersion > 0)
+            selected.push_back({track.path, identity->observed});
     }
     return store.forSelectedFiles(selected);
 }

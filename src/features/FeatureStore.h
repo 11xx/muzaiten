@@ -56,8 +56,7 @@ public:
 
     struct SelectedFile {
         QString path;
-        qint64 size, mtime;
-        std::optional<ScanReadWitness> captured;
+        ScanReadWitness captured;
     };
 
     explicit FeatureStore(const QString &path);
@@ -77,6 +76,7 @@ public:
     QStringList pathsInGroup(qint64 groupId) const;
     Scalars scalarsForGroup(qint64 groupId) const;
     QHash<qint64, Scalars> scalarsForGroups(const QList<qint64> &groupIds) const;
+    bool hasUsableEmbedding() const;
     QVector<float> embeddingForGroup(qint64 groupId) const;
     QHash<qint64, QVector<float>> embeddingsForGroups(const QList<qint64> &groupIds) const;
     QList<QPair<qint64, double>> neighborsOfGroup(qint64 groupId, int limit) const;
@@ -88,6 +88,7 @@ public:
 
 private:
     void close();
+    QHash<qint64, QVector<float>> readEmbeddings(const QList<qint64> &groupIds, bool firstOnly) const;
     bool selectedPathCurrent(const QString &path) const;
 
     QString m_connectionName;
