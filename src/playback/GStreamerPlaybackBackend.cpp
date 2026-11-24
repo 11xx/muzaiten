@@ -779,6 +779,8 @@ void GStreamerPlaybackBackend::pauseInternal(bool release)
         gint64 pos = GST_CLOCK_TIME_NONE;
         if (m_nativePositionRestore) {
             m_resumePositionMs = m_pendingSeekMs >= 0 ? m_pendingSeekMs : m_lastSeekMs;
+        } else if (m_seekInFlight) {
+            m_resumePositionMs = resumePosition();
         } else if (handoffPositionMs >= 0) {
             m_resumePositionMs = handoffPositionMs;
         } else if (gst_element_query_position(m_playbin, GST_FORMAT_TIME, &pos)) {
@@ -1098,10 +1100,7 @@ bool GStreamerPlaybackBackend::tryRecoverFromStreamError()
     if (uri.isEmpty()) {
         return false;
     }
-    // An error mid-flush belongs to the seek target, not the last polled spot.
-    const qint64 positionMs = m_seekInFlight && m_lastSeekMs >= 0
-        ? m_lastSeekMs
-        : std::max<qint64>(0, m_positionMs);
+    const qint64 positionMs = resumePosition();
     const State target = m_targetState == State::Paused || m_state == State::Paused
         ? State::Paused
         : State::Playing;
@@ -1126,8 +1125,7 @@ void GStreamerPlaybackBackend::handleSeekWatchdogTimeout()
         clearSeekInFlight();
         return;
     }
-    reloadCurrentAtPosition(std::max<qint64>(0, m_lastSeekMs),
-                            m_state == State::Paused ? State::Paused : State::Playing);
+    reloadCurrentAtPosition(resumePosition(), m_state == State::Paused ? State::Paused : State::Playing);
 }
 
 bool GStreamerPlaybackBackend::reloadCurrentAtPosition(qint64 positionMs, State targetState,
