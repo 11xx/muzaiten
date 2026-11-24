@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/AsyncResult.h"
+#include "extensions/ExtensionArtwork.h"
 #include "app/AppCore.h"
 #include "playback/PlaybackBackend.h"
 #include "player/PlayerCore.h"
@@ -33,6 +34,7 @@ struct PlayerSnapshot {
     Async::Revision revision = 0;
     QueueSnapshot queue;
     Track currentTrack;
+    ExtensionArtwork::PlaybackOffer playbackArtwork;
     quint64 currentTrackSerial = 0;
     quint64 currentTrackUpdateSerial = 0;
     quint64 currentIndexSerial = 0;

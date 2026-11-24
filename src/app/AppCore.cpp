@@ -462,6 +462,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         emit scrobbleCredentialsChanged({});
     });
     m_player->setMediaResolver(&m_extensions->resolver());
+    m_extensions->bindPlaybackArtwork(*m_player);
     m_extensions->setQueueBridge({
         .currentQueue = [this]() { return m_player ? m_player->queue() : QVector<Track>{}; },
         .beginEnqueue = [this](bool playNext) { return m_queueSession->beginExtensionEnqueue(playNext); },

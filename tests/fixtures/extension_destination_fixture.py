@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import struct
 import zlib
+import wave
 
 extension, account = sys.argv[1:]
 state = Path(os.environ["MUZAITEN_EXTENSION_STATE_DIR"])
@@ -165,8 +166,9 @@ def catalogue(request, method, params):
     if route == "refused":
         send({"type": "reply", "id": request, "error": {"code": "unknown_destination", "message": "<private>"}})
         return
-    if route == "artwork-off":
-        send(status("unavailable", capability="resource.fetch"), result(request, items=[], next=None))
+    if route in ("artwork-off", "artwork-on"):
+        readiness = "ready" if route == "artwork-on" else "unavailable"
+        send(status(readiness, capability="resource.fetch"), result(request, items=[], next=None))
         return
     if route == "empty":
         send(result(request, items=[], next=None, presentation={"pm_version": 1, "components": [
@@ -263,6 +265,24 @@ for line in sys.stdin:
         send(held_art.pop(request))
     elif msg["type"] == "request" and msg["method"].startswith("catalogue."):
         catalogue(request, msg["method"], msg["params"])
+    elif msg["type"] == "request" and msg["method"] == "media.resolve":
+        params = msg["params"]
+        ref = params["item"]
+        record("resolve:" + ref)
+        if params.get("connection") != connection.get("connection") or params.get("listing") != "fixture-" + ref:
+            send({"type": "reply", "id": request, "error": {"code": "unknown_item"}})
+            continue
+        audio = state / "silent.wav"
+        if not audio.exists():
+            with wave.open(str(audio), "wb") as wav:
+                wav.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+                wav.writeframes(bytes(8000 * 2 * 60))
+        resolved = {"handle": {"url": audio.as_uri(), "ttl_ms": 600000, "report_context": {}}}
+        if ref != "no-art":
+            resolved["artwork"] = {"ref": ref}
+            if ref != "digestless":
+                resolved["artwork"]["sha256"] = sha256(picture(ref)).hexdigest()
+        send(result(request, **resolved))
     elif msg["type"] == "request" and msg["method"] == "resource.fetch":
         fetch(request, msg["params"])
     elif msg["type"] == "request" and msg["method"] == "resource.consumed":

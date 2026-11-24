@@ -158,6 +158,7 @@ CoreClient::CoreClient(RuntimeHost &host, QObject *parent)
     connect(&host, &RuntimeHost::extensionsChanged, this, &CoreClient::extensionsChanged);
     connect(&host, &RuntimeHost::catalogueUpdated, this, &CoreClient::catalogueUpdated);
     connect(&host, &RuntimeHost::catalogueArtworkUpdated, this, &CoreClient::catalogueArtworkUpdated);
+    connect(&host, &RuntimeHost::playbackArtworkReady, this, &CoreClient::playbackArtworkReady);
     connect(&host, &RuntimeHost::servicesChanged, this, &CoreClient::servicesChanged);
     connect(&host, &RuntimeHost::scanProgress, this, &CoreClient::scanProgress);
     connect(&host, &RuntimeHost::scanFinished, this, &CoreClient::scanFinished);
@@ -352,6 +353,12 @@ void CoreClient::requestCatalogueArtwork(ExtensionArtwork::RouteRequest request)
         if (!result.ok() || !*result.value) emit catalogueArtworkUpdated({route, token, {}, {}});
     });
 }
+void CoreClient::requestPlaybackArtwork(QUuid handle, std::optional<ExtensionArtwork::CachedRendition> cached)
+{
+    post([handle, cached = std::move(cached)](AppCore &core) mutable {
+        core.extensionHost()->requestPlaybackArtwork(handle, std::move(cached));
+    });
+}
 void CoreClient::closeCatalogue(QUuid route)
 {
     post([route](AppCore &core) { if (auto *host = core.extensionHost()) host->closeCatalogueRoute(route); });
@@ -398,6 +405,7 @@ void CoreClient::acceptSnapshot(PlayerSnapshot snapshot)
     if (!(old.output == current.output)) emit m_backend->outputStatusChanged();
     if (old.takeoverRequestId != current.takeoverRequestId && current.pendingDsdTakeover)
         emit m_player->dsdTakeoverRequested(current.pendingDsdTakeover->track, current.pendingDsdTakeover->device);
+    if (old.playbackArtwork != current.playbackArtwork) emit playbackArtworkChanged();
     emit snapshotChanged(current);
 }
 

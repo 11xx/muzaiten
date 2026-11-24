@@ -78,6 +78,7 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
     connect(m_backend, &PlaybackBackend::stateChanged, m_sessionTracker, &PlaybackSessionTracker::stateChanged);
     connect(m_backend, &PlaybackBackend::positionChanged, m_sessionTracker, &PlaybackSessionTracker::sample);
     connect(m_backend, &PlaybackBackend::errorOccurred, this, [this](const QString &error) {
+        clearServiceArtworkSource();
         m_sessionTracker->end(PlaybackSessionEvent::EndReason::Error, error);
     });
     connect(m_backend, &PlaybackBackend::aboutToNeedNext, this, &PlayerCore::revalidatePreparedLease);
@@ -177,6 +178,27 @@ void PlayerCore::attachListenId(const QString &sessionId, const QString &listenI
     m_sessionTracker->attachListenId(sessionId, listenId);
 }
 
+const PlayableSource *PlayerCore::currentServiceArtworkSource() const
+{
+    const auto &source = m_activeSource;
+    if (source.artwork.ref.isEmpty() || source.queueOccurrenceId.isEmpty()
+        || source.queueOccurrenceId != currentOccurrenceId()
+        || source.queueOccurrenceId != m_currentTrack.queueOccurrenceId
+        || source.mediaPath != m_currentTrack.path
+        || !m_mediaResolver || !m_sessionTracker->hasSession()) return nullptr;
+    const auto &selected = m_queue.at(m_queueIndex);
+    if (selected.path != source.mediaPath || selected.extensionListingId != source.listingId
+        || !sourceMatchesOccurrence(source, selected) || !m_mediaResolver->sourceIsCurrent(source)) return nullptr;
+    return &source;
+}
+
+void PlayerCore::clearServiceArtworkSource()
+{
+    if (m_activeSource.artwork.ref.isEmpty()) return;
+    m_activeSource.artwork = {};
+    emit serviceArtworkSourceChanged();
+}
+
 void PlayerCore::releaseActiveLease()
 {
     const auto check = std::exchange(m_leaseCheckRequest, 0);
@@ -185,6 +207,7 @@ void PlayerCore::releaseActiveLease()
         m_mediaResolver->releaseLease(m_activeSource.lease);
     m_activeSource.lease = {};
     m_activeLeaseInvalidated = false;
+    clearServiceArtworkSource();
 }
 
 void PlayerCore::releasePreparedLease()
@@ -319,6 +342,7 @@ void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing
             applySourceMetadata(guard->m_currentTrack, guard->m_activeSource);
             guard->m_sessionTracker->beginOutputSwitch(position);
             guard->m_sessionTracker->updateSource(guard->m_activeSource);
+            emit guard->serviceArtworkSourceChanged();
             if (shouldPlay) guard->consumePendingStagedStart();
             if (generation != guard->m_startGeneration) return;
             guard->m_backend->setSourceIdentity(track.path, guard->m_activeSource.url);
@@ -363,6 +387,7 @@ void PlayerCore::onLeaseInvalidated(const QString &extensionId, const QString &l
     const bool activeMatchesLease = leaseId.isEmpty()
         || (m_activeSource.lease.valid() && m_activeSource.lease.leaseId == leaseId);
     if (!activeMatchesExt || !activeMatchesLease) return;
+    clearServiceArtworkSource();
 
     if (reason == QStringLiteral("extension_exited")) {
         // Helper failure or upstream outage must never stop active playback.
@@ -472,6 +497,7 @@ void PlayerCore::cancelMediaResolution()
 
 void PlayerCore::finishPlaybackSession(PlaybackSessionEvent::EndReason reason)
 {
+    clearServiceArtworkSource();
     m_sessionTracker->end(reason);
 }
 

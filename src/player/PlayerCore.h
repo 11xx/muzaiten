@@ -94,6 +94,7 @@ public:
     QString currentPlaybackSessionId() const;
     std::optional<PlaybackReportScope> admittedReportScope(const Track &track) const;
     const PlayableSource &activeSource() const { return m_activeSource; }
+    const PlayableSource *currentServiceArtworkSource() const;
     void attachListenId(const QString &sessionId, const QString &listenId);
     void resumeCurrentAfterOutputSwitch(int index, qint64 positionMs, bool playing);
     void finishPlaybackSession(PlaybackSessionEvent::EndReason reason);
@@ -224,6 +225,7 @@ signals:
     void playNextRangeChanged();
     // A track became current for playback (presentation + optional scrobble).
     void currentTrackChanged(const Track &track, bool notifyScrobbler);
+    void serviceArtworkSourceChanged();
     // The current track object changed in place (metadata/rating refresh);
     // update displays without resetting playback position or scrobble state.
     void currentTrackUpdated(const Track &track);
@@ -314,6 +316,7 @@ private:
                             bool startPaused, bool stagedStart, quint64 generation);
     void cancelMediaResolution();
     void releaseActiveLease();
+    void clearServiceArtworkSource();
     void releasePreparedLease();
     void revalidatePreparedLease();
     qint64 seekPosition() const;

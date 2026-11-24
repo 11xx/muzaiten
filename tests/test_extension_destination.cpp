@@ -1,10 +1,16 @@
 #include "NavigationFixture.h"
 
+#include "core/MediaRef.h"
 #include "db/Database.h"
 #include "db/SettingsMirror.h"
 #include "extensions/ExtensionHost.h"
 #include "scanner/ArtworkCache.h"
+#include "ui/AlbumArtView.h"
 #include "ui/ExtensionCatalogueView.h"
+#include "ui/PlayerBar.h"
+#include "ui/QueueScreen.h"
+#include "ui/QueueTable.h"
+#include "ui/RightSidebar.h"
 #include "ui/ExtensionsDialog.h"
 
 #include <QAction>
@@ -46,7 +52,7 @@ bool write(const QString &path, QByteArrayView bytes)
 
 struct Fixture {
     QTemporaryDir root;
-    bool install(bool two = true)
+    bool install(bool two = true, bool playback = false)
     {
         if (!root.isValid() || !QDir().mkpath(root.filePath(u"data/extensions"_s))) return false;
         qputenv("MUZAITEN_STATE_ROOT", root.path().toUtf8());
@@ -71,6 +77,11 @@ struct Fixture {
                 manifest.insert(u"destinations"_s, QJsonArray{
                     QJsonObject{{u"id"_s, u"orchard"_s}, {u"label"_s, u"Orchard catalogue"_s}},
                     QJsonObject{{u"id"_s, u"fallback"_s}, {u"label"_s, u"Standard catalogue"_s}}});
+            }
+            if (playback) {
+                auto capabilities = manifest.value(u"capabilities"_s).toArray();
+                capabilities.append(u"media.resolve"_s);
+                manifest.insert(u"capabilities"_s, capabilities);
             }
             if (!write(root.filePath(u"data/extensions/"_s + id + u".extension.json"_s),
                        QJsonDocument(manifest).toJson())) return false;
@@ -533,6 +544,277 @@ private slots:
         QTRY_VERIFY(containsText(window->findChild<ExtensionCatalogueView *>(), message));
         QCOMPARE(fixture.traffic(amber).count(u"page:orchard"_s), 0);
         QVERIFY(!fixture.traffic(amber).contains(u"unexpected-request"_s));
+    }
+
+    void nowPlayingArtwork_data()
+    {
+        QTest::addColumn<QString>("mode");
+        for (const auto *mode : {"private", "unusable", "capped", "ungranted", "contended"})
+            QTest::newRow(mode) << QString::fromLatin1(mode);
+    }
+
+    void nowPlayingArtwork()
+    {
+        QFETCH(QString, mode);
+        Fixture fixture;
+        QVERIFY(fixture.install(false, true));
+        const auto dbPath = StoreGeneration::select().artwork();
+        if (mode == u"unusable"_s) QVERIFY(QDir().mkpath(dbPath));
+        NavigationFixture runtime({}, threaded);
+        QVERIFY(runtime.start());
+        QVERIFY(fixture.storageReady(runtime));
+        QVERIFY(fixture.connectHelper(runtime, amber, mode != u"ungranted"_s));
+        if (mode == u"capped"_s)
+            QVERIFY(runtime.client()->environment().stateSettings->setSetting(u"artwork.cacheBudgetBytes"_s, u"1"_s));
+        const auto account = fixture.status(runtime, amber).connections.first().ref;
+        auto window = runtime.makeWindow();
+        window->resize(1200, 780);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window.get()));
+
+        if (mode == u"capped"_s) QVERIFY(waitForArtworkBudget(runtime, 1));
+        if (mode == u"private"_s) QVERIFY(waitForArtworkBudget(runtime));
+        auto *bar = window->findChild<PlayerBar *>()->findChild<AlbumArtView *>();
+        auto *sidebar = window->findChild<RightSidebar *>()->findChild<AlbumArtView *>();
+        QVERIFY(bar && sidebar);
+        const auto barFallback = center(bar->pixmap().toImage());
+        const auto sidebarFallback = center(sidebar->pixmap().toImage());
+        for (auto *action : window->findChildren<QAction *>()) {
+            if (action->text() == u"Show queue"_s) { action->trigger(); break; }
+        }
+        auto *screen = window->findChild<QueueScreen *>();
+        QVERIFY(screen && screen->isVisible() && bar->isVisible());
+        auto *table = screen->findChild<QueueTable *>();
+        QVERIFY(table);
+        const auto track = [](const QString &ref, const QString &accountId) {
+            Track row;
+            row.path = MediaRef{amber, ref}.toUri();
+            row.title = u"Paper Satellites"_s;
+            row.artistName = u"Mara Wren"_s;
+            row.albumTitle = u"Orchard Sessions"_s;
+            row.extensionConnectionId = accountId;
+            row.extensionListingId = u"fixture-"_s + ref;
+            return row;
+        };
+        auto *client = runtime.client();
+        auto *player = client->player();
+        const auto activate = [&](int row) {
+            table->setCurrentRow(row);
+            press(table->navigationWidget(), Qt::Key_Return);
+        };
+        const auto showsPixels = [&](const QColor &barColor, const QColor &sidebarColor) {
+            return QTest::qWaitFor([&] {
+                return center(bar->pixmap().toImage()) == barColor && center(sidebar->pixmap().toImage()) == sidebarColor;
+            });
+        };
+        const auto plays = [&] {
+            return client->backend()->state() == PlaybackBackend::State::Playing;
+        };
+        if (mode == u"contended"_s) {
+            const QList<QUuid> routes{QUuid::createUuid(), QUuid::createUuid()};
+            QSignalSpy pages(client, &CoreClient::catalogueUpdated);
+            for (const auto &route : routes) {
+                client->openCatalogue(route, 1, amber, u"orchard"_s);
+                QTRY_COMPARE(pages.size(), 1);
+                pages.clear();
+                client->queryCatalogue(route, 2, ExtensionCatalogue::Search{u"late-ack"_s, {}});
+                QTRY_COMPARE(pages.size(), 1);
+                const auto update = qvariant_cast<ExtensionCatalogue::Update>(pages.takeFirst().first());
+                QVERIFY(update.reply.ok());
+                const auto &item = std::get<ExtensionCatalogue::Page>(update.reply.value->content).items.first();
+                QVERIFY(item.artwork);
+                client->requestCatalogueArtwork({route, item.artwork->handle, 2, 1, false,
+                                                 ExtensionArtwork::Size::Row, {}});
+            }
+            QTRY_COMPARE(fixture.traffic(amber).count(u"removed:late-ack"_s), 2);
+            player->resetQueue({track(u"digestless"_s, account.id)});
+            QTRY_COMPARE(table->rowCount(), 1);
+            activate(0);
+            QTRY_VERIFY(plays() && !client->snapshot().playbackArtwork.handle.isNull());
+            QVERIFY(runtime.drain());
+            QCOMPARE(fixture.traffic(amber).count(u"fetch:digestless"_s), 0);
+            for (const auto &route : routes) client->closeCatalogue(route);
+            QTRY_COMPARE(fixture.traffic(amber).count(u"late-release-after-cancel"_s), 2);
+            QVERIFY2(showsPixels(green, green), "The current cover was dropped while both artwork slots were busy");
+            QCOMPARE(fixture.traffic(amber).count(u"fetch:digestless"_s), 1);
+            return;
+        }
+        const auto shared = track(u"shared"_s, account.id);
+        player->resetQueue({shared});
+        QTRY_COMPARE(table->rowCount(), 1);
+        activate(0);
+        QTRY_COMPARE(player->currentTrack().extensionArtworkRef, u"shared"_s);
+        QTRY_VERIFY(plays());
+        QVERIFY(!window->findChild<ExtensionCatalogueView *>());
+        if (mode == u"ungranted"_s) {
+            QVERIFY(showsPixels(barFallback, sidebarFallback));
+            QVERIFY(client->snapshot().playbackArtwork.handle.isNull());
+            QCOMPARE(fixture.traffic(amber).count(u"fetch:shared"_s), 0);
+            return;
+        }
+        QVERIFY(showsPixels(red, red));
+        QCOMPARE(fixture.traffic(amber).count(u"removed:shared"_s), 1);
+        if (mode == u"private"_s) QTRY_COMPARE(cachedCovers(dbPath), 1);
+
+        player->stop();
+        QVERIFY(showsPixels(barFallback, sidebarFallback));
+        activate(0);
+        QVERIFY(showsPixels(red, red));
+        const bool persistent = mode == u"private"_s;
+        QCOMPARE(fixture.traffic(amber).count(u"fetch:shared"_s), persistent ? 1 : 2);
+        if (!persistent) {
+            QCOMPARE(cachedCovers(dbPath), mode == u"unusable"_s ? -1 : 0);
+            return;
+        }
+
+        QCOMPARE(center(bar->grab().toImage()), red);
+        screenshot(*window, u"i75-player-bar"_s);
+        press(table->navigationWidget(), Qt::Key_2);
+        QTRY_VERIFY(sidebar->isVisible());
+        QCOMPARE(center(sidebar->grab().toImage()), red);
+        screenshot(*window, u"i75-right-sidebar"_s);
+        press(window.get(), Qt::Key_1);
+        QTRY_VERIFY(bar->isVisible());
+
+        const auto cachedOffer = client->snapshot().playbackArtwork;
+        QVERIFY(cachedOffer.key);
+        player->updateTrackRating(shared.path, 73, true);
+        QTRY_COMPARE(player->currentTrack().effectiveRating0To100, 73);
+        QCOMPARE(client->snapshot().playbackArtwork.handle, cachedOffer.handle);
+        QCOMPARE(fixture.traffic(amber).count(u"fetch:shared"_s), 1);
+
+        const auto route = QUuid::createUuid();
+        QSignalSpy pages(client, &CoreClient::catalogueUpdated);
+        client->openCatalogue(route, 1, amber, u"orchard"_s);
+        QTRY_COMPARE(pages.size(), 1);
+        client->queryCatalogue(route, 2, ExtensionCatalogue::Search{u"artwork-off"_s, {}});
+        QVERIFY(showsPixels(barFallback, sidebarFallback));
+        QVERIFY(client->snapshot().playbackArtwork.handle.isNull());
+        QSignalSpy images(client, &CoreClient::playbackArtworkReady);
+        constexpr int side = static_cast<int>(ExtensionArtwork::playbackSize);
+        const ExtensionArtwork::CachedRendition stalePixels{*cachedOffer.key, QByteArray(side * side * 4, '\xff')};
+        client->requestPlaybackArtwork(cachedOffer.handle, stalePixels);
+        QVERIFY(runtime.drain());
+        QCOMPARE(images.size(), 0);
+        QVERIFY(plays());
+        client->queryCatalogue(route, 3, ExtensionCatalogue::Search{u"artwork-on"_s, {}});
+        QVERIFY(showsPixels(red, red));
+        client->closeCatalogue(route);
+        QCOMPARE(fixture.traffic(amber).count(u"fetch:shared"_s), 1);
+
+        auto unproven = track(u"no-art"_s, account.id);
+        unproven.extensionArtworkRef = u"shared"_s;
+        player->resetQueue({track(u"late-ack"_s, account.id), unproven, track(u"digestless"_s, account.id),
+                            track(u"absent"_s, account.id)});
+        QTRY_COMPARE(table->rowCount(), 4);
+        activate(0);
+        QTRY_COMPARE(fixture.traffic(amber).count(u"removed:late-ack"_s), 1);
+        QVERIFY(showsPixels(barFallback, sidebarFallback));
+        images.clear();
+        activate(1);
+        QTRY_COMPARE(player->currentTrack().path, unproven.path);
+        QTRY_COMPARE(fixture.traffic(amber).count(u"late-release-after-cancel"_s), 1);
+        QVERIFY(runtime.drain());
+        QCOMPARE(images.size(), 0);
+        QVERIFY(showsPixels(barFallback, sidebarFallback));
+        QCOMPARE(fixture.traffic(amber).count(u"fetch:shared"_s), 1);
+
+        activate(2);
+        QVERIFY(showsPixels(green, green));
+        QVERIFY(!client->snapshot().playbackArtwork.key);
+        activate(3);
+        QTRY_COMPARE(fixture.traffic(amber).count(u"fetch:absent"_s), 1);
+        QVERIFY(showsPixels(barFallback, sidebarFallback));
+        QTRY_VERIFY(plays());
+        const auto local = fixture.root.filePath(u"local"_s);
+        QVERIFY(QDir().mkpath(local));
+        Track localTrack;
+        localTrack.path = QDir(local).filePath(u"local.wav"_s);
+        localTrack.parentDir = local;
+        localTrack.title = u"Local cover control"_s;
+        QVERIFY(QFile::copy(fixture.path(amber, u"silent.wav"_s), localTrack.path));
+        QImage localArt(64, 64, QImage::Format_RGB32);
+        localArt.fill(Qt::magenta);
+        QVERIFY(localArt.save(QDir(local).filePath(u"cover.png"_s)));
+        player->resetQueue({localTrack, track(u"green"_s, account.id), shared});
+        QTRY_COMPARE(table->rowCount(), 3);
+        QTRY_COMPARE(player->queue().first().path, localTrack.path);
+        activate(0);
+        QVERIFY(showsPixels(Qt::magenta, Qt::magenta));
+        activate(1);
+        QVERIFY(showsPixels(green, green));
+        QCOMPARE(fixture.traffic(amber).count(u"fetch:green"_s), 1);
+        activate(2);
+        QVERIFY(showsPixels(red, red));
+        const auto originalHandle = client->snapshot().playbackArtwork.handle;
+
+        const auto rotation = QUuid::createUuid();
+        pages.clear();
+        client->openCatalogue(rotation, 1, amber, u"orchard"_s);
+        QTRY_COMPARE(pages.size(), 1);
+        client->queryCatalogue(rotation, 2, ExtensionCatalogue::Search{u"rotate"_s, {}});
+        QVERIFY(showsPixels(barFallback, sidebarFallback));
+        QTRY_COMPARE(fixture.status(runtime, amber).connections.size(), 2);
+        const auto accounts = fixture.status(runtime, amber).connections;
+        const auto replacement = std::ranges::find_if(accounts, [](const auto &row) {
+            return row.connected && !row.retired;
+        });
+        QVERIFY(replacement != accounts.cend());
+        QVERIFY(replacement->ref.id != account.id);
+        client->closeCatalogue(rotation);
+
+        auto replacementGreen = track(u"green"_s, replacement->ref.id);
+        replacementGreen.extensionArtworkRef = u"shared"_s;
+        player->resetQueue({track(u"shared"_s, replacement->ref.id), replacementGreen});
+        QTRY_COMPARE(table->rowCount(), 2);
+        activate(0);
+        QVERIFY(showsPixels(blueCover, blueCover));
+        QVERIFY(client->snapshot().playbackArtwork.handle != originalHandle);
+        QCOMPARE(fixture.traffic(amber).count(u"fetch:shared"_s), 2);
+        activate(1);
+        QVERIFY(showsPixels(green, green));
+        QCOMPARE(fixture.traffic(amber).count(u"fetch:green"_s), 2);
+        QVERIFY(!window->findChild<ExtensionCatalogueView *>());
+        QVERIFY(!fixture.traffic(amber).contains(u"unexpected-request"_s));
+        const auto persistedAccount = replacement->ref;
+        QTRY_COMPARE(cachedCovers(dbPath), 4);
+        QTRY_VERIFY(plays());
+        player->stop();
+        QVERIFY(showsPixels(barFallback, sidebarFallback));
+        QVERIFY(write(fixture.path(amber, u"startup-account"_s), "replacement"));
+        window.reset();
+        QVERIFY(runtime.shutdown());
+
+        NavigationFixture reopened({}, threaded);
+        QVERIFY(reopened.start());
+        window = reopened.makeWindow();
+        window->resize(1200, 780);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window.get()));
+        auto *restored = reopened.client()->player();
+        QTRY_COMPARE(restored->queue().size(), 2);
+        QCOMPARE(restored->queue().at(1).extensionConnectionId, persistedAccount.id);
+        QCOMPARE(restored->queue().at(1).extensionArtworkRef, u"shared"_s);
+        auto *restoredBar = window->findChild<PlayerBar *>()->findChild<AlbumArtView *>();
+        auto *restoredSidebar = window->findChild<RightSidebar *>()->findChild<AlbumArtView *>();
+        QCOMPARE(center(restoredBar->pixmap().toImage()), barFallback);
+        QCOMPARE(center(restoredSidebar->pixmap().toImage()), sidebarFallback);
+        press(window.get(), Qt::Key_1);
+        auto *restoredScreen = window->findChild<QueueScreen *>();
+        QVERIFY(restoredScreen && restoredScreen->isVisible());
+        auto *restoredTable = restoredScreen->findChild<QueueTable *>();
+        QVERIFY(restoredTable);
+        QTRY_COMPARE(restoredTable->rowCount(), 2);
+        restoredTable->setCurrentRow(1);
+        press(restoredTable->navigationWidget(), Qt::Key_Return);
+        QTRY_COMPARE(center(restoredBar->pixmap().toImage()), green);
+        QTRY_COMPARE(center(restoredSidebar->pixmap().toImage()), green);
+        QCOMPARE(restored->currentTrack().queueOccurrenceId, restored->queue().at(1).queueOccurrenceId);
+        QCOMPARE(fixture.traffic(amber).count(u"fetch:green"_s), 2);
+        QVERIFY(!window->findChild<ExtensionCatalogueView *>());
+        qInfo("Current pixels survived an authorized reopen and were revoked on readiness loss, skip and account replacement");
+        captureTraffic(fixture, u"i75-head"_s);
+        window.reset();
     }
 
     void artworkCache_data()

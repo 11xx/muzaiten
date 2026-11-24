@@ -399,6 +399,8 @@ private:
     // keepShown leaves the cover on screen until the reply replaces it, for a
     // refresh of the same track.
     void updateCurrentAlbumArt(bool keepShown = false);
+    void updateServiceAlbumArt();
+    void sendServiceAlbumArt(QUuid handle, quint64 generation, QImage cached = {});
     void applyTrackInfoPaneVisible(bool visible);
     void applyCompactMenu(bool compact);
     void rememberCurrentSourceSelection();
@@ -496,6 +498,8 @@ private:
     qint64         m_libraryAlbumCount = -1;
     ArtworkCacheUsage m_artworkUsage;
     quint64 m_currentArtGeneration = 0;
+    std::optional<QString> m_serviceArtOccurrence;
+    QUuid m_serviceArtHandle;
     bool m_backfillWasRunning = false;
     AudioAnalysisData::LiveStatus m_audioAnalysisRunState;
     bool m_audioAnalysisRestartPending = false;
