@@ -45,6 +45,8 @@ incremental bundle, add the preceding segments from the root to the
 immediate predecessor. Imported queue documents are available as saved
 queues. A compatible disclosure of the same revision and occurrence order
 can fill in playlist and occurrence details while preserving saved history.
+A full source history can enrich an orders-only history that it contains.
+A competing history remains available for inspection alongside the saved order.
 **Inspect imported orders…** shows a proposed sequence alongside the current
 playlist. Imported listens appear in Listening History with
 their original listen IDs and an **Imported** delivery status.

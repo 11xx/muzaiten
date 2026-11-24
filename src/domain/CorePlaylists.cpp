@@ -278,6 +278,24 @@ bool sameOrder(const Database &db, const Database &stage, RowId playlist, RowId 
     return !held.next();
 }
 
+bool retainsOrderHistory(const Database &db, const Database &stage, RowId playlist, RowId start,
+    const std::function<void()> &checkStop)
+{
+    const auto retained = [&](Query held, Query incoming) {
+        if (!held.next()) return true;
+        while (incoming.next()) {
+            checkStop();
+            if (held.text(0) == incoming.text(0) && !held.next()) return true;
+        }
+        return false;
+    };
+    return retained(Query(db, "SELECT record_id FROM playlist_history WHERE playlist_rid=?1 AND kind='revision' ORDER BY seq", playlist),
+                    Query(stage, "SELECT id FROM incoming WHERE section=?1 AND kind=?2 ORDER BY position", start, RowId(RecordKind::Revision)))
+        && retained(Query(db, R"(SELECT i.public_id FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid
+                        WHERE o.playlist_rid=?1 AND o.current=0 ORDER BY i.public_id)", playlist),
+                    Query(stage, "SELECT id FROM incoming WHERE section=?1 AND kind=?2 ORDER BY id", start, RowId(RecordKind::Former)));
+}
+
 bool refinePortableOrder(const Database &db, const Database &stage, RowId playlist, RowId start,
     Value &held, Value &incoming, const std::function<void()> &checkStop)
 {
@@ -313,10 +331,9 @@ bool refinePortableOrder(const Database &db, const Database &stage, RowId playli
         }
     }
 
-    // A selected history carries its own order and source coordinates.
-    // Filling an absent passage leaves an existing undo chain intact.
-    if (historyDepth(held) == 0 && historyDepth(incoming) > 0 && sourceCompatible
-        && compatibleOrdering) {
+    // The incoming history's source and occurrence indices belong to the same passage.
+    if (historyDepth(incoming) > historyDepth(held) && sourceCompatible && compatibleOrdering) {
+        write(db, "DELETE FROM playlist_history WHERE playlist_rid=?1", playlist);
         Query rows(stage, R"(SELECT kind,id,body FROM incoming WHERE section=?1 AND kind>=?2 AND kind<=?3 ORDER BY position)",
             start, RowId(Former), RowId(Binding));
         for (RowId seq = 0; rows.next();) {
@@ -384,7 +401,9 @@ PortableOrderOutcome admitPortableOrder(const Database &db, const Database &stag
         const auto *base = member(header, "base_revision");
         const bool precondition = !concrete(base) || sameValue(base, old);
         if (retired == (held.integer(2) != 0) && precondition && oldRevision == revision
-            && sameOrder(db, stage, row, start, checkStop)) {
+            && sameOrder(db, stage, row, start, checkStop)
+            && (historyDepth(previous) != 1 || historyDepth(header) != 2
+                || retainsOrderHistory(db, stage, row, start, checkStop))) {
             if (!refinePortableOrder(db, stage, row, start, previous, header, checkStop))
                 return PortableOrderOutcome::Unchanged;
             return PortableOrderOutcome::Current;

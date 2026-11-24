@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tarfile
 from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "musicdata"))
@@ -202,6 +203,37 @@ def check(tmp):
     print("Scoped private exports, same-order disclosure, rejected conflict and source-free proposal recovery passed")
 
 
+def history_refinement(tmp):
+    corpus = Path(__file__).resolve().parents[1] / "musicdata" / "contract.tar.gz"
+    with tarfile.open(corpus, "r:gz") as archive:
+        full = [json.loads(line) for line in archive.extractfile("vectors/valid/history-full/doc.mzt.jsonl")][:-1]
+    full[0]["header"]["revision"] = identity("revision", 2)
+    first = next(i for i, row in enumerate(full) if "revision" in row)
+    full.insert(first + 1, {"revision": {"id": identity("revision", 2), "cause": "reorder",
+                                        "sort": "title", "order": [[0, 1]]}})
+    orders = deepcopy([row for row in full if next(iter(row)) in ("header", "recording", "occurrence", "revision")])
+    orders[0]["header"]["history"] = "orders"
+    opening = next(row["revision"] for row in orders if "revision" in row)
+    opening["cause"] = "snapshot"
+    del opening["version"]
+    complete = document(tmp / "full.mzt", "mzt", *full)
+    for compatible in (True, False):
+        # A different opening retains a different undo history behind the same current revision.
+        opening["id"] = identity("revision", 1 if compatible else 77)
+        profile = tmp / str(compatible)
+        _, env = start(profile)
+        slim = document(tmp / "orders.mzt", "mzt", *orders)
+        cli(env, "import", slim)
+        receipt = cli(env, "import", complete)
+        assert receipt["proposals"] == (0 if compatible else 1), receipt
+        output = tmp / f"saved-{compatible}.mzt"
+        cli(env, "export", "playlist", identity("playlist"), output)
+        expected = full if compatible else orders
+        actual = dump(output)[:-1]
+        assert actual[0]["header"]["history"] == expected[0]["header"]["history"]
+        assert actual[1:] == expected[1:]
+
+
 def upgrade(tmp):
     dbpath, env = start(tmp / "legacy", legacy / "test_domain_paired_caller")
     old = extension("example.old/1", identity("playlist"), "legacy inert passage")
@@ -241,5 +273,6 @@ def upgrade(tmp):
 with TemporaryDirectory(prefix="v3-portable-") as scratch:
     tmp = Path(scratch)
     check(tmp)
+    history_refinement(tmp)
     if legacy:
         upgrade(tmp)
