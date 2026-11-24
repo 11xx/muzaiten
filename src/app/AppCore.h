@@ -35,6 +35,7 @@ class Database;
 class DirectDeviceResolver;
 class FeatureStore;
 class IpcServer;
+namespace LegacySource { class ProfileLease; }
 class LastFmScrobbler;
 class ListenBrainzHub;
 class ListenHistoryStore;
@@ -451,6 +452,7 @@ private:
     // ahead of the current index so the recommendation stream stays padded.
     void maybeTopUpRadioQueue();
     const StoreGeneration m_stores;
+    std::unique_ptr<LegacySource::ProfileLease> m_profileLease;
     std::unique_ptr<Database>          m_database;
     std::unique_ptr<PlaylistDatabase>  m_playlistDb;
     std::unique_ptr<SettingsStore>     m_state;

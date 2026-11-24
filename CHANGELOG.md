@@ -4,6 +4,10 @@
 
 ### Added
 
+- `muzaitenctl legacy-bridge inspect` checks a closed legacy profile and
+  reports its schema versions and row counts, including committed WAL rows,
+  before any migration or activation.
+
 - Moving a track in an imported playlist and undoing the move preserve its
   full source history and original occurrence IDs.
 

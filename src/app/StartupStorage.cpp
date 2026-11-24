@@ -1,12 +1,9 @@
 #include "app/StartupStorage.h"
 
 #include "app/StoreGeneration.h"
-#include "db/PlaylistDatabase.h"
-#include "db/Schema.h"
-#include "db/SettingsStore.h"
+#include "app/LegacySource.h"
 #include "db/SqlUtil.h"
 #include "features/FeatureStore.h"
-#include "scrobble/ListenHistoryStore.h"
 
 #include <QFileInfo>
 #include <QJsonArray>
@@ -18,21 +15,22 @@
 #include <QUuid>
 
 #include <algorithm>
+#include <optional>
 
 namespace StartupStorage {
 namespace {
 
-struct Store {
+struct StorageProbe {
     QString name;
     QString path;
     QString versionTable;
     QString versionKey;
     int version;
-    bool required;
+    std::optional<LegacySource::Store> owner;
     bool writable = true;
 };
 
-QString inspectStore(const Store &store, bool legacyStores)
+QString inspectStore(const StorageProbe &store, const QString &scratchParent)
 {
     const QFileInfo file(store.path);
     QFileInfo parent(file.absolutePath());
@@ -42,9 +40,26 @@ QString inspectStore(const Store &store, bool legacyStores)
     if (!parent.isDir() || !parent.isExecutable() || (store.writable && !parent.isWritable())) {
         return QStringLiteral("The storage directory is unavailable or not writable");
     }
-    if (!file.exists()) return {};
+    if (!file.exists() && !file.isSymLink()) {
+        if (store.owner) {
+            for (const auto &suffix : {QStringLiteral("-wal"), QStringLiteral("-shm"), QStringLiteral("-journal")}) {
+                const QFileInfo companion(store.path + suffix);
+                if (companion.exists() || companion.isSymLink())
+                    return QStringLiteral("A SQLite companion exists without its main database");
+            }
+        }
+        return {};
+    }
     if (!file.isFile() || !file.isReadable() || (store.writable && !file.isWritable())) {
         return QStringLiteral("The database is not a readable, writable regular file");
+    }
+    if (store.owner) {
+        try {
+            LegacySource::inspectForStartup(*store.owner, store.path, scratchParent);
+        } catch (const Failure &failure) {
+            return failure.report.issues.first().error;
+        }
+        return {};
     }
     const QString connection = QStringLiteral("startup-inspect-") + QUuid::createUuid().toString(QUuid::Id128);
     QString error;
@@ -69,16 +84,10 @@ QString inspectStore(const Store &store, bool legacyStores)
                     query.finish();
                 }
                 const QMap<QString, QPair<QString, QString>> probes{
-                    {QStringLiteral("library"), {QStringLiteral("tracks"), QStringLiteral("path, title, artist_name")}},
-                    {QStringLiteral("playlists"), {QStringLiteral("playlists"), QStringLiteral("id, name")}},
-                    {QStringLiteral("state"), {QStringLiteral("settings"), QStringLiteral("key, value")}},
-                    {QStringLiteral("history"), {QStringLiteral("listens"), QStringLiteral("listened_at, title, artist, track_json")}},
                     {QStringLiteral("artwork"), {QStringLiteral("artwork_blobs"), QStringLiteral("cache_key, data")}},
                     {QStringLiteral("features"), {QStringLiteral("files"), QStringLiteral("path, status")}},
                 };
-                const auto probe = !legacyStores && store.name == QStringLiteral("library")
-                    ? QPair{QStringLiteral("app_settings"), QStringLiteral("key, value")}
-                    : probes.value(store.name);
+                const auto probe = probes.value(store.name);
                 if (error.isEmpty() && !tables.isEmpty()) {
                     if (!tables.contains(probe.first)) error = QStringLiteral("Unrecognized database schema");
                     else if (!query.exec(QStringLiteral("SELECT %1 FROM %2 LIMIT 0").arg(probe.second, probe.first))) error = query.lastError().text();
@@ -134,19 +143,21 @@ Failure::Failure(Report value)
 
 Report inspect(const StoreGeneration &generation, bool legacyStores)
 {
-    const QVector<Store> stores{
-        {QStringLiteral("library"), generation.library().path(), QStringLiteral("schema_migrations"), {}, Schema::currentVersion, true},
-        {QStringLiteral("playlists"), generation.playlists().path(), QStringLiteral("schema_migrations"), {}, PlaylistDatabase::currentSchemaVersion, true},
-        {QStringLiteral("state"), generation.settings().path(), QStringLiteral("meta"), QStringLiteral("schemaVersion"), SettingsStore::currentSchemaVersion, true},
-        {QStringLiteral("history"), generation.history().path(), QStringLiteral("meta"), QStringLiteral("schemaVersion"), ListenHistoryStore::currentSchemaVersion, true},
-        {QStringLiteral("artwork"), generation.artwork(), {}, {}, 0, false},
-        {QStringLiteral("features"), generation.features(), QStringLiteral("meta"), QStringLiteral("schema_version"), FeatureStore::maximumSchemaVersion, false, false},
+    using LegacySource::Store;
+    const QVector<StorageProbe> stores{
+        {QStringLiteral("library"), generation.library().path(), {}, {}, 0, Store::Library},
+        {QStringLiteral("playlists"), generation.playlists().path(), {}, {}, 0, Store::Playlists},
+        {QStringLiteral("state"), generation.settings().path(), {}, {}, 0, Store::State},
+        {QStringLiteral("history"), generation.history().path(), {}, {}, 0, Store::History},
+        {QStringLiteral("artwork"), generation.artwork(), {}, {}, 0, std::nullopt},
+        {QStringLiteral("features"), generation.features(), QStringLiteral("meta"), QStringLiteral("schema_version"),
+            FeatureStore::maximumSchemaVersion, std::nullopt, false},
     };
     Report report;
     for (const auto &store : stores) {
-        if (!legacyStores && (store.name == QStringLiteral("playlists") || store.name == QStringLiteral("history"))) continue;
-        const QString error = inspectStore(store, legacyStores);
-        if (!error.isEmpty()) report.issues.append({store.name, store.path, error, store.required});
+        if (!legacyStores && (store.owner == Store::Playlists || store.owner == Store::History)) continue;
+        const QString error = inspectStore(store, generation.profile().cache);
+        if (!error.isEmpty()) report.issues.append({store.name, store.path, error, store.owner.has_value()});
     }
     return report;
 }

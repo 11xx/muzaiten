@@ -1,0 +1,48 @@
+#pragma once
+
+#include "app/StartupStorage.h"
+
+#include <functional>
+#include <memory>
+
+class StoreGeneration;
+
+namespace LegacySource {
+
+enum class Store { Library, Playlists, History, State };
+
+// Native owners take a shared lease before opening stores. A source cut
+// excludes those owners and takes SQLite's file locks as well.
+class ProfileLease {
+public:
+    ProfileLease(const StoreGeneration &generation, bool create);
+    ~ProfileLease();
+    ProfileLease(const ProfileLease &) = delete;
+    ProfileLease &operator=(const ProfileLease &) = delete;
+
+private:
+    int m_fd = -1;
+};
+
+struct CaptureOptions {
+    QString scratchParent;
+    std::function<bool()> stopped;
+};
+
+class Capture {
+public:
+    ~Capture();
+    QString path(Store store) const;
+    const QJsonObject &preview() const;
+
+private:
+    friend std::unique_ptr<Capture> capture(const StoreGeneration &, const CaptureOptions &);
+    Capture();
+    struct Data;
+    std::unique_ptr<Data> m_data;
+};
+
+std::unique_ptr<Capture> capture(const StoreGeneration &generation, const CaptureOptions &options = {});
+void inspectForStartup(Store store, const QString &path, const QString &scratchParent);
+
+} // namespace LegacySource

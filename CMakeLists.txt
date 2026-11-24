@@ -184,6 +184,7 @@ set(MUZAITEN_SOURCES
     src/app/SelectedHistory.cpp
     src/app/RadioPreparation.cpp
     src/app/StartupStorage.cpp
+    src/app/LegacySource.cpp
     src/app/DemoScreens.cpp
     src/app/MuzaitenApplication.cpp
     src/core/GenreTags.cpp
@@ -817,6 +818,7 @@ set(MUZAITEN_RUNTIME_SOURCES
     src/app/SelectedHistory.cpp
     src/app/RadioPreparation.cpp
     src/app/StartupStorage.cpp
+    src/app/LegacySource.cpp
     src/runtime/AnalysisService.cpp
     src/runtime/CoreClient.cpp
     src/runtime/ImportService.cpp
@@ -1076,7 +1078,7 @@ target_link_libraries(muzaiten_runtime PUBLIC
     muzaiten_reco muzaiten_scanner muzaiten_scrobble muzaiten_search
     Qt6::Core Qt6::Concurrent Qt6::DBus Qt6::Network Qt6::Sql
     PkgConfig::GSTREAMER PkgConfig::TAGLIB PkgConfig::ZSTD
-    PRIVATE muzaiten_version PkgConfig::SECRET PkgConfig::SODIUM PNG::PNG JPEG::JPEG muzaiten_domain
+    PRIVATE muzaiten_version PkgConfig::SECRET PkgConfig::SODIUM PNG::PNG JPEG::JPEG muzaiten_domain ${MUZAITEN_SQLITE_TARGET}
 )
 
 add_library(muzaiten_artwork STATIC ${MUZAITEN_ARTWORK_SOURCES})
@@ -1270,9 +1272,10 @@ add_library(muzaiten_cli STATIC src/cli/SearchCli.cpp)
 muzaiten_configure_library(muzaiten_cli)
 target_link_libraries(muzaiten_cli PUBLIC muzaiten_catalogue_search Qt6::Core)
 
-add_executable(muzaitenctl src/cli/MuzaitenCtl.cpp src/cli/PortableCli.cpp src/cli/CheckpointSurvivorCli.cpp)
+add_executable(muzaitenctl src/cli/MuzaitenCtl.cpp src/cli/PortableCli.cpp src/cli/CheckpointSurvivorCli.cpp src/cli/LegacyBridgeCli.cpp)
 muzaiten_configure_executable(muzaitenctl)
 target_link_libraries(muzaitenctl PRIVATE
+    muzaiten_runtime
     muzaiten_version
     muzaiten_cli
     muzaiten_features

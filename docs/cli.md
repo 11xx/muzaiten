@@ -18,6 +18,39 @@ an optional `transport_note`, the `preferred` output's stable name, label and
 availability when one is chosen, and `current`, where the stream is linked,
 when the transport reports it.
 
+## Inspect a legacy library
+
+Close Muzaiten and tools that might access its databases. Run the offline
+inspection against your legacy profile or a verified copy you own. Use
+a writable local filesystem so the inspection can take SQLite file locks.
+
+```sh
+MUZAITEN_STATE_ROOT=/path/to/profile MUZAITEN_STORE_GENERATION=legacy \
+  muzaitenctl --json legacy-bridge inspect
+```
+
+The report lists the four schema versions, row counts, and a digest of the
+captured database and WAL bytes. Playlist schema 5 reports scan-marked
+missing occurrences separately from missing occurrences without a scan mark.
+Library schema 20 reports published MPD rows separately from unpublished
+batches. MPD catalogues are rebuildable.
+
+The supported library/playlist combinations are 19/4, 19/5, 20/4 and 20/5.
+Each requires History 8 and settings 1. An offline library command can
+upgrade the library to 20 while the playlists are still at 4.
+For library 18 from Muzaiten 2026.08.19, open and close a
+verified copy with Muzaiten 2026.10.11 before inspecting that copy. The
+command reports missing databases, unsupported schemas, malformed shapes,
+and busy sources as refusals.
+
+The inspection uses private copies of the four databases and any WALs. It
+reads no audio tags and performs no activation or delivery. Use
+`--scratch DIRECTORY` for an alternate local filesystem outside the source
+data and state directories. The default is the profile cache. The command
+accepts up to 16 GiB of database and WAL files, and requires free space for
+twice their combined size plus 64 MiB. A later inspection reclaims the
+private cut after a forced process death.
+
 ## Transport and queue
 
 ```sh

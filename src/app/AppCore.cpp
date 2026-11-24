@@ -5,6 +5,7 @@
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 #include "app/StartupStorage.h"
+#include "app/LegacySource.h"
 #include <QScopedValueRollback>
 #include <QPointer>
 #include <QTextStream>
@@ -268,6 +269,9 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     : QObject(parent), m_stores(std::move(generation))
 {
     const auto *scanner = selected ? &selected->corePath() : nullptr;
+    m_profileLease = std::make_unique<LegacySource::ProfileLease>(m_stores, true);
+    const auto health = StartupStorage::inspect(m_stores, !scanner);
+    if (!health.ok()) throw StartupStorage::Failure(health);
     if (selected) {
         m_selectedHistory = std::make_shared<muzaiten::domain::HistoryPath>(*selected);
         m_deliveryPath = {m_stores.scrobbleDelivery(), QString::fromStdString(scanner->generationId().text())};
@@ -275,8 +279,6 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         if (!m_delivery->isOpen())
             StartupStorage::fail(QStringLiteral("scrobble delivery"), m_deliveryPath.file.path(), m_delivery->lastError());
     }
-    const auto health = StartupStorage::inspect(m_stores, !scanner);
-    if (!health.ok()) throw StartupStorage::Failure(health);
     for (const auto &issue : health.issues) {
         m_storageWarnings.append(QStringLiteral("%1: %2 (%3)").arg(issue.store, issue.error, issue.path));
     }

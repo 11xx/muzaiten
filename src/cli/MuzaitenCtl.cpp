@@ -8,6 +8,8 @@
 #include "cli/SearchCli.h"
 #include "cli/PortableCli.h"
 #include "cli/CheckpointSurvivorCli.h"
+#include "cli/LegacyBridgeCli.h"
+#include "app/LegacySource.h"
 #include "app/StoreGeneration.h"
 #include "core/TrackJson.h"
 #include "domain/DomainCoordinator.h"
@@ -112,6 +114,7 @@ void printUsage()
         "  duplicate-groups [--min-size N]  inspect features.sqlite duplicate groups\n"
         "  pin-copy <group-id> <path> | unpin-copy <group-id>\n"
         "                          prefer one library copy for radio playback\n"
+        "  legacy-bridge inspect [--scratch DIRECTORY]  inspect a closed legacy profile\n"
         "  checkpoint advance|compact <private-folder>\n"
         "  checkpoint verify <private-folder> <installation> <core-origin> <history-origin>\n"
         "  checkpoint discover <private-folder>\n"
@@ -2662,6 +2665,9 @@ auto legacyGenreSettings(const StoreGeneration &generation, Read read)
     if (!QFile::exists(library.path())) {
         return Result(std::unexpected(QStringLiteral("library database not found at %1").arg(library.path())));
     }
+    if (!QFileInfo::exists(IpcSocket::lockPath(generation.profile().state))) {
+        LegacySource::inspectForStartup(LegacySource::Store::Library, library.path(), generation.profile().cache);
+    }
     Database db(QStringLiteral("muzaitenctl-genre-settings-") + QUuid::createUuid().toString());
     if (!db.open(library.path())) return Result(std::unexpected(db.lastError()));
     return read(db);
@@ -2939,6 +2945,14 @@ int main(int argc, char **argv) try
 
     // `search` is handled entirely client-side (opens the library DB directly),
     // so it works without a running instance and never touches the socket.
+    // These offline commands can open a legacy library for migration or edits.
+    const QStringList legacyOwners{QStringLiteral("search"), QStringLiteral("semantic-search"), QStringLiteral("genre-report"),
+        QStringLiteral("duplicate-groups"), QStringLiteral("pin-copy"), QStringLiteral("unpin-copy"),
+        QStringLiteral("radio-genre"), QStringLiteral("radio-weights"), QStringLiteral("radio-learn"),
+        QStringLiteral("genre-alias")};
+    std::optional<LegacySource::ProfileLease> legacyLease;
+    if (legacyOwners.contains(command)) legacyLease.emplace(StoreGeneration::process(), false);
+    if (command == QLatin1String("legacy-bridge")) return runLegacyBridge(arguments, json);
     if (command == QLatin1String("checkpoint")) {
         return runCheckpoint(arguments);
     }
@@ -3346,6 +3360,8 @@ int main(int argc, char **argv) try
     }
     printStatus(statusObject);
     return 0;
+} catch (const StartupStorage::Failure &failure) {
+    return fail(failure.report.summary());
 } catch (const StoreGeneration::Refusal &refusal) {
     const QString reason = QString::fromUtf8(refusal.what());
     return fail(refusal.path.isEmpty() ? reason : QStringLiteral("%1 (%2)").arg(reason, refusal.path));

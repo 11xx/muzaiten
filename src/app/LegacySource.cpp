@@ -1,0 +1,716 @@
+#include "app/LegacySource.h"
+
+#include "app/StoreGeneration.h"
+#include "ipc/IpcSocket.h"
+
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QLockFile>
+#include <QStorageInfo>
+#include <QUrl>
+#include <QtEndian>
+
+#include <sqlite3.h>
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <fcntl.h>
+#include <optional>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+namespace LegacySource {
+namespace {
+
+constexpr off_t pendingByte = 0x40000000;
+constexpr off_t shmLocks = 120;
+constexpr qint64 maxCopyBytes = 16LL * 1024 * 1024 * 1024;
+constexpr qint64 freeReserve = 64LL * 1024 * 1024;
+constexpr qsizetype chunkBytes = 256 * 1024;
+constexpr std::array stores{Store::Library, Store::Playlists, Store::History, Store::State};
+
+QString mainName(Store store)
+{
+    switch (store) {
+    case Store::Library: return QStringLiteral("library.sqlite");
+    case Store::Playlists: return QStringLiteral("playlists.sqlite");
+    case Store::History: return QStringLiteral("history.sqlite");
+    case Store::State: return QStringLiteral("state.sqlite");
+    }
+    qFatal("Unknown legacy store");
+}
+
+QString name(Store store)
+{
+    return mainName(store).chopped(7);
+}
+
+QString pathIn(const QString &dir, const QString &file)
+{
+    return QDir(dir).filePath(file);
+}
+
+QString sourcePath(const StoreGeneration &profile, Store store)
+{
+    switch (store) {
+    case Store::Library: return profile.library(false).path();
+    case Store::Playlists: return profile.playlists(false).path();
+    case Store::History: return profile.history(false).path();
+    case Store::State: return profile.settings(false).path();
+    }
+    qFatal("Unknown legacy store");
+}
+
+[[noreturn]] void refuse(const QString &store, const QString &path, const QString &reason)
+{
+    throw StartupStorage::Failure({{{store, path, reason, true}}, QStringLiteral("legacy-source")});
+}
+
+[[noreturn]] void refuse(Store store, const QString &path, const QString &reason)
+{
+    refuse(name(store), path, reason);
+}
+
+class Fd {
+public:
+    explicit Fd(int fd = -1) : m_fd(fd) {}
+    ~Fd() { if (m_fd >= 0) ::close(m_fd); }
+    Fd(Fd &&other) noexcept : m_fd(std::exchange(other.m_fd, -1)) {}
+    Fd &operator=(Fd &&other) noexcept
+    {
+        std::swap(m_fd, other.m_fd);
+        return *this;
+    }
+    int get() const { return m_fd; }
+    int take() { return std::exchange(m_fd, -1); }
+
+private:
+    int m_fd;
+};
+
+Fd directoryLock(const QString &path, int mode, bool missingOk = false)
+{
+    Fd fd(::open(QFile::encodeName(path).constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (fd.get() < 0 && missingOk && errno == ENOENT) return fd;
+    if (fd.get() < 0 || ::flock(fd.get(), mode | LOCK_NB) != 0)
+        refuse(QStringLiteral("profile"), path, QStringLiteral("Cannot acquire the profile lease. Close Muzaiten and offline tools."));
+    return fd;
+}
+
+bool exists(const QString &path)
+{
+    struct stat info{};
+    if (::lstat(QFile::encodeName(path).constData(), &info) == 0) return true;
+    if (errno == ENOENT) return false;
+    refuse(QStringLiteral("profile"), path, QStringLiteral("Cannot inspect the source path"));
+}
+
+void checkCancel(const CaptureOptions &options)
+{
+    if (options.stopped && options.stopped())
+        refuse(QStringLiteral("profile"), {}, QStringLiteral("Legacy source inspection cancelled"));
+}
+
+class SourceFile {
+public:
+    SourceFile(Store store, QString path, bool lockable)
+        : m_store(store), m_path(std::move(path)),
+          m_fd(::open(QFile::encodeName(m_path).constData(),
+              (lockable ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK))
+    {
+        if (m_fd.get() < 0 || ::fstat(m_fd.get(), &m_original) != 0 ||
+            !S_ISREG(m_original.st_mode) || m_original.st_nlink != 1 || m_original.st_uid != ::geteuid())
+            fail(QStringLiteral("Expected a regular, user-owned source file with a single link"));
+    }
+
+    void lock(off_t first, off_t length) const
+    {
+        struct flock range{};
+        range.l_type = F_WRLCK;
+        range.l_whence = SEEK_SET;
+        range.l_start = first;
+        range.l_len = length;
+        // Open-file-description locks conflict with SQLite's POSIX locks and
+        // survive opening and closing another descriptor for the same inode.
+        if (::fcntl(m_fd.get(), F_OFD_SETLK, &range) != 0)
+            fail(errno == EAGAIN || errno == EACCES ? QStringLiteral("An active SQLite connection owns the source")
+                                                  : QStringLiteral("Cannot acquire the SQLite source lock"));
+    }
+
+    void readAt(char *destination, qsizetype length, qint64 offset) const
+    {
+        for (qsizetype done = 0; done < length;) {
+            const auto read = ::pread(m_fd.get(), destination + done, static_cast<size_t>(length - done), offset + done);
+            if (read < 0 && errno == EINTR) continue;
+            if (read <= 0) fail(QStringLiteral("Cannot read the complete source file"));
+            done += read;
+        }
+    }
+
+    QByteArray header(qsizetype length) const
+    {
+        QByteArray bytes(length, Qt::Uninitialized);
+        readAt(bytes.data(), length, 0);
+        return bytes;
+    }
+
+    qint64 size() const { return m_original.st_size; }
+
+    void checkUnchanged() const
+    {
+        const auto same = [this](const struct stat &info) {
+            return info.st_dev == m_original.st_dev && info.st_ino == m_original.st_ino &&
+                info.st_size == m_original.st_size && info.st_nlink == m_original.st_nlink &&
+                info.st_mtim.tv_sec == m_original.st_mtim.tv_sec && info.st_mtim.tv_nsec == m_original.st_mtim.tv_nsec &&
+                info.st_ctim.tv_sec == m_original.st_ctim.tv_sec && info.st_ctim.tv_nsec == m_original.st_ctim.tv_nsec;
+        };
+        struct stat current{}, entry{};
+        if (::fstat(m_fd.get(), &current) != 0 || ::lstat(QFile::encodeName(m_path).constData(), &entry) != 0 ||
+            !same(current) || !same(entry))
+            fail(QStringLiteral("Source changed during inspection"));
+    }
+
+    QByteArray copy(const QString &to, const CaptureOptions &options) const
+    {
+        QFile output(to);
+        if (!output.open(QIODevice::WriteOnly | QIODevice::NewOnly,
+                         QFileDevice::ReadOwner | QFileDevice::WriteOwner))
+            fail(QStringLiteral("Cannot create the private copy"));
+        QByteArray buffer(chunkBytes, Qt::Uninitialized);
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        for (qint64 offset = 0; offset < size();) {
+            checkCancel(options);
+            const auto count = std::min<qint64>(buffer.size(), size() - offset);
+            readAt(buffer.data(), count, offset);
+            if (output.write(buffer.constData(), count) != count) fail(QStringLiteral("Cannot write the private copy"));
+            hash.addData(QByteArrayView(buffer.constData(), count));
+            offset += count;
+        }
+        if (!output.flush()) fail(QStringLiteral("Cannot finish the private copy"));
+        return hash.result().toHex();
+    }
+
+    [[noreturn]] void fail(const QString &reason) const { refuse(m_store, m_path, reason); }
+
+private:
+    Store m_store;
+    QString m_path;
+    Fd m_fd;
+    struct stat m_original{};
+};
+
+struct WalChecksum {
+    bool bigEndian;
+    quint32 first = 0;
+    quint32 second = 0;
+
+    void add(QByteArrayView bytes)
+    {
+        const auto word = [&](qsizetype offset) {
+            return bigEndian ? qFromBigEndian<quint32>(bytes.data() + offset)
+                             : qFromLittleEndian<quint32>(bytes.data() + offset);
+        };
+        for (qsizetype offset = 0; offset < bytes.size(); offset += 8) {
+            first += word(offset) + second;
+            second += word(offset + 4) + first;
+        }
+    }
+
+    bool matches(const char *bytes) const
+    {
+        return first == qFromBigEndian<quint32>(bytes) && second == qFromBigEndian<quint32>(bytes + 4);
+    }
+};
+
+void validateWal(const SourceFile &wal, const SourceFile &source, int pageSize, const CaptureOptions &options)
+{
+    const QByteArray header = wal.header(32);
+    const auto magic = qFromBigEndian<quint32>(header.constData());
+    WalChecksum checksum{bool(magic & 1)};
+    checksum.add(QByteArrayView(header).first(24));
+    if ((magic != 0x377f0682 && magic != 0x377f0683) ||
+        qFromBigEndian<quint32>(header.constData() + 4) != 3007000 ||
+        qFromBigEndian<quint32>(header.constData() + 8) != static_cast<quint32>(pageSize) ||
+        !checksum.matches(header.constData() + 24))
+        source.fail(QStringLiteral("Invalid SQLite WAL header"));
+
+    // A reused WAL may retain frames from a previous salt. Within the
+    // current salt, a complete frame with a bad checksum is ambiguous.
+    QByteArray frame(24 + pageSize, Qt::Uninitialized);
+    const QByteArrayView salt(header.constData() + 16, 8);
+    for (qint64 offset = 32; frame.size() <= wal.size() - offset; offset += frame.size()) {
+        checkCancel(options);
+        wal.readAt(frame.data(), frame.size(), offset);
+        if (QByteArrayView(frame.constData() + 8, 8) != salt) break;
+        checksum.add(QByteArrayView(frame).first(8));
+        checksum.add(QByteArrayView(frame).sliced(24));
+        if (!qFromBigEndian<quint32>(frame.constData()) || !checksum.matches(frame.constData() + 16))
+            source.fail(QStringLiteral("Invalid frame in the current SQLite WAL"));
+    }
+}
+
+struct LockedStore {
+    LockedStore(Store kind, const QString &source)
+        : store(kind), path(source), main(kind, source, true)
+    {
+        main.lock(pendingByte, 512);
+        main.checkUnchanged();
+        if (main.size()) {
+            const QByteArray header = main.header(100);
+            if (!header.startsWith(QByteArrayView("SQLite format 3\0", 16)) ||
+                (header[18] != 1 && header[18] != 2) || header[18] != header[19])
+                main.fail(QStringLiteral("Invalid SQLite database header"));
+            walMode = header[18] == 2;
+            pageSize = qFromBigEndian<quint16>(header.constData() + 16);
+            if (pageSize == 1) pageSize = 65536;
+            if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)))
+                main.fail(QStringLiteral("Invalid SQLite page size"));
+        }
+        walPresent = exists(path + QStringLiteral("-wal"));
+        shmPresent = exists(path + QStringLiteral("-shm"));
+        if ((!walMode && (walPresent || shmPresent)) || (shmPresent && !walPresent))
+            main.fail(QStringLiteral("Inconsistent SQLite WAL companions"));
+        if (shmPresent) {
+            shm.emplace(store, path + QStringLiteral("-shm"), true);
+            shm->lock(shmLocks, 8);
+        }
+        if (walPresent) wal.emplace(store, path + QStringLiteral("-wal"), false);
+        checkUnchanged();
+    }
+
+    void checkUnchanged() const
+    {
+        if (exists(path + QStringLiteral("-journal")))
+            main.fail(QStringLiteral("A rollback journal is present. Close SQLite cleanly before inspection."));
+        if (exists(path + QStringLiteral("-wal")) != walPresent ||
+            exists(path + QStringLiteral("-shm")) != shmPresent)
+            main.fail(QStringLiteral("SQLite companions changed during inspection"));
+        main.checkUnchanged();
+        if (wal) wal->checkUnchanged();
+        if (shm) shm->checkUnchanged();
+    }
+
+    qint64 bytes() const
+    {
+        if (main.size() > maxCopyBytes || (wal && wal->size() > maxCopyBytes))
+            main.fail(QStringLiteral("The source exceeds the private copy size limit"));
+        return main.size() + (wal ? wal->size() : 0);
+    }
+
+    QJsonObject copy(const QString &destination, const CaptureOptions &options) const
+    {
+        QJsonObject result{{QStringLiteral("main_sha256"), QString::fromLatin1(main.copy(destination, options))}};
+        if (wal) {
+            const auto walPath = destination + QStringLiteral("-wal");
+            result.insert(QStringLiteral("wal_sha256"), QString::fromLatin1(wal->copy(walPath, options)));
+            if (wal->size()) validateWal(SourceFile(store, walPath, false), *wal, pageSize, options);
+        }
+        return result;
+    }
+
+    Store store;
+    QString path;
+    SourceFile main;
+    int pageSize = 0;
+    bool walMode = false, walPresent = false, shmPresent = false;
+    std::optional<SourceFile> wal, shm;
+};
+
+class Scratch {
+public:
+    Scratch(const QString &parent, const QString &purpose, qint64 bytes)
+        : m_root(pathIn(parent, purpose)), m_path(pathIn(m_root, QStringLiteral("cut")))
+    {
+        if (bytes > maxCopyBytes)
+            fail(QStringLiteral("The source exceeds the private copy size limit"));
+        if (parent.isEmpty() || !QDir().mkpath(parent))
+            fail(QStringLiteral("Cannot prepare the scratch parent directory"));
+        mkdirPrivate(m_root);
+        m_lock = directoryLock(m_root, LOCK_EX);
+        // A cut abandoned by process death can only contain the known files.
+        // Owning the enclosing directory lease excludes any live cut.
+        removeCut();
+        const QStorageInfo space(m_root);
+        if (!space.isValid() || space.bytesAvailable() < 2 * bytes + freeReserve)
+            fail(QStringLiteral("Insufficient free space for the private SQLite copies"));
+        mkdirPrivate(m_path, false);
+    }
+
+    ~Scratch()
+    {
+        try {
+            removeCut();
+        } catch (const StartupStorage::Failure &failure) {
+            qWarning("%s", failure.what());
+        }
+    }
+
+    QString path(Store store) const { return pathIn(m_path, mainName(store)); }
+
+private:
+    void mkdirPrivate(const QString &path, bool reuse = true) const
+    {
+        const auto encoded = QFile::encodeName(path);
+        if (::mkdir(encoded.constData(), 0700) != 0 && (errno != EEXIST || !reuse))
+            fail(QStringLiteral("Cannot create private scratch space"));
+        struct stat info{};
+        if (::lstat(encoded.constData(), &info) != 0 || !S_ISDIR(info.st_mode) ||
+            info.st_uid != ::geteuid() || (info.st_mode & 077))
+            fail(QStringLiteral("Scratch space must be a private directory owned by your user"));
+    }
+
+    void removeCut() const
+    {
+        if (!exists(m_path)) return;
+        struct stat info{};
+        if (::lstat(QFile::encodeName(m_path).constData(), &info) != 0 ||
+            !S_ISDIR(info.st_mode) || info.st_uid != ::geteuid() || (info.st_mode & 077))
+            fail(QStringLiteral("The scratch cut directory is unsafe"));
+        const auto entries = QDir(m_path).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
+        QStringList known;
+        for (Store store : stores) {
+            for (const auto &suffix : {QString(), QStringLiteral("-wal"), QStringLiteral("-shm"), QStringLiteral("-journal")})
+                known.append(mainName(store) + suffix);
+        }
+        for (const auto &entry : entries)
+            if (!known.contains(entry)) fail(QStringLiteral("Unexpected files in the scratch cut directory"));
+        for (const auto &entry : entries)
+            if (!QFile::remove(pathIn(m_path, entry))) fail(QStringLiteral("Cannot remove the private SQLite copy"));
+        if (!QDir().rmdir(m_path)) fail(QStringLiteral("Cannot remove the scratch cut directory"));
+    }
+
+    [[noreturn]] void fail(const QString &message) const { refuse(QStringLiteral("scratch"), m_root, message); }
+
+    QString m_root, m_path;
+    Fd m_lock;
+};
+
+class ReadStore {
+public:
+    ReadStore(Store store, const QString &source, const QString &file, bool immutable,
+              const CaptureOptions &options = {})
+        : m_store(store), m_source(source), m_options(options)
+    {
+        sqlite3 *raw = nullptr;
+        const auto uri = QUrl::fromLocalFile(file).toEncoded() + (immutable ? "?immutable=1" : "");
+        const int result = sqlite3_open_v2(uri.constData(), &raw, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, "unix");
+        m_db.reset(raw);
+        if (result != SQLITE_OK) fail(QStringLiteral("Cannot open SQLite for source inspection"));
+        sqlite3_db_config(raw, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr);
+        sqlite3_db_config(raw, SQLITE_DBCONFIG_DQS_DML, 0, nullptr);
+        if (options.stopped)
+            sqlite3_progress_handler(raw, 1000, [](void *context) {
+                const auto &self = *static_cast<ReadStore *>(context);
+                return self.m_options.stopped() ? 1 : 0;
+            }, this);
+    }
+
+    using Query = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
+
+    Query prepare(const QByteArray &sql) const
+    {
+        sqlite3_stmt *raw = nullptr;
+        const auto result = sqlite3_prepare_v3(m_db.get(), sql.constData(), -1, SQLITE_PREPARE_NO_VTAB, &raw, nullptr);
+        Query query(raw, sqlite3_finalize);
+        if (result != SQLITE_OK) fail(QStringLiteral("Unrecognized database schema or unreadable SQLite contents"));
+        return query;
+    }
+
+    bool next(const Query &query) const
+    {
+        int result = sqlite3_step(query.get());
+        if (result == SQLITE_ROW) return true;
+        if (result != SQLITE_DONE) {
+            checkCancel(m_options);
+            fail(QStringLiteral("Cannot read the SQLite source contents"));
+        }
+        return false;
+    }
+
+    bool object(const QByteArray &type, const QByteArray &table) const
+    {
+        return next(prepare("SELECT 1 FROM sqlite_schema WHERE type='" + type + "' AND name='" + table + "'"));
+    }
+
+    void table(const QByteArray &name, const QByteArray &columns) const
+    {
+        if (!object("table", name)) fail(QStringLiteral("Unrecognized database schema. Expected table %1.").arg(QString::fromLatin1(name)));
+        next(prepare("SELECT " + columns + " FROM main." + name + " LIMIT 0"));
+    }
+
+    qint64 count(const QByteArray &sql) const
+    {
+        const auto query = prepare(sql);
+        if (!next(query)) fail(QStringLiteral("Cannot count source rows"));
+        return sqlite3_column_int64(query.get(), 0);
+    }
+
+    void checkIntegrity() const
+    {
+        const auto query = prepare("PRAGMA quick_check");
+        if (!next(query) || QByteArrayView(reinterpret_cast<const char *>(sqlite3_column_text(query.get(), 0))) != "ok"
+            || next(query))
+            fail(QStringLiteral("The SQLite copy did not pass its quick integrity check"));
+    }
+
+    int version(bool allowEmpty) const;
+    QJsonObject counts(int version) const;
+
+    [[noreturn]] void fail(const QString &reason) const { refuse(m_store, m_source, reason); }
+
+private:
+    Store m_store;
+    QString m_source;
+    CaptureOptions m_options;
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> m_db{nullptr, sqlite3_close_v2};
+};
+
+int ReadStore::version(bool allowEmpty) const
+{
+    if (allowEmpty && !next(prepare("SELECT 1 FROM sqlite_schema LIMIT 1"))) return 0;
+    const bool migrations = m_store == Store::Library || m_store == Store::Playlists;
+    const auto versionTable = migrations ? "schema_migrations" : "meta";
+    if (!object("table", versionTable)) fail(QStringLiteral("Missing schema version metadata"));
+    auto query = prepare(migrations ? "SELECT MAX(version) FROM schema_migrations"
+                                    : "SELECT value FROM meta WHERE key='schemaVersion'");
+    const bool row = next(query);
+    const int type = row ? sqlite3_column_type(query.get(), 0) : SQLITE_NULL;
+    const auto *text = row ? reinterpret_cast<const char *>(sqlite3_column_text(query.get(), 0)) : nullptr;
+    bool valid = false;
+    const auto value = QByteArray(text, row ? sqlite3_column_bytes(query.get(), 0) : 0).toLongLong(&valid);
+    if (!valid || (type != SQLITE_TEXT && type != SQLITE_INTEGER) ||
+        (migrations && type != SQLITE_INTEGER) || QByteArray::number(value) != text || next(query))
+        fail(QStringLiteral("Invalid schema version metadata"));
+    query.reset();
+
+    if (m_store == Store::Library && value == 18)
+        fail(QStringLiteral("Library schema 18 requires a preparatory release. Open a verified copy with Muzaiten 2026.10.11 and close it cleanly."));
+    const bool supported = [&] {
+        switch (m_store) {
+        case Store::Library: return value == 19 || value == 20;
+        case Store::Playlists: return value == 4 || value == 5;
+        case Store::History: return value == 8;
+        case Store::State: return value == 1;
+        }
+        return false;
+    }();
+    if (!supported) fail(QStringLiteral("Unsupported schema version %1").arg(value));
+
+    switch (m_store) {
+    case Store::Library:
+        table("schema_migrations", "version, applied_at");
+        table("tracks", "id, path, title, artist_name, file_size, file_mtime, scanned_at, "
+                        "rating_0_100, rating_source, missing, missing_since, musicbrainz_recording_id");
+        table("scan_roots", "path, scan_enabled, library_enabled");
+        table("track_metadata", "track_id, format, raw_size, data");
+        table("user_track_ratings", "track_path, rating_0_100, updated_at");
+        table("pending_track_rating_writes", "track_path, rating_0_100, status, last_error, updated_at");
+        table("user_track_flags", "track_path, never_radio, no_learn, updated_at");
+        table("app_settings", "key, value, updated_at");
+        table("search_content_state", "singleton, database_id, revision");
+        table("media_sources", "id, kind, name");
+        table("mpd_tracks", "source_id, uri, title");
+        if (value == 20) {
+            table("mpd_import_batches", "batch");
+            table("mpd_import_tracks", "batch, uri, title, payload_bytes");
+            table("mpd_catalogues", "id, source, batch, music_directory, config_path");
+            if (!object("view", "published_mpd_catalogue") || !object("view", "visible_mpd_tracks"))
+                fail(QStringLiteral("Library schema 20 is missing its MPD publication views"));
+        } else if (object("table", "mpd_import_batches") || object("table", "mpd_import_tracks") ||
+                   object("table", "mpd_catalogues") || object("view", "published_mpd_catalogue") ||
+                   object("view", "visible_mpd_tracks")) {
+            fail(QStringLiteral("Library schema 19 has schema 20 MPD objects"));
+        }
+        break;
+    case Store::Playlists: {
+        table("schema_migrations", "version, applied_at");
+        table("playlists", "id, name, comment, created_at, updated_at");
+        table("playlist_items", "id, playlist_id, ordinal, track_path, title_snapshot, artist_snapshot, album_snapshot, "
+                                "duration_ms, added_at, modified_at, status, candidates, external_id, source_text");
+        bool scanMissing = false;
+        const auto columns = prepare("PRAGMA main.table_xinfo(playlist_items)");
+        while (next(columns)) {
+            const auto *column = reinterpret_cast<const char *>(sqlite3_column_text(columns.get(), 1));
+            if (QByteArrayView(column) == "scan_missing") scanMissing = true;
+        }
+        if (scanMissing != (value == 5)) fail(QStringLiteral("Playlist schema and scan-missing provenance disagree"));
+        break;
+    }
+    case Store::History:
+        table("meta", "key, value");
+        table("listens", "id, listened_at, title, artist, album, path, duration_ms, track_json, "
+                         "owed_lastfm, sent_lastfm, owed_listenbrainz, sent_listenbrainz");
+        table("listen_deliveries", "listen_id, destination_id, sent");
+        table("play_events", "id, started_at, ended_at, played_ms, duration_ms, completion, outcome, user_initiated, "
+                             "source, shuffle_mode, track_path, mb_recording_id, previous_track_path, session_id, track_json");
+        table("rating_events", "id, occurred_at, track_path, mb_recording_id, old_user_rating, old_effective_rating, "
+                               "new_rating, source_surface, playing_track_path, playing_source, radio_active");
+        table("queue_removals", "id, occurred_at, track_path, was_radio_pick, was_unheard, radio_active");
+        table("radio_picks", "id, occurred_at, track_path, session_kind, exploration, weights_json, components_json, score");
+        table("imported_listens", "id, source, listened_at, title, artist, album, mb_recording_id, matched_track_path");
+        table("playcount_baselines", "source, artist, title, matched_track_path, count, synced_at");
+        break;
+    case Store::State:
+        table("meta", "key, value");
+        table("settings", "key, value, updated_at");
+        break;
+    }
+    return static_cast<int>(value);
+}
+
+QJsonObject ReadStore::counts(int version) const
+{
+    QJsonObject result;
+    const auto add = [&](const char *key, const char *sql) { result.insert(QString::fromLatin1(key), count(sql)); };
+    switch (m_store) {
+    case Store::Library:
+        add("local_tracks", "SELECT count(*) FROM tracks");
+        add("missing_local_tracks", "SELECT count(*) FROM tracks WHERE missing=1");
+        add("user_ratings", "SELECT count(*) FROM user_track_ratings");
+        add("pending_rating_writes", "SELECT count(*) FROM pending_track_rating_writes");
+        add("track_flags", "SELECT count(*) FROM user_track_flags");
+        if (version == 20) {
+            add("mpd_published_tracks", "SELECT count(*) FROM mpd_catalogues c JOIN mpd_import_tracks t ON t.batch=c.batch");
+            add("mpd_unpublished_tracks", "SELECT count(*) FROM mpd_import_tracks t "
+                                          "WHERE NOT EXISTS(SELECT 1 FROM mpd_catalogues c WHERE c.batch=t.batch)");
+            add("mpd_legacy_fallback_tracks", "SELECT count(*) FROM mpd_tracks t WHERE NOT EXISTS("
+               "SELECT 1 FROM media_sources s JOIN mpd_catalogues c ON c.source=s.name WHERE s.kind='mpd' AND s.id=t.source_id)");
+        } else {
+            add("mpd_legacy_fallback_tracks", "SELECT count(*) FROM mpd_tracks");
+        }
+        break;
+    case Store::Playlists:
+        add("playlists", "SELECT count(*) FROM playlists");
+        add("occurrences", "SELECT count(*) FROM playlist_items");
+        if (version == 5) {
+            add("scan_marked_missing", "SELECT count(*) FROM playlist_items WHERE status='missing' AND scan_missing=1");
+            add("missing_without_scan_mark", "SELECT count(*) FROM playlist_items WHERE status='missing' AND scan_missing=0");
+        } else {
+            add("missing_without_scan_mark", "SELECT count(*) FROM playlist_items WHERE status='missing'");
+        }
+        break;
+    case Store::History:
+        add("listens", "SELECT count(*) FROM listens");
+        add("play_events", "SELECT count(*) FROM play_events");
+        add("rating_events", "SELECT count(*) FROM rating_events");
+        add("imported_listens", "SELECT count(*) FROM imported_listens");
+        add("pending_deliveries", "SELECT count(*) FROM listen_deliveries WHERE sent=0");
+        break;
+    case Store::State:
+        add("settings", "SELECT count(*) FROM settings");
+        add("queue_settings", "SELECT count(*) FROM settings WHERE key IN ('queue.state','queue.cursor','queue.snapshots')");
+        break;
+    }
+    return result;
+}
+
+} // namespace
+
+ProfileLease::ProfileLease(const StoreGeneration &generation, bool create)
+    : m_fd(directoryLock(AppPaths::stateDir(generation.profile(), create), LOCK_SH, !create).take())
+{
+}
+
+ProfileLease::~ProfileLease()
+{
+    if (m_fd >= 0) ::close(m_fd);
+}
+
+void inspectForStartup(Store store, const QString &path, const QString &scratchParent)
+{
+    LockedStore source(store, path);
+    if (source.walPresent && source.wal->size()) {
+        Scratch scratch(scratchParent, QStringLiteral("legacy-startup"), source.bytes());
+        source.copy(scratch.path(store), {});
+        ReadStore(store, path, scratch.path(store), false).version(true);
+    } else {
+        ReadStore(store, path, path, true).version(true);
+    }
+    source.checkUnchanged();
+}
+
+struct Capture::Data {
+    std::unique_ptr<Scratch> scratch;
+    QJsonObject preview;
+};
+
+Capture::Capture() : m_data(std::make_unique<Data>()) {}
+Capture::~Capture() = default;
+
+QString Capture::path(Store store) const { return m_data->scratch->path(store); }
+const QJsonObject &Capture::preview() const { return m_data->preview; }
+
+std::unique_ptr<Capture> capture(const StoreGeneration &generation, const CaptureOptions &options)
+{
+    checkCancel(options);
+    const auto stateDir = AppPaths::stateDir(generation.profile(), false);
+    if (!exists(stateDir))
+        refuse(Store::State, sourcePath(generation, Store::State), QStringLiteral("The legacy source database is missing"));
+    const auto instancePath = IpcSocket::lockPath(stateDir);
+    const auto lease = directoryLock(stateDir, LOCK_EX);
+    if (exists(instancePath)) {
+        struct stat info{};
+        if (::lstat(QFile::encodeName(instancePath).constData(), &info) != 0 ||
+            !S_ISREG(info.st_mode) || info.st_nlink != 1 || info.st_uid != ::geteuid())
+            refuse(QStringLiteral("profile"), instancePath, QStringLiteral("The runtime ownership file is unsafe"));
+    }
+    QLockFile instance(instancePath);
+    instance.setStaleLockTime(0);
+    if (!instance.tryLock(0))
+        refuse(QStringLiteral("profile"), instancePath, QStringLiteral("Muzaiten or an offline owner holds the profile lock"));
+
+    std::vector<LockedStore> locked;
+    locked.reserve(stores.size());
+    qint64 bytes = 0;
+    for (Store store : stores) {
+        const auto path = sourcePath(generation, store);
+        if (!exists(path)) refuse(store, path, QStringLiteral("The legacy source database is missing"));
+        locked.emplace_back(store, path);
+        bytes += locked.back().bytes();
+    }
+    for (const auto &store : locked) store.checkUnchanged();
+
+    const QString parent = options.scratchParent.isEmpty() ? generation.profile().cache : options.scratchParent;
+    const auto scratchPath = StorePaths::resolvedPath(parent);
+    for (const auto &dir : {generation.profile().state, generation.profile().data}) {
+        if (StorePaths::within(scratchPath, StorePaths::resolvedPath(dir)))
+            refuse(QStringLiteral("scratch"), parent, QStringLiteral("Choose scratch space outside the source data and state directories"));
+    }
+    auto cut = std::unique_ptr<Capture>(new Capture);
+    cut->m_data->scratch = std::make_unique<Scratch>(parent, QStringLiteral("legacy-bridge"), bytes);
+    QJsonObject copies;
+    QCryptographicHash digest(QCryptographicHash::Sha256);
+    for (const auto &store : locked) {
+        const auto hashes = store.copy(cut->path(store.store), options);
+        for (const auto &key : {QStringLiteral("main_sha256"), QStringLiteral("wal_sha256")})
+            digest.addData(hashes.value(key).toString(QString(64, QLatin1Char('-'))).toLatin1());
+        copies.insert(name(store.store), hashes);
+    }
+    for (const auto &store : locked) store.checkUnchanged();
+    locked.clear();
+
+    QJsonObject versions, counts;
+    for (Store store : stores) {
+        checkCancel(options);
+        ReadStore db(store, sourcePath(generation, store), cut->path(store), false, options);
+        const auto version = db.version(false);
+        db.checkIntegrity();
+        versions.insert(name(store), version);
+        counts.insert(name(store), db.counts(version));
+    }
+    checkCancel(options);
+    cut->m_data->preview = {{QStringLiteral("schema"), QStringLiteral("muzaiten-legacy-source/1")},
+        {QStringLiteral("ok"), true}, {QStringLiteral("copy_bytes"), bytes},
+        {QStringLiteral("source_digest"), QString::fromLatin1(digest.result().toHex())},
+        {QStringLiteral("stores"), versions}, {QStringLiteral("rows"), counts}, {QStringLiteral("copies"), copies},
+        {QStringLiteral("mpd"), QStringLiteral("Rebuildable catalogue. Unpublished rows are counted separately from published rows.")}};
+    return cut;
+}
+
+} // namespace LegacySource

@@ -244,8 +244,10 @@ precedence over the config file.
 exits without starting services or creating database files. It honors the same
 path overrides and can create their parent directories. Exit 0 means preflight
 passed (`ready` or `degraded` for optional-store warnings); exit 2 means a
-required store failed. This checks paths, access and recognized schema versions,
-not every database page or a dry run of all migrations.
+required store failed. The check verifies access, schema versions and the
+required tables and columns. Close other SQLite users before running it. Use
+`muzaitenctl legacy-bridge inspect` when you need to inspect a closed legacy
+source before upgrading.
 
 Library, playlists, UI/queue state and listening history are required for normal
 startup. Errors identify the store, resolved path and cause. The GUI offers

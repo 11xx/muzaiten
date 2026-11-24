@@ -11,3 +11,8 @@ add_test(NAME test_legacy_bridge
 set_tests_properties(test_legacy_bridge PROPERTIES TIMEOUT 90)
 
 set_tests_properties(test_legacy_bridge PROPERTIES LABELS publication)
+
+add_test(NAME test_legacy_source
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_source.py"
+        "$<TARGET_FILE:muzaitenctl>" "$<TARGET_FILE:muzaiten>" "${MUZAITEN_MUSICDATA_CONTRACT}")
+set_tests_properties(test_legacy_source PROPERTIES TIMEOUT 60 LABELS publication)
