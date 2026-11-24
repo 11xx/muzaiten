@@ -40,6 +40,7 @@ public:
     bool isOpen() const;
     QString error() const;
     qint64 revision() const;
+    muzaiten::domain::CoreResult<muzaiten::domain::GenreSettings> genreSettings() const;
     Track trackForPath(const QString &path) const;
     QVector<Track> randomTracks(int count, const QSet<QString> &excludePaths) const;
     QVector<Track> tracksForArtist(const QString &artist) const;

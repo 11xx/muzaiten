@@ -1,4 +1,5 @@
 #include "domain/CheckpointInventory.h"
+#include "domain/CheckpointGenreSettings.h"
 
 #include "domain/CorePlaylists.h"
 #include "domain/PairProtocol.h"
@@ -247,6 +248,7 @@ void CheckpointInventory::holding(RecordKind kind, std::string_view id, ByteView
     auto value = decodeRecord(body);
     if (kind == Evidence && delivery(value)) return;
     if (kind == Ext) {
+        if (textMember(value, "kind") == checkpointGenreSettingsKind) return;
         const auto key = id.empty() ? "#" + hex(valueDigest(value)) : std::string(id);
         for (const auto &target : items(member(value, "about"))) {
             const auto name = prefix(asText(target));
@@ -497,6 +499,8 @@ void CheckpointInventory::capture(const PairedRead &read, CheckpointManifest &ma
             UNION SELECT e.key FROM extension_target e JOIN missing m ON e.target=m.key
         ) DELETE FROM fact WHERE side=0 AND kind=17 AND key IN (SELECT key FROM missing))");
         collectTrust(core, check);
+        if (auto settings = checkpointGenreSettings(core))
+            shared(Held, Ext, *settings, encodeNamed(Ext, *settings));
         collectRuntime(history, check);
         tx.commit();
         metrics.scratchBytes = bytes();

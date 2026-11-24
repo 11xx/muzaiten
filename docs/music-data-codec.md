@@ -437,7 +437,16 @@ inert. A recovery consumer reads them from a verified chain in segment order.
   row sequences carry the original `record` kind and `body`. Occurrence
   rows in sequence order form the unapplied proposal. Their identities
   and source table indexes refer to this proposal's header.
+- `org.muzaiten.recovery-genre-settings/1` is a subjectless private extension
+  with no record ID. Its `value` contains `aliases`, an array of
+  `[alias, canonical]` pairs, and `ignored`, an array of radio exclusions.
+  Entries use the same whitespace and case folding as genre curation.
+  Each array is sorted by its key in UTF-16 code unit order. Keys are unique,
+  each array holds at most 1,024 entries, and each term uses at most 256 UTF-8
+  bytes. Each segment carries at most one complete payload. The last payload
+  supplies the effective settings. Empty arrays explicitly clear the settings.
+  An absent payload means genre settings were uncaptured.
 
 The proposal carries its own source and order and remains available beside
-the active playlist section. The private recovery payloads convey holdings
-and provenance. They grant no trust, account access or runnable operations.
+the active playlist section. Recovery payloads carry data for their documented
+purpose. Account access and external operations require separate local authority.

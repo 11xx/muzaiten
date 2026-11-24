@@ -4,10 +4,9 @@
 
 #include <QDialog>
 
-class Database;
+class CoreClient;
 class LibraryReader;
 class LibraryWriter;
-#include <functional>
 class QLineEdit;
 class QListWidget;
 class QTableWidget;
@@ -16,7 +15,7 @@ class GenreCurationDialog final : public QDialog {
     Q_OBJECT
 
 public:
-    explicit GenreCurationDialog(LibraryReader *reader, LibraryWriter *writer, QWidget *parent = nullptr);
+    GenreCurationDialog(LibraryReader *reader, LibraryWriter *writer, CoreClient *core, QWidget *parent = nullptr);
 
 private:
     void refreshAliases();
@@ -31,7 +30,8 @@ private:
     void showError(const QString &message);
 
     void reload();
-    void mutate(std::function<bool(Database &, QString &)> work);
+    void mutate(muzaiten::domain::GenreSettingsEdit edit);
+    CoreClient *m_core;
     LibraryReader *m_reader = nullptr;
     LibraryWriter *m_writer = nullptr;
     quint64 m_revision = 0;
