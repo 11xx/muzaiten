@@ -1192,6 +1192,16 @@ qint64 GStreamerPlaybackBackend::position() const
     return m_positionMs;
 }
 
+qint64 GStreamerPlaybackBackend::resumePosition() const
+{
+    assertRuntimeEntry();
+    if (m_softPaused) return m_resumePositionMs;
+    if (m_queuedSeekMs >= 0) return m_queuedSeekMs;
+    if (m_pendingSeekMs >= 0) return m_pendingSeekMs;
+    if (m_seekInFlight) return m_lastSeekMs;
+    return m_positionMs;
+}
+
 qint64 GStreamerPlaybackBackend::duration() const
 {
     assertRuntimeEntry();

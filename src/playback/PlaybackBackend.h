@@ -108,6 +108,8 @@ public:
         return hasSource() && (state() == State::Buffering || state() == State::Stopped);
     }
     virtual qint64 position() const = 0;
+    // Position a replacement source should assume, including an outstanding seek.
+    virtual qint64 resumePosition() const { return position(); }
     virtual qint64 duration() const = 0;
     // Resolve the boundary before a queue/policy mutation changes the identity
     // of the prepared row. Backends without gapless preloading have nothing to

@@ -316,6 +316,7 @@ private:
     void releaseActiveLease();
     void releasePreparedLease();
     void revalidatePreparedLease();
+    qint64 seekPosition() const;
     void revalidateAndResumeActive(qint64 resumePositionMs, bool playing);
     bool canOpenServiceSource(const QUrl &url) const;
     void recoverServiceSource(qint64 positionMs, bool playing);
@@ -349,7 +350,6 @@ private:
     std::function<qint64()> m_clock;
     qint64 m_longPauseThresholdMs = 60000;
     qint64 m_pausedAtMs = 0;
-    qint64 m_pausedPositionMs = 0;
     bool m_activeLeaseInvalidated = false;
     std::optional<qint64> m_withdrawnServicePosition;
     bool m_preparedLeaseInvalidated = false;

@@ -112,13 +112,16 @@ private slots:
     void streamErrorWhileReplacementIsPending_data()
     {
         QTest::addColumn<bool>("grantLease");
-        QTest::newRow("leased") << true;
-        QTest::newRow("optional-lease") << false;
+        QTest::addColumn<bool>("seekDuringRecovery");
+        QTest::newRow("leased") << true << false;
+        QTest::newRow("optional-lease") << false << false;
+        QTest::newRow("seek-during-recovery") << true << true;
     }
 
     void streamErrorWhileReplacementIsPending()
     {
         QFETCH(bool, grantLease);
+        QFETCH(bool, seekDuringRecovery);
         QTemporaryDir dir;
         DelayedServiceResolver resolver;
         resolver.grantLease = grantLease;
@@ -178,15 +181,21 @@ private slots:
         QCOMPARE(errors.size(), 0);
         QCOMPARE(player.currentPlaybackSessionId(), session);
 
+        qint64 target = held;
+        if (seekDuringRecovery) {
+            player.seekTo(4000);
+            player.seekRelative(-500);
+            target = 3500;
+        }
         QSignalSpy positions(backend, &PlaybackBackend::positionChanged);
         std::exchange(resolver.replace, {})();
         QTRY_COMPARE(backend->state(), PlaybackBackend::State::Playing);
-        QTRY_VERIFY(backend->position() >= held + 200);
+        QTRY_VERIFY(backend->position() >= target + 200);
         const auto firstProgress = std::ranges::find_if(positions, [](const auto &sample) {
             return sample.front().toLongLong() > 0;
         });
         QVERIFY(firstProgress != positions.end());
-        QVERIFY(firstProgress->front().toLongLong() >= held - 100);
+        QVERIFY(std::abs(firstProgress->front().toLongLong() - target) < 400);
         QCOMPARE(opened(), (QList{resolver.original, resolver.replacement}));
         QCOMPARE(player.currentPlaybackSessionId(), session);
         QCOMPARE(resolver.admissions.size(), 1);

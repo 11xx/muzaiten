@@ -40,6 +40,7 @@
     revalidation, and active-lease liveness. Resolutions keep the occurrence's
     account and quality policy. Endpoint return and stream recovery verify
     service handles at reopen, including handles issued without a lease.
+    The player preserves seeks made while paused or waiting for a replacement.
     Revocation and quality changes withdraw service streams waiting for
     output or starting playback. Canceled or
     timed-out resolutions release matching late leases.

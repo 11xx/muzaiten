@@ -91,7 +91,6 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
             m_pausedAtMs = 0;
         } else if (state == PlaybackBackend::State::Paused) {
             if (m_pausedAtMs == 0) m_pausedAtMs = nowMs();
-            m_pausedPositionMs = std::max<qint64>(0, m_backend->position());
         } else if (state == PlaybackBackend::State::Buffering) {
             if (m_activeLeaseInvalidated || m_pendingServiceResume) withdrawPendingServiceSource();
         } else if (state == PlaybackBackend::State::Stopped) {
@@ -229,7 +228,7 @@ void PlayerCore::withdrawPendingServiceSource()
     if (!m_backend->sourceStartPending() && m_backend->hasSource()) return;
     if (m_withdrawnServicePosition || m_activeSource.url.isEmpty()) return;
     if (!m_backend->hasSource()) ++m_startGeneration;
-    m_withdrawnServicePosition = std::max<qint64>(0, m_backend->position());
+    m_withdrawnServicePosition = seekPosition();
     m_backend->stop();
 }
 
@@ -247,6 +246,7 @@ bool PlayerCore::canOpenServiceSource(const QUrl &url) const
 void PlayerCore::recoverServiceSource(qint64 positionMs, bool playing)
 {
     if (!isExtensionMedia(m_currentTrack.path) || currentOccurrenceId() != m_currentTrack.queueOccurrenceId) return;
+    positionMs = m_withdrawnServicePosition.value_or(positionMs);
     m_withdrawnServicePosition = positionMs;
     if (m_pendingServiceResume) {
         m_pendingServiceResume = ServiceResume{positionMs, playing};
@@ -926,8 +926,6 @@ void PlayerCore::play()
             const bool sourceCurrent = canOpenServiceSource(m_activeSource.url);
             const bool needsRevalidate = !sourceCurrent || longPause;
             if (needsRevalidate) {
-                const qint64 resumePos = m_pausedPositionMs > 0
-                    ? m_pausedPositionMs : std::max<qint64>(0, m_backend->position());
                 if (sourceCurrent && m_activeSource.lease.valid()) {
                     if (m_leaseCheckRequest) return;
                     const quint64 generation = m_startGeneration;
@@ -935,7 +933,7 @@ void PlayerCore::play()
                     QPointer<PlayerCore> guard(this);
                     const auto completed = std::make_shared<bool>(false);
                     const auto req = m_mediaResolver->checkLease(m_activeSource.lease,
-                        [guard, completed, generation, occurrenceId, resumePos](Async::Result<LeaseCheckResult> result) {
+                        [guard, completed, generation, occurrenceId](Async::Result<LeaseCheckResult> result) {
                             *completed = true;
                             if (!guard || generation != guard->m_startGeneration
                                 || guard->currentOccurrenceId() != occurrenceId) return;
@@ -949,12 +947,12 @@ void PlayerCore::play()
                                 guard->m_backend->resume();
                                 return;
                             }
-                            guard->revalidateAndResumeActive(resumePos, true);
+                            guard->revalidateAndResumeActive(guard->seekPosition(), true);
                         });
                     if (!*completed) m_leaseCheckRequest = req;
                     return;
                 }
-                revalidateAndResumeActive(resumePos, true);
+                revalidateAndResumeActive(seekPosition(), true);
                 return;
             }
         }
@@ -1028,17 +1026,28 @@ void PlayerCore::cancelStopAfter()
     prepareNext();
 }
 
+qint64 PlayerCore::seekPosition() const
+{
+    return m_withdrawnServicePosition.value_or(std::max<qint64>(0, m_backend->resumePosition()));
+}
+
 void PlayerCore::seekRelative(qint64 offsetMs)
 {
     const qint64 duration = std::max<qint64>(0, m_backend->duration());
-    const qint64 requested = m_backend->position() + offsetMs;
+    const qint64 requested = seekPosition() + offsetMs;
     seekTo(duration > 0 ? std::clamp<qint64>(requested, 0, duration) : std::max<qint64>(0, requested));
 }
 
 void PlayerCore::seekTo(qint64 positionMs)
 {
-    m_sessionTracker->seek(m_backend->position(), positionMs);
-    m_backend->seek(positionMs);
+    positionMs = std::max<qint64>(0, positionMs);
+    const auto from = seekPosition();
+    const bool withdrawn = !m_backend->hasSource() && m_sessionTracker->hasSession()
+        && isExtensionMedia(m_currentTrack.path) && currentOccurrenceId() == m_currentTrack.queueOccurrenceId;
+    if (withdrawn) m_withdrawnServicePosition = positionMs;
+    if (m_pendingServiceResume) m_pendingServiceResume->position = positionMs;
+    m_sessionTracker->seek(from, positionMs);
+    if (!withdrawn) m_backend->seek(positionMs);
 }
 
 void PlayerCore::setVolume(double volume0To1)

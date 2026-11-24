@@ -157,7 +157,8 @@ quality as a per-track entitlement. Revocation and quality changes withdraw
 service streams waiting for output or starting playback. Endpoint return and
 stream recovery check the current handle before opening, even for services
 without a lease grant. If the handle has expired, Muzaiten resolves it again
-and resumes from the held position when fresh authority is available.
+and resumes from the latest position you chose. You can seek while paused or
+while Muzaiten waits for the replacement stream.
 
 Muzaiten commits a start to `state/extensions.sqlite` (schema 3) before opening
 reportable playback. Reports remain eligible for redelivery until the helper
