@@ -645,7 +645,8 @@ redirects and adaptive manifests. Expiry is required and
 must be a future Unix time in milliseconds; the host refuses a handle that
 expires within 30 seconds of resolution. URL text is limited to 16 KiB.
 `report_context` is a non-secret object of at most 4 KiB; URLs and credential
-fields are rejected. Field names and string values must both keep live lease tokens private.
+fields are rejected. The host rejects a handle if a report-context field name
+or string value contains its wire lease token, regardless of token length.
 Native DSD output is local-file-only; extension media use
 normal output even when their container is DSD.
 

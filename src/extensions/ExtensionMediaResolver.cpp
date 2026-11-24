@@ -13,7 +13,7 @@ constexpr qint64 kLeaseSafetyMarginMs = 30000;
 
 bool safeReportText(const QString &text, const QString &wireToken)
 {
-    if (!wireToken.isEmpty() && (text == wireToken || (wireToken.size() >= 8 && text.contains(wireToken))))
+    if (!wireToken.isEmpty() && text.contains(wireToken))
         return false;
     return !text.contains(QChar::Null) && !text.contains(QStringLiteral("://"));
 }
