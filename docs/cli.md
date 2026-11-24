@@ -579,3 +579,28 @@ and minted generation under the destination parent lock. A subsequent retry
 reclaims only that verified interrupted stage while preserving already published
 destinations and unrelated sibling directories, then builds a fresh pair or
 returns the published outcome.
+
+To inspect a single surviving `core.sqlite` or `history.sqlite` file against a
+verified checkpoint cut without activating a profile or modifying the surviving
+store, run:
+
+```sh
+muzaitenctl checkpoint survivor /private/recovery INSTALLATION CORE_ORIGIN HISTORY_ORIGIN \
+  GENERATION SHA256 /private/survivor/core.sqlite [--expect core|history] [--accept-prefix] \
+  [--max-changes N] [--max-pending N] [--scratch /private/scratch] [--lease /private/gen.lock]
+```
+
+The command requires no active profile and no selected writable pair. It refuses
+active writers before creating any temporary copy, builds a private closed
+working copy in disk-backed scratch storage (`--scratch`, or a private
+`muzaiten-survivor-scratch` folder under `XDG_CACHE_HOME` / `~/.cache`), and
+never writes, adopts or splices the surviving store (`splice_permitted` is
+always `false`). The JSON report matches `checkpoint inspect` for the selected
+cut, reports `relation` (`at_cut`, `ahead_of_cut`, `behind_cut`,
+`conflicting_lineage` or `divergent`), summarizes exact change and in-flight
+totals independent of sample caps, and omits private write-acknowledgement
+tokens and raw commands. Pass `--accept-prefix` when the selected cut omits a
+later suffix. Exit status is `0` on completion, `1` on verification, path or
+argument refusal, `3` on a resource or output-cap limit, `4` when an active
+writer owns or mutates the surviving store, and `130` on cancellation. See
+[checkpoint-survivor.md](checkpoint-survivor.md) for the full comparison rules.

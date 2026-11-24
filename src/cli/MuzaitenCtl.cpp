@@ -7,6 +7,7 @@
 
 #include "cli/SearchCli.h"
 #include "cli/PortableCli.h"
+#include "cli/CheckpointSurvivorCli.h"
 #include "app/StoreGeneration.h"
 #include "core/TrackJson.h"
 #include "domain/DomainCoordinator.h"
@@ -117,6 +118,9 @@ void printUsage()
         "  checkpoint inspect <private-folder> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
         "  checkpoint restore <private-folder> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
         "      <new-private-root> <operation-id> --own-library [--accept-prefix] [--listener <id>]\n"
+        "  checkpoint survivor <private-folder> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
+        "      <survivor-db-file> [--expect core|history] [--accept-prefix] [--max-changes N] [--max-pending N]\n"
+        "      [--scratch <private-dir>] [--lease <lock-file>]\n"
         "  radio-genre ignore <genre> | unignore <genre> | list\n"
         "                          curate radio-only ignored folded genres (works offline)\n"
         "  radio-weights get | set <json> | save <name> | apply <name> | list | remove <name>\n"
@@ -2263,6 +2267,7 @@ int runCheckpoint(const QStringList &args)
     const auto verb = args.value(0);
     const auto directory = std::filesystem::path(QFile::encodeName(args.value(1)).constData());
     if (verb == QLatin1String("restore")) return runCheckpointRestore(args, directory);
+    if (verb == QLatin1String("survivor")) return runCheckpointSurvivor(args, directory);
     if ((verb == QLatin1String("discover") && args.size() == 2)
         || (verb == QLatin1String("inspect") && args.size() == 7))
         return runRecoveryInspection(args, directory);
@@ -2302,7 +2307,7 @@ int runCheckpoint(const QStringList &args)
             {QStringLiteral("serialized_bytes"), static_cast<qint64>(metrics.serializedBytes)}
         });
     } else {
-        return fail(QStringLiteral("Use checkpoint advance, compact, verify, discover, inspect or restore with the required arguments"));
+        return fail(QStringLiteral("Use checkpoint advance, compact, verify, discover, inspect, restore or survivor with the required arguments"));
     }
     std::printf("%s\n", QJsonDocument(output).toJson(QJsonDocument::Compact).constData());
     return 0;

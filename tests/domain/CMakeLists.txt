@@ -111,7 +111,7 @@ muzaiten_configure_executable(test_domain_survivor_caller)
 target_link_libraries(test_domain_survivor_caller PRIVATE muzaiten_domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB)
 add_test(NAME test_domain_survivor
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_survivor.py"
-        "$<TARGET_FILE:test_domain_survivor_caller>")
+        "$<TARGET_FILE:test_domain_survivor_caller>" "$<TARGET_FILE:muzaitenctl>" "$<TARGET_FILE:mdm-conform>")
 
 add_test(NAME test_domain_portable
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_portable.py"

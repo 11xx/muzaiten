@@ -45,6 +45,7 @@ enum class SurvivorItemCategory {
     Holding,
     Section,
     Trust,
+    GenreSetting,
     PortablePassage,
     OrderProposal,
     RuntimeEvent,
@@ -113,16 +114,26 @@ struct SurvivorPairState {
     bool countsDirty = false;
 };
 
+inline constexpr std::size_t maxSurvivorReportedChanges = 65536;
+inline constexpr std::size_t maxSurvivorPendingPairEvents = 4096;
+inline constexpr std::size_t maxSurvivorPendingListensPerEvent = 1024;
+
 struct SurvivorPendingPairEvent {
     std::uint64_t sequence = 0;
     std::uint64_t coreFrontier = 0;
     std::optional<std::string> commandId;
     bool hasMixedObservation = false;
     std::size_t pendingHistoryRecords = 0;
+    std::uint64_t pendingListenCount = 0;
+    bool pendingListenIdsTruncated = false;
     std::vector<std::string> pendingListenIds;
 };
 
 struct SurvivorInFlightWork {
+    std::uint64_t pendingPairEventCount = 0;
+    bool pendingPairEventsTruncated = false;
+    std::size_t maxPendingPairEvents = 0;
+    std::size_t maxPendingListensPerEvent = 0;
     std::vector<SurvivorPendingPairEvent> pendingPairEvents;
     std::uint64_t unsettledRatingPublications = 0;
     std::uint64_t pendingDeliveryAssociations = 0;
@@ -162,6 +173,7 @@ struct SurvivorChangeSummary {
     std::uint64_t olderInSurvivor = 0;
     bool truncated = false;
     bool hasForwardOnlyEvidence = false;
+    std::size_t maxReportedChanges = 0;
     auto operator<=>(const SurvivorChangeSummary &) const = default;
 };
 
@@ -175,6 +187,8 @@ struct InspectSurvivor {
     std::optional<std::filesystem::path> leaseFile;
     std::optional<std::filesystem::path> scratchDirectory;
     std::size_t maxReportedChanges = 4096;
+    std::size_t maxPendingPairEvents = 64;
+    std::size_t maxPendingListensPerEvent = 64;
 };
 
 struct SurvivorInspectionReport {

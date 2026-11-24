@@ -1,6 +1,7 @@
 #include "domain/CheckpointSurvivor.h"
 
 #include "app/StorePathChecks.h"
+#include "domain/CheckpointGenreSettings.h"
 #include "domain/CheckpointInventory.h"
 #include "domain/CorePlaylists.h"
 #include "domain/CoreSchema.h"
@@ -18,19 +19,22 @@
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QTemporaryDir>
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <charconv>
+#include <csignal>
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
 #include <map>
+#include <poll.h>
 #include <set>
 #include <sys/file.h>
+#include <sys/random.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <tuple>
 #include <unistd.h>
 
@@ -43,7 +47,6 @@ using enum RecordKind;
 namespace fs = std::filesystem;
 
 constexpr std::size_t maxWitnessBytes = 512;
-constexpr std::size_t maxReportedPendingListens = 64;
 constexpr std::size_t maxChangedFieldNames = 8;
 constexpr auto trustKind = "org.muzaiten.recovery-trust/1";
 constexpr auto archiveKind = "org.muzaiten.recovery-retired-section-row/1";
@@ -89,7 +92,7 @@ void checkStop(const std::function<bool()> &cancelled)
     if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Survivor inspection cancelled");
 }
 
-void checkLimits(const CheckpointLimits &limits)
+void checkLimits(const CheckpointLimits &limits, const InspectSurvivor &request)
 {
     const CheckpointLimits maximum;
     if (limits.pinnedTime < std::chrono::milliseconds::zero() || limits.pinnedTime > maximum.pinnedTime
@@ -99,6 +102,10 @@ void checkLimits(const CheckpointLimits &limits)
         fail(CoreErrorCode::ResourceRefused, "Survivor inspection limit exceeds the isolated caller budget");
     if (limits.scratchBytes < 64 * 1024)
         fail(CoreErrorCode::ResourceRefused, "Survivor inspection scratch limit is too small");
+    if (request.maxReportedChanges > maxSurvivorReportedChanges
+        || request.maxPendingPairEvents > maxSurvivorPendingPairEvents
+        || request.maxPendingListensPerEvent > maxSurvivorPendingListensPerEvent)
+        fail(CoreErrorCode::ResourceRefused, "Survivor inspection output cap exceeds its maximum");
 }
 
 bool overlaps(const fs::path &a, const fs::path &b)
@@ -185,19 +192,6 @@ struct SourceFootprint {
     bool operator==(const SourceFootprint &) const = default;
 };
 
-SourceFootprint captureFootprint(const fs::path &dbPath)
-{
-    const auto base = dbPath.native();
-    return {
-        statStamp(dbPath.parent_path(), true),
-        statStamp(dbPath),
-        statStamp(base + "-wal"),
-        statStamp(base + "-shm"),
-        statStamp(base + "-journal"),
-        statStamp(base + ".accepted"),
-    };
-}
-
 Descriptor acquireExistingLease(const fs::path &lockPath)
 {
     Descriptor fd(::open(lockPath.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
@@ -225,33 +219,6 @@ Descriptor acquireExistingLease(const fs::path &lockPath)
     return fd;
 }
 
-void checkPosixWriteLock(int fd, off_t start, off_t len, std::string_view detail)
-{
-    struct flock probe {};
-    probe.l_type = F_RDLCK;
-    probe.l_whence = SEEK_SET;
-    probe.l_start = start;
-    probe.l_len = len;
-    if (::fcntl(fd, F_GETLK, &probe) != 0)
-        ioFailure("Cannot check SQLite writer locks on surviving store");
-    if (probe.l_type != F_UNLCK)
-        fail(CoreErrorCode::Busy, std::string(detail));
-}
-
-Descriptor openPrivateReadOnly(const fs::path &path, struct stat &info, std::string_view label)
-{
-    Descriptor fd(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
-    if (fd.fd < 0) {
-        if (errno == ELOOP) fail(CoreErrorCode::UnsafePath, std::string(label) + " is a symbolic link");
-        if (errno == ENOENT) fail(CoreErrorCode::Unopened, std::string(label) + " does not exist");
-        ioFailure("Cannot open surviving store file");
-    }
-    if (::fstat(fd.fd, &info) != 0) ioFailure("Cannot inspect surviving store file");
-    if (!S_ISREG(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 0077) != 0 || info.st_nlink != 1)
-        fail(CoreErrorCode::UnsafePath, std::string(label) + " must be a private regular file with one link");
-    return fd;
-}
-
 std::uint32_t readBe32(const std::uint8_t *data)
 {
     return (std::uint32_t(data[0]) << 24) | (std::uint32_t(data[1]) << 16)
@@ -269,99 +236,589 @@ struct CheckedHeader {
     unsigned version;
 };
 
-CheckedHeader checkPhysicalHeader(int fd, off_t size, const std::optional<SurvivorStoreKind> &expectedStore)
-{
-    if (size == 0) fail(CoreErrorCode::Unopened, "Surviving store file is empty");
-    std::array<std::uint8_t, 100> header {};
-    std::size_t received = 0;
-    while (received < header.size()) {
-        const auto count = ::pread(fd, header.data() + received, header.size() - received,
-            static_cast<off_t>(received));
-        if (count < 0 && errno == EINTR) continue;
-        if (count < 0) ioFailure("Cannot read surviving store header");
-        if (count == 0) fail(CoreErrorCode::WrongApplication, "Surviving file is not a SQLite domain store");
-        received += static_cast<std::size_t>(count);
-    }
-    constexpr std::string_view magic("SQLite format 3\0", 16);
-    if (!std::ranges::equal(magic, std::span(header).first(16),
-            [](char a, std::uint8_t b) { return static_cast<std::uint8_t>(a) == b; }))
-        fail(CoreErrorCode::WrongApplication, "Surviving file is not a SQLite database");
-    const auto appId = readBe32(header.data() + 68);
-    const auto version = readBe32(header.data() + 60);
-    SurvivorStoreKind store;
-    if (appId == static_cast<std::uint32_t>(applicationId)) {
-        store = SurvivorStoreKind::Core;
-        if (version < static_cast<unsigned>(catalogueSchemaVersion)
-            || version > static_cast<unsigned>(schemaVersion))
-            fail(CoreErrorCode::UnknownSchema, "Unsupported surviving Core schema version");
-    } else if (appId == historyApplicationId) {
-        store = SurvivorStoreKind::History;
-        if (version < initialHistorySchemaVersion || version > historySchemaVersion)
-            fail(CoreErrorCode::UnknownSchema, "Unsupported surviving History schema version");
-    } else {
-        fail(CoreErrorCode::WrongApplication, "Surviving database belongs to another SQLite application");
-    }
-    if (expectedStore && *expectedStore != store)
-        fail(CoreErrorCode::WrongApplication, "Surviving database store kind does not match the requested store");
-    return {store, version};
-}
-
-void copyDescriptor(int sourceFd, off_t expectedSize, const fs::path &destination,
-    const std::function<bool()> &cancelled)
-{
-    Descriptor target(::open(destination.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
-    if (target.fd < 0) ioFailure("Cannot create closed working copy file");
-    std::array<std::uint8_t, 65536> buffer {};
-    off_t offset = 0;
-    while (offset < expectedSize) {
-        checkStop(cancelled);
-        const auto chunk = static_cast<std::size_t>(std::min<off_t>(
-            expectedSize - offset, static_cast<off_t>(buffer.size())));
-        const auto readCount = ::pread(sourceFd, buffer.data(), chunk, offset);
-        if (readCount < 0 && errno == EINTR) continue;
-        if (readCount < 0) ioFailure("Cannot read surviving store file");
-        if (readCount == 0) fail(CoreErrorCode::Busy, "Surviving store shrank during copy");
-        std::size_t written = 0;
-        while (written < static_cast<std::size_t>(readCount)) {
-            const auto count = ::write(target.fd, buffer.data() + written,
-                static_cast<std::size_t>(readCount) - written);
-            if (count < 0 && errno == EINTR) continue;
-            if (count <= 0) ioFailure("Cannot write closed working copy");
-            written += static_cast<std::size_t>(count);
-        }
-        offset += readCount;
-    }
-    // Verify no extra bytes appeared past expectedSize on the opened inode.
-    std::uint8_t probe = 0;
-    ssize_t extra = 0;
-    do {
-        extra = ::pread(sourceFd, &probe, 1, expectedSize);
-    } while (extra < 0 && errno == EINTR);
-    if (extra < 0) ioFailure("Cannot verify surviving store end of file");
-    if (extra > 0) fail(CoreErrorCode::Busy, "Surviving store grew during copy");
-}
-
 struct RawWitnessFile {
     bool present = false;
     bool oversized = false;
     QByteArray bytes;
 };
 
-RawWitnessFile readWitnessBytes(const fs::path &witnessPath)
+class WorkDirGuard {
+public:
+    explicit WorkDirGuard(fs::path directory) : path(std::move(directory)) {}
+    ~WorkDirGuard()
+    {
+        if (path.empty()) return;
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+    WorkDirGuard(const WorkDirGuard &) = delete;
+    WorkDirGuard &operator=(const WorkDirGuard &) = delete;
+
+    fs::path path;
+};
+
+fs::path defaultDiskBackedScratchBase(const fs::path &survivorDir, const fs::path &checkpointDir)
 {
+    const auto tryCandidate = [&](const fs::path &base, bool createParent) -> std::optional<fs::path> {
+        if (!base.is_absolute()) return std::nullopt;
+        if (createParent) {
+            if (::mkdir(base.c_str(), 0700) != 0 && errno != EEXIST) return std::nullopt;
+        }
+        struct stat parentInfo {};
+        if (::lstat(base.c_str(), &parentInfo) != 0 || !S_ISDIR(parentInfo.st_mode))
+            return std::nullopt;
+        const auto scratchDir = base / "muzaiten-survivor-scratch";
+        if (::mkdir(scratchDir.c_str(), 0700) != 0 && errno != EEXIST) return std::nullopt;
+        struct stat info {};
+        if (::lstat(scratchDir.c_str(), &info) != 0 || !S_ISDIR(info.st_mode)
+            || info.st_uid != geteuid() || (info.st_mode & 0077) != 0)
+            return std::nullopt;
+        std::error_code ec;
+        const auto canonical = fs::canonical(scratchDir, ec);
+        if (ec || canonical != scratchDir) return std::nullopt;
+        if (overlaps(canonical, survivorDir) || overlaps(canonical, checkpointDir)) return std::nullopt;
+        return canonical;
+    };
+
+    if (const auto xdgCache = qEnvironmentVariable("XDG_CACHE_HOME"); !xdgCache.isEmpty()) {
+        if (const auto chosen = tryCandidate(fs::path(QFile::encodeName(xdgCache).constData()), true))
+            return *chosen;
+    }
+    if (const auto home = qEnvironmentVariable("HOME"); !home.isEmpty()) {
+        if (const auto chosen = tryCandidate(fs::path(QFile::encodeName(home).constData()) / ".cache", true))
+            return *chosen;
+    }
+    const auto fallback = fs::path(QFile::encodeName(QDir::tempPath()).constData());
+    if (const auto chosen = tryCandidate(fallback, false)) return *chosen;
+    fail(CoreErrorCode::UnsafePath, "Cannot resolve a private scratch directory; pass --scratch explicitly");
+}
+
+std::string randomHexSuffix()
+{
+    std::array<std::uint8_t, 16> raw {};
+    std::size_t filled = 0;
+    while (filled < raw.size()) {
+        const auto count = ::getrandom(raw.data() + filled, raw.size() - filled, 0);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) ioFailure("Cannot generate private working directory name");
+        filled += static_cast<std::size_t>(count);
+    }
+    return QByteArray(reinterpret_cast<const char *>(raw.data()),
+        static_cast<qsizetype>(raw.size())).toHex().toStdString();
+}
+
+struct CaptureResult {
+    bool ok = false;
+    CoreErrorCode errorCode = CoreErrorCode::Storage;
+    char message[160] {};
+    SurvivorStoreKind store = SurvivorStoreKind::Core;
+    unsigned headerVersion = 0;
+    SourceFootprint footprint {};
+    bool witnessPresent = false;
+    bool witnessOversized = false;
+};
+
+struct CapturePaths {
+    const char *survivorDir;
+    const char *db;
+    const char *wal;
+    const char *shm;
+    const char *journal;
+    const char *witness;
+    const char *workDir;
+    const char *workDb;
+    const char *workWal;
+    const char *workJournal;
+    const char *workWitness;
+};
+
+// Async-signal-safe helpers used only inside the short-lived capture child.
+// Running file capture and SQLite read-lock guards in a dedicated child process
+// ensures close() never drops POSIX F_SETLK locks held by any unrelated SQLite
+// connection in the caller's process, and detects same-process raw SQLite writers.
+namespace capture_child {
+
+void setMessage(CaptureResult &out, const char *text) noexcept
+{
+    std::size_t i = 0;
+    for (; i + 1 < sizeof(out.message) && text[i] != '\0'; ++i) out.message[i] = text[i];
+    out.message[i] = '\0';
+}
+
+CoreErrorCode ioCode(int err) noexcept
+{
+    return (err == ENOSPC || err == EDQUOT || err == EFBIG)
+        ? CoreErrorCode::ResourceRefused : CoreErrorCode::Storage;
+}
+
+bool setFailure(CaptureResult &out, CoreErrorCode code, const char *text) noexcept
+{
+    out.ok = false;
+    out.errorCode = code;
+    setMessage(out, text);
+    return false;
+}
+
+enum class GuardStatus { Locked, Busy, IoError };
+
+GuardStatus acquireReadGuard(int fd, off_t start, off_t len) noexcept
+{
+    struct flock fl {};
+    fl.l_type = F_RDLCK;
+    fl.l_whence = SEEK_SET;
+    fl.l_start = start;
+    fl.l_len = len;
+    fl.l_pid = 0;
+#ifdef F_OFD_SETLK
+    int rc = 0;
+    do {
+        rc = ::fcntl(fd, F_OFD_SETLK, &fl);
+    } while (rc != 0 && errno == EINTR);
+    if (rc == 0) return GuardStatus::Locked;
+    if (errno == EAGAIN || errno == EACCES) return GuardStatus::Busy;
+    if (errno != EINVAL) return GuardStatus::IoError;
+#endif
+    fl.l_type = F_RDLCK;
+    fl.l_pid = 0;
+    if (::fcntl(fd, F_GETLK, &fl) != 0) return GuardStatus::IoError;
+    return fl.l_type != F_UNLCK ? GuardStatus::Busy : GuardStatus::Locked;
+}
+
+bool statStampRaw(const char *path, bool allowDir, uid_t uid, StatStamp &stamp, CaptureResult &out) noexcept
+{
+    stamp = {};
     struct stat info {};
-    if (!inspectPrivateRegular(witnessPath, "Survivor accepted-write witness")) return {};
-    Descriptor fd = openPrivateReadOnly(witnessPath, info, "Survivor accepted-write witness");
-    if (info.st_size > static_cast<off_t>(maxWitnessBytes))
-        return {true, true, {}};
+    if (::lstat(path, &info) != 0) {
+        if (errno == ENOENT) return true;
+        if (errno == ELOOP) return setFailure(out, CoreErrorCode::UnsafePath, "Survivor path uses a symbolic link");
+        return setFailure(out, ioCode(errno), "Cannot inspect survivor footprint");
+    }
+    if (allowDir) {
+        if (!S_ISDIR(info.st_mode) || info.st_uid != uid || (info.st_mode & 0077) != 0)
+            return setFailure(out, CoreErrorCode::UnsafePath, "Survivor directory is not private");
+    } else {
+        if (!S_ISREG(info.st_mode) || info.st_uid != uid || (info.st_mode & 0077) != 0 || info.st_nlink != 1)
+            return setFailure(out, CoreErrorCode::UnsafePath, "Survivor file must be a private regular file with one link");
+    }
+    stamp.present = true;
+    stamp.device = info.st_dev;
+    stamp.inode = info.st_ino;
+    stamp.size = info.st_size;
+    stamp.mtimeSec = static_cast<std::int64_t>(info.st_mtim.tv_sec);
+    stamp.mtimeNsec = static_cast<std::int64_t>(info.st_mtim.tv_nsec);
+    stamp.ctimeSec = static_cast<std::int64_t>(info.st_ctim.tv_sec);
+    stamp.ctimeNsec = static_cast<std::int64_t>(info.st_ctim.tv_nsec);
+    return true;
+}
+
+bool captureFootprintRaw(const CapturePaths &paths, uid_t uid, SourceFootprint &fp, CaptureResult &out) noexcept
+{
+    return statStampRaw(paths.survivorDir, true, uid, fp.directory, out)
+        && statStampRaw(paths.db, false, uid, fp.db, out)
+        && statStampRaw(paths.wal, false, uid, fp.wal, out)
+        && statStampRaw(paths.shm, false, uid, fp.shm, out)
+        && statStampRaw(paths.journal, false, uid, fp.journal, out)
+        && statStampRaw(paths.witness, false, uid, fp.witness, out);
+}
+
+int openPrivateReadOnlyRaw(const char *path, uid_t uid, struct stat &info, CaptureResult &out) noexcept
+{
+    const int fd = ::open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        if (errno == ELOOP) {
+            setFailure(out, CoreErrorCode::UnsafePath, "Survivor file is a symbolic link");
+        } else if (errno == ENOENT) {
+            setFailure(out, CoreErrorCode::Unopened, "Surviving store file does not exist");
+        } else {
+            setFailure(out, ioCode(errno), "Cannot open surviving store file");
+        }
+        return -1;
+    }
+    if (::fstat(fd, &info) != 0) {
+        const int err = errno;
+        ::close(fd);
+        setFailure(out, ioCode(err), "Cannot inspect surviving store file");
+        return -1;
+    }
+    if (!S_ISREG(info.st_mode) || info.st_uid != uid || (info.st_mode & 0077) != 0 || info.st_nlink != 1) {
+        ::close(fd);
+        setFailure(out, CoreErrorCode::UnsafePath, "Survivor file must be a private regular file with one link");
+        return -1;
+    }
+    return fd;
+}
+
+bool copyDescriptorRaw(int sourceFd, off_t expectedSize, const char *destination, CaptureResult &out) noexcept
+{
+    const int target = ::open(destination, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (target < 0) return setFailure(out, ioCode(errno), "Cannot create closed working copy file");
+
+    std::uint8_t buffer[65536];
+    off_t offset = 0;
+    while (offset < expectedSize) {
+        const off_t left = expectedSize - offset;
+        const std::size_t chunk = left < static_cast<off_t>(sizeof(buffer))
+            ? static_cast<std::size_t>(left) : sizeof(buffer);
+        const ssize_t readCount = ::pread(sourceFd, buffer, chunk, offset);
+        if (readCount < 0 && errno == EINTR) continue;
+        if (readCount < 0) {
+            const int err = errno;
+            ::close(target);
+            return setFailure(out, ioCode(err), "Cannot read surviving store file");
+        }
+        if (readCount == 0) {
+            ::close(target);
+            return setFailure(out, CoreErrorCode::Busy, "Surviving store shrank during copy");
+        }
+        std::size_t written = 0;
+        while (written < static_cast<std::size_t>(readCount)) {
+            const ssize_t count = ::write(target, buffer + written, static_cast<std::size_t>(readCount) - written);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) {
+                const int err = errno;
+                ::close(target);
+                return setFailure(out, ioCode(err), "Cannot write closed working copy");
+            }
+            written += static_cast<std::size_t>(count);
+        }
+        offset += readCount;
+    }
+    ::close(target);
+
+    std::uint8_t probe = 0;
+    ssize_t extra = 0;
+    do {
+        extra = ::pread(sourceFd, &probe, 1, expectedSize);
+    } while (extra < 0 && errno == EINTR);
+    if (extra < 0) return setFailure(out, ioCode(errno), "Cannot verify surviving store end of file");
+    if (extra > 0) return setFailure(out, CoreErrorCode::Busy, "Surviving store grew during copy");
+    return true;
+}
+
+bool checkPhysicalHeaderRaw(int fd, off_t size, bool hasExpected, SurvivorStoreKind expectedStore,
+    CaptureResult &out) noexcept
+{
+    if (size == 0) return setFailure(out, CoreErrorCode::Unopened, "Surviving store file is empty");
+    std::uint8_t header[100] {};
+    std::size_t received = 0;
+    while (received < sizeof(header)) {
+        const ssize_t count = ::pread(fd, header + received, sizeof(header) - received, static_cast<off_t>(received));
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0) return setFailure(out, ioCode(errno), "Cannot read surviving store header");
+        if (count == 0)
+            return setFailure(out, CoreErrorCode::WrongApplication, "Surviving file is not a SQLite domain store");
+        received += static_cast<std::size_t>(count);
+    }
+    static constexpr char magic[16] = {'S','Q','L','i','t','e',' ','f','o','r','m','a','t',' ','3','\0'};
+    for (std::size_t i = 0; i < 16; ++i) {
+        if (header[i] != static_cast<std::uint8_t>(magic[i]))
+            return setFailure(out, CoreErrorCode::WrongApplication, "Surviving file is not a SQLite database");
+    }
+    const auto appId = readBe32(header + 68);
+    const auto version = readBe32(header + 60);
+    if (appId == static_cast<std::uint32_t>(applicationId)) {
+        out.store = SurvivorStoreKind::Core;
+        if (version < static_cast<unsigned>(catalogueSchemaVersion)
+            || version > static_cast<unsigned>(schemaVersion))
+            return setFailure(out, CoreErrorCode::UnknownSchema, "Unsupported surviving Core schema version");
+    } else if (appId == historyApplicationId) {
+        out.store = SurvivorStoreKind::History;
+        if (version < initialHistorySchemaVersion || version > historySchemaVersion)
+            return setFailure(out, CoreErrorCode::UnknownSchema, "Unsupported surviving History schema version");
+    } else {
+        return setFailure(out, CoreErrorCode::WrongApplication, "Surviving database belongs to another SQLite application");
+    }
+    if (hasExpected && expectedStore != out.store)
+        return setFailure(out, CoreErrorCode::WrongApplication, "Surviving database store kind does not match the requested store");
+    out.headerVersion = version;
+    return true;
+}
+
+bool execute(const CapturePaths &paths, bool hasExpected, SurvivorStoreKind expectedStore,
+    std::uint64_t scratchLimit, uid_t uid, CaptureResult &out) noexcept
+{
+    struct stat dbInfo {};
+    const int dbFd = openPrivateReadOnlyRaw(paths.db, uid, dbInfo, out);
+    if (dbFd < 0) return false;
+    int shmFd = -1;
+    const auto closeGuards = [&]() noexcept {
+        if (shmFd >= 0) ::close(shmFd);
+        ::close(dbFd);
+    };
+
+    const auto dbGuard = acquireReadGuard(dbFd, 0x40000000, 512);
+    if (dbGuard == GuardStatus::Busy) {
+        closeGuards();
+        return setFailure(out, CoreErrorCode::Busy,
+            "Surviving store has an active SQLite writer; close it before inspecting");
+    }
+    if (dbGuard == GuardStatus::IoError) {
+        const int err = errno;
+        closeGuards();
+        return setFailure(out, ioCode(err), "Cannot check SQLite writer locks on surviving store");
+    }
+
+    struct stat shmInfo {};
+    StatStamp shmPre {};
+    if (!statStampRaw(paths.shm, false, uid, shmPre, out)) {
+        closeGuards();
+        return false;
+    }
+    if (shmPre.present) {
+        shmFd = openPrivateReadOnlyRaw(paths.shm, uid, shmInfo, out);
+        if (shmFd < 0) {
+            closeGuards();
+            return false;
+        }
+        const auto shmGuard = acquireReadGuard(shmFd, 120, 3);
+        if (shmGuard == GuardStatus::Busy) {
+            closeGuards();
+            return setFailure(out, CoreErrorCode::Busy,
+                "Surviving store WAL has an active SQLite writer or checkpointer; close it before inspecting");
+        }
+        if (shmGuard == GuardStatus::IoError) {
+            const int err = errno;
+            closeGuards();
+            return setFailure(out, ioCode(err), "Cannot check SQLite WAL locks on surviving store");
+        }
+    }
+
+    SourceFootprint before {};
+    if (!captureFootprintRaw(paths, uid, before, out)) {
+        closeGuards();
+        return false;
+    }
+    if (!before.db.present || before.db.device != dbInfo.st_dev || before.db.inode != dbInfo.st_ino) {
+        closeGuards();
+        return setFailure(out, CoreErrorCode::Busy, "Surviving store changed while acquiring read guards");
+    }
+    if (before.shm.present != (shmFd >= 0)
+        || (shmFd >= 0 && (before.shm.device != shmInfo.st_dev || before.shm.inode != shmInfo.st_ino))) {
+        closeGuards();
+        return setFailure(out, CoreErrorCode::Busy, "Surviving store WAL sidecar changed while acquiring read guards");
+    }
+
+    if (!checkPhysicalHeaderRaw(dbFd, dbInfo.st_size, hasExpected, expectedStore, out)) {
+        closeGuards();
+        return false;
+    }
+
+    const std::uint64_t dbBytes = before.db.size > 0 ? static_cast<std::uint64_t>(before.db.size) : 0;
+    const std::uint64_t walBytes = before.wal.size > 0 ? static_cast<std::uint64_t>(before.wal.size) : 0;
+    const std::uint64_t journalBytes = before.journal.size > 0 ? static_cast<std::uint64_t>(before.journal.size) : 0;
+    if (dbBytes > scratchLimit || walBytes > scratchLimit - dbBytes
+        || journalBytes > scratchLimit - dbBytes - walBytes) {
+        closeGuards();
+        return setFailure(out, CoreErrorCode::ResourceRefused,
+            "Surviving store footprint exceeds the scratch copy limit");
+    }
+
+    if (::mkdir(paths.workDir, 0700) != 0) {
+        const int err = errno;
+        closeGuards();
+        return setFailure(out, ioCode(err), "Cannot create private working directory for survivor inspection");
+    }
+
+    if (!copyDescriptorRaw(dbFd, dbInfo.st_size, paths.workDb, out)) {
+        closeGuards();
+        return false;
+    }
+    if (before.wal.present) {
+        struct stat walInfo {};
+        const int walFd = openPrivateReadOnlyRaw(paths.wal, uid, walInfo, out);
+        if (walFd < 0) {
+            closeGuards();
+            return false;
+        }
+        const bool sameWal = (walInfo.st_dev == before.wal.device && walInfo.st_ino == before.wal.inode
+            && walInfo.st_size == before.wal.size);
+        const bool copied = sameWal && copyDescriptorRaw(walFd, walInfo.st_size, paths.workWal, out);
+        ::close(walFd);
+        if (!sameWal) {
+            closeGuards();
+            return setFailure(out, CoreErrorCode::Busy, "Surviving store WAL changed during copy");
+        }
+        if (!copied) {
+            closeGuards();
+            return false;
+        }
+    }
+    if (before.journal.present) {
+        struct stat journalInfo {};
+        const int journalFd = openPrivateReadOnlyRaw(paths.journal, uid, journalInfo, out);
+        if (journalFd < 0) {
+            closeGuards();
+            return false;
+        }
+        const bool sameJournal = (journalInfo.st_dev == before.journal.device
+            && journalInfo.st_ino == before.journal.inode && journalInfo.st_size == before.journal.size);
+        const bool copied = sameJournal && copyDescriptorRaw(journalFd, journalInfo.st_size, paths.workJournal, out);
+        ::close(journalFd);
+        if (!sameJournal) {
+            closeGuards();
+            return setFailure(out, CoreErrorCode::Busy, "Surviving store journal changed during copy");
+        }
+        if (!copied) {
+            closeGuards();
+            return false;
+        }
+    }
+    if (before.witness.present) {
+        struct stat witnessInfo {};
+        const int witnessFd = openPrivateReadOnlyRaw(paths.witness, uid, witnessInfo, out);
+        if (witnessFd < 0) {
+            closeGuards();
+            return false;
+        }
+        const bool sameWitness = (witnessInfo.st_dev == before.witness.device
+            && witnessInfo.st_ino == before.witness.inode && witnessInfo.st_size == before.witness.size);
+        if (!sameWitness) {
+            ::close(witnessFd);
+            closeGuards();
+            return setFailure(out, CoreErrorCode::Busy, "Survivor accepted-write witness changed during copy");
+        }
+        out.witnessPresent = true;
+        if (witnessInfo.st_size > static_cast<off_t>(maxWitnessBytes)) {
+            out.witnessOversized = true;
+            ::close(witnessFd);
+        } else {
+            const bool copied = copyDescriptorRaw(witnessFd, witnessInfo.st_size, paths.workWitness, out);
+            ::close(witnessFd);
+            if (!copied) {
+                closeGuards();
+                return false;
+            }
+        }
+    }
+
+    SourceFootprint after {};
+    if (!captureFootprintRaw(paths, uid, after, out)) {
+        closeGuards();
+        return false;
+    }
+    closeGuards();
+    if (!(before == after)) {
+        return setFailure(out, CoreErrorCode::Busy,
+            "Surviving store changed while building its closed working copy");
+    }
+
+    out.footprint = before;
+    out.ok = true;
+    return true;
+}
+
+void writeAllAndExit(int writeFd, const CaptureResult &res) noexcept
+{
+    const auto *ptr = reinterpret_cast<const std::uint8_t *>(&res);
+    std::size_t sent = 0;
+    while (sent < sizeof(res)) {
+        const ssize_t n = ::write(writeFd, ptr + sent, sizeof(res) - sent);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        sent += static_cast<std::size_t>(n);
+    }
+    ::close(writeFd);
+    ::_exit(0);
+}
+
+} // namespace capture_child
+
+CaptureResult captureClosedWorkingCopy(const fs::path &survivorPath, const fs::path &workDir,
+    const std::optional<SurvivorStoreKind> &expectedStore, std::uint64_t scratchLimit,
+    const std::function<bool()> &cancelled)
+{
+    const std::string dirStr = survivorPath.parent_path().native();
+    const std::string dbStr = survivorPath.native();
+    const std::string walStr = dbStr + "-wal";
+    const std::string shmStr = dbStr + "-shm";
+    const std::string journalStr = dbStr + "-journal";
+    const std::string witnessStr = dbStr + ".accepted";
+    const std::string workDirStr = workDir.native();
+    const std::string workDbStr = (workDir / "store.sqlite").native();
+    const std::string workWalStr = workDbStr + "-wal";
+    const std::string workJournalStr = workDbStr + "-journal";
+    const std::string workWitnessStr = workDbStr + ".accepted";
+
+    const CapturePaths paths{
+        dirStr.c_str(), dbStr.c_str(), walStr.c_str(), shmStr.c_str(), journalStr.c_str(), witnessStr.c_str(),
+        workDirStr.c_str(), workDbStr.c_str(), workWalStr.c_str(), workJournalStr.c_str(), workWitnessStr.c_str(),
+    };
+    const bool hasExpected = expectedStore.has_value();
+    const SurvivorStoreKind expectedKind = expectedStore.value_or(SurvivorStoreKind::Core);
+    const uid_t uid = ::geteuid();
+
+    int pipeFds[2] {-1, -1};
+    if (::pipe2(pipeFds, O_CLOEXEC) != 0) ioFailure("Cannot create closed working-copy capture pipe");
+    Descriptor readEnd(pipeFds[0]);
+    Descriptor writeEnd(pipeFds[1]);
+
+    const pid_t pid = ::fork();
+    if (pid < 0) ioFailure("Cannot start closed working-copy capture process");
+    if (pid == 0) {
+        ::close(pipeFds[0]);
+        CaptureResult res {};
+        capture_child::execute(paths, hasExpected, expectedKind, scratchLimit, uid, res);
+        capture_child::writeAllAndExit(pipeFds[1], res);
+    }
+    writeEnd = Descriptor{};
+
+    CaptureResult result {};
+    auto *dst = reinterpret_cast<std::uint8_t *>(&result);
+    std::size_t received = 0;
+    const auto reap = [&] {
+        int status = 0;
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        return status;
+    };
+
+    while (received < sizeof(result)) {
+        if (cancelled && cancelled()) {
+            ::kill(pid, SIGKILL);
+            reap();
+            fail(CoreErrorCode::Cancelled, "Survivor inspection cancelled");
+        }
+        struct pollfd pfd {readEnd.fd, POLLIN | POLLHUP | POLLERR, 0};
+        const int ready = ::poll(&pfd, 1, 25);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            ::kill(pid, SIGKILL);
+            reap();
+            ioFailure("Cannot monitor closed working-copy capture");
+        }
+        if (ready == 0) continue;
+        const ssize_t n = ::read(readEnd.fd, dst + received, sizeof(result) - received);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+            ::kill(pid, SIGKILL);
+            reap();
+            ioFailure("Cannot read closed working-copy capture result");
+        }
+        if (n == 0) break;
+        received += static_cast<std::size_t>(n);
+    }
+    const int status = reap();
+    if (received != sizeof(result) || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        fail(CoreErrorCode::Storage, "Closed working-copy capture terminated unexpectedly");
+    if (!result.ok) fail(result.errorCode, result.message);
+    return result;
+}
+
+RawWitnessFile readCopiedWitness(const fs::path &copiedWitnessPath, bool present, bool oversized)
+{
+    if (!present) return {};
+    if (oversized) return {true, true, {}};
+    Descriptor fd(::open(copiedWitnessPath.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+    if (fd.fd < 0) ioFailure("Cannot open copied accepted-write witness");
+    struct stat info {};
+    if (::fstat(fd.fd, &info) != 0) ioFailure("Cannot inspect copied accepted-write witness");
+    if (info.st_size > static_cast<off_t>(maxWitnessBytes)) return {true, true, {}};
     QByteArray data(static_cast<qsizetype>(info.st_size), '\0');
     std::size_t received = 0;
     while (received < static_cast<std::size_t>(info.st_size)) {
         const auto count = ::pread(fd.fd, data.data() + received,
             static_cast<std::size_t>(info.st_size) - received, static_cast<off_t>(received));
         if (count < 0 && errno == EINTR) continue;
-        if (count < 0) ioFailure("Cannot read survivor accepted-write witness");
-        if (count == 0) fail(CoreErrorCode::Busy, "Survivor accepted-write witness changed during inspection");
+        if (count <= 0) ioFailure("Cannot read copied accepted-write witness");
         received += static_cast<std::size_t>(count);
     }
     return {true, false, std::move(data)};
@@ -658,8 +1115,9 @@ SurvivorWitnessReport inspectWitness(const Database &db, const SurvivorIdentity 
     return report;
 }
 
-void inspectCorePairAndInFlight(const Database &db, int version, SurvivorPairState &pair,
-    SurvivorInFlightWork &inFlight, std::vector<std::string> &divergenceReasons)
+void inspectCorePairAndInFlight(const Database &db, int version, std::size_t maxPendingEvents,
+    std::size_t maxPendingListens, SurvivorPairState &pair, SurvivorInFlightWork &inFlight,
+    std::vector<std::string> &divergenceReasons, const std::function<bool()> &cancelled)
 {
     if (version >= pairSchemaVersion) {
         const auto admitted = pragma(db, "SELECT COALESCE(max(seq),0) FROM ops_pair_event");
@@ -681,36 +1139,49 @@ void inspectCorePairAndInFlight(const Database &db, int version, SurvivorPairSta
             divergenceReasons.push_back("Core has pair events without ops_pair_progress");
         }
 
-        Query pending(db, R"(SELECT seq,core_frontier,command_id,request FROM ops_pair_event
-            WHERE state=0 ORDER BY seq)");
-        while (pending.next()) {
-            SurvivorPendingPairEvent item;
-            item.sequence = static_cast<std::uint64_t>(pending.integer(0));
-            item.coreFrontier = static_cast<std::uint64_t>(std::max<RowId>(0, pending.integer(1)));
-            if (!pending.null(2)) item.commandId = std::string(pending.text(2));
-            if (!pending.null(3)) {
-                item.hasMixedObservation = true;
-                try {
-                    const auto request = decodeRecord(pending.bytes(3), 4 * CatalogueBatch::maxBytes);
-                    const auto &historyItems = items(member(request, "history"));
-                    item.pendingHistoryRecords = historyItems.size();
-                    for (const auto &entry : historyItems) {
-                        const auto *parts = get<Value::Array>(&entry);
-                        if (!parts || parts->size() != 2) continue;
-                        if (asText((*parts)[0]) != "listen") continue;
-                        const auto *raw = get<Bytes>(&(*parts)[1]);
-                        if (!raw) continue;
-                        const auto listenBody = decodeRecord(*raw, CatalogueBatch::maxRecordBytes);
-                        const auto listenId = textMember(listenBody, "id");
-                        if (!listenId.empty() && item.pendingListenIds.size() < maxReportedPendingListens)
-                            item.pendingListenIds.emplace_back(listenId);
+        const auto pendingCount = pragma(db, "SELECT count(*) FROM ops_pair_event WHERE state=0");
+        inFlight.pendingPairEventCount = pendingCount > 0 ? static_cast<std::uint64_t>(pendingCount) : 0;
+        inFlight.pendingPairEventsTruncated = inFlight.pendingPairEventCount > maxPendingEvents;
+
+        if (maxPendingEvents > 0 && inFlight.pendingPairEventCount > 0) {
+            Query pending(db, R"(SELECT seq,core_frontier,command_id,request FROM ops_pair_event
+                WHERE state=0 ORDER BY seq LIMIT ?1)", static_cast<RowId>(maxPendingEvents));
+            while (pending.next()) {
+                checkStop(cancelled);
+                SurvivorPendingPairEvent item;
+                item.sequence = static_cast<std::uint64_t>(pending.integer(0));
+                item.coreFrontier = static_cast<std::uint64_t>(std::max<RowId>(0, pending.integer(1)));
+                if (!pending.null(2)) item.commandId = std::string(pending.text(2));
+                if (!pending.null(3)) {
+                    item.hasMixedObservation = true;
+                    try {
+                        const auto request = decodeRecord(pending.bytes(3), 4 * CatalogueBatch::maxBytes);
+                        const auto &historyItems = items(member(request, "history"));
+                        item.pendingHistoryRecords = historyItems.size();
+                        for (const auto &entry : historyItems) {
+                            checkStop(cancelled);
+                            const auto *parts = get<Value::Array>(&entry);
+                            if (!parts || parts->size() != 2) continue;
+                            if (asText((*parts)[0]) != "listen") continue;
+                            const auto *raw = get<Bytes>(&(*parts)[1]);
+                            if (!raw) continue;
+                            const auto listenBody = decodeRecord(*raw, CatalogueBatch::maxRecordBytes);
+                            const auto listenId = textMember(listenBody, "id");
+                            if (!listenId.empty()) {
+                                ++item.pendingListenCount;
+                                if (item.pendingListenIds.size() < maxPendingListens)
+                                    item.pendingListenIds.emplace_back(listenId);
+                                else
+                                    item.pendingListenIdsTruncated = true;
+                            }
+                        }
+                    } catch (const CodecError &) {
+                        divergenceReasons.push_back("Pending Core pair event " + std::to_string(item.sequence)
+                            + " carries a malformed mixed-observation payload");
                     }
-                } catch (const CodecError &) {
-                    divergenceReasons.push_back("Pending Core pair event " + std::to_string(item.sequence)
-                        + " carries a malformed mixed-observation payload");
                 }
+                inFlight.pendingPairEvents.push_back(std::move(item));
             }
-            inFlight.pendingPairEvents.push_back(std::move(item));
         }
     }
     if (version >= ratingIntentSchemaVersion) {
@@ -872,9 +1343,15 @@ bool isRecoveryOrDeliveryExt(const Value &body)
     return extKind.starts_with("org.muzaiten.recovery-") || extKind == "org.muzaiten.delivery-obligation/1";
 }
 
+Database openSeededScratch(const fs::path &file)
+{
+    seedDatabase(file, true);
+    return Database(file, true);
+}
+
 class ScratchCompare {
 public:
-    explicit ScratchCompare(std::uint64_t budget)
+    ScratchCompare(const fs::path &file, std::uint64_t budget) : db(openSeededScratch(file))
     {
         db.exec("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-8192; PRAGMA temp_store=FILE");
         const auto pages = budget / static_cast<std::uint64_t>(pragma(db, "PRAGMA page_size"));
@@ -1096,11 +1573,13 @@ void upsertFact(const Database &scratchDb, ScratchCompare::Side side, RecordKind
         static_cast<RowId>(side), static_cast<RowId>(kind), key, body);
 }
 
-void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store, const std::function<bool()> &cancelled)
+void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store,
+    std::optional<GenreSettings> &cutGenreSettings, const std::function<bool()> &cancelled)
 {
     Transaction tx(scratch.db);
     Query rows(scratch.db, "SELECT segment,kind,id,owner,body FROM cut_incoming ORDER BY pos");
     RowId latestTrustSegment = -1;
+    std::optional<RowId> latestGenreSegment;
     while (rows.next()) {
         checkStop(cancelled);
         const auto seg = rows.integer(0);
@@ -1112,6 +1591,15 @@ void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store, const 
         if (kind == Ext) {
             const auto body = decodeRecord(raw);
             const auto extName = textMember(body, "kind");
+            if (extName == checkpointGenreSettingsKind) {
+                if (store == SurvivorStoreKind::Core) {
+                    if (latestGenreSegment && *latestGenreSegment == seg)
+                        fail(CoreErrorCode::Rejected, "Invalid checkpoint genre settings extension");
+                    cutGenreSettings = decodeCheckpointGenreSettings(body);
+                    latestGenreSegment = seg;
+                }
+                continue;
+            }
             if (extName == trustKind) {
                 if (store == SurvivorStoreKind::Core && seg >= latestTrustSegment) {
                     latestTrustSegment = seg;
@@ -1237,8 +1725,10 @@ void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store, const 
 
 void collectCoreSurvivor(const Database &core, int version, ScratchCompare &scratch,
     std::uint64_t survivorFrontier, std::uint64_t cutCoreFrontier, std::string_view coreOrigin,
-    const std::function<bool()> &cancelled)
+    std::optional<GenreSettings> &survGenreSettings, const std::function<bool()> &cancelled)
 {
+    if (version >= genreSettingsSchemaVersion)
+        survGenreSettings = readGenreSettings(core);
     Transaction tx(scratch.db);
     Query records(core, R"(SELECT r.kind,i.public_id,r.body FROM record r
         CROSS JOIN identity i ON i.rid=r.rid ORDER BY r.rid)");
@@ -1458,7 +1948,8 @@ void collectHistorySurvivor(const Database &history, int version, ScratchCompare
     tx.commit();
 }
 
-void recordChange(SurvivorInspectionReport &report, std::size_t maxChanges, SurvivorChange change)
+void recordChange(SurvivorInspectionReport &report, std::size_t maxChanges, SurvivorChange change,
+    bool forceForwardOnly = false)
 {
     switch (change.kind) {
     case SurvivorChangeKind::Added: ++report.summary.added; break;
@@ -1468,16 +1959,119 @@ void recordChange(SurvivorInspectionReport &report, std::size_t maxChanges, Surv
     case SurvivorChangeKind::MissingFromSurvivor: ++report.summary.missingFromSurvivor; break;
     case SurvivorChangeKind::OlderInSurvivor: ++report.summary.olderInSurvivor; break;
     }
-    if (change.kind == SurvivorChangeKind::Disclosed
+    if (forceForwardOnly
+        || change.kind == SurvivorChangeKind::Disclosed
         || (change.kind == SurvivorChangeKind::Added
-            && !(change.category == SurvivorItemCategory::Trust && change.detail == "basis=user"))
+            && !(change.category == SurvivorItemCategory::Trust && change.detail == "basis=user")
+            && change.category != SurvivorItemCategory::GenreSetting)
         || (change.kind == SurvivorChangeKind::Changed
             && change.category != SurvivorItemCategory::Section
-            && change.category != SurvivorItemCategory::OrderProposal)) {
+            && change.category != SurvivorItemCategory::OrderProposal
+            && change.category != SurvivorItemCategory::GenreSetting)) {
         report.summary.hasForwardOnlyEvidence = true;
     }
     if (report.changes.size() < maxChanges) report.changes.push_back(std::move(change));
     else report.summary.truncated = true;
+}
+
+void diffCoreGenreSettings(const std::optional<GenreSettings> &cutSettings,
+    const std::optional<GenreSettings> &survSettings, SurvivorInspectionReport &report,
+    std::size_t maxChanges, const std::function<bool()> &cancelled)
+{
+    if (!cutSettings && !survSettings) return;
+    if (cutSettings && !survSettings) {
+        auto aliases = cutSettings->aliases.keys();
+        auto ignored = cutSettings->ignored.values();
+        std::ranges::sort(aliases);
+        std::ranges::sort(ignored);
+        for (const auto &alias : aliases) {
+            checkStop(cancelled);
+            recordChange(report, maxChanges, {SurvivorItemCategory::GenreSetting,
+                SurvivorChangeKind::MissingFromSurvivor, "genre-alias", alias.toStdString(),
+                "protected genre alias absent from survivor (-> "
+                    + cutSettings->aliases.value(alias).toStdString() + ")"});
+        }
+        for (const auto &genre : ignored) {
+            checkStop(cancelled);
+            recordChange(report, maxChanges, {SurvivorItemCategory::GenreSetting,
+                SurvivorChangeKind::MissingFromSurvivor, "ignored-radio-genre", genre.toStdString(),
+                "protected ignored radio genre absent from survivor"});
+        }
+        if (aliases.isEmpty() && ignored.isEmpty()) {
+            recordChange(report, maxChanges, {SurvivorItemCategory::GenreSetting,
+                SurvivorChangeKind::OlderInSurvivor, "genre-settings", "ops_genre_settings",
+                "explicit empty genre settings absent from survivor"});
+        }
+        return;
+    }
+    if (!cutSettings && survSettings) {
+        // ops_genre_settings existence is monotonic once created, so a survivor
+        // carrying a settings snapshot when the cut never had one is forward-only.
+        auto aliases = survSettings->aliases.keys();
+        auto ignored = survSettings->ignored.values();
+        std::ranges::sort(aliases);
+        std::ranges::sort(ignored);
+        for (const auto &alias : aliases) {
+            checkStop(cancelled);
+            recordChange(report, maxChanges, {SurvivorItemCategory::GenreSetting,
+                SurvivorChangeKind::Added, "genre-alias", alias.toStdString(),
+                "-> " + survSettings->aliases.value(alias).toStdString()}, true);
+        }
+        for (const auto &genre : ignored) {
+            checkStop(cancelled);
+            recordChange(report, maxChanges, {SurvivorItemCategory::GenreSetting,
+                SurvivorChangeKind::Added, "ignored-radio-genre", genre.toStdString(),
+                "ignored in radio"}, true);
+        }
+        if (aliases.isEmpty() && ignored.isEmpty()) {
+            recordChange(report, maxChanges, {SurvivorItemCategory::GenreSetting,
+                SurvivorChangeKind::Changed, "genre-settings", "ops_genre_settings",
+                "explicit empty genre settings (absent in cut)"}, true);
+        }
+        return;
+    }
+
+    std::set<QString> aliasKeys;
+    for (auto it = cutSettings->aliases.cbegin(); it != cutSettings->aliases.cend(); ++it)
+        aliasKeys.insert(it.key());
+    for (auto it = survSettings->aliases.cbegin(); it != survSettings->aliases.cend(); ++it)
+        aliasKeys.insert(it.key());
+    for (const auto &alias : aliasKeys) {
+        checkStop(cancelled);
+        const auto inCut = cutSettings->aliases.constFind(alias);
+        const auto inSurv = survSettings->aliases.constFind(alias);
+        if (inCut == cutSettings->aliases.cend()) {
+            recordChange(report, maxChanges, {SurvivorItemCategory::GenreSetting,
+                SurvivorChangeKind::Added, "genre-alias", alias.toStdString(),
+                "-> " + inSurv.value().toStdString()});
+        } else if (inSurv == survSettings->aliases.cend()) {
+            recordChange(report, maxChanges, {SurvivorItemCategory::GenreSetting,
+                SurvivorChangeKind::Removed, "genre-alias", alias.toStdString(),
+                "removed (was -> " + inCut.value().toStdString() + ")"});
+        } else if (inCut.value() != inSurv.value()) {
+            recordChange(report, maxChanges, {SurvivorItemCategory::GenreSetting,
+                SurvivorChangeKind::Changed, "genre-alias", alias.toStdString(),
+                inCut.value().toStdString() + " -> " + inSurv.value().toStdString()});
+        }
+    }
+
+    std::set<QString> ignoredKeys;
+    for (const auto &genre : cutSettings->ignored) ignoredKeys.insert(genre);
+    for (const auto &genre : survSettings->ignored) ignoredKeys.insert(genre);
+    for (const auto &genre : ignoredKeys) {
+        checkStop(cancelled);
+        const bool inCut = cutSettings->ignored.contains(genre);
+        const bool inSurv = survSettings->ignored.contains(genre);
+        if (!inCut && inSurv) {
+            recordChange(report, maxChanges, {SurvivorItemCategory::GenreSetting,
+                SurvivorChangeKind::Added, "ignored-radio-genre", genre.toStdString(),
+                "ignored in radio"});
+        } else if (inCut && !inSurv) {
+            recordChange(report, maxChanges, {SurvivorItemCategory::GenreSetting,
+                SurvivorChangeKind::Removed, "ignored-radio-genre", genre.toStdString(),
+                "unignored in radio"});
+        }
+    }
 }
 
 bool listenEquivalentThroughFallback(const Database &scratchDb, std::string_view listenId,
@@ -1904,9 +2498,9 @@ void populateUncertainties(SurvivorInspectionReport &report, bool lineageMatched
         addUncertainty(report, SurvivorUncertaintyKind::HotJournalRolledBack,
             "Retained rollback journal was rolled back inside the closed working copy; uncommitted work was lost");
     }
-    if (!report.inFlight.pendingPairEvents.empty()) {
+    if (report.inFlight.pendingPairEventCount > 0) {
         addUncertainty(report, SurvivorUncertaintyKind::InFlightPairWork,
-            "Surviving Core holds " + std::to_string(report.inFlight.pendingPairEvents.size())
+            "Surviving Core holds " + std::to_string(report.inFlight.pendingPairEventCount)
             + " unsettled cross-store pair event(s); whether the missing History store applied them cannot be established");
     }
     if (isCore && report.pair.quarantined.value_or(0) > 0) {
@@ -1957,7 +2551,7 @@ void populateUncertainties(SurvivorInspectionReport &report, bool lineageMatched
 SurvivorInspectionReport runInspection(const InspectSurvivor &request, CheckpointLimits limits,
     const std::function<bool()> &cancelled)
 {
-    checkLimits(limits);
+    checkLimits(limits, request);
     checkStop(cancelled);
     if (request.survivorFile.empty() || !request.survivorFile.is_absolute() || !request.survivorFile.has_filename())
         fail(CoreErrorCode::UnsafePath, "Survivor database path must be absolute and name a regular file");
@@ -1969,15 +2563,18 @@ SurvivorInspectionReport runInspection(const InspectSurvivor &request, Checkpoin
     if (overlaps(survivorDir, checkpointDir))
         fail(CoreErrorCode::UnsafePath, "Survivor directory overlaps the checkpoint directory");
     checkNotOrdinaryProfile(survivorDir);
+    if (!inspectPrivateRegular(survivorPath, "Survivor database"))
+        fail(CoreErrorCode::Unopened, "Surviving store database file does not exist");
 
-    std::optional<fs::path> scratchBase;
+    fs::path scratchBase;
     if (request.scratchDirectory) {
         scratchBase = requirePrivateDirectory(*request.scratchDirectory, "Scratch directory");
-        if (overlaps(*scratchBase, survivorDir) || overlaps(*scratchBase, checkpointDir))
+        if (overlaps(scratchBase, survivorDir) || overlaps(scratchBase, checkpointDir))
             fail(CoreErrorCode::UnsafePath, "Scratch directory overlaps the survivor or checkpoint directory");
+    } else {
+        scratchBase = defaultDiskBackedScratchBase(survivorDir, checkpointDir);
     }
 
-    // Check actual writer ownership before creating any closed working copy.
     std::vector<fs::path> leaseCandidates;
     if (request.leaseFile) {
         if (!request.leaseFile->is_absolute() || !request.leaseFile->has_filename())
@@ -1988,75 +2585,51 @@ SurvivorInspectionReport runInspection(const InspectSurvivor &request, Checkpoin
     }
     leaseCandidates.push_back(survivorPath.native() + ".lock");
 
-    std::vector<Descriptor> heldLeases;
+    // Fast non-holding probe so active Muzaiten writers fail immediately without
+    // reading checkpoint chains or holding leases across chain verification.
     for (const auto &candidate : leaseCandidates) {
         auto lock = acquireExistingLease(candidate);
-        if (lock.fd >= 0) heldLeases.push_back(std::move(lock));
+        (void)lock;
     }
 
-    const auto beforeFootprint = captureFootprint(survivorPath);
-    if (!beforeFootprint.db.present)
-        fail(CoreErrorCode::Unopened, "Surviving store database file does not exist");
-
-    struct stat dbInfo {};
-    Descriptor dbFd = openPrivateReadOnly(survivorPath, dbInfo, "Survivor database");
-    checkPosixWriteLock(dbFd.fd, 0x40000000, 512,
-        "Surviving store has an active SQLite writer; close it before inspecting");
-    if (beforeFootprint.shm.present) {
-        struct stat shmInfo {};
-        Descriptor shmFd = openPrivateReadOnly(survivorPath.native() + "-shm", shmInfo, "Survivor SHM sidecar");
-        checkPosixWriteLock(shmFd.fd, 120, 3,
-            "Surviving store WAL has an active SQLite writer or checkpointer; close it before inspecting");
-    }
-
-    const auto checkedHeader = checkPhysicalHeader(dbFd.fd, dbInfo.st_size, request.expectedStore);
-    const std::uint64_t dbBytes = static_cast<std::uint64_t>(std::max<off_t>(0, beforeFootprint.db.size));
-    const std::uint64_t walBytes = static_cast<std::uint64_t>(std::max<off_t>(0, beforeFootprint.wal.size));
-    const std::uint64_t journalBytes = static_cast<std::uint64_t>(std::max<off_t>(0, beforeFootprint.journal.size));
-    if (dbBytes > limits.scratchBytes || walBytes > limits.scratchBytes - dbBytes
-        || journalBytes > limits.scratchBytes - dbBytes - walBytes)
-        fail(CoreErrorCode::ResourceRefused, "Surviving store footprint exceeds the scratch copy limit");
-
-    // Verify the checkpoint cut before allocating a working copy so bad cuts fail fast and cleanly.
+    // Verify the checkpoint cut with no writer lease held.
     auto cut = checkedResult(inspectCheckpoint(checkpointDir, request.lineage, request.point, limits, cancelled));
     if ((cut.kind == CheckpointPointKind::Prefix || !cut.unrecoveredSuffix.empty()) && !request.acceptPrefix)
         fail(CoreErrorCode::Rejected,
             "Survivor inspection cut omits a checkpoint suffix. Acknowledge the prefix explicitly");
 
     checkStop(cancelled);
-    const auto templateDir = scratchBase
-        ? QFile::decodeName((*scratchBase / ".muzaiten-survivor-XXXXXX").c_str())
-        : QDir::tempPath() + QStringLiteral("/.muzaiten-survivor-XXXXXX");
-    QTemporaryDir workArea(templateDir);
-    if (!workArea.isValid()) ioFailure("Cannot create private working directory for survivor inspection");
-    const fs::path workDir = QFile::encodeName(workArea.path()).toStdString();
-    if (::chmod(workDir.c_str(), 0700) != 0) ioFailure("Cannot tighten permissions on survivor working directory");
+    const fs::path workDir = scratchBase / (".muzaiten-survivor-" + randomHexSuffix());
+    WorkDirGuard workGuard(workDir);
 
+    CaptureResult captured;
+    {
+        std::vector<Descriptor> heldLeases;
+        for (const auto &candidate : leaseCandidates) {
+            auto lock = acquireExistingLease(candidate);
+            if (lock.fd >= 0) heldLeases.push_back(std::move(lock));
+        }
+        captured = captureClosedWorkingCopy(survivorPath, workDir, request.expectedStore,
+            limits.scratchBytes, cancelled);
+        heldLeases.clear();
+    }
+
+    const auto &beforeFootprint = captured.footprint;
+    const CheckedHeader checkedHeader{captured.store, captured.headerVersion};
+    const std::uint64_t dbBytes = static_cast<std::uint64_t>(std::max<off_t>(0, beforeFootprint.db.size));
+    const std::uint64_t walBytes = static_cast<std::uint64_t>(std::max<off_t>(0, beforeFootprint.wal.size));
+    const std::uint64_t journalBytes = static_cast<std::uint64_t>(std::max<off_t>(0, beforeFootprint.journal.size));
     const auto workDbPath = workDir / "store.sqlite";
-    copyDescriptor(dbFd.fd, dbInfo.st_size, workDbPath, cancelled);
-    if (beforeFootprint.wal.present) {
-        struct stat walInfo {};
-        Descriptor walFd = openPrivateReadOnly(survivorPath.native() + "-wal", walInfo, "Survivor WAL");
-        copyDescriptor(walFd.fd, walInfo.st_size, workDbPath.native() + "-wal", cancelled);
-    }
-    if (beforeFootprint.journal.present) {
-        struct stat journalInfo {};
-        Descriptor journalFd = openPrivateReadOnly(survivorPath.native() + "-journal", journalInfo, "Survivor journal");
-        copyDescriptor(journalFd.fd, journalInfo.st_size, workDbPath.native() + "-journal", cancelled);
-    }
-    const auto rawWitness = readWitnessBytes(survivorPath.native() + ".accepted");
-
-    // Confirm nothing in the source directory changed while we copied it, then release leases.
-    const auto afterFootprint = captureFootprint(survivorPath);
-    if (!(beforeFootprint == afterFootprint))
-        fail(CoreErrorCode::Busy, "Surviving store changed while building its closed working copy");
-    dbFd = Descriptor{};
-    heldLeases.clear();
+    const auto rawWitness = readCopiedWitness(workDbPath.native() + ".accepted",
+        captured.witnessPresent, captured.witnessOversized);
 
     SurvivorInspectionReport report;
     report.cut = std::move(cut);
     report.splicePermitted = false;
     report.closedWorkingCopyUsed = true;
+    report.summary.maxReportedChanges = request.maxReportedChanges;
+    report.inFlight.maxPendingPairEvents = request.maxPendingPairEvents;
+    report.inFlight.maxPendingListensPerEvent = request.maxPendingListensPerEvent;
     const auto peerPath = survivorDir / (checkedHeader.store == SurvivorStoreKind::Core
         ? "history.sqlite" : "core.sqlite");
     struct stat peerStat {};
@@ -2096,7 +2669,8 @@ SurvivorInspectionReport runInspection(const InspectSurvivor &request, Checkpoin
 
     if (checkedHeader.store == SurvivorStoreKind::Core)
         inspectCorePairAndInFlight(workingDb, report.survivor.schemaVersion,
-            report.pair, report.inFlight, report.divergenceReasons);
+            request.maxPendingPairEvents, request.maxPendingListensPerEvent,
+            report.pair, report.inFlight, report.divergenceReasons, cancelled);
     else
         inspectHistoryPairAndInFlight(workingDb, report.survivor.schemaVersion, report.survivor.frontier,
             report.pair, report.inFlight, report.divergenceReasons);
@@ -2148,7 +2722,7 @@ SurvivorInspectionReport runInspection(const InspectSurvivor &request, Checkpoin
     const auto compareBudget = limits.scratchBytes - dbBytes - walBytes - journalBytes;
     if (compareBudget < 64 * 1024)
         fail(CoreErrorCode::ResourceRefused, "Remaining scratch budget is too small to compare survivor contents");
-    ScratchCompare scratch(compareBudget);
+    ScratchCompare scratch(workDir / "compare.sqlite", compareBudget);
     {
         Transaction tx(scratch.db);
         CutCollector collector(scratch, cancelled);
@@ -2156,14 +2730,18 @@ SurvivorInspectionReport runInspection(const InspectSurvivor &request, Checkpoin
             throw Failure{std::move(read.error())};
         tx.commit();
     }
-    projectCutForStore(scratch, report.survivor.store, cancelled);
+    std::optional<GenreSettings> cutGenreSettings;
+    projectCutForStore(scratch, report.survivor.store, cutGenreSettings, cancelled);
 
     if (checkedHeader.store == SurvivorStoreKind::Core) {
+        std::optional<GenreSettings> survGenreSettings;
         collectCoreSurvivor(workingDb, report.survivor.schemaVersion, scratch,
-            report.survivor.frontier, report.cut.manifest.cut.coreFrontier, report.survivor.coreOrigin, cancelled);
+            report.survivor.frontier, report.cut.manifest.cut.coreFrontier, report.survivor.coreOrigin,
+            survGenreSettings, cancelled);
         diffSharedFacts(scratch, SurvivorStoreKind::Core, report, request.maxReportedChanges, cancelled);
         diffCoreSections(scratch, report, request.maxReportedChanges, cancelled);
         diffCoreTrust(scratch, report, request.maxReportedChanges, cancelled);
+        diffCoreGenreSettings(cutGenreSettings, survGenreSettings, report, request.maxReportedChanges, cancelled);
         diffCorePortable(scratch, report, request.maxReportedChanges, cancelled);
     } else {
         collectHistorySurvivor(workingDb, report.survivor.schemaVersion, scratch, cancelled);
@@ -2235,7 +2813,7 @@ SurvivorInspectionReport runInspection(const InspectSurvivor &request, Checkpoin
         || (checkedHeader.store == SurvivorStoreKind::Core && report.pair.admitted.value_or(0) > cutPairSeq)
         || (checkedHeader.store == SurvivorStoreKind::History && report.pair.applied.value_or(0) > cutPairSeq)
         || hasForwardChange
-        || !report.inFlight.pendingPairEvents.empty()
+        || report.inFlight.pendingPairEventCount > 0
         || report.inFlight.unsettledRatingPublications > 0
         || report.inFlight.pendingDeliveryAssociations > 0
         || report.witness.status == SurvivorWitnessStatus::UnacknowledgedCommits) {

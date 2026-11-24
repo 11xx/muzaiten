@@ -3,6 +3,7 @@
 #include "domain/Checkpoint.h"
 #include "domain/CheckpointRestore.h"
 #include "domain/CheckpointSurvivor.h"
+#include "domain/CheckpointSurvivorJson.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 
@@ -184,88 +185,6 @@ const char *errorName(CoreErrorCode code)
     return "unknown";
 }
 
-const char *storeName(SurvivorStoreKind kind)
-{
-    return kind == SurvivorStoreKind::Core ? "core" : "history";
-}
-
-const char *relationName(SurvivorCutRelation rel)
-{
-    switch (rel) {
-    case SurvivorCutRelation::AtCut: return "at_cut";
-    case SurvivorCutRelation::AheadOfCut: return "ahead_of_cut";
-    case SurvivorCutRelation::BehindCut: return "behind_cut";
-    case SurvivorCutRelation::ConflictingLineage: return "conflicting_lineage";
-    case SurvivorCutRelation::Divergent: return "divergent";
-    }
-    return "unknown";
-}
-
-const char *witnessName(SurvivorWitnessStatus status)
-{
-    switch (status) {
-    case SurvivorWitnessStatus::Matched: return "matched";
-    case SurvivorWitnessStatus::BaselineAbsent: return "baseline_absent";
-    case SurvivorWitnessStatus::UnacknowledgedCommits: return "unacknowledged_commits";
-    case SurvivorWitnessStatus::Missing: return "missing";
-    case SurvivorWitnessStatus::WitnessAheadOfStore: return "witness_ahead_of_store";
-    case SurvivorWitnessStatus::TokenMismatch: return "token_mismatch";
-    case SurvivorWitnessStatus::OriginMismatch: return "origin_mismatch";
-    case SurvivorWitnessStatus::Malformed: return "malformed";
-    }
-    return "unknown";
-}
-
-const char *changeKindName(SurvivorChangeKind kind)
-{
-    switch (kind) {
-    case SurvivorChangeKind::Added: return "added";
-    case SurvivorChangeKind::Disclosed: return "disclosed";
-    case SurvivorChangeKind::Changed: return "changed";
-    case SurvivorChangeKind::Removed: return "removed";
-    case SurvivorChangeKind::MissingFromSurvivor: return "missing_from_survivor";
-    case SurvivorChangeKind::OlderInSurvivor: return "older_in_survivor";
-    }
-    return "unknown";
-}
-
-const char *categoryName(SurvivorItemCategory cat)
-{
-    switch (cat) {
-    case SurvivorItemCategory::Holding: return "holding";
-    case SurvivorItemCategory::Section: return "section";
-    case SurvivorItemCategory::Trust: return "trust";
-    case SurvivorItemCategory::PortablePassage: return "portable_passage";
-    case SurvivorItemCategory::OrderProposal: return "order_proposal";
-    case SurvivorItemCategory::RuntimeEvent: return "runtime_event";
-    case SurvivorItemCategory::ListenOccurrenceWitness: return "listen_occurrence_witness";
-    }
-    return "unknown";
-}
-
-const char *uncertaintyName(SurvivorUncertaintyKind kind)
-{
-    switch (kind) {
-    case SurvivorUncertaintyKind::PeerStoreUnavailable: return "peer_store_unavailable";
-    case SurvivorUncertaintyKind::PeerFilePresentUninspected: return "peer_file_present_uninspected";
-    case SurvivorUncertaintyKind::PeerWitnessUnverifiable: return "peer_witness_unverifiable";
-    case SurvivorUncertaintyKind::InFlightPairWork: return "in_flight_pair_work";
-    case SurvivorUncertaintyKind::QuarantinedPairWork: return "quarantined_pair_work";
-    case SurvivorUncertaintyKind::UnsettledRatingPublication: return "unsettled_rating_publication";
-    case SurvivorUncertaintyKind::PendingDeliveryAssociation: return "pending_delivery_association";
-    case SurvivorUncertaintyKind::DerivedCountsNotCurrent: return "derived_counts_not_current";
-    case SurvivorUncertaintyKind::UnacknowledgedLocalCommits: return "unacknowledged_local_commits";
-    case SurvivorUncertaintyKind::UncommittedWalTail: return "uncommitted_wal_tail";
-    case SurvivorUncertaintyKind::HotJournalRolledBack: return "hot_journal_rolled_back";
-    case SurvivorUncertaintyKind::WitnessInconsistent: return "witness_inconsistent";
-    case SurvivorUncertaintyKind::CheckpointPrefixSelected: return "checkpoint_prefix_selected";
-    case SurvivorUncertaintyKind::CheckpointListenerUnknown: return "checkpoint_listener_unknown";
-    case SurvivorUncertaintyKind::PeerOriginUnbound: return "peer_origin_unbound";
-    case SurvivorUncertaintyKind::NonPortableChangesPossible: return "non_portable_changes_possible";
-    }
-    return "unknown";
-}
-
 QJsonObject manifestJson(const CheckpointManifest &m)
 {
     QJsonArray segments;
@@ -279,128 +198,11 @@ QJsonObject manifestJson(const CheckpointManifest &m)
         {"history_origin", QString::fromStdString(m.lineage.historyOrigin)},
         {"local_listener", m.localListener.empty() ? QJsonValue(QJsonValue::Null)
             : QJsonValue(QString::fromStdString(m.localListener))},
-        {"core_frontier", qint64(m.cut.coreFrontier)},
-        {"history_frontier", qint64(m.cut.historyFrontier)},
-        {"applied", qint64(m.cut.applied)},
+        {"core_frontier", QString::number(m.cut.coreFrontier)},
+        {"history_frontier", QString::number(m.cut.historyFrontier)},
+        {"pair_frontier", QString::number(m.cut.applied)},
         {"segments", segments},
         {"tip", segments.last()},
-    };
-}
-
-QJsonObject reportJson(const SurvivorInspectionReport &r)
-{
-    QJsonObject survivor{
-        {"store", storeName(r.survivor.store)},
-        {"installation", QString::fromStdString(r.survivor.installation)},
-        {"local_listener", QString::fromStdString(r.survivor.localListener)},
-        {"core_origin", QString::fromStdString(r.survivor.coreOrigin)},
-        {"history_origin", r.survivor.historyOrigin
-            ? QJsonValue(QString::fromStdString(*r.survivor.historyOrigin)) : QJsonValue(QJsonValue::Null)},
-        {"frontier", qint64(r.survivor.frontier)},
-        {"schema_version", r.survivor.schemaVersion},
-    };
-    QJsonObject witness{
-        {"status", witnessName(r.witness.status)},
-        {"file_present", r.witness.filePresent},
-        {"committed_stamp_serial", qint64(r.witness.committedStampSerial)},
-        {"acknowledged_serial", r.witness.acknowledgedSerial
-            ? QJsonValue(qint64(*r.witness.acknowledgedSerial)) : QJsonValue(QJsonValue::Null)},
-        {"detail", QString::fromStdString(r.witness.detail)},
-    };
-    if (r.witness.peerPin) {
-        witness.insert("peer_pin", QJsonObject{
-            {"origin", QString::fromStdString(r.witness.peerPin->origin)},
-            {"serial", qint64(r.witness.peerPin->serial)},
-            {"token", QString::fromStdString(r.witness.peerPin->token)},
-        });
-    }
-    QJsonObject wal{
-        {"wal_present", r.wal.walPresent},
-        {"wal_bytes", qint64(r.wal.walBytes)},
-        {"shm_present", r.wal.shmPresent},
-        {"journal_present", r.wal.journalPresent},
-        {"journal_bytes", qint64(r.wal.journalBytes)},
-        {"committed_wal_frames", qint64(r.wal.committedWalFrames)},
-        {"committed_wal_transactions", qint64(r.wal.committedWalTransactions)},
-        {"uncommitted_wal_tail", r.wal.uncommittedWalTail},
-        {"hot_journal_rolled_back", r.wal.hotJournalRolledBack},
-    };
-    QJsonObject pair{
-        {"admitted", r.pair.admitted ? QJsonValue(qint64(*r.pair.admitted)) : QJsonValue(QJsonValue::Null)},
-        {"settled", r.pair.settled ? QJsonValue(qint64(*r.pair.settled)) : QJsonValue(QJsonValue::Null)},
-        {"quarantined", r.pair.quarantined ? QJsonValue(qint64(*r.pair.quarantined)) : QJsonValue(QJsonValue::Null)},
-        {"applied", r.pair.applied ? QJsonValue(qint64(*r.pair.applied)) : QJsonValue(QJsonValue::Null)},
-        {"max_receipt_core_frontier", r.pair.maxReceiptCoreFrontier
-            ? QJsonValue(qint64(*r.pair.maxReceiptCoreFrontier)) : QJsonValue(QJsonValue::Null)},
-        {"receipt_quarantined", r.pair.receiptQuarantined
-            ? QJsonValue(qint64(*r.pair.receiptQuarantined)) : QJsonValue(QJsonValue::Null)},
-        {"receipt_sequence_broken", r.pair.receiptSequenceBroken},
-        {"counts_dirty", r.pair.countsDirty},
-    };
-    QJsonArray pendingEvents;
-    for (const auto &ev : r.inFlight.pendingPairEvents) {
-        QJsonArray listens;
-        for (const auto &id : ev.pendingListenIds) listens.append(QString::fromStdString(id));
-        pendingEvents.append(QJsonObject{
-            {"sequence", qint64(ev.sequence)},
-            {"core_frontier", qint64(ev.coreFrontier)},
-            {"command_id", ev.commandId ? QJsonValue(QString::fromStdString(*ev.commandId)) : QJsonValue(QJsonValue::Null)},
-            {"has_mixed_observation", ev.hasMixedObservation},
-            {"pending_history_records", qint64(ev.pendingHistoryRecords)},
-            {"pending_listen_ids", listens},
-        });
-    }
-    QJsonObject inFlight{
-        {"pending_pair_events", pendingEvents},
-        {"unsettled_rating_publications", qint64(r.inFlight.unsettledRatingPublications)},
-        {"pending_delivery_associations", qint64(r.inFlight.pendingDeliveryAssociations)},
-    };
-    QJsonArray changes;
-    for (const auto &ch : r.changes) {
-        changes.append(QJsonObject{
-            {"category", categoryName(ch.category)},
-            {"kind", changeKindName(ch.kind)},
-            {"record_type", QString::fromStdString(ch.recordType)},
-            {"id", QString::fromStdString(ch.id)},
-            {"detail", QString::fromStdString(ch.detail)},
-        });
-    }
-    QJsonArray uncertainties;
-    for (const auto &u : r.uncertainties) {
-        uncertainties.append(QJsonObject{
-            {"kind", uncertaintyName(u.kind)},
-            {"detail", QString::fromStdString(u.detail)},
-        });
-    }
-    QJsonArray mismatches, divergences;
-    for (const auto &s : r.lineageMismatches) mismatches.append(QString::fromStdString(s));
-    for (const auto &s : r.divergenceReasons) divergences.append(QString::fromStdString(s));
-    return QJsonObject{
-        {"survivor", survivor},
-        {"cut", manifestJson(r.cut.manifest)},
-        {"cut_kind", r.cut.kind == CheckpointPointKind::Current ? "current"
-            : r.cut.kind == CheckpointPointKind::Retained ? "retained" : "prefix"},
-        {"relation", relationName(r.relation)},
-        {"lineage_mismatches", mismatches},
-        {"divergence_reasons", divergences},
-        {"splice_permitted", r.splicePermitted},
-        {"peer_file_present", r.peerFilePresent},
-        {"closed_working_copy_used", r.closedWorkingCopyUsed},
-        {"witness", witness},
-        {"wal", wal},
-        {"pair", pair},
-        {"in_flight", inFlight},
-        {"summary", QJsonObject{
-            {"added", qint64(r.summary.added)},
-            {"disclosed", qint64(r.summary.disclosed)},
-            {"changed", qint64(r.summary.changed)},
-            {"removed", qint64(r.summary.removed)},
-            {"missing_from_survivor", qint64(r.summary.missingFromSurvivor)},
-            {"older_in_survivor", qint64(r.summary.olderInSurvivor)},
-            {"truncated", r.summary.truncated},
-        }},
-        {"changes", changes},
-        {"uncertainties", uncertainties},
     };
 }
 
@@ -427,6 +229,31 @@ int run(int argc, char **argv)
 
     if (cmd == "mint") {
         std::cout << GenerationId::mint().text() << '\n';
+        return 0;
+    }
+
+    if (cmd == "init") {
+        require(argc == 4, "Usage: init <profile> <generation>");
+        auto owner = openPair(argv[2], argv[3], DomainOpen::InitializePair);
+        printJson(QJsonObject{{"ok", true}});
+        return 0;
+    }
+
+    if (cmd == "admit-opaque-ext") {
+        require(argc == 4, "Usage: admit-opaque-ext <profile> <generation>");
+        auto owner = openPair(argv[2], argv[3], DomainOpen::ExistingPair);
+        auto ext = object();
+        setMember(ext, "id", stringValue("ext_00000000000000000000000077"));
+        setMember(ext, "kind", stringValue("org.example.opaque-passage/1"));
+        setMember(ext, "class", stringValue("personal"));
+        Value::Array about;
+        about.push_back(stringValue(recordingA));
+        setMember(ext, "about", Value{std::move(about)});
+        auto val = object();
+        setMember(val, "opaque", stringValue("preserved-foreign-passage"));
+        setMember(ext, "value", std::move(val));
+        submit<CoreCommandOutcome>(*owner, admit("admit-opaque-ext", {{Ext, encodeRecord(ext)}}));
+        printJson(QJsonObject{{"ok", true}});
         return 0;
     }
 
@@ -702,6 +529,44 @@ int run(int argc, char **argv)
         return 0;
     }
 
+    if (cmd == "self-raw-sqlite-lock") {
+        require(argc == 11, "Usage: self-raw-sqlite-lock <writer|reader> <db_file> <ckpt_dir> <inst> <core_orig> <hist_orig> <gen> <sha256> <scratch>");
+        const std::string_view mode(argv[2]);
+        require(mode == "writer" || mode == "reader", "Expected writer or reader mode");
+        sqlite3 *raw = nullptr;
+        require(sqlite3_open_v2(argv[3], &raw, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK, "sqlite3_open_v2 failed");
+        if (mode == "writer") {
+            require(sqlite3_exec(raw, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK, "BEGIN IMMEDIATE failed");
+        } else {
+            require(sqlite3_exec(raw, "BEGIN", nullptr, nullptr, nullptr) == SQLITE_OK, "BEGIN failed");
+            sqlite3_stmt *stmt = nullptr;
+            require(sqlite3_prepare_v2(raw, "SELECT frontier FROM core_meta WHERE singleton=1", -1, &stmt, nullptr) == SQLITE_OK,
+                "prepare failed");
+            require(sqlite3_step(stmt) == SQLITE_ROW, "step failed");
+            sqlite3_finalize(stmt);
+        }
+        InspectSurvivor req;
+        req.survivorFile = argv[3];
+        req.checkpointDirectory = argv[4];
+        req.lineage = {argv[5], argv[6], argv[7]};
+        req.point = {argv[8], parseDigest(argv[9])};
+        req.scratchDirectory = argv[10];
+        const auto result = inspectSurvivor(req);
+        if (mode == "writer") {
+            require(!result && result.error().code == CoreErrorCode::Busy,
+                "Same-process raw SQLite writer was not refused with Busy");
+        } else {
+            require(result.has_value(), "Same-process raw SQLite reader failed unexpectedly");
+        }
+        // Hold the raw SQLite connection open until EOF so the parent test can verify
+        // that POSIX locks held by this connection were NOT dropped by inspectSurvivor!
+        std::cout << (mode == "writer" ? "busy_locked" : "ok_locked") << std::endl;
+        (void)std::cin.get();
+        sqlite3_exec(raw, "ROLLBACK", nullptr, nullptr, nullptr);
+        sqlite3_close(raw);
+        return 0;
+    }
+
     if (cmd == "inspect") {
         require(argc >= 9, "Usage: inspect <survivor_file> <checkpoint_dir> <inst> <core_orig> <hist_orig> <gen> <sha256> [options]");
         InspectSurvivor req;
@@ -711,12 +576,15 @@ int run(int argc, char **argv)
         req.point = {argv[7], parseDigest(argv[8])};
         CheckpointLimits limits;
         bool cancelImmediately = false;
+        std::size_t cancelAfterChecks = 0;
         for (int i = 9; i < argc; ++i) {
             const std::string_view arg(argv[i]);
             if (arg == "--accept-prefix") {
                 req.acceptPrefix = true;
             } else if (arg == "--cancel") {
                 cancelImmediately = true;
+            } else if (arg == "--cancel-after" && i + 1 < argc) {
+                cancelAfterChecks = std::stoull(argv[++i]);
             } else if (arg == "--expect" && i + 1 < argc) {
                 const std::string_view store(argv[++i]);
                 if (store == "core") req.expectedStore = SurvivorStoreKind::Core;
@@ -730,16 +598,25 @@ int run(int argc, char **argv)
                 limits.scratchBytes = std::stoull(argv[++i]);
             } else if (arg == "--max-changes" && i + 1 < argc) {
                 req.maxReportedChanges = std::stoull(argv[++i]);
+            } else if (arg == "--max-pending" && i + 1 < argc) {
+                req.maxPendingPairEvents = std::stoull(argv[++i]);
+            } else if (arg == "--max-pending-listens" && i + 1 < argc) {
+                req.maxPendingListensPerEvent = std::stoull(argv[++i]);
             } else {
                 require(false, "Unrecognized inspect option");
             }
         }
-        const auto result = inspectSurvivor(req, limits, [cancelImmediately] { return cancelImmediately; });
+        std::size_t checks = 0;
+        const auto result = inspectSurvivor(req, limits, [cancelImmediately, cancelAfterChecks, &checks] {
+            if (cancelImmediately) return true;
+            if (cancelAfterChecks > 0 && ++checks >= cancelAfterChecks) return true;
+            return false;
+        });
         if (!result) {
             std::cerr << errorName(result.error().code) << ": " << result.error().detail << '\n';
             return 2;
         }
-        printJson(reportJson(*result));
+        printJson(checkpointSurvivorReportJson(*result));
         return 0;
     }
 

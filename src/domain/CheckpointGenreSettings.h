@@ -12,6 +12,7 @@ std::optional<GenreSettings> readGenreSettings(const Database &db);
 QString editGenreSettings(const Database &db, const GenreSettingsEdit &edit);
 void boundGenreSettingsEdit(const GenreSettingsEdit &edit);
 std::optional<musicdata::Value> checkpointGenreSettings(const Database &db);
+GenreSettings decodeCheckpointGenreSettings(const musicdata::Value &ext);
 void restoreCheckpointGenreSettings(const Database &db, const PortableStage &stage,
     const std::function<bool()> &cancelled);
 

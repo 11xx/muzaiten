@@ -176,6 +176,15 @@ std::optional<Value> checkpointGenreSettings(const Database &db)
     return extension;
 }
 
+GenreSettings decodeCheckpointGenreSettings(const Value &ext)
+{
+    const auto *body = member(ext, "value");
+    if (!body || member(ext, "id") || !items(member(ext, "about")).empty()
+        || textMember(ext, "class") != "private")
+        fail(CoreErrorCode::Rejected, "Invalid checkpoint genre settings extension");
+    return decodeSettings(*body);
+}
+
 void restoreCheckpointGenreSettings(const Database &db, const PortableStage &stage,
     const std::function<bool()> &cancelled)
 {
@@ -186,11 +195,9 @@ void restoreCheckpointGenreSettings(const Database &db, const PortableStage &sta
         checkCancelled(cancelled);
         const auto ext = decodeRecord(rows.bytes(0));
         if (textMember(ext, "kind") != checkpointGenreSettingsKind) continue;
-        const auto *body = member(ext, "value");
-        if (segment == rows.integer(1) || !body || member(ext, "id")
-            || !items(member(ext, "about")).empty() || textMember(ext, "class") != "private")
+        if (segment == rows.integer(1))
             fail(CoreErrorCode::Rejected, "Invalid checkpoint genre settings extension");
-        latest = encodeSettings(decodeSettings(*body));
+        latest = encodeSettings(decodeCheckpointGenreSettings(ext));
         segment = rows.integer(1);
     }
     if (latest) save(db, *latest);
