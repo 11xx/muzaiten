@@ -550,7 +550,7 @@ void FileExplorerView::showContextMenu(const QPoint &pos)
         QMenu menu(this);
         QAction *setStart = nullptr;
         if (m_mode == FileExplorerMode::FreeRoam && !m_currentDirectory.isEmpty()) {
-            setStart = menu.addAction(QStringLiteral("Set current folder as start directory (b to jump)"));
+            setStart = menu.addAction(QStringLiteral("Use this as the start directory (b to jump)"));
             menu.addSeparator();
         }
         buildSortMenu(&menu);

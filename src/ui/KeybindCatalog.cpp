@@ -80,7 +80,7 @@ QVector<KeyActionInfo> explorerActions()
 {
     using namespace ExplorerAction;
     const QString navigation = QStringLiteral("Navigation");
-    const QString folders = QStringLiteral("Folders");
+    const QString folders = QStringLiteral("Directories");
     const QString playback = QStringLiteral("Playback and queue");
     const QString library = QStringLiteral("Library");
     return {
@@ -90,16 +90,16 @@ QVector<KeyActionInfo> explorerActions()
         {QString::fromLatin1(PageUp), QStringLiteral("Page up"), navigation},
         {QString::fromLatin1(ScrollToTop), QStringLiteral("Go to the top"), navigation},
         {QString::fromLatin1(ScrollToBottom), QStringLiteral("Go to the bottom"), navigation},
-        {QString::fromLatin1(NavigateIn), QStringLiteral("Open folder"), folders},
-        {QString::fromLatin1(NavigateUp), QStringLiteral("Parent folder"), folders},
-        {QString::fromLatin1(Escape), QStringLiteral("Leave folder"), folders},
-        {QString::fromLatin1(GoHome), QStringLiteral("Home folder"), folders},
-        {QString::fromLatin1(GoToStart), QStringLiteral("Starting folder"), folders},
+        {QString::fromLatin1(NavigateIn), QStringLiteral("Open directory"), folders},
+        {QString::fromLatin1(NavigateUp), QStringLiteral("Parent directory"), folders},
+        {QString::fromLatin1(Escape), QStringLiteral("Leave directory"), folders},
+        {QString::fromLatin1(GoHome), QStringLiteral("Home directory"), folders},
+        {QString::fromLatin1(GoToStart), QStringLiteral("Starting directory"), folders},
         {QString::fromLatin1(PlaySelected), QStringLiteral("Play selected"), playback},
         {QString::fromLatin1(AddToQueue), QStringLiteral("Add to queue"), playback},
         {QString::fromLatin1(PlayNext), QStringLiteral("Play next"), playback},
         {QString::fromLatin1(AddToPlaylist), QStringLiteral("Add to playlist"), playback},
-        {QString::fromLatin1(ImportDirectory), QStringLiteral("Import folder"), library},
+        {QString::fromLatin1(ImportDirectory), QStringLiteral("Import directory"), library},
         {QString::fromLatin1(FindFile), QStringLiteral("Find the file"), library},
     };
 }

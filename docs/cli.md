@@ -632,7 +632,7 @@ the exact keys, NULL handling, report fields and rejection rules.
 
 ## Private recovery checkpoints
 
-`muzaitenctl checkpoint advance /absolute/private-folder` captures the selected
+`muzaitenctl checkpoint advance /absolute/private-directory` captures the selected
 isolated Core and History generation. Use an existing owner-only folder and the
 same isolated environment used for offline library commands. The desktop owner
 must be closed to let the offline command acquire the generation lease.
@@ -657,7 +657,7 @@ also hold scoped portable extension passages and unapplied playlist proposals.
 The [recovery carrier contract](music-data-codec.md#private-muzaiten-recovery-extensions)
 describes how to decode their original identities and source coordinates.
 
-`muzaitenctl checkpoint compact /absolute/private-folder` consolidates the
+`muzaitenctl checkpoint compact /absolute/private-directory` consolidates the
 published chain into a standalone root when the effective holdings can be
 represented in one draft-4 document. Some references to retired sections need
 the ancestor that defined their target. If standalone verification fails for
@@ -666,11 +666,11 @@ Further changes can be published until the chain reaches 16 segments. At that
 limit an unchanged cut can reuse the manifest and a dirty cut requires a
 lossless standalone root before publication can advance.
 
-`muzaitenctl checkpoint verify /absolute/private-folder INSTALLATION CORE_ORIGIN HISTORY_ORIGIN`
+`muzaitenctl checkpoint verify /absolute/private-directory INSTALLATION CORE_ORIGIN HISTORY_ORIGIN`
 uses the lineage in the publication reply to verify the exact chain from a
 fresh process. Neither source database is required.
 
-`muzaitenctl checkpoint discover /absolute/private-folder` finds published
+`muzaitenctl checkpoint discover /absolute/private-directory` finds published
 lineages with no profile or source databases. Its JSON lists each installation
 and pair of origins, the state of its current manifest, and the best verified
 points. A point includes its exact tip generation and MLB trailer SHA-256,
@@ -687,7 +687,7 @@ suffix means the available manifests cannot establish the difference. Several
 points can appear when their verified cuts cannot be ordered.
 
 To identify a point explicitly, pass its lineage and `tip` values to
-`muzaitenctl checkpoint inspect /absolute/private-folder INSTALLATION CORE_ORIGIN HISTORY_ORIGIN GENERATION SHA256`.
+`muzaitenctl checkpoint inspect /absolute/private-directory INSTALLATION CORE_ORIGIN HISTORY_ORIGIN GENERATION SHA256`.
 Inspection verifies the requested generation and lowercase digest again.
 Discovery and inspection only read the recovery folder. They exit with
 status 3 on a resource limit, 4 if publication changed the folder during

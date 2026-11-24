@@ -85,7 +85,7 @@ int runCheckpointSurvivor(const QStringList &args, const fs::path &checkpointDir
 {
     if (args.size() < 8) {
         return cliFail(QStringLiteral(
-            "Use checkpoint survivor with a checkpoint folder, lineage, exact tip choice and survivor database path"));
+            "Use checkpoint survivor with a checkpoint directory, lineage, exact tip choice and survivor database path"));
     }
     const auto point = parseRecoveryChoice(args[5], args[6]);
     if (!point) return cliFail(QStringLiteral("Checkpoint SHA-256 must be 64 lowercase hexadecimal digits"));

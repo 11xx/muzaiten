@@ -133,7 +133,7 @@ ArtistSidebar::ArtistSidebar(QWidget *parent)
     connect(m_tabBar, &QTabBar::currentChanged, this, &ArtistSidebar::librarySourceChanged);
 
     m_model = new QStandardItemModel(this);
-    m_model->appendRow(new QStandardItem(QStringLiteral("Pick a library folder")));
+    m_model->appendRow(new QStandardItem(QStringLiteral("Choose a library directory")));
 
     m_view = new QListView(this);
     m_view->setObjectName(QStringLiteral("ArtistList"));

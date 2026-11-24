@@ -1478,7 +1478,7 @@ void MainWindow::syncRadioUiState()
 
 void MainWindow::openLibraryFolder()
 {
-    const QString root = QFileDialog::getExistingDirectory(this, QStringLiteral("Choose music library folder"));
+    const QString root = QFileDialog::getExistingDirectory(this, QStringLiteral("Choose music library directory"));
     if (root.isEmpty()) {
         return;
     }

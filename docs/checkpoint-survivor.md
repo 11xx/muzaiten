@@ -15,7 +15,7 @@ checkpoint cut into a fresh pair while keeping the surviving store untouched.
 
 Before creating any temporary working copy, `inspectSurvivor` verifies:
 
-- The survivor path, checkpoint folder, and optional scratch directory are
+- The survivor path, checkpoint directory, and optional scratch directory are
   absolute, canonical, private (`0700`/`0600` or read-only `0500`/`0400`,
   owned by the caller, single link, no symbolic links) and do not overlap the
   ordinary profile or each other.

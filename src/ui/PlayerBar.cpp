@@ -578,7 +578,7 @@ PlayerBar::PlayerBar(QWidget *parent)
     // Everything in here manages the library (sources, scanning, tags) — no
     // file operations — hence the label.
     auto *fileMenu = new QMenu(QStringLiteral("Library"), this);
-    QAction *openLibrary = fileMenu->addAction(QStringLiteral("Open library folder…"));
+    QAction *openLibrary = fileMenu->addAction(QStringLiteral("Open library directory…"));
     QAction *sourceDirectories = fileMenu->addAction(QStringLiteral("Source directories…"));
     QAction *linkRoots = fileMenu->addAction(QStringLiteral("Link roots…"));
     fileMenu->addMenu(mpdMenu); // MPD is a library source, so it lives here

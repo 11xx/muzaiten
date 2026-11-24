@@ -137,7 +137,7 @@ void makeNamespace(const fs::path &root, const fs::path &path)
     if (::mkdir(path.c_str(), 0700) != 0 && errno != EEXIST)
         ioFailure("Cannot create checkpoint namespace");
     privateDirectory(path);
-    if (!syncDirectory(root)) ioFailure("Cannot sync checkpoint folder");
+    if (!syncDirectory(root)) ioFailure("Cannot sync checkpoint directory");
 }
 
 void checkPrivateFile(const fs::path &path)
@@ -1164,7 +1164,7 @@ CoreResult<DomainRequest> exportCheckpointFile(DomainCoordinator &owner, QObject
         checkLimits(limits);
         if (!outputFile.is_absolute() || outputFile.filename().empty()
             || fs::canonical(outputFile.parent_path()) != outputFile.parent_path())
-            fail(CoreErrorCode::UnsafePath, "The export folder must be absolute and canonical");
+            fail(CoreErrorCode::UnsafePath, "The export directory must be absolute and canonical");
         struct stat occupied{};
         if (::lstat(outputFile.c_str(), &occupied) == 0)
             fail(CoreErrorCode::Storage, "The export path is already occupied");
@@ -1208,7 +1208,7 @@ CoreResult<DomainRequest> exportCheckpointFile(DomainCoordinator &owner, QObject
                     fail(CoreErrorCode::RecoveryRequired, "Cannot export one file losslessly. The checkpoint needs an ancestor");
                 }
                 stage.publish();
-                if (!syncDirectory(out.file.parent_path())) ioFailure("Cannot sync the export folder");
+                if (!syncDirectory(out.file.parent_path())) ioFailure("Cannot sync the export directory");
                 out.metrics.serializedBytes = writing.report.stagedBytes;
                 out.manifest.completedAtMs = now();
             });
