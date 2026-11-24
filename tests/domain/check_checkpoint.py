@@ -524,6 +524,82 @@ def concurrent_publishers(root):
     assert other.verify(other_root)["segments"] == other_root["segments"]
 
 
+def used_activation_and_reconciliation(root):
+    # Source installation A with a rating, a preference, and a foreign rating.
+    folder_a = root / "used-src-a"
+    folder_a.mkdir(mode=0o700)
+    app_a = Installation(root / "used-prof-a", folder_a)
+    app_a.call("edit-restored-rating")
+    sum_a = app_a.write()
+    tip_a = point(sum_a)
+    listener_a = sum_a["local_listener"]
+
+    # Existing used installation B with its own distinct listener and rating on RECORDING.
+    folder_b = root / "used-src-b"
+    folder_b.mkdir(mode=0o700)
+    app_b = Installation(root / "used-prof-b", folder_b)
+    app_b.call("edit-restored-rating")
+    listener_b = run(core, app_b.profile, app_b.generation, "meta").split()[1]
+    assert listener_a != listener_b
+
+    # Preview is read-only and reports equal scores + competing heads + distinct listeners.
+    env_b = dict(os.environ, MUZAITEN_STATE_ROOT=str(app_b.profile))
+    preview = json.loads(run(
+        ctl, "checkpoint", "preview", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        app_b.profile, "--prior-generation", app_b.generation, env=env_b,
+    ))
+    assert preview["local_listener"] == listener_b and preview["source_listener"] == listener_a
+    assert preview["source_listener_known"] and not preview["already_linked"]
+    assert preview["requires_reconciliation_choice"] and preview["link_eligible"]
+    rating = next(row for row in preview["ratings"] if row["subject"] == RECORDING)
+    assert rating["equal_score"] and rating["outcome"] == "equal" and rating["linked_conflict"]
+    assert rating["local_score"] == 87 and rating["source_score"] == 87
+
+    # Activation refuses without an explicit listener reconciliation choice.
+    base_act = [ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+                app_b.profile, app_b.generation]
+    run(*base_act, "op-missing-choice", "--own-library", env=env_b, status=1, contains="--link-listeners or --keep-separate")
+
+    # Separate copy verifies --keep-separate keeps listeners unlinked.
+    sep_profile = root / "used-prof-sep"
+    shutil.copytree(app_b.profile, sep_profile)
+    sep = json.loads(run(
+        ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        sep_profile, app_b.generation, "op-sep", "--own-library", "--keep-separate",
+        env=dict(os.environ, MUZAITEN_STATE_ROOT=str(sep_profile)),
+    ))
+    assert sep["reconciliation"] == "keep-separate" and sep["reconciled_listener"] is None
+    sep_canon = run(core, sep_profile, sep["installed"]["installation"], "canonical", "same-listener", listener_b)
+    assert f"member {listener_a}" not in sep_canon
+
+    # Active lease on the prior generation refuses activation with exit code 4 (Busy).
+    with subprocess.Popen([caller, app_b.profile, app_b.generation, "pause", folder_b, "1"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as held:
+        try:
+            assert select.select([held.stdout], [], [], 15)[0] and held.stdout.readline() == b"paused\n"
+            run(*base_act, "op-busy", "--own-library", "--link-listeners", env=env_b, status=4)
+        finally:
+            held.kill()
+            held.communicate(timeout=15)
+
+    # Confirmed --link-listeners activates a fresh generation, preserves prior, replays, and rejects stale confirmation.
+    linked = json.loads(run(*base_act, "op-link", "--own-library", "--link-listeners", env=env_b))
+    assert linked["reconciliation"] == "link" and linked["reconciled_listener"] == listener_a and not linked["replayed"]
+    new_gen = linked["installed"]["installation"]
+    assert new_gen != app_b.generation and (app_b.profile / "data/generations" / app_b.generation / "core.sqlite").is_file()
+    assert json.loads(run(*base_act, "op-link", "--own-library", "--link-listeners", env=env_b)) == dict(linked, replayed=True)
+    run(*base_act, "op-stale", "--own-library", "--link-listeners", env=env_b, status=1, contains="stale")
+    linked_canon = run(core, app_b.profile, new_gen, "canonical", "same-listener", listener_b)
+    assert f"member {listener_a}" in linked_canon and f"member {listener_b}" in linked_canon
+
+    # Explicit MUZAITEN_STORE_GENERATION=selected opens the activated generation for checkpoint advance.
+    sel_folder = root / "used-selected-advance"
+    sel_folder.mkdir(mode=0o700)
+    sel_env = dict(os.environ, MUZAITEN_STATE_ROOT=str(app_b.profile), MUZAITEN_STORE_GENERATION="selected")
+    advanced = json.loads(run(ctl, "checkpoint", "advance", sel_folder, env=sel_env))
+    assert advanced["installation"] == new_gen
+
+
 with TemporaryDirectory(prefix="checkpoint-") as temporary:
     root = Path(temporary)
     fixture(root)
@@ -533,3 +609,4 @@ with TemporaryDirectory(prefix="checkpoint-") as temporary:
         uncompactable(root)
         interrupted_first_root(root)
         concurrent_publishers(root)
+        used_activation_and_reconciliation(root)

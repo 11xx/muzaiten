@@ -342,6 +342,10 @@ PortableImportOutcome admitPortable(const Database &core, const PortableStage &s
     if (restore) {
         restoreCheckpointGenreSettings(core, stage, stop);
         restoreCheckpointRecords(core, stage, *restore, catalogue, result, stop);
+        if (restore->prior) {
+            mergePriorGeneration(core, *restore, catalogue, result, stop);
+            reconcileListener(core, *restore, catalogue, stop);
+        }
     }
     result.coreFrontier = catalogue.frontier;
     if (!restore) write(core, "INSERT INTO ops_portable_import VALUES(?1,?2,?3,?4,?5,?6,?7)", ByteView(stage.digest()),

@@ -226,6 +226,39 @@ class StoreGenerationTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(broken.read_bytes(), b"fixture is not SQLite")
 
+    def test_selected_generation_pointer_and_default_legacy(self):
+        # Missing pointer fails cleanly before opening any database.
+        missing = self.invoke(CTL, "search", "--cache-info", MUZAITEN_STORE_GENERATION="selected")
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("No selected store generation", missing.stderr)
+
+        # Symlinked pointer escaping the isolated root is refused without opening databases.
+        gens = self.selected / "data/generations"
+        gens.mkdir(parents=True, mode=0o700)
+        outside = self.sibling / "outside-selected.cbor"
+        outside.write_bytes(b"not-cbor")
+        (gens / "selected.cbor").symlink_to(outside)
+        escaped = self.invoke(CTL, "search", "--cache-info", MUZAITEN_STORE_GENERATION="selected")
+        self.assertNotEqual(escaped.returncode, 0)
+        self.assertIn("escapes the isolated state root", escaped.stderr)
+        (gens / "selected.cbor").unlink()
+
+        # Non-canonical or corrupt pointer is refused.
+        bad_fd = os.open(gens / "selected.cbor", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.write(bad_fd, b"corrupt")
+        os.close(bad_fd)
+        bad = self.invoke(CTL, "search", "--cache-info", MUZAITEN_STORE_GENERATION="selected")
+        self.assertNotEqual(bad.returncode, 0)
+        (gens / "selected.cbor").unlink()
+
+        # Default (unset) and explicit legacy keep selecting legacy stores even when selected.cbor exists.
+        self.launch(self.selected, MUZAITEN_STORE_GENERATION="legacy")
+        for value in (None, "legacy"):
+            env = {} if value is None else {"MUZAITEN_STORE_GENERATION": value}
+            result = self.invoke(CTL, "search", "--cache-info", **env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((self.selected / "cache/search-index.cache").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

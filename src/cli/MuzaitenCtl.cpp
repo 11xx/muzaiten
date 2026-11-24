@@ -121,6 +121,11 @@ void printUsage()
         "  checkpoint survivor <private-folder> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
         "      <survivor-db-file> [--expect core|history] [--accept-prefix] [--max-changes N] [--max-pending N]\n"
         "      [--scratch <private-dir>] [--lease <lock-file>]\n"
+        "  checkpoint preview <private-folder> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
+        "      <existing-private-root> [--prior-generation <localgen>] [--accept-prefix] [--listener <id>]\n"
+        "  checkpoint activate <private-folder> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
+        "      <existing-private-root> <prior-generation> <operation-id> --own-library\n"
+        "      [--link-listeners | --keep-separate] [--accept-prefix] [--listener <id>]\n"
         "  radio-genre ignore <genre> | unignore <genre> | list\n"
         "                          curate radio-only ignored folded genres (works offline)\n"
         "  radio-weights get | set <json> | save <name> | apply <name> | list | remove <name>\n"
@@ -2262,12 +2267,249 @@ int runCheckpointRestore(QStringList args, const std::filesystem::path &source)
     return 0;
 }
 
+QString personalStateName(PersonalState state)
+{
+    switch (state) {
+    case PersonalState::Unobserved: return QStringLiteral("unobserved");
+    case PersonalState::Set: return QStringLiteral("set");
+    case PersonalState::Cleared: return QStringLiteral("cleared");
+    case PersonalState::Erased: return QStringLiteral("erased");
+    case PersonalState::Withheld: return QStringLiteral("withheld");
+    }
+    return QStringLiteral("unobserved");
+}
+
+QString ratingReasonName(RatingReason reason)
+{
+    switch (reason) {
+    case RatingReason::None: return QStringLiteral("none");
+    case RatingReason::Causal: return QStringLiteral("causal");
+    case RatingReason::OriginPreference: return QStringLiteral("origin_preference");
+    case RatingReason::Time: return QStringLiteral("time");
+    case RatingReason::AllCleared: return QStringLiteral("all_cleared");
+    case RatingReason::NumberOverClear: return QStringLiteral("number_over_clear");
+    case RatingReason::Highest: return QStringLiteral("highest");
+    case RatingReason::Id: return QStringLiteral("id");
+    }
+    return QStringLiteral("none");
+}
+
+QJsonValue preferenceValueJson(const std::optional<Preference> &value)
+{
+    if (!value) return QJsonValue::Null;
+    return *value == Preference::Like ? QJsonValue(QStringLiteral("like")) : QJsonValue(QStringLiteral("dislike"));
+}
+
+QString reconciliationJsonName(ListenerReconciliation value)
+{
+    switch (value) {
+    case ListenerReconciliation::None: return QStringLiteral("none");
+    case ListenerReconciliation::Link: return QStringLiteral("link");
+    case ListenerReconciliation::KeepSeparate: return QStringLiteral("keep-separate");
+    }
+    return QStringLiteral("none");
+}
+
+QJsonArray restoreListenersJson(const std::vector<RestoreListenerSummary> &items)
+{
+    QJsonArray out;
+    for (const auto &item : items) {
+        out.append(QJsonObject{
+            {QStringLiteral("listener"), QString::fromStdString(item.listener)},
+            {QStringLiteral("role"), QString::fromStdString(item.role)},
+            {QStringLiteral("ratings"), static_cast<qint64>(item.ratings)},
+            {QStringLiteral("preferences"), static_cast<qint64>(item.preferences)},
+            {QStringLiteral("listens"), static_cast<qint64>(item.listens)},
+        });
+    }
+    return out;
+}
+
+int runCheckpointPreview(const QStringList &args, const std::filesystem::path &source)
+{
+    if (args.size() < 8)
+        return fail(QStringLiteral("Use checkpoint preview with an exact choice and existing private root"));
+    const auto point = checkpointChoice(args);
+    if (!point) return fail(QStringLiteral("Checkpoint SHA-256 must be 64 lowercase hexadecimal digits"));
+
+    QStringList options = args.mid(8);
+    bool acceptPrefix = false;
+    std::string priorGeneration, listener;
+    while (!options.isEmpty()) {
+        const auto opt = options.takeFirst();
+        if (opt == QLatin1String("--accept-prefix")) {
+            if (acceptPrefix) return fail(QStringLiteral("Duplicate --accept-prefix option"));
+            acceptPrefix = true;
+        } else if (opt == QLatin1String("--prior-generation")) {
+            if (options.isEmpty() || !priorGeneration.empty())
+                return fail(QStringLiteral("Invalid --prior-generation option"));
+            priorGeneration = options.takeFirst().toStdString();
+        } else if (opt == QLatin1String("--listener")) {
+            if (options.isEmpty() || !listener.empty())
+                return fail(QStringLiteral("Invalid --listener option"));
+            listener = options.takeFirst().toStdString();
+            if (!listener.starts_with("listener_")) return fail(QStringLiteral("Invalid preview listener"));
+        } else {
+            return fail(QStringLiteral("Invalid checkpoint preview option"));
+        }
+    }
+
+    if (!installRecoveryCancellation()) return fail(QStringLiteral("Cannot install checkpoint cancellation handler"));
+    const PreviewCheckpointRestore command{source, QFile::encodeName(args[7]).toStdString(),
+        {args[2].toStdString(), args[3].toStdString(), args[4].toStdString()}, *point,
+        std::move(priorGeneration), std::move(listener), acceptPrefix};
+    const auto result = previewCheckpointRestore(command, {}, [] { return recoveryInterrupted != 0; });
+    if (!result) return recoveryInspectionError(result.error());
+
+    constexpr const char *kinds[]{"current", "retained", "prefix"};
+    QJsonArray ratings;
+    for (const auto &row : result->ratings) {
+        ratings.append(QJsonObject{
+            {QStringLiteral("subject"), QString::fromStdString(row.subject)},
+            {QStringLiteral("local_state"), personalStateName(row.localState)},
+            {QStringLiteral("local_score"), row.localScore ? QJsonValue(static_cast<int>(*row.localScore)) : QJsonValue::Null},
+            {QStringLiteral("source_state"), personalStateName(row.sourceState)},
+            {QStringLiteral("source_score"), row.sourceScore ? QJsonValue(static_cast<int>(*row.sourceScore)) : QJsonValue::Null},
+            {QStringLiteral("linked_active_state"), personalStateName(row.linkedActiveState)},
+            {QStringLiteral("linked_active_score"), row.linkedActiveScore ? QJsonValue(static_cast<int>(*row.linkedActiveScore)) : QJsonValue::Null},
+            {QStringLiteral("linked_reason"), ratingReasonName(row.linkedReason)},
+            {QStringLiteral("linked_conflict"), row.linkedConflict},
+            {QStringLiteral("linked_competing_heads"), static_cast<qint64>(row.linkedCompetingHeads)},
+            {QStringLiteral("equal_score"), row.equalScore},
+            {QStringLiteral("outcome"), QString::fromStdString(row.outcome)},
+        });
+    }
+    QJsonArray preferences;
+    for (const auto &row : result->preferences) {
+        preferences.append(QJsonObject{
+            {QStringLiteral("subject"), QString::fromStdString(row.subject)},
+            {QStringLiteral("local_state"), personalStateName(row.localState)},
+            {QStringLiteral("local_value"), preferenceValueJson(row.localValue)},
+            {QStringLiteral("source_state"), personalStateName(row.sourceState)},
+            {QStringLiteral("source_value"), preferenceValueJson(row.sourceValue)},
+            {QStringLiteral("linked_state"), personalStateName(row.linkedState)},
+            {QStringLiteral("linked_value"), preferenceValueJson(row.linkedValue)},
+            {QStringLiteral("linked_conflict"), row.linkedConflict},
+            {QStringLiteral("linked_competing_heads"), static_cast<qint64>(row.linkedCompetingHeads)},
+            {QStringLiteral("outcome"), QString::fromStdString(row.outcome)},
+        });
+    }
+    QJsonArray foreign;
+    for (const auto &row : result->foreignAnnotations) {
+        foreign.append(QJsonObject{
+            {QStringLiteral("listener"), QString::fromStdString(row.listener)},
+            {QStringLiteral("subject"), QString::fromStdString(row.subject)},
+            {QStringLiteral("kind"), QString::fromStdString(row.kind)},
+            {QStringLiteral("state"), personalStateName(row.state)},
+            {QStringLiteral("score"), row.score ? QJsonValue(static_cast<int>(*row.score)) : QJsonValue::Null},
+            {QStringLiteral("preference"), preferenceValueJson(row.preference)},
+            {QStringLiteral("origin"), QString::fromStdString(row.origin)},
+        });
+    }
+
+    const QJsonObject output{
+        {QStringLiteral("prior_generation"), QString::fromStdString(result->priorGeneration)},
+        {QStringLiteral("local_listener"), QString::fromStdString(result->localListener)},
+        {QStringLiteral("source_listener"), result->sourceListener
+            ? QJsonValue(QString::fromStdString(*result->sourceListener)) : QJsonValue::Null},
+        {QStringLiteral("source_listener_known"), result->sourceListenerKnown},
+        {QStringLiteral("selected_source_listener"), result->selectedSourceListener
+            ? QJsonValue(QString::fromStdString(*result->selectedSourceListener)) : QJsonValue::Null},
+        {QStringLiteral("already_linked"), result->alreadyLinked},
+        {QStringLiteral("requires_reconciliation_choice"), result->requiresReconciliationChoice},
+        {QStringLiteral("link_eligible"), result->linkEligible},
+        {QStringLiteral("source"), checkpointLineage(result->source)},
+        {QStringLiteral("tip"), checkpointSegment(result->point)},
+        {QStringLiteral("kind"), QString::fromLatin1(kinds[static_cast<int>(result->pointKind)])},
+        {QStringLiteral("unrecovered_suffix"), checkpointSegments(result->unrecoveredSuffix)},
+        {QStringLiteral("local_listeners"), restoreListenersJson(result->localListeners)},
+        {QStringLiteral("source_listeners"), restoreListenersJson(result->sourceListeners)},
+        {QStringLiteral("ratings"), ratings},
+        {QStringLiteral("preferences"), preferences},
+        {QStringLiteral("foreign_annotations"), foreign},
+        {QStringLiteral("listens"), QJsonObject{
+            {QStringLiteral("prior"), static_cast<qint64>(result->priorListens)},
+            {QStringLiteral("source"), static_cast<qint64>(result->sourceListens)},
+            {QStringLiteral("merged"), static_cast<qint64>(result->mergedListens)},
+        }},
+    };
+    std::printf("%s\n", QJsonDocument(output).toJson(QJsonDocument::Compact).constData());
+    return 0;
+}
+
+int runCheckpointActivate(const QStringList &args, const std::filesystem::path &source)
+{
+    if (args.size() < 11)
+        return fail(QStringLiteral("Use checkpoint activate with an exact choice, destination, prior generation, operation ID and --own-library"));
+    const auto point = checkpointChoice(args);
+    if (!point) return fail(QStringLiteral("Checkpoint SHA-256 must be 64 lowercase hexadecimal digits"));
+
+    QStringList options = args.mid(10);
+    bool ownLibrary = false;
+    bool acceptPrefix = false;
+    bool sawLink = false;
+    bool sawKeepSeparate = false;
+    std::string listener;
+    while (!options.isEmpty()) {
+        const auto opt = options.takeFirst();
+        if (opt == QLatin1String("--own-library")) {
+            if (ownLibrary) return fail(QStringLiteral("Duplicate --own-library option"));
+            ownLibrary = true;
+        } else if (opt == QLatin1String("--accept-prefix")) {
+            if (acceptPrefix) return fail(QStringLiteral("Duplicate --accept-prefix option"));
+            acceptPrefix = true;
+        } else if (opt == QLatin1String("--link-listeners")) {
+            if (sawLink) return fail(QStringLiteral("Duplicate --link-listeners option"));
+            sawLink = true;
+        } else if (opt == QLatin1String("--keep-separate")) {
+            if (sawKeepSeparate) return fail(QStringLiteral("Duplicate --keep-separate option"));
+            sawKeepSeparate = true;
+        } else if (opt == QLatin1String("--listener")) {
+            if (options.isEmpty() || !listener.empty())
+                return fail(QStringLiteral("Invalid --listener option"));
+            listener = options.takeFirst().toStdString();
+            if (!listener.starts_with("listener_")) return fail(QStringLiteral("Invalid activation listener"));
+        } else {
+            return fail(QStringLiteral("Invalid checkpoint activate option"));
+        }
+    }
+    if (!ownLibrary) return fail(QStringLiteral("Confirm the source is your own library with --own-library"));
+    if (sawLink && sawKeepSeparate)
+        return fail(QStringLiteral("Choose either --link-listeners or --keep-separate, not both"));
+
+    const auto reconciliation = sawLink ? ListenerReconciliation::Link
+        : sawKeepSeparate ? ListenerReconciliation::KeepSeparate : ListenerReconciliation::None;
+    if (!installRecoveryCancellation()) return fail(QStringLiteral("Cannot install checkpoint cancellation handler"));
+    const ActivateCheckpointRestore command{source, QFile::encodeName(args[7]).toStdString(),
+        {args[2].toStdString(), args[3].toStdString(), args[4].toStdString()}, *point,
+        args[8].toStdString(), args[9].toStdString(), std::move(listener), reconciliation, acceptPrefix};
+    const auto result = activateCheckpointRestore(command, {}, [] { return recoveryInterrupted != 0; });
+    if (!result) return recoveryInspectionError(result.error());
+
+    const QJsonObject output{
+        {QStringLiteral("operation"), QString::fromStdString(result->operation)},
+        {QStringLiteral("prior_generation"), QString::fromStdString(result->priorGeneration)},
+        {QStringLiteral("local_listener"), QString::fromStdString(result->localListener)},
+        {QStringLiteral("reconciled_listener"), result->reconciledListener
+            ? QJsonValue(QString::fromStdString(*result->reconciledListener)) : QJsonValue::Null},
+        {QStringLiteral("reconciliation"), reconciliationJsonName(result->reconciliation)},
+        {QStringLiteral("source"), checkpointLineage(result->source)},
+        {QStringLiteral("tip"), checkpointSegment(result->point)},
+        {QStringLiteral("installed"), checkpointLineage(result->installed)},
+        {QStringLiteral("replayed"), result->replayed},
+    };
+    std::printf("%s\n", QJsonDocument(output).toJson(QJsonDocument::Compact).constData());
+    return 0;
+}
+
 int runCheckpoint(const QStringList &args)
 {
     const auto verb = args.value(0);
     const auto directory = std::filesystem::path(QFile::encodeName(args.value(1)).constData());
     if (verb == QLatin1String("restore")) return runCheckpointRestore(args, directory);
     if (verb == QLatin1String("survivor")) return runCheckpointSurvivor(args, directory);
+    if (verb == QLatin1String("preview")) return runCheckpointPreview(args, directory);
+    if (verb == QLatin1String("activate")) return runCheckpointActivate(args, directory);
     if ((verb == QLatin1String("discover") && args.size() == 2)
         || (verb == QLatin1String("inspect") && args.size() == 7))
         return runRecoveryInspection(args, directory);
@@ -2307,7 +2549,7 @@ int runCheckpoint(const QStringList &args)
             {QStringLiteral("serialized_bytes"), static_cast<qint64>(metrics.serializedBytes)}
         });
     } else {
-        return fail(QStringLiteral("Use checkpoint advance, compact, verify, discover, inspect, restore or survivor with the required arguments"));
+        return fail(QStringLiteral("Use checkpoint advance, compact, verify, discover, inspect, restore, preview, activate or survivor with the required arguments"));
     }
     std::printf("%s\n", QJsonDocument(output).toJson(QJsonDocument::Compact).constData());
     return 0;

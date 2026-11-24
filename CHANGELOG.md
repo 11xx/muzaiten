@@ -17,6 +17,15 @@
 - The offline checkpoint CLI installs a verified own-library selection into a
   fresh isolated pair. It preserves the local listener, predecessor trust,
   queue cursors, listen occurrence witnesses, and unapplied order proposals.
+- The offline checkpoint CLI previews and activates a verified checkpoint onto
+  an existing isolated profile as a new generation (`checkpoint preview` and
+  `checkpoint activate`). Preview reports local, source, foreign and unknown
+  listeners, ratings, preferences and conflicts without mutating either store.
+  Activation requires explicit listener reconciliation confirmation, preserves
+  the prior generation and descendant trust withdrawals, excludes active
+  runtimes via profile and generation locks, reclaims interrupted owned stages
+  on retry, and atomically switches `data/generations/selected.cbor` for
+  explicit opt-in `MUZAITEN_STORE_GENERATION=selected` startup.
 - Isolated Core and History profiles import draft 4 playlist, history and
   library files through the desktop or `muzaitenctl import`. Imports preserve
   portable IDs, repeated occurrences and listens, and listener-specific

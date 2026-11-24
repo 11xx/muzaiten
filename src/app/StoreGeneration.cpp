@@ -50,6 +50,8 @@ void validateDarkProfile(const AppPaths::Profile &profile, const QStringList &ex
                              child(profile.config, "radio-taste-seeds.json"), child(profile.config, "radio-taste-seeds.json.lock"),
                              child(profile.data, "extensions-data"), child(profile.state, "extensions"),
                              child(child(profile.root, "data"), "extensions"),
+                             child(child(profile.data, "generations"), "selected.cbor"),
+                             child(child(profile.data, "generations"), ".selected.cbor.tmp"),
                              child(profile.cache, "extensions"), child(profile.cache, "mpd-artwork"),
                              child(profile.cache, "search-index.cache"), child(profile.state, "muzaiten.lock")}) {
         contained(path, root);
@@ -69,16 +71,30 @@ StoreGeneration StoreGeneration::select(const QStringList &explicitStorePaths, D
     if (!request.isEmpty() && request != QLatin1String("legacy")) {
         validateDarkProfile(profile, explicitStorePaths);
         using namespace muzaiten::domain;
-        const auto id = GenerationId::parse(request.toStdString());
-        if (id && domain == DomainSelection::Enabled) {
-            auto path = HistoryPath::checked(profile, *id);
-            if (!path) throw Refusal(profile.root, QString::fromStdString(path.error().detail));
-            if (path->storesExist()) {
-                StorePaths::contained(QDir(profile.cache).filePath(QStringLiteral("search-index-%1.cache").arg(request)),
-                                      StorePaths::isolatedRoot(profile));
-                StoreGeneration selection(std::move(profile));
-                selection.m_selected = std::make_shared<const HistoryPath>(std::move(*path));
-                return selection;
+        if (domain == DomainSelection::Enabled) {
+            std::optional<GenerationId> id;
+            const bool pointer = request == QLatin1String("selected");
+            if (pointer) {
+                auto selected = HistoryPath::readSelectedGeneration(profile);
+                if (!selected) throw Refusal(profile.root, QString::fromStdString(selected.error().detail));
+                id = std::move(selected->generation);
+            } else if (auto parsed = GenerationId::parse(request.toStdString())) {
+                id = std::move(*parsed);
+            }
+            if (id) {
+                auto path = HistoryPath::checked(profile, *id);
+                if (!path) throw Refusal(profile.root, QString::fromStdString(path.error().detail));
+                if (path->storesExist()) {
+                    const auto genName = QString::fromStdString(id->text());
+                    StorePaths::contained(QDir(profile.cache).filePath(QStringLiteral("search-index-%1.cache").arg(genName)),
+                                          StorePaths::isolatedRoot(profile));
+                    StoreGeneration selection(std::move(profile));
+                    selection.m_selected = std::make_shared<const HistoryPath>(std::move(*path));
+                    return selection;
+                }
+                if (pointer)
+                    throw Refusal(profile.root, QStringLiteral("Selected store generation '%1' does not exist")
+                                                    .arg(QString::fromStdString(id->text())));
             }
         }
         throw Refusal(profile.root, QStringLiteral("Store generation '%1' is unavailable in this build").arg(request));

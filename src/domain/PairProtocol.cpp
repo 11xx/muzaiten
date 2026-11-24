@@ -839,8 +839,15 @@ PortableImportOutcome PairProtocol::importPortable(CoreStore &core, const Histor
 void PairProtocol::restoreFresh(const HistoryPath &path, const PortableStage &stage, const OwnCheckpoint &choice,
     const PortableStop &stop)
 {
+    restoreUsed(path, stage, choice, stop, {});
+}
+
+void PairProtocol::restoreUsed(const HistoryPath &path, const PortableStage &stage, const OwnCheckpoint &choice,
+    const PortableStop &stop, const std::function<void()> &onStageCreated)
+{
     auto owner = GenerationLease::acquire(path.corePath(), true);
     auto core = checkedResult(CoreStore::open(path.corePath(), CoreOpen::Initialize, owner, true, stop));
+    if (onStageCreated) onStageCreated();
     const auto installation = checkedResult(core.installation());
     auto history = checkedResult(HistoryStore::open(path, HistoryOpen::InitializePair, owner, &installation));
     const HistoryCall useHistory = [&](auto use) { use(history); };
