@@ -1028,6 +1028,9 @@ void ExtensionLeasesReportingTest::nativeDelayedServiceSource()
     }
     const auto session = player.currentPlaybackSessionId();
     QVERIFY(!session.isEmpty());
+    const auto storedStart = QJsonDocument::fromJson(outboxQuery(fx.paths.outboxPath,
+        u"SELECT payload FROM events WHERE extension_id=? AND session=? AND event_seq=1"_s, {id, session}).toByteArray()).object();
+    QCOMPARE(storedStart.value(u"kind"_s).toString(), u"started"_s);
     if (expiresWhileHeld) {
         QCOMPARE(player.activeSource().lease.valid(), grantLease);
         clock = player.activeSource().expiresAtMs + 1;
@@ -1063,6 +1066,13 @@ void ExtensionLeasesReportingTest::nativeDelayedServiceSource()
                        + QByteArray::number(wav.size()) + "\r\n\r\n" + wav);
     audioRequest->disconnectFromHost();
     QTRY_COMPARE(finished.size(), 1);
+    QTRY_COMPARE(outboxQuery(fx.paths.outboxPath,
+        u"SELECT ended FROM sessions WHERE extension_id=? AND session=?"_s, {id, session}).toInt(), 1);
+    QCOMPARE(outboxQuery(fx.paths.outboxPath, u"SELECT count(*) FROM sessions WHERE extension_id=?"_s, {id}).toInt(), 1);
+    const auto terminal = QJsonDocument::fromJson(outboxQuery(fx.paths.outboxPath,
+        u"SELECT payload FROM sessions WHERE extension_id=? AND session=?"_s, {id, session}).toByteArray()).object();
+    QCOMPARE(terminal.value(u"kind"_s).toString(), u"ended"_s);
+    QCOMPARE(terminal.value(u"reason"_s).toString(), u"natural"_s);
 }
 
 void ExtensionLeasesReportingTest::lateResolveReservesReleaseAtProcessLimit()

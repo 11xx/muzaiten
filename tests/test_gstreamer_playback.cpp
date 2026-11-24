@@ -170,6 +170,7 @@ private slots:
         g_error_free(error);
         backend->pollBus();
         QVERIFY(!backend->hasSource());
+        backend->pause();
         QCoreApplication::processEvents();
         QCOMPARE(opened(), QList{resolver.original});
         QCOMPARE(resolver.resolutions, 2);

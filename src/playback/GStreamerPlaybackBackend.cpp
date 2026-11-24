@@ -719,6 +719,7 @@ void GStreamerPlaybackBackend::setGaplessStopPending(bool pending)
 void GStreamerPlaybackBackend::pause()
 {
     assertRuntimeEntry();
+    if (!hasSource()) return;
     if (m_waitingForOutput) {
         // Nothing is open; only the intent for the endpoint's return changes.
         m_resumeOnOutput = false;
