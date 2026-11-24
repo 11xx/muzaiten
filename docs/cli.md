@@ -48,8 +48,9 @@ reads no audio tags and performs no activation or delivery. Use
 `--scratch DIRECTORY` for an alternate local filesystem outside the source
 data and state directories. The default is the profile cache. The command
 accepts up to 16 GiB of database and WAL files, and requires free space for
-twice their combined size plus 64 MiB. A later inspection reclaims the
-private cut after a forced process death.
+twice their combined size plus 64 MiB. A later inspection reclaims its
+private cut after a forced process death by checking the cut's ownership
+marker. An unrecognized nonempty cut is left intact and reported.
 
 ## Transport and queue
 

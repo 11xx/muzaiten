@@ -333,13 +333,14 @@ public:
             fail(QStringLiteral("Cannot prepare the scratch parent directory"));
         mkdirPrivate(m_root);
         m_lock = directoryLock(m_root, LOCK_EX);
-        // A cut abandoned by process death can only contain the known files.
-        // Owning the enclosing directory lease excludes any live cut.
         removeCut();
         const QStorageInfo space(m_root);
         if (!space.isValid() || space.bytesAvailable() < 2 * bytes + freeReserve)
             fail(QStringLiteral("Insufficient free space for the private SQLite copies"));
-        mkdirPrivate(m_path, false);
+        mkdirPrivate(m_path);
+        QFile marker(pathIn(m_path, ownerMarker()));
+        if (!marker.open(QIODevice::WriteOnly | QIODevice::NewOnly, QFileDevice::ReadOwner | QFileDevice::WriteOwner))
+            fail(QStringLiteral("Cannot mark the private scratch cut as owned"));
     }
 
     ~Scratch()
@@ -354,10 +355,10 @@ public:
     QString path(Store store) const { return pathIn(m_path, mainName(store)); }
 
 private:
-    void mkdirPrivate(const QString &path, bool reuse = true) const
+    void mkdirPrivate(const QString &path) const
     {
         const auto encoded = QFile::encodeName(path);
-        if (::mkdir(encoded.constData(), 0700) != 0 && (errno != EEXIST || !reuse))
+        if (::mkdir(encoded.constData(), 0700) != 0 && errno != EEXIST)
             fail(QStringLiteral("Cannot create private scratch space"));
         struct stat info{};
         if (::lstat(encoded.constData(), &info) != 0 || !S_ISDIR(info.st_mode) ||
@@ -365,14 +366,28 @@ private:
             fail(QStringLiteral("Scratch space must be a private directory owned by your user"));
     }
 
-    void removeCut() const
+    QString ownerMarker() const
     {
-        if (!exists(m_path)) return;
         struct stat info{};
         if (::lstat(QFile::encodeName(m_path).constData(), &info) != 0 ||
             !S_ISDIR(info.st_mode) || info.st_uid != ::geteuid() || (info.st_mode & 077))
             fail(QStringLiteral("The scratch cut directory is unsafe"));
-        const auto entries = QDir(m_path).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
+        return QStringLiteral(".muzaiten-legacy-cut-v1-%1-%2")
+            .arg(qulonglong(info.st_dev)).arg(qulonglong(info.st_ino));
+    }
+
+    void removeCut() const
+    {
+        if (!exists(m_path)) return;
+        const auto marker = ownerMarker();
+        auto entries = QDir(m_path).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
+        if (entries.isEmpty()) return; // Process exit between mkdir and marker creation, or after final unlink.
+        const auto markerPath = pathIn(m_path, marker);
+        struct stat info{};
+        if (!entries.removeOne(marker) || ::lstat(QFile::encodeName(markerPath).constData(), &info) != 0 ||
+            !S_ISREG(info.st_mode) || info.st_uid != ::geteuid() || info.st_size != 0 ||
+            info.st_nlink != 1 || (info.st_mode & 077))
+            fail(QStringLiteral("The existing scratch cut has no valid Muzaiten ownership marker"));
         QStringList known;
         for (Store store : stores) {
             for (const auto &suffix : {QString(), QStringLiteral("-wal"), QStringLiteral("-shm"), QStringLiteral("-journal")})
@@ -382,7 +397,8 @@ private:
             if (!known.contains(entry)) fail(QStringLiteral("Unexpected files in the scratch cut directory"));
         for (const auto &entry : entries)
             if (!QFile::remove(pathIn(m_path, entry))) fail(QStringLiteral("Cannot remove the private SQLite copy"));
-        if (!QDir().rmdir(m_path)) fail(QStringLiteral("Cannot remove the scratch cut directory"));
+        if (!QFile::remove(markerPath) || !QDir().rmdir(m_path))
+            fail(QStringLiteral("Cannot remove the scratch cut directory"));
     }
 
     [[noreturn]] void fail(const QString &message) const { refuse(QStringLiteral("scratch"), m_root, message); }
@@ -435,7 +451,7 @@ public:
 
     bool object(const QByteArray &type, const QByteArray &table) const
     {
-        return next(prepare("SELECT 1 FROM sqlite_schema WHERE type='" + type + "' AND name='" + table + "'"));
+        return next(prepare("SELECT 1 FROM sqlite_master WHERE type='" + type + "' AND name='" + table + "'"));
     }
 
     void table(const QByteArray &name, const QByteArray &columns) const
@@ -473,7 +489,7 @@ private:
 
 int ReadStore::version(bool allowEmpty) const
 {
-    if (allowEmpty && !next(prepare("SELECT 1 FROM sqlite_schema LIMIT 1"))) return 0;
+    if (allowEmpty && !next(prepare("SELECT 1 FROM sqlite_master LIMIT 1"))) return 0;
     const bool migrations = m_store == Store::Library || m_store == Store::Playlists;
     const auto versionTable = migrations ? "schema_migrations" : "meta";
     if (!object("table", versionTable)) fail(QStringLiteral("Missing schema version metadata"));
@@ -677,9 +693,10 @@ std::unique_ptr<Capture> capture(const StoreGeneration &generation, const Captur
     for (const auto &store : locked) store.checkUnchanged();
 
     const QString parent = options.scratchParent.isEmpty() ? generation.profile().cache : options.scratchParent;
-    const auto scratchPath = StorePaths::resolvedPath(parent);
+    const auto scratchPath = StorePaths::resolvedPath(pathIn(parent, QStringLiteral("legacy-bridge")));
     for (const auto &dir : {generation.profile().state, generation.profile().data}) {
-        if (StorePaths::within(scratchPath, StorePaths::resolvedPath(dir)))
+        const auto sourceDir = StorePaths::resolvedPath(dir);
+        if (StorePaths::within(scratchPath, sourceDir) || StorePaths::within(sourceDir, scratchPath))
             refuse(QStringLiteral("scratch"), parent, QStringLiteral("Choose scratch space outside the source data and state directories"));
     }
     auto cut = std::unique_ptr<Capture>(new Capture);

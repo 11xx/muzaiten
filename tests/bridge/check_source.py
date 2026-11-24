@@ -175,6 +175,19 @@ db.close()
                 finally:
                     writer.communicate("\n", timeout=5)
 
+    def test_existing_unowned_scratch_is_preserved(self):
+        scratch = self.root.parent / "scratch"
+        cut = scratch / "legacy-bridge" / "cut"
+        cut.parent.mkdir(mode=0o700, parents=True)
+        cut.mkdir(mode=0o700)
+        unrelated = cut / "library.sqlite"
+        shutil.copyfile(self.library, unrelated)
+        before = fingerprint(cut)
+        result = self.run_cmd([*self.command, "--scratch", scratch])
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("ownership marker", json.loads(result.stdout)["issues"][0]["error"])
+        self.assertEqual(fingerprint(cut), before)
+
     def test_live_native_owner(self):
         # Keep the real runtime open and wait for its IPC owner to publish.
         with connect(self.library) as db, db:
