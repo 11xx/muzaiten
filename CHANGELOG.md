@@ -4,6 +4,9 @@
 
 ### Added
 
+- The player bar and right sidebar show the active service queue item's
+  verified cover, including when the service catalogue is closed.
+
 - Isolated Core and History generations support private, verified recovery
   checkpoints. The offline CLI can advance and verify a chain and compact it
   when the holdings fit a standalone root. Interrupted attempts are reclaimed

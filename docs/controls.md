@@ -31,8 +31,11 @@ screen. With changed keys, the file explorer's key hints list the keys in
 effect. Search, playlist and window keys are fixed.
 
 The player bar carries the current track's album art on every view except the
-library ones, where the right sidebar shows it at full width. Right-click the
-art for **Find in library** and **Open containing directory**.
+library ones, where the right sidebar shows it at full width. Service tracks
+show their verified cover when the playing source and its account authorize
+artwork delivery. The cover is available with the service catalogue closed.
+Missing or unavailable covers use the placeholder. Right-click the art for
+**Find in library** and **Open containing directory**.
 
 ## Queue
 
@@ -129,9 +132,9 @@ and are not restored after restart.
 - `Radio > Customization…` / `Radio > Genre curation…` — engine tuning
   ([radio.md](radio.md)).
 - `View > Track information panel…` — fields shown in the right-side
-  info pane. `View > Album art resolution…` — size of the now-playing art in
-  the right sidebar and player bar; the album grid and Music Explorer render
-  covers at the size they draw them. `View > Artwork cache…` — shows the
+  info pane. `View > Album art resolution…` sets the local now-playing cover
+  size in the right sidebar and player bar. The album grid, Music Explorer
+  and service covers use their own sizes. `View > Artwork cache…` shows the
   covers cached and their size on disk, the album count, and the budget
   recommended for this library (every album at the grid's current cover
   size plus recent now-playing art), with a budget field in MiB and `Use

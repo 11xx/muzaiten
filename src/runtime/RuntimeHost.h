@@ -97,6 +97,7 @@ signals:
     void extensionsChanged();
     void catalogueUpdated(ExtensionCatalogue::Update update);
     void catalogueArtworkUpdated(ExtensionArtwork::RouteImage update);
+    void playbackArtworkReady(ExtensionArtwork::PlaybackImage image);
     void servicesChanged();
     void startupFailed(StartupStorage::Report report);
     void stopped(bool clean);

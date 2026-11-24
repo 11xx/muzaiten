@@ -51,5 +51,19 @@ struct RouteImage {
     QByteArray rgba;
     std::optional<CacheKey> admission;
 };
+inline constexpr Size playbackSize = Size::Detail;
+
+struct PlaybackOffer {
+    QUuid handle;
+    std::optional<CacheKey> key;
+    bool operator==(const PlaybackOffer &) const = default;
+};
+
+struct PlaybackImage {
+    QUuid handle;
+    QByteArray rgba;
+    std::optional<CacheKey> admission;
+};
 }
 Q_DECLARE_METATYPE(ExtensionArtwork::RouteImage)
+Q_DECLARE_METATYPE(ExtensionArtwork::PlaybackImage)

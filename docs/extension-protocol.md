@@ -324,13 +324,18 @@ item, nesting and retained-byte limits above.
 ### Artwork resources
 
 `resource.fetch` grants temporary artwork delivery for descriptors issued by
-the native catalogue port. It requires a live, approved helper, the current
-connection and `resource.fetch` readiness of `ready`. Native callers present
-the exact issued descriptor and session for their current navigation. Opening
-or advancing a navigation releases its previous descriptors and outstanding
-requests. Closing the owner, retiring the connection, disabling the grant,
-losing readiness or stopping the helper retires outstanding tickets. An
-unused descriptor inherits the helper's normal idle lifetime.
+the native catalogue port or accepted in a checked `media.resolve` response
+for the active queue occurrence. It requires a live, approved helper, the
+current connection and `resource.fetch` readiness of `ready`.
+
+Catalogue requests are scoped to the exact descriptor and session for the
+current navigation. Opening or advancing a navigation releases its previous
+descriptors and outstanding requests. Playback requests are scoped to the
+selected occurrence, its checked source and the owning connection. They
+remain eligible with the catalogue closed. Changing the source or occurrence
+retires the playback request. Closing an owner, retiring its connection,
+disabling the grant, losing readiness or stopping the helper retires
+outstanding tickets.
 
 Both operations are host requests. All parameters and success objects include
 `connection` and `generation` for the current binding.
@@ -352,8 +357,8 @@ ticket expires at the fetch request's deadline and belongs to exactly that
 resource and connection. The host sends consumption once after successful
 verification and delivers a result after the matching release reply.
 The transport verifies the encoded bytes, SHA-256, format, dimensions and
-row-major RGBA8 pixels. The desktop catalogue receives small, owned
-renditions scaled on the worker. Staging paths stay inside the transport.
+row-major RGBA8 pixels. The desktop receives small, owned renditions scaled
+on the worker. Staging paths stay inside the transport.
 
 The host allows two admitted jobs across extensions, including verification
 and results awaiting release. One worker runs at a time with at most one
@@ -373,10 +378,11 @@ unsupported. PNG transparency is preserved and color profile metadata is
 ignored. The desktop catalogue loads artwork for the visible area with a
 small prefetch margin and displays a placeholder after a refusal. Rows,
 headers and details retain square renditions of 32, 96 and 192 pixels. A live
-navigation can share pixels for repeated descriptors. Across navigations,
-desktop cache reuse requires a descriptor SHA-256 and current authorization
-for the exact issued descriptor. The disposable application cache holds
-rendered sizes with helper and local account scope.
+navigation can share pixels for repeated descriptors. The player bar and
+right sidebar use a 192-pixel rendition. Reusing a persistent cache entry
+requires a descriptor SHA-256 and current authorization for the exact
+descriptor. The disposable application cache scopes each rendition to the
+helper fingerprint, local account, descriptor and rendered size.
 
 ### Connections and work status
 

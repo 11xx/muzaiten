@@ -669,6 +669,17 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     m_rightSidebar->setLibraryReader(m_libraryReader);
     connect(m_artworkCache, &ArtworkCache::artworkReady, this, &MainWindow::onArtworkReady);
     connect(m_artworkCache, &ArtworkCache::artworkMissing, this, &MainWindow::onArtworkMissing);
+    connect(m_artworkCache, &ArtworkCache::extensionRenditionReady, this, &MainWindow::sendServiceAlbumArt);
+    connect(m_core, &CoreClient::playbackArtworkChanged, this, &MainWindow::updateServiceAlbumArt);
+    connect(m_core, &CoreClient::playbackArtworkReady, this, [this](ExtensionArtwork::PlaybackImage cover) {
+        constexpr int side = static_cast<int>(ExtensionArtwork::playbackSize);
+        if (cover.handle != m_serviceArtHandle || cover.handle != m_core->snapshot().playbackArtwork.handle
+            || cover.rgba.size() != side * side * 4) return;
+        const auto image = QImage(reinterpret_cast<const uchar *>(cover.rgba.constData()), side, side,
+                                  QImage::Format_RGBA8888).copy();
+        if (m_artworkCache && cover.admission) m_artworkCache->storeExtensionRendition(*cover.admission, image);
+        onArtworkReady(QStringLiteral("current"), image, m_currentArtGeneration);
+    });
     connect(m_artworkCache, &ArtworkCache::usageChanged, this, [this](const ArtworkCacheUsage &usage) {
         m_artworkUsage = usage;
     });
@@ -4063,15 +4074,14 @@ void MainWindow::configureAlbumArtResolution()
     bool ok = false;
     const int size = QInputDialog::getInt(this,
                                           QStringLiteral("Album art resolution"),
-                                          QStringLiteral("Now-playing cover size (pixels, square).\nHigher is sharper but uses more cache space."),
+                                          QStringLiteral("Local now-playing cover size (pixels, square).\nHigher is sharper but uses more cache space."),
                                           current, ArtworkSizing::kMinCoverSize, ArtworkSizing::kMaxCoverSize, 64, &ok);
     if (!ok || size == current) {
         return;
     }
 
     m_state->setSetting(QStringLiteral("artwork.size"), QString::number(size));
-    // The album grid and Music Explorer request their own sizes; only the
-    // now-playing art follows this setting.
+    // The grid, Music Explorer and service covers use their own renditions.
     updateCurrentAlbumArt();
     scheduleArtworkBudgetUpdate();
 }
@@ -5299,7 +5309,7 @@ void MainWindow::clearPresentedTrack()
 {
     m_playerBar->setTrackText({});
     m_ratingSyncController->presentTrack({});
-    m_playerBar->setAlbumArt(QString());
+    updateCurrentAlbumArt();
     m_rightSidebar->setTrackInfo({});
     refreshPlaylistNowPlaying();
     // AppCore handles MPRIS clearing.
@@ -5714,10 +5724,16 @@ void MainWindow::updatePlaybackPosition()
 
 void MainWindow::updateCurrentAlbumArt(bool keepShown)
 {
-    const auto generation = ++m_currentArtGeneration;
-    if (!keepShown) { m_rightSidebar->setAlbumArt(QString()); m_playerBar->setAlbumArt(QString()); }
     const auto track = m_player->currentTrack();
-    if (track.path.isEmpty() || isExtensionMedia(track.path)) return;
+    if (isExtensionMedia(track.path)) {
+        updateServiceAlbumArt();
+        return;
+    }
+    m_serviceArtOccurrence.reset();
+    m_serviceArtHandle = {};
+    const auto generation = ++m_currentArtGeneration;
+    if (!keepShown) onArtworkMissing(QStringLiteral("current"), generation);
+    if (track.path.isEmpty()) return;
     readLibrary([track](LibraryReader::Stores &stores) {
         return PathResolver(stores.library.linkRoots()).resolveLocalPath(track.path, PathUse::Read).preferredPath;
     }, [this, track, generation](QString path) {
@@ -5727,6 +5743,36 @@ void MainWindow::updateCurrentAlbumArt(bool keepShown)
     });
 }
 
+void MainWindow::updateServiceAlbumArt()
+{
+    const auto &snapshot = m_core->snapshot();
+    if (!isExtensionMedia(snapshot.currentTrack.path)) return;
+    const auto &offer = snapshot.playbackArtwork;
+    const auto &occurrence = snapshot.currentTrack.queueOccurrenceId;
+    if (occurrence == m_serviceArtOccurrence && offer.handle == m_serviceArtHandle) return;
+    m_serviceArtOccurrence = occurrence;
+    m_serviceArtHandle = offer.handle;
+    const auto generation = ++m_currentArtGeneration;
+    onArtworkMissing(QStringLiteral("current"), generation);
+    if (offer.handle.isNull()) return;
+    if (offer.key && m_artworkCache)
+        m_artworkCache->lookupExtensionRendition(offer.handle, generation, *offer.key);
+    else
+        sendServiceAlbumArt(offer.handle, generation);
+}
+
+void MainWindow::sendServiceAlbumArt(QUuid handle, quint64 generation, QImage cached)
+{
+    const auto &offer = m_core->snapshot().playbackArtwork;
+    if (handle != m_serviceArtHandle || handle != offer.handle || generation != m_currentArtGeneration) return;
+    std::optional<ExtensionArtwork::CachedRendition> rendition;
+    if (!cached.isNull() && offer.key) {
+        const auto image = std::move(cached).convertToFormat(QImage::Format_RGBA8888);
+        rendition.emplace(ExtensionArtwork::CachedRendition{*offer.key,
+            QByteArray(reinterpret_cast<const char *>(image.constBits()), image.sizeInBytes())});
+    }
+    m_core->requestPlaybackArtwork(handle, std::move(rendition));
+}
 
 StoreFile MainWindow::databasePath() const
 {

@@ -164,6 +164,7 @@ public:
     void admitCatalogue(QObject &requester, ExtensionCatalogue::AdmissionRequest request,
                         ExtensionCatalogue::AdmissionReply reply);
     void requestCatalogueArtwork(ExtensionArtwork::RouteRequest request);
+    void requestPlaybackArtwork(QUuid handle, std::optional<ExtensionArtwork::CachedRendition> cached);
     void closeCatalogueDetail(QUuid route);
     void closeCatalogue(QUuid route);
     void showWindow(); void releaseWindow(); void quit();
@@ -208,6 +209,8 @@ signals:
     void extensionsChanged(); void servicesChanged();
     void catalogueUpdated(ExtensionCatalogue::Update update);
     void catalogueArtworkUpdated(ExtensionArtwork::RouteImage update);
+    void playbackArtworkReady(ExtensionArtwork::PlaybackImage image);
+    void playbackArtworkChanged();
     void snapshotChanged(PlayerSnapshot snapshot);
     void commandFinished(CommandReply reply);
     void notice(QString message, int timeoutMs);

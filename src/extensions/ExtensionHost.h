@@ -20,6 +20,7 @@ class RuntimeHost;
 namespace muzaiten::domain { class DomainCoordinator; }
 namespace AppPaths { struct Profile; }
 class MediaResolver;
+class PlayerCore;
 struct PlaybackSessionEvent;
 
 // All methods and callbacks run on the owning runtime thread.
@@ -75,6 +76,8 @@ public:
     prepareCatalogueObservation(const ExtensionCatalogue::ObservationSelection &selection);
     void admitCatalogue(ExtensionCatalogue::AdmissionRequest request, ExtensionCatalogue::AdmissionReply reply);
     void requestCatalogueArtwork(ExtensionArtwork::RouteRequest request);
+    ExtensionArtwork::PlaybackOffer playbackArtwork() const;
+    void requestPlaybackArtwork(QUuid handle, std::optional<ExtensionArtwork::CachedRendition> cached);
     std::optional<ExtensionCatalogue::CheckedAction> checkedCatalogueAction(const ExtensionCatalogue::ActionSelection &selection);
     void invokeCatalogueAction(ExtensionCatalogue::ActionSelection selection, QJsonObject input,
                                ExtensionCatalogue::ActionReply reply);
@@ -99,6 +102,8 @@ signals:
     void extensionsChanged();
     void catalogueUpdated(ExtensionCatalogue::Update update);
     void catalogueArtworkUpdated(ExtensionArtwork::RouteImage update);
+    void playbackArtworkChanged();
+    void playbackArtworkReady(ExtensionArtwork::PlaybackImage image);
     void secretVaultChanged();
     void notice(QString message, int timeoutMs);
     // IPC invokes use this signal. The runtime applies queue-only semantics.
@@ -107,6 +112,7 @@ private:
     friend class AppCore;
     friend class RuntimeHost;
     ExtensionSecrets &nativeSecrets();
+    void bindPlaybackArtwork(PlayerCore &player);
     class Impl;
     std::unique_ptr<Impl> d;
 };

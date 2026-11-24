@@ -1,6 +1,7 @@
 #include "runtime/SnapshotPublisher.h"
 
 #include "app/AppCore.h"
+#include "extensions/ExtensionHost.h"
 #include "runtime/OutputController.h"
 #include "runtime/QueueSession.h"
 #include "runtime/AnalysisService.h"
@@ -42,6 +43,7 @@ SnapshotPublisher::SnapshotPublisher(AppCore &core, QObject *parent)
     connect(backend, &PlaybackBackend::technicalInfoChanged, this, [this](QString text) {
         m_technicalInfo = std::move(text); publish();
     });
+    connect(core.extensionHost(), &ExtensionHost::playbackArtworkChanged, this, &SnapshotPublisher::publish);
     connect(core.scanService(), &ScanService::busyChanged, this, &SnapshotPublisher::publish);
     connect(core.analysisService(), &AnalysisService::statusChanged, this, &SnapshotPublisher::publish);
     connect(core.analysisService(), &AnalysisService::semanticModelProgress, this, &SnapshotPublisher::publish);
@@ -88,6 +90,7 @@ PlayerSnapshot SnapshotPublisher::snapshot() const
     result.queue.sourcePlaylistCoreId = session->sourcePlaylistCoreId();
     result.queue.sourceName = session->sourceName();
     result.currentTrack = player->currentTrack();
+    result.playbackArtwork = m_core.extensionHost()->playbackArtwork();
     result.currentTrackSerial = m_currentTrackSerial;
     result.currentTrackUpdateSerial = m_currentTrackUpdateSerial;
     result.currentIndexSerial = m_currentIndexSerial;

@@ -287,6 +287,8 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             QObject::connect(core.extensionHost(), &ExtensionHost::catalogueUpdated, host, &RuntimeHost::catalogueUpdated, Qt::QueuedConnection);
             QObject::connect(core.extensionHost(), &ExtensionHost::catalogueArtworkUpdated, host,
                              &RuntimeHost::catalogueArtworkUpdated, Qt::QueuedConnection);
+            QObject::connect(core.extensionHost(), &ExtensionHost::playbackArtworkReady, host,
+                             &RuntimeHost::playbackArtworkReady, Qt::QueuedConnection);
             QObject::connect(core.scanService(), &ScanService::progress, host, &RuntimeHost::scanProgress, Qt::QueuedConnection);
             QObject::connect(core.scanService(), &ScanService::finished, host, &RuntimeHost::scanFinished, Qt::QueuedConnection);
             QObject::connect(core.scanService(), &ScanService::busyChanged, host, &RuntimeHost::scanBusyChanged, Qt::QueuedConnection);

@@ -14,6 +14,7 @@
 #include "core/MediaRef.h"
 #include "db/SettingsStore.h"
 #include "player/PlaybackSessionEvent.h"
+#include "player/PlayerCore.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -294,10 +295,22 @@ public:
         quint64 pageSerial = 0, detailSerial = 0;
         std::optional<Checked> page, detail;
     };
+    struct PlaybackArtwork {
+        ExtensionCatalogue::Session session;
+        ExtensionCatalogue::Artwork descriptor;
+        QString occurrence;
+        bool operator==(const PlaybackArtwork &) const = default;
+    };
+    QPointer<PlayerCore> player;
+    std::optional<PlaybackArtwork> playbackCover;
+    ExtensionArtwork::PlaybackOffer playbackOffer;
+    Async::RequestId playbackCoverRequest = 0;
+
     struct ArtworkPending {
         QObject *key;
         QPointer<QObject> owner;
-        quint64 navigation;
+        // Playback jobs carry their authority in the descriptor's live offer handle.
+        std::optional<quint64> navigation;
         ExtensionCatalogue::Session session;
         ExtensionCatalogue::Artwork descriptor;
         QString ticket;
@@ -1869,9 +1882,7 @@ public:
         auto *entry = find(route.extension);
         const auto &session = *route.session;
         if (!serviceAdmission(entry, session.connection, ExtensionCatalogue::capability).isEmpty()
-            || !serviceAdmission(entry, session.connection, ExtensionArtwork::capability).isEmpty()
-            || entry->generation != session.processGeneration || entry->approval.fingerprint != session.fingerprint)
-            return nullptr;
+            || !artworkSessionAdmission(session).isEmpty()) return nullptr;
         const auto nav = catalogue.constFind(request.detail ? &route.detailOwner : &route.pageOwner);
         if (nav == catalogue.cend() || nav->session != session || request.handle.isNull()) return nullptr;
         const auto found = std::ranges::find(nav->artwork, request.handle, &ExtensionCatalogue::Artwork::handle);
@@ -1908,6 +1919,68 @@ public:
             }
             emit q->catalogueArtworkUpdated({request.route, request.token, std::move(reply.value->image.rendition), key});
         }, size);
+    }
+    QString artworkSessionAdmission(const ExtensionCatalogue::Session &session)
+    {
+        auto *entry = find(session.extension);
+        const auto code = serviceAdmission(entry, session.connection, ExtensionArtwork::capability);
+        if (!code.isEmpty()) return code;
+        if (entry->generation != session.processGeneration || entry->approval.fingerprint != session.fingerprint)
+            return u"stale_connection"_s;
+        return {};
+    }
+    std::optional<PlaybackArtwork> checkedPlaybackArtwork()
+    {
+        const auto *source = player ? player->currentServiceArtworkSource() : nullptr;
+        if (!source || source->connectionId.isEmpty()) return {};
+        auto *entry = find(source->extensionId);
+        if (!entry) return {};
+        ExtensionCatalogue::Session session{source->extensionId, entry->approval.fingerprint, source->processGeneration,
+            {source->connectionId, source->connectionGeneration}};
+        if (!artworkSessionAdmission(session).isEmpty()) return {};
+        const auto &art = source->artwork;
+        ExtensionCatalogue::Artwork descriptor{art.ref,
+            art.sha256.isEmpty() ? std::nullopt : std::optional{QByteArray::fromHex(art.sha256.toLatin1())},
+            art.width ? std::optional{art.width} : std::nullopt, art.height ? std::optional{art.height} : std::nullopt,
+            {}};
+        return PlaybackArtwork{std::move(session), std::move(descriptor), source->queueOccurrenceId};
+    }
+    void refreshPlaybackArtwork()
+    {
+        auto checked = checkedPlaybackArtwork();
+        if (checked == playbackCover) return;
+        playbackCover = std::move(checked);
+        playbackOffer = playbackCover
+            ? ExtensionArtwork::PlaybackOffer{QUuid::createUuid(), ExtensionArtwork::cacheKey(
+                playbackCover->session, playbackCover->descriptor, ExtensionArtwork::playbackSize)}
+            : ExtensionArtwork::PlaybackOffer{};
+        if (const auto pending = std::exchange(playbackCoverRequest, 0)) abandonArtwork(pending, u"canceled"_s);
+        emit q->playbackArtworkChanged();
+    }
+    bool ownsPlaybackArtwork(QUuid handle)
+    {
+        return playbackCover && handle == playbackOffer.handle && checkedPlaybackArtwork() == playbackCover;
+    }
+    void requestPlaybackArtwork(QUuid handle, std::optional<ExtensionArtwork::CachedRendition> cached)
+    {
+        using namespace ExtensionArtwork;
+        if (!ownsPlaybackArtwork(handle) || playbackCoverRequest) return;
+        const auto key = playbackOffer.key;
+        constexpr int side = static_cast<int>(playbackSize);
+        if (key && cached && cached->key == *key && cached->rgba.size() == side * side * 4) {
+            emit q->playbackArtworkReady({handle, std::move(cached->rgba), {}});
+            return;
+        }
+        const auto &cover = *playbackCover;
+        auto descriptor = cover.descriptor;
+        descriptor.handle = handle;
+        const auto request = ++nextRequest;
+        playbackCoverRequest = request;
+        fetchArtwork(request, *q, {}, cover.session, descriptor, [this, handle, key](auto reply) {
+            if (reply.request == playbackCoverRequest) playbackCoverRequest = 0;
+            if (reply.ok() && ownsPlaybackArtwork(handle))
+                emit q->playbackArtworkReady({handle, std::move(reply.value->image.rendition), key});
+        }, playbackSize);
     }
     static void postArtworkFailure(ExtensionHost *host, QPointer<QObject> owner, Async::RequestId request,
                                    QString code, ExtensionArtwork::Reply done)
@@ -1950,16 +2023,16 @@ public:
     }
     QString artworkAdmission(const ArtworkPending &pending)
     {
-        const auto current = catalogue.constFind(pending.key);
-        if (!pending.owner || current == catalogue.cend() || current->generation != pending.navigation)
-            return u"stale_navigation"_s;
-        if (pending.permit->deadline.hasExpired()) return u"timeout"_s;
-        auto *entry = find(pending.session.extension);
-        const auto code = serviceAdmission(entry, pending.session.connection, ExtensionArtwork::capability);
-        if (!code.isEmpty()) return code;
-        if (entry->generation != pending.session.processGeneration || entry->approval.fingerprint != pending.session.fingerprint)
+        if (!pending.owner) return u"stale_navigation"_s;
+        if (pending.navigation) {
+            const auto current = catalogue.constFind(pending.key);
+            if (current == catalogue.cend() || current->generation != *pending.navigation)
+                return u"stale_navigation"_s;
+        } else if (!ownsPlaybackArtwork(pending.descriptor.handle)) {
             return u"stale_connection"_s;
-        return {};
+        }
+        if (pending.permit->deadline.hasExpired()) return u"timeout"_s;
+        return artworkSessionAdmission(pending.session);
     }
     template<class Work, class Done>
     void runArtworkWorker(Async::RequestId request, ArtworkPending &pending, Work work, Done done)
@@ -2051,23 +2124,32 @@ public:
             return request;
         };
         if (!done) return request;
-        auto *entry = find(session.extension);
-        const auto code = serviceAdmission(entry, session.connection, ExtensionArtwork::capability);
+        const auto code = serviceAdmission(find(session.extension), session.connection, ExtensionArtwork::capability);
         if (!code.isEmpty()) return reject(code);
         const auto current = catalogue.constFind(&owner);
         if (current == catalogue.cend() || current->session != session || descriptor.handle.isNull()
             || !current->artwork.contains(descriptor))
             return reject(u"stale_navigation"_s);
-        if (artwork.size() >= ExtensionArtwork::maxPending) return reject(u"resource_busy"_s);
+        fetchArtwork(request, owner, current->generation, session, descriptor, std::move(done), rendition);
+        return request;
+    }
+    void fetchArtwork(Async::RequestId request, QObject &owner, std::optional<quint64> navigation,
+                      const ExtensionCatalogue::Session &session, const ExtensionCatalogue::Artwork &descriptor,
+                      ExtensionArtwork::Reply done, std::optional<ExtensionArtwork::Size> rendition)
+    {
+        if (artwork.size() >= ExtensionArtwork::maxPending) {
+            postArtworkFailure(q, rendition ? q : &owner, request, u"resource_busy"_s, std::move(done));
+            return;
+        }
         auto *timer = new QTimer(q);
         timer->setSingleShot(true);
         timer->setTimerType(Qt::PreciseTimer);
         QObject::connect(timer, &QTimer::timeout, q, [this, request] { abandonArtwork(request, u"timeout"_s); });
-        auto pending = artwork.insert(request, {&owner, &owner, current->generation, session, descriptor,
+        auto pending = artwork.insert(request, {&owner, &owner, navigation, session, descriptor,
             QUuid::createUuid().toString(QUuid::WithoutBraces), std::move(done),
             std::make_shared<ExtensionArtwork::Permit>(), {}, {}, timer, false, rendition, {}});
         timer->start(ExtensionArtwork::deadlineMs);
-        entry->idleSince = now();
+        find(session.extension)->idleSince = now();
         runArtworkWorker(request, *pending,
             [path = QDir(paths.cacheRoot).filePath(session.extension), permit = pending->permit] {
                 return ExtensionArtwork::pinRoot(path, *permit);
@@ -2082,7 +2164,6 @@ public:
                 params.insert(u"ref"_s, job.descriptor.ref);
                 artworkWireRequest(id, job, ExtensionArtwork::capability, std::move(params), false);
             });
-        return request;
     }
     void deliver(const QString &id)
     {
@@ -2755,6 +2836,30 @@ void ExtensionHost::requestCatalogueArtwork(ExtensionArtwork::RouteRequest reque
 }
 void ExtensionHost::closeCatalogueRoute(QUuid route) { d->closeCatalogueRoute(route); }
 void ExtensionHost::cancel(Async::RequestId request) { d->cancel(request); }
+void ExtensionHost::bindPlaybackArtwork(PlayerCore &player)
+{
+    d->player = &player;
+    const auto refresh = [this] { d->refreshPlaybackArtwork(); };
+    connect(&player, &PlayerCore::currentTrackChanged, this, refresh);
+    connect(&player, &PlayerCore::serviceArtworkSourceChanged, this, refresh);
+    connect(&player, &PlayerCore::currentIndexChanged, this, refresh);
+    connect(&player, &PlayerCore::queueReset, this, refresh);
+    connect(&player, &PlayerCore::queueChanged, this, refresh);
+    connect(&player, &PlayerCore::queueTracksChanged, this, refresh);
+    connect(&player, &PlayerCore::playbackCleared, this, refresh);
+    connect(this, &ExtensionHost::extensionsChanged, this, refresh);
+}
+
+ExtensionArtwork::PlaybackOffer ExtensionHost::playbackArtwork() const
+{
+    return d->playbackOffer;
+}
+
+void ExtensionHost::requestPlaybackArtwork(QUuid handle, std::optional<ExtensionArtwork::CachedRendition> cached)
+{
+    d->requestPlaybackArtwork(handle, std::move(cached));
+}
+
 MediaResolver &ExtensionHost::resolver() { return d->mediaResolver; }
 bool ExtensionHost::isStorageHealthy() const { return d->storageHealthy && d->initialized && !d->outboxClosed; }
 bool ExtensionHost::canAdmitReportablePlayback(const QString &extensionId, QString *errorOut) const

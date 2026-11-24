@@ -148,7 +148,7 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
     const QString expectedOccurrence = track.queueOccurrenceId;
     const QString listingId = track.extensionListingId;
     return m_hooks.request(extensionId, QStringLiteral("media.resolve"), std::move(params),
-                           [this, extensionId, expectedOccurrence, listingId, account = track.extensionConnectionId,
+                           [this, extensionId, expectedOccurrence, listingId, path = track.path, account = track.extensionConnectionId,
                             requiresConn, leaseGranted, policy,
                             done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
         Async::Result<PlayableSource> result;
@@ -312,6 +312,8 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
                 source.artwork = std::move(artworkRef);
                 source.sourceAttribution = std::move(sourceAttribution);
                 source.listingId = listingId;
+                source.mediaPath = path;
+                source.queueOccurrenceId = expectedOccurrence;
                 if (effectiveConn) {
                     source.connectionId = effectiveConn->id;
                     source.connectionGeneration = effectiveConn->generation;
