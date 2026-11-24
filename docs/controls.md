@@ -134,7 +134,8 @@ and are not restored after restart.
 - `View > Track information panel…` — fields shown in the right-side
   info pane. `View > Album art resolution…` sets the local now-playing cover
   size in the right sidebar and player bar. The album grid, Music Explorer
-  and service covers use their own sizes. `View > Artwork cache…` shows the
+  and service covers use their own sizes. If catalogue covers occupy both
+  artwork slots, the current track's cover loads when a slot becomes free. `View > Artwork cache…` shows the
   covers cached and their size on disk, the album count, and the budget
   recommended for this library (every album at the grid's current cover
   size plus recent now-playing art), with a budget field in MiB and `Use

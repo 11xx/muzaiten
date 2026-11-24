@@ -305,6 +305,7 @@ public:
     std::optional<PlaybackArtwork> playbackCover;
     ExtensionArtwork::PlaybackOffer playbackOffer;
     Async::RequestId playbackCoverRequest = 0;
+    QUuid waitingPlaybackCover;
 
     struct ArtworkPending {
         QObject *key;
@@ -1949,6 +1950,7 @@ public:
     {
         auto checked = checkedPlaybackArtwork();
         if (checked == playbackCover) return;
+        waitingPlaybackCover = {};
         playbackCover = std::move(checked);
         playbackOffer = playbackCover
             ? ExtensionArtwork::PlaybackOffer{QUuid::createUuid(), ExtensionArtwork::cacheKey(
@@ -1965,10 +1967,15 @@ public:
     {
         using namespace ExtensionArtwork;
         if (!ownsPlaybackArtwork(handle) || playbackCoverRequest) return;
+        waitingPlaybackCover = {};
         const auto key = playbackOffer.key;
         constexpr int side = static_cast<int>(playbackSize);
         if (key && cached && cached->key == *key && cached->rgba.size() == side * side * 4) {
             emit q->playbackArtworkReady({handle, std::move(cached->rgba), {}});
+            return;
+        }
+        if (artwork.size() >= ExtensionArtwork::maxPending) {
+            waitingPlaybackCover = handle;
             return;
         }
         const auto &cover = *playbackCover;
@@ -2006,12 +2013,21 @@ public:
         else finishArtworkFailure(it, code);
         if (cancelWire && sameProcess && entry->process) entry->process->cancel(request);
     }
+    void releaseArtworkSlot(QHash<Async::RequestId, ArtworkPending>::iterator it)
+    {
+        artwork.erase(it);
+        if (waitingPlaybackCover.isNull()) return;
+        QTimer::singleShot(0, q, [this] {
+            if (!shuttingDown && !waitingPlaybackCover.isNull())
+                requestPlaybackArtwork(std::exchange(waitingPlaybackCover, {}), {});
+        });
+    }
     void finishArtworkFailure(QHash<Async::RequestId, ArtworkPending>::iterator it, QString code)
     {
         const auto request = it.key();
         auto done = std::move(it->done);
         const auto owner = it->rendition ? QPointer<QObject>(q) : it->owner;
-        if (!it->worker) artwork.erase(it);
+        if (!it->worker) releaseArtworkSlot(it);
         postArtworkFailure(q, owner, request, std::move(code), std::move(done));
     }
     void abandonNavigationArtwork(QObject *owner, const QString &code, bool cancelWire = true)
@@ -2047,7 +2063,7 @@ public:
             it->worker = false;
             if (!it->done || !it->cancellation.isEmpty()) {
                 if (it->done) finishArtworkFailure(it, it->cancellation);
-                else artwork.erase(it);
+                else releaseArtworkSlot(it);
                 if (shuttingDown) checkShutdown();
                 return;
             }
@@ -2088,7 +2104,7 @@ public:
             pending.timer->stop();
             pending.timer->deleteLater();
             auto delivered = std::move(pending);
-            artwork.erase(it);
+            releaseArtworkSlot(it);
             delivered.done({request, 0, Async::Status::Ok,
                 ExtensionArtwork::Result{std::move(delivered.session), delivered.descriptor.handle, std::move(delivered.image)}, {}});
             return;

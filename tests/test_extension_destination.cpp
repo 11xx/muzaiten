@@ -549,7 +549,7 @@ private slots:
     void nowPlayingArtwork_data()
     {
         QTest::addColumn<QString>("mode");
-        for (const auto *mode : {"private", "unusable", "capped", "ungranted"})
+        for (const auto *mode : {"private", "unusable", "capped", "ungranted", "contended"})
             QTest::newRow(mode) << QString::fromLatin1(mode);
     }
 
@@ -610,6 +610,35 @@ private slots:
         const auto plays = [&] {
             return client->backend()->state() == PlaybackBackend::State::Playing;
         };
+        if (mode == u"contended"_s) {
+            const QList<QUuid> routes{QUuid::createUuid(), QUuid::createUuid()};
+            QSignalSpy pages(client, &CoreClient::catalogueUpdated);
+            for (const auto &route : routes) {
+                client->openCatalogue(route, 1, amber, u"orchard"_s);
+                QTRY_COMPARE(pages.size(), 1);
+                pages.clear();
+                client->queryCatalogue(route, 2, ExtensionCatalogue::Search{u"late-ack"_s, {}});
+                QTRY_COMPARE(pages.size(), 1);
+                const auto update = qvariant_cast<ExtensionCatalogue::Update>(pages.takeFirst().first());
+                QVERIFY(update.reply.ok());
+                const auto &item = std::get<ExtensionCatalogue::Page>(update.reply.value->content).items.first();
+                QVERIFY(item.artwork);
+                client->requestCatalogueArtwork({route, item.artwork->handle, 2, 1, false,
+                                                 ExtensionArtwork::Size::Row, {}});
+            }
+            QTRY_COMPARE(fixture.traffic(amber).count(u"removed:late-ack"_s), 2);
+            player->resetQueue({track(u"digestless"_s, account.id)});
+            QTRY_COMPARE(table->rowCount(), 1);
+            activate(0);
+            QTRY_VERIFY(plays() && !client->snapshot().playbackArtwork.handle.isNull());
+            QVERIFY(runtime.drain());
+            QCOMPARE(fixture.traffic(amber).count(u"fetch:digestless"_s), 0);
+            for (const auto &route : routes) client->closeCatalogue(route);
+            QTRY_COMPARE(fixture.traffic(amber).count(u"late-release-after-cancel"_s), 2);
+            QVERIFY2(showsPixels(green, green), "The current cover was dropped while both artwork slots were busy");
+            QCOMPARE(fixture.traffic(amber).count(u"fetch:digestless"_s), 1);
+            return;
+        }
         const auto shared = track(u"shared"_s, account.id);
         player->resetQueue({shared});
         QTRY_COMPARE(table->rowCount(), 1);
