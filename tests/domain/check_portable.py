@@ -128,7 +128,9 @@ def test_selected(directory):
     artistless = row("recording", 1)
     original = header("mzt")
     original["header"]["name"] = "Imported order"
-    first = document(directory / "small.mzt", "mzt", original, artistless, *places(recording, 2, 1))
+    note = {"ext": {"kind": "example.observation/1", "class": "personal",
+                    "about": [recording], "value": {"authorization": []}}}
+    first = document(directory / "small.mzt", "mzt", original, artistless, *places(recording, 2, 1), note)
     run(native, first)
     result = command(env, "import", first)
     assert result["playlists"] == 1 and result["proposals"] == 0 and not result["replayed"], result
@@ -145,7 +147,9 @@ def test_selected(directory):
     assert [place["occurrence"] for place in retained] == [identity("occurrence", n) for n in (1, 2)]
     export = directory / "selected.mzt"
     command(env, "export", "playlist", playlist, export)
-    current = [record["occurrence"]["id"] for record in raw_records(export) if "occurrence" in record]
+    private = raw_records(export)
+    assert note in private
+    current = [record["occurrence"]["id"] for record in private if "occurrence" in record]
     assert current == [identity("occurrence", n) for n in (2, 1)], current
     verify(export)
     data = export.read_bytes()
@@ -204,6 +208,7 @@ def test_selected(directory):
     shared = directory / "sharing.mzt"
     command(env, "export", "playlist", playlist, shared, "--sharing")
     verify(shared)
+    assert note not in raw_records(shared)
 
     match_header = header("mzt")
     match_header["header"]["playlist"] = identity("playlist", 2)

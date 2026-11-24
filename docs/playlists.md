@@ -49,7 +49,10 @@ their original listen IDs and an **Imported** delivery status.
 
 Use **Export…** on the selected playlist for its MZT file. **Export listener
 history…** and **Export library bundle…** are available in the selector's
-context menu. Portable exports offer a public sharing copy.
+context menu. The private copy preserves the contents of portable extension
+records within the selection. A sharing copy applies the document’s privacy
+rules. Sign-in sessions and delivery state live in separate application
+storage and stay on this installation.
 Exports create new files at the selected destination.
 
 On a recording row, **Inspect recording matches…** shows a qualified

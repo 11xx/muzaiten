@@ -29,21 +29,6 @@ Value privateHeader(Carrier carrier, std::string_view origin)
     return header;
 }
 
-bool privateOperationalField(const Value &value)
-{
-    if (const auto *map = get<Value::Map>(&value)) {
-        return std::ranges::any_of(*map, [](const auto &entry) {
-            return oneOf(asText(entry.first), "access_token|refresh_token|authorization|password|credentials|credential|lease_id")
-                || privateOperationalField(entry.second);
-        });
-    }
-    if (const auto *array = get<Value::Array>(&value))
-        return std::ranges::any_of(*array, privateOperationalField);
-    if (const auto *tag = get<Tag>(&value); tag && tag->item)
-        return privateOperationalField(*tag->item);
-    return false;
-}
-
 void add(TransformRecords &records, RecordKind kind, Value body, TransformContext &context)
 {
     context.checkpoint();
@@ -254,11 +239,6 @@ try {
         }
     } else if (command.carrier != Carrier::Mlb)
         sortExtensions(records, context);
-    requireRule(!privateOperationalField(header), "PRIV-OPERATIONAL-PAYLOAD");
-    for (const auto &record : records) {
-        context.checkpoint();
-        requireRule(!privateOperationalField(decodeNamed(record.bytes, context).second), "PRIV-OPERATIONAL-PAYLOAD");
-    }
     writeCheckedDocument(command.carrier, header, records, command.file, context, command.sharing);
 } catch (const CodecError &error) {
     const std::string_view rule = error.what();
