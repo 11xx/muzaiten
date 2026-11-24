@@ -225,7 +225,7 @@ CheckpointOutcome concurrent(DomainCoordinator &owner, const std::filesystem::pa
     std::optional<DomainRequest> request;
     CheckpointLimits limits;
     if (mode == "time-limit") limits.pinnedTime = std::chrono::milliseconds(0);
-    if (mode == "wal-limit") limits.walGrowthBytes = 0;
+    if (mode == "wal-limit") limits.walGrowthBytes = 512 * 1024;
     if (mode == "memory-limit") limits.verifierBytes = 1;
     if (mode == "standard-limit") limits.verifierBytes = 128ULL << 20;
     if (mode == "scratch-limit") limits.scratchBytes = 4 * 1024;

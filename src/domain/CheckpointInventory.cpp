@@ -9,8 +9,6 @@
 #include <QJsonObject>
 
 #include <algorithm>
-#include <cerrno>
-#include <sys/stat.h>
 
 namespace muzaiten::domain::detail {
 namespace {
@@ -45,14 +43,6 @@ std::filesystem::path seed(const std::filesystem::path &file)
 {
     seedDatabase(file, true);
     return file;
-}
-
-std::uint64_t walSize(const std::string &file)
-{
-    struct stat info{};
-    if (::stat(file.c_str(), &info) == 0) return static_cast<std::uint64_t>(info.st_size);
-    if (errno == ENOENT) return 0;
-    fail(CoreErrorCode::Storage, "Cannot measure checkpoint WAL");
 }
 
 struct ScanProgress {
@@ -369,7 +359,7 @@ void CheckpointInventory::collectTrust(const Database &core, const Check &check)
 }
 
 void CheckpointInventory::capture(const PairedRead &read, CheckpointManifest &manifest, CheckpointMode mode, const CheckpointLimits &limits,
-    CheckpointMetrics &metrics, const std::function<bool()> &cancelled, const CheckpointProgress &progress)
+    CheckpointMetrics &metrics, const std::function<bool()> &cancelled)
 {
     if (!read.cut.complete()) {
         const auto &cut = read.cut;
@@ -389,7 +379,8 @@ void CheckpointInventory::capture(const PairedRead &read, CheckpointManifest &ma
     const auto &history = PairProtocol::sql(read.history);
     const std::string coreWal = std::string(sqlite3_db_filename(core.get(), "main")) + "-wal";
     const std::string historyWal = std::string(sqlite3_db_filename(history.get(), "main")) + "-wal";
-    const auto coreStart = walSize(coreWal), historyStart = walSize(historyWal);
+    if (!read.timing.walAtPin) fail(CoreErrorCode::Storage, "Checkpoint WAL baseline is unavailable");
+    const auto baseline = *read.timing.walAtPin;
     const auto start = Clock::now();
     const auto deadline = read.timing.pinStarted + limits.pinnedTime;
     metrics.drain = std::chrono::duration_cast<std::chrono::milliseconds>(read.timing.drain);
@@ -398,7 +389,7 @@ void CheckpointInventory::capture(const PairedRead &read, CheckpointManifest &ma
         cancel(cancelled);
         const auto growth = [](auto now, auto before) { return now > before ? now - before : 0; };
         metrics.walGrowthBytes = std::max(metrics.walGrowthBytes,
-            growth(walSize(coreWal), coreStart) + growth(walSize(historyWal), historyStart));
+            growth(walFileBytes(coreWal), baseline.core) + growth(walFileBytes(historyWal), baseline.history));
         if (metrics.walGrowthBytes > limits.walGrowthBytes)
             fail(CoreErrorCode::ResourceRefused, "Pinned checkpoint exceeded its WAL growth limit");
         if (Clock::now() >= deadline)
@@ -406,7 +397,6 @@ void CheckpointInventory::capture(const PairedRead &read, CheckpointManifest &ma
     };
     ScanProgress coreProgress(core, check), historyProgress(history, check);
     try {
-        if (progress) progress(CheckpointPhase::Pinned);
         check();
         Transaction tx(db);
         const auto records = [&](const Database &source, std::string_view sql) {

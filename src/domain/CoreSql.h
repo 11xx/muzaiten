@@ -57,6 +57,7 @@ std::optional<DiskHeader> readDiskHeader(const std::filesystem::path &file);
 bool privateFileExists(const std::filesystem::path &file);
 bool databaseFootprint(const std::filesystem::path &file);
 void createPrivateDirectories(const std::filesystem::path &path);
+std::uint64_t walFileBytes(const std::filesystem::path &file);
 void seedDatabase(const std::filesystem::path &file, bool exclusive = false);
 
 class Database {

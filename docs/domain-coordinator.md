@@ -502,7 +502,9 @@ filesystem operation. Verifying audio bytes runs on the file lane.
 The isolated checkpoint caller reserves the paired writer queues through both
 snapshot pins. The bounded scan runs after admission resumes. It copies the
 pinned portable holdings into private indexed scratch, then closes both
-snapshots before encoding or verifying the MLB. A cut with unsettled or
+snapshots before encoding or verifying the MLB. A checkpoint samples both WAL
+file sizes while the writers are still fenced, so the growth budget includes
+writes acknowledged during scratch setup. A cut with unsettled or
 quarantined paired work refuses publication. Its frontier describes the
 holdings present at the cut. Subsequent writer acknowledgements can advance
 the live stores beyond that point.

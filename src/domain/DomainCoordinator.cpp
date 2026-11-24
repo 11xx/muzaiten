@@ -776,7 +776,8 @@ CoreResult<std::optional<PairOperation>> PairedRead::operation(std::uint64_t seq
     return PairProtocol::operation(core, history, sequence);
 }
 
-CoreResult<DomainRequest> DomainCoordinator::readPair(QObject *requester, Scan scan, ReadReply reply, FinishRead finish)
+CoreResult<DomainRequest> DomainCoordinator::readPair(QObject *requester, Scan scan, ReadReply reply, FinishRead finish,
+    PairReadAccounting accounting)
 {
     assertFrontend();
     Q_ASSERT(!requester || requester->thread() == thread());
@@ -808,7 +809,7 @@ CoreResult<DomainRequest> DomainCoordinator::readPair(QObject *requester, Scan s
         pinned.wait();
     }, {}, [fence] { fence->resumed.set_value(); });
     lanes->reader.submit(this, {}, [path = selected, owner = generationLease.lock(), fence,
-        drained, resumed, scan = std::move(scan), finish = std::move(finish), stop, result, start](ReaderLane &) {
+        drained, resumed, scan = std::move(scan), finish = std::move(finish), stop, result, start, accounting](ReaderLane &) {
         struct Unpin {
             ReadFence &fence;
             void release() { fence.releasePin(); }
@@ -823,7 +824,12 @@ CoreResult<DomainRequest> DomainCoordinator::readPair(QObject *requester, Scan s
                 const auto core = detail::checkedResult(CoreStore::open(path.core));
                 const auto history = detail::checkedResult(HistoryStore::open(path));
                 const auto position = PairProtocol::cut(core, history);
-                const PairedReadTiming timing{pinStart - start, ReadClock::now() - pinStart, pinStart};
+                std::optional<PairedWalBytes> wal;
+                if (accounting == PairReadAccounting::WalGrowth) {
+                    wal = PairedWalBytes{detail::walFileBytes(path.core.file.string() + "-wal"),
+                        detail::walFileBytes(path.file.string() + "-wal")};
+                }
+                const PairedReadTiming timing{pinStart - start, ReadClock::now() - pinStart, pinStart, wal};
                 unpin.release();
                 resumed.wait();
                 if (stop()) detail::fail(CoreErrorCode::Cancelled, "Paired read cancelled");

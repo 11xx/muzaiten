@@ -488,11 +488,13 @@ CoreResult<DomainRequest> checkpoint(DomainCoordinator &owner, QObject *requeste
         [work](const PairedRead &read, const auto &stop) {
             return result([&] {
                 work->outcome.manifest.capturedAtMs = now();
+                if (work->mode == CheckpointMode::Advance && work->progress)
+                    work->progress(CheckpointPhase::Pinned);
                 work->scratch = std::make_unique<QTemporaryDir>(QFile::decodeName((work->root / ".capture-XXXXXX").c_str()));
                 if (!work->scratch->isValid()) ioFailure("Cannot create private checkpoint scratch");
                 const auto file = fs::path(QFile::encodeName(work->scratch->filePath(QStringLiteral("inventory.sqlite"))).constData());
                 work->inventory = std::make_unique<CheckpointInventory>(file, work->limits.scratchBytes);
-                work->inventory->capture(read, work->outcome.manifest, work->mode, work->limits, work->outcome.metrics, stop, work->progress);
+                work->inventory->capture(read, work->outcome.manifest, work->mode, work->limits, work->outcome.metrics, stop);
             });
         },
         [work, reply = std::move(reply)](CoreResult<PairedCut> cut) {
@@ -506,7 +508,7 @@ CoreResult<DomainRequest> checkpoint(DomainCoordinator &owner, QObject *requeste
                 work->inventory.reset();
                 work->scratch.reset();
             });
-        });
+        }, mode == CheckpointMode::Advance ? PairReadAccounting::WalGrowth : PairReadAccounting::Timing);
 }
 
 CoreResult<CheckpointManifest> verifyCheckpoint(const fs::path &directory, const CheckpointLineage &lineage,

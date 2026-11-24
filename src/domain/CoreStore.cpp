@@ -161,6 +161,14 @@ std::optional<DiskHeader> readDiskHeader(const fs::path &file)
     return DiskHeader{word(68), word(60)};
 }
 
+std::uint64_t walFileBytes(const fs::path &file)
+{
+    struct stat info{};
+    if (::stat(file.c_str(), &info) == 0) return static_cast<std::uint64_t>(info.st_size);
+    if (errno == ENOENT) return 0;
+    fail(CoreErrorCode::Storage, "Cannot measure checkpoint WAL");
+}
+
 void seedDatabase(const fs::path &file, bool exclusive)
 {
     const int fd = ::open(file.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);

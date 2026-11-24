@@ -14,7 +14,7 @@ public:
     CheckpointInventory(const std::filesystem::path &file, std::uint64_t budget);
 
     void capture(const PairedRead &read, CheckpointManifest &manifest, CheckpointMode mode, const CheckpointLimits &limits,
-        CheckpointMetrics &metrics, const std::function<bool()> &cancelled, const CheckpointProgress &progress);
+        CheckpointMetrics &metrics, const std::function<bool()> &cancelled);
 
     void replay(const std::function<void(musicdata::RecordVisitor &)> &read);
     void begin(musicdata::Carrier) override;

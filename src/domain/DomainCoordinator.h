@@ -24,9 +24,16 @@ private:
     std::shared_ptr<std::atomic_bool> cancelled;
 };
 
+enum class PairReadAccounting { Timing, WalGrowth };
+
+struct PairedWalBytes {
+    std::uint64_t core, history;
+};
+
 struct PairedReadTiming {
     std::chrono::steady_clock::duration drain, pin;
     std::chrono::steady_clock::time_point pinStarted;
+    std::optional<PairedWalBytes> walAtPin = {};
 };
 
 // Borrowed by a scan on the coordinator's reader lane. Each store is pinned
@@ -100,7 +107,8 @@ public:
     // The optional scan runs off the frontend with writers free to proceed.
     // A second scan while this one is outstanding receives Busy.
     // Finish runs on the reader lane after both snapshots close.
-    CoreResult<DomainRequest> readPair(QObject *requester, Scan scan, ReadReply reply, FinishRead finish = {});
+    CoreResult<DomainRequest> readPair(QObject *requester, Scan scan, ReadReply reply, FinishRead finish = {},
+        PairReadAccounting accounting = PairReadAccounting::Timing);
 
     // Fences admitted work on each lane, independently. Close first stops
     // admission, then drains work and releases the generation lease.
