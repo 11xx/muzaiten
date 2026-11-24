@@ -215,6 +215,11 @@ pointers or unavailable generations before opening the pair or starting runtime
 workers. Unset `MUZAITEN_STORE_GENERATION` and explicit `legacy` continue to
 select the legacy stores.
 
+`features.sqlite` remains in the profile's data directory when a Core and
+History pair is selected. The selected reader admits analysis only for files
+whose current placement and source evidence agree. See
+[Selected library source evidence](features-schema.md#selected-library-source-evidence).
+
 Portable admission operates within the selected pair. Core schema 17 adds
 import receipts, original order meanings and inspectable order proposals to
 Core schema 16. History schema 6 adds an indexed listening timeline to schema 5. The strict reader verifies the

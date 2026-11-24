@@ -1,6 +1,7 @@
 #include "MpdLoopbackFixture.h"
 #include "NavigationFixture.h"
 #include "core/ScanReadWitness.h"
+#include "features/AnalysisSource.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "cli/SearchCli.h"
@@ -3701,6 +3702,7 @@ void LocalFileExplorerTest::coreRadioParity()
         properties.replace("ARTIST", TagLib::String(artist));
         QVERIFY(tagged.file()->setProperties(properties).isEmpty() && tagged.file()->save());
     }
+    QVERIFY(QFile::remove(b) && QFile::copy(a, b));
     const auto factory = [] { return new RuntimeTest::InertPlayback; };
     {
         NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
@@ -3734,19 +3736,40 @@ void LocalFileExplorerTest::coreRadioParity()
         const QScopeGuard close([&] { sqlite3_close(analysis); });
         const auto sql = QByteArray::fromStdString(
             "CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);"
-            "INSERT INTO meta VALUES('schema_version','3');"
+            "INSERT INTO meta VALUES('schema_version','5');"
             "CREATE TABLE files(path TEXT PRIMARY KEY, content_group_id INTEGER, status TEXT NOT NULL DEFAULT 'ok');"
+            "CREATE TABLE content_groups(id INTEGER PRIMARY KEY);"
+            "INSERT INTO content_groups VALUES(7);"
             "CREATE TABLE features(content_group_id INTEGER PRIMARY KEY,tempo_bpm REAL,loudness_lufs REAL,"
-            "energy REAL,spectral_centroid_mean_hz REAL);");
+            "energy REAL,spectral_centroid_mean_hz REAL,version TEXT);"
+            "CREATE TABLE file_features(path TEXT PRIMARY KEY,tempo_bpm REAL,loudness_lufs REAL,"
+            "energy REAL,spectral_centroid_mean_hz REAL,version TEXT,extractor TEXT);"
+            "CREATE TABLE analysis_file_sources(path TEXT PRIMARY KEY,file_version TEXT NOT NULL,"
+            "content_key TEXT,scalar_version TEXT);");
         QCOMPARE(sqlite3_exec(analysis, sql.constData(), nullptr, nullptr, nullptr), SQLITE_OK);
         sqlite3_stmt *insert = nullptr;
         QCOMPARE(sqlite3_prepare_v2(analysis, "INSERT INTO files(path,content_group_id) VALUES(?1,7)", -1, &insert, nullptr), SQLITE_OK);
         const QScopeGuard finalize([&] { sqlite3_finalize(insert); });
+        sqlite3_stmt *proof = nullptr;
+        QCOMPARE(sqlite3_prepare_v2(analysis, "INSERT INTO analysis_file_sources VALUES(?1,?2,?3,NULL)",
+            -1, &proof, nullptr), SQLITE_OK);
+        const QScopeGuard finalizeProof([&] { sqlite3_finalize(proof); });
         for (const auto &path : {a, b}) {
             const auto encoded = QFile::encodeName(path);
             sqlite3_bind_text(insert, 1, encoded.constData(), -1, SQLITE_TRANSIENT);
             QCOMPARE(sqlite3_step(insert), SQLITE_DONE);
             sqlite3_reset(insert);
+            const auto source = AnalysisSource::observe(path);
+            QVERIFY(source);
+            qint64 budget = AnalysisSource::maxFileBytes;
+            const auto version = AnalysisSource::version(*source).toUtf8();
+            const auto key = AnalysisSource::contentKey(path, *source, budget).toUtf8();
+            QVERIFY(!key.isEmpty());
+            sqlite3_bind_text(proof, 1, encoded.constData(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(proof, 2, version.constData(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(proof, 3, key.constData(), -1, SQLITE_TRANSIENT);
+            QCOMPARE(sqlite3_step(proof), SQLITE_DONE);
+            sqlite3_reset(proof);
         }
     }
     const FeatureStore features(featuresFile);

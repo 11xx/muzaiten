@@ -14,6 +14,10 @@
 #include "scanner/ArtworkCache.h"
 #include "ui/MainWindow.h"
 #include "app/AppPaths.h"
+#include "app/RadioPreparation.h"
+#include "features/FeatureStoreLock.h"
+
+#include <QLockFile>
 
 #include <QAction>
 #include <QDialog>
@@ -51,6 +55,7 @@
 #include <fstream>
 #include <fcntl.h>
 #include <sys/inotify.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <iostream>
@@ -2233,6 +2238,53 @@ int ratingMigration(char **argv)
     return 0;
 }
 
+int retainedAnalysis(const QString &path)
+{
+    const auto stores = StoreGeneration::process();
+    require(bool(stores.selectedHistory()), "The selected fixture needs a Core and History pair");
+    QElapsedTimer timer;
+    timer.start();
+    const RadioWorkerStores worker({stores.library(false), stores.features(false), {}, true, stores.selectedHistory()});
+    require(worker.isOpen(), worker.error().toStdString());
+    const auto sources = worker.sources();
+    TrackScorer::Candidate candidate;
+    candidate.path = path;
+    sources.attachFeatures(candidate);
+    const auto neighbors = sources.neighborCandidatePaths({path});
+    const auto embeddings = sources.embeddingsForSession({}, {candidate});
+    const auto *analysis = sources.features();
+    QJsonArray vector, matches;
+    bool acceptedOutsideTopK = false;
+    for (const auto value : embeddings.value(candidate.contentGroupId)) vector.append(value);
+    if (analysis) {
+        for (const auto &[group, cosine] : analysis->neighborsOfGroup(candidate.contentGroupId, 100))
+            matches.append(QJsonArray{group, cosine});
+        acceptedOutsideTopK = !analysis->neighborsOfGroup(candidate.contentGroupId, 101).isEmpty();
+    }
+    struct rusage usage {};
+    getrusage(RUSAGE_SELF, &usage);
+    const auto model = analysis ? analysis->activeSemanticGeneration() : FeatureStore::SemanticGeneration{};
+    const QJsonObject result{{"group", candidate.contentGroupId}, {"energy", candidate.energy},
+        {"tempo", candidate.tempoBpm}, {"vector", vector}, {"neighbors", matches},
+        {"neighborPaths", QJsonArray::fromStringList(neighbors)}, {"checkpoint", model.checkpointSha256},
+        {"capability", model.capability}, {"model", model.model}, {"featureRevision", model.featureRevision},
+        {"dimension", model.vectorDimension}, {"acceptedOutsideTopK", acceptedOutsideTopK},
+        {"elapsedMs", static_cast<double>(timer.nsecsElapsed()) / 1.0e6}, {"peakRssKiB", qint64(usage.ru_maxrss)}};
+    std::cout << QJsonDocument(result).toJson(QJsonDocument::Compact).toStdString() << '\n';
+    return 0;
+}
+
+int holdAnalysisWriter()
+{
+    const auto stores = StoreGeneration::process();
+    QLockFile lock(FeatureStoreLock::lockPath(stores.features(false)));
+    require(lock.tryLock(0), "The fixture could not acquire the analyzer writer lock");
+    std::cout << "locked" << std::endl;
+    std::string response;
+    std::getline(std::cin, response);
+    return 0;
+}
+
 int scanExternal(char **argv)
 {
     require(qputenv("MUZAITEN_STATE_ROOT", argv[2]), "Missing isolated process profile");
@@ -3579,6 +3631,8 @@ int main(int argc, char **argv)
         }
         if (argc == 5 && std::string_view(argv[1]) == "--rating-migration") return ratingMigration(argv);
         if (argc == 6 && std::string_view(argv[1]) == "--crash-rating") return crashRating(argv);
+        if (argc == 3 && std::string_view(argv[1]) == "--read-retained-analysis") return retainedAnalysis(QString::fromUtf8(argv[2]));
+        if (argc == 2 && std::string_view(argv[1]) == "--hold-analysis-writer") return holdAnalysisWriter();
         if (argc == 6 && std::string_view(argv[1]) == "--scan-external") return scanExternal(argv);
         if (argc == 6 && std::string_view(argv[1]) == "--scanner-migration") return scannerMigration(argv);
         if (argc == 3 && std::string_view(argv[1]) == "--core-bindings") return qualifyBindings(argv[2]);

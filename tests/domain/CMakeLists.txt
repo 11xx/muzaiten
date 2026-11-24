@@ -132,3 +132,9 @@ add_test(NAME test_domain_checkpoint_genre_settings
         "$<TARGET_FILE:test_domain_checkpoint_caller>" "$<TARGET_FILE:test_domain_core_caller>"
         "$<TARGET_FILE:muzaitenctl>" "$<TARGET_FILE:mdm-conform>" "$<TARGET_FILE:muzaiten>")
 set_tests_properties(test_domain_checkpoint_genre_settings PROPERTIES TIMEOUT 40)
+
+add_test(NAME test_selected_analysis_retention
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_analysis_retention.py"
+        "$<TARGET_FILE:muzaiten-features>" "$<TARGET_FILE:muzaitenctl>"
+        "$<TARGET_FILE:test_domain_source_index>" "$<TARGET_FILE:test_domain_file_placement_caller>")
+set_tests_properties(test_selected_analysis_retention PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)

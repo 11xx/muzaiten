@@ -31,6 +31,8 @@
 namespace {
 
 constexpr int kRadioNeighborAugmentLimit = 200;
+// The analyzer publishes a top-100 graph by default.
+constexpr int kSelectedNeighborAugmentLimit = 100;
 
 // Leading 4-digit release year from a track's date fields (original date wins);
 // 0 when neither carries a parseable year.
@@ -144,6 +146,7 @@ struct RadioSources::Selected {
     std::shared_ptr<const muzaiten::domain::HistoryPath> path;
     muzaiten::domain::CoreResult<muzaiten::domain::CoreStore> core;
     std::optional<SelectedRadioLibrary::Files> files;
+    std::unique_ptr<FeatureStore> analysis;
     QString readError;
 };
 
@@ -194,6 +197,13 @@ const SelectedRadioLibrary::Files &RadioSources::localFiles() const
         }
     }
     return *m_selected->files;
+}
+
+const FeatureStore *RadioSources::features() const
+{
+    if (!m_selected || !m_features) return m_features;
+    if (!m_selected->analysis) m_selected->analysis = SelectedRadioLibrary::analysis(*m_features, localFiles());
+    return m_selected->analysis.get();
 }
 
 Track RadioSources::trackForPath(const QString &path) const
@@ -340,8 +350,8 @@ QHash<QString, QString> RadioSources::resolvedSongKeys() const
         paths.push_back(path);
     }
 
-    const QHash<QString, qint64> contentGroups =
-        m_features != nullptr ? m_features->contentGroupsForPaths(paths) : QHash<QString, qint64>{};
+    const auto *store = features();
+    const QHash<QString, qint64> contentGroups = store ? store->contentGroupsForPaths(paths) : QHash<QString, qint64>{};
 
     QList<SongIdentity::TrackIdentity> identities;
     identities.reserve(rows.size());
@@ -359,7 +369,8 @@ QHash<QString, QString> RadioSources::resolvedSongKeys() const
 
 void RadioSources::attachFeatures(QVector<TrackScorer::Candidate> &candidates) const
 {
-    if (m_features == nullptr || candidates.isEmpty()) {
+    const auto *store = features();
+    if (!store || candidates.isEmpty()) {
         return;
     }
 
@@ -370,10 +381,8 @@ void RadioSources::attachFeatures(QVector<TrackScorer::Candidate> &candidates) c
             paths.push_back(candidate.path);
         }
     }
-    const QHash<QString, qint64> groups = m_features->contentGroupsForPaths(paths);
-    if (groups.isEmpty()) {
-        return;
-    }
+    const QHash<QString, qint64> groups = store->contentGroupsForPaths(paths);
+    if (groups.isEmpty() && !m_selected) return;
 
     QList<qint64> groupIds;
     QSet<qint64> seenGroups;
@@ -385,11 +394,15 @@ void RadioSources::attachFeatures(QVector<TrackScorer::Candidate> &candidates) c
         seenGroups.insert(it.value());
         groupIds.push_back(it.value());
     }
-    const QHash<qint64, FeatureStore::Scalars> scalarsByGroup = m_features->scalarsForGroups(groupIds);
+    const QHash<qint64, FeatureStore::Scalars> scalarsByGroup = store->scalarsForGroups(groupIds);
 
     for (TrackScorer::Candidate &candidate : candidates) {
         const qint64 groupId = groups.value(candidate.path, -1);
         candidate.contentGroupId = groupId;
+        if (m_selected) {
+            candidate.tempoBpm = -1.0;
+            candidate.energy = -1.0;
+        }
         applyFeatureScalars(candidate, scalarsByGroup.value(groupId));
     }
 }
@@ -404,11 +417,12 @@ void RadioSources::attachFeatures(TrackScorer::Candidate &candidate) const
 QStringList RadioSources::neighborCandidatePaths(const QStringList &anchorPaths) const
 {
     QStringList paths;
-    if (m_library == nullptr || m_features == nullptr || anchorPaths.isEmpty()) {
+    const auto *store = features();
+    if (m_library == nullptr || !store || anchorPaths.isEmpty()) {
         return paths;
     }
 
-    const QHash<QString, qint64> anchorGroups = m_features->contentGroupsForPaths(anchorPaths);
+    const QHash<QString, qint64> anchorGroups = store->contentGroupsForPaths(anchorPaths);
     QSet<qint64> seenAnchorGroups;
     QSet<QString> seenPaths;
     for (auto it = anchorGroups.cbegin(); it != anchorGroups.cend(); ++it) {
@@ -419,9 +433,9 @@ QStringList RadioSources::neighborCandidatePaths(const QStringList &anchorPaths)
         seenAnchorGroups.insert(anchorGroup);
 
         const QList<QPair<qint64, double>> neighbors =
-            m_features->neighborsOfGroup(anchorGroup, kRadioNeighborAugmentLimit);
+            store->neighborsOfGroup(anchorGroup, m_selected ? kSelectedNeighborAugmentLimit : kRadioNeighborAugmentLimit);
         for (const auto &neighbor : neighbors) {
-            const QStringList groupPaths = m_features->pathsInGroup(neighbor.first);
+            const QStringList groupPaths = store->pathsInGroup(neighbor.first);
             if (groupPaths.isEmpty()) {
                 continue;
             }
@@ -445,7 +459,8 @@ QHash<qint64, QVector<float>> RadioSources::embeddingsForSession(const QVector<T
                                                                  const QVector<TrackScorer::Candidate> &anchors) const
 {
     QHash<qint64, QVector<float>> embeddings;
-    if (m_features == nullptr) {
+    const auto *store = features();
+    if (!store) {
         return embeddings;
     }
 
@@ -464,7 +479,7 @@ QHash<qint64, QVector<float>> RadioSources::embeddingsForSession(const QVector<T
     for (const TrackScorer::Candidate &candidate : pool) {
         addGroup(candidate.contentGroupId);
     }
-    return m_features->embeddingsForGroups(groupIds);
+    return store->embeddingsForGroups(groupIds);
 }
 
 TrackScorer::Candidate RadioSources::seedCandidate(const Track &seed, const QStringList &seedGenresFolded,
@@ -797,10 +812,10 @@ Track RadioSources::bestCopyForPick(const Track &track, const QSet<QString> &blo
             const auto path = QualityRank::bestPath(copies, pinned);
             return path.isEmpty() ? Track{} : files[path].track;
         };
-        if (m_features) {
-            const auto group = m_features->contentGroupForPath(track.path);
+        if (const auto *store = features()) {
+            const auto group = store->contentGroupForPath(track.path);
             if (group >= 0) {
-                const auto paths = m_features->pathsInGroup(group);
+                const auto paths = store->pathsInGroup(group);
                 if (paths.size() >= 2) {
                     auto copy = best(paths, true);
                     if (!copy.path.isEmpty()) return copy;
