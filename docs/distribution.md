@@ -68,18 +68,60 @@ each other, so only one can be installed at a time.
 ## Last.fm credentials: what "embedded" really means
 
 muzaiten can ship a default Last.fm API key + shared secret so scrobbling works
-out of the box. These are injected **at build time** (`-DMUZAITEN_LASTFM_API_KEY`,
-`-DMUZAITEN_LASTFM_SHARED_SECRET`); they never live in the source tree, and a
-build with no key simply leaves Last.fm inactive until the user supplies their
-own (`History > Scrobblers > Last.fm API settings…`, or the `LASTFM_API_KEY` /
-`LASTFM_SHARED_SECRET` env vars).
+out of the box. These are supplied **at configure time** through the
+`MUZAITEN_LASTFM_API_KEY` and `MUZAITEN_LASTFM_SHARED_SECRET` environment
+variables (either both populated or both unset/empty); they never live in the
+source tree, and a build with empty defaults leaves Last.fm inactive until the
+user supplies their own (`History > Scrobblers > Last.fm API settings…`, or the
+`LASTFM_API_KEY` / `LASTFM_SHARED_SECRET` runtime env vars).
+
+`Makefile` and `packaging/build-release.sh` also load a local gitignored `.env`
+file when the variables are unset in the caller environment, forward them to
+CMake solely through the configure environment (never as `-D` command-line
+arguments), and clear them from the environment before compilation and
+packaging. CMake rejects non-empty `-DMUZAITEN_LASTFM_*` arguments and scrubs
+any legacy cached entries (`MUZAITEN_LASTFM_API_KEY`,
+`MUZAITEN_LASTFM_SHARED_SECRET`) and legacy public generated headers on
+reconfigure while preserving unrelated cache variables. Because credentials are
+not cached in `CMakeCache.txt`, reconfiguring without setting both environment
+variables (or setting both empty) resets the generated header to empty defaults.
+
+For a one-off configured build, set both variables in the shell environment.
+Make rejects populated credential assignments after the `make` command name
+because GNU Make forwards command-line assignments to child processes.
+Empty assignments are supported for a build that disables embedded defaults.
+
+### Build artifacts and safe diagnostics
+
+In a configured build, credential material is confined to specific compilation
+artifacts and kept out of routine diagnostic surfaces:
+
+- **Artifacts that intentionally carry credentials:**
+  - `<build>/private/LastFmBuildCredentials.h` (mode `0600` inside `0700`
+    `<build>/private/`): the generated compilation input containing the literal
+    values during compilation, on the private include path of the
+    `muzaiten_lastfm_credentials` library (`src/scrobble/LastFmCredentials.cpp`)
+    alone. That target disables `CXX_COMPILER_LAUNCHER` so credential-bearing
+    objects are kept out of shared `ccache`.
+  - The compiled `muzaiten_lastfm_credentials` object/archive and linked
+    `muzaiten` binary (and release archives containing it): carry only the
+    compile-time XOR-obfuscated byte arrays.
+- **Surfaces kept free of credential values (safe for diagnostics):**
+  - `CMakeCache.txt`, `cmake -L -N <build>`, `cmake -LA -N <build>`,
+    `compile_commands.json`, `build.ninja`, `CMakeFiles/CMakeConfigureLog.yaml`,
+    configure command-line arguments, and ordinary configure/build logs.
+- **Safe diagnostic path:** check the configure status line
+  (`Last.fm default build credentials: enabled` or `disabled`) or inspect the
+  boolean cache status `MUZAITEN_LASTFM_DEFAULT_CREDENTIALS_CONFIGURED` via
+  `cmake -LA -N <build>` instead of opening `<build>/private/LastFmBuildCredentials.h`
+  or `.env`.
 
 **Is it safe / obfuscated enough? Be honest with yourself: no client-side secret
 is truly secret.** This is a fundamental limitation, not a muzaiten bug — every
 open-source desktop scrobbler (Rhythmbox, Quod Libet, …) ships an app key the
 same way. What muzaiten does and does not do:
 
-- The key/secret are **XOR-obfuscated at compile time** (`LastFmCredentials.h`)
+- The key/secret are **XOR-obfuscated at compile time** (`LastFmCredentials.cpp`)
   so the plaintext does **not** appear in a `strings` dump and is only
   reconstructed in memory at runtime. `build-release.sh` also strips the binary.
   This defeats casual `strings`/grep scraping and automated key-harvesting bots.

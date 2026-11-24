@@ -333,9 +333,10 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     if (QFileInfo::exists(featuresPath()) && !m_features->isOpen()) {
         m_storageWarnings.append(QStringLiteral("Analysis features unavailable: %1").arg(featuresPath()));
     }
-    // Only a store with the writer's own schema: `indexes` refuses any other,
-    // and the next analysis run migrates it and creates the indexes itself.
-    if (m_features->schemaVersion() == FeatureStore::maximumSchemaVersion && !m_features->missingIndexes().isEmpty()) {
+    // Legacy startup can add the writer's indexes. A selected generation
+    // opens the retained analysis store for reading.
+    if (!m_selectedHistory && m_features->schemaVersion() == FeatureStore::maximumSchemaVersion
+        && !m_features->missingIndexes().isEmpty()) {
         QTimer::singleShot(kFeatureIndexMaintenanceDelayMs, this, &AppCore::maintainFeatureIndexes);
     }
     m_player = new PlayerCore(backend != nullptr ? backend : new GStreamerPlaybackBackend(), this);

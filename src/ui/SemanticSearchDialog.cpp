@@ -6,6 +6,7 @@
 #include "features/FeatureStore.h"
 #include "features/QueryEmbedding.h"
 #include "features/QueryVectorCache.h"
+#include "reco/SelectedRadioLibrary.h"
 #include "ui/AsyncUiWork.h"
 
 #include <QElapsedTimer>
@@ -20,6 +21,8 @@
 #include <QUuid>
 #include <QVBoxLayout>
 
+#include <algorithm>
+
 namespace {
 
 constexpr int kResultLimit = 50;
@@ -31,6 +34,13 @@ struct FeatureRead {
     std::shared_ptr<QHash<qint64, QVector<float>>> embeddings;
     QString error;
 };
+
+QueryVectorCache::Identity modelIdentity(const FeatureStore &features)
+{
+    const auto model = features.activeSemanticGeneration();
+    return model.valid() ? QueryVectorCache::Identity{model.capability, model.model, model.checkpointSha256,
+        model.featureRevision, model.vectorDimension} : QueryVectorCache::Identity{};
+}
 
 struct QueryVectorRead {
     QVector<float> vector;
@@ -149,24 +159,22 @@ void SemanticSearchDialog::submitQuery()
             return read;
         }
 
-        if (features.schemaVersion() >= 5) {
-            const auto activeGeneration = features.activeSemanticGeneration();
-            if (activeGeneration.valid()) {
-                read.identity = {activeGeneration.capability, activeGeneration.model,
-                                 activeGeneration.checkpointSha256, activeGeneration.featureRevision,
-                                 activeGeneration.vectorDimension};
-            }
+        if (stores.selectedCatalogue) {
+            const auto core = SelectedRadioLibrary::CoreStore::open(*stores.selectedCatalogue);
+            if (!core) { read.error = QString::fromStdString(core.error().detail); return read; }
+            const auto files = SelectedRadioLibrary::read(*core, stores.library);
+            if (!files) { read.error = QString::fromStdString(files.error().detail); return read; }
+            const auto analysis = SelectedRadioLibrary::analysis(features, *files);
+            read.identity = modelIdentity(*analysis);
+            if (!read.identity.valid() || !analysis->hasUsableEmbedding())
+                read.error = tr("No qualified audio embeddings are available for the selected library.");
+            return read;
         }
+        read.identity = modelIdentity(features);
         auto embeddings = embeddingsSnapshot;
         if (!embeddings) {
-            const QVector<qint64> groupIds = features.contentGroupIds(1);
-            QList<qint64> groupList;
-            groupList.reserve(groupIds.size());
-            for (qint64 groupId : groupIds) {
-                groupList.push_back(groupId);
-            }
             embeddings = std::make_shared<QHash<qint64, QVector<float>>>(
-                features.embeddingsForGroups(groupList));
+                features.embeddingsForGroups(features.contentGroupIds()));
         }
         read.embeddings = embeddings;
         if (embeddings->isEmpty()) {
@@ -226,7 +234,7 @@ void SemanticSearchDialog::submitQuery()
             }
             read.elapsedMs = timer.elapsed();
             return read;
-        }, [this, generation, embeddings = std::move(embeddings)](QueryVectorRead vectorRead) {
+        }, [this, generation, identity, embeddings = std::move(embeddings)](QueryVectorRead vectorRead) {
             if (generation != m_generation->load()) return;
             if (!vectorRead.error.isEmpty()) {
                 QueryOutcome failed;
@@ -235,7 +243,7 @@ void SemanticSearchDialog::submitQuery()
                 return;
             }
             m_reader->read(this, generation,
-                [vector = std::move(vectorRead.vector), embeddings, embedMs = vectorRead.elapsedMs,
+                [vector = std::move(vectorRead.vector), identity, embeddings, embedMs = vectorRead.elapsedMs,
                  fromCache = vectorRead.fromCache](LibraryReader::Stores &stores) {
                     QueryOutcome outcome;
                     FeatureStore &features = stores.features;
@@ -247,23 +255,51 @@ void SemanticSearchDialog::submitQuery()
 
                     QElapsedTimer rankTimer;
                     rankTimer.start();
-                    const QVector<SemanticSearchData::GroupScore> ranked =
-                        SemanticSearchData::rankEmbeddings(vector, *embeddings, kCandidateLimit);
-
                     Database &db = stores.library;
-                    const QHash<qint64, QString> pins = db.contentGroupPins();
+                    std::optional<SelectedRadioLibrary::CoreStore> core;
+                    SelectedRadioLibrary::Files files;
+                    std::unique_ptr<FeatureStore> selected;
+                    auto vectors = embeddings;
+                    if (stores.selectedCatalogue) {
+                        auto snapshot = SelectedRadioLibrary::CoreStore::open(*stores.selectedCatalogue);
+                        if (!snapshot) { outcome.error = QString::fromStdString(snapshot.error().detail); return outcome; }
+                        core.emplace(std::move(*snapshot));
+                        auto available = SelectedRadioLibrary::read(*core, db);
+                        if (!available) { outcome.error = QString::fromStdString(available.error().detail); return outcome; }
+                        files = std::move(*available);
+                        selected = SelectedRadioLibrary::analysis(features, files);
+                        if (modelIdentity(*selected) != identity) {
+                            outcome.error = tr("Audio analysis changed during the search. Run the search again.");
+                            return outcome;
+                        }
+                        vectors = std::make_shared<QHash<qint64, QVector<float>>>(
+                            selected->embeddingsForGroups(selected->contentGroupIds()));
+                    }
+                    const auto &analysis = selected ? *selected : features;
+                    const auto ranked = SemanticSearchData::rankEmbeddings(vector, *vectors, kCandidateLimit);
+                    const auto pins = core ? QHash<qint64, QString>{} : db.contentGroupPins();
                     QHash<qint64, QStringList> groupPaths;
                     QStringList paths;
                     for (const auto &candidate : ranked) {
                         QStringList choices;
                         if (!pins.value(candidate.groupId).isEmpty()) choices.push_back(pins.value(candidate.groupId));
-                        choices += features.pathsInGroup(candidate.groupId);
+                        choices += analysis.pathsInGroup(candidate.groupId);
+                        if (core) {
+                            const auto pinned = std::find_if(choices.cbegin(), choices.cend(), [&](const auto &path) {
+                                return SelectedRadioLibrary::flag(*core, files[path].track, SelectedRadioLibrary::RadioAnnotation::ContentPin);
+                            });
+                            if (pinned != choices.cend()) choices.move(pinned - choices.cbegin(), 0);
+                        }
                         groupPaths.insert(candidate.groupId, choices);
                         paths += choices;
                     }
                     paths.removeDuplicates();
                     QHash<QString, Track> tracks;
-                    for (const Track &track : db.tracksForPaths(paths)) if (!track.path.isEmpty()) tracks.insert(track.path, track);
+                    if (core) {
+                        for (const auto &path : paths) tracks.insert(path, files[path].track);
+                    } else {
+                        for (const Track &track : db.tracksForPaths(paths)) if (!track.path.isEmpty()) tracks.insert(track.path, track);
+                    }
                     for (const auto &candidate : ranked) {
                         Track track;
                         for (const QString &path : groupPaths.value(candidate.groupId)) {
@@ -274,10 +310,10 @@ void SemanticSearchDialog::submitQuery()
                         if (outcome.rows.size() >= kResultLimit) break;
                     }
 
-                    outcome.embeddings = embeddings;
+                    if (!core) outcome.embeddings = vectors;
                     outcome.statusDetail = tr("%1 matches from %2 embeddings. Query %3 ms (%4), ranking %5 ms.")
                                                .arg(outcome.rows.size())
-                                               .arg(QLocale().toString(static_cast<qlonglong>(embeddings->size())))
+                                               .arg(QLocale().toString(static_cast<qlonglong>(vectors->size())))
                                                .arg(embedMs)
                                                .arg(fromCache ? tr("cached") : tr("provider"))
                                                .arg(rankTimer.elapsed());

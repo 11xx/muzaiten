@@ -34,6 +34,8 @@ bool libraryCandidates(const StoreFile &libraryFile, const QString &featuresPath
     }
     QVector<TrackScorer::Candidate> &tracks = *candidates;
     tracks.clear();
+    FeatureStore rawFeatures(featuresPath);
+    std::unique_ptr<FeatureStore> selectedFeatures;
     {
         Database library(QStringLiteral("taste-export-%1").arg(QUuid::createUuid().toString()));
         const auto unreadable = [error](const QString &reason) {
@@ -54,6 +56,7 @@ bool libraryCandidates(const StoreFile &libraryFile, const QString &featuresPath
             settings = std::move(*selectedSettings);
             auto files = SelectedRadioLibrary::read(*core, library);
             if (!files) return unreadable(QString::fromStdString(files.error().detail));
+            selectedFeatures = SelectedRadioLibrary::analysis(rawFeatures, *files);
             for (const auto &file : *files) {
                 if (!SelectedRadioLibrary::flag(*core, file.track, SelectedRadioLibrary::RadioAnnotation::NoLearn))
                     rows.push_back(SelectedRadioLibrary::candidateRow(file));
@@ -83,7 +86,7 @@ bool libraryCandidates(const StoreFile &libraryFile, const QString &featuresPath
             tracks.append(track);
         }
     }
-    FeatureStore features(featuresPath);
+    const auto &features = selectedFeatures ? *selectedFeatures : rawFeatures;
     QStringList paths;
     paths.reserve(tracks.size());
     for (const auto &track : tracks) {
