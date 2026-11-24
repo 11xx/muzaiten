@@ -25,7 +25,7 @@ public:
     static QJsonObject trackSnapshot(const Track &track);
     static Track trackFromSnapshot(const QJsonObject &snapshot);
 
-    static constexpr int currentSchemaVersion = 8;
+    static constexpr int currentSchemaVersion = 9;
     struct Listen {
         qint64 id = 0;
         qint64 listenedAtSecs = 0;
@@ -135,7 +135,9 @@ public:
         QString album;
         QString mbRecordingId;
         QString matchedTrackPath;    // resolved library track; empty when unmatched
-        QString providerRow;         // provider identity or stable row fingerprint
+        QString providerRow;         // source event ID or evidence coordinate
+        QString providerAccount;
+        QByteArray providerEvidence; // allowlisted provider facts, JSON encoded
     };
 
     // One per-service, per-track playcount snapshot (MusicBee-style count sync),
@@ -234,12 +236,9 @@ public:
     // Scrobbler backfill (Stage 0b). Imported history and per-service playcount
     // baselines live in their own tables and never touch the scrobble backlog.
 
-    // Insert imported listens in a single transaction (INSERT OR IGNORE against
-    // the UNIQUE(source, listened_at, artist, title) key). Rows whose identical
-    // (listened_at, artist, title) already exists in `listens` are skipped:
-    // those are the user's own scrobbles that muzaiten itself submitted to the
-    // service, so re-importing them would double-count. The cross-dedup is a
-    // best-effort exact match on those three columns. Returns rows inserted.
+    // Insert one page atomically. A provider coordinate is scoped to its
+    // source and account. Unkeyed rows use the historical source tuple.
+    // Returns the number inserted or -1 on a storage failure.
     int recordImportedListens(const QList<ImportedListen> &rows);
 
     // Upsert one playcount baseline keyed by (source, artist, title); an
@@ -249,15 +248,14 @@ public:
     QList<PlaycountBaseline> playcountBaselines(const QString &source) const;
     int importedListenCount(const QString &source) const;
 
-    // Per-track affinity across play_events, listens, imported_listens and
-    // playcount_baselines, keyed by library track path. Four GROUP BY queries
-    // merged into one hash; tracks with no history at all are simply absent.
+    // Per-track affinity across play events, listen tuples and aggregate
+    // counts. Equal listen tuples contribute one signal per path.
     QHash<QString, TrackAffinityRow> trackAffinities() const;
 
     // Backfill cursor persistence, stored in the existing `meta` table (see the
     // constructor). Empty string when the key is absent.
     QString metaValue(const QString &key) const;
-    void setMetaValue(const QString &key, const QString &value);
+    bool setMetaValue(const QString &key, const QString &value);
 
 private:
     // Converts the legacy fixed owed_*/sent_* columns into delivery rows for the

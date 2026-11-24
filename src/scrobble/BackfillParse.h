@@ -22,13 +22,15 @@ struct ListenBrainzListen {
     QString mbRecordingId;
     QString providerId;
     QByteArray fingerprint;
+    QByteArray evidence;
 };
 
 struct ListenBrainzPage {
     bool ok = false;                 // JSON parsed and the payload shape was present
     QList<ListenBrainzListen> listens;
+    qsizetype received = 0;
     // Oldest listened_at in this page: the next `max_ts` cursor to page further
-    // back. 0 when the page carried no usable listens.
+    // back. 0 when the page carried no usable timestamps.
     qint64 oldestListenedAt = 0;
 };
 

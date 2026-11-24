@@ -495,6 +495,17 @@ int run(int argc, char **argv)
     } else if (command == "bench") {
         require(argc == 6, "Expected bench folder and run count");
         bench(*owner, argv[4], static_cast<unsigned>(std::stoul(argv[5])));
+    } else if (command == "rollover") {
+        require(argc == 5, "Expected output folder");
+        const auto outcome = take(await<CheckpointOutcome>([&](auto done) {
+            take(checkpoint(*owner, owner.get(), argv[4], CheckpointMode::Rollover, std::move(done)));
+        }));
+        std::cout << (outcome.published ? "published" : "reused") << ' ' << outcome.manifest.segments.size() << '\n';
+    } else if (command == "export-file") {
+        require(argc == 5, "Expected export file");
+        take(await<CheckpointFileExportOutcome>([&](auto done) {
+            take(exportCheckpointFile(*owner, owner.get(), argv[4], std::move(done)));
+        }));
     } else if (command == "interrupt" || command == "pause") {
         require(argc == 6, "Expected interruption folder and phase");
         const auto phase = static_cast<CheckpointPhase>(std::stoi(argv[5]));

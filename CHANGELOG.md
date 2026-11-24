@@ -27,6 +27,11 @@
 - The player bar and right sidebar show the active service queue item's
   verified cover, including when the service catalogue is closed.
 
+- The selected isolated desktop can keep recovery points in a folder chosen
+  from **Settings → Recovery folder…**. The dialog reports the last verified
+  cut, unavailable storage, and newer work awaiting protection. It also
+  exports standalone recovery files and opens verified points for inspection
+  or restore into an isolated installation.
 - Isolated Core and History generations support private, verified recovery
   checkpoints. The offline CLI can advance and verify a chain and compact it
   when the holdings fit a standalone root. Interrupted attempts are reclaimed
@@ -433,6 +438,12 @@
   paths, clearing a match and leaving it as-is retain their import semantics.
 
 ### Fixed
+
+- ListenBrainz backfill preserves same-second provider observations across
+  both store generations, including rows that share a timestamp, artist and
+  title with a local listen. Legacy History 9 retains prior rows with their
+  original local IDs. Backfill replays overlapping pages without duplicating
+  identified observations or scheduling outgoing scrobbles.
 
 - The isolated scanner marks a missing or unexpectedly empty source
   unavailable without removing its placements. Playback can use an

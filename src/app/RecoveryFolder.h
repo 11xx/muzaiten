@@ -1,0 +1,69 @@
+#pragma once
+
+#include "app/AppPaths.h"
+#include "domain/Checkpoint.h"
+
+#include <QElapsedTimer>
+#include <QFileSystemWatcher>
+#include <QJsonObject>
+#include <QTimer>
+
+class QSocketNotifier;
+
+// Runtime-thread owner for the explicitly selected installation's recovery job.
+class RecoveryFolder final : public QObject {
+    Q_OBJECT
+public:
+    RecoveryFolder(muzaiten::domain::DomainCoordinator &owner, AppPaths::Profile profile, QObject *parent);
+    ~RecoveryFolder() override;
+
+    QJsonObject status() const;
+    QString choose(const QString &parent);
+    QString decline();
+    void retry();
+    QString exportFile(const QString &path);
+    void cancel();
+    void stop();
+
+signals:
+    void changed();
+
+private slots:
+    void prepareForSleep(bool sleeping);
+
+private:
+    using Cut = muzaiten::domain::PairedCut;
+    void observe(const Cut &cut);
+    void watchDestination();
+    void destinationChanged();
+    void markDirty(bool immediate = false);
+    void schedule();
+    void start();
+    void finish(muzaiten::domain::CoreResult<muzaiten::domain::CheckpointOutcome> result);
+    bool save(const QJsonObject &choice);
+    muzaiten::domain::CoreResult<muzaiten::domain::CheckpointDirectoryIdentity> destination() const;
+    bool current() const;
+
+    muzaiten::domain::DomainCoordinator &m_owner;
+    const AppPaths::Profile m_profile;
+    const QString m_choiceFile;
+    QJsonObject m_choice;
+    QJsonObject m_lastPoint;
+    std::optional<Cut> m_live;
+    std::optional<Cut> m_verified;
+    std::optional<muzaiten::domain::DomainRequest> m_job;
+    QString m_error;
+    QString m_exportMessage;
+    bool m_exporting = false;
+    bool m_cancelled = false;
+    bool m_unavailable = false;
+    bool m_stopped = false;
+    QElapsedTimer m_clock;
+    std::optional<qint64> m_firstDirty;
+    qint64 m_latestDirty = 0;
+    qint64 m_retryAfter = 0;
+    QTimer m_timer;
+    QFileSystemWatcher m_watcher;
+    int m_mounts = -1;
+    QSocketNotifier *m_mountWatch = nullptr;
+};

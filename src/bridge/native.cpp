@@ -128,8 +128,10 @@ AppPaths::Profile privateProfile(const char *root)
 
 bool inHistory(const Named &record)
 {
+    const auto subject = textMember(record.body, "subject");
     return record.kind == RecordKind::History || record.kind == RecordKind::Listen
-        || (record.kind == RecordKind::Evidence && textMember(record.body, "subject").starts_with("listen_"));
+        || (record.kind == RecordKind::Evidence
+            && (subject.starts_with("listen_") || subject.starts_with("history_")));
 }
 
 bool carrierOnly(const Named &record)

@@ -232,6 +232,93 @@ def history(records, ids):
     return by_at
 
 
+def imported_history(bridge, history9=None):
+    source = bridge.root / "history-imports"
+    seed(bridge.contract, source)
+    history_file = source / "history.sqlite"
+    if history9:
+        shutil.copyfile(history9, history_file)
+        # The paired B0 witness names the first recording as its required
+        # subject. The app fixture carries observations of track 01.
+        (source / ".synthetic-legacy-bridge").write_text(
+            '{"lineage":"0192c1d8-2301-788a-bcac-313000000010"}')
+    else:
+        with closing(sqlite3.connect(history_file)) as db, db:
+            db.executemany("""INSERT INTO imported_listens
+                (id,source,listened_at,title,artist,album,mb_recording_id,matched_track_path)
+                VALUES (?,?,?,'As played','Artist',?,?,?)""", [
+                    (41, "listenbrainz", TIME, "First release", MBID, track(1)),
+                    (42, "lastfm", TIME, "Other release", None, None),
+                ])
+            db.execute("""INSERT INTO playcount_baselines
+                (source,artist,title,matched_track_path,count,synced_at)
+                VALUES ('lastfm','Artist','As played',?,7,?)""", (track(1), TIME))
+
+    before = snapshot(source)
+    bundle, _, report = bridge.convert(source, "history-imports")
+    retry, _, repeated = bridge.convert(source, "history-imports-retry")
+    assert retry.read_bytes() == bundle.read_bytes() and repeated == report
+    assert snapshot(source) == before
+    records = bridge.dump(bundle)
+
+    rows = {row["subject"]: row["value"] for row in bodies(records, "evidence")
+            if row["kind"] == "org.muzaiten.native-row/1" and row["value"]["table"] == "imported_listens"}
+    listens = {row["id"]: row for row in bodies(records, "listen")}
+    lineages = {row["id"]: row["kind"] for row in bodies(records, "history")}
+    aggregates = [row for row in bodies(records, "evidence") if row["kind"] == "aggregate-count/1"]
+    assert len(aggregates) == 1
+    aggregate = aggregates[0]
+    assert aggregate["value"]["count"] == 7
+    assert aggregate["class"] == "private" and aggregate["subject"] in lineages
+    assert set(rows).isdisjoint(delivery["listen"] for delivery in report["delivery"]["rows"])
+    assert all(listens[key]["display"]["title"] == row["columns"]["title"] for key, row in rows.items())
+    for key, row in rows.items():
+        columns = row["columns"]
+        lineage = lineages[listens[key]["history"]]
+        if columns.get("provider_row") is None:
+            assert listens[key]["witness"] == lineage == "bridge"
+            assert "provider_account" not in columns and "provider_evidence" not in columns, columns
+        else:
+            assert listens[key]["witness"] == "provider-row" and lineage == "imported"
+
+    if history9:
+        assert report["imported_history"] == {"keyed_rows": 103, "unkeyed_rows": 1, "aggregate_rows": 1}
+        assert len(listens) == 105
+        fact_rows = [row["columns"] for row in rows.values() if row["columns"].get("provider_account")]
+        assert {row["provider_account"] for row in fact_rows} == {"first-account", "neighbor-account"}
+        alpha = [row for row in fact_rows if row["provider_row"] == "id:alpha"]
+        assert len(alpha) == 2
+        decoded = [json.loads(bytes.fromhex(row["provider_evidence"]["$bytes"])) for row in fact_rows]
+        assert sum(row.get("listen_id") == "alpha" and row["recording_msid"] == "same-recording"
+                   for row in decoded) == 2
+        assert sum(row.get("inserted_at") == 2.5 for row in decoded) == 1
+        assert sum("recording_mbid" in row and row["recording_mbid"] is None for row in decoded) == 1
+        assert "discard-this" not in json.dumps(decoded)
+    else:
+        assert report["imported_history"] == {"keyed_rows": 0, "unkeyed_rows": 2, "aggregate_rows": 1}
+        assert len(listens) == 5 and {row["rowid"] for row in rows.values()} == {41, 42}
+        assert {listens[key]["at"]["utc"] for key in rows} == {TIME * 1000}
+        older = {row["rowid"]: (listens[key], row["columns"]) for key, row in rows.items()}
+        assert older[41][0]["recording"] == report["identities"][uri(1)]["recording"]
+        assert older[41][1]["mb_recording_id"] == MBID and older[41][1]["album"] == "First release"
+        assert "recording" not in older[42][0] and older[42][1]["album"] == "Other release"
+
+    receipt, _ = bridge.restore(bundle, "history-imports-restored")
+    store = bridge.root / "history-imports-restored/data/generations" / receipt["generation"] / "history.sqlite"
+    with closing(sqlite3.connect(store.as_uri() + "?mode=ro", uri=True)) as db:
+        own = db.execute("SELECT 1 FROM history_identity WHERE public_id=?", (aggregate["id"],))
+        assert own.fetchone() == (1,), "aggregate missing from reopened History owner"
+    print("History import records and the private aggregate reopened byte-for-byte", report["digest"],
+          receipt["generation"])
+    if save := os.environ.get("MUZAITEN_HISTORY_BRIDGE_EVIDENCE"):
+        saved = Path(save)
+        saved.mkdir(mode=0o700)
+        shutil.copyfile(bundle, saved / "specimen.mlb")
+        shutil.copytree(bridge.root / "history-imports-restored", saved / "restored")
+        (saved / "convert.json").write_text(json.dumps(report, indent=2) + "\n")
+        (saved / "restore.json").write_text(json.dumps(receipt, indent=2) + "\n")
+
+
 def wal_capture(bridge, source):
     seed(bridge.contract, source)
     with closing(sqlite3.connect(source / "history.sqlite")) as writer:
@@ -280,6 +367,14 @@ def refused_sources(bridge):
     bridge.convert(missing, "missing-state", refused="state.sqlite")
     (missing / "state.sqlite").symlink_to(older / "state.sqlite")
     bridge.convert(missing, "symlink", refused="state.sqlite")
+    mislabeled = bridge.root / "mislabeled-history"
+    seed(bridge.contract, mislabeled)
+    with closing(sqlite3.connect(mislabeled / "history.sqlite")) as db, db:
+        db.execute("UPDATE meta SET value='9' WHERE key='schemaVersion'")
+    before = snapshot(mislabeled)
+    bridge.convert(mislabeled, "mislabeled-history", refused="unsupported history import layout: 9")
+    assert snapshot(mislabeled) == before
+
     duplicate = bridge.root / "duplicate"
     seed(bridge.contract, duplicate)
     with closing(sqlite3.connect(duplicate / "library.sqlite")) as db, db:
@@ -670,10 +765,17 @@ def restored_file_binding(bridge, bundle, records, report, receipt, placement, c
 
 
 def main():
-    native, reader, contract, caller, placement = map(lambda arg: Path(arg).resolve(), sys.argv[1:])
+    native, reader, contract, caller, placement = map(lambda arg: Path(arg).resolve(), sys.argv[1:6])
+    history9 = None
+    if len(sys.argv) > 6:
+        assert len(sys.argv) == 8 and sys.argv[6] == "--history9"
+        history9 = Path(sys.argv[7]).resolve()
     with TemporaryDirectory(prefix="legacy-bridge-", dir=native.parent) as scratch:
         root = Path(scratch)
         bridge = Bridge(root, native, reader, contract)
+        imported_history(bridge, history9)
+        if history9:
+            return
         missing_provenance(bridge)
         addressed_media(bridge)
         changed_cut(bridge)

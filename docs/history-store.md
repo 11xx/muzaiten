@@ -117,11 +117,35 @@ session context. Queue removals and radio picks are record-only event rows.
 Rating context is private Core evidence on the accepted rating annotation.
 It can carry a soft pointer to the accepted listen that is currently playing.
 
-ListenBrainz backfill writes imported lineages, listens and provider-row
-evidence. A provider row keeps its own identity even when another row has the
-same timestamp, artist and title. Unmatched rows have no recording pointer.
-Last.fm count sync writes aggregate-count evidence on its imported lineage.
-Selected backfill cursors and completion markers live in private state.
+ListenBrainz backfill stores observations by source account. A supplied listen
+ID identifies a provider event. For rows without one, Muzaiten uses the
+timestamp, insertion timestamp, recording MSID, and display fields to recognize
+repeated evidence. Identical rows in one response keep separate positions
+within that evidence. An overlap or retry keeps the largest observed
+multiplicity of those identical rows. A recording MSID identifies a recording.
+Identical evidence across responses leaves the number of underlying plays
+unknown. A replay keeps the first stored display and matching evidence. Local
+listens and provider observations stay independently retrievable.
+
+Backfill includes the oldest second of a full page in the next request. If the
+provider fills a page without advancing the timestamp cursor, the import keeps
+the rows received and reports that it cannot continue. An incremental refresh
+can stop when it reaches known history. Reset the completion marker before
+revisiting older provider data. Resume and completion markers belong to the
+last validated ListenBrainz account.
+
+Selected generations store provider coordinates and the allowed source fields
+as private evidence. Unmatched observations have no recording pointer. Last.fm
+count sync writes aggregate evidence. Backfill adds zero outgoing delivery
+obligations. Private export keeps the evidence. Sharing export excludes it.
+
+Legacy History 9 stores the same ListenBrainz coordinates and private source
+evidence. An upgrade preserves older rows with their database IDs and leaves
+their account and provider coordinates empty. A later backfill can hold
+recovered observations alongside those older rows. Rows previously discarded
+by the legacy importer require a provider source to recover. Legacy radio
+affinity groups matching timestamp, artist and title per library path as one
+signal.
 
 The Listening History panel shows completed native listens and delivery counts.
 The panel can queue a selected listen for a destination, retry pending

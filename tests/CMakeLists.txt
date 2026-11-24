@@ -458,10 +458,11 @@ add_executable(test_scrobble_backfill
     test_scrobble_backfill.cpp
 )
 target_include_directories(test_scrobble_backfill PRIVATE ../src)
-target_link_libraries(test_scrobble_backfill PRIVATE muzaiten_scrobble Qt6::Core Qt6::Network Qt6::Sql Qt6::Test)
+target_link_libraries(test_scrobble_backfill PRIVATE muzaiten_runtime muzaiten_domain Qt6::Test)
 target_compile_features(test_scrobble_backfill PRIVATE cxx_std_26)
 add_test(NAME test_scrobble_backfill COMMAND test_scrobble_backfill)
-set_tests_properties(test_scrobble_backfill PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+set_tests_properties(test_scrobble_backfill PROPERTIES ENVIRONMENT
+    "QT_QPA_PLATFORM=offscreen;MUZAITEN_BACKFILL_CONTRACT=${CMAKE_CURRENT_SOURCE_DIR}/musicdata/contract.tar.gz")
 
 add_executable(test_path_guesser
     test_path_guesser.cpp

@@ -7,6 +7,8 @@
 #include <QJsonObject>
 #include <QJsonValue>
 
+#include <limits>
+
 namespace BackfillParse {
 
 namespace {
@@ -16,7 +18,7 @@ namespace {
 qint64 toLongLong(const QJsonValue &value)
 {
     if (value.isDouble()) {
-        return static_cast<qint64>(value.toDouble());
+        return value.toInteger();
     }
     if (value.isString()) {
         return value.toString().toLongLong();
@@ -42,11 +44,11 @@ ListenBrainzPage parseListenBrainzPage(const QByteArray &json)
     if (!payloadValue.isObject()) {
         return page;
     }
-    // A well-formed payload (even an empty one) counts as a successful parse:
-    // the worker relies on ok==true + empty listens to detect end-of-history.
+    const auto entries = payloadValue.toObject().value(QStringLiteral("listens"));
+    if (!entries.isArray()) return page;
     page.ok = true;
-
-    const QJsonArray listens = payloadValue.toObject().value(QStringLiteral("listens")).toArray();
+    const QJsonArray listens = entries.toArray();
+    page.received = listens.size();
     for (const QJsonValue &entry : listens) {
         const QJsonObject listen = entry.toObject();
         const qint64 listenedAt = toLongLong(listen.value(QStringLiteral("listened_at")));
@@ -59,26 +61,48 @@ ListenBrainzPage parseListenBrainzPage(const QByteArray &json)
         row.album = metadata.value(QStringLiteral("release_name")).toString().trimmed();
         const QJsonObject mapping = metadata.value(QStringLiteral("mbid_mapping")).toObject();
         row.mbRecordingId = mapping.value(QStringLiteral("recording_mbid")).toString().trimmed();
+        if (listenedAt <= 0 || listenedAt > std::numeric_limits<qint64>::max() / 1000) {
+            continue;
+        }
+        if (page.oldestListenedAt == 0 || listenedAt < page.oldestListenedAt) {
+            page.oldestListenedAt = listenedAt;
+        }
+        if (row.artist.isEmpty() || row.title.isEmpty()) {
+            continue;
+        }
+
         const auto providerId = listen.value(QStringLiteral("listen_id"));
-        row.providerId = providerId.isString() ? providerId.toString()
-            : providerId.isDouble() ? QString::number(providerId.toInteger()) : QString();
-        // Mapping and display enrichment can change after submission.
+        if (providerId.isString()) {
+            row.providerId = providerId.toString();
+        } else if (const auto number = providerId.toInteger(-1); number >= 0) {
+            row.providerId = QString::number(number);
+        }
+        const auto insertedAt = listen.value(QStringLiteral("inserted_at"));
+        const auto msid = listen.value(QStringLiteral("recording_msid"));
+        // Keep the coordinate stable across retries with new MBID mapping.
         const QJsonObject coordinate{
             {QStringLiteral("at"), listenedAt},
-            {QStringLiteral("inserted_at"), listen.value(QStringLiteral("inserted_at"))},
-            {QStringLiteral("recording_msid"), listen.value(QStringLiteral("recording_msid"))},
+            {QStringLiteral("inserted_at"), insertedAt},
+            {QStringLiteral("recording_msid"), msid},
             {QStringLiteral("artist"), row.artist}, {QStringLiteral("title"), row.title},
             {QStringLiteral("album"), row.album}
         };
         row.fingerprint = QCryptographicHash::hash(QJsonDocument(coordinate).toJson(QJsonDocument::Compact),
             QCryptographicHash::Sha256);
 
-        if (row.artist.isEmpty() || row.title.isEmpty() || row.listenedAtSecs <= 0) {
-            continue;
-        }
-        if (page.oldestListenedAt == 0 || row.listenedAtSecs < page.oldestListenedAt) {
-            page.oldestListenedAt = row.listenedAtSecs;
-        }
+        QJsonObject evidence{{QStringLiteral("listened_at"), listenedAt}};
+        const auto copyScalar = [&evidence](const QString &key, const QJsonValue &value) {
+            if (value.isString() || value.isDouble() || value.isNull()) evidence.insert(key, value);
+        };
+        copyScalar(QStringLiteral("listen_id"), providerId);
+        copyScalar(QStringLiteral("inserted_at"), insertedAt);
+        copyScalar(QStringLiteral("recording_msid"), msid);
+        copyScalar(QStringLiteral("artist_name"), metadata.value(QStringLiteral("artist_name")));
+        copyScalar(QStringLiteral("track_name"), metadata.value(QStringLiteral("track_name")));
+        copyScalar(QStringLiteral("release_name"), metadata.value(QStringLiteral("release_name")));
+        copyScalar(QStringLiteral("recording_mbid"), mapping.value(QStringLiteral("recording_mbid")));
+        row.evidence = QJsonDocument(evidence).toJson(QJsonDocument::Compact);
+
         page.listens.push_back(row);
     }
     return page;

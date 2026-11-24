@@ -13,6 +13,11 @@ namespace muzaiten::domain {
 
 enum class DomainOpen { ExistingPair, InitializePair };
 
+struct DomainIdentity {
+    std::string installation, localListener, coreOrigin, historyOrigin;
+    auto operator<=>(const DomainIdentity &) const = default;
+};
+
 class DomainRequest {
 public:
     // A cancellation observed before commit rolls back. Cancellation after
@@ -125,15 +130,25 @@ public:
     // Frontend acquisition. The returned view is immutable and can outlive
     // the owner. Null while the generation has no ready writer.
     std::shared_ptr<const SourceIndex> sourceIndex() const;
+    std::optional<DomainIdentity> identity() const;
+    // A frontend with an observer merges writer acknowledgements for dirty
+    // observation. Only readPair pins and validates a publication cut.
+    std::optional<PairedCut> currentCut() const;
 
     void observeBindingEvidence(QObject *receiver, std::function<void()> observe);
     void observeQueueChanges(QObject *receiver, std::function<void(bool)> observe);
     void observePlaylistChanges(QObject *receiver, std::function<void()> observe);
     void observeCatalogueChanges(QObject *receiver, std::function<void()> observe);
+    void observeDurableFrontiers(QObject *receiver, std::function<void(const PairedCut &)> observe);
 
 private:
     void notifyBindingEvidence();
     void notifyCatalogueChange();
+    void updateCoreProgress(std::uint64_t frontier, std::uint64_t admitted, std::uint64_t settled,
+        std::uint64_t quarantined, std::optional<std::string> firstQuarantine);
+    void updateHistoryProgress(std::uint64_t frontier, std::uint64_t applied);
+    void updatePairedCut(const PairedCut &cut);
+    void notifyFrontiers();
     enum class Phase { Starting, Ready, Closing, Closed };
 
     template<class Outcome, class Worker, class Work>
@@ -153,6 +168,8 @@ private:
     std::shared_ptr<std::atomic_bool> openingCancelled = std::make_shared<std::atomic_bool>(false);
     std::weak_ptr<detail::GenerationLease> generationLease;
     Ready opened;
+    std::optional<DomainIdentity> domainIdentity;
+    std::optional<PairedCut> observedCut;
     QPointer<QObject> bindingReceiver;
     std::function<void()> bindingObserver;
     QPointer<QObject> queueReceiver;
@@ -161,6 +178,8 @@ private:
     std::function<void()> playlistObserver;
     QPointer<QObject> catalogueReceiver;
     std::function<void()> catalogueObserver;
+    QPointer<QObject> frontierReceiver;
+    std::function<void(const PairedCut &)> frontierObserver;
     Phase phase = Phase::Starting;
     unsigned stoppingLanes = 0;
     unsigned pendingCore = 0, pendingHistory = 0, pendingScans = 0;

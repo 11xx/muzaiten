@@ -780,6 +780,8 @@ PlayerBar::PlayerBar(QWidget *parent)
     };
 
     auto *settingsMenu = new QMenu(QStringLiteral("Settings"), this);
+    m_recoveryFolder = settingsMenu->addAction(QStringLiteral("Recovery folder…"), this, &PlayerBar::recoveryFolderRequested);
+    m_recoveryFolder->setVisible(false);
     QAction *searchRanking = settingsMenu->addAction(QStringLiteral("Search ranking…"));
     QAction *memoryReclaim = settingsMenu->addAction(QStringLiteral("Memory reclaim…"));
     QAction *keybindings = settingsMenu->addAction(QStringLiteral("Keybinds…"));
@@ -1179,6 +1181,11 @@ PlayerBar::PlayerBar(QWidget *parent)
 
     setCompactMenu(false);
     setPlaylistViewActionsActive(false);
+}
+
+void PlayerBar::setRecoveryFolderAvailable(bool available)
+{
+    m_recoveryFolder->setVisible(available);
 }
 
 void PlayerBar::setReleaseDeviceVisible(bool visible)
