@@ -7,10 +7,18 @@
 
 namespace muzaiten::domain {
 
+struct SelectedGenerationRecord {
+    GenerationId generation;
+    std::string operation;
+    std::string priorGeneration;
+};
+
 class HistoryPath {
 public:
     static CoreResult<HistoryPath> checked(const AppPaths::Profile &profile, const GenerationId &generation,
         const QString &explicitFile = {});
+    static CoreResult<std::filesystem::path> selectedFile(const AppPaths::Profile &profile);
+    static CoreResult<SelectedGenerationRecord> readSelectedGeneration(const AppPaths::Profile &profile);
     bool storesExist() const;
     const CorePath &corePath() const { return core; }
 

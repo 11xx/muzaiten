@@ -568,10 +568,51 @@ The installed generation and listener appear in the JSON reply. Select the new
 pair in an isolated process using `MUZAITEN_STATE_ROOT` set to the destination and
 `MUZAITEN_STORE_GENERATION` set to the returned `installed.installation`.
 
-The command publishes the complete profile via a no-replace directory rename.
-Cancellation before the rename leaves the destination absent. Before allocating
-the staged pair, the restore records its exact staging directory, device, inode
-and minted generation under the destination parent lock. A subsequent retry
-reclaims only that verified interrupted stage while preserving already published
-destinations and unrelated sibling directories, then builds a fresh pair or
-returns the published outcome.
+The command publishes the complete profile via a no-replace directory rename
+and writes `data/generations/selected.cbor` pointing to the installed
+generation. Cancellation before the rename leaves the destination absent.
+Before allocating the staged pair, the restore records its exact staging
+directory, device, inode and minted generation under the destination parent
+lock. A subsequent retry reclaims only that verified interrupted stage while
+preserving already published destinations and unrelated sibling directories,
+then builds a fresh pair or returns the published outcome.
+
+To preview restoring a verified checkpoint into an existing isolated profile
+without modifying either the source or destination:
+
+```sh
+muzaitenctl checkpoint preview /private/recovery INSTALLATION CORE_ORIGIN HISTORY_ORIGIN \
+  GENERATION SHA256 /private/rehearsal/profile [--prior-generation LOCALGEN] [--accept-prefix] [--listener LISTENER_ID]
+```
+
+Preview is strictly read-only. When `--prior-generation` is omitted, it reads
+`data/generations/selected.cbor`. The JSON output reports the current local
+listener, whether the verified source header identifies its local listener
+(`source_listener_known` and `source_listener`, which is `null` when unknown),
+all observed local and source listeners with roles (`local`, `source_local`,
+`foreign` or `unknown`), personal ratings and preferences (distinguishing
+equal scores, competing heads and causal resolution), foreign annotations that
+stay outside local ownership, and listen counts.
+
+To activate a verified checkpoint into an existing isolated profile as a fresh
+generation while preserving the prior generation untouched:
+
+```sh
+muzaitenctl checkpoint activate /private/recovery INSTALLATION CORE_ORIGIN HISTORY_ORIGIN \
+  GENERATION SHA256 /private/rehearsal/profile PRIOR_GENERATION OPERATION_ID --own-library \
+  [--link-listeners | --keep-separate] [--accept-prefix] [--listener LISTENER_ID]
+```
+
+Activation pins the exact source digest, prior generation and operation ID.
+When the source and local listeners differ or the source listener is unknown,
+the caller must explicitly confirm `--link-listeners` (adding `--listener ID`
+when the source header omits its local listener) or `--keep-separate`. Only an
+explicit `--link-listeners` confirmation mints an accepted `same-listener`
+link, and foreign listeners remain strictly separate. Activation refuses with
+exit status 4 while a running `muzaiten` instance holds `state/muzaiten.lock`
+or a coordinator holds the prior generation lease, and refuses stale
+confirmations whose `PRIOR_GENERATION` no longer matches `selected.cbor`.
+An exact retry with the same pinned arguments and `OPERATION_ID` replays the
+published activation receipt. Open the activated generation in an isolated
+process by setting `MUZAITEN_STATE_ROOT` to the profile and
+`MUZAITEN_STORE_GENERATION=selected` (or the returned `installed.installation`).

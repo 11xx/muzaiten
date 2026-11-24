@@ -1,8 +1,15 @@
 #pragma once
 
 #include "domain/Checkpoint.h"
+#include "domain/CoreViews.h"
 
 namespace muzaiten::domain {
+
+enum class ListenerReconciliation {
+    None,
+    Link,
+    KeepSeparate,
+};
 
 struct RestoreCheckpoint {
     std::filesystem::path source, destination;
@@ -19,7 +26,111 @@ struct CheckpointRestoreOutcome {
     bool replayed = false;
 };
 
+struct PreviewCheckpointRestore {
+    std::filesystem::path source, destination;
+    CheckpointLineage lineage;
+    musicdata::BundleRecoveryPoint point;
+    std::string priorGeneration;
+    std::string listener;
+    bool acceptPrefix = false;
+};
+
+struct RestoreListenerSummary {
+    std::string listener;
+    std::string role;
+    std::uint64_t ratings = 0;
+    std::uint64_t preferences = 0;
+    std::uint64_t listens = 0;
+};
+
+struct RestoreRatingPreview {
+    std::string subject;
+    PersonalState localState = PersonalState::Unobserved;
+    std::optional<unsigned> localScore;
+    PersonalState sourceState = PersonalState::Unobserved;
+    std::optional<unsigned> sourceScore;
+    PersonalState linkedActiveState = PersonalState::Unobserved;
+    std::optional<unsigned> linkedActiveScore;
+    RatingReason linkedReason = RatingReason::None;
+    bool linkedConflict = false;
+    std::size_t linkedCompetingHeads = 0;
+    bool equalScore = false;
+    std::string outcome;
+};
+
+struct RestorePreferencePreview {
+    std::string subject;
+    PersonalState localState = PersonalState::Unobserved;
+    std::optional<Preference> localValue;
+    PersonalState sourceState = PersonalState::Unobserved;
+    std::optional<Preference> sourceValue;
+    PersonalState linkedState = PersonalState::Unobserved;
+    std::optional<Preference> linkedValue;
+    bool linkedConflict = false;
+    std::size_t linkedCompetingHeads = 0;
+    std::string outcome;
+};
+
+struct RestoreForeignAnnotationPreview {
+    std::string listener, subject, kind;
+    PersonalState state = PersonalState::Unobserved;
+    std::optional<unsigned> score;
+    std::optional<Preference> preference;
+    std::string origin;
+};
+
+struct CheckpointRestorePreview {
+    std::string priorGeneration;
+    std::string localListener;
+    std::optional<std::string> sourceListener;
+    bool sourceListenerKnown = false;
+    std::optional<std::string> selectedSourceListener;
+    bool alreadyLinked = false;
+    bool requiresReconciliationChoice = false;
+    bool linkEligible = false;
+    CheckpointLineage source;
+    musicdata::BundleRecoveryPoint point;
+    CheckpointPointKind pointKind = CheckpointPointKind::Current;
+    std::vector<musicdata::BundleRecoveryPoint> unrecoveredSuffix;
+    std::vector<RestoreListenerSummary> localListeners;
+    std::vector<RestoreListenerSummary> sourceListeners;
+    std::vector<RestoreRatingPreview> ratings;
+    std::vector<RestorePreferencePreview> preferences;
+    std::vector<RestoreForeignAnnotationPreview> foreignAnnotations;
+    std::uint64_t priorListens = 0;
+    std::uint64_t sourceListens = 0;
+    std::uint64_t mergedListens = 0;
+};
+
+struct ActivateCheckpointRestore {
+    std::filesystem::path source, destination;
+    CheckpointLineage lineage;
+    musicdata::BundleRecoveryPoint point;
+    std::string priorGeneration;
+    std::string operation;
+    std::string listener;
+    ListenerReconciliation reconciliation = ListenerReconciliation::None;
+    bool acceptPrefix = false;
+};
+
+struct CheckpointActivationOutcome {
+    std::string operation;
+    std::string priorGeneration;
+    std::string localListener;
+    std::optional<std::string> reconciledListener;
+    ListenerReconciliation reconciliation = ListenerReconciliation::None;
+    CheckpointLineage source, installed;
+    musicdata::BundleRecoveryPoint point;
+    bool replayed = false;
+};
+
 CoreResult<CheckpointRestoreOutcome> restoreCheckpoint(const RestoreCheckpoint &command,
+    CheckpointLimits limits = {}, const std::function<bool()> &cancelled = {});
+
+CoreResult<CheckpointRestorePreview> previewCheckpointRestore(const PreviewCheckpointRestore &command,
+    CheckpointLimits limits = {}, const std::function<bool()> &cancelled = {});
+
+CoreResult<CheckpointActivationOutcome> activateCheckpointRestore(const ActivateCheckpointRestore &command,
     CheckpointLimits limits = {}, const std::function<bool()> &cancelled = {});
 
 }

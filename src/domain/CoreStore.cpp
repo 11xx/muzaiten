@@ -415,33 +415,9 @@ void initialize(const Database &db, const GenerationId &generation)
     if (marker == 0) {
         if (pragma(db, "PRAGMA user_version") != 0 || pragma(db, "SELECT count(*) FROM sqlite_master") != 0)
             fail(CoreErrorCode::WrongApplication, "File belongs to another SQLite application");
-        for (const auto *definition : catalogueSchema) db.exec(definition);
-        installAssertions(db);
-        installViewIndexes(db);
-        for (const auto *definition : commandSchema) db.exec(definition);
-        for (const auto *definition : corePairSchema) db.exec(definition);
-        for (const auto *definition : observationSchema) db.exec(definition);
-        db.exec(sourceSchema);
-        for (const auto *definition : filePlacementSchema) db.exec(definition);
-        for (const auto *definition : fileCaptureSchema) db.exec(definition);
-        for (const auto *definition : scannerSourceSchema) db.exec(definition);
-        for (const auto *definition : bindingSchema) db.exec(definition);
-        setBindingInstallation(db);
-        for (const auto *definition : ratingIntentSchema) db.exec(definition);
-        installCatalogueRevision(db);
-        for (const auto *definition : playlistSchema) db.exec(definition);
-        for (const auto *definition : queueSchema) db.exec(definition);
-        for (const auto *definition : MpdCatalogue::Sql::schema) db.exec(definition);
-        for (const auto *definition : portableSchema) db.exec(definition);
-        for (const auto *definition : portableProvenanceSchema) db.exec(definition);
-        db.exec(restoreProposalSchema);
-        db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
         const auto listener = TypeId::mint("listener").format();
         const auto origin = TypeId::mint("origin").format();
-        write(db, "INSERT INTO core_meta VALUES(1,?1,?2,?3,0)", generation.text(), listener, origin);
-        write(db, "INSERT INTO identity(public_id,required_kind) VALUES(?1,'listener'),(?2,'origin')", listener, origin);
-        write(db, "INSERT INTO principal_trust VALUES(?1,'own-origin')", db.inserted());
-        db.exec(("PRAGMA application_id=" + std::to_string(applicationId)).c_str());
+        initializeCoreSchema(db, generation.text(), listener, origin);
     } else {
         const auto version = verifyInstallation(db, generation);
         if (version != schemaVersion)
@@ -472,6 +448,38 @@ std::vector<Holding> related(const Database &db, unsigned limit, const char *sql
         found.push_back(readHolding(rows));
     }
     return found;
+}
+}
+
+namespace detail {
+void initializeCoreSchema(const Database &db, std::string_view generation, std::string_view listener,
+    std::string_view origin, bool temporary)
+{
+    for (const auto *definition : catalogueSchema) db.exec(definition);
+    installAssertions(db);
+    installViewIndexes(db);
+    for (const auto *definition : commandSchema) db.exec(definition);
+    for (const auto *definition : corePairSchema) db.exec(definition);
+    for (const auto *definition : observationSchema) db.exec(definition);
+    db.exec(sourceSchema);
+    for (const auto *definition : filePlacementSchema) db.exec(definition);
+    for (const auto *definition : fileCaptureSchema) db.exec(definition);
+    for (const auto *definition : scannerSourceSchema) db.exec(definition);
+    for (const auto *definition : bindingSchema) db.exec(definition);
+    if (!temporary) setBindingInstallation(db);
+    for (const auto *definition : ratingIntentSchema) db.exec(definition);
+    installCatalogueRevision(db);
+    for (const auto *definition : playlistSchema) db.exec(definition);
+    for (const auto *definition : queueSchema) db.exec(definition);
+    for (const auto *definition : MpdCatalogue::Sql::schema) db.exec(definition);
+    for (const auto *definition : portableSchema) db.exec(definition);
+    for (const auto *definition : portableProvenanceSchema) db.exec(definition);
+    db.exec(restoreProposalSchema);
+    db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
+    write(db, "INSERT INTO core_meta VALUES(1,?1,?2,?3,0)", generation, listener, origin);
+    write(db, "INSERT INTO identity(public_id,required_kind) VALUES(?1,'listener'),(?2,'origin')", listener, origin);
+    write(db, "INSERT INTO principal_trust VALUES(?1,'own-origin')", db.inserted());
+    db.exec(("PRAGMA application_id=" + std::to_string(applicationId)).c_str());
 }
 }
 

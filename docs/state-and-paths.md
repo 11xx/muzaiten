@@ -207,9 +207,13 @@ An experimental generation request requires an explicit combined root from
 be separate from the ordinary XDG and config-defined profile. Category
 overrides, explicit analyzer store paths, database files and sidecars must
 resolve inside the isolated root, including through existing symlinks.
-A selected `localgen_…` must name an existing Core and History pair.
-Selection refuses unverifiable paths or unavailable generations before
-opening the pair or starting runtime workers.
+A selected `localgen_…` must name an existing Core and History pair. Setting
+`MUZAITEN_STORE_GENERATION=selected` resolves the private canonical CBOR
+pointer `data/generations/selected.cbor` inside the isolated root to its
+activated `localgen_…` pair. Selection refuses unverifiable paths, symlinked
+pointers or unavailable generations before opening the pair or starting runtime
+workers. Unset `MUZAITEN_STORE_GENERATION` and explicit `legacy` continue to
+select the legacy stores.
 
 Portable admission operates within the selected pair. Core schema 17 adds
 import receipts, original order meanings and inspectable order proposals to

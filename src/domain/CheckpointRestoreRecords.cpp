@@ -3,16 +3,23 @@
 #include "domain/CheckpointInventory.h"
 #include "domain/CoreGraph.h"
 #include "domain/CorePlaylists.h"
+#include "domain/CoreViewsInternal.h"
 #include "domain/HistoryRecords.h"
+#include "domain/PairProtocol.h"
+#include "domain/binding/BindingWriter.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/RecordMerge.h"
 #include "musicdata/TransformRecords.h"
+#include "musicdata/TypeId.h"
 
 #include <QByteArray>
+#include <QDateTime>
 #include <QJsonDocument>
 #include <QJsonObject>
 
 #include <algorithm>
+#include <map>
+#include <set>
 
 namespace muzaiten::domain::detail {
 namespace {
@@ -312,16 +319,47 @@ auto extensions(const PortableStage &stage)
     return Query(stage.rows(), "SELECT body,segment FROM incoming WHERE kind=?1 ORDER BY position", RowId(Ext));
 }
 
+bool hasTable(const Database &db, std::string_view name)
+{
+    return Query(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1", name).next();
 }
 
-void restoreCheckpointIdentity(const Database &db, const PortableStage &stage, const OwnCheckpoint &choice, const PortableStop &stop)
+bool portableConfiguration(const Value &body)
 {
-    (void)identity(db, choice.listener);
-    write(db, "UPDATE core_meta SET listener_id=?1 WHERE singleton=1", choice.listener);
-    write(db, "UPDATE history_meta SET listener_id=?1 WHERE singleton=1", choice.listener);
+    const auto name = textMember(body, "kind");
+    return items(member(body, "about")).empty() || name.starts_with("org.muzaiten.recovery-")
+        || name == "org.muzaiten.delivery-obligation/1";
+}
+
+template<class T>
+void appendItems(std::vector<T> &existing, std::vector<T> &&more)
+{
+    existing.insert(existing.end(), std::make_move_iterator(more.begin()), std::make_move_iterator(more.end()));
+}
+
+void mergeCatalogueBatch(const Database &db, const CatalogueSource &source, std::span<const CatalogueRecord> batch,
+    CatalogueCommit *catalogue, const PortableStop &stop)
+{
+    if (batch.empty()) return;
+    auto commit = acceptCatalogue(db, {source, batch}, stop);
+    if (!catalogue || !commit.changed) return;
+    catalogue->frontier = commit.frontier;
+    catalogue->changed = true;
+    queueBindingChanges(db, commit.invalidation);
+    recordInvalidation(db, commit);
+    appendItems(catalogue->invalidation.links, std::move(commit.invalidation.links));
+    appendItems(catalogue->invalidation.annotations, std::move(commit.invalidation.annotations));
+    appendItems(catalogue->invalidation.aliases, std::move(commit.invalidation.aliases));
+    appendItems(catalogue->invalidation.holdings, std::move(commit.invalidation.holdings));
+    appendItems(catalogue->changedListingInstances, std::move(commit.changedListingInstances));
+}
+
+void applyCheckpointTrust(const Database &db, const PortableStage &stage, std::string_view predecessor,
+    const Database *priorCore, std::string_view priorCoreOrigin, const PortableStop &stop)
+{
     const auto writer = readInstallation(db).writerOrigin;
-    const auto predecessor = identity(db, choice.predecessor);
-    write(db, "INSERT INTO principal_trust VALUES(?1,'predecessor')", predecessor);
+    std::set<std::string> checkpointPredecessors{std::string(predecessor)};
+    std::set<std::string> checkpointUsers;
 
     std::optional<Value> policy;
     RowId segment = 0;
@@ -336,26 +374,572 @@ void restoreCheckpointIdentity(const Database &db, const PortableStage &stage, c
         segment = rows.integer(1);
         policy = std::move(ext);
     }
-    if (!policy) return;
-    const auto &entries = items(member(*policy, "value"));
-    if (entries.size() > 16384) fail(CoreErrorCode::ResourceRefused, "Checkpoint trust policy exceeds its budget");
-    for (const auto &entry : entries) {
-        checkCancelled(stop);
-        const auto &pair = items(&entry);
-        if (pair.size() != 2) fail(CoreErrorCode::Rejected, "Invalid checkpoint trust entry");
-        const auto origin = asText(pair[0]);
-        checkIdentity(origin, "origin");
-        auto basis = asText(pair[1]);
-        if (basis == "own-origin") {
-            if (origin != choice.predecessor) fail(CoreErrorCode::WrongOwner, "Checkpoint claims another own origin");
-            basis = "predecessor";
+    if (policy) {
+        const auto &entries = items(member(*policy, "value"));
+        if (entries.size() > 16384) fail(CoreErrorCode::ResourceRefused, "Checkpoint trust policy exceeds its budget");
+        for (const auto &entry : entries) {
+            checkCancelled(stop);
+            const auto &pair = items(&entry);
+            if (pair.size() != 2) fail(CoreErrorCode::Rejected, "Invalid checkpoint trust entry");
+            const auto origin = asText(pair[0]);
+            checkIdentity(origin, "origin");
+            auto basis = asText(pair[1]);
+            if (basis == "own-origin") {
+                if (origin != predecessor) fail(CoreErrorCode::WrongOwner, "Checkpoint claims another own origin");
+                basis = "predecessor";
+            }
+            if (!oneOf(basis, "predecessor|user"))
+                fail(CoreErrorCode::Rejected, "Unknown checkpoint trust basis");
+            if (origin == writer)
+                fail(CoreErrorCode::WrongOwner, "Checkpoint claims the fresh writer origin");
+            if (basis == "predecessor") checkpointPredecessors.emplace(origin);
+            else checkpointUsers.emplace(origin);
         }
-        if (!oneOf(basis, "predecessor|user"))
-            fail(CoreErrorCode::Rejected, "Unknown checkpoint trust basis");
-        if (origin == writer)
-            fail(CoreErrorCode::WrongOwner, "Checkpoint claims the fresh writer origin");
-        write(db, "INSERT OR IGNORE INTO principal_trust VALUES(?1,?2)", identity(db, origin), basis);
     }
+
+    if (!priorCore) {
+        for (const auto &origin : checkpointPredecessors)
+            write(db, "INSERT OR IGNORE INTO principal_trust VALUES(?1,'predecessor')", identity(db, origin));
+        for (const auto &origin : checkpointUsers)
+            write(db, "INSERT OR IGNORE INTO principal_trust VALUES(?1,'user')", identity(db, origin));
+        return;
+    }
+
+    std::set<std::string> priorPredecessors{std::string(priorCoreOrigin)};
+    std::set<std::string> priorUsers;
+    Query priorTrust(*priorCore, R"(SELECT i.public_id,t.basis FROM principal_trust t
+        JOIN identity i ON i.rid=t.origin_rid ORDER BY i.public_id,t.basis)");
+    while (priorTrust.next()) {
+        checkCancelled(stop);
+        const auto origin = priorTrust.text(0);
+        const auto basis = priorTrust.text(1);
+        checkIdentity(origin, "origin");
+        if (origin == writer) fail(CoreErrorCode::WrongOwner, "Prior generation claims the fresh writer origin");
+        if (basis == "own-origin" || basis == "predecessor") priorPredecessors.emplace(origin);
+        else if (basis == "user") priorUsers.emplace(origin);
+    }
+
+    for (const auto &origin : priorPredecessors)
+        write(db, "INSERT OR IGNORE INTO principal_trust VALUES(?1,'predecessor')", identity(db, origin));
+    for (const auto &origin : checkpointPredecessors)
+        write(db, "INSERT OR IGNORE INTO principal_trust VALUES(?1,'predecessor')", identity(db, origin));
+
+    const bool checkpointDescendsFromPrior = checkpointPredecessors.contains(std::string(priorCoreOrigin));
+    const bool priorDescendsFromCheckpoint = priorPredecessors.contains(std::string(predecessor));
+    if (checkpointDescendsFromPrior && !priorDescendsFromCheckpoint) {
+        for (const auto &origin : checkpointUsers)
+            write(db, "INSERT OR IGNORE INTO principal_trust VALUES(?1,'user')", identity(db, origin));
+    } else if (priorDescendsFromCheckpoint && !checkpointDescendsFromPrior) {
+        for (const auto &origin : priorUsers)
+            write(db, "INSERT OR IGNORE INTO principal_trust VALUES(?1,'user')", identity(db, origin));
+    } else if (checkpointDescendsFromPrior && priorDescendsFromCheckpoint) {
+        for (const auto &origin : checkpointUsers)
+            write(db, "INSERT OR IGNORE INTO principal_trust VALUES(?1,'user')", identity(db, origin));
+    } else {
+        for (const auto &origin : priorUsers)
+            write(db, "INSERT OR IGNORE INTO principal_trust VALUES(?1,'user')", identity(db, origin));
+        for (const auto &origin : checkpointUsers)
+            write(db, "INSERT OR IGNORE INTO principal_trust VALUES(?1,'user')", identity(db, origin));
+    }
+}
+
+void mergeCoreRecordsFrom(const Database &target, const Database &priorCore, std::string_view priorCoreOrigin,
+    CatalogueCommit *catalogue, const PortableStop &stop)
+{
+    const CatalogueSource defaultSource{Carrier::Mlb, priorCoreOrigin, {}, {}, ValueProfile::Muzaiten, true};
+    const auto flushKind = [&](RecordKind kind, Query &rows) {
+        std::vector<Bytes> bodies;
+        std::size_t bytes = 0;
+        const auto flush = [&] {
+            if (bodies.empty()) return;
+            std::vector<CatalogueRecord> batch;
+            batch.reserve(bodies.size());
+            for (const auto &raw : bodies) batch.push_back({kind, raw});
+            mergeCatalogueBatch(target, defaultSource, batch, catalogue, stop);
+            bodies.clear();
+            bytes = 0;
+        };
+        while (rows.next()) {
+            checkCancelled(stop);
+            const auto raw = rows.bytes(0);
+            if (bodies.size() == CatalogueBatch::maxRecords || raw.size() > CatalogueBatch::maxBytes - bytes)
+                flush();
+            bodies.emplace_back(raw.begin(), raw.end());
+            bytes += raw.size();
+        }
+        flush();
+    };
+
+    for (const auto kind : {Artist, Work, ReleaseGroup, Release, Recording, Listing, Connection, File, Artwork,
+            Collection, Member}) {
+        Query rows(priorCore, "SELECT r.body FROM entity e JOIN record r USING(rid) WHERE e.kind=?1 ORDER BY e.rid",
+            recordName(kind));
+        flushKind(kind, rows);
+    }
+    {
+        Query links(priorCore, "SELECT r.body FROM link l JOIN record r USING(rid) ORDER BY l.rid");
+        flushKind(Link, links);
+    }
+    {
+        Query annotations(priorCore, "SELECT r.body FROM annotation a JOIN record r USING(rid) ORDER BY a.rid");
+        flushKind(Annotation, annotations);
+    }
+    {
+        Query evidence(priorCore, "SELECT r.body FROM evidence e JOIN record r USING(rid) ORDER BY e.rid");
+        flushKind(Evidence, evidence);
+    }
+
+    std::set<RowId> scopedExtRids;
+    if (hasTable(priorCore, "ops_portable_scope") && hasTable(priorCore, "ops_portable_extension_source")) {
+        Query scoped(priorCore, R"(SELECT s.digest,s.carrier,s.scope,e.seq,e.ext_rid,e.body
+            FROM ops_portable_extension_source e JOIN ops_portable_scope s USING(digest)
+            ORDER BY s.digest,e.seq)");
+        while (scoped.next()) {
+            checkCancelled(stop);
+            const auto raw = scoped.bytes(5);
+            const auto body = decodeRecord(raw);
+            if (portableConfiguration(body)) continue;
+            scopedExtRids.insert(scoped.integer(4));
+            const auto scopeDigest = scoped.bytes(0);
+            const auto carrierName = scoped.text(1);
+            const auto scopeBytes = scoped.bytes(2);
+            const auto scopeMap = decodeRecord(scopeBytes);
+            const auto format = carrier(carrierName);
+            write(target, "INSERT OR IGNORE INTO ops_portable_scope VALUES(?1,?2,?3)",
+                scopeDigest, carrierName, scopeBytes);
+            Query checkScope(target, "SELECT carrier,scope FROM ops_portable_scope WHERE digest=?1", scopeDigest);
+            if (!checkScope.next() || checkScope.text(0) != carrierName
+                || !std::ranges::equal(checkScope.bytes(1), scopeBytes))
+                fail(CoreErrorCode::WrongOwner, "Prior scoped extension disagrees about its source scope");
+            const CatalogueRecord rec{Ext, raw};
+            const CatalogueSource src{format, textMember(scopeMap, "origin"), textMember(scopeMap, "generation"),
+                textMember(scopeMap, "playlist"), ValueProfile::Muzaiten, true};
+            mergeCatalogueBatch(target, src, std::span(&rec, 1), catalogue, stop);
+            const auto id = textMember(body, "id");
+            Query held = id.empty()
+                ? Query(target, "SELECT rid FROM ext WHERE anonymous_digest=?1", valueDigest(body))
+                : Query(target, "SELECT e.rid FROM identity i JOIN ext e USING(rid) WHERE i.public_id=?1", id);
+            if (!held.next()) fail(CoreErrorCode::Storage, "Merged scoped extension holding is missing");
+            write(target, "INSERT OR IGNORE INTO ops_portable_extension_source VALUES(?1,?2,?3,?4)",
+                scopeDigest, scoped.integer(3), held.integer(0), raw);
+        }
+    }
+
+    {
+        std::vector<Bytes> bodies;
+        std::size_t bytes = 0;
+        const auto flush = [&] {
+            if (bodies.empty()) return;
+            std::vector<CatalogueRecord> batch;
+            batch.reserve(bodies.size());
+            for (const auto &raw : bodies) batch.push_back({Ext, raw});
+            mergeCatalogueBatch(target, defaultSource, batch, catalogue, stop);
+            bodies.clear();
+            bytes = 0;
+        };
+        Query exts(priorCore, "SELECT e.rid,r.body FROM ext e JOIN record r USING(rid) ORDER BY e.rid");
+        while (exts.next()) {
+            checkCancelled(stop);
+            if (scopedExtRids.contains(exts.integer(0))) continue;
+            const auto raw = exts.bytes(1);
+            if (portableConfiguration(decodeRecord(raw))) continue;
+            if (bodies.size() == CatalogueBatch::maxRecords || raw.size() > CatalogueBatch::maxBytes - bytes)
+                flush();
+            bodies.emplace_back(raw.begin(), raw.end());
+            bytes += raw.size();
+        }
+        flush();
+    }
+}
+
+void mergePriorPlaylistsAndQueues(const Database &db, const Database &priorCore, const PortableStop &stop)
+{
+    if (hasTable(priorCore, "ops_portable_meaning")) {
+        Query meanings(priorCore, "SELECT id,digest FROM ops_portable_meaning ORDER BY id");
+        while (meanings.next()) {
+            checkCancelled(stop);
+            Query held(db, "SELECT digest FROM ops_portable_meaning WHERE id=?1", meanings.text(0));
+            if (held.next()) {
+                if (!std::ranges::equal(held.bytes(0), meanings.bytes(1)))
+                    fail(CoreErrorCode::Rejected, "HISTORY-IDENTITY");
+            } else {
+                write(db, "INSERT INTO ops_portable_meaning VALUES(?1,?2)", meanings.text(0), meanings.bytes(1));
+            }
+        }
+    }
+    if (hasTable(priorCore, "ops_portable_occurrence_owner")) {
+        Query owners(priorCore, "SELECT id,owner FROM ops_portable_occurrence_owner ORDER BY id");
+        while (owners.next()) {
+            checkCancelled(stop);
+            Query held(db, "SELECT owner FROM ops_portable_occurrence_owner WHERE id=?1", owners.text(0));
+            if (held.next()) {
+                if (held.text(0) != owners.text(1))
+                    fail(CoreErrorCode::WrongOwner, "Prior occurrence belongs to another playlist");
+            } else {
+                write(db, "INSERT INTO ops_portable_occurrence_owner VALUES(?1,?2)", owners.text(0), owners.text(1));
+            }
+        }
+    }
+    if (!hasTable(priorCore, "playlist")) return;
+
+    const bool hasQueues = hasTable(priorCore, "ops_queue_doc");
+    const bool hasOrder = hasTable(priorCore, "ops_portable_order");
+    Query playlists(priorCore, R"(SELECT p.playlist_rid,i.public_id,p.kind,p.retired,p.current_revision,p.updated_at,p.header
+        FROM playlist p JOIN identity i ON i.rid=p.playlist_rid ORDER BY p.playlist_rid)");
+    while (playlists.next()) {
+        checkCancelled(stop);
+        const auto priorRow = playlists.integer(0);
+        const auto playlistId = std::string(playlists.text(1));
+        const auto kind = std::string(playlists.text(2));
+        const auto retired = playlists.integer(3);
+        const auto revision = std::string(playlists.text(4));
+        const auto updatedAt = playlists.integer(5);
+        const auto headerBytes = playlists.bytes(6);
+
+        Query existing(db, R"(SELECT p.playlist_rid,p.kind,p.retired,p.current_revision FROM playlist p
+            JOIN identity i ON i.rid=p.playlist_rid WHERE i.public_id=?1)", playlistId);
+        if (!existing.next()) {
+            const auto newRow = identity(db, playlistId);
+            write(db, "INSERT INTO playlist VALUES(?1,?2,?3,?4,?5,?6)",
+                newRow, kind, retired, revision, updatedAt, headerBytes);
+            Query occurrences(priorCore, R"(SELECT oi.public_id,o.current,o.place,ri.public_id,bi.public_id,o.status,o.body
+                FROM occurrence o JOIN identity oi ON oi.rid=o.occurrence_rid
+                LEFT JOIN identity ri ON ri.rid=o.recording_rid
+                LEFT JOIN identity bi ON bi.rid=o.bound_to_rid
+                WHERE o.playlist_rid=?1 ORDER BY o.current DESC,o.place,oi.public_id)", priorRow);
+            while (occurrences.next()) {
+                checkCancelled(stop);
+                const auto occId = occurrences.text(0);
+                Query ownerCheck(db, "SELECT owner FROM ops_portable_occurrence_owner WHERE id=?1", occId);
+                if (ownerCheck.next() && ownerCheck.text(0) != playlistId)
+                    fail(CoreErrorCode::WrongOwner, "Prior playlist occurrence belongs to another playlist");
+                write(db, "INSERT OR IGNORE INTO ops_portable_occurrence_owner VALUES(?1,?2)", occId, playlistId);
+                const auto occRow = identity(db, occId);
+                const auto place = occurrences.null(2) ? std::optional<RowId>{} : std::optional(occurrences.integer(2));
+                const auto recRow = occurrences.null(3) ? std::optional<RowId>{} : std::optional(identity(db, occurrences.text(3)));
+                const auto boundRow = occurrences.null(4) ? std::optional<RowId>{} : std::optional(identity(db, occurrences.text(4)));
+                write(db, "INSERT INTO occurrence VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                    occRow, newRow, occurrences.integer(1), place, recRow, boundRow,
+                    occurrences.text(5), occurrences.bytes(6));
+            }
+            Query history(priorCore, R"(SELECT seq,kind,record_id,body FROM playlist_history
+                WHERE playlist_rid=?1 ORDER BY seq)", priorRow);
+            while (history.next()) {
+                checkCancelled(stop);
+                std::optional<std::string_view> recId;
+                if (!history.null(2)) {
+                    recId = history.text(2);
+                    (void)identity(db, *recId);
+                }
+                write(db, "INSERT INTO playlist_history VALUES(?1,?2,?3,?4,?5)",
+                    newRow, history.integer(0), history.text(1), recId, history.bytes(3));
+            }
+            if (hasOrder) {
+                Query order(priorCore, "SELECT revision,segment FROM ops_portable_order WHERE playlist_rid=?1", priorRow);
+                if (order.next()) {
+                    write(db, "INSERT OR IGNORE INTO ops_portable_order VALUES(?1,?2,?3)",
+                        newRow, order.bytes(0), order.bytes(1));
+                }
+            }
+            if (hasQueues) {
+                Query queue(priorCore, R"(SELECT role,retired,queue_key,name,current_index,play_next_index,
+                    source_kind,source_playlist,source_name,saved_at,ring_seq,radio_session
+                    FROM ops_queue_doc WHERE playlist_rid=?1)", priorRow);
+                if (queue.next()) {
+                    auto role = std::string(queue.text(0));
+                    const auto qRetired = queue.integer(1);
+                    auto qKey = std::string(queue.text(2));
+                    auto qName = std::string(queue.text(3));
+                    auto curIdx = queue.integer(4);
+                    auto nextIdx = queue.integer(5);
+                    if (role == "current" && !qRetired
+                        && Query(db, "SELECT 1 FROM ops_queue_doc WHERE role='current' AND retired=0").next()) {
+                        role = "saved";
+                        curIdx = -1;
+                        nextIdx = -1;
+                    }
+                    if (!qRetired) {
+                        if (Query(db, "SELECT 1 FROM ops_queue_doc WHERE retired=0 AND queue_key=?1", qKey).next())
+                            qKey += ":" + playlistId;
+                        if (role == "saved"
+                            && Query(db, "SELECT 1 FROM ops_queue_doc WHERE role='saved' AND retired=0 AND name=?1", qName).next())
+                            qName = (qName.empty() ? std::string("Previous queue") : qName) + " (" + playlistId + ")";
+                    }
+                    std::optional<std::string_view> srcPlaylist;
+                    if (!queue.null(7)) {
+                        srcPlaylist = queue.text(7);
+                        (void)identity(db, *srcPlaylist);
+                    }
+                    write(db, "INSERT INTO ops_queue_doc VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                        newRow, role, qRetired, qKey, qName, curIdx, nextIdx, queue.text(6),
+                        srcPlaylist, queue.text(8), queue.integer(9), queue.integer(10), queue.text(11));
+                }
+            }
+            continue;
+        }
+
+        const auto existingRow = existing.integer(0);
+        if (existing.text(1) != kind)
+            fail(CoreErrorCode::WrongOwner, "Prior playlist has a conflicting document kind");
+        std::vector<std::string> priorOrder, currentOrder;
+        {
+            Query rows(priorCore, R"(SELECT oi.public_id FROM occurrence o JOIN identity oi ON oi.rid=o.occurrence_rid
+                WHERE o.playlist_rid=?1 AND o.current=1 ORDER BY o.place)", priorRow);
+            while (rows.next()) priorOrder.emplace_back(rows.text(0));
+        }
+        {
+            Query rows(db, R"(SELECT oi.public_id FROM occurrence o JOIN identity oi ON oi.rid=o.occurrence_rid
+                WHERE o.playlist_rid=?1 AND o.current=1 ORDER BY o.place)", existingRow);
+            while (rows.next()) currentOrder.emplace_back(rows.text(0));
+        }
+        if (existing.integer(2) == retired && existing.text(3) == revision && priorOrder == currentOrder)
+            continue;
+
+        // Preserve divergent prior order as an inspectable portable proposal.
+        struct ProposalRow {
+            std::string kind;
+            Bytes body;
+        };
+        std::vector<ProposalRow> rows;
+        Sha256 hash;
+        hash.add(headerBytes);
+        {
+            Query cur(priorCore, R"(SELECT oi.public_id,o.body FROM occurrence o JOIN identity oi ON oi.rid=o.occurrence_rid
+                WHERE o.playlist_rid=?1 AND o.current=1 ORDER BY o.place)", priorRow);
+            while (cur.next()) {
+                checkCancelled(stop);
+                const auto occId = cur.text(0);
+                write(db, "INSERT OR IGNORE INTO ops_portable_occurrence_owner VALUES(?1,?2)", occId, playlistId);
+                const auto raw = cur.bytes(1);
+                hash.add(raw);
+                rows.push_back({"occurrence", {raw.begin(), raw.end()}});
+            }
+            Query former(priorCore, R"(SELECT oi.public_id,o.body FROM occurrence o JOIN identity oi ON oi.rid=o.occurrence_rid
+                WHERE o.playlist_rid=?1 AND o.current=0 ORDER BY oi.public_id)", priorRow);
+            while (former.next()) {
+                checkCancelled(stop);
+                const auto occId = former.text(0);
+                write(db, "INSERT OR IGNORE INTO ops_portable_occurrence_owner VALUES(?1,?2)", occId, playlistId);
+                const auto raw = former.bytes(1);
+                hash.add(raw);
+                rows.push_back({"former", {raw.begin(), raw.end()}});
+            }
+            Query hist(priorCore, "SELECT kind,body FROM playlist_history WHERE playlist_rid=?1 ORDER BY seq", priorRow);
+            while (hist.next()) {
+                checkCancelled(stop);
+                const auto raw = hist.bytes(1);
+                hash.add(raw);
+                rows.push_back({std::string(hist.text(0)), {raw.begin(), raw.end()}});
+            }
+        }
+        const auto proposalDigest = hash.finish();
+        write(db, "INSERT OR IGNORE INTO ops_portable_proposal VALUES(?1,?2,?3,?4)",
+            existingRow, ByteView(proposalDigest), headerBytes, retired);
+        write(db, "INSERT OR IGNORE INTO ops_portable_proposal_carrier VALUES(?1,?2,?3)",
+            existingRow, ByteView(proposalDigest), RowId(Carrier::Mlb));
+        for (RowId seq = 0; seq < static_cast<RowId>(rows.size()); ++seq) {
+            write(db, "INSERT OR IGNORE INTO ops_portable_proposal_record VALUES(?1,?2,?3,?4,?5)",
+                existingRow, ByteView(proposalDigest), seq, rows[seq].kind, ByteView(rows[seq].body));
+        }
+    }
+
+    if (hasTable(priorCore, "ops_portable_proposal") && hasTable(priorCore, "ops_portable_proposal_record")) {
+        const bool hasCarrier = hasTable(priorCore, "ops_portable_proposal_carrier");
+        const bool hasSegment = hasTable(priorCore, "ops_portable_proposal_segment");
+        Query proposals(priorCore, R"(SELECT p.playlist_rid,i.public_id,p.digest,p.header,p.retired
+            FROM ops_portable_proposal p JOIN identity i ON i.rid=p.playlist_rid ORDER BY p.playlist_rid,p.digest)");
+        while (proposals.next()) {
+            checkCancelled(stop);
+            const auto priorRow = proposals.integer(0);
+            const auto playlistId = proposals.text(1);
+            const auto propDigest = proposals.bytes(2);
+            const auto targetRow = identity(db, playlistId);
+            if (!Query(db, "SELECT 1 FROM playlist WHERE playlist_rid=?1", targetRow).next()) continue;
+            write(db, "INSERT OR IGNORE INTO ops_portable_proposal VALUES(?1,?2,?3,?4)",
+                targetRow, propDigest, proposals.bytes(3), proposals.integer(4));
+            RowId propCarrier = RowId(Carrier::Mlb);
+            if (hasCarrier) {
+                Query c(priorCore, "SELECT carrier FROM ops_portable_proposal_carrier WHERE playlist_rid=?1 AND digest=?2",
+                    priorRow, propDigest);
+                if (c.next()) propCarrier = c.integer(0);
+            }
+            write(db, "INSERT OR IGNORE INTO ops_portable_proposal_carrier VALUES(?1,?2,?3)",
+                targetRow, propDigest, propCarrier);
+            if (hasSegment) {
+                Query s(priorCore, "SELECT segment FROM ops_portable_proposal_segment WHERE playlist_rid=?1 AND digest=?2",
+                    priorRow, propDigest);
+                if (s.next())
+                    write(db, "INSERT OR IGNORE INTO ops_portable_proposal_segment VALUES(?1,?2,?3)",
+                        targetRow, propDigest, s.bytes(0));
+            }
+            Query recs(priorCore, R"(SELECT seq,kind,body FROM ops_portable_proposal_record
+                WHERE playlist_rid=?1 AND digest=?2 ORDER BY seq)", priorRow, propDigest);
+            while (recs.next()) {
+                checkCancelled(stop);
+                write(db, "INSERT OR IGNORE INTO ops_portable_proposal_record VALUES(?1,?2,?3,?4,?5)",
+                    targetRow, propDigest, recs.integer(0), recs.text(1), recs.bytes(2));
+            }
+        }
+    }
+}
+
+bool isStageHistoryOwner(const PortableStage &stage, std::string owner, GraphBudget &budget)
+{
+    std::set<std::string> seen;
+    while (oneOf(prefix(owner), "link|annotation|evidence")) {
+        budget.step();
+        if (!seen.insert(owner).second)
+            fail(CoreErrorCode::Unrouted, "Cyclic portable assertion ownership");
+        Query row(stage.rows(), "SELECT owner FROM incoming WHERE id=?1 ORDER BY position DESC LIMIT 1", owner);
+        if (!row.next()) return false;
+        owner = row.text(0);
+    }
+    return oneOf(prefix(owner), "listen|history");
+}
+
+void populatePreviewCoreFromStage(const Database &target, const PortableStage &stage, const PortableStop &stop)
+{
+    GraphBudget graph(stop, 4'000'000);
+    for (const auto kind : {Artist, Work, ReleaseGroup, Release, Recording, Listing, Connection, File, Artwork,
+            Collection, Member, Link, Annotation, Evidence, Ext}) {
+        Query rows(stage.rows(), R"(SELECT s.segment,s.owner,s.body,h.body FROM incoming s
+            JOIN incoming h ON h.segment=s.segment AND h.kind=?1
+            WHERE s.kind=?2 ORDER BY s.position)", RowId(Header), RowId(kind));
+        std::vector<Bytes> bodies;
+        std::size_t bytes = 0;
+        RowId segment = 0;
+        Value header;
+        const auto flush = [&] {
+            if (bodies.empty()) return;
+            std::vector<CatalogueRecord> batch;
+            batch.reserve(bodies.size());
+            for (const auto &raw : bodies) batch.push_back({kind, raw});
+            const auto format = stage.carrier();
+            (void)acceptCatalogue(target, {{format, textMember(header, "origin"), textMember(header, "generation"),
+                format == Carrier::Mzt ? textMember(header, "playlist") : std::string_view{},
+                ValueProfile::Muzaiten, true}, batch}, stop);
+            bodies.clear();
+            bytes = 0;
+        };
+        while (rows.next()) {
+            checkCancelled(stop);
+            if ((kind == Link || kind == Annotation || kind == Evidence)
+                && isStageHistoryOwner(stage, std::string(rows.text(1)), graph))
+                continue;
+            const auto raw = rows.bytes(2);
+            if (kind == Ext && portableConfiguration(decodeRecord(raw))) continue;
+            if (rows.integer(0) != segment || bodies.size() == CatalogueBatch::maxRecords
+                || raw.size() > CatalogueBatch::maxBytes - bytes)
+                flush();
+            if (segment != rows.integer(0)) {
+                segment = rows.integer(0);
+                header = decodeRecord(rows.bytes(3));
+            }
+            bodies.emplace_back(raw.begin(), raw.end());
+            bytes += raw.size();
+        }
+        flush();
+    }
+}
+
+void admitAcceptedSameListenerLink(const Database &db, std::string_view a, std::string_view b,
+    CatalogueCommit *catalogue, const PortableStop &stop)
+{
+    checkIdentity(a, "listener");
+    checkIdentity(b, "listener");
+    if (a == b) return;
+    GraphBudget budget(stop);
+    if (std::ranges::binary_search(readCanonical(db, AliasRelation::SameListener, a, GraphTrust{}, budget).members, b))
+        return;
+    const auto first = std::min(a, b);
+    const auto second = std::max(a, b);
+    std::vector<std::string> parents;
+    if (const auto key = exactLinkKey(db, {std::string(first), "same-listener", EntityTarget{std::string(second)}})) {
+        for (auto &head : storedHeads(db, {Link, *key}, budget))
+            parents.push_back(std::move(head.id));
+    }
+    std::ranges::sort(parents);
+    Value::Array supersedes;
+    supersedes.reserve(parents.size());
+    for (const auto &parent : parents) supersedes.push_back(stringValue(parent));
+
+    auto body = object();
+    setMember(body, "id", stringValue(TypeId::mint("link").format()));
+    setMember(body, "at", Value{static_cast<std::uint64_t>(std::max<qint64>(1, QDateTime::currentMSecsSinceEpoch()))});
+    setMember(body, "origin", stringValue(readInstallation(db).writerOrigin));
+    setMember(body, "relation", stringValue("same-listener"));
+    setMember(body, "from", stringValue(first));
+    setMember(body, "to", stringValue(second));
+    setMember(body, "state", stringValue("accepted"));
+    setMember(body, "supersedes", Value{std::move(supersedes)});
+    const auto raw = encodeRecord(body);
+    const CatalogueRecord rec{Link, raw};
+    mergeCatalogueBatch(db, {Carrier::Mlb, {}, {}, {}, ValueProfile::Muzaiten, true},
+        std::span(&rec, 1), catalogue, stop);
+}
+
+std::optional<unsigned> headRatingScore(const AnnotationHead &head)
+{
+    if (head.state == PersonalState::Set && head.value) {
+        if (const auto *n = get<std::uint64_t>(&*head.value)) return static_cast<unsigned>(*n);
+    }
+    return std::nullopt;
+}
+
+std::optional<Preference> headPreferenceValue(const AnnotationHead &head)
+{
+    if (head.state == PersonalState::Set && head.value) {
+        const auto text = asText(*head.value);
+        if (text == "like") return Preference::Like;
+        if (text == "dislike") return Preference::Dislike;
+    }
+    return std::nullopt;
+}
+
+bool allLogicalRatingsEqual(const AnnotationView &view, unsigned expected)
+{
+    if (view.logical.empty()) return false;
+    std::map<std::string_view, const AnnotationHead *> byId;
+    for (const auto &head : view.heads) byId.emplace(head.id, &head);
+    for (const auto &group : view.logical) {
+        const auto *rep = byId.at(group.representative);
+        if (rep->state != PersonalState::Set || headRatingScore(*rep) != expected) return false;
+    }
+    return true;
+}
+
+bool allLogicalPreferencesEqual(const AnnotationView &view, PersonalState state, std::optional<Preference> pref)
+{
+    if (view.logical.empty()) return false;
+    std::map<std::string_view, const AnnotationHead *> byId;
+    for (const auto &head : view.heads) byId.emplace(head.id, &head);
+    for (const auto &group : view.logical) {
+        const auto *rep = byId.at(group.representative);
+        if (rep->state != state || headPreferenceValue(*rep) != pref) return false;
+    }
+    return true;
+}
+
+std::string findHeldAliasIn(const Database &db, const AliasGroup &group)
+{
+    for (const auto &member : group.members) {
+        if (Query(db, R"(SELECT 1 FROM identity i JOIN entity e USING(rid) WHERE i.public_id=?1
+            UNION ALL SELECT 1 FROM identity i JOIN track t ON t.track_rid=i.rid WHERE i.public_id=?1)", member).next())
+            return member;
+    }
+    return {};
+}
+
+}
+
+void restoreCheckpointIdentity(const Database &db, const PortableStage &stage, const OwnCheckpoint &choice, const PortableStop &stop)
+{
+    (void)identity(db, choice.listener);
+    write(db, "UPDATE core_meta SET listener_id=?1 WHERE singleton=1", choice.listener);
+    write(db, "UPDATE history_meta SET listener_id=?1 WHERE singleton=1", choice.listener);
+    applyCheckpointTrust(db, stage, choice.predecessor,
+        choice.prior ? choice.prior->core : nullptr,
+        choice.prior ? choice.prior->coreOrigin : std::string_view{}, stop);
 }
 
 void restoreCheckpointRecords(const Database &db, const PortableStage &stage, const OwnCheckpoint &choice,
@@ -396,6 +980,356 @@ void restoreCheckpointRecords(const Database &db, const PortableStage &stage, co
     outcome.historyFrontier = historyFrontier(db, changedHistory || outcome.historyFrontier == 0);
     catalogue.changed = true;
     catalogue.frontier = commitFrontier(db, true);
+}
+
+void mergePriorGeneration(const Database &db, const OwnCheckpoint &choice,
+    CatalogueCommit &catalogue, PortableImportOutcome &outcome, const PortableStop &stop)
+{
+    if (!choice.prior || !choice.prior->core || !choice.prior->history) return;
+    const auto &priorCore = *choice.prior->core;
+    const auto &priorHistory = *choice.prior->history;
+
+    mergeCoreRecordsFrom(db, priorCore, choice.prior->coreOrigin, &catalogue, stop);
+    mergePriorPlaylistsAndQueues(db, priorCore, stop);
+
+    bool historyChanged = false;
+    for (const auto kind : {History, Listen, Link, Annotation, Evidence}) {
+        Query rows(priorHistory, "SELECT body FROM history_record WHERE kind=?1 ORDER BY rid", recordName(kind));
+        std::vector<Bytes> bodies;
+        std::size_t bytes = 0;
+        const auto flush = [&] {
+            if (bodies.empty()) return;
+            std::vector<HistoryRecord> batch;
+            batch.reserve(bodies.size());
+            for (const auto &raw : bodies) batch.push_back({kind, raw});
+            const auto commit = admitHistory(db, {Carrier::Mlb, batch, ValueProfile::Muzaiten, true}, stop);
+            outcome.historyFrontier = commit.frontier;
+            historyChanged |= commit.changed;
+            bodies.clear();
+            bytes = 0;
+        };
+        while (rows.next()) {
+            checkCancelled(stop);
+            const auto raw = rows.bytes(0);
+            if (bodies.size() == CatalogueBatch::maxRecords || raw.size() > CatalogueBatch::maxBytes - bytes)
+                flush();
+            bodies.emplace_back(raw.begin(), raw.end());
+            bytes += raw.size();
+        }
+        flush();
+    }
+
+    if (hasTable(priorHistory, "history_recovery_occurrence")) {
+        Query occurrences(priorHistory, "SELECT listen,occurrence FROM history_recovery_occurrence ORDER BY listen");
+        while (occurrences.next()) {
+            checkCancelled(stop);
+            const auto listenId = occurrences.text(0);
+            const auto occId = occurrences.text(1);
+            if (!Query(db, R"(SELECT 1 FROM identity i JOIN occurrence o ON o.occurrence_rid=i.rid
+                WHERE i.public_id=?1)", occId).next())
+                continue;
+            write(db, "INSERT OR IGNORE INTO history_recovery_occurrence VALUES(?1,?2)", listenId, occId);
+            Query check(db, "SELECT occurrence FROM history_recovery_occurrence WHERE listen=?1", listenId);
+            if (!check.next() || check.text(0) != occId)
+                fail(CoreErrorCode::WrongOwner, "Prior recovery listen has contradictory occurrence witness");
+            historyChanged = true;
+        }
+    }
+
+    if (hasTable(priorHistory, "history_runtime")) {
+        Query events(priorHistory, "SELECT event_id,kind,body FROM history_runtime ORDER BY sequence");
+        while (events.next()) {
+            checkCancelled(stop);
+            const auto eventId = events.text(0);
+            const auto eventKind = events.text(1);
+            Query existing(db, "SELECT kind FROM history_runtime WHERE event_id=?1", eventId);
+            if (existing.next()) {
+                if (existing.text(0) != eventKind)
+                    fail(CoreErrorCode::WrongOwner, "Prior runtime observation event conflicts with restored event");
+                continue;
+            }
+            const auto nextSeq = pragma(db, "SELECT COALESCE(max(sequence),0)+1 FROM history_runtime");
+            write(db, "INSERT INTO history_runtime VALUES(?1,?2,?3,?4)", nextSeq, eventId, eventKind, events.bytes(2));
+            historyChanged = true;
+        }
+    }
+
+    outcome.historyFrontier = historyFrontier(db, historyChanged || outcome.historyFrontier == 0);
+    catalogue.changed = true;
+    catalogue.frontier = commitFrontier(db, true);
+}
+
+void reconcileListener(const Database &db, const OwnCheckpoint &choice,
+    CatalogueCommit &catalogue, const PortableStop &stop)
+{
+    if (!choice.prior || choice.prior->reconciliation != ListenerReconciliation::Link
+        || choice.prior->reconciledListener.empty())
+        return;
+    admitAcceptedSameListenerLink(db, choice.listener, choice.prior->reconciledListener, &catalogue, stop);
+    GraphBudget budget(stop);
+    const auto group = readCanonical(db, AliasRelation::SameListener, choice.listener, GraphTrust{}, budget);
+    if (!std::ranges::binary_search(group.members, choice.prior->reconciledListener))
+        fail(CoreErrorCode::RecoveryRequired, "Confirmed listener reconciliation did not become active");
+}
+
+CheckpointRestorePreview evaluateRestorePreview(const Database &priorCore, const Database &priorHistory,
+    const CoreInstallation &priorMeta, const PortableStage &stage, const CheckpointRecoveryPoint &selection,
+    std::string_view explicitListener, const PortableStop &stop)
+{
+    CheckpointRestorePreview preview;
+    preview.priorGeneration = priorMeta.localGeneration;
+    preview.localListener = priorMeta.listener;
+    preview.source = selection.manifest.lineage;
+    preview.point = selection.manifest.segments.back();
+    preview.pointKind = selection.kind;
+    preview.unrecoveredSuffix = selection.unrecoveredSuffix;
+
+    if (!selection.manifest.localListener.empty()) {
+        preview.sourceListenerKnown = true;
+        preview.sourceListener = selection.manifest.localListener;
+        if (!explicitListener.empty() && explicitListener != selection.manifest.localListener)
+            fail(CoreErrorCode::WrongOwner, "Explicit listener differs from the verified checkpoint listener");
+        preview.selectedSourceListener = selection.manifest.localListener;
+    } else if (!explicitListener.empty()) {
+        checkIdentity(explicitListener, "listener");
+        preview.selectedSourceListener = std::string(explicitListener);
+    }
+
+    Database previewSrc;
+    Database previewMerged;
+    const auto tempGen = GenerationId::mint().text();
+    const auto srcTempOrigin = TypeId::mint("origin").format();
+    const auto mergedTempOrigin = TypeId::mint("origin").format();
+    initializeCoreSchema(previewSrc, tempGen, preview.selectedSourceListener.value_or(priorMeta.listener), srcTempOrigin, true);
+    initializeCoreSchema(previewMerged, tempGen, priorMeta.listener, mergedTempOrigin, true);
+
+    applyCheckpointTrust(previewSrc, stage, selection.manifest.lineage.coreOrigin, nullptr, {}, stop);
+    populatePreviewCoreFromStage(previewSrc, stage, stop);
+
+    applyCheckpointTrust(previewMerged, stage, selection.manifest.lineage.coreOrigin,
+        &priorCore, priorMeta.writerOrigin, stop);
+    populatePreviewCoreFromStage(previewMerged, stage, stop);
+    mergeCoreRecordsFrom(previewMerged, priorCore, priorMeta.writerOrigin, nullptr, stop);
+
+    GraphBudget budget(stop);
+    const auto priorLocalGroup = readCanonical(priorCore, AliasRelation::SameListener, priorMeta.listener, GraphTrust{}, budget);
+    const auto mergedLocalGroupBefore = readCanonical(previewMerged, AliasRelation::SameListener, priorMeta.listener, GraphTrust{}, budget);
+    if (preview.selectedSourceListener) {
+        preview.alreadyLinked = (*preview.selectedSourceListener == priorMeta.listener)
+            || std::ranges::binary_search(mergedLocalGroupBefore.members, *preview.selectedSourceListener);
+    }
+    preview.linkEligible = preview.selectedSourceListener.has_value() && !preview.alreadyLinked;
+    preview.requiresReconciliationChoice = !preview.alreadyLinked;
+
+    // Collect listen counts and observed listeners from priorHistory and staged checkpoint.
+    std::set<std::string> priorListenIds, srcListenIds, mergedListenIds;
+    std::map<std::string, std::uint64_t> priorListensByListener, srcListensByListener;
+    {
+        Query rows(priorHistory, R"(SELECT l.public_id,h.listener_id FROM history_listen l
+            LEFT JOIN history_lineage h ON h.rid=l.history_rid)");
+        while (rows.next()) {
+            checkCancelled(stop);
+            const auto id = std::string(rows.text(0));
+            if (priorListenIds.insert(id).second) {
+                mergedListenIds.insert(id);
+                if (!rows.null(1) && !rows.text(1).empty())
+                    ++priorListensByListener[std::string(rows.text(1))];
+            }
+        }
+    }
+    std::map<std::string, std::string> stageHistoryListener;
+    {
+        Query histories(stage.rows(), "SELECT id,body FROM incoming WHERE kind=?1 ORDER BY position", RowId(History));
+        while (histories.next()) {
+            checkCancelled(stop);
+            const auto body = decodeRecord(histories.bytes(1));
+            const auto listener = textMember(body, "listener");
+            if (!listener.empty()) stageHistoryListener[std::string(histories.text(0))] = std::string(listener);
+        }
+        Query listens(stage.rows(), "SELECT id,body FROM incoming WHERE kind=?1 ORDER BY position", RowId(Listen));
+        while (listens.next()) {
+            checkCancelled(stop);
+            const auto id = std::string(listens.text(0));
+            if (srcListenIds.insert(id).second) {
+                mergedListenIds.insert(id);
+                const auto body = decodeRecord(listens.bytes(1));
+                const auto historyId = std::string(textMember(body, "history"));
+                if (const auto found = stageHistoryListener.find(historyId); found != stageHistoryListener.end())
+                    ++srcListensByListener[found->second];
+            }
+        }
+    }
+    preview.priorListens = priorListenIds.size();
+    preview.sourceListens = srcListenIds.size();
+    preview.mergedListens = mergedListenIds.size();
+
+    const auto summarizeListeners = [&](const Database &db, const std::map<std::string, std::uint64_t> &listenCounts,
+        const std::set<std::string> &extraIds, const std::function<std::string(const std::string &)> &roleOf) {
+        std::map<std::string, std::set<std::string>> ratingSubjects, prefSubjects;
+        std::set<std::string> all = extraIds;
+        for (const auto &[listener, count] : listenCounts) all.insert(listener);
+        Query keys(db, R"(SELECT DISTINCT l.public_id,s.public_id,k.kind FROM annotation_key k
+            JOIN annotation_head h USING(k) JOIN identity l ON l.rid=k.listener_rid
+            JOIN identity s ON s.rid=k.subject_rid WHERE k.kind IN ('rating/1','preference/1'))");
+        while (keys.next()) {
+            checkCancelled(stop);
+            const auto listener = std::string(keys.text(0));
+            const auto subject = std::string(keys.text(1));
+            all.insert(listener);
+            if (keys.text(2) == "rating/1") ratingSubjects[listener].insert(subject);
+            else prefSubjects[listener].insert(subject);
+        }
+        std::vector<RestoreListenerSummary> result;
+        for (const auto &listener : all) {
+            const auto listenIt = listenCounts.find(listener);
+            result.push_back({listener, roleOf(listener),
+                ratingSubjects[listener].size(), prefSubjects[listener].size(),
+                listenIt == listenCounts.end() ? 0 : listenIt->second});
+        }
+        return result;
+    };
+
+    std::set<std::string> localExtras{priorMeta.listener};
+    {
+        Query lineages(priorHistory, "SELECT DISTINCT listener_id FROM history_lineage");
+        while (lineages.next()) localExtras.emplace(lineages.text(0));
+    }
+    preview.localListeners = summarizeListeners(priorCore, priorListensByListener, localExtras, [&](const std::string &id) {
+        return std::ranges::binary_search(priorLocalGroup.members, id) ? std::string("local") : std::string("foreign");
+    });
+
+    std::set<std::string> srcExtras;
+    if (preview.sourceListener) srcExtras.insert(*preview.sourceListener);
+    for (const auto &[histId, listener] : stageHistoryListener) srcExtras.insert(listener);
+    std::optional<AliasGroup> srcLocalGroup;
+    if (preview.sourceListenerKnown && preview.sourceListener)
+        srcLocalGroup = readCanonical(previewSrc, AliasRelation::SameListener, *preview.sourceListener, GraphTrust{}, budget);
+    preview.sourceListeners = summarizeListeners(previewSrc, srcListensByListener, srcExtras, [&](const std::string &id) {
+        if (!preview.sourceListenerKnown) return std::string("unknown");
+        return srcLocalGroup && std::ranges::binary_search(srcLocalGroup->members, id)
+            ? std::string("source_local") : std::string("foreign");
+    });
+
+    if (preview.linkEligible && preview.selectedSourceListener)
+        admitAcceptedSameListenerLink(previewMerged, priorMeta.listener, *preview.selectedSourceListener, nullptr, stop);
+
+    // Collect every canonical subject with trusted rating/1 or preference/1 in previewMerged.
+    std::map<std::string, AliasGroup> canonicalSubjects;
+    {
+        Query subjects(previewMerged, R"(SELECT DISTINCT s.public_id FROM annotation_key k
+            JOIN annotation_head h USING(k) JOIN identity s ON s.rid=k.subject_rid
+            WHERE k.kind IN ('rating/1','preference/1') ORDER BY s.public_id)");
+        while (subjects.next()) {
+            checkCancelled(stop);
+            auto group = readCanonical(previewMerged, AliasRelation::SameAs, subjects.text(0), GraphTrust{}, budget);
+            canonicalSubjects.try_emplace(group.canonical, std::move(group));
+        }
+    }
+
+    CoreView priorView(priorCore, {{}, stop});
+    CoreView srcView(previewSrc, {{}, stop});
+    CoreView mergedView(previewMerged, {{}, stop});
+
+    std::set<std::tuple<std::string, std::string, std::string, std::string>> seenForeign;
+    const auto collectForeign = [&](const std::vector<ForeignAnnotation> &entries, std::string_view canonicalSubject,
+        std::string_view kind) {
+        for (const auto &entry : entries) {
+            const auto key = std::tuple(entry.canonicalListener, std::string(canonicalSubject),
+                std::string(kind), entry.head.id);
+            if (!seenForeign.insert(key).second) continue;
+            const bool inPrior = Query(priorCore, "SELECT 1 FROM identity i JOIN annotation a USING(rid) WHERE i.public_id=?1",
+                entry.head.id).next();
+            const bool inSrc = Query(previewSrc, "SELECT 1 FROM identity i JOIN annotation a USING(rid) WHERE i.public_id=?1",
+                entry.head.id).next();
+            const std::string origin = (inPrior && inSrc) ? "both" : inPrior ? "local_store" : "source_checkpoint";
+            RestoreForeignAnnotationPreview item{
+                entry.head.key.listener, std::string(canonicalSubject), std::string(kind),
+                entry.head.state, std::nullopt, std::nullopt, origin};
+            if (kind == "rating/1") item.score = headRatingScore(entry.head);
+            else item.preference = headPreferenceValue(entry.head);
+            preview.foreignAnnotations.push_back(std::move(item));
+        }
+    };
+
+    for (const auto &[canonicalSubject, subjectGroup] : canonicalSubjects) {
+        checkCancelled(stop);
+        const auto priorSubject = findHeldAliasIn(priorCore, subjectGroup);
+        const auto srcSubject = findHeldAliasIn(previewSrc, subjectGroup);
+        const auto linkedPersonal = mergedView.personal(priorMeta.listener, canonicalSubject, {});
+
+        std::optional<PersonalView> priorPersonal;
+        if (!priorSubject.empty())
+            priorPersonal = priorView.personal(priorMeta.listener, priorSubject, {});
+        std::optional<PersonalView> srcPersonal;
+        if (preview.selectedSourceListener && !srcSubject.empty())
+            srcPersonal = srcView.personal(*preview.selectedSourceListener, srcSubject, {});
+
+        const bool hasLocalRating = priorPersonal && priorPersonal->active.state != PersonalState::Unobserved;
+        const bool hasSrcRating = srcPersonal && srcPersonal->active.state != PersonalState::Unobserved;
+        const bool hasLinkedRating = linkedPersonal.active.state != PersonalState::Unobserved;
+        if (hasLocalRating || hasSrcRating || hasLinkedRating) {
+            RestoreRatingPreview row;
+            row.subject = canonicalSubject;
+            if (hasLocalRating) {
+                row.localState = priorPersonal->active.state;
+                row.localScore = priorPersonal->active.score;
+            }
+            if (hasSrcRating) {
+                row.sourceState = srcPersonal->active.state;
+                row.sourceScore = srcPersonal->active.score;
+            }
+            row.linkedActiveState = linkedPersonal.active.state;
+            row.linkedActiveScore = linkedPersonal.active.score;
+            row.linkedReason = linkedPersonal.active.reason;
+            row.linkedConflict = linkedPersonal.ratings.conflict();
+            row.linkedCompetingHeads = linkedPersonal.ratings.logical.size();
+            if (hasLocalRating && hasSrcRating && row.localState == PersonalState::Set
+                && row.sourceState == PersonalState::Set && row.localScore && row.localScore == row.sourceScore
+                && allLogicalRatingsEqual(linkedPersonal.ratings, *row.localScore)) {
+                row.equalScore = true;
+            }
+            if (hasLocalRating && !hasSrcRating) row.outcome = "local_only";
+            else if (!hasLocalRating && hasSrcRating) row.outcome = "source_only";
+            else if (row.equalScore) row.outcome = "equal";
+            else if (row.linkedConflict) row.outcome = "conflict";
+            else row.outcome = "resolved";
+            preview.ratings.push_back(std::move(row));
+        }
+
+        const bool hasLocalPref = priorPersonal && priorPersonal->preference.state != PersonalState::Unobserved;
+        const bool hasSrcPref = srcPersonal && srcPersonal->preference.state != PersonalState::Unobserved;
+        const bool hasLinkedPref = linkedPersonal.preference.state != PersonalState::Unobserved;
+        if (hasLocalPref || hasSrcPref || hasLinkedPref) {
+            RestorePreferencePreview row;
+            row.subject = canonicalSubject;
+            if (hasLocalPref) {
+                row.localState = priorPersonal->preference.state;
+                row.localValue = priorPersonal->preference.value;
+            }
+            if (hasSrcPref) {
+                row.sourceState = srcPersonal->preference.state;
+                row.sourceValue = srcPersonal->preference.value;
+            }
+            row.linkedState = linkedPersonal.preference.state;
+            row.linkedValue = linkedPersonal.preference.value;
+            row.linkedConflict = linkedPersonal.preference.group.conflict();
+            row.linkedCompetingHeads = linkedPersonal.preference.group.logical.size();
+            const bool equalPref = hasLocalPref && hasSrcPref && row.localState == row.sourceState
+                && row.localValue == row.sourceValue
+                && allLogicalPreferencesEqual(linkedPersonal.preference.group, row.localState, row.localValue);
+            if (hasLocalPref && !hasSrcPref) row.outcome = "local_only";
+            else if (!hasLocalPref && hasSrcPref) row.outcome = "source_only";
+            else if (equalPref) row.outcome = "equal";
+            else if (row.linkedConflict) row.outcome = "conflict";
+            else row.outcome = "resolved";
+            preview.preferences.push_back(std::move(row));
+        }
+
+        collectForeign(linkedPersonal.ratings.foreign, canonicalSubject, "rating/1");
+        collectForeign(linkedPersonal.preference.group.foreign, canonicalSubject, "preference/1");
+    }
+
+    return preview;
 }
 
 }

@@ -620,3 +620,41 @@ an interrupted owned stage on the next attempt without scanning by prefix or
 touching unrelated siblings or published destinations. The destination parent
 is synced after a single no-replace rename and the ownership record is cleared.
 The pre-existing profile retains its own generation selection.
+
+### Used-installation activation and listener reconciliation
+
+Activating a verified checkpoint onto an existing isolated profile preserves
+both the source checkpoint and the prior generation untouched. Preview runs
+strictly read-only against the prior pair and staged checkpoint in anonymous
+temporary databases, using `CoreView` and canonical alias resolution to report
+verified local and source listeners, unknown source identity, personal ratings
+and preferences (equal scores, competing heads and causal resolution), foreign
+annotations and listen totals.
+
+Activation requires exclusive ownership of the profile runtime lock
+(`state/muzaiten.lock`), the generations directory lock and the prior
+generation lease before creating a fresh `localgen_…` generation. It records
+provable staging ownership (`data/generations/.muzaiten-restore.owner`) before
+bulk allocation and reclaims only an interrupted unactivated stage on retry
+without deleting `selected.cbor`, the prior generation, active leased
+generations or unrelated siblings. The new generation merges facts, playlists,
+queues (preserving conflicting orders as inspectable proposals and demoting
+colliding active queues to saved queues), recovery witnesses and runtime
+observations from both the checkpoint and the prior generation, while
+preserving descendant trust withdrawals so revoked user grants are not
+re-introduced across multi-hop restores.
+
+Two distinct listeners are reconciled only on explicit `--link-listeners`
+confirmation, which mints an accepted `same-listener` link (`from < to`,
+superseding any prior heads on that key) authored by the new generation's Core
+origin. Refusing reconciliation (`--keep-separate`) keeps both listeners
+separate, and foreign listeners never enter the local listener's alias group.
+After cold verified reopen (`PRAGMA quick_check`, `PRAGMA foreign_key_check`,
+settled paired cut, identity and reconciliation verification), writing
+`activation-receipt.cbor` and syncing the generation tree, activation atomically
+replaces `data/generations/selected.cbor` and syncs `data/generations`. Pinning
+the source digest, prior generation and operation ID in `selected.cbor` and
+`activation-receipt.cbor` rejects stale confirmations and replays exact retries.
+Because delivery obligations, operational receipts and native listen
+associations stay out of the new generation, restarting `muzaiten` with
+`MUZAITEN_STORE_GENERATION=selected` produces no unsolicited external delivery.
