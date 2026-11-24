@@ -128,6 +128,7 @@ Dialog::Dialog(AppPaths::Profile appProfile) : profile(std::move(appProfile))
     path->setWordWrap(true);
     layout->addWidget(path);
     auto *fields = new QFormLayout;
+    fields->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     choose = new QPushButton(u"Choose workspace…"_s, this);
     chooseMedia = new QPushButton(u"Choose media root…"_s, this);
     workspaceLabel = new QLabel(u"Choose a folder for the review and its receipts."_s, this);
@@ -321,8 +322,12 @@ void Dialog::finish(const QString &verb, int exit)
     if (exit != 0 || report.isEmpty()) {
         if (verb == u"resume"_s) resumedDigest.clear();
         QStringList errors;
-        for (const auto &issue : report.value(u"issues"_s).toArray())
-            errors << issue.toObject().value(u"error"_s).toString();
+        for (const auto &issue : report.value(u"issues"_s).toArray()) {
+            const auto item = issue.toObject();
+            const auto error = item.value(u"error"_s).toString();
+            const auto owner = label(item.value(u"store"_s).toString());
+            if (!error.isEmpty()) errors << (owner.isEmpty() ? error : u"%1 — %2"_s.arg(owner, error));
+        }
         status->setText(exit == 130 ? u"Cancelled."_s : errors.isEmpty() ? u"Could not complete the legacy operation."_s
             : errors.join(u'\n'));
     } else if (verb == u"inspect"_s || verb == u"prepare"_s) {
