@@ -21,6 +21,10 @@ public:
         if (!library.open(paths.library.path())) { error = library.lastError(); return false; }
         if (!paths.playlists.isEmpty() && !playlists.open(paths.playlists.path())) { error = playlists.lastError(); return false; }
         if (!paths.history.isEmpty() && !history.isOpen()) { error = history.lastError(); return false; }
+        if (paths.delivery.legacyBridge && !paths.history.isEmpty() && !history.bindBridgedDeliveries(paths.delivery.file.path())) {
+            error = QStringLiteral("Could not open the legacy delivery ledger");
+            return false;
+        }
         ready = true;
         return true;
     }

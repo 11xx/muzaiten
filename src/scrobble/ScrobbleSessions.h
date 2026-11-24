@@ -18,6 +18,7 @@ public:
     using Value = ExtensionSecrets::Value;
     using Done = std::function<void(Result)>;
     using Epoch = std::shared_ptr<std::atomic_bool>;
+    using RetainedSettings = std::function<QString(const QString &)>;
 
     struct Status {
         std::optional<Backend> backend;
@@ -27,7 +28,8 @@ public:
         QString account = {};
     };
 
-    ScrobbleSessions(Database &settings, ExtensionSecrets &secrets, const QString &path);
+    ScrobbleSessions(Database &settings, ExtensionSecrets &secrets, const QString &path,
+                     RetainedSettings retained = {});
     ~ScrobbleSessions();
     static Value secret(QString text);
     static QString legacyKey(const QString &id);
@@ -51,6 +53,7 @@ private:
     };
 
     QString legacy(const QString &id) const;
+    QString originalSetting(const QString &key) const;
     Route route(const QString &id) const;
     bool publish(const QString &id, const Route &route);
     bool startMutation(const QString &id, const Done &done);
@@ -60,6 +63,7 @@ private:
                  Value value, ExtensionSecrets::Reply reply, Epoch auth = {});
 
     Database &m_settings;
+    RetainedSettings m_retained;
     ExtensionSecrets &m_secrets;
     QString m_connection;
     QSqlDatabase m_database;

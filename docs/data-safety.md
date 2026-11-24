@@ -423,7 +423,10 @@ the later material it omits. Restoring to a new isolated installation creates
 and reopens a writable pair. Restoring to an existing closed isolated
 installation previews the resulting history, genre curation and any listener
 reconciliation before creating a new generation there. The prior generation
-stays in place. **Inspect surviving store…** compares a closed copy of a
+stays in place. A restore into a legacy adoption also previews the adoption
+that owns the successor. Restored data does not grant delivery authority
+or copy the prior generation's recovery-folder consent.
+**Inspect surviving store…** compares a closed copy of a
 single store with the chosen point and reports the cut relation and
 uncertainties. Keep the original store and its sidecars. A verified archive
 has passed archive checks. A writable pair is verified separately when
@@ -446,11 +449,13 @@ edits stay addressable by its ID.
 
 The preview identifies pending tag mirrors and deferred delivery routes. The
 original installation retains credentials, protected slots, and its active
-route state. Preparation queues zero tag writes and zero deliveries. The
-adopted runtime keeps delivery dormant and requires a verified scanner
-placement to open a local file for playback. If a
-source file, database or destination cannot be verified, the report describes
-the refusal or the evidence gap before any activation.
+route state. Preparation queues zero tag writes and zero deliveries.
+Confirmed adoption gives the selected sender access to that installation's
+private delivery ledger and credential namespace. Acknowledged deliveries
+stay acknowledged across restart and rollback. The adopted runtime requires
+a verified scanner placement to open a local file for playback. If a source
+file, database or destination cannot be verified, the report describes the
+refusal or the evidence gap before activation.
 
 See [the preparation command](cli.md#prepare-an-isolated-legacy-conversion)
 and [the binding and evidence rules](legacy-bridge-binding.md#production-preparation).

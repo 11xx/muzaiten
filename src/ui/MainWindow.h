@@ -80,6 +80,7 @@ public:
 
     void persistViewState();
     void setCloseHandler(std::function<void()> handler);
+    void setLegacyAdoptionHandler(std::function<void()> handler);
     bool showDemoArtist(const QString &artistName);
     bool showDemoAlbum(const QString &artistName, const QString &albumTitle, QString *error = nullptr);
     void showDemoNowPlaying(const QString &query, bool playing, double positionRatio, std::function<void(bool, QString)> done);

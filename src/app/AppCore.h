@@ -46,6 +46,7 @@ class PlaybackBackend;
 class PlayerCore;
 class PlaylistDatabase;
 class QProcess;
+class QLockFile;
 class QTemporaryDir;
 class RadioSession;
 class QueueSession;
@@ -148,6 +149,8 @@ public:
     void saveScrobbleDestination(const ScrobbleDestination &destination, bool newDestination);
     void removeScrobbleDestination(const QString &id);
     void reconfigureScrobblers();
+    void setScrobbleOffline(bool offline);
+    ExtensionSecrets &scrobbleSecrets() const;
     using ScrobbleCredentialReply = std::function<void(ScrobbleSessions::Status)>;
     void scrobbleCredentialStatus(const QString &id, ScrobbleCredentialReply reply);
     void adoptScrobbleCredential(const QString &id, ExtensionSecretBackend backend, ScrobbleSessions::Done done);
@@ -458,10 +461,14 @@ private:
     const StoreGeneration m_stores;
     std::unique_ptr<LegacySource::ProfileLease> m_profileLease;
     std::unique_ptr<Database>          m_database;
+    std::unique_ptr<Database> m_operationalScrobbles;
+    QHash<QString, QString> m_retainedScrobbles;
+    QString m_scrobbleSettingsPath;
     std::unique_ptr<PlaylistDatabase>  m_playlistDb;
     std::unique_ptr<SettingsStore>     m_state;
     std::unique_ptr<FeatureStore>      m_features;
     std::unique_ptr<ListenHistoryStore> m_listenHistory;
+    std::unique_ptr<QLockFile> m_bridgeDeliveryLease;
     std::shared_ptr<const muzaiten::domain::HistoryPath> m_selectedHistory;
     ScrobbleDeliveryPath m_deliveryPath;
     std::unique_ptr<ScrobbleDeliveryStore> m_delivery;
@@ -472,6 +479,9 @@ private:
     std::function<void()> m_selectedListensDrained;
 
     StoreFile legacyHistoryFile() const;
+    void initializeScrobbleDelivery();
+    Database &scrobbleSettings() const;
+    QString scrobbleApplicationSetting(const QString &key) const;
     void recoverScrobbleDelivery();
     void recoverSelectedSessionListens();
     void publishSelectedSessionListen(const QString &id, const muzaiten::domain::NativeListenAssociation &scope,
@@ -509,6 +519,7 @@ private:
     RatingSyncService *m_ratingSyncService = nullptr;
     AnalysisService *m_analysisService = nullptr;
     ExtensionHost *m_extensions = nullptr;
+    std::unique_ptr<ExtensionSecrets> m_bridgeSecrets;
     std::unique_ptr<ScrobbleSessions> m_scrobbleSessions;
     QSet<QString> m_removingScrobblers;
     ScrobbleDestinationSet m_configuredScrobblers;

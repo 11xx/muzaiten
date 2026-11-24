@@ -127,6 +127,12 @@ void DesktopShell::showWindow()
         m_window = new MainWindow(m_client, m_reader, m_writer, environment.stateSettings.get(),
                                   environment.librarySettings.get(), m_artwork);
         m_window->setCloseHandler([this] { releaseWindow(); });
+        if (m_legacyAdoptionEnabled) {
+            m_window->setLegacyAdoptionHandler([this] {
+                emit legacyAdoptionRequested();
+                quit();
+            });
+        }
         if (!m_storageWarnings.isEmpty() && !m_client->snapshot().pendingDsdTakeover)
             m_window->statusBar()->showMessage(m_storageWarnings.join(QStringLiteral("; ")), 15000);
     }

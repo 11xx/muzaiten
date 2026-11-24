@@ -276,3 +276,10 @@ as bytes, preserving fractional numbers and explicit nulls.
 The private workspace retains destination references and reported route
 states by original listen. Prepare admits zero executable delivery work.
 Credentials and protected route slots remain with the original installation.
+Confirmation seeds a private operational ledger from the closed source.
+Its legacy key binds the original listen row and permanent destination.
+The selected and rolled-back runtimes consult this ledger for acknowledgements.
+Protected credentials continue to use the original vault or keyring
+namespace. Locked routes wait for unlock, disconnected routes stay
+disconnected, and session-memory credentials expire at restart. Portable
+copies carry observations and cannot start delivery in another installation.

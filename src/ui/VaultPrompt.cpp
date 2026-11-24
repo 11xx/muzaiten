@@ -44,7 +44,8 @@ void openVaultPrompt(CoreClient &client, QWidget *parent, bool create, const QSt
         input->setText({});
         if (confirm) confirm->setText({});
     });
-    QObject::connect(apply, &QPushButton::clicked, &dialog, [&client, &dialog, input, confirm, error, create] {
+    const bool scrobble = prefix == QLatin1String("scrobble");
+    QObject::connect(apply, &QPushButton::clicked, &dialog, [&client, &dialog, input, confirm, error, create, scrobble] {
         auto passphrase = ExtensionSecrets::passphrase(input->text());
         const auto repeated = confirm ? ExtensionSecrets::passphrase(confirm->text()) : passphrase;
         if (!passphrase || !repeated) {
@@ -55,8 +56,9 @@ void openVaultPrompt(CoreClient &client, QWidget *parent, bool create, const QSt
             error->setText(QStringLiteral("Passphrases do not match."));
             return;
         }
-        client.post([create, passphrase = std::move(passphrase)](AppCore &core) mutable {
-            if (auto *host = core.extensionHost()) host->openSecretVault(create, std::move(passphrase));
+        client.post([create, scrobble, passphrase = std::move(passphrase)](AppCore &core) mutable {
+            if (scrobble) core.scrobbleSecrets().openVault(create, std::move(passphrase));
+            else if (auto *host = core.extensionHost()) host->openSecretVault(create, std::move(passphrase));
         });
         dialog.accept();
     });

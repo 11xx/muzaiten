@@ -59,13 +59,22 @@ int runLegacyBridge(QStringList arguments, bool json)
     if (verb == QLatin1String("rollback")) action = LegacyCutover::Rollback;
     if (verb == QLatin1String("resume")) action = LegacyCutover::Resume;
     const auto required = preparing ? 3 : 6;
-    const bool hasMedia = arguments.size() == required + 2 && arguments.at(required) == QLatin1String("--media-root");
     const bool inspecting = verb == QLatin1String("inspect") && arguments.isEmpty();
-    if (!readingFacts && !inspecting && ((!preparing && !action) || (arguments.size() != required && !hasMedia) ||
+    QString media, resumedDigest;
+    bool badOptions = false;
+    for (auto i = required; i < arguments.size(); i += 2) {
+        if (i + 1 == arguments.size() || arguments.at(i + 1).isEmpty()) { badOptions = true; break; }
+        if (arguments.at(i) == QLatin1String("--media-root") && media.isEmpty()) media = arguments.at(i + 1);
+        else if (action == LegacyCutover::Resume && arguments.at(i) == QLatin1String("--current-source") && resumedDigest.isEmpty())
+            resumedDigest = arguments.at(i + 1);
+        else { badOptions = true; break; }
+    }
+    if (!readingFacts && !inspecting && ((!preparing && !action) || arguments.size() < required || badOptions ||
             (action && (arguments.at(4) != QLatin1String("--prior") || arguments.at(5) != QLatin1String("legacy"))))) {
         QTextStream(stderr) << "Usage: muzaitenctl [--json] legacy-bridge inspect [--scratch DIRECTORY]\n"
             << "       muzaitenctl [--json] legacy-bridge prepare WORKSPACE OPERATION SOURCE_DIGEST [--media-root DIRECTORY]\n"
             << "       muzaitenctl [--json] legacy-bridge confirm|rollback|resume WORKSPACE OPERATION SOURCE_DIGEST PREPARATION_DIGEST --prior legacy [--media-root DIRECTORY]\n"
+            << "       resume also accepts --current-source INSPECTED_SHA256 after reviewing the current legacy library\n"
             << "       muzaitenctl [--json] legacy-bridge facts [AFTER_EVIDENCE_ID]\n";
         return 1;
     }
@@ -98,7 +107,6 @@ int runLegacyBridge(QStringList arguments, bool json)
             const auto operation = arguments.at(1);
             const auto digest = arguments.at(2);
             const auto reviewed = action ? arguments.at(3) : QString();
-            const auto media = hasMedia ? arguments.last() : QString();
             const auto abort = [&](const QString &error) {
                 return refuse({{{verb, workspace, error, true}}, QStringLiteral("legacy-source")}, json);
             };
@@ -108,8 +116,9 @@ int runLegacyBridge(QStringList arguments, bool json)
             const QRegularExpression sha(QStringLiteral("\\A[a-f0-9]{64}\\z"));
             const bool mediaPath = action == LegacyCutover::Rollback
                 ? QDir::isAbsolutePath(media) && QDir::cleanPath(media) == media : directDirectory(media);
-            if (!directDirectory(workspace) || (hasMedia && !mediaPath) ||
+            if (!directDirectory(workspace) || (!media.isEmpty() && !mediaPath) ||
                 !sha.match(digest).hasMatch() || (action && !sha.match(reviewed).hasMatch()) ||
+                (!resumedDigest.isEmpty() && !sha.match(resumedDigest).hasMatch()) ||
                 !QRegularExpression(QStringLiteral("\\A[A-Za-z0-9_-]{1,128}\\z")).match(operation).hasMatch())
                 return abort(QStringLiteral("Prepare needs direct absolute directories, an operation ID and a source digest"));
             const auto directory = StorePaths::absolute(workspace);
@@ -128,8 +137,9 @@ int runLegacyBridge(QStringList arguments, bool json)
             options.scratchParent = workspace;
             options.retainOwners = action.has_value();
             const auto source = LegacySource::capture(generation, options);
-            if (action != LegacyCutover::Rollback && source->preview().value("source_digest").toString() != digest)
-                return abort(QStringLiteral("Legacy source cut changed. Inspect it again before preparing."));
+            if (action != LegacyCutover::Rollback &&
+                source->preview().value("source_digest").toString() != (resumedDigest.isEmpty() ? digest : resumedDigest))
+                return abort(QStringLiteral("Legacy source cut changed. Inspect it again and review the current source."));
             const LegacyPreparation command{directory, operation.toStdString(),
                 source->originIdentity().toStdString(), digest.toStdString(), QFile::encodeName(media).toStdString(), profile};
             const LegacyPairFence fence = [&](const HistoryPath &path, const auto &use) {
@@ -155,6 +165,9 @@ int runLegacyBridge(QStringList arguments, bool json)
                         StartupStorage::fail(QStringLiteral("bridge runtime"), libraryPath, library.lastError());
                 }
                 LegacySource::copyLibraryScope(*source, libraryPath, options);
+                const auto delivery = QDir(runtime.state).filePath(QStringLiteral("scrobble-delivery.sqlite"));
+                StorePaths::checkDatabase(delivery, root, true);
+                LegacySource::stageDeliveryContinuity(*source, command, libraryPath, generation.inputFile(delivery), options);
                 SettingsStore settings(statePath);
                 if (!settings.isOpen()) StartupStorage::fail(QStringLiteral("bridge runtime"), statePath, settings.lastError());
             };

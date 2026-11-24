@@ -11,6 +11,7 @@
 #include <QSqlQuery>
 #include <QUuid>
 
+#include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
@@ -36,7 +37,8 @@ QByteArray submissionSnapshot(const Track &track)
 
 ScrobbleDeliveryStore::ScrobbleDeliveryStore(const ScrobbleDeliveryPath &path)
     : m_connection(QStringLiteral("scrobble-delivery-%1").arg(reinterpret_cast<quintptr>(this))),
-      m_generation(path.generation), m_sessionListenRun(QUuid::createUuid().toString(QUuid::WithoutBraces))
+      m_generation(path.generation), m_sessionListenRun(QUuid::createUuid().toString(QUuid::WithoutBraces)),
+      m_legacyBridge(path.legacyBridge)
 {
     if (path.isEmpty() || m_generation.isEmpty()) return;
     // Set the file mode before SQLite opens it and derives its sidecar modes.
@@ -127,6 +129,18 @@ int ScrobbleDeliveryStore::owe(const Listen &listen, const QStringList &destinat
         inserted += query.numRowsAffected();
     }
     return transaction.commit() ? inserted : -1;
+}
+
+bool ScrobbleDeliveryStore::seedLegacy(qint64 id, qint64 listenedAt, const Track &track,
+    const QString &destination, bool sent)
+{
+    if (!m_ready || m_generation != legacyGeneration || id <= 0 || destination.isEmpty()) return false;
+    QSqlQuery query(m_db);
+    return execute(query, QStringLiteral(R"(INSERT INTO scrobble_delivery
+        (generation_id,listen_id,destination_id,listened_at,track,ready,sent) VALUES(?,?,?,?,?,1,?)
+        ON CONFLICT(generation_id,listen_id,destination_id) DO NOTHING)"),
+        {m_generation, QStringLiteral("legacy:") + QString::number(id), destination,
+            listenedAt, submissionSnapshot(track), sent});
 }
 
 bool ScrobbleDeliveryStore::accept(const QString &listenId)
@@ -235,7 +249,13 @@ int ScrobbleDeliveryStore::erase(const QString &condition, const QString &id)
 
 int ScrobbleDeliveryStore::clearPending(const QString &destination)
 {
-    return erase(QStringLiteral("destination_id=? AND sent=0"), destination);
+    const int cleared = erase(QStringLiteral("destination_id=? AND sent=0"), destination);
+    if (!m_legacyBridge || cleared < 0) return cleared;
+    QSqlQuery query(m_db);
+    if (!execute(query, QStringLiteral("UPDATE scrobble_delivery SET ready=0 WHERE generation_id=?"
+            " AND destination_id=? AND ready=1 AND sent=0"), {legacyGeneration, destination}))
+        return -1;
+    return cleared + query.numRowsAffected();
 }
 
 int ScrobbleDeliveryStore::forgetDestination(const QString &destination)
@@ -253,7 +273,29 @@ QList<ListenHistoryStore::Delivery> ScrobbleDeliveryStore::deliveries(const QStr
     if (execute(query, QStringLiteral(R"(SELECT destination_id,sent FROM scrobble_delivery
         WHERE generation_id=? AND listen_id=? AND ready=1 ORDER BY destination_id)"), {m_generation, id}))
         while (query.next()) found.append({query.value(0).toString(), query.value(1).toBool()});
+    if (m_legacyBridge && execute(query, QStringLiteral(R"(SELECT d.destination_id,d.sent FROM scrobble_meta m
+        JOIN scrobble_delivery d ON d.generation_id=m.generation_id AND d.listen_id=m.value
+        WHERE m.generation_id=? AND m.key=? AND d.ready=1 ORDER BY d.destination_id)"),
+        {legacyGeneration, QStringLiteral("listen/") + id})) {
+        while (query.next()) {
+            const auto target = query.value(0).toString();
+            const auto existing = std::ranges::find(found, target, &ListenHistoryStore::Delivery::destinationId);
+            if (existing == found.end()) found.append({target, query.value(1).toBool()});
+            else existing->sent = existing->sent || query.value(1).toBool();
+        }
+    }
     return found;
+}
+
+int ScrobbleDeliveryStore::countWithLegacy(const QString &destination, bool sent) const
+{
+    const int native = count(destination, sent);
+    if (!m_legacyBridge) return native;
+    QSqlQuery query(m_db);
+    if (execute(query, QStringLiteral("SELECT count(*) FROM scrobble_delivery WHERE generation_id=?"
+            " AND destination_id=? AND ready=1 AND sent=?"), {legacyGeneration, destination, sent}) && query.next())
+        return native + query.value(0).toInt();
+    return native;
 }
 
 QString ScrobbleDeliveryStore::metaValue(const QString &key) const
@@ -277,33 +319,50 @@ void ScrobbleQueue::select(const StoreFile &legacy, const ScrobbleDeliveryPath &
     m_legacyFile = legacy;
     m_deliveryPath = delivery;
     m_legacy = legacy.isEmpty() ? nullptr : std::make_unique<ListenHistoryStore>(legacy.path());
-    m_delivery = delivery.isEmpty() ? nullptr : std::make_unique<ScrobbleDeliveryStore>(delivery);
+    m_delivery = delivery.isEmpty() || delivery.generation.isEmpty()
+        ? nullptr : std::make_unique<ScrobbleDeliveryStore>(delivery);
+    m_bridge = delivery.legacyBridge
+        ? std::make_unique<ScrobbleDeliveryStore>(ScrobbleDeliveryPath{delivery.file, ScrobbleDeliveryStore::legacyGeneration})
+        : nullptr;
+    m_bridgeReady = !m_bridge || (m_bridge->isOpen() && (!m_legacy ||
+        m_legacy->bindBridgedDeliveries(delivery.file.path())));
 }
 
 bool ScrobbleQueue::isOpen() const
 {
-    return m_delivery ? m_delivery->isOpen() : m_legacy && m_legacy->isOpen();
+    return m_bridgeReady && (m_delivery ? m_delivery->isOpen() : m_legacy && m_legacy->isOpen());
 }
 
 QList<ScrobbleDeliveryStore::Listen> ScrobbleQueue::unsent(const QString &destination, int limit) const
 {
-    if (m_delivery) return m_delivery->unsent(destination, limit);
-    QList<ScrobbleDeliveryStore::Listen> found;
-    for (const auto &row : m_legacy->unsent(destination, limit))
+    auto found = m_bridge ? m_bridge->unsent(destination, limit) : QList<ScrobbleDeliveryStore::Listen>{};
+    const auto remaining = limit - found.size();
+    if (remaining <= 0) return found;
+    if (m_delivery) {
+        found.append(m_delivery->unsent(destination, static_cast<int>(remaining)));
+        return found;
+    }
+    for (const auto &row : m_legacy->unsent(destination, static_cast<int>(remaining)))
         found.append({QString::number(row.id), row.listenedAtSecs, row.track});
     return found;
 }
 
 bool ScrobbleQueue::markSent(const QString &destination, const QStringList &ids)
 {
-    if (m_delivery) return m_delivery->markSent(destination, ids);
+    QStringList local, bridged;
+    for (const auto &id : ids) {
+        if (id.startsWith(QLatin1String("legacy:"))) bridged.append(id);
+        else local.append(id);
+    }
+    if (!bridged.isEmpty() && (!m_bridge || !m_bridge->markSent(destination, bridged))) return false;
+    if (m_delivery) return m_delivery->markSent(destination, local);
     QList<qint64> legacyIds;
-    for (const auto &id : ids) legacyIds.append(id.toLongLong());
+    for (const auto &id : local) legacyIds.append(id.toLongLong());
     m_legacy->markSent(destination, legacyIds);
     return true;
 }
 
 int ScrobbleQueue::pendingCount(const QString &destination) const
 {
-    return m_delivery ? m_delivery->count(destination, false) : m_legacy->pendingCount(destination);
+    return m_delivery ? m_delivery->countWithLegacy(destination, false) : m_legacy->pendingCount(destination);
 }

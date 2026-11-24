@@ -22,6 +22,7 @@ public:
     ~DesktopShell() override;
     CoreClient *client() const { return m_client; }
     MainWindow *window() const;
+    void enableLegacyAdoption() { m_legacyAdoptionEnabled = true; }
     void start(const StoreGeneration &generation);
     void start(const StoreGeneration &generation, const muzaiten::domain::GenerationId &catalogue);
 public slots:
@@ -30,6 +31,7 @@ public slots:
     void quit();
 signals:
     void ready();
+    void legacyAdoptionRequested();
     void startupFailed(StartupStorage::Report report);
     void stopped(bool clean);
 private:
@@ -53,6 +55,7 @@ private:
     bool m_showWhenReady = true;
     bool m_creatingWindow = false;
     bool m_recoveryOffered = false;
+    bool m_legacyAdoptionEnabled = false;
     bool m_quitting = false;
     bool m_runtimeStopped = false;
     bool m_readerStopped = false;

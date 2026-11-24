@@ -1479,6 +1479,18 @@ void MainWindow::setCloseHandler(std::function<void()> handler)
     m_closeHandler = std::move(handler);
 }
 
+void MainWindow::setLegacyAdoptionHandler(std::function<void()> handler)
+{
+    m_playerBar->setLegacyAdoptionAvailable(bool(handler));
+    if (!handler) return;
+    connect(m_playerBar, &PlayerBar::legacyAdoptionRequested, this, [this, handler = std::move(handler)] {
+        if (QMessageBox::question(this, QStringLiteral("Close the library for legacy adoption?"),
+                QStringLiteral("Close the player and open legacy library adoption. You can review the source before selecting a generation."),
+                QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) == QMessageBox::Yes)
+            handler();
+    });
+}
+
 void MainWindow::closeEvent(QCloseEvent *event)
 {
     persistViewState();
@@ -5019,12 +5031,7 @@ QString MainWindow::listenHistoryPath() const
 
 void MainWindow::setScrobbleOffline(bool offline)
 {
-    m_librarySettings->setSetting(QStringLiteral("scrobble.offline"), offline ? QStringLiteral("true") : QStringLiteral("false"));
-    // Reconfigure both services; leaving offline mode flushes the backlog and
-    // re-announces the current track, so the services reflect what is playing
-    // now instead of waiting for the next one.
-    configureListenBrainz();
-    configureLastFm();
+    m_core->post([offline](AppCore &core) { core.setScrobbleOffline(offline); });
     statusBar()->showMessage(offline ? QStringLiteral("Scrobble uploads paused, listens are buffered locally")
                                      : QStringLiteral("Scrobble uploads resumed, sending buffered listens"),
                              5000);

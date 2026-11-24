@@ -186,7 +186,8 @@ sys.stdin.read()
         self.assertFalse((self.root / "config/muzaiten.conf").exists())
         self.assertTrue((runtime / "config/muzaiten.conf").is_file())
         with prep.connect(runtime / "state/scrobble-delivery.sqlite") as delivery:
-            self.assertEqual(delivery.execute("SELECT count(*) FROM scrobble_delivery").fetchone(), (0,))
+            self.assertEqual(delivery.execute("SELECT count(*) FROM scrobble_delivery WHERE generation_id=?",
+                                               (digest["generation"],)).fetchone(), (0,))
         self.assertEqual(self.originals(), before)
 
         folder = self.root.parent / "checkpoint"
@@ -217,6 +218,41 @@ sys.stdin.read()
             self.run_cli(prep.CTL, "--json", "import", archive, env=env)
             report = json.loads(self.run_cli(prep.CTL, "--json", "legacy-bridge", "facts", env=env).stdout)
             self.assertEqual(report["facts"], [])
+
+    def test_reviewed_checkpoint_successor(self):
+        adopted = self.prepare("successor")["generation"]
+        self.cutover("confirm")
+        self.run_cli(prep.CTL, "genre-alias", "set", "before", "checkpoint", env=self.selected())
+        folder = self.root.parent / "recovery"
+        folder.mkdir(mode=0o700)
+        checkpoint = json.loads(self.run_cli(prep.CTL, "checkpoint", "advance", folder,
+                                             env=self.selected()).stdout)
+        tip = checkpoint["segments"][-1]
+        point = [folder, *(checkpoint[key] for key in ("installation", "core_origin", "history_origin")),
+                 tip["generation"], tip["sha256"], self.root]
+        preview = json.loads(self.run_cli(prep.CTL, "checkpoint", "preview", *point, env=self.selected()).stdout)
+        self.assertEqual(preview["legacy_adoption"], adopted)
+        self.assertEqual(preview["prior_generation"], adopted)
+        command = [prep.CTL, "checkpoint", "activate", *point, adopted, "restored", "--own-library"]
+        self.assertIn("managed by legacy-bridge", self.run_cli(*command, expected=1, env=self.selected()).stderr)
+        command += ["--bridge-successor", adopted]
+        reply = json.loads(self.run_cli(*command, env=self.selected()).stdout)
+        successor = reply["installed"]["installation"]
+        self.assertNotEqual(adopted, successor)
+        self.assertTrue(json.loads(self.run_cli(*command, env=self.selected()).stdout)["replayed"])
+        self.run_cli(prep.CTL, "genre-alias", "set", "after", "restoring", env=self.selected())
+        aliases = lambda generation: json.loads(self.run_cli(prep.CTL, "--json", "genre-alias", "list",
+                                                              env=self.selected(generation)).stdout)
+        self.assertEqual(aliases(adopted), [{"alias": "before", "canonical": "checkpoint"}])
+        self.assertEqual({row["alias"] for row in aliases("selected")}, {"before", "after"})
+        pointer = self.data / "generations/selected.cbor"
+        selection = pointer.read_bytes()
+        for verb in ("confirm", "rollback", "resume"):
+            self.assertIn("differs", self.cutover(verb, 2)["issues"][0]["error"])
+            self.assertEqual(pointer.read_bytes(), selection)
+        command[command.index("restored")] = "stale-successor"
+        self.assertIn("stale", self.run_cli(*command, expected=1, env=self.selected()).stderr)
+        self.assertEqual(pointer.read_bytes(), selection)
 
     @contextmanager
     def fixture(self):

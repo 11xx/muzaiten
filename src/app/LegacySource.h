@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app/StartupStorage.h"
+#include <QHash>
 
 #include <functional>
 #include <memory>
@@ -10,6 +11,7 @@ class StoreGeneration;
 namespace LegacySource {
 
 enum class Store { Library, Playlists, History, State };
+QHash<QString, QString> readOriginalScrobbleSettings(const QString &library, const QString &scratchParent);
 
 // Native owners take a shared lease before opening stores. A source cut
 // excludes those owners and takes SQLite's file locks as well.

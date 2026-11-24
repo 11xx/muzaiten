@@ -1,4 +1,5 @@
 #include "domain/CheckpointRestore.h"
+#include "app/StoreGeneration.h"
 #include "domain/LegacyPreparation.h"
 
 #include <QJsonDocument>
@@ -74,6 +75,21 @@ struct stat privateDirectory(int fd)
     if (::fstat(fd, &info) != 0 || !S_ISDIR(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 077))
         fail(CoreErrorCode::UnsafePath, "Restore requires a private directory owned by the caller");
     return info;
+}
+
+QString directoryIdentity(const struct stat &info)
+{
+    return QStringLiteral("%1:%2").arg(qulonglong(info.st_dev)).arg(qulonglong(info.st_ino));
+}
+
+std::string legacyAnchor(const AppPaths::Profile &profile, std::string_view generation)
+{
+    try {
+        return StoreGeneration::legacyAdoptionAnchor(profile,
+            QString::fromUtf8(generation.data(), static_cast<qsizetype>(generation.size()))).toStdString();
+    } catch (const StoreGeneration::Refusal &failure) {
+        fail(CoreErrorCode::WrongOwner, failure.what());
+    }
 }
 
 void writePrivateFileAt(int directoryFd, const char *name, ByteView raw, const char *errorMessage)
@@ -199,7 +215,7 @@ bool allowedGenerationFile(std::string_view name)
                 return true;
         }
     }
-    return name == "activation-receipt.cbor";
+    return name == activationReceiptName || name == legacySuccessorName;
 }
 
 void removeOwnedDirectoryContents(int directoryFd, const std::function<void(std::string_view, bool, int)> &visitChild)
@@ -838,6 +854,7 @@ struct ActivationReceipt {
     CheckpointActivationOutcome outcome;
     bool acceptPrefix = false;
     std::string explicitListener;
+    std::string legacyAdoption;
 };
 
 Value activationReceiptValue(const ActivationReceipt &record)
@@ -855,6 +872,8 @@ Value activationReceiptValue(const ActivationReceipt &record)
     setMember(body, "digest", Value{Bytes(record.outcome.point.digest.begin(), record.outcome.point.digest.end())});
     setMember(body, "accept_prefix", Value{record.acceptPrefix});
     setMember(body, "explicit_listener", stringValue(record.explicitListener));
+    if (!record.legacyAdoption.empty())
+        setMember(body, "legacy_adoption", stringValue(record.legacyAdoption));
     return body;
 }
 
@@ -878,6 +897,7 @@ std::optional<ActivationReceipt> readActivationReceipt(const fs::path &generatio
     ActivationReceipt parsed;
     parsed.acceptPrefix = *acceptPrefix;
     parsed.explicitListener = std::string(textMember(saved, "explicit_listener"));
+    parsed.legacyAdoption = std::string(textMember(saved, "legacy_adoption"));
     parsed.outcome.operation = std::string(textMember(saved, "operation"));
     parsed.outcome.priorGeneration = std::string(textMember(saved, "prior_generation"));
     parsed.outcome.localListener = std::string(textMember(saved, "local_listener"));
@@ -975,8 +995,12 @@ CheckpointRestorePreview preview(const PreviewCheckpointRestore &command, Checkp
     const auto stage = stageCheckpoint(command.source, selection.manifest, limits, stop);
     checkCancelled(stop);
 
-    return evaluateRestorePreview(PairProtocol::sql(priorCore), PairProtocol::sql(priorHistory),
+    auto result = evaluateRestorePreview(PairProtocol::sql(priorCore), PairProtocol::sql(priorHistory),
         priorMeta, stage, selection, command.listener, stop);
+    result.legacyAdoption = legacyAnchor(profile, priorText);
+    if (!result.legacyAdoption.empty() && !selected)
+        fail(CoreErrorCode::StaleRevision, "Select the adopted generation before reviewing its successor");
+    return result;
 }
 
 CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, CheckpointLimits limits,
@@ -1025,14 +1049,28 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
         }
     }
 
+    const Descriptor bridgeProfile(command.legacyAdoption.empty() ? -1 :
+        ::open(stateDir.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    if (!command.legacyAdoption.empty()) {
+        privateDirectory(bridgeProfile.fd);
+        if (::flock(bridgeProfile.fd, LOCK_EX | LOCK_NB) != 0)
+            fail(CoreErrorCode::Busy, "The adopted profile is in use");
+    }
     if (::flock(generationsFd.fd, LOCK_EX | LOCK_NB) != 0)
         fail(CoreErrorCode::Busy, "Destination generations directory is busy");
 
-    if (readPrivateFileAt(generationsFd.fd, legacyAdoptionName, 1024 * 1024,
-            CoreErrorCode::WrongOwner, "Invalid legacy adoption receipt"))
-        fail(CoreErrorCode::WrongOwner, "Restore the checkpoint to a fresh profile. This profile is managed by legacy-bridge.");
+    const auto managed = readPrivateFileAt(generationsFd.fd, legacyAdoptionName, 1024 * 1024,
+        CoreErrorCode::WrongOwner, "Invalid legacy adoption receipt");
+    if (managed && command.legacyAdoption.empty())
+        fail(CoreErrorCode::WrongOwner, "This profile is managed by legacy-bridge. Review the checkpoint successor explicitly.");
 
     const auto selected = readOptionalSelected(profile);
+    if (managed && (!selected || legacyAnchor(profile, command.priorGeneration) != command.legacyAdoption ||
+            legacyAnchor(profile, selected->generation.text()) != command.legacyAdoption))
+        fail(CoreErrorCode::StaleRevision, "The reviewed adoption does not match the current installation");
+    if (!managed && !command.legacyAdoption.empty())
+        fail(CoreErrorCode::WrongOwner, "This installation has no reviewed legacy adoption");
+
     const bool reclaimed = reclaimUsedStage(generationsFd.fd, selected, command.priorGeneration);
     if (reclaimed) sync(generationsFd.fd);
 
@@ -1048,6 +1086,7 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
         expected.outcome.point = command.point;
         expected.acceptPrefix = command.acceptPrefix;
         expected.explicitListener = command.listener;
+        expected.legacyAdoption = command.legacyAdoption;
         if (encodeRecord(activationReceiptValue(*saved)) != encodeRecord(activationReceiptValue(expected))
             || saved->outcome.installed.installation != selected->generation.text())
             fail(CoreErrorCode::WrongOwner, "Activation operation ID belongs to another selection or reconciliation choice");
@@ -1171,9 +1210,20 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
         command.point,
         false
     };
-    const ActivationReceipt receiptRecord{outcome, command.acceptPrefix, command.listener};
+    const ActivationReceipt receiptRecord{outcome, command.acceptPrefix, command.listener, command.legacyAdoption};
     const auto newGenDir = generationsDir / newGen.text();
     writeActivationReceipt(newGenDir, receiptRecord);
+    if (managed) {
+        const Descriptor directory(::open(newGenDir.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+        const QJsonObject successor{{"schema", QStringLiteral("muzaiten-legacy-successor/1")},
+            {"anchor", QString::fromStdString(command.legacyAdoption)}, {"home", profile.root},
+            {"generation", QString::fromStdString(newGen.text())},
+            {"generation_identity", directoryIdentity(privateDirectory(directory.fd))}};
+        const auto raw = QJsonDocument(successor).toJson(QJsonDocument::Compact);
+        writePrivateFileAt(directory.fd, legacySuccessorName,
+            {reinterpret_cast<const std::uint8_t *>(raw.constData()), static_cast<std::size_t>(raw.size())},
+            "Cannot record the local checkpoint successor");
+    }
     syncTree(newGenDir, stop);
     writeSelectedGenerationAt(generationsFd.fd, newGen.text(), command.operation, command.priorGeneration, true);
     checkCancelled(stop);
@@ -1183,11 +1233,6 @@ CheckpointActivationOutcome activate(const ActivateCheckpointRestore &command, C
     sync(generationsFd.fd);
     clearFreshStageOwner(generationsFd.fd, true);
     return outcome;
-}
-
-QString directoryIdentity(const struct stat &info)
-{
-    return QStringLiteral("%1:%2").arg(qulonglong(info.st_dev)).arg(qulonglong(info.st_ino));
 }
 
 QJsonObject legacyInput(const LegacyPreparation &command, const struct stat &workspace)
@@ -1260,7 +1305,7 @@ void checkPreparedFootprint(int fd, bool moved)
     while (const auto *entry = ::readdir(entries.get())) {
         const std::string_view name(entry->d_name);
         if (name == "." || name == ".." || (moved && name == "bridge-runtime")) continue;
-        if (!allowedGenerationFile(name) || name == activationReceiptName)
+        if (!allowedGenerationFile(name) || name == activationReceiptName || name == legacySuccessorName)
             fail(CoreErrorCode::WrongOwner, "Prepared generation contains a borrowed entry");
         struct stat info{};
         if (::fstatat(fd, entry->d_name, &info, AT_SYMLINK_NOFOLLOW) != 0)
@@ -1388,6 +1433,7 @@ CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &command,
         const auto [core, history] = reopen(root, generation, false);
         QJsonObject receipt{
             {"schema", QStringLiteral("muzaiten-legacy-preparation/2")}, {"input", input},
+            {"delivery_continuity", true},
             {"generation", QString::fromStdString(generation.text())},
             {"listener", QString::fromStdString(converted.listener)},
             {"source_origin", QString::fromStdString(converted.origin)},
@@ -1550,7 +1596,7 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
         return QJsonObject{{"ok", true}, {"generation", receipt["generation"]}, {"replayed", replayed},
             {"prior_selector", QStringLiteral("legacy")},
             {"selected", active ? receipt["generation"] : QJsonValue(QStringLiteral("legacy"))},
-            {"delivery", QStringLiteral("dormant")},
+            {"delivery", receipt["delivery_continuity"].toBool() ? QStringLiteral("local-ledger") : QStringLiteral("dormant")},
             {"retained_edits", QStringLiteral("Edits to the adopted pair remain in its explicit generation.")}};
     });
 }

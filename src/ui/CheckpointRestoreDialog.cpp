@@ -61,6 +61,9 @@ QString describePreview(const CheckpointRestorePreview &preview)
     QStringList lines{u"Prior generation %1"_s.arg(text(preview.priorGeneration)),
         u"%1 listens in the installation, %2 at the recovery point, %3 after merging."_s
             .arg(preview.priorListens).arg(preview.sourceListens).arg(preview.mergedListens)};
+    if (!preview.legacyAdoption.empty())
+        lines << u"This creates a successor to legacy adoption %1. The prior pair keeps its edits."_s
+            .arg(text(preview.legacyAdoption));
     if (preview.requiresReconciliationChoice) {
         lines << u"Installation listener %1"_s.arg(text(preview.localListener));
         lines << u"Recovery listener %1"_s.arg(preview.sourceListener
@@ -337,7 +340,7 @@ void RestoreDialog::installUsed(const QString &destination, const CheckpointRest
         : chosen == separate ? ListenerReconciliation::KeepSeparate : ListenerReconciliation::None;
     const ActivateCheckpointRestore command{source, StorePaths::absolute(destination), preview.source, preview.point,
         preview.priorGeneration, operation().toStdString(), mode == ListenerReconciliation::Link ? listener : std::string{},
-        mode, acceptPrefix->isChecked()};
+        mode, acceptPrefix->isChecked(), preview.legacyAdoption};
     run(u"Restoring and reopening the isolated pair…"_s, [command](auto stop) {
         return activateCheckpointRestore(command, {}, stop);
     }, [this, destination](const CheckpointActivationOutcome &restored) {

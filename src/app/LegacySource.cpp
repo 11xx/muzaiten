@@ -834,4 +834,37 @@ void withPairSeal(const QString &core, const QString &history, const CaptureOpti
     use(QString::fromLatin1(hash.result().toHex()));
 }
 
+QHash<QString, QString> readOriginalScrobbleSettings(const QString &library, const QString &scratchParent)
+{
+    const LockedStore source(Store::Library, library);
+    const bool hasWal = source.wal && source.wal->size();
+    std::unique_ptr<Scratch> scratch;
+    auto path = library;
+    if (hasWal) {
+        scratch = std::make_unique<Scratch>(scratchParent, QStringLiteral("legacy-scrobble-settings"), source.bytes());
+        path = scratch->path(Store::Library);
+        source.copy(path, {});
+    }
+    ReadStore db(Store::Library, library, path, !hasWal);
+    db.table("app_settings", "key,value");
+    const auto rows = db.prepare("SELECT key,value FROM app_settings WHERE key IN ("
+        "'lastfm.sessionKey','lastfm.username','lastfm.apiKey','lastfm.sharedSecret','listenbrainz.token')"
+        " OR key GLOB 'scrobble.destination.*.token'");
+    QHash<QString, QString> result;
+    qsizetype remaining = 4 * 1024 * 1024;
+    while (db.next(rows)) {
+        const auto keyBytes = sqlite3_column_bytes(rows.get(), 0);
+        const auto valueBytes = sqlite3_column_bytes(rows.get(), 1);
+        if (keyBytes > 512 || valueBytes > 16 * 1024 || keyBytes + valueBytes > remaining)
+            db.fail(QStringLiteral("The original scrobbler settings exceed their private read limit"));
+        remaining -= keyBytes + valueBytes;
+        const auto text = [&](int column, int length) {
+            return QString::fromUtf8(reinterpret_cast<const char *>(sqlite3_column_text(rows.get(), column)), length);
+        };
+        result.insert(text(0, keyBytes), text(1, valueBytes));
+    }
+    source.checkUnchanged();
+    return result;
+}
+
 } // namespace LegacySource

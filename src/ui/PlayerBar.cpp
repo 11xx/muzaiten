@@ -782,6 +782,8 @@ PlayerBar::PlayerBar(QWidget *parent)
     auto *settingsMenu = new QMenu(QStringLiteral("Settings"), this);
     m_recoveryFolder = settingsMenu->addAction(QStringLiteral("Recovery folder…"), this, &PlayerBar::recoveryFolderRequested);
     m_recoveryFolder->setVisible(false);
+    m_legacyAdoption = settingsMenu->addAction(QStringLiteral("Legacy library adoption…"), this, &PlayerBar::legacyAdoptionRequested);
+    m_legacyAdoption->setVisible(false);
     QAction *searchRanking = settingsMenu->addAction(QStringLiteral("Search ranking…"));
     QAction *memoryReclaim = settingsMenu->addAction(QStringLiteral("Memory reclaim…"));
     QAction *keybindings = settingsMenu->addAction(QStringLiteral("Keybinds…"));
@@ -1186,6 +1188,11 @@ PlayerBar::PlayerBar(QWidget *parent)
 void PlayerBar::setRecoveryFolderAvailable(bool available)
 {
     m_recoveryFolder->setVisible(available);
+}
+
+void PlayerBar::setLegacyAdoptionAvailable(bool available)
+{
+    m_legacyAdoption->setVisible(available);
 }
 
 void PlayerBar::setReleaseDeviceVisible(bool visible)

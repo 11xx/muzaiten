@@ -11,6 +11,7 @@
 #include "ipc/IpcSocket.h"
 #include "scanner/TagReader.h"
 #include "ui/MenuHighlightStyle.h"
+#include "ui/LegacyAdoptionDialog.h"
 
 #include <QCommandLineParser>
 #include <QCoreApplication>
@@ -25,6 +26,7 @@
 #include <QStandardPaths>
 #include <QTimer>
 #include <QMessageBox>
+#include <QProcess>
 #include <functional>
 #include <QTextStream>
 
@@ -139,6 +141,12 @@ bool MuzaitenApplication::raiseRunningInstance(const QString &stateDir, const QS
 
 int MuzaitenApplication::run() try
 {
+    if (property("muzaiten.legacyAdoption").toBool()) {
+        qputenv("MUZAITEN_STORE_GENERATION", "legacy");
+        const auto profile = StoreGeneration::process();
+        profile.checkIsolatedProfile();
+        return LegacyAdoptionDialog::run(profile.profile());
+    }
     const auto generation = StoreGeneration::process();
     const auto core = generation.selectedCore();
     if (property("muzaiten.checkStorage").toBool()) {
@@ -163,13 +171,33 @@ int MuzaitenApplication::run() try
     }
     int result = 0;
     bool restarting = false;
+    bool adopting = false;
     std::function<void()> start;
-    start = [this, &start, &result, &restarting, &generation, demoScreensDir] {
+    start = [this, &start, &result, &restarting, &generation, &adopting, demoScreensDir] {
         auto *shell = new DesktopShell(this);
-        connect(shell, &DesktopShell::stopped, this, [this, shell, &start, &result, &restarting](bool clean) {
+        if (!generation.profile().root.isEmpty() && demoScreensDir.isEmpty()) {
+            try {
+                generation.checkIsolatedProfile();
+                shell->enableLegacyAdoption();
+            } catch (const StoreGeneration::Refusal &) {
+                // The offline operation is available only for isolated profiles.
+            }
+        }
+        connect(shell, &DesktopShell::legacyAdoptionRequested, this, [&adopting] { adopting = true; });
+        connect(shell, &DesktopShell::stopped, this, [this, shell, &start, &result, &restarting, &adopting, &generation](bool clean) {
             shell->deleteLater();
             if (restarting) { restarting = false; start(); }
-            else exit(clean ? result : result == 0 ? 1 : result);
+            else {
+                if (adopting && clean) {
+                    const auto &profile = generation.profile();
+                    if (!QProcess::startDetached(applicationFilePath(), {QStringLiteral("--legacy-adoption"),
+                            QStringLiteral("--state-root"), profile.root, QStringLiteral("--data-dir"), profile.data,
+                            QStringLiteral("--state-dir"), profile.state, QStringLiteral("--cache-dir"), profile.cache,
+                            QStringLiteral("--config-dir"), profile.config}))
+                        result = 1;
+                }
+                exit(clean ? result : result == 0 ? 1 : result);
+            }
         });
         connect(shell, &DesktopShell::startupFailed, this, [this, shell, &result, &restarting, demoScreensDir](const StartupStorage::Report &report) {
             QTextStream(stderr) << QJsonDocument(report.json()).toJson(QJsonDocument::Compact) << '\n';
@@ -240,6 +268,9 @@ void MuzaitenApplication::configureCommandLine()
     parser.addHelpOption();
     QCommandLineOption checkStorage(QStringLiteral("check-storage"), QStringLiteral("Inspect storage paths and formats as JSON, without starting services."));
     parser.addOption(checkStorage);
+    const QCommandLineOption legacyAdoption(QStringLiteral("legacy-adoption"),
+        QStringLiteral("Open legacy adoption for an explicitly isolated profile without starting the player."));
+    parser.addOption(legacyAdoption);
     parser.addVersionOption();
 
     QStringList verboseNames;
@@ -340,6 +371,7 @@ void MuzaitenApplication::configureCommandLine()
     setDirProperty(configDirOption, "muzaiten.configDir");
 
     setProperty("muzaiten.checkStorage", parser.isSet(checkStorage));
+    setProperty("muzaiten.legacyAdoption", parser.isSet(legacyAdoption));
     const QString demoScreensDir = parser.value(demoScreensOption).trimmed();
     if (!demoScreensDir.isEmpty()) {
         setProperty("muzaiten.demoScreensDir", QDir(demoScreensDir).absolutePath());

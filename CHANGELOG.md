@@ -17,6 +17,11 @@
   playcounts as private evidence.
 - History 9 bridge conversion preserves coincident provider observations and
   their private evidence, including when accounts share a provider row ID.
+- The isolated desktop can review a legacy library, confirm adoption, roll
+  back, and reopen the retained generation. A reviewed checkpoint successor
+  can be selected in the adopted installation.
+- Confirmed legacy adoption retains pending scrobbles and local
+  acknowledgements through rollback and restart.
 - A selected Core library can reuse source-qualified local audio analysis
   after migration, including after verified moves and supported WAVE retags.
   Radio and semantic search omit incompatible embeddings and neighbors.

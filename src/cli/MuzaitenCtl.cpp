@@ -132,6 +132,7 @@ void printUsage()
         "  checkpoint activate <private-folder> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
         "      <existing-private-root> <prior-generation> <operation-id> --own-library\n"
         "      [--link-listeners | --keep-separate] [--accept-prefix] [--listener <id>]\n"
+        "      [--bridge-successor <adoption-generation>]\n"
         "  radio-genre ignore <genre> | unignore <genre> | list\n"
         "                          curate radio-only ignored folded genres (works offline)\n"
         "  radio-weights get | set <json> | save <name> | apply <name> | list | remove <name>\n"
@@ -2444,7 +2445,7 @@ int runCheckpointPreview(const QStringList &args, const std::filesystem::path &s
     }
 
     static constexpr const char *genreChoices[] = {"uncaptured", "keep_prior", "use_checkpoint", "replace_prior"};
-    const QJsonObject output{
+    QJsonObject output{
         {QStringLiteral("genre_curation"), QString::fromLatin1(genreChoices[static_cast<int>(result->genreCuration)])},
         {QStringLiteral("prior_generation"), QString::fromStdString(result->priorGeneration)},
         {QStringLiteral("local_listener"), QString::fromStdString(result->localListener)},
@@ -2471,6 +2472,8 @@ int runCheckpointPreview(const QStringList &args, const std::filesystem::path &s
             {QStringLiteral("merged"), static_cast<qint64>(result->mergedListens)},
         }},
     };
+    if (!result->legacyAdoption.empty())
+        output.insert(QStringLiteral("legacy_adoption"), QString::fromStdString(result->legacyAdoption));
     std::printf("%s\n", QJsonDocument(output).toJson(QJsonDocument::Compact).constData());
     return 0;
 }
@@ -2487,7 +2490,7 @@ int runCheckpointActivate(const QStringList &args, const std::filesystem::path &
     bool acceptPrefix = false;
     bool sawLink = false;
     bool sawKeepSeparate = false;
-    std::string listener;
+    std::string listener, legacyAdoption;
     while (!options.isEmpty()) {
         const auto opt = options.takeFirst();
         if (opt == QLatin1String("--own-library")) {
@@ -2502,6 +2505,11 @@ int runCheckpointActivate(const QStringList &args, const std::filesystem::path &
         } else if (opt == QLatin1String("--keep-separate")) {
             if (sawKeepSeparate) return fail(QStringLiteral("Duplicate --keep-separate option"));
             sawKeepSeparate = true;
+        } else if (opt == QLatin1String("--bridge-successor")) {
+            if (options.isEmpty() || !legacyAdoption.empty())
+                return fail(QStringLiteral("Invalid --bridge-successor option"));
+            legacyAdoption = options.takeFirst().toStdString();
+            if (!GenerationId::parse(legacyAdoption)) return fail(QStringLiteral("Invalid legacy adoption generation"));
         } else if (opt == QLatin1String("--listener")) {
             if (options.isEmpty() || !listener.empty())
                 return fail(QStringLiteral("Invalid --listener option"));
@@ -2520,7 +2528,7 @@ int runCheckpointActivate(const QStringList &args, const std::filesystem::path &
     if (!installRecoveryCancellation()) return fail(QStringLiteral("Cannot install checkpoint cancellation handler"));
     const ActivateCheckpointRestore command{source, QFile::encodeName(args[7]).toStdString(),
         {args[2].toStdString(), args[3].toStdString(), args[4].toStdString()}, *point,
-        args[8].toStdString(), args[9].toStdString(), std::move(listener), reconciliation, acceptPrefix};
+        args[8].toStdString(), args[9].toStdString(), std::move(listener), reconciliation, acceptPrefix, std::move(legacyAdoption)};
     const auto result = activateCheckpointRestore(command, {}, [] { return recoveryInterrupted != 0; });
     if (!result) return recoveryInspectionError(result.error());
 

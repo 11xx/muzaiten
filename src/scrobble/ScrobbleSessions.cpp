@@ -18,8 +18,8 @@ using Operation = ExtensionSecrets::HostOperation;
 QString newSlot() { return QUuid::createUuid().toString(QUuid::WithoutBraces); }
 }
 
-ScrobbleSessions::ScrobbleSessions(Database &settings, ExtensionSecrets &secrets, const QString &path)
-    : m_settings(settings), m_secrets(secrets), m_connection(QStringLiteral("scrobbler-sessions-") + newSlot()),
+ScrobbleSessions::ScrobbleSessions(Database &settings, ExtensionSecrets &secrets, const QString &path, RetainedSettings retained)
+    : m_settings(settings), m_retained(std::move(retained)), m_secrets(secrets), m_connection(QStringLiteral("scrobbler-sessions-") + newSlot()),
       m_database(QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_connection))
 {
     m_database.setDatabaseName(path);
@@ -72,7 +72,12 @@ QString ScrobbleSessions::legacyKey(const QString &id)
 
 QString ScrobbleSessions::legacy(const QString &id) const
 {
-    return m_settings.setting(legacyKey(id));
+    return originalSetting(legacyKey(id));
+}
+
+QString ScrobbleSessions::originalSetting(const QString &key) const
+{
+    return m_retained ? m_retained(key) : m_settings.setting(key);
 }
 
 ScrobbleSessions::Route ScrobbleSessions::route(const QString &id) const
@@ -119,7 +124,7 @@ ScrobbleSessions::Status ScrobbleSessions::status(const QString &id) const
     const bool exists = !legacy(id).isEmpty();
     const bool legacyActive = !m_routes.contains(id);
     const auto account = id == ScrobbleDestinationConfig::lastFmId() && legacyActive
-        ? m_settings.setting(QStringLiteral("lastfm.username")) : selected.account;
+        ? originalSetting(QStringLiteral("lastfm.username")) : selected.account;
     return {selected.backend, exists, exists && legacyActive,
             !m_ready ? Result::Unavailable : busy(id) ? Result::Busy : Result::Missing, account};
 }
@@ -139,7 +144,7 @@ void ScrobbleSessions::read(const QString &id, ExtensionSecrets::Reply reply, bo
     const auto selected = route(id);
     if (selected.backend) { request(id, selected, Operation::Get, {}, std::move(reply)); return; }
     auto value = m_routes.contains(id) ? Value{} : secret(legacy(id));
-    if (!value && upload && !m_routes.contains(id) && id == ScrobbleDestinationConfig::listenBrainzId())
+    if (!value && upload && !m_retained && !m_routes.contains(id) && id == ScrobbleDestinationConfig::listenBrainzId())
         value = secret(QString::fromLocal8Bit(qgetenv("LISTENBRAINZ_TOKEN")).trimmed());
     reply(value ? Result::Ok : Result::Missing, value ? QByteArrayView(value->bytes) : QByteArrayView());
 }
@@ -215,7 +220,7 @@ void ScrobbleSessions::disconnect(const QString &id, Done done)
     const auto finish = [this, id, done = std::move(done)](Result result, QByteArrayView) {
         if (result == Result::Ok || result == Result::Missing) {
             if (!publish(id, {{}, newSlot()})) result = Result::Unavailable;
-            else if (legacy(id).isEmpty()) result = Result::Ok;
+            else if (m_retained || legacy(id).isEmpty()) result = Result::Ok;
             else if (m_settings.removeSetting(legacyKey(id))) {
                 m_settings.settingsMirror()->flush(this, [this, id, done](bool ok) {
                     finishMutation(id, done, ok ? Result::Ok : Result::Unavailable);

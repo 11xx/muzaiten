@@ -71,6 +71,7 @@
 #include <QDateTime>
 #include <QEventLoop>
 #include <QDir>
+#include <QLockFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -277,13 +278,9 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     }
     const auto health = StartupStorage::inspect(m_stores, !scanner);
     if (!health.ok()) throw StartupStorage::Failure(health);
-    if (selected) {
+    if (selected)
         m_selectedHistory = std::make_shared<muzaiten::domain::HistoryPath>(*selected);
-        m_deliveryPath = {m_stores.scrobbleDelivery(), QString::fromStdString(scanner->generationId().text())};
-        m_delivery = std::make_unique<ScrobbleDeliveryStore>(m_deliveryPath);
-        if (!m_delivery->isOpen())
-            StartupStorage::fail(QStringLiteral("scrobble delivery"), m_deliveryPath.file.path(), m_delivery->lastError());
-    }
+    initializeScrobbleDelivery();
     for (const auto &issue : health.issues) {
         m_storageWarnings.append(QStringLiteral("%1: %2 (%3)").arg(issue.store, issue.error, issue.path));
     }
@@ -448,9 +445,15 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         m_analysisRunning = status.running;
     });
     m_extensions = new ExtensionHost(ExtensionHost::defaultPaths(m_stores.runtimeProfile()), *m_state, this);
-    m_scrobbleSessions = std::make_unique<ScrobbleSessions>(*m_database, m_extensions->nativeSecrets(), databasePath());
-    connect(m_extensions, &ExtensionHost::secretVaultChanged, this, [this] {
-        const bool unlocked = m_extensions->secretVaultState().unlocked;
+    auto &settings = scrobbleSettings();
+    ScrobbleSessions::RetainedSettings retained;
+    if (m_deliveryPath.legacyBridge) retained = [this](const QString &key) {
+        return m_selectedHistory ? m_retainedScrobbles.value(key) : m_database->setting(key);
+    };
+    m_scrobbleSessions = std::make_unique<ScrobbleSessions>(settings, scrobbleSecrets(),
+        m_operationalScrobbles ? m_scrobbleSettingsPath : databasePath(), std::move(retained));
+    const auto vaultChanged = [this] {
+        const bool unlocked = scrobbleSecrets().vaultState().unlocked;
         if (m_scrobbleVaultUnlocked != unlocked) {
             m_scrobbleVaultUnlocked = unlocked;
             if (!unlocked && m_lastFmAuthPermit && m_lastFmAuthBackend == ExtensionSecretBackend::Passphrase) {
@@ -463,7 +466,9 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
                     retryScrobbleCredential(item.id);
         }
         emit scrobbleCredentialsChanged({});
-    });
+    };
+    if (m_bridgeSecrets) m_bridgeSecrets->vaultChanged = vaultChanged;
+    else connect(m_extensions, &ExtensionHost::secretVaultChanged, this, vaultChanged);
     m_player->setMediaResolver(&m_extensions->resolver());
     m_extensions->bindPlaybackArtwork(*m_player);
     m_extensions->setQueueBridge({
@@ -715,7 +720,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
                 emit scrobbleCredentialsChanged(id);
                 return;
             }
-            m_database->setSetting(QStringLiteral("lastfm.username"), username);
+            scrobbleSettings().setSetting(QStringLiteral("lastfm.username"), username);
             auto destinations = scrobbleDestinations();
             destinations.setEnabled(id, true);
             invalidateScrobbleDestination(id);
@@ -793,6 +798,7 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
     m_shutdownStarted = true;
     if (m_recoveryFolder) m_recoveryFolder->stop();
     m_scrobbleSessions->invalidateAll();
+    if (m_bridgeSecrets) m_bridgeSecrets->stop();
     m_quitting = true;
     ++m_radioRequestId;
     ++m_radioShuffleSyncId;
@@ -818,11 +824,11 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
     const auto arrived = [this, drain] {
         if (--drain->pending != 0) return;
         // Every producer is stopped before the store barriers are posted.
-        const auto pending = std::make_shared<int>(3);
+        const auto pending = std::make_shared<int>(m_operationalScrobbles ? 4 : 3);
         const auto stored = [this, drain, pending](bool ok) {
             drain->clean = drain->clean && ok;
             if (--*pending != 0) return;
-            const auto workers = std::make_shared<int>(m_historyWriter ? 3 : 2);
+            const auto workers = std::make_shared<int>(2 + int(bool(m_historyWriter)) + int(bool(m_operationalScrobbles)));
             const auto retired = [this, drain, workers] {
                 if (--*workers != 0) return;
                 QTimer::singleShot(0, this, [drain] { if (drain->done) drain->done(drain->clean); });
@@ -834,11 +840,17 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
             }
             connect(m_state->mirror().get(), &SettingsMirror::stopped, this, retired, Qt::SingleShotConnection);
             connect(m_database->settingsMirror().get(), &SettingsMirror::stopped, this, retired, Qt::SingleShotConnection);
+            if (m_operationalScrobbles) {
+                const auto mirror = m_operationalScrobbles->settingsMirror();
+                connect(mirror.get(), &SettingsMirror::stopped, this, retired, Qt::SingleShotConnection);
+                mirror->stop();
+            }
             m_state->mirror()->stop();
             m_database->settingsMirror()->stop();
         };
         m_state->mirror()->flush(this, stored);
         m_database->settingsMirror()->flush(this, stored);
+        if (m_operationalScrobbles) m_operationalScrobbles->settingsMirror()->flush(this, stored);
         m_queueSession->flushCoreQueue(stored);
     };
 
@@ -907,16 +919,91 @@ ListenTracker *AppCore::listenTracker() const { return m_listenTracker; }
 PlayEventRecorder *AppCore::playEventRecorder() const { return m_playEventRecorder; }
 MprisService *AppCore::mpris() const { return m_mpris; }
 IpcServer *AppCore::ipc() const { return m_ipc; }
+void AppCore::initializeScrobbleDelivery()
+{
+    const auto generation = m_selectedHistory
+        ? QString::fromStdString(m_selectedHistory->corePath().generationId().text()) : QString();
+    try {
+        if (const auto bridge = m_stores.legacyContinuityProfile()) {
+            const auto lockPath = QDir(bridge->state).filePath(QStringLiteral(".legacy-delivery.lock"));
+            StorePaths::privateFile(StorePaths::absolute(lockPath));
+            m_bridgeDeliveryLease = std::make_unique<QLockFile>(lockPath);
+            m_bridgeDeliveryLease->setStaleLockTime(0);
+            if (!m_bridgeDeliveryLease->tryLock(0))
+                StartupStorage::fail(QStringLiteral("scrobble delivery"), lockPath,
+                    QStringLiteral("Another runtime owns the installation's legacy delivery ledger"));
+            const auto file = m_stores.inputFile(QDir(bridge->state).filePath(QStringLiteral("scrobble-delivery.sqlite")));
+            const ScrobbleDeliveryStore ledger({file, ScrobbleDeliveryStore::legacyGeneration});
+            if (!ledger.isOpen())
+                StartupStorage::fail(QStringLiteral("scrobble delivery"), file.path(), ledger.lastError());
+            const auto original = ledger.metaValue(QStringLiteral("source"));
+            if (original.isEmpty())
+                StartupStorage::fail(QStringLiteral("scrobble delivery"), file.path(),
+                    QStringLiteral("The delivery ledger has no verified legacy source"));
+            if (original != m_stores.legacySourceIdentity())
+                StartupStorage::fail(QStringLiteral("scrobble delivery"), file.path(),
+                    QStringLiteral("The legacy installation does not own this delivery ledger"));
+            m_deliveryPath = {file, generation, true};
+            const auto &home = m_stores.profile();
+            if (m_selectedHistory) {
+                const auto source = QDir(home.data).filePath(QStringLiteral("library.sqlite"));
+                m_retainedScrobbles = LegacySource::readOriginalScrobbleSettings(source, bridge->cache);
+                const auto state = AppPaths::stateDir(home, false);
+                const auto data = QDir(AppPaths::dataDir(home, false)).filePath(QStringLiteral("extensions-data"));
+                m_bridgeSecrets = std::make_unique<ExtensionSecrets>(
+                    QStringList{home.root, home.config, state, data}, state, ExtensionSecretBackend::Keyring);
+            } else {
+                m_scrobbleSettingsPath = QDir(bridge->data).filePath(QStringLiteral("library.sqlite"));
+                m_operationalScrobbles = std::make_unique<Database>(QStringLiteral("shared-scrobble-routes"));
+                if (!m_operationalScrobbles->open(m_scrobbleSettingsPath))
+                    StartupStorage::fail(QStringLiteral("scrobble routes"),
+                        m_scrobbleSettingsPath, m_operationalScrobbles->lastError());
+            }
+        }
+    } catch (const StoreGeneration::Refusal &failure) {
+        StartupStorage::fail(QStringLiteral("scrobble delivery"), failure.path, QString::fromUtf8(failure.what()));
+    }
+    if (!m_selectedHistory) return;
+    if (m_deliveryPath.isEmpty()) m_deliveryPath = {m_stores.scrobbleDelivery(), generation};
+    m_delivery = std::make_unique<ScrobbleDeliveryStore>(m_deliveryPath);
+    if (!m_delivery->isOpen())
+        StartupStorage::fail(QStringLiteral("scrobble delivery"), m_deliveryPath.file.path(), m_delivery->lastError());
+}
+
+Database &AppCore::scrobbleSettings() const
+{
+    return m_operationalScrobbles ? *m_operationalScrobbles : *m_database;
+}
+
+ExtensionSecrets &AppCore::scrobbleSecrets() const
+{
+    return m_bridgeSecrets ? *m_bridgeSecrets : m_extensions->nativeSecrets();
+}
+
+QString AppCore::scrobbleApplicationSetting(const QString &key) const
+{
+    const auto configured = scrobbleSettings().setting(key);
+    if (!configured.isEmpty()) return configured;
+    if (m_deliveryPath.legacyBridge && m_selectedHistory) return m_retainedScrobbles.value(key);
+    return m_operationalScrobbles ? m_database->setting(key) : QString();
+}
+
+void AppCore::setScrobbleOffline(bool offline)
+{
+    scrobbleSettings().setSetting(QStringLiteral("scrobble.offline"), offline ? QStringLiteral("true") : QStringLiteral("false"));
+    reconfigureScrobblers();
+}
+
 ScrobbleDestinationSet AppCore::scrobbleDestinations() const
 {
     return ScrobbleDestinationConfig::load(
-        [this](const QString &key) { return m_database->setting(key); });
+        [this](const QString &key) { return scrobbleSettings().setting(key); });
 }
 
 void AppCore::setScrobbleDestinations(const ScrobbleDestinationSet &destinations)
 {
     ScrobbleDestinationConfig::save(
-        [this](const QString &key, const QString &value) { m_database->setSetting(key, value); },
+        [this](const QString &key, const QString &value) { scrobbleSettings().setSetting(key, value); },
         destinations);
     reconfigureScrobblers();
 }
@@ -967,17 +1054,17 @@ void AppCore::removeScrobbleDestination(const QString &id)
             const auto removed = *current;
             destinations.items.removeAll(removed);
             const auto key = ScrobbleDestinationConfig::documentSettingKey();
-            if (!m_database->setSetting(key, ScrobbleDestinationConfig::toJson(destinations))) {
+            if (!scrobbleSettings().setSetting(key, ScrobbleDestinationConfig::toJson(destinations))) {
                 finish({Stage::ConfigurationFailed});
                 return;
             }
             reconfigureScrobblers();
-            m_database->settingsMirror()->flush(this, [this, key, removed, finish](bool saved) {
+            scrobbleSettings().settingsMirror()->flush(this, [this, key, removed, finish](bool saved) {
                 if (!saved) {
                     auto latest = scrobbleDestinations();
                     // Keep a retryable, disconnected row and retain other edits.
                     latest.items.append(removed);
-                    m_database->setSetting(key, ScrobbleDestinationConfig::toJson(latest));
+                    scrobbleSettings().setSetting(key, ScrobbleDestinationConfig::toJson(latest));
                     reconfigureScrobblers();
                 }
                 finish({saved ? Stage::Removed : Stage::ConfigurationFailed});
@@ -1004,18 +1091,18 @@ void AppCore::invalidateScrobbleDestination(const QString &id)
 
 void AppCore::reconfigureScrobblers()
 {
-    if (m_stores.legacyBridge() || m_shutdownStarted || !m_listenBrainzHub || !m_lastFmScrobbler) return;
+    if (m_shutdownStarted || !m_listenBrainzHub || !m_lastFmScrobbler) return;
     const auto previous = m_configuredScrobblers;
     m_configuredScrobblers = scrobbleDestinations();
     const bool uploadAllowed = !scrobbleOffline();
     const bool offlineChanged = m_scrobbleUploadsAllowed != uploadAllowed;
     m_scrobbleUploadsAllowed = uploadAllowed;
-    QString key = m_database->setting(QStringLiteral("lastfm.apiKey")).trimmed();
-    if (key.isEmpty()) key = QString::fromLocal8Bit(qgetenv("LASTFM_API_KEY")).trimmed();
-    if (key.isEmpty()) key = QString::fromStdString(LastFmCredentials::defaultApiKey()).trimmed();
-    QString secret = m_database->setting(QStringLiteral("lastfm.sharedSecret")).trimmed();
-    if (secret.isEmpty()) secret = QString::fromLocal8Bit(qgetenv("LASTFM_SHARED_SECRET")).trimmed();
-    if (secret.isEmpty()) secret = QString::fromStdString(LastFmCredentials::defaultSharedSecret()).trimmed();
+    QString key = scrobbleApplicationSetting(QStringLiteral("lastfm.apiKey")).trimmed();
+    if (key.isEmpty() && !m_deliveryPath.legacyBridge) key = QString::fromLocal8Bit(qgetenv("LASTFM_API_KEY")).trimmed();
+    if (key.isEmpty() && !m_deliveryPath.legacyBridge) key = QString::fromStdString(LastFmCredentials::defaultApiKey()).trimmed();
+    QString secret = scrobbleApplicationSetting(QStringLiteral("lastfm.sharedSecret")).trimmed();
+    if (secret.isEmpty() && !m_deliveryPath.legacyBridge) secret = QString::fromLocal8Bit(qgetenv("LASTFM_SHARED_SECRET")).trimmed();
+    if (secret.isEmpty() && !m_deliveryPath.legacyBridge) secret = QString::fromStdString(LastFmCredentials::defaultSharedSecret()).trimmed();
     const bool appCredentialsChanged = m_lastFmAppCredentials != qMakePair(key, secret);
     m_lastFmAppCredentials = {key, secret};
 
@@ -1114,7 +1201,7 @@ void AppCore::disconnectScrobbleCredential(const QString &id, ScrobbleSessions::
     m_scrobbleSessions->disconnect(id, [this, id, done = std::move(done)](Result result) {
         if (result == Result::Ok) {
             if (id == ScrobbleDestinationConfig::lastFmId()) {
-                m_database->removeSetting(QStringLiteral("lastfm.username"));
+                scrobbleSettings().removeSetting(QStringLiteral("lastfm.username"));
                 auto destinations = scrobbleDestinations();
                 destinations.setEnabled(id, false);
                 setScrobbleDestinations(destinations);
@@ -1138,7 +1225,7 @@ void AppCore::retryScrobbleCredential(const QString &id)
 
 void AppCore::testScrobbleCredential(const QString &id, quint64 requestId, const QString &apiRoot)
 {
-    if (m_stores.legacyBridge()) return;
+    if (m_stores.legacyBridge() && !m_deliveryPath.legacyBridge) return;
     const auto destinations = scrobbleDestinations();
     const auto *destination = destinations.find(id);
     if (!destination || destination->type != ScrobbleDestination::Type::ListenBrainzCompatible
@@ -1159,7 +1246,7 @@ void AppCore::testScrobbleCredential(const QString &id, quint64 requestId, const
 
 void AppCore::startLastFmAuthentication(const QString &key, const QString &secret, ExtensionSecretBackend backend)
 {
-    if (m_stores.legacyBridge()) {
+    if (m_stores.legacyBridge() && !m_deliveryPath.legacyBridge) {
         emit lastFmAuthenticationFailed(QStringLiteral("Scrobbling is dormant for this legacy adoption."));
         return;
     }
@@ -1292,9 +1379,9 @@ QString AppCore::listenHistoryPath() const
 
 bool AppCore::scrobbleOffline() const
 {
-    if (m_stores.legacyBridge()) return true;
+    if (m_stores.legacyBridge() && !m_deliveryPath.legacyBridge) return true;
     if (!qApp->property("muzaiten.demoScreensDir").toString().isEmpty()) return true;
-    return m_database->setting(QStringLiteral("scrobble.offline"), QStringLiteral("false")) == QStringLiteral("true");
+    return scrobbleSettings().setting(QStringLiteral("scrobble.offline"), QStringLiteral("false")) == QStringLiteral("true");
 }
 
 bool AppCore::isQuitting() const
@@ -3266,7 +3353,7 @@ QString AppCore::startBackfill(const QString &service)
     const StoreFile history = legacyHistoryFile();
     const QString username = m_scrobbleSessions->status(ScrobbleDestinationConfig::lastFmId()).account.trimmed();
     // API key fallback chain for Last.fm requests.
-    QString apiKey = m_database->setting(QStringLiteral("lastfm.apiKey")).trimmed();
+    QString apiKey = scrobbleApplicationSetting(QStringLiteral("lastfm.apiKey")).trimmed();
     if (apiKey.isEmpty()) {
         apiKey = QString::fromLocal8Bit(qgetenv("LASTFM_API_KEY")).trimmed();
     }

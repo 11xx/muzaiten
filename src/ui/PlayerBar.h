@@ -88,6 +88,7 @@ public:
     void cycleShuffleMode();
     void scheduleThemeRefresh();
     void setRecoveryFolderAvailable(bool available);
+    void setLegacyAdoptionAvailable(bool available);
 
 protected:
     void changeEvent(QEvent *event) override;
@@ -96,6 +97,7 @@ protected:
 signals:
     void extensionsMenuAboutToShow();
     void recoveryFolderRequested();
+    void legacyAdoptionRequested();
     void manageExtensionsRequested();
     void extensionActionRequested(QString extensionId, ExtensionAction action);
     void extensionDestinationRequested(QString extensionId, QString destination);
@@ -247,6 +249,7 @@ private:
     class QAction *m_compactMenu = nullptr;
     class QAction *m_alwaysShowTray = nullptr;
     QAction *m_recoveryFolder = nullptr;
+    QAction *m_legacyAdoption = nullptr;
     class QAction *m_listUnsupportedFiles = nullptr;
     class QAction *m_scanProfileActions[3] = {nullptr, nullptr, nullptr};
     class QAction *m_analysisPowerActions[3] = {nullptr, nullptr, nullptr};

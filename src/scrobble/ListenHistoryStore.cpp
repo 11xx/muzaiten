@@ -599,10 +599,13 @@ QList<ListenHistoryStore::Listen> ListenHistoryStore::unsent(const QString &dest
     }
 
     SqlUtil::Query query(m_db);
+    const auto bridge = m_bridgedDeliveries ? QStringLiteral(
+        " AND NOT EXISTS(SELECT 1 FROM adopted.scrobble_delivery a WHERE a.generation_id='legacy-installation'"
+        " AND a.listen_id='legacy:'||d.listen_id AND a.destination_id=d.destination_id)") : QString();
     query.prepare(QStringLiteral(
         "SELECT l.id, l.listened_at, l.track_json FROM listens l "
         "JOIN listen_deliveries d ON d.listen_id = l.id "
-        "WHERE d.destination_id = ? AND d.sent = 0 ORDER BY l.listened_at ASC LIMIT ?"));
+        "WHERE d.destination_id = ? AND d.sent = 0") + bridge + QStringLiteral(" ORDER BY l.listened_at,l.id LIMIT ?"));
     query.addBindValue(destinationId);
     query.addBindValue(limit);
     if (!query.exec()) {
@@ -616,6 +619,16 @@ QList<ListenHistoryStore::Listen> ListenHistoryStore::unsent(const QString &dest
         listens.push_back(listen);
     }
     return listens;
+}
+
+bool ListenHistoryStore::bindBridgedDeliveries(const QString &file)
+{
+    if (!isOpen()) return false;
+    SqlUtil::Query query(m_db);
+    if (!query.prepare(QStringLiteral("ATTACH DATABASE ? AS adopted"))) return false;
+    query.addBindValue(file);
+    m_bridgedDeliveries = query.exec();
+    return m_bridgedDeliveries;
 }
 
 int ListenHistoryStore::pendingCount(const QString &destinationId) const
@@ -637,14 +650,23 @@ int ListenHistoryStore::deliveryCount(const QString &destinationId, bool sent) c
         return 0;
     }
     SqlUtil::Query query(m_db);
+    const auto bridge = m_bridgedDeliveries ? QStringLiteral(
+        " AND NOT EXISTS(SELECT 1 FROM adopted.scrobble_delivery a WHERE a.generation_id='legacy-installation'"
+        " AND a.listen_id='legacy:'||d.listen_id AND a.destination_id=d.destination_id)") : QString();
     query.prepare(QStringLiteral(
-        "SELECT COUNT(*) FROM listen_deliveries WHERE destination_id = ? AND sent = ?"));
+        "SELECT COUNT(*) FROM listen_deliveries d WHERE destination_id = ? AND sent = ?") + bridge);
     query.addBindValue(destinationId);
     query.addBindValue(sent ? 1 : 0);
     if (!query.exec() || !query.next()) {
         return 0;
     }
-    return query.value(0).toInt();
+    const auto native = query.value(0).toInt();
+    if (!m_bridgedDeliveries) return native;
+    query.prepare(QStringLiteral("SELECT COUNT(*) FROM adopted.scrobble_delivery"
+        " WHERE generation_id='legacy-installation' AND destination_id=? AND ready=1 AND sent=?"));
+    query.addBindValue(destinationId);
+    query.addBindValue(sent ? 1 : 0);
+    return query.exec() && query.next() ? native + query.value(0).toInt() : native;
 }
 
 int ListenHistoryStore::totalCount() const
@@ -686,12 +708,20 @@ int ListenHistoryStore::clearPending(const QString &destinationId)
     // Dropping the obligation, not the listen: local history is permanent and
     // deliveries already completed stay recorded as completed.
     SqlUtil::Query query(m_db);
+    int bridged = 0;
+    if (m_bridgedDeliveries) {
+        query.prepare(QStringLiteral("UPDATE adopted.scrobble_delivery SET ready=0 WHERE generation_id='legacy-installation'"
+            " AND destination_id=? AND sent=0 AND ready=1"));
+        query.addBindValue(destinationId);
+        if (!query.exec()) return -1;
+        bridged = query.numRowsAffected();
+    }
     query.prepare(QStringLiteral("DELETE FROM listen_deliveries WHERE destination_id = ? AND sent = 0"));
     query.addBindValue(destinationId);
     if (!query.exec()) {
         return 0;
     }
-    return query.numRowsAffected();
+    return query.numRowsAffected() + bridged;
 }
 
 int ListenHistoryStore::markOwed(const QString &destinationId, const QList<qint64> &ids)
@@ -797,10 +827,14 @@ QList<ListenHistoryStore::HistoryRow> ListenHistoryStore::historyRows(int limit,
     // Deliveries for exactly the page just read, in one pass, so the cost stays
     // proportional to the page rather than to the whole history.
     SqlUtil::Query deliveries(m_db);
-    deliveries.prepare(QStringLiteral(
-        "SELECT listen_id, destination_id, sent FROM listen_deliveries "
-        "WHERE listen_id IN (%1) ORDER BY destination_id ASC")
-                           .arg(placeholders(rows.size())));
+    const auto projection = m_bridgedDeliveries ? QStringLiteral(
+        "SELECT d.listen_id,d.destination_id,COALESCE(a.sent,d.sent) FROM listen_deliveries d "
+        "LEFT JOIN adopted.scrobble_delivery a ON a.generation_id='legacy-installation'"
+        " AND a.listen_id='legacy:'||d.listen_id AND a.destination_id=d.destination_id"
+        " WHERE COALESCE(a.ready,1)=1 AND d.listen_id IN (%1) ORDER BY d.destination_id")
+        : QStringLiteral("SELECT listen_id,destination_id,sent FROM listen_deliveries WHERE listen_id IN (%1)"
+            " ORDER BY destination_id");
+    deliveries.prepare(projection.arg(placeholders(rows.size())));
     for (const HistoryRow &row : rows) {
         deliveries.addBindValue(row.id);
     }

@@ -11,11 +11,12 @@
 struct ScrobbleDeliveryPath {
     StoreFile file;
     QString generation;
+    bool legacyBridge = false;
 
     bool isEmpty() const { return file.isEmpty(); }
     bool operator==(const ScrobbleDeliveryPath &other) const
     {
-        return file.path() == other.file.path() && generation == other.generation;
+        return file.path() == other.file.path() && generation == other.generation && legacyBridge == other.legacyBridge;
     }
 };
 
@@ -43,6 +44,8 @@ public:
     void rollbackBatch();
 
     int owe(const Listen &listen, const QStringList &destinations, bool ready = true);
+    static inline const QString legacyGeneration = QStringLiteral("legacy-installation");
+    bool seedLegacy(qint64 id, qint64 listenedAt, const Track &track, const QString &destination, bool sent);
     bool accept(const QString &listenId);
     bool discard(const QString &listenId);
     QStringList staged(int limit) const;
@@ -52,6 +55,7 @@ public:
     QList<Listen> unsent(const QString &destination, int limit) const;
     bool markSent(const QString &destination, const QStringList &ids);
     int count(const QString &destination, bool sent) const;
+    int countWithLegacy(const QString &destination, bool sent) const;
     int clearPending(const QString &destination);
     int forgetDestination(const QString &destination);
     QList<ListenHistoryStore::Delivery> deliveries(const QString &id) const;
@@ -65,6 +69,7 @@ private:
 
     QString m_connection, m_generation, m_sessionListenRun;
     QSqlDatabase m_db;
+    bool m_legacyBridge;
     bool m_ready = false;
     mutable QString m_error;
 };
@@ -84,4 +89,6 @@ private:
     ScrobbleDeliveryPath m_deliveryPath;
     std::unique_ptr<ListenHistoryStore> m_legacy;
     std::unique_ptr<ScrobbleDeliveryStore> m_delivery;
+    std::unique_ptr<ScrobbleDeliveryStore> m_bridge;
+    bool m_bridgeReady = true;
 };

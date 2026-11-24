@@ -27,6 +27,9 @@ public:
     // In-process fixtures with independently managed profiles.
     static StoreGeneration select();
     void checkIsolatedProfile() const;
+    static QString legacyAdoptionAnchor(const AppPaths::Profile &profile, const QString &generation);
+    std::optional<AppPaths::Profile> legacyContinuityProfile() const;
+    QString legacySourceIdentity() const;
 
     std::shared_ptr<const muzaiten::domain::CorePath> selectedCore() const;
     std::shared_ptr<const muzaiten::domain::HistoryPath> selectedHistory() const { return m_selected; }

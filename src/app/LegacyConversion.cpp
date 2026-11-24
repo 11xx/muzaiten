@@ -10,6 +10,8 @@
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TypeId.h"
 #include "scanner/TagReader.h"
+#include "scrobble/ScrobbleDeliveryStore.h"
+#include "scrobble/ScrobbleDestination.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -1193,6 +1195,71 @@ void copyLibraryScope(const Capture &source, const QString &runtimeLibrary, cons
             " VALUES(?1,?2,0,?3,?4,?5)", path, name, roots.integer(2), roots.text(3), updated);
     }
     transaction.commit();
+}
+
+void stageDeliveryContinuity(const Capture &source, const LegacyPreparation &request, const QString &runtimeLibrary,
+    const StoreFile &deliveryFile, const CaptureOptions &options)
+{
+    const Database library(StorePaths::absolute(source.path(Store::Library)), false);
+    const Database history(StorePaths::absolute(source.path(Store::History)), false);
+    const Database runtime(StorePaths::absolute(runtimeLibrary), true);
+    const auto registryPath = request.workspace / ".legacy-lineage.sqlite";
+    StorePaths::checkDatabase(QFile::decodeName(registryPath.c_str()), request.workspace, true);
+    const Database registry(registryPath, false);
+    if (pragma(registry, "PRAGMA application_id") != 1297763394 ||
+        !Query(registry, "SELECT 1 FROM legacy_source WHERE identity=?1", request.sourceIdentity).next())
+        fail(CoreErrorCode::WrongOwner, "Legacy delivery assignments do not belong to this source");
+    const auto setting = [&](const QString &key) {
+        Query query(library, "SELECT value FROM app_settings WHERE key=?1", key.toStdString());
+        return query.next() ? QString::fromUtf8(query.text(0)) : QString();
+    };
+    Transaction configuration(runtime);
+    const auto saveSetting = [&](const QString &key, const QString &value) {
+        write(runtime, "INSERT INTO app_settings(key,value,updated_at) VALUES(?1,?2,CURRENT_TIMESTAMP)"
+            " ON CONFLICT(key) DO UPDATE SET value=excluded.value", key.toStdString(), value.toStdString());
+    };
+    ScrobbleDestinationConfig::save(saveSetting, ScrobbleDestinationConfig::load(setting));
+    saveSetting(QStringLiteral("scrobble.offline"), setting(QStringLiteral("scrobble.offline")));
+    runtime.exec("CREATE TABLE IF NOT EXISTS scrobbler_session_routes("
+                 "id TEXT PRIMARY KEY, backend TEXT NOT NULL, slot TEXT NOT NULL, account TEXT NOT NULL)");
+    if (Query(library, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scrobbler_session_routes'").next()) {
+        Query routes(library, "SELECT id,backend,slot,account FROM scrobbler_session_routes ORDER BY id");
+        while (routes.next()) {
+            checkCancelled(options.stopped);
+            write(runtime, "INSERT INTO scrobbler_session_routes VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO NOTHING",
+                routes.text(0), routes.text(1), routes.text(2), routes.text(3));
+        }
+    }
+    configuration.commit();
+
+    ScrobbleDeliveryStore delivery({deliveryFile, ScrobbleDeliveryStore::legacyGeneration});
+    if (!delivery.isOpen() || !delivery.beginBatch())
+        fail(CoreErrorCode::Storage, "Cannot open the private legacy delivery ledger");
+    const auto seed = [&](const Query &rows, const QString &destination, bool sent) {
+        checkCancelled(options.stopped);
+        Query assignment(registry, "SELECT id FROM assigned WHERE kind='listen' AND coordinate=?1",
+            coordinate("listen", rows.integer(0)));
+        if (!assignment.next()) fail(CoreErrorCode::WrongOwner, "A delivery has no assigned local listen");
+        const auto track = ListenHistoryStore::trackFromSnapshot(jsonObject(rows.text(2)));
+        if (!delivery.seedLegacy(rows.integer(0), rows.integer(1), track, destination, sent))
+            fail(CoreErrorCode::Storage, "Cannot record a legacy delivery obligation");
+        if (!delivery.setMetaValue(QStringLiteral("listen/") + QString::fromUtf8(assignment.text(0)),
+                QStringLiteral("legacy:") + QString::number(rows.integer(0))))
+            fail(CoreErrorCode::Storage, "Cannot record the legacy delivery's local listen");
+    };
+    Query observed(history, "SELECT l.id,l.listened_at,l.track_json,d.destination_id,d.sent"
+        " FROM listen_deliveries d JOIN listens l ON l.id=d.listen_id ORDER BY l.id,d.destination_id");
+    while (observed.next()) seed(observed, QString::fromUtf8(observed.text(3)), observed.integer(4) != 0);
+    if (!Query(history, "SELECT 1 FROM meta WHERE key='deliveriesMigratedFromLegacyFlags'").next()) {
+        for (const auto &[destination, flag] : {std::pair{"lastfm", "lastfm"}, {"listenbrainz", "listenbrainz"}}) {
+            Query rows(history, std::string("SELECT l.id,l.listened_at,l.track_json,l.sent_") + flag +
+                " FROM listens l WHERE l.owed_" + flag + " AND NOT EXISTS(SELECT 1 FROM listen_deliveries d"
+                " WHERE d.listen_id=l.id AND d.destination_id=?1)", std::string_view(destination));
+            while (rows.next()) seed(rows, QString::fromLatin1(destination), rows.integer(3) != 0);
+        }
+    }
+    if (!delivery.setMetaValue(QStringLiteral("source"), source.originIdentity()) || !delivery.commitBatch())
+        fail(CoreErrorCode::Storage, "Cannot commit the private legacy delivery ledger");
 }
 
 } // namespace LegacySource

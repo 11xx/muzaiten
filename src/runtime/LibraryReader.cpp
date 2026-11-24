@@ -53,7 +53,10 @@ public:
         if (!paths.history.isEmpty() && !history->isOpen()) {
             throw std::runtime_error(history->lastError().toStdString());
         }
-        if (!paths.delivery.isEmpty()) {
+        if (paths.delivery.legacyBridge && !paths.history.isEmpty() &&
+            !history->bindBridgedDeliveries(paths.delivery.file.path()))
+            throw std::runtime_error("Could not read the legacy delivery ledger");
+        if (!paths.delivery.generation.isEmpty()) {
             delivery = std::make_unique<ScrobbleDeliveryStore>(paths.delivery);
             if (!delivery->isOpen()) throw std::runtime_error(delivery->lastError().toStdString());
         }
@@ -162,7 +165,7 @@ QList<ListenHistoryStore::HistoryRow> LibraryReader::Stores::historyRows(int lim
                         musicdata::decodeRecord((*recording)->body), "title")));
             }
         }
-        if (delivery && row.locallyRecorded) row.deliveries = delivery->deliveries(row.listenId);
+        if (delivery) row.deliveries = delivery->deliveries(row.listenId);
         rows.push_back(std::move(row));
     }
     return rows;
@@ -180,7 +183,7 @@ int LibraryReader::Stores::totalListens() const
 
 int LibraryReader::Stores::deliveryCount(const QString &destination, bool sent) const
 {
-    if (delivery) return delivery->count(destination, sent);
+    if (delivery) return delivery->countWithLegacy(destination, sent);
     return sent ? history.sentCount(destination) : history.pendingCount(destination);
 }
 

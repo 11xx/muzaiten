@@ -294,6 +294,7 @@ set(MUZAITEN_SOURCES
     src/ui/MainWindow.cpp
     src/ui/RecoveryFolderDialog.cpp
     src/ui/CheckpointRestoreDialog.cpp
+    src/ui/LegacyAdoptionDialog.cpp
     src/ui/ScanController.cpp
     src/ui/ScrobblersPanel.cpp
     src/ui/ScrobblingDialog.cpp
@@ -781,6 +782,7 @@ set(MUZAITEN_UI_APP_SOURCES
     src/ui/MainWindow.cpp
     src/ui/RecoveryFolderDialog.cpp
     src/ui/CheckpointRestoreDialog.cpp
+    src/ui/LegacyAdoptionDialog.cpp
     src/ui/PlayerBar.cpp
     src/ui/QueueSnapshotStore.cpp
     src/ui/RadioCustomizationDialog.cpp

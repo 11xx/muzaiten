@@ -109,7 +109,7 @@ public:
             openVaultPrompt(m_client, this, false, QStringLiteral("scrobble"));
         });
         connect(m_lock, &QPushButton::clicked, this, [this] {
-            m_client.post([](AppCore &core) { core.extensionHost()->lockSecretVault(); });
+            m_client.post([](AppCore &core) { core.scrobbleSecrets().lockVault(); });
         });
         connect(&m_client, &CoreClient::scrobbleCredentialsChanged, this, [this](const QString &id) {
             if (id.isEmpty() || id == m_id) refresh();
@@ -142,7 +142,7 @@ private:
     {
         const auto revision = ++m_revision;
         m_client.post([id = m_id, owner = QPointer<CredentialsDialog>(this), revision](AppCore &core) {
-            const auto vault = core.extensionHost()->secretVaultState();
+            const auto vault = core.scrobbleSecrets().vaultState();
             core.scrobbleCredentialStatus(id, [owner, vault, revision](ScrobbleSessions::Status status) {
                 if (!owner) return;
                 QMetaObject::invokeMethod(owner, [owner, vault, status, revision] {

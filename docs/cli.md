@@ -20,6 +20,11 @@ when the transport reports it.
 
 ## Inspect a legacy library
 
+The isolated desktop offers **Settings → Legacy library adoption…**. The
+player closes before the adoption dialog opens. To open the dialog directly
+with your player already closed, use `muzaiten --state-root /path/to/profile
+--legacy-adoption`. The dialog uses the same offline operations as the CLI.
+
 Close Muzaiten and tools that might access its databases. Run the offline
 inspection against your legacy profile or a verified copy you own. Use
 a writable local filesystem so the inspection can take SQLite file locks.
@@ -114,17 +119,20 @@ Use the same arguments with `rollback` to restore the legacy selection.
 Edits made after adoption remain in the retained Core and History
 generation. Open it by setting `MUZAITEN_STORE_GENERATION` to its exact ID.
 Use `resume` with the same arguments to select it again when the reviewed
-legacy cut and media observations still match. A repeated `confirm` after
-rollback reports the rollback. One bridge adoption is supported per
-installation. To recover an adopted library from a checkpoint, use
-`checkpoint restore` with a fresh profile.
+legacy cut and media observations still match. When the legacy library has
+changed, inspect it and pass the new digest as `--current-source SHA256`
+alongside the original review arguments. Any changes made in the legacy
+library since rollback stay there. The desktop offers **Open saved review…**
+and **Review resume…** for this journey. A repeated `confirm` after rollback
+reports the rollback. One bridge adoption is supported per installation.
 
 The adopted runtime starts with its own library and settings databases.
 It keeps the visible library roots and waits for an explicit scan before
-qualifying media placement. The original configuration and credentials
-stay with the legacy runtime.
-Delivery remains dormant. `legacy-bridge facts` shows retained album
-ratings and aggregate provider play counts, with an evidence ID for paging.
+qualifying media placement. Confirmed adoption retains the installation's
+scrobbler destinations and follows its existing private credential routes.
+The shared installation ledger preserves acknowledgements across rollback
+and resume. `legacy-bridge facts` shows retained album ratings and aggregate
+provider play counts, with an evidence ID for paging.
 
 ## Transport and queue
 
@@ -742,6 +750,11 @@ link, and foreign listeners remain strictly separate. Activation refuses with
 exit status 4 while a running `muzaiten` instance holds `state/muzaiten.lock`
 or a coordinator holds the prior generation lease, and refuses stale
 confirmations whose `PRIOR_GENERATION` no longer matches `selected.cbor`.
+For a legacy adoption, add `--bridge-successor` with the `legacy_adoption`
+generation returned by the used-installation preview. The new generation
+keeps the local delivery ledger and the prior generation keeps its edits.
+The successor has its own recovery-folder choice. Legacy rollback and
+resume require their original selector and refuse to replace a successor.
 An exact retry with the same pinned arguments and `OPERATION_ID` replays the
 published activation receipt. Open the activated generation in an isolated
 process by setting `MUZAITEN_STATE_ROOT` to the profile and

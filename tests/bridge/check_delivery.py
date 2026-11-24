@@ -1,0 +1,237 @@
+"""Exercise the ordinary legacy and selected workers against loopback."""
+from collections import Counter
+from contextlib import closing, contextmanager
+import http.server
+import json
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_cutover as cutover
+
+prep = cutover.prep
+AUTHORITY = Path(sys.argv.pop(1)).resolve()
+STAMP = 1700000000
+IDS = [f"00000000-0000-4000-8000-{i:012}" for i in range(1, 5)]
+ACCOUNTS = {f"private-fixture-{name}": str(name) for name in (*range(4), "rotated")}
+
+
+def wait_for(predicate):
+    until = time.monotonic() + 15
+    while time.monotonic() < until:
+        result = predicate()
+        if result:
+            return result
+        time.sleep(0.04)
+    raise AssertionError("Delivery or selected runtime did not reach the expected state")
+
+
+@contextmanager
+def loopback(first_reply=None):
+    events = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            body = json.loads(raw)
+            token = self.headers.get("Authorization", "").removeprefix("Token ")
+            account = ACCOUNTS.get(token, "unrecognized")
+            events.extend((self.path, account, row["listened_at"]) for row in body["payload"])
+            if first_reply is not None and len(events) == 1:
+                first_reply.wait(timeout=15)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"status":"ok"}')
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as service:
+        worker = threading.Thread(target=service.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield service.server_port, events
+        finally:
+            service.shutdown()
+            worker.join(timeout=5)
+
+
+@contextmanager
+def runtime(case, env, selected=None, crash=False):
+    with subprocess.Popen([prep.APP], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as app:
+        def active():
+            assert app.poll() is None, "Native app exited during startup"
+            status = subprocess.run([prep.CTL, "--json", "status"], env=env, capture_output=True, timeout=6)
+            return status.returncode == 0 and json.loads(status.stdout)
+        try:
+            status = wait_for(active)
+            if selected:
+                unittest.TestCase().assertEqual(status.get("generation"), selected)
+            yield app
+        finally:
+            if app.poll() is None:
+                app.kill() if crash else app.terminate()
+            app.communicate(timeout=18)
+
+
+def source_routes(case, port):
+    document = {"version": 1, "destinations": [
+        {"id": target, "name": "Same name" if i < 2 else f"Unavailable {i}",
+         "apiRoot": f"http://127.0.0.1:{port}/service-{i}/1", "enabled": True, "type": "listenbrainz"}
+        for i, target in enumerate(IDS)]}
+    with prep.connect(case.library) as db, db:
+        db.execute("INSERT INTO app_settings VALUES('scrobble.destinations',?,'2026-01-01')", (json.dumps(document),))
+        for i, target in enumerate(IDS):
+            key = f"scrobble.destination.{target}.token"
+            db.execute("INSERT INTO app_settings VALUES(?,?,'2026-01-01')", (key, f"private-fixture-{i}"))
+        db.execute("CREATE TABLE scrobbler_session_routes(id TEXT PRIMARY KEY, backend TEXT NOT NULL,"
+                   " slot TEXT NOT NULL, account TEXT NOT NULL)")
+        db.executemany("INSERT INTO scrobbler_session_routes VALUES(?,?,?,?)", [
+            (IDS[2], "session-memory", "initial", "retained-private-label"),
+            (IDS[3], "disconnected", "initial", ""),
+        ])
+
+
+def add_listen(case, row, targets):
+    display = {"title": f"Synthetic listen {row}", "artist": "Fixture", "durationMs": 100000}
+    with prep.connect(case.history) as db, db:
+        db.execute("INSERT INTO listens(id,listened_at,title,artist,path,duration_ms,track_json) VALUES(?,?,?,'Fixture',?,100000,?)",
+                   (row, STAMP + row, display["title"], prep.legacy_fixture.track(1), json.dumps(display)))
+        db.executemany("INSERT INTO listen_deliveries VALUES(?,?,0)", [(row, target) for target in targets])
+
+
+def states(file, *, legacy=False):
+    with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True)) as db:
+        if legacy:
+            return dict((target, sent) for target, sent in db.execute(
+                "SELECT destination_id,sent FROM listen_deliveries WHERE listen_id=31"))
+        return {(listen, target): (ready, sent) for listen, target, ready, sent in db.execute(
+            "SELECT listen_id,destination_id,ready,sent FROM scrobble_delivery"
+            " WHERE generation_id='legacy-installation'")}
+
+
+class LegacyDelivery(unittest.TestCase):
+    def test_unknown_reply_remains_pending(self):
+        release = threading.Event()
+        with cutover.LegacyCutover().fixture() as case, loopback(release) as (port, events):
+            source_routes(case, port)
+            old_key = f"scrobble.destination.{IDS[0]}.token"
+            case.run_cli(sys.executable, "-c", """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("PRAGMA journal_mode=WAL")
+db.execute("PRAGMA wal_autocheckpoint=0")
+db.execute("UPDATE app_settings SET value='private-fixture-rotated' WHERE key=?", (sys.argv[2],))
+db.commit()
+os._exit(0)
+""", case.library, old_key)
+            with closing(sqlite3.connect(case.library.as_uri() + "?immutable=1", uri=True)) as main:
+                self.assertEqual(main.execute("SELECT value='private-fixture-rotated' FROM app_settings WHERE key=?",
+                                              (old_key,)).fetchone(), (0,))
+            add_listen(case, 32, IDS[:1])
+            before = case.originals()
+            generation = case.prepare("unknown-reply")["generation"]
+            case.cutover("confirm")
+            ledger = case.data / "generations" / generation / "bridge-runtime/state/scrobble-delivery.sqlite"
+            try:
+                with runtime(case, case.selected(), generation, crash=True):
+                    wait_for(lambda: len(events) == 1)
+                    self.assertEqual(states(ledger)["legacy:32", IDS[0]], (1, 0))
+            finally:
+                release.set()
+            with runtime(case, case.selected(), generation):
+                wait_for(lambda: states(ledger)["legacy:32", IDS[0]] == (1, 1))
+            self.assertEqual(events, [("/service-0/1/submit-listens", "rotated", STAMP + 32)] * 2)
+            self.assertEqual(case.originals(), before)
+
+    def test_restart_rollback_and_portable_refusal(self):
+        with cutover.LegacyCutover().fixture() as case, loopback() as (port, events):
+            source_routes(case, port)
+            add_listen(case, 31, IDS[:1])
+            with runtime(case, case.env):
+                wait_for(lambda: states(case.history, legacy=True).get(IDS[0]) == 1)
+            self.assertEqual(events, [("/service-0/1/submit-listens", "0", STAMP + 31)])
+            add_listen(case, 32, IDS)
+            before = case.originals()
+            receipt = case.prepare("continuity")
+            generation = receipt["generation"]
+            self.assertEqual(case.cutover("confirm")["delivery"], "local-ledger")
+            self.assertEqual(case.originals(), before)
+            ledger = case.data / "generations" / generation / "bridge-runtime/state/scrobble-delivery.sqlite"
+            with runtime(case, case.selected(), generation, crash=True):
+                wait_for(lambda: all(states(ledger).get(("legacy:32", target)) == (1, 1) for target in IDS[:2]))
+            expected = Counter((f"/service-{i}/1/submit-listens", str(i), STAMP + row)
+                               for i, row in ((0, 31), (0, 32), (1, 32)))
+            self.assertEqual(Counter(events), expected)
+            observed = states(ledger)
+            self.assertEqual([observed["legacy:32", target] for target in IDS[2:]], [(1, 0), (1, 0)])
+            with runtime(case, case.selected(), generation):
+                contender = dict(case.env, MUZAITEN_BRIDGE_DELIVERY_FIXTURE=str(case.root))
+                case.run_cli(AUTHORITY, "competingOwner", env=contender)
+                time.sleep(0.5)
+            self.assertEqual(Counter(events), expected)
+            self.assertEqual(case.originals(), before)
+            case.cutover("rollback")
+            with runtime(case, case.env):
+                time.sleep(0.5)
+            self.assertEqual(Counter(events), expected)
+            old = case.source_digest
+            current = case.digest()
+            resumed = case.run_cli(*case.command, "resume", case.workspace, case.operation, old,
+                receipt["preparation_digest"], "--prior", "legacy", "--current-source", current)
+            self.assertEqual(json.loads(resumed.stdout)["selected"], generation)
+
+            carrier = case.root.parent / "history.mhm"
+            case.run_cli(prep.CTL, "export", "history", receipt["listener"], carrier, env=case.selected())
+            for token in [f"private-fixture-{i}".encode() for i in range(4)]:
+                self.assertNotIn(token, carrier.read_bytes())
+            with cutover.LegacyCutover().fixture() as foreign:
+                unrelated = foreign.prepare("foreign")
+                other = Path(unrelated["output"])
+                env = dict(foreign.selected(unrelated["generation"]), MUZAITEN_STATE_ROOT=str(other))
+                foreign.run_cli(prep.CTL, "import", carrier, env=env)
+                with runtime(foreign, env, unrelated["generation"]):
+                    time.sleep(0.5)
+            duplicate = case.root.parent / "clone"
+            shutil.copytree(case.root, duplicate)
+            copy_env = dict(case.selected(), MUZAITEN_STATE_ROOT=str(duplicate))
+            refused = subprocess.run([prep.APP, "--check-storage"], env=copy_env, capture_output=True, timeout=12)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertEqual(Counter(events), expected)
+
+    def test_owned_vault(self):
+        with cutover.LegacyCutover().fixture() as case, loopback() as (port, events):
+            source_routes(case, port)
+            with prep.connect(case.library) as db, db:
+                db.execute("INSERT INTO app_settings VALUES('scrobble.offline','true','2026-01-01')")
+            seed = dict(case.env, MUZAITEN_BRIDGE_DELIVERY_FIXTURE=str(case.root))
+            case.run_cli(AUTHORITY, "seed", env=seed)
+            add_listen(case, 32, IDS[1:2])
+            before = case.originals()
+            generation = case.prepare("vault")["generation"]
+            case.cutover("confirm")
+            selected = dict(seed, MUZAITEN_STORE_GENERATION="selected")
+            ledger = case.data / "generations" / generation / "bridge-runtime/state/scrobble-delivery.sqlite"
+            with runtime(case, case.selected(), generation):
+                time.sleep(0.4)
+            self.assertEqual(events, [])
+            self.assertEqual(states(ledger)["legacy:32", IDS[1]], (1, 0))
+            case.run_cli(AUTHORITY, "lockedAndRotate", env=selected)
+            self.assertEqual(events, [("/service-1/1/submit-listens", "rotated", STAMP + 32)])
+            case.run_cli(AUTHORITY, "disconnected", env=selected)
+            with runtime(case, case.selected(), generation):
+                time.sleep(0.4)
+            self.assertEqual(events, [("/service-1/1/submit-listens", "rotated", STAMP + 32)])
+            self.assertEqual(case.originals(), before)
+
+
+if __name__ == "__main__":
+    unittest.main()

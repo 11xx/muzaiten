@@ -103,6 +103,7 @@ struct CheckpointRestorePreview {
     std::uint64_t priorListens = 0;
     std::uint64_t sourceListens = 0;
     std::uint64_t mergedListens = 0;
+    std::string legacyAdoption;
 };
 
 struct ActivateCheckpointRestore {
@@ -114,6 +115,7 @@ struct ActivateCheckpointRestore {
     std::string listener;
     ListenerReconciliation reconciliation = ListenerReconciliation::None;
     bool acceptPrefix = false;
+    std::string legacyAdoption = {};
 };
 
 struct CheckpointActivationOutcome {

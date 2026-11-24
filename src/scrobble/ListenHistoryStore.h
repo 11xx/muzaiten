@@ -203,6 +203,7 @@ public:
     // order). Delivery is per destination throughout: one destination's backlog,
     // failures, or removal never touch another's.
     QList<Listen> unsent(const QString &destinationId, int limit) const;
+    bool bindBridgedDeliveries(const QString &file);
     int pendingCount(const QString &destinationId) const;
     int sentCount(const QString &destinationId) const;
     int totalCount() const;
@@ -266,5 +267,6 @@ private:
     QString m_connectionName;
     QSqlDatabase m_db;
     bool m_ready = false;
+    bool m_bridgedDeliveries = false;
     mutable QString m_lastError;
 };
