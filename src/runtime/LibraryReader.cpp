@@ -1,6 +1,7 @@
 #include "runtime/LibraryReader.h"
 #include "runtime/LocalCatalogue.h"
 
+#include "app/LegacyConversion.h"
 #include "db/AsyncStoreWorker.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
@@ -602,6 +603,7 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                 playlists = requireRead(core.playlists());
             }
             const auto roots = includeItems ? configuredLocalRoots(owned.library, {}) : std::nullopt;
+            LegacySource::PlaybackWitnesses bridge(*path);
             DirectoryBudget budget;
             for (const auto &[row, header, count] : playlists) {
                 if (cancelled()) return;
@@ -643,16 +645,22 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                     item.status = status == "unresolved" ? PlaylistItemStatus::Pending : PlaylistItemStatus::Missing;
                     if (status == "resolved") {
                         Track track;
-                        const auto canonical = requireRead(core.resolvePlaylistRecording(item.recordingId.toStdString(),
-                            item.boundSourceId.toStdString(), roots, [&](const LocalDirectoryFile &file) {
-                                const auto displayPath = representablePath(file.path);
-                                if (displayPath.isEmpty()) return;
-                                budget.accept(sizeof(Track) + 6 * displayPath.size() + std::max<qint64>(0, file.archiveSize));
-                                track = projectLocalFile(file, displayPath).first;
-                                auto &identity = track.localCatalogue.emplace();
-                                identity.recording = item.recordingId;
-                                identity.observedRecording = QString::fromUtf8(file.recording.data(), file.recording.size());
-                            }, cancelled));
+                        const auto project = [&](const LocalDirectoryFile &file) {
+                            const auto displayPath = representablePath(file.path);
+                            if (displayPath.isEmpty()) return;
+                            budget.accept(sizeof(Track) + 6 * displayPath.size() + std::max<qint64>(0, file.archiveSize));
+                            track = projectLocalFile(file, displayPath).first;
+                            auto &identity = track.localCatalogue.emplace();
+                            identity.recording = item.recordingId;
+                            identity.observedRecording = QString::fromUtf8(file.recording.data(), file.recording.size());
+                        };
+                        const auto recording = item.recordingId.toStdString();
+                        const auto file = item.boundSourceId.toStdString();
+                        const auto original = textMember(body, "connection").empty() &&
+                            bridge.visitOriginal(core, recording, file, roots, project) && track.localFile;
+                        const auto canonical = original
+                            ? requireRead(core.canonical(AliasRelation::SameAs, recording)).canonical
+                            : requireRead(core.resolvePlaylistRecording(recording, file, roots, project, cancelled));
                         const auto canonicalId = QString::fromStdString(canonical);
                         track.queueOccurrenceBody = item.coreBody;
                         applyLocalRating(core, track, canonicalId, cancelled);

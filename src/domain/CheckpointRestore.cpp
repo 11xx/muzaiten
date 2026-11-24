@@ -1472,7 +1472,7 @@ CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &command,
 
 CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, LegacyCutover action,
     const QString &digest, const fs::path &publicationScratch, const LegacyPairFence &fence, const LegacyRecheck &recheck,
-    const PrepareLegacyRuntime &initializeRuntime, const PortableStop &stop)
+    const PrepareLegacyRuntime &initializeRuntime, const PrepareLegacyRuntime &retainPlayback, const PortableStop &stop)
 {
     return storeResult([&] {
         checkOperationId(command.operation);
@@ -1550,6 +1550,7 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
             (rollback && action == LegacyCutover::Resume);
         const bool revert = selected && action == LegacyCutover::Rollback;
         bool replayed = !publish && !revert;
+        const auto runtime = profileAt(generationDir / "bridge-runtime");
         if (!replayed) {
             if (initial) checkPreparedFootprint(held.fd, moved);
             const auto targetOwner = moved ? owner : GenerationLease::acquire(target.corePath(), true);
@@ -1569,7 +1570,6 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
                     sync(parent.fd);
                 }
                 if (initial) {
-                    const auto runtime = profileAt(generationDir / "bridge-runtime");
                     for (const auto &path : {runtime.root, runtime.data, runtime.state, runtime.cache, runtime.config}) {
                         const auto native = StorePaths::absolute(path);
                         if (StorePaths::resolvedPath(path) != native)
@@ -1580,6 +1580,7 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
                         sync(fd.fd);
                     }
                     initializeRuntime(runtime);
+                    retainPlayback(runtime);
                     syncTree(StorePaths::absolute(runtime.root), stop);
                     sync(held.fd);
                 }
@@ -1591,6 +1592,9 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
                     ioFailure("Cannot change the legacy generation selector");
                 sync(parent.fd);
             });
+        } else if (selected && action == LegacyCutover::Confirm) {
+            recheck({});
+            retainPlayback(runtime);
         }
         const bool active = (selected && !revert) || publish;
         return QJsonObject{{"ok", true}, {"generation", receipt["generation"]}, {"replayed", replayed},

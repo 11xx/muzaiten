@@ -454,6 +454,8 @@
 - A directory read error reports the affected path and allows readable files
   to finish indexing. Playing a pending Library Explorer file reads its
   metadata and starts the selected file after verification.
+- Migrated local playlist and queue entries can use their verified original
+  files while retaining their ratings, listens, and occurrence IDs.
 
 - Legacy library preparation can stage up to 2 GiB of converted records on disk
   and preserves entries written as approximate matches by the playlist database.

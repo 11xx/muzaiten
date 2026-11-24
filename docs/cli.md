@@ -120,6 +120,13 @@ moves the pair into the source profile and publishes its selection. Keep
 the workspace receipt for retry and rollback. Repeat the command after a
 lost reply to discover the selection.
 
+Confirmation retains playback evidence privately for previously scanned
+files in enabled legacy library roots. The native file must match the
+legacy size and modification time, and its change time must precede the
+recorded legacy scan. Repeating `confirm` on an active adoption can recover
+this evidence from the same reviewed cut. A current successful scan must
+also verify the file before a migrated occurrence can use it.
+
 Use the same arguments with `rollback` to restore the legacy selection.
 Edits made after adoption remain in the retained Core and History
 generation. Open it by setting `MUZAITEN_STORE_GENERATION` to its exact ID.

@@ -902,6 +902,34 @@ CoreResult<void> CoreStore::visitLocalFile(std::string_view path, const FilePlac
     });
 }
 
+CoreResult<void> CoreStore::visitCapturedLocalFile(std::string_view path, const ScanReadWitness &witness,
+    const std::function<void(const LocalDirectoryFile &)> &visit) const
+{
+    return storeResult([&] {
+        if (!db || db->version < bindingSchemaVersion) return;
+        checkScanPath(path, true);
+        const auto fileSql = directoryFileSql(db->version);
+        const auto select = fileSql.columns + R"(FROM ops_file_root r
+            CROSS JOIN ops_file_placement p ON p.root=r.root
+            JOIN identity i ON i.rid=p.file_rid JOIN ops_file_capture c ON )" + fileSql.captureJoin
+            + " WHERE r.absolute_path=?1 AND p.relative_path=?2 AND c.archive_size>0 AND "
+            + std::string(eligiblePlacement) + " AND " + std::string(availableRoot);
+        for (auto slash = path.rfind('/'); slash != path.npos; slash = slash ? path.rfind('/', slash - 1) : path.npos) {
+            Query row(db->sql, select, path.substr(0, slash ? slash : 1), path.substr(slash + 1));
+            if (!row.next() || row.text(14).empty()) continue;
+            const auto captured = storedFileWitness(row, 10, witness.signature);
+            if (captured != witness) continue;
+            bool found = false;
+            visitDirectoryFile(row, path, [&](const LocalDirectoryFile &file) {
+                if (file.observed != witness) return;
+                found = true;
+                visit(file);
+            });
+            if (found) return;
+        }
+    });
+}
+
 CoreResult<std::optional<CoreQueueDocument>> CoreStore::currentQueue() const
 {
     return storeResult([&]() -> std::optional<CoreQueueDocument> {

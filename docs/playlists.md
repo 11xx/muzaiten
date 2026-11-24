@@ -36,6 +36,11 @@ a scan captures an eligible file for that recording.
 Play, Add to queue and Play next use current local file selections.
 Changes to the player queue are independent of the playlist.
 
+An adopted legacy playlist or queue can play its original local file when
+the installation retained evidence for the original binding and a current
+scan verifies that file. The occurrence and its recording rating keep their
+original identities. A replaced file at the same path needs its own binding.
+
 ### Portable files in an isolated generation
 
 Choose **Import portable data…** in the playlist selector or empty item

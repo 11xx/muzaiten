@@ -177,7 +177,11 @@ int runLegacyBridge(QStringList arguments, bool json)
                 [&] { return LegacySource::convert(*source, command, options); }, fence, options.stopped)
                 : selectLegacyPair(command, *action, reviewed,
                     StorePaths::absolute(QFileInfo(source->path(LegacySource::Store::Library)).absolutePath()),
-                    fence, recheck, initialize, options.stopped);
+                    fence, recheck, initialize,
+                    [&](const AppPaths::Profile &runtime) {
+                        LegacySource::retainPlaybackWitnesses(*source, command, runtime, options);
+                        source->recheck();
+                    }, options.stopped);
             if (!prepared) return abort(QString::fromStdString(prepared.error().detail));
             QTextStream(stdout) << QJsonDocument(*prepared).toJson(json ? QJsonDocument::Compact : QJsonDocument::Indented)
                 << '\n';

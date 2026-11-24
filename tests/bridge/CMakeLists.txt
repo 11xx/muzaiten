@@ -32,3 +32,14 @@ add_test(NAME test_legacy_delivery
         "$<TARGET_FILE:muzaitenctl>" "$<TARGET_FILE:muzaiten>" "${MUZAITEN_MUSICDATA_CONTRACT}"
         "$<TARGET_FILE:test_legacy_delivery_authority>")
 set_tests_properties(test_legacy_delivery PROPERTIES TIMEOUT 110 LABELS publication)
+
+add_executable(test_migrated_playback_caller migrated_playback.cpp)
+target_include_directories(test_migrated_playback_caller PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
+target_link_libraries(test_migrated_playback_caller PRIVATE muzaiten_runtime muzaiten_domain Qt6::Test)
+target_compile_features(test_migrated_playback_caller PRIVATE cxx_std_26)
+
+add_test(NAME test_migrated_playback
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_migrated_playback.py"
+        "$<TARGET_FILE:muzaitenctl>" "$<TARGET_FILE:muzaiten>" "${MUZAITEN_MUSICDATA_CONTRACT}"
+        "$<TARGET_FILE:test_migrated_playback_caller>")
+set_tests_properties(test_migrated_playback PROPERTIES TIMEOUT 90 LABELS publication)

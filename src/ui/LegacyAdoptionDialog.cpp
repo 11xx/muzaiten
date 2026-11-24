@@ -131,7 +131,7 @@ Dialog::Dialog(AppPaths::Profile appProfile) : profile(std::move(appProfile))
     fields->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     choose = new QPushButton(u"Choose workspace…"_s, this);
     chooseMedia = new QPushButton(u"Choose media root…"_s, this);
-    workspaceLabel = new QLabel(u"Choose a folder for the review and its receipts."_s, this);
+    workspaceLabel = new QLabel(u"Choose a directory for the review and its receipts."_s, this);
     mediaLabel = new QLabel(u"Optional for guarded tag reads"_s, this);
     for (auto *item : {workspaceLabel, mediaLabel}) {
         item->setTextFormat(Qt::PlainText);
@@ -354,7 +354,9 @@ void Dialog::finish(const QString &verb, int exit)
         const auto selected = report.value(u"selected"_s).toString();
         status->setText(selected == u"legacy"_s
             ? u"Legacy library selected. Edits remain in generation %1."_s.arg(output)
-            : u"Generation %1 is selected. Open it to continue."_s.arg(selected));
+            : verb == u"confirm"_s
+                ? u"Library adopted. Open it and scan your music directories to verify local files for playback."_s
+                : u"Generation %1 is selected. Open it to continue."_s.arg(selected));
     }
     updateButtons();
 }

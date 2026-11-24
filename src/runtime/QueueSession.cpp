@@ -1,4 +1,5 @@
 #include "runtime/QueueSession.h"
+#include "app/LegacyConversion.h"
 #include "domain/DomainCoordinator.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/ReaderRules.h"
@@ -419,10 +420,32 @@ std::optional<SourceOccurrence> sourceOccurrence(const Track &track)
     return result;
 }
 
-QString selectCoreFile(CoreStore &core, const std::shared_ptr<const SourceIndex> &index,
+QString selectCoreFile(CoreStore &core, LegacySource::PlaybackWitnesses &bridge,
+    const std::shared_ptr<const SourceIndex> &index,
     const std::optional<std::vector<std::string>> &roots, const SourceOccurrence &occurrence,
     const SourcePreferences &preferences, Track *hydrated = nullptr)
 {
+    QString selected;
+    const auto project = [&](const LocalDirectoryFile &file) {
+        selected = LocalCatalogue::representablePath(file.path);
+        if (hydrated && !selected.isEmpty()) {
+            const auto source = LocalCatalogue::projectLocalFile(file, selected).first;
+            hydrated->path = selected;
+            hydrated->missing = false;
+            hydrated->localFile = source.localFile;
+            hydrated->codec = source.codec;
+            hydrated->sampleRateHz = source.sampleRateHz;
+            hydrated->bitDepth = source.bitDepth;
+            hydrated->bitrateKbps = source.bitrateKbps;
+            hydrated->channels = source.channels;
+            hydrated->rating0To100 = source.rating0To100;
+            hydrated->effectiveRating0To100 = source.effectiveRating0To100;
+        }
+    };
+    if (occurrence.original && !occurrence.original->connection && !occurrence.pinnedRelease &&
+        bridge.visitOriginal(core, occurrence.recording, occurrence.original->id, roots, project) && !selected.isEmpty())
+        return selected;
+
     SourceAvailability availability;
     const SourceWindow window{occurrence, {}, {}};
     while (const auto decision = decideSources(index, window, availability, preferences).front()) {
@@ -430,24 +453,11 @@ QString selectCoreFile(CoreStore &core, const std::shared_ptr<const SourceIndex>
         const auto &id = decision->actual->accepted.id;
         const auto *local = std::get_if<LocalSourceAddress>(&decision->actual->address);
         if (!local) break;
-        QString selected;
+        selected.clear();
         const auto canonical = core.resolvePlaylistRecording(occurrence.recording, id, roots,
             [&](const LocalDirectoryFile &file) {
                 if (file.id != id || file.path != local->locator || !file.archiveSize) return;
-                selected = LocalCatalogue::representablePath(file.path);
-                if (hydrated && !selected.isEmpty()) {
-                    const auto source = LocalCatalogue::projectLocalFile(file, selected).first;
-                    hydrated->path = selected;
-                    hydrated->missing = false;
-                    hydrated->localFile = source.localFile;
-                    hydrated->codec = source.codec;
-                    hydrated->sampleRateHz = source.sampleRateHz;
-                    hydrated->bitDepth = source.bitDepth;
-                    hydrated->bitrateKbps = source.bitrateKbps;
-                    hydrated->channels = source.channels;
-                    hydrated->rating0To100 = source.rating0To100;
-                    hydrated->effectiveRating0To100 = source.effectiveRating0To100;
-                }
+                project(file);
             }, {});
         if (canonical && !selected.isEmpty()) return selected;
         availability.unavailableLocalFiles.insert(id);
@@ -455,14 +465,15 @@ QString selectCoreFile(CoreStore &core, const std::shared_ptr<const SourceIndex>
     return {};
 }
 
-Track hydrateQueueTrack(CoreStore &core, const std::shared_ptr<const SourceIndex> &index,
+Track hydrateQueueTrack(CoreStore &core, LegacySource::PlaybackWitnesses &bridge,
+    const std::shared_ptr<const SourceIndex> &index,
     const std::optional<std::vector<std::string>> &roots, const Value &body, const SourcePreferences &preferences)
 {
     auto track = queueOccurrenceTrack(body);
     const bool extensionMedia = isExtensionMedia(track.path);
     if (!extensionMedia) track.missing = true;
     if (const auto occurrence = sourceOccurrence(track)) {
-        selectCoreFile(core, index, roots, *occurrence, preferences, &track);
+        selectCoreFile(core, bridge, index, roots, *occurrence, preferences, &track);
         auto &identity = track.localCatalogue.emplace();
         identity.recording = QString::fromStdString(occurrence->recording);
         if (const auto group = index ? index->find(occurrence->recording) : nullptr)
@@ -787,7 +798,9 @@ QString QueueSession::corePlaybackPath(const Track &track) const
         return checked ? selected : QString{};
     }
     auto core = CoreStore::open(m_core->ratingCorePath());
-    return core ? selectCoreFile(*core, m_core->sourceIndex(), m_coreSourceRoots, *occurrence, sourcePreferences(m_state)) : QString{};
+    LegacySource::PlaybackWitnesses bridge(m_core->ratingCorePath());
+    return core ? selectCoreFile(*core, bridge, m_core->sourceIndex(), m_coreSourceRoots, *occurrence,
+        sourcePreferences(m_state)) : QString{};
 }
 
 // The persisted queue lives in two settings. `queue.state` holds the tracks and
@@ -856,8 +869,9 @@ void QueueSession::loadQueueState()
             QVector<Track> tracks;
             const auto index = m_core->sourceIndex();
             const auto preferences = sourcePreferences(m_state);
+            LegacySource::PlaybackWitnesses bridge(m_core->ratingCorePath());
             for (const auto &row : (*current)->occurrences)
-                tracks.append(hydrateQueueTrack(*core, index, m_coreSourceRoots, row.body, preferences));
+                tracks.append(hydrateQueueTrack(*core, bridge, index, m_coreSourceRoots, row.body, preferences));
             m_player.resetQueue(tracks, static_cast<int>(meta.currentIndex), static_cast<int>(meta.playNextIndex));
             for (const auto &track : m_player.queue()) m_knownCoreOccurrences.insert(track.queueOccurrenceId);
             m_saveTimer->stop();
@@ -1138,8 +1152,9 @@ void QueueSession::restoreSnapshot(const QJsonObject &snapshot, const QString &s
         QVector<Track> restored;
         const auto sources = m_core->sourceIndex();
         const auto preferences = sourcePreferences(m_state);
+        LegacySource::PlaybackWitnesses bridge(m_core->ratingCorePath());
         for (const auto &row : (*document)->occurrences) {
-            auto track = hydrateQueueTrack(*core, sources, m_coreSourceRoots, row.body, preferences);
+            auto track = hydrateQueueTrack(*core, bridge, sources, m_coreSourceRoots, row.body, preferences);
             track.queueOccurrenceId.clear();
             restored.append(std::move(track));
         }

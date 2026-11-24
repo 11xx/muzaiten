@@ -308,6 +308,8 @@ public:
         const LocalDirectoryVisitor &visit, const std::function<bool()> &cancelled = {}) const;
     CoreResult<void> visitLocalFile(std::string_view path, const FilePlacementHandle &file,
         const std::function<void(const LocalDirectoryFile &)> &visit) const;
+    CoreResult<void> visitCapturedLocalFile(std::string_view path, const ScanReadWitness &witness,
+        const std::function<void(const LocalDirectoryFile &)> &visit) const;
 
     CoreResult<void> visitLocalCatalogue(const std::optional<std::vector<std::string>> &enabledRoots,
         const std::function<void(LocalCatalogueFile)> &visit, const std::function<bool()> &cancelled) const;

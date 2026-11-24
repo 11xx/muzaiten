@@ -37,7 +37,8 @@ CoreResult<QJsonObject> prepareLegacyPair(const LegacyPreparation &request,
 CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &request, LegacyCutover action,
     const QString &preparationDigest, const std::filesystem::path &publicationScratch,
     const LegacyPairFence &fence, const LegacyRecheck &recheck,
-    const PrepareLegacyRuntime &initializeRuntime, const detail::PortableStop &stop);
+    const PrepareLegacyRuntime &initializeRuntime, const PrepareLegacyRuntime &retainPlayback,
+    const detail::PortableStop &stop);
 CoreResult<QJsonObject> readLegacyFacts(const HistoryPath &path, std::string_view after);
 
 }

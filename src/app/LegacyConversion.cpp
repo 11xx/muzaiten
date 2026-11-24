@@ -1,12 +1,14 @@
 #include "app/LegacyConversion.h"
 
 #include "app/StorePathChecks.h"
+#include "app/StoreGeneration.h"
 #include "core/FileRatingObservation.h"
 #include "core/ScanReadWitness.h"
 #include "db/LegacyRating.h"
 #include "domain/Checkpoint.h"
 #include "domain/CheckpointInventory.h"
 #include "domain/CheckpointGenreSettings.h"
+#include "domain/FilePlacementsSql.h"
 #include "domain/HistoryRecords.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TypeId.h"
@@ -20,6 +22,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QSet>
+#include <QTemporaryFile>
 #include <QUrl>
 #include <QTimeZone>
 #include <QUuid>
@@ -46,6 +49,19 @@ constexpr auto legacyKey = "org.muzaiten.legacy-source.v1";
 constexpr auto queueKey = "org.muzaiten.recovery-queue.v1";
 constexpr auto metadataBytes = 4 << 20;
 constexpr auto ratingReadLimit = 32LL << 20;
+constexpr auto playbackWitnessName = ".legacy-playback.sqlite";
+constexpr auto playbackWitnessAppId = 1297763408; // MZLP
+
+std::optional<ScanReadWitness> directMediaWitness(const std::string &path)
+{
+    const open_how how{O_PATH | O_CLOEXEC, 0, RESOLVE_NO_SYMLINKS};
+    const int fd = static_cast<int>(syscall(SYS_openat2, AT_FDCWD, path.c_str(), &how, sizeof how));
+    if (fd < 0) return {};
+    struct stat info{};
+    const auto witness = ::fstat(fd, &info) == 0 ? scanReadWitness(info) : std::nullopt;
+    ::close(fd);
+    return witness;
+}
 
 Value fields(std::initializer_list<std::pair<std::string_view, Value>> entries)
 {
@@ -202,11 +218,7 @@ QString mediaDigest(const Database &registry, const LegacyPreparation &request, 
         if (!verify) continue;
         if (request.mediaRoot.empty() || !StorePaths::within(path, request.mediaRoot))
             fail(CoreErrorCode::UnsafePath, "A recorded media observation is outside its reviewed root");
-        const open_how how{O_PATH | O_CLOEXEC, 0, RESOLVE_NO_SYMLINKS};
-        const int fd = static_cast<int>(syscall(SYS_openat2, AT_FDCWD, path.c_str(), &how, sizeof how));
-        struct stat info{};
-        const auto current = fd >= 0 && ::fstat(fd, &info) == 0 ? scanReadWitness(info) : std::nullopt;
-        if (fd >= 0) ::close(fd);
+        const auto current = directMediaWitness(path);
         if (!current || std::to_string(current->device) != witnesses.text(1) ||
             std::to_string(current->inode) != witnesses.text(2) ||
             current->signature.size != witnesses.integer(3) ||
@@ -464,7 +476,7 @@ LegacyPreparedRecords Converter::run()
     origin = id("origin", "legacy");
     listener = id("listener", "legacy-owner");
     const auto generation = id("generation", request.sourceDigest);
-    const auto scratch = native(source, Store::Library).parent_path() / "conversion.sqlite";
+    const auto scratch = StorePaths::absolute(source.path(Store::Library)).parent_path() / "conversion.sqlite";
     QFile stageFile(QFile::decodeName(scratch.c_str()));
     if (!stageFile.open(QIODevice::WriteOnly | QIODevice::NewOnly, QFileDevice::ReadOwner | QFileDevice::WriteOwner))
         fail(CoreErrorCode::UnsafePath, "Cannot create the private conversion stage");
@@ -1213,6 +1225,133 @@ void copyInstallationSettings(const Capture &source, const QString &runtimeState
             settings.text(0), settings.text(1), settings.text(2));
     }
     transaction.commit();
+}
+
+void retainPlaybackWitnesses(const Capture &source, const LegacyPreparation &request,
+    const AppPaths::Profile &runtime, const CaptureOptions &options)
+{
+    const auto state = StorePaths::absolute(runtime.state);
+    const auto target = state / playbackWitnessName;
+    StorePaths::checkDatabase(QFile::decodeName(target.c_str()), state, true);
+    if (StorePaths::privateFile(target)) return;
+    if (source.preview()["source_digest"].toString().toStdString() != request.sourceDigest)
+        fail(CoreErrorCode::StaleRevision, "Playback witnesses require the exact adopted legacy cut");
+
+    const auto registryPath = request.workspace / ".legacy-lineage.sqlite";
+    StorePaths::checkDatabase(QFile::decodeName(registryPath.c_str()), request.workspace, true);
+    const Database registry(registryPath, false);
+    if (pragma(registry, "PRAGMA application_id") != 1297763394 ||
+        !Query(registry, "SELECT 1 FROM legacy_source WHERE identity=?1", request.sourceIdentity).next() ||
+        !Query(registry, "SELECT 1 FROM preparation WHERE operation=?1 AND digest=?2",
+            request.operation, request.sourceDigest).next())
+        fail(CoreErrorCode::WrongOwner, "Playback assignments do not belong to the adopted legacy cut");
+
+    const auto original = StorePaths::absolute(source.path(Store::Library));
+    const Database library(original, false);
+    QTemporaryFile temporary(QFile::decodeName((original.parent_path() / "playback.XXXXXX").c_str()));
+    if (!temporary.open()) fail(CoreErrorCode::Storage, "Cannot stage legacy playback witnesses");
+    const auto staged = StorePaths::absolute(temporary.fileName());
+    temporary.close();
+    {
+        const Database output(staged, true);
+        output.exec(R"(PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA application_id=1297763408;
+            CREATE TABLE witness(file TEXT NOT NULL,recording TEXT NOT NULL,path TEXT NOT NULL,
+                device TEXT NOT NULL,inode TEXT NOT NULL,bytes INTEGER NOT NULL,mtime INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL,ctime INTEGER NOT NULL,ctime_ns INTEGER NOT NULL,duration INTEGER NOT NULL,
+                PRIMARY KEY(file,recording)) WITHOUT ROWID)");
+        Transaction transaction(output);
+        QSet<QByteArray> enabledRoots;
+        Query roots(library, "SELECT path FROM scan_roots WHERE library_enabled=1");
+        while (roots.next()) enabledRoots.insert(QByteArray(roots.text(0).data(), roots.text(0).size()));
+        Query rows(library, R"(SELECT path,file_size,file_mtime,CAST(strftime('%s',scanned_at) AS INTEGER),duration_ms FROM tracks
+            WHERE metadata_scanned=1 AND missing=0 AND COALESCE(scan_error,'')='' AND file_size>0)");
+        while (rows.next()) {
+            checkCancelled(options.stopped);
+            const auto path = localPath(rows.text(0));
+            if (path.empty() || rows.null(3) || rows.integer(3) <= rows.integer(2)) continue;
+            bool inLibrary = false;
+            for (auto slash = path.rfind('/'); slash != path.npos; slash = slash ? path.rfind('/', slash - 1) : path.npos) {
+                if (enabledRoots.contains(QByteArray::fromRawData(path.data(), slash ? slash : 1))) {
+                    inLibrary = true;
+                    break;
+                }
+            }
+            if (!inLibrary) continue;
+            const auto witness = directMediaWitness(path);
+            // Native change time must precede the original scan's second. A replacement can preserve mtime.
+            if (!witness || witness->signature.size != rows.integer(1) ||
+                witness->signature.mtimeSeconds != rows.integer(2) || witness->ctimeSeconds >= rows.integer(3)) continue;
+            Query ids(registry, R"(SELECT f.id,r.id FROM assigned f JOIN assigned r ON r.coordinate=f.coordinate
+                WHERE f.kind='file' AND f.coordinate=?1 AND r.kind='recording')", path);
+            if (!ids.next()) continue;
+            write(output, "INSERT INTO witness VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                ids.text(0), ids.text(1), path, std::to_string(witness->device), std::to_string(witness->inode),
+                witness->signature.size, witness->signature.mtimeSeconds, witness->signature.mtimeNanoseconds,
+                witness->ctimeSeconds, RowId(witness->ctimeNanoseconds), rows.integer(4));
+        }
+        transaction.commit();
+    }
+    checkCancelled(options.stopped);
+    if (::renameat2(AT_FDCWD, staged.c_str(), AT_FDCWD, target.c_str(), RENAME_NOREPLACE) != 0)
+        fail(CoreErrorCode::Storage, "Cannot publish legacy playback witnesses");
+    const int parent = ::open(state.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    const bool synced = parent >= 0 && ::fsync(parent) == 0;
+    if (parent >= 0) ::close(parent);
+    if (!synced) fail(CoreErrorCode::Storage, "Cannot sync legacy playback witnesses");
+}
+
+PlaybackWitnesses::PlaybackWitnesses(const CorePath &path) : m_path(path) {}
+PlaybackWitnesses::~PlaybackWitnesses() = default;
+
+bool PlaybackWitnesses::visitOriginal(CoreStore &core, std::string_view recording, std::string_view file,
+    const std::optional<std::vector<std::string>> &roots, const std::function<void(const LocalDirectoryFile &)> &visit)
+{
+    if (!roots || roots->empty() || !file.starts_with("file_") || !recording.starts_with("recording_")) return false;
+    const auto result = storeResult([&] {
+        if (!m_opened) {
+            m_opened = true;
+            const auto &profile = m_path.profilePaths();
+            const auto anchor = StoreGeneration::legacyAdoptionAnchor(profile,
+                QString::fromStdString(m_path.generationId().text()));
+            if (anchor.isEmpty()) return false;
+            const auto state = StorePaths::absolute(QDir(profile.data).filePath(
+                QStringLiteral("generations/") + anchor + QStringLiteral("/bridge-runtime/state")));
+            const auto name = state / playbackWitnessName;
+            StorePaths::checkDatabase(QFile::decodeName(name.c_str()), StorePaths::absolute(profile.data), true);
+            const auto info = StorePaths::privateFile(name);
+            if (!info || (info->st_mode & 077)) return false;
+            auto local = std::make_unique<Database>(name, false);
+            if (pragma(*local, "PRAGMA application_id") != playbackWitnessAppId) return false;
+            m_witnesses = std::move(local);
+        }
+        if (!m_witnesses) return false;
+        Query row(*m_witnesses, R"(SELECT path,device,inode,ctime,ctime_ns,bytes,mtime,mtime_ns,duration FROM witness
+            WHERE file=?1 AND recording=?2)", file, recording);
+        if (!row.next()) return false;
+        const auto path = std::string(row.text(0));
+        if (std::ranges::none_of(*roots, [&](const auto &root) {
+                return path.starts_with(root == "/" ? root : root + '/');
+            })) return false;
+        const auto witness = storedFileWitness(row, 1,
+            {row.integer(5), row.integer(6), static_cast<int>(row.integer(7))});
+        if (!witness) return false;
+        const auto duration = row.integer(8);
+        bool found = false;
+        const auto checked = core.visitCapturedLocalFile(path, *witness, [&](const LocalDirectoryFile &capture) {
+            if (duration > 0 && (capture.durationMs <= 0 ||
+                std::max<std::int64_t>(duration, capture.durationMs) - std::min<std::int64_t>(duration, capture.durationMs) > 50)) return;
+            if (directMediaWitness(path) != witness) return;
+            const auto binding = core.linkHeads({std::string(file), "file-of", EntityTarget{std::string(recording)}});
+            if (!binding || binding->state != LinkState::Accepted || binding->negative) return;
+            const auto held = core.find(file);
+            if (!held || !*held || (**held).kind != "file" || textMember(decodeRecord((**held).body), "locator") != locator(path))
+                return;
+            found = true;
+            visit(capture);
+        });
+        return checked && found;
+    });
+    return result.value_or(false);
 }
 
 void stageDeliveryContinuity(const Capture &source, const LegacyPreparation &request, const QString &runtimeLibrary,
