@@ -330,6 +330,17 @@ def restored_cut(root):
     restore_pair(app, base, target, "prefix", status=1, contains="Acknowledge the prefix")
     assert not target.exists()
 
+    control = root / "restore-controls"
+    control.mkdir(mode=0o700)
+    tip = point(selected)
+    published = [app.directory(selected) / "current.cbor", *app.files(selected)]
+    before = [file.read_bytes() for file in published]
+    for mode, detail in [("4096", "Checkpoint restore scratch limit is too small"), ("cancel", "cancelled")]:
+        outcome = run(caller, folder, control / "restored", "restore-control", mode,
+                      *lineage(selected), tip["generation"], tip["sha256"], selected["local_listener"])
+        assert detail in outcome and not list(control.iterdir()), outcome
+        assert [file.read_bytes() for file in published] == before
+
     result = restore_pair(app, selected, target, "full")
     assert result["tip"] == point(selected)
     assert result["local_listener"] == selected["local_listener"]

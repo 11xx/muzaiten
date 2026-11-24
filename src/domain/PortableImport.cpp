@@ -57,7 +57,7 @@ void recordMeanings(const Database &db, const PortableStage &stage, const Portab
 void recordOccurrenceOwners(const Database &db, const PortableStage &stage, const PortableStop &stop)
 {
     Query records(stage.rows(), R"(SELECT o.id,s.owner FROM incoming o JOIN incoming s ON s.position=o.section
-        WHERE o.kind IN (?1,?2) ORDER BY o.position)", RowId(Occurrence), RowId(Former));
+        WHERE o.kind IN (?1,?2))", RowId(Occurrence), RowId(Former));
     while (records.next()) {
         checkCancelled(stop);
         Query previous(db, R"(SELECT owner FROM ops_portable_occurrence_owner WHERE id=?1
@@ -150,7 +150,7 @@ void recordExtensionSources(const Database &db, const PortableStage &stage, cons
 }
 
 void admitRows(const Database &db, const PortableStage &stage, const PortableStop &stop,
-    CatalogueCommit &catalogue, PortableImportOutcome &result)
+    CatalogueCommit &catalogue, PortableImportOutcome &result, bool ownRestore)
 {
     GraphBudget graph(stop, 4'000'000);
     std::set<std::string> listenIds;
@@ -202,7 +202,7 @@ void admitRows(const Database &db, const PortableStage &stage, const PortableSto
             }
             const bool history = kind == History || kind == Listen ||
                 ((kind == Link || kind == Annotation || kind == Evidence) && isHistoryOwner(stage, std::string(rows.text(1)), graph));
-            if (kind == Listen) {
+            if (kind == Listen && !ownRestore) {
                 const auto body = decodeRecord(raw);
                 listenIds.emplace(textMember(body, "id"));
             }
@@ -223,7 +223,7 @@ void admitRows(const Database &db, const PortableStage &stage, const PortableSto
 void retainSections(const Database &db, const PortableStage &stage, const PortableStop &stop)
 {
     Query rows(stage.rows(), R"(SELECT d.digest,i.position,i.kind,i.body FROM incoming i JOIN segments d USING(segment)
-        WHERE i.section<>0 AND (i.kind=?1 OR i.kind BETWEEN ?2 AND ?3) ORDER BY i.position)",
+        WHERE i.section<>0 AND (i.kind=?1 OR i.kind BETWEEN ?2 AND ?3))",
         RowId(Header), RowId(Section), RowId(Binding));
     while (rows.next()) {
         checkCancelled(stop);
@@ -335,7 +335,7 @@ PortableImportOutcome admitPortable(const Database &core, const PortableStage &s
     recordMeanings(core, stage, stop);
     recordOccurrenceOwners(core, stage, stop);
     retainSections(core, stage, stop);
-    admitRows(core, stage, stop, catalogue, result);
+    admitRows(core, stage, stop, catalogue, result, restore != nullptr);
     if (!restore) recordExtensionSources(core, stage, stop, catalogue);
     admitSections(core, stage, stop, catalogue, result, restore != nullptr);
     if (restore) restoreCheckpointRecords(core, stage, *restore, catalogue, result, stop);

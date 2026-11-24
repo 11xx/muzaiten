@@ -11,8 +11,6 @@ using namespace musicdata;
 using enum RecordKind;
 
 constexpr auto stagingSchema = R"sql(
-    PRAGMA page_size=4096;
-    PRAGMA max_page_count=131072;
     CREATE TABLE incoming(
         position INTEGER PRIMARY KEY, segment INTEGER NOT NULL, section INTEGER NOT NULL,
         kind INTEGER NOT NULL, id TEXT NOT NULL, owner TEXT NOT NULL, body BLOB NOT NULL
@@ -39,6 +37,7 @@ std::string_view ownerOf(RecordKind kind, const Value &body)
 
 PortableStage::PortableStage(const ImportPortable &command, const PortableStop &stop)
 try {
+    staging.exec("PRAGMA page_size=4096; PRAGMA max_page_count=131072");
     staging.exec(stagingSchema);
     format = readPortableInput(command.file, command.ancestors, *this, stop).carrier;
     flush();
@@ -56,8 +55,15 @@ try {
     fail(CoreErrorCode::ResourceRefused, "Portable import exceeds its staging memory limit");
 }
 
-PortableStage::PortableStage(const VerifiedRead &read)
+PortableStage::PortableStage(const VerifiedRead &read, std::uint64_t scratchBytes)
+    : ownCheckpoint(true)
 {
+    if (scratchBytes < 64 * 1024)
+        fail(CoreErrorCode::ResourceRefused, "Checkpoint restore scratch limit is too small");
+    // An incomplete stage is discarded without opening the destination pair.
+    staging.exec("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-8192; PRAGMA temp_store=FILE");
+    const auto pages = scratchBytes / pragma(staging, "PRAGMA page_size");
+    staging.exec(("PRAGMA max_page_count=" + std::to_string(pages)).c_str());
     staging.exec(stagingSchema);
     read(*this);
     flush();
@@ -72,7 +78,9 @@ void PortableStage::begin(Carrier carrier)
 
 void PortableStage::charge(std::size_t size)
 {
-    if (size > CatalogueBatch::maxRecordBytes || position >= 1'000'000)
+    if (ownCheckpoint && size > CatalogueBatch::maxRecordBytes)
+        fail(CoreErrorCode::ResourceRefused, "Checkpoint restore record exceeds the admission byte limit");
+    if (!ownCheckpoint && (size > CatalogueBatch::maxRecordBytes || position >= 1'000'000))
         fail(CoreErrorCode::ResourceRefused, "Portable import exceeds its staging record limit");
     if (count == CatalogueBatch::maxRecords || size > CatalogueBatch::maxBytes - bytes) flush();
     if (!batch) batch.emplace(staging);

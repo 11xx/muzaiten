@@ -546,7 +546,7 @@ CheckpointRestoreOutcome restore(const RestoreCheckpoint &command, CheckpointLim
     const PortableStage stage([&](RecordVisitor &visitor) {
         if (auto read = readCheckpointSelection(command.source, selection.manifest, visitor, limits, stop); !read)
             throw Failure{std::move(read.error())};
-    });
+    }, limits.scratchBytes);
     checkCancelled(stop);
     const auto generation = GenerationId::mint();
     OwnedFreshStage staging(directory.fd, parent, leaf.string(), generation, command.operation);

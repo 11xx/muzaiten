@@ -404,8 +404,10 @@ HistoryCommit admitHistory(const Database &sql, const HistoryBatch &batch, const
             if (record.kind != Listen) continue;
             checkCancelled(cancelled);
             const auto body = decodeRecord(record.body);
-            write(sql, R"(INSERT INTO history_timeline SELECT rid,utc_order,public_id,0 FROM history_listen
-                WHERE public_id=?1 ON CONFLICT(rid) DO NOTHING)", textMember(body, "id"));
+            write(sql, R"(INSERT INTO history_timeline
+                SELECT l.rid,l.utc_order,l.public_id,0 FROM history_identity i
+                JOIN history_listen l ON l.rid=i.rid WHERE i.public_id=?1
+                ON CONFLICT(rid) DO NOTHING)", textMember(body, "id"));
             admission.changed |= sqlite3_changes(sql.get()) != 0;
         }
     }

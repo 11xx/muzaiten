@@ -1,6 +1,7 @@
 #include "ProcessCoordinator.h"
 
 #include "domain/Checkpoint.h"
+#include "domain/CheckpointRestore.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 #include "musicdata/Twin.h"
@@ -389,9 +390,36 @@ void bench(DomainCoordinator &owner, const std::filesystem::path &directory, uns
     std::cout << lineage.installation << ' ' << lineage.coreOrigin << ' ' << lineage.historyOrigin << '\n';
 }
 
+void restoreControl(int argc, char **argv)
+{
+    require(argc == 11, "Expected source, destination, control, lineage, point and listener");
+    const auto digest = QByteArray::fromHex(argv[9]);
+    RestoreCheckpoint request{argv[1], argv[2], {argv[5], argv[6], argv[7]}, {argv[8], {}},
+        "restore-control", argv[10]};
+    require(digest.size() == std::ssize(request.point.digest), "Expected a checkpoint digest");
+    std::ranges::copy(digest, request.point.digest.begin());
+    CheckpointLimits limits;
+    const bool cancel = std::string_view(argv[4]) == "cancel";
+    if (!cancel) limits.scratchBytes = std::stoull(argv[4]);
+    const auto owner = request.destination.parent_path() / ".muzaiten-restore.owner";
+    const auto result = restoreCheckpoint(request, limits, [&] {
+        return cancel && std::filesystem::exists(owner);
+    });
+    if (result) throw std::runtime_error("Restore control unexpectedly published a destination");
+    require(result.error().code == (cancel ? CoreErrorCode::Cancelled : CoreErrorCode::ResourceRefused),
+        result.error().detail.c_str());
+    require(!std::filesystem::exists(request.destination) && !std::filesystem::exists(owner),
+        "Restore control left a partial destination");
+    std::cout << result.error().detail << '\n';
+}
+
 int run(int argc, char **argv)
 {
     require(argc >= 4, "Expected isolated root, generation and command");
+    if (std::string_view(argv[3]) == "restore-control") {
+        restoreControl(argc, argv);
+        return 0;
+    }
     qputenv("MUZAITEN_STATE_ROOT", argv[1]);
     const auto path = take(HistoryPath::checked(AppPaths::resolveProfile(), take(GenerationId::parse(argv[2]))));
     const std::string_view command(argv[3]);
