@@ -118,7 +118,7 @@ os._exit(0)
         with connect(self.playlists) as db, db:
             db.execute("UPDATE playlist_items SET status='missing', scan_missing=1 WHERE ordinal=0")
         inspection = self.inspect()
-        self.assertEqual(inspection["stores"], dict(library=20, playlists=5, history=8, state=1))
+        self.assertEqual(inspection["stores"], dict(library=20, playlists=5, history=9, state=1))
         library = inspection["rows"]["library"]
         self.assertEqual(library["local_tracks"], 11)
         self.assertEqual(library["mpd_published_tracks"], 1)

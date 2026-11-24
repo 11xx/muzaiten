@@ -572,6 +572,7 @@ private slots:
         core.database()->setSetting(u"lastfm.apiKey"_s, u"synthetic-app-key"_s);
         core.database()->setSetting(u"lastfm.sharedSecret"_s, u"synthetic-app-secret"_s);
         QVERIFY(core.listenHistory()->recordListen(owedTrack(), QDateTime::currentSecsSinceEpoch() - 99, {alpha, beta, lastFmId}) > 0);
+        QVERIFY(core.listenHistory()->setMetaValue(u"backfill.listenbrainz.account"_s, u"official"_s));
         core.listenHistory()->setMetaValue(ScrobbleBackfill::OldestTsMetaKey, u"1700000000"_s);
         core.listenHistory()->setMetaValue(ScrobbleBackfill::CanceledMetaKey, u"1"_s);
         auto window = runtime.makeWindow();
