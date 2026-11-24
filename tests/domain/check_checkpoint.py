@@ -306,6 +306,12 @@ def fixture(root):
     run(codec, "extract", *app.with_base(compact), app.retired, root / "retired.mzt",
         "--profile", "muzaiten", status=1, contains="MLB-EXTRACT")
     run(codec, "extract", *app.with_base(compact), app.active, root / "active.mzt", "--profile", "muzaiten")
+    standalone = root / "recovery-file.mlb"
+    app.call("export-file", standalone)
+    run(codec, standalone, "--profile", "muzaiten")
+    private_bytes = standalone.read_bytes()
+    app.call("export-file", standalone, status=1, contains="already occupied")
+    assert standalone.read_bytes() == private_bytes
     print("Verified isolated paired root, disclosure and retirements, held cut, delta chain and compact root")
 
 
@@ -483,6 +489,24 @@ def uncompactable(root):
     assert current.read_bytes() == before and app.verify(first)["segments"] == previous["segments"]
     assert app.dump(retired)
     print("Retained an uncompactable retirement chain, advanced through 16 segments and refused the next dirty cut")
+
+    # An occurrence referenced by a listen must remain resolvable through
+    # retirement, rollover and a later append. Standalone export refuses.
+    export_file = root / "unrepresentable.mlb"
+    app.call("export-file", export_file, status=1, contains="Cannot export one file losslessly")
+    assert not export_file.exists() and current.read_bytes() == before
+    assert app.call("rollover", folder).strip() == "published 2"
+    rolled = app.verify(first)
+    assert rolled["segments"][0] == first["segments"][0]
+    assert rolled["history_frontier"] == str(int(previous["history_frontier"]) + 1)
+    app.call("append")
+    dirty = app.write()
+    assert dirty["segments"][:-1] == rolled["segments"] and len(dirty["segments"]) == 3
+    assert app.verify(first)["segments"] == dirty["segments"]
+    reopened = restore_pair(app, dirty, root / "rolled-installation", "rolled-retired")
+    restored = run(caller, root / "rolled-installation", reopened["installed"]["installation"], "restored", first_listen)
+    assert json.loads(restored)["occurrence"] == place
+    print("Verified rollover under its original ancestor, another dirty cut and a reopened restored pair")
 
 
 def interrupted_first_root(root):

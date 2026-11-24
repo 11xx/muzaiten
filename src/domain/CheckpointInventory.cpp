@@ -527,6 +527,15 @@ void CheckpointInventory::replay(const std::function<void(RecordVisitor &)> &rea
     tx.commit();
 }
 
+void CheckpointInventory::resetPrevious()
+{
+    Transaction tx(db);
+    db.exec("DELETE FROM fact WHERE side=1; DELETE FROM section WHERE side=1; DELETE FROM changed;");
+    tx.commit();
+    previousSection.clear();
+    previousSeq = 0;
+}
+
 void CheckpointInventory::begin(Carrier)
 {
     previousSection.clear();
@@ -563,6 +572,12 @@ void CheckpointInventory::record(Carrier, RecordKind kind, const Value &body, By
         }
         shared(Previous, kind, body, raw);
     }
+}
+
+bool CheckpointInventory::requiresOccurrenceAncestor() const
+{
+    return Query(db, R"(SELECT 1 FROM listen_place link WHERE NOT EXISTS
+        (SELECT 1 FROM place p WHERE p.id=link.place) LIMIT 1)").next();
 }
 
 void CheckpointInventory::placeListenWitnesses(const std::function<bool()> &cancelled)
