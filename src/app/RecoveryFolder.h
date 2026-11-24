@@ -35,6 +35,7 @@ private:
     using Cut = muzaiten::domain::PairedCut;
     void observe(const Cut &cut);
     void watchDestination();
+    bool refreshFileVersions();
     void destinationChanged();
     void markDirty(bool immediate = false);
     void schedule();
@@ -64,6 +65,7 @@ private:
     qint64 m_retryAfter = 0;
     QTimer m_timer;
     QFileSystemWatcher m_watcher;
+    std::map<std::filesystem::path, std::optional<ScanReadWitness>> m_fileVersions;
     int m_mounts = -1;
     QSocketNotifier *m_mountWatch = nullptr;
 };

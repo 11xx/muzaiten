@@ -1,9 +1,11 @@
 #pragma once
 
+#include "core/ScanFile.h"
 #include "domain/DomainCoordinator.h"
 #include "musicdata/DocumentReader.h"
 
 #include <chrono>
+#include <map>
 
 namespace muzaiten::musicdata { class RecordVisitor; }
 
@@ -45,6 +47,8 @@ struct CheckpointMetrics {
 struct CheckpointOutcome {
     CheckpointManifest manifest;
     CheckpointMetrics metrics;
+    // File identities for the manifest and each verified member of its current chain.
+    std::map<std::filesystem::path, ScanReadWitness> verifiedFiles;
     bool published = false;
 };
 
