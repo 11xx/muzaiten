@@ -238,6 +238,10 @@ def imported_history(bridge, history9=None):
     history_file = source / "history.sqlite"
     if history9:
         shutil.copyfile(history9, history_file)
+        # The paired B0 witness names the first recording as its required
+        # subject. The app fixture carries observations of track 01.
+        (source / ".synthetic-legacy-bridge").write_text(
+            '{"lineage":"0192c1d8-2301-788a-bcac-313000000010"}')
     else:
         with closing(sqlite3.connect(history_file)) as db, db:
             db.executemany("""INSERT INTO imported_listens
