@@ -2093,6 +2093,8 @@ QJsonObject checkpointSummary(const CheckpointManifest &manifest)
         {QStringLiteral("installation"), QString::fromStdString(manifest.lineage.installation)},
         {QStringLiteral("core_origin"), QString::fromStdString(manifest.lineage.coreOrigin)},
         {QStringLiteral("history_origin"), QString::fromStdString(manifest.lineage.historyOrigin)},
+        {QStringLiteral("local_listener"), manifest.localListener.empty()
+            ? QJsonValue::Null : QJsonValue(QString::fromStdString(manifest.localListener))},
         {QStringLiteral("core_frontier"), QString::number(manifest.cut.coreFrontier)},
         {QStringLiteral("history_frontier"), QString::number(manifest.cut.historyFrontier)},
         {QStringLiteral("pair_frontier"), QString::number(manifest.cut.applied)},

@@ -14,6 +14,8 @@ struct CheckpointLineage {
 
 struct CheckpointManifest {
     CheckpointLineage lineage;
+    // From the verified MLB headers; older checkpoints can lack this identity.
+    std::string localListener;
     PairedCut cut{};
     std::vector<musicdata::BundleRecoveryPoint> segments;
     std::uint64_t capturedAtMs = 0;

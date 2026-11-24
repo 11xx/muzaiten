@@ -368,7 +368,7 @@ void CheckpointInventory::collectTrust(const Database &core, const Check &check)
     shared(Held, Ext, data, raw);
 }
 
-CheckpointLineage CheckpointInventory::capture(const PairedRead &read, CheckpointMode mode, const CheckpointLimits &limits,
+void CheckpointInventory::capture(const PairedRead &read, CheckpointManifest &manifest, CheckpointMode mode, const CheckpointLimits &limits,
     CheckpointMetrics &metrics, const std::function<bool()> &cancelled, const CheckpointProgress &progress)
 {
     if (!read.cut.complete()) {
@@ -380,8 +380,11 @@ CheckpointLineage CheckpointInventory::capture(const PairedRead &read, Checkpoin
     }
     const auto coreInstallation = checkedResult(read.core.installation());
     const auto historyInstallation = checkedResult(read.history.installation());
-    CheckpointLineage lineage{coreInstallation.localGeneration, coreInstallation.writerOrigin, historyInstallation.writerOrigin};
-    if (mode == CheckpointMode::Compact) return lineage;
+    manifest.lineage = {coreInstallation.localGeneration, coreInstallation.writerOrigin, historyInstallation.writerOrigin};
+    if (coreInstallation.listener != historyInstallation.listener)
+        fail(CoreErrorCode::RecoveryRequired, "Paired stores disagree about the local listener");
+    manifest.localListener = coreInstallation.listener;
+    if (mode == CheckpointMode::Compact) return;
     const auto &core = PairProtocol::sql(read.core);
     const auto &history = PairProtocol::sql(read.history);
     const std::string coreWal = std::string(sqlite3_db_filename(core.get(), "main")) + "-wal";
@@ -432,7 +435,6 @@ CheckpointLineage CheckpointInventory::capture(const PairedRead &read, Checkpoin
     const auto finished = Clock::now();
     metrics.materialize = std::chrono::duration_cast<std::chrono::milliseconds>(finished - start);
     metrics.snapshot = std::chrono::duration_cast<std::chrono::milliseconds>(finished - read.timing.pinStarted);
-    return lineage;
 }
 
 std::uint64_t CheckpointInventory::bytes() const
@@ -585,6 +587,9 @@ Digest CheckpointInventory::writeDocument(std::ostream &output, Side side, const
     setMember(header, "profile", stringValue("private"));
     setMember(header, "generation", stringValue(manifest.segments.back().generation));
     setMember(header, "frontier", checkpointFrontier(manifest));
+    auto extensionsHeader = object();
+    setMember(extensionsHeader, checkpointListenerMember, stringValue(manifest.localListener));
+    setMember(header, "extensions", std::move(extensionsHeader));
     setMember(header, "origin", stringValue(manifest.lineage.coreOrigin));
     setMember(header, "created_at", number(manifest.capturedAtMs));
     if (base) {

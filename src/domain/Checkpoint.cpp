@@ -297,6 +297,15 @@ public:
     {
         const auto &point = manifest.segments.at(index);
         if (kind == Header) {
+            const auto *extensions = member(body, "extensions");
+            if (member(extensions, checkpointListenerMember)) {
+                const auto id = textMember(*extensions, checkpointListenerMember);
+                checkIdentity(id, "listener");
+                if ((!localListener.empty() && localListener != id)
+                    || (!manifest.localListener.empty() && manifest.localListener != id))
+                    fail(CoreErrorCode::RecoveryRequired, "Checkpoint chain has conflicting local listener identities");
+                localListener = id;
+            }
             if (textMember(body, "generation") != point.generation || textMember(body, "profile") != "private"
                 || textMember(body, "origin") != manifest.lineage.coreOrigin)
                 fail(CoreErrorCode::RecoveryRequired, "Checkpoint segment has the wrong generation or origin");
@@ -321,14 +330,16 @@ public:
     }
 
     std::size_t checked() const { return index; }
+    const std::string &listener() const { return localListener; }
 
 private:
     const CheckpointManifest &manifest;
     RecordVisitor *capture;
     std::size_t index = 0;
+    std::string localListener;
 };
 
-void verifyChain(const fs::path &directory, const CheckpointManifest &manifest, TransformContext &context,
+std::string verifyChain(const fs::path &directory, const CheckpointManifest &manifest, TransformContext &context,
     OutputStage *staged = nullptr, RecordVisitor *capture = nullptr)
 {
     CheckChain verify(manifest, capture);
@@ -360,6 +371,7 @@ void verifyChain(const fs::path &directory, const CheckpointManifest &manifest, 
         if (failure.error.code != CoreErrorCode::RecoveryRequired) throw;
         fail(CoreErrorCode::RecoveryRequired, failure.error.detail + lastVerified());
     }
+    return verify.listener();
 }
 
 bool advanced(const PairedCut &cut, const PairedCut &previous)
@@ -395,20 +407,26 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
     // A retry may encounter a verified manifest whose final sync was
     // uncertain. Establish directory durability before reusing that point.
     if (!syncDirectory(directory)) ioFailure("Cannot sync checkpoint namespace");
-    const auto prior = readManifest(directory / manifestName, next.lineage);
+    auto prior = readManifest(directory / manifestName, next.lineage);
     const auto settings = readerSettings(work.limits, stop);
     auto &inventory = *work.inventory;
     const auto verifyStart = Clock::now();
     if (prior) {
         TransformContext previous(settings);
-        inventory.replay([&](auto &observer) { verifyChain(directory, *prior, previous, nullptr, &observer); });
+        inventory.replay([&](auto &observer) {
+            prior->localListener = verifyChain(directory, *prior, previous, nullptr, &observer);
+        });
+        if (!prior->localListener.empty() && prior->localListener != next.localListener)
+            fail(CoreErrorCode::RecoveryRequired, "The published checkpoint belongs to a different listener");
     }
     const auto priorVerify = Clock::now() - verifyStart;
     const bool compact = work.mode == CheckpointMode::Compact;
     if (compact && !prior) fail(CoreErrorCode::Unopened, "There is no published checkpoint to compact");
     if (compact) {
-        next = *prior;
-        next.segments.clear();
+        // Compaction preserves the published cut and takes its installation's
+        // listener from the matching pair when an older root omitted it.
+        next.cut = prior->cut;
+        next.capturedAtMs = prior->capturedAtMs;
     } else {
         next.cut = cut;
         if (prior) {
@@ -416,7 +434,7 @@ void writeCheckpoint(Publication &work, const PairedCut &cut, const std::functio
             const bool different = inventory.compareAdvance(stop);
             if (!changed && different)
                 fail(CoreErrorCode::RecoveryRequired, "Store data changed without an advancing source frontier");
-            if (!changed) {
+            if (!changed && !prior->localListener.empty()) {
                 work.outcome.manifest = *prior;
                 return;
             }
@@ -474,7 +492,7 @@ CoreResult<DomainRequest> checkpoint(DomainCoordinator &owner, QObject *requeste
                 if (!work->scratch->isValid()) ioFailure("Cannot create private checkpoint scratch");
                 const auto file = fs::path(QFile::encodeName(work->scratch->filePath(QStringLiteral("inventory.sqlite"))).constData());
                 work->inventory = std::make_unique<CheckpointInventory>(file, work->limits.scratchBytes);
-                work->outcome.manifest.lineage = work->inventory->capture(read, work->mode, work->limits, work->outcome.metrics, stop, work->progress);
+                work->inventory->capture(read, work->outcome.manifest, work->mode, work->limits, work->outcome.metrics, stop, work->progress);
             });
         },
         [work, reply = std::move(reply)](CoreResult<PairedCut> cut) {
@@ -501,7 +519,7 @@ CoreResult<CheckpointManifest> verifyCheckpoint(const fs::path &directory, const
         if (!manifest) fail(CoreErrorCode::Unopened, "There is no published checkpoint for this lineage");
         const auto settings = readerSettings(limits, {});
         TransformContext context(settings);
-        verifyChain(root, *manifest, context);
+        manifest->localListener = verifyChain(root, *manifest, context);
         return std::move(*manifest);
     });
 }

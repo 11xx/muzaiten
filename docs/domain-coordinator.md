@@ -519,6 +519,12 @@ section bodies as archival data. Personal
 `org.muzaiten.recovery-listen-occurrence/1` records retain playback's original
 occurrence IDs even when that section retires or no longer holds the place.
 
+The private MLB header member `extensions.org.muzaiten.recovery-listener.v1`
+identifies the installation's own listener, even when every listen or rating
+in the bundle belongs to another listener. Ordinary import grants no authority
+from this member. Verification reports `local_listener` as null for a chain
+that omits the member. Publication from the matching live pair can supply it.
+
 The private configuration `org.muzaiten.recovery-trust/1` records installation
 trust bases as data. A later configuration replaces it by chain position.
 Personal `org.muzaiten.recovery-event-…/1` configurations carry selected

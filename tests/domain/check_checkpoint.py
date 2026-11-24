@@ -100,6 +100,9 @@ def fixture(root):
     assert baseline["segments"] == first["segments"]
     assert first["published"] and len(first["segments"]) == 1
     root_rows = app.dump(first)
+    local_listener = run(core, app.profile, app.generation, "meta").split()[1]
+    assert first["local_listener"] == local_listener == app.verify(first)["local_listener"]
+    assert records(root_rows, "header")[0]["extensions"]["org.muzaiten.recovery-listener.v1"] == local_listener
     assert {r["id"] for r in records(root_rows, "recording")} == {
         RECORDING, "recording_00000000000000000000000002"}
     assert any(r["title"] == {"$withheld": "public"} for r in records(root_rows, "recording"))
@@ -212,6 +215,7 @@ def fixture(root):
 
     compact = app.write("compact")
     assert len(compact["segments"]) == 1 and compact["published"]
+    assert app.verify(compact)["local_listener"] == local_listener
     assert compact["core_frontier"] == third["core_frontier"]
     assert compact["history_frontier"] == third["history_frontier"]
     assert compact["captured_at_ms"] == third["captured_at_ms"]

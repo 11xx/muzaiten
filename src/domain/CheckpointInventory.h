@@ -6,12 +6,14 @@
 
 namespace muzaiten::domain::detail {
 
+inline constexpr auto checkpointListenerMember = "org.muzaiten.recovery-listener.v1";
+
 class CheckpointInventory final : public musicdata::RecordVisitor {
 public:
     enum Side : RowId { Held, Previous };
     CheckpointInventory(const std::filesystem::path &file, std::uint64_t budget);
 
-    CheckpointLineage capture(const PairedRead &read, CheckpointMode mode, const CheckpointLimits &limits,
+    void capture(const PairedRead &read, CheckpointManifest &manifest, CheckpointMode mode, const CheckpointLimits &limits,
         CheckpointMetrics &metrics, const std::function<bool()> &cancelled, const CheckpointProgress &progress);
 
     void replay(const std::function<void(musicdata::RecordVisitor &)> &read);
