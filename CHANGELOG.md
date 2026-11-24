@@ -11,6 +11,9 @@
 - `muzaitenctl legacy-bridge prepare` converts an explicitly inspected legacy
   cut into a private, writable Core and History pair and reports rating
   evidence, omissions, and deferred deliveries without selecting the pair.
+- A selected Core library can reuse source-qualified local audio analysis
+  after migration, including after verified moves and supported WAVE retags.
+  Radio and semantic search omit incompatible embeddings and neighbors.
 
 - Moving a track in an imported playlist and undoing the move preserve its
   full source history and original occurrence IDs.

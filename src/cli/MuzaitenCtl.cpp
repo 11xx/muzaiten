@@ -493,9 +493,9 @@ double cosineSimilarity(const QVector<float> &left, const QVector<float> &right)
 }
 
 DuplicateMember bestCopyForGroup(Database &db, const FeatureStore &features,
-                                 qint64 groupId, const QString &pinnedPath)
+                                 qint64 groupId, const QString &pinnedPath, const SelectedRadioLibrary::Files *files)
 {
-    const QVector<DuplicateMember> members = duplicateMembers(db, features, groupId, pinnedPath);
+    const QVector<DuplicateMember> members = duplicateMembers(db, features, groupId, pinnedPath, files);
     if (members.isEmpty()) {
         return {};
     }
@@ -518,7 +518,9 @@ QVector<SemanticSearchResult> rankSemanticMatches(const QVector<float> &queryVec
                                                   FeatureStore &features,
                                                   Database &db,
                                                   int limit,
-                                                  QString *error)
+                                                  QString *error,
+                                                  const CoreStore *core,
+                                                  const SelectedRadioLibrary::Files &files)
 {
     const QVector<qint64> groupIds = features.contentGroupIds(1);
     QList<qint64> groupList;
@@ -562,7 +564,7 @@ QVector<SemanticSearchResult> rankSemanticMatches(const QVector<float> &queryVec
         return left.groupId < right.groupId;
     });
 
-    const QHash<qint64, QString> pins = db.contentGroupPins();
+    const QHash<qint64, QString> pins = core ? QHash<qint64, QString>{} : db.contentGroupPins();
     QVector<SemanticSearchResult> results;
     results.reserve(std::min(static_cast<qsizetype>(limit), scores.size()));
     // Each candidate group costs several library queries. When the stores
@@ -576,7 +578,16 @@ QVector<SemanticSearchResult> rankSemanticMatches(const QVector<float> &queryVec
         if (++examined > maxCandidates) {
             break;
         }
-        const DuplicateMember member = bestCopyForGroup(db, features, score.groupId, pins.value(score.groupId));
+        QString pin = pins.value(score.groupId);
+        if (core) {
+            for (const auto &path : features.pathsInGroup(score.groupId)) {
+                if (SelectedRadioLibrary::flag(*core, files[path].track, RadioAnnotation::ContentPin)) {
+                    pin = path;
+                    break;
+                }
+            }
+        }
+        const DuplicateMember member = bestCopyForGroup(db, features, score.groupId, pin, core ? &files : nullptr);
         if (member.track.path.isEmpty()) {
             continue;
         }
@@ -1726,22 +1737,37 @@ int runSemanticSearch(QStringList arguments, bool json)
         return fail(QStringLiteral("semantic-search needs a non-empty text query"));
     }
 
-    const QString featurePath = featuresDbPath();
+    const auto stores = StoreGeneration::process();
+    const auto selected = stores.selectedCore();
+    const QString featurePath = stores.features(false);
     if (!QFileInfo::exists(featurePath)) {
         return fail(QStringLiteral("features.sqlite not found at %1").arg(featurePath));
     }
-    FeatureStore features(featurePath);
-    if (!features.isOpen()) {
+    FeatureStore rawFeatures(featurePath);
+    if (!rawFeatures.isOpen()) {
         return fail(QStringLiteral("features.sqlite unsupported or unreadable at %1").arg(featurePath));
     }
-    const auto library = StoreGeneration::process().library();
+    const auto library = stores.library(false);
     if (!QFileInfo::exists(library.path())) {
         return fail(QStringLiteral("library database not found at %1").arg(library.path()));
     }
     Database db(QStringLiteral("muzaitenctl-semantic-search-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    if (!db.open(library.path())) {
-        return fail(db.lastError());
+    if (!(selected ? db.openReadOnly(library.path()) : db.open(library.path()))) return fail(db.lastError());
+    std::optional<CoreStore> core;
+    SelectedRadioLibrary::Files files;
+    std::unique_ptr<FeatureStore> selectedFeatures;
+    if (selected) {
+        auto snapshot = CoreStore::open(*selected);
+        if (!snapshot) return fail(QString::fromStdString(snapshot.error().detail));
+        core.emplace(std::move(*snapshot));
+        auto available = SelectedRadioLibrary::read(*core, db);
+        if (!available) return fail(QString::fromStdString(available.error().detail));
+        files = std::move(*available);
+        selectedFeatures = SelectedRadioLibrary::analysis(rawFeatures, files);
+        if (!selectedFeatures->activeSemanticGeneration().valid() || !selectedFeatures->hasUsableEmbedding())
+            return fail(QStringLiteral("No qualified audio embeddings are available for the selected library"));
     }
+    auto &features = selectedFeatures ? *selectedFeatures : rawFeatures;
 
     // The cache key is the active generation's model identity: a hit is by
     // construction provenance-correct, so it skips both the provider process
@@ -1767,7 +1793,7 @@ int runSemanticSearch(QStringList arguments, bool json)
         fromCache = !queryVector.isEmpty();
     }
     if (queryVector.isEmpty() && queryVectorJson.isEmpty()) {
-        QueryEmbedding::Result embedded = QueryEmbedding::viaFeatures(queryText, StoreGeneration::process().settings(),
+        QueryEmbedding::Result embedded = QueryEmbedding::viaFeatures(queryText, stores.settings(false),
             featurePath, semanticQueryTimeoutMs);
         queryVector = embedded.vector;
         queryMetadata = embedded.metadata;
@@ -1798,7 +1824,8 @@ int runSemanticSearch(QStringList arguments, bool json)
     }
 
     QString rankError;
-    const QVector<SemanticSearchResult> results = rankSemanticMatches(queryVector, features, db, limit, &rankError);
+    const QVector<SemanticSearchResult> results = rankSemanticMatches(queryVector, features, db, limit, &rankError,
+        core ? &*core : nullptr, files);
     if (results.isEmpty() && !rankError.isEmpty()) {
         return fail(rankError);
     }
@@ -1991,19 +2018,21 @@ int runDuplicateGroups(QStringList arguments, bool json)
     } else {
         pins = db.contentGroupPins();
     }
+    const auto qualified = core ? SelectedRadioLibrary::analysis(features, files) : nullptr;
+    const auto &analysis = qualified ? *qualified : features;
     QJsonArray groupsJson;
     int printed = 0;
-    for (qint64 groupId : features.contentGroupIds(minSize)) {
+    for (qint64 groupId : analysis.contentGroupIds(minSize)) {
         QString pinnedPath = pins.value(groupId);
         if (core) {
-            for (const auto &path : features.pathsInGroup(groupId)) {
+            for (const auto &path : analysis.pathsInGroup(groupId)) {
                 const auto file = files.constFind(path);
                 if (file != files.cend() && (pinnedPath.isEmpty() || path < pinnedPath)
                     && SelectedRadioLibrary::flag(*core, file->track, RadioAnnotation::ContentPin))
                     pinnedPath = path;
             }
         }
-        const auto members = duplicateMembers(db, features, groupId, pinnedPath, core ? &files : nullptr);
+        const auto members = duplicateMembers(db, analysis, groupId, pinnedPath, core ? &files : nullptr);
         if (members.size() < minSize) {
             continue;
         }
@@ -2070,7 +2099,8 @@ QString editCoreContentPin(const StoreGeneration &generation, const FeatureStore
         if (!installation) return finish(QString::fromStdString(installation.error().detail));
         EditRadioAnnotations edit{RadioAnnotation::ContentPin, QDateTime::currentMSecsSinceEpoch(), {}};
         bool matched = path.isEmpty();
-        for (const auto &member : features.pathsInGroup(groupId)) {
+        const auto analysis = SelectedRadioLibrary::analysis(features, *files);
+        for (const auto &member : analysis->pathsInGroup(groupId)) {
             const auto file = files->constFind(member);
             if (file == files->cend() || !file->track.localFile) continue;
             const bool chosen = member == path;
@@ -2581,13 +2611,12 @@ int runPinCopy(QStringList arguments, bool json)
     if (!features.isOpen()) {
         return fail(QStringLiteral("features.sqlite unsupported or unreadable at %1").arg(featurePath));
     }
-    if (!features.pathsInGroup(groupId).contains(path)) {
-        return fail(QStringLiteral("path is not a member of content group %1").arg(groupId));
-    }
     if (generation.selectedCore()) {
         const auto error = editCoreContentPin(generation, features, groupId, path);
         if (!error.isEmpty()) return fail(error);
     } else {
+        if (!features.pathsInGroup(groupId).contains(path))
+            return fail(QStringLiteral("path is not a member of content group %1").arg(groupId));
         const auto library = generation.library();
         if (!QFileInfo::exists(library.path())) {
             return fail(QStringLiteral("library database not found at %1").arg(library.path()));

@@ -141,9 +141,9 @@ null value.
 
 Offline search, genre reports, taste exports and radio learning use the
 selected catalogue and History. Selected search JSON includes portable
-recording, file, release and slot IDs when available. Duplicate groups
-combine the analysis store's group membership with files from the selected
-catalogue. `pin-copy` and `unpin-copy` edit the selected Core store and require
+recording, file, release and slot IDs when available. Duplicate groups and
+semantic search use source-qualified audio analysis with files from the
+selected catalogue. `pin-copy` and `unpin-copy` edit the selected Core store and require
 exclusive write access to that pair.
 
 ### Portable library data

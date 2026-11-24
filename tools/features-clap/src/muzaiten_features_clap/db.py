@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import sqlite3
+import stat
 import sys
 from array import array
 from dataclasses import dataclass
@@ -20,6 +21,21 @@ class Representative:
     content_group_id: int
     path: Path
     duration_ms: int | None
+    source_version: str | None = None
+    source_key: str | None = None
+
+    def source_is_current(self) -> bool:
+        if self.source_version is None:
+            return False
+        try:
+            info = self.path.lstat()
+        except OSError:
+            return False
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        mtime = divmod(info.st_mtime_ns, 1_000_000_000)
+        ctime = divmod(info.st_ctime_ns, 1_000_000_000)
+        return self.source_version == ":".join(map(str, (info.st_size, *mtime, info.st_dev, info.st_ino, *ctime)))
 
 
 @dataclass(frozen=True)
@@ -111,6 +127,7 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     )
     if _table_exists(conn, "embeddings_v4"):
         _migrate_legacy_semantics(conn)
+    _ensure_analysis_provenance(conn)
     if version < SCHEMA_VERSION:
         conn.execute(
             "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
@@ -118,6 +135,34 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
             (str(SCHEMA_VERSION),),
         )
     conn.commit()
+
+
+def _ensure_analysis_provenance(conn: sqlite3.Connection) -> None:
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS analysis_embedding_sources(
+            content_group_id INTEGER NOT NULL,
+            generation_id INTEGER NOT NULL,
+            path TEXT NOT NULL,
+            file_version TEXT NOT NULL,
+            content_key TEXT,
+            PRIMARY KEY(content_group_id, generation_id)
+        );
+        CREATE TABLE IF NOT EXISTS analysis_neighbor_graph(generation_id INTEGER PRIMARY KEY);
+    """)
+    for change, side in (("INSERT", "NEW"), ("UPDATE", "OLD"), ("DELETE", "OLD")):
+        conn.executescript(f"""
+            CREATE TRIGGER IF NOT EXISTS analysis_embedding_{change.lower()} AFTER {change} ON embeddings
+            BEGIN
+                DELETE FROM analysis_embedding_sources
+                    WHERE content_group_id = {side}.content_group_id AND generation_id = {side}.generation_id;
+                DELETE FROM analysis_neighbor_graph WHERE generation_id = {side}.generation_id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS analysis_neighbors_{change.lower()} AFTER {change} ON track_neighbors
+            WHEN EXISTS (SELECT 1 FROM analysis_neighbor_graph WHERE generation_id = {side}.generation_id)
+            BEGIN
+                DELETE FROM analysis_neighbor_graph WHERE generation_id = {side}.generation_id;
+            END;
+        """)
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -266,14 +311,17 @@ def complete_generation(conn: sqlite3.Connection, generation_id: int) -> None:
 
 
 def representative_groups(conn: sqlite3.Connection, limit: int | None = None) -> list[Representative]:
+    sources = _table_exists(conn, "analysis_file_sources")
+    proof_fields = ", s.file_version, s.content_key " if sources else ", NULL, NULL "
+    proof_join = "LEFT JOIN analysis_file_sources s ON s.path = r.path " if sources else ""
     sql = (
         "WITH representatives AS ("
         "SELECT content_group_id, MIN(path) AS path FROM files "
         "WHERE content_group_id IS NOT NULL AND status = 'ok' "
         "GROUP BY content_group_id) "
-        "SELECT r.content_group_id, r.path, f.duration_ms "
-        "FROM representatives r JOIN files f ON f.path = r.path "
-        "ORDER BY r.path"
+        "SELECT r.content_group_id, r.path, f.duration_ms" + proof_fields
+        + "FROM representatives r JOIN files f ON f.path = r.path " + proof_join
+        + "ORDER BY r.path"
     )
     params: tuple[int, ...] = ()
     if limit is not None:
@@ -285,6 +333,7 @@ def representative_groups(conn: sqlite3.Connection, limit: int | None = None) ->
             int(row["content_group_id"]),
             Path(row["path"]),
             int(row["duration_ms"]) if row["duration_ms"] is not None else None,
+            row[3], row[4],
         )
         for row in rows
     ]
@@ -344,6 +393,24 @@ def upsert_embedding(
     )
 
 
+def embedding_sources(conn: sqlite3.Connection, generation_id: int) -> dict[int, tuple[str, str, str | None]]:
+    return {
+        int(row[0]): (row[1], row[2], row[3])
+        for row in conn.execute(
+            "SELECT content_group_id, path, file_version, content_key FROM analysis_embedding_sources"
+            " WHERE generation_id = ?", (generation_id,)
+        )
+    }
+
+
+def record_embedding_source(conn: sqlite3.Connection, generation_id: int, source: Representative) -> None:
+    conn.execute(
+        "INSERT INTO analysis_embedding_sources(content_group_id, generation_id, path, file_version, content_key)"
+        " VALUES (?, ?, ?, ?, ?)",
+        (source.content_group_id, generation_id, str(source.path), source.source_version, source.source_key),
+    )
+
+
 def _load_embedding_matrix(
     conn: sqlite3.Connection,
     generation_id: int,
@@ -381,6 +448,7 @@ def rebuild_neighbors(
     canceled: Callable[[], bool] | None = None,
 ) -> int:
     group_ids, matrix = _load_embedding_matrix(conn, generation_id)
+    conn.execute("DELETE FROM analysis_neighbor_graph WHERE generation_id = ?", (generation_id,))
     conn.execute("DELETE FROM track_neighbors WHERE generation_id = ?", (generation_id,))
     total = int(group_ids.size)
     if progress is not None:
@@ -431,6 +499,8 @@ def rebuild_neighbors(
         conn.commit()
         if progress is not None:
             progress(stop, total)
+    conn.execute("INSERT INTO analysis_neighbor_graph VALUES (?)", (generation_id,))
+    conn.commit()
     return inserted
 
 

@@ -19,6 +19,8 @@ public:
         QString featureRevision;
         int vectorDimension = 0;
 
+        bool operator==(const Identity &) const = default;
+
         bool valid() const
         {
             return !capability.isEmpty() && !model.isEmpty() && !checkpointSha256.isEmpty()

@@ -35,7 +35,7 @@ public:
         std::shared_ptr<const muzaiten::domain::HistoryPath> selected);
 
     const Database *library() const { return m_library; }
-    const FeatureStore *features() const { return m_features; }
+    const FeatureStore *features() const;
 
     bool isOpen() const;
     QString error() const;

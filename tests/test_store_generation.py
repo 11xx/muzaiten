@@ -79,7 +79,8 @@ class StoreGenerationTest(unittest.TestCase):
 
     def test_explicit_containment_and_parser_order(self):
         for binary, args in [(APP, ("--check-storage",)), (CTL, ("search", "isolated")),
-                             (FEATURES, ("status", "--semantic-only"))]:
+                             (CTL, ("semantic-search", "--query-vector-json", "[1,0]", "fixture")),
+                             (FEATURES, ("query", "fixture")), (FEATURES, ("status", "--semantic-only"))]:
             with self.subTest(binary=binary.name):
                 self.refusal(binary, *args, message="'domain-test' is unavailable")
                 self.refusal(binary, *args, message="requires an explicit isolated state root", MUZAITEN_STATE_ROOT="")
