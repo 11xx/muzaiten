@@ -452,6 +452,7 @@ QByteArray legacyHistoryFile;
 std::atomic<int> legacyHistoryStatements = 0;
 std::atomic_bool traceLegacyRadio = false;
 std::atomic<int> legacyRadioStatements = 0;
+std::atomic<int> legacyRadioShapeColumns = 0;
 std::atomic_bool pauseQueueAnnotationRead = false;
 QSemaphore queueAnnotationEntered, queueAnnotationRelease;
 
@@ -477,9 +478,17 @@ int traceDirectory(unsigned event, void *context, void *statement, void *)
             (void)queueAnnotationRelease.tryAcquire(1, 10000);
         }
     }
-    if (event == SQLITE_TRACE_STMT && traceLegacyRadio
+    if (event == SQLITE_TRACE_PROFILE && traceLegacyRadio
         && QByteArrayView(sqlite3_db_filename(db, "main")).endsWith("/library.sqlite")
-        && query.contains("tracks")) qInfo().noquote() << "Legacy radio SQL" << query;
+        && sqlite3_stmt_status(sql, SQLITE_STMTSTATUS_RUN, 0) == 1) {
+        // Startup validates declared columns without visiting a row. Each
+        // selected column still receives one SQLITE_READ authorization.
+        for (const auto suffix : {" FROM main.tracks LIMIT 0", " FROM main.user_track_flags LIMIT 0",
+                " FROM main.user_track_ratings LIMIT 0", " FROM main.content_group_pins LIMIT 0"}) {
+            if (query.startsWith("SELECT ") && query.endsWith(suffix))
+                legacyRadioShapeColumns += sqlite3_column_count(sql);
+        }
+    }
     const bool media = query.startsWith("SELECT p.relative_path,i.public_id") && query.contains("i.public_id=?1");
     if (media && event == SQLITE_TRACE_STMT && catalogueTrace.pause) {
         char *expanded = sqlite3_expanded_sql(sql);
@@ -1722,12 +1731,13 @@ void LocalFileExplorerTest::largeCatalogueProjection()
 
     // Synthetic copies exercise summary cardinality. The narrow read below
     // hydrates real scanner captures with a native placement and slot witness.
+    // Keep the WAL owner alive while the read-only catalogue uses the shared index.
+    sqlite3 *db = nullptr;
+    const QScopeGuard close([&] { sqlite3_close(db); });
     {
         const auto coreFile = QDir(stores.profile().data).filePath(
             u"generations/"_s + QString::fromStdString(generation.text()) + u"/core.sqlite"_s);
-        sqlite3 *db = nullptr;
         const int opened = sqlite3_open_v2(QFile::encodeName(coreFile).constData(), &db, SQLITE_OPEN_READWRITE, nullptr);
-        const QScopeGuard close([&] { sqlite3_close(db); });
         QCOMPARE(opened, SQLITE_OK);
         const auto seeded = sqlite3_exec(db, R"(
             BEGIN IMMEDIATE;
@@ -2896,6 +2906,7 @@ void LocalFileExplorerTest::coreFlagsParity()
     legacyHistoryFile = QFile::encodeName(stores.history(false).path());
     legacyHistoryStatements = 0;
     legacyRadioStatements = 0;
+    legacyRadioShapeColumns = 0;
     traceLegacyRadio = true;
     sqlite3_auto_extension(instrument);
     const QScopeGuard tracing([] {
@@ -2985,22 +2996,28 @@ void LocalFileExplorerTest::coreFlagsParity()
     QVERIFY(desktop.shutdown());
     QVERIFY(!QFileInfo::exists(stores.history(false).path()));
     QCOMPARE(legacyHistoryStatements.load(), 0);
-    QCOMPARE(legacyRadioStatements.load(), 0);
+    QCOMPARE(legacyRadioStatements.load(), legacyRadioShapeColumns.load());
 }
 
 void LocalFileExplorerTest::portableTrackAnnotationsRequireAcceptedFile()
 {
     QTemporaryDir state;
     QVERIFY(state.isValid());
+    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
+    const QScopeGuard restore([previous] { qputenv("MUZAITEN_STATE_ROOT", previous); });
     qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
     const auto stores = StoreGeneration::select();
     const auto generation = domain::GenerationId::mint();
     const auto pair = domain::HistoryPath::checked(stores.profile(), generation);
     QVERIFY(pair && initializePair(stores.profile(), generation));
-    const auto core = domain::CoreStore::open(pair->corePath());
-    QVERIFY(core);
-    const auto installation = core->installation();
-    QVERIFY(installation);
+    std::optional<domain::CoreInstallation> installation;
+    {
+        const auto core = domain::CoreStore::open(pair->corePath());
+        QVERIFY(core);
+        const auto stored = core->installation();
+        QVERIFY(stored);
+        installation = *stored;
+    }
     const auto origin = QString::fromStdString(installation->writerOrigin);
     const auto listener = QString::fromStdString(installation->listener);
     const auto foreign = mintId("origin");
@@ -4287,6 +4304,7 @@ void LocalFileExplorerTest::coreRadioParity()
     legacyHistoryFile = QFile::encodeName(stores.history(false).path());
     legacyHistoryStatements = 0;
     legacyRadioStatements = 0;
+    legacyRadioShapeColumns = 0;
     traceLegacyRadio = true;
     sqlite3_auto_extension(instrument);
     const QScopeGuard tracing([] {
@@ -4528,7 +4546,7 @@ void LocalFileExplorerTest::coreRadioParity()
     QCOMPARE(sources.affinities(sources.resolvedSongKeys()).value(closer).listenCount, 0);
     QVERIFY(!QFileInfo::exists(stores.history(false).path()));
     QCOMPARE(legacyHistoryStatements.load(), 0);
-    QCOMPARE(legacyRadioStatements.load(), 0);
+    QCOMPARE(legacyRadioStatements.load(), legacyRadioShapeColumns.load());
 }
 
 void LocalFileExplorerTest::coreHistoryParity()
