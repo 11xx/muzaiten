@@ -35,7 +35,7 @@ foreach(extension_test protocol outbox host)
 endforeach()
 
 add_executable(test_extension_catalogue test_extension_catalogue.cpp)
-target_link_libraries(test_extension_catalogue PRIVATE muzaiten_app muzaiten_domain Qt6::Test ${MUZAITEN_SQLITE_TARGET})
+target_link_libraries(test_extension_catalogue PRIVATE muzaiten_app muzaiten_ui_app muzaiten_domain Qt6::Test ${MUZAITEN_SQLITE_TARGET})
 target_compile_features(test_extension_catalogue PRIVATE cxx_std_26)
 add_test(NAME test_extension_catalogue COMMAND test_extension_catalogue)
 set_tests_properties(test_extension_catalogue PROPERTIES
@@ -999,6 +999,7 @@ set_target_properties(test_portable_sql_guard PROPERTIES AUTOMOC OFF AUTOUIC OFF
 target_link_libraries(test_portable_sql_guard PRIVATE ${MUZAITEN_SQLITE_TARGET})
 target_compile_features(test_portable_sql_guard PRIVATE cxx_std_26)
 add_dependencies(test_local_file_explorer test_portable_sql_guard)
+add_test(NAME test_portable_import_desktop COMMAND test_local_file_explorer portableImportDesktop)
 add_test(NAME test_core_portable_controls COMMAND test_local_file_explorer portableControls remoteMetadataRedaction)
 set_tests_properties(test_core_portable_controls PROPERTIES TIMEOUT 60)
 

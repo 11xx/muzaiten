@@ -4,6 +4,8 @@
 #include "musicdata/TransformRecords.h"
 #include "musicdata/Twin.h"
 
+#include <QThread>
+#include <QElapsedTimer>
 #include <QCoreApplication>
 #include <QEventLoop>
 #include <QFile>
@@ -93,6 +95,8 @@ bool countCost = false;
 std::atomic_uint openConnections{0};
 std::binary_semaphore pin(0);
 std::binary_semaphore continueIntent(0), continueDerived(0);
+std::atomic_bool pausePortableStage{false}, atPortableStage{false};
+std::binary_semaphore continuePortableStage(0);
 
 int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
 {
@@ -124,6 +128,7 @@ int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
                 pin.acquire();
             if (event == SQLITE_TRACE_STMT && (!fault.empty() || !pauseIntent.empty())) {
                 if (sql.starts_with("INSERT INTO ops_pair_event")) phase = "intent";
+                if (sql.starts_with("INSERT INTO ops_portable_import")) phase = "portable";
                 if (sql.starts_with("INSERT INTO ops_pair_receipt")) phase = "history";
                 if (sql.starts_with("UPDATE ops_pair_event SET state")) phase = "complete";
                 if (sql.starts_with("UPDATE history_count_cut SET sequence")) phase = "derived";
@@ -140,6 +145,9 @@ int instrument(sqlite3 *db, char **, const sqlite3_api_routines *)
                     pageMisses += static_cast<unsigned>(misses);
                 }
             }
+            if (event == SQLITE_TRACE_PROFILE && pausePortableStage &&
+                sql.starts_with("INSERT INTO incoming") && !atPortableStage.exchange(true))
+                continuePortableStage.acquire();
             if (event == SQLITE_TRACE_PROFILE && pauseDerived &&
                 sql.starts_with("UPDATE history_count_cut SET sequence")) {
                 atDerived = true;
@@ -502,6 +510,53 @@ int run(int argc, char **argv)
     if (op == "cross") {
         require(argc == 6, "Expected command ID and required recording");
         print(submit<CrossStoreOutcome>(*owner, CrossStoreCommand{argv[4], input(argv[5])}));
+    } else if (op == "portable-edit-race") {
+        require(argc == 6, "Expected portable input and playlist");
+        pausePortableStage = true;
+        std::optional<CoreResult<PortableImportOutcome>> outcome;
+        auto pending = take(owner->submit(nullptr, ImportPortable{argv[4], {}},
+            [&](auto result) { outcome = std::move(result); }));
+        QTimer resume;
+        resume.setInterval(2);
+        QObject::connect(&resume, &QTimer::timeout, [&] {
+            if (!atPortableStage) return;
+            resume.stop();
+            try {
+                const auto core = take(CoreStore::open(path.corePath()));
+                const auto previous = take(core.playlist(argv[5]));
+                require(previous && previous->itemCount == 2, "Staging exposed an incomplete playlist");
+                submit<CoreCommandOutcome>(*owner, CoreCommand{"edit-during-portable-stage",
+                    PlaylistCommand{UpdatePlaylist{argv[5], std::string("Independent edit"), {}, false}}, {}});
+            } catch (...) {
+                pending.cancel();
+            }
+            continuePortableStage.release();
+        });
+        resume.start();
+        QElapsedTimer deadline;
+        deadline.start();
+        while (!outcome && deadline.elapsed() < 7000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            QThread::msleep(1);
+        }
+        if (resume.isActive()) {
+            pending.cancel();
+            continuePortableStage.release();
+        }
+        require(outcome.has_value(), "Portable import did not complete around local edit");
+        require(take(std::move(*outcome)).proposals == 1, "Portable edit race did not retain a proposal");
+        const auto core = take(CoreStore::open(path.corePath()));
+        const auto playlist = take(core.playlist(argv[5]));
+        require(playlist && textMember(playlist->header, "name") == "Independent edit",
+            "Portable import overwrote an independently committed edit");
+        std::cout << "retained local edit and portable order proposal\n";
+    } else if (op == "portable-import") {
+        require(argc >= 5, "Expected portable input");
+        ImportPortable command{argv[4], {}};
+        for (int i = 5; i < argc; ++i) command.ancestors.emplace_back(argv[i]);
+        const auto result = submit<PortableImportOutcome>(*owner, std::move(command));
+        std::cout << "portable " << result.playlists << ' ' << result.proposals << ' ' << result.listens
+            << ' ' << result.replayed << '\n';
     } else if (!pauseIntent.empty()) {
         require(argc == 5, "Expected required recording");
         cancelCross(*owner, op == "lost-interest" ? "lost" : std::string(pauseIntent), input(argv[4]));

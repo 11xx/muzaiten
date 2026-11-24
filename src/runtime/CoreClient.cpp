@@ -1,3 +1,5 @@
+#include "domain/PortableMatch.h"
+#include "ipc/PortableReply.h"
 #include "runtime/CoreClient.h"
 
 #include "domain/DomainCommands.h"
@@ -238,6 +240,59 @@ void CoreClient::sendCatalogue(QUuid route, quint64 serial, std::function<void(E
             {QStringLiteral("extension_unavailable"), {}}}});
     });
 }
+void CoreClient::importPortable(QObject *context, muzaiten::domain::ImportPortable command,
+    std::function<void(QJsonObject)> done)
+{
+    const auto finish = [receiver = QPointer(this), context = QPointer(context), done = std::move(done)](QJsonObject result) {
+        if (!receiver) return;
+        QMetaObject::invokeMethod(receiver, [context, done, result = std::move(result)] {
+            if (context && done) done(result);
+        }, Qt::QueuedConnection);
+    };
+    query(context, [command = std::move(command), finish](AppCore &core) mutable {
+        core.importPortable(&core, std::move(command), [finish](auto result) {
+            finish(result ? IpcSocket::portableReceipt(*result) : IpcSocket::portableError(result.error()));
+        });
+        return QJsonObject{};
+    }, [finish](Async::Result<QJsonObject> result) {
+        if (!result.ok()) finish({{QStringLiteral("error"), QStringLiteral("Portable import is unavailable")}});
+    });
+}
+
+void CoreClient::matchPortable(QObject *context, muzaiten::domain::PortableMatch match,
+    std::function<void(QJsonObject)> done)
+{
+    const auto finish = [receiver = QPointer(this), context = QPointer(context), done = std::move(done)](QJsonObject result) {
+        if (!receiver) return;
+        QMetaObject::invokeMethod(receiver, [context, done, result = std::move(result)] {
+            if (context && done) done(result);
+        }, Qt::QueuedConnection);
+    };
+    query(context, [match = std::move(match), finish](AppCore &core) mutable {
+        core.matchPortable(&core, std::move(match), finish);
+        return QJsonObject{};
+    }, [finish](Async::Result<QJsonObject> result) {
+        if (!result.ok()) finish({{QStringLiteral("error"), QStringLiteral("Portable match is unavailable")}});
+    });
+}
+
+void CoreClient::exportPortable(QObject *context, muzaiten::domain::ExportPortable command,
+    std::function<void(QJsonObject)> done)
+{
+    const auto finish = [receiver = QPointer(this), context = QPointer(context), done = std::move(done)](QJsonObject result) {
+        if (!receiver) return;
+        QMetaObject::invokeMethod(receiver, [context, done, result = std::move(result)] {
+            if (context && done) done(result);
+        }, Qt::QueuedConnection);
+    };
+    query(context, [command = std::move(command), finish](AppCore &core) mutable {
+        core.exportPortable(&core, std::move(command), finish);
+        return QJsonObject{};
+    }, [finish](Async::Result<QJsonObject> result) {
+        if (!result.ok()) finish({{QStringLiteral("error"), QStringLiteral("Portable export is unavailable")}});
+    });
+}
+
 void CoreClient::submitPlaylist(QObject *context, muzaiten::domain::PlaylistCommand command,
     std::function<void(QString, QStringList, QString)> done)
 {

@@ -53,6 +53,7 @@ enum Column {
 // question the user actually asked.
 QString scrobbledText(const ListenHistoryStore::HistoryRow &row, const QStringList &destinationIds)
 {
+    if (!row.locallyRecorded) return QStringLiteral("Imported");
     int owed = 0;
     int sent = 0;
     for (const QString &destinationId : destinationIds) {
@@ -163,6 +164,7 @@ public:
 
         switch (index.column()) {
         case TimeColumn:
+            if (!row.timeKnown) return kEmptyCell;
             return QDateTime::fromSecsSinceEpoch(row.listenedAtSecs).toString(QStringLiteral("yyyy-MM-dd HH:mm"));
         case TitleColumn:
             return row.track.title.trimmed().isEmpty() ? row.track.filename : row.track.title;
@@ -192,7 +194,7 @@ public:
             }
             seenRows.insert(index.row());
             const ListenHistoryStore::HistoryRow &row = m_rows.at(index.row());
-            if (!row.owedTo(destinationId)) {
+            if (row.locallyRecorded && !row.owedTo(destinationId)) {
                 ids.push_back(row);
             }
         }

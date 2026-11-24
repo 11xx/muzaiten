@@ -11,6 +11,21 @@
   checkpoints. The offline CLI can advance and verify a chain and compact it
   when the holdings fit a standalone root. Interrupted attempts are reclaimed
   on retry, and a compaction refusal preserves the verified recovery point.
+- Isolated Core and History profiles import draft 4 playlist, history and
+  library files through the desktop or `muzaitenctl import`. Imports preserve
+  portable IDs, repeated occurrences and listens, and listener-specific
+  annotations. Imported listens appear in Listening History as imported. The desktop and CLI export playlist, listener history and
+  whole-library files. Existing playlist orders can retain incoming proposals.
+  Recording matches require explicit acceptance and can be withdrawn.
+- Private selected exports keep portable extension records with their
+  subjects. Private recovery checkpoints preserve the source scope of
+  imported extensions and retain unapplied orders with their occurrences.
+- Compatible disclosures can enrich the same playlist revision without
+  creating an order proposal. Account-qualified matches can be inspected from
+  either recording, with separate choices for distinct service keys.
+- Selected playlist and history exports follow their indexed holdings before
+  loading record bodies, so unrelated catalogue data does not exhaust their
+  export budget.
 
 - `muzaitenctl checkpoint discover` and `checkpoint inspect` identify verified
   recovery points even when both original stores are missing. Discovery shows

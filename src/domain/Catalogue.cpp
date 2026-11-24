@@ -16,6 +16,19 @@ bool coreCatalogueOwnerKind(std::string_view kind)
     return musicdata::oneOf(kind, "artist|work|release_group|release|recording|listing|connection|file|artwork|collection|member|track");
 }
 
+void indexPortableListingKey(const Database &db, RowId listing, const musicdata::Value &body)
+{
+    using namespace musicdata;
+    if (textMember(body, "scope") != "account") return;
+    const auto service = textMember(body, "service");
+    const auto instance = textMember(body, "instance");
+    const auto key = textMember(body, "key");
+    if (service.empty() || instance.empty() || key.empty()) return;
+    write(db, R"(INSERT INTO ops_portable_listing_key VALUES(?1,?2,?3,?4)
+        ON CONFLICT(rid) DO UPDATE SET service=excluded.service,instance=excluded.instance,opaque_key=excluded.opaque_key)",
+        listing, service, instance, key);
+}
+
 namespace {
 
 using namespace musicdata;
@@ -148,7 +161,7 @@ void Admission::references(RecordKind kind, const Value &body)
 {
     recordReferences(source.carrier, kind, body, [&](std::string_view id, ReferenceSlot) {
         const auto expected = prefix(id);
-        requireCatalogue(!oneOf(expected, "history|listen|occurrence|playlist|queue|version|revision|proposal|episode"),
+        requireCatalogue(source.verifiedDocument || !oneOf(expected, "history|listen|occurrence|playlist|queue|version|revision|proposal|episode"),
             "Reference belongs to another store or document");
         intern(id, expected);
     });
@@ -214,6 +227,7 @@ void Admission::entity(RecordKind kind, Value &body, std::string_view id, ByteVi
         markWitness();
         save(rid, name, raw);
         write(db, "INSERT INTO entity VALUES(?1,?2)", rid, name);
+        if (kind == Listing) indexPortableListingKey(db, rid, body);
         if (kind == Release) {
             trackOwners(rid, body);
             indexTracks(rid, body);
@@ -234,6 +248,7 @@ void Admission::entity(RecordKind kind, Value &body, std::string_view id, ByteVi
             changedListingInstances.emplace_back(id);
         if (kind == Member) checkMember(held);
         save(rid, name, encodeRecord(held));
+        if (kind == Listing) indexPortableListingKey(db, rid, held);
         if (kind == Release) indexTracks(rid, held);
     }
 }
@@ -256,6 +271,8 @@ void Admission::indexEvidence(RowId rid, const Value &body)
     const auto owner = textMember(body, "subject");
     const auto kind = textMember(body, "kind");
     const auto subject = [&] {
+        if (source.verifiedDocument && !coreCatalogueOwnerKind(prefix(owner)))
+            return intern(owner, prefix(owner));
         if (kind != "rating-context/1") return anchor(owner);
         Query row(db, R"(SELECT i.rid FROM identity i JOIN annotation a USING(rid) WHERE i.public_id=?1)", owner);
         requireCatalogue(row.next(), "Rating context requires a held Core annotation");
@@ -277,7 +294,10 @@ void Admission::indexExtension(RowId rid, const Value &body, std::optional<Diges
     const auto &about = items(member(body, "about"));
     requireCatalogue(!about.empty(), "Extension requires a Core owner");
     for (const auto &target : about) {
-        write(db, "INSERT INTO ext_about VALUES(?1,?2) ON CONFLICT DO NOTHING", rid, anchor(asText(target)));
+        const auto id = asText(target);
+        const auto kind = prefix(id);
+        const auto owner = source.verifiedDocument && !coreCatalogueOwnerKind(kind) ? intern(id, kind) : anchor(id);
+        write(db, "INSERT INTO ext_about VALUES(?1,?2) ON CONFLICT DO NOTHING", rid, owner);
     }
 }
 

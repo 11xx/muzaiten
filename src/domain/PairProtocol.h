@@ -2,6 +2,7 @@
 
 #include "domain/CoreSql.h"
 #include "domain/DomainCommands.h"
+#include "domain/PortableImport.h"
 
 namespace muzaiten::domain::detail {
 
@@ -30,6 +31,8 @@ struct PairProtocol {
     static void recover(CoreStore &core, const HistoryCall &history, const std::function<bool()> &cancelled = {});
     static CrossStoreOutcome execute(CoreStore &core, const HistoryCall &history,
         const CrossStoreCommand &command, const std::function<bool()> &cancelled);
+    static PortableImportOutcome importPortable(CoreStore &core, const HistoryCall &history,
+        const PortableStage &stage, const PortableStop &stop);
     static PairedCut cut(const CoreStore &core, const HistoryStore &history);
     static CoreResult<std::vector<std::string>> effects(const HistoryStore &history,
         std::uint64_t sequence, std::string_view after, unsigned limit);

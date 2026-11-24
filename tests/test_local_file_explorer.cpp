@@ -48,10 +48,12 @@
 #include "ui/TableViewState.h"
 #include "ui/StarRatingDelegate.h"
 #include "musicdata/ReaderRules.h"
+#include "musicdata/TransformRecords.h"
 
 #include <QDataStream>
 #include <QDir>
 #include <QFile>
+#include <QFileDialog>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -556,6 +558,7 @@ private slots:
     void coreFlagsParity();
     void coreRadioParity();
     void portableControls();
+    void portableImportDesktop();
     void personalRatingControls();
     void remoteMetadataRedaction();
     void coreHistoryDesktop();
@@ -3068,6 +3071,163 @@ void LocalFileExplorerTest::personalRatingControls()
     QTest::mouseClick(ratingStrip(ordinary), Qt::LeftButton, Qt::NoModifier, QPoint(49, 11));
     QTRY_COMPARE(radioQuery(ordinary, [a](AppCore &core) { return core.database()->trackRatingSnapshot(a).userRating0To100; }), 50);
     QVERIFY(ordinary.shutdown());
+}
+
+void LocalFileExplorerTest::portableImportDesktop()
+{
+    using namespace muzaiten::musicdata;
+    QTemporaryDir state, input;
+    QVERIFY(state.isValid() && input.isValid());
+    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
+    const QScopeGuard restore([previous] { qputenv("MUZAITEN_STATE_ROOT", previous); });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    QVERIFY(initializePair(stores.profile(), generation));
+    const auto file = input.filePath(u"import.mzt"_s);
+    const auto playlist = TypeId::mint("playlist").format();
+    const auto recording = TypeId::mint("recording").format();
+    const std::array ids{TypeId::mint("occurrence").format(), TypeId::mint("occurrence").format()};
+
+    TransformOptions settings;
+    TransformContext transform(settings);
+    TransformRecords records(&transform.memory);
+    auto header = object();
+    setMember(header, "format", stringValue("mzt"));
+    setMember(header, "version", Value{std::uint64_t{1}});
+    setMember(header, "draft", Value{std::uint64_t{4}});
+    setMember(header, "profile", stringValue("private"));
+    setMember(header, "kind", stringValue("playlist"));
+    setMember(header, "playlist", stringValue(playlist));
+    setMember(header, "name", stringValue("Portable selection"));
+    setMember(header, "revision", stringValue(TypeId::mint("revision").format()));
+    auto song = object();
+    setMember(song, "id", stringValue(recording));
+    setMember(song, "title", stringValue("Imported recording"));
+    records.emplace_back(RecordKind::Recording, encodeNamed(RecordKind::Recording, song), &transform.memory);
+    for (const auto &id : ids) {
+        auto occurrence = object();
+        auto display = object();
+        setMember(display, "title", stringValue("Imported recording"));
+        setMember(occurrence, "id", stringValue(id));
+        setMember(occurrence, "recording", stringValue(recording));
+        setMember(occurrence, "status", stringValue("resolved"));
+        setMember(occurrence, "display", std::move(display));
+        records.emplace_back(RecordKind::Occurrence, encodeNamed(RecordKind::Occurrence, occurrence), &transform.memory);
+    }
+    writeCheckedDocument(Carrier::Mzt, header, records, QFile::encodeName(file).constData(), transform, true);
+    const auto historyFile = input.filePath(u"history.mhm"_s);
+    const auto listener = TypeId::mint("listener").format(), history = TypeId::mint("history").format();
+    const auto origin = TypeId::mint("origin").format();
+    std::array listens{TypeId::mint("listen").format(), TypeId::mint("listen").format()};
+    std::ranges::sort(listens);
+    auto historyHeader = object(), scope = object(), coverage = object();
+    Value::Array listeners, lineages;
+    listeners.push_back(stringValue(listener));
+    lineages.push_back(stringValue(history));
+    setMember(scope, "listeners", Value{std::move(listeners)});
+    setMember(scope, "histories", Value{std::move(lineages)});
+    setMember(coverage, "causal_history", stringValue("complete"));
+    setMember(coverage, "current_state", stringValue("complete"));
+    setMember(historyHeader, "format", stringValue("mhm"));
+    setMember(historyHeader, "version", Value{std::uint64_t{1}});
+    setMember(historyHeader, "draft", Value{std::uint64_t{4}});
+    setMember(historyHeader, "profile", stringValue("private"));
+    setMember(historyHeader, "generation", stringValue(TypeId::mint("generation").format()));
+    setMember(historyHeader, "inventory", decodeRecord(encodeRecord(scope)));
+    setMember(historyHeader, "selection", std::move(scope));
+    setMember(historyHeader, "coverage", std::move(coverage));
+    records.clear();
+    records.emplace_back(RecordKind::Recording, encodeNamed(RecordKind::Recording, song), &transform.memory);
+    auto lineage = object();
+    setMember(lineage, "id", stringValue(history));
+    setMember(lineage, "listener", stringValue(listener));
+    setMember(lineage, "kind", stringValue("native"));
+    records.emplace_back(RecordKind::History, encodeNamed(RecordKind::History, lineage), &transform.memory);
+    for (const auto &id : listens) {
+        auto listen = object(), time = object();
+        setMember(time, "anchor", stringValue("unknown"));
+        setMember(time, "precision", stringValue("second"));
+        setMember(time, "utc", Value{std::uint64_t{2000}});
+        setMember(listen, "id", stringValue(id));
+        setMember(listen, "history", stringValue(history));
+        setMember(listen, "origin", stringValue(origin));
+        setMember(listen, "recording", stringValue(recording));
+        setMember(listen, "witness", stringValue("manual"));
+        setMember(listen, "at", std::move(time));
+        records.emplace_back(RecordKind::Listen, encodeNamed(RecordKind::Listen, listen), &transform.memory);
+    }
+    TransformContext historyTransform(settings);
+    writeCheckedDocument(Carrier::Mhm, historyHeader, records, QFile::encodeName(historyFile).constData(), historyTransform, true);
+    {
+        NavigationFixture desktop({}, RuntimeHost::Mode::Threaded);
+        QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+        desktop.showWindow();
+        QVERIFY(triggerShortcut(desktop.window(), u"5"_s));
+        auto *view = desktop.window()->findChild<PlaylistView *>();
+        QVERIFY(view);
+        auto *list = view->findChild<QListWidget *>(u"PlaylistList"_s);
+        auto *table = view->findChild<QTableView *>(u"PlaylistItemTable"_s);
+        QVERIFY(list && table);
+
+        bool choseInput = false;
+        QSignalSpy notices(view, &PlaylistView::playlistNotice);
+        QTimer select;
+        select.setInterval(10);
+        connect(&select, &QTimer::timeout, this, [&] {
+            auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+            if (!dialog) return;
+            select.stop();
+            connect(dialog, &QDialog::accepted, this, [&] { choseInput = true; });
+            dialog->setDirectory(QFileInfo(file).absolutePath());
+            dialog->selectFile(QFileInfo(file).fileName());
+            if (auto *filename = dialog->findChild<QLineEdit *>(u"fileNameEdit"_s))
+                filename->setText(file);
+            QMetaObject::invokeMethod(dialog, "accept");
+        });
+        select.start();
+        QTimer::singleShot(2000, &select, [&] {
+            select.stop();
+            if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) dialog->reject();
+        });
+        view->importPortableData();
+        QVERIFY(choseInput);
+        QTRY_VERIFY_WITH_TIMEOUT(!notices.isEmpty(), 5000);
+        QVERIFY2(notices.last().first().toString().startsWith(u"Imported 1 playlists"_s),
+                 qPrintable(notices.last().first().toString()));
+        QTRY_VERIFY(list->item(0));
+        QCOMPARE(list->item(0)->text(), u"Portable selection"_s);
+        list->setCurrentRow(0);
+        QTRY_COMPARE(table->model()->rowCount(), 2);
+        std::optional<QJsonObject> imported;
+        desktop.client()->importPortable(view, {QFile::encodeName(historyFile).constData(), {}},
+            [&](const QJsonObject &result) { imported = result; });
+        QTRY_VERIFY(imported.has_value());
+        QVERIFY2(!imported->contains(u"error"_s), qPrintable(imported->value(u"error"_s).toString()));
+        std::optional<Async::Result<QList<ListenHistoryStore::HistoryRow>>> shown;
+        desktop.reader()->read(view, 2, [](LibraryReader::Stores &stores) { return stores.historyRows(10); },
+            [&](auto result) { shown = std::move(result); });
+        QTRY_VERIFY(shown && shown->ok());
+        QCOMPARE(shown->value->size(), 2);
+        for (int i = 0; i < 2; ++i) {
+            const auto &entry = shown->value->at(i);
+            QCOMPARE(entry.listenId, QString::fromStdString(listens[1 - i]));
+            QCOMPARE(entry.listenedAtSecs, 2);
+            QVERIFY(!entry.locallyRecorded && entry.deliveries.isEmpty());
+        }
+        QVERIFY(desktop.shutdown());
+    }
+    const auto path = domain::HistoryPath::checked(stores.profile(), generation);
+    QVERIFY(path);
+    const auto core = domain::CoreStore::open(path->corePath());
+    QVERIFY(core);
+    const auto holds = core->playlistOccurrences(playlist);
+    QVERIFY(holds);
+    QCOMPARE(holds->size(), ids.size());
+    for (std::size_t i = 0; i < holds->size(); ++i) {
+        QCOMPARE(std::string(textMember(holds->at(i).body, "id")), ids[i]);
+        QCOMPARE(std::string(textMember(holds->at(i).body, "recording")), recording);
+    }
 }
 
 void LocalFileExplorerTest::portableControls()

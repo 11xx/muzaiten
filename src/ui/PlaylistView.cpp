@@ -1,3 +1,5 @@
+#include "domain/HistoryStore.h"
+#include "domain/PortableMatch.h"
 #include "ui/PlaylistView.h"
 
 #include "db/PlaylistDatabase.h"
@@ -36,6 +38,7 @@
 #include <QDialogButtonBox>
 #include <QFile>
 #include <QFileDialog>
+#include <QProgressDialog>
 #include <QFormLayout>
 #include <QFont>
 #include <QFrame>
@@ -2051,6 +2054,13 @@ void PlaylistView::showPlaylistMenu(const QPoint &pos)
     connect(importAction, &QAction::triggered, this, &PlaylistView::importIntoCurrentPlaylist);
     QAction *importNew = menu.addAction(QStringLiteral("Import playlist…"));
     connect(importNew, &QAction::triggered, this, &PlaylistView::importNewRequested);
+    if (usesCorePlaylists()) {
+        menu.addAction(QStringLiteral("Import portable data…"), this, &PlaylistView::importPortableData);
+        auto *orders = menu.addAction(QStringLiteral("Inspect imported orders…"), this, &PlaylistView::inspectPortableOrders);
+        orders->setEnabled(!savedQueue && m_currentPlaylistId > 0);
+        menu.addAction(QStringLiteral("Export listener history…"), this, &PlaylistView::exportPortableHistory);
+        menu.addAction(QStringLiteral("Export library bundle…"), this, &PlaylistView::exportPortableLibrary);
+    }
     menu.addAction(QStringLiteral("New playlist…"), this, &PlaylistView::createPlaylist);
     QAction *rename = menu.addAction(QStringLiteral("Rename"));
     rename->setEnabled(!savedQueue && m_currentPlaylistId > 0);
@@ -2175,6 +2185,10 @@ void PlaylistView::showItemMenu(const QPoint &pos)
 
     if (!menu.actions().isEmpty() && !menu.actions().last()->isSeparator()) {
         menu.addSeparator();
+    }
+    if (usesCorePlaylists() && item && !item->recordingId.isEmpty()) {
+        menu.addAction(QStringLiteral("Inspect recording matches…"), this,
+            [this, recording = item->recordingId] { inspectPortableMatches(recording); });
     }
     QAction *edit = menu.addAction(QStringLiteral("Edit match"));
     edit->setEnabled(item != nullptr && !currentSelectionIsSavedQueue() && m_currentPlaylistId > 0);
@@ -2985,10 +2999,200 @@ void PlaylistView::deleteSelectedEntries()
     reloadPlaylists();
 }
 
+void PlaylistView::inspectPortableOrders()
+{
+    using namespace muzaiten::domain;
+    const auto selected = m_coreClient ? m_coreClient->environment().selectedHistory : nullptr;
+    const auto id = corePlaylistId(m_currentPlaylistId).toStdString();
+    if (!selected || id.empty()) return;
+    const auto proposals = portableOrderProposals(selected->corePath(), id);
+    if (!proposals) {
+        emit playlistNotice(QString::fromStdString(proposals.error().detail));
+        return;
+    }
+    if (proposals->empty()) {
+        emit playlistNotice(QStringLiteral("No imported order proposals"));
+        return;
+    }
+    QStringList names;
+    for (const auto &order : *proposals) {
+        names.push_back(QStringLiteral("%1 · %2").arg(QString::fromStdString(order.digest),
+            order.retired ? QStringLiteral("Retire playlist") : QStringLiteral("%1 occurrences").arg(order.occurrences)));
+    }
+    bool confirmed = false;
+    const auto selectedOrder = QInputDialog::getItem(this, QStringLiteral("Imported orders"),
+        QStringLiteral("Choose a proposal to inspect"), names, 0, false, &confirmed);
+    if (!confirmed) return;
+    const auto &proposal = proposals->at(names.indexOf(selectedOrder));
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("Imported order"));
+    dialog.resize(720, 380);
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *list = new QListWidget(&dialog);
+    layout->addWidget(list);
+    auto *more = new QPushButton(QStringLiteral("Load next 128 occurrences"), &dialog);
+    layout->addWidget(more);
+    auto *close = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+    connect(close, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(close);
+    const auto load = [&, offset = std::size_t{0}]() mutable {
+        const auto rows = portableProposalOrder(selected->corePath(), id, proposal.digest, offset);
+        if (!rows) {
+            emit playlistNotice(QString::fromStdString(rows.error().detail));
+            dialog.reject();
+            return;
+        }
+        list->clear();
+        for (const auto &row : *rows) {
+            const auto occurrence = muzaiten::musicdata::textMember(row.body, "id");
+            const auto recording = muzaiten::musicdata::textMember(row.body, "recording");
+            list->addItem(QStringLiteral("%1 · %2 · %3").arg(row.place + 1)
+                .arg(QString::fromStdString(std::string(occurrence)), QString::fromStdString(std::string(recording))));
+            offset = std::size_t(row.place) + 1;
+        }
+        more->setEnabled(offset < proposal.occurrences);
+    };
+    connect(more, &QPushButton::clicked, &dialog, load);
+    more->click();
+    dialog.exec();
+}
+
+void PlaylistView::inspectPortableMatches(const QString &recording)
+{
+    using namespace muzaiten::domain;
+    const auto selected = m_coreClient ? m_coreClient->environment().selectedHistory : nullptr;
+    if (!selected) return;
+    AsyncUiWork::run(this, [selected, id = recording.toStdString()] {
+        return portableMatches(selected->corePath(), id);
+    }, [this](CoreResult<std::vector<PortableMatch>> options) {
+        if (!options) {
+            emit playlistNotice(QString::fromStdString(options.error().detail));
+            return;
+        }
+        if (options->empty()) {
+            emit playlistNotice(QStringLiteral("No qualified recording matches"));
+            return;
+        }
+        QStringList labels;
+        for (const auto &option : *options) {
+            const auto &label = option.label.empty() ? option.basis : option.label;
+            labels.push_back(option.withdraw ? QStringLiteral("Withdraw match with %1 (%2)")
+                .arg(QString::fromStdString(option.other), QString::fromStdString(label))
+                : QStringLiteral("Accept match with %1 (%2)")
+                .arg(QString::fromStdString(option.other), QString::fromStdString(label)));
+        }
+        bool confirmed = false;
+        const auto action = QInputDialog::getItem(this, QStringLiteral("Recording matches"),
+            QStringLiteral("Recording identity action"), labels, 0, false, &confirmed);
+        if (!confirmed) return;
+        const auto match = options->at(labels.indexOf(action));
+        m_coreClient->matchPortable(this, match, [this, withdrawn = match.withdraw](const QJsonObject &result) {
+            const auto error = result.value(QStringLiteral("error")).toString();
+            if (!error.isEmpty()) emit playlistNotice(error);
+            else emit playlistNotice(withdrawn ? QStringLiteral("Recording match withdrawn") : QStringLiteral("Recording match accepted"));
+        });
+    });
+}
+
+void PlaylistView::importPortableData()
+{
+    using namespace muzaiten::domain;
+    if (!m_coreClient) return;
+    const auto selected = QFileDialog::getOpenFileName(this, QStringLiteral("Import portable data"), {},
+        QStringLiteral("Portable music data (*.mzt *.mhm *.mlb)"));
+    if (selected.isEmpty()) return;
+    ImportPortable command{QFile::encodeName(selected).constData(), {}};
+    if (selected.endsWith(QStringLiteral(".mlb"), Qt::CaseInsensitive)) {
+        QDialog chain(this);
+        chain.setWindowTitle(QStringLiteral("Bundle ancestry"));
+        auto *layout = new QVBoxLayout(&chain);
+        layout->addWidget(new QLabel(QStringLiteral("Add preceding segments in order, starting with the root."), &chain));
+        auto *files = new QListWidget(&chain);
+        files->setDragDropMode(QAbstractItemView::InternalMove);
+        layout->addWidget(files);
+        auto *add = new QPushButton(QStringLiteral("Add segment…"), &chain);
+        connect(add, &QPushButton::clicked, &chain, [files, &chain] {
+            files->addItems(QFileDialog::getOpenFileNames(&chain, QStringLiteral("Add preceding segments"), {},
+                QStringLiteral("Library bundle (*.mlb)")));
+        });
+        layout->addWidget(add);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &chain);
+        connect(buttons, &QDialogButtonBox::accepted, &chain, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &chain, &QDialog::reject);
+        layout->addWidget(buttons);
+        if (chain.exec() != QDialog::Accepted) return;
+        for (int i = 0; i < files->count(); ++i)
+            command.ancestors.emplace_back(QFile::encodeName(files->item(i)->text()).constData());
+    }
+
+    auto *progress = new QProgressDialog(QStringLiteral("Checking portable data…"), QStringLiteral("Cancel"), 0, 0, this);
+    progress->setWindowModality(Qt::WindowModal);
+    progress->setAttribute(Qt::WA_DeleteOnClose);
+    auto cancel = std::make_shared<std::atomic_bool>(false);
+    command.cancelled = cancel;
+    connect(progress, &QProgressDialog::canceled, this, [cancel] { cancel->store(true); });
+    connect(progress, &QObject::destroyed, this, [cancel] { cancel->store(true); });
+    m_coreClient->importPortable(this, std::move(command), [this, progress = QPointer(progress)](const QJsonObject &result) {
+        if (progress) progress->close();
+        const auto error = result.value(QStringLiteral("error")).toString();
+        if (!error.isEmpty()) {
+            emit playlistNotice(error);
+            return;
+        }
+        reloadPlaylists();
+        emit playlistNotice(QStringLiteral("Imported %1 playlists, %2 order proposals, %3 listens")
+            .arg(result.value(QStringLiteral("playlists")).toInteger())
+            .arg(result.value(QStringLiteral("proposals")).toInteger())
+            .arg(result.value(QStringLiteral("listens")).toInteger()));
+    });
+    progress->show();
+}
+
+void PlaylistView::exportPortableLibrary()
+{
+    exportPortableData(muzaiten::musicdata::Carrier::Mlb, {});
+}
+
+void PlaylistView::exportPortableHistory()
+{
+    using namespace muzaiten::domain;
+    const auto selected = m_coreClient ? m_coreClient->environment().selectedHistory : nullptr;
+    if (!selected) return;
+    const auto snapshot = HistoryStore::open(*selected);
+    const auto installation = snapshot ? snapshot->installation()
+        : CoreResult<HistoryInstallation>(std::unexpected(snapshot.error()));
+    const auto initial = installation ? QString::fromStdString(installation->listener) : QString{};
+    const auto listener = QInputDialog::getText(this, QStringLiteral("Export listener history"), QStringLiteral("Listener ID"),
+        QLineEdit::Normal, initial).trimmed();
+    if (!listener.isEmpty()) exportPortableData(muzaiten::musicdata::Carrier::Mhm, listener);
+}
+
+void PlaylistView::exportPortableData(muzaiten::musicdata::Carrier carrier, const QString &selection)
+{
+    using enum muzaiten::musicdata::Carrier;
+    if (!m_coreClient) return;
+    const auto format = carrier == Mzt ? QStringLiteral("mzt") : carrier == Mhm ? QStringLiteral("mhm") : QStringLiteral("mlb");
+    const auto choice = QMessageBox::question(this, QStringLiteral("Export portable data"),
+        QStringLiteral("Export a sharing copy? Choose No to include the private fields."),
+        QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel, QMessageBox::Yes);
+    if (choice == QMessageBox::Cancel) return;
+    const bool sharing = choice == QMessageBox::Yes;
+    const auto file = QFileDialog::getSaveFileName(this, QStringLiteral("Export portable data"),
+        QStringLiteral("library.%1").arg(format), QStringLiteral("Portable music data (*.%1)").arg(format),
+        nullptr, QFileDialog::DontConfirmOverwrite);
+    if (file.isEmpty()) return;
+    m_coreClient->exportPortable(this, {carrier, QFile::encodeName(file).constData(), selection.toStdString(), {}, sharing},
+        [this](const QJsonObject &result) {
+            const auto error = result.value(QStringLiteral("error")).toString();
+            emit playlistNotice(error.isEmpty() ? QStringLiteral("Portable file exported") : error);
+        });
+}
+
 void PlaylistView::exportCurrentPlaylist()
 {
     if (usesCorePlaylists() && !currentSelectionIsSavedQueue()) {
-        emit playlistNotice(QStringLiteral("Export is unavailable for Core playlists"));
+        const auto id = corePlaylistId(m_currentPlaylistId);
+        if (!id.isEmpty()) exportPortableData(muzaiten::musicdata::Carrier::Mzt, id);
         return;
     }
     if (m_reader == nullptr || m_currentPlaylistId <= 0) {

@@ -86,6 +86,7 @@ add_library(muzaiten_musicdata STATIC
     src/musicdata/SharingProjection.cpp
     src/musicdata/ReaderRules.cpp
     src/musicdata/PlaylistHistory.cpp
+    src/musicdata/PortableInput.cpp
     src/musicdata/Twin.cpp
     src/musicdata/TypeId.cpp
     "${MUZAITEN_MUSICDATA_SCHEMA}"
@@ -671,6 +672,7 @@ set(MUZAITEN_SCANNER_SOURCES
 )
 
 set(MUZAITEN_IPC_SOURCES
+    src/ipc/PortableReply.cpp
     src/ipc/IpcServer.cpp
     src/ipc/IpcSocket.cpp
 )
@@ -810,6 +812,7 @@ if(MUZAITEN_UI_SOURCES)
 endif()
 
 set(MUZAITEN_RUNTIME_SOURCES
+    src/app/PortableIpc.cpp
     src/app/AppCore.cpp
     src/app/SelectedHistory.cpp
     src/app/RadioPreparation.cpp
@@ -933,6 +936,10 @@ add_library(muzaiten_domain STATIC
     src/domain/PairProtocol.cpp
     src/domain/Checkpoint.cpp
     src/domain/CheckpointInventory.cpp
+    src/domain/PortableStage.cpp
+    src/domain/PortableImport.cpp
+    src/domain/PortableMatch.cpp
+    src/domain/PortableExport.cpp
     src/domain/Catalogue.cpp
     src/domain/CoreAssertions.cpp
     src/domain/CoreViews.cpp
@@ -1258,7 +1265,7 @@ add_library(muzaiten_cli STATIC src/cli/SearchCli.cpp)
 muzaiten_configure_library(muzaiten_cli)
 target_link_libraries(muzaiten_cli PUBLIC muzaiten_catalogue_search Qt6::Core)
 
-add_executable(muzaitenctl src/cli/MuzaitenCtl.cpp)
+add_executable(muzaitenctl src/cli/MuzaitenCtl.cpp src/cli/PortableCli.cpp)
 muzaiten_configure_executable(muzaitenctl)
 target_link_libraries(muzaitenctl PRIVATE
     muzaiten_version

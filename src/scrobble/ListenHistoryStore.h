@@ -45,6 +45,8 @@ public:
         Track track;
         QList<Delivery> deliveries;   // only destinations this listen is owed to
         QString listenId = {};        // portable ID in a selected generation
+        bool locallyRecorded = true;
+        bool timeKnown = true;
 
         int owedCount() const { return static_cast<int>(deliveries.size()); }
         int sentCount() const;

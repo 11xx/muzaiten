@@ -68,8 +68,12 @@ unsigned verifySchema(const Database &sql)
     }
     if (version >= singletonHistorySchemaVersion)
         definitions.insert(std::begin(historySingletonCountSchema), std::end(historySingletonCountSchema));
-    if (version >= historySchemaVersion)
+    if (version >= runtimeHistorySchemaVersion)
         definitions.insert(std::begin(historyRuntimeSchema), std::end(historyRuntimeSchema));
+    if (version >= timelineHistorySchemaVersion)
+        definitions.insert(std::begin(historyTimelineSchema), std::end(historyTimelineSchema));
+    if (version >= historySchemaVersion)
+        definitions.insert(std::begin(historySelectionIndexes), std::end(historySelectionIndexes));
     Query objects(sql, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next())
@@ -120,6 +124,20 @@ void upgradeCountSchema(const Database &sql)
 void installRuntimeSchema(const Database &sql)
 {
     for (const auto *definition : historyRuntimeSchema) sql.exec(definition);
+    sql.exec(("PRAGMA user_version=" + std::to_string(runtimeHistorySchemaVersion)).c_str());
+}
+
+void installTimelineIndex(const Database &sql)
+{
+    for (const auto *definition : historyTimelineSchema) sql.exec(definition);
+    sql.exec(R"(INSERT INTO history_timeline SELECT l.rid,l.utc_order,l.public_id,1
+        FROM ops_command n JOIN history_listen l ON l.public_id=n.listen_id WHERE n.kind='native-listen')");
+    sql.exec(("PRAGMA user_version=" + std::to_string(timelineHistorySchemaVersion)).c_str());
+}
+
+void installSelectionIndexes(const Database &sql)
+{
+    for (const auto *definition : historySelectionIndexes) sql.exec(definition);
     sql.exec(("PRAGMA user_version=" + std::to_string(historySchemaVersion)).c_str());
 }
 
@@ -130,6 +148,8 @@ void initialize(const Database &sql, const CoreInstallation &partner)
     installPairSchema(sql);
     installCountSchema(sql);
     installRuntimeSchema(sql);
+    installTimelineIndex(sql);
+    installSelectionIndexes(sql);
     write(sql, "INSERT INTO history_meta VALUES(1,?1,?2,?3,?4,0,NULL)",
         partner.localGeneration, partner.listener, TypeId::mint("origin").format(), partner.writerOrigin);
     sql.exec(("PRAGMA application_id=" + std::to_string(historyApplicationId)).c_str());
@@ -306,7 +326,9 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
                     if (version < pairedHistorySchemaVersion) installPairSchema(sql);
                     if (version < componentHistorySchemaVersion) installCountSchema(sql);
                     else if (version < singletonHistorySchemaVersion) upgradeCountSchema(sql);
-                    installRuntimeSchema(sql);
+                    if (version < runtimeHistorySchemaVersion) installRuntimeSchema(sql);
+                    if (version < timelineHistorySchemaVersion) installTimelineIndex(sql);
+                    installSelectionIndexes(sql);
                     migration.commit();
                 }
             }
@@ -351,7 +373,7 @@ CoreResult<std::optional<PendingNativeListenAssociation>> HistoryStore::nextNati
 {
     return storeResult([&]() -> std::optional<PendingNativeListenAssociation> {
         const auto &sql = connection().sql;
-        if (pragma(sql, "PRAGMA user_version") < historySchemaVersion) return std::nullopt;
+        if (pragma(sql, "PRAGMA user_version") < runtimeHistorySchemaVersion) return std::nullopt;
         Query row(sql, R"(SELECT c.listen_id,a.body FROM history_runtime a
             LEFT JOIN ops_command c ON substr(a.event_id,1,length(?1))=?1
                 AND c.client_id=substr(a.event_id,length(?1)+1)
@@ -526,7 +548,7 @@ CoreResult<std::vector<NativeHistoryRow>> HistoryStore::recentNativeListens(unsi
         if (limit == 0 || limit > 5000) fail(CoreErrorCode::Rejected, "Invalid History lookup limit");
         const auto &sql = connection().sql;
         const auto version = pragma(sql, "PRAGMA user_version");
-        const auto statement = version < historySchemaVersion
+        const auto statement = version < runtimeHistorySchemaVersion
             ? R"(SELECT l.public_id,r.body,NULL FROM history_meta m JOIN history_identity i ON i.public_id=m.native_history
                 CROSS JOIN history_listen l ON l.history_rid=i.rid JOIN history_record r ON r.rid=l.rid
                 ORDER BY l.utc_order DESC,l.public_id DESC LIMIT ?1)"
@@ -547,6 +569,39 @@ CoreResult<std::vector<NativeHistoryRow>> HistoryStore::recentNativeListens(unsi
                 QByteArray(reinterpret_cast<const char *>(snapshot.data()), snapshot.size())});
         }
         return found;
+    });
+}
+
+CoreResult<std::vector<HistoryDisplayRow>> HistoryStore::recentListens(unsigned limit) const
+{
+    return storeResult([&] {
+        if (limit == 0 || limit > 5000) fail(CoreErrorCode::Rejected, "Invalid History lookup limit");
+        const auto &sql = connection().sql;
+        if (pragma(sql, "PRAGMA user_version") < timelineHistorySchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Listening history requires a timeline upgrade");
+        Query rows(sql, R"(SELECT l.public_id,r.body,s.body,l.locally_recorded
+            FROM history_timeline l INDEXED BY history_timeline_recent
+            CROSS JOIN history_record r ON r.rid=l.rid
+            LEFT JOIN history_runtime s ON l.locally_recorded=1 AND s.event_id=l.public_id AND s.kind='native-snapshot'
+            ORDER BY (l.utc_order<X'02') DESC,l.utc_order DESC,l.public_id DESC LIMIT ?1)", RowId(limit));
+        std::vector<HistoryDisplayRow> found;
+        auto remaining = CatalogueBatch::maxBytes;
+        while (rows.next()) {
+            const auto body = rows.bytes(1), snapshot = rows.bytes(2);
+            if (body.size() + snapshot.size() > remaining)
+                fail(CoreErrorCode::ResourceRefused, "History page exceeds the byte limit");
+            remaining -= body.size() + snapshot.size();
+            found.push_back({{{std::string(rows.text(0)), "listen", Bytes(body.begin(), body.end()), {}},
+                QByteArray(reinterpret_cast<const char *>(snapshot.data()), snapshot.size())}, rows.integer(3) != 0});
+        }
+        return found;
+    });
+}
+
+CoreResult<std::uint64_t> HistoryStore::listenCount() const
+{
+    return storeResult([&] {
+        return static_cast<std::uint64_t>(pragma(connection().sql, "SELECT count(*) FROM history_timeline"));
     });
 }
 
@@ -596,7 +651,7 @@ CoreResult<void> HistoryStore::visitRuntimeRecords(std::string_view kind,
 {
     return storeResult([&] {
         const auto &sql = connection().sql;
-        if (pragma(sql, "PRAGMA user_version") < historySchemaVersion) return;
+        if (pragma(sql, "PRAGMA user_version") < runtimeHistorySchemaVersion) return;
         Query rows(sql, "SELECT body FROM history_runtime WHERE kind=?1 ORDER BY sequence", kind);
         while (rows.next()) {
             const auto body = rows.bytes(0);
@@ -611,7 +666,7 @@ CoreResult<std::vector<HistoryRuntimeRecord>> HistoryStore::recentRuntimeRecords
         if (limit == 0 || limit > 1000) fail(CoreErrorCode::Rejected, "Invalid History lookup limit");
         const auto &sql = connection().sql;
         std::vector<HistoryRuntimeRecord> found;
-        if (pragma(sql, "PRAGMA user_version") < historySchemaVersion) return found;
+        if (pragma(sql, "PRAGMA user_version") < runtimeHistorySchemaVersion) return found;
         Query rows(sql, "SELECT event_id,body FROM history_runtime WHERE kind=?1 ORDER BY sequence DESC LIMIT ?2",
             kind, static_cast<RowId>(limit));
         auto remaining = CatalogueBatch::maxBytes;

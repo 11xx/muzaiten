@@ -51,6 +51,8 @@ struct SavedQueuePlaylistEntry {
 // playlist's items on the right. Keyboard-first (emacs + hjkl): h/l switch panes,
 // j/k/n/p move, Enter plays the focused playlist/item. Worker snapshots back
 // the visible rows; serialized edits update them after durable completion.
+namespace muzaiten::musicdata { enum class Carrier; }
+
 class PlaylistView final : public QWidget {
     Q_OBJECT
 public:
@@ -124,6 +126,12 @@ public slots:
     // rough-select a range and drop just the broken entries.
     void removeSelectedMissingItems();
     void exportCurrentPlaylist();
+    void inspectPortableOrders();
+    void inspectPortableMatches(const QString &recording);
+    void importPortableData();
+    void exportPortableLibrary();
+    void exportPortableHistory();
+    void exportPortableData(muzaiten::musicdata::Carrier carrier, const QString &selection);
     void addSongToCurrentPlaylist();
     void importIntoCurrentPlaylist();
     void playCurrentPlaylist();

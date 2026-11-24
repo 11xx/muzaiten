@@ -34,6 +34,8 @@ private:
         std::string_view order, musicdata::ByteView raw);
     void holding(musicdata::RecordKind kind, std::string_view id, musicdata::ByteView body);
     void archivePlace(std::string_view playlist, musicdata::RecordKind kind, RowId seq, musicdata::ByteView raw);
+    void archivePortable(std::string_view name, std::string_view owner, musicdata::Value payload);
+    void collectPortable(const Database &core, std::string_view origin, const std::function<void()> &check);
     void collectSections(const Database &core, const std::function<void()> &check);
     void collectRuntime(const Database &history, const std::function<void()> &check);
     void collectTrust(const Database &core, const std::function<void()> &check);

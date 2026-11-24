@@ -54,7 +54,7 @@ try {
         return traits_type::eof();
     }
     // Give a standalone route its label before buffering any frame bytes.
-    const auto chunk = count == 0 ? carrierLabelBytes : buffer.size();
+    const auto chunk = std::exchange(first, false) ? carrierLabelBytes : buffer.size();
     const auto want = static_cast<std::streamsize>(std::min<std::uint64_t>(remaining, chunk));
     const auto size = source.sgetn(buffer.data(), want);
     if (size == 0)

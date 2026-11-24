@@ -1,0 +1,39 @@
+#pragma once
+
+#include "domain/CoreSql.h"
+#include "domain/PortableCommands.h"
+#include "musicdata/PortableInput.h"
+
+namespace muzaiten::domain {
+
+namespace detail {
+
+using PortableStop = std::function<bool()>;
+
+class PortableStage final : private musicdata::RecordVisitor {
+public:
+    explicit PortableStage(const ImportPortable &command, const PortableStop &stop);
+
+    const Database &rows() const { return staging; }
+    musicdata::Carrier carrier() const { return format; }
+    const musicdata::Digest &digest() const { return tip; }
+
+private:
+    void begin(musicdata::Carrier carrier) override;
+    void record(musicdata::Carrier carrier, musicdata::RecordKind kind,
+        const musicdata::Value &body, musicdata::ByteView raw) override;
+    void finish(const musicdata::Digest &digest) override;
+    void historyMeaning(std::string_view id, const musicdata::Digest &meaning) override;
+    void charge(std::size_t bytes);
+    void flush();
+
+    Database staging{{}, true};
+    std::optional<Transaction> batch;
+    musicdata::Carrier format = musicdata::Carrier::Mzt;
+    musicdata::Digest tip{};
+    RowId segment = 0, position = 0, section = 0;
+    std::size_t count = 0, bytes = 0;
+};
+
+}
+}

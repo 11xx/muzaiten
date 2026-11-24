@@ -6,6 +6,7 @@
 //   muzaitenctl rate 4 && notify-send "rated $(muzaitenctl status --format artist-title)"
 
 #include "cli/SearchCli.h"
+#include "cli/PortableCli.h"
 #include "app/StoreGeneration.h"
 #include "core/TrackJson.h"
 #include "domain/DomainCoordinator.h"
@@ -86,6 +87,11 @@ void printUsage()
         "  rate raw <0-100>        rate on the raw 0-100 scale\n"
         "  rate clear              remove the user rating\n"
         "  queue                   list the queue (current row marked with >)\n"
+        "  import FILE [--base FILE ...]  import portable data into the selected library\n"
+        "  export playlist ID FILE | history LISTENER FILE | library FILE\n"
+        "  proposals PLAYLIST [DIGEST [FIRST]]  inspect imported order proposals\n"
+        "  matches RECORDING  inspect qualified recording matches\n"
+        "  match accept|withdraw RECORDING OTHER BASIS\n"
         "  queue <index|occurrence> | jump <index|occurrence> [--revision N]\n"
         "  prefer <like|dislike|clear> [--recording ID | --occurrence ID]\n"
         "  rate also takes --recording ID, --file ID, or --occurrence ID, and --revision N\n"
@@ -2580,6 +2586,11 @@ int main(int argc, char **argv) try
     }
 
     QString command = arguments.takeFirst();
+    if (command == QLatin1String("import")) return runPortableImport(arguments, json);
+    if (command == QLatin1String("export")) return runPortableExport(arguments, json);
+    if (command == QLatin1String("matches")) return runPortableMatches(arguments, json, false);
+    if (command == QLatin1String("match")) return runPortableMatches(arguments, json, true);
+    if (command == QLatin1String("proposals")) return runPortableProposals(arguments, json);
     QJsonObject args;
 
     if (command == QLatin1String("toggle")) {

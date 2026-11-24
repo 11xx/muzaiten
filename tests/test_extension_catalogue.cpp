@@ -1,4 +1,6 @@
-#include "RuntimeFixture.h"
+#include "NavigationFixture.h"
+#include "domain/PortableMatch.h"
+#include "ui/PlaylistView.h"
 #include "db/Database.h"
 #include "domain/DomainCoordinator.h"
 #include "extensions/ExtensionArtworkWorker.h"
@@ -9,6 +11,12 @@
 #include "musicdata/Twin.h"
 #include "musicdata/TypeId.h"
 
+#include <QComboBox>
+#include <QInputDialog>
+#include <QListWidget>
+#include <QMenu>
+#include <QShortcut>
+#include <QTableView>
 #include <QDir>
 #include <QDirIterator>
 #include <QEventLoop>
@@ -1263,6 +1271,251 @@ private slots:
                 << "prepare median/max ns" << durations[repetitions / 2] << durations.back()
                 << "materialize ns/CBOR bytes" << materializeNs << bytes
                 << "peak RSS KiB before/512 prepared/encoded" << before.ru_maxrss << after.ru_maxrss << encoded.ru_maxrss;
+    }
+
+    void importedRecordingMatchDesktop()
+    {
+        using enum md::RecordKind;
+        Fixture f;
+        const auto oldRoot = qgetenv("MUZAITEN_STATE_ROOT");
+        const QScopeGuard restore([oldRoot] { qputenv("MUZAITEN_STATE_ROOT", oldRoot); });
+        qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(f.root.path()));
+        const auto generation = domain::GenerationId::mint();
+        const auto path = domain::HistoryPath::checked(AppPaths::resolveProfile(), generation);
+        QVERIFY(path);
+        {
+            std::optional<domain::CoreResult<void>> ready;
+            domain::DomainCoordinator seed(*path, domain::DomainOpen::InitializePair,
+                [&](auto result) { ready = std::move(result); });
+            QTRY_VERIFY(ready && *ready);
+            bool closed = false;
+            seed.close([&] { closed = true; });
+            QTRY_VERIFY(closed);
+        }
+        QVERIFY(f.start(false, false, &generation));
+        QVERIFY(f.connectHelper());
+        RouteReplies route(f.runtime.client());
+        QVERIFY(browseObservations(f.runtime.client(), route));
+        const auto admit = [&](int row) -> std::optional<domain::ObservationAdmission> {
+            std::optional<AdmissionResult> result;
+            f.runtime.client().admitCatalogue(route.receiver, {route.select(row), QUuid::createUuid()},
+                [&](auto reply) { result = std::move(reply); });
+            if (!QTest::qWaitFor([&] { return result.has_value(); }) || !*result) return {};
+            return (*result)->observation;
+        };
+        const auto studio = admit(0), deluxe = admit(2);
+        QVERIFY(studio && deluxe && studio->subject != deluxe->subject);
+        const auto firstAccount = f.connection();
+        QVERIFY(firstAccount);
+        Replies switching;
+        f.request(route.receiver, ExtensionCatalogue::Search{u"switch"_s, {}}, switching);
+        QTRY_VERIFY(f.connection() && f.connection()->id != firstAccount->id && f.ready());
+        QVERIFY(browseObservations(f.runtime.client(), route));
+        const auto otherAccount = admit(0);
+        QVERIFY(otherAccount && otherAccount->subject != studio->subject);
+
+        auto core = domain::CoreStore::open(path->corePath());
+        QVERIFY(core);
+        const auto installation = core->installation();
+        QVERIFY(installation);
+        const auto heldListing = core->find(studio->listing);
+        QVERIFY(heldListing && *heldListing);
+        const auto listing = md::decodeRecord((*heldListing)->body);
+        const auto service = std::string(md::textMember(listing, "service"));
+        const auto instance = std::string(md::textMember(listing, "instance"));
+        const auto key = std::string(md::textMember(listing, "key"));
+        QVERIFY(!instance.empty() && !key.empty());
+        core = std::unexpected(domain::CoreError{});
+        QVERIFY(f.runtime.shutdown());
+
+        const auto donor = fixtureId("origin", 99), imported = fixtureId("recording", 100);
+        const auto importedListing = fixtureId("listing", 100), occurrence = fixtureId("occurrence", 100);
+        const auto playlist = fixtureId("playlist", 100);
+        const auto donorLink = fixtureId("link", 100);
+        const auto sourceLink = [&](std::string_view id, std::string_view listingId, std::string_view recording,
+                                    std::string_view origin) {
+            auto body = md::object();
+            md::setMember(body, "id", md::stringValue(id));
+            md::setMember(body, "from", md::stringValue(listingId));
+            md::setMember(body, "to", md::stringValue(recording));
+            md::setMember(body, "relation", md::stringValue("listing-of"));
+            md::setMember(body, "state", md::stringValue("accepted"));
+            md::setMember(body, "supersedes", md::Value{md::Value::Array{}});
+            md::setMember(body, "at", md::Value{std::uint64_t{1000}});
+            md::setMember(body, "origin", md::stringValue(origin));
+            return body;
+        };
+
+        {
+            std::optional<domain::CoreResult<void>> ready;
+            domain::DomainCoordinator owner(*path, domain::DomainOpen::ExistingPair,
+                [&](auto result) { ready = std::move(result); });
+            QTRY_VERIFY(ready && *ready);
+            std::optional<domain::CoreResult<domain::CoreCommandOutcome>> receipt;
+            const auto submit = [&](domain::CoreCommand command) {
+                receipt.reset();
+                const auto submitted = owner.submit(this, std::move(command), [&](auto result) { receipt = std::move(result); });
+                if (!submitted) qWarning() << QString::fromStdString(submitted.error().detail);
+                if (!submitted || !QTest::qWaitFor([&] { return receipt.has_value(); })) return false;
+                if (!*receipt) qWarning() << QString::fromStdString(receipt->error().detail);
+                return receipt->has_value();
+            };
+            QVERIFY(submit({"portable-test-trust", domain::SetOriginTrust{donor, domain::UserTrust::Grant}, {}}));
+            domain::AdmitCatalogue batch;
+            batch.origin = installation->writerOrigin;
+            std::uint8_t ordinal = 1;
+            for (const auto *observation : {&*studio, &*deluxe, &*otherAccount}) {
+                const auto link = sourceLink(fixtureId("link", ordinal++), observation->listing,
+                    observation->subject, installation->writerOrigin);
+                batch.records.push_back({Link, md::encodeRecord(link)});
+            }
+            QVERIFY(submit({"portable-test-source-links", std::move(batch), {}}));
+            bool closed = false;
+            owner.close([&] { closed = true; });
+            QTRY_VERIFY(closed);
+        }
+
+        md::TransformOptions options;
+        md::TransformContext transform(options);
+        md::TransformRecords rows(&transform.memory);
+        const auto add = [&](md::RecordKind kind, md::Value body) {
+            rows.emplace_back(kind, md::encodeNamed(kind, body), &transform.memory);
+        };
+        auto header = md::object();
+        md::setMember(header, "format", md::stringValue("mzt"));
+        md::setMember(header, "version", md::Value{std::uint64_t{1}});
+        md::setMember(header, "draft", md::Value{std::uint64_t{4}});
+        md::setMember(header, "profile", md::stringValue("private"));
+        md::setMember(header, "kind", md::stringValue("playlist"));
+        md::setMember(header, "name", md::stringValue("Imported match"));
+        md::setMember(header, "playlist", md::stringValue(playlist));
+        md::setMember(header, "origin", md::stringValue(donor));
+        md::setMember(header, "revision", md::stringValue(fixtureId("revision", 100)));
+        auto recording = md::object();
+        md::setMember(recording, "id", md::stringValue(imported));
+        md::setMember(recording, "title", md::stringValue("Imported match"));
+        add(Recording, std::move(recording));
+        auto donorSource = md::object();
+        md::setMember(donorSource, "id", md::stringValue(importedListing));
+        md::setMember(donorSource, "scope", md::stringValue("account"));
+        md::setMember(donorSource, "service", md::stringValue(service));
+        md::setMember(donorSource, "instance", md::stringValue(instance));
+        md::setMember(donorSource, "key", md::stringValue(key));
+        add(Listing, std::move(donorSource));
+        add(Link, sourceLink(donorLink, importedListing, imported, donor));
+        auto position = md::object(), display = md::object();
+        md::setMember(display, "title", md::stringValue("Imported match"));
+        md::setMember(position, "id", md::stringValue(occurrence));
+        md::setMember(position, "recording", md::stringValue(imported));
+        md::setMember(position, "status", md::stringValue("resolved"));
+        md::setMember(position, "display", std::move(display));
+        add(Occurrence, std::move(position));
+        const auto file = QFile::encodeName(f.root.filePath(u"match.mzt"_s)).toStdString();
+        md::writeCheckedDocument(md::Carrier::Mzt, header, rows, file, transform, false);
+
+        NavigationFixture desktop({}, RuntimeHost::Mode::Threaded);
+        QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+        desktop.showWindow();
+        const auto shortcuts = desktop.window()->findChildren<QShortcut *>();
+        const auto shortcut = std::ranges::find_if(shortcuts, [](const auto *shortcut) {
+            return shortcut->key() == QKeySequence(u"5"_s) && shortcut->isEnabled();
+        });
+        QVERIFY(shortcut != shortcuts.end());
+        (*shortcut)->activated();
+        auto *view = desktop.window()->findChild<PlaylistView *>();
+        QVERIFY(view);
+        auto *list = view->findChild<QListWidget *>(u"PlaylistList"_s);
+        auto *table = view->findChild<QTableView *>(u"PlaylistItemTable"_s);
+        QVERIFY(list && table);
+        std::optional<QJsonObject> receipt;
+        desktop.client()->importPortable(view, {file, {}}, [&](const auto &result) { receipt = result; });
+        QTRY_VERIFY(receipt);
+        QVERIFY2(!receipt->contains(u"error"_s), qPrintable(receipt->value(u"error"_s).toString()));
+        QTRY_VERIFY(list->item(0));
+        list->setCurrentRow(0);
+        QTRY_COMPARE(table->model()->rowCount(), 1);
+        const auto fromImported = domain::portableMatches(path->corePath(), imported);
+        const auto fromLocal = domain::portableMatches(path->corePath(), studio->subject);
+        QVERIFY(fromImported && fromLocal);
+        QCOMPARE(fromImported->size(), 1U);
+        QCOMPARE(fromLocal->size(), 1U);
+        QCOMPARE(fromImported->front().other, studio->subject);
+        QCOMPARE(fromLocal->front().basis, fromImported->front().basis);
+        QVERIFY(fromImported->front().label.ends_with(key));
+        for (const auto *control : {&*deluxe, &*otherAccount}) {
+            const auto distinct = domain::portableMatches(path->corePath(), control->subject);
+            QVERIFY(distinct && distinct->empty());
+        }
+        const auto database = QDir(f.root.path()).filePath(u"data/generations/"_s
+            + QString::fromStdString(std::string(generation.text())) + u"/core.sqlite"_s);
+        const auto before = observationCounts(database);
+        QVERIFY(before);
+        QSignalSpy notices(view, &PlaylistView::playlistNotice);
+        const auto launch = [&](bool confirm, bool withdraw) {
+            QString option;
+            bool action = false;
+            QTimer interaction;
+            interaction.setInterval(10);
+            connect(&interaction, &QTimer::timeout, this, [&] {
+                if (auto *dialog = qobject_cast<QInputDialog *>(QApplication::activeModalWidget())) {
+                    if (dialog->windowTitle() != u"Recording matches"_s) return;
+                    if (const auto *combo = dialog->findChild<QComboBox *>(); combo && combo->count() == 1)
+                        option = combo->currentText();
+                    interaction.stop();
+                    if (confirm) dialog->accept();
+                    else dialog->reject();
+                } else if (!action) {
+                    auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+                    if (!menu) return;
+                    for (auto *item : menu->actions()) {
+                        if (item->text() != u"Inspect recording matches…"_s) continue;
+                        action = true;
+                        item->trigger();
+                        menu->close();
+                        break;
+                    }
+                }
+            });
+            interaction.start();
+            QTimer::singleShot(2500, &interaction, [&] {
+                if (auto *menu = QApplication::activePopupWidget()) menu->close();
+                if (auto *dialog = qobject_cast<QInputDialog *>(QApplication::activeModalWidget())) dialog->reject();
+                interaction.stop();
+            });
+            table->customContextMenuRequested(table->visualRect(table->model()->index(0, 0)).center());
+            return QTest::qWaitFor([&] { return !interaction.isActive(); }, 3000) && action
+                && option.startsWith(withdraw ? u"Withdraw match with "_s : u"Accept match with "_s)
+                && option.contains(QString::fromStdString(studio->subject))
+                && (withdraw || option.contains(QString::fromStdString(key)));
+        };
+        QVERIFY(launch(false, false));
+        QVERIFY(notices.isEmpty());
+        QCOMPARE(observationCounts(database), before);
+        QVERIFY(launch(true, false));
+        QTRY_VERIFY(!notices.isEmpty());
+        QCOMPARE(notices.takeLast().front().toString(), u"Recording match accepted"_s);
+        const auto accepted = domain::portableMatches(path->corePath(), imported);
+        QVERIFY(accepted && accepted->size() == 1 && accepted->front().withdraw);
+        const auto acceptedId = accepted->front().basis;
+        QVERIFY(launch(true, true));
+        QTRY_VERIFY(!notices.isEmpty());
+        QCOMPARE(notices.takeLast().front().toString(), u"Recording match withdrawn"_s);
+        QVERIFY(desktop.shutdown());
+
+        const auto reopened = domain::CoreStore::open(path->corePath());
+        QVERIFY(reopened);
+        const auto order = reopened->playlistOccurrences(playlist);
+        QVERIFY(order && order->size() == 1);
+        QCOMPARE(md::textMember(order->front().body, "id"), occurrence);
+        QCOMPARE(md::textMember(order->front().body, "recording"), imported);
+        for (const auto &id : {studio->subject, imported, importedListing, donorLink, acceptedId}) {
+            const auto found = reopened->find(id);
+            QVERIFY(found && *found);
+        }
+        const auto final = reopened->find(donorLink);
+        QCOMPARE(md::textMember(md::decodeRecord((*final)->body), "origin"), donor);
+        const auto again = domain::portableMatches(path->corePath(), imported);
+        QVERIFY(again && again->size() == 1 && !again->front().withdraw);
     }
 
     void nativeActions()

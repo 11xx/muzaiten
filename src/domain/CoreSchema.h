@@ -21,7 +21,89 @@ inline constexpr int catalogueRevisionSchemaVersion = 13;
 inline constexpr int playlistSchemaVersion = 14;
 inline constexpr int queueSchemaVersion = 15;
 inline constexpr int mpdSchemaVersion = 16;
-inline constexpr int schemaVersion = mpdSchemaVersion;
+inline constexpr int portableSchemaVersion = 17;
+inline constexpr int portableProvenanceSchemaVersion = 18;
+inline constexpr int schemaVersion = portableProvenanceSchemaVersion;
+
+inline constexpr const char *portableProvenanceSchema[] = {
+    R"(CREATE TABLE ops_portable_scope(
+        digest BLOB PRIMARY KEY,
+        carrier TEXT NOT NULL,
+        scope BLOB NOT NULL
+    ) WITHOUT ROWID)",
+    R"(CREATE TABLE ops_portable_extension_source(
+        digest BLOB NOT NULL REFERENCES ops_portable_scope,
+        seq INTEGER NOT NULL,
+        ext_rid INTEGER NOT NULL REFERENCES ext,
+        body BLOB NOT NULL,
+        PRIMARY KEY(digest,seq)
+    ) WITHOUT ROWID)",
+    "CREATE INDEX ops_portable_extension_holding ON ops_portable_extension_source(ext_rid,digest,seq)",
+    R"(CREATE TABLE ops_portable_proposal_segment(
+        playlist_rid INTEGER NOT NULL,
+        digest BLOB NOT NULL,
+        segment BLOB NOT NULL,
+        PRIMARY KEY(playlist_rid,digest),
+        FOREIGN KEY(playlist_rid,digest) REFERENCES ops_portable_proposal
+    ) WITHOUT ROWID)",
+    R"(CREATE TABLE ops_portable_listing_key(
+        rid INTEGER PRIMARY KEY REFERENCES entity,
+        service TEXT NOT NULL,
+        instance TEXT NOT NULL,
+        opaque_key TEXT NOT NULL
+    ))",
+    "CREATE INDEX ops_portable_listing_lookup ON ops_portable_listing_key(service,instance,opaque_key,rid)",
+    "CREATE INDEX ops_portable_private_origin ON link(private_rid,rid) WHERE private_derived=1 AND private_rid IS NOT NULL",
+};
+
+inline constexpr const char *portableSchema[] = {
+    R"(CREATE TABLE ops_portable_import(
+        digest BLOB PRIMARY KEY,
+        carrier INTEGER NOT NULL,
+        playlists INTEGER NOT NULL,
+        proposals INTEGER NOT NULL,
+        listens INTEGER NOT NULL,
+        core_frontier INTEGER NOT NULL,
+        history_frontier INTEGER NOT NULL
+    ) WITHOUT ROWID)",
+    R"(CREATE TABLE ops_portable_order(
+        playlist_rid INTEGER PRIMARY KEY REFERENCES playlist,
+        revision BLOB NOT NULL,
+        segment BLOB NOT NULL
+    ))",
+    R"(CREATE TABLE ops_portable_proposal(
+        playlist_rid INTEGER NOT NULL REFERENCES playlist,
+        digest BLOB NOT NULL,
+        header BLOB NOT NULL,
+        retired INTEGER NOT NULL CHECK(retired IN (0,1)),
+        PRIMARY KEY(playlist_rid,digest)
+    ) WITHOUT ROWID)",
+    R"(CREATE TABLE ops_portable_proposal_record(
+        playlist_rid INTEGER NOT NULL,
+        digest BLOB NOT NULL,
+        seq INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        body BLOB NOT NULL,
+        PRIMARY KEY(playlist_rid,digest,seq),
+        FOREIGN KEY(playlist_rid,digest) REFERENCES ops_portable_proposal
+    ) WITHOUT ROWID)",
+    R"(CREATE TABLE ops_portable_inert(
+        digest BLOB NOT NULL,
+        seq INTEGER NOT NULL,
+        carrier INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        body BLOB NOT NULL,
+        PRIMARY KEY(digest,seq)
+    ) WITHOUT ROWID)",
+    R"(CREATE TABLE ops_portable_occurrence_owner(
+        id TEXT PRIMARY KEY,
+        owner TEXT NOT NULL
+    ) WITHOUT ROWID)",
+    R"(CREATE TABLE ops_portable_meaning(
+        id TEXT PRIMARY KEY,
+        digest BLOB NOT NULL
+    ) WITHOUT ROWID)",
+};
 
 inline constexpr const char *queueSchema[] = {
     R"(CREATE TABLE ops_queue_doc(

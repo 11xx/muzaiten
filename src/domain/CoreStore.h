@@ -40,7 +40,7 @@ struct CoreCommandOutcome;
 
 enum class CoreErrorCode {
     Unopened, UnsafePath, Busy, WrongApplication, UnknownSchema, Rejected, Cancelled, Storage,
-    MigrationRequired, StaleRevision, WrongOwner, Unheld, ResourceRefused, Unrouted, RecoveryRequired
+    MigrationRequired, StaleRevision, WrongOwner, Unheld, ResourceRefused, Unrouted, RecoveryRequired, InvalidAncestry
 };
 
 struct CoreError {
@@ -100,6 +100,7 @@ struct CatalogueSource {
     std::string_view exportGeneration;
     std::string_view playlist;
     musicdata::ValueProfile profile = musicdata::ValueProfile::Muzaiten;
+    bool verifiedDocument = false;
 };
 
 struct CatalogueBatch {

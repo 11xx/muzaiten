@@ -3,6 +3,7 @@
 #include "domain/PairProtocol.h"
 
 #include "musicdata/RecordMerge.h"
+#include "musicdata/RecordReferences.h"
 
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -126,6 +127,9 @@ CheckpointInventory::CheckpointInventory(std::uint64_t budget)
         CREATE TABLE changed(id TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE inventory(grouping TEXT, id TEXT, PRIMARY KEY(grouping,id)) WITHOUT ROWID;
         CREATE TABLE place(id TEXT PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE section_target(id TEXT PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE extension_target(key TEXT,target TEXT,kind INTEGER,PRIMARY KEY(key,target)) WITHOUT ROWID;
+        CREATE INDEX extension_target_reverse ON extension_target(target,key);
         CREATE TABLE listen_place(id TEXT PRIMARY KEY, place TEXT NOT NULL) WITHOUT ROWID;
     )");
     static_assert(rank(Ext) == 17 && rank(Section) == 18);
@@ -154,21 +158,73 @@ void CheckpointInventory::shared(Side side, RecordKind kind, const Value &body, 
         side, rank(kind), key, extension, raw);
 }
 
-void CheckpointInventory::archivePlace(std::string_view playlist, RecordKind kind, RowId seq, ByteView raw)
+void CheckpointInventory::archivePortable(std::string_view name, std::string_view owner, Value payload)
 {
     auto archive = object();
-    setMember(archive, "kind", stringValue("org.muzaiten.recovery-retired-section-row/1"));
+    setMember(archive, "kind", stringValue(name));
     setMember(archive, "class", stringValue("private"));
     Value::Array about;
-    about.push_back(stringValue(playlist));
+    about.push_back(stringValue(owner));
     setMember(archive, "about", Value{std::move(about)});
+    setMember(archive, "value", std::move(payload));
+    const auto raw = encodeNamed(Ext, archive);
+    shared(Held, Ext, archive, raw);
+}
+
+void CheckpointInventory::collectPortable(const Database &core, std::string_view origin, const Check &check)
+{
+    Query passages(core, R"(SELECT lower(hex(s.digest)),s.carrier,s.scope,p.seq,p.body FROM ops_portable_scope s
+        JOIN ops_portable_extension_source p USING(digest))");
+    while (passages.next()) {
+        check();
+        auto value = object();
+        setMember(value, "digest", stringValue(passages.text(0)));
+        setMember(value, "carrier", stringValue(passages.text(1)));
+        setMember(value, "scope", decodeRecord(passages.bytes(2)));
+        setMember(value, "sequence", signedNumber(passages.integer(3)));
+        setMember(value, "body", decodeRecord(passages.bytes(4)));
+        archivePortable("org.muzaiten.recovery-portable-passage/1", origin, std::move(value));
+    }
+
+    Query proposals(core, R"(SELECT i.public_id,lower(hex(p.digest)),p.header,p.retired,s.carrier,p.playlist_rid,
+            p.digest,CASE WHEN g.segment IS NOT NULL THEN lower(hex(g.segment)) END
+        FROM ops_portable_proposal p JOIN identity i ON i.rid=p.playlist_rid
+        JOIN ops_portable_import s ON s.digest=p.digest LEFT JOIN ops_portable_proposal_segment g
+            ON g.playlist_rid=p.playlist_rid AND g.digest=p.digest)");
+    while (proposals.next()) {
+        check();
+        const auto payload = [&](std::string_view kind, RowId seq, ByteView body) {
+            auto value = object();
+            setMember(value, "digest", stringValue(proposals.text(1)));
+            setMember(value, "record", stringValue(kind));
+            setMember(value, "sequence", signedNumber(seq));
+            setMember(value, "body", decodeRecord(body));
+            return value;
+        };
+        auto header = payload("header", -1, proposals.bytes(2));
+        setMember(header, "retired", Value{proposals.integer(3) != 0});
+        const auto carrier = static_cast<Carrier>(proposals.integer(4));
+        setMember(header, "carrier", stringValue(carrier == Carrier::Mzt ? "mzt" : "mlb"));
+        if (!proposals.null(7))
+            setMember(header, "segment", stringValue(proposals.text(7)));
+        constexpr auto proposalKind = "org.muzaiten.recovery-portable-order-proposal/1";
+        archivePortable(proposalKind, proposals.text(0), std::move(header));
+        Query rows(core, R"(SELECT kind,seq,body FROM ops_portable_proposal_record WHERE playlist_rid=?1 AND digest=?2
+            ORDER BY seq)", proposals.integer(5), proposals.bytes(6));
+        while (rows.next()) {
+            check();
+            archivePortable(proposalKind, proposals.text(0), payload(rows.text(0), rows.integer(1), rows.bytes(2)));
+        }
+    }
+}
+
+void CheckpointInventory::archivePlace(std::string_view playlist, RecordKind kind, RowId seq, ByteView raw)
+{
     auto value = object();
     setMember(value, "record", stringValue(recordName(kind)));
     setMember(value, "sequence", signedNumber(seq));
     setMember(value, "body", Value{Bytes(raw.begin(), raw.end())});
-    setMember(archive, "value", std::move(value));
-    const auto encoded = encodeNamed(Ext, archive);
-    shared(Held, Ext, archive, encoded);
+    archivePortable("org.muzaiten.recovery-retired-section-row/1", playlist, std::move(value));
 }
 
 void CheckpointInventory::holding(RecordKind kind, std::string_view id, ByteView body)
@@ -200,6 +256,15 @@ void CheckpointInventory::holding(RecordKind kind, std::string_view id, ByteView
     }
     auto value = decodeRecord(body);
     if (kind == Evidence && delivery(value)) return;
+    if (kind == Ext) {
+        const auto key = id.empty() ? "#" + hex(valueDigest(value)) : std::string(id);
+        for (const auto &target : items(member(value, "about"))) {
+            const auto name = prefix(asText(target));
+            const auto targetKind = (historyRecordKind(name) && name != "track") || name == "collection" || name == "member"
+                ? recordKind(name) : Header;
+            write(db, "INSERT OR IGNORE INTO extension_target VALUES(?1,?2,?3)", key, asText(target), rank(targetKind));
+        }
+    }
     const auto raw = encodeNamed(kind, value);
     shared(Held, kind, value, raw);
 }
@@ -238,7 +303,7 @@ void CheckpointInventory::collectSections(const Database &core, const Check &che
                     encodeNamed(kind, body));
             }
         }
-        Query revisions(core, "SELECT seq,kind,body FROM playlist_history WHERE playlist_rid=?1", row);
+        Query revisions(core, "SELECT seq,kind,body,record_id FROM playlist_history WHERE playlist_rid=?1", row);
         while (revisions.next()) {
             const auto kind = recordKind(revisions.text(1));
             if (kind < Version || kind > Binding)
@@ -247,6 +312,11 @@ void CheckpointInventory::collectSections(const Database &core, const Check &che
                 archivePlace(id, kind, revisions.integer(0), revisions.bytes(2));
             } else {
                 auto body = decodeRecord(revisions.bytes(2));
+                if (!revisions.null(3))
+                    write(db, "INSERT OR IGNORE INTO section_target VALUES(?1)", revisions.text(3));
+                if (kind == Trace)
+                    for (const auto &episode : items(member(body, "episodes")))
+                        write(db, "INSERT OR IGNORE INTO section_target VALUES(?1)", textMember(episode, "id"));
                 section(Held, id, kind, revisions.integer(0), {}, encodeNamed(kind, body));
             }
         }
@@ -405,6 +475,23 @@ void CheckpointInventory::capture(const PairedRead &read, CheckpointManifest &ma
         records(history, R"(SELECT r.kind,i.public_id,r.body FROM history_record r
             CROSS JOIN history_identity i ON i.rid=r.rid ORDER BY r.rid)");
         collectSections(core, check);
+        collectPortable(core, manifest.lineage.coreOrigin, check);
+        Query tracks(core, R"(SELECT DISTINCT i.public_id FROM ext_about a JOIN track t ON t.track_rid=a.target_rid
+            JOIN identity i ON i.rid=t.track_rid)");
+        while (tracks.next()) {
+            check();
+            write(db, "INSERT OR IGNORE INTO section_target VALUES(?1)", tracks.text(0));
+        }
+        db.exec(R"(WITH RECURSIVE missing(key) AS (
+            SELECT e.key FROM extension_target e WHERE
+                e.target NOT GLOB 'listener_*' AND e.target NOT GLOB 'origin_*'
+                AND e.target NOT GLOB 'edit_*' AND e.target NOT GLOB 'run_*'
+                AND NOT EXISTS(SELECT 1 FROM fact f WHERE f.side=0 AND f.kind=e.kind AND f.key=e.target)
+                AND NOT EXISTS(SELECT 1 FROM section s WHERE s.side=0 AND s.id=e.target AND s.kind=18)
+                AND NOT EXISTS(SELECT 1 FROM place p WHERE p.id=e.target)
+                AND NOT EXISTS(SELECT 1 FROM section_target t WHERE t.id=e.target)
+            UNION SELECT e.key FROM extension_target e JOIN missing m ON e.target=m.key
+        ) DELETE FROM fact WHERE side=0 AND kind=17 AND key IN (SELECT key FROM missing))");
         collectTrust(core, check);
         collectRuntime(history, check);
         tx.commit();

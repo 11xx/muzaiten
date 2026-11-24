@@ -207,10 +207,19 @@ An experimental generation request requires an explicit combined root from
 be separate from the ordinary XDG and config-defined profile. Category
 overrides, explicit analyzer store paths, database files and sidecars must
 resolve inside the isolated root, including through existing symlinks.
-Unverifiable paths cause selection to fail. Legacy is the only available
-generation. A contained request for another generation fails as unavailable.
-Both failures occur before storage directories, SQLite connections or
-runtime workers are created.
+A selected `localgen_…` must name an existing Core and History pair.
+Selection refuses unverifiable paths or unavailable generations before
+opening the pair or starting runtime workers.
+
+Portable admission operates within the selected pair. Core schema 17 adds
+import receipts, original order meanings and inspectable order proposals to
+Core schema 16. History schema 6 adds an indexed listening timeline to schema 5. The strict reader verifies the
+complete artifact or bundle chain in private staging. An import publishes
+its scoped facts and receipt atomically. A paired publication uses a SQLite
+rollback super-journal and restores the regular WAL mode before the writer
+queues continue. A pinned read can defer publication. Ordinary imports
+carry foreign assertions with their original trust scope and keep recovery
+configuration inert.
 
 Semantic policy lives in `state.sqlite` under
 `analysis.semantic.enabled` (default `false`),

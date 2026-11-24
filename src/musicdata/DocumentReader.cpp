@@ -223,13 +223,16 @@ private:
 
 class StrictRead final : public HistoryLinks {
 public:
-    explicit StrictRead(std::size_t budget)
-        : memory(budget), names(&memory), nodes(&memory), meanings(&memory), immutable(&memory),
+    explicit StrictRead(const ReaderOptions &options)
+        : cancelled(options.cancelled), memory(options.retainedBudget), names(&memory), nodes(&memory), meanings(&memory), immutable(&memory),
           histories(&memory), images(&memory), admits(&memory), memberCollection(&memory),
           pendingCausal(&memory), generations(&memory) {}
 
+    void checkpoint() const { requireRule(!cancelled || !cancelled(), "CANCELLED"); }
+
     NodeId intern(std::string_view name)
     {
+        checkpoint();
         const auto it = names.find(name);
         if (it != names.end())
             return it->second;
@@ -298,6 +301,7 @@ public:
     }
 
     RecordVisitor *observer = nullptr;
+    const std::function<bool()> &cancelled;
     void remember(RecordKind kind, const Value &body, NodeId node);
     void expectCausal(const CausalConstraint &constraint);
 
@@ -813,6 +817,7 @@ std::pmr::vector<Tier> Segment::historyTiers()
     for (const auto node : contextSeeds)
         promote(node, Tier::Context);
     while (!work.empty()) {
+        chain.checkpoint();
         const auto node = work.back();
         work.pop_back();
         for (const auto &entry : outgoing(node)) {
@@ -825,6 +830,7 @@ std::pmr::vector<Tier> Segment::historyTiers()
 
 void Segment::finish(const Digest &digest)
 {
+    chain.checkpoint();
     if (playlist)
         playlist->finish();
     checkReferences();
@@ -862,6 +868,7 @@ std::vector<ClaimDiagnostic> Segment::diagnostics() const
         byNode.emplace(assertions[i].node, i);
     std::pmr::vector<ClaimArc> forward(memory);
     for (std::size_t i = 0; i < assertions.size(); ++i) {
+        chain.checkpoint();
         const auto &child = assertions[i];
         for (auto at = child.parentsStart; at < child.parentsEnd; ++at) {
             const auto parent = parents[at];
@@ -878,7 +885,7 @@ std::vector<ClaimDiagnostic> Segment::diagnostics() const
     const auto duplicate = std::ranges::unique(forward);
     forward.erase(duplicate.begin(), duplicate.end());
     if (!forward.empty()) {
-        const auto component = claimComponents(assertions.size(), forward, memory);
+        const auto component = claimComponents(assertions.size(), forward, memory, [&] { chain.checkpoint(); });
         for (const auto [from, to] : forward)
             if (component[from] == component[to])
                 rows.push_back({"CLAIM-CYCLE", assertions[from].node, assertions[to].node});
@@ -889,6 +896,7 @@ std::vector<ClaimDiagnostic> Segment::diagnostics() const
     });
     auto start = sorted.cbegin();
     while (start != sorted.cend()) {
+        chain.checkpoint();
         const auto end = std::ranges::find_if(start, sorted.cend(), [&](const Edit &edit) { return edit.edit != start->edit; });
         bool coherent = true;
         std::optional<Digest> value;
@@ -922,7 +930,7 @@ std::vector<ClaimDiagnostic> Segment::diagnostics() const
 DocumentRead readSequence(std::size_t ancestorCount, ReaderOptions options, const auto &streamAt,
     RecordVisitor *observer = nullptr, bool bundle = false, std::optional<std::uint64_t> *remainingDecoded = nullptr)
 try {
-    StrictRead state(options.retainedBudget);
+    StrictRead state(options);
     state.observer = observer;
     bundle |= ancestorCount != 0;
     auto &remaining = remainingDecoded ? *remainingDecoded : options.structure.decodedBudget;
@@ -981,7 +989,7 @@ DocumentRead readObserved(std::size_t ancestorCount, ReaderOptions options,
 void selectProjectionRecords(Carrier carrier, const Value &header, const ReaderOptions &options,
     std::span<const ByteView> records, std::span<std::uint8_t> selected, const std::function<void()> &checkpoint)
 {
-    StrictRead state(options.retainedBudget);
+    StrictRead state(options);
     Segment segment(state, options, false);
     segment.startProjection(carrier, header);
     NodeList ids(&state.memory);
@@ -1006,7 +1014,7 @@ void selectProjectionRecords(Carrier carrier, const Value &header, const ReaderO
 void selectLinkHeads(const ReaderOptions &options, std::span<const ByteView> records,
     std::span<std::uint8_t> heads, const std::function<void()> &checkpoint)
 {
-    StrictRead state(options.retainedBudget);
+    StrictRead state(options);
     Segment segment(state, options, false);
     std::pmr::vector<std::pair<NodeId, std::size_t>> ids(&state.memory);
     std::pmr::vector<std::pair<NodeId, NodeId>> claims(&state.memory);

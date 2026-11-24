@@ -122,16 +122,23 @@ QList<ListenHistoryStore::HistoryRow> LibraryReader::Stores::historyRows(int lim
     using namespace muzaiten;
     const auto snapshot = domain::HistoryStore::open(*selectedHistory);
     if (!snapshot) throw std::runtime_error(snapshot.error().detail);
-    const auto entries = snapshot->recentNativeListens(limit);
+    const auto entries = snapshot->recentListens(limit);
     if (!entries) throw std::runtime_error(entries.error().detail);
     QList<ListenHistoryStore::HistoryRow> rows;
-    for (const auto &entry : *entries) {
+    const auto core = domain::CoreStore::open(selectedHistory->corePath());
+    for (const auto &displayed : *entries) {
+        const auto &entry = displayed.entry;
         const auto body = musicdata::decodeRecord(entry.listen.body);
         const auto *at = musicdata::member(body, "at");
-        const auto *utc = musicdata::get<std::uint64_t>(musicdata::member(at, "utc"));
+        const auto *utc = musicdata::member(at, "utc");
         ListenHistoryStore::HistoryRow row;
+        row.locallyRecorded = displayed.locallyRecorded;
+        row.timeKnown = utc != nullptr;
         row.listenId = QString::fromStdString(*entry.listen.id);
-        row.listenedAtSecs = utc ? static_cast<qint64>(*utc / 1000) : 0;
+        if (const auto *positive = musicdata::get<std::uint64_t>(utc))
+            row.listenedAtSecs = static_cast<qint64>(*positive / 1000);
+        if (const auto *negative = musicdata::get<musicdata::Negative>(utc))
+            row.listenedAtSecs = -1 - static_cast<qint64>(negative->argument / 1000);
         row.track = ListenHistoryStore::trackFromSnapshot(QJsonDocument::fromJson(entry.snapshot).object());
         if (entry.snapshot.isEmpty()) {
             const auto *display = musicdata::member(body, "display");
@@ -142,10 +149,20 @@ QList<ListenHistoryStore::HistoryRow> LibraryReader::Stores::historyRows(int lim
             row.track.title = text("title");
             row.track.artistName = text("artist");
             row.track.albumTitle = text("album");
-            if (const auto *duration = musicdata::get<std::uint64_t>(musicdata::member(display, "duration_ms")))
+            if (const auto *duration = musicdata::get<std::uint64_t>(musicdata::member(display, "duration_ms"));
+                    duration && *duration <= INT64_MAX)
                 row.track.durationMs = static_cast<qint64>(*duration);
         }
-        if (delivery) row.deliveries = delivery->deliveries(row.listenId);
+        if (row.track.title.isEmpty() && core) {
+            const auto id = musicdata::textMember(body, "recording");
+            if (!id.empty()) {
+                const auto recording = core->find(id);
+                if (recording && *recording)
+                    row.track.title = QString::fromStdString(std::string(musicdata::textMember(
+                        musicdata::decodeRecord((*recording)->body), "title")));
+            }
+        }
+        if (delivery && row.locallyRecorded) row.deliveries = delivery->deliveries(row.listenId);
         rows.push_back(std::move(row));
     }
     return rows;
@@ -156,7 +173,7 @@ int LibraryReader::Stores::totalListens() const
     if (!selectedHistory) return history.totalCount();
     const auto snapshot = muzaiten::domain::HistoryStore::open(*selectedHistory);
     if (!snapshot) throw std::runtime_error(snapshot.error().detail);
-    const auto count = snapshot->nativeListenCount();
+    const auto count = snapshot->listenCount();
     if (!count) throw std::runtime_error(count.error().detail);
     return static_cast<int>(*count);
 }

@@ -170,6 +170,7 @@ private:
     bool pending = true;
 };
 
+void indexPortableListingKey(const Database &db, RowId listing, const musicdata::Value &body);
 CoreInstallation readInstallation(const Database &db);
 CatalogueCommit acceptBatch(const Database &db, const AdmitCatalogue &batch,
     const std::function<bool()> &cancelled);
