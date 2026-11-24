@@ -50,7 +50,6 @@ SnapshotPublisher::SnapshotPublisher(AppCore &core, QObject *parent)
     connect(core.analysisService(), &AnalysisService::semanticModelFinished, this, &SnapshotPublisher::publish);
     connect(core.importService(), &ImportService::mpdProgress, this, &SnapshotPublisher::publish);
     connect(core.importService(), &ImportService::mpdFinished, this, &SnapshotPublisher::publish);
-    connect(core.importService(), &ImportService::dropFinished, this, &SnapshotPublisher::publish);
     connect(core.ratingSyncService(), &RatingSyncService::progress, this, &SnapshotPublisher::publish);
     connect(core.ratingSyncService(), &RatingSyncService::finished, this, &SnapshotPublisher::publish);
     connect(&core, &AppCore::backfillStatusChanged, this, &SnapshotPublisher::publish);
@@ -113,7 +112,6 @@ PlayerSnapshot SnapshotPublisher::snapshot() const
     result.semanticModelRunning = m_core.analysisService()->modelRunning();
     result.scanBusy = m_core.scanService()->scanning();
     result.mpdImportRunning = m_core.importService()->mpdRunning();
-    result.dropImportRunning = m_core.importService()->dropRunning();
     result.ratingSyncRunning = m_core.ratingSyncService()->running();
     result.featureIndexMaintenanceRunning = m_core.featureIndexMaintenanceRunning();
     result.backfill = m_core.backfillStatus();

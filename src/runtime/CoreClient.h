@@ -200,7 +200,7 @@ signals:
     void importPlaylistsCreated(QVector<Playlist> playlists);
     void importPlaylistItemsAppended(qint64 playlistId, QVector<PlaylistItem> items);
     void importPlaylistFinished(qint64 playlistId);
-    void importDropFinished(bool interrupted);
+    void importDropFinished(bool interrupted, const QString &error);
     void ratingChanged(QString path, int effectiveRating, bool hasUserRating);
     void ratingQueueChanged();
     void ratingProgress(int checked, int total);

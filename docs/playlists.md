@@ -34,16 +34,23 @@ disappears, the item retains its title and notes. It becomes playable when
 a scan captures an eligible file for that recording.
 
 Play, Add to queue and Play next use current local file selections.
-Import, export, taste controls and track radio are unavailable on Core
-playlist rows. Changes to the player queue are independent of the playlist.
+Changes to the player queue are independent of the playlist.
 
 ### Portable files in an isolated generation
 
-In the playlist selector's context menu, **Import portable data…** opens
-an MZT playlist, an MHM history export or an MLB library bundle. For an
+Choose **Import portable data…** in the playlist selector or empty item
+table's context menu, or press **i** with the selector focused. You can also
+drop one local file at a time on the Playlists view. The accepted formats
+are MZT playlists, MHM history exports and MLB library bundles. For an
 incremental bundle, add the preceding segments from the root to the
-immediate predecessor. Imported queue documents are available as saved
-queues. A compatible disclosure of the same revision and occurrence order
+immediate predecessor. Validation and import work offline. A refused
+document leaves the library and queue intact.
+
+Convert foreign playlists to MZT in Mahaf. For a local tracklist or M3U,
+CSV or JSONL file, resolve its tracks and export the MZT in Mahaf before
+opening it in Muzaiten. [Mahaf](https://github.com/11xx/mahaf)
+
+Imported queue documents are available as saved queues. A compatible disclosure of the same revision and occurrence order
 can fill in playlist and occurrence details while preserving saved history.
 A full source history can enrich an orders-only history that it contains.
 A manual reorder of a playlist with full source history adds a local revision
@@ -69,9 +76,11 @@ account and item key. Choose the accept or withdraw action in that dialog. Occur
 keep their original recording IDs. The match changes how the library
 presents the recordings together.
 
-## Importing
+## Importing in the legacy generation
 
-Add to an existing playlist or create a new one from:
+Choose **Import playlist…** in the selector to create a playlist.
+Choose **Import into this playlist…** or press **i** with the playlist
+selected to add to it. The legacy import dialog accepts
 
 - a pasted tracklist (one `Artist - Title` per line),
 - an `m3u` / `m3u8`, `csv`, or `jsonl` / `ndjson` file — drag-drop a batch
@@ -84,10 +93,10 @@ Add to an existing playlist or create a new one from:
 In the import dialog, **Load file…** reads the file in the background and shows
 its text for editing. The loaded count is the number of entries in that text,
 read in the format the file's extension selects (`.m3u`/`.m3u8`, `.csv`,
-`.jsonl`/`.ndjson`; other extensions are detected from their content), so it
-agrees with a command-line import of the same file. The one difference is that
-the editor shows Unicode line and paragraph separators (U+2028, U+2029) as line
-breaks, so a file line containing one loads as two entries. Parsing also runs in
+`.jsonl`/`.ndjson`; other extensions are detected from their content), including
+files prepared by the legacy conversion helper. The editor shows Unicode line
+and paragraph separators (U+2028, U+2029) as line breaks, so a file line
+containing one loads as two entries. Parsing also runs in
 the background; **Match against library** reuses the parsed entries while the
 text is unchanged. After an edit, Match parses the current editor text with
 automatic format detection. Starting another load, fetch or Match, editing the

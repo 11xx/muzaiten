@@ -57,7 +57,6 @@ struct PlayerSnapshot {
     bool semanticModelRunning = false;
     bool scanBusy = false;
     bool mpdImportRunning = false;
-    bool dropImportRunning = false;
     bool ratingSyncRunning = false;
     bool featureIndexMaintenanceRunning = false;
     AppCore::BackfillStatus backfill;

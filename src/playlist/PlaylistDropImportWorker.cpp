@@ -1,6 +1,7 @@
 #include "playlist/PlaylistDropImportWorker.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
+#include "playlist/PlaylistImportWorker.h"
 #include "playlist/PlaylistMatchIndex.h"
 #include "playlist/PlaylistParseWorker.h"
 #include <QFileInfo>
@@ -43,8 +44,6 @@ PlaylistItem itemFromMatch(const PlaylistImportMatch &match)
 }
 }
 
-PlaylistDropImportWorker::PlaylistDropImportWorker(StoreFile dbPath, QObject *parent)
-    : QObject(parent), m_dbPath(std::move(dbPath)) {}
 PlaylistDropImportWorker::PlaylistDropImportWorker(StoreFile dbPath, StoreFile playlistDbPath, QObject *parent)
     : QObject(parent), m_dbPath(std::move(dbPath)), m_playlistDbPath(std::move(playlistDbPath)) {}
 PlaylistDropImportWorker::~PlaylistDropImportWorker() { delete m_db; delete m_playlists; }
@@ -60,7 +59,6 @@ bool PlaylistDropImportWorker::ensureIndex()
             emit error(message); return false;
         }
     }
-    emit indexBuilding();
     auto index = PlaylistImport::buildMatchIndex(*m_db,[this] { return m_stop->load(std::memory_order_relaxed); });
     if (!index) return false;
     m_index = std::move(*index); m_indexBuilt = true;
@@ -87,7 +85,6 @@ bool PlaylistDropImportWorker::commitBatch(qint64 playlistId, QVector<PlaylistIt
 {
     if (items.isEmpty()) return true;
     if (isSkipped(playlistId)) { items.clear(); return true; }
-    if (!ensurePlaylists()) return false;
     auto committed = m_playlists->appendItemsWithRows(playlistId,items);
     if (committed.size() != items.size()) { emit error(m_playlists->lastError()); return false; }
     items.clear();
@@ -97,7 +94,7 @@ bool PlaylistDropImportWorker::commitBatch(qint64 playlistId, QVector<PlaylistIt
 void PlaylistDropImportWorker::runFiles(QStringList paths)
 {
     if (!ensurePlaylists()) { emit finished(false); return; }
-    QVector<DropImportJob> jobs;
+    QVector<Job> jobs;
     QSet<QString> names;
     for (const auto &playlist : m_playlists->playlists()) names.insert(playlist.name);
     for (const auto &path : paths) {
@@ -111,7 +108,10 @@ void PlaylistDropImportWorker::runFiles(QStringList paths)
         parser.readFile(0,path,m_stop);
         if (m_stop->load(std::memory_order_relaxed)) { emit finished(true); return; }
         if (!failure.isEmpty()) { emit error(failure); continue; }
-        if (parsed.entries.isEmpty()) continue;
+        if (parsed.entries.isEmpty()) {
+            emit error(QStringLiteral("No playlist entries in %1").arg(QFileInfo(path).fileName()));
+            continue;
+        }
         QString base = parsed.header.present && !parsed.header.name.trimmed().isEmpty() ? parsed.header.name.trimmed() : QFileInfo(path).completeBaseName();
         if (base.isEmpty()) base = QStringLiteral("Imported playlist");
         QString name = base;
@@ -122,12 +122,14 @@ void PlaylistDropImportWorker::runFiles(QStringList paths)
         emit playlistsCreated({m_playlists->playlist(id)});
         jobs.append({id,std::move(parsed.entries)});
     }
-    run(std::move(jobs));
+    if (jobs.isEmpty() || !ensureIndex()) {
+        emit finished(m_stop->load(std::memory_order_relaxed));
+        return;
+    }
+    run(jobs);
 }
-void PlaylistDropImportWorker::run(QVector<DropImportJob> jobs)
+void PlaylistDropImportWorker::run(const QVector<Job> &jobs)
 {
-    if (!ensureIndex()) { emit finished(m_stop->load(std::memory_order_relaxed)); return; }
-    const bool persist = !m_playlistDbPath.isEmpty();
     bool interrupted = false;
     for (const auto &job : jobs) {
         if (m_stop->load(std::memory_order_relaxed)) { interrupted = true; break; }
@@ -137,16 +139,16 @@ void PlaylistDropImportWorker::run(QVector<DropImportJob> jobs)
             for (const auto &entry : job.entries) {
                 if (m_stop->load(std::memory_order_relaxed)) { interrupted = true; break; }
                 if (isSkipped(job.playlistId)) break;
-                PlaylistImportMatch match{entry,PlaylistMatcher::match(m_index,entry)};
-                if (persist) {
-                    batch.append(itemFromMatch(match));
-                    if (batch.size() >= 64 && !commitBatch(job.playlistId,batch)) { failed = true; break; }
-                } else emit itemMatched(job.playlistId,std::move(match));
+                batch.append(itemFromMatch({entry, PlaylistMatcher::match(m_index, entry)}));
+                if (batch.size() >= 64 && !commitBatch(job.playlistId, batch)) {
+                    failed = true;
+                    break;
+                }
             }
         }
-        if (persist && !failed && !commitBatch(job.playlistId,batch)) failed = true;
+        if (!failed && !commitBatch(job.playlistId, batch)) failed = true;
         emit playlistFinished(job.playlistId);
-        if (interrupted || failed) { interrupted = true; break; }
+        if (interrupted || failed) break;
     }
     emit finished(interrupted);
 }

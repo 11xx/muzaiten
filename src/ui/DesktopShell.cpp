@@ -196,10 +196,14 @@ void DesktopShell::quit()
     if (m_writer) m_writer->flush(this, [this](bool ok) { m_clean = m_clean && ok; m_writer->stop(); });
     else m_writerStopped = true;
     if (m_artwork) m_artwork->beginShutdown(); else m_artworkStopped = true;
-    PlaylistImportDialog::shutdownJobs(this, [this] {
+    if (m_client->environment().localCatalogue) {
         m_importDialogsStopped = true;
-        maybeStopped();
-    });
+    } else {
+        PlaylistImportDialog::shutdownJobs(this, [this] {
+            m_importDialogsStopped = true;
+            maybeStopped();
+        });
+    }
     m_runtime->shutdown();
     maybeStopped();
 }

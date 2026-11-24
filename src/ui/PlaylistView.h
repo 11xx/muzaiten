@@ -27,6 +27,7 @@ class PanelSearchBar;
 class ResponsiveColumnLayout;
 class QListWidget;
 class QLabel;
+class QMenu;
 class QEvent;
 class QPoint;
 class QSplitter;
@@ -128,12 +129,10 @@ public slots:
     void exportCurrentPlaylist();
     void inspectPortableOrders();
     void inspectPortableMatches(const QString &recording);
-    void importPortableData();
     void exportPortableLibrary();
     void exportPortableHistory();
     void exportPortableData(muzaiten::musicdata::Carrier carrier, const QString &selection);
     void addSongToCurrentPlaylist();
-    void importIntoCurrentPlaylist();
     void playCurrentPlaylist();
     void playNextCurrentPlaylist();
     void addCurrentPlaylistToQueue();
@@ -157,7 +156,7 @@ signals:
     void importRequested(qint64 playlistId);
     // Import into a freshly-created playlist (named from the JSONL header or a prompt).
     void importNewRequested();
-    // Importable files dropped onto the view → one new playlist per file (batch).
+    // Legacy files dropped onto the view for background matching.
     void playlistFilesDropped(const QStringList &paths);
     // Esc/C-g while a background drop-import is running asks to interrupt it.
     void importInterruptRequested();
@@ -189,6 +188,7 @@ signals:
     void coreRatingRequested(Track track, int rating);
     void corePropertiesRequested(Track track);
     void playlistNotice(QString text);
+    void clearPlaylistNoticeRequested(const QString &message);
     // The item paths currently displayed, so the owner can resolve their taste
     // flags before the context menu needs them.
     void itemPathsLoaded(const QStringList &paths);
@@ -286,6 +286,10 @@ private:
     void populatePlaylists();
     void showCachedItems();
     bool usesCorePlaylists() const;
+    void addPlaylistImportAction(QMenu &menu);
+    void importPortableData();
+    void importIntoCurrentPlaylist();
+    void importPortableFile(const QString &file);
     QVector<Track> coreTracks(const QVector<PlaylistItem> &items) const;
     QVector<Track> selectedCoreTracks(bool play, int *start = nullptr) const;
     std::vector<std::string> coreOrder(const QVector<qint64> &ids) const;
@@ -344,6 +348,7 @@ private:
     ResponsiveColumnLayout *m_columnLayout = nullptr;
     class StarRatingDelegate *m_ratingDelegate = nullptr;
     QLabel *m_header = nullptr;
+    QString m_dropRefusal;
     QLabel *m_dropHint = nullptr;  // overlay shown while an importable drag hovers
     bool m_queueIsPlaylistSourced = false;
     QString m_nowPlayingPath;             // path of the currently-playing track

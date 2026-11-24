@@ -320,6 +320,11 @@
 
 ### Changed
 
+- Isolated Core playlists use **Import portable data…**, the selector's **i**
+  shortcut and single-file drops to import MZT, MHM and MLB. Foreign playlists
+  can be converted in Mahaf. The default legacy generation still accepts
+  pasted tracklists, legacy playlist files and YouTube playlist URLs.
+
 - The desktop, CLI and feature tools bind their store profile before opening
   databases. Requests for an unavailable store generation fail before
   startup or offline commands can touch a store.

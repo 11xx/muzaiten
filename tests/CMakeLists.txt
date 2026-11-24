@@ -1000,6 +1000,7 @@ target_link_libraries(test_portable_sql_guard PRIVATE ${MUZAITEN_SQLITE_TARGET})
 target_compile_features(test_portable_sql_guard PRIVATE cxx_std_26)
 add_dependencies(test_local_file_explorer test_portable_sql_guard)
 add_test(NAME test_portable_import_desktop COMMAND test_local_file_explorer portableImportDesktop)
+add_test(NAME test_legacy_playlist_ingress COMMAND test_local_file_explorer legacyPlaylistIngress)
 add_test(NAME test_core_portable_controls COMMAND test_local_file_explorer portableControls remoteMetadataRedaction)
 set_tests_properties(test_core_portable_controls PROPERTIES TIMEOUT 60)
 

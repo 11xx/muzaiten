@@ -37,6 +37,7 @@
 #include "ui/FileExplorerView.h"
 #include "ui/MusicExplorerView.h"
 #include "ui/PlaylistAddDialog.h"
+#include "ui/PlaylistImportDialog.h"
 #include "ui/PlaylistView.h"
 #include "ui/PlayerBar.h"
 #include "ui/StarRating.h"
@@ -52,6 +53,8 @@
 
 #include <QDataStream>
 #include <QDir>
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -63,6 +66,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QMimeData>
 #include <QPushButton>
 #include <QTableView>
 #include <QLabel>
@@ -558,7 +562,9 @@ private slots:
     void coreFlagsParity();
     void coreRadioParity();
     void portableControls();
+    void portableImportDesktop_data();
     void portableImportDesktop();
+    void legacyPlaylistIngress();
     void personalRatingControls();
     void remoteMetadataRedaction();
     void coreHistoryDesktop();
@@ -3073,8 +3079,21 @@ void LocalFileExplorerTest::personalRatingControls()
     QVERIFY(ordinary.shutdown());
 }
 
+void LocalFileExplorerTest::portableImportDesktop_data()
+{
+    QTest::addColumn<QString>("entry");
+    QTest::newRow("selector-menu") << u"menu"_s;
+    QTest::newRow("empty-item-menu") << u"item-menu"_s;
+    QTest::newRow("selector-key") << u"key"_s;
+    QTest::newRow("drop") << u"drop"_s;
+    QTest::newRow("foreign-refusal") << u"refuse"_s;
+    if (!qEnvironmentVariableIsEmpty("MUZAITEN_TEST_PEER_MZT"))
+        QTest::newRow("mahaf-drop") << u"peer"_s;
+}
+
 void LocalFileExplorerTest::portableImportDesktop()
 {
+    QFETCH(QString, entry);
     using namespace muzaiten::musicdata;
     QTemporaryDir state, input;
     QVERIFY(state.isValid() && input.isValid());
@@ -3084,10 +3103,12 @@ void LocalFileExplorerTest::portableImportDesktop()
     const auto stores = StoreGeneration::select();
     const auto generation = domain::GenerationId::mint();
     QVERIFY(initializePair(stores.profile(), generation));
+    const bool peer = entry == u"peer";
     const auto file = input.filePath(u"import.mzt"_s);
-    const auto playlist = TypeId::mint("playlist").format();
-    const auto recording = TypeId::mint("recording").format();
-    const std::array ids{TypeId::mint("occurrence").format(), TypeId::mint("occurrence").format()};
+    const auto playlist = peer ? "playlist_00000000000000000000000001" : TypeId::mint("playlist").format();
+    const auto recording = peer ? "recording_00000000000000000000000001" : TypeId::mint("recording").format();
+    const std::array ids{peer ? "occurrence_00000000000000000000000001" : TypeId::mint("occurrence").format(),
+        peer ? "occurrence_00000000000000000000000002" : TypeId::mint("occurrence").format()};
 
     TransformOptions settings;
     TransformContext transform(settings);
@@ -3115,7 +3136,11 @@ void LocalFileExplorerTest::portableImportDesktop()
         setMember(occurrence, "display", std::move(display));
         records.emplace_back(RecordKind::Occurrence, encodeNamed(RecordKind::Occurrence, occurrence), &transform.memory);
     }
-    writeCheckedDocument(Carrier::Mzt, header, records, QFile::encodeName(file).constData(), transform, true);
+    if (peer) {
+        QVERIFY(QFile::copy(qEnvironmentVariable("MUZAITEN_TEST_PEER_MZT"), file));
+    } else {
+        writeCheckedDocument(Carrier::Mzt, header, records, QFile::encodeName(file).constData(), transform, true);
+    }
     const auto historyFile = input.filePath(u"history.mhm"_s);
     const auto listener = TypeId::mint("listener").format(), history = TypeId::mint("history").format();
     const auto origin = TypeId::mint("origin").format();
@@ -3162,6 +3187,18 @@ void LocalFileExplorerTest::portableImportDesktop()
     {
         NavigationFixture desktop({}, RuntimeHost::Mode::Threaded);
         QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+        QString sibling, creationError;
+        desktop.client()->submitPlaylist(this, {domain::CreatePlaylist{.name = "Existing playlist"}},
+            [&](QString id, QStringList, QString error) { sibling = id; creationError = error; });
+        QTRY_VERIFY(!sibling.isEmpty() || !creationError.isEmpty());
+        QVERIFY2(creationError.isEmpty(), qPrintable(creationError));
+        desktop.client()->post([](AppCore &core) {
+            Track queued;
+            queued.path = u"/tmp/queue-fixture.wav"_s;
+            core.player()->resetQueue({queued});
+        });
+        QTRY_COMPARE(desktop.client()->player()->queue().size(), 1);
+        const auto queued = desktop.client()->player()->queue().front();
         desktop.showWindow();
         QVERIFY(triggerShortcut(desktop.window(), u"5"_s));
         auto *view = desktop.window()->findChild<PlaylistView *>();
@@ -3169,9 +3206,76 @@ void LocalFileExplorerTest::portableImportDesktop()
         auto *list = view->findChild<QListWidget *>(u"PlaylistList"_s);
         auto *table = view->findChild<QTableView *>(u"PlaylistItemTable"_s);
         QVERIFY(list && table);
+        QTRY_COMPARE(list->item(0) ? list->item(0)->text() : QString{}, u"Existing playlist"_s);
+        list->setCurrentRow(0);
+        QTRY_COMPARE(view->corePlaylistId(view->currentPlaylistId()), sibling);
+        QTRY_COMPARE(table->model()->rowCount(), 0);
+        QSignalSpy notices(view, &PlaylistView::playlistNotice);
+        QSignalSpy legacyImports(view, &PlaylistView::playlistFilesDropped);
+        auto *hint = view->findChild<QLabel *>(u"PlaylistDropHint"_s);
+        QVERIFY(hint);
+        const QPoint target(8, 8);
+        const auto drag = [&](const QList<QUrl> &urls, bool accept, const QString &guidance = {}) {
+            QMimeData mime;
+            mime.setUrls(urls);
+            QDragEnterEvent enter(QPointF(target), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(view, &enter);
+            QCOMPARE(enter.isAccepted(), accept);
+            QCOMPARE(hint->isVisible(), accept);
+            if (!guidance.isEmpty())
+                QVERIFY(desktop.window()->statusBar()->currentMessage().contains(guidance));
+            if (!accept) return;
+            if (entry == u"refuse")
+                QVERIFY(!desktop.window()->statusBar()->currentMessage().contains(u"one portable file"_s));
+            QDragMoveEvent move(QPointF(target), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(view, &move);
+            QVERIFY(move.isAccepted());
+            QDropEvent drop(target, Qt::CopyAction | Qt::MoveAction, &mime, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(view, &drop);
+            QVERIFY(drop.isAccepted());
+            QCOMPARE(drop.dropAction(), Qt::CopyAction);
+            QVERIFY(!hint->isVisible());
+        };
+        if (entry == u"refuse") {
+            const QUrl foreign = QUrl::fromLocalFile(input.filePath(u"foreign.m3u8"_s));
+            QFile m3u(foreign.toLocalFile());
+            QVERIFY(m3u.open(QIODevice::WriteOnly));
+            QVERIFY(m3u.write("#EXTM3U\n#EXTINF:42,Fixture - A song\n/song.wav\n") > 0);
+            m3u.close();
+            drag({foreign}, false, u"Mahaf"_s);
+            drag({QUrl(u"https://example.invalid/playlist"_s)}, false, u"Mahaf"_s);
+            drag({QUrl::fromLocalFile(file), foreign}, false, u"Mahaf"_s);
+            drag({QUrl::fromLocalFile(file), QUrl::fromLocalFile(historyFile)}, false, u"one portable file"_s);
+            drag({QUrl::fromLocalFile(queued.path)}, false);
+            const auto invalid = input.filePath(u"renamed.mzt"_s);
+            QVERIFY(QFile::copy(m3u.fileName(), invalid));
+            notices.clear();
+            drag({QUrl::fromLocalFile(invalid)}, true);
+            QTRY_VERIFY(!notices.isEmpty());
+            QVERIFY(notices.last().first().toString().startsWith(u"FRAME-MAGIC"_s));
+            QVERIFY(notices.last().first().toString().contains(u"Mahaf"_s));
+            QVERIFY(legacyImports.isEmpty());
+            QVERIFY(!radioQuery(desktop, [file = foreign.toLocalFile()](AppCore &core) {
+                core.importService()->importDroppedFiles({file});
+                return core.importService()->dropRunning();
+            }));
+            QCOMPARE(view->corePlaylistId(view->currentPlaylistId()), sibling);
+            QCOMPARE(table->model()->rowCount(), 0);
+            QCOMPARE(desktop.client()->player()->queue().size(), 1);
+            QCOMPARE(desktop.client()->player()->queue().front().path, queued.path);
+            QCOMPARE(desktop.client()->player()->queue().front().queueOccurrenceId, queued.queueOccurrenceId);
+            QVERIFY(desktop.shutdown());
+            const auto path = domain::HistoryPath::checked(stores.profile(), generation);
+            QVERIFY(path);
+            const auto core = domain::CoreStore::open(path->corePath());
+            QVERIFY(core);
+            const auto siblings = core->playlists();
+            QVERIFY(siblings);
+            QCOMPARE(siblings->size(), 1);
+            return;
+        }
 
         bool choseInput = false;
-        QSignalSpy notices(view, &PlaylistView::playlistNotice);
         QTimer select;
         select.setInterval(10);
         connect(&select, &QTimer::timeout, this, [&] {
@@ -3185,20 +3289,47 @@ void LocalFileExplorerTest::portableImportDesktop()
                 filename->setText(file);
             QMetaObject::invokeMethod(dialog, "accept");
         });
-        select.start();
-        QTimer::singleShot(2000, &select, [&] {
-            select.stop();
-            if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) dialog->reject();
-        });
-        view->importPortableData();
-        QVERIFY(choseInput);
+        if (entry == u"drop" || peer) {
+            drag({QUrl::fromLocalFile(file)}, true);
+        } else {
+            select.start();
+            QTimer::singleShot(2000, &select, [&] {
+                select.stop();
+                if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) dialog->reject();
+            });
+            if (entry == u"key") {
+                QTest::keyClick(list, Qt::Key_I);
+            } else {
+                QStringList importActions;
+                QTimer::singleShot(0, this, [&] {
+                    auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+                    if (!menu) return;
+                    QAction *portable = nullptr;
+                    for (auto *action : menu->actions()) {
+                        if (action->text().startsWith(u"Import "_s)) importActions.append(action->text());
+                        if (action->text() == u"Import portable data…"_s) portable = action;
+                    }
+                    menu->close();
+                    if (portable) portable->trigger();
+                });
+                if (entry == u"menu") list->customContextMenuRequested(list->visualItemRect(list->item(0)).center());
+                else table->customContextMenuRequested(target);
+                QCOMPARE(importActions, QStringList{u"Import portable data…"_s});
+            }
+            QVERIFY(choseInput);
+        }
         QTRY_VERIFY_WITH_TIMEOUT(!notices.isEmpty(), 5000);
         QVERIFY2(notices.last().first().toString().startsWith(u"Imported 1 playlists"_s),
                  qPrintable(notices.last().first().toString()));
-        QTRY_VERIFY(list->item(0));
-        QCOMPARE(list->item(0)->text(), u"Portable selection"_s);
-        list->setCurrentRow(0);
-        QTRY_COMPARE(table->model()->rowCount(), 2);
+        QVERIFY(legacyImports.isEmpty());
+        const auto importedName = peer ? u"Synthetic repeat"_s : u"Portable selection"_s;
+        QTRY_COMPARE(list->findItems(importedName, Qt::MatchExactly).size(), 1);
+        QCOMPARE(list->findItems(u"Existing playlist"_s, Qt::MatchExactly).size(), 1);
+        list->setCurrentItem(list->findItems(importedName, Qt::MatchExactly).front());
+        QTRY_COMPARE(table->model()->rowCount(), peer ? 4 : 2);
+        QCOMPARE(desktop.client()->player()->queue().size(), 1);
+        QCOMPARE(desktop.client()->player()->queue().front().path, queued.path);
+        QCOMPARE(desktop.client()->player()->queue().front().queueOccurrenceId, queued.queueOccurrenceId);
         std::optional<QJsonObject> imported;
         desktop.client()->importPortable(view, {QFile::encodeName(historyFile).constData(), {}},
             [&](const QJsonObject &result) { imported = result; });
@@ -3223,11 +3354,95 @@ void LocalFileExplorerTest::portableImportDesktop()
     QVERIFY(core);
     const auto holds = core->playlistOccurrences(playlist);
     QVERIFY(holds);
-    QCOMPARE(holds->size(), ids.size());
-    for (std::size_t i = 0; i < holds->size(); ++i) {
+    QCOMPARE(holds->size(), peer ? 4U : ids.size());
+    for (std::size_t i = 0; i < ids.size(); ++i) {
         QCOMPARE(std::string(textMember(holds->at(i).body, "id")), ids[i]);
         QCOMPARE(std::string(textMember(holds->at(i).body, "recording")), recording);
     }
+}
+
+void LocalFileExplorerTest::legacyPlaylistIngress()
+{
+    QTemporaryDir state, input;
+    QVERIFY(state.isValid() && input.isValid());
+    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
+    const QScopeGuard restore([previous] { qputenv("MUZAITEN_STATE_ROOT", previous); });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    QVERIFY(qEnvironmentVariableIsEmpty("MUZAITEN_STORE_GENERATION"));
+    const auto stores = StoreGeneration::select();
+    QVERIFY(!stores.selectedHistory());
+    {
+        PlaylistDatabase legacy(u"legacy-playlist-ingress"_s);
+        QVERIFY(legacy.open(stores.playlists().path()));
+        QVERIFY(legacy.createPlaylist(u"Existing playlist"_s) > 0);
+    }
+
+    NavigationFixture desktop({}, RuntimeHost::Mode::Threaded);
+    QVERIFY2(desktop.start(), qPrintable(desktop.startupError()));
+    desktop.showWindow();
+    QVERIFY(triggerShortcut(desktop.window(), u"5"_s));
+    auto *view = desktop.window()->findChild<PlaylistView *>();
+    QVERIFY(view);
+    auto *list = view->findChild<QListWidget *>(u"PlaylistList"_s);
+    QVERIFY(list);
+    QTRY_COMPARE(list->item(0) ? list->item(0)->text() : QString{}, u"Existing playlist"_s);
+    list->setCurrentRow(0);
+    QTRY_VERIFY(view->currentPlaylistId() > 0);
+    QStringList importActions;
+    QTimer::singleShot(0, this, [&] {
+        auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+        if (!menu) return;
+        for (const auto *action : menu->actions())
+            if (action->text().startsWith(u"Import "_s)) importActions.append(action->text());
+        menu->close();
+    });
+    list->customContextMenuRequested(list->visualItemRect(list->item(0)).center());
+    QCOMPARE(importActions, (QStringList{u"Import into this playlist…"_s, u"Import playlist…"_s}));
+
+    auto sawImporter = false;
+    QTimer closeDialog;
+    closeDialog.setInterval(10);
+    connect(&closeDialog, &QTimer::timeout, this, [&] {
+        if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) {
+            sawImporter = qobject_cast<PlaylistImportDialog *>(dialog) != nullptr;
+            dialog->reject();
+        }
+    });
+    closeDialog.start();
+    QTest::keyClick(list, Qt::Key_I);
+    QTRY_VERIFY(sawImporter);
+    closeDialog.stop();
+
+    QFile source(input.filePath(u"Legacy drop.m3u"_s));
+    QVERIFY(source.open(QIODevice::WriteOnly));
+    QVERIFY(source.write("#EXTM3U\n#EXTINF:42,Fixture - A song\n/song.wav\n") > 0);
+    source.close();
+    QFile empty(input.filePath(u"Empty playlist.m3u"_s));
+    QVERIFY(empty.open(QIODevice::WriteOnly));
+    empty.close();
+    QMimeData mime;
+    mime.setUrls({QUrl::fromLocalFile(source.fileName()), QUrl::fromLocalFile(empty.fileName())});
+    const QPoint target(8, 8);
+    QDragEnterEvent enter(QPointF(target), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(view, &enter);
+    QVERIFY(enter.isAccepted());
+    QSignalSpy finished(desktop.client(), &CoreClient::importDropFinished);
+    QDropEvent drop(target, Qt::CopyAction | Qt::MoveAction, &mime, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(view, &drop);
+    QVERIFY(drop.isAccepted());
+    QTRY_COMPARE(finished.size(), 1);
+    QVERIFY(!finished.front().front().toBool());
+    QVERIFY(finished.front().value(1).toString().contains(u"Empty playlist.m3u"_s));
+    QVERIFY(desktop.window()->statusBar()->currentMessage().startsWith(u"Could not finish importing playlists."_s));
+    QVERIFY(desktop.shutdown());
+
+    PlaylistDatabase legacy(u"verify-legacy-playlist-ingress"_s);
+    QVERIFY(legacy.openReadOnly(stores.playlists().path()));
+    const auto playlists = legacy.playlists();
+    QCOMPARE(playlists.size(), 2);
+    const auto imported = std::ranges::find(playlists, u"Legacy drop"_s, &Playlist::name);
+    QVERIFY(imported != playlists.end());
+    QCOMPARE(legacy.items(imported->id).size(), 1);
 }
 
 void LocalFileExplorerTest::portableControls()

@@ -39,6 +39,13 @@ uses the Mahaf CLI, Muzaiten desktop and CLI, and pinned Music Data reference
 tools. It checks the portable playlist IDs and their source history across real
 store commits, a local reorder, and the default sharing projection.
 
+To exercise the generated Mahaf document through the native Playlists drop
+target, set `MUZAITEN_TEST_PEER_MZT` to the absolute path to the specimen's
+`outbound.mzt` after verifying its checksum. Run the native caller under
+`tools/test-session` with that environment variable set on the inner
+command. The `portableImportDesktop:mahaf-drop` case checks the accepted
+order, distinct occurrence IDs, existing playlist and player queue.
+
 A proposed landing witness should name a bad user-visible outcome and show
 that the check fails on that defect. Keep the setup small enough to run in the
 existing serial budget. Use the focused suites for rendering variants,
