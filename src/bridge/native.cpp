@@ -356,7 +356,9 @@ void scrobbleFixture(const char *root, const char *snapshot, std::string_view ac
     using Backend = ExtensionSecretBackend;
     const auto profile = privateProfile(root);
     Database library(QStringLiteral("bridge-scrobbler-observer"));
-    if (!library.open(QString::fromUtf8(snapshot)))
+    // Route and settings-mirror writes have their own connections. The observer
+    // reads the historical catalogue without migrating the comparison specimen.
+    if (!library.openReadOnly(QString::fromUtf8(snapshot)))
         throw std::runtime_error(library.lastError().toStdString());
     ExtensionSecrets secrets({profile.root, profile.config, profile.state, profile.data},
                              profile.state, Backend::Passphrase);
