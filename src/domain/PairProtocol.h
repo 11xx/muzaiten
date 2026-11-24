@@ -21,11 +21,26 @@ bool publishWitness(const Database &db, std::string_view origin, const std::opti
 struct PairProtocol {
     using HistoryCall = std::function<void(std::function<void(HistoryStore &)>)>;
 
+    struct CoreProgress {
+        std::uint64_t coreFrontier = 0;
+        std::uint64_t admitted = 0;
+        std::uint64_t settled = 0;
+        std::uint64_t quarantined = 0;
+        std::optional<std::string> firstQuarantine;
+    };
+
+    struct HistoryProgress {
+        std::uint64_t historyFrontier = 0;
+        std::uint64_t applied = 0;
+    };
+
     static const Database &sql(const CoreStore &);
     static const Database &sql(const HistoryStore &);
     static void publish(const CoreStore &);
     static void publish(const HistoryStore &, const std::optional<WriteWitness> &peer = {});
     static std::optional<WriteWitness> currentCoreWitness(const CoreStore &);
+    static CoreProgress coreProgress(const CoreStore &core);
+    static HistoryProgress historyProgress(const HistoryStore &history);
 
     static void start(CoreStore &core, const HistoryCall &history);
     static void recover(CoreStore &core, const HistoryCall &history, const std::function<bool()> &cancelled = {});

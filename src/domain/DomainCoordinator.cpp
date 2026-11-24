@@ -355,6 +355,74 @@ std::shared_ptr<const SourceIndex> DomainCoordinator::sourceIndex() const
     return phase == Phase::Ready ? publishedSources->load() : nullptr;
 }
 
+std::optional<DomainIdentity> DomainCoordinator::identity() const
+{
+    assertFrontend();
+    return phase == Phase::Ready ? domainIdentity : std::nullopt;
+}
+
+std::optional<PairedCut> DomainCoordinator::currentCut() const
+{
+    assertFrontend();
+    return phase == Phase::Ready ? observedCut : std::nullopt;
+}
+
+void DomainCoordinator::observeDurableFrontiers(QObject *receiver, std::function<void(const PairedCut &)> observe)
+{
+    assertFrontend();
+    Q_ASSERT(!receiver || receiver->thread() == thread());
+    frontierReceiver = receiver;
+    frontierObserver = std::move(observe);
+}
+
+void DomainCoordinator::notifyFrontiers()
+{
+    if (phase == Phase::Ready && observedCut && frontierReceiver && frontierObserver)
+        frontierObserver(*observedCut);
+}
+
+void DomainCoordinator::updateCoreProgress(std::uint64_t frontier, std::uint64_t admitted, std::uint64_t settled,
+    std::uint64_t quarantined, std::optional<std::string> firstQuarantine)
+{
+    if (!observedCut) return;
+    updatePairedCut({frontier, observedCut->historyFrontier, admitted, settled, observedCut->applied,
+        quarantined, std::move(firstQuarantine)});
+}
+
+void DomainCoordinator::updateHistoryProgress(std::uint64_t frontier, std::uint64_t applied)
+{
+    if (!observedCut) return;
+    updatePairedCut({observedCut->coreFrontier, frontier, observedCut->admitted, observedCut->settled, applied,
+        observedCut->quarantined, observedCut->firstQuarantine});
+}
+
+void DomainCoordinator::updatePairedCut(const PairedCut &cut)
+{
+    bool changed = false;
+    if (!observedCut) {
+        observedCut = cut;
+        changed = true;
+    } else {
+        auto bump = [&](std::uint64_t &field, std::uint64_t value) {
+            if (value > field) {
+                field = value;
+                changed = true;
+            }
+        };
+        bump(observedCut->coreFrontier, cut.coreFrontier);
+        bump(observedCut->historyFrontier, cut.historyFrontier);
+        bump(observedCut->admitted, cut.admitted);
+        bump(observedCut->settled, cut.settled);
+        bump(observedCut->applied, cut.applied);
+        bump(observedCut->quarantined, cut.quarantined);
+        if (!observedCut->firstQuarantine && cut.firstQuarantine) {
+            observedCut->firstQuarantine = cut.firstQuarantine;
+            changed = true;
+        }
+    }
+    if (changed) notifyFrontiers();
+}
+
 void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
 {
     using detail::GenerationLease;
@@ -393,18 +461,33 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
             if (!life || phase != Phase::Starting) return;
             if (second != Async::Status::Ok) return stop(dispatcherError(reason));
             if (!*history) return stop(std::move(history->error()));
-            auto recovered = std::make_shared<CoreResult<void>>();
+            struct InitialPair {
+                DomainIdentity identity;
+                PairedCut cut;
+            };
+            auto recovered = std::make_shared<CoreResult<InitialPair>>();
             lanes->pair(this, [recovered, sources = publishedSources, generation, cancel]
                 (CoreStore *store, const PairProtocol::HistoryCall &peer) {
                 *recovered = detail::storeResult([&] {
                     if (!store) detail::fail(CoreErrorCode::Unopened, "Core writer lane is unavailable");
                     PairProtocol::start(*store, peer);
                     store->startSourceIndex(sources, generation, cancel);
+                    const auto coreMeta = detail::checkedResult(store->installation());
+                    std::string historyOrigin;
+                    PairedCut initialCut{};
+                    peer([&](HistoryStore &historyStore) {
+                        historyOrigin = detail::checkedResult(historyStore.installation()).writerOrigin;
+                        initialCut = PairProtocol::cut(*store, historyStore);
+                    });
+                    return InitialPair{{coreMeta.localGeneration, coreMeta.listener,
+                        coreMeta.writerOrigin, std::move(historyOrigin)}, std::move(initialCut)};
                 });
             }, [this, life, recovered, core](auto, auto, Async::Status recoveryStatus, const Async::Error &recoveryError) {
                 if (!life || phase != Phase::Starting) return;
                 if (recoveryStatus != Async::Status::Ok) return stop(dispatcherError(recoveryError));
                 if (!*recovered) return stop(std::move(recovered->error()));
+                domainIdentity = recovered->value().identity;
+                observedCut = recovered->value().cut;
                 generationLease = core->value().lease;
                 generationLease.lock()->publishReaders();
                 phase = Phase::Ready;
@@ -423,16 +506,28 @@ DomainRequest DomainCoordinator::dispatch(Worker &worker, QObject *requester, Wo
     QPointer<QObject> interest(requester ? requester : this);
     auto cancel = std::make_shared<std::atomic_bool>(false);
     auto result = std::make_shared<CoreResult<Outcome>>();
+    auto coreSnap = std::make_shared<std::optional<PairProtocol::CoreProgress>>();
+    auto historySnap = std::make_shared<std::optional<PairProtocol::HistoryProgress>>();
     ++pending;
     if (scanBytes) {
         ++pendingScans;
         pendingScanBytes += scanBytes;
     }
-    worker.submit(this, {}, [result, cancel, work = std::move(work)](auto &lane) {
-        if (lane.store) *result = work(*lane.store, [cancel] { return cancel->load(); });
-        else *result = std::unexpected(CoreError{CoreErrorCode::Unopened, "Generation writer lane has failed"});
+    worker.submit(this, {}, [result, cancel, work = std::move(work), coreSnap, historySnap](auto &lane) {
+        if (lane.store) {
+            *result = work(*lane.store, [cancel] { return cancel->load(); });
+            if constexpr (std::is_same_v<Worker, AsyncStoreWorker<CoreLane>>) {
+                if (auto progress = detail::storeResult([&] { return PairProtocol::coreProgress(*lane.store); }))
+                    *coreSnap = std::move(*progress);
+            } else if constexpr (std::is_same_v<Worker, AsyncStoreWorker<HistoryLane>>) {
+                if (auto progress = detail::storeResult([&] { return PairProtocol::historyProgress(*lane.store); }))
+                    *historySnap = std::move(*progress);
+            }
+        } else {
+            *result = std::unexpected(CoreError{CoreErrorCode::Unopened, "Generation writer lane has failed"});
+        }
     }, [this, life = QPointer(this), result, interest, reply = std::move(reply), &pending, scanBytes,
-        invalidated = std::move(invalidated)]
+        invalidated = std::move(invalidated), coreSnap, historySnap]
         (auto, auto, Async::Status status, const Async::Error &error) {
         if (!life) return;
         --pending;
@@ -441,6 +536,14 @@ DomainRequest DomainCoordinator::dispatch(Worker &worker, QObject *requester, Wo
             pendingScanBytes -= scanBytes;
         }
         if (invalidated && *invalidated) propagationNeeded = true;
+        if (*coreSnap) {
+            updateCoreProgress(coreSnap->value().coreFrontier, coreSnap->value().admitted,
+                coreSnap->value().settled, coreSnap->value().quarantined,
+                std::move(coreSnap->value().firstQuarantine));
+        }
+        if (*historySnap)
+            updateHistoryProgress(historySnap->value().historyFrontier, historySnap->value().applied);
+        if (!life) return;
         if (interest && reply) {
             if (status == Async::Status::Ok) reply(std::move(*result));
             else reply(std::unexpected(dispatcherError(error)));
@@ -637,18 +740,26 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ListenCo
     struct Attempt {
         CoreResult<NativeListenOutcome> result;
         bool retryCoreWitness = false;
+        std::optional<PairProtocol::HistoryProgress> historyProgress;
+        std::optional<PairedCut> pairedCut;
     };
     auto attempt = std::make_shared<Attempt>();
     const auto append = [command = std::move(command), attempt, stop](HistoryStore &store, bool allowRetry) {
         attempt->result = store.append({command.id, command.recording, command.at, command.source, command.display,
             command.occurrence, command.snapshot, command.association},
             stop, command.expectedFrontier, true, allowRetry ? &attempt->retryCoreWitness : nullptr);
+        if (auto progress = detail::storeResult([&] { return PairProtocol::historyProgress(store); }))
+            attempt->historyProgress = std::move(*progress);
     };
     ++pendingHistory;
     const auto finish = [this, life = QPointer(this), interest, attempt, reply = std::move(reply)]
         (auto, auto, Async::Status status, const Async::Error &error) {
         if (!life) return;
         --pendingHistory;
+        if (attempt->pairedCut) updatePairedCut(*attempt->pairedCut);
+        else if (attempt->historyProgress)
+            updateHistoryProgress(attempt->historyProgress->historyFrontier, attempt->historyProgress->applied);
+        if (!life) return;
         if (interest && reply) {
             if (status == Async::Status::Ok) reply(std::move(attempt->result));
             else reply(std::unexpected(dispatcherError(error)));
@@ -670,7 +781,11 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ListenCo
                 detail::checkCancelled(stop);
                 if (!core) detail::fail(CoreErrorCode::Unopened, "Core writer lane is unavailable");
                 PairProtocol::publish(*core);
-                peer([&](HistoryStore &store) { append(store, false); });
+                peer([&](HistoryStore &store) {
+                    append(store, false);
+                    if (auto cut = detail::storeResult([&] { return PairProtocol::cut(*core, store); }))
+                        attempt->pairedCut = std::move(*cut);
+                });
             });
             if (!prepared) attempt->result = std::unexpected(std::move(prepared.error()));
         }, finish);
@@ -734,23 +849,33 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CrossSto
 
     auto cancelled = std::make_shared<std::atomic_bool>(false);
     auto result = std::make_shared<CoreResult<CrossStoreOutcome>>();
+    auto pairedCut = std::make_shared<std::optional<PairedCut>>();
     const QPointer interest(requester ? requester : this);
     ++pendingCore;
     ++pendingHistory;
     ++pendingScans;
     pendingScanBytes += *bytes;
-    lanes->pair(this, [command = std::move(command), cancelled, result](CoreStore *core, const PairProtocol::HistoryCall &peer) {
+    lanes->pair(this, [command = std::move(command), cancelled, result, pairedCut](CoreStore *core, const PairProtocol::HistoryCall &peer) {
         *result = detail::storeResult([&] {
             if (!core) detail::fail(CoreErrorCode::Unopened, "Core writer lane is unavailable");
             return PairProtocol::execute(*core, peer, command, [cancelled] { return cancelled->load(); });
         });
-    }, [this, life = QPointer(this), interest, result, bytes = *bytes, reply = std::move(reply)]
+        if (core) {
+            (void)detail::storeResult([&] {
+                peer([&](HistoryStore &historyStore) {
+                    *pairedCut = PairProtocol::cut(*core, historyStore);
+                });
+            });
+        }
+    }, [this, life = QPointer(this), interest, result, pairedCut, bytes = *bytes, reply = std::move(reply)]
         (auto, auto, Async::Status status, const Async::Error &error) {
         if (!life) return;
         --pendingCore;
         --pendingHistory;
         --pendingScans;
         pendingScanBytes -= bytes;
+        if (*pairedCut) updatePairedCut(**pairedCut);
+        if (!life) return;
         if (status == Async::Status::Ok && *result && (*result)->coreChanged && !(*result)->replayed) {
             notifyBindingEvidence();
             notifyCatalogueChange();
@@ -821,15 +946,25 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, ImportPo
         ++pendingCore;
         ++pendingHistory;
         const auto result = std::make_shared<CoreResult<PortableImportOutcome>>();
-        lanes->pair(this, [prepared, stop, result](CoreStore *core, const PairProtocol::HistoryCall &peer) {
+        const auto pairedCut = std::make_shared<std::optional<PairedCut>>();
+        lanes->pair(this, [prepared, stop, result, pairedCut](CoreStore *core, const PairProtocol::HistoryCall &peer) {
             *result = detail::storeResult([&] {
                 if (!core) detail::fail(CoreErrorCode::Unopened, "Core writer lane is unavailable");
                 return PairProtocol::importPortable(*core, peer, *prepared->value(), stop);
             });
-        }, [this, life, result, finish](auto, auto, Async::Status completed, const Async::Error &failed) {
+            if (core) {
+                (void)detail::storeResult([&] {
+                    peer([&](HistoryStore &historyStore) {
+                        *pairedCut = PairProtocol::cut(*core, historyStore);
+                    });
+                });
+            }
+        }, [this, life, result, pairedCut, finish](auto, auto, Async::Status completed, const Async::Error &failed) {
             if (!life) return;
             --pendingCore;
             --pendingHistory;
+            if (*pairedCut) updatePairedCut(**pairedCut);
+            if (!life) return;
             if (completed == Async::Status::Ok) finish(std::move(*result));
             else finish(std::unexpected(dispatcherError(failed)));
         });
@@ -845,12 +980,20 @@ void DomainCoordinator::propagate()
     if (phase != Phase::Ready || propagationQueued || !propagationNeeded || pendingCore != 0) return;
     propagationNeeded = false;
     propagationQueued = true;
-    lanes->pair(this, [](CoreStore *core, const PairProtocol::HistoryCall &peer) {
-        if (core) (void) detail::storeResult([&] { PairProtocol::recover(*core, peer); });
-    }, [this, life = QPointer(this)](auto, auto, auto, auto) {
+    auto pairedCut = std::make_shared<std::optional<PairedCut>>();
+    lanes->pair(this, [pairedCut](CoreStore *core, const PairProtocol::HistoryCall &peer) {
+        if (!core) return;
+        (void)detail::storeResult([&] {
+            PairProtocol::recover(*core, peer);
+            peer([&](HistoryStore &historyStore) {
+                *pairedCut = PairProtocol::cut(*core, historyStore);
+            });
+        });
+    }, [this, life = QPointer(this), pairedCut](auto, auto, auto, auto) {
         if (!life || phase != Phase::Ready) return;
         propagationQueued = false;
-        propagate();
+        if (*pairedCut) updatePairedCut(**pairedCut);
+        if (life) propagate();
     });
 }
 
@@ -941,6 +1084,8 @@ CoreResult<DomainRequest> DomainCoordinator::readPair(QObject *requester, Scan s
         if (!life) return;
         QObject::disconnect(cancelOnDestruction);
         reading.reset();
+        if (status == Async::Status::Ok && *result) updatePairedCut(**result);
+        if (!life) return;
         if (interest && reply) {
             if (status == Async::Status::Ok) reply(std::move(*result));
             else reply(std::unexpected(dispatcherError(error)));

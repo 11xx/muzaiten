@@ -856,6 +856,30 @@ void PairProtocol::restoreUsed(const HistoryPath &path, const PortableStage &sta
     (void)importPortable(core, useHistory, stage, stop, &choice);
 }
 
+PairProtocol::CoreProgress PairProtocol::coreProgress(const CoreStore &core)
+{
+    const auto &coreDb = sql(core);
+    const auto installation = readInstallation(coreDb);
+    Query row(coreDb, R"(SELECT settled,quarantined,first_quarantine FROM ops_pair_progress WHERE singleton=1)");
+    RowId settled = 0, quarantined = 0;
+    std::optional<std::string> firstQuarantine;
+    if (row.next()) {
+        settled = row.integer(0);
+        quarantined = row.integer(1);
+        if (!row.null(2)) firstQuarantine = std::string(row.text(2));
+    }
+    return {installation.frontier, static_cast<std::uint64_t>(lastEvent(coreDb)),
+        static_cast<std::uint64_t>(settled), static_cast<std::uint64_t>(quarantined),
+        std::move(firstQuarantine)};
+}
+
+PairProtocol::HistoryProgress PairProtocol::historyProgress(const HistoryStore &history)
+{
+    const auto &historyDb = sql(history);
+    const auto peer = checkedResult(history.installation());
+    return {peer.frontier, static_cast<std::uint64_t>(lastReceipt(historyDb))};
+}
+
 PairedCut PairProtocol::cut(const CoreStore &core, const HistoryStore &history)
 {
     // Reads verify the witnesses on the pinned copies as well. A file
