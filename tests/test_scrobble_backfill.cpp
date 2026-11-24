@@ -11,6 +11,7 @@
 #include <QDir>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QProcess>
 #include <QScopeGuard>
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -530,6 +531,14 @@ struct ListenPages {
 
 bool seedHistoricalImport(const QString &file)
 {
+    const auto contract = qEnvironmentVariable("MUZAITEN_BACKFILL_CONTRACT");
+    QProcess tar;
+    tar.start(u"tar"_s, {u"-xOf"_s, contract, u"profiles/org.muzaiten/muzaiten-schema8.sql"_s});
+    if (!tar.waitForFinished(5000) || tar.exitStatus() != QProcess::NormalExit || tar.exitCode() != 0) {
+        qWarning().noquote() << "Cannot read pinned History 8 fixture" << tar.readAllStandardError();
+        return false;
+    }
+    const auto schema = QString::fromUtf8(tar.readAllStandardOutput()).split(u';');
     if (!QDir().mkpath(QFileInfo(file).absolutePath())) return false;
     const QString connection = u"history-v8-fixture"_s;
     const auto remove = qScopeGuard([&] { QSqlDatabase::removeDatabase(connection); });
@@ -537,11 +546,10 @@ bool seedHistoricalImport(const QString &file)
     db.setDatabaseName(file);
     if (!db.open()) return false;
     QSqlQuery query(db);
-    return query.exec(u"CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"_s)
-        && query.exec(u"INSERT INTO meta VALUES ('schemaVersion','8')"_s)
-        && query.exec(u"CREATE TABLE imported_listens (id INTEGER PRIMARY KEY, source TEXT NOT NULL, "
-            "listened_at INTEGER NOT NULL, title TEXT NOT NULL, artist TEXT NOT NULL, album TEXT, "
-            "mb_recording_id TEXT, matched_track_path TEXT, UNIQUE(source, listened_at, artist, title))"_s)
+    for (const auto &statement : schema) {
+        if (!statement.trimmed().isEmpty() && !query.exec(statement)) return false;
+    }
+    return query.exec(u"INSERT INTO meta VALUES ('schemaVersion','8')"_s)
         && query.exec(u"INSERT INTO imported_listens VALUES (41,'listenbrainz',1700000000,'Fixture track',"
             "'Fixture artist','Old release',NULL,'/synthetic-media/01.flac')"_s);
 }
@@ -614,7 +622,9 @@ void TestScrobbleBackfill::nativeBackfill()
         core.setScrobbleDestinations(disabled);
     };
     const auto start = [&](RuntimeFixture &runtime) {
-        return runtime.start(setup, 10000, selected ? &generation : nullptr);
+        if (!runtime.start({}, 10000, selected ? &generation : nullptr)) return false;
+        setup(runtime.core());
+        return runtime.drain();
     };
     const auto status = [](RuntimeFixture &runtime) { return runtime.core().backfillStatus(); };
     const auto carrierCount = [&] {
@@ -631,10 +641,16 @@ void TestScrobbleBackfill::nativeBackfill()
         QVERIFY2(start(runtime), qPrintable(runtime.startupError()));
         Track track;
         track.path = u"/synthetic-media/01.flac"_s;
+        track.parentDir = u"/synthetic-media"_s;
+        track.filename = u"01.flac"_s;
+        track.albumTitle = u"Fixture release"_s;
         track.title = u"Fixture track"_s;
         track.artistName = u"Fixture artist"_s;
         track.durationMs = 120000;
-        if (!selected) QVERIFY(runtime.core().database()->upsertTrack(track));
+        if (!selected) {
+            auto *library = runtime.core().database();
+            QVERIFY2(library->upsertTrack(track), qPrintable(library->lastError()));
+        }
         runtime.core().listenTracker()->listenReached(track, collisionTime);
         if (!selected) QVERIFY(runtime.flushHistory());
         QCOMPARE(runtime.core().startBackfill(u"listenbrainz"_s), u"started"_s);
@@ -684,8 +700,8 @@ void TestScrobbleBackfill::nativeBackfill()
     if (selected) {
         const auto history = domain::HistoryStore::open(*historyPath);
         QVERIFY(history);
-        QCOMPARE(history->listenCount().value(), 104u);
         QCOMPARE(history->nativeListenCount().value(), 1u);
+        QCOMPARE(history->importedListenCount().value(), 103u);
         QCOMPARE(history->lineages("imported", 10).value().size(), 3u);
         const auto deliveryPath = ScrobbleDeliveryPath{stores.scrobbleDelivery(), QString::fromStdString(generation.text())};
         ScrobbleDeliveryStore delivery(deliveryPath);
