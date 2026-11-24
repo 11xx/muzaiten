@@ -4,6 +4,7 @@
 #include "core/FileRatingObservation.h"
 #include "core/ScanReadWitness.h"
 #include "db/LegacyRating.h"
+#include "domain/Checkpoint.h"
 #include "domain/CheckpointInventory.h"
 #include "domain/CheckpointGenreSettings.h"
 #include "domain/HistoryRecords.h"
@@ -43,7 +44,6 @@ using enum RecordKind;
 
 constexpr auto legacyKey = "org.muzaiten.legacy-source.v1";
 constexpr auto queueKey = "org.muzaiten.recovery-queue.v1";
-constexpr auto stageBytes = 512ULL << 20;
 constexpr auto metadataBytes = 4 << 20;
 constexpr auto ratingReadLimit = 32LL << 20;
 
@@ -489,7 +489,7 @@ LegacyPreparedRecords Converter::run()
         queueRows();
         sink.finish(valueDigest(text(request.sourceDigest)));
         visitor = nullptr;
-    }, stageBytes, scratch);
+    }, CheckpointLimits{}.scratchBytes, scratch);
     const auto media = mediaDigest(assignments.db, request, stop, false);
     registry.commit();
     return {std::move(stage), listener, origin, {{"source", source.preview()}, {"source_generation", QString::fromStdString(generation)},

@@ -90,8 +90,8 @@ library root. The root must be an absolute direct path. Preparation reads
 tags only when a rating needs evidence and the file matches the recorded
 scan signature. It leaves ambiguous ratings visible and reports missing
 evidence. Plan space for the captured database and WAL files, the private
-record stage and lineage registry, and the prepared stores. The stage and
-lineage database each have a 512 MiB limit.
+record stage and lineage registry, and the prepared stores. The conversion stage uses the checkpoint scratch limit of 2 GiB. The
+lineage registry has its own 512 MiB limit.
 
 ### Confirm or roll back a prepared cut
 

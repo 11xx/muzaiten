@@ -446,6 +446,8 @@
 
 ### Fixed
 
+- Legacy library preparation can stage up to 2 GiB of converted records on disk.
+
 - ListenBrainz backfill preserves same-second provider observations across
   both store generations, including rows that share a timestamp, artist and
   title with a local listen. Legacy History 9 retains prior rows with their
