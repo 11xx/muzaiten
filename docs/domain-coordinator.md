@@ -586,3 +586,33 @@ across those attempts. Each strict reader uses the checkpoint retention bound.
 Cancellation is checked while enumerating and reading, and a directory change
 during inspection asks the caller to retry. The reader leaves publication
 locks and files untouched.
+
+### Fresh isolated restore
+
+The restore worker verifies the selected manifest chain while sending its
+records into the same bounded staging tables as portable import. It loads a
+fresh paired generation in a private sibling directory. The Core and History
+stores have fresh writer origins and share the selected listener ID. Source
+Core trust continues with a predecessor basis, and explicit user grants from
+the selected checkpoint retain their user basis. The last trust payload in
+the verified chain supplies the effective grants.
+
+Core schema 19 records proposal carriers alongside orders so the restored
+proposals retain their source independently of import receipts. History
+schema 8 retains validated legacy occurrence witnesses alongside immutable
+listen bodies. The native listen lookup resolves a concrete standard field
+first, then uses its validated sidecar. A withheld field and its private
+recovery witness can coexist. Draft-4 checkpoints preserve both forms.
+
+The fresh pair adopts the checkpoint's queue documents and cursors. Scoped
+passages retain their source digests and original bodies. Each proposed order
+is stored under its original playlist and digest. Runtime observations are
+restored through the checkpoint field allowlist. Source locators are portable
+evidence. Local media availability still requires a local placement witness.
+Provider credentials, operational receipts, report associations and grants
+are outside the restored runtime state.
+
+Publication takes place after cold store reads, a settled paired cut check,
+and syncing the receipt, databases and staging directories. The destination
+parent is synced after a single no-replace rename. The pre-existing profile
+retains its own generation selection.

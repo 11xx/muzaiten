@@ -4,10 +4,14 @@
 
 namespace muzaiten::domain::detail {
 class Database;
+musicdata::Value portableBundleSection(musicdata::Value header, bool retired);
 enum class PortableOrderOutcome { Unchanged, Current, Proposal };
 PortableOrderOutcome admitPortableOrder(const Database &db, const Database &stage,
     musicdata::Carrier carrier, musicdata::Value &header, std::int64_t start,
-    musicdata::ByteView segment, musicdata::ByteView digest, const std::function<bool()> &cancelled);
+    musicdata::ByteView segment, musicdata::ByteView digest, const std::function<bool()> &cancelled,
+    bool restoreQueue = false);
+void restoreArchivedOrderRow(const Database &db, std::string_view playlist, musicdata::RecordKind kind,
+    std::int64_t sequence, musicdata::ByteView bytes);
 musicdata::Bytes queueFingerprint(const QueueCommand &command, std::optional<std::uint64_t> frontier);
 CoreCommandOutcome writeQueue(const Database &db, const QueueCommand &command, const std::function<bool()> &cancelled);
 void projectReplayedQueueAppend(const Database &db, CoreCommandOutcome &outcome);

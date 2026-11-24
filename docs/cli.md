@@ -549,3 +549,26 @@ Discovery and inspection only read the recovery folder. They exit with
 status 3 on a resource limit, 4 if publication changed the folder during
 the read, and 130 on cancellation. Inspection exits with status 1 if the
 requested point cannot be verified.
+
+Use the exact inspected choice to restore your own library into an isolated
+profile. The destination must be absent and its parent must be an existing
+owner-only directory. Use a path outside the source folder and the running
+profile.
+
+```sh
+muzaitenctl checkpoint restore /private/recovery INSTALLATION CORE_ORIGIN HISTORY_ORIGIN \
+  GENERATION SHA256 /private/rehearsal/restored OPERATION_ID --own-library
+```
+
+Use `--accept-prefix` when the choice omits a known or reported suffix. Supply
+`--listener LISTENER_ID` for a checkpoint whose verified headers do not identify
+the local listener. Choose a stable operation ID for this destination using
+letters, digits, hyphens or underscores. If the reply is lost, repeat the same command to recover its original receipt and installed IDs.
+The installed generation and listener appear in the JSON reply. Select the new
+pair in an isolated process using `MUZAITEN_STATE_ROOT` set to the destination and
+`MUZAITEN_STORE_GENERATION` set to the returned `installed.installation`.
+
+The command publishes the complete profile via a no-replace directory rename.
+Cancellation before the rename leaves the destination absent. An abrupt process
+exit can leave a hidden staging directory in the destination's parent. A retry
+can build a new pair there or return the already published outcome.

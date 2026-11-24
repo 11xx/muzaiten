@@ -11,6 +11,9 @@
   checkpoints. The offline CLI can advance and verify a chain and compact it
   when the holdings fit a standalone root. Interrupted attempts are reclaimed
   on retry, and a compaction refusal preserves the verified recovery point.
+- The offline checkpoint CLI installs a verified own-library selection into a
+  fresh isolated pair. It preserves the local listener, predecessor trust,
+  queue cursors, listen occurrence witnesses, and unapplied order proposals.
 - Isolated Core and History profiles import draft 4 playlist, history and
   library files through the desktop or `muzaitenctl import`. Imports preserve
   portable IDs, repeated occurrences and listens, and listener-specific

@@ -4,7 +4,11 @@
 #include "domain/CoreSql.h"
 #include "musicdata/TransformRecords.h"
 
+class QJsonObject;
+
 namespace muzaiten::domain::detail {
+
+QJsonObject checkpointEventBody(const QJsonObject &source);
 
 inline constexpr auto checkpointListenerMember = "org.muzaiten.recovery-listener.v1";
 

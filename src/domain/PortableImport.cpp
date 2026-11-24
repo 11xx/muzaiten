@@ -1,5 +1,6 @@
 #include "domain/PortableImport.h"
 
+#include "domain/CheckpointRestoreRecords.h"
 #include "domain/CoreGraph.h"
 #include "domain/CorePlaylists.h"
 #include "domain/HistoryRecords.h"
@@ -233,7 +234,7 @@ void retainSections(const Database &db, const PortableStage &stage, const Portab
 }
 
 void admitSections(const Database &db, const PortableStage &stage, const PortableStop &stop,
-    CatalogueCommit &catalogue, PortableImportOutcome &result)
+    CatalogueCommit &catalogue, PortableImportOutcome &result, bool ownRestore)
 {
     const auto carrier = stage.carrier();
     Query sections(stage.rows(), R"(SELECT i.position,i.segment,i.body,s.digest,h.body FROM incoming i
@@ -252,8 +253,9 @@ void admitSections(const Database &db, const PortableStage &stage, const Portabl
                     setMember(header, field, decodeRecord(encodeRecord(*value)));
             setMember(header, "format", stringValue("mzt"));
         }
+        const bool restoreQueue = ownRestore && member(member(header, "extensions"), "org.muzaiten.recovery-queue.v1");
         const auto outcome = admitPortableOrder(db, stage.rows(), carrier, header, sections.integer(0),
-            sections.bytes(3), stage.digest(), stop);
+            sections.bytes(3), stage.digest(), stop, restoreQueue);
         if (outcome == PortableOrderOutcome::Current) ++result.playlists;
         if (outcome == PortableOrderOutcome::Proposal) ++result.proposals;
         changed |= outcome != PortableOrderOutcome::Unchanged;
@@ -319,20 +321,26 @@ bool portableHasHistory(const PortableStage &stage)
 
 PortableImportOutcome admitPortable(const Database &core, const PortableStage &stage,
     std::string_view historyOrigin, std::uint64_t historyPosition, bool attached,
-    CatalogueCommit &catalogue, const PortableStop &stop)
+    CatalogueCommit &catalogue, const PortableStop &stop, const OwnCheckpoint *restore)
 {
     const auto installation = readInstallation(core);
     PortableImportOutcome result{stage.carrier(), 0, 0, 0, installation.frontier, historyPosition};
     catalogue.frontier = installation.frontier;
     validateLocalAuthorship(core, stage, installation.writerOrigin, historyOrigin, attached, stop);
+    if (restore) {
+        if (!attached || stage.carrier() != Carrier::Mlb || installation.frontier != 0 || historyPosition != 0)
+            fail(CoreErrorCode::WrongOwner, "Own-library restore requires a fresh pair");
+        restoreCheckpointIdentity(core, stage, *restore, stop);
+    }
     recordMeanings(core, stage, stop);
     recordOccurrenceOwners(core, stage, stop);
     retainSections(core, stage, stop);
     admitRows(core, stage, stop, catalogue, result);
-    recordExtensionSources(core, stage, stop, catalogue);
-    admitSections(core, stage, stop, catalogue, result);
+    if (!restore) recordExtensionSources(core, stage, stop, catalogue);
+    admitSections(core, stage, stop, catalogue, result, restore != nullptr);
+    if (restore) restoreCheckpointRecords(core, stage, *restore, catalogue, result, stop);
     result.coreFrontier = catalogue.frontier;
-    write(core, "INSERT INTO ops_portable_import VALUES(?1,?2,?3,?4,?5,?6,?7)", ByteView(stage.digest()),
+    if (!restore) write(core, "INSERT INTO ops_portable_import VALUES(?1,?2,?3,?4,?5,?6,?7)", ByteView(stage.digest()),
         RowId(result.carrier), RowId(result.playlists), RowId(result.proposals), RowId(result.listens),
         RowId(result.coreFrontier), RowId(result.historyFrontier));
     return result;

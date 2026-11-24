@@ -10,7 +10,7 @@
 #include "app/StoreGeneration.h"
 #include "core/TrackJson.h"
 #include "domain/DomainCoordinator.h"
-#include "domain/Checkpoint.h"
+#include "domain/CheckpointRestore.h"
 #include "reco/SelectedRadioLibrary.h"
 #include <QEventLoop>
 #include <QSet>
@@ -115,6 +115,8 @@ void printUsage()
         "  checkpoint verify <private-folder> <installation> <core-origin> <history-origin>\n"
         "  checkpoint discover <private-folder>\n"
         "  checkpoint inspect <private-folder> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
+        "  checkpoint restore <private-folder> <installation> <core-origin> <history-origin> <generation> <sha256>\n"
+        "      <new-private-root> <operation-id> --own-library [--accept-prefix] [--listener <id>]\n"
         "  radio-genre ignore <genre> | unignore <genre> | list\n"
         "                          curate radio-only ignored folded genres (works offline)\n"
         "  radio-weights get | set <json> | save <name> | apply <name> | list | remove <name>\n"
@@ -2195,12 +2197,28 @@ void interruptRecovery(int)
     recoveryInterrupted = 1;
 }
 
-int runRecoveryInspection(const QStringList &args, const std::filesystem::path &directory)
+bool installRecoveryCancellation()
 {
     struct sigaction action{};
     action.sa_handler = interruptRecovery;
     sigemptyset(&action.sa_mask);
-    if (sigaction(SIGINT, &action, nullptr) != 0 || sigaction(SIGTERM, &action, nullptr) != 0)
+    return sigaction(SIGINT, &action, nullptr) == 0 && sigaction(SIGTERM, &action, nullptr) == 0;
+}
+
+std::optional<muzaiten::musicdata::BundleRecoveryPoint> checkpointChoice(const QStringList &args)
+{
+    const auto encoded = args[6].toLatin1();
+    const auto digest = QByteArray::fromHex(encoded);
+    muzaiten::musicdata::BundleRecoveryPoint wanted{args[5].toStdString(), {}};
+    if (digest.size() != static_cast<qsizetype>(wanted.digest.size()) || digest.toHex() != encoded)
+        return std::nullopt;
+    std::ranges::copy(digest, wanted.digest.begin());
+    return wanted;
+}
+
+int runRecoveryInspection(const QStringList &args, const std::filesystem::path &directory)
+{
+    if (!installRecoveryCancellation())
         return fail(QStringLiteral("Cannot install checkpoint cancellation handler"));
     const auto stopped = [] { return recoveryInterrupted != 0; };
     QJsonObject output;
@@ -2210,13 +2228,9 @@ int runRecoveryInspection(const QStringList &args, const std::filesystem::path &
         output = recoveryScanSummary(*scan);
     } else {
         const CheckpointLineage lineage{args[2].toStdString(), args[3].toStdString(), args[4].toStdString()};
-        const auto encoded = args[6].toLatin1();
-        const auto digest = QByteArray::fromHex(encoded);
-        muzaiten::musicdata::BundleRecoveryPoint wanted{args[5].toStdString(), {}};
-        if (digest.size() != static_cast<qsizetype>(wanted.digest.size()) || digest.toHex() != encoded)
-            return fail(QStringLiteral("Checkpoint SHA-256 must be 64 lowercase hexadecimal digits"));
-        std::ranges::copy(digest, wanted.digest.begin());
-        const auto point = inspectCheckpoint(directory, lineage, wanted, {}, stopped);
+        const auto wanted = checkpointChoice(args);
+        if (!wanted) return fail(QStringLiteral("Checkpoint SHA-256 must be 64 lowercase hexadecimal digits"));
+        const auto point = inspectCheckpoint(directory, lineage, *wanted, {}, stopped);
         if (!point) return recoveryInspectionError(point.error());
         output = recoveryPointSummary(*point);
     }
@@ -2225,10 +2239,45 @@ int runRecoveryInspection(const QStringList &args, const std::filesystem::path &
     return 0;
 }
 
+int runCheckpointRestore(QStringList args, const std::filesystem::path &source)
+{
+    if (args.size() < 10) return fail(QStringLiteral("Use checkpoint restore with an exact choice and --own-library"));
+    auto options = args.mid(9);
+    if (options.removeAll(QStringLiteral("--own-library")) != 1)
+        return fail(QStringLiteral("Confirm the source is your own library with --own-library"));
+    const auto prefix = options.removeAll(QStringLiteral("--accept-prefix"));
+    std::string listener;
+    if (options.size() == 2 && options[0] == QLatin1String("--listener")) {
+        listener = options[1].toStdString();
+        if (!listener.starts_with("listener_")) return fail(QStringLiteral("Invalid restore listener"));
+        options.clear();
+    }
+    if (!options.empty() || prefix > 1) return fail(QStringLiteral("Invalid checkpoint restore options"));
+    const auto point = checkpointChoice(args);
+    if (!point) return fail(QStringLiteral("Checkpoint SHA-256 must be 64 lowercase hexadecimal digits"));
+    if (!installRecoveryCancellation()) return fail(QStringLiteral("Cannot install checkpoint cancellation handler"));
+    const RestoreCheckpoint command{source, QFile::encodeName(args[7]).toStdString(),
+        {args[2].toStdString(), args[3].toStdString(), args[4].toStdString()}, *point,
+        args[8].toStdString(), std::move(listener), prefix == 1};
+    const auto result = restoreCheckpoint(command, {}, [] { return recoveryInterrupted != 0; });
+    if (!result) return recoveryInspectionError(result.error());
+    const QJsonObject output{
+        {QStringLiteral("operation"), QString::fromStdString(result->operation)},
+        {QStringLiteral("local_listener"), QString::fromStdString(result->listener)},
+        {QStringLiteral("source"), checkpointLineage(result->source)},
+        {QStringLiteral("tip"), checkpointSegment(result->point)},
+        {QStringLiteral("installed"), checkpointLineage(result->installed)},
+        {QStringLiteral("replayed"), result->replayed}
+    };
+    std::printf("%s\n", QJsonDocument(output).toJson(QJsonDocument::Compact).constData());
+    return 0;
+}
+
 int runCheckpoint(const QStringList &args)
 {
     const auto verb = args.value(0);
     const auto directory = std::filesystem::path(QFile::encodeName(args.value(1)).constData());
+    if (verb == QLatin1String("restore")) return runCheckpointRestore(args, directory);
     if ((verb == QLatin1String("discover") && args.size() == 2)
         || (verb == QLatin1String("inspect") && args.size() == 7))
         return runRecoveryInspection(args, directory);
@@ -2268,7 +2317,7 @@ int runCheckpoint(const QStringList &args)
             {QStringLiteral("serialized_bytes"), static_cast<qint64>(metrics.serializedBytes)}
         });
     } else {
-        return fail(QStringLiteral("Use checkpoint advance, compact, verify, discover or inspect with the required arguments"));
+        return fail(QStringLiteral("Use checkpoint advance, compact, verify, discover, inspect or restore with the required arguments"));
     }
     std::printf("%s\n", QJsonDocument(output).toJson(QJsonDocument::Compact).constData());
     return 0;

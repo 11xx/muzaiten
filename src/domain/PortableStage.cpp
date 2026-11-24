@@ -56,8 +56,16 @@ try {
     fail(CoreErrorCode::ResourceRefused, "Portable import exceeds its staging memory limit");
 }
 
-void PortableStage::begin(Carrier)
+PortableStage::PortableStage(const VerifiedRead &read)
 {
+    staging.exec(stagingSchema);
+    read(*this);
+    flush();
+}
+
+void PortableStage::begin(Carrier carrier)
+{
+    format = carrier;
     ++segment;
     section = 0;
 }

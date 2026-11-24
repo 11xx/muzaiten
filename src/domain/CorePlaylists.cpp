@@ -368,9 +368,20 @@ bool refinePortableOrder(const Database &db, const Database &stage, RowId playli
 
 } // namespace
 
+Value portableBundleSection(Value header, bool retired)
+{
+    for (const auto field : {"format", "version", "draft", "profile", "origin", "projection", "requires"})
+        eraseMember(header, field);
+    if (retired) {
+        setMember(header, "retired", Value{true});
+        eraseMember(header, "history");
+    }
+    return header;
+}
+
 PortableOrderOutcome admitPortableOrder(const Database &db, const Database &stage,
     Carrier carrier, Value &header, std::int64_t start, ByteView segment, ByteView digest,
-    const std::function<bool()> &cancelled)
+    const std::function<bool()> &cancelled, bool restoreQueue)
 {
     using enum RecordKind;
     const auto checkStop = [&] {
@@ -422,6 +433,7 @@ PortableOrderOutcome admitPortableOrder(const Database &db, const Database &stag
 
     if (!accept) {
         write(db, "INSERT INTO ops_portable_proposal VALUES(?1,?2,?3,?4)", row, digest, ByteView(bytes), RowId(retired));
+        write(db, "INSERT INTO ops_portable_proposal_carrier VALUES(?1,?2,?3)", row, digest, RowId(carrier));
         write(db, "INSERT INTO ops_portable_proposal_segment VALUES(?1,?2,?3)", row, digest, segment);
         Query records(stage, "SELECT kind,id,body FROM incoming WHERE section=?1 AND kind>?2 AND kind<?3 ORDER BY position",
             start, RowId(Section), RowId(Trailer));
@@ -470,7 +482,7 @@ PortableOrderOutcome admitPortableOrder(const Database &db, const Database &stag
                 record.empty() ? std::nullopt : std::optional(record), data);
         }
     }
-    if (kind == "queue") {
+    if (kind == "queue" && !restoreQueue) {
         // An imported queue is a saved document. The active cursor and
         // playback queue belong to this installation.
         auto name = std::string(textMember(header, "name"));
@@ -485,6 +497,47 @@ PortableOrderOutcome admitPortableOrder(const Database &db, const Database &stag
         ON CONFLICT(playlist_rid) DO UPDATE SET revision=excluded.revision,segment=excluded.segment)",
         row, ByteView(revision), segment);
     return PortableOrderOutcome::Current;
+}
+
+void restoreArchivedOrderRow(const Database &db, std::string_view playlist, RecordKind kind,
+    std::int64_t sequence, ByteView bytes)
+{
+    using enum RecordKind;
+    const auto body = decodeRecord(bytes);
+    checkRecordShape(kind, body, Carrier::Mzt, ValueProfile::Muzaiten);
+    checkSemanticRecord(kind, body);
+    Query owner(db, R"(SELECT p.playlist_rid FROM playlist p JOIN identity i ON i.rid=p.playlist_rid
+        WHERE i.public_id=?1 AND p.retired=1)", playlist);
+    if (!owner.next()) fail(CoreErrorCode::WrongOwner, "Archived row needs a retired playlist");
+    const auto row = owner.integer(0);
+    const auto id = textMember(body, "id");
+    if (kind == Occurrence || kind == Former) {
+        if ((kind == Former && sequence != -1) || (kind == Occurrence && sequence < 0))
+            fail(CoreErrorCode::Rejected, "Invalid archived occurrence position");
+        const auto occurrence = holdIdentity(db, id);
+        Query prior(db, "SELECT playlist_rid,current,place,body FROM occurrence WHERE occurrence_rid=?1", occurrence);
+        if (prior.next()) {
+            if (prior.integer(0) != row || (prior.integer(1) != 0) != (kind == Occurrence)
+                || (kind == Occurrence && prior.integer(2) != sequence) || !std::ranges::equal(prior.bytes(3), bytes))
+                fail(CoreErrorCode::WrongOwner, "Contradictory archived occurrence");
+            return;
+        }
+        saveOccurrence(db, row, occurrence, body);
+        if (kind == Occurrence)
+            write(db, "UPDATE occurrence SET current=1,place=?2 WHERE occurrence_rid=?1", occurrence, RowId(sequence));
+        return;
+    }
+    if (kind < Version || kind > Binding || sequence < 0)
+        fail(CoreErrorCode::Rejected, "Invalid archived playlist row");
+    Query prior(db, "SELECT kind,body FROM playlist_history WHERE playlist_rid=?1 AND seq=?2", row, RowId(sequence));
+    if (prior.next()) {
+        if (prior.text(0) != recordName(kind) || !std::ranges::equal(prior.bytes(1), bytes))
+            fail(CoreErrorCode::WrongOwner, "Contradictory archived order history");
+        return;
+    }
+    if (!id.empty()) holdIdentity(db, id);
+    write(db, "INSERT INTO playlist_history VALUES(?1,?2,?3,?4,?5)", row, RowId(sequence), recordName(kind),
+        id.empty() ? std::nullopt : std::optional(id), bytes);
 }
 
 CoreCommandOutcome writePlaylist(const Database &db, const PlaylistCommand &command, const std::function<bool()> &cancelled)
@@ -715,7 +768,13 @@ void storeQueue(const Database &db, std::string_view role, const QueueMetadata &
 
     const auto key = metadata.key.empty() ? id : metadata.key;
     const auto source = metadata.sourcePlaylist.empty() ? std::nullopt : std::optional(metadata.sourcePlaylist);
-    const auto ringSeq = role == "auto" || role == "radio" ? readInstallation(db).frontier + 1 : 0;
+    RowId ringSeq = 0;
+    if (role == "auto" || role == "radio") {
+        Query latest(db, "SELECT COALESCE(max(ring_seq),0) FROM ops_queue_doc WHERE role=?1 AND retired=0", role);
+        if (!latest.next() || latest.integer(0) == INT64_MAX)
+            fail(CoreErrorCode::ResourceRefused, "Queue snapshot sequence is exhausted");
+        ringSeq = std::max(RowId(readInstallation(db).frontier + 1), latest.integer(0) + 1);
+    }
     write(db, R"(INSERT INTO ops_queue_doc VALUES(?1,?2,0,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
         ON CONFLICT(playlist_rid) DO UPDATE SET queue_key=excluded.queue_key,name=excluded.name,
         current_index=excluded.current_index,play_next_index=excluded.play_next_index,
@@ -723,7 +782,7 @@ void storeQueue(const Database &db, std::string_view role, const QueueMetadata &
         saved_at=excluded.saved_at,radio_session=excluded.radio_session)",
         row, role, key, metadata.name, metadata.currentIndex, metadata.playNextIndex,
         metadata.sourceKind, source, metadata.sourceName, metadata.savedAt,
-        static_cast<RowId>(ringSeq), metadata.radioSession);
+        ringSeq, metadata.radioSession);
     outcome.playlistId = std::move(id);
     outcome.occurrenceIds = std::move(order);
 }

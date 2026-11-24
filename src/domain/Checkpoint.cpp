@@ -499,6 +499,11 @@ public:
         if (capture) capture->finish(digest);
     }
 
+    void historyMeaning(std::string_view id, const Digest &meaning) override
+    {
+        if (capture) capture->historyMeaning(id, meaning);
+    }
+
     std::vector<VerifiedHeader> headers;
 
 private:
@@ -1057,6 +1062,25 @@ CoreResult<CheckpointManifest> verifyCheckpoint(const fs::path &directory, const
         TransformContext context(settings);
         manifest->localListener = verifyChain(root, *manifest, context);
         return std::move(*manifest);
+    });
+}
+
+CoreResult<void> readCheckpointSelection(const std::filesystem::path &directory,
+    const CheckpointManifest &manifest, RecordVisitor &visitor, CheckpointLimits limits,
+    const std::function<bool()> &cancelled)
+{
+    return result([&] {
+        checkLimits(limits);
+        const DirectoryView root(directory);
+        const DirectoryView source(namespaceFor(root.directory, manifest.lineage));
+        const auto settings = readerSettings(limits, cancelled);
+        TransformContext context(settings);
+        const auto listener = verifyChain(source.directory, manifest, context, nullptr, &visitor);
+        if (listener != manifest.localListener)
+            fail(CoreErrorCode::RecoveryRequired, "Checkpoint listener differs from the verified selection");
+        source.confirm();
+        root.confirm();
+        context.checkpoint();
     });
 }
 

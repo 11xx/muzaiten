@@ -1,5 +1,6 @@
 #include "domain/CheckpointInventory.h"
 
+#include "domain/CorePlaylists.h"
 #include "domain/PairProtocol.h"
 
 #include "musicdata/RecordMerge.h"
@@ -81,18 +82,6 @@ Value occurrenceFallback(std::string_view listen, std::string_view occurrence)
     setMember(extension, "about", Value{std::move(about)});
     setMember(extension, "value", stringValue(occurrence));
     return extension;
-}
-
-Value namedSection(ByteView raw, bool retired)
-{
-    auto body = decodeRecord(raw);
-    for (const auto *member : {"format", "version", "draft", "profile"})
-        eraseMember(body, member);
-    if (retired) {
-        setMember(body, "retired", Value{true});
-        eraseMember(body, "history");
-    }
-    return body;
 }
 
 void addQueueMetadata(Value &section, Query &row)
@@ -186,11 +175,11 @@ void CheckpointInventory::collectPortable(const Database &core, std::string_view
         archivePortable("org.muzaiten.recovery-portable-passage/1", origin, std::move(value));
     }
 
-    Query proposals(core, R"(SELECT i.public_id,lower(hex(p.digest)),p.header,p.retired,s.carrier,p.playlist_rid,
+    Query proposals(core, R"(SELECT i.public_id,lower(hex(p.digest)),p.header,p.retired,c.carrier,p.playlist_rid,
             p.digest,CASE WHEN g.segment IS NOT NULL THEN lower(hex(g.segment)) END
         FROM ops_portable_proposal p JOIN identity i ON i.rid=p.playlist_rid
-        JOIN ops_portable_import s ON s.digest=p.digest LEFT JOIN ops_portable_proposal_segment g
-            ON g.playlist_rid=p.playlist_rid AND g.digest=p.digest)");
+        LEFT JOIN ops_portable_proposal_carrier c USING(playlist_rid,digest)
+        LEFT JOIN ops_portable_proposal_segment g USING(playlist_rid,digest))");
     while (proposals.next()) {
         check();
         const auto payload = [&](std::string_view kind, RowId seq, ByteView body) {
@@ -203,6 +192,7 @@ void CheckpointInventory::collectPortable(const Database &core, std::string_view
         };
         auto header = payload("header", -1, proposals.bytes(2));
         setMember(header, "retired", Value{proposals.integer(3) != 0});
+        if (proposals.null(4)) fail(CoreErrorCode::RecoveryRequired, "Portable order proposal has no source carrier");
         const auto carrier = static_cast<Carrier>(proposals.integer(4));
         setMember(header, "carrier", stringValue(carrier == Carrier::Mzt ? "mzt" : "mlb"));
         if (!proposals.null(7))
@@ -286,7 +276,7 @@ void CheckpointInventory::collectSections(const Database &core, const Check &che
         const auto row = sections.integer(0);
         const auto id = sections.text(1);
         const bool retired = sections.integer(2);
-        auto header = namedSection(sections.bytes(3), retired);
+        auto header = portableBundleSection(decodeRecord(sections.bytes(3)), retired);
         addQueueMetadata(header, sections);
         section(Held, id, Section, 0, {}, encodeNamed(Section, header));
 
@@ -323,21 +313,61 @@ void CheckpointInventory::collectSections(const Database &core, const Check &che
     }
 }
 
-void CheckpointInventory::collectRuntime(const Database &history, const Check &check)
+QJsonObject checkpointEventBody(const QJsonObject &source)
 {
     const auto safePath = [](const QJsonValue &entry) {
         const auto path = entry.toString();
         return path.startsWith(u'/') || path.startsWith(QLatin1String("file:///"));
     };
-    const auto select = [](const QJsonObject &source, std::initializer_list<const char *> keys) {
+    const auto select = [](const QJsonObject &object, std::initializer_list<const char *> keys) {
         QJsonObject fields;
         for (const auto *name : keys) {
             const auto key = QString::fromLatin1(name);
-            const auto value = source.value(key);
+            const auto value = object.value(key);
             if (!value.isUndefined() && !value.isObject() && !value.isArray()) fields.insert(key, value);
         }
         return fields;
     };
+    auto body = select(source, {"started_at", "ended_at", "played_ms", "duration_ms", "completion", "outcome",
+        "user_initiated", "source", "shuffle_mode", "previous_recording", "session_id", "occurred_at",
+        "recording", "observed_recording", "occurrence", "was_radio_pick", "was_unheard", "radio_active",
+        "session_kind", "exploration", "score", "include_imported"});
+    const auto previous = source.value(QStringLiteral("previous"));
+    if (safePath(previous)) body.insert(QStringLiteral("previous"), previous);
+    if (const auto paths = source.value(QStringLiteral("paths")); paths.isArray()) {
+        QJsonArray kept;
+        for (const auto &path : paths.toArray()) if (safePath(path)) kept.append(path);
+        body.insert(QStringLiteral("paths"), kept);
+    }
+    if (const auto entry = source.value(QStringLiteral("track")); entry.isObject()) {
+        const auto track = entry.toObject();
+        auto fields = select(track, {"title", "artist", "albumArtist", "album", "date", "originalDate",
+            "filename", "trackNumber", "trackTotal", "discNumber", "discTotal", "durationMs",
+            "mbArtistId", "mbAlbumArtistId", "mbReleaseId", "mbReleaseGroupId", "mbRecordingId",
+            "mbTrackId", "mbWorkId", "codec", "sampleRateHz", "bitrateKbps", "channels", "bitDepth",
+            "recording", "file"});
+        const auto path = track.value(QStringLiteral("path"));
+        if (safePath(path)) fields.insert(QStringLiteral("path"), path);
+        body.insert(QStringLiteral("track"), fields);
+    }
+    if (const auto weights = source.value(QStringLiteral("weights")); weights.isObject()) {
+        QJsonObject kept;
+        const auto entries = weights.toObject();
+        for (auto it = entries.constBegin(); it != entries.constEnd(); ++it)
+            if (it.value().isDouble()) kept.insert(it.key(), it.value());
+        body.insert(QStringLiteral("weights"), kept);
+    }
+    if (const auto components = source.value(QStringLiteral("components")); components.isArray()) {
+        QJsonArray kept;
+        for (const auto &entry : components.toArray())
+            if (entry.isObject()) kept.append(select(entry.toObject(), {"name", "value"}));
+        body.insert(QStringLiteral("components"), kept);
+    }
+    return body;
+}
+
+void CheckpointInventory::collectRuntime(const Database &history, const Check &check)
+{
     Query rows(history, R"(SELECT sequence,event_id,kind,body FROM history_runtime
         WHERE kind IN ('play-event/1','org.muzaiten.queue-removal/1','org.muzaiten.radio-pick/1',
             'org.muzaiten.forget-behavior/1') ORDER BY sequence)");
@@ -349,42 +379,7 @@ void CheckpointInventory::collectRuntime(const Database &history, const Check &c
         const auto original = QJsonDocument::fromJson(QByteArray(reinterpret_cast<const char *>(bytes.data()), bytes.size()));
         if (!original.isObject()) fail(CoreErrorCode::Rejected, "Invalid personal History event");
         const auto source = original.object();
-        auto body = select(source, {"started_at", "ended_at", "played_ms", "duration_ms", "completion", "outcome",
-            "user_initiated", "source", "shuffle_mode", "previous_recording", "session_id", "occurred_at",
-            "recording", "observed_recording", "occurrence", "was_radio_pick", "was_unheard", "radio_active",
-            "session_kind", "exploration", "score", "include_imported"});
-        const auto previous = source.value(QStringLiteral("previous"));
-        if (safePath(previous)) body.insert(QStringLiteral("previous"), previous);
-        if (const auto paths = source.value(QStringLiteral("paths")); paths.isArray()) {
-            QJsonArray kept;
-            for (const auto &path : paths.toArray()) if (safePath(path)) kept.append(path);
-            body.insert(QStringLiteral("paths"), kept);
-        }
-        if (const auto entry = source.value(QStringLiteral("track")); entry.isObject()) {
-            const auto track = entry.toObject();
-            auto fields = select(track, {"title", "artist", "albumArtist", "album", "date", "originalDate",
-                "filename", "trackNumber", "trackTotal", "discNumber", "discTotal", "durationMs",
-                "mbArtistId", "mbAlbumArtistId", "mbReleaseId", "mbReleaseGroupId", "mbRecordingId",
-                "mbTrackId", "mbWorkId", "codec", "sampleRateHz", "bitrateKbps", "channels", "bitDepth",
-                "recording", "file"});
-            const auto path = track.value(QStringLiteral("path"));
-            if (safePath(path)) fields.insert(QStringLiteral("path"), path);
-            body.insert(QStringLiteral("track"), fields);
-        }
-        if (const auto weights = source.value(QStringLiteral("weights")); weights.isObject()) {
-            QJsonObject kept;
-            const auto entries = weights.toObject();
-            for (auto it = entries.constBegin(); it != entries.constEnd(); ++it)
-                if (it.value().isDouble()) kept.insert(it.key(), it.value());
-            body.insert(QStringLiteral("weights"), kept);
-        }
-        if (const auto components = source.value(QStringLiteral("components")); components.isArray()) {
-            QJsonArray kept;
-            for (const auto &entry : components.toArray())
-                if (entry.isObject()) kept.append(select(entry.toObject(), {"name", "value"}));
-            body.insert(QStringLiteral("components"), kept);
-        }
-        const auto json = QJsonDocument(body).toJson(QJsonDocument::Compact);
+        const auto json = QJsonDocument(checkpointEventBody(source)).toJson(QJsonDocument::Compact);
         const auto eventId = stringValue(rows.text(1));
         auto value = object();
         setMember(value, "sequence", number(rows.integer(0)));
@@ -474,6 +469,15 @@ void CheckpointInventory::capture(const PairedRead &read, CheckpointManifest &ma
             CROSS JOIN identity i ON i.rid=r.rid ORDER BY r.rid)");
         records(history, R"(SELECT r.kind,i.public_id,r.body FROM history_record r
             CROSS JOIN history_identity i ON i.rid=r.rid ORDER BY r.rid)");
+        Query recoveryTable(history, "SELECT 1 FROM sqlite_master WHERE name='history_recovery_occurrence'");
+        if (recoveryTable.next()) {
+            Query witnesses(history, "SELECT listen,occurrence FROM history_recovery_occurrence ORDER BY listen");
+            while (witnesses.next()) {
+                check();
+                auto fallback = occurrenceFallback(witnesses.text(0), witnesses.text(1));
+                shared(Held, Ext, fallback, encodeNamed(Ext, fallback));
+            }
+        }
         collectSections(core, check);
         collectPortable(core, manifest.lineage.coreOrigin, check);
         Query tracks(core, R"(SELECT DISTINCT i.public_id FROM ext_about a JOIN track t ON t.track_rid=a.target_rid

@@ -309,6 +309,70 @@ def fixture(root):
     print("Verified isolated paired root, disclosure and retirements, held cut, delta chain and compact root")
 
 
+def restore_pair(app, summary, target, operation, *options, **expected):
+    tip = point(summary)
+    text = run(ctl, "checkpoint", "restore", app.folder, *lineage(summary), tip["generation"], tip["sha256"],
+               target, operation, "--own-library", *options, env=app.env, **expected)
+    return json.loads(text) if text else None
+
+
+def restored_cut(root):
+    folder = root / "restore-source"
+    folder.mkdir(mode=0o700)
+    app = Installation(root / "still-active", folder)
+    place = app.call("retiring-place", app.retired).strip()
+    first_listen = app.call("listen-place", place).strip()
+    base = app.write()
+    app.call("mutate", app.retired)
+    second_listen = app.call("listen-place", place).strip()
+    selected = app.write()
+    target = root / "reopened"
+    restore_pair(app, base, target, "prefix", status=1, contains="Acknowledge the prefix")
+    assert not target.exists()
+
+    result = restore_pair(app, selected, target, "full")
+    assert result["tip"] == point(selected)
+    assert result["local_listener"] == selected["local_listener"]
+    assert result["source"] == {key: selected[key] for key in ("installation", "core_origin", "history_origin")}
+    installed = result["installed"]
+    assert not (set(lineage(result["source"])) & set(lineage(installed)))
+    assert not result["replayed"]
+    assert restore_pair(app, selected, target, "full") == dict(result, replayed=True)
+    restore_pair(app, base, target, "full", "--accept-prefix", status=1, contains="another operation or selection")
+
+    def read_restored(listen):
+        return json.loads(run(caller, target, installed["installation"], "restored", listen))
+
+    for listen in (first_listen, second_listen):
+        state = read_restored(listen)
+        assert state["listens"] == 4 and state["occurrence"] == place
+        assert state["current"]["index"] == 1 and state["current"]["next"] == 3
+        assert len(state["current"]["places"]) == 3 and state["saved"] == 0
+        assert state["outside"] and not state["sources"] and not state["pending"]
+
+    assert app.verify(selected)["segments"] == selected["segments"]
+    assert app.write()["segments"] == selected["segments"]
+
+    # A new root after retirement carries a sidecar-only witness. A restore
+    # must retain its usable place while keeping the original body immutable.
+    app.folder = root / "restore-standalone"
+    app.folder.mkdir(mode=0o700)
+    standalone = app.write()
+    target = root / "reopened-standalone"
+    installed = restore_pair(app, standalone, target, "standalone")["installed"]
+    assert read_restored(second_listen)["occurrence"] == place
+    backup = root / "restored-reexport"
+    backup.mkdir(mode=0o700)
+    env = dict(os.environ, MUZAITEN_STATE_ROOT=str(target), MUZAITEN_STORE_GENERATION=installed["installation"])
+    independent = json.loads(run(ctl, "checkpoint", "advance", backup, env=env))
+    segment = backup / "_".join(lineage(independent)) / (point(independent)["generation"] + ".mlb")
+    rows = [json.loads(line) for line in run(codec, "dump", segment, "--profile", "muzaiten").splitlines()]
+    assert "occurrence" not in next(row for row in records(rows, "listen") if row["id"] == second_listen)
+    assert any(row["kind"] == "org.muzaiten.recovery-listen-occurrence/1"
+               and row.get("about") == [second_listen] and row.get("value") == place
+               for row in records(rows, "ext"))
+
+
 def disclosed_listen_places(root):
     folder = root / "disclosure-recovery"
     folder.mkdir(mode=0o700)
@@ -338,14 +402,26 @@ def disclosed_listen_places(root):
     app.write()
     compacted = app.write("compact")
     assert app.verify(compacted)["segments"] == compacted["segments"]
-    for point in (disclosed, compacted):
-        rows = app.dump(point)
+    for saved in (disclosed, compacted):
+        rows = app.dump(saved)
         assert carried in records(rows, "listen")
         # A private witness keeps the disclosed ID where its target has no wire definition.
         assert any(ext.get("about") == [external["id"]] and ext.get("value") == missing_place
                    for ext in records(rows, "ext") if ext["kind"] == "org.muzaiten.recovery-listen-occurrence/1")
-        if len(point["segments"]) == 1:
+        if len(saved["segments"]) == 1:
             assert dict(external, occurrence=marker) in records(rows, "listen")
+
+    target = root / "reopened-withholding"
+    installed = restore_pair(app, compacted, target, "withholding")["installed"]
+    retained = json.loads(run(caller, target, installed["installation"], "restored", external["id"]))
+    assert retained["occurrence"] == missing_place
+    folder = root / "reexport-withholding"
+    folder.mkdir(mode=0o700)
+    env = dict(os.environ, MUZAITEN_STATE_ROOT=str(target), MUZAITEN_STORE_GENERATION=installed["installation"])
+    written = json.loads(run(ctl, "checkpoint", "advance", folder, env=env))
+    segment = folder / "_".join(lineage(written)) / (point(written)["generation"] + ".mlb")
+    restored_rows = [json.loads(line) for line in run(codec, "dump", segment, "--profile", "muzaiten").splitlines()]
+    assert dict(external, occurrence=marker) in records(restored_rows, "listen")
 
 
 def uncompactable(root):
@@ -441,6 +517,7 @@ with TemporaryDirectory(prefix="checkpoint-") as temporary:
     root = Path(temporary)
     fixture(root)
     if not landing:
+        restored_cut(root)
         disclosed_listen_places(root)
         uncompactable(root)
         interrupted_first_root(root)

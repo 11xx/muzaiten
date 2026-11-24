@@ -114,6 +114,7 @@ public:
     HistoryStore &operator=(HistoryStore &&) noexcept;
 
     CoreResult<HistoryInstallation> installation() const;
+    CoreResult<std::optional<std::string>> listenOccurrence(std::string_view listen) const;
     CoreResult<std::optional<Holding>> find(std::string_view id) const;
     CoreResult<bool> hasNativeListenReceipt(std::string_view id) const;
     // Uses the accepted startup frontier to exclude live writes awaiting acknowledgement.

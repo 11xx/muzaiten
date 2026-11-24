@@ -1,5 +1,7 @@
 #include "domain/PortableExport.h"
 
+#include "domain/CorePlaylists.h"
+
 #include "domain/DomainCoordinator.h"
 #include "domain/CoreGraph.h"
 #include "domain/PairProtocol.h"
@@ -450,13 +452,7 @@ void addSections(const Database &core, TransformRecords &records, TransformConte
         ORDER BY i.public_id)");
     while (playlists.next()) {
         context.checkpoint();
-        auto header = decodeRecord(playlists.bytes(2));
-        for (const auto field : {"format", "version", "draft", "profile", "origin", "projection", "requires"})
-            eraseMember(header, field);
-        if (playlists.integer(1)) {
-            setMember(header, "retired", Value{true});
-            eraseMember(header, "history");
-        }
+        auto header = portableBundleSection(decodeRecord(playlists.bytes(2)), playlists.integer(1) != 0);
         const bool hasHistory = get<std::string>(member(header, "history")) != nullptr;
         add(records, Section, std::move(header), context);
         if (!playlists.integer(1)) addOrder(core, playlists.integer(0), hasHistory, records, context);

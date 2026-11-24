@@ -935,6 +935,8 @@ add_library(muzaiten_domain STATIC
     src/domain/DomainCoordinator.cpp
     src/domain/PairProtocol.cpp
     src/domain/Checkpoint.cpp
+    src/domain/CheckpointRestore.cpp
+    src/domain/CheckpointRestoreRecords.cpp
     src/domain/CheckpointInventory.cpp
     src/domain/PortableStage.cpp
     src/domain/PortableImport.cpp

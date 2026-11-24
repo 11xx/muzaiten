@@ -14,6 +14,9 @@ class PortableStage final : private musicdata::RecordVisitor {
 public:
     explicit PortableStage(const ImportPortable &command, const PortableStop &stop);
 
+    using VerifiedRead = std::function<void(musicdata::RecordVisitor &)>;
+    explicit PortableStage(const VerifiedRead &read);
+
     const Database &rows() const { return staging; }
     musicdata::Carrier carrier() const { return format; }
     const musicdata::Digest &digest() const { return tip; }

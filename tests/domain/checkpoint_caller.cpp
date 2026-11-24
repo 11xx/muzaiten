@@ -6,6 +6,7 @@
 #include "musicdata/Twin.h"
 
 #include <QCoreApplication>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSemaphore>
@@ -428,6 +429,36 @@ int run(int argc, char **argv)
         const auto places = take(store.playlistOccurrences(argv[4]));
         require(places.size() == 1, "Expected a playlist with exactly one place");
         std::cout << textMember(places.front().body, "id") << '\n';
+    } else if (command == "restored") {
+        const auto core = take(CoreStore::open(path.corePath()));
+        const auto history = take(HistoryStore::open(path));
+        const auto current = take(core.currentQueue());
+        QJsonObject report{{"listens", qint64(take(history.listenCount()))},
+            {"saved", qint64(take(core.savedQueues()).size())},
+            {"outside", bool(take(core.find(secondRecording)))},
+            {"sources", qint64(take(core.recordingSources(recordingId)).size())},
+            {"pending", bool(take(history.nextNativeListenAssociation(take(history.installation()).frontier)))}};
+        if (current) {
+            QJsonArray places;
+            const auto page = take(core.currentQueuePage(0, 16));
+            require(page.has_value(), "Restored current queue did not reopen");
+            for (const auto &place : *page)
+                places.append(QString::fromStdString(std::string(textMember(place.body, "id"))));
+            report.insert("current", QJsonObject{{"index", qint64(current->metadata.currentIndex)},
+                {"next", qint64(current->metadata.playNextIndex)}, {"places", places}});
+        }
+        if (argc == 5) {
+            if (std::string_view(argv[4]).starts_with("occurrence_")) {
+                report.insert("held_place", take(core.holdsOccurrence(argv[4])));
+            } else {
+                const auto place = take(history.listenOccurrence(argv[4]));
+                report.insert("occurrence", place ? QJsonValue(QString::fromStdString(*place)) : QJsonValue::Null);
+            }
+        }
+        std::cout << QJsonDocument(report).toJson(QJsonDocument::Compact).constData() << '\n';
+    } else if (command == "edit-restored-rating") {
+        const auto state = take(take(CoreStore::open(path.corePath())).installation());
+        edit(*owner, TypeId::mint("edit").format(), EditAnnotation{state.listener, recordingId, 100'000, RatingEdit{87}});
     } else if (command == "revoke") {
         edit(*owner, "revoke-trust", SetOriginTrust{actor, UserTrust::Revoke});
     } else if (command == "scale") {

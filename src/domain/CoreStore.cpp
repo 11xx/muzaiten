@@ -222,7 +222,8 @@ enum class FileState {
     Sources = sourceSchemaVersion, FilePlacement = placementSchemaVersion, FileCapture = captureSchemaVersion,
     ScannerSource = scannerSourceSchemaVersion, FileBinding = bindingSchemaVersion, RatingIntent = ratingIntentSchemaVersion,
     CatalogueRevision = catalogueRevisionSchemaVersion, Playlist = playlistSchemaVersion, Queue = queueSchemaVersion,
-    Mpd = mpdSchemaVersion, Portable = portableSchemaVersion, PortableProvenance = portableProvenanceSchemaVersion
+    Mpd = mpdSchemaVersion, Portable = portableSchemaVersion, PortableProvenance = portableProvenanceSchemaVersion,
+    RestoreProposal = restoreProposalSchemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -252,6 +253,7 @@ FileState diskFile(const fs::path &file)
     case mpdSchemaVersion: return FileState::Mpd;
     case portableSchemaVersion: return FileState::Portable;
     case portableProvenanceSchemaVersion: return FileState::PortableProvenance;
+    case restoreProposalSchemaVersion: return FileState::RestoreProposal;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -298,6 +300,7 @@ int verifyInstallation(const Database &db, const GenerationId &generation)
         definitions.insert(std::begin(portableSchema), std::end(portableSchema));
     if (version >= portableProvenanceSchemaVersion)
         definitions.insert(std::begin(portableProvenanceSchema), std::end(portableProvenanceSchema));
+    if (version >= restoreProposalSchemaVersion) definitions.insert(restoreProposalSchema);
     Query objects(db, R"(SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
         AND NOT (type='table' AND name GLOB 'sqlite_stat[1-4]'))");
     while (objects.next()) {
@@ -306,16 +309,17 @@ int verifyInstallation(const Database &db, const GenerationId &generation)
     }
     if (!definitions.empty()) fail(CoreErrorCode::UnknownSchema, "Incomplete Core schema");
     const auto meta = readInstallation(db);
-    const auto validLocalId = [](std::string_view value, std::string_view prefix) {
+    const auto validLocalId = [](std::string_view value, std::string_view prefix, bool minted) {
         try {
             const auto id = TypeId::parse(value);
-            return id.prefix == prefix && id.uuid[6] >> 4 == 7 && id.uuid[8] >> 6 == 2;
+            return id.prefix == prefix && id.format() == value && (!minted || (id.uuid[6] >> 4 == 7 && id.uuid[8] >> 6 == 2));
         } catch (const musicdata::CodecError &) {
             return false;
         }
     };
-    if (meta.localGeneration != generation.text() || !validLocalId(meta.listener, "listener")
-        || !validLocalId(meta.writerOrigin, "origin")) {
+    if (meta.localGeneration != generation.text()
+        || !validLocalId(meta.listener, "listener", version < restoreProposalSchemaVersion)
+        || !validLocalId(meta.writerOrigin, "origin", true)) {
         fail(CoreErrorCode::UnknownSchema, "Invalid Core installation identity");
     }
     Query basis(db, R"(SELECT 1 FROM identity i JOIN principal_trust t ON t.origin_rid=i.rid
@@ -394,6 +398,12 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
         }
         if (version == portableSchemaVersion) recoverLegacyPortableExtensions(db, cancelled);
     }
+    if (version < restoreProposalSchemaVersion) {
+        db.exec(restoreProposalSchema);
+        db.exec(R"(INSERT INTO ops_portable_proposal_carrier
+            SELECT p.playlist_rid,p.digest,i.carrier FROM ops_portable_proposal p
+            JOIN ops_portable_import i USING(digest))");
+    }
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     tx.commit();
 }
@@ -424,6 +434,7 @@ void initialize(const Database &db, const GenerationId &generation)
         for (const auto *definition : MpdCatalogue::Sql::schema) db.exec(definition);
         for (const auto *definition : portableSchema) db.exec(definition);
         for (const auto *definition : portableProvenanceSchema) db.exec(definition);
+        db.exec(restoreProposalSchema);
         db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
         const auto listener = TypeId::mint("listener").format();
         const auto origin = TypeId::mint("origin").format();

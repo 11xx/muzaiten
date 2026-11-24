@@ -248,6 +248,14 @@ void Admission::add(const HistoryRecord &record)
         checkRecordShape(record.kind, joined, batch.carrier, batch.profile);
         checkSemanticRecord(record.kind, joined);
         checkTypedReferences(batch.carrier, record.kind, joined);
+        if (record.kind == Listen) {
+            const auto place = textMember(joined, "occurrence");
+            if (!place.empty()) {
+                Query recovered(sql, "SELECT occurrence FROM history_recovery_occurrence WHERE listen=?1", id);
+                if (recovered.next() && recovered.text(0) != place)
+                    fail(CoreErrorCode::WrongOwner, "Listen disclosure disagrees with its recovery occurrence");
+            }
+        }
         write(sql, "UPDATE history_record SET body=?1 WHERE rid=?2", ByteView(encoded), row);
         if (record.kind == Listen) indexListen(sql, row, joined);
     } else {

@@ -5,6 +5,8 @@
 
 #include <chrono>
 
+namespace muzaiten::musicdata { class RecordVisitor; }
+
 namespace muzaiten::domain {
 
 struct CheckpointLineage {
@@ -56,6 +58,10 @@ CoreResult<DomainRequest> checkpoint(DomainCoordinator &owner, QObject *requeste
 // Opens the manifest and verifies its exact chain without opening either store.
 CoreResult<CheckpointManifest> verifyCheckpoint(const std::filesystem::path &directory,
     const CheckpointLineage &lineage, CheckpointLimits limits = {});
+
+CoreResult<void> readCheckpointSelection(const std::filesystem::path &directory,
+    const CheckpointManifest &manifest, musicdata::RecordVisitor &visitor, CheckpointLimits limits,
+    const std::function<bool()> &cancelled);
 
 enum class CheckpointPointKind { Current, Retained, Prefix };
 
