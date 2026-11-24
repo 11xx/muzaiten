@@ -222,7 +222,7 @@ with TemporaryDirectory(prefix="checkpoint-genres-") as scratch:
         choice = (folder, *lineage(point), tip["generation"], tip["sha256"], used)
         preview = cli(None, "checkpoint", "preview", *choice, "--prior-generation", previous)
         activated = cli(None, "checkpoint", "activate", *choice, previous, "recover-genre",
-                        "--own-library", "--keep-separate")
+                        "--own-library")
         selection(env_for(used, activated["installed"]["installation"]), expected)
         assert preview["genre_curation"] == disposition
         selection(current, {"aliases": [["local", "target"]], "ignored": ["noise"]})
