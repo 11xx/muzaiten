@@ -1,5 +1,6 @@
 #include "domain/CoreStore.h"
 #include "domain/CorePlaylists.h"
+#include "domain/LegacyPreparation.h"
 
 #include "app/StorePathChecks.h"
 #include "core/Album.h"
@@ -937,7 +938,7 @@ CoreResult<std::string> CoreStore::currentObservedRecordingForPath(std::string_v
     });
 }
 
-CoreResult<void> CoreStore::visitCapturedLocalFile(std::string_view path, const ScanReadWitness &witness,
+CoreResult<void> CoreStore::visitCapturedLocalFile(std::string_view path, const std::optional<ScanReadWitness> &expected,
     const std::function<void(const LocalDirectoryFile &)> &visit) const
 {
     return storeResult([&] {
@@ -952,11 +953,10 @@ CoreResult<void> CoreStore::visitCapturedLocalFile(std::string_view path, const 
         for (auto slash = path.rfind('/'); slash != path.npos; slash = slash ? path.rfind('/', slash - 1) : path.npos) {
             Query row(db->sql, select, path.substr(0, slash ? slash : 1), path.substr(slash + 1));
             if (!row.next() || row.text(14).empty()) continue;
-            const auto captured = storedFileWitness(row, 10, witness.signature);
-            if (captured != witness) continue;
             bool found = false;
             visitDirectoryFile(row, path, [&](const LocalDirectoryFile &file) {
-                if (file.observed != witness) return;
+                if (expected && file.observed != *expected) return;
+                if (storedFileWitness(row, 10, file.observed.signature) != file.observed) return;
                 found = true;
                 visit(file);
             });
@@ -1063,6 +1063,30 @@ CoreResult<std::vector<CorePlaylistOccurrence>> CoreStore::playlistOccurrences(s
         std::vector<CorePlaylistOccurrence> result;
         while (rows.next()) result.push_back({rows.integer(0), rows.integer(1), musicdata::decodeRecord(rows.bytes(2))});
         return result;
+    });
+}
+
+CoreResult<void> CoreStore::visitPlaylistEditorRows(std::string_view id,
+    const std::function<void(std::int64_t, std::int64_t, musicdata::ByteView, musicdata::ByteView)> &visit,
+    const std::function<bool()> &cancelled) const
+{
+    return storeResult([&] {
+        if (!db || db->version < playlistSchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Playlist store is unavailable");
+        checkIdentity(id, "playlist");
+        DirectoryReadCancellation cancel(db->sql, cancelled);
+        // Conflicting observations remain available for export. Neither is an editor default.
+        Query rows(db->sql, R"(SELECT o.occurrence_rid,o.place,o.body,(
+                SELECT r.body FROM evidence e JOIN record r ON r.rid=e.rid
+                WHERE e.subject_rid=o.occurrence_rid AND e.kind=?2
+                GROUP BY e.subject_rid HAVING count(*)=1)
+            FROM identity i JOIN playlist p ON p.playlist_rid=i.rid JOIN occurrence o ON o.playlist_rid=p.playlist_rid
+            WHERE i.public_id=?1 AND p.kind='playlist' AND p.retired=0 AND o.current=1 ORDER BY o.place)",
+            id, legacyPlaylistMatchKind);
+        while (rows.next()) {
+            cancel.check();
+            visit(rows.integer(0), rows.integer(1), rows.bytes(2), rows.bytes(3));
+        }
     });
 }
 

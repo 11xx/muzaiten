@@ -42,7 +42,7 @@ struct BrowseIndex {
     QMap<QString, BrowseArtist> artists;
 };
 
-muzaiten::domain::PlaylistOccurrenceInput playlistInput(const PlaylistItem &item, bool replaceMatch = false);
+muzaiten::domain::PlaylistOccurrenceInput playlistInput(const PlaylistItem &item, bool replaceMatch = false, bool queryChanged = true);
 QString representablePath(std::string_view native);
 std::optional<std::vector<std::string>> configuredLocalRoots(const Database &library, const QString &directory);
 std::pair<Track, MetadataBlob::FullMetadata> projectLocalFile(const muzaiten::domain::LocalDirectoryFile &file, const QString &path);

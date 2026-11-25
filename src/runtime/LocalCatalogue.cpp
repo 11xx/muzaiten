@@ -37,7 +37,7 @@ T requireRead(CoreResult<T> result)
 
 } // namespace
 
-PlaylistOccurrenceInput playlistInput(const PlaylistItem &item, bool replaceMatch)
+PlaylistOccurrenceInput playlistInput(const PlaylistItem &item, bool replaceMatch, bool queryChanged)
 {
     using namespace muzaiten::musicdata;
     const bool isNew = item.coreBody.isEmpty();
@@ -69,9 +69,11 @@ PlaylistOccurrenceInput playlistInput(const PlaylistItem &item, bool replaceMatc
     if (!get<Value::Map>(member(extensions, "org.muzaiten"))) setMember(extensions, "org.muzaiten", object());
     auto &details = *editMember(extensions, "org.muzaiten");
     setText(details, "comment", item.comment);
-    setText(details, "query", item.query);
-    setText(details, "external_id", item.externalId);
-    setMember(details, "added_at", Value{static_cast<std::uint64_t>(std::max<qint64>(0, item.addedAt))});
+    if (isNew || (replaceMatch && queryChanged)) setText(details, "query", item.query);
+    if (isNew) {
+        setText(details, "external_id", item.externalId);
+        setMember(details, "added_at", Value{static_cast<std::uint64_t>(std::max<qint64>(0, item.addedAt))});
+    }
     setMember(details, "modified_at", Value{static_cast<std::uint64_t>(QDateTime::currentSecsSinceEpoch())});
     return {encodeRecord(value)};
 }

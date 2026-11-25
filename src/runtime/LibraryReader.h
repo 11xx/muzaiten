@@ -129,6 +129,8 @@ public:
 
     Async::RequestId tracksForPaths(QObject *context, Async::Revision revision, QStringList paths,
         std::function<void(Async::Result<QVector<Track>>)> done);
+    void localPlaylistCandidates(QObject *context, Async::Revision revision, QStringList paths,
+        std::function<void(Async::Result<QVector<Track>>)> done);
     struct TrackFlags {
         bool neverRadio = false;
         bool noLearn = false;

@@ -7,12 +7,14 @@
 #include "db/PlaylistDatabase.h"
 #include "db/SqlUtil.h"
 #include "domain/CoreStore.h"
+#include "domain/FilePlacementsSql.h"
 #include "domain/HistoryStore.h"
 #include "features/FeatureStore.h"
 #include "musicdata/ReaderRules.h"
 #include "reco/SelectedRadioLibrary.h"
 #include "scrobble/ListenHistoryStore.h"
 
+#include <QDir>
 #include <QFileInfo>
 #include <QHash>
 #include <QJsonDocument>
@@ -617,15 +619,16 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                     number(header, "created_at"), number(header, "updated_at"), static_cast<int>(count), id, text(header, "ordering")});
                 if (!includeItems) continue;
                 auto &items = snapshot->items[row];
-                for (const auto &stored : requireRead(core.playlistOccurrences(id.toStdString()))) {
-                    if (cancelled()) return;
-                    const auto &body = stored.body;
+                requireRead(core.visitPlaylistEditorRows(id.toStdString(), [&](auto rowId, auto place,
+                        ByteView bytes, ByteView privateMatch) {
+                    budget.accept(sizeof(PlaylistItem) + bytes.size() + privateMatch.size());
+                    const auto body = decodeRecord(bytes);
                     const auto *display = member(body, "display");
                     const auto *details = member(member(body, "extensions"), "org.muzaiten");
                     PlaylistItem item;
-                    item.id = stored.row;
+                    item.id = rowId;
                     item.playlistId = row;
-                    item.ordinal = static_cast<int>(stored.place);
+                    item.ordinal = static_cast<int>(place);
                     item.occurrenceId = text(body, "id");
                     item.recordingId = text(body, "recording");
                     item.boundSourceId = text(body, "bound_to");
@@ -637,17 +640,32 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                         item.addedAt = number(*details, "added_at");
                         item.modifiedAt = number(*details, "modified_at");
                     }
+                    if (!privateMatch.empty()) {
+                        const auto evidence = decodeRecord(privateMatch);
+                        const auto *value = member(evidence, "value");
+                        if (textMember(evidence, "class") == "private" && get<Value::Map>(value)) {
+                            if (!member(body, "text")) item.sourceText = text(*value, "source_text");
+                            if (!member(details, "query")) item.query = text(*value, "query");
+                            if (!member(details, "external_id")) item.externalId = text(*value, "external_id");
+                            if (!member(details, "added_at")) item.addedAt = number(*value, "added_at");
+                            if (!member(details, "modified_at")) item.modifiedAt = number(*value, "modified_at");
+                            for (const auto &candidate : muzaiten::musicdata::items(member(value, "candidates"))) {
+                                if (const auto *path = get<std::string>(&candidate))
+                                    item.candidatePaths.append(QString::fromStdString(*path));
+                            }
+                        }
+                    }
                     if (display) {
                         item.titleSnapshot = text(*display, "title");
                         item.artistSnapshot = text(*display, "artist");
                         item.albumSnapshot = text(*display, "album");
                         item.durationMs = number(*display, "duration_ms");
                     }
-                    const auto bytes = encodeRecord(body);
-                    budget.accept(sizeof(PlaylistItem) + bytes.size());
                     item.coreBody = QByteArray(reinterpret_cast<const char *>(bytes.data()), bytes.size());
                     const auto status = textMember(body, "status");
                     item.status = status == "unresolved" ? PlaylistItemStatus::Pending : PlaylistItemStatus::Missing;
+                    if (status == "unresolved" && !item.candidatePaths.isEmpty())
+                        item.status = PlaylistItemStatus::MultiMatch;
                     if (status == "resolved") {
                         Track track;
                         const auto project = [&](const LocalDirectoryFile &file) {
@@ -680,7 +698,7 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                         }
                     }
                     items.push_back(std::move(item));
-                }
+                }, cancelled));
             }
         }, [snapshot, done = std::move(done)](auto id, auto completedRevision, auto status, auto error) {
             done(localResult(id, completedRevision, status, std::move(error), std::move(*snapshot)));
@@ -693,6 +711,41 @@ Async::RequestId LibraryReader::tracksForPaths(QObject *context, Async::Revision
     return read(context, revision, [paths = std::move(paths)](Stores &stores) {
         return stores.library.tracksForPaths(paths);
     }, std::move(done));
+}
+
+void LibraryReader::localPlaylistCandidates(QObject *context, Async::Revision revision, QStringList paths,
+    std::function<void(Async::Result<QVector<Track>>)> done)
+{
+    Q_ASSERT(m_catalogue);
+    auto result = std::make_shared<QVector<Track>>();
+    m_impl->workers.submitCancellable(context, revision,
+        [selected = m_catalogue, result, paths = std::move(paths)](ReadStores &owned, const auto &cancelled) {
+            const auto roots = configuredLocalRoots(owned.library, {});
+            auto core = requireRead(CoreStore::open(*selected));
+            DirectoryBudget budget;
+            QSet<QString> seen;
+            for (const auto &path : paths) {
+                if (cancelled()) return;
+                if (seen.contains(path)) continue;
+                seen.insert(path);
+                const auto native = QFile::encodeName(path).toStdString();
+                if (!path.startsWith('/') || path.contains(QChar::Null) || QDir::cleanPath(path) != path
+                    || native.size() > muzaiten::domain::detail::maxScanPathBytes || representablePath(native) != path) continue;
+                if (roots && std::ranges::none_of(*roots, [&](const auto &root) {
+                    return native.starts_with(root == "/" ? root : root + '/');
+                })) continue;
+                requireRead(core.visitCapturedLocalFile(native, {}, [&](const LocalDirectoryFile &file) {
+                    budget.accept(sizeof(Track) + path.size() * sizeof(QChar) + file.archiveSize);
+                    auto track = projectLocalFile(file, path).first;
+                    auto &identity = track.localCatalogue.emplace();
+                    identity.observedRecording = QString::fromStdString(std::string(file.recording));
+                    identity.recording = identity.observedRecording;
+                    result->push_back(std::move(track));
+                }));
+            }
+        }, [result, done = std::move(done)](auto id, auto finished, auto status, auto error) {
+            done(localResult(id, finished, status, std::move(error), std::move(*result)));
+        });
 }
 
 void LibraryReader::trackFlags(QObject *context, Async::Revision revision, QVector<Track> tracks,

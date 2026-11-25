@@ -2207,7 +2207,7 @@ void PlaylistView::showItemMenu(const QPoint &pos)
             emit removeAllMissingTracksRequested();
         });
     }
-    const bool hasMultiMatch = !currentSelectionIsSavedQueue() && m_currentPlaylistId > 0
+    const bool hasMultiMatch = !usesCorePlaylists() && !currentSelectionIsSavedQueue() && m_currentPlaylistId > 0
         && std::any_of(m_items.cbegin(), m_items.cend(), [](const PlaylistItem &it) {
                return it.status == PlaylistItemStatus::MultiMatch;
            });
