@@ -5950,7 +5950,12 @@ void MainWindow::openCorePlaylistModal(qint64 playlistId, qint64 itemId, const Q
         *paths = *persistedPaths;
         dialog->setAddedPaths(*paths);
         if (itemId) {
-            dialog->setQueryText(query);
+            if (original.status == PlaylistItemStatus::MultiMatch) {
+                dialog->setOriginalCandidatePaths(original.candidatePaths);
+                dialog->setQueryText(original.query);
+            } else {
+                dialog->setQueryText(query);
+            }
             dialog->setEditContext(original.sourceText.isEmpty()
                 ? QStringLiteral("Editing: %1 - %2").arg(original.artistSnapshot, original.titleSnapshot)
                 : QStringLiteral("Imported as: %1").arg(original.sourceText));
@@ -5967,7 +5972,8 @@ void MainWindow::openCorePlaylistModal(qint64 playlistId, qint64 itemId, const Q
                         item.externalId = original.externalId;
                         item.addedAt = original.addedAt;
                         m_core->submitPlaylist(this, {UpdatePlaylistOccurrence{playlist.toStdString(),
-                            original.occurrenceId.toStdString(), LocalCatalogue::playlistInput(item, true)}},
+                            original.occurrenceId.toStdString(),
+                            LocalCatalogue::playlistInput(item, true, chosenQuery != original.query)}},
                             [this, occurrence = original.occurrenceId](QString editedPlaylist, QStringList, QString error) {
                                 if (!error.isEmpty()) showStorageError(error);
                                 else if (m_playlistView) m_playlistView->selectCoreOccurrence(editedPlaylist, occurrence);

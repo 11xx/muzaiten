@@ -582,6 +582,9 @@ private slots:
     void selectedSearch();
     void selectedMpdImport();
     void corePlaylistParity();
+    void playlistPickerActivation_data();
+    void playlistPickerActivation();
+    void playlistOriginalCandidates();
     void coreQueueParity();
     void coreQueueDesktop();
     void checkpointQueueListens();
@@ -2710,6 +2713,231 @@ void LocalFileExplorerTest::corePlaylistParity()
             {"matched", item.status == PlaylistItemStatus::Matched}, {"missing", item.status == PlaylistItemStatus::Missing}});
     }
     QCOMPARE((QJsonObject{{"name", summary.name}, {"item_count", summary.itemCount}, {"rows", rows}}), expected);
+    QVERIFY(desktop.shutdown());
+}
+
+void LocalFileExplorerTest::playlistPickerActivation_data()
+{
+    QTest::addColumn<QString>("gesture");
+    QTest::newRow("click-return") << u"click"_s;
+    QTest::newRow("click-refresh-return") << u"refresh"_s;
+    QTest::newRow("down-keypad-enter") << u"keyboard"_s;
+    QTest::newRow("double-click") << u"double-click"_s;
+}
+
+void LocalFileExplorerTest::playlistPickerActivation()
+{
+    QFETCH(QString, gesture);
+    QTemporaryDir state;
+    QVERIFY(state.isValid());
+    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
+    const QScopeGuard restore([previous] { qputenv("MUZAITEN_STATE_ROOT", previous); });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    const auto file = StoreGeneration::select().library();
+    Database library(u"playlist-picker-fixture"_s);
+    QVERIFY(library.open(file.path()));
+    for (const auto &name : {u"Alpha"_s, u"Beta"_s}) {
+        Track track;
+        track.parentDir = state.path();
+        track.filename = name + u".wav"_s;
+        track.path = state.filePath(track.filename);
+        track.title = u"Picker "_s + name;
+        QVERIFY(library.upsertTrack(track));
+    }
+
+    PlaylistAddDialog dialog(file, u"Picker fixture"_s);
+    QSignalSpy chosen(&dialog, &PlaylistAddDialog::itemChosen);
+    dialog.setEditMode(true);
+    dialog.setQueryText(u"Picker"_s);
+    dialog.show();
+    auto *list = dialog.findChild<QListView *>();
+    auto *box = dialog.findChild<QLineEdit *>();
+    QVERIFY(list && box);
+    QTRY_COMPARE(list->model()->rowCount(), 2);
+    QCOMPARE(list->currentIndex().row(), 0);
+    const auto second = list->model()->index(1, 0);
+    const auto expected = second.data(SearchResultsModel::SearchRecordRole).value<Search::SearchRecord>().path;
+    QVERIFY(!expected.isEmpty());
+    const auto position = list->visualRect(second).center();
+
+    // Every gesture confirms the visible second row. A single click must
+    // replace the default row as the target before Return is pressed.
+    if (gesture == u"keyboard"_s) {
+        QTest::keyClick(box, Qt::Key_Down);
+        QCOMPARE(list->currentIndex().row(), 1);
+        QTest::keyClick(box, Qt::Key_Enter, Qt::KeypadModifier);
+    } else {
+        QTest::mouseClick(list->viewport(), Qt::LeftButton, Qt::NoModifier, position);
+        QCOMPARE(list->currentIndex().row(), 1);
+        QCOMPARE(dialog.focusWidget(), box);
+        QVERIFY(chosen.isEmpty());
+        if (gesture == u"refresh"_s) {
+            QSignalSpy refreshed(list->model(), &QAbstractItemModel::modelReset);
+            dialog.setRankConfig({});
+            QTRY_VERIFY(!refreshed.isEmpty());
+            QCOMPARE(list->currentIndex().data(SearchResultsModel::SearchRecordRole).value<Search::SearchRecord>().path,
+                expected);
+        }
+        if (gesture == u"double-click"_s)
+            QTest::mouseDClick(list->viewport(), Qt::LeftButton, Qt::NoModifier, position);
+        else
+            QTest::keyClick(dialog.focusWidget(), Qt::Key_Return);
+    }
+    QTRY_COMPARE(chosen.size(), 1);
+    QCOMPARE(chosen.front().front().value<Track>().path, expected);
+    QCOMPARE(dialog.result(), QDialog::Accepted);
+}
+
+void LocalFileExplorerTest::playlistOriginalCandidates()
+{
+    QTemporaryDir state, media;
+    QVERIFY(state.isValid() && media.isValid());
+    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
+    const QScopeGuard restore([previous] { qputenv("MUZAITEN_STATE_ROOT", previous); });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    const auto stores = StoreGeneration::select();
+    const auto generation = domain::GenerationId::mint();
+    QVERIFY(initializePair(stores.profile(), generation));
+    const auto current = media.filePath(u"zulu.wav"_s);
+    const auto missing = media.filePath(u"missing.wav"_s);
+    const auto stale = media.filePath(u"beta.wav"_s);
+    const auto fresh = media.filePath(u"fresh.wav"_s);
+    QVERIFY(taggedAudio(current, nullptr, "Picker Zulu", "1/3", "1/1"));
+    QVERIFY(taggedAudio(stale, nullptr, "Original Beta", "2/3", "1/1"));
+    QVERIFY(taggedAudio(fresh, nullptr, "Picker Fresh Discovery", "3/3", "1/1"));
+    NavigationFixture desktop([] { return new RuntimeTest::InertPlayback; }, RuntimeHost::Mode::Threaded);
+    QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
+    desktop.client()->post([root = media.path()](AppCore &core) { core.database()->saveScanRoot(scanRoot(root)); });
+    QVERIFY(desktop.drain());
+    QVERIFY(awaitScan(desktop, media.path()));
+    const auto queueBefore = desktop.client()->snapshot().queue;
+    {
+        PlaylistAddDialog dialog(stores.library(), u"Candidate fixture"_s, nullptr,
+            desktop.client()->environment().localCatalogue);
+        QSignalSpy chosen(&dialog, &PlaylistAddDialog::itemChosen);
+        dialog.setEditMode(true);
+        dialog.setOriginalCandidatePaths({QUrl::fromLocalFile(current).toString(QUrl::FullyEncoded), missing, stale});
+        dialog.show();
+        auto *list = dialog.findChild<QListView *>();
+        auto *box = dialog.findChild<QLineEdit *>();
+        QVERIFY(list && box);
+        const auto record = [list](int row) {
+            return list->model()->index(row, 0).data(SearchResultsModel::SearchRecordRole).value<Search::SearchRecord>();
+        };
+        const auto click = [list](int row) {
+            QTest::mouseClick(list->viewport(), Qt::LeftButton, Qt::NoModifier,
+                list->visualRect(list->model()->index(row, 0)).center());
+        };
+
+        // The import's order is visible without a text query. A missing or
+        // changed file cannot emit an approved match.
+        QVERIFY(box->text().isEmpty());
+        QTRY_COMPARE(list->model()->rowCount(), 3);
+        QTRY_VERIFY(record(0).localFile && record(2).localFile);
+        QCOMPARE(record(0).path, current);
+        QCOMPARE(record(1).path, missing);
+        QCOMPARE(record(2).path, stale);
+        QCOMPARE(record(1).title, u"Original candidate unavailable"_s);
+        QVERIFY(!record(1).localFile);
+        click(1);
+        QTest::keyClick(box, Qt::Key_Return);
+        QVERIFY(dialog.isVisible() && chosen.isEmpty());
+
+        QVERIFY(QFile::rename(stale, stale + u".retired"_s));
+        click(2);
+        QTest::keyClick(box, Qt::Key_Return);
+        QTRY_COMPARE(record(2).title, u"Original candidate unavailable"_s);
+        QVERIFY(!record(2).localFile);
+        QVERIFY(dialog.isVisible() && chosen.isEmpty());
+        QVERIFY(std::ranges::any_of(dialog.findChildren<QLabel *>(), [](const QLabel *label) {
+            return label->text() == u"The selected Core catalogue file has changed"_s;
+        }));
+
+        box->setText(u"Fresh Discovery"_s);
+        QTRY_COMPARE(list->model()->rowCount(), 4);
+        QCOMPARE(record(0).path, current);
+        QCOMPARE(record(3).path, fresh);
+        QVERIFY(record(3).localFile);
+        QCOMPARE(list->currentIndex().row(), 2);
+        box->clear();
+        QTRY_COMPARE(list->model()->rowCount(), 3);
+        click(0);
+        QTest::keyClick(box, Qt::Key_Enter, Qt::KeypadModifier);
+        QTRY_COMPARE(chosen.size(), 1);
+        const auto approved = chosen.front().front().value<Track>();
+        QCOMPARE(approved.path, current);
+        QVERIFY(approved.localFile && approved.localCatalogue);
+        QVERIFY(!approved.localCatalogue->recording.isEmpty());
+        QCOMPARE(dialog.result(), QDialog::Accepted);
+        QVERIFY(chosen.front().at(1).toString().isEmpty());
+    }
+
+    // Drive the desktop's Edit match action. A click on the second search
+    // result followed by Return binds that file to the existing occurrence.
+    PlaylistItem unresolved;
+    unresolved.status = PlaylistItemStatus::Pending;
+    unresolved.titleSnapshot = u"Unresolved title"_s;
+    unresolved.sourceText = u"Imported fixture title"_s;
+    unresolved.query = u"Zulu"_s;
+    unresolved.comment = u"Occurrence note"_s;
+    QObject request;
+    QString playlistId, occurrenceId, error;
+    bool created = false;
+    desktop.client()->submitPlaylist(&request, {domain::CreatePlaylist{"Fixture playlist", {}, "manual", "private",
+        false, false, {LocalCatalogue::playlistInput(unresolved)}}},
+        [&](QString id, QStringList rows, QString failure) {
+            playlistId = std::move(id);
+            occurrenceId = rows.value(0);
+            error = std::move(failure);
+            created = true;
+        });
+    QTRY_VERIFY(created);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QVERIFY(!playlistId.isEmpty() && !occurrenceId.isEmpty());
+    desktop.showWindow();
+    QVERIFY(triggerShortcut(desktop.window(), u"5"_s));
+    auto *playlist = desktop.window()->findChild<PlaylistView *>();
+    QVERIFY(playlist);
+    auto *table = playlist->findChild<QTableView *>(u"PlaylistItemTable"_s);
+    QVERIFY(table);
+    QTRY_COMPARE(table->model()->rowCount(), 1);
+    table->setCurrentIndex(table->model()->index(0, 0));
+    table->selectRow(0);
+    table->setFocus();
+    QTest::keyClick(table, Qt::Key_E);
+    QTRY_VERIFY(desktop.window()->findChild<PlaylistAddDialog *>());
+    auto *dialog = desktop.window()->findChild<PlaylistAddDialog *>();
+    auto *list = dialog->findChild<QListView *>();
+    auto *box = dialog->findChild<QLineEdit *>();
+    QVERIFY(list && box);
+    QCOMPARE(box->text(), unresolved.query);
+    const auto newQuery = u"Picker"_s;
+    box->setText(newQuery);
+    QTRY_COMPARE(list->model()->rowCount(), 2);
+    const auto index = list->model()->index(1, 0);
+    const auto approved = index.data(SearchResultsModel::SearchRecordRole).value<Search::SearchRecord>();
+    QVERIFY(approved.localFile && approved.localCatalogue);
+    QTest::mouseClick(list->viewport(), Qt::LeftButton, Qt::NoModifier, list->visualRect(index).center());
+    QCOMPARE(list->currentIndex().row(), 1);
+    QTest::keyClick(box, Qt::Key_Return);
+    QTRY_VERIFY(!desktop.window()->findChild<PlaylistAddDialog *>());
+    QTRY_VERIFY([&] {
+        const auto core = domain::CoreStore::open(*desktop.client()->environment().localCatalogue);
+        if (!core) return false;
+        const auto rows = core->playlistOccurrences(playlistId.toStdString());
+        if (!rows || rows->size() != 1) return false;
+        const auto &row = rows->front();
+        const auto *details = md::member(md::member(row.body, "extensions"), "org.muzaiten");
+        return row.place == 0 && md::textMember(row.body, "id") == occurrenceId.toStdString()
+            && md::textMember(row.body, "bound_to") == approved.localFile->id.toStdString()
+            && md::textMember(row.body, "recording") == approved.localCatalogue->recording.toStdString()
+            && md::textMember(row.body, "text") == unresolved.sourceText.toStdString()
+            && details && md::textMember(*details, "query") == newQuery.toStdString()
+            && md::textMember(*details, "comment") == unresolved.comment.toStdString();
+    }());
+    QCOMPARE(desktop.client()->snapshot().queue.resetSerial, queueBefore.resetSerial);
+    QCOMPARE(desktop.client()->snapshot().queue.currentIndex, queueBefore.currentIndex);
+    QCOMPARE(desktop.client()->snapshot().queue.tracks.size(), queueBefore.tracks.size());
     QVERIFY(desktop.shutdown());
 }
 

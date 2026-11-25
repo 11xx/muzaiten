@@ -36,6 +36,14 @@ a scan captures an eligible file for that recording.
 Play, Add to queue and Play next use current local file selections.
 Changes to the player queue are independent of the playlist.
 
+Choose **Edit match** or press **e** on a playlist item to choose its file.
+When an unresolved item has original candidates, the editor shows them in
+their saved order above any text search results, even with an empty search box.
+Unavailable candidates are labeled and cannot be selected as the match.
+Type to search the current catalogue for other files. Click a row or use the
+arrow keys to highlight it, then press **Enter** to confirm. Double-clicking
+also confirms. A successful match keeps the item in place.
+
 An adopted legacy playlist or queue can play its original local file when
 the installation retained evidence for the original binding and a current
 scan verifies that file. The occurrence and its recording rating keep their

@@ -451,6 +451,8 @@
 
 ### Fixed
 
+- Playlist match editing confirms the highlighted result with Enter and displays original candidates in their saved order. Private playlist exports retain legacy match evidence. Adopted libraries can recover it from their reviewed migration source.
+
 - The local artist sidebar can display large scanned libraries. Album and
   track navigation preserve the selected release and file identities.
 - Loading queue flags uses the library reader so Play, Pause and local

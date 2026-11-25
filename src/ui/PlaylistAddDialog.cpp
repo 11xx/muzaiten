@@ -1,8 +1,8 @@
 #include "ui/PlaylistAddDialog.h"
 
-#include "db/SettingsMirror.h"
 #include "runtime/LibraryReader.h"
 #include "search/Exclusion.h"
+#include "search/ResultRanker.h"
 #include "search/SearchQuery.h"
 #include "search/SearchRecord.h"
 #include "search/SearchWorker.h"
@@ -13,6 +13,7 @@
 #include <QAbstractItemView>
 #include <QEvent>
 #include <QFrame>
+#include <QHash>
 #include <QItemSelectionModel>
 #include <QKeyEvent>
 #include <QLabel>
@@ -21,9 +22,23 @@
 #include <QShowEvent>
 #include <QThread>
 #include <QTimer>
+#include <QUrl>
 #include <QVBoxLayout>
 
 #include <algorithm>
+
+namespace {
+Search::SearchRecord resultRecord(const QModelIndex &index)
+{
+    return index.data(SearchResultsModel::SearchRecordRole).value<Search::SearchRecord>();
+}
+
+bool sameResult(const Search::SearchRecord &first, const Search::SearchRecord &second)
+{
+    return first.path == second.path && first.source == second.source
+        && first.localFile == second.localFile && first.localCatalogue == second.localCatalogue;
+}
+}
 
 PlaylistAddDialog::PlaylistAddDialog(const StoreFile &dbPath, const QString &playlistName, QWidget *parent,
     std::shared_ptr<const muzaiten::domain::CorePath> core)
@@ -41,6 +56,7 @@ PlaylistAddDialog::PlaylistAddDialog(const StoreFile &dbPath, const QString &pla
     // Edit-mode context line: what the row being edited expects. Hidden until
     // setEditContext() supplies text, so plain "Add to playlist" is unchanged.
     m_editHeader = new QLabel(this);
+    m_editHeader->setTextFormat(Qt::PlainText);
     m_editHeader->setWordWrap(true);
     m_editHeader->setContentsMargins(8, 6, 8, 2);
     m_editHeader->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -75,6 +91,14 @@ PlaylistAddDialog::PlaylistAddDialog(const StoreFile &dbPath, const QString &pla
     m_list->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     m_list->setFrameShape(QFrame::NoFrame);
     m_list->setFocusPolicy(Qt::NoFocus);  // keep keyboard focus in the box
+    connect(m_list->selectionModel(), &QItemSelectionModel::currentChanged, this, [this](const QModelIndex &index) {
+        m_delegate->setCurrentRow(index.row());
+        m_list->viewport()->update();
+    });
+    connect(m_list, &QAbstractItemView::clicked, this, [this] {
+        m_selectionMessage.clear();
+        updateStatus();
+    });
     // Double-click confirms, mirroring RET (adds, or in edit mode replaces & closes).
     connect(m_list, &QAbstractItemView::doubleClicked, this, [this](const QModelIndex &index) {
         if (index.isValid()) {
@@ -88,9 +112,7 @@ PlaylistAddDialog::PlaylistAddDialog(const StoreFile &dbPath, const QString &pla
     m_debounce->setSingleShot(true);
     m_debounce->setInterval(20);
     connect(m_debounce, &QTimer::timeout, this, &PlaylistAddDialog::onDebounceTimeout);
-    connect(m_box, &QLineEdit::textChanged, this, [this]() { m_debounce->start(); });
-
-    m_ranker.setConfig(m_rankConfig);
+    connect(m_box, &QLineEdit::textChanged, this, &PlaylistAddDialog::onQueryChanged);
 
     m_box->installEventFilter(this);
 
@@ -145,7 +167,6 @@ void PlaylistAddDialog::showEvent(QShowEvent *event)
         move(winGeo.center().x() - width() / 2, geometry().y());
     }
     if (!m_indexLoaded && m_worker != nullptr) {
-        m_status->setText(QStringLiteral("Loading index…"));
         QMetaObject::invokeMethod(m_worker, "buildIndex", Qt::QueuedConnection);
     }
     m_box->setFocus();
@@ -160,14 +181,42 @@ void PlaylistAddDialog::setAddedPaths(const QSet<QString> &paths)
 void PlaylistAddDialog::setQueryText(const QString &query)
 {
     m_box->setText(query);
+    m_prefilledQuery = query;
+    m_prefilledText = m_box->text();
     m_box->selectAll();
     m_box->setFocus();
+}
+
+void PlaylistAddDialog::setEditMode(bool editMode)
+{
+    m_editMode = editMode;
+    setWindowTitle((m_editMode ? QStringLiteral("Edit match in \"%1\"") : QStringLiteral("Add to \"%1\""))
+        .arg(m_playlistName));
+    m_box->setPlaceholderText(m_editMode ? QStringLiteral("Search for a match…  Enter confirms")
+        : QStringLiteral("Search to add…  RET adds & readies the next, C-/ undo, Esc closes"));
 }
 
 void PlaylistAddDialog::setEditContext(const QString &text)
 {
     m_editHeader->setText(text);
     m_editHeader->setVisible(!text.isEmpty());
+}
+
+void PlaylistAddDialog::onQueryChanged()
+{
+    ++m_queryId;
+    m_selectionMessage.clear();
+    m_matchCount = 0;
+    m_delegate->setQuery(Search::SearchQuery::parse(m_box->text().trimmed()), false);
+    const int row = m_list->currentIndex().row();
+    const bool keepCandidate = row >= 0 && row < m_originalCandidates.size();
+    if (!keepCandidate) m_selectFirstResult = true;
+    if (!m_searchResults.isEmpty()) {
+        m_searchResults.clear();
+        refreshRows(keepCandidate);
+    }
+    updateStatus();
+    m_debounce->start();
 }
 
 void PlaylistAddDialog::onDebounceTimeout()
@@ -177,25 +226,16 @@ void PlaylistAddDialog::onDebounceTimeout()
 
 void PlaylistAddDialog::submitQuery()
 {
-    if (m_worker == nullptr || !m_indexLoaded) {
-        return;
-    }
     const QString text = m_box->text().trimmed();
-    ++m_queryId;
-    m_worker->submitQuery(m_queryId, text, false);
-    if (text.isEmpty()) {
-        m_matchCount = 0;
-        m_delegate->setQuery(Search::SearchQuery{}, false);
-        m_model->clear();
-        updateStatus();
-        return;
+    if (m_worker && m_indexLoaded && !text.isEmpty()) {
+        m_worker->submitQuery(++m_queryId, text, false);
     }
-    m_delegate->setQuery(Search::SearchQuery::parse(text), false);
 }
 
 void PlaylistAddDialog::onIndexReady(int count)
 {
     m_indexLoaded = true;
+    m_indexError.clear();
     m_totalIndexed = count;
     updateStatus();
     submitQuery();
@@ -203,12 +243,60 @@ void PlaylistAddDialog::onIndexReady(int count)
 
 void PlaylistAddDialog::onIndexError(const QString &error)
 {
-    m_status->setText(QStringLiteral("Index error: %1").arg(error));
+    m_indexError = error;
+    updateStatus();
 }
 
 void PlaylistAddDialog::setPreferredPaths(const QStringList &paths)
 {
     m_preferredPaths = QSet<QString>(paths.cbegin(), paths.cend());
+}
+
+void PlaylistAddDialog::setOriginalCandidatePaths(const QStringList &paths)
+{
+    if (!m_selectionReader) return;
+    const auto revision = ++m_candidateRevision;
+    m_originalCandidates.clear();
+    m_originalCandidates.reserve(paths.size());
+    QStringList lookups;
+    lookups.reserve(paths.size());
+    for (const auto &path : paths) {
+        Search::SearchRecord candidate;
+        candidate.path = path;
+        if (path.startsWith(QStringLiteral("file:"), Qt::CaseInsensitive)) {
+            auto uri = QUrl::fromEncoded(path.toUtf8(), QUrl::StrictMode);
+            if (uri.isValid() && uri.isLocalFile() && !uri.hasQuery() && !uri.hasFragment()
+                && uri.authority() == uri.host() && (uri.host().isEmpty() || uri.host() == QStringLiteral("localhost"))) {
+                uri.setHost({});
+                candidate.path = uri.toLocalFile();
+            }
+        }
+        lookups.push_back(candidate.path);
+        candidate.title = QStringLiteral("Checking original candidate…");
+        m_originalCandidates.push_back({std::move(candidate)});
+    }
+    refreshRows(false);
+    updateStatus();
+    if (paths.isEmpty()) return;
+
+    m_selectionReader->localPlaylistCandidates(m_list, revision, std::move(lookups), [this, revision](auto result) {
+        if (revision != m_candidateRevision) return;
+        QHash<QString, Search::SearchRecord> available;
+        if (result.ok()) {
+            for (const auto &track : *result.value) {
+                if (track.localFile && track.localCatalogue && !track.localCatalogue->recording.isEmpty())
+                    available.insert(track.path, Search::recordFromTrack(track));
+            }
+        }
+        for (auto &candidate : m_originalCandidates) {
+            const auto found = available.constFind(candidate.rec.path);
+            if (found != available.cend()) candidate.rec = found.value();
+            else candidate.rec.title = result.ok() ? QStringLiteral("Original candidate unavailable")
+                : QStringLiteral("Could not check original candidate");
+        }
+        refreshRows();
+        updateStatus();
+    });
 }
 
 void PlaylistAddDialog::onResultsReady(quint64 queryId, QVector<Search::ScoredResult> results, int totalMatches)
@@ -229,20 +317,73 @@ void PlaylistAddDialog::onResultsReady(quint64 queryId, QVector<Search::ScoredRe
     }, [this, queryId, resultRevision, totalMatches](QVector<Search::ScoredResult> ranked) {
         if (queryId != m_queryId || resultRevision != m_resultRevision) return;
         m_matchCount = totalMatches;
-        m_model->setResults(std::move(ranked));
-        if (m_model->rowCount() > 0) {
-            m_list->scrollToTop();
-            setCursorRow(0);
-        } else {
-            m_delegate->setCurrentRow(-1);
-            m_list->viewport()->update();
-        }
+        m_searchResults = std::move(ranked);
+        refreshRows();
         updateStatus();
     });
 }
 
+void PlaylistAddDialog::refreshRows(bool preserveCurrent)
+{
+    const auto previous = preserveCurrent ? m_list->currentIndex() : QModelIndex{};
+    const bool wasCandidate = previous.isValid() && previous.row() < m_originalCandidates.size();
+    const auto previousSearch = previous.isValid() && !wasCandidate ? resultRecord(previous) : Search::SearchRecord{};
+    int currentRow = wasCandidate ? previous.row() : -1;
+
+    auto rows = m_originalCandidates;
+    rows.reserve(rows.size() + m_searchResults.size());
+    QHash<QString, int> available;
+    for (int row = 0; row < m_originalCandidates.size(); ++row) {
+        const auto &candidate = m_originalCandidates[row].rec;
+        if (candidate.localFile && !available.contains(candidate.path)) available.insert(candidate.path, row);
+    }
+    for (const auto &result : m_searchResults) {
+        int row = available.value(result.rec.path, -1);
+        if (row >= 0) {
+            const auto &candidate = m_originalCandidates[row].rec;
+            if (candidate.localFile != result.rec.localFile || !result.rec.localCatalogue
+                || candidate.localCatalogue->recording != result.rec.localCatalogue->recording) row = -1;
+        }
+        if (previous.isValid() && !wasCandidate && sameResult(result.rec, previousSearch))
+            currentRow = row >= 0 ? row : static_cast<int>(rows.size());
+        if (row < 0) rows.push_back(result);
+    }
+    m_model->setResults(std::move(rows));
+    m_delegate->setCurrentRow(-1);
+    if (!preserveCurrent) m_selectFirstResult = true;
+    if (currentRow < 0 && m_selectFirstResult && m_model->rowCount() > 0) currentRow = 0;
+    if (currentRow >= 0) {
+        m_selectFirstResult = false;
+        setCursorRow(currentRow);
+    } else if (previous.isValid() && m_selectionMessage.isEmpty()) {
+        m_selectionMessage = QStringLiteral("The highlighted match is no longer available");
+    }
+    m_list->viewport()->update();
+}
+
 void PlaylistAddDialog::updateStatus()
 {
+    if (m_selectionPending) {
+        m_status->setText(QStringLiteral("Checking the selected file…"));
+        return;
+    }
+    if (!m_selectionMessage.isEmpty()) {
+        m_status->setText(m_selectionMessage);
+        return;
+    }
+    if (!m_indexError.isEmpty()) {
+        m_status->setText(QStringLiteral("Index error: %1").arg(m_indexError));
+        return;
+    }
+    if (!m_originalCandidates.isEmpty()) {
+        auto caption = QStringLiteral("Original candidates (%1)").arg(m_originalCandidates.size());
+        if (!m_box->text().trimmed().isEmpty()) {
+            caption += m_indexLoaded ? QStringLiteral("  ·  %1 search matches").arg(m_matchCount)
+                                     : QStringLiteral("  ·  Loading search index…");
+        }
+        m_status->setText(caption);
+        return;
+    }
     if (!m_indexLoaded) {
         m_status->setText(QStringLiteral("Loading index…"));
         return;
@@ -264,65 +405,81 @@ void PlaylistAddDialog::moveCursor(int delta)
     if (rows == 0) {
         return;
     }
-    const int cur = m_delegate->currentRow();
-    const int next = std::clamp((cur < 0 ? 0 : cur) + delta, 0, rows - 1);
+    const int cur = m_list->currentIndex().row();
+    const int next = cur < 0 ? 0 : std::clamp(cur + delta, 0, rows - 1);
     setCursorRow(next);
+    m_selectionMessage.clear();
+    updateStatus();
 }
 
 void PlaylistAddDialog::setCursorRow(int row)
 {
-    m_delegate->setCurrentRow(row);
     const QModelIndex index = m_model->index(row, 0);
     m_list->setCurrentIndex(index);
     m_list->scrollTo(index, QAbstractItemView::EnsureVisible);
-    m_list->viewport()->update();
 }
 
 void PlaylistAddDialog::chooseCurrent()
 {
-    const int row = m_delegate->currentRow();
-    if (row < 0 || row >= m_model->rowCount()) {
-        return;
-    }
-    const QVariant recVar = m_model->index(row, 0).data(SearchResultsModel::SearchRecordRole);
-    if (!recVar.isValid()) {
-        return;
-    }
-    const Track track = Search::trackFromRecord(qvariant_cast<Search::SearchRecord>(recVar));
-    if (track.path.isEmpty()) {
+    const auto index = m_list->currentIndex();
+    if (m_selectionPending || !index.isValid()) return;
+    const Track track = Search::trackFromRecord(resultRecord(index));
+    const auto text = m_box->text();
+    const auto query = m_editMode && text == m_prefilledText ? m_prefilledQuery : text.trimmed();
+    const int row = index.row();
+    const bool original = row < m_originalCandidates.size();
+    if (track.path.isEmpty() && !original) {
         return;
     }
     if (m_selectionReader) {
         if (!track.localFile) {
-            m_status->setText(QStringLiteral("Select a current Core library track"));
+            m_selectionMessage = original ? track.title : QStringLiteral("Select a current Core library track");
+            updateStatus();
             return;
         }
-        const auto queryId = m_queryId;
+        m_selectionPending = true;
+        m_selectionMessage.clear();
+        updateStatus();
+        const auto candidateRevision = m_candidateRevision;
         m_selectionReader->localCatalogue(this, ++m_selectionRevision,
-            {LibraryReader::CatalogueQuery::Page::Tracks, {}, {}, false, {track}},
-            [this, queryId](auto result) {
-                if (queryId != m_queryId || !isVisible() || result.status == Async::Status::Superseded) return;
+            {LibraryReader::CatalogueQuery::Page::Tracks, {}, {}, false, {track}, true, true},
+            [this, query, row, original, candidateRevision](auto result) {
+                m_selectionPending = false;
+                if (!isVisible()) return;
                 if (result.ok() && result.value->tracks.size() == 1) {
-                    chooseValidated(result.value->tracks.front());
-                } else {
-                    m_model->clear();
-                    m_status->setText(QStringLiteral("The selected Core catalogue file has changed"));
+                    const auto &current = result.value->tracks.front();
+                    if (current.localFile && current.localCatalogue && !current.localCatalogue->recording.isEmpty()) {
+                        updateStatus();
+                        chooseValidated(current, query);
+                        return;
+                    }
                 }
+                if (result.ok() && original && candidateRevision == m_candidateRevision) {
+                    auto &candidate = m_originalCandidates[row].rec;
+                    const auto path = candidate.path;
+                    candidate = {};
+                    candidate.path = path;
+                    candidate.title = QStringLiteral("Original candidate unavailable");
+                    refreshRows();
+                }
+                m_selectionMessage = result.ok() ? QStringLiteral("The selected Core catalogue file has changed")
+                    : QStringLiteral("Could not check the selected file. Try again.");
+                updateStatus();
             });
         return;
     }
-    chooseValidated(track);
+    chooseValidated(track, query);
 }
 
-void PlaylistAddDialog::chooseValidated(const Track &track)
+void PlaylistAddDialog::chooseValidated(const Track &track, const QString &query)
 {
-    emit itemChosen(track, m_box->text().trimmed());
+    emit itemChosen(track, query);
     if (m_editMode) {
         accept();
         return;
     }
     // Ready the box for the next add. textChanged clears the results.
-    m_box->clear();
+    if (m_box->text().trimmed() == query) m_box->clear();
     m_box->setFocus();
 }
 
