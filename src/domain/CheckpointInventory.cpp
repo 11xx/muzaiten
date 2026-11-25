@@ -192,11 +192,23 @@ void checkCheckpointIdentity(std::string_view id, std::string_view expected, Cor
 {
     try {
         const auto parsed = TypeId::parse(id);
-        if (parsed.prefix != expected || parsed.format() != id)
-            fail(errorCode, "Invalid checkpoint recovery identity");
+        if (parsed.prefix != expected)
+            fail(errorCode, "ID-KIND");
+        if (parsed.format() != id)
+            fail(errorCode, "ID-TYPEID");
     } catch (const CodecError &) {
-        fail(errorCode, "Invalid checkpoint recovery identity");
+        fail(errorCode, "ID-TYPEID");
     }
+}
+
+RowId integerField(const Value &map, std::string_view key, CoreErrorCode errorCode)
+{
+    const auto *entry = member(map, key);
+    if (const auto *n = get<std::uint64_t>(entry); n && *n <= static_cast<std::uint64_t>(INT64_MAX))
+        return static_cast<RowId>(*n);
+    if (const auto *n = get<Negative>(entry); n && n->argument <= static_cast<std::uint64_t>(INT64_MAX))
+        return -1 - static_cast<RowId>(n->argument);
+    fail(errorCode, "Invalid checkpoint recovery integer");
 }
 
 } // namespace
@@ -262,9 +274,75 @@ void validateRecoveryPassageFields(Carrier format, RowId sequence, const Value &
     const auto *scopeMap = get<Value::Map>(&scope);
     if (!scopeMap)
         fail(errorCode, "Invalid recovery passage scope");
-    for (const auto &entry : *scopeMap) {
-        if (!oneOf(asText(entry.first), "playlist|selection|generation|origin"))
+    for (const auto &[rawKey, val] : *scopeMap) {
+        if (!std::holds_alternative<std::string>(rawKey.data))
             fail(errorCode, "Invalid recovery passage scope");
+        const auto key = asText(rawKey);
+        if (key == "playlist") {
+            if (format != Carrier::Mzt)
+                fail(errorCode, "Invalid catalogue source coordinates");
+            const auto *text = get<std::string>(&val);
+            if (!text) fail(errorCode, "Invalid catalogue source coordinates");
+            checkCheckpointIdentity(*text, "playlist", errorCode);
+        } else if (key == "generation") {
+            if (format == Carrier::Mzt)
+                fail(errorCode, "Invalid catalogue source coordinates");
+            const auto *text = get<std::string>(&val);
+            if (!text) fail(errorCode, "Invalid catalogue source coordinates");
+            checkCheckpointIdentity(*text, "generation", errorCode);
+        } else if (key == "origin") {
+            if (std::holds_alternative<std::monostate>(val.data)) {
+                // Null origin is allowed for redacted document headers.
+            } else if (const auto *tag = get<Tag>(&val)) {
+                if (!isWithheld(val) || !tag->item
+                    || !std::holds_alternative<std::string>(tag->item->data)
+                    || !oneOf(asText(*tag->item), "public|personal|private|unclassified"))
+                    fail(errorCode, "Invalid catalogue source coordinates");
+            } else if (const auto *text = get<std::string>(&val)) {
+                checkCheckpointIdentity(*text, "origin", errorCode);
+            } else {
+                fail(errorCode, "Invalid catalogue source coordinates");
+            }
+        } else if (key == "selection") {
+            if (format != Carrier::Mhm)
+                fail(errorCode, "Invalid recovery passage scope");
+            const auto *selMap = get<Value::Map>(&val);
+            if (!selMap || selMap->size() != 2)
+                fail(errorCode, "Invalid recovery passage scope");
+            bool seenListeners = false, seenHistories = false;
+            for (const auto &[selKeyRaw, selVal] : *selMap) {
+                if (!std::holds_alternative<std::string>(selKeyRaw.data))
+                    fail(errorCode, "Invalid recovery passage scope");
+                const auto selKey = asText(selKeyRaw);
+                std::string_view expectedKind;
+                if (selKey == "listeners") {
+                    seenListeners = true;
+                    expectedKind = "listener";
+                } else if (selKey == "histories") {
+                    seenHistories = true;
+                    expectedKind = "history";
+                } else {
+                    fail(errorCode, "Invalid recovery passage scope");
+                }
+                const auto *arr = get<Value::Array>(&selVal);
+                if (!arr)
+                    fail(errorCode, "Invalid recovery passage scope");
+                std::string_view previous;
+                for (const auto &item : *arr) {
+                    const auto *id = get<std::string>(&item);
+                    if (!id)
+                        fail(errorCode, "Invalid recovery passage scope");
+                    checkCheckpointIdentity(*id, expectedKind, errorCode);
+                    if (*id <= previous)
+                        fail(errorCode, "Invalid recovery passage scope");
+                    previous = *id;
+                }
+            }
+            if (!seenListeners || !seenHistories)
+                fail(errorCode, "Invalid recovery passage scope");
+        } else {
+            fail(errorCode, "Invalid recovery passage scope");
+        }
     }
     if (!get<Value::Map>(&body))
         fail(errorCode, "Invalid scoped recovery passage");
@@ -278,6 +356,82 @@ void validateRecoveryPassageFields(Carrier format, RowId sequence, const Value &
     } catch (const CodecError &error) {
         fail(errorCode, std::string("Invalid scoped recovery passage: ") + error.what());
     }
+}
+
+ParsedArchiveManifest validateArchiveManifest(const Value &ext, CoreErrorCode errorCode)
+{
+    const auto &about = items(member(ext, "about"));
+    if (about.size() != 1 || !std::holds_alternative<std::string>(about[0].data))
+        fail(errorCode, "Recovery extension needs one subject");
+    const auto playlist = std::string(asText(about[0]));
+    checkCheckpointIdentity(playlist, "playlist", errorCode);
+    if (textMember(ext, "class") != "private")
+        fail(errorCode, "Invalid archived section manifest class");
+    const auto *payload = member(ext, "value");
+    const auto *payloadMap = get<Value::Map>(payload);
+    if (!payloadMap)
+        fail(errorCode, "Invalid archived section manifest in checkpoint");
+    for (const auto &[rawKey, _] : *payloadMap) {
+        if (!std::holds_alternative<std::string>(rawKey.data)
+            || !oneOf(asText(rawKey), "retired|count|snapshot|generation"))
+            fail(errorCode, "Invalid archived section manifest in checkpoint");
+    }
+    const auto *retiredFlag = get<bool>(member(*payload, "retired"));
+    if (!retiredFlag)
+        fail(errorCode, "Invalid archived section manifest state");
+    const auto count = integerField(*payload, "count", errorCode);
+    if (count < 0)
+        fail(errorCode, "Invalid archived section manifest count");
+    const auto *snapshotVal = get<std::string>(member(*payload, "snapshot"));
+    if (!snapshotVal || !validLowerHexDigest(*snapshotVal))
+        fail(errorCode, "Invalid archived section manifest snapshot digest");
+    const auto *genVal = get<std::string>(member(*payload, "generation"));
+    if (!genVal)
+        fail(errorCode, "Invalid archived section manifest generation");
+    checkCheckpointIdentity(*genVal, "generation", errorCode);
+    return {playlist, *retiredFlag, static_cast<std::uint64_t>(count), *snapshotVal, *genVal};
+}
+
+void validateArchiveRowFields(const Value &ext, std::string &playlist,
+    std::optional<std::string> &snapshot, RecordKind &recKind, RowId &seq,
+    Bytes &rowBody, CoreErrorCode errorCode)
+{
+    const auto &about = items(member(ext, "about"));
+    if (about.size() != 1 || !std::holds_alternative<std::string>(about[0].data))
+        fail(errorCode, "Recovery extension needs one subject");
+    playlist = std::string(asText(about[0]));
+    checkCheckpointIdentity(playlist, "playlist", errorCode);
+    const auto *payload = member(ext, "value");
+    const auto *payloadMap = get<Value::Map>(payload);
+    if (!payloadMap)
+        fail(errorCode, "Invalid archived section row in checkpoint");
+    for (const auto &[rawKey, _] : *payloadMap) {
+        if (!std::holds_alternative<std::string>(rawKey.data)
+            || !oneOf(asText(rawKey), "snapshot|record|sequence|body"))
+            fail(errorCode, "Invalid archived section row in checkpoint");
+    }
+    const auto *recName = get<std::string>(member(*payload, "record"));
+    if (!recName)
+        fail(errorCode, "Invalid archived section row in checkpoint");
+    try {
+        recKind = recordKind(*recName);
+    } catch (const CodecError &) {
+        fail(errorCode, "Unknown archived section row kind");
+    }
+    if (recKind != Occurrence && recKind != Former && (recKind < Version || recKind > Binding))
+        fail(errorCode, "Unknown archived section row kind");
+    const auto *raw = get<Bytes>(member(*payload, "body"));
+    if (!raw)
+        fail(errorCode, "Invalid archived section row");
+    seq = integerField(*payload, "sequence", errorCode);
+    snapshot.reset();
+    if (const auto *snapMember = member(*payload, "snapshot")) {
+        const auto *snapText = get<std::string>(snapMember);
+        if (!snapText || !validLowerHexDigest(*snapText))
+            fail(errorCode, "Invalid archived section row snapshot digest");
+        snapshot = *snapText;
+    }
+    rowBody = *raw;
 }
 
 void sortArchiveSnapshotRows(std::vector<ArchiveSnapshotRow> &rows)
@@ -701,17 +855,23 @@ void CheckpointInventory::collectPortable(const Database &core, std::string_view
         }
     };
 
-    Query passages(core, R"(SELECT s.digest,lower(hex(s.digest)),s.carrier,s.scope,p.seq,p.body FROM ops_portable_scope s
-        JOIN ops_portable_extension_source p USING(digest))");
+    Query passages(core, R"(SELECT p.digest,lower(hex(p.digest)),s.carrier,s.scope,p.seq,p.body,s.digest
+        FROM ops_portable_extension_source p
+        LEFT JOIN ops_portable_scope s USING(digest)
+        ORDER BY p.digest,p.seq)");
     while (passages.next()) {
         check();
         const auto digHex = std::string(passages.text(1));
         if (passages.type(0) != SQLITE_BLOB || passages.bytes(0).size() != 32 || !validLowerHexDigest(digHex))
             fail(CoreErrorCode::RecoveryRequired, "Invalid scoped portable passage digest");
+        if (passages.null(6) || passages.type(2) != SQLITE_TEXT || passages.type(3) != SQLITE_BLOB)
+            fail(CoreErrorCode::RecoveryRequired, "Scoped portable passage is missing its source scope");
         const auto carrierName = passages.text(2);
         const auto passageCarrier = parseCarrier(carrierName);
         if (passages.type(4) != SQLITE_INTEGER)
             fail(CoreErrorCode::RecoveryRequired, "Invalid scoped portable passage sequence");
+        if (passages.type(5) != SQLITE_BLOB)
+            fail(CoreErrorCode::RecoveryRequired, "Invalid scoped portable passage body");
         const auto seq = passages.integer(4);
         Value scopeVal, passageBody;
         try {
@@ -749,14 +909,29 @@ void CheckpointInventory::collectPortable(const Database &core, std::string_view
         }
     }
 
+    if (Query(core, R"(SELECT 1 FROM ops_portable_proposal_record r
+            WHERE NOT EXISTS(SELECT 1 FROM ops_portable_proposal p
+                WHERE p.playlist_rid=r.playlist_rid AND p.digest=r.digest) LIMIT 1)").next())
+        fail(CoreErrorCode::RecoveryRequired, "Portable order proposal record has no proposal header");
+    if (Query(core, R"(SELECT 1 FROM ops_portable_proposal_carrier c
+            WHERE NOT EXISTS(SELECT 1 FROM ops_portable_proposal p
+                WHERE p.playlist_rid=c.playlist_rid AND p.digest=c.digest) LIMIT 1)").next())
+        fail(CoreErrorCode::RecoveryRequired, "Portable order proposal carrier has no proposal header");
+    if (Query(core, R"(SELECT 1 FROM ops_portable_proposal_segment g
+            WHERE NOT EXISTS(SELECT 1 FROM ops_portable_proposal p
+                WHERE p.playlist_rid=g.playlist_rid AND p.digest=g.digest) LIMIT 1)").next())
+        fail(CoreErrorCode::RecoveryRequired, "Portable order proposal segment has no proposal header");
+
     Query proposals(core, R"(SELECT i.public_id,lower(hex(p.digest)),p.header,p.retired,c.carrier,p.playlist_rid,
             p.digest,CASE WHEN g.segment IS NOT NULL THEN lower(hex(g.segment)) END,pl.kind,g.segment
-        FROM ops_portable_proposal p JOIN identity i ON i.rid=p.playlist_rid
-        JOIN playlist pl ON pl.playlist_rid=p.playlist_rid
+        FROM ops_portable_proposal p LEFT JOIN identity i ON i.rid=p.playlist_rid
+        LEFT JOIN playlist pl ON pl.playlist_rid=p.playlist_rid
         LEFT JOIN ops_portable_proposal_carrier c USING(playlist_rid,digest)
         LEFT JOIN ops_portable_proposal_segment g USING(playlist_rid,digest))");
     while (proposals.next()) {
         check();
+        if (proposals.null(0) || proposals.null(8))
+            fail(CoreErrorCode::RecoveryRequired, "Portable order proposal has no held playlist");
         const auto playlistId = std::string(proposals.text(0));
         const auto digestHex = std::string(proposals.text(1));
         if (proposals.type(6) != SQLITE_BLOB || proposals.bytes(6).size() != 32 || !validLowerHexDigest(digestHex))
@@ -915,13 +1090,19 @@ void CheckpointInventory::section(Side side, std::string_view id, RecordKind kin
 
 void CheckpointInventory::collectSections(const Database &core, const Check &check)
 {
+    if (Query(core, R"(SELECT 1 FROM occurrence o
+            WHERE NOT EXISTS(SELECT 1 FROM playlist p WHERE p.playlist_rid=o.playlist_rid)
+               OR NOT EXISTS(SELECT 1 FROM identity i WHERE i.rid=o.occurrence_rid) LIMIT 1)").next())
+        fail(CoreErrorCode::RecoveryRequired, "Playlist occurrence references a missing playlist or identity");
     Query sections(core, R"(SELECT p.playlist_rid,i.public_id,p.retired,p.header,
         q.role,q.queue_key,q.name,q.current_index,q.play_next_index,q.source_kind,q.source_playlist,
         q.source_name,q.saved_at,q.ring_seq,q.radio_session,p.kind
-        FROM playlist p JOIN identity i ON i.rid=p.playlist_rid LEFT JOIN ops_queue_doc q USING(playlist_rid))");
+        FROM playlist p LEFT JOIN identity i ON i.rid=p.playlist_rid LEFT JOIN ops_queue_doc q USING(playlist_rid))");
     const auto isHeld = [&](std::string_view target) { return coreHoldsTarget(core, target); };
     while (sections.next()) {
         check();
+        if (sections.null(1))
+            fail(CoreErrorCode::RecoveryRequired, "Playlist row is missing its identity");
         const auto row = sections.integer(0);
         const auto id = sections.text(1);
         const bool retired = sections.integer(2);
@@ -1080,11 +1261,13 @@ void CheckpointInventory::collectRuntime(const Database &history, const Check &c
 
 void CheckpointInventory::collectTrust(const Database &core, const Check &check)
 {
-    Query rows(core, R"(SELECT i.public_id,t.basis FROM principal_trust t JOIN identity i ON t.origin_rid=i.rid
+    Query rows(core, R"(SELECT i.public_id,t.basis FROM principal_trust t LEFT JOIN identity i ON t.origin_rid=i.rid
         ORDER BY i.public_id,t.basis LIMIT 16385)");
     Value::Array entries;
     while (rows.next()) {
         check();
+        if (rows.null(0))
+            fail(CoreErrorCode::RecoveryRequired, "Principal trust row is missing its origin identity");
         if (entries.size() == 16384) fail(CoreErrorCode::ResourceRefused, "Checkpoint trust inventory is too large");
         entries.emplace_back(Value::Array{});
         auto &pair = std::get<Value::Array>(entries.back().data);
@@ -1145,13 +1328,15 @@ void CheckpointInventory::capture(const PairedRead &read, CheckpointManifest &ma
             unsigned batch = 0;
             while (rows.next()) {
                 if (++batch % 256 == 0) check();
+                if (rows.null(3))
+                    fail(CoreErrorCode::RecoveryRequired, "Store holding is missing its identity row");
                 holding(recordKind(rows.text(0)), rows.text(1), rows.bytes(2));
             }
         };
-        records(core, R"(SELECT r.kind,i.public_id,r.body FROM record r
-            CROSS JOIN identity i ON i.rid=r.rid ORDER BY r.rid)");
-        records(history, R"(SELECT r.kind,i.public_id,r.body FROM history_record r
-            CROSS JOIN history_identity i ON i.rid=r.rid ORDER BY r.rid)");
+        records(core, R"(SELECT r.kind,i.public_id,r.body,i.rid FROM record r
+            LEFT JOIN identity i ON i.rid=r.rid ORDER BY r.rid)");
+        records(history, R"(SELECT r.kind,i.public_id,r.body,i.rid FROM history_record r
+            LEFT JOIN history_identity i ON i.rid=r.rid ORDER BY r.rid)");
         Query recoveryTable(history, "SELECT 1 FROM sqlite_master WHERE name='history_recovery_occurrence'");
         if (recoveryTable.next()) {
             Query witnesses(history, "SELECT listen,occurrence FROM history_recovery_occurrence ORDER BY listen");
@@ -1225,6 +1410,7 @@ void CheckpointInventory::resetPrevious()
     tx.commit();
     previousSection.clear();
     previousSectionKinds.clear();
+    previousSegmentArchiveManifests.clear();
     previousSeq = 0;
     previousSegment = 0;
     previousSectionId = 0;
@@ -1254,6 +1440,7 @@ void CheckpointInventory::begin(Carrier)
 {
     ++previousSegment;
     previousSection.clear();
+    previousSegmentArchiveManifests.clear();
     previousSectionRowSeq = 0;
 }
 
@@ -1319,35 +1506,30 @@ void CheckpointInventory::record(Carrier, RecordKind kind, const Value &body, By
         if (kind == Ext) {
             const auto extKind = textMember(body, "kind");
             if (extKind == checkpointArchiveManifestKind) {
-                const auto &about = items(member(body, "about"));
-                const auto *payload = member(body, "value");
-                const auto *retiredFlag = payload ? get<bool>(member(*payload, "retired")) : nullptr;
-                if (about.size() != 1 || !payload || !retiredFlag)
-                    fail(CoreErrorCode::RecoveryRequired, "Invalid archived section manifest in checkpoint");
-                const auto count = integerField(*payload, "count");
-                const auto snapshot = textMember(*payload, "snapshot");
-                const auto manifestGen = textMember(*payload, "generation");
-                if (count < 0 || snapshot.size() != 64 || manifestGen.empty())
-                    fail(CoreErrorCode::RecoveryRequired, "Invalid archived section manifest in checkpoint");
+                const auto parsed = validateArchiveManifest(body, CoreErrorCode::RecoveryRequired);
+                if (!previousSegmentArchiveManifests.insert(parsed.playlist).second)
+                    fail(CoreErrorCode::RecoveryRequired, "Duplicate archived section manifest in segment");
                 write(db, "INSERT OR REPLACE INTO archive_state VALUES(?1,?2,?3,?4,?5,?6)",
-                    Previous, asText(about[0]), RowId(*retiredFlag ? 1 : 0), count, snapshot, manifestGen);
+                    Previous, parsed.playlist, RowId(parsed.retired ? 1 : 0), RowId(parsed.count),
+                    parsed.snapshot, parsed.generation);
                 return;
             }
             if (extKind == checkpointArchiveRowKind) {
-                const auto &about = items(member(body, "about"));
-                const auto *payload = member(body, "value");
-                const auto *rowBody = payload ? get<Bytes>(member(*payload, "body")) : nullptr;
-                if (about.size() != 1 || !payload || !rowBody)
-                    fail(CoreErrorCode::RecoveryRequired, "Invalid archived section row in checkpoint");
-                const auto snapshot = textMember(*payload, "snapshot");
-                const auto recKind = textMember(*payload, "record");
-                const auto seq = integerField(*payload, "sequence");
+                std::string playlist;
+                std::optional<std::string> snapshot;
+                RecordKind recKind = Ext;
+                RowId seq = 0;
+                Bytes rowBody;
+                validateArchiveRowFields(body, playlist, snapshot, recKind, seq, rowBody,
+                    CoreErrorCode::RecoveryRequired);
+                const auto recName = recordName(recKind);
                 write(db, "INSERT OR IGNORE INTO archive_row VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                    Previous, asText(about[0]), snapshot, recKind, seq, ByteView(*rowBody), raw);
-                if (!member(*payload, "snapshot")) {
+                    Previous, playlist, snapshot ? std::string_view(*snapshot) : std::string_view{},
+                    recName, seq, ByteView(rowBody), raw);
+                if (!snapshot) {
                     write(db, "INSERT INTO prev_legacy_archive_row VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                        ++previousLegacyArchivePos, previousSegment, asText(about[0]), recKind, seq,
-                        ByteView(*rowBody), raw);
+                        ++previousLegacyArchivePos, previousSegment, playlist, recName, seq,
+                        ByteView(rowBody), raw);
                 }
                 return;
             }
@@ -1884,8 +2066,7 @@ bool CheckpointInventory::compareAdvance(const std::function<bool()> &cancelled)
     if (Query(db, R"(SELECT 1 FROM fact old WHERE old.side=1
         AND old.ext<>'org.muzaiten.recovery-retired-section-row/1'
         AND old.ext<>'org.muzaiten.recovery-section-archive/1'
-        AND old.ext<>'org.muzaiten.recovery-historical-section/1'
-        AND old.ext<>'org.muzaiten.recovery-portable-inert-extension/1' AND NOT EXISTS
+        AND old.ext<>'org.muzaiten.recovery-historical-section/1' AND NOT EXISTS
         (SELECT 1 FROM fact cur WHERE cur.side=0 AND cur.kind=old.kind AND cur.key=old.key) LIMIT 1)").next() ||
         Query(db, R"(SELECT 1 FROM section old WHERE old.side=1 AND old.kind=18 AND NOT EXISTS
         (SELECT 1 FROM section cur WHERE cur.side=0 AND cur.id=old.id AND cur.kind=18) LIMIT 1)").next())

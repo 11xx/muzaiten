@@ -29,6 +29,14 @@ struct InertExtensionRecord {
     musicdata::Bytes body;
 };
 
+struct ParsedArchiveManifest {
+    std::string playlist;
+    bool retired = false;
+    std::uint64_t count = 0;
+    std::string snapshot;
+    std::string generation;
+};
+
 bool validLowerHexDigest(std::string_view text);
 musicdata::Carrier strictCarrierValue(RowId raw, bool allowMhm,
     CoreErrorCode errorCode = CoreErrorCode::RecoveryRequired);
@@ -38,6 +46,11 @@ musicdata::Carrier validateInertExtensionRecord(const InertExtensionRecord &reco
     musicdata::Value &decodedBody, CoreErrorCode errorCode = CoreErrorCode::RecoveryRequired);
 void validateRecoveryPassageFields(musicdata::Carrier format, RowId sequence, const musicdata::Value &scope,
     const musicdata::Value &body, CoreErrorCode errorCode = CoreErrorCode::RecoveryRequired);
+ParsedArchiveManifest validateArchiveManifest(const musicdata::Value &ext,
+    CoreErrorCode errorCode = CoreErrorCode::RecoveryRequired);
+void validateArchiveRowFields(const musicdata::Value &ext, std::string &playlist,
+    std::optional<std::string> &snapshot, musicdata::RecordKind &recKind, RowId &seq,
+    musicdata::Bytes &rowBody, CoreErrorCode errorCode = CoreErrorCode::RecoveryRequired);
 
 std::map<std::string, std::vector<InertExtensionRecord>> loadInertExtensionsById(const Database &core,
     const std::function<void()> &check);
@@ -104,6 +117,7 @@ private:
     Database db;
     std::string previousSection;
     std::map<std::string, std::string> previousSectionKinds;
+    std::set<std::string> previousSegmentArchiveManifests;
     RowId previousSeq = 0;
     RowId previousSegment = 0;
     RowId previousSectionId = 0;

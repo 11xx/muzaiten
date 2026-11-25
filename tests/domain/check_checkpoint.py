@@ -4232,10 +4232,33 @@ def retired_section_lineage_and_archive_integrity(root):
         env=dict(os.environ, MUZAITEN_STATE_ROOT=str(f49_used.profile)),
     ))
     f49_new_gen = f49_act["installed"]["installation"]
-    with closing(sqlite3.connect(f49_used.profile / "data" / "generations" / f49_new_gen / "core.sqlite")) as db:
+    with closing(sqlite3.connect(f"{core_path(f49_used).as_uri()}?mode=ro", uri=True)) as prior_db:
+        assert prior_db.execute(
+            "SELECT count(*) FROM ops_portable_occurrence_owner WHERE substr(hex(id),1,22) <> hex('occurrence_')"
+        ).fetchone()[0] == 0
+        f49_prior_owners = set(prior_db.execute(
+            "SELECT oi.public_id, pi.public_id FROM occurrence o "
+            "JOIN identity oi ON oi.rid=o.occurrence_rid JOIN identity pi ON pi.rid=o.playlist_rid"
+        ).fetchall())
+        f49_prior_owners |= set(prior_db.execute("SELECT id, owner FROM ops_portable_occurrence_owner").fetchall())
+    with closing(sqlite3.connect(f"{core_path(f49_indep).as_uri()}?mode=ro", uri=True)) as src_db:
+        f49_src_owners = set(src_db.execute(
+            "SELECT oi.public_id, pi.public_id FROM occurrence o "
+            "JOIN identity oi ON oi.rid=o.occurrence_rid JOIN identity pi ON pi.rid=o.playlist_rid"
+        ).fetchall())
+        f49_src_owners |= set(src_db.execute("SELECT id, owner FROM ops_portable_occurrence_owner").fetchall())
+    with closing(sqlite3.connect(
+        f"{(f49_used.profile / 'data' / 'generations' / f49_new_gen / 'core.sqlite').as_uri()}?mode=ro",
+        uri=True,
+    )) as db:
         assert sorted(decode_cbor(b)["id"] for (b,) in db.execute(
             "SELECT body FROM ops_portable_inert WHERE kind='proposal'"
         )) == expected_f45_props
+        assert db.execute(
+            "SELECT count(*) FROM ops_portable_occurrence_owner WHERE substr(hex(id),1,22) <> hex('occurrence_')"
+        ).fetchone()[0] == 0
+        f49_act_owners = set(db.execute("SELECT id, owner FROM ops_portable_occurrence_owner").fetchall())
+        assert f49_act_owners == (f49_prior_owners | f49_src_owners), (f49_act_owners, f49_prior_owners | f49_src_owners)
     f49_new_ckpt = base_dir / "f49-activated-ckpt"
     f49_new_ckpt.mkdir(mode=0o700)
     f49_new_env = dict(os.environ, MUZAITEN_STATE_ROOT=str(f49_used.profile), MUZAITEN_STORE_GENERATION=f49_new_gen)
@@ -4638,6 +4661,476 @@ def retired_section_lineage_and_archive_integrity(root):
         f55_app.write("compact", status=1, contains=expected_err)
         inspect_lone_core(f55_app, f55_mut, f"f55-{case_name}-core", status=1, contains=expected_err)
         inspect_lone_history(f55_app, f55_mut, f"f55-{case_name}-hist", status=1, contains=expected_err)
+
+    # 56. Activation retains listen-referenced occurrences carried in divergent
+    # prior playlists (with remapped source coordinates), preserves valid
+    # occurrence ownership when copying existing prior proposals, and refuses
+    # activation if a standard or recovery listen witness targets an absent
+    # occurrence.
+    f56_pl = make_id("playlist", 560)
+    f56_occ_12 = make_id("occurrence", 561)
+    f56_occ_77 = make_id("occurrence", 562)
+    f56_rev_1 = make_id("revision", 561)
+    f56_rev_2 = make_id("revision", 562)
+
+    def make_f56_mlb(tag, num, rev, occ_id, src_entry):
+        path = base_dir / f"{tag}.mlb"
+        gen = make_id("generation", num)
+        head = {
+            "format": "mlb", "version": 1, "draft": 4, "profile": "private",
+            "generation": gen, "origin": "origin_00000000000000000000000001",
+            "created_at": num * 100,
+            "coverage": {"current_state": "complete", "causal_history": "partial"},
+            "inventory": {"listeners": [], "histories": [], "playlists": [f56_pl], "collections": []},
+        }
+        sec = {"kind": "playlist", "playlist": f56_pl, "revision": rev, "name": f"Pl {tag}", "sources": [src_entry]}
+        place = deepcopy(full_controls[0])
+        place["occurrence"]["id"] = occ_id
+        raw = "".join(
+            json.dumps(r, separators=(",", ":")) + "\n"
+            for r in [{"header": head}, rec_row, {"section": sec}, place]
+        ).encode()
+        dig = run(caller, path, "unused", "encode-mlb", input_bytes=raw).strip()
+        run(codec, path, "--profile", "muzaiten")
+        return path, dig, gen
+
+    f56_doc_used = make_f56_mlb("f56-used", 561, f56_rev_1, f56_occ_12, src_a)
+    f56_doc_src = make_f56_mlb("f56-src", 562, f56_rev_2, f56_occ_77, src_b)
+
+    f56_src_ckpt = base_dir / "f56-src-ckpt"
+    f56_src_ckpt.mkdir(mode=0o700)
+    f56_src = Installation(base_dir / "f56-src-prof", f56_src_ckpt)
+    assert imp(f56_src, f56_doc_src)["playlists"] == 1
+    f56_src_sum = f56_src.write()
+    f56_src_tip = point(f56_src_sum)
+
+    f56_used = new_app("f56-used")
+    assert imp(f56_used, f56_doc_used)["playlists"] == 1
+    # Also include an existing prior proposal so copying prior proposals checks
+    # occurrence ownership without dangling string views.
+    assert imp(f56_used, p38_other)["playlists"] == 1
+    assert imp(f56_used, p38_competing)["proposals"] == 1
+    f56_listen_id = f56_used.call("listen-place", f56_occ_12).strip()
+    assert f56_listen_id.startswith("listen_"), f56_listen_id
+    assert f56_used.write()["published"]
+
+    # Negative control: a prior recovery witness contradicting a standard listen
+    # (or referencing an absent occurrence) refuses activation before installing.
+    f56_bad_prof = base_dir / "f56-bad-witness-prof"
+    shutil.copytree(f56_used.profile, f56_bad_prof, ignore=shutil.ignore_patterns("*.lock"))
+    make_private_tree(f56_bad_prof)
+    with closing(sqlite3.connect(f56_bad_prof / "data" / "generations" / f56_used.generation / "history.sqlite")) as hdb:
+        with hdb:
+            hdb.execute(
+                "INSERT INTO history_recovery_occurrence VALUES(?, ?)",
+                (f56_listen_id, make_id("occurrence", 569)),
+            )
+        hdb.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    run(caller, f56_bad_prof, f56_used.generation, "append")
+    run(
+        ctl, "checkpoint", "activate", f56_src_ckpt, *lineage(f56_src_sum),
+        f56_src_tip["generation"], f56_src_tip["sha256"],
+        f56_bad_prof, f56_used.generation, "op-f56-bad-witness",
+        "--own-library", "--keep-separate",
+        env=dict(os.environ, MUZAITEN_STATE_ROOT=str(f56_bad_prof)),
+        status=1, contains="contradictory occurrence witness",
+    )
+
+    # Also check a recovery witness on a listen with no standard occurrence
+    # pointing to an absent occurrence refuses activation cleanly.
+    f56_absent_prof = base_dir / "f56-absent-witness-prof"
+    shutil.copytree(f56_used.profile, f56_absent_prof, ignore=shutil.ignore_patterns("*.lock"))
+    make_private_tree(f56_absent_prof)
+    with closing(sqlite3.connect(f56_absent_prof / "data" / "generations" / f56_used.generation / "history.sqlite")) as hdb:
+        plain_listen = hdb.execute(
+            "SELECT i.public_id FROM history_record r JOIN history_identity i USING(rid) "
+            "WHERE r.kind='listen' AND i.public_id<>? LIMIT 1",
+            (f56_listen_id,),
+        ).fetchone()[0]
+        with hdb:
+            hdb.execute(
+                "INSERT INTO history_recovery_occurrence VALUES(?, ?)",
+                (plain_listen, make_id("occurrence", 569)),
+            )
+        hdb.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    run(caller, f56_absent_prof, f56_used.generation, "append")
+    run(
+        ctl, "checkpoint", "activate", f56_src_ckpt, *lineage(f56_src_sum),
+        f56_src_tip["generation"], f56_src_tip["sha256"],
+        f56_absent_prof, f56_used.generation, "op-f56-absent-witness",
+        "--own-library", "--keep-separate",
+        env=dict(os.environ, MUZAITEN_STATE_ROOT=str(f56_absent_prof)),
+        status=1, contains="absent from the checkpoint",
+    )
+
+    make_private_tree(f56_used.profile)
+    f56_act = json.loads(run(
+        ctl, "checkpoint", "activate", f56_src_ckpt, *lineage(f56_src_sum),
+        f56_src_tip["generation"], f56_src_tip["sha256"],
+        f56_used.profile, f56_used.generation, "op-f56-act",
+        "--own-library", "--keep-separate",
+        env=dict(os.environ, MUZAITEN_STATE_ROOT=str(f56_used.profile)),
+    ))
+    f56_new_gen = f56_act["installed"]["installation"]
+    with closing(sqlite3.connect(f56_used.profile / "data" / "generations" / f56_new_gen / "core.sqlite")) as db:
+        assert db.execute(
+            "SELECT count(*) FROM ops_portable_occurrence_owner WHERE substr(hex(id),1,22) <> hex('occurrence_')"
+        ).fetchone()[0] == 0
+        owners = set(db.execute("SELECT id, owner FROM ops_portable_occurrence_owner").fetchall())
+        assert {(f56_occ_12, f56_pl), (f56_occ_77, f56_pl)} <= owners, owners
+        pl_rid = db.execute("SELECT rid FROM identity WHERE public_id=?", (f56_pl,)).fetchone()[0]
+        held_occs = [
+            (oid, cur, decode_cbor(body))
+            for oid, cur, body in db.execute(
+                "SELECT i.public_id, o.current, o.body FROM occurrence o "
+                "JOIN identity i ON i.rid=o.occurrence_rid WHERE o.playlist_rid=? "
+                "ORDER BY o.current DESC, o.place, i.public_id",
+                (pl_rid,),
+            )
+        ]
+        assert [(oid, cur) for oid, cur, _ in held_occs] == [(f56_occ_77, 1), (f56_occ_12, 0)], held_occs
+        hdr = decode_cbor(db.execute("SELECT header FROM playlist WHERE playlist_rid=?", (pl_rid,)).fetchone()[0])
+        sources = hdr["sources"]
+        assert sources == [src_b, src_a], sources
+        assert sources[held_occs[0][2]["source"]["source"]] == src_b
+        assert sources[held_occs[1][2]["source"]["source"]] == src_a
+
+    f56_new_ckpt = base_dir / "f56-act-ckpt"
+    f56_new_ckpt.mkdir(mode=0o700)
+    f56_new_env = dict(os.environ, MUZAITEN_STATE_ROOT=str(f56_used.profile), MUZAITEN_STORE_GENERATION=f56_new_gen)
+    f56_adv = json.loads(run(ctl, "checkpoint", "advance", f56_new_ckpt, env=f56_new_env))
+    assert f56_adv["published"] and len(f56_adv["segments"]) == 1
+    f56_act_app = Installation.__new__(Installation)
+    f56_act_app.profile = f56_used.profile
+    f56_act_app.folder = f56_new_ckpt
+    f56_act_app.generation = f56_new_gen
+    f56_act_app.env = f56_new_env
+    for surv_fn, side in ((inspect_lone_core, "core"), (inspect_lone_history, "hist")):
+        rep = surv_fn(f56_act_app, f56_adv, f"f56-act-{side}")
+        assert rep["relation"] == "at_cut" and rep["changes"] == [], (side, rep)
+    f56_r1 = base_dir / "f56-act-r1"
+    f56_r1_res = restore_pair(f56_act_app, f56_adv, f56_r1, "op-f56-r1")
+    with closing(sqlite3.connect(f56_r1 / "data" / "generations" / f56_r1_res["installed"]["installation"] / "core.sqlite")) as db:
+        pl_rid = db.execute("SELECT rid FROM identity WHERE public_id=?", (f56_pl,)).fetchone()[0]
+        assert db.execute(
+            "SELECT i.public_id, o.current FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid "
+            "WHERE o.playlist_rid=? ORDER BY o.current DESC, o.place, i.public_id",
+            (pl_rid,),
+        ).fetchall() == [(f56_occ_77, 1), (f56_occ_12, 0)]
+
+    # 57. Activation at equal revision and current order reconciles compatible
+    # full history from the prior playlist into the installed playlist and
+    # preserves incompatible full history as a validated proposal.
+    f57_full_doc = make_mlb("f57-full", 570, active_section, full_controls, shared=shared_rec)
+    f57_hl_compat_sec = {k: v for k, v in active_section.items() if k != "history"}
+    f57_hl_compat_doc = make_mlb("f57-hl-compat", 571, f57_hl_compat_sec, full_controls[:1], shared=shared_rec)
+    f57_hl_incomp_sec = dict(f57_hl_compat_sec, sources=[src_b])
+    f57_hl_incomp_doc = make_mlb("f57-hl-incomp", 572, f57_hl_incomp_sec, full_controls[:1], shared=shared_rec)
+
+    f57_used = new_app("f57-used")
+    assert imp(f57_used, f57_full_doc)["playlists"] == 1
+    assert f57_used.write()["published"]
+
+    # (a) Compatible historyless source reconciles all 8 prior control rows.
+    f57_compat_ckpt = base_dir / "f57-compat-src-ckpt"
+    f57_compat_ckpt.mkdir(mode=0o700)
+    f57_compat_src = Installation(base_dir / "f57-compat-src-prof", f57_compat_ckpt)
+    assert imp(f57_compat_src, f57_hl_compat_doc)["playlists"] == 1
+    f57_compat_sum = f57_compat_src.write()
+    f57_compat_tip = point(f57_compat_sum)
+
+    f57_used_compat = base_dir / "f57-used-compat-prof"
+    shutil.copytree(f57_used.profile, f57_used_compat, ignore=shutil.ignore_patterns("*.lock"))
+    make_private_tree(f57_used_compat)
+    f57_act_compat = json.loads(run(
+        ctl, "checkpoint", "activate", f57_compat_ckpt, *lineage(f57_compat_sum),
+        f57_compat_tip["generation"], f57_compat_tip["sha256"],
+        f57_used_compat, f57_used.generation, "op-f57-compat",
+        "--own-library", "--keep-separate",
+        env=dict(os.environ, MUZAITEN_STATE_ROOT=str(f57_used_compat)),
+    ))
+    f57_compat_gen = f57_act_compat["installed"]["installation"]
+    with closing(sqlite3.connect(f57_used_compat / "data" / "generations" / f57_compat_gen / "core.sqlite")) as db:
+        assert db.execute(
+            "SELECT count(*) FROM ops_portable_occurrence_owner WHERE substr(hex(id),1,22) <> hex('occurrence_')"
+        ).fetchone()[0] == 0
+        pl_rid = db.execute("SELECT rid FROM identity WHERE public_id=?", (playlist_id,)).fetchone()[0]
+        hdr = decode_cbor(db.execute("SELECT header FROM playlist WHERE playlist_rid=?", (pl_rid,)).fetchone()[0])
+        assert hdr.get("history") == "full", hdr
+        ctrl_rows = db.execute(
+            "SELECT kind, record_id FROM playlist_history WHERE playlist_rid=? ORDER BY seq", (pl_rid,)
+        ).fetchall()
+        assert len(ctrl_rows) == 8 and ("version", ver_1) in ctrl_rows, ctrl_rows
+        assert db.execute(
+            "SELECT count(*) FROM ops_portable_proposal WHERE playlist_rid=?", (pl_rid,)
+        ).fetchone()[0] == 0
+    f57_compat_adv_dir = base_dir / "f57-compat-adv-ckpt"
+    f57_compat_adv_dir.mkdir(mode=0o700)
+    f57_compat_env = dict(os.environ, MUZAITEN_STATE_ROOT=str(f57_used_compat), MUZAITEN_STORE_GENERATION=f57_compat_gen)
+    f57_compat_adv = json.loads(run(ctl, "checkpoint", "advance", f57_compat_adv_dir, env=f57_compat_env))
+    assert f57_compat_adv["published"] and len(f57_compat_adv["segments"]) == 1
+    f57_compat_app = Installation.__new__(Installation)
+    f57_compat_app.profile = f57_used_compat
+    f57_compat_app.folder = f57_compat_adv_dir
+    f57_compat_app.generation = f57_compat_gen
+    f57_compat_app.env = f57_compat_env
+    assert any(v["id"] == ver_1 for v in records(f57_compat_app.dump(f57_compat_adv), "version"))
+    for surv_fn, side in ((inspect_lone_core, "core"), (inspect_lone_history, "hist")):
+        rep = surv_fn(f57_compat_app, f57_compat_adv, f"f57-compat-{side}")
+        assert rep["relation"] == "at_cut" and rep["changes"] == [], (side, rep)
+    f57_compat_r1 = base_dir / "f57-compat-r1"
+    f57_compat_r1_res = restore_pair(f57_compat_app, f57_compat_adv, f57_compat_r1, "op-f57-compat-r1")
+    with closing(sqlite3.connect(
+        f57_compat_r1 / "data" / "generations" / f57_compat_r1_res["installed"]["installation"] / "core.sqlite"
+    )) as db:
+        pl_rid = db.execute("SELECT rid FROM identity WHERE public_id=?", (playlist_id,)).fetchone()[0]
+        assert db.execute("SELECT count(*) FROM playlist_history WHERE playlist_rid=?", (pl_rid,)).fetchone()[0] == 8
+
+    # (b) Incompatible source table at equal revision/order preserves the prior
+    # full history as a validated portable order proposal.
+    f57_incomp_ckpt = base_dir / "f57-incomp-src-ckpt"
+    f57_incomp_ckpt.mkdir(mode=0o700)
+    f57_incomp_src = Installation(base_dir / "f57-incomp-src-prof", f57_incomp_ckpt)
+    assert imp(f57_incomp_src, f57_hl_incomp_doc)["playlists"] == 1
+    f57_incomp_sum = f57_incomp_src.write()
+    f57_incomp_tip = point(f57_incomp_sum)
+
+    f57_used_incomp = base_dir / "f57-used-incomp-prof"
+    shutil.copytree(f57_used.profile, f57_used_incomp, ignore=shutil.ignore_patterns("*.lock"))
+    make_private_tree(f57_used_incomp)
+    f57_act_incomp = json.loads(run(
+        ctl, "checkpoint", "activate", f57_incomp_ckpt, *lineage(f57_incomp_sum),
+        f57_incomp_tip["generation"], f57_incomp_tip["sha256"],
+        f57_used_incomp, f57_used.generation, "op-f57-incomp",
+        "--own-library", "--keep-separate",
+        env=dict(os.environ, MUZAITEN_STATE_ROOT=str(f57_used_incomp)),
+    ))
+    f57_incomp_gen = f57_act_incomp["installed"]["installation"]
+    with closing(sqlite3.connect(f57_used_incomp / "data" / "generations" / f57_incomp_gen / "core.sqlite")) as db:
+        assert db.execute(
+            "SELECT count(*) FROM ops_portable_occurrence_owner WHERE substr(hex(id),1,22) <> hex('occurrence_')"
+        ).fetchone()[0] == 0
+        pl_rid = db.execute("SELECT rid FROM identity WHERE public_id=?", (playlist_id,)).fetchone()[0]
+        prop_rows = [
+            (k, decode_cbor(b).get("id"))
+            for k, b in db.execute(
+                "SELECT kind, body FROM ops_portable_proposal_record WHERE playlist_rid=? ORDER BY seq", (pl_rid,)
+            )
+        ]
+        assert len(prop_rows) == 10 and ("version", ver_1) in prop_rows, prop_rows
+    f57_incomp_adv_dir = base_dir / "f57-incomp-adv-ckpt"
+    f57_incomp_adv_dir.mkdir(mode=0o700)
+    f57_incomp_env = dict(os.environ, MUZAITEN_STATE_ROOT=str(f57_used_incomp), MUZAITEN_STORE_GENERATION=f57_incomp_gen)
+    f57_incomp_adv = json.loads(run(ctl, "checkpoint", "advance", f57_incomp_adv_dir, env=f57_incomp_env))
+    assert f57_incomp_adv["published"] and len(f57_incomp_adv["segments"]) == 1
+    f57_incomp_app = Installation.__new__(Installation)
+    f57_incomp_app.profile = f57_used_incomp
+    f57_incomp_app.folder = f57_incomp_adv_dir
+    f57_incomp_app.generation = f57_incomp_gen
+    f57_incomp_app.env = f57_incomp_env
+    for surv_fn, side in ((inspect_lone_core, "core"), (inspect_lone_history, "hist")):
+        rep = surv_fn(f57_incomp_app, f57_incomp_adv, f"f57-incomp-{side}")
+        assert rep["relation"] == "at_cut" and rep["changes"] == [], (side, rep)
+
+    # 58. Losing a previously protected inert configuration while its active
+    # namesake survives is refused immediately on advance and on 16-segment
+    # rollover, keeping the verified chain intact and restorable, while intact
+    # 16-segment rollover preserves both bodies.
+    f58_app = new_app("f58-rollover-inert")
+    assert imp(f58_app, f51_cfg_doc)["playlists"] == 1
+    assert imp(f58_app, f51_act_doc)["playlists"] == 1
+    f58_seg1 = f58_app.write()
+    assert f58_seg1["published"] and len(f58_seg1["segments"]) == 1
+
+    # Immediate advance refusal on a copy that loses the inert config row.
+    f58_imm_prof = base_dir / "f58-imm-prof"
+    f58_imm_ckpt = base_dir / "f58-imm-ckpt"
+    shutil.copytree(f58_app.profile, f58_imm_prof, ignore=shutil.ignore_patterns("*.lock"))
+    shutil.copytree(f58_app.folder, f58_imm_ckpt, symlinks=True)
+    make_private_tree(f58_imm_prof)
+    f58_imm = Installation.__new__(Installation)
+    f58_imm.profile = f58_imm_prof
+    f58_imm.folder = f58_imm_ckpt
+    f58_imm.generation = f58_app.generation
+    f58_imm.env = dict(os.environ, MUZAITEN_STATE_ROOT=str(f58_imm_prof), MUZAITEN_STORE_GENERATION=f58_imm.generation)
+    with closing(sqlite3.connect(core_path(f58_imm))) as db:
+        with db:
+            assert db.execute("DELETE FROM ops_portable_inert WHERE kind='ext'").rowcount == 1
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    f58_imm.call("append")
+    f58_imm.write(status=1, contains="lost previously protected holdings")
+    assert len(f58_imm.verify(f58_seg1)["segments"]) == 1
+
+    # Cleanly advance to 16 segments with both bodies intact, then test both
+    # intact rollover (succeeds, preserves both) and lost-inert rollover
+    # (refuses and keeps the 16-segment verified chain restorable).
+    f58_cur = f58_seg1
+    for depth in range(2, 17):
+        f58_app.call("append")
+        f58_cur = f58_app.write()
+        assert f58_cur["published"] and len(f58_cur["segments"]) == depth
+
+    f58_lost_prof = base_dir / "f58-lost-roll-prof"
+    f58_lost_ckpt = base_dir / "f58-lost-roll-ckpt"
+    shutil.copytree(f58_app.profile, f58_lost_prof, ignore=shutil.ignore_patterns("*.lock"))
+    shutil.copytree(f58_app.folder, f58_lost_ckpt, symlinks=True)
+    make_private_tree(f58_lost_prof)
+    f58_lost = Installation.__new__(Installation)
+    f58_lost.profile = f58_lost_prof
+    f58_lost.folder = f58_lost_ckpt
+    f58_lost.generation = f58_app.generation
+    f58_lost.env = dict(os.environ, MUZAITEN_STATE_ROOT=str(f58_lost_prof), MUZAITEN_STORE_GENERATION=f58_lost.generation)
+    with closing(sqlite3.connect(core_path(f58_lost))) as db:
+        with db:
+            assert db.execute("DELETE FROM ops_portable_inert WHERE kind='ext'").rowcount == 1
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    f58_lost.call("append")
+    f58_lost.call("rollover", f58_lost.folder, status=1, contains="lost previously protected holdings")
+    f58_still_16 = f58_lost.verify(f58_cur)
+    assert len(f58_still_16["segments"]) == 16
+    f58_lost_r1 = base_dir / "f58-lost-r1"
+    f58_lost_r1_res = restore_pair(f58_lost, f58_still_16, f58_lost_r1, "op-f58-lost-r1")
+    assert_f51_both_held(
+        f58_lost_r1 / "data" / "generations" / f58_lost_r1_res["installed"]["installation"] / "core.sqlite",
+        "f58-lost-preserved-16",
+    )
+
+    f58_app.call("append")
+    assert f58_app.call("rollover", f58_app.folder).strip() == "published 1"
+    f58_rolled = f58_app.verify(f58_seg1)
+    assert len(f58_rolled["segments"]) == 1
+    for surv_fn, side in ((inspect_lone_core, "core"), (inspect_lone_history, "hist")):
+        rep = surv_fn(f58_app, f58_rolled, f"f58-rolled-{side}")
+        assert rep["relation"] == "at_cut" and rep["changes"] == [], (side, rep)
+    f58_ok_r1 = base_dir / "f58-ok-r1"
+    f58_ok_r1_res = restore_pair(f58_app, f58_rolled, f58_ok_r1, "op-f58-ok-r1")
+    assert_f51_both_held(
+        f58_ok_r1 / "data" / "generations" / f58_ok_r1_res["installed"]["installation"] / "core.sqlite",
+        "f58-intact-rolled",
+    )
+
+    # 59. Carrier-invalid scoped passage coordinates (playlist or selection on
+    # MLB, or non-origin ID kind in origin) are refused identically by capture,
+    # own restore, compaction, lone-Core inspection, and lone-History inspection.
+    for case_name, expected_err in (
+        ("mlb-playlist-scope", "Invalid catalogue source coordinates"),
+        ("mlb-selection-scope", "Invalid recovery passage scope"),
+        ("bad-origin-kind", "ID-KIND"),
+    ):
+        f59_app = new_app(f"f59-{case_name}")
+        assert imp(f59_app, f47_doc)["playlists"] == 1
+        f59_ck = f59_app.write()
+
+        def mutate_scope_coord(rows, mode=case_name):
+            out = []
+            found = False
+            for row in rows:
+                ext = row.get("ext", {})
+                if not found and ext.get("kind") == "org.muzaiten.recovery-portable-passage/1":
+                    found = True
+                    row = deepcopy(row)
+                    scope = row["ext"]["value"]["scope"]
+                    if mode == "mlb-playlist-scope":
+                        scope["playlist"] = playlist_id
+                    elif mode == "mlb-selection-scope":
+                        scope["selection"] = {"histories": [], "listeners": []}
+                    elif mode == "bad-origin-kind":
+                        scope["origin"] = playlist_id
+                out.append(row)
+            assert found
+            return sort_ext_rows(out)
+
+        f59_mut = rewrite_tip(f59_app, f59_ck, mutate_scope_coord)
+        f59_dest = base_dir / f"f59-{case_name}-refused"
+        restore_pair(f59_app, f59_mut, f59_dest, f"op-f59-{case_name}", status=1, contains=expected_err)
+        assert not (f59_dest / "data" / "generations").exists()
+        f59_app.write("compact", status=1, contains=expected_err)
+        inspect_lone_core(f59_app, f59_mut, f"f59-{case_name}-core", status=1, contains=expected_err)
+        inspect_lone_history(f59_app, f59_mut, f"f59-{case_name}-hist", status=1, contains=expected_err)
+
+    f59_cap = new_app("f59-capture-mlb-playlist")
+    assert imp(f59_cap, f47_doc)["playlists"] == 1
+    with closing(sqlite3.connect(core_path(f59_cap))) as db:
+        row = db.execute("SELECT digest, scope FROM ops_portable_scope WHERE carrier='mlb'").fetchone()
+        assert row is not None
+        bad_scope = decode_cbor(row[1])
+        bad_scope["playlist"] = playlist_id
+        with db:
+            db.execute("UPDATE ops_portable_scope SET scope=? WHERE digest=?", (encode_cbor_val(bad_scope), row[0]))
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    f59_cap.write(status=1, contains="Invalid catalogue source coordinates")
+
+    # 60. Capture refuses an ops_portable_extension_source row whose digest no
+    # longer joins ops_portable_scope (both short malformed digest and valid-length
+    # missing scope digest) and refuses orphaned proposal records.
+    for case_name, sql, expected_err in (
+        ("orphan-short-dig",
+         "PRAGMA foreign_keys=OFF; UPDATE ops_portable_extension_source SET digest=X'01';",
+         "Invalid scoped portable passage digest"),
+        ("orphan-missing-scope",
+         "PRAGMA foreign_keys=OFF; UPDATE ops_portable_extension_source SET digest=unhex('0000000000000000000000000000000000000000000000000000000000000001');",
+         "missing its source scope"),
+    ):
+        f60_app = new_app(f"f60-{case_name}")
+        assert imp(f60_app, f47_doc)["playlists"] == 1
+        with closing(sqlite3.connect(core_path(f60_app))) as db:
+            db.executescript(sql)
+            db.commit()
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        f60_app.write(status=1, contains=expected_err)
+
+    f60_prop = new_app("f60-orphan-proposal-row")
+    assert imp(f60_prop, p38_other)["playlists"] == 1
+    assert imp(f60_prop, p38_competing)["proposals"] == 1
+    with closing(sqlite3.connect(core_path(f60_prop))) as db:
+        db.executescript(
+            "PRAGMA foreign_keys=OFF; "
+            "UPDATE ops_portable_proposal_record SET digest=X'01';"
+        )
+        db.commit()
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    f60_prop.write(status=1, contains="no proposal header")
+
+    # 61. Malformed value.generation and duplicate per-segment
+    # recovery-section-archive/1 manifests are refused with parity across own
+    # restore, compaction, lone-Core inspection, and lone-History inspection.
+    for case_name, expected_err in (
+        ("bad-gen-kind", "ID-KIND"),
+        ("dup-manifest", "Duplicate archived section manifest in segment"),
+    ):
+        f61_app = new_app(f"f61-{case_name}")
+        assert imp(f61_app, seg_first, seg_second, seg_last)["playlists"] == 1
+        f61_ck = f61_app.write()
+        assert f61_ck["published"] and len(f61_ck["segments"]) == 1
+
+        def mutate_archive_manifest(rows, mode=case_name):
+            out = []
+            found = False
+            for row in rows:
+                ext = row.get("ext", {})
+                if not found and ext.get("kind") == "org.muzaiten.recovery-section-archive/1":
+                    found = True
+                    if mode == "bad-gen-kind":
+                        row = deepcopy(row)
+                        row["ext"]["value"]["generation"] = playlist_id
+                        out.append(row)
+                    elif mode == "dup-manifest":
+                        out.append(row)
+                        dup = deepcopy(row)
+                        dup["ext"]["value"]["generation"] = make_id("generation", 619)
+                        out.append(dup)
+                else:
+                    out.append(row)
+            assert found
+            return sort_ext_rows(out)
+
+        f61_mut = rewrite_tip(f61_app, f61_ck, mutate_archive_manifest)
+        f61_dest = base_dir / f"f61-{case_name}-refused"
+        restore_pair(f61_app, f61_mut, f61_dest, f"op-f61-{case_name}", status=1, contains=expected_err)
+        assert not (f61_dest / "data" / "generations").exists()
+        f61_app.write("compact", status=1, contains=expected_err)
+        inspect_lone_core(f61_app, f61_mut, f"f61-{case_name}-core", status=1, contains=expected_err)
+        inspect_lone_history(f61_app, f61_mut, f"f61-{case_name}-hist", status=1, contains=expected_err)
 
     print("Verified archive manifests, historical contexts, listen witnesses, source provenance, batched import retention, history refinement, empty retirements, and full-history native reorder")
 

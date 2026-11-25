@@ -190,37 +190,22 @@ ArchiveRestoreResult restoreSectionArchives(const Database &db, const PortableSt
             const auto kindName = textMember(ext, "kind");
             const auto segment = rows.integer(1);
             if (kindName == archiveManifestKind) {
-                const auto playlist = std::string(owner(ext, "playlist"));
-                if (textMember(ext, "class") != "private")
-                    fail(CoreErrorCode::Rejected, "Invalid archived section manifest class");
-                const auto &payload = mapMember(ext, "value");
-                const auto *retiredFlag = get<bool>(member(payload, "retired"));
-                if (!retiredFlag) fail(CoreErrorCode::Rejected, "Invalid archived section manifest state");
-                const auto count = integer(payload, "count");
-                if (count < 0) fail(CoreErrorCode::Rejected, "Invalid archived section manifest count");
-                (void)digest(payload, "snapshot");
-                const auto snapshot = std::string(requiredText(payload, "snapshot"));
-                const auto generation = requiredText(payload, "generation");
-                checkIdentity(generation, "generation");
-                if (const auto it = result.manifests.find(playlist);
+                const auto parsed = validateArchiveManifest(ext, CoreErrorCode::Rejected);
+                if (const auto it = result.manifests.find(parsed.playlist);
                     it != result.manifests.end() && it->second.segment == segment)
                     fail(CoreErrorCode::Rejected, "Duplicate archived section manifest in segment");
-                result.manifests[playlist] = {*retiredFlag, static_cast<std::uint64_t>(count), snapshot, segment};
+                result.manifests[parsed.playlist] = {parsed.retired, parsed.count, parsed.snapshot, segment};
             } else if (kindName == archiveKind) {
-                const auto playlist = std::string(owner(ext, "playlist"));
-                const auto &payload = mapMember(ext, "value");
-                const auto recKind = recordKind(requiredText(payload, "record"));
-                if (recKind != Occurrence && recKind != Former && (recKind < Version || recKind > Binding))
-                    fail(CoreErrorCode::Rejected, "Unknown archived section row kind");
-                const auto *raw = get<Bytes>(member(payload, "body"));
-                if (!raw) fail(CoreErrorCode::Rejected, "Invalid archived section row");
-                const auto seq = integer(payload, "sequence");
-                if (member(payload, "snapshot")) {
-                    (void)digest(payload, "snapshot");
-                    const auto snapshot = std::string(requiredText(payload, "snapshot"));
-                    snapshotRows[{playlist, snapshot}].insert({recKind, seq, *raw});
+                std::string playlist;
+                std::optional<std::string> snapshot;
+                RecordKind recKind = Ext;
+                RowId seq = 0;
+                Bytes raw;
+                validateArchiveRowFields(ext, playlist, snapshot, recKind, seq, raw, CoreErrorCode::Rejected);
+                if (snapshot) {
+                    snapshotRows[{playlist, *snapshot}].insert({recKind, seq, std::move(raw)});
                 } else {
-                    legacyRows.push_back({playlist, recKind, seq, *raw, segment});
+                    legacyRows.push_back({playlist, recKind, seq, std::move(raw), segment});
                 }
             }
         }
@@ -1507,24 +1492,29 @@ void mergeCoreRecordsFrom(const Database &target, const Database &priorCore, std
 
     std::set<RowId> scopedExtRids;
     if (hasTable(priorCore, "ops_portable_scope") && hasTable(priorCore, "ops_portable_extension_source")) {
-        Query scoped(priorCore, R"(SELECT s.digest,s.carrier,s.scope,e.seq,e.ext_rid,e.body
-            FROM ops_portable_extension_source e JOIN ops_portable_scope s USING(digest)
-            ORDER BY s.digest,e.seq)");
+        Query scoped(priorCore, R"(SELECT e.digest,s.carrier,s.scope,e.seq,e.ext_rid,e.body,s.digest
+            FROM ops_portable_extension_source e
+            LEFT JOIN ops_portable_scope s USING(digest)
+            ORDER BY e.digest,e.seq)");
         while (scoped.next()) {
             checkCancelled(stop);
+            const auto scopeDigest = scoped.bytes(0);
+            if (scoped.type(0) != SQLITE_BLOB || scopeDigest.size() != 32)
+                fail(CoreErrorCode::RecoveryRequired, "Prior scoped extension has an invalid source digest");
+            if (scoped.null(6) || scoped.type(1) != SQLITE_TEXT || scoped.type(2) != SQLITE_BLOB)
+                fail(CoreErrorCode::RecoveryRequired, "Prior scoped extension is missing its source scope");
+            if (scoped.type(3) != SQLITE_INTEGER)
+                fail(CoreErrorCode::RecoveryRequired, "Prior scoped extension has an invalid sequence");
+            if (scoped.type(5) != SQLITE_BLOB)
+                fail(CoreErrorCode::RecoveryRequired, "Prior scoped extension has an invalid body");
             const auto raw = scoped.bytes(5);
             const auto body = decodeRecord(raw);
             if (portableConfiguration(body)) continue;
             scopedExtRids.insert(scoped.integer(4));
-            const auto scopeDigest = scoped.bytes(0);
-            if (scoped.type(0) != SQLITE_BLOB || scopeDigest.size() != 32)
-                fail(CoreErrorCode::RecoveryRequired, "Prior scoped extension has an invalid source digest");
             const auto carrierName = scoped.text(1);
             const auto scopeBytes = scoped.bytes(2);
             const auto scopeMap = decodeRecord(scopeBytes);
             const auto format = carrier(carrierName);
-            if (scoped.type(3) != SQLITE_INTEGER)
-                fail(CoreErrorCode::RecoveryRequired, "Prior scoped extension has an invalid sequence");
             const auto seq = scoped.integer(3);
             validateRecoveryPassageFields(format, seq, scopeMap, body, CoreErrorCode::RecoveryRequired);
             write(target, "INSERT OR IGNORE INTO ops_portable_scope VALUES(?1,?2,?3)",
@@ -1597,7 +1587,600 @@ void mergeCoreRecordsFrom(const Database &target, const Database &priorCore, std
     }
 }
 
-void mergePriorPlaylistsAndQueues(const Database &db, const Database &priorCore, const PortableStop &stop)
+bool concreteVal(const Value *value)
+{
+    return value && !marked(value) && !std::holds_alternative<std::monostate>(value->data);
+}
+
+bool sameEncodedValue(const Value *left, const Value *right)
+{
+    return left && right ? encodeRecord(*left) == encodeRecord(*right) : left == right;
+}
+
+int historyDepthOf(const Value &header)
+{
+    const auto mode = textMember(header, "history");
+    return mode == "full" ? 2 : mode == "orders" ? 1 : 0;
+}
+
+std::set<std::string> collectListenReferencedOccurrences(const Database &priorHistory, const Database &db,
+    const std::function<void()> &checkStop)
+{
+    std::set<std::string> referenced;
+    constexpr std::string_view occKey = "occurrence";
+    const ByteView needle(reinterpret_cast<const std::uint8_t *>(occKey.data()), occKey.size());
+    const auto scanListens = [&](const Database &source) {
+        if (!hasTable(source, "history_record")) return;
+        Query listens(source, "SELECT body FROM history_record WHERE kind='listen'");
+        while (listens.next()) {
+            checkStop();
+            const auto raw = listens.bytes(0);
+            if (std::ranges::search(raw, needle).begin() == raw.end()) continue;
+            const auto body = decodeRecord(raw);
+            const auto *occVal = member(body, "occurrence");
+            if (!occVal || marked(occVal)) continue;
+            if (const auto occId = asText(*occVal); !occId.empty())
+                referenced.emplace(occId);
+        }
+    };
+    const auto scanRecovery = [&](const Database &source) {
+        if (!hasTable(source, "history_recovery_occurrence")) return;
+        Query rows(source, "SELECT occurrence FROM history_recovery_occurrence");
+        while (rows.next()) {
+            checkStop();
+            if (const auto occId = rows.text(0); !occId.empty())
+                referenced.emplace(occId);
+        }
+    };
+    scanListens(priorHistory);
+    scanRecovery(priorHistory);
+    // Attached History in the target database holds restored checkpoint listens.
+    {
+        Query listens(db, "SELECT body FROM history_record WHERE kind='listen'");
+        while (listens.next()) {
+            checkStop();
+            const auto raw = listens.bytes(0);
+            if (std::ranges::search(raw, needle).begin() == raw.end()) continue;
+            const auto body = decodeRecord(raw);
+            const auto *occVal = member(body, "occurrence");
+            if (!occVal || marked(occVal)) continue;
+            if (const auto occId = asText(*occVal); !occId.empty())
+                referenced.emplace(occId);
+        }
+        Query rows(db, "SELECT occurrence FROM history_recovery_occurrence");
+        while (rows.next()) {
+            checkStop();
+            if (const auto occId = rows.text(0); !occId.empty())
+                referenced.emplace(occId);
+        }
+    }
+    return referenced;
+}
+
+void validateMergedListenWitnesses(const Database &db, const std::function<void()> &checkStop)
+{
+    constexpr std::string_view occKey = "occurrence";
+    const ByteView needle(reinterpret_cast<const std::uint8_t *>(occKey.data()), occKey.size());
+    Query listens(db, R"(SELECT i.public_id,r.body FROM history_identity i
+        JOIN history_record r USING(rid) WHERE r.kind='listen' ORDER BY r.rid)");
+    while (listens.next()) {
+        checkStop();
+        const auto raw = listens.bytes(1);
+        if (std::ranges::search(raw, needle).begin() == raw.end()) continue;
+        const auto body = decodeRecord(raw);
+        const auto *occVal = member(body, "occurrence");
+        if (!occVal || marked(occVal)) continue;
+        const auto occId = asText(*occVal);
+        if (occId.empty()) continue;
+        if (!Query(db, R"(SELECT 1 FROM identity i JOIN occurrence o ON o.occurrence_rid=i.rid
+                WHERE i.public_id=?1 LIMIT 1)", occId).next())
+            fail(CoreErrorCode::RecoveryRequired,
+                "A listen references an occurrence absent from the checkpoint");
+    }
+    Query witnesses(db, "SELECT listen,occurrence FROM history_recovery_occurrence ORDER BY listen");
+    while (witnesses.next()) {
+        checkStop();
+        const auto listenId = witnesses.text(0);
+        const auto occId = witnesses.text(1);
+        checkIdentity(listenId, "listen");
+        checkIdentity(occId, "occurrence");
+        Query listenRow(db, R"(SELECT r.body FROM history_identity i JOIN history_record r USING(rid)
+            WHERE i.public_id=?1 AND r.kind='listen')", listenId);
+        if (!listenRow.next())
+            fail(CoreErrorCode::RecoveryRequired, "A recovery occurrence witness has no held listen");
+        const auto listenBody = decodeRecord(listenRow.bytes(0));
+        const auto *standard = member(listenBody, "occurrence");
+        if (standard && !marked(standard) && asText(*standard) != occId)
+            fail(CoreErrorCode::WrongOwner, "Prior recovery listen has contradictory occurrence witness");
+        if (!Query(db, R"(SELECT 1 FROM identity i JOIN occurrence o ON o.occurrence_rid=i.rid
+                WHERE i.public_id=?1 LIMIT 1)", occId).next())
+            fail(CoreErrorCode::RecoveryRequired,
+                "A listen references an occurrence absent from the checkpoint");
+    }
+}
+
+std::optional<std::vector<std::size_t>> computeReconcileSourceMap(const Database &db, RowId playlistRow,
+    Value &heldHeader, const Value *incomingSourcesVal, const std::function<void()> &checkStop)
+{
+    const auto *heldSourcesVal = member(heldHeader, "sources");
+    if (!concreteVal(heldSourcesVal) && concreteVal(incomingSourcesVal)) {
+        setMember(heldHeader, "sources", decodeRecord(encodeRecord(*incomingSourcesVal)));
+        heldSourcesVal = member(heldHeader, "sources");
+    }
+    if (!concreteVal(incomingSourcesVal)) return std::vector<std::size_t>{};
+    if (!concreteVal(heldSourcesVal)) return std::nullopt;
+    const auto *heldArr = get<Value::Array>(heldSourcesVal);
+    const auto *incArr = get<Value::Array>(incomingSourcesVal);
+    if (!heldArr || !incArr) return std::nullopt;
+
+    std::vector<Bytes> heldEncoded, incEncoded;
+    heldEncoded.reserve(heldArr->size());
+    for (const auto &entry : *heldArr) heldEncoded.push_back(encodeRecord(entry));
+    incEncoded.reserve(incArr->size());
+    for (const auto &entry : *incArr) incEncoded.push_back(encodeRecord(entry));
+
+    std::vector<std::size_t> map(incEncoded.size());
+    std::vector<bool> heldUsed(heldEncoded.size(), false);
+    std::vector<bool> matched(incEncoded.size(), false);
+    std::size_t prefixLen = 0;
+    while (prefixLen < heldEncoded.size() && prefixLen < incEncoded.size()
+        && heldEncoded[prefixLen] == incEncoded[prefixLen]) {
+        map[prefixLen] = prefixLen;
+        heldUsed[prefixLen] = true;
+        matched[prefixLen] = true;
+        ++prefixLen;
+    }
+    bool allFound = true;
+    for (std::size_t j = prefixLen; j < incEncoded.size(); ++j) {
+        std::optional<std::size_t> found;
+        for (std::size_t i = 0; i < heldEncoded.size(); ++i) {
+            if (!heldUsed[i] && heldEncoded[i] == incEncoded[j]) {
+                found = i;
+                break;
+            }
+        }
+        if (found) {
+            heldUsed[*found] = true;
+            map[j] = *found;
+            matched[j] = true;
+        } else {
+            allFound = false;
+        }
+    }
+    if (allFound) return map;
+
+    bool unmatchedOnlyHigherMultiplicity = true;
+    for (std::size_t j = 0; j < incEncoded.size(); ++j) {
+        if (matched[j]) continue;
+        if (std::ranges::find(heldEncoded, incEncoded[j]) == heldEncoded.end()) {
+            unmatchedOnlyHigherMultiplicity = false;
+            break;
+        }
+    }
+    bool canAppend = (prefixLen == heldEncoded.size()) || unmatchedOnlyHigherMultiplicity;
+    if (!canAppend) {
+        const auto part = partitionActiveSectionRows(db, playlistRow, heldHeader, checkStop);
+        bool wireUsesSource = false;
+        for (const auto &placeRow : part.wirePlaces) {
+            const auto body = decodeRecord(placeRow.body);
+            if (const auto *src = member(member(body, "source"), "source");
+                src && !marked(src) && !std::holds_alternative<std::monostate>(src->data)) {
+                wireUsesSource = true;
+                break;
+            }
+        }
+        if (!wireUsesSource) {
+            for (const auto &ctrlRow : part.wireControls) {
+                if (ctrlRow.kind != Version) continue;
+                const auto body = decodeRecord(ctrlRow.body);
+                if (!items(member(body, "sources")).empty()) {
+                    wireUsesSource = true;
+                    break;
+                }
+            }
+        }
+        canAppend = !wireUsesSource;
+    }
+    if (!canAppend) return std::nullopt;
+
+    Value::Array mergedSources;
+    mergedSources.reserve(heldArr->size() + incArr->size());
+    for (const auto &encoded : heldEncoded)
+        mergedSources.push_back(decodeRecord(encoded));
+    for (std::size_t j = 0; j < incEncoded.size(); ++j) {
+        if (matched[j]) continue;
+        map[j] = mergedSources.size();
+        mergedSources.push_back(decodeRecord(incEncoded[j]));
+    }
+    setMember(heldHeader, "sources", Value{std::move(mergedSources)});
+    return map;
+}
+
+bool revisionsRetainedInOrder(const std::vector<RetiredSourceRow> &simplerControls,
+    const ResolvedControls &simplerRes,
+    const std::vector<RetiredSourceRow> &richerControls,
+    const ResolvedControls &richerRes,
+    const std::set<std::string> &richerPlaceSet)
+{
+    if (!simplerRes.valid || !richerRes.valid) return false;
+    for (const auto &occId : simplerRes.referencedOccurrences) {
+        if (!richerPlaceSet.contains(occId)) return false;
+    }
+    std::size_t richerIdx = 0;
+    for (const auto &ctrl : simplerControls) {
+        if (ctrl.kind != Revision) return false;
+        if (ctrl.id.empty()) return false;
+        const auto sIt = simplerRes.revisionTargets.find(ctrl.id);
+        if (sIt == simplerRes.revisionTargets.end()) return false;
+        bool matched = false;
+        while (richerIdx < richerControls.size()) {
+            const auto &cand = richerControls[richerIdx++];
+            if (cand.kind != Revision || cand.id != ctrl.id) continue;
+            const auto rIt = richerRes.revisionTargets.find(cand.id);
+            if (rIt != richerRes.revisionTargets.end() && rIt->second == sIt->second) {
+                matched = true;
+                break;
+            }
+            return false;
+        }
+        if (!matched) return false;
+    }
+    return true;
+}
+
+bool controlsSemanticallyEquivalent(const std::vector<RetiredSourceRow> &leftControls,
+    const ResolvedControls &leftRes, const Value *leftSourcesVal,
+    const std::vector<RetiredSourceRow> &rightControls,
+    const ResolvedControls &rightRes, const Value *rightSourcesVal)
+{
+    if (!leftRes.valid || !rightRes.valid || leftControls.size() != rightControls.size()) return false;
+    for (std::size_t i = 0; i < leftControls.size(); ++i) {
+        if (leftControls[i].kind != rightControls[i].kind || leftControls[i].id != rightControls[i].id)
+            return false;
+    }
+    if (leftRes.versionObserved != rightRes.versionObserved
+        || leftRes.revisionTargets != rightRes.revisionTargets
+        || leftRes.episodeOccurrence != rightRes.episodeOccurrence
+        || leftRes.baselines != rightRes.baselines
+        || leftRes.proposalChanges != rightRes.proposalChanges)
+        return false;
+
+    const auto *leftArr = concreteVal(leftSourcesVal) ? get<Value::Array>(leftSourcesVal) : nullptr;
+    const auto *rightArr = concreteVal(rightSourcesVal) ? get<Value::Array>(rightSourcesVal) : nullptr;
+    const auto resolvedSourceList = [](const Value &body, const Value::Array *arr, std::vector<Bytes> &out) -> bool {
+        out.clear();
+        for (const auto &entry : items(member(body, "sources"))) {
+            const auto *idx = get<std::uint64_t>(&entry);
+            if (!idx || !arr || *idx >= arr->size()) return false;
+            out.push_back(encodeRecord((*arr)[*idx]));
+        }
+        return true;
+    };
+    for (std::size_t i = 0; i < leftControls.size(); ++i) {
+        if (leftControls[i].kind == Version) {
+            std::vector<Bytes> ls, rs;
+            if (!resolvedSourceList(decodeRecord(leftControls[i].body), leftArr, ls)
+                || !resolvedSourceList(decodeRecord(rightControls[i].body), rightArr, rs)
+                || ls != rs)
+                return false;
+        } else if (leftControls[i].kind == Binding && leftControls[i].body != rightControls[i].body) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void upsertMergedOccurrence(const Database &db, RowId playlistRow, std::string_view playlistId,
+    std::string_view occId, const Value &body)
+{
+    const auto occRid = identity(db, occId);
+    Query owner(db, "SELECT playlist_rid FROM occurrence WHERE occurrence_rid=?1", occRid);
+    if (owner.next() && owner.integer(0) != playlistRow)
+        fail(CoreErrorCode::WrongOwner, "Prior playlist occurrence belongs to another playlist");
+    Query ownerMap(db, "SELECT owner FROM ops_portable_occurrence_owner WHERE id=?1", occId);
+    if (ownerMap.next() && ownerMap.text(0) != playlistId)
+        fail(CoreErrorCode::WrongOwner, "Prior playlist occurrence belongs to another playlist");
+    write(db, "INSERT OR IGNORE INTO ops_portable_occurrence_owner VALUES(?1,?2)", occId, playlistId);
+    const auto refRid = [&](std::string_view field) -> std::optional<RowId> {
+        const auto id = textMember(body, field);
+        return id.empty() ? std::nullopt : std::optional(identity(db, id));
+    };
+    const auto encoded = encodeRecord(body);
+    write(db, R"(INSERT INTO occurrence VALUES(?1,?2,0,NULL,?3,?4,?5,?6)
+        ON CONFLICT(occurrence_rid) DO UPDATE SET recording_rid=excluded.recording_rid,
+        bound_to_rid=excluded.bound_to_rid,status=excluded.status,body=excluded.body)",
+        occRid, playlistRow, refRid("recording"), refRid("bound_to"), textMember(body, "status"), ByteView(encoded));
+}
+
+bool tryReconcileEqualPlaylistHistory(const Database &db, RowId existingRow, std::string_view playlistId,
+    bool retired, const Value &existingHeader, const std::vector<RetiredSourceRow> &existingPlaces,
+    const std::vector<RetiredSourceRow> &existingControls, const Value &priorHeader,
+    const std::vector<RetiredSourceRow> &priorPlaces, const std::vector<RetiredSourceRow> &priorControls,
+    const std::function<void()> &checkStop, const std::function<bool(std::string_view)> &isTargetHeld)
+{
+    std::vector<std::string> existingPlaceIds, priorPlaceIds;
+    std::set<std::string> existingPlaceSet, priorPlaceSet;
+    existingPlaceIds.reserve(existingPlaces.size());
+    for (const auto &entry : existingPlaces) {
+        existingPlaceIds.push_back(entry.id);
+        existingPlaceSet.insert(entry.id);
+    }
+    priorPlaceIds.reserve(priorPlaces.size());
+    for (const auto &entry : priorPlaces) {
+        priorPlaceIds.push_back(entry.id);
+        priorPlaceSet.insert(entry.id);
+    }
+
+    const auto existingRes = resolveControlTargets(existingControls, existingPlaceIds);
+    const auto priorRes = resolveControlTargets(priorControls, priorPlaceIds);
+    const int existingDepth = retired ? 0 : historyDepthOf(existingHeader);
+    const int priorDepth = retired ? 0 : historyDepthOf(priorHeader);
+
+    const auto preserveFormersOnly = [&] {
+        std::vector<RetiredSourceRow> extraFormers;
+        for (const auto &entry : priorPlaces) {
+            if (entry.kind == Former) extraFormers.push_back(entry);
+        }
+        if (extraFormers.empty()) return;
+        Query headerRow(db, "SELECT header FROM playlist WHERE playlist_rid=?1", existingRow);
+        if (!headerRow.next())
+            fail(CoreErrorCode::Storage, "Restored playlist header is missing");
+        auto heldHdr = decodeRecord(headerRow.bytes(0));
+        mergeRetiredHistoricalContext(db, existingRow, playlistId, heldHdr,
+            member(priorHeader, "sources"), extraFormers, {}, false, checkStop);
+        validatePlaylistCoordinates(db, existingRow, heldHdr, checkStop);
+    };
+
+    if (!existingControls.empty()) {
+        const bool sameDepth = retired || existingDepth == priorDepth;
+        if (sameDepth && controlsSemanticallyEquivalent(existingControls, existingRes, member(existingHeader, "sources"),
+                priorControls, priorRes, member(priorHeader, "sources"))) {
+            preserveFormersOnly();
+            return true;
+        }
+        const bool existingStrictlyRicher = (!retired && existingDepth > priorDepth && priorDepth == 1)
+            || (retired && std::ranges::all_of(priorControls, [](const auto &c) { return c.kind == Revision; })
+                && std::ranges::any_of(existingControls, [](const auto &c) { return c.kind != Revision; }));
+        if (existingStrictlyRicher
+            && revisionsRetainedInOrder(priorControls, priorRes, existingControls, existingRes, existingPlaceSet)) {
+            preserveFormersOnly();
+            return true;
+        }
+    }
+
+    if (retired) {
+        const bool canUpgradeRetired = existingControls.empty()
+            || (std::ranges::all_of(existingControls, [](const auto &c) { return c.kind == Revision; })
+                && revisionsRetainedInOrder(existingControls, existingRes, priorControls, priorRes, priorPlaceSet));
+        if (!canUpgradeRetired) return false;
+        db.exec("SAVEPOINT reconcile_prior_history");
+        try {
+            auto candidateHeader = decodeRecord(encodeRecord(existingHeader));
+            mergeRetiredHistoricalContext(db, existingRow, playlistId, candidateHeader,
+                member(priorHeader, "sources"), priorPlaces, priorControls, true, checkStop);
+            validatePlaylistCoordinates(db, existingRow, candidateHeader, checkStop);
+            std::vector<HistoricalSectionRow> finalRows;
+            Query places(db, R"(SELECT o.current,o.place,o.body FROM occurrence o
+                JOIN identity i ON i.rid=o.occurrence_rid WHERE o.playlist_rid=?1
+                ORDER BY o.current DESC,o.place,i.public_id)", existingRow);
+            while (places.next()) {
+                checkStop();
+                const auto raw = places.bytes(2);
+                finalRows.push_back({
+                    places.integer(0) != 0 ? Occurrence : Former,
+                    places.null(1) ? RowId(-1) : places.integer(1),
+                    {raw.begin(), raw.end()},
+                });
+            }
+            Query controls(db, "SELECT seq,kind,body FROM playlist_history WHERE playlist_rid=?1 ORDER BY seq",
+                existingRow);
+            while (controls.next()) {
+                checkStop();
+                const auto raw = controls.bytes(2);
+                finalRows.push_back({recordKind(controls.text(1)), controls.integer(0), {raw.begin(), raw.end()}});
+            }
+            validateArchivedSectionRows(candidateHeader, true, finalRows, checkStop,
+                CoreErrorCode::RecoveryRequired, isTargetHeld);
+            db.exec("RELEASE SAVEPOINT reconcile_prior_history");
+            return true;
+        } catch (const Failure &failure) {
+            if (failure.error.code == CoreErrorCode::Cancelled || failure.error.code == CoreErrorCode::WrongOwner)
+                throw;
+            db.exec("ROLLBACK TO SAVEPOINT reconcile_prior_history; RELEASE SAVEPOINT reconcile_prior_history");
+            return false;
+        } catch (const CodecError &) {
+            db.exec("ROLLBACK TO SAVEPOINT reconcile_prior_history; RELEASE SAVEPOINT reconcile_prior_history");
+            return false;
+        }
+    }
+
+    if (priorDepth <= 0 || !priorRes.valid) return false;
+    const bool canUpgradeActive = (existingDepth == 0 && existingControls.empty())
+        || (existingDepth == 1 && (priorDepth == 2 || priorDepth == 1)
+            && revisionsRetainedInOrder(existingControls, existingRes, priorControls, priorRes, priorPlaceSet));
+    if (!canUpgradeActive) return false;
+
+    const auto *existingOrdering = member(existingHeader, "ordering");
+    if (concreteVal(existingOrdering) && !sameEncodedValue(existingOrdering, member(priorHeader, "ordering")))
+        return false;
+
+    auto candidateHeader = decodeRecord(encodeRecord(existingHeader));
+    const auto sourceMap = computeReconcileSourceMap(db, existingRow, candidateHeader,
+        member(priorHeader, "sources"), checkStop);
+    if (!sourceMap) return false;
+
+    db.exec("SAVEPOINT reconcile_prior_history");
+    try {
+        const auto ignoredConflict = [](std::string_view, const Value &) {};
+        auto priorHdrCopy = decodeRecord(encodeRecord(priorHeader));
+        (void)joinEntityFields(candidateHeader, priorHdrCopy, ignoredConflict,
+            "format|version|draft|playlist|kind|revision|base_revision|profile|projection|history|sources|partial|losses|origin|requires");
+        for (const auto field : {"history", "partial", "losses"}) {
+            if (auto *value = editMember(priorHdrCopy, field))
+                setMember(candidateHeader, field, std::move(*value));
+            else
+                eraseMember(candidateHeader, field);
+        }
+        setMember(candidateHeader, "profile", stringValue("private"));
+        eraseMember(candidateHeader, "projection");
+        checkRecordShape(Header, candidateHeader, Carrier::Mzt, ValueProfile::Muzaiten);
+
+        for (const auto &place : priorPlaces) {
+            checkStop();
+            auto observation = decodeRecord(place.body);
+            remapOccurrenceSource(observation, *sourceMap);
+            if (place.kind == Occurrence) {
+                Query curRow(db, R"(SELECT o.body FROM identity i JOIN occurrence o ON o.occurrence_rid=i.rid
+                    WHERE i.public_id=?1 AND o.playlist_rid=?2 AND o.current=1)", place.id, existingRow);
+                if (!curRow.next())
+                    fail(CoreErrorCode::Storage, "Selected playlist occurrence is missing");
+                auto heldBody = decodeRecord(curRow.bytes(0));
+                if (joinEntityFields(heldBody, observation, ignoredConflict, "recording|status|display")) {
+                    checkRecordShape(Occurrence, heldBody, Carrier::Mzt, ValueProfile::Muzaiten);
+                    upsertMergedOccurrence(db, existingRow, playlistId, place.id, heldBody);
+                }
+            } else {
+                checkRecordShape(Former, observation, Carrier::Mzt, ValueProfile::Muzaiten);
+                if (!existingPlaceSet.contains(place.id))
+                    upsertMergedOccurrence(db, existingRow, playlistId, place.id, observation);
+            }
+        }
+
+        std::map<std::string, std::size_t> finalIndex;
+        {
+            Query ordered(db, R"(SELECT i.public_id FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid
+                WHERE o.playlist_rid=?1 ORDER BY o.current DESC,o.place,i.public_id)", existingRow);
+            std::size_t idx = 0;
+            while (ordered.next()) {
+                checkStop();
+                finalIndex.emplace(std::string(ordered.text(0)), idx++);
+            }
+        }
+        std::vector<std::size_t> positions;
+        positions.reserve(priorPlaces.size());
+        for (const auto &entry : priorPlaces) {
+            const auto found = finalIndex.find(entry.id);
+            if (found == finalIndex.end())
+                fail(CoreErrorCode::Storage, "Reconciled playlist occurrence is missing");
+            positions.push_back(found->second);
+        }
+
+        write(db, "DELETE FROM playlist_history WHERE playlist_rid=?1", existingRow);
+        RowId seq = 0;
+        std::vector<std::pair<std::uint64_t, Bytes>> remappedTraces;
+        const auto flushTraces = [&] {
+            if (remappedTraces.empty()) return;
+            std::ranges::sort(remappedTraces, {}, &std::pair<std::uint64_t, Bytes>::first);
+            for (const auto &[occIdx, raw] : remappedTraces) {
+                (void)occIdx;
+                write(db, "INSERT INTO playlist_history VALUES(?1,?2,'trace',NULL,?3)",
+                    existingRow, seq++, ByteView(raw));
+            }
+            remappedTraces.clear();
+        };
+        for (const auto &ctrl : priorControls) {
+            checkStop();
+            auto body = decodeRecord(ctrl.body);
+            remapPlaylistHistoryPlaces(ctrl.kind, body, positions);
+            remapPlaylistHistorySources(ctrl.kind, body, *sourceMap);
+            if (!ctrl.id.empty()) (void)identity(db, ctrl.id);
+            auto encoded = encodeRecord(body);
+            if (ctrl.kind == Trace) {
+                const auto *occIdx = get<std::uint64_t>(member(body, "occurrence"));
+                if (!occIdx) fail(CoreErrorCode::Storage, "Invalid reconciled trace occurrence index");
+                remappedTraces.emplace_back(*occIdx, std::move(encoded));
+            } else {
+                flushTraces();
+                write(db, "INSERT INTO playlist_history VALUES(?1,?2,?3,?4,?5)", existingRow, seq++,
+                    recordName(ctrl.kind),
+                    ctrl.id.empty() ? std::nullopt : std::optional<std::string_view>(ctrl.id),
+                    ByteView(encoded));
+            }
+        }
+        flushTraces();
+
+        const auto timestamp = get<std::uint64_t>(member(candidateHeader, "updated_at"));
+        const auto time = timestamp && *timestamp <= INT64_MAX ? static_cast<RowId>(*timestamp) : 0;
+        write(db, "UPDATE playlist SET header=?2,updated_at=?3 WHERE playlist_rid=?1",
+            existingRow, encodeRecord(candidateHeader), time);
+
+        validatePlaylistCoordinates(db, existingRow, candidateHeader, checkStop);
+        const auto part = partitionActiveSectionRows(db, existingRow, candidateHeader, checkStop);
+        auto secHdr = portableBundleSection(decodeRecord(encodeRecord(candidateHeader)), false);
+        std::vector<HistoricalSectionRow> wireRows;
+        wireRows.reserve(1 + part.wirePlaces.size() + part.wireControls.size());
+        wireRows.push_back({Section, 0, encodeRecord(secHdr)});
+        RowId wireSeq = 1;
+        for (const auto &placeRow : part.wirePlaces)
+            wireRows.push_back({placeRow.kind, wireSeq++, placeRow.body});
+        for (const auto &ctrlRow : part.wireControls)
+            wireRows.push_back({ctrlRow.kind, wireSeq++, ctrlRow.body});
+        validateHistoricalSection(Carrier::Mlb, playlistId, wireRows, checkStop,
+            CoreErrorCode::RecoveryRequired, isTargetHeld);
+
+        db.exec("RELEASE SAVEPOINT reconcile_prior_history");
+        return true;
+    } catch (const Failure &failure) {
+        if (failure.error.code == CoreErrorCode::Cancelled || failure.error.code == CoreErrorCode::WrongOwner)
+            throw;
+        db.exec("ROLLBACK TO SAVEPOINT reconcile_prior_history; RELEASE SAVEPOINT reconcile_prior_history");
+        return false;
+    } catch (const CodecError &) {
+        db.exec("ROLLBACK TO SAVEPOINT reconcile_prior_history; RELEASE SAVEPOINT reconcile_prior_history");
+        return false;
+    }
+}
+
+void preserveIncompatibleRetiredControls(const Database &db, std::string_view playlistId, const Value &priorHeader,
+    const std::vector<RetiredSourceRow> &priorPlaces, const std::vector<RetiredSourceRow> &priorControls,
+    const std::function<void()> &checkStop, const std::function<bool(std::string_view)> &isTargetHeld)
+{
+    if (priorControls.empty()) return;
+    auto secHdr = portableBundleSection(decodeRecord(encodeRecord(priorHeader)), false);
+    const bool hasFull = std::ranges::any_of(priorControls, [](const auto &c) { return c.kind != Revision; });
+    setMember(secHdr, "history", stringValue(hasFull ? "full" : "orders"));
+    std::vector<HistoricalSectionRow> histRows;
+    histRows.reserve(1 + priorPlaces.size() + priorControls.size());
+    histRows.push_back({Section, 0, encodeRecord(secHdr)});
+    RowId seq = 1;
+    for (const auto &entry : priorPlaces)
+        histRows.push_back({entry.kind, seq++, entry.body});
+    for (const auto &entry : priorControls)
+        histRows.push_back({entry.kind, seq++, entry.body});
+    try {
+        validateHistoricalSection(Carrier::Mlb, playlistId, histRows, checkStop,
+            CoreErrorCode::RecoveryRequired, isTargetHeld);
+    } catch (const Failure &failure) {
+        if (failure.error.code == CoreErrorCode::Cancelled) throw;
+        return;
+    } catch (const CodecError &) {
+        return;
+    }
+    Sha256 hash;
+    for (const auto &row : histRows) {
+        hash.add(encodeRecord(stringValue(recordName(row.kind))));
+        hash.add(row.body);
+    }
+    const auto dig = hash.finish();
+    for (const auto &row : histRows) {
+        checkStop();
+        if (row.kind == Occurrence || row.kind == Former) {
+            const auto rowBody = decodeRecord(row.body);
+            const auto occId = std::string(textMember(rowBody, "id"));
+            if (!occId.empty()) {
+                write(db, "INSERT OR IGNORE INTO ops_portable_occurrence_owner VALUES(?1,?2)", occId, playlistId);
+                Query ownerCheck(db, "SELECT owner FROM ops_portable_occurrence_owner WHERE id=?1", occId);
+                if (!ownerCheck.next() || ownerCheck.text(0) != playlistId)
+                    fail(CoreErrorCode::WrongOwner, "Prior historical occurrence belongs to another playlist");
+            }
+        }
+        write(db, "INSERT OR IGNORE INTO ops_portable_inert VALUES(?1,?2,?3,?4,?5)",
+            ByteView(dig), row.seq, RowId(Carrier::Mlb), recordName(row.kind), ByteView(row.body));
+    }
+}
+
+void mergePriorPlaylistsAndQueues(const Database &db, const Database &priorCore,
+    const std::set<std::string> &listenReferencedOccurrences, const PortableStop &stop)
 {
     if (hasTable(priorCore, "ops_portable_meaning")) {
         Query meanings(priorCore, "SELECT id,digest FROM ops_portable_meaning ORDER BY id");
@@ -1740,6 +2323,7 @@ void mergePriorPlaylistsAndQueues(const Database &db, const Database &priorCore,
             while (rows.next()) currentOrder.emplace_back(rows.text(0));
         }
         const auto checkStop = [&] { checkCancelled(stop); };
+        const auto isTargetHeld = [&](std::string_view target) { return restoredTargetHeld(db, target); };
         const auto preservePriorFormers = [&](const Value &priorHdr, const std::vector<RetiredSourceRow> &formers) {
             if (formers.empty()) return;
             Query existingHeaderRow(db, "SELECT header FROM playlist WHERE playlist_rid=?1", existingRow);
@@ -1751,24 +2335,72 @@ void mergePriorPlaylistsAndQueues(const Database &db, const Database &priorCore,
             validatePlaylistCoordinates(db, existingRow, existingHeader, checkStop);
         };
 
-        if (existing.integer(2) == retired && existing.text(3) == revision && priorOrder == currentOrder) {
-            std::vector<RetiredSourceRow> extraFormers;
-            Query priorFormers(priorCore, R"(SELECT oi.public_id,o.body FROM occurrence o
+        Query existingHeaderRow(db, "SELECT header FROM playlist WHERE playlist_rid=?1", existingRow);
+        if (!existingHeaderRow.next())
+            fail(CoreErrorCode::Storage, "Restored playlist header is missing");
+        const auto existingHeader = decodeRecord(existingHeaderRow.bytes(0));
+        const auto priorHeader = decodeRecord(headerBytes);
+        const auto *existingRev = member(existingHeader, "revision");
+        const auto *priorRev = member(priorHeader, "revision");
+        const bool sameRevision = existingRev && priorRev && encodeRecord(*existingRev) == encodeRecord(*priorRev);
+
+        const auto loadPlaces = [&](const Database &source, RowId plRow) {
+            std::vector<RetiredSourceRow> places;
+            Query rows(source, R"(SELECT o.current,oi.public_id,o.body FROM occurrence o
                 JOIN identity oi ON oi.rid=o.occurrence_rid
-                WHERE o.playlist_rid=?1 AND o.current=0 ORDER BY oi.public_id)", priorRow);
-            while (priorFormers.next()) {
+                WHERE o.playlist_rid=?1 ORDER BY o.current DESC,o.place,oi.public_id)", plRow);
+            while (rows.next()) {
                 checkStop();
-                const auto raw = priorFormers.bytes(1);
-                extraFormers.push_back({Former, std::string(priorFormers.text(0)), {raw.begin(), raw.end()}});
+                const auto raw = rows.bytes(2);
+                places.push_back({rows.integer(0) != 0 ? Occurrence : Former,
+                    std::string(rows.text(1)), {raw.begin(), raw.end()}});
             }
-            if (!extraFormers.empty())
-                preservePriorFormers(decodeRecord(headerBytes), extraFormers);
-            continue;
+            return places;
+        };
+        const auto loadControls = [&](const Database &source, RowId plRow) {
+            std::vector<RetiredSourceRow> ctrls;
+            Query rows(source, "SELECT kind,coalesce(record_id,''),body FROM playlist_history WHERE playlist_rid=?1 ORDER BY seq",
+                plRow);
+            while (rows.next()) {
+                checkStop();
+                const auto raw = rows.bytes(2);
+                ctrls.push_back({recordKind(rows.text(0)), std::string(rows.text(1)), {raw.begin(), raw.end()}});
+            }
+            return ctrls;
+        };
+
+        std::vector<RetiredSourceRow> priorPlacesCache, priorControlsCache;
+        bool loadedPriorHistory = false;
+        const auto ensurePriorLoaded = [&] {
+            if (loadedPriorHistory) return;
+            priorPlacesCache = loadPlaces(priorCore, priorRow);
+            priorControlsCache = loadControls(priorCore, priorRow);
+            loadedPriorHistory = true;
+        };
+
+        if (existing.integer(2) == retired && sameRevision && priorOrder == currentOrder) {
+            ensurePriorLoaded();
+            if (priorControlsCache.empty()) {
+                std::vector<RetiredSourceRow> extraFormers;
+                for (const auto &entry : priorPlacesCache) {
+                    if (entry.kind == Former) extraFormers.push_back(entry);
+                }
+                if (!extraFormers.empty())
+                    preservePriorFormers(priorHeader, extraFormers);
+                continue;
+            }
+            const auto existingPlaces = loadPlaces(db, existingRow);
+            const auto existingControls = loadControls(db, existingRow);
+            if (tryReconcileEqualPlaylistHistory(db, existingRow, playlistId, retired != 0,
+                    existingHeader, existingPlaces, existingControls, priorHeader,
+                    priorPlacesCache, priorControlsCache, checkStop, isTargetHeld))
+                continue;
         }
 
-        // Preserve divergent prior order as a valid portable proposal, keeping
-        // unreferenced private formers separately on the held playlist so
-        // retained extensions and listens stay closed without violating wire rules.
+        // Preserve divergent or incompatible prior order as a valid portable
+        // proposal, keeping unreferenced private formers and listen-referenced
+        // prior places separately on the held playlist so retained extensions
+        // and listens stay closed without violating wire rules.
         Value proposalHeader = decodeRecord(headerBytes);
         if (retired != 0) eraseMember(proposalHeader, "history");
         const auto proposalHeaderBytes = encodeRecord(proposalHeader);
@@ -1785,6 +2417,8 @@ void mergePriorPlaylistsAndQueues(const Database &db, const Database &priorCore,
                 Query ownerCheck(db, "SELECT owner FROM ops_portable_occurrence_owner WHERE id=?1", placeRow.id);
                 if (!ownerCheck.next() || ownerCheck.text(0) != playlistId)
                     fail(CoreErrorCode::WrongOwner, "Prior proposal occurrence belongs to another playlist");
+                if (listenReferencedOccurrences.contains(placeRow.id))
+                    preservedFormers.push_back({Former, placeRow.id, placeRow.body});
                 hash.add(placeRow.body);
                 proposalRows.push_back({placeRow.kind, seq++, placeRow.body});
             }
@@ -1798,17 +2432,15 @@ void mergePriorPlaylistsAndQueues(const Database &db, const Database &priorCore,
                 preservedFormers.push_back({Former, formerRow.id, formerRow.body});
             }
         } else {
-            Query priorOccs(priorCore, R"(SELECT oi.public_id,o.body FROM occurrence o
-                JOIN identity oi ON oi.rid=o.occurrence_rid
-                WHERE o.playlist_rid=?1 ORDER BY o.current DESC,o.place,oi.public_id)", priorRow);
-            while (priorOccs.next()) {
+            ensurePriorLoaded();
+            for (const auto &entry : priorPlacesCache) {
                 checkStop();
-                const auto raw = priorOccs.bytes(1);
-                preservedFormers.push_back({Former, std::string(priorOccs.text(0)), {raw.begin(), raw.end()}});
+                preservedFormers.push_back({Former, entry.id, entry.body});
             }
+            preserveIncompatibleRetiredControls(db, playlistId, priorHeader, priorPlacesCache,
+                priorControlsCache, checkStop, isTargetHeld);
         }
         preservePriorFormers(proposalHeader, preservedFormers);
-        const auto isTargetHeld = [&](std::string_view target) { return restoredTargetHeld(db, target); };
         validatePortableProposal(Carrier::Mlb, playlistId, kind, proposalHeader, retired != 0,
             proposalRows, checkStop, CoreErrorCode::RecoveryRequired, isTargetHeld);
 
@@ -1835,12 +2467,18 @@ void mergePriorPlaylistsAndQueues(const Database &db, const Database &priorCore,
     }
 
     if (hasTable(priorCore, "ops_portable_proposal") && hasTable(priorCore, "ops_portable_proposal_record")) {
+        if (Query(priorCore, R"(SELECT 1 FROM ops_portable_proposal_record r
+                WHERE NOT EXISTS(SELECT 1 FROM ops_portable_proposal p
+                    WHERE p.playlist_rid=r.playlist_rid AND p.digest=r.digest) LIMIT 1)").next())
+            fail(CoreErrorCode::RecoveryRequired, "Prior order proposal record has no proposal header");
         const bool hasCarrier = hasTable(priorCore, "ops_portable_proposal_carrier");
         const bool hasSegment = hasTable(priorCore, "ops_portable_proposal_segment");
         Query proposals(priorCore, R"(SELECT p.playlist_rid,i.public_id,p.digest,p.header,p.retired
-            FROM ops_portable_proposal p JOIN identity i ON i.rid=p.playlist_rid ORDER BY p.playlist_rid,p.digest)");
+            FROM ops_portable_proposal p LEFT JOIN identity i ON i.rid=p.playlist_rid ORDER BY p.playlist_rid,p.digest)");
         while (proposals.next()) {
             checkCancelled(stop);
+            if (proposals.null(1))
+                fail(CoreErrorCode::RecoveryRequired, "Prior order proposal has no playlist identity");
             const auto priorRow = proposals.integer(0);
             const auto playlistId = std::string(proposals.text(1));
             const auto propDigest = proposals.bytes(2);
@@ -1898,7 +2536,8 @@ void mergePriorPlaylistsAndQueues(const Database &db, const Database &priorCore,
                 const auto recKind = recordKind(recKindName);
                 const auto raw = recs.bytes(2);
                 if (recKind == Occurrence || recKind == Former) {
-                    const auto occId = textMember(decodeRecord(raw), "id");
+                    const auto recBody = decodeRecord(raw);
+                    const auto occId = std::string(textMember(recBody, "id"));
                     if (!occId.empty()) {
                         write(db, "INSERT OR IGNORE INTO ops_portable_occurrence_owner VALUES(?1,?2)", occId, playlistId);
                         Query ownerCheck(db, "SELECT owner FROM ops_portable_occurrence_owner WHERE id=?1", occId);
@@ -2059,12 +2698,14 @@ void validateRestoredProposals(const Database &db, const std::function<void()> &
     const std::function<bool(std::string_view)> &isTargetHeld)
 {
     Query proposals(db, R"(SELECT p.playlist_rid,i.public_id,p.digest,p.header,p.retired,c.carrier,pl.kind
-        FROM ops_portable_proposal p JOIN identity i ON i.rid=p.playlist_rid
-        JOIN playlist pl ON pl.playlist_rid=p.playlist_rid
+        FROM ops_portable_proposal p LEFT JOIN identity i ON i.rid=p.playlist_rid
+        LEFT JOIN playlist pl ON pl.playlist_rid=p.playlist_rid
         LEFT JOIN ops_portable_proposal_carrier c USING(playlist_rid,digest)
         ORDER BY p.playlist_rid,p.digest)");
     while (proposals.next()) {
         checkStop();
+        if (proposals.null(1) || proposals.null(6))
+            fail(CoreErrorCode::RecoveryRequired, "Restored order proposal has no held playlist");
         if (proposals.null(5))
             fail(CoreErrorCode::RecoveryRequired, "Restored order proposal has no source carrier");
         const auto playlistRow = proposals.integer(0);
@@ -2160,9 +2801,11 @@ void validateRestoredPassageClosure(const Database &db, const std::function<void
 
     {
         Query passages(db, R"(SELECT s.carrier,p.body FROM ops_portable_extension_source p
-            JOIN ops_portable_scope s USING(digest) ORDER BY p.digest,p.seq)");
+            LEFT JOIN ops_portable_scope s USING(digest) ORDER BY p.digest,p.seq)");
         while (passages.next()) {
             checkStop();
+            if (passages.null(0))
+                fail(CoreErrorCode::RecoveryRequired, "Restored scoped passage is missing its source scope");
             const auto passageCarrier = carrier(passages.text(0));
             const auto body = decodeRecord(passages.bytes(1));
             if (const auto id = textMember(body, "id"); !id.empty())
@@ -2238,7 +2881,8 @@ void validateRestoredPassageClosure(const Database &db, const std::function<void
             for (const auto &row : sec.rows) {
                 checkStop();
                 if (row.kind == Occurrence || row.kind == Former) {
-                    const auto occId = textMember(decodeRecord(row.body), "id");
+                    const auto rowBody = decodeRecord(row.body);
+                    const auto occId = std::string(textMember(rowBody, "id"));
                     if (!occId.empty()) {
                         write(db, "INSERT OR IGNORE INTO ops_portable_occurrence_owner VALUES(?1,?2)",
                             occId, sec.playlistId);
@@ -2360,9 +3004,11 @@ void mergePriorGeneration(const Database &db, const OwnCheckpoint &choice,
     if (!choice.prior || !choice.prior->core || !choice.prior->history) return;
     const auto &priorCore = *choice.prior->core;
     const auto &priorHistory = *choice.prior->history;
+    const auto checkStop = [&] { checkCancelled(stop); };
 
     mergeCoreRecordsFrom(db, priorCore, choice.prior->coreOrigin, &catalogue, stop);
-    mergePriorPlaylistsAndQueues(db, priorCore, stop);
+    const auto listenReferencedOccurrences = collectListenReferencedOccurrences(priorHistory, db, checkStop);
+    mergePriorPlaylistsAndQueues(db, priorCore, listenReferencedOccurrences, stop);
 
     bool historyChanged = false;
     for (const auto kind : {History, Listen, Link, Annotation, Evidence}) {
@@ -2397,9 +3043,20 @@ void mergePriorGeneration(const Database &db, const OwnCheckpoint &choice,
             checkCancelled(stop);
             const auto listenId = occurrences.text(0);
             const auto occId = occurrences.text(1);
+            checkIdentity(listenId, "listen");
+            checkIdentity(occId, "occurrence");
+            Query listenRow(db, R"(SELECT r.body FROM history_identity i JOIN history_record r USING(rid)
+                WHERE i.public_id=?1 AND r.kind='listen')", listenId);
+            if (!listenRow.next())
+                fail(CoreErrorCode::RecoveryRequired, "Prior recovery occurrence witness has no held listen");
+            const auto listenBody = decodeRecord(listenRow.bytes(0));
+            const auto *standard = member(listenBody, "occurrence");
+            if (standard && !marked(standard) && asText(*standard) != occId)
+                fail(CoreErrorCode::WrongOwner, "Prior recovery listen has contradictory occurrence witness");
             if (!Query(db, R"(SELECT 1 FROM identity i JOIN occurrence o ON o.occurrence_rid=i.rid
                 WHERE i.public_id=?1)", occId).next())
-                continue;
+                fail(CoreErrorCode::RecoveryRequired,
+                    "A listen references an occurrence absent from the checkpoint");
             write(db, "INSERT OR IGNORE INTO history_recovery_occurrence VALUES(?1,?2)", listenId, occId);
             Query check(db, "SELECT occurrence FROM history_recovery_occurrence WHERE listen=?1", listenId);
             if (!check.next() || check.text(0) != occId)
@@ -2426,10 +3083,10 @@ void mergePriorGeneration(const Database &db, const OwnCheckpoint &choice,
         }
     }
 
-    const auto checkStop = [&] { checkCancelled(stop); };
     const auto isRestoredTargetHeld = [&](std::string_view target) { return restoredTargetHeld(db, target); };
     validateRestoredProposals(db, checkStop, isRestoredTargetHeld);
     validateRestoredPassageClosure(db, checkStop, &priorCore);
+    validateMergedListenWitnesses(db, checkStop);
 
     outcome.historyFrontier = historyFrontier(db, historyChanged || outcome.historyFrontier == 0);
     catalogue.changed = true;

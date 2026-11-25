@@ -1836,39 +1836,25 @@ void projectCutForStore(ScratchCompare &scratch, SurvivorStoreKind store, std::s
                 continue;
             }
             if (extName == archiveManifestKind) {
-                const auto playlist = std::string(recoveryOwner(body, "playlist"));
-                if (textMember(body, "class") != "private")
-                    fail(CoreErrorCode::RecoveryRequired, "Invalid archived section manifest class");
-                const auto &payload = recoveryMap(body, "value");
-                const auto *retiredFlag = get<bool>(member(payload, "retired"));
-                if (!retiredFlag)
-                    fail(CoreErrorCode::RecoveryRequired, "Invalid archived section manifest state");
-                const auto count = integerField(payload, "count");
-                if (count < 0)
-                    fail(CoreErrorCode::RecoveryRequired, "Invalid archived section manifest count");
-                const auto snap = recoveryDigest(payload, "snapshot");
-                recoveryIdentity(recoveryText(payload, "generation"), "generation");
-                if (const auto it = latestArchiveManifest.find(playlist);
+                const auto parsed = validateArchiveManifest(body, CoreErrorCode::RecoveryRequired);
+                if (const auto it = latestArchiveManifest.find(parsed.playlist);
                     it != latestArchiveManifest.end() && it->second.segment == seg)
                     fail(CoreErrorCode::RecoveryRequired, "Duplicate archived section manifest in segment");
-                latestArchiveManifest[playlist] = {*retiredFlag, static_cast<std::uint64_t>(count), snap, seg};
+                latestArchiveManifest[parsed.playlist] = {parsed.retired, parsed.count, parsed.snapshot, seg};
                 continue;
             }
             if (extName == archiveKind) {
-                const auto playlist = std::string(recoveryOwner(body, "playlist"));
-                const auto &payload = recoveryMap(body, "value");
-                const auto recKind = recoveryRecordKind(recoveryText(payload, "record"));
-                if (recKind != Occurrence && recKind != Former && (recKind < Version || recKind > Binding))
-                    fail(CoreErrorCode::RecoveryRequired, "Unknown archived section row kind");
-                const auto *rowBytes = get<Bytes>(member(payload, "body"));
-                if (!rowBytes)
-                    fail(CoreErrorCode::RecoveryRequired, "Invalid archived section row");
-                const auto seq = integerField(payload, "sequence");
-                if (member(payload, "snapshot")) {
-                    const auto snap = recoveryDigest(payload, "snapshot");
-                    archiveSnapshotRows[{playlist, snap}].insert({recKind, seq, *rowBytes});
+                std::string playlist;
+                std::optional<std::string> snap;
+                RecordKind recKind = Ext;
+                RowId seq = 0;
+                Bytes rowBytes;
+                validateArchiveRowFields(body, playlist, snap, recKind, seq, rowBytes,
+                    CoreErrorCode::RecoveryRequired);
+                if (snap) {
+                    archiveSnapshotRows[{playlist, *snap}].insert({recKind, seq, std::move(rowBytes)});
                 } else {
-                    legacyArchiveRows.push_back({playlist, recKind, seq, *rowBytes, seg});
+                    legacyArchiveRows.push_back({playlist, recKind, seq, std::move(rowBytes), seg});
                 }
                 continue;
             }
@@ -2842,17 +2828,23 @@ void collectCoreSurvivor(const Database &core, int version, ScratchCompare &scra
                 }
             }
         };
-        Query passages(core, R"(SELECT s.digest,lower(hex(s.digest)),s.carrier,s.scope,p.seq,p.body
-            FROM ops_portable_scope s JOIN ops_portable_extension_source p USING(digest))");
+        Query passages(core, R"(SELECT p.digest,lower(hex(p.digest)),s.carrier,s.scope,p.seq,p.body,s.digest
+            FROM ops_portable_extension_source p
+            LEFT JOIN ops_portable_scope s USING(digest)
+            ORDER BY p.digest,p.seq)");
         while (passages.next()) {
             stopFn();
             const auto digHex = std::string(passages.text(1));
             if (passages.type(0) != SQLITE_BLOB || passages.bytes(0).size() != 32 || !validLowerHexDigest(digHex))
                 fail(CoreErrorCode::RecoveryRequired, "Surviving store has an invalid scoped passage digest");
+            if (passages.null(6) || passages.type(2) != SQLITE_TEXT || passages.type(3) != SQLITE_BLOB)
+                fail(CoreErrorCode::RecoveryRequired, "Surviving store has a scoped passage missing its source scope");
             const auto carrierName = passages.text(2);
             const auto passageCarrier = recoveryPassageCarrier(carrierName);
             if (passages.type(4) != SQLITE_INTEGER)
                 fail(CoreErrorCode::RecoveryRequired, "Surviving store has an invalid scoped passage sequence");
+            if (passages.type(5) != SQLITE_BLOB)
+                fail(CoreErrorCode::RecoveryRequired, "Surviving store has an invalid scoped passage body");
             const auto seq = passages.integer(4);
             Value scopeVal, passageBody;
             try {
@@ -2897,20 +2889,26 @@ void collectCoreSurvivor(const Database &core, int version, ScratchCompare &scra
             }
         }
 
+        if (Query(core, R"(SELECT 1 FROM ops_portable_proposal_record r
+                WHERE NOT EXISTS(SELECT 1 FROM ops_portable_proposal p
+                    WHERE p.playlist_rid=r.playlist_rid AND p.digest=r.digest) LIMIT 1)").next())
+            fail(CoreErrorCode::RecoveryRequired, "Surviving store has an order proposal record without a header");
         const auto proposalSql = version >= restoreProposalSchemaVersion
             ? R"(SELECT i.public_id,lower(hex(p.digest)),p.header,p.retired,c.carrier,p.playlist_rid,
                     p.digest,CASE WHEN g.segment IS NOT NULL THEN lower(hex(g.segment)) END,g.segment
-                FROM ops_portable_proposal p JOIN identity i ON i.rid=p.playlist_rid
+                FROM ops_portable_proposal p LEFT JOIN identity i ON i.rid=p.playlist_rid
                 LEFT JOIN ops_portable_proposal_carrier c USING(playlist_rid,digest)
                 LEFT JOIN ops_portable_proposal_segment g USING(playlist_rid,digest))"
             : R"(SELECT i.public_id,lower(hex(p.digest)),p.header,p.retired,imp.carrier,p.playlist_rid,
                     p.digest,CASE WHEN g.segment IS NOT NULL THEN lower(hex(g.segment)) END,g.segment
-                FROM ops_portable_proposal p JOIN identity i ON i.rid=p.playlist_rid
+                FROM ops_portable_proposal p LEFT JOIN identity i ON i.rid=p.playlist_rid
                 LEFT JOIN ops_portable_import imp ON imp.digest=p.digest
                 LEFT JOIN ops_portable_proposal_segment g USING(playlist_rid,digest))";
         Query proposals(core, proposalSql);
         while (proposals.next()) {
             stopFn();
+            if (proposals.null(0))
+                fail(CoreErrorCode::RecoveryRequired, "Surviving store has an order proposal without a playlist identity");
             const auto playlist = proposals.text(0);
             const auto dig = proposals.text(1);
             if (proposals.type(6) != SQLITE_BLOB || proposals.bytes(6).size() != 32 || !validLowerHexDigest(dig))
