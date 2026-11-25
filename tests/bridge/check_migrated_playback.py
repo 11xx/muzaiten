@@ -253,6 +253,32 @@ def run_case():
         assert case.cutover("confirm")["replayed"]
         exercise(case, "play")
 
+        # Rolling back and making .legacy-playback.sqlite non-private (0o644) must refuse
+        # resume before switching the selector; restoring 0o600 restores resume and playback,
+        # and active resume/confirm replay also refuse while the witness is 0o644.
+        pointer = case.data / "generations/selected.cbor"
+        rollback_file = case.data / "generations/.legacy-rollback.cbor"
+        assert case.cutover("rollback")["selected"] == "legacy"
+        valid_rollback = rollback_file.read_bytes()
+        valid_witness = witness.read_bytes()
+        witness.chmod(0o644)
+        refused_resume = case.cutover("resume", 2)
+        assert "Playback witness database must be private" in refused_resume["issues"][0]["error"], refused_resume
+        assert not pointer.exists()
+        assert rollback_file.read_bytes() == valid_rollback
+        assert witness.read_bytes() == valid_witness
+        witness.chmod(0o600)
+        assert case.cutover("resume")["selected"] == prepared["generation"]
+        exercise(case, "play")
+        witness.chmod(0o644)
+        refused_active_resume = case.cutover("resume", 2)
+        assert "Playback witness database must be private" in refused_active_resume["issues"][0]["error"], refused_active_resume
+        refused_active_confirm = case.cutover("confirm", 2)
+        assert "Playback witness database must be private" in refused_active_confirm["issues"][0]["error"], refused_active_confirm
+        witness.chmod(0o600)
+        assert case.cutover("resume")["replayed"]
+        exercise(case, "play")
+
         # Keep the original pathname, byte length, and exact mtime. The fresh scan must
         # finish, but the substituted inode must remain unavailable to the old occurrence.
         replace_media(path, stamp)

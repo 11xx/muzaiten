@@ -1199,21 +1199,83 @@ bool hasMatchingStagedPointer(int generationsFd, const UsedStageOwner &owner)
     }
 }
 
+struct LegacyAdoptionRoot {
+    std::string anchor;
+    std::string operation;
+};
+
+LegacyAdoptionRoot decodeLegacyAdoptionRoot(ByteView raw)
+{
+    const auto receipt = QJsonDocument::fromJson(QByteArrayView(
+        reinterpret_cast<const char *>(raw.data()), static_cast<qsizetype>(raw.size())).toByteArray()).object();
+    const auto input = receipt.value(QStringLiteral("input")).toObject();
+    const auto anchor = receipt.value(QStringLiteral("generation")).toString().toStdString();
+    const auto operation = input.value(QStringLiteral("operation")).toString().toStdString();
+    if (receipt.value(QStringLiteral("schema")) != QStringLiteral("muzaiten-legacy-preparation/2")
+        || receipt.value(QStringLiteral("prior_selector")) != QStringLiteral("legacy")
+        || !GenerationId::parse(anchor))
+        fail(CoreErrorCode::RecoveryRequired, "Invalid legacy adoption receipt");
+    checkOperationId(operation);
+    return {anchor, operation};
+}
+
+std::set<std::string> collectProtectedLineageGenerations(const AppPaths::Profile &profile,
+    const fs::path &generationsDir, int generationsFd,
+    const std::optional<SelectedGenerationRecord> &selected, std::string_view protectedPrior)
+{
+    std::set<std::string> protectedGenerations;
+    const auto walkFrom = [&](std::string cursor) {
+        int hops = 0;
+        std::set<std::string> visited;
+        while (!cursor.empty()) {
+            if (!visited.insert(cursor).second)
+                fail(CoreErrorCode::RecoveryRequired, "Activation receipt lineage contains a cycle");
+            protectedGenerations.insert(cursor);
+            const auto receipt = readActivationReceipt(generationsDir / cursor);
+            if (!receipt) break;
+            if (++hops > kMaxActivationLineageDepth)
+                fail(CoreErrorCode::RecoveryRequired, "Activation receipt lineage exceeds the maximum depth");
+            if (!receipt->legacyAdoption.empty())
+                protectedGenerations.insert(receipt->legacyAdoption);
+            cursor = receipt->outcome.priorGeneration;
+        }
+    };
+    if (selected) {
+        walkFrom(selected->generation.text());
+        if (!selected->priorGeneration.empty() && !protectedGenerations.contains(selected->priorGeneration))
+            walkFrom(selected->priorGeneration);
+    }
+    if (!protectedPrior.empty() && !protectedGenerations.contains(std::string(protectedPrior)))
+        walkFrom(std::string(protectedPrior));
+
+    const auto freshRestore = HistoryPath::readFreshRestoreReceipt(profile);
+    if (freshRestore) {
+        protectedGenerations.insert(freshRestore->installedGeneration.text());
+    } else if (freshRestore.error().code != CoreErrorCode::Unopened) {
+        fail(CoreErrorCode::RecoveryRequired, freshRestore.error().detail);
+    }
+    if (const auto managed = readPrivateFileAt(generationsFd, legacyAdoptionName, 1024 * 1024,
+            CoreErrorCode::WrongOwner, "Invalid legacy adoption receipt")) {
+        protectedGenerations.insert(decodeLegacyAdoptionRoot(*managed).anchor);
+    }
+    return protectedGenerations;
+}
+
 bool reclaimUsedStage(const AppPaths::Profile &profile, const fs::path &generationsDir, int generationsFd,
     const std::optional<SelectedGenerationRecord> &selected, std::string_view protectedPrior,
     const ActivationProgress &progress = {})
 {
     bool changed = false;
-    struct stat tempInfo{};
-    if (::fstatat(generationsFd, stageOwnerTempName, &tempInfo, AT_SYMLINK_NOFOLLOW) == 0) {
-        removeTempOwnerIfPresent(generationsFd);
-        changed = true;
-    } else if (errno != ENOENT) {
-        ioFailure("Cannot inspect temporary activation staging ownership");
-    }
     const auto raw = readPrivateFileAt(generationsFd, stageOwnerName, 4096, CoreErrorCode::UnsafePath,
         "Invalid activation staging ownership file");
     if (!raw) {
+        struct stat tempInfo{};
+        if (::fstatat(generationsFd, stageOwnerTempName, &tempInfo, AT_SYMLINK_NOFOLLOW) == 0) {
+            removeTempOwnerIfPresent(generationsFd);
+            changed = true;
+        } else if (errno != ENOENT) {
+            ioFailure("Cannot inspect temporary activation staging ownership");
+        }
         struct stat selTempInfo{};
         if (::fstatat(generationsFd, selectedTempName, &selTempInfo, AT_SYMLINK_NOFOLLOW) == 0) {
             removeTempSelectedIfPresent(generationsFd);
@@ -1238,7 +1300,9 @@ bool reclaimUsedStage(const AppPaths::Profile &profile, const fs::path &generati
     const bool reclaimExists = statEntry(reclaimName.c_str(), "Cannot inspect quarantined activation staging generation");
 
     if (selected && selected->generation.text() == owner.stage) {
-        if (owner.reclaiming || privateExists || reclaimExists)
+        if (owner.reclaiming || privateExists || reclaimExists
+            || owner.operation != selected->operation
+            || owner.priorGeneration != selected->priorGeneration)
             fail(CoreErrorCode::RecoveryRequired,
                 "Selected generation conflicts with an interrupted reclaim");
         // Activation already published selected.cbor before exiting; keep the published generation.
@@ -1246,8 +1310,19 @@ bool reclaimUsedStage(const AppPaths::Profile &profile, const fs::path &generati
         clearFreshStageOwner(generationsFd, false);
         return true;
     }
-    if (owner.stage == protectedPrior)
-        fail(CoreErrorCode::UnsafePath, "Activation ownership record points to the protected prior generation");
+    const auto protectedGenerations = collectProtectedLineageGenerations(
+        profile, generationsDir, generationsFd, selected, protectedPrior);
+    if (protectedGenerations.contains(owner.stage))
+        fail(CoreErrorCode::RecoveryRequired,
+            "Activation ownership record points to a published generation in the selected lineage");
+
+    struct stat tempInfo{};
+    if (::fstatat(generationsFd, stageOwnerTempName, &tempInfo, AT_SYMLINK_NOFOLLOW) == 0) {
+        removeTempOwnerIfPresent(generationsFd);
+        changed = true;
+    } else if (errno != ENOENT) {
+        ioFailure("Cannot inspect temporary activation staging ownership");
+    }
 
     const int presentCount = int(privateExists) + int(publicExists) + int(reclaimExists);
     if (presentCount > 1)
@@ -1557,26 +1632,6 @@ void checkNoReceiptsWithoutSelected(const AppPaths::Profile &profile, const fs::
     }
     if (errno != 0)
         ioFailure("Cannot enumerate generations directory");
-}
-
-struct LegacyAdoptionRoot {
-    std::string anchor;
-    std::string operation;
-};
-
-LegacyAdoptionRoot decodeLegacyAdoptionRoot(ByteView raw)
-{
-    const auto receipt = QJsonDocument::fromJson(QByteArrayView(
-        reinterpret_cast<const char *>(raw.data()), static_cast<qsizetype>(raw.size())).toByteArray()).object();
-    const auto input = receipt.value(QStringLiteral("input")).toObject();
-    const auto anchor = receipt.value(QStringLiteral("generation")).toString().toStdString();
-    const auto operation = input.value(QStringLiteral("operation")).toString().toStdString();
-    if (receipt.value(QStringLiteral("schema")) != QStringLiteral("muzaiten-legacy-preparation/2")
-        || receipt.value(QStringLiteral("prior_selector")) != QStringLiteral("legacy")
-        || !GenerationId::parse(anchor))
-        fail(CoreErrorCode::RecoveryRequired, "Invalid legacy adoption receipt");
-    checkOperationId(operation);
-    return {anchor, operation};
 }
 
 void checkOperationNotReusedInChain(const AppPaths::Profile &profile, const fs::path &generationsDir,
@@ -2513,6 +2568,10 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
                     retainPlayback(runtime);
                     syncTree(StorePaths::absolute(runtime.root), stop);
                     sync(held.fd);
+                } else if (publish) {
+                    if (StorePaths::resolvedPath(runtime.state) != StorePaths::absolute(runtime.state))
+                        fail(CoreErrorCode::UnsafePath, "Bridge runtime uses an aliased directory");
+                    retainPlayback(runtime);
                 }
                 checkCancelled(stop);
                 recheck(publish ? receipt["preview"].toObject()["media_witness_digest"].toString() : QString());
@@ -2533,7 +2592,9 @@ CoreResult<QJsonObject> selectLegacyPair(const LegacyPreparation &command, Legac
             }, stop);
             sync(parent.fd);
         } else {
-            if (selected && action == LegacyCutover::Confirm) {
+            if (selected && (action == LegacyCutover::Confirm || action == LegacyCutover::Resume)) {
+                if (StorePaths::resolvedPath(runtime.state) != StorePaths::absolute(runtime.state))
+                    fail(CoreErrorCode::UnsafePath, "Bridge runtime uses an aliased directory");
                 recheck({});
                 retainPlayback(runtime);
             }

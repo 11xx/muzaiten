@@ -2432,6 +2432,64 @@ def non_legacy_selection_and_portable_listener(root):
     id_receipt_path.chmod(0o600)
     check_storage(id_prof, "selected", status=0)
 
+    # 24b. An incomplete ancestor store pair (only one of core.sqlite / history.sqlite present)
+    # or an invalid ancestor store file mode (group-writable core.sqlite) must NOT suppress
+    # ancestor identity verification or allow storage checks, writes, preview, replay, or activation.
+    g1_id_dir = id_gens / g1_id
+    g1_core = g1_id_dir / "core.sqlite"
+    g1_history = g1_id_dir / "history.sqlite"
+    g1_core_orig_mode = g1_core.stat().st_mode & 0o777
+    tampered_g1_receipt = encode_cbor_value(
+        dict(id_map, installed=[id_map["installed"][0], distinct_origin_a, id_map["installed"][2]]))
+    aside_history = root / "g1-id-history-aside.sqlite"
+    aside_core = root / "g1-id-core-aside.sqlite"
+
+    for receipt_label, receipt_bytes in (("contradictory", tampered_g1_receipt), ("valid", orig_id_receipt)):
+        id_receipt_path.write_bytes(receipt_bytes)
+        id_receipt_path.chmod(0o600)
+
+        # (a) Partial pair: move only history.sqlite aside, then only core.sqlite aside.
+        for missing_label, src_db, aside_db in (
+            ("missing-history", g1_history, aside_history),
+            ("missing-core", g1_core, aside_core),
+        ):
+            src_db.rename(aside_db)
+            try:
+                before_partial = snapshot_tree(id_gens)
+                check_storage(id_prof, "selected", status=2)
+                run(ctl, "genre-alias", "set", f"blocked-{receipt_label}-{missing_label}", "should-fail",
+                    env=id_env, status=1)
+                run(ctl, "checkpoint", "preview", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+                    id_prof, env=id_env, status=1)
+                run(*id_cmd2, env=id_env, status=1)
+                run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+                    id_prof, g2_id, f"op-id-partial-{receipt_label}-{missing_label}", "--own-library", "--link-listeners",
+                    env=id_env, status=1)
+                assert snapshot_tree(id_gens) == before_partial
+            finally:
+                aside_db.rename(src_db)
+
+        # (b) Both files present, but ancestor core.sqlite is group-writable (0o660).
+        g1_core.chmod(0o660)
+        try:
+            before_mode = snapshot_tree(id_gens)
+            check_storage(id_prof, "selected", status=2)
+            run(ctl, "genre-alias", "set", f"blocked-{receipt_label}-gw", "should-fail", env=id_env, status=1)
+            run(ctl, "checkpoint", "preview", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+                id_prof, env=id_env, status=1)
+            run(*id_cmd2, env=id_env, status=1)
+            run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+                id_prof, g2_id, f"op-id-gw-{receipt_label}", "--own-library", "--link-listeners",
+                env=id_env, status=1)
+            assert snapshot_tree(id_gens) == before_mode
+        finally:
+            g1_core.chmod(g1_core_orig_mode)
+
+    id_receipt_path.write_bytes(orig_id_receipt)
+    id_receipt_path.chmod(0o600)
+    check_storage(id_prof, "selected", status=0)
+    assert json.loads(run(*id_cmd2, env=id_env)) == dict(id_act2, replayed=True)
+
     # 25. Non-legacy lineage depth limit (1024 activation hops): hop 1023 -> 1024 publishes cleanly
     # and passes --check-storage, selected writes, and replay; attempting hop 1025 is refused by
     # both preview and activate before staging or switching selected.cbor.
@@ -2504,6 +2562,89 @@ def non_legacy_selection_and_portable_listener(root):
     assert not (dp_gens / ".muzaiten-restore.owner").exists()
     assert not (dp_gens / ".selected.cbor.tmp").exists()
     check_storage(dp_prof, "selected", status=0)
+
+    # 26. Reappearing stale staging records for an earlier published ancestor in the selected
+    # lineage must be refused instead of reclaiming the published ancestor directory.
+    pa_prof = root / "nl-protected-ancestor-reclaim"
+    g0_pa = restore_pair(app_b, sum_b, pa_prof, "op-pa-root")["installed"]["installation"]
+    pa_env = selected_env(pa_prof, "selected")
+    pa_gens = pa_prof / "data/generations"
+    pa_owner = pa_gens / ".muzaiten-restore.owner"
+    pa_temp_sel = pa_gens / ".selected.cbor.tmp"
+    pa_pointer = pa_gens / "selected.cbor"
+
+    with subprocess.Popen(
+        [caller, "activate-phase", "pause", "after-stage-promote",
+         folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+         pa_prof, g0_pa, "op-pa-g1", "link"],
+        env=pa_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as paused_g1:
+        try:
+            assert select.select([paused_g1.stdout], [], [], 15)[0]
+            assert paused_g1.stdout.readline() == b"paused\n"
+            saved_g1_owner = pa_owner.read_bytes()
+            saved_g1_temp_sel = pa_temp_sel.read_bytes()
+            paused_g1.stdin.write(b"\n")
+            paused_g1.stdin.flush()
+            out, err = paused_g1.communicate(timeout=35)
+            assert paused_g1.returncode == 0, (out, err)
+            pa_g1_act = json.loads(out.decode())
+            g1_pa = pa_g1_act["installed"]["installation"]
+            assert not pa_g1_act["replayed"]
+        finally:
+            if paused_g1.poll() is None:
+                paused_g1.kill()
+                paused_g1.communicate(timeout=15)
+
+    assert not pa_owner.exists() and not pa_temp_sel.exists()
+    pa_g2_cmd = [ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+                 pa_prof, g1_pa, "op-pa-g2", "--own-library", "--link-listeners"]
+    pa_g2_act = json.loads(run(*pa_g2_cmd, env=pa_env))
+    g2_pa = pa_g2_act["installed"]["installation"]
+    assert not pa_g2_act["replayed"] and g2_pa not in (g0_pa, g1_pa)
+    check_storage(pa_prof, "selected", status=0)
+
+    # Restore the exact stale staging owner and temporary selector saved for published G1.
+    pa_owner.write_bytes(saved_g1_owner)
+    pa_owner.chmod(0o600)
+    pa_temp_sel.write_bytes(saved_g1_temp_sel)
+    pa_temp_sel.chmod(0o600)
+    check_storage(pa_prof, "selected", status=0)
+    before_pa_g1 = snapshot_tree(pa_gens)
+
+    # Both fresh G3 activation and exact G2 replay must refuse and preserve G1, G2, and selected.cbor.
+    run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        pa_prof, g2_pa, "op-pa-g3", "--own-library", "--link-listeners",
+        env=pa_env, status=1, contains="published generation in the selected lineage")
+    run(*pa_g2_cmd, env=pa_env, status=1, contains="published generation in the selected lineage")
+    assert snapshot_tree(pa_gens) == before_pa_g1
+    assert (pa_gens / g1_pa / "activation-receipt.cbor").is_file()
+    assert (pa_gens / g2_pa / "activation-receipt.cbor").is_file()
+    assert pa_pointer.read_bytes() == encode_selected_cbor(g2_pa, "op-pa-g2", g1_pa)
+    check_storage(pa_prof, "selected", status=0)
+
+    # Also protect the root generation G0 if a stale owner record points to it.
+    g0_pa_stat = os.lstat(pa_gens / g0_pa)
+    pa_owner.write_bytes(encode_used_stage_owner_cbor(
+        g0_pa, g0_pa_stat.st_dev, g0_pa_stat.st_ino, g1_pa, "op-pa-stale-root"))
+    pa_owner.chmod(0o600)
+    before_pa_g0 = snapshot_tree(pa_gens)
+    run(ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        pa_prof, g2_pa, "op-pa-g3-root", "--own-library", "--link-listeners",
+        env=pa_env, status=1, contains="published generation in the selected lineage")
+    assert snapshot_tree(pa_gens) == before_pa_g0
+    check_storage(pa_prof, "selected", status=0)
+
+    # Removing the stale recovery files restores clean G2 replay and fresh G3 activation.
+    pa_owner.unlink()
+    pa_temp_sel.unlink()
+    assert json.loads(run(*pa_g2_cmd, env=pa_env)) == dict(pa_g2_act, replayed=True)
+    pa_g3_act = json.loads(run(
+        ctl, "checkpoint", "activate", folder_a, *lineage(sum_a), tip_a["generation"], tip_a["sha256"],
+        pa_prof, g2_pa, "op-pa-g3", "--own-library", "--link-listeners", env=pa_env,
+    ))
+    assert not pa_g3_act["replayed"] and pa_g3_act["installed"]["installation"] not in (g0_pa, g1_pa, g2_pa)
+    check_storage(pa_prof, "selected", status=0)
 
 
 with TemporaryDirectory(prefix="checkpoint-") as temporary:

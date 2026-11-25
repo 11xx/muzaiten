@@ -755,6 +755,41 @@ CoreResult<void> HistoryPath::verifyActivationSelectionStores(
     return {};
 }
 
+CoreResult<void> HistoryPath::verifyOptionalAncestorStores(
+    const AppPaths::Profile &profile, const ActivationSelectionReceipt &activation)
+{
+    const auto path = HistoryPath::checked(profile, activation.installedGeneration);
+    if (!path)
+        return std::unexpected(path.error());
+    try {
+        const auto hasFootprint = [](const fs::path &database) {
+            for (const auto *suffix : {"", "-wal", "-shm", "-journal", ".lock"}) {
+                if (StorePaths::privateFile(database.native() + suffix).has_value())
+                    return true;
+            }
+            return false;
+        };
+        const bool hasCore = StorePaths::privateFile(path->core.file).has_value();
+        const bool hasHistory = StorePaths::privateFile(path->file).has_value();
+        if (!hasCore && !hasHistory) {
+            if (hasFootprint(path->core.file) || hasFootprint(path->file))
+                return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                    "Selected store generation lineage has an incomplete ancestor store pair"});
+            return {};
+        }
+        if (hasCore != hasHistory)
+            return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+                "Selected store generation lineage has an incomplete ancestor store pair"});
+    } catch (const StorePaths::Refusal &error) {
+        return std::unexpected(CoreError{CoreErrorCode::UnsafePath, error.what()});
+    }
+    if (!verifyInstalledPairIdentity(path->core.file, path->file, activation.installedGeneration.text(),
+            activation.localListener, activation.installedCoreOrigin, activation.installedHistoryOrigin))
+        return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
+            "Selected store generation does not match its activation receipt"});
+    return {};
+}
+
 CoreResult<void> HistoryPath::validateNonLegacySelection(
     const AppPaths::Profile &profile, const SelectedGenerationRecord &selected)
 {
@@ -825,11 +860,8 @@ CoreResult<void> HistoryPath::validateNonLegacySelection(
             || !operations.insert(ancestor->operation).second)
             return std::unexpected(CoreError{CoreErrorCode::RecoveryRequired,
                 "Selected store generation lineage is inconsistent"});
-        const auto ancestorPath = HistoryPath::checked(profile, cursor);
-        if (ancestorPath && ancestorPath->storesExist()) {
-            if (const auto validAncestor = verifyActivationSelectionStores(profile, *ancestor); !validAncestor)
-                return std::unexpected(validAncestor.error());
-        }
+        if (const auto validAncestor = verifyOptionalAncestorStores(profile, *ancestor); !validAncestor)
+            return std::unexpected(validAncestor.error());
         cursor = ancestor->priorGeneration;
         requirePriorOperation = ancestor->version >= 2;
         expectedPriorOperation = ancestor->priorOperation;

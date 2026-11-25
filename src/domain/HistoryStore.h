@@ -56,6 +56,11 @@ public:
     // generation, listener, and writer origins recorded in its activation receipt.
     static CoreResult<void> verifyActivationSelectionStores(
         const AppPaths::Profile &profile, const ActivationSelectionReceipt &activation);
+    // Verifies an ancestor generation's optional Core and History stores against
+    // its activation receipt. Allows genuinely receipt-only ancestors while
+    // propagating path-validation failures and refusing partial store pairs.
+    static CoreResult<void> verifyOptionalAncestorStores(
+        const AppPaths::Profile &profile, const ActivationSelectionReceipt &activation);
     // Validates a non-legacy selection pointer against its generation stores and any
     // activation or fresh-restore receipt.
     static CoreResult<void> validateNonLegacySelection(

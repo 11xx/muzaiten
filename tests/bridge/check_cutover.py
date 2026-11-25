@@ -667,6 +667,62 @@ sys.stdin.read()
         self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
         self.assertTrue(json.loads(self.run_cli(*second_cmd, env=self.selected()).stdout)["replayed"])
 
+        # An incomplete ancestor store pair or an invalid ancestor store path (group-writable
+        # core.sqlite) must NOT suppress ancestor identity verification on legacy successor chains.
+        s1_dir = self.data / "generations" / successor
+        s1_core = s1_dir / "core.sqlite"
+        s1_history = s1_dir / "history.sqlite"
+        s1_core_orig_mode = s1_core.stat().st_mode & 0o777
+        tampered_s1_receipt = encode_cbor_value(
+            dict(parsed_v2, installed=[parsed_v2["installed"][0], foreign_origin, parsed_v2["installed"][2]]))
+        aside_s1_history = self.root.parent / "s1-history-aside.sqlite"
+        aside_s1_core = self.root.parent / "s1-core-aside.sqlite"
+
+        for receipt_label, receipt_bytes in (("contradictory", tampered_s1_receipt), ("valid", valid_act_receipt)):
+            try:
+                act_receipt.write_bytes(receipt_bytes)
+                act_receipt.chmod(0o600)
+                saved_sel = pointer.read_bytes()
+
+                for missing_label, src_db, aside_db in (
+                    ("missing-history", s1_history, aside_s1_history),
+                    ("missing-core", s1_core, aside_s1_core),
+                ):
+                    src_db.rename(aside_db)
+                    try:
+                        with self.subTest(legacy_ancestor_partial=(receipt_label, missing_label)):
+                            self.run_cli(prep.APP, "--check-storage", env=self.selected(), expected=2)
+                            self.run_cli(prep.CTL, "genre-alias", "set", "blocked",
+                                         f"partial-{receipt_label}-{missing_label}", env=self.selected(), expected=1)
+                            self.run_cli(prep.CTL, "checkpoint", "preview", *point, env=self.selected(), expected=1)
+                            self.run_cli(*second_cmd, expected=1, env=self.selected())
+                            self.run_cli(prep.CTL, "checkpoint", "activate", *point, successor2,
+                                         f"fresh-partial-{receipt_label}-{missing_label}",
+                                         "--own-library", "--bridge-successor", adopted, expected=1, env=self.selected())
+                            self.assertEqual(pointer.read_bytes(), saved_sel)
+                    finally:
+                        aside_db.rename(src_db)
+
+                s1_core.chmod(0o660)
+                try:
+                    with self.subTest(legacy_ancestor_gw=receipt_label):
+                        self.run_cli(prep.APP, "--check-storage", env=self.selected(), expected=2)
+                        self.run_cli(prep.CTL, "genre-alias", "set", "blocked", f"gw-{receipt_label}",
+                                     env=self.selected(), expected=1)
+                        self.run_cli(prep.CTL, "checkpoint", "preview", *point, env=self.selected(), expected=1)
+                        self.run_cli(*second_cmd, expected=1, env=self.selected())
+                        self.run_cli(prep.CTL, "checkpoint", "activate", *point, successor2,
+                                     f"fresh-gw-{receipt_label}",
+                                     "--own-library", "--bridge-successor", adopted, expected=1, env=self.selected())
+                        self.assertEqual(pointer.read_bytes(), saved_sel)
+                finally:
+                    s1_core.chmod(s1_core_orig_mode)
+            finally:
+                act_receipt.write_bytes(valid_act_receipt)
+                act_receipt.chmod(0o600)
+        self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
+        self.assertTrue(json.loads(self.run_cli(*second_cmd, env=self.selected()).stdout)["replayed"])
+
     def test_unexpected_anchor_activation_receipt_refuses_resume_and_confirm(self):
         receipt = self.prepare("anchor-receipt")
         generation = receipt["generation"]
@@ -1363,6 +1419,67 @@ sys.stdin.read()
                            ("selected", self.selected("selected")), ("explicit", self.selected(generation))):
             with self.subTest(restored_source_identity=label):
                 self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=env).stdout)["ok"])
+
+    def test_resume_validates_playback_witness_before_selection_and_replay(self):
+        receipt = self.prepare("resume-witness")
+        generation = receipt["generation"]
+        self.assertEqual(self.cutover("confirm")["selected"], generation)
+        self.assertEqual(self.cutover("rollback")["selected"], "legacy")
+
+        generations = self.data / "generations"
+        pointer = generations / "selected.cbor"
+        rollback_file = generations / ".legacy-rollback.cbor"
+        witness = generations / generation / "bridge-runtime/state/.legacy-playback.sqlite"
+        valid_rollback = rollback_file.read_bytes()
+        valid_witness = witness.read_bytes()
+        self.assertFalse(pointer.exists())
+        self.assertEqual(witness.stat().st_mode & 0o777, 0o600)
+
+        # Making .legacy-playback.sqlite non-private (0o644) must refuse rolled-back resume
+        # while preserving both .legacy-rollback.cbor and .legacy-playback.sqlite untouched.
+        witness.chmod(0o644)
+        refused_resume = self.cutover("resume", 2)
+        self.assertIn("Playback witness database must be private", refused_resume["issues"][0]["error"])
+        self.assertFalse(pointer.exists())
+        self.assertEqual(rollback_file.read_bytes(), valid_rollback)
+        self.assertEqual(witness.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(witness.read_bytes(), valid_witness)
+
+        # A corrupt playback witness must also refuse rolled-back resume cleanly.
+        witness.write_bytes(b"corrupt-playback-witness")
+        witness.chmod(0o600)
+        refused_corrupt = self.cutover("resume", 2)
+        self.assertTrue(refused_corrupt["issues"][0]["error"])
+        self.assertFalse(pointer.exists())
+        self.assertEqual(rollback_file.read_bytes(), valid_rollback)
+        self.assertEqual(witness.read_bytes(), b"corrupt-playback-witness")
+
+        # Restoring a valid 0o600 playback witness allows resume to publish selected.cbor.
+        witness.write_bytes(valid_witness)
+        witness.chmod(0o600)
+        resumed = self.cutover("resume")
+        self.assertEqual(resumed["selected"], generation)
+        self.assertFalse(resumed["replayed"])
+        self.assertTrue(pointer.is_file())
+        self.assertFalse(rollback_file.exists())
+        active_pointer = pointer.read_bytes()
+
+        # While the adoption is active, making .legacy-playback.sqlite 0o644 must refuse
+        # BOTH active resume replay and active confirm replay without altering state.
+        witness.chmod(0o644)
+        active_resume_refusal = self.cutover("resume", 2)
+        self.assertIn("Playback witness database must be private", active_resume_refusal["issues"][0]["error"])
+        active_confirm_refusal = self.cutover("confirm", 2)
+        self.assertIn("Playback witness database must be private", active_confirm_refusal["issues"][0]["error"])
+        self.assertEqual(pointer.read_bytes(), active_pointer)
+        self.assertEqual(witness.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(witness.read_bytes(), valid_witness)
+
+        # Restoring 0o600 restores clean active resume replay, active confirm replay, and storage checks.
+        witness.chmod(0o600)
+        self.assertTrue(self.cutover("resume")["replayed"])
+        self.assertTrue(self.cutover("confirm")["replayed"])
+        self.assertTrue(json.loads(self.run_cli(prep.APP, "--check-storage", env=self.selected()).stdout)["ok"])
 
 
 if __name__ == "__main__":

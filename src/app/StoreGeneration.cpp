@@ -253,12 +253,9 @@ muzaiten::domain::ActivationSelectionReceipt validateLegacySuccessorChain(const 
                 throw StoreGeneration::Refusal(child(QDir(parent).filePath(currentName), "activation-receipt.cbor"),
                     QString::fromStdString(validStores.error().detail));
         } else {
-            const auto ancestorPath = HistoryPath::checked(profile, activation.installedGeneration);
-            if (ancestorPath && ancestorPath->storesExist()) {
-                if (const auto validStores = HistoryPath::verifyActivationSelectionStores(profile, activation); !validStores)
-                    throw StoreGeneration::Refusal(child(QDir(parent).filePath(currentName), "activation-receipt.cbor"),
-                        QString::fromStdString(validStores.error().detail));
-            }
+            if (const auto validStores = HistoryPath::verifyOptionalAncestorStores(profile, activation); !validStores)
+                throw StoreGeneration::Refusal(child(QDir(parent).filePath(currentName), "activation-receipt.cbor"),
+                    QString::fromStdString(validStores.error().detail));
         }
         if (!operations.insert(activation.operation).second)
             throw StoreGeneration::Refusal(child(QDir(parent).filePath(currentName), "activation-receipt.cbor"),
